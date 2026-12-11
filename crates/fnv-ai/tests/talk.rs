@@ -483,6 +483,27 @@ fn an_actor_walks_up_to_a_player_who_enters_its_trigger_box_and_greets() {
     assert_eq!(s.events().len(), 4, "{:?}", s.events());
 }
 
+/// A co-op host with Party mode on: the package's force greet waits at the activate
+/// distance while another player is far, and starts once they are near (`fnv_game`'s
+/// `Game::story_gate_npc`) [design: owner, 2026-12-11; Vulpes's Nipton greet, PACK
+/// vNiptonVulpesDialogueForce, started with the guest far away].
+#[test]
+fn a_hosts_greeter_waits_for_a_far_player_in_party_mode() {
+    let f = fixture();
+    let mut s = sim(&f, R_GREET, [600.0, 300.0, 0.0]);
+    let other = s.game.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [5000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    s.game.coop_actors.insert(other, "P2".into());
+    s.game.party.on = true;
+    s.run(10.0);
+    assert_eq!(s.talks(), 0, "{:?}", s.events());
+    assert!(s.game.dialogue.is_none());
+    assert!(s.game.coop_story_wait.as_ref().is_some_and(|w| w.actor == FormId(R_GREET)));
+    // The other player comes near: the greet goes on.
+    s.game.world.get(other).unwrap().pos = [500.0, 300.0, 0.0];
+    s.run(2.0);
+    assert_eq!(s.talks(), 1, "{:?}", s.events());
+}
+
 /// A pistol (WEAP animation type 3, Pistol - Ballistic [documented: xEdit
 /// wbWeaponAnimTypeEnum]) for the drawn walk (#2124, `fnv_ai::carry::drawn_walk_share`).
 const PISTOL: u32 = 0xA00;
