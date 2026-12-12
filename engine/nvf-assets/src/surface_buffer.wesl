@@ -73,9 +73,9 @@ fn nvf_surface_weight(t1: vec4<f32>) -> vec3<f32> {
 // stored: the secant of F from black to white. Exact where F is affine in the colour: indoors
 // (a linear mix) and with the fog off (1). Outdoors it is not affine (the game's fog mixes in
 // display values, nvforever fog.rs; the aerial perspective adds a term that depends on the
-// luminance), and the secant is an approximation of the share of a reflection's change: within
-// about +/-25 % of it in ordinary fog, further off in dense fog on very dark or very bright
-// surfaces. A slope at the pixel's own colour was tried and rejected: the reader adds a large
+// luminance), and the secant is an approximation of the share of a reflection's change that gets
+// worse with the fog's amount (close in light fog; not measured in a run, see the design
+// note's limit). A slope at the pixel's own colour was tried and rejected: the reader adds a large
 // change (hit less the cube's term), over which the tangent misstates the share on dark glossy
 // surfaces, and its value would follow the albedo texture and the TAA jitter, where the secant
 // is one value a pixel. The developer views hooked into F's end draw a value independent of

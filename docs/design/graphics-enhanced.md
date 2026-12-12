@@ -6265,11 +6265,14 @@ encodes and decodes). Every value 0 means "no data".
   colour outdoors (the game's fog mixes in display values, nvforever fog.rs; the aerial
   perspective adds a term that depends on the luminance), so no single factor is the true share
   of the reflection's change `hit - cube`. W stores the step's secant from black to white (S2):
-  exact indoors (a linear mix) and with the fog off (1); outdoors within about +/-25 % of the
-  true share in ordinary fog, further off in dense fog on very dark or very bright surfaces. A
+  exact indoors (a linear mix) and with the fog off (1); outdoors an approximation that gets
+  worse with the fog's amount [hypothesis: worked on paper from the display-value mix of
+  fog.rs, not measured in a run]: close in light fog, about a quarter to a half too low on a
+  dark surface in bright fog at fog amounts 0.1 to 0.3, and well too high on bright surfaces by
+  amount 0.5. A
   slope at the pixel's own colour was tried and rejected: the change the reader adds is large, so
   on dark glossy surfaces the tangent overstates the share (fog share 0.5, colour 0.05, change 1:
-  the slope gives 1, the true share is about 0.54, the secant 0.62), and the value would follow
+  with a fog colour of 0.5 and the plain display mix the slope gives 1, the true share is about 0.54, the secant 0.62), and the value would follow
   the albedo texture and the TAA jitter, where the secant is one value a pixel.
 - **Per system, not per view** [design]: the developer view's rect buffers
   (`surface_buffer/view.rs`) and the "released" flags of the buffer and of the reflections (the
