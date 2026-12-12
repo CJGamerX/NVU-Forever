@@ -709,24 +709,24 @@ fn filter_reflections(@builtin(position) position: vec4<f32>) -> Output {
     }
     let t0 = textureLoad(surface_0, pixel, 0);
     let N = nvf_surface_decode_normal(t0.rg);
-    let filtered = filter_mean(pixel, own.rgb, N);
+    let filtered = filter_mean(pixel, own.rgb, N, t0.b);
     let change = amount_at(t0.b, nvf_surface_mark(t0)) * nvf_surface_weight(textureLoad(surface_1, pixel, 0)) * filtered;
     return finish(pixel, change, N);
 }
 
-// The filter's mean at traced pixel `pixel` (its own change `own`, its buffer normal `N`): the
+// The filter's mean at traced pixel `pixel` (its own change `own`, its buffer normal `N` and
+// perceptual roughness `r`, from the target 0 its caller has already read): the
 // weighted mean of the changes of the traced pixels in its 3 x 3 (surface_buffer/reflect.rs
 // `filtered`, its CPU mirror). A neighbour must also lie on the pixel's plane (the geometric
 // normal from the depth, as the march's): a face parallel to the pixel's a step above it passes
 // the depth and the normal (a vise's base plate 2 units above the bench top at 150 units is 1.3 %
 // nearer, inside FILTER_DEPTH's full weight) but not the plane.
-@if(FILTER) fn filter_mean(pixel: vec2<i32>, own: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
+@if(FILTER) fn filter_mean(pixel: vec2<i32>, own: vec3<f32>, N: vec3<f32>, r: f32) -> vec3<f32> {
     let near = view.clip_from_view[3][2];
     let d = depth_at(pixel);
     let z = near / d;
     let o = position_at(pixel, d);
     let plane = depth_normal(pixel, o, normalize((view.view_from_world * vec4(N, 0.0)).xyz));
-    let r = textureLoad(surface_0, pixel, 0).b;
     let start = vec2<i32>(view.main_pass_viewport.xy);
     let end = start + vec2<i32>(view.main_pass_viewport.zw);
     var sum = vec3(0.0);
@@ -775,7 +775,7 @@ fn trace_view(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> 
         return vec4(0.12, 0.0, 0.12, 0.0);
     }
     var delta = found.delta;
-    @if(FILTER) delta = filter_mean(pixel, found.delta, found.N);
+    @if(FILTER) delta = filter_mean(pixel, found.delta, found.N, textureLoad(surface_0, pixel, 0).b);
     let change = found.amount * found.W * delta;
     let clamped = any(change < -textureLoad(opaque, pixel, 0).rgb);
     let top = max(f32(textureNumLevels(opaque) - 1u), 1.0);

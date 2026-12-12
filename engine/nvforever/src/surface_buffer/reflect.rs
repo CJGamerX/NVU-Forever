@@ -2263,7 +2263,9 @@ mod tests {
         assert!(shader.contains("    return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos)\n        * (1.0 - smoothstep(0.5 * FILTER_ROUGHNESS, FILTER_ROUGHNESS, abs(rq - r)));\n"));
         assert!(shader.contains("let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq), r, tq.b);"));
         assert!(shader.contains("            if w <= 0.0 || !on_plane(position_at(q, dq), o, plane) {\n                continue;\n            }\n            sum += w * c.rgb;\n"));
-        assert!(shader.contains("    let plane = depth_normal(pixel, o, normalize((view.view_from_world * vec4(N, 0.0)).xyz));\n    let r = textureLoad(surface_0, pixel, 0).b;\n"));
+        assert!(shader.contains("    let plane = depth_normal(pixel, o, normalize((view.view_from_world * vec4(N, 0.0)).xyz));\n    let start = vec2<i32>(view.main_pass_viewport.xy);\n"));
+        assert!(shader.contains("    let filtered = filter_mean(pixel, own.rgb, N, t0.b);\n"), "the roughness from the caller's target 0, not read again");
+        assert!(!shader.contains("let r = textureLoad(surface_0, pixel, 0).b;"));
     }
 
     /// The ray's origin on a multisampled view is where sample 0 lies, whose depth it takes: in the

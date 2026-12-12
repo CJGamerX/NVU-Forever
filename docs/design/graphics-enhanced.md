@@ -6292,8 +6292,9 @@ encodes and decodes). Every value 0 means "no data".
   larger than 3 pixels). Cost [arithmetic; not measured]: the filter's texture, 8 bytes a pixel
   (16.6 MB at 1920x1080, 7.4 MB at 1280x720, in the row's note for such a view, `filter_bytes`);
   a clear and one write of it a traced pixel; then a full-screen pass that for each traced pixel
-  reads 9 changes, 9 depths and 9 buffer targets 0, 4 more depths for its plane, its W and the
-  copy (about 33 reads), the same
+  reads its own change and target 0, its depth, 4 more depths for its plane, 9 changes, 9 depths
+  and 9 buffer targets 0, its W and the copy (36 reads at most; 37 until the review of S3's fifth
+  fix round, when the filter read the pixel's target 0 a second time for its roughness), the same
   sample mask as before. One line says which case a view is in, when it first draws and when
   that changes: `screen-space reflections: filtered (no temporal anti-aliasing on this view: the
   march's start stratified over 3 x 3 pixels, the change smoothed by an edge-aware 3 x 3 filter;
