@@ -73,12 +73,16 @@ struct DecodedTexture {
     /// The file's own format, before any decode on the CPU (`None`: not decoded from a DDS
     /// file here). An authored `_p` is judged by it (`crate::authored::note_source`).
     source: Option<Format>,
+    /// The file's own top level (width, height), before the texture size setting left levels
+    /// out ([`mip_skip`]): what an authored `_p` is judged by (`crate::authored::note_source`).
+    file_size: (u32, u32),
 }
 
 impl From<Image> for DecodedTexture {
     fn from(image: Image) -> Self {
         let lacks_alpha = crate::nif_spawn::format_lacks_alpha(image.texture_descriptor.format);
-        Self { image, lacks_alpha, srgb_code: false, source: None }
+        let size = image.texture_descriptor.size;
+        Self { image, lacks_alpha, srgb_code: false, source: None, file_size: (size.width, size.height) }
     }
 }
 
@@ -204,11 +208,11 @@ fn worker_texture_key(
     workers.load_once(key, images, |key_path| {
         let (path, cube) = split_cube(key_path);
         let bytes = data.read(path).ok_or_else(|| "not in any archive".to_string())?;
-        let mut decoded = decode(&bytes, cube, usage, bc_supported)?;
+        let mut decoded = decode(path, &bytes, cube, usage, bc_supported)?;
         decoded.image.texture_descriptor.label = Some(folder_label(path));
         crate::authored::srgb_warning(&workers.authored, path, usage, decoded.srgb_code);
-        let size = decoded.image.texture_descriptor.size;
-        crate::authored::note_source(&workers.authored, path, decoded.source, (size.width, size.height));
+        // The file's own size, not the one left after the texture size setting.
+        crate::authored::note_source(&workers.authored, path, decoded.source, decoded.file_size);
         Ok(decoded)
     })
 }
@@ -289,7 +293,8 @@ impl TextureWarmer {
             match crate::guard::guarded(|| alpha_height_image(&bytes)) {
                 Ok(Some(mut image)) => {
                     image.texture_descriptor.label = Some(folder_label(path));
-                    Ok(DecodedTexture { image, lacks_alpha: true, srgb_code: false, source: None })
+                    let size = image.texture_descriptor.size;
+                    Ok(DecodedTexture { image, lacks_alpha: true, srgb_code: false, source: None, file_size: (size.width, size.height) })
                 }
                 Ok(None) => Err(String::new()),
                 Err(e) => Err(e),
@@ -445,10 +450,20 @@ const MIP_SKIP_MIN_LEVELS: u32 = 3;
 
 /// How many of its largest levels a texture of `levels` levels leaves out when `requested`
 /// are asked for: as many as leave [`MIP_SKIP_MIN_LEVELS`] levels and a largest level of at
-/// least [`MIP_SKIP_MIN_SIDE`] on its longer side.
-fn skip_levels(width: u32, height: u32, levels: u32, requested: u8) -> usize {
+/// least [`MIP_SKIP_MIN_SIDE`] on its longer side. With `blocks` (a block-compressed file the
+/// GPU takes as blocks at full size), also only as many as leave the new largest level on the
+/// 4-texel block grid (at least 4 and a multiple of 4 on both sides). [design: a level off the
+/// grid would go up decoded on the CPU, larger than the full-size blocks, or for BC7 not at
+/// all (#3780)]
+fn skip_levels(width: u32, height: u32, levels: u32, requested: u8, blocks: bool) -> usize {
+    let off_grid = |skip: u32| {
+        let (w, h) = (width >> skip, height >> skip);
+        w < 4 || h < 4 || !w.is_multiple_of(4) || !h.is_multiple_of(4)
+    };
     let mut skip = u32::from(requested.min(2));
-    while skip > 0 && (levels.saturating_sub(skip) < MIP_SKIP_MIN_LEVELS || (width.max(height) >> skip) < MIP_SKIP_MIN_SIDE) {
+    while skip > 0
+        && (levels.saturating_sub(skip) < MIP_SKIP_MIN_LEVELS || (width.max(height) >> skip) < MIP_SKIP_MIN_SIDE || (blocks && off_grid(skip)))
+    {
         skip -= 1;
     }
     skip as usize
@@ -506,9 +521,13 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
     if let Some(why) = fnv_dds::loader_refusal(&dds.header, dds.format, usage.loader_usage(), bc_supported) {
         return Err(why);
     }
+    // A block file the GPU takes as blocks at full size stays on the block grid when levels
+    // are left out (`skip_levels`): the same path, and never more memory than full size.
+    let (top_w, top_h) = (dds.header.width, dds.header.height);
+    let blocks = bc_supported && dds.format.block_bytes().is_some() && top_w >= 4 && top_h >= 4 && top_w.is_multiple_of(4) && top_h.is_multiple_of(4);
     // A sheet of the largest level only never drops levels (#1439): the text layout needs
     // the file's own top level.
-    let skip = if top_only { 0 } else { skip_levels(dds.header.width, dds.header.height, levels.len() as u32, skip) };
+    let skip = if top_only { 0 } else { skip_levels(top_w, top_h, levels.len() as u32, skip, blocks) };
     let (w, h) = dds.header.level_dims(skip as u32);
     let levels = &levels[skip..];
     // The GPU takes block formats only when the top level's sides are multiples of 4.
@@ -540,8 +559,12 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
             }
         }
         // BC7 has no CPU decoder in the tree: it goes to the GPU as it is or not at all (off
-        // the grid or without BC support it was refused above).
+        // the grid or without BC support it was refused above; the guard holds the level
+        // uploaded, should one left out ever come off the grid).
         Format::Bc7 => {
+            if !aligned {
+                return Err(format!("BC7 needs sides that are multiples of 4 ({w}x{h}); it is not decoded on the CPU"));
+            }
             (if srgb { TextureFormat::Bc7RgbaUnormSrgb } else { TextureFormat::Bc7RgbaUnorm }, levels.concat())
         }
         // One channel: linear data only (a height or a mask), never a colour or a normal.
@@ -634,7 +657,7 @@ fn dds_image_unguarded(bytes: &[u8], usage: TextureUsage, bc_supported: bool, to
         || matches!(dds.format, Format::Bc5U | Format::Bc5S | Format::Bc4U | Format::Bc4S)
         || (dds.format == Format::Dxt1 && dds.header.dx10.is_some())
         || crate::nif_spawn::format_lacks_alpha(format);
-    Ok(DecodedTexture { image: img, lacks_alpha, srgb_code: dds.srgb_hint() == Some(true), source: Some(dds.format) })
+    Ok(DecodedTexture { image: img, lacks_alpha, srgb_code: dds.srgb_hint() == Some(true), source: Some(dds.format), file_size: (top_w, top_h) })
 }
 
 fn normal_byte(value: f32) -> u8 {
@@ -699,13 +722,27 @@ fn cube_key(path: String, cube: bool) -> String {
 
 /// The file's image for a cache key: a cube map ([`dds_cube_image`]) for a key that asks
 /// for one, else [`dds_texture`] for the usage.
-fn decode(bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool) -> Result<DecodedTexture, String> {
+/// `path`: the file's (normalised) path, which decides whether it keeps its full size
+/// ([`keeps_full_size`]).
+fn decode(path: &str, bytes: &[u8], cube: bool, usage: TextureUsage, bc_supported: bool) -> Result<DecodedTexture, String> {
     if cube {
         dds_cube_image(bytes, usage == TextureUsage::Color, bc_supported).map(DecodedTexture::from)
     } else {
-        // The cache's flat textures are the ones the texture size setting shrinks (#3780).
-        crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, false, mip_skip()))
+        // The cache's flat textures are the ones the texture size setting shrinks (#3780),
+        // but for the menus' pictures.
+        let skip = if keeps_full_size(path) { 0 } else { mip_skip() };
+        crate::guard::guarded(|| dds_image_unguarded(bytes, usage, bc_supported, false, skip))
     }
+}
+
+/// Whether a texture the cache loads keeps every level whatever the texture size setting
+/// ([`mip_skip`]): a picture in an `interface` folder (`textures\interface\`, or a DLC's
+/// `textures\dlc04\interface\`), as the main menu, the loading screens and the credits draw
+/// them through the cache. [design: the row says menus keep full size (#3780); the base
+/// game's loading-screen pictures lie in such folders, docs/spec-notes/loading-screens.md;
+/// a mod's loading screen named elsewhere is cut like a world texture]
+fn keeps_full_size(path: &str) -> bool {
+    path.contains("\\interface\\")
 }
 
 /// Build a cube-map GPU image from DDS bytes: the six faces in the file's order (+X, -X,
@@ -1231,15 +1268,15 @@ impl TextureCache {
         let decode_span = bevy::log::info_span!("texture::decode").entered();
         let result = match read {
             None => Err("not in any archive".to_string()),
-            Some(bytes) => decode(&bytes, cube, usage, bc),
+            Some(bytes) => decode(file, &bytes, cube, usage, bc),
         };
         drop(decode_span);
         let handle = match result {
-            Ok(DecodedTexture { mut image, lacks_alpha, srgb_code, source }) => {
+            Ok(DecodedTexture { mut image, lacks_alpha, srgb_code, source, file_size }) => {
                 image.texture_descriptor.label = Some(folder_label(file));
                 crate::authored::srgb_warning(&self.workers.authored, file, usage, srgb_code);
-                let size = image.texture_descriptor.size;
-                crate::authored::note_source(&self.workers.authored, file, source, (size.width, size.height));
+                // The file's own size, not the one left after the texture size setting.
+                crate::authored::note_source(&self.workers.authored, file, source, file_size);
                 if clamp {
                     if let ImageSampler::Descriptor(d) = &mut image.sampler {
                         d.address_mode_u = ImageAddressMode::ClampToEdge;
@@ -2617,7 +2654,7 @@ mod dx10_tests {
 
     /// A DX10 DDS file: the header with FourCC `DX10`, the extension (DXGI code, 2D, an
     /// array of one, `misc` and `flags2` as given), then `payload`.
-    fn dx10(dxgi: u32, misc: u32, flags2: u32, w: u32, h: u32, mips: u32, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn dx10(dxgi: u32, misc: u32, flags2: u32, w: u32, h: u32, mips: u32, payload: &[u8]) -> Vec<u8> {
         let mut bytes = vec![0; 128];
         bytes[..4].copy_from_slice(b"DDS ");
         for (offset, value) in [(4, 124), (8, 0x21007), (12, h), (16, w), (28, mips), (76, 32), (80, 4), (108, 0x1000)] {
@@ -2967,6 +3004,7 @@ mod dx10_tests {
 #[cfg(test)]
 mod mip_skip_tests {
     use super::bc5_tests::dds;
+    use super::dx10_tests::dx10;
     use super::*;
 
     /// A DXT1 file of `side` x `side` with a full chain, each level's bytes its own index + 1.
@@ -2985,18 +3023,92 @@ mod mip_skip_tests {
         dds_image_unguarded(bytes, TextureUsage::Color, true, top_only, skip).unwrap().image
     }
 
+    /// The levels of a block file of `w` x `h` (`block`: bytes per 4 x 4 block) with a full
+    /// chain, each level's bytes its own index + 1.
+    fn block_chain(w: u32, h: u32, block: usize) -> Vec<Vec<u8>> {
+        let count = 32 - w.max(h).leading_zeros();
+        (0..count)
+            .map(|m| {
+                let blocks = ((w >> m).max(1)).div_ceil(4) as usize * ((h >> m).max(1)).div_ceil(4) as usize;
+                vec![m as u8 + 1; blocks * block]
+            })
+            .collect()
+    }
+
     #[test]
     fn levels_left_out_keep_three_levels_and_sixty_four_texels() {
-        assert_eq!(skip_levels(1024, 1024, 11, 0), 0);
-        assert_eq!(skip_levels(1024, 1024, 11, 1), 1);
-        assert_eq!(skip_levels(1024, 1024, 11, 2), 2);
-        assert_eq!(skip_levels(1024, 1024, 11, 9), 2, "never more than a quarter");
-        assert_eq!(skip_levels(128, 128, 8, 2), 1, "64 is the smallest new side");
-        assert_eq!(skip_levels(64, 64, 7, 2), 0);
-        assert_eq!(skip_levels(1024, 16, 11, 2), 2, "the longer side counts");
-        assert_eq!(skip_levels(1024, 1024, 4, 2), 1, "three levels stay");
-        assert_eq!(skip_levels(1024, 1024, 3, 2), 0);
-        assert_eq!(skip_levels(1024, 1024, 1, 1), 0);
+        assert_eq!(skip_levels(1024, 1024, 11, 0, false), 0);
+        assert_eq!(skip_levels(1024, 1024, 11, 1, false), 1);
+        assert_eq!(skip_levels(1024, 1024, 11, 2, false), 2);
+        assert_eq!(skip_levels(1024, 1024, 11, 9, false), 2, "never more than a quarter");
+        assert_eq!(skip_levels(128, 128, 8, 2, false), 1, "64 is the smallest new side");
+        assert_eq!(skip_levels(64, 64, 7, 2, false), 0);
+        assert_eq!(skip_levels(1024, 16, 11, 2, false), 2, "the longer side counts");
+        assert_eq!(skip_levels(1024, 1024, 4, 2, false), 1, "three levels stay");
+        assert_eq!(skip_levels(1024, 1024, 3, 2, false), 0);
+        assert_eq!(skip_levels(1024, 1024, 1, 1, false), 0);
+    }
+
+    #[test]
+    fn levels_left_out_of_a_block_file_stay_on_the_block_grid() {
+        assert_eq!(skip_levels(1024, 1024, 11, 2, true), 2);
+        assert_eq!(skip_levels(500, 500, 9, 1, true), 0, "250 is off the grid");
+        assert_eq!(skip_levels(500, 500, 9, 1, false), 1, "a file decoded anyway may leave it out");
+        assert_eq!(skip_levels(296, 296, 9, 2, true), 1, "148 is on the grid, 74 is not");
+        assert_eq!(skip_levels(1024, 4, 11, 1, true), 0, "a strip's 2 texels are under a block");
+        assert_eq!(skip_levels(1024, 16, 11, 2, true), 2, "1024 x 16 becomes 256 x 4");
+    }
+
+    #[test]
+    fn a_block_file_whose_lower_level_is_off_the_grid_keeps_its_blocks() {
+        // 500 x 500 at Half: 250 is not a multiple of 4, so the file goes up whole as blocks,
+        // not decoded to RGBA (more memory than the full-size blocks).
+        let levels = block_chain(500, 500, 8);
+        let img = load(&dds(b"DXT1", 500, 500, levels.len() as u32, &levels.concat()), false, 1);
+        assert_eq!((img.width(), img.height(), img.texture_descriptor.mip_level_count), (500, 500, levels.len() as u32));
+        assert_eq!(img.texture_descriptor.format, TextureFormat::Bc1RgbaUnormSrgb);
+        assert_eq!(img.data.as_deref(), Some(levels.concat().as_slice()));
+        // 296 x 296 at Quarter: one level left out (148), not two (74).
+        let levels = block_chain(296, 296, 8);
+        let img = load(&dds(b"DXT1", 296, 296, levels.len() as u32, &levels.concat()), false, 2);
+        assert_eq!((img.width(), img.texture_descriptor.mip_level_count), (148, levels.len() as u32 - 1));
+        assert_eq!(img.texture_descriptor.format, TextureFormat::Bc1RgbaUnormSrgb);
+        assert_eq!(img.data.as_deref(), Some(levels[1..].concat().as_slice()));
+        // A 1024 x 4 strip at Half: its 512 x 2 level is under a block, so nothing is left out.
+        let levels = block_chain(1024, 4, 8);
+        let img = load(&dds(b"DXT1", 1024, 4, levels.len() as u32, &levels.concat()), false, 1);
+        assert_eq!((img.width(), img.height(), img.texture_descriptor.format), (1024, 4, TextureFormat::Bc1RgbaUnormSrgb));
+        assert_eq!(img.texture_descriptor.mip_level_count, levels.len() as u32);
+    }
+
+    #[test]
+    fn a_bc7_file_left_smaller_stays_on_the_grid() {
+        // BC7 has no CPU path: a level off the grid would not go up at all.
+        let levels = block_chain(500, 500, 16);
+        let img = load(&dx10(98, 0, 0, 500, 500, levels.len() as u32, &levels.concat()), false, 1);
+        assert_eq!((img.width(), img.texture_descriptor.mip_level_count), (500, levels.len() as u32));
+        assert_eq!(img.texture_descriptor.format, TextureFormat::Bc7RgbaUnormSrgb);
+        let levels = block_chain(296, 296, 16);
+        let img = load(&dx10(98, 0, 0, 296, 296, levels.len() as u32, &levels.concat()), false, 2);
+        assert_eq!((img.width(), img.texture_descriptor.mip_level_count), (148, levels.len() as u32 - 1));
+        assert_eq!(img.data.as_deref(), Some(levels[1..].concat().as_slice()));
+    }
+
+    #[test]
+    fn the_file_size_is_the_files_own_after_levels_are_left_out() {
+        // What an authored `_p` is judged by (`crate::authored::note_source`).
+        let (bytes, _) = dxt1_chain(256);
+        let t = dds_image_unguarded(&bytes, TextureUsage::Linear, true, false, 2).unwrap();
+        assert_eq!((t.image.width(), t.file_size), (64, (256, 256)));
+    }
+
+    #[test]
+    fn menu_pictures_keep_their_full_size() {
+        assert!(keeps_full_size("textures\\interface\\main\\main_title.dds"));
+        assert!(keeps_full_size("textures\\interface\\loading\\loading_a01.dds"));
+        assert!(keeps_full_size("textures\\dlc04\\interface\\loading\\loading_a01.dds"));
+        assert!(!keeps_full_size("textures\\architecture\\walls\\wall01.dds"));
+        assert!(!keeps_full_size("textures\\landscape\\lod\\a.dds"));
     }
 
     #[test]

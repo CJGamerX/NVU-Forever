@@ -307,6 +307,29 @@ mod tests {
         }
     }
 
+    /// A texture the texture size setting left smaller (#3780) is read from the file's level
+    /// it starts at: the levels read have the sides and the texels of the file's own.
+    #[test]
+    fn a_texture_left_smaller_is_read_from_its_first_drawn_level() {
+        let bytes = chain(b"DXT1", 1024, 512, 11);
+        for skip in [1u8, 2] {
+            let image = super::super::dds_image_unguarded(&bytes, TextureUsage::Color, true, false, skip).unwrap().image;
+            let d = Drawn::of(&image).unwrap();
+            assert_eq!((d.width, d.height, d.mips), (1024 >> skip, 512 >> skip, 11 - u32::from(skip)));
+            for tested in [false, true] {
+                let t = levels(&bytes, &d, tested).unwrap();
+                assert!(!t.levels.is_empty());
+                for l in &t.levels {
+                    let m = (1024 / l.width).trailing_zeros();
+                    assert!(m >= u32::from(skip) && (l.width, l.height) == (1024 >> m, 512 >> m), "{skip}: {}x{}", l.width, l.height);
+                    // Five bits as eight.
+                    let red = ((m << 3) | (m >> 2)) as u8;
+                    assert!(l.texels.iter().all(|c| *c == [red, 0, 0, 255]), "{skip}: level {m} holds another level's data");
+                }
+            }
+        }
+    }
+
     /// What the loader decodes itself is what it drew: odd sides, a device without BC and the
     /// uncompressed layouts, byte for byte.
     #[test]

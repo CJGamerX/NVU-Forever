@@ -10,9 +10,11 @@
 //! change in the page would leave a mix of sizes: the row keeps the next start's choice
 //! ([`TextureSizeRow`]), as Occlusion culling does.
 //!
-//! What keeps every level: interface pictures and fonts (laid out by the file's size), cube
-//! maps, textures of 64 texels or fewer a side and those of three levels or fewer
-//! (nvf-assets texture.rs `skip_levels`).
+//! What keeps every level: interface pictures and fonts (laid out by the file's size; the
+//! cache's textures in an `interface` folder too, nvf-assets texture.rs `keeps_full_size`),
+//! cube maps, textures of 64 texels or fewer a side and those of three levels or fewer. A
+//! block-compressed texture leaves out only levels that keep its largest one on the 4-texel
+//! grid (`skip_levels`). Distant (LOD) textures read from files are cut like world textures.
 
 use bevy::prelude::*;
 use std::sync::OnceLock;
