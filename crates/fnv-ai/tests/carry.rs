@@ -1178,6 +1178,31 @@ fn a_door_locked_and_unlocked_in_the_game_reaches_the_paths() {
     assert_eq!(s.ai.agents[&actor].walker.space, B);
 }
 
+/// A script's SetMinimalUse reaches the graph (`Ai::apply_minimal_use`, #7377); a Minimal Use
+/// door that is the only way is still used [documented: GECK wiki, Door: it keeps NPCs from
+/// using the door as a shortcut].
+#[test]
+fn set_minimal_use_reaches_the_paths_and_the_only_way_stays_open() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let set = |s: &mut Sim, on: u8| {
+        let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId(DOOR_A)), ..Default::default() };
+        s.game.run_query(&format!("Begin Function {{ }}\nSetMinimalUse {on}\nEnd\n"), ctx).unwrap();
+    };
+    assert!(!s.ai.apply_minimal_use(&s.game, &mut s.nav), "nothing set yet");
+    set(&mut s, 1);
+    assert!(s.ai.apply_minimal_use(&s.game, &mut s.nav));
+    assert!(s.nav.minimal_use_doors.contains(&DOOR_A));
+    assert!(!s.ai.apply_minimal_use(&s.game, &mut s.nav), "applied once");
+    // The only way into B: taken all the same.
+    s.run(40.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "{:?}", s.feet(R_TRAVEL));
+    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, B);
+    set(&mut s, 0);
+    assert!(s.ai.apply_minimal_use(&s.game, &mut s.nav));
+    assert!(!s.nav.minimal_use_doors.contains(&DOOR_A));
+}
+
 /// #2766: a locked door that is disabled holds no lock in the graph (it is not in the
 /// world, so it shuts no way), and its lock is back when it is enabled again; the poll
 /// follows the world's presence as well as its locks.
