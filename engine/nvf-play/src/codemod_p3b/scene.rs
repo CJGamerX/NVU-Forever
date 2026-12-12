@@ -115,7 +115,7 @@ impl Scene {
         );
         Ok(id)
     }
-    fn cancel(&mut self, owner: &OwnerScope, rig: HandleToken) {
+    pub(super) fn cancel(&mut self, owner: &OwnerScope, rig: HandleToken) {
         for m in self
             .motions
             .values_mut()
@@ -292,7 +292,8 @@ impl Phase3bBridge {
                 key: p.key.clone(),
                 position: at.to_array(),
             };
-            s.pending_v031_events.push_back(ev);
+            let owner = owner.clone();
+            s.pending_v031_events.push_back((owner, ev));
         }
         true
     }
@@ -316,9 +317,6 @@ impl Phase3bBridge {
                 },
             );
         }
-    }
-    pub fn direct_transform(&self, o: &OwnerScope, t: HandleToken) {
-        self.lock().scene.cancel(o, t);
     }
     pub fn advance_rig(
         &self,

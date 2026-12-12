@@ -468,27 +468,6 @@ pub struct CodemodAssetCache {
 }
 
 impl CodemodAssetCache {
-    pub(crate) fn check_admission(
-        &self,
-        owner: &str,
-        bytes: usize,
-        limits: &crate::codemod_gltf::CodeModAssetBudget,
-    ) -> Result<(), String> {
-        let held = self
-            .mod_resident_bytes
-            .get(owner)
-            .copied()
-            .unwrap_or_default();
-        if bytes > limits.max_mod_gpu_resident_bytes.saturating_sub(held)
-            || bytes
-                > limits
-                    .max_global_gpu_resident_bytes
-                    .saturating_sub(self.total_resident_bytes)
-        {
-            return Err(format!("GPU budget: {bytes} bytes requested, {held} already held, owner limit {}, global limit {}", limits.max_mod_gpu_resident_bytes, limits.max_global_gpu_resident_bytes));
-        }
-        Ok(())
-    }
 
     pub fn get_hit(&mut self, key: &AssetCacheKey) -> Option<&CachedGltfEntry> {
         if self.entries.contains_key(key) {

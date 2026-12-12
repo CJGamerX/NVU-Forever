@@ -1101,29 +1101,6 @@ impl ParsedGltfAsset {
     }
 }
 
-impl ParsedGltfAsset {
-    pub(crate) fn upload_bytes(&self) -> usize {
-        fn bytes(node: &ParsedGltfNode) -> usize {
-            node.primitives
-                .iter()
-                .map(|p| estimate_mesh_gpu_bytes(&p.mesh))
-                .chain(node.children.iter().map(bytes))
-                .sum()
-        }
-        self.roots.iter().map(bytes).sum::<usize>()
-            + self
-                .images
-                .values()
-                .map(|i| i.data.as_ref().map_or(0, Vec::len))
-                .sum::<usize>()
-            + self
-                .skins
-                .iter()
-                .map(|s| s.inverse_bind_matrices.len() * std::mem::size_of::<Mat4>())
-                .sum::<usize>()
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn upload_parsed_to_cache_entry(
     gpu_bytes: usize,
@@ -1196,8 +1173,6 @@ fn upload_parsed_to_cache_entry(
         .skins
         .iter()
         .map(|skin| {
-            gpu_bytes = gpu_bytes
-                .saturating_add(skin.inverse_bind_matrices.len() * std::mem::size_of::<Mat4>());
             let h = inverse_bindposes.add(SkinnedMeshInverseBindposes::from(
                 skin.inverse_bind_matrices.clone(),
             ));

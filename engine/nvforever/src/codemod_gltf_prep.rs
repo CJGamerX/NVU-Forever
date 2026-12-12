@@ -265,20 +265,42 @@ impl CodemodAssetPrepPool {
                                             Err(FailureReason::Budget)
                                         }
                                     }
+                                    Err(err) => Err(Self::classify_failure(&err)),
                                 }
-                                Err(err) => Err(Self::classify_failure(&err)),
                             }
-                        }
-                        AssetKind::PcmVoice => {
-                            match p2a.read_mod_asset(
-                                &job.mod_id,
-                                &job.request.path,
-                                &[".wav", ".ogg"],
-                                MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
-                            ) {
-                                Ok(bytes) => {
-                                    let est = bytes.len().max(1024);
-                                    if decode_asset_bytes(&job.request.path, bytes).is_ok() {
+                            AssetKind::PcmVoice => {
+                                match p2a.read_mod_asset(
+                                    &job.mod_id,
+                                    &job.request.path,
+                                    &[".wav", ".ogg"],
+                                    MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
+                                ) {
+                                    Ok(bytes) => {
+                                        let est = bytes.len().max(1024);
+                                        if decode_asset_bytes(&job.request.path, bytes).is_ok() {
+                                            if bridge_for_spawn
+                                                .mark_uploading(job.ticket, est as u64)
+                                            {
+                                                Ok(CompletedPayload::BytesOnly)
+                                            } else {
+                                                Err(FailureReason::Budget)
+                                            }
+                                        } else {
+                                            Err(FailureReason::UnsupportedFormat)
+                                        }
+                                    }
+                                    Err(err) => Err(Self::classify_failure(&err)),
+                                }
+                            }
+                            AssetKind::Lip => {
+                                match p2a.read_mod_asset(
+                                    &job.mod_id,
+                                    &job.request.path,
+                                    &[".lip"],
+                                    MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
+                                ) {
+                                    Ok(bytes) => {
+                                        let est = bytes.len().max(256);
                                         if bridge_for_spawn
                                             .mark_uploading(job.ticket, est as u64)
                                         {
@@ -286,35 +308,12 @@ impl CodemodAssetPrepPool {
                                         } else {
                                             Err(FailureReason::Budget)
                                         }
-                                    } else {
-                                        Err(FailureReason::UnsupportedFormat)
                                     }
+                                    Err(err) => Err(Self::classify_failure(&err)),
                                 }
-                                Err(err) => Err(Self::classify_failure(&err)),
                             }
                         }
-                        AssetKind::Lip => {
-                            match p2a.read_mod_asset(
-                                &job.mod_id,
-                                &job.request.path,
-                                &[".lip"],
-                                MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
-                            ) {
-                                Ok(bytes) => {
-                                    let est = bytes.len().max(256);
-                                    if bridge_for_spawn
-                                        .mark_uploading(job.ticket, est as u64)
-                                    {
-                                        Ok(CompletedPayload::BytesOnly)
-                                    } else {
-                                        Err(FailureReason::Budget)
-                                    }
-                                }
-                                Err(err) => Err(Self::classify_failure(&err)),
-                            }
-                        }
-                    }
-                };
+                    };
 
                 let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_workers_global = guard.active_workers_global.saturating_sub(1);

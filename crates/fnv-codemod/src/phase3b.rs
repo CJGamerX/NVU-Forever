@@ -257,6 +257,8 @@ pub trait Phase3bHost: Send + Sync {
     fn unregister_interactable(&self, _owner: &OwnerScope, _id: u32) -> bool {
         false
     }
+    /// A validated transform supersedes only motions already issued by this owner.
+    fn direct_transform(&self, _owner: &OwnerScope, _rig: HandleToken) {}
     fn move_rig_to(
         &self,
         _owner: &OwnerScope,

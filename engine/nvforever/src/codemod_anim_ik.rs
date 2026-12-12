@@ -871,9 +871,6 @@ fn drain_anim_ik_ops(
                 rot,
                 scale,
             } => {
-                if let Some(scene) = scene.as_deref() {
-                    scene.direct_transform(&owner, token);
-                }
                 if let Some(rig) = runtime.rigs.get_mut(&(owner, token)) {
                     let tf = game_transform_to_bevy(pos, rot, scale);
                     rig.root_transform = tf;

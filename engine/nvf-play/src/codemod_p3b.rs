@@ -125,7 +125,7 @@ pub struct PendingWorldTravel {
 
 #[derive(Clone, Debug)]
 struct TravelTicketRecord {
-    owner_mod_id: String,
+    owner: OwnerScope,
     cell_token: HandleToken,
     cell_form_id: u32,
     state: TravelState,
@@ -176,7 +176,7 @@ struct Phase3bState {
     in_flight_ticket_by_form: BTreeMap<u32, u64>,
     pending_navmesh_ops: VecDeque<NavmeshPatchOp>,
     pending_events: VecDeque<EventV03>,
-    pending_v031_events: VecDeque<ExtensionEvent>,
+    pending_v031_events: VecDeque<(OwnerScope, ExtensionEvent)>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
 
     visual_generation: u64,
@@ -265,11 +265,11 @@ impl Phase3bState {
             if self.in_flight_ticket_by_form.get(&form_id) == Some(&ticket) {
                 self.in_flight_ticket_by_form.remove(&form_id);
             }
-            self.pending_v031_events.push_back(ExtensionEvent::TravelFinished {
-                owner_mod_id: rec.owner_mod_id.clone(),
+            self.pending_v031_events.push_back((rec.owner.clone(), ExtensionEvent::TravelFinished {
+                owner_mod_id: rec.owner.mod_id.to_string(),
                 ticket,
                 state,
-            });
+            }));
         }
     }
 
@@ -439,8 +439,6 @@ impl Phase3bState {
     fn retire_owner(&mut self, owner: &OwnerScope) {
         let mod_id = owner.mod_id.as_ref();
         self.scene.retire(owner);
-        self.pending_v031_events
-            .retain(|ev| ev.owner_mod_id() != mod_id);
 
         // If player is currently inside a Zero-ESP interior cell owned by this retiring mod,
         // immediately schedule a safe return to exterior ground!
@@ -513,7 +511,7 @@ impl Phase3bState {
         let pending_tids: Vec<u64> = self
             .travel_tickets
             .iter()
-            .filter(|(_, r)| r.owner_mod_id == mod_id && r.state == TravelState::Pending)
+            .filter(|(_, r)| &r.owner == owner && r.state == TravelState::Pending)
             .map(|(id, _)| *id)
             .collect();
         for tid in pending_tids {
@@ -521,8 +519,9 @@ impl Phase3bState {
         }
         self.pending_travels.retain(|p| {
             p.travel_ticket
-                .is_none_or(|tid| self.travel_tickets.get(&tid).is_some_and(|r| r.owner_mod_id != mod_id))
+                .is_none_or(|tid| self.travel_tickets.get(&tid).is_some_and(|r| &r.owner != owner))
         });
+        self.pending_v031_events.retain(|(scope, _)| scope != owner);
     }
 }
 
@@ -958,6 +957,9 @@ impl Phase3bHost for Phase3bBridge {
     fn unregister_interactable(&self, owner: &OwnerScope, id: u32) -> bool {
         self.lock().scene.unregister(owner, id)
     }
+    fn direct_transform(&self, owner: &OwnerScope, rig: HandleToken) {
+        self.lock().scene.cancel(owner, rig);
+    }
     fn move_rig_to(
         &self,
         owner: &OwnerScope,
@@ -1068,7 +1070,7 @@ impl Phase3bHost for Phase3bBridge {
             .interior_cells
             .get_mut(&key)
             .ok_or_else(|| "interior cell record not found".to_owned())?;
-        if cell.owner.mod_id != owner.mod_id {
+        if &cell.owner != owner {
             return Err("cannot configure environment of another mod's cell".into());
         }
         cell.env = spec;
@@ -1095,7 +1097,7 @@ impl Phase3bHost for Phase3bBridge {
             .get(&key)
             .ok_or_else(|| "destination cell record not found".to_owned())?
             .clone();
-        if cell.owner.mod_id != owner.mod_id {
+        if &cell.owner != owner {
             return Err("cannot travel to another mod's unshared cell handle".into());
         }
 
@@ -1117,7 +1119,7 @@ impl Phase3bHost for Phase3bBridge {
         s.travel_tickets.insert(
             ticket,
             TravelTicketRecord {
-                owner_mod_id: owner.mod_id.to_string(),
+                owner: owner.clone(),
                 cell_token,
                 cell_form_id: cell.form_id,
                 state: TravelState::Pending,
@@ -1150,7 +1152,7 @@ impl Phase3bHost for Phase3bBridge {
             .travel_tickets
             .get(&ticket)
             .ok_or_else(|| format!("unknown or expired travel ticket {ticket}"))?;
-        if rec.owner_mod_id != owner.mod_id.as_ref() {
+        if &rec.owner != owner {
             return Err(format!("travel ticket {ticket} belongs to another mod"));
         }
         Ok(rec.state)
@@ -1163,7 +1165,7 @@ impl Phase3bHost for Phase3bBridge {
             .travel_tickets
             .get(&ticket)
             .ok_or_else(|| format!("unknown or expired travel ticket {ticket}"))?;
-        if rec.owner_mod_id != owner.mod_id.as_ref() {
+        if &rec.owner != owner {
             return Err(format!("travel ticket {ticket} belongs to another mod"));
         }
         if rec.state == TravelState::Pending && !rec.dispatched {
@@ -1181,7 +1183,7 @@ impl Phase3bHost for Phase3bBridge {
             .travel_tickets
             .get(&ticket)
             .ok_or_else(|| format!("unknown or expired travel ticket {ticket}"))?;
-        if rec.owner_mod_id != owner.mod_id.as_ref() {
+        if &rec.owner != owner {
             return Err(format!("travel ticket {ticket} belongs to another mod"));
         }
         if matches!(rec.state, TravelState::Pending) {
@@ -1192,7 +1194,7 @@ impl Phase3bHost for Phase3bBridge {
     }
 
     fn drain_v031_events(&self) -> Vec<ExtensionEvent> {
-        self.lock().pending_v031_events.drain(..).collect()
+        self.lock().pending_v031_events.drain(..).map(|(_, ev)| ev).collect()
     }
 }
 
@@ -1309,6 +1311,77 @@ mod tests {
         assert!(pick(true).is_none());
         assert!(!b.activate_interaction(id, loc, [0.; 3], 100.));
     }
+    #[test]
+    fn luau_motion_order_survives_deferred_transform_delivery() {
+        use crate::codemod_p3e::{Phase3eBridge, Phase3eEngineOp};
+        use crate::codemods::{Session, m3b_tests};
+        let temp = tempfile::tempdir().unwrap();
+        let home = fnv_install::EngineHome::new(temp.path());
+        let dir = home.root.join("codemods").join("rig-order");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("codemod.toml"), r#"
+id = "rig-order"
+name = "Rig order"
+version = "0.1.0"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Same-tick rig motion"
+permissions = ["anim.rig"]
+function-prefix = "RigOrder_"
+"#).unwrap();
+        std::fs::write(dir.join("main.luau"), r#"
+function on_init()
+    local p = { x = 0, y = 0, z = 0 }
+    local q = { x = 0, y = 0, z = 0, w = 1 }
+    local target = { x = 100, y = 0, z = 0 }
+    local rig = assert(anim_ik.spawn_skinned_rig({asset_path = "assets/rig.glb", pos = p, rot = q, scale = 1, looping = false, speed = 1}))
+    local before = assert(anim_ik.move_rig_to(rig, target, 100, false))
+    assert(anim_ik.set_rig_transform(rig, p, q, 1))
+    assert(anim_ik.motion_status(before) == "cancelled")
+    local after = assert(anim_ik.move_rig_to(rig, target, 100, false))
+    assert(anim_ik.motion_status(after) == "moving")
+end
+"#).unwrap();
+        let scene = Phase3bBridge::new();
+        let rigs = Phase3eBridge::new();
+        let mut launch = m3b_tests::discover(&home);
+        launch.set_enabled("rig-order", Some("anim.rig")).unwrap();
+        launch.set_phase3b_bridge(scene.clone());
+        launch.set_phase3e_bridge(rigs.clone());
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        let rt = script.rt.as_mut().unwrap();
+        rt.codemods = Session::start(Some(&launch), Default::default(), &mut rt.game);
+        let ops = rigs.drain_engine_ops();
+        let (owner, token, pos) = ops.iter().find_map(|op| match op {
+            Phase3eEngineOp::SetRigTransform { owner, token, pos, .. } => Some((owner, *token, *pos)),
+            _ => None,
+        }).expect("guest must commit the transform and both motion checks");
+        assert!(scene.advance_rig(owner, token, pos, 0.1, None)[0] > 0.0);
+    }
+
+    #[test]
+    fn retiring_an_older_generation_keeps_new_interaction_events() {
+        let b = Phase3bBridge::new();
+        let old = test_owner("guide");
+        let new = OwnerScope::new(SessionEpoch(1), "guide", InstanceGeneration(2), TierKind::Gameplay);
+        let loc = Location { world: 1, interior: None };
+        let mut handles = Vec::new();
+        for (owner, key) in [(&old, "old"), (&new, "new")] {
+            let id = b.register_interactable(owner, Interaction {
+                key: key.into(), label: "Guide".into(), action: "Talk".into(), world: 1,
+                interior: None, rig: None, position: [1.0, 0.0, 0.0], radius: 2.0,
+            }).unwrap();
+            assert!(b.activate_interaction(id, loc, [0.; 3], 100.));
+            handles.push(id);
+        }
+        b.lock().retire_owner(&old);
+        assert!(matches!(b.drain_v031_events().as_slice(),
+            [ExtensionEvent::InteractableActivated { handle, .. }] if *handle == handles[1]));
+    }
+
     #[test]
     fn motion_arrival_replacement_cancellation_and_missing_ground() {
         let b = Phase3bBridge::new();
