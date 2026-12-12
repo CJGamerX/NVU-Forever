@@ -10,10 +10,10 @@
 //! nan actors <n>, ragdolls <n>,
 //! projectiles <n>[, gpu allocated <MB>, gpu reserved <MB>, gpu blocks <n>], mesh alloc
 //! <ms> ms, mesh alloc worst <ms> ms, meshes written <n>, meshes freed <n>, slabs made <n>,
-//! slab mb <MB>, slab mb copied <MB>, startup frames <n>, hidden frames <n>, phase changes
-//! <n>, reads <n>, read mb <MB>, read ms <ms>, read queued ms <ms>, window <ms> ms[, ledger
-//! textures mb <MB>, ledger textures idle mb <MB>, ledger textures <n>, ledger bound released
-//! <n>, ledger bound released mb <MB>], at <place>`
+//! slab mb <MB>, slab mb copied <MB>, reads <n>, read mb <MB>, read ms <ms>, read queued ms
+//! <ms>[, ledger textures mb <MB>, ledger textures idle mb <MB>, ledger textures <n>, ledger
+//! bound released <n>, ledger bound released mb <MB>], startup frames <n>, hidden frames <n>,
+//! phase changes <n>, window <ms> ms, at <place>`
 //! (the mesh allocator's work over the window: vendored bevy_render `nvf_mesh_alloc`,
 //! #3057; the reads are the process's disk reads over the same window, `fnv_vfs::ReadStats`'s
 //! four counters, #2407; the `ledger` fields are the engine's own count of the texture
@@ -633,7 +633,7 @@ fn sample(
     let reads = read_fields(&s.reads, &read_now);
     s.reads = read_now;
     info!(
-        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{reads}{window}{ledger}, at {}",
+        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{reads}{ledger}{window}, at {}",
         t,
         loaded.entities,
         loaded.refs,
@@ -695,9 +695,10 @@ fn gpu_memory(device: &bevy::render::renderer::RenderDevice) -> String {
 /// before the place: the texture cache's bytes all told, those only the cache holds, its
 /// images, and the textures the byte bound let go since the start and their bytes
 /// (`nvf_assets::release::GpuLedger`, `TextureByteBound`). Unlike `gpu allocated` it falls
-/// when the cache lets textures go.
+/// when the cache lets textures go. Megabytes are decimal (1e6 bytes), like `read mb` and
+/// `slab mb`.
 fn ledger_fields(l: &nvf_assets::release::GpuLedger) -> String {
-    const MB: f64 = 1024.0 * 1024.0;
+    const MB: f64 = 1e6;
     format!(
         ", ledger textures mb {:.1}, ledger textures idle mb {:.1}, ledger textures {}, ledger bound released {}, ledger bound released mb {:.1}",
         l.texture_bytes() as f64 / MB,

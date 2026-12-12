@@ -22,7 +22,12 @@
 //! limits [`TRIM`] for that sweep alone; the [`KeepLimits`] resource is not touched), and
 //! the sweep of the frame after drops the textures that the models dropped let go of. One
 //! log line says what went and the texture cache's bytes before and after ([`GpuLedger`]).
-//! Entries in use are kept, as in every sweep.
+//! Entries in use are kept, as in every sweep. The texture cache's worker list lets go of
+//! its entries already in the store, and the game's material copies (terrain, emittance,
+//! texture swaps) sweep on the trim's frames whatever their timer
+//! ([`TravelTrim::sweep_due`]). Copies the caches keep for the worker threads are their
+//! own, never a holder: the worker list's ([`TextureCache::worker_copies`]) and the
+//! snapshot a running task keeps (weak, `texture::TextureSnapshot`).
 //!
 //! **A byte bound on unused textures** ([`TextureByteBound`]): the entry count says nothing
 //! of bytes (2,048 unused textures may be a few MB or a few GB), so when the game sets one
@@ -301,9 +306,9 @@ pub fn image_bytes(i: &Image) -> u64 {
     let volume = d.dimension == bevy::render::render_resource::TextureDimension::D3;
     (0..d.mip_level_count.max(1))
         .map(|level| {
-            let w = (d.size.width >> level).max(1).div_ceil(bw);
-            let h = (d.size.height >> level).max(1).div_ceil(bh);
-            let layers = if volume { (depth >> level).max(1) } else { depth };
+            let w = d.size.width.checked_shr(level).unwrap_or(0).max(1).div_ceil(bw);
+            let h = d.size.height.checked_shr(level).unwrap_or(0).max(1).div_ceil(bh);
+            let layers = if volume { depth.checked_shr(level).unwrap_or(0).max(1) } else { depth };
             u64::from(w) * u64::from(h) * block * u64::from(layers)
         })
         .sum()
@@ -340,7 +345,8 @@ enum TrimPass {
     /// Models, actor parts and textures, every unused one.
     All(String),
     /// The textures the first pass's models let go of: Bevy frees their materials between
-    /// the two passes (`Assets::track_assets`, `PreUpdate`).
+    /// the two passes (`Assets::track_assets`, `PreUpdate`, `AssetTrackingSystems`, in
+    /// bevy_asset 0.20.1; only the `AssetEvent` messages are written in `PostUpdate`).
     Textures(TrimTally),
 }
 
@@ -355,6 +361,19 @@ impl TravelTrim {
     /// A trim is asked for or between its passes.
     pub fn busy(&self) -> bool {
         self.asked.is_some() || self.follow.is_some()
+    }
+
+    /// Whether a sweep beside the release sweep is due, on its own timer `since` (the
+    /// game's material copies: terrain, emittance, texture swaps): every [`SWEEP_SECS`],
+    /// and on every frame a trim is asked for or between its passes (`trim` busy), so what
+    /// those copies held is let go of in time for the trim's textures pass (#5439).
+    pub fn sweep_due(since: &mut f32, delta: f32, trim: Option<&TravelTrim>) -> bool {
+        *since += delta;
+        if *since < SWEEP_SECS && !trim.is_some_and(TravelTrim::busy) {
+            return false;
+        }
+        *since = 0.0;
+        true
     }
 
     fn next_pass(&mut self) -> Option<TrimPass> {
@@ -398,11 +417,13 @@ impl GpuLedger {
     }
 
     /// Count a texture cache's images from its handles: an image two keys share counts
-    /// once, in use when it has a strong holder beyond the cache's own copies of it.
-    pub fn count_textures<'a>(&mut self, handles: impl IntoIterator<Item = &'a Handle<Image>>, images: &Assets<Image>) {
+    /// once, in use when it has a strong holder beyond the cache's own copies of it. `extra`:
+    /// more copies the cache holds of an image beside `handles` (its worker list's,
+    /// [`TextureCache::worker_copies`]), counted as its own; images only there are not counted.
+    pub fn count_textures<'a>(&mut self, handles: impl IntoIterator<Item = &'a Handle<Image>>, extra: &HashMap<AssetId<Image>, usize>, images: &Assets<Image>) {
         let mut own: HashMap<AssetId<Image>, (usize, &Handle<Image>)> = HashMap::new();
         for h in handles {
-            own.entry(h.id()).or_insert((0, h)).0 += 1;
+            own.entry(h.id()).or_insert((extra.get(&h.id()).copied().unwrap_or(0), h)).0 += 1;
         }
         let (mut used, mut idle, mut no_size) = (0u64, 0u64, 0usize);
         for &(copies, h) in own.values() {
@@ -523,7 +544,7 @@ fn release_unused(
     let count = |t: Option<&TextureCache>| {
         let mut l = GpuLedger::default();
         if let (Some(t), Some(i)) = (t, images.as_deref()) {
-            l.count_textures(t.handles(), i);
+            l.count_textures(t.handles(), &t.worker_copies(), i);
         }
         l
     };
@@ -554,7 +575,7 @@ fn release_unused(
     }
     // The ledger counts what the caches hold after the drops (measurement only).
     if let (Some(t), Some(i), Some(l)) = (textures.as_deref(), images.as_deref(), ledger.as_deref_mut()) {
-        l.count_textures(t.handles(), i);
+        l.count_textures(t.handles(), &t.worker_copies(), i);
     }
     if let Some(l) = ledger.as_deref_mut() {
         l.bound_released += over.0;
@@ -672,15 +693,23 @@ mod tests {
         // The cache's own copies: one of each, two of `twice` (two keys, one image).
         let cache = [drawn.clone(), idle.clone(), twice.clone(), twice.clone(), waiting.clone()];
         drop((drawn, idle, twice, waiting));
+        let none = HashMap::new();
         let mut l = GpuLedger::default();
-        l.count_textures(&cache, &images);
+        l.count_textures(&cache, &none, &images);
         assert_eq!(l, GpuLedger { textures_in_use: 5_463 * 8, textures_idle: 5_461 * 4 + 1_367 * 8 * 6, texture_count: 4, textures_unsized: 1, ..Default::default() });
         assert_eq!(l.texture_bytes(), 5_463 * 8 + 5_461 * 4 + 1_367 * 8 * 6);
         // The material let go: every byte is idle, and a recount replaces the last.
         drop(material);
-        l.count_textures(&cache, &images);
+        l.count_textures(&cache, &none, &images);
         assert_eq!((l.textures_in_use, l.textures_idle), (0, 5_463 * 8 + 5_461 * 4 + 1_367 * 8 * 6));
-        l.count_textures(std::iter::empty(), &images);
+        // A copy in the cache's worker list is the cache's own, not a holder (#5439).
+        let worker = cache[1].clone();
+        l.count_textures(&cache, &none, &images);
+        assert_eq!(l.textures_in_use, 5_461 * 4, "counted apart, the worker's copy holds it");
+        l.count_textures(&cache, &HashMap::from([(worker.id(), 1)]), &images);
+        assert_eq!((l.textures_in_use, l.textures_idle), (0, 5_463 * 8 + 5_461 * 4 + 1_367 * 8 * 6));
+        drop(worker);
+        l.count_textures(std::iter::empty(), &none, &images);
         assert_eq!(l, GpuLedger::default());
     }
 
@@ -697,6 +726,24 @@ mod tests {
         t.request("two".into());
         assert!(matches!(t.next_pass(), Some(TrimPass::All(w)) if w == "two"));
         assert!(t.next_pass().is_none(), "the old follow-up went with the new ask");
+    }
+
+    /// The material caches' sweeps run on their timer, and at once on the frames of a trim.
+    #[test]
+    fn side_sweeps_follow_their_timer_and_every_trim_frame() {
+        let mut since = 0.0;
+        let mut t = TravelTrim::default();
+        assert!(!TravelTrim::sweep_due(&mut since, 0.5, Some(&t)));
+        assert!(!TravelTrim::sweep_due(&mut since, 0.5, None));
+        t.request("travel".into());
+        assert!(TravelTrim::sweep_due(&mut since, 0.01, Some(&t)), "asked: due at once");
+        assert_eq!(since, 0.0, "the timer starts over");
+        t.next_pass();
+        t.follow = Some(TrimTally { why: "travel".into(), before: GpuLedger::default(), dropped: [0; 4] });
+        assert!(TravelTrim::sweep_due(&mut since, 0.01, Some(&t)), "between the passes: due");
+        t.next_pass();
+        assert!(!TravelTrim::sweep_due(&mut since, 0.01, Some(&t)), "done: the timer again");
+        assert!(TravelTrim::sweep_due(&mut since, SWEEP_SECS, None));
     }
 
     /// #5439: a travel trim drops the unused textures whatever their age and at once (no
