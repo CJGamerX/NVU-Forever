@@ -378,6 +378,41 @@ pub(crate) fn find_target(
                 through: None,
             });
         }
+        // Native targets and portals always win. Check sight from the player, not a shoulder camera.
+        if new.is_none() {
+            if let (Some(loc), Some(p)) = (place.location.as_deref(), phys.as_deref_mut()) {
+                let origin = player.eye();
+                if let Some((form_id, name, verb, distance)) =
+                    bridge3b.pick_interaction(*loc, eye, dir, REACH, |at| {
+                        let delta = Vec3::from_array(at) - Vec3::from_array(origin);
+                        let mut filter = p
+                            .player
+                            .as_ref()
+                            .map_or_else(Filter::default, |c| Filter::excluding(c.key()));
+                        filter.exclude_layers.insert(layers::TRIGGER);
+                        delta.length() <= REACH
+                            && p.ray(
+                                origin,
+                                delta.normalize_or_zero().to_array(),
+                                (delta.length() - 0.1).max(0.),
+                                filter,
+                            )
+                            .is_none()
+                    })
+                {
+                    new = Some(Targeted {
+                        form_id,
+                        name,
+                        action: Action::Custom(verb),
+                        distance,
+                        source: Source::Bounds,
+                        crime: false,
+                        empty: false,
+                        through: None,
+                    });
+                }
+            }
+        }
     }
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
     // seen through), not whenever the target differs: co-op's social targeting
@@ -1249,6 +1284,11 @@ pub(crate) fn activate(
                 world: 0x000D_A726,
                 interior: None,
             });
+            if let Some(p) = player.as_deref() {
+                if bridge3b.activate_interaction(t.form_id, loc, p.eye(), REACH) {
+                    return;
+                }
+            }
             let (feet, heading_deg) = player
                 .as_deref()
                 .map(|p| (p.feet, p.heading.to_degrees()))

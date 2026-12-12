@@ -87,8 +87,8 @@ mod wit_v031 {
 
 pub(crate) use wit_v031::{CodeModHostV031, CodeModHostV031Pre};
 pub(crate) use wit_v031::nvforever::api0_3_1::{
-    assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
-    world_builder_ext, world_sim_ext,
+    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext,
+    spatial_query_ext, world_builder_ext, world_sim_ext,
 };
 
 fn invalid_arg(message: impl Into<String>) -> types::Error {
@@ -218,11 +218,29 @@ fn from_wit_event_kind_v031(k: events_v031::ExtensionEventKind) -> ExtensionEven
     match k {
         events_v031::ExtensionEventKind::TravelFinished => ExtensionEventKind::TravelFinished,
         events_v031::ExtensionEventKind::AssetFinished => ExtensionEventKind::AssetFinished,
+        events_v031::ExtensionEventKind::InteractableActivated => {
+            ExtensionEventKind::InteractableActivated
+        }
     }
 }
 
 pub(super) fn to_wit_event_v031(ev: &ExtensionEvent) -> events_v031::ExtensionEvent {
     match ev {
+        ExtensionEvent::InteractableActivated {
+            handle,
+            key,
+            position: [x, y, z],
+            ..
+        } => events_v031::ExtensionEvent::InteractableActivated(events_v031::Activation {
+            handle: *handle,
+            key: key.clone(),
+            player: 0x14,
+            position: types::Vec3 {
+                x: *x,
+                y: *y,
+                z: *z,
+            },
+        }),
         ExtensionEvent::TravelFinished { ticket, state, .. } => {
             events_v031::ExtensionEvent::TravelFinished((
                 world_builder_ext::TravelTicket { token: *ticket },
@@ -417,7 +435,160 @@ impl assets::Host for Data {
     }
 }
 
+impl Data {
+    fn scene_host(&self) -> Result<std::sync::Arc<dyn crate::phase3b::Phase3bHost>, types::Error> {
+        self.scope
+            .state()
+            .phase3b()
+            .ok_or_else(|| failed("scene host unavailable"))
+    }
+    fn checked_rig(&self, rig: v03::anim_ik::OwnedHandle) -> Result<HandleToken, types::Error> {
+        self.v031_stage("anim-ik-ext", "anim.rig", true)?;
+        if rig.kind != v03::anim_ik::AnimIkHandleKind::SkinnedRig {
+            return Err(invalid_arg("expected skinned rig"));
+        }
+        let token = HandleToken::new(rig.token).ok_or_else(|| invalid_arg("invalid rig"))?;
+        self.scope
+            .state()
+            .handles()
+            .get(&self.scope.owner, token, HandleKind::SkinnedRig)
+            .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        Ok(token)
+    }
+}
+impl anim_ik_ext::Host for Data {
+    fn move_rig_to(
+        &mut self,
+        rig: v03::anim_ik::OwnedHandle,
+        destination: types::Vec3,
+        speed: f32,
+        ground: bool,
+    ) -> Result<u32, types::Error> {
+        let rig = self.checked_rig(rig)?;
+        self.scene_host()?
+            .move_rig_to(
+                &self.scope.owner,
+                rig,
+                v02::from_wit_vec3(destination),
+                speed,
+                ground,
+            )
+            .map_err(invalid_arg)
+    }
+    fn motion_status(&mut self, ticket: u32) -> Result<anim_ik_ext::MotionState, types::Error> {
+        self.v031_stage("anim-ik-ext", "anim.rig", false)?;
+        use crate::phase3b::MotionState as M;
+        use anim_ik_ext::MotionState as W;
+        Ok(
+            match self
+                .scene_host()?
+                .motion(&self.scope.owner, ticket, false)
+                .map_err(not_found)?
+            {
+                M::Moving => W::Moving,
+                M::Arrived => W::Arrived,
+                M::Cancelled => W::Cancelled,
+                M::Blocked => W::Blocked,
+                M::NoSupport => W::NoSupport,
+            },
+        )
+    }
+    fn cancel_motion(&mut self, ticket: u32) -> Result<bool, types::Error> {
+        self.v031_stage("anim-ik-ext", "anim.rig", true)?;
+        Ok(self
+            .scene_host()?
+            .motion(&self.scope.owner, ticket, true)
+            .map_err(not_found)?
+            == crate::phase3b::MotionState::Moving)
+    }
+    fn set_rig_morph(
+        &mut self,
+        rig: v03::anim_ik::OwnedHandle,
+        target: String,
+        weight: f32,
+    ) -> Result<(), types::Error> {
+        let rig = self.checked_rig(rig)?;
+        self.scene_host()?
+            .morph(&self.scope.owner, rig, target, Some(weight))
+            .map_err(invalid_arg)
+    }
+    fn clear_rig_morph(
+        &mut self,
+        rig: v03::anim_ik::OwnedHandle,
+        target: String,
+    ) -> Result<(), types::Error> {
+        let rig = self.checked_rig(rig)?;
+        self.scene_host()?
+            .morph(&self.scope.owner, rig, target, None)
+            .map_err(invalid_arg)
+    }
+    fn play_voice_with_lip(
+        &mut self,
+        rig: v03::anim_ik::OwnedHandle,
+        spec: anim_ik_ext::Voice,
+    ) -> Result<v02::modifier_types::OwnedHandle, types::Error> {
+        let rig = self.checked_rig(rig)?;
+        self.v031_stage("audio-3d-ext", "audio.play", true)?;
+        phase2a::validate_asset_path(&spec.audio, &[".wav", ".ogg"], false, "voice")
+            .map_err(invalid_arg)?;
+        if let Some(p) = &spec.lip {
+            phase2a::validate_asset_path(p, &[".lip"], false, "lip").map_err(invalid_arg)?;
+        }
+        let voice = crate::phase3b::FacialVoice {
+            audio: spec.audio,
+            lip: spec.lip,
+            jaw: spec.jaw,
+            channels: spec.channels,
+            fade_ms: spec.fade_ms,
+        };
+        let host = self.scene_host()?;
+        host.prepare_voice(&self.scope.owner, rig, &voice)
+            .map_err(invalid_arg)?;
+        let sound = self.play_sound_2d_domain(
+            phase2a::SoundSource::Asset(voice.audio.clone()),
+            1.,
+            1.,
+            phase2a::PlaySoundOptions {
+                category: Some("voice".into()),
+                initial_decision: None,
+            },
+        )?;
+        let token = HandleToken::new(sound.token).ok_or_else(|| failed("missing audio handle"))?;
+        host.bind_voice(&self.scope.owner, rig, token, voice)
+            .map_err(failed)?;
+        Ok(sound)
+    }
+}
+
 impl world_builder_ext::Host for Data {
+    fn register_interactable(
+        &mut self,
+        spec: world_builder_ext::Interactable,
+    ) -> Result<u32, types::Error> {
+        self.v031_stage("world-builder-ext", "world.build", true)?;
+        let rig = spec.rig.map(|r| self.checked_rig(r)).transpose()?;
+        self.scene_host()?
+            .register_interactable(
+                &self.scope.owner,
+                crate::phase3b::Interaction {
+                    key: spec.key,
+                    label: spec.label,
+                    action: spec.action,
+                    world: spec.world,
+                    interior: spec.interior,
+                    rig,
+                    position: v02::from_wit_vec3(spec.position),
+                    radius: spec.radius,
+                },
+            )
+            .map_err(invalid_arg)
+    }
+    fn unregister_interactable(&mut self, handle: u32) -> Result<bool, types::Error> {
+        self.v031_stage("world-builder-ext", "world.build", true)?;
+        Ok(self
+            .scene_host()?
+            .unregister_interactable(&self.scope.owner, handle))
+    }
     fn set_cell_environment(
         &mut self,
         cell: v03::world_builder::OwnedHandle,

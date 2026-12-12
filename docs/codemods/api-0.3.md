@@ -205,3 +205,31 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 - **Batched Raycasts (`spatial-query-ext`, `game.read`):** `raycast-batch(rays, "sound" | "sight" | "static-only")` (up to `64` rays/call; `"sound"` reuses `occlusion::sound_filter()`).
 - **Live Audio Control (`audio-live`, `audio.control`):** declarative native category rules (`set-category-rule`, `clear-category-rule` -> `bool`), batched `register-sound-hook` + `on-sounds-start`, per-sound eased modulation (`set-muffle`, `set-send`, `set-gain`, `set-lowpass`, `clear`), and `on-audio-tick` / `on-sounds-stop` inside a `2 ms` per-mod cooperative epoch budget in `AudioDecideSet`.
 - **Reference Showcase:** [`examples/codemods/dynamic-acoustics-helmet/`](../../examples/codemods/dynamic-acoustics-helmet/).
+
+### Interactions, rig motion and facial animation
+
+[design] For API 0.3.1 the following calls run on the gameplay tier.
+
+- **Activate** (`world.build`): `world_builder.register_interactable(spec)` takes a unique
+  key, action, label, exterior world ID or interior ID (set world to 0 indoors),
+  position and pick radius (0.1–96 game units). With an owned rig and `anim.rig`,
+  position is a world-axis offset from the moving root. Native targets and doors
+  take priority. Subscribe to `interactable-activated` with `events` to receive handle,
+  key, player and position. Remove with `unregister_interactable(handle)`. Up to
+  128 registrations per owner.
+- **Motion** (`anim.rig`): `anim_ik.move_rig_to(rig, destination, speed, ground)`
+  takes game units per second; pass false for direct motion or true for ground
+  checks (18 up, 32 down). `motion_status(ticket)` returns moving, arrived,
+  blocked, no-support or cancelled. Use `cancel_motion(ticket)` to stop. Replacing
+  a motion or setting a transform cancels the previous ticket. The oldest finished
+  ticket expires at the 128-ticket owner limit. Tickets are not save identifiers.
+- **Expressions** (`anim.rig`): after the rig loads, use
+  `anim_ik.set_rig_morph(rig, target, weight)` with 0–1 weights. Name targets by
+  mesh/target, unique short name, or zero-based indices for unnamed parts.
+  `clear_rig_morph(rig, target)` restores the underlying voice, clip or default.
+  Up to 64 targets per primitive; STEP and LINEAR clip weights are supported.
+- **Voice** (`anim.rig` and `audio.play`): `audio.play_voice_with_lip(rig, spec)`
+  returns an ordinary sound handle. Set audio to a package WAV/OGG, lip to a
+  package LIP and channels to a map of channel names to targets. Set jaw to a
+  target for an amplitude-only fallback without a LIP. Optional fade_ms blends
+  facial weights at the ends (0–5000 ms). Explicit weights take priority.

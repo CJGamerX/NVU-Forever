@@ -70,7 +70,7 @@ pub mod bindings {
 }
 
 pub use bindings::nvforever::api0_3_1::{
-    assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
+    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
     world_builder_ext, world_sim_ext,
 };
 pub use assets::{

@@ -2137,8 +2137,7 @@ impl Host {
             return;
         }
         let kind_bit = event.kind().bit();
-        let owner_mod = event.owner_mod_id().to_owned();
-        let wit_event = v031::to_wit_event_v031(&event);
+        let owner_mod = event.owner_mod_id();
         let mut game = game;
         for index in 0..self.mods.len() {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
@@ -2160,7 +2159,7 @@ impl Host {
             let _ = self.run_gameplay(
                 index,
                 game.as_deref_mut(),
-                GuestCall::EventV031(wit_event),
+                GuestCall::EventV031(v031::to_wit_event_v031(&event)),
             );
         }
     }

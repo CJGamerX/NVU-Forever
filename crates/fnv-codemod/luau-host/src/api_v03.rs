@@ -306,7 +306,7 @@ fn wrap_anim_ik_handle(lua: &Lua, h: AnimIkOwnedHandle) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
 }
 
-fn extract_anim_ik_handle(value: &Value) -> Result<AnimIkOwnedHandle> {
+pub(crate) fn extract_anim_ik_handle(value: &Value) -> Result<AnimIkOwnedHandle> {
     match value {
         Value::UserData(ud) => ud
             .borrow::<AnimIkHandle>()

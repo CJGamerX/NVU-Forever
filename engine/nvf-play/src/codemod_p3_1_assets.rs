@@ -32,7 +32,7 @@ pub struct AssetPrepJob {
 
 #[derive(Clone, Debug)]
 struct AssetTicketRecord {
-    owner_mod_id: String,
+    owner: OwnerScope,
     request: AssetRequest,
     state: AssetState,
     cpu_bytes: u64,
@@ -111,7 +111,7 @@ impl AssetsState {
     fn owner_ticket_count(&self, mod_id: &str) -> u32 {
         self.tickets
             .values()
-            .filter(|r| r.owner_mod_id == mod_id)
+            .filter(|r| r.owner.mod_id.as_ref() == mod_id)
             .count() as u32
     }
 
@@ -127,7 +127,7 @@ impl AssetsState {
         self.tickets
             .values()
             .filter(|r| {
-                r.owner_mod_id == mod_id
+                r.owner.mod_id.as_ref() == mod_id
                     && matches!(r.state, AssetState::Preparing | AssetState::Uploading)
             })
             .map(|r| r.cpu_bytes)
@@ -145,11 +145,12 @@ impl AssetsState {
             rec.state = state;
             rec.cpu_bytes = cpu_bytes;
             rec.completed_at = Some(now);
-            self.pending_events.push_back(ExtensionEvent::AssetFinished {
-                owner_mod_id: rec.owner_mod_id.clone(),
-                ticket,
-                state,
-            });
+            self.pending_events
+                .push_back(ExtensionEvent::AssetFinished {
+                    owner_mod_id: rec.owner.mod_id.to_string(),
+                    ticket,
+                    state,
+                });
         }
     }
 }
@@ -228,7 +229,7 @@ impl Phase3_1AssetsBridge {
             }
             let job = AssetPrepJob {
                 ticket,
-                mod_id: rec.owner_mod_id.clone(),
+                mod_id: rec.owner.mod_id.to_string(),
                 request: rec.request.clone(),
             };
             if accept(&job) {
@@ -275,7 +276,7 @@ impl Phase3_1AssetsBridge {
         let mut s = self.lock();
         if s.total_cpu_staging_bytes().saturating_add(cpu_bytes) > s.cpu_staging_cap_bytes {
             let now = Instant::now();
-            let owner_mod = s.tickets.get(&ticket).map(|r| r.owner_mod_id.clone());
+            let owner_mod = s.tickets.get(&ticket).map(|r| r.owner.mod_id.to_string());
             if let Some(m) = owner_mod {
                 s.total_budget_denials = s.total_budget_denials.saturating_add(1);
                 *s.per_mod_budget_denials.entry(m).or_insert(0) += 1;
@@ -297,7 +298,7 @@ impl Phase3_1AssetsBridge {
         let mut s = self.lock();
         let now = Instant::now();
         if cache_hit_for_mod {
-            if let Some(m) = s.tickets.get(&ticket).map(|r| r.owner_mod_id.clone()) {
+            if let Some(m) = s.tickets.get(&ticket).map(|r| r.owner.mod_id.to_string()) {
                 *s.per_mod_cache_hits.entry(m).or_insert(0) += 1;
             }
         }
@@ -308,7 +309,7 @@ impl Phase3_1AssetsBridge {
         let mut s = self.lock();
         let now = Instant::now();
         if reason == FailureReason::Budget {
-            if let Some(m) = s.tickets.get(&ticket).map(|r| r.owner_mod_id.clone()) {
+            if let Some(m) = s.tickets.get(&ticket).map(|r| r.owner.mod_id.to_string()) {
                 s.total_budget_denials = s.total_budget_denials.saturating_add(1);
                 *s.per_mod_budget_denials.entry(m).or_insert(0) += 1;
             }
@@ -379,7 +380,7 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
         s.tickets.insert(
             ticket,
             AssetTicketRecord {
-                owner_mod_id: owner.mod_id.to_string(),
+                owner: owner.clone(),
                 request,
                 state: AssetState::Queued,
                 cpu_bytes: 0,
@@ -397,7 +398,7 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
             .tickets
             .get(&ticket)
             .ok_or_else(|| format!("unknown or expired asset ticket {ticket}"))?;
-        if rec.owner_mod_id != owner.mod_id.as_ref() {
+        if &rec.owner != owner {
             return Err(format!("asset ticket {ticket} belongs to another mod"));
         }
         Ok(rec.state)
@@ -411,10 +412,13 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
             .tickets
             .get(&ticket)
             .ok_or_else(|| format!("unknown or expired asset ticket {ticket}"))?;
-        if rec.owner_mod_id != owner.mod_id.as_ref() {
+        if &rec.owner != owner {
             return Err(format!("asset ticket {ticket} belongs to another mod"));
         }
-        if matches!(rec.state, AssetState::Queued | AssetState::Preparing) {
+        if matches!(
+            rec.state,
+            AssetState::Queued | AssetState::Preparing | AssetState::Uploading
+        ) {
             s.emit_terminal_event(ticket, now, AssetState::Cancelled, 0);
             Ok(true)
         } else {
@@ -429,7 +433,7 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
             .tickets
             .get(&ticket)
             .ok_or_else(|| format!("unknown or expired asset ticket {ticket}"))?;
-        if rec.owner_mod_id != owner.mod_id.as_ref() {
+        if &rec.owner != owner {
             return Err(format!("asset ticket {ticket} belongs to another mod"));
         }
         if !matches!(
@@ -455,7 +459,7 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
                 .tickets
                 .values()
                 .filter(|r| {
-                    r.owner_mod_id == mod_id
+                    r.owner.mod_id.as_ref() == mod_id
                         && matches!(
                             r.state,
                             AssetState::Queued | AssetState::Preparing | AssetState::Uploading
@@ -471,11 +475,22 @@ impl Phase3_1AssetsHost for Phase3_1AssetsBridge {
     fn retire_owner(&self, owner: &OwnerScope) {
         let mut s = self.lock();
         let mod_id = owner.mod_id.as_ref();
-        s.tickets.retain(|_, rec| rec.owner_mod_id != mod_id);
-        s.pending_events
-            .retain(|ev| ev.owner_mod_id() != mod_id);
-        let live_tickets: std::collections::BTreeSet<u64> = s.tickets.keys().copied().collect();
-        s.queued_jobs.retain(|tid| live_tickets.contains(tid));
+        let mut retired = std::collections::BTreeSet::new();
+        s.tickets.retain(|&t, rec| {
+            if &rec.owner == owner {
+                retired.insert(t);
+                return false;
+            }
+            true
+        });
+        s.pending_events.retain(|ev| !matches!(ev, ExtensionEvent::AssetFinished { ticket, .. } if retired.contains(ticket)));
+        s.queued_jobs.retain(|tid| !retired.contains(tid));
+        if s.tickets
+            .values()
+            .any(|rec| rec.owner.mod_id.as_ref() == mod_id)
+        {
+            return;
+        }
         s.per_mod_gpu_resident.remove(mod_id);
         s.per_mod_cache_hits.remove(mod_id);
         s.per_mod_budget_denials.remove(mod_id);
@@ -501,6 +516,34 @@ mod tests {
             InstanceGeneration(1),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn reloaded_owner_cannot_take_over_upload_or_receive_stale_completion() {
+        let bridge = Phase3_1AssetsBridge::new();
+        let old = test_owner("a");
+        let new = OwnerScope::new(
+            SessionEpoch(1),
+            "a",
+            InstanceGeneration(2),
+            TierKind::Gameplay,
+        );
+        let req = AssetRequest {
+            path: "a.glb".into(),
+            kind: AssetKind::StaticGltf,
+        };
+        let t = bridge.preload(&old, req.clone()).unwrap();
+        bridge.take_queued_jobs(1);
+        assert!(bridge.mark_uploading(t, 128));
+        assert!(bridge.cancel(&new, t).is_err());
+        assert!(bridge.cancel(&old, t).unwrap());
+        assert_eq!(bridge.budget_snapshot(&old).cpu_staging_bytes, 0);
+        bridge.mark_ready(t, false);
+        assert_eq!(bridge.get_status(&old, t).unwrap(), AssetState::Cancelled);
+        let fresh = bridge.preload(&new, req).unwrap();
+        bridge.retire_owner(&old);
+        assert_eq!(bridge.get_status(&new, fresh).unwrap(), AssetState::Queued);
+        assert!(bridge.drain_events().is_empty());
     }
 
     #[test]

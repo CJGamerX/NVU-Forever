@@ -268,9 +268,93 @@ struct LiveMusicTrack {
     fade_secs: f32,
     volume: f32,
 }
+enum VoiceDriver {
+    Preparing(bevy::tasks::Task<Result<VoiceTrack, String>>),
+    Playing(VoiceTrack),
+}
+struct VoiceTrack {
+    lip: Option<fnv_voice::Lip>,
+    envelope: Vec<f32>,
+    channels: Vec<usize>,
+    values: Vec<(String, f32)>,
+    seconds: f64,
+    fade: f64,
+}
+impl VoiceTrack {
+    fn prepare(
+        bridge: &Phase2aBridge,
+        owner: &OwnerScope,
+        pcm: &PcmSound,
+        spec: fnv_codemod::phase3b::FacialVoice,
+    ) -> Result<Self, String> {
+        let mut lip = None;
+        if let Some(path) = spec.lip.as_deref() {
+            match bridge.read_mod_asset(&owner.mod_id, path, &[".lip"], 2 << 20) {
+                Ok(bytes) => {
+                    if bytes.len() < 12
+                        || u32::from_le_bytes(bytes[4..8].try_into().unwrap()) > 4 << 20
+                    {
+                        return Err("invalid or oversized LIP".into());
+                    }
+                    lip = Some(
+                        fnv_voice::Lip::parse(&bytes).map_err(|e| format!("invalid LIP: {e:?}"))?,
+                    );
+                }
+                Err(e) if spec.jaw.is_none() => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let mut values = Vec::new();
+        let mut channels = Vec::new();
+        let mut envelope = Vec::new();
+        if lip.is_some() && !spec.channels.is_empty() {
+            for (name, target) in spec.channels {
+                channels.push(fnv_voice::lip::channel(&name).ok_or("unknown phoneme")?);
+                values.push((target, 0.));
+            }
+        } else if let Some(jaw) = spec.jaw {
+            lip = None;
+            envelope = pcm.pcm_envelope_30hz();
+            values.push((jaw, 0.));
+        } else {
+            return Err("missing voice channels".into());
+        }
+        Ok(Self {
+            lip,
+            envelope,
+            channels,
+            values,
+            seconds: pcm.seconds(),
+            fade: f64::from(spec.fade_ms) / 1000.,
+        })
+    }
+    fn sample(&mut self, t: f64) -> &[(String, f32)] {
+        let gain = if self.fade > 0. {
+            (t.min(self.seconds - t) / self.fade).clamp(0., 1.) as f32
+        } else {
+            1.
+        };
+        if let Some(lip) = &self.lip {
+            let frame = lip.sample(t);
+            for ((_, v), i) in self.values.iter_mut().zip(&self.channels) {
+                *v = frame.as_ref().map_or(0., |a| a[*i]) * gain;
+            }
+        } else {
+            self.values[0].1 = self
+                .envelope
+                .get((t * 30.) as usize)
+                .copied()
+                .unwrap_or_default()
+                * gain;
+        }
+        &self.values
+    }
+}
+
 
 #[derive(Resource, Default)]
 pub struct CodemodAudioState {
+    voices: BTreeMap<(OwnerScope, HandleToken), VoiceDriver>,
     sounds: BTreeMap<(OwnerScope, HandleToken), LiveSound>,
     fading_stops: Vec<(Entity, f32)>,
     cached_pcm: HashMap<(String, String), Handle<PcmSound>>,
@@ -489,6 +573,7 @@ fn drive_codemod_audio(
     cam: Query<&GlobalTransform, With<PlayerCamera>>,
     mut sound_entities: CodemodSoundQuery,
     time: Res<Time<Real>>,
+    scene: Option<Res<crate::codemod_p3b::Phase3bBridge>>,
 ) {
     let actions = bridge.drain_audio();
     let sfx_on = vol.sfx_settings.as_deref().is_none_or(|s| s.play);
@@ -610,6 +695,22 @@ fn drive_codemod_audio(
                                     &params,
                                     false,
                                 );
+                            }
+                            let key = (owner.clone(), token);
+                            if let Some(spec) = scene.as_deref().and_then(|b| b.voice(&key)) {
+                                let pcm = state
+                                    .cached_pcm
+                                    .get(&(owner.mod_id.to_string(), spec.audio.clone()))
+                                    .and_then(|h| pcm_assets.get(h))
+                                    .cloned();
+                                if let Some(pcm) = pcm {
+                                    let reader = bridge.clone();
+                                    let actor = owner.clone();
+                                    let task = bevy::tasks::IoTaskPool::get().spawn(async move {
+                                        VoiceTrack::prepare(&reader, &actor, &pcm, spec)
+                                    });
+                                    state.voices.insert(key, VoiceDriver::Preparing(task));
+                                }
                             }
                             bridge.mark_sound_live(owner.clone(), token);
                             state.sounds.insert(
@@ -1013,6 +1114,16 @@ fn drive_codemod_audio(
         }
     }
 
+    let state = &mut *state;
+    state.voices.retain(|key, _| {
+        if state.sounds.contains_key(key) {
+            return true;
+        }
+        if let Some(scene) = scene.as_deref() {
+            scene.drive_voice(key, &[]);
+        }
+        false
+    });
     // Update live volume/pitch/spatial attenuation for active AND pending-decode sounds,
     // and reap finished ones.
     let mut finished = Vec::new();
@@ -1033,6 +1144,29 @@ fn drive_codemod_audio(
             if s.empty() {
                 finished.push(key.clone());
                 continue;
+            }
+        }
+        if let (Some(driver), Some(scene), Some(sink)) =
+            (state.voices.get_mut(key), scene.as_deref(), sink.as_deref())
+        {
+            if let VoiceDriver::Preparing(task) = driver {
+                match bevy::tasks::futures::check_ready(task) {
+                    Some(Ok(track)) => *driver = VoiceDriver::Playing(track),
+                    Some(Err(e)) => {
+                        warn!("voice: {e}");
+                        audio_out::stop_sound(&mut commands, live.entity, StopReason::Script);
+                        finished.push(key.clone());
+                        continue;
+                    }
+                    None => {}
+                }
+            }
+            if let VoiceDriver::Playing(track) = driver {
+                if !scene.drive_voice(key, track.sample(sink.position().as_secs_f64())) {
+                    audio_out::stop_sound(&mut commands, live.entity, StopReason::Script);
+                    finished.push(key.clone());
+                    continue;
+                }
             }
         }
         let needs_update = live.dirty || (live.is_spatial && live.pos.is_some());
@@ -1083,6 +1217,12 @@ fn drive_codemod_audio(
         }
     }
     for (owner, token) in finished {
+        let key = (owner.clone(), token);
+        if state.voices.remove(&key).is_some() {
+            if let Some(scene) = scene.as_deref() {
+                scene.drive_voice(&key, &[]);
+            }
+        }
         state.sounds.remove(&(owner.clone(), token));
         bridge.report_finished_handle(owner, token);
     }
@@ -1207,6 +1347,35 @@ mod tests {
     use fnv_codemod::owned_handles::OwnedResource;
     use fnv_codemod::RetireReason;
 
+    #[test]
+    fn voice_envelope_tracks_the_audio_cursor_and_releases_at_eof() {
+        let mut samples = vec![0.; 100];
+        samples.extend([0.5; 100]);
+        let pcm = PcmSound::from_samples(samples, 1, 3000);
+        let o = OwnerScope::new(
+            SessionEpoch(1),
+            "speech",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let mut track = VoiceTrack::prepare(
+            &Phase2aBridge::default(),
+            &o,
+            &pcm,
+            fnv_codemod::phase3b::FacialVoice {
+                audio: "a.wav".into(),
+                lip: None,
+                jaw: Some("jaw".into()),
+                channels: vec![],
+                fade_ms: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(track.sample(0.)[0].1, 0.);
+        assert_eq!(track.sample(0.04)[0].1, 1.);
+        assert_eq!(track.sample(0.04)[0].1, 1.);
+        assert_eq!(track.sample(0.08)[0].1, 0.);
+    }
     fn owner(id: &str, gen: u64) -> OwnerScope {
         OwnerScope::new(
             SessionEpoch::FIRST,

@@ -98,6 +98,7 @@ pub enum TravelState {
 pub enum ExtensionEventKind {
     TravelFinished = 1 << 0,
     AssetFinished = 1 << 1,
+    InteractableActivated = 1 << 2,
 }
 
 impl ExtensionEventKind {
@@ -109,6 +110,12 @@ impl ExtensionEventKind {
 /// Owner-addressed API 0.3.1 extension event (`on-event-v031`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtensionEvent {
+    InteractableActivated {
+        owner_mod_id: String,
+        handle: u32,
+        key: String,
+        position: [f32; 3],
+    },
     TravelFinished {
         owner_mod_id: String,
         ticket: u64,
@@ -124,6 +131,7 @@ pub enum ExtensionEvent {
 impl ExtensionEvent {
     pub const fn kind(&self) -> ExtensionEventKind {
         match self {
+            Self::InteractableActivated { .. } => ExtensionEventKind::InteractableActivated,
             Self::TravelFinished { .. } => ExtensionEventKind::TravelFinished,
             Self::AssetFinished { .. } => ExtensionEventKind::AssetFinished,
         }
@@ -131,7 +139,8 @@ impl ExtensionEvent {
 
     pub fn owner_mod_id(&self) -> &str {
         match self {
-            Self::TravelFinished { owner_mod_id, .. }
+            Self::InteractableActivated { owner_mod_id, .. }
+            | Self::TravelFinished { owner_mod_id, .. }
             | Self::AssetFinished { owner_mod_id, .. } => owner_mod_id,
         }
     }

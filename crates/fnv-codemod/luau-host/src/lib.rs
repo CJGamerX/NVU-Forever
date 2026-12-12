@@ -81,6 +81,7 @@ mod bindings {
             "nvforever:api/input-camera-ext@0.3.1": nvforever_codemod::v031::input_camera_ext,
             "nvforever:api/assets@0.3.1": nvforever_codemod::v031::assets,
             "nvforever:api/world-builder-ext@0.3.1": nvforever_codemod::v031::world_builder_ext,
+            "nvforever:api/anim-ik-ext@0.3.1": nvforever_codemod::v031::anim_ik_ext,
             "nvforever:api/events-v031@0.3.1": nvforever_codemod::v031::events_v031,
             "nvforever:api/audio-3d-ext@0.3.1": nvforever_codemod::v031::audio_3d_ext,
             "nvforever:api/spatial-query-ext@0.3.1": nvforever_codemod::v031::spatial_query_ext,

@@ -240,74 +240,44 @@ impl CodemodAssetPrepPool {
         if let Err(spawn_err) = std::thread::Builder::new()
             .name(format!("nvf-asset-prep-{}", ticket_outer))
             .spawn(move || {
-                let payload_res: Result<CompletedPayload, FailureReason> =
-                    if !bridge_for_spawn.is_ticket_active(job.ticket) {
-                        Err(FailureReason::Retired)
-                    } else {
-                        match job.request.kind {
-                            AssetKind::StaticGltf | AssetKind::SkinnedGltf => {
-                                match Self::prepare_gltf_sync(
-                                    &p2a,
-                                    &job.mod_id,
-                                    &job.request.path,
-                                    &limits,
-                                ) {
-                                    Ok(parsed) => {
-                                        let tex_bytes: usize = parsed
-                                            .images
-                                            .values()
-                                            .map(|img| img.data.as_deref().map_or(0, <[u8]>::len))
-                                            .sum();
-                                        let est = tex_bytes
-                                            .saturating_add(parsed.total_vertices * 48)
-                                            .max(4096);
-                                        if bridge_for_spawn.mark_uploading(job.ticket, est as u64)
-                                        {
-                                            Ok(CompletedPayload::Gltf {
-                                                parsed,
-                                                legacy_profile: limits.legacy_gltf_import,
-                                                est_bytes: est,
-                                            })
-                                        } else {
-                                            Err(FailureReason::Budget)
-                                        }
+                let payload_res: Result<CompletedPayload, FailureReason> = if !bridge_for_spawn
+                    .is_ticket_active(job.ticket)
+                {
+                    Err(FailureReason::Retired)
+                } else {
+                    match job.request.kind {
+                        AssetKind::StaticGltf | AssetKind::SkinnedGltf => {
+                            match Self::prepare_gltf_sync(
+                                &p2a,
+                                &job.mod_id,
+                                &job.request.path,
+                                &limits,
+                            ) {
+                                Ok(parsed) => {
+                                    let est = parsed.upload_bytes();
+                                    if bridge_for_spawn.mark_uploading(job.ticket, est as u64) {
+                                        Ok(CompletedPayload::Gltf {
+                                            parsed,
+                                            legacy_profile: limits.legacy_gltf_import,
+                                            est_bytes: est,
+                                        })
+                                    } else {
+                                        Err(FailureReason::Budget)
                                     }
-                                    Err(err) => Err(Self::classify_failure(&err)),
                                 }
+                                Err(err) => Err(Self::classify_failure(&err)),
                             }
-                            AssetKind::PcmVoice => {
-                                match p2a.read_mod_asset(
-                                    &job.mod_id,
-                                    &job.request.path,
-                                    &[".wav", ".ogg"],
-                                    MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
-                                ) {
-                                    Ok(bytes) => {
-                                        let est = bytes.len().max(1024);
-                                        if decode_asset_bytes(&job.request.path, bytes).is_ok() {
-                                            if bridge_for_spawn
-                                                .mark_uploading(job.ticket, est as u64)
-                                            {
-                                                Ok(CompletedPayload::BytesOnly)
-                                            } else {
-                                                Err(FailureReason::Budget)
-                                            }
-                                        } else {
-                                            Err(FailureReason::UnsupportedFormat)
-                                        }
-                                    }
-                                    Err(err) => Err(Self::classify_failure(&err)),
-                                }
-                            }
-                            AssetKind::Lip => {
-                                match p2a.read_mod_asset(
-                                    &job.mod_id,
-                                    &job.request.path,
-                                    &[".lip"],
-                                    MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
-                                ) {
-                                    Ok(bytes) => {
-                                        let est = bytes.len().max(256);
+                        }
+                        AssetKind::PcmVoice => {
+                            match p2a.read_mod_asset(
+                                &job.mod_id,
+                                &job.request.path,
+                                &[".wav", ".ogg"],
+                                MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
+                            ) {
+                                Ok(bytes) => {
+                                    let est = bytes.len().max(1024);
+                                    if decode_asset_bytes(&job.request.path, bytes).is_ok() {
                                         if bridge_for_spawn
                                             .mark_uploading(job.ticket, est as u64)
                                         {
@@ -315,12 +285,35 @@ impl CodemodAssetPrepPool {
                                         } else {
                                             Err(FailureReason::Budget)
                                         }
+                                    } else {
+                                        Err(FailureReason::UnsupportedFormat)
                                     }
-                                    Err(err) => Err(Self::classify_failure(&err)),
                                 }
+                                Err(err) => Err(Self::classify_failure(&err)),
                             }
                         }
-                    };
+                        AssetKind::Lip => {
+                            match p2a.read_mod_asset(
+                                &job.mod_id,
+                                &job.request.path,
+                                &[".lip"],
+                                MAX_MOD_ASSET_BYTES.min(limits.max_file_bytes),
+                            ) {
+                                Ok(bytes) => {
+                                    let est = bytes.len().max(256);
+                                    if bridge_for_spawn
+                                        .mark_uploading(job.ticket, est as u64)
+                                    {
+                                        Ok(CompletedPayload::BytesOnly)
+                                    } else {
+                                        Err(FailureReason::Budget)
+                                    }
+                                }
+                                Err(err) => Err(Self::classify_failure(&err)),
+                            }
+                        }
+                    }
+                };
 
                 let mut guard = pair.0.lock().unwrap_or_else(|e| e.into_inner());
                 guard.active_workers_global = guard.active_workers_global.saturating_sub(1);
@@ -570,7 +563,14 @@ fn drive_asset_prep_pool(
                     legacy_profile,
                     est_bytes,
                 }) => {
-                    uploaded_this_frame = uploaded_this_frame.saturating_add(est_bytes);
+                    if est_bytes > limits.max_upload_bytes_per_frame {
+                        warn!(
+                            "assets: {} needs {est_bytes} bytes in one upload, limit {}",
+                            done.path, limits.max_upload_bytes_per_frame
+                        );
+                        bridge.mark_failed(done.ticket, FailureReason::Budget);
+                        continue;
+                    }
                     if let (
                         Some(ref mut cache),
                         Some(ref mut meshes),
@@ -586,6 +586,22 @@ fn drive_asset_prep_pool(
                         gpu_res.3.as_deref_mut(),
                         gpu_res.4.as_deref_mut(),
                     ) {
+                        let key = AssetCacheKey {
+                            mod_id: done.mod_id.clone(),
+                            asset_path: done.path.clone(),
+                            legacy_profile,
+                        };
+                        if cache.get_hit(&key).is_some() {
+                            bridge.mark_ready(done.ticket, true);
+                            continue;
+                        }
+                        if let Err(reason) = cache.check_admission(&done.mod_id, est_bytes, &limits)
+                        {
+                            warn!("assets: {}: {reason}", done.path);
+                            bridge.mark_failed(done.ticket, FailureReason::Budget);
+                            continue;
+                        }
+                        uploaded_this_frame += est_bytes;
                         insert_parsed_into_cache(
                             cache,
                             &done.mod_id,
@@ -598,6 +614,9 @@ fn drive_asset_prep_pool(
                             images,
                             ibps,
                         );
+                    } else {
+                        bridge.mark_failed(done.ticket, FailureReason::Internal);
+                        continue;
                     }
                     bridge.mark_ready(done.ticket, false);
                 }

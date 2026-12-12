@@ -26,6 +26,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{Location, Travel};
+mod scene;
+use fnv_codemod::phase3b::{FacialVoice, Interaction, MotionState};
 
 /// Saved exterior position so exiting a Zero-ESP interior (or unloading the mod
 /// while the player is inside) always returns the player to valid exterior ground.
@@ -141,6 +143,7 @@ pub struct TargetedPortal {
 
 #[derive(Default)]
 struct Phase3bState {
+    scene: scene::Scene,
     next_interior_offset: u32,
     next_portal_offset: u32,
     next_navmesh_offset: u32,
@@ -199,7 +202,7 @@ impl Phase3bState {
         for _ in 0..span {
             let id = CODEMOD_DOOR_PORTAL_FORM_BASE + (self.next_portal_offset % span);
             self.next_portal_offset = self.next_portal_offset.wrapping_add(1);
-            if !self.portal_by_form.contains_key(&id) {
+            if !self.portal_by_form.contains_key(&id) && !self.scene.occupied(id) {
                 return Some(id);
             }
         }
@@ -414,6 +417,7 @@ impl Phase3bState {
     }
 
     fn remove_handle(&mut self, token: HandleToken) {
+        self.scene.remove(token);
         if let Some(key) = self.interior_by_token.remove(&token) {
             if let Some(rec) = self.interior_cells.remove(&key) {
                 self.interior_by_form.remove(&rec.form_id);
@@ -434,6 +438,9 @@ impl Phase3bState {
 
     fn retire_owner(&mut self, owner: &OwnerScope) {
         let mod_id = owner.mod_id.as_ref();
+        self.scene.retire(owner);
+        self.pending_v031_events
+            .retain(|ev| ev.owner_mod_id() != mod_id);
 
         // If player is currently inside a Zero-ESP interior cell owned by this retiring mod,
         // immediately schedule a safe return to exterior ground!
@@ -945,6 +952,52 @@ impl Phase3bBridge {
 }
 
 impl Phase3bHost for Phase3bBridge {
+    fn register_interactable(&self, owner: &OwnerScope, spec: Interaction) -> Result<u32, String> {
+        self.lock().register(owner, spec)
+    }
+    fn unregister_interactable(&self, owner: &OwnerScope, id: u32) -> bool {
+        self.lock().scene.unregister(owner, id)
+    }
+    fn move_rig_to(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        goal: [f32; 3],
+        speed: f32,
+        ground: bool,
+    ) -> Result<u32, String> {
+        self.lock().scene.start(owner, rig, goal, speed, ground)
+    }
+    fn motion(&self, owner: &OwnerScope, id: u32, cancel: bool) -> Result<MotionState, String> {
+        self.lock().scene.status(owner, id, cancel)
+    }
+    fn morph(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        name: String,
+        weight: Option<f32>,
+    ) -> Result<(), String> {
+        self.lock().scene.morph(owner, rig, name, weight)
+    }
+    fn prepare_voice(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        spec: &FacialVoice,
+    ) -> Result<(), String> {
+        self.lock().scene.validate_voice(owner, rig, spec)
+    }
+    fn bind_voice(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        sound: HandleToken,
+        spec: FacialVoice,
+    ) -> Result<(), String> {
+        self.lock().scene.bind(owner, rig, sound, spec);
+        Ok(())
+    }
     fn apply_actions(&self, actions: &[Phase3bAction]) {
         let mut s = self.lock();
         for action in actions {
@@ -1215,6 +1268,108 @@ mod tests {
             InstanceGeneration(1),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn moving_interaction_is_scoped_occluded_and_retired() {
+        let b = Phase3bBridge::new();
+        let o = test_owner("alice");
+        let other = test_owner("bob");
+        let rig = HandleToken::new(7).unwrap();
+        let id = b
+            .register_interactable(
+                &o,
+                Interaction {
+                    key: "friend".into(),
+                    label: "Guide".into(),
+                    action: "Talk".into(),
+                    world: 1,
+                    interior: None,
+                    rig: Some(rig),
+                    position: [0.; 3],
+                    radius: 2.,
+                },
+            )
+            .unwrap();
+        let loc = Location {
+            world: 1,
+            interior: None,
+        };
+        let pick = |visible| b.pick_interaction(loc, [0.; 3], [1., 0., 0.], 100., |_| visible);
+        assert!(pick(true).is_none());
+        b.rig_ready(&o, rig, [10., 0., 0.], vec![]);
+        assert!(pick(false).is_none());
+        assert_eq!(pick(true).unwrap().0, id);
+        assert!(!b.unregister_interactable(&other, id));
+        assert!(b.activate_interaction(id, loc, [0.; 3], 100.));
+        assert!(
+            matches!(b.drain_v031_events().as_slice(),[ExtensionEvent::InteractableActivated{owner_mod_id,handle,..}] if owner_mod_id=="alice" && *handle==id)
+        );
+        b.lock().remove_handle(rig);
+        assert!(pick(true).is_none());
+        assert!(!b.activate_interaction(id, loc, [0.; 3], 100.));
+    }
+    #[test]
+    fn motion_arrival_replacement_cancellation_and_missing_ground() {
+        let b = Phase3bBridge::new();
+        let o = test_owner("alice");
+        let rig = HandleToken::new(7).unwrap();
+        let go = |ground| {
+            b.move_rig_to(&o, rig, [1000., 0., 0.], 100., ground)
+                .unwrap()
+        };
+        let id = go(false);
+        let mut p = [0.; 3];
+        for _ in 0..100 {
+            p = b.advance_rig(&o, rig, p, 0.1, None);
+        }
+        assert_eq!(p, [1000., 0., 0.]);
+        assert_eq!(b.motion(&o, id, false).unwrap(), MotionState::Arrived);
+        let prev = go(false);
+        let id = go(true);
+        assert_eq!(b.motion(&o, prev, false).unwrap(), MotionState::Cancelled);
+        assert!(b.motion(&test_owner("bob"), id, true).is_err());
+        assert_eq!(b.advance_rig(&o, rig, [0.; 3], 0.1, None), [0.; 3]);
+        assert_eq!(b.motion(&o, id, false).unwrap(), MotionState::NoSupport);
+        let id = go(false);
+        b.direct_transform(&o, rig);
+        assert_eq!(b.motion(&o, id, false).unwrap(), MotionState::Cancelled);
+    }
+    #[test]
+    fn facial_layers_restore_voice_then_default_and_reject_ambiguous_names() {
+        let b = Phase3bBridge::new();
+        let o = test_owner("alice");
+        let rig = HandleToken::new(7).unwrap();
+        let sound = HandleToken::new(8).unwrap();
+        let names = vec!["face/jaw".to_string(), "mask/jaw".to_string()];
+        b.rig_ready(&o, rig, [0.; 3], names.clone());
+        assert!(b.morph(&o, rig, "jaw".into(), Some(0.5)).is_err());
+        assert!(b.morph(&o, rig, names[0].clone(), Some(f32::NAN)).is_err());
+        b.bind_voice(
+            &o,
+            rig,
+            sound,
+            FacialVoice {
+                audio: "voice.wav".into(),
+                lip: None,
+                jaw: Some(names[0].clone()),
+                channels: vec![],
+                fade_ms: 0,
+            },
+        )
+        .unwrap();
+        assert!(b.drive_voice(&(o.clone(), sound), &[(names[0].clone(), 0.4)]));
+        let sample = || {
+            let mut w = [0.2, 0.3];
+            b.mix_face(&o, rig, &names, &mut w);
+            w
+        };
+        b.morph(&o, rig, names[0].clone(), Some(0.9)).unwrap();
+        assert_eq!(sample(), [0.9, 0.3]);
+        b.morph(&o, rig, names[0].clone(), None).unwrap();
+        assert_eq!(sample(), [0.4, 0.3]);
+        b.drive_voice(&(o.clone(), sound), &[]);
+        assert_eq!(sample(), [0.2, 0.3]);
     }
 
     #[test]
