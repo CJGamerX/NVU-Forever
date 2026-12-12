@@ -28,9 +28,10 @@ fn has_fn(compiled: &Compiled, needle: &str) -> bool {
 /// lights.rs): the bounce light's physical hook is in every Physical lighting run, with the
 /// reflection pairing after it where the run has the reflection cube (#5367). Each
 /// compiles with and without an environment map, and where the game gives it `NVF_RTGI_VOLUME`
-/// (a NIF surface, nvf_assets `reads_rtgi_volume`) with the volume's def as well, reading the
-/// volume through `nvf_rtgi_physical`. The landscape, grass, trees and Bevy's own material never
-/// get the def, but compile with the hooked text all the same.
+/// (a NIF surface, nvf_assets `reads_rtgi_volume`; a landscape layer, `reads_rtgi_ground`; the
+/// folded landscape outdoors, `rtgi_ground_opt_in`) with the volume's def as well, reading the
+/// volume through `nvf_rtgi_physical`. Grass, trees and Bevy's own material never get the def,
+/// but compile with the hooked text all the same.
 #[test]
 fn every_world_material_compiles_with_physical_pbr() {
     for pairing in [false, true] {
@@ -42,14 +43,14 @@ fn every_world_material_compiles_with_physical_pbr() {
             // `rtgi_volume_opt_out`).
             ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "NIF_SURFACE_BLEND"][..], false),
             ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "MAY_DISCARD"][..], true),
-            ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "TERRAIN_LAYER", "BLEND_ALPHA"][..], false),
+            ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "TERRAIN_LAYER", "BLEND_ALPHA"][..], true),
             ("nvf_assets/nif_material.wesl", &["NVF_PHYSICAL_PBR", "FIRST_PERSON_DEPTH"][..], false),
             (
                 "nvf_assets/nif_material.wesl",
                 &["NVF_PHYSICAL_PBR", "FIRST_PERSON_DEPTH", "SHADE_LIGHT"][..],
                 false,
             ),
-            ("nvforever/terrain.wesl", &["NVF_PHYSICAL_PBR"][..], false),
+            ("nvforever/terrain.wesl", &["NVF_PHYSICAL_PBR"][..], true),
             ("nvforever/grass.wesl", &[][..], false),
             // Canopy shading (part 3b of #3828's split).
             ("nvforever/grass.wesl", &["NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..], false),

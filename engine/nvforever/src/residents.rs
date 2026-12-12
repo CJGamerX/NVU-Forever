@@ -1933,6 +1933,23 @@ impl Residents {
         true
     }
 
+    /// `actor` got up on another level than the one it was knocked down on (it fell while
+    /// it lay, `knockouts`): the game has it where it stands, its walker starts there, and
+    /// it takes up its package afresh as after a script's move ([`Ai::relocate`]), so the
+    /// walk it was on is not kept and it is not moved back along it (#7421). False for an
+    /// actor the AI does not look after.
+    pub fn got_up_elsewhere(&mut self, game: &mut fnv_game::Game, actor: FormId, feet: [f32; 3], heading: f32) -> bool {
+        if let Ok(st) = game.world.get(actor) {
+            st.pos = feet;
+            st.rot[2] = heading;
+        }
+        if !self.core.ai.agents.contains_key(&actor) {
+            return false;
+        }
+        self.core.ai.relocate(game, actor);
+        true
+    }
+
     /// The walking and running speeds of actors without their own.
     pub fn default_speeds(&self) -> fnv_ai::Speeds {
         fnv_ai::Speeds { walk: self.core.ai.cfg.walk_speed, run: self.core.ai.cfg.run_speed }

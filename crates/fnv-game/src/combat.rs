@@ -842,13 +842,21 @@ impl Game<'_> {
     }
 
     /// The result of a hit whose target cannot take damage.
-    fn inactive_hit(&mut self, target: FormId, damage: f64, max_health: f64) -> Option<HitResult> {
+    fn inactive_hit(&mut self, target: FormId, damage: f64, max_health: f64, limb: Option<LimbHit>) -> Option<HitResult> {
         if !self.is_dead(target) && !self.is_immune(target) {
             return None;
         }
         let health = actor::actor_value(self, target, HEALTH).unwrap_or(0.0);
         let corpse = self.is_dead(target);
-        Some(HitResult { health, max_health, immune: true, corpse, overkill: if corpse { damage.max(0.0) } else { 0.0 }, ..HitResult::default() })
+        // [design] Reuse condition bookkeeping without live hit events or credit.
+        // Corpse wear is observed independently of loss (dismemberment.md §4.2).
+        let (limb, crippled) = if let Some(l) = limb.filter(|_| corpse) {
+            let (condition, crippled) = self.damage_limb(target, l, max_health);
+            (Some((l.condition, condition)), crippled)
+        } else {
+            (None, false)
+        };
+        Some(HitResult { health, max_health, immune: true, corpse, overkill: if corpse { damage.max(0.0) } else { 0.0 }, limb, crippled, ..HitResult::default() })
     }
 
     /// Apply `damage` health damage to `target` (see the module notes).
@@ -862,7 +870,7 @@ impl Game<'_> {
             l.damage *= mult;
         }
         let max_health = actor::actor_value_base(self, target, HEALTH);
-        if let Some(result) = self.inactive_hit(target, damage, max_health) {
+        if let Some(result) = self.inactive_hit(target, damage, max_health, info.limb) {
             return result;
         }
         // In a conversation with a player (co-op): only the players' hits land, or
@@ -895,7 +903,7 @@ impl Game<'_> {
             && (target != FormId::PLAYER_REF || self.immortal_mode() != 2)
         {
             damage = self.pre_hit_health_damage(target, &info, damage);
-            if let Some(result) = self.inactive_hit(target, damage, max_health) {
+            if let Some(result) = self.inactive_hit(target, damage, max_health, info.limb) {
                 return result;
             }
         }

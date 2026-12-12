@@ -6,6 +6,8 @@
 mod inline_surplus_operands;
 #[path = "compile/extender_params.rs"]
 mod extender_params;
+#[path = "compile/quoted_lines.rs"]
+mod quoted_lines;
 
 use fnv_script::compile::{compile, Compiled, Env, FormInfo, Seed, PLAYER};
 use fnv_script::unit::RefSlot;

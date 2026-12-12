@@ -1147,6 +1147,29 @@ archetypes are Layer 6. In the intro walk-through the concussion spell (PlayerCo
 CastImmediateOnSelf) now starts its Concussion effect; its second effect's condition
 (PerceptionCondition ≤ 0) fails, so it does not start.
 
+[observed: `quest_self_cast_timing.steps.json`, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30;
+two runs on 2026-12-11 from a staged vanilla test save in Doc Mitchell's house
+with only FalloutNV.esm and the authored observer fixture active] In quest
+`GameMode`, the effect did not start on the line after the cast. It read
+marker 2 and had started by the next quest tick. The second block's readout
+stayed at its -1 sentinel. In two follow-up runs with the same staged save,
+the second block recorded zero starts and wrote marker 5. The effect started
+once and read marker 5, which the next quest tick also read. The follow-up uses
+the same capture job with [`quest_game_mode_boundary.gek`](../../tools/capture/jobs/v11/quest_game_mode_boundary.gek).
+In quest `MenuMode` with a message box open, the start count stayed at 0
+through 120 capture loops. After dismissal and return to gameplay the count
+was 1 and the effect read the marker 4 written after the cast.
+The capture job is
+[`quest_self_cast_timing.steps.json`](../../tools/capture/jobs/v11/quest_self_cast_timing.steps.json).
+See the [fixture build and replay instructions](../../tools/capture/jobs/v11/quest_self_cast_observer.md)
+and the [recorded results](https://github.com/jojokengly/NVForever/tree/432bda03eaf0c6fd5b683e8e87eda45eff7b0b88).
+
+[design, #5470] NVForever applies direct quest `GameMode` player self-casts
+after the quest finishes its `GameMode` pass. For direct quest `MenuMode` player self-casts made under a
+message box, queue the casts in call order and apply them on the first gameplay
+frame that can accept them. The queue belongs to the running game. Other
+call sites apply the cast during the call.
+
 **Objects.** PlaceAtMe creates references with fnv-sim's `World::place` at the caller's
 cell and position with its angles [documented: catalogue notes; the distance and
 direction arguments do nothing, documented bug]: an inventory item as one reference

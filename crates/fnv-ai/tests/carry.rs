@@ -3115,6 +3115,22 @@ fn an_alerted_actor_searches_where_the_alarm_is_and_goes_back_after() {
 }
 
 #[test]
+fn a_search_spot_off_the_navmesh_is_searched_from_the_nearest_navmesh_point() {
+    // #5126: the midway point lies about 575 units past cell A's navmesh (0-400), beyond
+    // the 512 a search spot first looks within; the actor still walks a search.
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS]);
+    s.run(30.0);
+    alert(&mut s, R_RADIUS, [1600.0, 200.0, 0.0]);
+    s.run(1.0);
+    let to = s.events(R_RADIUS).into_iter().find_map(|e| match e {
+        AiEvent::Search { to, .. } => Some(*to),
+        _ => None,
+    });
+    assert!(to.is_some_and(|t| t[0] <= 401.0 && t[0] >= 300.0), "{to:?}");
+}
+
+#[test]
 fn a_lost_search_walks_two_complete_shares_before_returning_to_normal() {
     // [design, #2010] Synthetic navmesh and alarms exercise the walk/look completion
     // path through Game::searched_once, rather than expiring an ordinary alarm.

@@ -340,7 +340,8 @@ output:
 NVForever immediately clears detections made by the dead actor. `GetDetectingActors`,
 `GetDetected`, `GetDetectionLevel`, `GetDetectionValue`, `GetDetectedActors`, `IsActorDetected`,
 and sneak-detection queries exclude the dead detector on the same tick. This cleanup preserves living observers' cached detections of
-that actor. Explicit null/non-form receivers on `IsActorDetected` log
+that actor. A knockout hides the knocked-out NPC's detections in place instead, as
+`SetUnconscious 1` does, until it is up (#7361; unconscious.md §3). Explicit null/non-form receivers on `IsActorDetected` log
 `no_reference_call` and return `0` without falling back to `self_ref`, continuing
 script execution. Missing receivers and cold/restored detection caches continue
 to read `0`. Normal cache expiry remains owned by the engine's measurement round

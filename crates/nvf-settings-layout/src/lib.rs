@@ -359,7 +359,7 @@ pub const SECTIONS: &[Section] = &[
     // Shadow resolution sizes the flashlight's maps too, so it needs no Sun shadows (no NEEDS
     // line) (#2843).
     section("Graphics", Some("Shadows"), &["sun-shadows", "shadow-filter", "shadow-resolution", "shadow-distance", "fine-shadows", "cloud-shadows", "terrain-shadows", "light-shadows"]),
-    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "subsurface-scattering", "ssgi", "rt-bounce-light", "rt-bounce-look", "rt-lamp-shadows", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
+    section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "subsurface-scattering", "ssgi", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
     section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
     section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "anisotropic", "authored-materials", "authored-reflections", "screen-space-reflections", "screen-space-reflections-reach", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
     // NPC diagonal movement beside the other actors' animation rows (#6536).
@@ -1211,6 +1211,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("screen-space-reflections-reach", "screen-space-reflections", "Needs Screen-space reflections."),
     // #3009: the ray-traced rows act only with the bounce light (the lamp shadows trace the room
     // its live updates keep).
+    ("rt-bounce-light-outdoors", "rt-bounce-light", "Needs Ray-traced bounce light."),
     ("rt-bounce-look", "rt-bounce-light", "Needs Ray-traced bounce light."),
     ("rt-lamp-shadows", "rt-bounce-light", "Needs Ray-traced bounce light."),
     ("fps-counter-fps", "fps-counter", "Needs the Frame Rate Counter."),
@@ -1351,7 +1352,10 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("difficulty-npc-damage", "difficulty", &["Custom"], "Custom difficulty only."),
     ("difficulty-kill-xp", "difficulty", &["Custom"], "Custom difficulty only."),
     // #3009: the lamp shadows do not act under Physical lighting yet (its light loop has no
-    // hook of theirs). The look acts in both: under Physical lighting it sets the bounce's gain.
+    // hook of theirs), nor the bounce light outdoors (the physical hook keeps the sky's own light
+    // where the exterior window is bound, so the window is not made there). The look acts in
+    // both: under Physical lighting it sets the bounce's gain.
+    ("rt-bounce-light-outdoors", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
     ("rt-lamp-shadows", "physical-pbr", &["Off"], "Not with Physical lighting yet."),
     ("dialogue-speaker-side", "dialogue-theme-v1", &["Field Notes", "Retro Console", "Wrist Terminal"], "Available with Field Notes, Retro Console and Wrist Terminal."),
     ("dialogue-device-side-v1", "dialogue-theme-v1", &["Retro Console", "Wrist Terminal"], "Available with Retro Console and Wrist Terminal."),

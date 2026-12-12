@@ -5,7 +5,7 @@
 //! (docs/spec-notes/aid-items.md); shaders and sounds are Layer 6.
 
 use super::{none, yes, Args, Ctx};
-use crate::game::{Game, InstKey};
+use crate::game::{Game, InstKey, event, menus};
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 
@@ -91,8 +91,21 @@ pub fn remove_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
 pub fn cast_immediate_on_self(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let s = magic_item(g, a)?;
-    g.apply_magic_item(r, s, Some(r), false);
-    g.spread_area(r, s, Some(r), false);
+    if r == FormId::PLAYER_REF && matches!(ctx.inst, Some(InstKey::Quest { .. })) {
+        // tools/capture/jobs/v11/quest_self_cast_timing.steps.json
+        // and quest_game_mode_boundary.gek (docs/spec-notes/scripts.md §7.6).
+        if g.quest_self_cast_block == Some((g.depth, event::GAME_MODE)) {
+            g.quest_self_casts.push(s);
+            return none();
+        }
+        if g.quest_self_cast_block == Some((g.depth, event::MENU_MODE))
+            && g.open_menu_code() == Some(menus::MESSAGE)
+        {
+            g.message_menu_self_casts.push_back(s);
+            return none();
+        }
+    }
+    g.cast_on_self(r, s);
     none()
 }
 

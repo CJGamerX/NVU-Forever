@@ -812,12 +812,37 @@ impl<'a> Game<'a> {
         for c in &self.loaded_cells {
             out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
         }
-        out.extend(self.moved.iter().filter(|r| is_actor(r)));
-        // Actors scripts created (PlaceAtMe) choose packages as placed ones do.
-        out.extend(self.created_actors());
+        out.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
+        // Actors scripts created (PlaceAtMe) choose packages as placed ones do: those
+        // in the loaded cells, from the world's index by cell rather than every
+        // reference ever created (`Game::created_actors`, deleted ones included; #1992).
+        let forms = self.world.forms;
+        let mut here = Vec::new();
+        for &c in &self.loaded_cells {
+            self.world.changed_in_cell(c, &mut here);
+        }
+        out.extend(here.into_iter().filter(|&r| {
+            r >= FormId::FIRST_DYNAMIC && self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(forms, s.base))
+        }));
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        out.extend(self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r));
+        out.extend(self.running_package_actors(is_actor));
         out
+    }
+
+    /// The placed actors running a package (`RefExtra::current_package`), loaded or not:
+    /// from the lazy `ExtraIndex` and the writes it has not taken yet, not a walk over
+    /// every reference a playthrough touched (#1992) [design].
+    fn running_package_actors(&self, is_actor: impl Fn(&FormId) -> bool) -> Vec<FormId> {
+        if self.extra.index.initialized {
+            // The index is exact for every reference but those written since it was
+            // last brought up to date: only those are read again.
+            let dirty = self.extra.dirty_refs();
+            let mut out: Vec<FormId> = self.extra.index.packaged.iter().copied().filter(|r| !dirty.contains(r) && is_actor(r)).collect();
+            out.extend(dirty.iter().copied().filter(|r| is_actor(r) && self.extra.get(r).is_some_and(|e| e.current_package.is_some())));
+            out
+        } else {
+            self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r).collect()
+        }
     }
 
     /// Every actor the periodic choice covers chooses now, as at its turn

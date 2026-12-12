@@ -151,6 +151,13 @@ pub fn reacting(game: &Game, actor: FormId) -> bool {
 /// Seconds an actor looks about where it searched before it searches on
 /// [engineering choice].
 pub const LOOK_SECONDS: f64 = 4.0;
+
+/// How far from a search spot with no navmesh within 512 units the nearest navmesh
+/// point may lie and still be walked to [design, #5126: Goodsprings' hillside south of
+/// Cook-Cook's camp has none within 512 units of a player standing on it
+/// (`fnvtool nav near`), so the alarmed Fiends only looked about and gave up]. Past it
+/// the search is unreachable (#3031).
+pub const SEARCH_REACH: f32 = 2048.0;
 /// After no way was found to a target, seconds before [`Ai::close_in`] looks for one
 /// again, doubled at each failure in a row up to [`NO_WAY_RETRY_MAX`]; meanwhile the actor
 /// holds its ground [design, #3785: an actor in combat with a target it could not reach
@@ -802,7 +809,9 @@ impl Ai {
         a.wait_until = None;
         let space = a.walker.space;
         let from = a.walker.feet;
-        let point = nav.nearest(space, to, 512.0).map(|(_, p)| p);
+        // A spot off the navmesh (open hillside, or a hostile on top of a rock or a
+        // collision marker) is searched from the nearest navmesh point farther out.
+        let point = nav.nearest(space, to, 512.0).or_else(|| nav.nearest(space, to, SEARCH_REACH)).map(|(_, p)| p);
         (a.walker.speed, a.walk_pace) = (speed, None);
         let path = point.and_then(|p| a.walker.go_to(nav, Place { space, pos: p }, &params).ok()).map(|path| path.length);
         match (point, path) {

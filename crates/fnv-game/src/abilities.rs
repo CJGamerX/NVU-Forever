@@ -784,7 +784,8 @@ impl Game<'_> {
             }
         };
         let mut actors = cache.actors.clone();
-        actors.extend(self.moved.iter().filter(|r| is_actor(r)));
+        // Moved actors outside the loaded cells would go at `effects_loaded` below.
+        actors.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
         actors.extend(cache.bucket_actors_in(&self.loaded_cells).filter(|&r| {
             r >= FormId::FIRST_DYNAMIC || self.extra.get(&r).is_some_and(|e| e.current_package.is_some())
         }));

@@ -1068,6 +1068,7 @@ pub fn drive(
     held: Query<&HeldWeapon>,
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
+    mut scratch: Local<DriveScratch>,
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1876,9 +1877,12 @@ pub fn drive(
     }
 
     // Advance, and tell the rules what plays.
-    let mut now: HashMap<u32, u32> = HashMap::new();
-    let mut holding: HashSet<u32> = HashSet::new();
-    let mut carried_off: HashSet<u32> = HashSet::new();
+    // Built in the scratch's maps, then swapped with last frame's in `st` and `holds`.
+    // The old ones come back to be cleared next frame.
+    let DriveScratch { now, holding, carried_off } = &mut *scratch;
+    now.clear();
+    holding.clear();
+    carried_off.clear();
     let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     for (e, v, _, idle, _, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
@@ -1911,7 +1915,7 @@ pub fn drive(
     if let Some(p) = pi.first.playing().or(pi.third.playing()) {
         now.insert(player_ref, p.idle);
     }
-    for (actor, idle) in &now {
+    for (actor, idle) in now.iter() {
         if st.told.get(actor) != Some(idle) {
             game.set_idle_playing(FormId(*actor), Some(FormId(*idle)));
         }
@@ -1919,16 +1923,25 @@ pub fn drive(
     for actor in st.told.keys().filter(|a| !now.contains_key(a)) {
         game.set_idle_playing(FormId(*actor), None);
     }
-    st.told = now;
+    std::mem::swap(&mut st.told, now);
     game.set_waiting_script_idles(waiting_script_idles(&st.waiting));
     for a in holding.difference(&holds.held) {
         info!("idle hold: {} ({a:08X}) stands while its idle shows", game.data.name(FormId(*a)));
     }
-    for a in holds.held.difference(&holding) {
+    for a in holds.held.difference(holding) {
         info!("idle hold: {} ({a:08X}) may walk again: its idle has gone", game.data.name(FormId(*a)));
     }
-    holds.held = holding;
-    holds.carried_off = carried_off;
+    std::mem::swap(&mut holds.held, holding);
+    std::mem::swap(&mut holds.carried_off, carried_off);
+}
+
+/// [`drive`]'s per-frame maps, kept across frames so their memory is reused. Each is
+/// cleared before it is filled, then swapped with the one it replaces.
+#[derive(Default)]
+pub struct DriveScratch {
+    now: HashMap<u32, u32>,
+    holding: HashSet<u32>,
+    carried_off: HashSet<u32>,
 }
 
 /// Whether `actor` flees from a fight (`GetCurrentAIProcedure` 16).

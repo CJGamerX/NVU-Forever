@@ -267,3 +267,4 @@ mod coop_story_gate;
 mod coop_uniques;
 mod story_guards;
 mod menu_world_runs;
+mod quest_self_cast_order;

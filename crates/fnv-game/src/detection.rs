@@ -769,7 +769,9 @@ impl Game<'_> {
     /// [documented: GECK wiki SetUnconscious; hypothesis: detecting is part of it;
     /// observer check 3479-robotics-expert-deactivate]. Old World Blues' X-13 test needs
     /// it: its script watches GetDetected on the robots the player has shut down too
-    /// [observed: SCTX of OldWorldBlues.esm SCPT 0x01006DA6] (#3479).
+    /// [observed: SCTX of OldWorldBlues.esm SCPT 0x01006DA6] (#3479). A knocked-out NPC
+    /// (any cause, until it is up) is held so too [design, #7361: `Game::knock` hides
+    /// what it detected; docs/spec-notes/unconscious.md §3].
     pub fn detect(&mut self, settings: &Settings, detector: FormId, target: FormId, s: &Situation) -> (Detection, Option<Band>) {
         let p = self.detection_pair(detector, target);
         let mut d = settings.evaluate(&p, s);
@@ -780,7 +782,8 @@ impl Game<'_> {
             d.value = self.forced_detection(target, d.value);
             d.band = if d.value > 0.0 { Band::Detected } else if d.value > settings.noticed_min { Band::Noticed } else { Band::Hidden };
         }
-        if self.extra.get(&detector).is_some_and(|e| e.unconscious) || self.ghost_hidden_from(detector, target) {
+        let out_cold = self.extra.get(&detector).is_some_and(|e| e.unconscious || (detector != FormId::PLAYER_REF && e.knocked_out.is_some()));
+        if out_cold || self.ghost_hidden_from(detector, target) {
             d.hide(settings);
         }
         let before = self.detection.record(detector, target, d, self.time);

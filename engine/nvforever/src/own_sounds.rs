@@ -106,6 +106,7 @@ fn addons(
 }
 
 /// Projectiles' sounds in flight (see the module notes).
+#[allow(clippy::too_many_arguments)]
 fn projectiles(
     mut st: ResMut<OwnSounds>,
     sfx: Option<Res<Sfx>>,
@@ -114,12 +115,14 @@ fn projectiles(
     bullet_snap: Option<Res<nvf_play::bullet_snap::BulletSnap>>,
     mut out: MessageWriter<SoundSource>,
     mut sounds: MessageWriter<PlaySound>,
+    mut now: Local<HashSet<u64>>,
 ) {
     let (Some(sfx), Some(player)) = (sfx, player) else { return };
     let st = &mut *st;
     let eye = player.eye();
     let snap_replaces_whiz = bullet_snap.as_deref().is_some_and(nvf_play::bullet_snap::BulletSnap::active);
-    let mut now: HashSet<u64> = HashSet::new();
+    // Kept across frames for its memory; this frame's shots only.
+    now.clear();
     for v in &visuals.flying {
         now.insert(v.id);
         let Some(sound) = sfx.forms.projectiles.get(&v.projectile).and_then(|p| p.sound) else { continue };
@@ -158,9 +161,10 @@ fn projectiles(
 }
 
 /// Actors' weapons' idle sounds (see the module notes).
-fn idles(mut st: ResMut<OwnSounds>, sfx: Option<Res<Sfx>>, script: Option<Res<ScriptState>>, sim: Res<SimState>, held: Query<&HeldWeapon>, mut out: MessageWriter<SoundSource>) {
+fn idles(mut st: ResMut<OwnSounds>, sfx: Option<Res<Sfx>>, script: Option<Res<ScriptState>>, sim: Res<SimState>, held: Query<&HeldWeapon>, mut out: MessageWriter<SoundSource>, mut done: Local<HashSet<u32>>) {
     let (Some(sfx), Some(rt)) = (sfx, script.as_deref().and_then(|s| s.rt.as_ref())) else { return };
-    let mut done: HashSet<u32> = HashSet::new();
+    // Kept across frames for its memory; this frame's actors only.
+    done.clear();
     for h in &held {
         if h.reference == FormId::PLAYER_REF.0 || !done.insert(h.reference) {
             continue;

@@ -1441,6 +1441,239 @@ forbid = [
 ]
 
 [[scenario]]
+name = "rtgi-made-sky"
+source = "[design, #3009 exterior S3] docs/design/rtgi-volume.md \"The exterior window\": an exterior window's volume made by hand (engine/nvforever/src/rtgi_volume/made.rs, NVF_PLAY_DEBUG_RTGI_MADE=sky), bound outdoors the way the window's driver will bind one: the empty texture under the start's screen, the made window (sky moments in bands) after it with the same view key; the pipelines that read it (NIF surfaces and the landscape) are there and none failed"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). Bands of V along x at Goodsprings: look with NVF_PLAY_DEBUG_RTGI_SKY_VIEW=3."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = [
+  "engine/nvforever/src/rtgi_*", "engine/nvforever/src/rtgi_volume/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/sun_visibility.rs", "engine/nvforever/src/terrain.rs",
+  "engine/nvforever/src/terrain.wesl", "engine/nvf-assets/src/nif_material*", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
+]
+# As rtgi-made-volume: no pipeline or composed shader of another run, no scripts (the visit is the
+# same from its first frame).
+env = { NVF_PLAY_SCRIPTS = "0", NVF_PLAY_DEBUG_RTGI_MADE = "sky", NVF_PIPELINE_CACHE = "0" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 20
+order = [[
+  "lights: RTGI volume hook installed",
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision 1: the empty texture of \[3, 3, 12\] bound', label = "the empty texture is bound outdoors under the start's screen" },
+  "loading screen down after",
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision 1: a solved texture of \[50, 26, 200\] bound', label = "the made window takes its place" },
+]]
+expect = [
+  { re = 'rtgi: the made window, revision 1: \[48, 24, 48\] points', count = 1, label = "the made window is made once (the player stands)" },
+  { re = 'rtgi: pipelines that read the volume: (?P<n>\d+) there, 0 to come, 0 failed', range = [1, 100000], label = "at least one pipeline that reads is there and none failed" },
+  { re = 'rtgi: \d+ allocations, \d+ uploads, \d+ binds, 0 dispatches; view bind groups \d+, with RTGI entries (?P<n>\d+)', range = [1, 100000000], label = "view bind groups were made with the three entries, and no readback" },
+]
+forbid = [
+  { text = "rtgi: the made window: ", label = "the made window is refused by its check" },
+  { text = "rtgi: unbound", label = "the window stays bound while the player stands outdoors" },
+  { text = "asked for with no screen up", label = "the window's first texture is bound under the start's screen" },
+  { text = "pipelines that read the volume failed", label = "a NIF or landscape pipeline that reads the window failed for good" },
+  { re = 'rtgi: .*; the stock light', label = "the hook or the device refused the window" },
+  { text = "hook's anchors not found", label = "the lighting hooks apply outdoors" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the window bound" },
+  { text = "GPU validation error", label = "a validation error with the window bound" },
+  { text = "Shader validation error", label = "a shader that reads the volume (NIF or landscape) does not compile" },
+  { text = "failed and will not be tried again", label = "any pipeline that failed for good outdoors" },
+]
+
+[[scenario]]
+name = "rtgi-window-goodsprings"
+source = "[design, #3009 exterior S4] docs/design/rtgi-volume.md \"The exterior window: driver\": with NVF_PLAY_DEBUG_RTGI_WINDOW=1 (engine/nvforever/src/rtgi_window/), outdoors at Goodsprings at noon: the empty texture under the start's screen, the window's scene taken and built (its line with the take's milliseconds on the main thread), the window's cleared texture asked for and bound, and points solved into it a frame at a time (the line every ~5 s with the kernel's validity and the GPU's milliseconds)"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). The sky's removal is seen under porches and overhangs; NVF_PLAY_DEBUG_RTGI_SKY_VIEW=3 shows V."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = [
+  "engine/nvforever/src/rtgi_window*", "engine/nvforever/src/rtgi_window/**", "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume/gpu.rs", "engine/nvforever/src/rtgi_volume/plan.rs",
+  "engine/nvforever/src/rtgi_collect/**", "engine/nvf-rtgi-live/src/**", "engine/nvf-rtgi/src/**",
+]
+# As rtgi-made-sky: no pipeline or composed shader of another run, no scripts (the visit is the
+# same from its first frame).
+env = { NVF_PLAY_SCRIPTS = "0", NVF_PLAY_DEBUG_RTGI_WINDOW = "1", NVF_PIPELINE_CACHE = "0" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 45
+order = [[
+  "rtgi window: on (NVF_PLAY_DEBUG_RTGI_WINDOW=1)",
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision 1: the empty texture of \[3, 3, 12\] bound', label = "the empty texture is bound outdoors under the start's screen" },
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene 1 around .*; take [0-9.]+ ms on the main thread, build', label = "the window's scene is taken and built" },
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: the window from \[-?\d+, -?\d+, -?\d+\] asked for, revision 4', label = "the window's cleared texture is asked for" },
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision 4: a solved texture of \[66, 26, 264\] bound', label = "the window's texture takes the empty one's place" },
+  { re = 'rtgi window: (?P<n>\d+) points solved in', range = [1, 1000000000], label = "points are solved into it" },
+]]
+expect = [
+  "rtgi window: the device: admitted",
+  { re = 'rtgi window: the kernel: [0-9.]+ ms on a thread of its own \(made\)', label = "the window's kernel is made" },
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene \d+ around', count = 1, label = "one scene: the player stands" },
+  { re = 'rtgi window: \d+ points solved in [0-9.]+ s, sweep \d+ % \(pass \d+\), (?P<n>\d+) valid', range = [20000, 1000000000], label = "the kernel says a good share of the window's 98,304 points is valid (those over the ground)" },
+  { re = 'rtgi window: \d+ points solved in [0-9.]+ s, sweep \d+ % \(pass \d+\), \d+ valid, (?P<n>\d+) inside', range = [1, 1000000000], label = "and some are inside (the window reaches 512 units under the camera, under the ground)" },
+  { re = 'rtgi: pipelines that read the volume: (?P<n>\d+) there, 0 to come, 0 failed', range = [1, 100000], label = "at least one pipeline that reads is there and none failed" },
+]
+forbid = [
+  { text = "rtgi window: recentred", label = "the window stays while the player stands" },
+  { re = 'rtgi window: .*(refused|not taken|not started|a panic)', label = "the window's scene, points or texture refused" },
+  { re = 'rtgi window: .*ended', label = "the window stays for the visit" },
+  { text = "rtgi: unbound", label = "the driven window stays bound while the player stands" },
+  { text = "asked for with no screen up", label = "the driven window's empty texture is bound under the start's screen" },
+  { text = "pipelines that read the volume failed", label = "a pipeline that reads the driven window failed for good" },
+  { re = 'rtgi: .*; the stock light', label = "the hook or the device refused the driven window" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the window solved" },
+  { text = "GPU validation error", label = "a validation error with the window solved" },
+  { text = "Shader validation error", label = "a shader that reads the driven window does not compile" },
+  { text = "failed and will not be tried again", label = "any pipeline that failed for good with the window driven" },
+]
+
+[[scenario]]
+name = "rtgi-window-sun"
+source = "[design, #3009 exterior, the sun] docs/design/rtgi-volume.md \"The exterior window: the sun\": with NVF_PLAY_DEBUG_RTGI_WINDOW=1 at Goodsprings at hour 9 (a low sun), standing in the street before the Prospector Saloon's porch: the window's scene takes the frame's light and says once that the sun is bounced (its direction and display value), points are solved with it, and the line of the light solved in comes with the solving's line"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). The porch's floor and the saloon's wall should take the street's sunlit bounce; NVF_PLAY_DEBUG_RTGI_SKY_VIEW=1 shows the bounce alone, NVF_PLAY_DEBUG_RTGI_SUN_GAIN=2 doubles it."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = [
+  "engine/nvforever/src/rtgi_window*", "engine/nvforever/src/rtgi_window/**", "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume.wesl", "engine/nvforever/src/rtgi_volume/gpu.rs", "engine/nvforever/src/rtgi_volume/plan.rs",
+  "engine/nvforever/src/rtgi_collect/**", "engine/nvf-rtgi-live/src/**", "engine/nvf-rtgi/src/**",
+]
+# As rtgi-window-goodsprings: no pipeline or composed shader of another run, no scripts.
+env = { NVF_PLAY_SCRIPTS = "0", NVF_PLAY_DEBUG_RTGI_WINDOW = "1", NVF_PIPELINE_CACHE = "0" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67200,3000,8600", "--heading", "300", "--hour", "9"]
+run_seconds = 45
+order = [[
+  "rtgi window: on (NVF_PLAY_DEBUG_RTGI_WINDOW=1)",
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene 1 around .*; take [0-9.]+ ms on the main thread, build', label = "the window's scene is taken and built" },
+  { re = '''rtgi window: [0-9A-F]{8} visit \d+: scene 1's light: the sun bounced with shadow rays, towards \(-?[0-9.]+, -?[0-9.]+, -?[0-9.]+\) display \([0-9.]+, [0-9.]+, [0-9.]+\); ambient \([0-9.]+, [0-9.]+, [0-9.]+\); \d+ lamps of the window's cells; sun gain 1\.00''', label = "the scene's light: the sun is bounced, once" },
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision 4: a solved texture of \[66, 26, 264\] bound', label = "the sunlit window's texture is bound in the empty one's place" },
+  { re = 'rtgi window: (?P<n>\d+) points solved in', range = [1, 1000000000], label = "points are solved with the sun in the light" },
+]]
+expect = [
+  { re = '''rtgi window: [0-9A-F]{8} visit \d+: scene \d+'s light: the sun bounced''', count = 1, label = "one scene, one line of its light: the player stands" },
+  { re = 'rtgi window: the light solved in: sun towards \(-?[0-9.]+, (?P<n>-?[0-9.]+), -?[0-9.]+\) display', range = [0.05, 1.0], label = "the light solved in has the sun above the horizon (its direction's up part)" },
+  { re = 'rtgi window: \d+ points solved in [0-9.]+ s, sweep \d+ % \(pass \d+\), (?P<n>\d+) valid', range = [1, 1000000000], label = "the kernel says points are valid in the low sun" },
+  { re = 'rtgi: pipelines that read the volume: (?P<n>\d+) there, 0 to come, 0 failed', range = [1, 100000], label = "a pipeline that reads the sunlit window is there, none failed" },
+]
+forbid = [
+  { text = "rtgi window: recentred", label = "the window stays while the player stands at the porch" },
+  { re = 'rtgi window: .*(refused|not taken|not started|a panic)', label = "the sunlit window's scene, points or texture refused" },
+  { text = "the exterior's light not", label = "the exterior's light read and put into the kernel" },
+  { text = "nothing of a sun bounced", label = "a directional at hour 9" },
+  { re = 'rtgi window: .*ended', label = "the sunlit window stays for the visit" },
+  { text = "rtgi: unbound", label = "the sunlit window stays bound while the player stands" },
+  { re = 'rtgi: .*; the stock light', label = "the hook or the device refused the sunlit window" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the sun bounced" },
+  { text = "GPU validation error", label = "a validation error with the sun bounced" },
+  { text = "Shader validation error", label = "a shader that reads the window does not compile" },
+  { text = "failed and will not be tried again", label = "any pipeline that failed for good with the window driven" },
+]
+
+[[scenario]]
+name = "rtgi-window-lamps-dusk"
+source = "[design, #3009] docs/design/rtgi-volume.md: the overhead lights at the Prospector Saloon change colour as dusk falls. A stationary exterior window picks up the new lamp values and keeps solving in the same scene."
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/rtgi_window*", "engine/nvforever/src/rtgi_window/**", "engine/nvforever/src/rtgi_collect/capture.rs", "engine/nvf-rtgi-live/src/**"]
+env = { RUST_LOG = "info" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-67200,3000,8600", "--heading", "300", "--pitch", "-5", "--hour", "16", "--time-scale", "0.18", "--weather", "NVWastelandClearNight", "--no-actors", "--no-voice", "--no-messages", "--graphics-only", "rt-bounce-light,rt-bounce-light-outdoors"]
+run_seconds = 37
+order = [[
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene 1 around', label = "the daytime scene is installed" },
+  { re = 'rtgi window: scene 1: lamp revision \d+ applied \((?P<lamps>\d+) -> (?P=lamps) lamps, display sum (?P<old>\d+\.\d+) -> (?!(?P=old)\))\d+\.\d+\)', label = "the GPU accepted a changed lamp colour with the same lamp count" },
+  { re = 'rtgi window: \d+ points solved in', label = "the live window keeps solving after the lamp update" },
+]]
+expect = [
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene \d+ around', count = 1, label = "the player stays still and keeps one geometry scene" },
+  { re = 'time-lapse .*22:00', label = "the clock reached night" },
+]
+forbid = [
+  { re = 'rtgi window: .*(refused|a panic|not started|fixture lights not refreshed|light not put into the kernel)', label = "a window update failed" },
+  { text = "GPU validation error", label = "a GPU validation error" },
+  { text = "Caught rendering error", label = "a rendering error" },
+]
+
+[[scenario]]
+name = "rtgi-window-off-goodsprings"
+source = "[design, #3009 exterior S4] docs/design/rtgi-volume.md \"The exterior window: driver\": with the Bounce light outdoors row off (every preset) and no window aid, nothing of the window exists outdoors: no driver line, no exterior request bound, nothing made, sent, bound or dispatched for the volume"
+note = "needs NVF_SMOKE_DEV_AIDS: the counts line is written by an nvforever built with --features dev-aids."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/rtgi_window*", "engine/nvforever/src/rtgi_window/**", "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume/gpu.rs", "engine/nvforever/src/rt_settings.rs"]
+# The entry's switch said off, as rtgi-off-interior, so that the run is the player's whatever the environment has.
+env = { NVF_PLAY_SCRIPTS = "0", NVF_PLAY_DEBUG_RTGI_ENTRY = "0" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 20
+expect = [
+  { re = 'rtgi: 0 allocations, 0 uploads, 0 binds, 0 dispatches; view bind groups (?P<n>\d+), with RTGI entries 0$', range = [1, 100000000], label = "nothing was done for the volume outdoors, and no view bind group has its entries" },
+]
+forbid = [
+  { text = "rtgi window:", label = "the window's driver exists with its row off" },
+  { text = "rtgi: exterior", label = "an exterior request is bound with the row off" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
+
+[[scenario]]
+name = "rtgi-window-moving"
+source = "[design, #3009 exterior S4] docs/design/rtgi-volume.md \"The exterior window: driver\": with NVF_PLAY_DEBUG_RTGI_WINDOW=1 at Goodsprings, the player put about 1,400 units east at 20 s (the go-to aid, in the same visit): the window recentres (its line), the next revision's cleared texture is bound in the last one's place with the overlap copied, and points are solved into it, with no validation error"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). The move stays within the scene (2,048 units), so no second scene is needed."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = [
+  "engine/nvforever/src/rtgi_window*", "engine/nvforever/src/rtgi_window/**", "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume.wesl", "engine/nvforever/src/rtgi_volume/gpu.rs", "engine/nvforever/src/rtgi_volume/plan.rs",
+  "engine/nvforever/src/rtgi_collect/**", "engine/nvf-rtgi-live/src/**", "engine/nvf-rtgi/src/**",
+]
+# As rtgi-window-goodsprings: no pipeline or composed shader of another run, no scripts; god mode for the go-to.
+env = { NVF_PLAY_SCRIPTS = "0", NVF_PLAY_DEBUG_RTGI_WINDOW = "1", NVF_PIPELINE_CACHE = "0", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "20:-66500:1400:9000" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-67900,1400,8500", "--hour", "12"]
+run_seconds = 45
+order = [[
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene 1 around .*; take [0-9.]+ ms on the main thread, build', label = "the window's scene is taken and built" },
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision 4: a solved texture of \[66, 26, 264\] bound', label = "the first window's texture is bound" },
+  { re = 'test aid: go to \(-66500, 1400, 9000\)', label = "the player is put east" },
+  { re = 'rtgi window: recentred to \[-?\d+, -?\d+, -?\d+\] \(spacing 64\), revision (?P<n>\d+): \d+ of 98304 points kept', range = [5, 1000], label = "the window recentres, a newer revision" },
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision (?P<n>\d+): a solved texture of \[66, 26, 264\] bound', range = [5, 1000], label = "the recentred window's texture is bound in the last one's place" },
+  { re = 'rtgi window: (?P<n>\d+) points solved in', range = [1, 1000000000], label = "points are solved into it after the move" },
+]]
+expect = [
+  { re = 'rtgi window: \d+ points solved in [0-9.]+ s, sweep \d+ % \(pass \d+\), (?P<n>\d+) valid', range = [1000, 1000000000], label = "the kernel says points are valid" },
+]
+forbid = [
+  { re = 'rtgi window: .*(refused|not taken|not started|not asked for|a panic)', label = "the window's scene, points, texture or request refused" },
+  { re = 'rtgi window: .*ended', label = "the window stays for the visit" },
+  { re = 'rtgi: .*; the stock light', label = "the hook or the device refused the driven window" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the window moved" },
+  { text = "GPU validation error", label = "a validation error with the window moved" },
+  { text = "Shader validation error", label = "a shader that reads the moved window does not compile" },
+  { text = "failed and will not be tried again", label = "any pipeline that failed for good with the window moved" },
+]
+
+[[scenario]]
+name = "rtgi-window-far"
+source = "[design, #3009 exterior S4] docs/design/rtgi-volume.md \"The exterior window: driver\": with NVF_PLAY_DEBUG_RTGI_WINDOW=1 at Jacobstown (game (-11064, 98317), about 98,000 units from the world's origin, where the scene's corners in Bevy's world pass the kernel's tables' bound of 1e5): the scene is solved in a frame of its own, taken once and not refused, its window bound and solved"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). Before the scene's own frame every scene here was refused and taken again every 10 s."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = [
+  "engine/nvforever/src/rtgi_window*", "engine/nvforever/src/rtgi_window/**", "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume.wesl", "engine/nvforever/src/rtgi_volume/gpu.rs",
+  "engine/nvforever/src/rtgi_collect/**", "engine/nvf-rtgi-live/src/**", "engine/nvf-rtgi/src/**",
+]
+env = { NVF_PLAY_SCRIPTS = "0", NVF_PLAY_DEBUG_RTGI_WINDOW = "1", NVF_PIPELINE_CACHE = "0" }
+args = ["--play", "--pos=-11064,98317,4420", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 45
+order = [[
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene 1 around \(-11\d\d\d, -?\d+, -98\d\d\d\), .*; take [0-9.]+ ms on the main thread, build', label = "the window's scene at Jacobstown is taken and built" },
+  { re = 'rtgi: exterior [0-9A-F]{8}, revision 4: a solved texture of \[66, 26, 264\] bound', label = "its texture is bound" },
+  { re = 'rtgi window: (?P<n>\d+) points solved in', range = [1, 1000000000], label = "points are solved into it" },
+]]
+expect = [
+  { re = 'rtgi window: [0-9A-F]{8} visit \d+: scene \d+ around', count = 1, label = "one scene: taken once, never again" },
+  { re = 'rtgi window: \d+ points solved in [0-9.]+ s, sweep \d+ % \(pass \d+\), (?P<n>\d+) valid', range = [1000, 1000000000], label = "the kernel says points are valid far out" },
+]
+forbid = [
+  { re = 'rtgi window: .*(refused|not taken|not started|not asked for|a panic)', label = "the far window's scene, points, texture or request refused" },
+  { re = 'rtgi window: .*ended', label = "the far window stays for the visit" },
+  { re = 'rtgi: .*; the stock light', label = "the hook or the device refused the far window" },
+  { text = "Caught rendering error", label = "a rendering (validation) error far out" },
+  { text = "GPU validation error", label = "a validation error far out" },
+]
+
+[[scenario]]
 name = "rtgi-off-interior"
 source = "[design, #3009] docs/design/rtgi-volume.md: without a request nothing of the bounce light volume is made, sent, bound or dispatched in an interior, counted where bevy_pbr makes the mesh view bind groups too"
 note = "needs NVF_SMOKE_DEV_AIDS: the line is written by an nvforever built with --features dev-aids."
@@ -12373,7 +12606,7 @@ expect = [
 
 [[scenario]]
 name = "npc-heavy-trooper-minigun-grip"
-source = "issue #5856 (player report, 0.9.0, Lonesome Road's Long 15: an NCR heavy trooper held its minigun up into its body): the trooper (NVDLC04NukeNCRHeavyTrooper) draws its combat knife when it sees the player and takes up its minigun a tenth of a second later (its combat style is Ranged Only); the aim's up and down forms were loaded once, with the knife drawn, so the knife's (`1hmaimup.kf`, `1hmaimdown.kf`) stayed over the minigun's 2hh clips. With that fixed its hands are still off the gun (right hand 24-29 units from the Weapon node, left hand 13-35 from its grip; the grip checks are marked known failing)"
+source = "issue #5856 (player report, 0.9.0, Lonesome Road's Long 15: an NCR heavy trooper held its minigun up into its body): the trooper (NVDLC04NukeNCRHeavyTrooper) draws its combat knife when it sees the player and takes up its minigun a tenth of a second later (its combat style is Ranged Only); the aim's up and down forms were loaded once, with the knife drawn, so the knife's (`1hmaimup.kf`, `1hmaimdown.kf`) stayed over the minigun's 2hh clips. With that fixed its hands are still off the gun (right hand 24-29 units from the Weapon node, left hand 13-35 from its grip). That was the Weapon node left at the knife's holster when the minigun was swapped in, fixed with #6120 (34ac16790): the hands now hold at 7.3 / 3.3-4.0 units, as Cook-Cook's"
 note = "the trooper is created at the player in Goodsprings (PlaceAtMe; the first created reference, 0xFF000000) at 3 s, its leveled heavy weapon (a minigun, Gatling laser, heavy incinerator or plasma caster: NVDLC04NukedNCRTier5PlusWeapons) taken and a minigun and its ammunition given, and put 400 units in front at 4 s, god mode; it detects the player and fires its minigun from about 5 s. The 'weapon grip' lines (attack_anims::grip_check) measure its hands on the gun as for Cook-Cook's flamer (cook-cook-flamer-hands): about 7.3 units for the right hand, under 4 for the left, when its aim is the minigun's"
 areas = ["combat", "animation"]
 paths = ["engine/nvforever/src/attack_anims.rs", "engine/nvforever/src/weapons.rs"]
@@ -12384,8 +12617,8 @@ expect = [
   { re = 'style weapon: 0xFF000000 \S+ takes up WeapMinigun \S+ in place of WeapKnifeCombat', label = "the trooper takes up its minigun in place of its knife" },
   { re = 'attack anims: FF000000 aims as its 2hh weapon now, not its 1hm one', label = "its aim takes the minigun's clips" },
   { re = 'attack anims: FF000000 plays \S*2hhattackspin2?\.kf', label = "it fires with the 2hh spin clip" },
-  { re = 'weapon grip: FF000000 .*: right hand (?P<n>[\d.]+) units from the Weapon node', range = [0, 10], all = true, label = "its right hand stays on the minigun while it fires", known_failing = "#5856: still 24-34 units off with the aim forms fixed; the same minigun, clip and skeleton hold within range on Cook-Cook placed the same way (PlaceAtMe 1ECookCook), with or without power armour on the trooper: the cause is in this NPC (MarkedMenGhoul race, Model/Animation from NVDLC04MarkedMenTEMPLATE) and not found yet" },
-  { re = 'weapon grip: FF000000 .* left hand (?P<n>[\d.]+) units from its grip', range = [0, 6], all = true, label = "its left hand stays on the minigun's grip while it fires", known_failing = "#5856: still 24-34 units off with the aim forms fixed; the same minigun, clip and skeleton hold within range on Cook-Cook placed the same way (PlaceAtMe 1ECookCook), with or without power armour on the trooper: the cause is in this NPC (MarkedMenGhoul race, Model/Animation from NVDLC04MarkedMenTEMPLATE) and not found yet" },
+  { re = 'weapon grip: FF000000 .*: right hand (?P<n>[\d.]+) units from the Weapon node', range = [0, 10], all = true, label = "its right hand stays on the minigun while it fires" },
+  { re = 'weapon grip: FF000000 .* left hand (?P<n>[\d.]+) units from its grip', range = [0, 6], all = true, label = "its left hand stays on the minigun's grip while it fires" },
 ]
 
 [[scenario]]
@@ -12566,7 +12799,7 @@ expect = [
 [[scenario]]
 name = "group-search"
 source = "owner's list 2: a group searching spreads out, allies alerted when one senses the player (GECK wiki Combat Search; docs/design/combat-ai.md §12.3, §12.5)"
-note = "the player sneaks 3,700 units south of Cook-Cook's camp and fires once at 20 s; Cook-Cook notices the player and alarms the camp, which searches as one party, each its own sector (observed 2026-10-12: four 'has searched its share' lines)"
+note = "the player sneaks 3,700 units south of Cook-Cook's camp and fires once at 20 s; Cook-Cook notices the player and alarms the camp, which searches as one party, each its own sector (observed 2026-10-12: four 'has searched its share' lines). The player stands on a CollisionMarker sphere (REFR 0x00176EA8) at z 5114, and the hillside has no navmesh within 512 units of it (`fnvtool nav near`): since 2026-11-25 (#3031) such a search was given up as unreachable after its looks, and the Fiends never walked one. They now walk to the nearest navmesh point within alert::SEARCH_REACH (#5126)"
 areas = ["alert", "combat-groups"]
 paths = ["crates/fnv-game/src/combat_group.rs", "crates/fnv-ai/src/alert.rs", "engine/nvforever/src/detection.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_GIVE = "0008ED03:50", NVF_PLAY_TEST_CONTROL = "0.1:sneak,14:weapon,17:reload,19:aimnpc,20:fire" }
@@ -12575,8 +12808,8 @@ run_seconds = 85
 expect = [
   { re = 'combat group: \S+ 0x\S+ alarms LvlFiend\S* 0x\S+ about the player \(noticed it\)', min = 2, label = "the camp is alarmed about the player" },
   { re = 'LvlFiend\S+ \S+ Normal → Alert: saw an ally fight the player', min = 2, label = "the alarmed Fiends go Alert" },
-  { re = 'ai \[.*\] 0x000F9CE\S*: searches for the player', min = 2, label = "two or more Fiends search", known_failing = "#5126: since about 2026-11-27 the alarmed Fiends go Alert but do not walk a search; not 36771e3f5 nor be4ad362c, cause not found yet" },
-  { re = 'combat group: \S+ 0x\S+ has searched its share for the player', min = 2, label = "two or more searched their share", known_failing = "#5126: since about 2026-11-27 the alarmed Fiends go Alert but do not walk a search; not 36771e3f5 nor be4ad362c, cause not found yet" },
+  { re = 'ai \[.*\] 0x000F9CE\S*: searches for the player', min = 2, label = "two or more Fiends search" },
+  { re = 'combat group: \S+ 0x\S+ has searched its share for the player', min = 2, label = "two or more searched their share", known_failing = "#5126: the four camp Fiends now walk a search (alert::SEARCH_REACH), but the nearest navmesh to the player's spot is 4,300-4,900 units of walking away and the alert they took from Cook-Cook ('saw an ally fight the player') ends 10 game minutes later, before three of them arrive; one searches its share (1 of 2 wanted)" },
 ]
 
 [[scenario]]
@@ -14146,13 +14379,14 @@ expect = [
 name = "tool-panel"
 source = "[design] the panel toolkit for live in-game tools (bevy_egui, #5831): a panel opens on the player's camera, egui lays it out with the bundled font, and it closes again (engine/nvforever/src/tool_panel.rs)"
 areas = ["ui"]
-paths = ["engine/nvforever/src/tool_panel.rs", "engine/Cargo.toml", "engine/vendor/bevy_render/**", "engine/vendor/bevy_core_pipeline/**", "engine/vendor/bevy_winit/**"]
+paths = ["engine/nvforever/src/tool_panel.rs", "engine/nvf-play/src/tool_kit/**", "engine/nvf-play/Cargo.toml", "engine/Cargo.toml", "engine/vendor/bevy_render/**", "engine/vendor/bevy_core_pipeline/**", "engine/vendor/bevy_winit/**"]
 env = { NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_TOOL_PANEL = "10,13" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
 run_seconds = 16
 expect = [
   "tool panel: open",
   { text = "tool panel: drawn", label = "egui lays the panel out (the bundled font, no egui font)" },
+  { re = 'tool kit: look for HUD colour [0-9]+,[0-9]+,[0-9]+ at [0-9.]+ px per unit', label = "the kit's theme and scale are applied when the panel opens" },
   "tool panel: closed",
   { re = 'tool panel: closed \([1-9][0-9]* egui textures released\)', label = "the font atlas egui painted is freed on close" },
 ]
@@ -14163,7 +14397,7 @@ name = "preset-editor"
 source = "[design] #5831 slice 1: the visual preset editor opens on its own binding over the running game, holds the play controls (Toggle Visual Preset does nothing while it is open), edits the active preset live, saves it to its file and reads it back, reverts to the saved look, and Esc closes it without opening the pause menu (engine/nvforever/src/preset_editor/)"
 note = "The test aid rewrites smoke-dusk.toml at every start, so the save repeats on a rerun; the home's INI may hold an earlier run's pick of Smoke Dusk (the editor's pick logs it as active either way). Duplicate is left to the unit tests: the home keeps its files, so a rerun would find the name taken."
 areas = ["graphics", "ui"]
-paths = ["engine/nvforever/src/preset_editor/", "engine/nvforever/src/tool_panel.rs", "engine/nvforever/src/tone_presets.rs", "engine/nvf-play/src/live_tool.rs"]
+paths = ["engine/nvforever/src/preset_editor/", "engine/nvforever/src/tool_panel.rs", "engine/nvforever/src/tone_presets.rs", "engine/nvf-play/src/live_tool.rs", "engine/nvf-play/src/tool_kit/**", "engine/nvf-play/Cargo.toml"]
 env = { NVFOREVER_HOME = "preset-editor-home", NVF_PLAY_TEST_TONE_PRESET = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "6:8", NVF_PLAY_TEST_SETTINGS = "6.5:page,7:bind:Visual Preset Editor=F8,7.5:bind:Toggle Visual Preset=F11", NVF_PLAY_TEST_KEYS = "10:f8,16:f11,17:esc,18.5:f11", NVF_PLAY_TEST_PRESET_EDITOR = "11:pick=Smoke Dusk,12:set=exposure=0.25,13:save,14:set=post.vignette=0.3,15:revert" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--no-voice", "--no-lodgen", "--no-messages"]
 run_seconds = 21
@@ -23534,6 +23768,23 @@ expect = [
 forbid = [
   { re = 'body weapons: \S+ switches from \S+ to SentryBotMissileLauncher2HL', label = "no launcher inside its blast" },
   { re = "holds fire: .* is within its weapon's blast", label = "no shot held for its own blast" },
+]
+
+[[scenario]]
+name = "body-weapons-sentry-turns"
+source = "#2739, observer check 221: in the original a sentry bot fires one missile, then takes up its gun, and the two take turns (CrSentryBotGLHard: launcher turns of about 4.6 s with one missile each, gatling turns of about 5.7 s). Ours fired a missile every 0.97 s and kept the launcher. A creature that can use several gun arms now gives each a magazine and hands the turn on when it is spent (fnv_combat::body_weapon::next_turn) [hypothesis]"
+note = "body-weapons-sentry-blast's setup with CrSentryBotGLHard (SentryBotMissileLauncher2HL, clip 1, blast 1000; SentryBotGatling2HH, clip 40) brought 1,300 units north of the player at 15 s, outside the launcher's blast as in the observer's runs (1,500 units, held at 1,100-1,330); god mode, the coyotes disabled"
+areas = ["combat", "creatures"]
+paths = ["engine/nvforever/src/body_weapons.rs", "crates/fnv-combat/src/body_weapon.rs", "engine/nvforever/src/npc_combat.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "2:call:VERGSCoyote1REF:Disable,2.1:call:VERGSCoyote2REF:Disable,2.2:call:VERGSCoyote3REF:Disable,2.3:call:VERGSCoyote4REF:Disable,2.4:call:VERGSCoyote5REF:Disable,2.5:call:VERGSCoyote6REF:Disable,3:call:0x00122CCA:PlaceAtMe:CrSentryBotGLHard:1,6:combat:0xFF000000:player,15:moveto:0xFF000000:player:0:1300:0,15.5:combat:0xFF000000:player" }
+args = ["--cell", "Goodsprings", "--pos=-61000,4500,8500", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 45
+expect = [
+  { re = 'body weapons: \S+ switches from SentryBotMissileLauncher2HL to SentryBotGatling2HH, .*\(its turn: the magazine is spent\)', label = "after its missile it takes up its gatling" },
+  { re = 'body weapons: \S+ switches from SentryBotGatling2HH to SentryBotMissileLauncher2HL, .*\(its turn: the magazine is spent\)', label = "and after the gatling's magazine the launcher again" },
+]
+forbid = [
+  { text = "panicked", label = "no panic" },
 ]
 
 [[scenario]]
@@ -33707,6 +33958,21 @@ forbid = ["interface: CjkFontPath cannot be read as a font:"]
 manual = "cjk-original.png and cjk-sharp.png: the settings rail reads 'Aa 字形检查，继续。' with visible CJK and Latin glyphs on the same baseline"
 
 [[scenario]]
+name = "korean-font-fallback"
+source = "[design] docs/spec-notes/fonts.md §§2.3 and 3: Hangul, jamo and adjacent digits/brackets use the shared CJK fallback in Original and Sharp modes."
+note = "After UTF-8 support is merged, set NVF_CJK_SMOKE_HOME to a disposable home whose [Interface] CjkFontPath points to a font covering Hangul and jamo (e.g. Noto Sans CJK KR). Keep screenshots outside the checkout. The language file is authored test text."
+areas = ["settings", "ui"]
+paths = ["crates/fnv-font/", "engine/nvf-play/src/cjk_font.rs", "engine/nvf-play/src/loading_look.rs", "engine/nvf-play/src/pause.rs", "tools/smoke/fixtures/korean-lang/"]
+requires = ["NVF_CJK_SMOKE_HOME"]
+env = { NVFOREVER_HOME = "{env:NVF_CJK_SMOKE_HOME}", NVF_CODE_PAGE = "65001", NVF_LANG_DIR = "{repo}/tools/smoke/fixtures/korean-lang", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:20", NVF_PLAY_TEST_SETTINGS = "10.5:menu-font=Sharp,11:menu-font=Original,12:language=한국어,15:menu-font=Sharp", NVF_PLAY_TEST_SHOTS = "14:korean-original.png,17:korean-sharp.png" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 20
+expect = [{ text = "interface: CJK fallback font ", count = 1, label = "the configured Korean font is reused across menu modes" }]
+order = [["setup: game text read as UTF-8 (65001)", "settings: menu-font Original", "language: ko", "settings: menu-font Sharp"]]
+forbid = ["interface: CjkFontPath cannot be read as a font:"]
+manual = "korean-original.png and korean-sharp.png: 'Aa 한글1 (퀘스트2) ㄱ가' is visible with digits and brackets separated from Hangul and no missing-glyph placeholders"
+
+[[scenario]]
 name = "language-choice"
 source = "#1443: the settings page's Language row lists the languages found in the lang folders (NVF_LANG_DIR here, a made-up one), takes one at once and draws the page again; a broken language file is skipped with a warning"
 areas = ["settings"]
@@ -40458,6 +40724,37 @@ forbid = [
 note = "The analytic room (#2981 reflections, stage 2 version 1) in Doc Mitchell's house, a small interior with 25 placed lights (#1619): with the generated sets of authored-reflections-sky in the mount and both rows on, the interior content is a lit box around the camera, its box from the room marker the camera is in, else six physics rays (play mode), else the default box, lit by the cell's ambient, directional light and the placed lamps whose sphere reaches it (the nearest 16 within 4096 units). The first lit room fill is logged even when there was a room fill before the lamps loaded. Its line names the box's source and size, the lamp count, the level-0 texel toward the nearest lamp (its lobe: well above the wall colours) and the fill time on the worker with the main thread's gather and apply times (the main session reads them for the cost; the fill runs on the async compute pool since #3238, the main thread's part should stay well under a millisecond). Which source the house gives is not known in advance (whether it has room markers: the rooms: line tells), so any is accepted. Log lines only: nothing in the scene is authored, so no picture changes; pictures of a real pack with NVF_PBR_VIEW=reflection are the main session's."
 
 [[scenario]]
+name = "scene-reflections-capture"
+source = "[design, #6035] docs/spec-notes/pbr-materials.md \"The captured scene\": with Reflections on authored materials on Scene, the world camera's reflection cube is captured from the scene (one face a frame), filtered by Bevy's runtime filter and bound in place of the synthetic cube; generated sets only (the reflection field's fixture written into a fresh folder of the run and mounted over every loose layer, as authored-reflections-sky), no game-derived file"
+areas = ["renderer", "textures", "sky"]
+paths = ["engine/nvforever/src/scene_cube.rs", "engine/nvforever/src/scene_cube_blend.wesl", "engine/nvforever/src/reflection_sky.rs", "engine/nvf-assets/src/reflection_cube.rs", "engine/nvforever/src/world.rs", "engine/vendor/bevy_pbr/src/light_probe/", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs"]
+env = { NVF_PLAY_TEST_PBR_MOUNT_PACK = "1", NVFOREVER_HOME = "pbr-reflect-home", NVF_PLAY_TEST_GOD = "1" }
+# Authored materials on and the reflections row on Scene, pinned (a given switch wins over a saved row in a timed run).
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--size", "1280x720", "--graphics-only", "authored-materials,authored-reflections-scene"]
+run_seconds = 20
+timeout = 180
+expect = [
+  { re = 'pbr mount pack: \d+ generated files written under ', count = 1, label = "the generated sets are in the run's own fresh folder, mounted with the game's" },
+  { text = "authored reflections: on (", count = 1, label = "Scene is the reflections row on" },
+  { text = "scene cube: switched on by the Scene choice of Reflections on authored materials (", count = 1, label = "the row's Scene read at the start adds the capture" },
+  { re = 'reflection cube: attached to \S+ \(generation \d+', count = 1, label = "the synthetic cube first, as before" },
+  { text = "scene cube: on (", count = 1, label = "the capture camera and textures made once the synthetic cube is attached" },
+  { re = 'scene cube: bound on the world camera \S+ \(refresh [1-9]\d*\), in place of the synthetic cube', count = 1, label = "the first filtered capture replaces the synthetic cube's content" },
+  { re = 'scene cube summary: [1-9]\d* refreshes finished \([1-9]\d* first, ', count = 1, label = "the exit summary counts the captures" },
+]
+order = [["reflection cube: attached to", "scene cube: on (", "scene cube: bound on the world camera", "scene cube summary:"]]
+forbid = [
+  { re = 'pbr mount pack: FAIL' },
+  { text = "scene cube: falls back to the synthetic cube", label = "no fall-back in a plain Goodsprings start" },
+  { text = "scene cube: still", label = "neither the wait for the synthetic cube nor the filter's ran long" },
+  { text = "a filter pipeline failed" },
+  { text = "the blend pipeline failed", label = "the fade's compute pass compiled (scene_cube_blend.wesl)" },
+  { text = "another 3D camera active (Scene cube camera)", label = "streaming does not count the capture camera (world.rs)" },
+  { re = '(?i)failed to process shader|failed to create shader module|wgpu error|validation error' },
+]
+note = "The captured scene (#6035): with the generated sets of authored-reflections-sky in the mount, Authored materials on and Reflections on authored materials on Scene (one row of three choices since the maintainer's decision, graphics-enhanced.md §8.9), pinned, the synthetic cube is attached first; then one camera draws the six faces of a 128x128 cube, one a frame, Bevy's GeneratedEnvironmentMapLight filters it, and its specular cube is bound on the world camera. A second capture follows 2 s later (settle); the per-capture lines are at debug level (RUST_LOG=info,nvforever::scene_cube=debug). Log lines only: nothing in the scene is authored, so no picture changes; pictures of a real pack with NVF_PBR_VIEW=reflection are the main session's (that debug view draws the capture camera's authored surfaces orange, its no-cube colour)."
+
+[[scenario]]
 name = "glass-mccarran-observation"
 source = "docs/spec-notes/nif.md §6 \"Window glass and environment maps\" (issue #2462, owner's playtest 2026-11-14: the interrogation room's window at Camp McCarran has no visible glass): CampMCTermInt02, the window 000FB2F4 (vwindow01.nif, Window_Environment_Mapping, ShinyBright_e.dds) seen from the observation side, south of it, looking north into the interrogation room; one frame in target/smoke (glass_mccarran_south.png)"
 areas = ["rendering"]
@@ -42995,15 +43292,15 @@ forbid = ["Caught rendering error"]
 
 [[scenario]]
 name = "rt-bounce-light-row"
-source = "[design, #3009] engine/nvforever/src/rt_settings.rs, docs/design/rtgi-entry.md: the Ray-traced bounce light row from the command line (--graphics-only rt-bounce-light), no developer aid: in the Prospector Saloon the run's choice says the bounce light on, the entry and its live updates are on with the Pip-Boy light's full lane from the row, the device admits the entry, and the visit is admitted and bound before the loading screen lifts; no look, no RT effects"
+source = "[design, #3009] engine/nvforever/src/rt_settings.rs, docs/design/rtgi-entry.md: the Ray-traced bounce light row from the command line with the Bounce light outdoors row named too, as it is opt-in (--graphics-only rt-bounce-light,rt-bounce-light-outdoors; owner decision 2026-12-11 on #4992), no developer aid: in the Prospector Saloon the run's choice says the bounce light on, the entry and its live updates are on with the Pip-Boy light's full lane from the row, the window on from its outdoors row, the device admits the entry, and the visit is admitted and bound before the loading screen lifts; no look, no RT effects"
 note = "needs a GPU with ray queries. No developer aid: it runs on a build with or without --features dev-aids. The line's times are said, not judged."
 areas = ["renderer", "graphics"]
 paths = [
   "engine/nvforever/src/rt_settings.rs", "engine/nvforever/src/graphics.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/rtgi_volume/entry.rs", "engine/nvforever/src/rtgi_volume/entry/**",
-  "crates/nvf-settings-layout/src/lib.rs",
+  "engine/nvforever/src/rtgi_window.rs", "engine/nvforever/src/rtgi_window/**", "crates/nvf-settings-layout/src/lib.rs",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
-args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "rt-bounce-light"]
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "rt-bounce-light,rt-bounce-light-outdoors"]
 run_seconds = 16
 order = [[
   "rtgi entry: on, each interior lit under its loading screen",
@@ -43014,7 +43311,9 @@ order = [[
 expect = [
   { text = "ray-traced lighting: bounce light on, look Faithful, lamp shadows off", count = 1, label = "the run's choice from the command line (rt-bounce-light-row)" },
   { re = 'graphics: .*ray-traced bounce light', label = "the graphics line names it (rt-bounce-light-row)" },
+  { re = 'graphics: .*ray-traced bounce light outdoors', label = "the graphics line names the outdoors row, named on the command line (rt-bounce-light-row)" },
   { text = "rtgi live: the Ray-traced bounce light row: the full transient lane on", count = 1, label = "the Pip-Boy light's full lane from the row (rt-bounce-light-row)" },
+  { text = "rtgi window: on (the Bounce light outdoors row)", count = 1, label = "the exterior window from its row (rt-bounce-light-row)" },
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: (admitted|refused)', count = 1, label = "one line for the visit (rt-bounce-light-row)" },
 ]
 forbid = [
@@ -43029,7 +43328,7 @@ forbid = [
 
 [[scenario]]
 name = "rt-bounce-look-pronounced"
-source = "[design, #3009] engine/nvforever/src/rt_settings.rs `LOOKS`, docs/design/rt-shadows.md \"The settings rows\": the Pronounced look from the command line (--graphics-only rt-bounce-light,rt-bounce-look-pronounced), no developer aid and the lamp shadows row off: in the Prospector Saloon the contact rays and the fit take the tested launcher's values (strength 0.630, spread 23 degrees, range 47 units, 5 rays at half resolution; share 0.950, least 0.800, pull 0.150), the Pip-Boy bounce x 1.4, the RT effects' hard arm runs with its mode off (no lamp shadows, no visibility pass line, no F6 change) and the visit's contact rays are counted"
+source = "[design, #3009] engine/nvforever/src/rt_settings.rs `LOOKS`, docs/design/rt-shadows.md \"The settings rows\": the Pronounced look from the command line (--graphics-only ambient-occlusion,rt-bounce-light,rt-bounce-look-pronounced), no developer aid and the lamp shadows row off (the Bounce light outdoors row not named, so off: it is opt-in, owner decision 2026-12-11 on #4992, and no exterior window is made): in the Prospector Saloon the contact rays and the fit take the tested launcher's values (strength 0.630, spread 23 degrees, range 47 units, 5 rays at half resolution; share 0.950, least 0.800, pull 0.150), the Pip-Boy bounce x 1.4, the RT effects' hard arm runs with its mode off (no lamp shadows, no visibility pass line, no F6 change) and the visit's contact rays are counted"
 note = "needs a GPU with ray queries. No developer aid: it runs on a build with or without --features dev-aids. The contact line is the one the play test's Pronounced launcher logged on 2026-11-28."
 areas = ["renderer", "graphics"]
 paths = [
@@ -43037,7 +43336,7 @@ paths = [
   "engine/nvf-assets/src/nif_material.rs",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
-args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "rt-bounce-light,rt-bounce-look-pronounced"]
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "ambient-occlusion,rt-bounce-light,rt-bounce-look-pronounced"]
 run_seconds = 20
 order = [[
   "rtgi: short overhead contact rays on the pronounced bounce: strength 0.630, spread 23.0 degrees, range 47 units, 5 rays, half-resolution effects scene",
@@ -43046,7 +43345,8 @@ order = [[
   { re = 'rtgi contact: [0-9A-F]{8} visit 0: effects scene, (?P<n>\d+) contact rays a frame over 120 active frames', range = [1, 1000000000], label = "the visit's contact rays counted (rt-bounce-look-pronounced)" },
 ]]
 expect = [
-  { text = "ray-traced lighting: bounce light on, look Pronounced, lamp shadows off", count = 1, label = "the run's choice from the command line (rt-bounce-look-pronounced)" },
+  { text = "ray-traced lighting: bounce light on (indoors only), look Pronounced, lamp shadows off", count = 1, label = "the run's choice from the command line, the outdoors row off as it is opt-in (rt-bounce-look-pronounced)" },
+  { text = "rtgi: indoor bounce contact AO mode darker", count = 1, label = "the default indoor bounce occlusion mode (rt-bounce-look-pronounced)" },
   { re = 'graphics: .*pronounced bounce light look', label = "the graphics line names the look (rt-bounce-look-pronounced)" },
   { text = "rt shadows: on for the bounce light look's contact rays alone", count = 1, label = "the hard arm with its mode off (rt-bounce-look-pronounced)" },
   { text = "rtgi live: the bounce light look: the Pip-Boy light's bounce x 1.4", count = 1, label = "the look's Pip-Boy gain (rt-bounce-look-pronounced)" },
@@ -43057,6 +43357,7 @@ forbid = [
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: refused', label = "the saloon falls back to the stock light (rt-bounce-look-pronounced)" },
   { text = "rt shadows: the visibility pass runs:", label = "the lamp shadows' pass line with the row off (rt-bounce-look-pronounced)" },
   { text = "rt shadows: F6", label = "a mode change nobody asked for (rt-bounce-look-pronounced)" },
+  { text = "rtgi window: on", label = "the exterior window made with only the bounce light row on: the outdoors row is opt-in (rt-bounce-look-pronounced)" },
   { text = "keeping direct shadows without contact", label = "the contact rays dropped (rt-bounce-look-pronounced)" },
   { text = "rt shadows: off for the world view: the device", label = "the device refused (rt-bounce-look-pronounced)" },
   { text = "failed and will not be tried again", label = "a pipeline that failed for good (rt-bounce-look-pronounced)" },
@@ -43066,15 +43367,15 @@ forbid = [
 
 [[scenario]]
 name = "rt-bounce-look-physical"
-source = "[design, #3009] engine/nvforever/src/rt_settings.rs `LOOKS` (the physical column), docs/design/rtgi-volume.md \"Under Physical lighting\": the Pronounced look under Physical lighting from the command line (--graphics-only physical-pbr,no-authored-reflections,rt-bounce-light,rt-bounce-look-pronounced), no developer aid: in the Prospector Saloon the room is solved in the physical source mode and admitted under the start's screen, the run says the bounce's gain once (4.00, the look's, floor 0.10), and none of the display look acts (no contact rays, no RT effects started for them, no display fit, no Pip-Boy gain of its own)"
+source = "[design, #3009] engine/nvforever/src/rt_settings.rs `LOOKS` (the physical column), docs/design/rtgi-volume.md \"Under Physical lighting\": the Pronounced look under Physical lighting from the command line (--graphics-only physical-pbr,no-authored-reflections,rt-bounce-light,rt-bounce-light-outdoors,rt-bounce-look-pronounced; the opt-in outdoors row named so that its window is shown not made), no developer aid: in the Prospector Saloon the room is solved in the physical source mode and admitted under the start's screen, the run says the bounce's gain once (4.00, the look's, floor 0.10), and none of the display look acts (no contact rays, no RT effects started for them, no display fit, no Pip-Boy gain of its own)"
 note = "needs a GPU with ray queries. No developer aid: it runs on a build with or without --features dev-aids. Whether the stronger bounce looks right is checked in pictures by hand."
 areas = ["renderer", "graphics"]
 paths = [
   "engine/nvforever/src/rt_settings.rs", "engine/nvforever/src/rt_shadows.rs", "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume.wesl", "engine/nvforever/src/rtgi_volume/hook.rs",
-  "engine/nvforever/src/rtgi_volume/entry.rs", "engine/nvforever/src/rtgi_volume/entry/live.rs", "engine/nvforever/src/lights.rs",
+  "engine/nvforever/src/rtgi_volume/entry.rs", "engine/nvforever/src/rtgi_volume/entry/live.rs", "engine/nvforever/src/lights.rs", "engine/nvforever/src/rtgi_window.rs",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
-args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "physical-pbr,no-authored-reflections,rt-bounce-light,rt-bounce-look-pronounced"]
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "physical-pbr,no-authored-reflections,rt-bounce-light,rt-bounce-light-outdoors,rt-bounce-look-pronounced"]
 run_seconds = 20
 order = [[
   "lights: physical RTGI volume hook installed",
@@ -43085,11 +43386,13 @@ expect = [
   { text = "physical PBR: on", count = 1, label = "the run's switch is on (rt-bounce-look-physical)" },
   { text = "ray-traced lighting: bounce light on, look Pronounced, lamp shadows off", count = 1, label = "the run's choice from the command line (rt-bounce-look-physical)" },
   { text = "rtgi: under Physical lighting the bounce's gain is 4.00 (look Pronounced), floor 0.10", count = 1, label = "the look's physical gain, said once (rt-bounce-look-physical)" },
+  { text = "rtgi window: not under Physical lighting yet", count = 1, label = "the outdoors row named on, the window not made (rt-bounce-look-physical)" },
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: solved in physical mode', count = 1, label = "one physical-mode line for the visit (rt-bounce-look-physical)" },
 ]
 forbid = [
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: refused', label = "the saloon falls back to the stock light (rt-bounce-look-physical)" },
   { text = "rtgi: the hook is not in the lighting", label = "the physical hook not in the light loop (rt-bounce-look-physical)" },
+  { text = "rtgi window: on", label = "the exterior window made under Physical lighting, where it changes nothing (rt-bounce-look-physical)" },
   { text = "the physical RTGI volume hook's anchors not found", label = "the physical hook refused (rt-bounce-look-physical)" },
   { text = "rtgi: short overhead contact rays", label = "the display look's contact rays under Physical lighting (rt-bounce-look-physical)" },
   { text = "rt shadows: on", label = "the RT effects started for the look alone (rt-bounce-look-physical)" },
@@ -43103,16 +43406,16 @@ forbid = [
 
 [[scenario]]
 name = "rt-bounce-physical-default"
-source = "[design, #3009] docs/design/rtgi-volume.md \"Under Physical lighting\", engine/nvforever/src/rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS` (no reflection gate goes into the physical loop since #5367): Physical lighting and the bounce light from the command line with every other row as it comes (--graphics-only physical-pbr,rt-bounce-light: Reflections on authored materials stays on, but the smoke data has no authored set that reads a cube, so since the image-based light was parted from the cube on main no reflection gate is made), no developer aid: the physical RTGI hook is installed in its form without the gate, and in the Prospector Saloon the room is solved in the physical source mode and admitted under the start's screen"
+source = "[design, #3009] docs/design/rtgi-volume.md \"Under Physical lighting\", engine/nvforever/src/rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS` (no reflection gate goes into the physical loop since #5367): Physical lighting and the bounce light from the command line with every other row as it comes (--graphics-only physical-pbr,rt-bounce-light,rt-bounce-light-outdoors, the opt-in outdoors row named so that its window is shown not made: Reflections on authored materials stays on, but the smoke data has no authored set that reads a cube, so since the image-based light was parted from the cube on main no reflection gate is made), no developer aid: the physical RTGI hook is installed in its form without the gate, and in the Prospector Saloon the room is solved in the physical source mode and admitted under the start's screen"
 note = "needs a GPU with ray queries. No developer aid: it runs on a build with or without --features dev-aids. Whether a mount with authored sets gets the bounce on its authored materials (the sky's diffuse cube with the volume's bounce, as on every surface; the reflection pairing edits only their specular) is checked in pictures by hand; the smoke data may have none."
 areas = ["renderer", "graphics"]
 paths = [
   "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume.wesl", "engine/nvforever/src/rtgi_volume/hook.rs", "engine/nvforever/src/lights.rs",
   "engine/nvforever/src/lights/display_shader.rs", "engine/nvforever/src/lights/reflection_gate.rs", "engine/nvforever/src/physical_ibl.rs", "engine/nvf-assets/src/nif_material.wesl",
-  "engine/nvf-assets/src/reflection_cube.rs", "engine/nvforever/src/rt_settings.rs",
+  "engine/nvf-assets/src/reflection_cube.rs", "engine/nvforever/src/rt_settings.rs", "engine/nvforever/src/rtgi_window.rs",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
-args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "physical-pbr,rt-bounce-light"]
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--no-voice", "--no-messages", "--graphics-only", "physical-pbr,rt-bounce-light,rt-bounce-light-outdoors"]
 run_seconds = 20
 order = [[
   "lights: physical PBR linear lighting installed",
@@ -43125,11 +43428,13 @@ expect = [
   { text = "authored reflections: on, but no authored set in the mount reads a cube", count = 1, label = "authored reflections left on, nothing in the mount to gate (rt-bounce-physical-default)" },
   { text = "ray-traced lighting: bounce light on, look Faithful, lamp shadows off", count = 1, label = "the run's choice from the command line (rt-bounce-physical-default)" },
   { text = "rtgi: under Physical lighting the bounce's gain is 1.00 (look Faithful), floor 0.10", count = 1, label = "the look's physical gain, said once (rt-bounce-physical-default)" },
+  { text = "rtgi window: not under Physical lighting yet", count = 1, label = "the outdoors row named on, the window not made (rt-bounce-physical-default)" },
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: solved in physical mode', count = 1, label = "one physical-mode line for the visit (rt-bounce-physical-default)" },
 ]
 forbid = [
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: refused', label = "the saloon falls back to the stock light (rt-bounce-physical-default)" },
   { text = "rtgi: the hook is not in the lighting", label = "the physical hook not in the light loop (rt-bounce-physical-default)" },
+  { text = "rtgi window: on", label = "the exterior window made under Physical lighting, where it changes nothing (rt-bounce-physical-default)" },
   { text = "lights: reflection gate installed", label = "a gate made with nothing to gate (rt-bounce-physical-default)" },
   { text = "the physical RTGI volume hook's anchors not found", label = "the physical hook refused (rt-bounce-physical-default)" },
   { text = "the reflection gate's anchors not found", label = "the gate refused after the hook (rt-bounce-physical-default)" },
@@ -43138,6 +43443,39 @@ forbid = [
   { text = "failed and will not be tried again", label = "a pipeline that failed for good, the gated hook not compiling (rt-bounce-physical-default)" },
   { text = "Caught rendering error", label = "a rendering (validation) error (rt-bounce-physical-default)" },
   { text = "GPU validation error", label = "a validation error (rt-bounce-physical-default)" },
+]
+
+[[scenario]]
+name = "rtgi-window-translucent-freeside"
+source = "[design, #3009] docs/design/rtgi-volume.md: the Freeside North gate at 22:00 follows the ordinary game clock into its authored nighttime animation. The exterior window admits full-size translucent source samples for the gate and completes a sweep."
+areas = ["renderer", "graphics"]
+paths = [
+  "engine/nvforever/src/rtgi_window*", "engine/nvforever/src/rtgi_window/**", "engine/nvforever/src/rtgi_collect*",
+  "engine/nvforever/src/rtgi_collect/**", "engine/nvf-rtgi-live/src/**", "engine/nvf-rtgi/src/**",
+]
+# Let scripts read the game clock. Fixed sky and accelerated time can leave GameHour at noon.
+env = { RUST_LOG = "info,nvforever::rtgi_collect::assemble::translucent=debug" }
+args = ["--play", "--world", "FreesideNorthWorld", "--pos=6750,9300,1700", "--heading", "164", "--pitch", "10", "--hour", "22", "--weather", "NVWastelandClearNight", "--no-voice", "--no-messages", "--graphics-only", "rt-bounce-light,rt-bounce-light-outdoors"]
+run_seconds = 45
+order = [
+  [
+    { re = 'rtgi window: 0012D94D visit \d+: scene \d+ around', label = "the Freeside North window scene is built" },
+    { re = 'rtgi: exterior 0012D94D, revision \d+: a solved texture of \[66, 26, 264\] bound', label = "the exterior window texture is bound" },
+  ],
+  [
+    { re = 'playgroup: 0x0017480C plays Left \(loop, [0-9.]+ s\), flag 0', label = "the gate script selected its nighttime clip" },
+    { re = 'rtgi translucent: placed source 0017480C, [1-9]\d* samples, area (?P<n>\d+\.\d+), flux', range = [1000, 1000000000], label = "the gate contributed full-size source samples after the nighttime clip" },
+    { re = 'never 0, stale 0, fresh 98304 of 98304; .*0012D94D visit \d+, revision \d+', label = "the window completes a full sweep after source admission" },
+  ],
+]
+expect = [
+  { re = 'rtgi translucent: (?P<n>[1-9]\d*) samples from [1-9]\d* placed sources, \d+ shapes omitted', range = [1, 1000000], label = "the live scene admitted translucent source samples" },
+]
+forbid = [
+  { re = 'rtgi window: .*(refused|a panic|not started)', label = "the exterior window failed" },
+  { text = "GPU validation error", label = "a GPU validation error" },
+  { text = "Shader validation error", label = "a shader validation error" },
+  { text = "Caught rendering error", label = "a rendering error" },
 ]
 
 [[scenario]]
@@ -44761,9 +45099,11 @@ expect = [
   { re = 'knockout: [0-9A-F]{8} fell (?P<n>\d+) units while it lay: it gets up at z', range = [48, 2000], label = "his body went down the cliff, and he gets up at the ground under it" },
   { re = 'knockout: Easy Pete \S+ gets up \(pushed knockout over\)', label = "he gets up after his time down" },
   { re = 'knockout: [0-9A-F]{8} is up: it may move again', label = "his get-up clip ends" },
+  { text = "knockout: 00104C80 takes up its package afresh where it gets up", label = "on the ground below he takes up his package afresh (#7421)" },
 ]
 forbid = [
   { text = "panicked", label = "no panic" },
+  { re = 'actor 00104C80 stuck at .*: moved on along its path', label = "he is not moved back along the walk he was on before he fell (#7421)" },
 ]
 
 [[scenario]]
