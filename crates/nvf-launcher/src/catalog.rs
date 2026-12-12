@@ -43,8 +43,8 @@ pub(crate) fn rule_holds(rule: &menu::Rule, kind: Option<&menu::Kind>, value: &s
         }
         // A switch's choices are "On" and "Off", as the game's page reads them (nvf_play
         // settings.rs `disabled_status`): a switch by its kind, a built-in row whose choices are
-        // all On/Off (the INI keeps it as `1` or `0`; #5135: Terrain parallax while anti-tiling
-        // is off), or built in by its value as the game reads a switch
+        // all On/Off (the INI keeps it as `1` or `0`; first for #5135's Terrain
+        // parallax rule, lifted in #7343), or built in by its value as the game reads a switch
         // (`nvf_settings_layout::parse_switch`: `1`, `true`, `on`, ...; #3009, the ray-traced rows
         // that need Physical lighting off).
         let switch = match kind {

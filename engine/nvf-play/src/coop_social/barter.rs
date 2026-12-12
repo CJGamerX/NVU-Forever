@@ -25,8 +25,7 @@ use super::trade::{AskState, Trade, PRICE_MAX};
 use super::wire::Msg;
 use crate::menu::barter::Prices;
 use crate::menu::model::{self, Command, Listing, MenuModel, Mode, Quantity, Row, Side};
-use fnv_sim::forms::FormStore;
-use fnv_sim::FormId;
+use fnv_sim::{FormId, World};
 use std::collections::BTreeMap;
 
 /// How long a line of what happened stays under the lists (real seconds).
@@ -52,13 +51,14 @@ pub fn open(name: &str, puppet: u32) -> MenuModel {
 }
 
 /// A row for `count` of `item`, as the barter menu lists a stack.
-pub fn row_of(forms: &FormStore, item: u32, count: u16) -> Row {
+pub fn row_of(world: &World<'_>, item: u32, count: u16) -> Row {
+    let forms = world.forms;
     let id = FormId(item);
     let it = forms.item(id);
     Row {
         item: id,
         at: None,
-        name: model::display_name(forms, id),
+        name: model::display_name(world, id),
         count: count as i32,
         weight: it.as_ref().and_then(|i| i.weight),
         value: it.as_ref().and_then(|i| i.worth()),
@@ -85,7 +85,8 @@ pub fn row_of(forms: &FormStore, item: u32, count: u16) -> Row {
 /// under them. `mine` is this player's stock (caps last, as [`super::my_stock`] gives it),
 /// `event` a line of what happened with when it was said. Changes `m` only where it
 /// differs, so the menu is drawn again only then.
-pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[(u32, u16)], forms: &FormStore, event: Option<&(String, f32)>, now: f32) -> bool {
+pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[(u32, u16)], world: &World<'_>, event: Option<&(String, f32)>, now: f32) -> bool {
+    let forms = world.forms;
     let caps = model::CAPS.0;
     let own: Vec<(u32, u16)> = mine.iter().copied().filter(|(f, _)| *f != caps).collect();
     let my_caps: u32 = mine.iter().filter(|(f, _)| *f == caps).map(|(_, n)| *n as u32).sum();
@@ -98,7 +99,7 @@ pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[(u32, u16)], fo
         let i = side as usize;
         let mut rows: Vec<Row> = Vec::new();
         for &(item, n) in stock.iter() {
-            let mut r = row_of(forms, item, n);
+            let mut r = row_of(world, item, n);
             match side {
                 Side::Container => {
                     if let Some(a) = book.asks.iter().find(|a| a.item == item) {
@@ -359,8 +360,11 @@ mod tests {
     const STIM: u32 = 0x0001_5169;
     const ROUND: u32 = 0x0000_4241;
 
-    fn forms() -> FormStore {
-        FormStore::default()
+    /// A world over no records (the stores are leaked: a test's world lives as long).
+    fn forms() -> World<'static> {
+        let forms: &'static fnv_sim::forms::FormStore = Box::leak(Box::default());
+        let placed: &'static fnv_sim::RefTable = Box::leak(Box::default());
+        World::new(forms, placed, fnv_sim::SimConfig::default())
     }
 
     /// The buyer's and the owner's books and screens: the owner has 5 stimpaks and 20

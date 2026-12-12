@@ -803,9 +803,35 @@ fn open_process(pid: u32) -> Result<usize, bool> {
 
 #[cfg(not(windows))]
 fn open_process(pid: u32) -> Result<usize, bool> {
-    // Nothing can be waited on here, but a process that is not there is known to have ended
-    // (Linux lists processes under /proc); any other system knows nothing of it.
-    Err(cfg!(target_os = "linux") && !Path::new("/proc").join(pid.to_string()).exists())
+    // Nothing can be waited on here, but a process that is not there is known to have ended;
+    // any other system knows nothing of it.
+    Err(process_gone(pid))
+}
+
+/// Whether process `pid` is known not to exist. Linux lists processes under /proc.
+#[cfg(target_os = "linux")]
+fn process_gone(pid: u32) -> bool {
+    !Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Whether process `pid` is known not to exist: `kill(pid, 0)` delivers no signal and fails
+/// with `ESRCH` when there is no such process [documented: POSIX kill(2), macOS kill(2)];
+/// `EPERM` (another user's process) means it exists. A number above `pid_t`'s range names
+/// no process; 0 is never sent (it names this process group) (#7433).
+#[cfg(target_os = "macos")]
+fn process_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return true };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists; nothing is delivered.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn process_gone(_pid: u32) -> bool {
+    false
 }
 
 /// Whether the process behind `handle` has ended.
@@ -859,8 +885,8 @@ pub fn before_gpu(file: &Path) {
     let note = match old_pid(file) {
         None => (true, "the old run had already ended; this run's GPU device opens".to_string()),
         Some(pid) => match open_process(pid) {
-            // No such process: it ended before this run got here (Windows only; elsewhere
-            // nothing can be waited on).
+            // No such process: it ended before this run got here (Windows only flags it;
+            // elsewhere nothing can be waited on).
             Err(true) => {
                 if cfg!(windows) {
                     OLD_RUN_ENDED.store(true, Ordering::Relaxed);
@@ -1181,6 +1207,13 @@ mod tests {
         assert_eq!(old_run_ended(), cfg!(windows));
         assert!(OldRun::open(&f).is_none());
         OLD_RUN_ENDED.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_running_process_is_not_taken_for_ended() {
+        assert_eq!(open_process(std::process::id()), Err(false));
+        assert_eq!(open_process(u32::MAX - 1), Err(cfg!(any(target_os = "linux", target_os = "macos"))));
     }
 
     #[test]

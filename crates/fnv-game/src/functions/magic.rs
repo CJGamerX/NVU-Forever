@@ -24,7 +24,9 @@ fn magic_item(g: &Game, a: &Args) -> Result<fnv_sim::FormId, String> {
 /// bases the spell is also saved in `FormChanges::base_spells` so newly spawned
 /// references inherit it across saves [documented: `schemas/script/notes.json`
 /// `AddSpell`, "On non-unique actors the effect lands on the base object, so references
-/// spawned later from it also carry the effect."]; already-existing sibling references
+/// spawned later from it also carry the effect."], which is the reference's own base and
+/// not the record its "Actor Effect List" template flag names (`Game::own_spells_base`);
+/// already-existing sibling references
 /// also receive it via `sync_base_spells` from `sync_actor_effects` [hypothesis], and
 /// unique non-player actors are included alongside non-unique actors while the player
 /// remains per-reference [design]. Adding a spell the actor already has does nothing
@@ -33,8 +35,8 @@ pub fn add_spell(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let s = magic_item(g, a)?;
     if g.data.sig(g.unclone(s)) == Some(*b"SPEL") {
-        if let Some(src) = g.resolve_spells_source(r) {
-            g.record_base_spell(src, s);
+        if let Some(own) = g.own_spells_base(r) {
+            g.record_base_spell(own, s);
         }
     }
     if super::base_of(g, r).is_none() {

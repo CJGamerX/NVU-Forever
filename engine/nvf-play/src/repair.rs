@@ -343,7 +343,8 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
                     ("DT", at(condition), at(to))
                 }),
             });
-            let name = crate::menu::model::display_name(forms, item);
+            // The world is the game's here (`with_world`): names a script set show (#7305).
+            let name = crate::menu::model::display_name(&rt.game.world, item);
             let label = if count > 1 { format!("{name} ({count})") } else { name.clone() };
             let ysi = ysi_on.then(|| rt.game.ysi_item_display(item)).flatten();
             rows.push(RowView { item, extra, count, name, label, condition, quote, ready, icon: it.icon.clone(), stat, ysi });
@@ -547,7 +548,6 @@ fn keys(
         next.set(after_close(&rt.game));
         return;
     }
-    let forms = sim.forms;
     let vendor = open.vendor;
     let one = keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) || matches!(clicked, Some(RepairButton::Row(_))) || act("repair") || tile_asked(RepairServicesInput::Repair) || touch_one;
     let all = keys.just_pressed(KeyCode::KeyA) || clicked == Some(RepairButton::All) || act("all") || tile_asked(RepairServicesInput::All) || normal_all;
@@ -569,7 +569,7 @@ fn keys(
     if one || all {open.confirming = false;}
     if one {
         let Some(r) = v.rows.get(open.selected.min(n.saturating_sub(1))) else { return };
-        let name = crate::menu::model::display_name(forms, r.item);
+        let name = crate::menu::model::display_name(&sim.world, r.item);
         match crate::script::with_world(rt, &mut sim, |rt| repair_one(rt, vendor, r)) {
             Ok((to, cost)) => {
                 info!("repair menu: repaired {name} {:.0}% -> {:.0}% for {cost} caps", r.condition * 100.0, to * 100.0);

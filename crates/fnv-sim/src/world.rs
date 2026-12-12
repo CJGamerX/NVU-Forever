@@ -524,6 +524,12 @@ impl ZoneSession {
     }
 }
 
+/// The next [`World::settings_generation`]: run-wide, so no two changes share one.
+fn next_settings_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WorldSession {
     setting_changes: BTreeMap<String, crate::settings::Setting>,
@@ -717,12 +723,19 @@ pub struct World<'a> {
     /// Editor ID; they replace the record's value for [`World::setting_value`] readers.
     /// Kept for the session, not saved ([`WorldSession`]).
     setting_changes: BTreeMap<String, crate::settings::Setting>,
+    /// Which state of the run-time setting changes this is ([`World::settings_generation`]).
+    settings_generation: u64,
     /// The player may wear power armour (SetPCCanUsePowerArmor; the game layer keeps the
     /// flag and sets it here, [`World::set_power_armor_training`]).
     power_armor_training: bool,
     /// The player may equip a broken weapon (the player's Equip Broken Items tweak, set by
     /// the game layer, [`World::set_player_equips_broken`]) [design: docs/design/tweaks.md].
     player_equips_broken: bool,
+    /// The names scripts gave forms (SetName and its family) and those a save baked in,
+    /// over the records' FULL: the game layer keeps them and copies them here
+    /// ([`World::set_renamed`]) so the menus, which see only the world, show them (#7305).
+    /// Not saved; the stamp is the game layer's count of rename changes.
+    renamed: (u64, std::sync::Arc<BTreeMap<FormId, String>>),
     /// The player's key is not used on a lock: the engine sets it while the player's
     /// Pick Locks Even With Key tweak and Shift are on (NVForever's tweaks,
     /// docs/design/tweaks.md); not saved.
@@ -844,8 +857,10 @@ impl<'a> World<'a> {
             clone_items: BTreeMap::new(),
             item_overrides: BTreeMap::new(),
             setting_changes: BTreeMap::new(),
+            settings_generation: 0,
             power_armor_training: false,
             player_equips_broken: false,
+            renamed: (0, std::sync::Arc::default()),
             player_ignores_keys: false,
             no_lock_encounter_zone_levels: false,
             zone_levels: BTreeMap::new(),
@@ -1022,6 +1037,29 @@ impl<'a> World<'a> {
     /// Whether the player may equip a broken weapon (else [`SimError::Broken`]).
     pub fn set_player_equips_broken(&mut self, on: bool) {
         self.player_equips_broken = on;
+    }
+
+    /// The names set at run time ([`World::renamed`]), stamped with the game layer's
+    /// count of rename changes ([`World::renamed_stamp`]).
+    pub fn set_renamed(&mut self, stamp: u64, names: std::sync::Arc<BTreeMap<FormId, String>>) {
+        self.renamed = (stamp, names);
+    }
+
+    /// The stamp of the names [`World::set_renamed`] gave last: 0 for none.
+    pub fn renamed_stamp(&self) -> u64 {
+        self.renamed.0
+    }
+
+    /// The name a script gave `form` at run time, or a save baked in (SetName and its
+    /// family; the game layer's GetName reads the same), over its record's FULL.
+    pub fn renamed(&self, form: FormId) -> Option<&str> {
+        self.renamed.1.get(&form).map(String::as_str)
+    }
+
+    /// All of [`World::renamed`]'s names, shared: for a reader that names items while it
+    /// holds the world mutably.
+    pub fn renames(&self) -> std::sync::Arc<BTreeMap<FormId, String>> {
+        self.renamed.1.clone()
     }
 
     /// Whether the player's carried key is left unused on a lock ([`World::activate`]).
@@ -2306,7 +2344,18 @@ impl<'a> World<'a> {
             return Err(SimError::SettingKind(edid.into()));
         }
         self.setting_changes.insert(k, value);
+        self.settings_generation = next_settings_generation();
         Ok(())
+    }
+
+    /// A number that changes whenever a game setting does at run time
+    /// ([`World::change_setting`], [`World::put_session`]): a cache of values read from
+    /// the settings stays good while it reads the same. 0 while no setting was changed
+    /// (the load order's values); any other value is never handed out twice in the run,
+    /// so a cache kept across a load does not mistake one world's changes for another's
+    /// [design, #7365].
+    pub fn settings_generation(&self) -> u64 {
+        self.settings_generation
     }
 
     /// Carried weight against capacity. Capacity = fAVDCarryWeightsBase +
@@ -3422,6 +3471,7 @@ impl<'a> World<'a> {
     /// Take over what lasts for the session ([`World::take_session`]).
     pub fn put_session(&mut self, s: WorldSession) {
         self.setting_changes = s.setting_changes;
+        self.settings_generation = if self.setting_changes.is_empty() { 0 } else { next_settings_generation() };
         self.leveled_edits = s.leveled_edits;
         self.base_edits = s.base_edits;
         self.container_respawns = s.container_respawns;
