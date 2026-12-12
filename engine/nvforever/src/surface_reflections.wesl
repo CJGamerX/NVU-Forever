@@ -496,7 +496,12 @@ fn hit_level(hit: Hit, roughness: f32) -> vec2<f32> {
 // standing on the traced top); the depth can: each sample's point, at its own place in the pixel
 // (`standard_location`) with its own depth, must lie on sample 0's plane (`on_plane`, the
 // geometric normal from the depth, `depth_normal`; surface_buffer/reflect.rs
-// `same_surface_mask_planar`).
+// `same_surface_mask_planar`). The limit [hypothesis, not checked on any back end but Vulkan's
+// documented pattern]: on a back end or GPU whose samples lie elsewhere in the pixel, each point
+// is placed up to a pixel off where its depth was taken, so on a sloped surface it lies off sample
+// 0's plane by that offset times the slope; past the tolerance a sample of the traced triangle is
+// left out (its share of the change lost at that edge pixel, nothing added where it should not
+// be). Not changed without a run that shows it.
 @if(MULTISAMPLED) fn same_surface(pixel: vec2<i32>, n0: vec3<f32>) -> u32 {
     var mask = 1u;
     let count = min(textureNumSamples(surface_0_samples), 32u);

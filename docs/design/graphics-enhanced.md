@@ -6478,7 +6478,10 @@ encodes and decodes). Every value 0 means "no data".
   object between the leak guard's corners still leaks into a blurred hit; the pyramid drifts on
   an odd screen height or width (each level leaves out the odd last row or column; not fixed in
   this slice); and that wgpu's back ends other than Vulkan use the standard sample locations is
-  a hypothesis.
+  a hypothesis (where they do not, the ray's origin and the sample mask's points are placed up to
+  a pixel off; on a sloped surface the mask's plane test can then leave out samples of the traced
+  triangle at an edge pixel, which loses their share of the change but adds none where it is
+  not theirs).
 
 ## 4. Tried and dropped
 
