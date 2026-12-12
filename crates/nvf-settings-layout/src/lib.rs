@@ -50,7 +50,7 @@ pub struct Section {
 }
 
 /// The tabs, in the order the page lists them [design: #1953; the overhaul].
-pub const TAB_ORDER: [&str; 8] = ["Gameplay", "Display", "Audio", "Controls", "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug"];
+pub const TAB_ORDER: [&str; 9] = ["Gameplay", "Display", "Audio", "Controls", "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
 /// The tab whose own rows (the game's `crate::bindings`) the table names by [`CONTROL_PREFIX`].
 pub const CONTROLS_TAB: &str = "Controls";
 /// The tab #1892's tweaks register under.
@@ -70,7 +70,7 @@ pub const fn group_section(subgroup: &'static str, heading: &'static str, keys: 
 }
 
 pub const MOBILE_TAB: &str = "Mobile";
-pub const MOBILE_TAB_ORDER: [&str; 9] = ["Gameplay", "Display", "Audio", "Controls", MOBILE_TAB, "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug"];
+pub const MOBILE_TAB_ORDER: [&str; 10] = ["Gameplay", "Display", "Audio", "Controls", MOBILE_TAB, "Graphics", NVF_FEATURES_TAB, TWEAKS_TAB, "Debug", "Code Mods"];
 
 /// Additional controller rows registered by the port.
 pub const ANDROID_CONTROLLER_KEYS: [&str; 4] = [
@@ -1126,6 +1126,16 @@ pub const SECTIONS: &[Section] = &[
         ],
     ),
     section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]),
+    section("Code Mods", Some("Asset budget"), &[
+        "codemod-asset-budget",
+        "codemod-gltf-max-texture-dim",
+        "codemod-gltf-max-file-mb",
+        "codemod-gltf-max-texture-mb",
+        "codemod-gltf-max-textures",
+        "codemod-gltf-max-nodes",
+        "codemod-gltf-max-vertices",
+        "codemod-gltf-max-keyframes",
+    ]),
 ];
 
 /// Rows that cannot apply while another row is off: (the row, the row it needs, why), the
@@ -1324,6 +1334,13 @@ const FLASHLIGHT_COLOUR_NAMES: &[&str] = &["Warm white", "Cool white", "Amber", 
 /// choice rather than a row switched on. The game's page
 /// (`nvf_play::settings::Settings::disabled_status`) and the launcher both go by it.
 pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
+    ("codemod-gltf-max-texture-dim", "codemod-asset-budget", &["Custom"], "Choose Custom to edit this limit."),
+    ("codemod-gltf-max-file-mb", "codemod-asset-budget", &["Custom"], "Choose Custom to edit this limit."),
+    ("codemod-gltf-max-texture-mb", "codemod-asset-budget", &["Custom"], "Choose Custom to edit this limit."),
+    ("codemod-gltf-max-textures", "codemod-asset-budget", &["Custom"], "Choose Custom to edit this limit."),
+    ("codemod-gltf-max-nodes", "codemod-asset-budget", &["Custom"], "Choose Custom to edit this limit."),
+    ("codemod-gltf-max-vertices", "codemod-asset-budget", &["Custom"], "Choose Custom to edit this limit."),
+    ("codemod-gltf-max-keyframes", "codemod-asset-budget", &["Custom"], "Choose Custom to edit this limit."),
     ("vats-slowdown", "vats-style", &["Classic"], "Classic V.A.T.S. only."),
     // The drawn crosshair's rows: the arrows are the game's picture (#6663).
     ("crosshair-size", "crosshair-style", &["Cross", "Dot", "Cross and dot", "Circle"], "Not with the Arrows style."),

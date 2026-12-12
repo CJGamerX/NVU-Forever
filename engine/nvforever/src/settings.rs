@@ -305,6 +305,9 @@ pub fn register(app: &mut App) {
         );
     }
     register_terrain_wireframe(app);
+    if app.world().contains_resource::<nvf_play::codemods::Launch>() {
+        crate::codemod_gltf::budget::register(app);
+    }
     if app.world().contains_resource::<FlashlightLook>() {
         register_flashlight(app);
     }

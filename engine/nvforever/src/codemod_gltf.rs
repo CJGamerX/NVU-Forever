@@ -17,20 +17,17 @@ use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+pub(crate) mod budget;
+use budget::{AssetBudget, Limits};
+
 /// Maximum bytes for a single `.glb`, `.gltf`, `.bin`, or texture file.
 pub const MAX_GLTF_FILE_BYTES: usize = MAX_MOD_ASSET_BYTES;
 /// Maximum buffers in a single glTF asset.
 pub const MAX_GLTF_BUFFERS: usize = 64;
-/// Maximum cumulative buffer bytes across all buffers in one glTF asset.
-pub const MAX_GLTF_TOTAL_BUFFER_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum nodes in a single glTF asset.
 pub const MAX_GLTF_NODES: usize = 256;
-/// Maximum primitives spawned across all nodes in one glTF asset.
-pub const MAX_GLTF_PRIMITIVES: usize = 256;
 /// Maximum cumulative vertices across all primitives in one glTF asset.
 pub const MAX_GLTF_VERTICES: usize = 200_000;
-/// Maximum cumulative indices across all primitives in one glTF asset.
-pub const MAX_GLTF_INDICES: usize = 600_000;
 /// Maximum textures decoded per glTF asset.
 pub const MAX_GLTF_TEXTURES: usize = 32;
 /// Maximum cumulative decoded RGBA8 texture bytes across all unique images in one glTF asset.
@@ -352,19 +349,22 @@ pub struct SpawnedGltfRig {
 /// for confined reads of the primary file and any sibling `.bin`/`.png` URIs.
 pub fn load_mod_gltf(
     bridge: &Phase2aBridge,
+    settings: Option<&AssetBudget>,
     mod_id: &str,
     asset_path: &str,
     tint: Option<Rgb>,
 ) -> Result<ParsedGltfAsset, String> {
-    let bytes = bridge.read_mod_asset(mod_id, asset_path, &[".glb", ".gltf"], MAX_GLTF_FILE_BYTES)?;
+    let limits = settings.map(AssetBudget::limits).unwrap_or_default();
+    let bytes = bridge.read_mod_asset(mod_id, asset_path, &[".glb", ".gltf"], limits.file_bytes)?;
     let parent_dir = asset_path.rsplit_once('/').map_or("assets", |(dir, _)| dir);
     let is_glb = asset_path.to_ascii_lowercase().ends_with(".glb");
     parse_gltf_bytes(
+        limits,
         &bytes,
         is_glb,
         parent_dir,
         tint,
-        &|rel_path, exts| bridge.read_mod_asset(mod_id, rel_path, exts, MAX_GLTF_FILE_BYTES),
+        &|rel_path, exts| bridge.read_mod_asset(mod_id, rel_path, exts, limits.file_bytes),
     )
 }
 
@@ -599,7 +599,8 @@ pub fn spawn_parsed_gltf_skinned(
 }
 
 /// Pure, testable glTF 2.0 / GLB parser with pluggable confined URI reader.
-pub fn parse_gltf_bytes<F>(
+fn parse_gltf_bytes<F>(
+    limits: Limits,
     bytes: &[u8],
     is_glb: bool,
     parent_dir: &str,
@@ -609,10 +610,10 @@ pub fn parse_gltf_bytes<F>(
 where
     F: Fn(&str, &[&str]) -> Result<Vec<u8>, String>,
 {
-    if bytes.is_empty() || bytes.len() > MAX_GLTF_FILE_BYTES {
+    if bytes.is_empty() || bytes.len() > limits.file_bytes {
         return Err(format!(
-            "glTF asset size {} exceeds budget {MAX_GLTF_FILE_BYTES}",
-            bytes.len()
+            "glTF asset size {} exceeds budget {}",
+            bytes.len(), limits.file_bytes
         ));
     }
 
@@ -625,21 +626,21 @@ where
     let root: GltfRoot =
         serde_json::from_slice(json_bytes).map_err(|e| format!("invalid glTF JSON: {e}"))?;
 
-    if root.buffers.len() > MAX_GLTF_BUFFERS {
+    if root.buffers.len() > limits.buffers {
         return Err(format!(
-            "glTF buffer count {} exceeds budget {MAX_GLTF_BUFFERS}",
-            root.buffers.len()
+            "glTF buffer count {} exceeds budget {}",
+            root.buffers.len(), limits.buffers
         ));
     }
-    if root.nodes.len() > MAX_GLTF_NODES {
+    if root.nodes.len() > limits.nodes {
         return Err(format!(
-            "glTF node count {} exceeds budget {MAX_GLTF_NODES}",
-            root.nodes.len()
+            "glTF node count {} exceeds budget {}",
+            root.nodes.len(), limits.nodes
         ));
     }
-    if root.textures.len() > MAX_GLTF_TEXTURES || root.images.len() > MAX_GLTF_TEXTURES {
+    if root.textures.len() > limits.textures || root.images.len() > limits.textures {
         return Err(format!(
-            "glTF texture/image count exceeds budget {MAX_GLTF_TEXTURES}"
+            "glTF texture/image count exceeds budget {}", limits.textures
         ));
     }
 
@@ -657,7 +658,7 @@ where
                     return Err(format!("glTF buffer {idx} missing URI"));
                 }
             }
-            Some(uri) => load_uri_bytes(uri, parent_dir, &[".bin"], read_sibling)?,
+            Some(uri) => load_uri_bytes(uri, parent_dir, &[".bin"], limits.file_bytes, read_sibling)?,
         };
         if data.len() < buf.byte_length {
             return Err(format!(
@@ -669,9 +670,9 @@ where
         total_buf_bytes = total_buf_bytes
             .checked_add(data.len())
             .ok_or_else(|| "glTF buffer size overflow".to_owned())?;
-        if total_buf_bytes > MAX_GLTF_TOTAL_BUFFER_BYTES {
+        if total_buf_bytes > limits.file_bytes {
             return Err(format!(
-                "glTF cumulative buffer size {total_buf_bytes} exceeds budget {MAX_GLTF_TOTAL_BUFFER_BYTES}"
+                "glTF cumulative buffer size {total_buf_bytes} exceeds budget {}", limits.file_bytes
             ));
         }
         buffers.push(data);
@@ -702,13 +703,13 @@ where
             .collect()
     } else if !root.meshes.is_empty() {
         // Minimal mesh-only glTF without nodes/scenes: synthesize one root per mesh.
-        if root.meshes.len() > MAX_GLTF_NODES {
+        if root.meshes.len() > limits.nodes {
             return Err(format!(
-                "glTF mesh count {} exceeds budget {MAX_GLTF_NODES}",
-                root.meshes.len()
+                "glTF mesh count {} exceeds budget {}",
+                root.meshes.len(), limits.nodes
             ));
         }
-        let mut budget = BuildBudget::default();
+        let mut budget = BuildBudget { limits, ..default() };
         let mut decoded_images = BTreeMap::new();
         let mut roots = Vec::new();
         for mesh_idx in 0..root.meshes.len() {
@@ -750,9 +751,9 @@ where
     };
 
     let skins = parse_gltf_skins(&root, &buffers)?;
-    let animations = parse_gltf_animations(&root, &buffers)?;
+    let animations = parse_gltf_animations(&root, &buffers, limits.keyframes)?;
 
-    let mut budget = BuildBudget::default();
+    let mut budget = BuildBudget { limits, ..default() };
     let mut decoded_images = BTreeMap::new();
     let mut visited = vec![false; root.nodes.len()];
     let mut roots = Vec::with_capacity(scene_roots.len());
@@ -789,6 +790,7 @@ where
 
 #[derive(Default)]
 struct BuildBudget {
+    limits: Limits,
     primitives: usize,
     vertices: usize,
     indices: usize,
@@ -845,6 +847,7 @@ fn load_uri_bytes<F>(
     uri: &str,
     parent_dir: &str,
     allowed_exts: &[&str],
+    max_bytes: usize,
     read_sibling: &F,
 ) -> Result<Vec<u8>, String>
 where
@@ -859,10 +862,10 @@ where
         }
         // Guard decoded size before allocating.
         let est_bytes = (payload.len() / 4).saturating_mul(3);
-        if est_bytes > MAX_GLTF_FILE_BYTES {
+        if est_bytes > max_bytes {
             return Err("glTF data URI exceeds size budget".into());
         }
-        return decode_base64(payload);
+        return decode_base64(payload, max_bytes);
     }
 
     // Reject absolute paths, schemes (http:, https:, file:), backslashes, or traversal.
@@ -879,7 +882,7 @@ where
     read_sibling(&resolved, allowed_exts)
 }
 
-fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+fn decode_base64(input: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity((input.len() / 4) * 3);
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
@@ -908,7 +911,7 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         if bits >= 8 {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
-            if out.len() > MAX_GLTF_FILE_BYTES {
+            if out.len() > max_bytes {
                 return Err("base64 payload exceeds size budget".into());
             }
         }
@@ -1078,16 +1081,16 @@ where
             .attributes
             .get("POSITION")
             .ok_or_else(|| "glTF primitive missing POSITION attribute".to_owned())?;
-        let remaining_verts = MAX_GLTF_VERTICES.saturating_sub(budget.vertices);
+        let remaining_verts = budget.limits.vertices.saturating_sub(budget.vertices);
         let positions = read_vec3_f32(root, buffers, pos_acc_idx, remaining_verts)?;
         let vert_count = positions.len();
         if vert_count == 0 {
             continue;
         }
         budget.primitives += 1;
-        if budget.primitives > MAX_GLTF_PRIMITIVES {
+        if budget.primitives > budget.limits.nodes {
             return Err(format!(
-                "glTF primitive count exceeds budget {MAX_GLTF_PRIMITIVES}"
+                "glTF primitive count exceeds budget {}", budget.limits.nodes
             ));
         }
         budget.vertices = budget
@@ -1095,7 +1098,7 @@ where
             .checked_add(vert_count)
             .ok_or_else(|| "glTF vertex count overflow".to_owned())?;
 
-        let remaining_indices = MAX_GLTF_INDICES.saturating_sub(budget.indices);
+        let remaining_indices = (budget.limits.vertices * 3).saturating_sub(budget.indices);
         let indices: Vec<u32> = match prim.indices {
             Some(idx_acc) => {
                 let raw = read_indices(root, buffers, idx_acc, remaining_indices)?;
@@ -1111,7 +1114,7 @@ where
             None => {
                 if vert_count > remaining_indices {
                     return Err(format!(
-                        "glTF index count exceeds budget {MAX_GLTF_INDICES}"
+                        "glTF index count exceeds budget {}", budget.limits.vertices * 3
                     ));
                 }
                 (0..vert_count as u32).collect()
@@ -1299,16 +1302,16 @@ where
             .ok_or_else(|| format!("glTF texture index {} out of bounds", tex_info.index))?;
         if let Some(img_idx) = tex.source {
             if let std::collections::btree_map::Entry::Vacant(e) = decoded_images.entry(img_idx) {
-                let img = decode_gltf_image(root, buffers, img_idx, parent_dir, read_sibling)?;
+                let img = decode_gltf_image(root, buffers, img_idx, parent_dir, budget, read_sibling)?;
                 let img_bytes = img.data.as_deref().map_or(0, <[u8]>::len);
                 budget.texture_bytes = budget
                     .texture_bytes
                     .checked_add(img_bytes)
                     .ok_or_else(|| "glTF decoded texture size overflow".to_owned())?;
-                if budget.texture_bytes > MAX_GLTF_TOTAL_TEXTURE_BYTES {
+                if budget.texture_bytes > budget.limits.texture_bytes {
                     return Err(format!(
-                        "glTF cumulative decoded texture size {} exceeds budget {MAX_GLTF_TOTAL_TEXTURE_BYTES}",
-                        budget.texture_bytes
+                        "glTF cumulative decoded texture size {} exceeds budget {}",
+                        budget.texture_bytes, budget.limits.texture_bytes
                     ));
                 }
                 e.insert(img);
@@ -1352,6 +1355,7 @@ fn decode_gltf_image<F>(
     buffers: &[Vec<u8>],
     img_idx: usize,
     parent_dir: &str,
+    budget: &BuildBudget,
     read_sibling: &F,
 ) -> Result<Image, String>
 where
@@ -1363,12 +1367,12 @@ where
         .ok_or_else(|| format!("glTF image index {img_idx} out of bounds"))?;
     let bytes: Vec<u8> = if let Some(bv_idx) = img.buffer_view {
         let slice = buffer_view_slice(root, buffers, bv_idx)?;
-        if slice.len() > MAX_GLTF_FILE_BYTES {
+        if slice.len() > budget.limits.file_bytes {
             return Err("glTF embedded image exceeds size budget".into());
         }
         slice.to_vec()
     } else if let Some(uri) = &img.uri {
-        load_uri_bytes(uri, parent_dir, &[".png"], read_sibling)?
+        load_uri_bytes(uri, parent_dir, &[".png"], budget.limits.file_bytes, read_sibling)?
     } else {
         return Err(format!("glTF image {img_idx} has neither bufferView nor uri"));
     };
@@ -1381,10 +1385,11 @@ where
         }
     }
 
-    decode_bounded_png(&bytes)
+    decode_bounded_png(&bytes, budget)
 }
 
-fn decode_bounded_png(bytes: &[u8]) -> Result<Image, String> {
+fn decode_bounded_png(bytes: &[u8], budget: &BuildBudget) -> Result<Image, String> {
+    let limits = budget.limits;
     let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
@@ -1393,13 +1398,18 @@ fn decode_bounded_png(bytes: &[u8]) -> Result<Image, String> {
     let hdr = reader.info();
     if hdr.width == 0
         || hdr.height == 0
-        || hdr.width > MAX_GLTF_TEXTURE_DIM
-        || hdr.height > MAX_GLTF_TEXTURE_DIM
+        || hdr.width > limits.side
+        || hdr.height > limits.side
     {
         return Err(format!(
             "glTF texture {}x{} exceeds {}x{} budget",
-            hdr.width, hdr.height, MAX_GLTF_TEXTURE_DIM, MAX_GLTF_TEXTURE_DIM
+            hdr.width, hdr.height, limits.side, limits.side
         ));
+    }
+    // Charge RGBA8, even for greyscale PNGs, before allocating the frame.
+    let remaining = limits.texture_bytes - budget.texture_bytes;
+    if hdr.width as usize * hdr.height as usize * 4 > remaining {
+        return Err(format!("glTF decoded texture exceeds remaining budget {remaining} bytes"));
     }
     let out_size = reader
         .output_buffer_size()
@@ -1410,12 +1420,12 @@ fn decode_bounded_png(bytes: &[u8]) -> Result<Image, String> {
         .map_err(|e| format!("glTF PNG decode failed: {e}"))?;
     if info.width == 0
         || info.height == 0
-        || info.width > MAX_GLTF_TEXTURE_DIM
-        || info.height > MAX_GLTF_TEXTURE_DIM
+        || info.width > limits.side
+        || info.height > limits.side
     {
         return Err(format!(
             "glTF decoded PNG frame {}x{} exceeds {}x{} budget",
-            info.width, info.height, MAX_GLTF_TEXTURE_DIM, MAX_GLTF_TEXTURE_DIM
+            info.width, info.height, limits.side, limits.side
         ));
     }
     let rgba: Vec<u8> = match info.color_type {
@@ -1773,6 +1783,7 @@ fn parse_gltf_skins(root: &GltfRoot, buffers: &[Vec<u8>]) -> Result<Vec<ParsedGl
 fn parse_gltf_animations(
     root: &GltfRoot,
     buffers: &[Vec<u8>],
+    max_keyframes: usize,
 ) -> Result<Vec<ParsedGltfAnimation>, String> {
     if root.animations.len() > MAX_GLTF_ANIMATIONS {
         return Err(format!(
@@ -1832,8 +1843,9 @@ fn parse_gltf_animations(
                     ))
                 }
             };
-            let remaining_kf = MAX_GLTF_KEYFRAMES.saturating_sub(total_keyframes);
-            let timestamps = read_scalar_f32(root, buffers, sampler.input, remaining_kf)?;
+            let remaining_kf = max_keyframes.saturating_sub(total_keyframes);
+            let timestamps = read_scalar_f32(root, buffers, sampler.input, remaining_kf)
+                .map_err(|e| format!("glTF animation {name:?} keyframes (limit {max_keyframes}): {e}"))?;
             if timestamps.is_empty() {
                 return Err(format!("glTF animation {name:?} channel has 0 keyframes"));
             }
@@ -2216,6 +2228,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn large_scene_requires_an_adequate_preset_and_still_checks_references() {
+        let glb = build_minimal_glb([0.0; 3]);
+        let (json, bin) = split_glb_chunks(&glb).unwrap();
+        let mut scene: serde_json::Value = serde_json::from_slice(json).unwrap();
+        scene["buffers"][0]["uri"] = "model.bin".into();
+        scene["nodes"] = serde_json::json!(vec![serde_json::json!({"mesh":0}); 257]);
+        scene["scenes"][0]["nodes"] = serde_json::json!((0..257).collect::<Vec<_>>());
+        let load = |scene: &serde_json::Value, limits| {
+            parse_gltf_bytes(limits, &serde_json::to_vec(scene).unwrap(), false, "assets", None,
+                &|_, _| Ok(bin.unwrap().to_vec()))
+        };
+        assert!(load(&scene, Limits::default()).err().unwrap().contains("node count 257"));
+        let mut app = App::new();
+        budget::register(&mut app);
+        let world = app.world_mut();
+        let rows = world.resource::<nvf_play::settings::Settings>();
+        let preset = rows.list().iter().position(|r| r.key == "codemod-asset-budget").unwrap();
+        assert!(nvf_play::settings::pick(world, preset, "High"));
+        let high = world.resource::<AssetBudget>().limits();
+        assert_eq!(load(&scene, high).unwrap().total_primitives, 257);
+        scene["nodes"][256]["mesh"] = 1.into();
+        assert!(load(&scene, high).err().unwrap().contains("mesh index 1"));
+    }
+
+    #[test]
     fn generated_example_meshes_parse_and_keep_vehicle_part_names() {
         let assets: &[(&str, &[u8])] = &[
             ("kiosk", include_bytes!("../../../examples/codemods/bounty-camp/assets/bounty_kiosk.glb")),
@@ -2223,7 +2260,7 @@ mod tests {
             ("buggy", include_bytes!("../../../examples/codemods/wasteland-buggy/assets/mojave_buggy.glb")),
         ];
         for (name, bytes) in assets {
-            let parsed = parse_gltf_bytes(bytes, true, "assets", None, &|_, _| Err("external file forbidden".into()))
+            let parsed = parse_gltf_bytes(Limits::default(), bytes, true, "assets", None, &|_, _| Err("external file forbidden".into()))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
             assert_eq!(parsed.images.len(), 1);
             assert!(parsed.total_primitives > 0);
@@ -2313,6 +2350,7 @@ mod tests {
     fn parses_valid_glb_with_normal_fallback_and_pbr_tint() {
         let glb = build_minimal_glb([0.1, 0.5, 0.8]);
         let parsed = parse_gltf_bytes(
+            Limits::default(),
             &glb,
             true,
             "assets/meshes",
@@ -2345,7 +2383,7 @@ mod tests {
                 "buffers": [{ "uri": bad_uri, "byteLength": 4 }]
             });
             let bytes = serde_json::to_vec(&gltf).unwrap();
-            let err = parse_gltf_bytes(&bytes, false, "assets/meshes", None, &|_, _| {
+            let err = parse_gltf_bytes(Limits::default(), &bytes, false, "assets/meshes", None, &|_, _| {
                 panic!("sandbox must reject {bad_uri:?} before reading")
             })
             .err()
@@ -2366,6 +2404,7 @@ mod tests {
             "nodes": [{ "children": [0] }]
         });
         let err = parse_gltf_bytes(
+            Limits::default(),
             &serde_json::to_vec(&cyclic).unwrap(),
             false,
             "assets/meshes",
@@ -2382,7 +2421,7 @@ mod tests {
         let len = glb.len();
         glb[len - 4] = 99;
         glb[len - 3] = 0;
-        assert!(parse_gltf_bytes(&glb, true, "assets/meshes", None, &|_, _| Err("none".into())).is_err());
+        assert!(parse_gltf_bytes(Limits::default(), &glb, true, "assets/meshes", None, &|_, _| Err("none".into())).is_err());
     }
 
     #[test]
@@ -2398,7 +2437,7 @@ mod tests {
             "bufferViews": [],
             "buffers": []
         });
-        let err = parse_gltf_bytes(&serde_json::to_vec(&oob_bv).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
+        let err = parse_gltf_bytes(Limits::default(), &serde_json::to_vec(&oob_bv).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
             .err()
             .expect("OOB bufferView must return Err");
         assert!(err.contains("bufferView"), "got: {err}");
@@ -2410,7 +2449,7 @@ mod tests {
             "scenes": [{ "nodes": [0] }],
             "nodes": [{ "matrix": [0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,0.0, 0.0,0.0,0.0,1.0] }]
         });
-        let err = parse_gltf_bytes(&serde_json::to_vec(&singular).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
+        let err = parse_gltf_bytes(Limits::default(), &serde_json::to_vec(&singular).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
             .err()
             .expect("singular matrix must return Err");
         assert!(err.contains("singular"), "got: {err}");
@@ -2420,7 +2459,7 @@ mod tests {
             "asset": { "version": "2.0" },
             "buffers": vec![serde_json::json!({"byteLength": 0}); MAX_GLTF_BUFFERS + 1]
         });
-        assert!(parse_gltf_bytes(&serde_json::to_vec(&many_bufs).unwrap(), false, "assets", None, &|_, _| Err("none".into())).is_err());
+        assert!(parse_gltf_bytes(Limits::default(), &serde_json::to_vec(&many_bufs).unwrap(), false, "assets", None, &|_, _| Err("none".into())).is_err());
 
         // Finding #3b: oversized accessor.count rejected before Vec::with_capacity.
         let huge_acc = serde_json::json!({
@@ -2433,7 +2472,7 @@ mod tests {
             "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 4 }],
             "buffers": [{ "uri": "data:application/octet-stream;base64,AAAAAA==", "byteLength": 4 }]
         });
-        let err = parse_gltf_bytes(&serde_json::to_vec(&huge_acc).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
+        let err = parse_gltf_bytes(Limits::default(), &serde_json::to_vec(&huge_acc).unwrap(), false, "assets", None, &|_, _| Err("none".into()))
             .err()
             .expect("oversized accessor must fail before allocation");
         assert!(err.contains("exceeds remaining budget"), "got: {err}");
@@ -2502,7 +2541,7 @@ mod tests {
         glb.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
         glb.extend_from_slice(&bin);
 
-        let parsed = parse_gltf_bytes(&glb, true, "assets/meshes", None, &|_, _| Err("none".into()))
+        let parsed = parse_gltf_bytes(Limits::default(), &glb, true, "assets/meshes", None, &|_, _| Err("none".into()))
             .expect("shared texture GLB should parse");
         assert_eq!(parsed.roots[0].primitives.len(), 2);
         assert_eq!(parsed.images.len(), 1, "shared image must be decoded once");
@@ -2656,7 +2695,7 @@ mod tests {
             ("CUBICSPLINE", ParsedGltfInterpolation::CubicSpline),
         ] {
             let glb = build_skinned_animated_glb(false, interp);
-            let parsed = parse_gltf_bytes(&glb, true, "assets", None, &|_, _| Err("none".into()))
+            let parsed = parse_gltf_bytes(Limits::default(), &glb, true, "assets", None, &|_, _| Err("none".into()))
                 .expect("skinned animated GLB should parse");
             assert_eq!(parsed.skins.len(), 1);
             assert_eq!(parsed.skins[0].joints, vec![1, 2]);
@@ -2679,9 +2718,28 @@ mod tests {
     }
 
     #[test]
+    fn keyframe_budget_spans_clips_and_counts_times_not_cubic_tangents() {
+        let glb = build_skinned_animated_glb(false, "CUBICSPLINE");
+        let (json, bin) = split_glb_chunks(&glb).unwrap();
+        let mut scene: serde_json::Value = serde_json::from_slice(json).unwrap();
+        let mut second = scene["animations"][0].clone();
+        second["name"] = "second".into();
+        scene["animations"].as_array_mut().unwrap().push(second);
+        scene["buffers"][0]["uri"] = "rig.bin".into();
+        let bytes = serde_json::to_vec(&scene).unwrap();
+        let load = |keyframes| parse_gltf_bytes(
+            Limits { keyframes, ..default() }, &bytes, false, "assets", None,
+            &|_, _| Ok(bin.unwrap().to_vec()),
+        );
+        assert_eq!(load(4).unwrap().animations.len(), 2);
+        let error = load(3).err().unwrap();
+        assert!(error.contains("second") && error.contains("keyframes (limit 3)"), "{error}");
+    }
+
+    #[test]
     fn rejects_oob_joint_index_in_skinned_glb() {
         let glb = build_skinned_animated_glb(true, "LINEAR");
-        let err = parse_gltf_bytes(&glb, true, "assets", None, &|_, _| Err("none".into()))
+        let err = parse_gltf_bytes(Limits::default(), &glb, true, "assets", None, &|_, _| Err("none".into()))
             .err()
             .expect("OOB JOINTS_0 must fail");
         assert!(err.contains("JOINTS_0 index 5 out of bounds"), "err={err}");
@@ -2745,7 +2803,7 @@ mod tests {
             glb.extend_from_slice(&bin);
             glb
         };
-        let err = parse_gltf_bytes(&make_glb(json_partial), true, "assets", None, &|_, _| {
+        let err = parse_gltf_bytes(Limits::default(), &make_glb(json_partial), true, "assets", None, &|_, _| {
             Err("none".into())
         })
         .err()
@@ -2775,7 +2833,7 @@ mod tests {
             "buffers": [{ "byteLength": bin.len() }]
         });
         let parsed =
-            parse_gltf_bytes(&make_glb(json_unskinned), true, "assets", None, &|_, _| {
+            parse_gltf_bytes(Limits::default(), &make_glb(json_unskinned), true, "assets", None, &|_, _| {
                 Err("none".into())
             })
             .expect("unskinned primitive in skinned node should parse");

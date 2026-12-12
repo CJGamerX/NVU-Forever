@@ -80,6 +80,7 @@ fn spawn_projectile_visual(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     p2a: Option<&Phase2aBridge>,
+    asset_budget: Option<&crate::codemod_gltf::budget::AssetBudget>,
     mod_id: &str,
     spec: &ProjectileSpec,
 ) -> Entity {
@@ -113,6 +114,7 @@ fn spawn_projectile_visual(
             }) {
                 match crate::codemod_gltf::load_mod_gltf(
                     p2a_bridge,
+                    asset_budget,
                     mod_id,
                     asset,
                     Some(tint_rgb),
@@ -263,6 +265,7 @@ pub fn drive_codemod_projectiles(
     mut commands: Commands,
     bridge: Option<Res<Phase2b1Bridge>>,
     p2a: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut state: ResMut<CodemodProjectileState>,
     time: Res<Time>,
     sim: Option<Res<SimState>>,
@@ -313,6 +316,7 @@ pub fn drive_codemod_projectiles(
                     &mut materials,
                     &mut images,
                     p2a.as_deref(),
+                    asset_budget.as_deref(),
                     &owner.mod_id,
                     &spec,
                 );

@@ -26,7 +26,7 @@ use nvf_settings_layout::{CONTROL_PREFIX, SECTIONS, TAB_ORDER, TWEAKS_TAB};
 /// The game's tabs the launcher shows, by their names in the game's table (`TAB_ORDER`), in
 /// the game's order [design: owner 2026-11-16: Audio, Controls, NVF Features and Debug are
 /// set in the game only]. A test fails when the game no longer has one of them.
-pub const LAUNCHER_TABS: [&str; 4] = ["Gameplay", "Display", "Graphics", TWEAKS_TAB];
+pub const LAUNCHER_TABS: [&str; 5] = ["Gameplay", "Display", "Graphics", TWEAKS_TAB, "Code Mods"];
 
 const REFERENCE: &str = include_str!("../../../docs/settings-reference.md");
 
@@ -114,6 +114,21 @@ impl Catalog {
     /// build's file still supplies the words. No file: the built-in table.
     pub fn load(ini: Option<&Path>) -> Catalog {
         Self::load_tabs(ini, &LAUNCHER_TABS, nvf_settings_layout::layout_stamp)
+    }
+
+    /// Keep the optional Code Mods tab in step with the local package folders.
+    pub(crate) fn with_code_mods(mut self, installed: bool) -> Self {
+        const TAB: &str = "Code Mods";
+        if !installed {
+            self.tabs.retain(|(name, _)| name != TAB);
+            self.rows.retain(|row| row.tab != TAB);
+        } else if !self.tabs.iter().any(|(name, _)| name == TAB) {
+            // A menu exported before installation has no Code Mods rows yet.
+            let fallback = Self::built_in();
+            self.tabs.extend(fallback.tabs.into_iter().filter(|(name, _)| name == TAB));
+            self.rows.extend(fallback.rows.into_iter().filter(|row| row.tab == TAB));
+        }
+        self
     }
 
     #[cfg(any(feature = "mobile", test))]
@@ -450,6 +465,10 @@ mod tests {
         let c = Catalog::built_in();
         assert!(!c.from_game);
         assert_eq!(c.tab_names(), LAUNCHER_TABS, "the launcher's tabs, in the game's order");
+        let stock = c.clone().with_code_mods(false);
+        assert!(!stock.tab_names().contains(&"Code Mods".to_string()));
+        assert!(!stock.rows.iter().any(|row| row.tab == "Code Mods"));
+        assert_eq!(stock.with_code_mods(true), c);
         // Every row of those tabs where the game's table places it, in its order.
         let placed: Vec<(&str, &str)> = SECTIONS
             .iter()
