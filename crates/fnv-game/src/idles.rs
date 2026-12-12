@@ -318,6 +318,15 @@ impl<'a> Game<'a> {
         self.extra.get(&actor).and_then(|e| e.idle)
     }
 
+    /// Whether the idle `actor` plays ([`Game::idle_playing`]) is flagged "No
+    /// Attacking": "When checked this will prevent attacking while the idle animation is
+    /// being played" [documented: GECK wiki Idle Animations; `IdleDef::no_attacking`].
+    /// The player's attacks are held by it (`nvf_play::combat`, #7378); NPC fighters read
+    /// the animating layer's idle (`npc_combat.rs`).
+    pub fn idle_blocks_attack(&self, actor: FormId) -> bool {
+        self.idle_playing(actor).and_then(|i| self.idle_def(i)).is_some_and(|d| d.no_attacking)
+    }
+
     /// The latest special idle queued for `actor` this frame before the animating layer
     /// drains [`Game::idle_requests`] [design]. Used by JIP LN's `IsIdlePlayingEx` so
     /// same-frame `PlayIdleEx` -> `IsIdlePlayingEx` sequences observe the latest requested
