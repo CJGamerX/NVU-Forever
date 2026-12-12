@@ -1834,6 +1834,9 @@ pub struct Game<'a> {
     /// Owner witness for bounded diagnostic restoration; never part of a save.
     pub(crate) projectile_launch_restore_owner: std::sync::Arc<()>,
     pub(crate) name_overrides: std::collections::HashMap<FormId, String>,
+    /// Counts the changes to `name_overrides` and `forms.saved_names`, from 1: the world
+    /// takes a copy of them when its stamp differs ([`Game::sync_world_names`], #7305).
+    pub(crate) names_stamp: u64,
     /// xNVSE's mod local data: lower-cased key -> (key as given, value); the session's.
     pub(crate) mod_data: BTreeMap<String, (String, fnv_script::vm::XVal)>,
     /// Notes the extender's setters changed this session (`crate::nvse_notes`), whole.
@@ -3606,6 +3609,7 @@ impl<'a> Game<'a> {
             lighting_revision: 0,
             projectile_launch_restore_owner: std::sync::Arc::new(()),
             name_overrides: std::collections::HashMap::new(),
+            names_stamp: 1,
             mod_data: BTreeMap::new(),
             note_edits: BTreeMap::new(),
             tape_playing: None,
@@ -6594,6 +6598,8 @@ impl<'a> Game<'a> {
         // SetAllVisible and SetNoAvoidance last one frame: the scripts of this frame
         // set them again (`functions::navigation::FrameSwitches`).
         self.frame_switches = Default::default();
+        // The names scripts set, for the menus that read the world (#7305).
+        self.sync_world_names();
         // The world refuses power armour on an untrained player (a loaded game's flag
         // reaches it here too); the player's tweak lets anyone wear it.
         self.world.set_power_armor_training(self.player.power_armor || self.tweaks.power_armor_needs_no_training);
@@ -10279,6 +10285,7 @@ impl<'a> Game<'a> {
         g.pending_onload = s.pending_onload.clone();
         g.restored_onload = s.restored_onload.clone();
         g.forms = s.forms.clone();
+        g.names_changed();
         g.refresh_actor_inventory_sources(true);
         g.effects = s.effects.clone();
         g.next_effect = s.next_effect.max(1);
