@@ -493,7 +493,7 @@ fn govern(
     row: Res<AdaptiveQuality>,
     mut governor: ResMut<Governor>,
     mut in_force: ResMut<QualityOverrides>,
-    (play, paused, loading, streamer, window): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::world::Streamer>>, Query<&Window, With<bevy::window::PrimaryWindow>>),
+    (play, paused, loading, streamer, window): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::world::Streamer>>, Query<&bevy::window::Window, With<bevy::window::PrimaryWindow>>),
     (pace, refresh, fg_cap, dlssg, thermal): (Option<Res<crate::frame_pace::FramePace>>, Option<Res<crate::frame_pace::Refresh>>, Option<Res<crate::frame_gen::FrameGenCap>>, Option<Res<crate::frame_gen::DlssgRequest>>, Option<Res<crate::mobile_performance::ThermalRuntime>>),
 ) {
     let now_ms = u64::try_from(time.elapsed().as_millis()).unwrap_or(u64::MAX);
