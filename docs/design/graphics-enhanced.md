@@ -6228,8 +6228,10 @@ encodes and decodes). Every value 0 means "no data".
   resolve gains the same amount; at an edge pixel that is sample 0's surface's change, S2's
   first-sample rule). W is the buffer's weight squared back. `cube` is the term the forward
   shading added for this pixel, rebuilt from Bevy's own inputs (bevy_pbr environment_map.wesl,
-  the view cube's branch): the view's `EnvironmentMapLight` (its specular image and sampler, used
-  only once both its images are on the GPU, as Bevy does), the direction
+  the view cube's branch): the view's `EnvironmentMapLight` (its specular image, read with its
+  diffuse image's sampler as Bevy binds it, both images on the GPU, as Bevy requires; under the
+  Reflections row's Scene choice, #6035, that light's specular is the captured scene's shown cube,
+  so the pass reads the capture exactly where the forward shading does), the direction
   `radiance_sample_direction(N, R, perceptualRoughnessToRoughness(roughness))` rotated by the
   inverse of the light's rotation with z negated, the level `roughness x (levels - 1)`, times its
   intensity and the view's exposure. The hit is a picture value, already after the exposure, so
@@ -6277,9 +6279,10 @@ encodes and decodes). Every value 0 means "no data".
   under the reach. Anything above 0 is a fault of the plumbing (smoke
   `surface-reflections-self-test`).
 - **The test panel**, developer aid `NVF_PLAY_DEBUG_SSR_PANEL=1` (with the mount pack,
-  `NVF_PLAY_TEST_PBR_MOUNT_PACK=1`): 4 s in, a 300 x 300-unit panel of the pack's generated smooth
+  `NVF_PLAY_TEST_PBR_MOUNT_PACK=1`): 4 s in, a 160 x 160-unit panel of the pack's generated smooth
   metal (`metal20`, roughness 0.2; nvf_assets `mount_pack_panel`, the real NIF material path) is
-  laid flat 300 units ahead of the world camera and 90 below its eye, so a run without a real pack
+  laid flat 150 units ahead of the world camera and 50 below its eye (a wall nearer than about 70
+  units hides it), so a run without a real pack
   has a surface to trace (smoke `surface-reflections-self-test-panel` expects M above 0).
 - **Cost**: the GPU span `nvf_surface_reflections` (copy or resolve, the pyramid, the trace, and
   under the self-test the second copy and the count) beside the buffer's `nvf_surface_resolve`,

@@ -134,6 +134,7 @@ pub(crate) const GAP_FADE_START: f32 = 0.5;
 /// (depth further than `LEAK_TOLERANCE` of the hit's, relative); a cone wider than the top level
 /// by `CONE_FADE` levels is not trusted at all.
 pub(crate) const CONE_SCALE: f32 = 1.0;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LEAK_TOLERANCE: f32 = 0.05;
 pub(crate) const CONE_FADE: f32 = 2.0;
 /// The pyramid's levels at most (the copy itself the first): the top level's texel covers 128 x
@@ -598,8 +599,11 @@ fn say_reach(reach: Res<ReflectionReach>, settings: Res<PassSettings>, mut said:
     }
 }
 
-/// The test panel ([`PANEL_AID`]): once, [`PANEL_AFTER`] seconds in, 300 x 300 units of the
-/// generated smooth metal laid flat 300 units ahead of the world camera and 90 below its eye.
+/// The test panel ([`PANEL_AID`]): once, [`PANEL_AFTER`] seconds in, 160 x 160 units of the
+/// generated smooth metal laid flat 150 units ahead of the world camera and 50 below its eye
+/// (about 18 degrees below the view's middle, inside the frame at 16:9; nearer than the 300
+/// units first tried, which put it behind the wall when the camera faced one indoors, the
+/// saloon, 2026-12-12). A wall nearer than about 70 units still hides it.
 fn place_panel(world: &mut World, mut done: Local<bool>) {
     if *done || world.resource::<Time<Real>>().elapsed_secs() < PANEL_AFTER {
         return;
@@ -609,10 +613,10 @@ fn place_panel(world: &mut World, mut done: Local<bool>) {
     match nvf_assets::mount_pack_panel(world) {
         Ok((mesh, material)) => {
             let ahead = (eye.forward().as_vec3() * Vec3::new(1.0, 0.0, 1.0)).normalize_or(Vec3::NEG_Z);
-            let at = eye.translation() + ahead * 300.0 - Vec3::Y * 90.0;
+            let at = eye.translation() + ahead * 150.0 - Vec3::Y * 50.0;
             let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
             let material = world.resource_mut::<Assets<nvf_assets::NifMaterial>>().add(material);
-            let transform = Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::Z, Vec3::Y)).with_scale(Vec3::new(150.0, 150.0, 1.0));
+            let transform = Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::Z, Vec3::Y)).with_scale(Vec3::new(80.0, 80.0, 1.0));
             world.spawn((Name::new("Screen-space reflections test panel"), Mesh3d(mesh), MeshMaterial3d(material), transform));
             info!("screen-space reflections: test panel (developer aid {PANEL_AID}; the generated metal, roughness 0.2) at ({:.0}, {:.0}, {:.0})", at.x, at.y, at.z);
         }
@@ -947,7 +951,11 @@ fn surface_reflections(
     else {
         return;
     };
-    let Some(specular) = images.get(cube.specular) else { return };
+    // The sampler Bevy binds for the view's cube is its diffuse image's (bevy_pbr
+    // environment_map.rs `get_bind_group_entries`: the single cube's `diffuse_image.sampler`; with
+    // binding arrays the first cube's diffuse, the view's, inserted first): the same here, so a
+    // cube whose two images were given different samplers (the captured scene's) reads alike.
+    let (Some(specular), Some(diffuse)) = (images.get(cube.specular), images.get(cube.diffuse)) else { return };
     // Both pipelines or neither: the trace reads every level of the pyramid.
     let (Some(pipeline), Some(downsample)) =
         (pipelines.trace.get(&samples).and_then(|id| cache.get_render_pipeline(*id)), cache.get_render_pipeline(pipelines.downsample))
@@ -978,7 +986,7 @@ fn surface_reflections(
             surface_1,
             &reflect.copy.default_view,
             &specular.texture_view,
-            &specular.sampler,
+            &diffuse.sampler,
             reflect.uniform.as_entire_binding(),
             &pipelines.linear,
         )),
