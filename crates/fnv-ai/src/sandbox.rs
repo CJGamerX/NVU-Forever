@@ -323,7 +323,9 @@ impl Sandbox {
             Goal::Inside { .. } => (at, f32::INFINITY),
             _ => (at, def.location.map(|l| l.radius as f32).filter(|r| *r > 0.0).unwrap_or(DEFAULT_RADIUS)),
         };
-        let energy = game.world.placed.get(actor).and_then(|p| game.data.actors.get(&p.base)).and_then(|a| a.energy).map_or(0.5, |e| (e as f32 / 100.0).clamp(0.0, 1.0));
+        // The actor's Energy as GetAV reads it (templates, spawned actors, SetAV/ModAV;
+        // `Game::energy_level`, #7378); 50 when nothing gives one.
+        let energy = game.energy_level(actor).map_or(0.5, |e| (e as f32 / 100.0).clamp(0.0, 1.0));
         let mut s = Sandbox {
             allowed: Allowed::of(def),
             centre,
@@ -774,6 +776,18 @@ mod game_settings_tests {
         let mut game = Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig::default());
         let mut sandbox = Sandbox::start(&game, ACTOR, FormId(0x802), &PackageDef::default(), &Goal::Inside { space: AT.space, at: AT }, AT);
         test(&mut game, &mut sandbox);
+    }
+
+    /// The sandbox's energy is the actor's Energy as GetAV reads it (#7378): 50 when
+    /// nothing gives one, SetAV's value when a script set it.
+    #[test]
+    fn the_sandbox_reads_the_actors_live_energy() {
+        with_game(|game, sandbox| {
+            assert_eq!(sandbox.schedule().energy, 0.5, "nothing gives one: 50");
+            game.extra.entry(ACTOR).or_default().actor_values.insert(fnv_game::actor_values::ENERGY, 20.0);
+            let again = Sandbox::start(game, ACTOR, FormId(0x802), &PackageDef::default(), &Goal::Inside { space: AT.space, at: AT }, AT);
+            assert!((again.schedule().energy - 0.2).abs() < 1e-6, "SetAV Energy 20");
+        });
     }
 
     #[test]
