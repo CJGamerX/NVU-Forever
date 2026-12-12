@@ -2244,6 +2244,22 @@ Combat is not a parity target; the rules are **[design]** unless tagged. Rules:
   no ammunition for counts only with a source of that ammunition within the same reach:
   ammunition on the ground, in a dead actor's inventory or in a container that is not
   locked. With no way there (navmesh) the item is given up for this fight.
+- **Armed, it stays in the fight** (#7228: in Tale of Two Wastelands a tribal holding a
+  combat knife set off for an axe logged "580 units" away, which lay a floor below, and
+  never struck the player, who came within 37 units of it [observed: the player's log]).
+  For an actor that holds a usable weapon, all [design] (`fnv_ai::rearm`):
+  - it looks for no weapon while its target is within 512 units (`ENGAGED_DISTANCE`,
+    about 7 m; a melee blow begins within about 150-209, §10), and a fetch under way is
+    given up when its target comes that near (`rearm: gives up on …: its target is near`);
+  - a weapon of the class it holds counts only at 1.25 times its damage per second or more
+    (`ARMED_GAIN`; the report's axe was 4.1 against a combat knife's 2.7, which this
+    alone would still allow); one of its own class over one that is not counts whatever
+    its damage;
+  - the way is measured along the navmesh, to the first stop and then straight on to
+    the others, and must be within 1,536 units (`ARMED_WAY`, half again the 1,024 flat
+    reach, room for a door or a corner); a longer one is given up for this fight (`too
+    far by the way`). The fetch's log line gives this length.
+  An actor with no usable weapon keeps the plain rule above.
 - **The target's distance** (owner 2026-10-25: "the incinerator would be better at a
   distance and the flamer up close"). A weapon with a flame or an explosive projectile
   fires only within its reach (WEAP Max Range times the style's Ranged Weapon Max Range
@@ -2296,7 +2312,10 @@ class); `crates/fnv-ai/tests/carry.rs` (an unarmed fighter fetches a gun and a c
 rounds; a gunman takes a weak gun over a strong knife, and the knife only with no rounds
 anywhere; a gun with no rounds is left; the weapon held is kept over other carried ones
 until lost; a cornered incinerator user takes up its knife, and with nothing else its
-fists until the target is clear or the fight ends, #2745); smoke `combat-npc-rearm`. Observed 2026-10-25: Violet, stripped of her items,
+fists until the target is clear or the fight ends, #2745; a knife fighter with its target
+beside it does not go for a better axe a floor below, an unarmed one does, a weapon only
+1.1 times as good is left, and a fetch is given up when the target comes near, #7228);
+smoke `combat-npc-rearm`. Observed 2026-10-25: Violet, stripped of her items,
 ran 1,638 units, copied a 5.56mm round from a placed `LootAmmoBox556mm` (nearer than the
 box laid for her), picked up the service rifle and fired with it; in `battle-ncr-fiends`
 seven fetches, none given up, and Cook-Cook kept his Incinerator.
