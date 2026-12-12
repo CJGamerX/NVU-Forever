@@ -5697,7 +5697,7 @@ pub(crate) mod tests {
         let way = heading_of([0.0, -100.0]);
         let attacker = [0.0, 400.0, 0.0];
         residents.core.ai.agents.get_mut(&actor).unwrap().walker.heading = way;
-        let fleeing = Flight { from: FormId(0x4E00_0EC3), from_at: attacker, since: 1.0, spot: Some(([0.0, -1700.0, 0.0], FleeBy::Cover)), arrived: None, forced: false };
+        let fleeing = Flight { from: FormId(0x4E00_0EC3), from_at: attacker, since: 1.0, spot: Some(([0.0, -1700.0, 0.0], FleeBy::Cover)), arrived: None, forced: false, cornered: None };
         let lock = (!crate::npc_combat::runs_off(Some(fleeing))).then_some((0x4E00_0EC3, attacker));
         assert!(lock.is_none(), "fleeing to cover, on its way: no lock on its attacker");
         let dt = 1.0 / 60.0;

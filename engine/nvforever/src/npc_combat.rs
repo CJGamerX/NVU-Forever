@@ -3937,7 +3937,7 @@ mod tests {
     #[test]
     fn a_fleeing_actor_on_its_way_is_not_locked_on_its_attacker() {
         use fnv_game::combat_group::{FleeBy, Flight};
-        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false };
+        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false, cornered: None };
         // Not fleeing: the lock is free to hold.
         assert!(!runs_off(None));
         // On its way, whatever it flees to (and before its way is planned): no lock.
