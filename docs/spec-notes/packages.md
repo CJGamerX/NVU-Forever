@@ -1422,8 +1422,17 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   names that one reference. A living actor so flagged stays a target for Allow Killing and
   Allow Buying, since the flag speaks of picking up [hypothesis for both exceptions]. 67
   REFR and 12 actor references carry it [observed].
-- **DOOR Minimal Use**: the wiki says only that SetMinimalUse sets the flag; no source
-  says what it changes.
+- **DOOR Minimal Use** (built 2026-12-12, #7377): "This keeps NPCs from using the door
+  as a shortcut" [documented: GECK wiki, Door]; SetMinimalUse sets the flag on a
+  reference [documented: GECK wiki, SetMinimalUse]. A load door whose base has FNAM 0x08,
+  or that a script's SetMinimalUse set, is left out of an NPC's door route while another
+  way leads there however longer, and used when none does
+  (`fnv_nav::NavGraph::minimal_use_doors`, `PathParams::through_minimal_use`; synced from
+  the game by `fnv_ai::Ai::apply_minimal_use`) [hypothesis: whether the original weighs
+  such a door with a penalty instead, and how much, is not known]. A walk under way when
+  SetMinimalUse changes goes on [design]. Doors that open in place are not affected
+  [design: not built; they stand inside one walkable area, where no route chooses
+  between doors].
 - **AIDT Responsibility in crime reactions**: the wiki documents Responsibility in the
   disposition formula and in combat's iAvoidHurtingNonTargetsResponsibility, not in
   crime reactions.

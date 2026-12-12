@@ -3183,6 +3183,11 @@ impl Core {
             let who: Vec<String> = again.iter().map(|a| format!("{:08X}", a.0)).collect();
             info!("nav: doors enabled or disabled; {} not in the world now; {} actors choose their package again [{}]", graph.disabled_doors.len(), again.len(), who.join(", "));
         }
+        // A script's SetMinimalUse reaches the paths planned from now on
+        // (`fnv_ai::Ai::apply_minimal_use`, #7377).
+        if self.ai.apply_minimal_use(game, graph) {
+            info!("nav: SetMinimalUse changed doors; {} Minimal Use doors now", graph.minimal_use_doors.len());
+        }
         // A door that opens in place that closed someone's way has opened (#2405,
         // `fnv_ai::Ai::apply_doors_opened`): the packages set aside come back.
         if let Some(again) = self.ai.apply_doors_opened(game) {

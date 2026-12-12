@@ -92,7 +92,8 @@ impl Game<'_> {
 
     /// The weapon `actor` should swap to now, if any (module notes).
     pub fn style_weapon_swap(&mut self, actor: FormId) -> Option<FormId> {
-        if actor == FormId::PLAYER_REF || self.is_dead(actor) {
+        // SetPreventWeaponSwitch: no swap of its own (`Game::prevent_weapon_switch`).
+        if actor == FormId::PLAYER_REF || self.is_dead(actor) || self.prevent_weapon_switch(actor) {
             return None;
         }
         let base = crate::functions::base_of(self, actor)?;

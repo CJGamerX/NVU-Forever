@@ -324,8 +324,9 @@ impl Game<'_> {
     /// against its other carried weapons (Cook-Cook keeps his Incinerator over his Flamer,
     /// observed in the original, actors.md §9.3). Returns the weapon put in its hands.
     pub fn take_up_best_carried(&mut self, actor: FormId) -> Option<FormId> {
-        // Fists by choice (module notes, "Too close"): not an empty hand to fill.
-        if self.held_rank(actor).is_some() || self.rearms.put_away.contains_key(&actor) {
+        // Fists by choice (module notes, "Too close"): not an empty hand to fill; nor
+        // with SetPreventWeaponSwitch.
+        if self.held_rank(actor).is_some() || self.rearms.put_away.contains_key(&actor) || self.prevent_weapon_switch(actor) {
             return None;
         }
         let (w, condition, _) = self.best_carried(actor)?;
@@ -398,6 +399,10 @@ impl Game<'_> {
     /// gives way to one of any class, or to the fists, after [`CORNERED_SECONDS`]; the
     /// fists give way to it again once the target is clear (module notes, "Too close").
     pub fn take_up_for_distance(&mut self, actor: FormId, distance: f32) -> Option<RangeSwap> {
+        // SetPreventWeaponSwitch: what it holds stays (`Game::prevent_weapon_switch`).
+        if self.prevent_weapon_switch(actor) {
+            return None;
+        }
         let recently = self.rearms.range_swapped.get(&actor).is_some_and(|t| self.time - t < RANGE_SWAP_SECONDS);
         let Some((held, _)) = self.held_weapon(actor) else {
             // Its fists, for an explosive weapon put away: that again once it fires here.

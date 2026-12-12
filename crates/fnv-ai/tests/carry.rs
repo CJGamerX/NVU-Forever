@@ -884,11 +884,60 @@ fn a_co_op_speaker_is_not_pushed_apart_or_aside() {
     s.ai.agents.get_mut(&other).unwrap().walker.feet = [at[0] + 1.0, at[1], at[2]];
     open_conversation(&mut s, R_RADIUS);
     for _ in 0..20 {
-        s.ai.keep_apart(&s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
     }
     assert_eq!(s.feet(R_RADIUS), at, "the speaker was pushed apart");
     assert!(!s.ai.stands(&s.game, actor));
     assert_eq!(s.ai.push(&mut s.game, &s.nav, actor, [6.0, 8.0]), 0.0, "the player's push does not move it");
+}
+
+/// Two standing actors, `R_TO_CHAIR` put on top of `R_RADIUS` (one unit apart); returns
+/// where `R_RADIUS` stands.
+fn stack_two(s: &mut Sim) -> [f32; 3] {
+    s.run(30.0);
+    let (actor, other) = (FormId(R_RADIUS), FormId(R_TO_CHAIR));
+    assert!(s.ai.stands(&s.game, actor));
+    let at = s.feet(R_RADIUS);
+    let space = s.ai.agents[&actor].walker.space;
+    let o = s.ai.agents.get_mut(&other).unwrap();
+    o.using = None;
+    o.walker.space = space;
+    o.walker.feet = [at[0] + 1.0, at[1], at[2]];
+    at
+}
+
+/// `Ai::keep_apart` tells the game where it pushed an actor: a standing actor is not
+/// walked, so its reference's position stayed where it stood before the push (#7377).
+#[test]
+fn keep_apart_tells_the_game_where_it_moved_an_actor() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
+    stack_two(&mut s);
+    for _ in 0..20 {
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+    }
+    for id in [R_RADIUS, R_TO_CHAIR] {
+        let (feet, pos) = (s.feet(id), s.game.world.peek(FormId(id)).unwrap().pos);
+        assert!(dist(feet, pos) < 1e-3, "{id:08X}: the AI has it at {feet:?}, the game at {pos:?}");
+    }
+    assert!(dist(s.feet(R_RADIUS), s.feet(R_TO_CHAIR)) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "not pushed apart");
+}
+
+/// An actor with ACBS Not Pushable is not moved by `Ai::keep_apart`; the other one is moved
+/// all the way [documented: GECK wiki, Animation Tab].
+#[test]
+fn keep_apart_does_not_move_a_not_pushable_actor() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
+    let at = stack_two(&mut s);
+    let base = fnv_game::functions::base_of(&s.game, FormId(R_RADIUS)).unwrap();
+    s.game.other.acbs_flags.insert(base, 1 << 27); // ACBS bit 27, Not Pushable (actor-fields.md §1)
+    assert!(s.game.not_pushable(FormId(R_RADIUS)));
+    for _ in 0..20 {
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+    }
+    assert_eq!(s.feet(R_RADIUS), at, "the Not Pushable actor was pushed apart");
+    assert!(dist(s.feet(R_TO_CHAIR), at) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "the other was not moved clear");
 }
 
 /// A caller whose character movement carries an actor straight on along its heading
@@ -1127,6 +1176,31 @@ fn a_door_locked_and_unlocked_in_the_game_reaches_the_paths() {
     s.run(40.0);
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "{:?}", s.feet(R_TRAVEL));
     assert_eq!(s.ai.agents[&actor].walker.space, B);
+}
+
+/// A script's SetMinimalUse reaches the graph (`Ai::apply_minimal_use`, #7377); a Minimal Use
+/// door that is the only way is still used [documented: GECK wiki, Door: it keeps NPCs from
+/// using the door as a shortcut].
+#[test]
+fn set_minimal_use_reaches_the_paths_and_the_only_way_stays_open() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let set = |s: &mut Sim, on: u8| {
+        let ctx = fnv_game::game::RunCtx { self_ref: Some(FormId(DOOR_A)), ..Default::default() };
+        s.game.run_query(&format!("Begin Function {{ }}\nSetMinimalUse {on}\nEnd\n"), ctx).unwrap();
+    };
+    assert!(!s.ai.apply_minimal_use(&s.game, &mut s.nav), "nothing set yet");
+    set(&mut s, 1);
+    assert!(s.ai.apply_minimal_use(&s.game, &mut s.nav));
+    assert!(s.nav.minimal_use_doors.contains(&DOOR_A));
+    assert!(!s.ai.apply_minimal_use(&s.game, &mut s.nav), "applied once");
+    // The only way into B: taken all the same.
+    s.run(40.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "{:?}", s.feet(R_TRAVEL));
+    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, B);
+    set(&mut s, 0);
+    assert!(s.ai.apply_minimal_use(&s.game, &mut s.nav));
+    assert!(!s.nav.minimal_use_doors.contains(&DOOR_A));
 }
 
 /// #2766: a locked door that is disabled holds no lock in the graph (it is not in the
@@ -8292,4 +8366,100 @@ fn a_target_moving_on_the_ground_is_never_out_of_reach() {
         reach_fight(&mut s, at, 0.5);
     }
     assert!(reach_events(&s).is_empty(), "{:?}", s.events(R_SB_NOTHING));
+}
+
+// ---- ITR's SetNoWeaponSearch and SetPreventWeaponSwitch (#7379) ---------------------
+
+#[test]
+fn a_fighter_set_to_no_weapon_search_fetches_nothing() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    let feet = s.feet(R_SB_NOTHING);
+    let gun = lay(&mut s, PISTOL, [feet[0] + 250.0, feet[1], 0.0]);
+    lay(&mut s, ROUNDS, [feet[0] + 120.0, feet[1] + 60.0, 0.0]);
+    s.game.other.itr.kept.no_weapon_search.insert(me);
+    assert!(s.game.no_weapon_search(me));
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.run(8.0);
+    let ev = s.events(R_SB_NOTHING);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Fetch { .. })), "{ev:?}");
+    assert!(s.game.held_weapon(me).is_none());
+    assert!(s.game.present(gun), "the gun stays on the ground");
+}
+
+#[test]
+fn a_fetch_under_way_is_dropped_once_weapon_search_is_switched_off() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    let feet = s.feet(R_SB_NOTHING);
+    let gun = lay(&mut s, PISTOL, [feet[0] + 600.0, feet[1], 0.0]);
+    lay(&mut s, ROUNDS, [feet[0] + 600.0, feet[1] + 40.0, 0.0]);
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.ai.update(&mut s.game, &s.nav, 0.5);
+    assert!(s.game.rearms.fetches.contains_key(&me), "{:?}", s.events(R_SB_NOTHING));
+    s.game.other.itr.kept.no_weapon_search.insert(me);
+    s.run(8.0);
+    assert!(!s.game.rearms.fetches.contains_key(&me));
+    assert!(s.game.held_weapon(me).is_none(), "{:?}", s.events(R_SB_NOTHING));
+    assert!(s.game.present(gun));
+}
+
+#[test]
+fn a_fighter_set_to_prevent_weapon_switch_keeps_what_it_holds() {
+    const MELEE_ONLY: u32 = 0xC51;
+    let mut f = with_arms(fixture());
+    f.data.combat_styles.insert(FormId(MELEE_ONLY), fnv_game::data::CombatStyleDef { weapon_restrictions: 1, ..Default::default() });
+    let me = FormId(R_SB_NOTHING);
+    // The style rule: a Melee Only fighter holding a gun keeps the gun.
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    for (item, n) in [(KNIFE, 1), (PISTOL, 1), (ROUNDS, 5)] {
+        s.game.world.add_item(me, FormId(item), n).unwrap();
+    }
+    assert!(s.game.world.outfit(me).unwrap());
+    s.game.world.equip(me, FormId(PISTOL)).unwrap();
+    s.game.extra.entry(me).or_default().combat_style = Some(FormId(MELEE_ONLY));
+    s.game.other.itr.kept.prevent_weapon_switch.insert(me);
+    assert!(s.game.prevent_weapon_switch(me));
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.run(2.0);
+    s.game.arm_by_style();
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(PISTOL)), "{:?}", s.events(R_SB_NOTHING));
+    // The distance rule: a flamer with its target beyond the flame stays.
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    for (item, n) in [(FLAMER, 1), (INCINERATOR, 1), (ROUNDS, 5)] {
+        s.game.world.add_item(me, FormId(item), n).unwrap();
+    }
+    assert!(s.game.world.outfit(me).unwrap());
+    s.game.world.equip(me, FormId(FLAMER)).unwrap();
+    s.game.other.itr.kept.prevent_weapon_switch.insert(me);
+    let feet = s.feet(R_SB_NOTHING);
+    fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 1500.0, 0.0]);
+    s.run(1.5);
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(FLAMER)), "{:?}", s.events(R_SB_NOTHING));
+    assert_eq!(s.game.take_up_for_distance(me, 1500.0), None);
+    // The knife it held is lost: the pistol it carries is not taken up in its place; a
+    // scripted equip still works.
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    for (item, n) in [(KNIFE, 1), (PISTOL, 1), (ROUNDS, 5)] {
+        s.game.world.add_item(me, FormId(item), n).unwrap();
+    }
+    assert!(s.game.world.outfit(me).unwrap());
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
+    s.game.other.itr.kept.prevent_weapon_switch.insert(me);
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.run(1.0);
+    s.game.world.remove_item(me, FormId(KNIFE), 1).unwrap();
+    s.run(2.0);
+    s.game.arm_by_style();
+    assert_eq!(s.game.take_up_best_carried(me), None);
+    assert!(s.game.held_weapon(me).is_none(), "{:?}", s.events(R_SB_NOTHING));
+    s.game.world.equip(me, FormId(PISTOL)).unwrap();
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(PISTOL)));
 }
