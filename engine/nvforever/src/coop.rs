@@ -2144,7 +2144,7 @@ fn take_events(
     let mut rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
     let is_host = link.is_host();
     let mut notes = Vec::new();
-    let mut refused_full = false;
+    let mut refusal = None;
     for e in link.events() {
         match e {
             Event::Welcomed(id) => {
@@ -2161,7 +2161,14 @@ fn take_events(
             }
             Event::Refused => {
                 notes.push(tr("The host's game is full").into());
-                refused_full = true;
+                refusal = Some(tr("The host's game is full.").to_string());
+            }
+            Event::Incompatible(reason) => {
+                use nvf_coop::net::Mismatch;
+                refusal = Some(match reason {
+                    Mismatch::Core => tr("These games have no common co-op protocol.").to_string(),
+                    Mismatch::Required(id) => trf("These games disagree on required co-op feature {id}.", &[("id", &id)]),
+                });
             }
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
@@ -2506,9 +2513,9 @@ fn take_events(
             c.push(n.into());
         }
     }
-    if refused_full {
-        coop.link = None;
-        coop.fail(tr("The host's game is full."));
+    if let Some(reason) = refusal {
+        coop.stop_joining();
+        coop.fail(&reason);
     }
 }
 

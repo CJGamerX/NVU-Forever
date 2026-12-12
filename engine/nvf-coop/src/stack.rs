@@ -828,7 +828,7 @@ mod tests {
         let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         // A plaintext Hello of the game's protocol: never opened, never passed up.
         let mut hello = crate::net::MAGIC.to_vec();
-        hello.extend_from_slice(&[crate::net::VERSION, 1]);
+        hello.extend_from_slice(&[1]);
         hello.extend_from_slice(&[0; 24]);
         raw.send_to(&hello, at).unwrap();
         std::thread::sleep(Duration::from_millis(50));
