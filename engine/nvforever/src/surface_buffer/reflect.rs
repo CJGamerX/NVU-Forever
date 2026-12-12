@@ -440,9 +440,11 @@ pub(crate) fn refused_status(facts: RowFacts, on: bool) -> Option<&'static str> 
 pub(crate) const REFUSED: &str = "Not with this anti-aliasing on this GPU";
 /// The note of a refused row that is on.
 pub(crate) const REFUSED_NOTE: &str = "{why}, so this does nothing. It can be turned off, not on again.";
-/// The note with the memory at the view's size and samples (the buffer and the colour pyramid).
+/// The note with the memory at the view's size (the buffer and the colour pyramid), single-sample
+/// and multisampled: whole sentences, so a translation never splices a phrase into another.
 pub(crate) const MEMORY_NOTE: &str =
-    "On: pack materials also reflect what is on the screen. Uses about {mb} at {size}{aa}. Takes effect at the next start. Not in the original.";
+    "On: pack materials also reflect what is on the screen. Uses about {mb} at {size}. Takes effect at the next start. Not in the original.";
+pub(crate) const MEMORY_NOTE_MSAA: &str = "On: pack materials also reflect what is on the screen. Uses about {mb} at {size} with {samples}x multisampling. Takes effect at the next start. Not in the original.";
 
 /// The row's note now: the refusal while on and refused, else the memory once the view's size is
 /// known; `None` (its own note) before.
@@ -452,11 +454,9 @@ pub(crate) fn note_of(facts: RowFacts, on: bool) -> Option<String> {
     }
     let size = facts.size?;
     let samples = facts.samples.max(1);
-    let aa = if samples > 1 { format!(" with {samples}x multisampling") } else { String::new() };
-    Some(fnv_util::words::trf(
-        MEMORY_NOTE,
-        &[("mb", &megabytes(total_bytes(size.x, size.y, samples))), ("size", &format!("{}x{}", size.x, size.y)), ("aa", &aa)],
-    ))
+    let (mb, shown_size, count) = (megabytes(total_bytes(size.x, size.y, samples)), format!("{}x{}", size.x, size.y), samples.to_string());
+    let note = if samples > 1 { MEMORY_NOTE_MSAA } else { MEMORY_NOTE };
+    Some(fnv_util::words::trf(note, &[("mb", &mb), ("size", &shown_size), ("samples", &count)]))
 }
 
 fn row_on(w: &World) -> bool {
