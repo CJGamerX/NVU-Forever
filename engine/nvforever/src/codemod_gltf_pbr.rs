@@ -503,17 +503,29 @@ impl CodemodAssetCache {
         }
     }
 
-    pub fn insert_entry(&mut self, mut entry: CachedGltfEntry, global_cap_bytes: usize) {
-        self.access_seq = self.access_seq.wrapping_add(1);
-        entry.last_used_seq = self.access_seq;
-        self.cache_misses = self.cache_misses.wrapping_add(1);
-        let key = entry.key.clone();
+    pub fn admit(
+        &mut self,
+        key: AssetCacheKey,
+        bytes: usize,
+        upload: impl FnOnce(&AssetCacheKey) -> CachedGltfEntry,
+    ) -> Result<&CachedGltfEntry, String> {
+        let owner_cap = self.limits.max_mod_gpu_resident_bytes;
+        let global_cap = self.limits.max_global_gpu_resident_bytes;
+        if bytes > owner_cap || bytes > global_cap {
+            return Err(format!("GPU budget: {bytes} bytes exceed owner limit {owner_cap} or global limit {global_cap}"));
+        }
         if let Some(old) = self.entries.remove(&key) {
             self.subtract_bytes(&old.key.mod_id, old.gpu_bytes);
         }
-        self.add_bytes(&key.mod_id, entry.gpu_bytes);
-        self.entries.insert(key.clone(), entry);
-        self.evict_to_budget(global_cap_bytes, Some(&key));
+        // Reclaim the owner's share first, even when another mod is older globally.
+        self.evict_to_budget(owner_cap - bytes, Some(&key.mod_id));
+        self.evict_to_budget(global_cap - bytes, None);
+        let mut entry = upload(&key);
+        self.access_seq = self.access_seq.wrapping_add(1);
+        entry.last_used_seq = self.access_seq;
+        self.cache_misses = self.cache_misses.wrapping_add(1);
+        self.add_bytes(&key.mod_id, bytes);
+        Ok(self.entries.entry(key).or_insert(entry))
     }
 
     pub fn evict_mod(&mut self, mod_id: &str) -> usize {
@@ -533,12 +545,12 @@ impl CodemodAssetCache {
         count
     }
 
-    pub fn evict_to_budget(&mut self, global_cap_bytes: usize, keep: Option<&AssetCacheKey>) {
-        while self.total_resident_bytes > global_cap_bytes {
+    fn evict_to_budget(&mut self, cap: usize, owner: Option<&str>) {
+        while owner.map_or(self.total_resident_bytes, |id| self.mod_resident_bytes.get(id).copied().unwrap_or(0)) > cap {
             let candidate = self
                 .entries
                 .iter()
-                .filter(|(k, _)| keep != Some(*k))
+                .filter(|(k, _)| owner.is_none_or(|id| k.mod_id == id))
                 .min_by_key(|(_, e)| e.last_used_seq)
                 .map(|(k, _)| k.clone());
             let Some(victim_key) = candidate else {

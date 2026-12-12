@@ -173,6 +173,13 @@ pub struct RadioSound {
 const METER_SAMPLES: u32 = 2048;
 
 impl RadioSound {
+    #[cfg(test)]
+    pub(crate) fn test_tone() -> Self {
+        // Mono 8 kHz PCM WAV with two samples, opened through the real radio decoder.
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\x01\0\xff\xff";
+        Self::new(Arc::from(&wav[..]), 0.0, false).unwrap().0
+    }
+
     fn new(bytes: Arc<[u8]>, start: f64, looping: bool) -> Option<(RadioSound, Arc<AtomicU32>)> {
         let d = open(&bytes)?;
         let level = Arc::new(AtomicU32::new(0));

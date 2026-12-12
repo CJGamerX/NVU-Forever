@@ -1101,7 +1101,32 @@ impl ParsedGltfAsset {
     }
 }
 
+impl ParsedGltfAsset {
+    pub(crate) fn upload_bytes(&self) -> usize {
+        fn bytes(node: &ParsedGltfNode) -> usize {
+            node.primitives
+                .iter()
+                .map(|p| estimate_mesh_gpu_bytes(&p.mesh))
+                .chain(node.children.iter().map(bytes))
+                .sum()
+        }
+        self.roots.iter().map(bytes).sum::<usize>()
+            + self
+                .images
+                .values()
+                .map(|i| i.data.as_ref().map_or(0, Vec::len))
+                .sum::<usize>()
+            + self
+                .skins
+                .iter()
+                .map(|s| s.inverse_bind_matrices.len() * std::mem::size_of::<Mat4>())
+                .sum::<usize>()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn upload_parsed_to_cache_entry(
+    gpu_bytes: usize,
     key: AssetCacheKey,
     asset: ParsedGltfAsset,
     meshes: &mut Assets<Mesh>,
@@ -1110,14 +1135,10 @@ fn upload_parsed_to_cache_entry(
     images: &mut Assets<Image>,
     inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
 ) -> CachedGltfEntry {
-    let mut gpu_bytes: usize = 0;
     let uploaded: BTreeMap<ImageRoleKey, Handle<Image>> = asset
         .images
         .into_iter()
-        .map(|(role_key, img)| {
-            gpu_bytes = gpu_bytes.saturating_add(img.data.as_deref().map_or(0, <[u8]>::len));
-            (role_key, images.add(img))
-        })
+        .map(|(role_key, img)| (role_key, images.add(img)))
         .collect();
 
     fn convert_node(
@@ -1126,12 +1147,10 @@ fn upload_parsed_to_cache_entry(
         materials: &mut Assets<StandardMaterial>,
         pbr_materials: &mut Assets<CodemodPbrMaterial>,
         uploaded: &BTreeMap<ImageRoleKey, Handle<Image>>,
-        gpu_bytes: &mut usize,
     ) -> CachedGltfNode {
         let mut prims = Vec::with_capacity(node.primitives.len());
         for mut prim in node.primitives {
             attach_prim_textures(&mut prim, uploaded);
-            *gpu_bytes = gpu_bytes.saturating_add(estimate_mesh_gpu_bytes(&prim.mesh));
             let mesh_h = meshes.add(prim.mesh);
             let base_material = prim.material.clone();
             let pbr_ext = prim.pbr_ext.clone();
@@ -1156,7 +1175,7 @@ fn upload_parsed_to_cache_entry(
         let children = node
             .children
             .into_iter()
-            .map(|c| convert_node(c, meshes, materials, pbr_materials, uploaded, gpu_bytes))
+            .map(|c| convert_node(c, meshes, materials, pbr_materials, uploaded))
             .collect();
         CachedGltfNode {
             node_index: node.node_index,
@@ -1171,7 +1190,7 @@ fn upload_parsed_to_cache_entry(
     let roots = asset
         .roots
         .into_iter()
-        .map(|n| convert_node(n, meshes, materials, pbr_materials, &uploaded, &mut gpu_bytes))
+        .map(|n| convert_node(n, meshes, materials, pbr_materials, &uploaded))
         .collect();
     let inverse_bindposes_vec = asset
         .skins
@@ -1236,52 +1255,25 @@ pub fn ensure_cached_gltf_entry<'a>(
         return Ok(cache.get_hit(&key).expect("checked"));
     }
     let parsed = load_mod_gltf(limits, bridge, mod_id, asset_path, None)?;
-    cache.check_admission(mod_id, parsed.upload_bytes(), &limits)?;
-    let entry = upload_parsed_to_cache_entry(
-        key.clone(),
-        parsed,
-        meshes,
-        materials,
-        pbr_materials,
-        images,
-        inverse_bindposes,
-    );
-    cache.insert_entry(entry, limits.max_global_gpu_resident_bytes);
-    Ok(cache.entries.get(&key).expect("just inserted"))
+    insert_parsed_into_cache(cache, key, parsed.upload_bytes(), parsed, meshes, materials, pbr_materials, images, inverse_bindposes)
 }
 
-/// Insert an already-parsed (e.g. off-thread preloaded) glTF asset into `CodemodAssetCache`.
+/// Reclaim space before allocating GPU assets, including for staged interior shells.
 #[allow(clippy::too_many_arguments)]
-#[allow(dead_code)]
 pub fn insert_parsed_into_cache<'a>(
     cache: &'a mut CodemodAssetCache,
-    mod_id: &str,
-    asset_path: &str,
-    legacy_profile: bool,
+    key: AssetCacheKey,
+    bytes: usize,
     parsed: ParsedGltfAsset,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
     pbr_materials: &mut Assets<CodemodPbrMaterial>,
     images: &mut Assets<Image>,
     inverse_bindposes: &mut Assets<SkinnedMeshInverseBindposes>,
-) -> &'a CachedGltfEntry {
-    let limits = cache.limits;
-    let key = AssetCacheKey {
-        mod_id: mod_id.to_owned(),
-        asset_path: asset_path.to_owned(),
-        legacy_profile,
-    };
-    let entry = upload_parsed_to_cache_entry(
-        key.clone(),
-        parsed,
-        meshes,
-        materials,
-        pbr_materials,
-        images,
-        inverse_bindposes,
-    );
-    cache.insert_entry(entry, limits.max_global_gpu_resident_bytes);
-    cache.entries.get(&key).expect("just inserted")
+) -> Result<&'a CachedGltfEntry, String> {
+    cache.admit(key, bytes, |key| {
+        upload_parsed_to_cache_entry(bytes, key.clone(), parsed, meshes, materials, pbr_materials, images, inverse_bindposes)
+    })
 }
 
 /// Spawn a cached glTF asset sharing GPU mesh/texture/material handles (`CoW` tint when needed).
@@ -4713,45 +4705,47 @@ mod tests {
         assert_eq!(legacy_img.texture_descriptor.mip_level_count, 1);
     }
 
+    fn cache_asset(cache: &mut CodemodAssetCache, owner: &str, path: &str, bytes: usize) -> Result<(), String> {
+        let key = AssetCacheKey { mod_id: owner.into(), asset_path: path.into(), legacy_profile: false };
+        cache.admit(key, bytes, |k| CachedGltfEntry {
+            key: k.clone(), roots: Vec::new(), images: BTreeMap::new(), skins: Vec::new(),
+            animations: Vec::new(), inverse_bindposes: Vec::new(), gpu_bytes: bytes, last_used_seq: 0,
+        }).map(|_| ())
+    }
+
     #[test]
     fn codemod_asset_cache_reuses_handles_and_evicts_lru() {
         let mut cache = CodemodAssetCache::default();
-        let make_entry = |name: &str, bytes: usize| CachedGltfEntry {
-            key: AssetCacheKey {
-                mod_id: "testmod".into(),
-                asset_path: format!("assets/{name}.glb"),
-                legacy_profile: false,
-            },
-            roots: Vec::new(),
-            images: BTreeMap::new(),
-            skins: Vec::new(),
-            animations: Vec::new(),
-            inverse_bindposes: Vec::new(),
-            gpu_bytes: bytes,
-            last_used_seq: 0,
-        };
-        cache.insert_entry(make_entry("a", 60), 100);
-        cache.insert_entry(make_entry("b", 40), 100);
-        assert!(cache
-            .get_hit(&AssetCacheKey {
-                mod_id: "testmod".into(),
-                asset_path: "assets/a.glb".into(),
-                legacy_profile: false,
-            })
-            .is_some());
-        // Now "b" is LRU, inserting "c" (30 bytes -> total 130 > 100) must evict "b" not "a".
-        cache.insert_entry(make_entry("c", 30), 100);
+        cache.limits.max_global_gpu_resident_bytes = 100;
+        cache_asset(&mut cache, "a", "first", 60).unwrap();
+        cache_asset(&mut cache, "b", "second", 40).unwrap();
+        let key = AssetCacheKey { mod_id: "a".into(), asset_path: "first".into(), legacy_profile: false };
+        assert!(cache.get_hit(&key).is_some());
+        cache_asset(&mut cache, "a", "third", 30).unwrap();
+        assert_eq!(cache.cache_hits, 1);
         assert_eq!(cache.evictions, 1);
         assert_eq!(cache.total_resident_bytes, 90);
-        let mut limits = CodeModAssetBudget::standard();
-        limits.max_mod_gpu_resident_bytes = 100;
-        limits.max_global_gpu_resident_bytes = 110;
-        cache.check_admission("testmod", 10, &limits).unwrap();
-        assert!(cache.check_admission("testmod", 11, &limits).is_err());
-        cache.check_admission("other", 20, &limits).unwrap();
-        assert!(cache.check_admission("other", 21, &limits).is_err());
-        assert!(cache.entries.keys().any(|k| k.asset_path == "assets/a.glb"));
-        assert!(!cache.entries.keys().any(|k| k.asset_path == "assets/b.glb"));
+        assert!(cache.entries.contains_key(&key));
+        assert!(!cache.mod_resident_bytes.contains_key("b"));
+        assert!(cache_asset(&mut cache, "b", "oversized", 101).is_err());
+        assert_eq!(cache.total_resident_bytes, 90);
+    }
+
+    #[test]
+    fn owner_eviction_precedes_global_and_preserves_other_mods() {
+        let mut cache = CodemodAssetCache::default();
+        cache.limits.max_mod_gpu_resident_bytes = 60;
+        cache.limits.max_global_gpu_resident_bytes = 100;
+        cache_asset(&mut cache, "b", "oldest", 40).unwrap();
+        cache_asset(&mut cache, "a", "old", 30).unwrap();
+        cache_asset(&mut cache, "a", "keep", 30).unwrap();
+        cache_asset(&mut cache, "a", "new", 30).unwrap();
+        assert_eq!(cache.mod_resident_bytes["b"], 40);
+        assert_eq!(cache.mod_resident_bytes["a"], 60);
+        assert!(!cache.entries.keys().any(|k| k.asset_path == "old"));
+        assert!(cache_asset(&mut cache, "a", "new", 61).is_err());
+        assert_eq!(cache.evictions, 1);
+        assert_eq!(cache.total_resident_bytes, 100);
     }
 
 

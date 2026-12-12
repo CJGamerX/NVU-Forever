@@ -514,18 +514,16 @@ fn sync_world_builder_visuals(
                                     }
                                 }
                                 if let Some(ref mut ibps) = inverse_bindposes {
-                                    let entry = crate::codemod_gltf::insert_parsed_into_cache(
-                                        cache,
-                                        &cell.owner.mod_id,
-                                        shell,
-                                        cache_key.legacy_profile,
-                                        asset,
-                                        &mut meshes,
-                                        &mut materials,
-                                        pbr_mats,
-                                        &mut images,
-                                        ibps,
-                                    );
+                                    let entry = match crate::codemod_gltf::insert_parsed_into_cache(
+                                        cache, cache_key, asset.upload_bytes(), asset, &mut meshes, &mut materials, pbr_mats, &mut images, ibps,
+                                    ) {
+                                        Ok(entry) => entry,
+                                        Err(err) => {
+                                            warn!("world-builder: failed to cache interior shell {shell:?}: {err}");
+                                            p3b.report_load_failed(cell.token);
+                                            return;
+                                        }
+                                    };
                                     spawn_cached_gltf_pbr(
                                         &mut commands,
                                         &mut materials,

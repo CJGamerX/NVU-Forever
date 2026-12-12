@@ -13,6 +13,7 @@ use crate::codemod_p2b::{with_live_phase2b_queries, AudioDecidePhase2bQueries};
 use crate::codemod_p3h::Phase3hBridge;
 use crate::music::LayeredMusic;
 use crate::phys::PhysState;
+use crate::radio::RadioSound;
 use crate::reverb::{Preset, RoomReverb};
 use crate::script::ScriptState;
 use crate::sfx::{Panned, PcmSound, Sfx};
@@ -290,7 +291,11 @@ fn drive_audio_decide_system(
     pcm_players: Query<&AudioPlayer<PcmSound>>,
     panned_pcm_players: Query<&AudioPlayer<Panned<PcmSound>>>,
     panned_layered_players: Query<&AudioPlayer<Panned<LayeredMusic>>>,
-    panned_source_players: Query<&AudioPlayer<Panned<AudioSource>>>,
+    (panned_source_players, radio_players, mut radio_assets): (
+        Query<&AudioPlayer<Panned<AudioSource>>>,
+        Query<&AudioPlayer<Panned<RadioSound>>>,
+        ResMut<Assets<Panned<RadioSound>>>,
+    ),
     mut pcm_assets: ResMut<Assets<PcmSound>>,
     mut panned_pcm_assets: ResMut<Assets<Panned<PcmSound>>>,
     mut panned_layered_assets: ResMut<Assets<Panned<LayeredMusic>>>,
@@ -359,7 +364,7 @@ fn drive_audio_decide_system(
         .map(|id| id.0)
         .collect();
 
-    // 4. Execute batched on-sounds-start, on-sounds-stop, and on-audio-tick under 1 ms epoch budget.
+    // 4. Execute batched on-sounds-start, on-sounds-stop, and on-audio-tick under 2 ms epoch budget.
     //    Lend PhysState queries so `spatial-query.raycast-batch(sound)` works live inside AudioDecideSet!
     let dt = time.delta_secs();
     let decisions = if let Some(ref mut phys_res) = phys {
@@ -389,6 +394,8 @@ fn drive_audio_decide_system(
             &panned_pcm_players,
             &panned_layered_players,
             &panned_source_players,
+            &radio_players,
+            &mut radio_assets,
             &mut pcm_assets,
             &mut panned_pcm_assets,
             &mut panned_layered_assets,
