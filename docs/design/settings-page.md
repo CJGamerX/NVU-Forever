@@ -26,7 +26,8 @@ one is broken. Read §1–§4 for how the page works.
    tab with no heading (and a Tweaks row to the group Other); the layout tests list every
    row there is (`KNOWN`), so a new row fails them until it is placed.
 2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
-   [design, M3b] The game adds Code Mods after Debug when packages are discovered.
+   [design, #7445] When Code Mod packages are discovered, Code Mods appears after Debug.
+   It lists player-wide asset limits before the package rows.
    Its package-driven rows use `config.toml` and `codemods.ini` (§5 and §8.9 of
    [code-mods.md](code-mods.md)), outside the game-wide settings registry and export.
    Display holds the screen, the frame rate, upscaling, anti-aliasing, frame generation and
@@ -235,10 +236,11 @@ each other (a rebind swaps them, whatever the Duplicate Binds tweak says) [desig
 1. Each section takes the rows of its keys that are registered; a missing optional row
    (lip sync without lip data, the draw distances without `DrawDistances`, …) is left
    out, a section left with none is dropped.
-2. All eight tabs are there, an empty one too (Tweaks today).
+2. The eight standard tabs are always present, including empty tabs. Code Mods appears
+   after Debug when packages are discovered.
 3. **A row the table does not name** keeps the group it registered with as its tab, with
    no heading, after the tab's named rows, in registry order. A group that is none of the
-   eight becomes a tab of its own after Debug, in the order such groups first appear in
+   listed tabs becomes a tab of its own after the named tabs, in the order such groups first appear in
    the registry. No group is renamed: an unnamed `Sound` row shows under a `Sound` tab,
    not under Audio.
 4. Every registered row is listed exactly once.

@@ -150,6 +150,7 @@ mod remove_script_package_flee;
 mod respawn;
 mod save_pairs;
 mod save_repairs;
+mod save_unloaded_vars;
 mod script_events;
 mod script_stack;
 mod short_hex_receivers;

@@ -503,9 +503,16 @@ shadows, nvforever light_shadows.rs, docs/design/graphics-enhanced.md §3.17), m
   shadow lookups; `nvf_spot_shadow_layer` turns a spot light's id into its layer (from the
   same bits, else Bevy's `light_id + spot_light_shadowmap_offset`). In
   `calculate_uv_offset_scale_jimenez_fourteen` (#6216), world views (`ambient_color.a < 0`)
-  on directional cascades (`abs(texel_size - SPOT_SHADOW_TEXEL_SIZE) > 1e-6`) divide
-  `texel_size` by 70 (game units per metre) clamped to `>= 0.00390625` m before applying
-  Bevy's metre-calibrated fudge factor, leaving spot lights and non-world views unchanged.
+  on directional cascades divide `texel_size` by 70 (game units per metre) clamped to
+  `>= 0.00390625` m before applying Bevy's metre-calibrated fudge factor, leaving spot
+  lights and non-world views unchanged. Since #7061 the caller says which kind of light it
+  samples: `sample_shadow_map`, `sample_shadow_map_pcss`,
+  `sample_shadow_map_jimenez_fourteen` and `calculate_uv_offset_scale_jimenez_fourteen`
+  take a last `is_spot: bool` (Bevy's have none), `true` from the spot lookups in
+  `shadows.wesl` and `volumetric_fog.wesl`, `false` from the cascade lookups
+  (`shadows.wesl`, `nvf_sample_directional_pcss`, nvf-assets `nif_material.wesl`). Before,
+  the kind was guessed from `abs(texel_size - SPOT_SHADOW_TEXEL_SIZE) > 1e-6`, which a
+  cascade 55 units across on a 4096 map matched bit for bit.
 - `src/render/shadows.wesl`: Bevy's `fetch_point_shadow` and `fetch_spot_shadow` are renamed
   `nvf_fetch_point_shadow_unfaded` and `nvf_fetch_spot_shadow_unfaded` (the spot one takes
   its layer from `nvf_spot_shadow_layer`); new `fetch_point_shadow` and `fetch_spot_shadow`
@@ -1076,11 +1083,28 @@ partial chain faults off Metal is [hypothesis]. The checks take the cache lookup
 closure (`nvf_chain_loaded`, replacing upstream's per-pipeline `is_loaded` helpers) so the
 `nvf_chain_gate_tests` unit tests can build `PreprocessPipelines` without creating pipelines.
 
+Shared directional shadow cascades ([design, #5885 / #5966]): `src/render/light.rs`
+adds the extracted resource `NvfReuseDirectionalShadowMaps` (`donor_view` and
+`skip_views`). In `prepare_lights`, a skip view reuses the donor view's directional
+shadow map layers when the light does not use occlusion culling and matches the donor's
+cascade count and starting layer, despawning duplicate shadow view entities while still
+writing its `GpuDirectionalCascade` uniforms. `extract_lights` keeps CPU caster lists
+for every view so `prepare_lights` can fall back cleanly to drawing if the donor or its
+layer layout is unavailable. Without the resource (or with no donor/skip views),
+upstream's per-view directional shadow preparation runs unchanged.
+
 EON diffuse lighting ([design, #4932]): `src/render/pbr_lighting.wesl` adds
 `LightingInput::nvf_eon_o_over_avg`. The engine's display shader fills this
 view-dependent factor once per fragment and reuses it across its direct lights.
 Skin, hair and transmissive shading use their own parameters through the
 shared diffuse BRDF and compute their dielectric transmission locally.
+
+Dense GPU mesh-instance lookup and visibility bitset prep ([design, #5874 / #5970]):
+`src/render/mesh.rs` adds an O(1) `dense` cache (`DENSE_MESH_INSTANCES_MAX_INDEX = 262_144`)
+to `RenderMeshInstancesGpu` with full `Entity` generation validation on lookup/removal
+(covered by `dense_gpu_mesh_instances_cache_respects_entity_generation_and_removal`).
+`src/render/light.rs` calls `visibility_extraction_system_param.prepare_lookup()` in
+`extract_lights` to populate the synced-entity bitset before light visibility extraction.
 
 Unified group 2 mesh bind-group layouts ([design, #5820 / #5927]):
 `src/render/mesh_bindings.rs` (`MeshLayouts::unified_layouts_enabled`,
@@ -1400,6 +1424,20 @@ nvforever grass.rs `GrassChunk`, #6075), marked `NVForever directional shadow on
 Bevy inserts no such component; without it nothing changes. Upstream can keep a mesh out of
 every light's shadows (`NotShadowCaster`) but not out of only the point and spot lights';
 drop this if it gains a per-light-kind caster filter.
+
+Directional shadow cascade sharing and CPU culling ([design, #5885 / #5966]): in
+`src/lib.rs`, `check_dir_light_mesh_visibility` and helpers (`ActiveOrthoEnvelope`,
+`enclosing_radius_sq`, `build_active_ortho_envelope`) add the resources
+`NvfSkipDirLightShadowView` (`views`, `held_mask`) and `NvfDirLightSliceHulls`
+(`NvfDirLightSliceHull`). Views listed in `NvfSkipDirLightShadowView` and cascades masked
+by `held_mask` skip redundant CPU caster culling, while active orthographic cascades
+pre-filter casters using the view-wide light-space sphere envelope
+(`ActiveOrthoEnvelope::intersects_sphere`) and the per-cascade orthographic X/Y
+check. The full per-cascade OBB/frustum test runs next, followed by the
+optional injected slice hull check. Without `NvfSkipDirLightShadowView` no view or held
+skip runs and without `NvfDirLightSliceHulls` no injected slice hulls are applied, but
+active orthographic cascades still pre-filter casters with the light-space sphere
+envelope (`build_active_ortho_envelope`) when they support it.
 
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -1791,11 +1829,16 @@ HDR output (docs/design/hdr-output.md), marked `NVForever HDR output` in
 `src/view/window/mod.rs`: the statics `NVF_HDR_SURFACE` (asked for), `NVF_HDR_SURFACE_ACTIVE`
 (the window's surface is fp16 scRGB) and `NVF_HDR_SURFACE_DECIDED` (a surface has been
 made). When the surface is made with HDR asked for (`NVF_HDR_SURFACE` or `NVF_HDR=1`) and
-it offers `Rgba16Float`, that format is chosen; `SurfaceColorSpace::Auto` makes it scRGB.
-Upstream prefers an sRGB format. `SurfaceData` keeps the SDR format and whether fp16 is
-offered; `nvf_hdr_changed` compares the asked-for output with the configured format each
-frame, and a change reconfigures the surface at once (no restart). Test aid
-`NVF_PLAY_TEST_SDR_SURFACE=1`: the surface counts as offering no `Rgba16Float`.
+it offers `Rgba16Float` in extended linear sRGB (`nvf_hdr_color_space`, #6256: the colour
+spaces from `SurfaceCapabilities::color_spaces`), that format is chosen and configured with
+`SurfaceColorSpace::ExtendedSrgbLinear` by name (`nvf_color_space`; SDR formats keep
+`Auto`), since `Auto` falls back to plain sRGB for fp16 when scRGB is not offered. The
+configured format and colour space are logged. Upstream prefers an sRGB format.
+`SurfaceData` keeps the SDR format and whether fp16 in scRGB is offered; `nvf_hdr_changed`
+compares the asked-for output with the configured format each frame, and a change
+reconfigures the surface at once (no restart). Test aids `NVF_PLAY_TEST_SDR_SURFACE=1`: the
+surface counts as offering no `Rgba16Float`; `NVF_PLAY_TEST_NO_SCRGB=1`: it offers
+`Rgba16Float` in plain sRGB only. The two functions' tests are in nvforever `hdr.rs`.
 
 MeshAllocator in-place reuse and dense index cache (`#4792`, `[design]`), marked
 `NVForever (#4792)` in `src/mesh/allocator.rs` and `src/slab_allocator.rs`:
@@ -1816,12 +1859,35 @@ MeshAllocator in-place reuse and dense index cache (`#4792`, `[design]`), marked
   and deallocation. Drop this patch if upstream adopts in-place slab reuse and dense
   allocator lookups.
 
+Double-buffered CPU visibility list collection ([design, #5885 / #5966]): in
+`src/view/visibility/mod.rs`, `RenderVisibleEntitiesClass` adds a reusable
+`scratch_cpu_culling` buffer swapped with `entities_cpu_culling` in
+`update_cpu_culled_entities` so steady-state frames diff visible entities without
+allocating or freeing a `Vec` per view, and
+`collect_visible_cpu_culled_entities_for_subview` skips `sort_unstable_by_key` when the
+entity list is already sorted by `MainEntity` (covered by unit test
+`update_cpu_culled_entities_diffs_and_reuses_double_buffer`).
+
 GPU diagnostics ([design, #4934]): `src/diagnostic/{internal,mod}.rs` and
 `src/renderer/render_context.rs` close spans by `SpanId`, keep encoder spans
 top-level, and sum matching GPU measurements per frame. The recorder reserves
 1024 timestamp queries, emits `zz:frame_gpu_wall`, and collects pipeline statistics
 only with `NVF_PLAY_TEST_PROFILE_STATS=1`. `src/gpu_readback.rs` completes failed
 maps and range reads so their staging buffers can be retired.
+
+Cached depth/stencil views, galloping dirty specializations, and bitset visibility extraction ([design, #5874 / #5970]):
+`src/texture/texture_cache.rs` and `src/texture/texture_attachment.rs` pre-create and
+reuse `depth_view` / `stencil_view` handles on `CachedTexture` so
+`DepthStencilViews::from_texture` keeps `TextureViewId` stable across frames.
+`src/camera.rs` adds `sort_changed_renderables`, `prepare_dirty_specializations`, and
+monotonic galloping merge (`VisibleChangedRenderablesIter`) over sorted visible lists,
+bypassing scratch dedup in `iter_to_queue` when pending queues are empty and at most one
+source is active. `src/view/visibility/mod.rs` adds `SyncedEntityBitset` with generation
+checks to filter unsynced entities before ECS lookup. `src/view/mod.rs` caches default
+`ColorGradingUniform` and updates `ViewUniformOffset` in place; `src/batching/gpu_preprocessing.rs`
+replaces linear `free_uniform_indices.contains` with an O(1) `free_bitset` and
+`add_multiple`; and `src/mesh/allocator.rs` skips `dense_buffers` rebuilds on in-place
+mesh updates (`in_place_mesh_update_skips_dense_buffer_rebuild`).
 
 Per-frame render-phase and view-target map reuse ([design, #5873 / #5969]):
 `src/render_phase/mod.rs` iterates `&self.unbatchable_meshes` directly instead of cloning

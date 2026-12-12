@@ -1224,14 +1224,7 @@ impl App {
         // As the game reads them: an older pair as the row that took it over (catalog::stored_rows).
         self.stored = catalog::stored_rows(&self.ini_text);
         self.edits.clear();
-        // The game writes its menu at each start (src/catalog.rs): the page follows it, on the
-        // same tab.
-        let menu = Catalog::load(self.ini_path().as_deref());
-        let on = self.tabs.get(self.tab).cloned();
-        self.tabs = menu.tab_names();
-        self.tab_labels = menu.tabs.iter().map(|(_, l)| l.clone()).collect();
-        self.rows = menu.rows;
-        self.tab = on.and_then(|on| self.tabs.iter().position(|t| *t == on)).unwrap_or(0);
+        self.reload_settings_menu();
         self.game_edit = Config::from_ini(&self.ini_text).game_dir.map(|p| p.display().to_string()).unwrap_or_default();
         self.ini = IniForm::read(&self.ini_text);
         self.resolve_theme();
@@ -1252,6 +1245,16 @@ impl App {
         self.bench_tiers = None;
         // The DLSS folder is beside the game this INI starts (crate::dlss::folder_for).
         self.dlss = crate::dlss::Status::read(self.exe.as_deref());
+    }
+
+    fn reload_settings_menu(&mut self) {
+        let installed = crate::codemods::has_package_manifests(self.home.as_ref(), &self.ini_text);
+        let menu = Catalog::load(self.ini_path().as_deref()).with_code_mods(installed);
+        let on = self.tabs.get(self.tab).cloned();
+        self.tabs = menu.tab_names();
+        self.tab_labels = menu.tabs.iter().map(|(_, l)| l.clone()).collect();
+        self.rows = menu.rows;
+        self.tab = on.and_then(|on| self.tabs.iter().position(|t| *t == on)).unwrap_or(0);
     }
 
     fn launcher_flag(&self, key: &str, default: bool) -> bool {
@@ -2089,6 +2092,9 @@ impl App {
                     }
                     if page == Page::CodeMods {
                         self.code_mods.open();
+                    }
+                    if page == Page::Settings {
+                        self.reload_settings_menu();
                     }
                     if page == Page::Benchmark {
                         // Read the results again: a run from the command line adds one too.

@@ -37,6 +37,7 @@ mod android_render_diagnostics;
 #[cfg(any(target_os = "android", test))]
 mod android_render_admission;
 mod mobile_performance;
+mod quality_governor;
 mod gpu_occlusion;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
 #[cfg(target_os = "ios")]
@@ -53,6 +54,10 @@ mod native_crash_unix;
 mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
+mod codemod_anim_ik;
+mod codemod_ui_menus;
+mod codemod_devtools;
+mod codemod_world_sim;
 mod codemod_gltf;
 mod codemod_content;
 mod codemod_hud;
@@ -61,6 +66,8 @@ mod codemod_vfx;
 mod codemod_vehicles;
 mod codemod_visual;
 mod codemod_weather;
+mod codemod_world_builder;
+mod codemod_render_fx;
 mod view_hold;
 mod nif_attachments;
 mod extra_camera;
@@ -420,6 +427,12 @@ struct Args {
     /// Load an extra code-mod folder and allow reloading that folder from the console.
     #[arg(long, value_name = "FOLDER")]
     codemod: Option<PathBuf>,
+    /// Enable Code Mods 0.3 live dev mode (file-watcher hot-reload & sandboxed REPL).
+    #[arg(long)]
+    codemod_dev: bool,
+    /// Open Code Mod DevTools on boot when developer mode is enabled (test aid).
+    #[arg(long)]
+    codemod_dev_open: bool,
     /// Record schema directory.
     #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv"))]
     esm_schema: PathBuf,
@@ -1526,6 +1539,19 @@ pub fn run_android() {
     }
 }
 
+fn register_codemod_devtools(app: &mut App, dev_cfg: codemod_devtools::CodemodDevToolsConfig) {
+    let bridge3g = app
+        .world()
+        .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
+        .cloned()
+        .unwrap_or_default();
+    bridge3g.set_dev_mode(dev_cfg.dev_mode);
+    app.insert_resource(bridge3g);
+    if dev_cfg.dev_mode {
+        app.add_plugins(codemod_devtools::CodemodDevToolsPlugin { config: dev_cfg });
+    }
+}
+
 fn run_with_args(line: Vec<String>) -> AppExit {
     let launched = std::time::Instant::now();
     let mut line = with_default_mode(line);
@@ -2470,8 +2496,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     let scene_row = reflection_choice == graphics::Reflections::Scene;
     let scene_aid = dev_aids::var(scene_cube::ENV);
     let scene_mode = scene_cube::run_mode(scene_row, reflections, authored, physical_pbr, scene_aid.as_deref());
-    // Only with the capture installed is the eye's room left without a room probe (the
-    // capture serves it, reflection_sky.rs `wanted_probes`); otherwise every near room keeps one.
+    // Only with the capture installed is the bound capture's room left without a room probe
+    // (the capture serves it, reflection_sky.rs `wanted_probes`); otherwise every near room keeps one.
     app.add_plugins(reflection_sky::ReflectionSkyPlugin { row: reflections, authored, scene: scene_mode.is_some() });
     // The start's line names the choice in effect: the row's Scene, or the row's choice the
     // developer aid overrides.
@@ -2758,7 +2784,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Update,
         (
             codemod_hud::drive_codemod_hud,
-            codemod_projectiles::drive_codemod_projectiles,
+            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
             codemod_content::drive_codemod_content,
             codemod_vehicles::drive_vehicles,
         )
@@ -2843,6 +2869,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     // Clips that drive actors' part materials (the Securitron screens), once posed.
     .add_systems(Update, actor_materials::pose.after(locomotion::drive).run_if(nvf_play::photo_mode::view_live))
+    .add_systems(Update, actor_materials::pose_own.run_if(nvf_play::photo_mode::view_live))
     .init_resource::<actor_materials::PlayerRigMaterials>()
     .add_systems(Update, actor_materials::pose_player.after(nvf_play::player::BodySet))
     .add_systems(Update, timelapse.after(sky::update_sky))
@@ -3196,14 +3223,23 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             if has_residents {
                 app.add_systems(
                     Update,
-                    nav::clear_phase2b_nav_graph
+                    (
+                        nav::clear_phase2b_nav_graph,
+                        codemod_world_builder::sync_runtime_navmesh_regions,
+                    )
+                        .chain()
                         .after(nvf_play::PlaySet::Scripts)
                         .before(residents::drive),
                 );
             } else {
                 app.add_systems(
                     Update,
-                    nav::clear_phase2b_nav_graph.after(nvf_play::PlaySet::Scripts),
+                    (
+                        nav::clear_phase2b_nav_graph,
+                        codemod_world_builder::sync_runtime_navmesh_regions,
+                    )
+                        .chain()
+                        .after(nvf_play::PlaySet::Scripts),
                 );
             }
         }
@@ -3358,6 +3394,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(tool_panel::ToolPanelPlugin);
         // The visual preset editor (#5831) on that panel; closed until its binding.
         app.add_plugins(preset_editor::PresetEditorPlugin);
+        let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
+            args.codemod_dev,
+            args.codemod_dev_open,
+        );
+        register_codemod_devtools(&mut app, dev_cfg);
     }
     if play_settings {
         settings::register(&mut app);
@@ -3641,6 +3682,64 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        let bridge3b = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3b::Phase3bBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3b_bridge(bridge3b.clone());
+        {
+            let b3 = bridge3b.clone();
+            if let Some(b2b) = app.world().get_resource::<nvf_play::codemod_p2b::Phase2bBridge>() {
+                b2b.set_terrain_sculpt_provider(Some(std::sync::Arc::new(move |x, y, base_z| {
+                    b3.evaluate_terrain_sculpt(x, y, base_z)
+                })));
+            }
+        }
+        app.insert_resource(bridge3b);
+        app.add_plugins(codemod_world_builder::WorldBuilderPlugin);
+        let bridge3c = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3c::Phase3cBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3c_bridge(bridge3c.clone());
+        app.insert_resource(bridge3c);
+        app.add_plugins(codemod_render_fx::CodemodRenderFxPlugin);
+        let bridge3e = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3e::Phase3eBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3e_bridge(bridge3e.clone());
+        app.insert_resource(bridge3e);
+        app.add_plugins(codemod_anim_ik::CodemodAnimIkPlugin);
+        let bridge3f = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3f::Phase3fBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3f_bridge(bridge3f.clone());
+        app.insert_resource(bridge3f);
+        app.add_plugins(codemod_ui_menus::CodemodUiMenusPlugin);
+        let bridge3g = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(b2b) = app.world().get_resource::<nvf_play::codemod_p2b::Phase2bBridge>() {
+            b2b.set_phase3g_bridge(bridge3g.clone());
+        }
+        launch.set_phase3g_bridge(bridge3g.clone());
+        app.insert_resource(bridge3g);
+        let bridge3h = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3h::Phase3hBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3h_bridge(bridge3h.clone());
+        app.insert_resource(bridge3h);
+        app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }
@@ -3918,7 +4017,7 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
-fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
+pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
     // A short fast travel under the player's Improved Weather tweak keeps the weather.
     if let Some(mut h) = hold.filter(|h| h.0) {
         h.0 = false;
@@ -3930,7 +4029,7 @@ fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sk
             sky.set_live_global(id, v);
         }
     }
-    if sky.time_scale > 0.0 || args.still_sky {
+    if sky.time_scale > 0.0 || args.still_sky || sky.is_previewing_hour() {
         return;
     }
     // The New Game sky follows the calendar. Script startup applies any
@@ -3980,7 +4079,7 @@ fn timelapse(
     args: Res<Args>,
     mut commands: Commands,
 ) {
-    if sky.time_scale <= 0.0 || sky.interior.is_some() {
+    if sky.time_scale <= 0.0 || sky.interior.is_some() || sky.is_previewing_hour() {
         return;
     }
     if !sky.clock_running {

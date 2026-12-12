@@ -1097,7 +1097,7 @@ fn trade_screen(
         } else {
             let mine = my_stock(&sim);
             if let Some(m) = active.bypass_change_detection().0.as_mut() {
-                if barter::fill(m, &t.book, &t.name, &mine, sim.forms, t.event.as_ref(), now) {
+                if barter::fill(m, &t.book, &t.name, &mine, &sim.world, t.event.as_ref(), now) {
                     active.set_changed();
                 }
             }

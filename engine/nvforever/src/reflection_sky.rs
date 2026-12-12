@@ -48,8 +48,8 @@
 //!   from the eye moved into that box, so a room seen through a portal reflects its own room
 //!   rather than the one the eye stands in. The camera's cube serves what lies in no probe's
 //!   box. Not under Physical lighting. With the scene cube installed (the row's Scene,
-//!   scene_cube.rs) the room marker the eye is in gets none, so the camera's cube, the
-//!   capture anchored to that room, serves it ([`wanted_probes`]).
+//!   scene_cube.rs) the room marker the bound capture is anchored to gets none, so the
+//!   camera's cube, that capture, serves it ([`wanted_probes`], [`ShownCaptureRoom`]).
 //! - **Outdoors near lamps** ([`Content::SkyAndGround`]): stage 1's content plus what the
 //!   placed lamps whose sphere reaches the ground near the eye add to level ground under it,
 //!   and their lobes (nvf_assets `reflection_room::GroundLamps`).
@@ -1191,13 +1191,19 @@ pub struct ReflectionSky {
     probe_fills: u64,
     /// The most room probes at once.
     probes_most: usize,
-    /// The interior, the rooms of the probe set and the eye's room left to the captured scene,
-    /// last logged.
+    /// The interior, the rooms of the probe set and the room left to the captured scene, last
+    /// logged.
     probe_set_logged: Option<(Option<u32>, Vec<u32>, Option<u32>)>,
-    /// The scene cube is installed (main.rs, scene_cube.rs `run_mode`): the eye's room gets no
-    /// room probe ([`wanted_probes`]).
+    /// The scene cube is installed (main.rs, scene_cube.rs `run_mode`): the room of the bound
+    /// capture gets no room probe ([`wanted_probes`]).
     pub(crate) scene: bool,
 }
+
+/// The room marker the capture bound on the world camera is anchored to, none while no capture
+/// is bound or it is anchored otherwise: written by scene_cube.rs (`publish_room`, PostUpdate),
+/// so [`produce`] reads the previous frame's ([`wanted_probes`]).
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShownCaptureRoom(pub Option<u32>);
 
 impl ReflectionSky {
     pub fn new(row: bool, authored: bool) -> ReflectionSky {
@@ -1396,12 +1402,16 @@ type ReflectionCamera<'w, 's> = Query<
 
 /// The room probes wanted now (room_probes.rs): the rooms' (reference, box in Bevy space),
 /// nearest first, from the eye (Bevy space). With `scene` (the scene cube is installed,
-/// scene_cube.rs) the room marker the eye is in ([`marker_box`]) is left out and returned
-/// second: the world camera's cube, the capture anchored to that room, serves it, and
-/// while no capture is bound the camera's synthetic cube holds that room as its probe
-/// would [design]. The others stay, so up to [`room_probes::MAX_ROOM_PROBES`] - 1 then.
-pub fn wanted_probes(rooms: &crate::rooms::Rooms, cell: Option<u32>, eye: Vec3, scene: bool) -> (Vec<(u32, RoomBox)>, Option<u32>) {
-    let served = if scene { marker_box(Some(rooms), cell, eye).map(|(id, _)| id) } else { None };
+/// scene_cube.rs) the room marker the bound capture is anchored to (`shown`,
+/// [`ShownCaptureRoom`]), if a room of these markers, is left out and returned second: the
+/// world camera's cube, that capture, serves it. Every other near room keeps its probe, the
+/// eye's own too, so a room the eye has just stepped into shows its own synthetic room until
+/// its capture is the one shown, never the previous room's capture [design]. No capture
+/// bound, or one anchored by the rays, the eye or outdoors: nothing is left out, main's list
+/// (with none bound the eye's room's probe holds what the camera's synthetic cube holds). Up to
+/// [`room_probes::MAX_ROOM_PROBES`] - 1 with one left out.
+pub fn wanted_probes(rooms: &crate::rooms::Rooms, eye: Vec3, scene: bool, shown: Option<u32>) -> (Vec<(u32, RoomBox)>, Option<u32>) {
+    let served = shown.filter(|id| scene && rooms.rooms.iter().any(|r| r.id == *id));
     let wanted = room_probes::probe_rooms(&rooms.rooms, crate::world::bevy_to_game(eye))
         .into_iter()
         .map(|i| &rooms.rooms[i])
@@ -1430,6 +1440,7 @@ pub fn produce(
     lights: PlacedLights,
     tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
     mut probes: Query<(Entity, &mut room_probes::RoomProbe)>,
+    shown_room: Option<Res<ShownCaptureRoom>>,
 ) {
     if matches!(state.phase, Phase::Off(_)) {
         return;
@@ -1473,7 +1484,8 @@ pub fn produce(
     let key = (sky.interior.is_some(), cell, marker_box(rooms.as_deref(), cell, eye).map(|(id, _)| id));
     let profile_revision = profile.as_ref().map(|p| p.last_changed().get());
     let profile_changed = !key.0 && profile_revision != state.profile_revision;
-    let prompt = target_changed || state.key != Some(key) || profile_changed;
+    // So does another room of the bound capture (the room probes, [`wanted_probes`]).
+    let prompt = target_changed || state.key != Some(key) || profile_changed || shown_room.as_ref().is_some_and(|r| r.is_changed());
     let now = time.elapsed_secs_f64();
     if state.phase == Phase::On && !prompt && state.last_check.is_some_and(|t| now - t < CHECK_INTERVAL) {
         return;
@@ -1490,10 +1502,11 @@ pub fn produce(
         .collect();
     let no_interior_fog = tweaks.as_ref().is_some_and(|t| t.no_interior_fog);
     // The rooms' probes (room_probes.rs): their own boxes and lamps, whichever room the eye
-    // is in.
+    // is in; under Scene not the bound capture's room.
     let light = interior_light(&sky, sun.single().ok(), cell, no_interior_fog);
+    let shown = shown_room.and_then(|r| r.0);
     let (wanted, served) = match (&light, rooms.as_deref()) {
-        (Some(_), Some(r)) if r.cell.is_some() && r.cell == cell && !nvf_assets::authored::physical_pbr() => wanted_probes(r, cell, eye, state.scene),
+        (Some(_), Some(r)) if r.cell.is_some() && r.cell == cell && !nvf_assets::authored::physical_pbr() => wanted_probes(r, eye, state.scene, shown),
         _ => (Vec::new(), None),
     };
     let fallback = DomeProfile::fallback();
@@ -1630,6 +1643,7 @@ pub struct ReflectionSkyPlugin {
 impl Plugin for ReflectionSkyPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ReflectionSky { scene: self.scene, ..ReflectionSky::new(self.row, self.authored) })
+            .init_resource::<ShownCaptureRoom>()
             .add_systems(Update, (produce.after(crate::sky::update_sky), room_probes::apply.after(produce)))
             .add_systems(Last, report);
     }

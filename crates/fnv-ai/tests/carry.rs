@@ -627,6 +627,14 @@ impl Sim<'_> {
     }
 }
 
+/// Counts the cell `actor` stands in as loaded (the sim loads none by itself), and
+/// returns it.
+fn load_cell_of(s: &mut Sim, actor: u32) -> FormId {
+    let cell = s.game.cell_of(FormId(actor)).expect("the actor stands in a cell");
+    s.game.loaded_cells.insert(cell);
+    cell
+}
+
 fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -3337,6 +3345,9 @@ fn an_actor_without_packages_goes_back_to_where_it_was_placed() {
 fn continue_during_combat_keeps_the_package_going() {
     let f = fixture();
     let mut s = sim(&f, &[R_STEADY, R_TRAVEL]);
+    // The courier has No Low Level Processing: it chooses its package only in a loaded
+    // cell (`Game::unloaded_without_low_level`, #7417).
+    load_cell_of(&mut s, R_STEADY);
     s.run(1.0);
     for a in [R_STEADY, R_TRAVEL] {
         assert_eq!(s.ai.agents[&FormId(a)].activity, Activity::Travelling);
@@ -3387,6 +3398,35 @@ fn an_actor_warning_the_player_stops_faces_it_then_walks_on() {
     let ev = s.events(R_TRAVEL);
     assert!(ev.iter().any(|e| matches!(e, AiEvent::SearchOver { why } if why.contains("warning"))), "{ev:?}");
     assert_eq!(s.ai.agents[&me].activity, Activity::Travelling);
+}
+
+/// #7056 follow-up: an actor warning a player who is in another interior or worldspace
+/// still stops, but does not turn to the player's coordinates there: they are not its
+/// space's (`crate::alert` `warn_step`, as a script's Look).
+#[test]
+fn an_actor_warning_a_player_in_another_space_stops_without_turning() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].activity, Activity::Travelling);
+    assert_ne!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, D);
+    let (me, player) = (FormId(R_TRAVEL), FormId::PLAYER_REF);
+    let at = s.feet(R_TRAVEL);
+    let before = s.ai.agents[&me].walker.heading;
+    // The player 300 units behind it, by its coordinates, but in another interior.
+    let back = fnv_nav::follow::dir_of(before);
+    let behind = [at[0] - 300.0 * back[0], at[1] - 300.0 * back[1], at[2]];
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos) = (Some(FormId(CELL_D)), behind);
+    }
+    s.game.provocations.aggro_inside.insert(me);
+    s.run(3.0);
+    assert!(s.events(R_TRAVEL).iter().any(|e| matches!(e, AiEvent::Warn { target, .. } if *target == player)), "{:?}", s.events(R_TRAVEL));
+    let a = &s.ai.agents[&me];
+    assert_eq!(a.activity, Activity::There);
+    let want = fnv_nav::follow::heading_of([behind[0] - a.walker.feet[0], behind[1] - a.walker.feet[1]]);
+    assert!(fnv_nav::follow::heading_delta(a.walker.heading, want).abs() > 2.0, "turned to {} (the other space's bearing {want})", a.walker.heading);
 }
 
 #[test]
@@ -4318,10 +4358,13 @@ fn a_random_conversation_ends_when_one_of_the_two_leaves_the_loaded_area() {
 fn an_actor_with_no_low_level_processing_stands_still_out_of_the_loaded_area() {
     let f = fixture();
     let mut s = sim(&f, &[R_STEADY]);
+    // It chooses its package only in a loaded cell (#7417).
+    let cell = load_cell_of(&mut s, R_STEADY);
     s.run(1.0);
     let actor = FormId(R_STEADY);
     assert!(s.game.no_low_level_processing(actor));
     assert_eq!(s.ai.agents[&actor].activity, Activity::Travelling);
+    s.game.loaded_cells.remove(&cell);
     s.ai.set_high(&s.game, actor, false);
     let at = s.feet(R_STEADY);
     s.run(60.0);
@@ -4333,6 +4376,7 @@ fn an_actor_with_no_low_level_processing_stands_still_out_of_the_loaded_area() {
     assert_eq!((s.ai.process_stats.frozen, s.ai.process_stats.low_updates), (1, 0));
     // Back in the loaded area it walks on.
     s.game.close_menu();
+    s.game.loaded_cells.insert(cell);
     s.ai.set_high(&s.game, actor, true);
     s.run(30.0);
     assert!(dist(s.feet(R_STEADY), [5250.0, 5250.0, 50.0]) < 5.0);
@@ -5226,6 +5270,9 @@ const ROUNDS: u32 = 0xA01;
 const KNIFE: u32 = 0xA02;
 const FLAMER: u32 = 0xA03;
 const INCINERATOR: u32 = 0xA04;
+/// Melee weapons above the knife: an axe (1.5 times its damage) and a cleaver (1.1 times).
+const AXE: u32 = 0xA08;
+const CLEAVER: u32 = 0xA09;
 
 /// A pistol (Guns, 10 a shot, 2 a second, firing `ROUNDS`), its rounds and a knife (Melee,
 /// 60 a blow): the knife does more damage a second than the pistol.
@@ -5260,6 +5307,8 @@ fn with_arms(mut f: Fixture) -> Fixture {
     };
     let pistol = item(ItemKind::Weapon, Some(10.0), Some(WeaponTraits { skill: Some(41), shots_per_sec: 2.0, ammo: Some(FormId(ROUNDS)), ..Default::default() }), Some(FormId(0xA0F)));
     let knife = item(ItemKind::Weapon, Some(60.0), Some(WeaponTraits { skill: Some(38), attack_mult: 1.0, ..Default::default() }), None);
+    let axe = item(ItemKind::Weapon, Some(90.0), Some(WeaponTraits { skill: Some(38), attack_mult: 1.0, ..Default::default() }), None);
+    let cleaver = item(ItemKind::Weapon, Some(66.0), Some(WeaponTraits { skill: Some(38), attack_mult: 1.0, ..Default::default() }), None);
     let rounds = item(ItemKind::Ammo, None, None, None);
     // A flamer (a flame reaching 640 units, 15 a shot at 10 a second) and an incinerator
     // (globs exploding 150 units round, 21 a shot once a second), both on `ROUNDS`.
@@ -5267,8 +5316,8 @@ fn with_arms(mut f: Fixture) -> Fixture {
     let incinerator = item(ItemKind::Weapon, Some(21.0), Some(WeaponTraits { skill: Some(33), shots_per_sec: 1.0, ammo: Some(FormId(ROUNDS)), max_range: 3000.0, blast: 150.0, ..Default::default() }), Some(FormId(0xA0F)));
     // Animation types Pistol - Ballistic (1 Hand) 3, Melee (1 Hand) 1 and Rifle - Automatic
     // (2 Hand) 6 [documented: xEdit].
-    f.data.weapon_anim_types.extend([(FormId(PISTOL), 3), (FormId(KNIFE), 1), (FormId(FLAMER), 6), (FormId(INCINERATOR), 6)]);
-    for (id, sig, it) in [(PISTOL, *b"WEAP", pistol), (KNIFE, *b"WEAP", knife), (ROUNDS, *b"AMMO", rounds), (FLAMER, *b"WEAP", flamer), (INCINERATOR, *b"WEAP", incinerator)] {
+    f.data.weapon_anim_types.extend([(FormId(PISTOL), 3), (FormId(KNIFE), 1), (FormId(FLAMER), 6), (FormId(INCINERATOR), 6), (FormId(AXE), 1), (FormId(CLEAVER), 1)]);
+    for (id, sig, it) in [(PISTOL, *b"WEAP", pistol), (KNIFE, *b"WEAP", knife), (ROUNDS, *b"AMMO", rounds), (FLAMER, *b"WEAP", flamer), (INCINERATOR, *b"WEAP", incinerator), (AXE, *b"WEAP", axe), (CLEAVER, *b"WEAP", cleaver)] {
         let id = FormId(id);
         f.forms.sigs.insert(id, sig);
         f.forms.bases.insert(id, BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data: BaseData::Item(it) });
@@ -5369,6 +5418,81 @@ fn a_gunman_takes_a_weak_gun_over_a_strong_knife_and_the_knife_only_without_ammu
     s.run(8.0);
     assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)), "{:?} {:?}", s.events(R_SB_NOTHING), s.game.world.peek(me).and_then(|r| r.inventory.clone()));
     assert!(s.game.present(gun), "a gun without ammunition is left lying");
+}
+
+/// A fighter holding the knife, with `weapon` laid `offset` from its feet and its target
+/// `target` from them; the sim after `secs` more.
+fn knife_fighter(f: &Fixture, weapon: u32, offset: [f32; 3], target: [f32; 3], secs: f64) -> Sim<'_> {
+    let mut s = sim(f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    let me = FormId(R_SB_NOTHING);
+    s.game.world.add_item(me, FormId(KNIFE), 1).unwrap();
+    assert!(s.game.world.outfit(me).unwrap());
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
+    let feet = s.feet(R_SB_NOTHING);
+    lay(&mut s, weapon, [feet[0] + offset[0], feet[1] + offset[1], offset[2]]);
+    fighting(&mut s, R_SB_NOTHING, [feet[0] + target[0], feet[1] + target[1], 0.0]);
+    s.run(secs);
+    s
+}
+
+/// #7228: a knife fighter with its target beside it fights on, though a better melee
+/// weapon lies near a floor below (225 units under it, as the axe of the report); an
+/// unarmed one goes for that weapon all the same.
+#[test]
+fn an_armed_fighter_next_to_its_target_does_not_walk_off_for_a_better_weapon() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let s = knife_fighter(&f, AXE, [300.0, 0.0, -225.0], [0.0, 150.0, 0.0], 6.0);
+    let ev = s.events(R_SB_NOTHING);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Fetch { .. })), "{ev:?}");
+    assert!(!s.game.rearms.fetches.contains_key(&me));
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
+    // The same axe with the target far off: worth the walk.
+    let s = knife_fighter(&f, AXE, [300.0, 0.0, -225.0], [0.0, 2000.0, 0.0], 6.0);
+    let ev = s.events(R_SB_NOTHING);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Fetch { weapon, .. } if *weapon == FormId(AXE))), "{ev:?}");
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(AXE)), "{ev:?}");
+    // Unarmed, with the target beside it: the plain rule, it fetches.
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    let feet = s.feet(R_SB_NOTHING);
+    lay(&mut s, AXE, [feet[0] + 300.0, feet[1], -225.0]);
+    fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 150.0, 0.0]);
+    assert!(s.game.held_weapon(me).is_none(), "it starts with its fists");
+    s.run(6.0);
+    let ev = s.events(R_SB_NOTHING);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Fetch { weapon, .. } if *weapon == FormId(AXE))), "{ev:?}");
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(AXE)), "{ev:?}");
+}
+
+/// #7228: a weapon of its own class only a little better (the cleaver, 1.1 times the
+/// knife) is not worth leaving the fight for, even with the target far.
+#[test]
+fn an_armed_fighter_does_not_fetch_a_marginally_better_weapon() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let s = knife_fighter(&f, CLEAVER, [300.0, 0.0, 0.0], [0.0, 2000.0, 0.0], 6.0);
+    let ev = s.events(R_SB_NOTHING);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Fetch { .. })), "{ev:?}");
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
+}
+
+/// #7228: on its way to a better weapon, an armed fighter whose target comes near gives
+/// the fetch up and fights with what it holds.
+#[test]
+fn an_armed_fighter_drops_its_fetch_when_its_target_comes_near() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let mut s = knife_fighter(&f, AXE, [-700.0, 0.0, 0.0], [0.0, 2000.0, 0.0], 1.5);
+    assert!(s.game.rearms.fetches.contains_key(&me), "{:?}", s.events(R_SB_NOTHING));
+    let feet = s.feet(R_SB_NOTHING);
+    fighting(&mut s, R_SB_NOTHING, [feet[0] + 120.0, feet[1], 0.0]);
+    s.run(1.0);
+    let ev = s.events(R_SB_NOTHING);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::FetchDropped { why: "its target is near", .. })), "{ev:?}");
+    assert!(!s.game.rearms.fetches.contains_key(&me));
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
 }
 
 #[test]

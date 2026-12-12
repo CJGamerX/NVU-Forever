@@ -728,7 +728,7 @@ fn pay(world: &mut fnv_sim::World<'_>, forms: &fnv_sim::forms::FormStore, holder
 /// A payment for the log: "54 caps", "18 caps, 3 x 0x0013A4D7 (change 2 caps)".
 fn payment_text(p: &Payment, forms: &fnv_sim::forms::FormStore) -> String {
     let mut parts = vec![format!("{} caps", p.caps)];
-    parts.extend(p.notes.iter().map(|&(id, n)| format!("{n} x {}", crate::menu::model::display_name(forms, id))));
+    parts.extend(p.notes.iter().map(|&(id, n)| format!("{n} x {}", crate::menu::model::record_name(forms, id))));
     let mut t = parts.join(", ");
     if p.change > 0 {
         t.push_str(&format!(" (change {} caps)", p.change));
