@@ -6271,6 +6271,12 @@ encodes and decodes). Every value 0 means "no data".
   on dark glossy surfaces the tangent overstates the share (fog share 0.5, colour 0.05, change 1:
   the slope gives 1, the true share is about 0.54, the secant 0.62), and the value would follow
   the albedo texture and the TAA jitter, where the secant is one value a pixel.
+- **Per system, not per view** [design]: the developer view's rect buffers
+  (`surface_buffer/view.rs`) and the "released" flags of the buffer and of the reflections (the
+  textures let go while the world camera is off; `surface_buffer.rs`, `surface_buffer/reflect.rs`)
+  are kept by their systems, not per view: right for the one world camera; a second view with the
+  buffer would share them. A reflect view stays while
+  there is no environment cube (the pass then draws nothing on it).
 - **The first-person weapon**: it writes mark 0 (S2), so it neither reflects nor is traced; a ray
   that meets it on the screen is never stopped by it (its squeezed depth is not a world surface),
   so a reflection whose hit lies behind the gun on the screen finds the depth there to be the gun's,
