@@ -884,11 +884,60 @@ fn a_co_op_speaker_is_not_pushed_apart_or_aside() {
     s.ai.agents.get_mut(&other).unwrap().walker.feet = [at[0] + 1.0, at[1], at[2]];
     open_conversation(&mut s, R_RADIUS);
     for _ in 0..20 {
-        s.ai.keep_apart(&s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
     }
     assert_eq!(s.feet(R_RADIUS), at, "the speaker was pushed apart");
     assert!(!s.ai.stands(&s.game, actor));
     assert_eq!(s.ai.push(&mut s.game, &s.nav, actor, [6.0, 8.0]), 0.0, "the player's push does not move it");
+}
+
+/// Two standing actors, `R_TO_CHAIR` put on top of `R_RADIUS` (one unit apart); returns
+/// where `R_RADIUS` stands.
+fn stack_two(s: &mut Sim) -> [f32; 3] {
+    s.run(30.0);
+    let (actor, other) = (FormId(R_RADIUS), FormId(R_TO_CHAIR));
+    assert!(s.ai.stands(&s.game, actor));
+    let at = s.feet(R_RADIUS);
+    let space = s.ai.agents[&actor].walker.space;
+    let o = s.ai.agents.get_mut(&other).unwrap();
+    o.using = None;
+    o.walker.space = space;
+    o.walker.feet = [at[0] + 1.0, at[1], at[2]];
+    at
+}
+
+/// `Ai::keep_apart` tells the game where it pushed an actor: a standing actor is not
+/// walked, so its reference's position stayed where it stood before the push (#7377).
+#[test]
+fn keep_apart_tells_the_game_where_it_moved_an_actor() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
+    stack_two(&mut s);
+    for _ in 0..20 {
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+    }
+    for id in [R_RADIUS, R_TO_CHAIR] {
+        let (feet, pos) = (s.feet(id), s.game.world.peek(FormId(id)).unwrap().pos);
+        assert!(dist(feet, pos) < 1e-3, "{id:08X}: the AI has it at {feet:?}, the game at {pos:?}");
+    }
+    assert!(dist(s.feet(R_RADIUS), s.feet(R_TO_CHAIR)) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "not pushed apart");
+}
+
+/// An actor with ACBS Not Pushable is not moved by `Ai::keep_apart`; the other one is moved
+/// all the way [documented: GECK wiki, Animation Tab].
+#[test]
+fn keep_apart_does_not_move_a_not_pushable_actor() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
+    let at = stack_two(&mut s);
+    let base = fnv_game::functions::base_of(&s.game, FormId(R_RADIUS)).unwrap();
+    s.game.other.acbs_flags.insert(base, 1 << 27); // ACBS bit 27, Not Pushable (actor-fields.md §1)
+    assert!(s.game.not_pushable(FormId(R_RADIUS)));
+    for _ in 0..20 {
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+    }
+    assert_eq!(s.feet(R_RADIUS), at, "the Not Pushable actor was pushed apart");
+    assert!(dist(s.feet(R_TO_CHAIR), at) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "the other was not moved clear");
 }
 
 /// A caller whose character movement carries an actor straight on along its heading
