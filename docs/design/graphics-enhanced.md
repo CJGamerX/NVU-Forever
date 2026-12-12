@@ -6050,9 +6050,9 @@ reflection pass (a later slice); none reads the buffer yet. The plan and its mil
   while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` is set (builds with `dev-aids`,
   §3.23). Under an upscaler the buffer is the main texture's size and written inside the main
   pass's rectangle alone.
-- **Single-sample and multisampled views alike** (owner's decision, 2026-12-12: both presets
-  ship with multisampling, so an effect on single-sample views alone would be hidden from most
-  players). Every colour attachment of a pass shares its sample count, so on a view with N
+- **Single-sample and multisampled views alike** [design]: a played game starts with 4x
+  multisampling whatever the look (`--msaa`'s default, main.rs), so an effect that worked on
+  single-sample views alone would be hidden from most players. Every colour attachment of a pass shares its sample count, so on a view with N
   samples each target is drawn with N samples and resolved at the end of the opaque pass into a
   single-sample texture; on a single-sample view the target is that texture. A reader binds
   `NvfSurfaceBuffer::reader_view` and does not see which case it is in. A view whose sample
