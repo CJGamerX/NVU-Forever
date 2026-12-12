@@ -539,11 +539,14 @@ impl PassSettings {
 pub(crate) const UNIFORM_BYTES: usize = 48;
 
 /// The uniform's bytes (surface_reflections.wesl `Ssr`): params, rotation, flags; 48 bytes.
-pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, rotation: Quat, smallest_mip: u32) -> Vec<u8> {
+pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, rotation: Quat, smallest_mip: u32) -> [u8; UNIFORM_BYTES] {
     let rotation = rotation.inverse();
     let floats = [cut.0, cut.1, intensity, PROBE_TRUST, rotation.x, rotation.y, rotation.z, rotation.w];
-    let mut bytes: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
-    bytes.extend([u32::from(self_test), smallest_mip, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+    let words = [u32::from(self_test), smallest_mip, 0, 0];
+    let mut bytes = [0u8; UNIFORM_BYTES];
+    for (slot, value) in bytes.chunks_exact_mut(4).zip(floats.iter().map(|v| v.to_le_bytes()).chain(words.iter().map(|v| v.to_le_bytes()))) {
+        slot.copy_from_slice(&value);
+    }
     bytes
 }
 
@@ -1042,7 +1045,9 @@ fn surface_reflections(
     if depth.texture.texture.sample_count() != samples || depth.texture.texture.size() != main_size || reflect.copy.texture.size() != main_size {
         return;
     }
-    if buffer.textures.iter().any(|t| t.resolved.texture.size() != main_size) {
+    // The buffer drawn this frame with the view's size and samples: the same test as the opaque
+    // pass's and the first-sample resolve's (`NvfSurfaceBuffer::attachments`, resolve.rs).
+    if buffer.attachments(main_size, samples).is_err() {
         return;
     }
     let (Some(surface_0), Some(surface_1), Some(depth_view), Some(view_binding)) =
