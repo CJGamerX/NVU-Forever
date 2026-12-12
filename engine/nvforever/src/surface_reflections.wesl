@@ -213,7 +213,12 @@ fn sample_0_offset() -> vec2<f32> {
 // The view-space point of pixel `p` (in the target) at prepass depth `d`, at sample 0's place in
 // the pixel (its depth is sample 0's).
 fn position_at(p: vec2<i32>, d: f32) -> vec3<f32> {
-    let uv = (vec2<f32>(p) + 0.5 + sample_0_offset() - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
+    return point_at(vec2<f32>(p) + 0.5 + sample_0_offset(), d);
+}
+
+// The view-space point at `xy` in the target (pixels) at prepass depth `d`.
+fn point_at(xy: vec2<f32>, d: f32) -> vec3<f32> {
+    let uv = (xy - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let h = view.view_from_clip * vec4(ndc, d, 1.0);
     return h.xyz / h.w;
@@ -261,7 +266,12 @@ fn depth_normal(p: vec2<i32>, o: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
 // Whether pixel `p`'s surface (at prepass depth `d`) is the origin's own: within the tolerance of
 // the plane through `o` with normal `n` (surface_buffer/reflect.rs `on_own_plane`).
 fn on_own_plane(p: vec2<i32>, d: f32, o: vec3<f32>, n: vec3<f32>) -> bool {
-    let q = position_at(p, d);
+    return on_plane(position_at(p, d), o, n);
+}
+
+// Whether view-space point `q` lies on the plane through `o` with normal `n`, within the tolerance
+// (surface_buffer/reflect.rs `on_own_plane`).
+fn on_plane(q: vec3<f32>, o: vec3<f32>, n: vec3<f32>) -> bool {
     return abs(dot(q - o, n)) <= PLANE_UNITS + PLANE_SHARE * (-o.z) + PLANE_SLOPE * distance(q, o);
 }
 
@@ -455,14 +465,24 @@ fn hit_level(hit: Hit, roughness: f32) -> vec2<f32> {
 // sample 0's. The pass runs once a pixel; without this every sample would take sample 0's
 // change, and at an edge the samples on another surface (an object standing on the traced one, a
 // shape without data) would be darkened or lit by a reflection that is not theirs. The depth
-// alone cannot tell them apart where an object touches the surface; the normal can.
+// alone cannot tell them apart where an object touches the surface; the normal can. The normal
+// alone cannot part a face parallel to the traced one (the top of a vise's base plate, of a rail
+// standing on the traced top); the depth can: each sample's point, at its own place in the pixel
+// (`standard_location`) with its own depth, must lie on sample 0's plane (`on_plane`, the
+// geometric normal from the depth, `depth_normal`; surface_buffer/reflect.rs
+// `same_surface_mask_planar`).
 @if(MULTISAMPLED) fn same_surface(pixel: vec2<i32>, n0: vec3<f32>) -> u32 {
     var mask = 1u;
     let count = min(textureNumSamples(surface_0_samples), 32u);
+    let o = position_at(pixel, depth_at(pixel));
+    let plane = depth_normal(pixel, o, normalize((view.view_from_world * vec4(n0, 0.0)).xyz));
     for (var s = 1u; s < count; s++) {
         let t = textureLoad(surface_0_samples, pixel, i32(s));
         if nvf_surface_mark(t) != MARK_NONE && dot(nvf_surface_decode_normal(t.rg), n0) >= SAME_SURFACE_COS {
-            mask |= 1u << s;
+            let ds = textureLoad(depth, pixel, i32(s));
+            if is_world_depth(ds) && on_plane(point_at(vec2<f32>(pixel) + standard_location(count, s), ds), o, plane) {
+                mask |= 1u << s;
+            }
         }
     }
     return mask;

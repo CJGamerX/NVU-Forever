@@ -6314,7 +6314,15 @@ encodes and decodes). Every value 0 means "no data".
   target 0, read with its samples (binding 9 of the multisampled layout), has a mark and a normal
   within cos 0.9 (about 26 degrees) of sample 0's (`SAME_SURFACE_COS`, `reflect.rs`
   `same_surface_mask` the CPU mirror) [design]. The depth alone cannot part an object from the
-  surface it stands on where they touch; the normal can. Until S3's fix round every sample took
+  surface it stands on where they touch; the normal can. The normal alone cannot part a face
+  parallel to the traced one (the top of a vise's base plate, of a rail standing on the traced
+  top); the depth can, so since S3's fourth fix round each such sample must also lie on sample
+  0's plane: its view-space point, at its own place in the pixel (the standard sample locations)
+  with its own depth from the multisampled prepass the pass already binds, within 0.5 units +
+  0.2 % of the distance (+ 2 % of its tiny distance from sample 0's point) of the plane through
+  sample 0's point with the geometric normal from the depth (`same_surface_mask_planar`, the CPU
+  mirror; one depth read a sample and the geometric normal's four, once a drawn pixel). A face
+  less than about a unit above the traced one at 150 units still takes the change. Until S3's fix round every sample took
   sample 0's change, and at an object's base, along a rail or on a shape without data the samples
   on the other surface were darkened by a change that was not theirs (ragged dark speckle under
   4x multisampling, with or without the ambient occlusion). So at an edge pixel the resolve gains
@@ -6435,11 +6443,24 @@ encodes and decodes). Every value 0 means "no data".
   both in `--log-frame-times`. Expected [hypothesis, not measured]: the copy and the pyramid a few
   tenths of a millisecond at most at 1920x1080 on a mid-range desktop GPU, and the trace in
   proportion to the pixels under the reach (the developer view's count): each takes up to 28 + 4
-  depth reads, up to 40 more for the leak guard, one cube sample and one pyramid sample. A higher
-  reach traces more pixels.
+  depth reads, up to 40 more for the leak guard, 4 for the geometric normal, one cube sample and
+  one pyramid sample; on a view without temporal anti-aliasing the filter's pass (about 29 reads
+  a traced pixel, "The filter"); on a multisampled view the sample mask's plane test (one depth
+  read a sample and 5 more once a pixel). A higher reach traces more pixels.
   Smoke: `surface-reflections-off`, `surface-reflections-taa`, `surface-reflections-msaa`,
   `surface-reflections-self-test` (4x), `surface-reflections-self-test-taa`,
-  `surface-reflections-self-test-panel` and `surface-reflections-reach`.
+  `surface-reflections-self-test-panel`, `surface-reflections-reach` and
+  `surface-reflections-view` (no anti-aliasing: the filter's line and the developer view).
+- **Limits left after S3's fourth fix round** [design]: nothing of it has been seen running yet;
+  the filter is 3 x 3, so noise coarser than that (blocks of hits and misses, a level's change
+  across a wide area) stays on a view without temporal anti-aliasing; the strata are fixed, so a
+  faint fixed 3 x 3 pattern can remain where the filter's weights leave a pixel alone (a lone
+  traced pixel, an edge); the guard reads the samples' average on a multisampled view; a face
+  parallel to the traced one and within the plane tolerance still takes the change; a thin
+  object between the leak guard's corners still leaks into a blurred hit; the pyramid drifts on
+  an odd screen height or width (each level leaves out the odd last row or column; not fixed in
+  this slice); and that wgpu's back ends other than Vulkan use the standard sample locations is
+  a hypothesis.
 
 ## 4. Tried and dropped
 

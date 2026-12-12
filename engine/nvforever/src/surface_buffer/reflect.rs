@@ -583,6 +583,21 @@ pub(crate) fn same_surface_mask(n0: Vec3, samples: &[(u32, Vec3)]) -> u32 {
     })
 }
 
+/// The samples a multisampled pixel's change goes to with the parallel-face guard
+/// (surface_reflections.wesl `same_surface`): [`same_surface_mask`]'s rule, and each sample's
+/// point (its view-space point at its own place in the pixel with its own depth; `None` for the
+/// sky or a first-person shape) on sample 0's plane, through `o` with the geometric normal `n`
+/// ([`on_own_plane`]'s tolerance). Until S3's fourth fix round the normal alone decided, so a face
+/// parallel to the traced one (a vise's base plate, a rail's top) took sample 0's change. The CPU
+/// mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn same_surface_mask_planar(n0: Vec3, o: Vec3, n: Vec3, samples: &[(u32, Vec3, Option<Vec3>)]) -> u32 {
+    samples.iter().enumerate().take(32).skip(1).fold(1u32, |mask, (s, &(mark, normal, point))| {
+        let on = point.is_some_and(|q| on_own_plane(q, o, n));
+        if mark != 0 && normal.dot(n0) >= SAME_SURFACE_COS && on { mask | (1 << s) } else { mask }
+    })
+}
+
 /// What the pass adds to one channel of a picture value `picture` (surface_reflections.wesl, its
 /// output): `change = trust x W x (hit - cube)`, held to `-picture` at the least, a guard so the
 /// picture never goes below zero. The guard is not what keeps the result at or above the picture
@@ -2160,6 +2175,27 @@ mod tests {
         let shader = include_str!("../surface_reflections.wesl");
         assert!(shader.contains("if nvf_surface_mark(t) != MARK_NONE && dot(nvf_surface_decode_normal(t.rg), n0) >= SAME_SURFACE_COS {"));
         assert!(shader.contains("    @builtin(sample_mask) mask: u32,"));
+    }
+
+    /// A multisampled edge pixel at a face parallel to the traced one: the normal agrees, the
+    /// plane does not, so its samples keep their own picture; samples on the traced plane, at
+    /// their own places in the pixel, take the change.
+    #[test]
+    fn a_parallel_face_keeps_its_samples() {
+        let up = Vec3::Y;
+        // The bench top: the plane y = -50 in view space, 150 units ahead; a base plate 2 units
+        // above it, parallel.
+        let o = Vec3::new(0.0, -50.0, -150.0);
+        let top = |x: f32, z: f32| Some(Vec3::new(x, -50.0, z));
+        let plate = |x: f32, z: f32| Some(Vec3::new(x, -48.0, z));
+        let samples = [(1, up, top(0.0, -150.0)), (1, up, plate(0.1, -150.1)), (1, up, top(-0.1, -149.9)), (1, up, plate(0.05, -150.2))];
+        assert_eq!(same_surface_mask_planar(up, o, up, &samples), 0b0101, "the plate's samples are left out");
+        assert_eq!(same_surface_mask(up, &samples.map(|(m, n, _)| (m, n))), 0b1111, "by the normal alone they took the change");
+        let flat = [(1, up, top(0.0, -150.0)), (1, up, top(0.1, -150.1)), (1, up, top(-0.1, -149.9)), (1, up, None)];
+        assert_eq!(same_surface_mask_planar(up, o, up, &flat), 0b0111, "one surface; a sample on the sky left out");
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("if is_world_depth(ds) && on_plane(point_at(vec2<f32>(pixel) + standard_location(count, s), ds), o, plane) {"));
+        assert!(shader.contains("if nvf_surface_mark(t) != MARK_NONE && dot(nvf_surface_decode_normal(t.rg), n0) >= SAME_SURFACE_COS {"));
     }
 
     /// The leak guard: every level above 0 is tested, a fraction too, against the reach of a
