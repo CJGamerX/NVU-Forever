@@ -22,7 +22,8 @@
 //!   by a pass that draws nothing, as the transmission texture is), a pyramid of 2x2 averages is
 //!   built over it (up to [`MAX_LEVELS`] levels; surface_reflections_downsample.wesl), then one
 //!   full-screen triangle adds `trust x W x (hit - cube term)` to the main colour attachment
-//!   (additive blending; on a multisampled view to every sample), the hit read at the level the
+//!   (additive blending; on a multisampled view to the samples on sample 0's surface,
+//!   [`same_surface_mask`]), the hit read at the level the
 //!   reflection's cone covers. The march's numbers, the trust's fades and their CPU mirror are
 //!   below ([`trust`], [`amount`], [`cone_level`], [`cone_trust`]).
 //! - **The self-test** ([`SELF_TEST_AID`], builds with `dev-aids`): the hit is replaced by the cube
@@ -46,7 +47,8 @@ use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{
-    sampler, storage_buffer_sized, texture_2d, texture_cube, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer,
+    sampler, storage_buffer_sized, texture_2d, texture_2d_multisampled, texture_cube, texture_depth_2d, texture_depth_2d_multisampled,
+    uniform_buffer,
     uniform_buffer_sized,
 };
 use bevy::render::render_resource::{
@@ -138,6 +140,11 @@ pub(crate) const CONE_SCALE: f32 = 1.0;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LEAK_TOLERANCE: f32 = 0.05;
 pub(crate) const CONE_FADE: f32 = 2.0;
+/// A multisampled view: a sample of a pixel takes the pixel's change only where the buffer's target
+/// 0 has a mark there and a normal whose cosine with sample 0's is at least this (about 26
+/// degrees) [design: samples of one triangle share their values exactly; this only needs to part
+/// an object standing on the traced surface from it].
+pub(crate) const SAME_SURFACE_COS: f32 = 0.9;
 /// The pyramid's levels at most (the copy itself the first): the top level's texel covers 128 x
 /// 128 pixels; also the leak guard's most steps (`GUARD_STEPS`).
 pub(crate) const MAX_LEVELS: u32 = 8;
@@ -325,6 +332,17 @@ pub(crate) fn fog_share(step: impl Fn(Vec3) -> Vec3) -> Vec3 {
     (step(Vec3::ONE) - step(Vec3::ZERO)).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
+/// The samples a multisampled pixel's change goes to (surface_reflections.wesl `same_surface`, its
+/// sample mask): sample 0, whose surface was traced, and each other sample of `samples` (its mark
+/// and its decoded normal, in sample order from sample 0) with a mark and a normal within
+/// [`SAME_SURFACE_COS`] of sample 0's `n0`. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn same_surface_mask(n0: Vec3, samples: &[(u32, Vec3)]) -> u32 {
+    samples.iter().enumerate().take(32).skip(1).fold(1u32, |mask, (s, &(mark, n))| {
+        if mark != 0 && n.dot(n0) >= SAME_SURFACE_COS { mask | (1 << s) } else { mask }
+    })
+}
+
 /// What the pass adds to one channel of a picture value `picture` (surface_reflections.wesl, its
 /// output): `change = trust x W x (hit - cube)`, held to `-picture` at the least, a guard so the
 /// picture never goes below zero. The guard is not what keeps the result at or above the picture
@@ -508,6 +526,9 @@ impl PassSettings {
     }
 }
 
+/// The uniform's size (surface_reflections.wesl `Ssr`: three `vec4`s).
+pub(crate) const UNIFORM_BYTES: usize = 48;
+
 /// The uniform's bytes (surface_reflections.wesl `Ssr`): params, rotation, flags; 48 bytes.
 pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, rotation: Quat, smallest_mip: u32) -> Vec<u8> {
     let rotation = rotation.inverse();
@@ -675,25 +696,44 @@ pub(crate) fn check_line(bytes: &[u8]) -> Option<String> {
 fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<PipelineCache>, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>, device: Res<RenderDevice>) {
     let unfiltered = TextureSampleType::Float { filterable: false };
     let filtered = TextureSampleType::Float { filterable: true };
-    let layout = |label: &'static str, multisampled: bool| {
-        BindGroupLayoutDescriptor::new(
-            label,
-            &BindGroupLayoutEntries::sequential(
-                ShaderStages::FRAGMENT,
-                (
-                    uniform_buffer::<ViewUniform>(true),
-                    if multisampled { texture_depth_2d_multisampled() } else { texture_depth_2d() },
-                    texture_2d(unfiltered),
-                    texture_2d(unfiltered),
-                    texture_2d(filtered),
-                    texture_cube(filtered),
-                    sampler(SamplerBindingType::Filtering),
-                    uniform_buffer_sized(false, NonZeroU64::new(48)),
-                    sampler(SamplerBindingType::Filtering),
-                ),
+    // The multisampled layout reads the prepass depth with its samples and also binds the
+    // buffer's target 0 with its samples (binding 9: which samples of a pixel lie on sample 0's
+    // surface, surface_reflections.wesl `same_surface`).
+    let single = BindGroupLayoutDescriptor::new(
+        "nvf_surface_reflections_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                uniform_buffer::<ViewUniform>(true),
+                texture_depth_2d(),
+                texture_2d(unfiltered),
+                texture_2d(unfiltered),
+                texture_2d(filtered),
+                texture_cube(filtered),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer_sized(false, NonZeroU64::new(UNIFORM_BYTES as u64)),
+                sampler(SamplerBindingType::Filtering),
             ),
-        )
-    };
+        ),
+    );
+    let multi = BindGroupLayoutDescriptor::new(
+        "nvf_surface_reflections_layout_msaa",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                uniform_buffer::<ViewUniform>(true),
+                texture_depth_2d_multisampled(),
+                texture_2d(unfiltered),
+                texture_2d(unfiltered),
+                texture_2d(filtered),
+                texture_cube(filtered),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer_sized(false, NonZeroU64::new(UNIFORM_BYTES as u64)),
+                sampler(SamplerBindingType::Filtering),
+                texture_2d_multisampled(unfiltered),
+            ),
+        ),
+    );
     let downsample_layout = BindGroupLayoutDescriptor::new(
         "nvf_surface_reflections_downsample_layout",
         &BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (texture_2d(filtered), sampler(SamplerBindingType::Filtering))),
@@ -744,8 +784,8 @@ fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<Pipeline
         })
     });
     commands.insert_resource(ReflectPipelines {
-        single: layout("nvf_surface_reflections_layout", false),
-        multi: layout("nvf_surface_reflections_layout_msaa", true),
+        single,
+        multi,
         shader: assets.load("embedded://nvforever/surface_reflections.wesl"),
         trace: HashMap::default(),
         downsample_layout,
@@ -1001,6 +1041,12 @@ fn surface_reflections(
     else {
         return;
     };
+    // On a multisampled view, target 0 with its samples (`same_surface`), drawn this frame with
+    // the view's samples at its size.
+    let surface_0_samples = buffer.textures.first().and_then(|t| t.multisampled.as_ref());
+    if samples > 1 && !surface_0_samples.is_some_and(|t| t.texture.sample_count() == samples && t.texture.size() == main_size) {
+        return;
+    }
     // The sampler Bevy binds for the view's cube is its diffuse image's (bevy_pbr
     // environment_map.rs `get_bind_group_entries`: the single cube's `diffuse_image.sampler`; with
     // binding arrays the first cube's diffuse, the view's, inserted first): the same here, so a
@@ -1025,22 +1071,39 @@ fn surface_reflections(
     let level0 = level_view(&reflect.copy, 0);
     take_picture(&mut ctx, target, &reflect.copy, &level0, rect);
     build_pyramid(&mut ctx, &device, &pipelines, &cache, downsample, &reflect.copy);
-    let layout = cache.get_bind_group_layout(if samples > 1 { &pipelines.multi } else { &pipelines.single });
-    let group = device.create_bind_group(
-        "nvf_surface_reflections_group",
-        &layout,
-        &BindGroupEntries::sequential((
-            view_binding,
-            depth_view,
-            surface_0,
-            surface_1,
-            &reflect.copy.default_view,
-            &specular.texture_view,
-            &diffuse.sampler,
-            reflect.uniform.as_entire_binding(),
-            &pipelines.linear,
-        )),
-    );
+    let group = match surface_0_samples.filter(|_| samples > 1) {
+        Some(surface_0_samples) => device.create_bind_group(
+            "nvf_surface_reflections_group_msaa",
+            &cache.get_bind_group_layout(&pipelines.multi),
+            &BindGroupEntries::sequential((
+                view_binding,
+                depth_view,
+                surface_0,
+                surface_1,
+                &reflect.copy.default_view,
+                &specular.texture_view,
+                &diffuse.sampler,
+                reflect.uniform.as_entire_binding(),
+                &pipelines.linear,
+                &surface_0_samples.default_view,
+            )),
+        ),
+        None => device.create_bind_group(
+            "nvf_surface_reflections_group",
+            &cache.get_bind_group_layout(&pipelines.single),
+            &BindGroupEntries::sequential((
+                view_binding,
+                depth_view,
+                surface_0,
+                surface_1,
+                &reflect.copy.default_view,
+                &specular.texture_view,
+                &diffuse.sampler,
+                reflect.uniform.as_entire_binding(),
+                &pipelines.linear,
+            )),
+        ),
+    };
     {
         let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
             label: Some("nvf_surface_reflections"),
@@ -1277,6 +1340,24 @@ mod tests {
         assert!(cone_trust(top + 1.0, top) > 0.0 && cone_trust(top + 1.0, top) < 1.0);
     }
 
+    /// A multisampled edge pixel: the samples on sample 0's surface take its change, those on an
+    /// object standing on it (another normal, its depth the same where it touches) or on a shape
+    /// without data do not; a pixel inside one triangle gives it to every sample.
+    #[test]
+    fn the_change_goes_to_the_samples_on_sample_0s_surface() {
+        let top = Vec3::Y;
+        let side = Vec3::X;
+        assert_eq!(same_surface_mask(top, &[(1, top); 4]), 0b1111, "one surface: every sample");
+        assert_eq!(same_surface_mask(top, &[(1, top), (1, side), (1, top), (1, side)]), 0b0101, "a vise's side against the bench top");
+        assert_eq!(same_surface_mask(top, &[(1, top), (0, top), (1, top), (0, Vec3::ZERO)]), 0b0101, "samples without data");
+        assert_eq!(same_surface_mask(top, &[(2, top), (1, -top), (1, (top + 0.3 * side).normalize()), (1, (top + side).normalize())]), 0b0101, "within about 26 degrees");
+        assert_eq!(same_surface_mask(top, &[(1, top)]), 1, "sample 0 alone");
+        assert_eq!(same_surface_mask(top, &[(1, side); 8]), 1, "sample 0 always (its surface was traced)");
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("if nvf_surface_mark(t) != MARK_NONE && dot(nvf_surface_decode_normal(t.rg), n0) >= SAME_SURFACE_COS {"));
+        assert!(shader.contains("    @builtin(sample_mask) mask: u32,"));
+    }
+
     /// The shader holds the same numbers as this mirror.
     #[test]
     fn the_shaders_have_the_numbers() {
@@ -1297,6 +1378,7 @@ mod tests {
             format!("const LEAK_TOLERANCE: f32 = {LEAK_TOLERANCE:?};"),
             format!("const CONE_FADE: f32 = {CONE_FADE:?};"),
             format!("const GUARD_STEPS: i32 = {MAX_LEVELS};"),
+            format!("const SAME_SURFACE_COS: f32 = {SAME_SURFACE_COS:?};"),
         ] {
             assert!(shader.contains(&line), "{line}");
         }

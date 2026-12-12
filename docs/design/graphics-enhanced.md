@@ -6041,8 +6041,9 @@ engine/vendor/README.md):
   beside it. With an average, a silhouette pixel would carry one surface's normal (sample 0)
   with a weight half of another's, or half of "no data" (0), and a reflection would be traced
   along one surface and weighed by a blend. The cost of keeping sample 0 rather than averaging:
-  the reflection's change at an edge pixel is the whole of sample 0's surface's, where the
-  picture's colour is the average of the samples.
+  the reflection's change at an edge pixel is sample 0's surface's, where the picture's colour is
+  the average of the samples; the reader therefore gives it only to the samples on that surface
+  (its sample mask, read from the multisampled target 0; "The amount" below).
 - **One key bit**, `MeshPipelineKey::NVF_SURFACE_BUFFER` (35), whatever the number of targets:
   with it a mesh pipeline gets the targets after the main one and the def
   `NVF_SURFACE_BUFFER`, under which `FragmentOutput` gains its `nvf_surface_<n>` members. The
@@ -6234,9 +6235,19 @@ encodes and decodes). Every value 0 means "no data".
   neighbours (its level was lowered), which can read as a crisp rim; the pyramid's edge texels
   under an upscaler mix in the copy's stale area outside the render rectangle at the highest levels.
 - **The amount**: `picture += trust x W x (hit - cube)`, drawn with additive blending into the
-  view's main colour attachment (on a multisampled view into every sample of the pixel, so its
-  resolve gains the same amount; at an edge pixel that is sample 0's surface's change, S2's
-  first-sample rule). W is the buffer's weight squared back. `cube` is the term the forward
+  view's main colour attachment. The pass runs once a pixel and traces sample 0's surface (S2's
+  first-sample rule); on a multisampled view its output's sample mask (`@builtin(sample_mask)`)
+  gives the change only to the samples on that surface: sample 0 and each other sample whose
+  target 0, read with its samples (binding 9 of the multisampled layout), has a mark and a normal
+  within cos 0.9 (about 26 degrees) of sample 0's (`SAME_SURFACE_COS`, `reflect.rs`
+  `same_surface_mask` the CPU mirror) [design]. The depth alone cannot part an object from the
+  surface it stands on where they touch; the normal can. Until S3's fix round every sample took
+  sample 0's change, and at an object's base, along a rail or on a shape without data the samples
+  on the other surface were darkened by a change that was not theirs (ragged dark speckle under
+  4x multisampling, with or without the ambient occlusion). So at an edge pixel the resolve gains
+  the change times the share of the samples on the traced surface; a surface of the same normal
+  and with data (a flat authored object lying on the traced one) still takes it. A single-sample
+  view is unchanged. W is the buffer's weight squared back. `cube` is the term the forward
   shading added for this pixel, rebuilt from Bevy's own inputs (bevy_pbr environment_map.wesl,
   the view cube's branch): the view's `EnvironmentMapLight` (its specular image, read with its
   diffuse image's sampler as Bevy binds it, both images on the GPU, as Bevy requires; under the
@@ -6300,7 +6311,8 @@ encodes and decodes). Every value 0 means "no data".
   does not count it, and ends in a miss: the cube's reflection stays there. The leak guard counts a
   footprint corner on the gun as off the surface, so the gun is not blurred into a hit beside it.
 - **Multisampling and upscalers**: both cases are drawn; the trace pipeline is specialised by the
-  sample count (`MULTISAMPLED` binds the prepass depth as a multisampled texture). Without motion
+  sample count (`MULTISAMPLED` binds the prepass depth and the buffer's target 0 as multisampled
+  textures and writes the sample mask, above). Without motion
   vectors there is no history; under TAA, DLSS or FSR the jittered depth and picture are consistent
   frame by frame, and the upscaler's history smooths what changes with the jitter.
 - **The self-test**, developer aid `NVF_PLAY_DEBUG_SSR_SELF_TEST=1`: each hit is replaced by the

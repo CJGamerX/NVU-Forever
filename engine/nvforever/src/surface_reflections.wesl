@@ -3,7 +3,8 @@
 // NVForever's own, not a fact about the original. One full-screen triangle after the opaque
 // pass, the surface buffer's first-sample resolve and the skin pass, before the transmissive
 // pass, drawn with additive blending into the view's main colour attachment (on a multisampled
-// view into every sample of the pixel, so its resolve gains the same amount).
+// view into the samples of the pixel that lie on sample 0's surface, `same_surface`, so its
+// resolve gains that share of the change).
 //
 // For each pixel the NIF main pass marked (nvf_assets surface_buffer.wesl: a mark above 0, an
 // authored material that read the view's reflection cube) with a perceptual roughness under the
@@ -62,6 +63,16 @@ struct Ssr {
 @group(0) @binding(7) var<uniform> ssr: Ssr;
 // Linear within and between the pyramid's levels, clamped at the edges.
 @group(0) @binding(8) var opaque_sampler: sampler;
+// On a multisampled view, the buffer's target 0 with its samples (`surface_0` holds sample 0
+// alone): which samples of an edge pixel lie on sample 0's surface (`same_surface`).
+@if(MULTISAMPLED) @group(0) @binding(9) var surface_0_samples: texture_multisampled_2d<f32>;
+
+// The pass's output: the change, and on a multisampled view the samples it goes to.
+struct Output {
+    @location(0) colour: vec4<f32>,
+    @if(MULTISAMPLED)
+    @builtin(sample_mask) mask: u32,
+}
 
 // The march (surface_buffer/reflect.rs holds the same numbers and tests them): STEPS steps along
 // the reflected ray in view space, the first FIRST units long, each GROWTH times the one before
@@ -92,6 +103,9 @@ const CONE_SCALE: f32 = 1.0;
 const LEAK_TOLERANCE: f32 = 0.05;
 const CONE_FADE: f32 = 2.0;
 const GUARD_STEPS: i32 = 8;
+// A multisampled view (`same_surface`): a sample of the pixel takes the change only where its
+// target 0 has a mark and a normal within this cosine of sample 0's (about 26 degrees).
+const SAME_SURFACE_COS: f32 = 0.9;
 
 // A hit of the march: where it is (UV in the main pass's rectangle), how far along the ray, its
 // view-space depth, and the trust of the march's terms (0: none).
@@ -235,8 +249,36 @@ fn hit_level(hit: Hit, roughness: f32) -> vec2<f32> {
     return vec2(max(level, 0.0), wanted);
 }
 
+// The samples of the pixel that take its change, on a multisampled view (surface_buffer/
+// reflect.rs `same_surface_mask` is the CPU mirror): sample 0, whose surface was traced, and
+// every other sample whose target 0 has a mark and a normal within SAME_SURFACE_COS of `n0`,
+// sample 0's. The pass runs once a pixel; without this every sample would take sample 0's
+// change, and at an edge the samples on another surface (an object standing on the traced one, a
+// shape without data) would be darkened or lit by a reflection that is not theirs. The depth
+// alone cannot tell them apart where an object touches the surface; the normal can.
+@if(MULTISAMPLED) fn same_surface(pixel: vec2<i32>, n0: vec3<f32>) -> u32 {
+    var mask = 1u;
+    let count = min(textureNumSamples(surface_0_samples), 32u);
+    for (var s = 1u; s < count; s++) {
+        let t = textureLoad(surface_0_samples, pixel, i32(s));
+        if nvf_surface_mark(t) != MARK_NONE && dot(nvf_surface_decode_normal(t.rg), n0) >= SAME_SURFACE_COS {
+            mask |= 1u << s;
+        }
+    }
+    return mask;
+}
+
+// The pass's output for a change: every sample on a single-sample view; on a multisampled one
+// the samples in `mask`.
+fn output(change: vec3<f32>, mask: u32) -> Output {
+    var out: Output;
+    out.colour = vec4(change, 0.0);
+    @if(MULTISAMPLED) out.mask = mask;
+    return out;
+}
+
 @fragment
-fn trace_reflections(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+fn trace_reflections(@builtin(position) position: vec4<f32>) -> Output {
     let self_test = ssr.flags.x != 0u;
     let rect_start = view.main_pass_viewport.xy;
     let rect_end = rect_start + view.main_pass_viewport.zw;
@@ -250,9 +292,9 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> @location(0) vec
     let d = depth_at(pixel);
     if mark == MARK_NONE || perceptual_roughness >= ssr.params.y || !is_world_depth(d) {
         // Nothing to trace. The self-test draws it all the same, adding zero, so the blend and
-        // the resolve are checked on every pixel.
+        // the resolve are checked on every pixel (and every sample).
         if self_test {
-            return vec4(0.0);
+            return output(vec3(0.0), 0xffffffffu);
         }
         discard;
     }
@@ -309,5 +351,7 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> @location(0) vec
     // is zero and so is what this returns: max(0, -picture) is 0 (or -0, which adds nothing) for
     // a picture at or above 0.
     let picture = textureLoad(opaque, pixel, 0).rgb;
-    return vec4(max(change, -picture), 0.0);
+    var mask = 0xffffffffu;
+    @if(MULTISAMPLED) mask = same_surface(pixel, N);
+    return output(max(change, -picture), mask);
 }

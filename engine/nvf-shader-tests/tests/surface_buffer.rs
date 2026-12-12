@@ -348,7 +348,8 @@ fn the_buffer_passes_compose() {
 
 /// The buffer's reader (slice S3): the screen-space reflection pass on a single-sample view and
 /// on a multisampled one (the depth prepass read as a multisampled texture), its self-test's
-/// count and its colour pyramid's downsample; each composes and validates, and the multisampled variant binds the multisampled depth.
+/// count and its colour pyramid's downsample; each composes and validates, and the multisampled
+/// variant binds the multisampled depth and target 0's samples and writes a sample mask.
 #[test]
 fn the_reflection_pass_composes() {
     let mut compiler = Compiler::with_ambient_occlusion_hook();
@@ -360,6 +361,17 @@ fn the_reflection_pass_composes() {
             _ => None,
         }).collect();
         assert_eq!(depths, [multisampled], "{defs:?}: one depth binding, multisampled with the def");
+        // Multisampled: the buffer's target 0 with its samples, and the output's sample mask
+        // (the change goes to the samples on sample 0's surface); single-sample: neither.
+        let multisampled_colour = pass.module.global_variables.iter().filter(|(_, v)| matches!(pass.module.types[v.ty].inner, naga::TypeInner::Image { class: naga::ImageClass::Sampled { multi: true, .. }, .. })).count();
+        assert_eq!(multisampled_colour, usize::from(multisampled), "{defs:?}");
+        let entry = pass.module.entry_points.iter().find(|e| e.name == "trace_reflections").unwrap();
+        let result = entry.function.result.as_ref().expect("an output");
+        let mask = match &pass.module.types[result.ty].inner {
+            naga::TypeInner::Struct { members, .. } => members.iter().any(|m| m.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))),
+            _ => false,
+        };
+        assert_eq!(mask, multisampled, "{defs:?}: the sample mask only on a multisampled view");
     }
     let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
     assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
