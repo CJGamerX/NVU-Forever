@@ -2020,10 +2020,13 @@ below cover them all.
 
 ## Graphics › Water
 
-### `water-reflections`: Screen-space reflections
+### `water-reflections`: Water reflections
 
 - On the page: On: water the mirrored reflection does not reach (another height, interiors)
   reflects what is on the screen instead of only the sky.
+- In full: The row was labelled Screen-space reflections until the reflections on authored
+  materials (`screen-space-reflections`) took that name (#6151); its key and saved settings are
+  unchanged.
 - Command-line switches: `--graphics`, `--graphics-only`
 - More: docs/design/graphics-enhanced.md
 - Registered in `engine/nvforever/src/settings.rs`
@@ -2150,6 +2153,29 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - Command-line switches: `--graphics-only` (`--graphics-only no-authored-reflections`)
 - More: docs/spec-notes/pbr-materials.md
 - Registered in `engine/nvforever/src/settings.rs`
+
+### `screen-space-reflections`: Screen-space reflections (experimental)
+
+- On the page: On: smooth pack materials also reflect what is on the screen, not only the sky
+  and lamps. Costs frame rate and memory. Takes effect at the next start. Not in the original.
+- In full: [design, #6151] Once the view's size is known the game's note gives the memory the
+  row takes there ("Uses about 99.5 MB at 1920x1080 with 4x multisampling"). Where an authored
+  material reflects the small cube of Reflections
+  on authored materials and is smooth (perceptual roughness under 0.45, at full strength
+  under 0.30), the reflected ray is followed across the depth of what is on the screen, and
+  where it meets something the picture there takes the cube's place. Where it meets nothing,
+  leaves the screen or faces the camera, the cube's reflection stays as it was. Only what is on
+  the screen can be reflected: the sky, water, blended shapes and the first-person weapon are
+  never reflected. Single-sample and multisampled views alike; the world view is kept HDR
+  while it runs. Memory: the thin surface buffer (8 bytes a sample, plus a resolved copy with
+  multisampling) and a copy of the picture (8 bytes a pixel): about 33.2 MB at 1920x1080
+  without multisampling, 99.5 MB with 4x. Greyed while Authored materials or Reflections on
+  authored materials is off, and, while off, where the GPU cannot draw the buffer with the
+  view's multisampling (8x is not guaranteed for every format). Off by default and in every
+  preset. Read at the start.
+- Command-line switches: `--graphics-only`
+- More: docs/design/graphics-enhanced.md §3.28
+- Registered in `engine/nvforever/src/settings.rs` (its rules: `engine/nvforever/src/surface_buffer/reflect.rs`)
 
 ### `terrain-height-blend`: Terrain height blending
 

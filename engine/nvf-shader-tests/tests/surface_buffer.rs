@@ -246,6 +246,25 @@ fn the_buffer_passes_compose() {
     assert!(count.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
 }
 
+/// The buffer's reader (slice S3): the screen-space reflection pass on a single-sample view and
+/// on a multisampled one (the depth prepass read as a multisampled texture), and its self-test's
+/// count; each composes and validates, and the multisampled variant binds the multisampled depth.
+#[test]
+fn the_reflection_pass_composes() {
+    let mut compiler = Compiler::with_ambient_occlusion_hook();
+    for (defs, multisampled) in [(&[][..], false), (&["MULTISAMPLED"][..], true)] {
+        let pass = compiler.compile("nvforever/surface_reflections.wesl", defs);
+        assert!(pass.module.entry_points.iter().any(|e| e.name == "trace_reflections" && e.stage == naga::ShaderStage::Fragment), "{defs:?}");
+        let depths: Vec<bool> = pass.module.global_variables.iter().filter_map(|(_, v)| match pass.module.types[v.ty].inner {
+            naga::TypeInner::Image { class: naga::ImageClass::Depth { multi }, dim: naga::ImageDimension::D2, .. } => Some(multi),
+            _ => None,
+        }).collect();
+        assert_eq!(depths, [multisampled], "{defs:?}: one depth binding, multisampled with the def");
+    }
+    let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
+    assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
+}
+
 /// The production local is a plain `var out: FragmentOutput;`: no value of its own, so each
 /// back end's zero (below) is what a material that sets no `nvf_surface_<n>` writes.
 #[test]

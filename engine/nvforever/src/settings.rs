@@ -1735,7 +1735,7 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         Setting { key: CLOUDS_KEY, group: GROUP_GRAPHICS, label: "Volumetric clouds (experimental)", note: CLOUDS_NOTE, switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None },
         ChoiceList { names: |_| CLOUD_CHOICES.iter().map(|c| (*c).to_string()).collect(), chosen: clouds_chosen, pick: take_clouds, save: clouds_chosen, load: take_clouds, ask_keep: false },
     );
-    let switches: [Switch; 28] = [
+    let switches: [Switch; 29] = [
         (
             "fine-shadows",
             "Longer sun shadows",
@@ -1941,9 +1941,21 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             |w| w.resource::<Graphics>().distant_lights,
             |w, on| w.resource_mut::<Graphics>().distant_lights = on,
         ),
+        // #6151: the surface buffer's reader, off in every preset, read at the start (its rules:
+        // surface_buffer/reflect.rs `add_row_rules`).
+        (
+            crate::surface_buffer::reflect::KEY,
+            crate::surface_buffer::reflect::LABEL,
+            crate::surface_buffer::reflect::NOTE,
+            crate::surface_buffer::reflect::SWITCHES,
+            |w| w.resource::<Graphics>().screen_space_reflections,
+            |w, on| w.resource_mut::<Graphics>().screen_space_reflections = on,
+        ),
+        // Relabelled (it was Screen-space reflections) when the reflections on authored materials
+        // took that name (#6151); the key and the saved settings are as they were.
         (
             "water-reflections",
-            "Screen-space reflections",
+            "Water reflections",
             "On: water the mirrored reflection does not reach (another height, interiors) reflects what is on the screen instead of only the sky.",
             "--graphics, --graphics-only",
             |w| w.resource::<Graphics>().water_reflections,
@@ -1985,6 +1997,9 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     for key in [crate::graphics::AUTHORED_MATERIALS_KEY, crate::graphics::AUTHORED_REFLECTIONS_KEY, "physical-pbr", "subsurface-scattering"] {
         nvf_play::settings::set_applies_at_start(app, key);
     }
+    // Screen-space reflections (#6151): read at the start, greyed while off where the adapter
+    // refuses the surface buffer at the view's samples, its note with the memory it takes.
+    crate::surface_buffer::reflect::add_row_rules(app);
     // Read once at the start like Authored materials; the row keeps the next start's choice
     // (gpu_occlusion.rs).
     crate::gpu_occlusion::add_row(app, GROUP_GRAPHICS);
@@ -2242,6 +2257,15 @@ pub(crate) fn sss_after_ini(command_line: bool, given: Option<&nvf_play::setting
     let Some(given) = given else { return command_line };
     let stored = stored_at_start("subsurface-scattering").and_then(|v| nvf_play::settings::parse_switch(&v));
     nvf_play::settings::switch_after_ini(command_line, stored, given, "--graphics-only")
+}
+
+/// The run's Screen-space reflections row (#6151; surface_buffer/reflect.rs), decided before the
+/// surface buffer's plugin by [`sss_after_ini`]'s rule without an aid: the command line's
+/// (`--graphics-only screen-space-reflections`), then the INI's stored row.
+pub(crate) fn screen_space_reflections_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
+    let Some(given) = given else { return command_line };
+    let stored = stored_at_start(crate::surface_buffer::reflect::KEY).and_then(|v| nvf_play::settings::parse_switch(&v));
+    nvf_play::settings::switch_after_ini(command_line, stored, given, crate::surface_buffer::reflect::SWITCHES)
 }
 
 /// The Reflections on authored materials row's note (#2981 reflections): it needs a pack and
@@ -4060,6 +4084,7 @@ dlss-model=Preset K
             ("physical-pbr", &["--graphics-only"]),
             ("subsurface-scattering", &["--graphics-only"]),
             ("ssgi", &["--graphics-only"]),
+            (crate::surface_buffer::reflect::KEY, &["--graphics-only"]),
             (crate::rt_settings::BOUNCE_KEY, &["--graphics-only"]),
             (crate::rt_settings::LOOK_KEY, &["--graphics-only"]),
             (crate::rt_settings::LAMP_SHADOWS_KEY, &["--graphics-only"]),
@@ -5048,7 +5073,7 @@ mod benchmark_tests {
             }
         }
         marked.sort_unstable();
-        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-look", "rt-lamp-shadows", "smooth-terrain", "subsurface-scattering"]);
+        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-look", "rt-lamp-shadows", "screen-space-reflections", "smooth-terrain", "subsurface-scattering"]);
     }
 
     /// Only the rows a benchmark reads, and the Upscaler row's older key, reach the rows from
