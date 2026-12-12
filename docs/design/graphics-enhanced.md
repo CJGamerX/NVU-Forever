@@ -6077,8 +6077,12 @@ encodes and decodes). Every value 0 means "no data".
   FssEss: F0 from `calculate_F0`, F_ab from `F_AB(roughness, N.V)`), times the fragment's
   specular occlusion (the reflection gate's weight: the authored mark, the ORM's occlusion, the
   mesh's share under the mesh terrain blend), times what the colour keeps of it on the way out
-  (1 - the holes' edge band, and the fog's transmittance: the post-lighting step on white less on
-  black, affine in the colour on an HDR view). Computed by the NIF fragment from the very inputs
+  (1 - the holes' edge band, and the fog's share: the post-lighting step's slope at the
+  fragment's own pre-fog colour, per channel, from two runs of the step 5 % of the colour either
+  side of it, never closer than 0.001, held to [0, 1]; indoors the step mixes in linear light and
+  the slope is the same at every colour, outdoors the game's fog mixes in display values, gamma
+  2.2, and the aerial perspective adds per-channel shares, so it is not; nvf_assets
+  surface_buffer.wesl `nvf_surface_fog_slope`). Computed by the NIF fragment from the very inputs
   of its `apply_pbr_lighting` call (nif_material.wesl `nvf_surface_cube_weight`), not read back
   from inside it. Left out: the view's exposure (one number a view; the reader applies it), and
   the screen-space ambient occlusion's factor on the cube's light where the ambient occlusion
@@ -6254,10 +6258,10 @@ encodes and decodes). Every value 0 means "no data".
   same functions on the CPU, `reflect.rs` `trust`, `amount`, `cone_level` and `cone_trust`, with
   their tests; a test holds the shader's numbers to the mirror's.
 - **Fog** [design: approximate]: the hit comes fogged at its own distance from the eye, and W
-  holds this pixel's fog transmittance (S2), so the hit's light is fogged by both; the true path
-  (eye to pixel, then pixel to hit) is fogged once over its length. Indoors and with the usual
-  far fog the two are close; looking across a long distance at a mirror the reflection comes out
-  fogged twice over.
+  holds this pixel's fog share (S2: the fog's slope at its colour), so the hit's light is fogged
+  by both; the true path (eye to pixel, then pixel to hit) is fogged once over its length.
+  Indoors and with the usual far fog the two are close; looking across a long distance at a
+  mirror the reflection comes out fogged twice over.
 - **The first-person weapon**: it writes mark 0 (S2), so it neither reflects nor is traced; a ray
   that meets it on the screen is never stopped by it (its squeezed depth is not a world surface),
   so a reflection whose hit lies behind the gun on the screen finds the depth there to be the gun's,

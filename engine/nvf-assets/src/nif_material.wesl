@@ -97,7 +97,7 @@ import bevy_pbr::{
 };
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
 // The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).
-@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_VIEW_CUBE, MARK_PROBES};
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, nvf_surface_fog_lo, nvf_surface_fog_hi, nvf_surface_fog_slope, MARK_VIEW_CUBE, MARK_PROBES};
 @if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::prepass::utils as prepass_utils;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::get_world_from_local;
 @if(!PREPASS_PIPELINE) import nvf_assets::first_person_depth;
@@ -1693,6 +1693,9 @@ fn nif_fragment(
     @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && NVF_PHYSICAL_PBR) if blend_mode == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_BLEND && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) != 0u {
         out.color = vec4(out.color.rgb * blend_colour_scale(out.color.a), out.color.a);
     }
+    // [design, #6151] The colour the post-lighting step below takes (the surface buffer's fog
+    // share at the end is the step's slope there).
+    @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) let nvf_fog_c = out.color.rgb;
     // The colour is a factor, not light: no fog and no tonemapping. Bevy's multiply blend
     // is destination × colour + destination × (1 − alpha), so the colour is premultiplied
     // as bevy_pbr::pbr_functions::premultiply_alpha does. Under Physical lighting the
@@ -1797,12 +1800,20 @@ fn nif_fragment(
     // The RT effects' spike (above): the ray's answer in place of the surface's colour.
     @if(NVF_RT_SPIKE && !PREPASS_PIPELINE) out.color = vec4(nvf_rt_spike(in.position.xy), out.color.a);
     // [design, #6151] The surface buffer's weight: W times what the lit colour kept on its way
-    // out, the holes' edge band (mixed over it above) and the fog's transmittance (the
-    // post-lighting step, affine in the colour on an HDR view, on white less on black, as for a
-    // multiplied shape's factor above), then encoded. Only where the cube was read.
+    // out, the holes' edge band (mixed over it above) and the fog's share, then encoded. Only
+    // where the cube was read. The fog's share is the post-lighting step's slope at this
+    // fragment's own colour (`nvf_fog_c`, above; nvf_assets surface_buffer.wesl
+    // `nvf_surface_fog_slope`), from two runs of the step: the step is affine in the colour only
+    // where it mixes in linear light (indoors); outdoors the game's fog mixes in display values
+    // (nvforever fog.rs), so a difference of white and black would misstate it. The developer
+    // views hooked into the step's end (ambient occlusion's, the RT shadows' F6, the RTGI
+    // volume's F8 other than its light view: ssao_lighting/hook.rs, rt_shadows/hook.rs,
+    // rtgi_volume/hook.rs) draw a value that does not depend on the colour, so both runs give it
+    // and the share is 0: no reflection is added over those views, as before.
     @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) if out.nvf_surface_0.a > 0.0 {
-        let nvf_fog_t = saturate(main_pass_post_lighting_processing(pbr_input, vec4(1.0)).rgb - main_pass_post_lighting_processing(pbr_input, vec4(0.0, 0.0, 0.0, 1.0)).rgb);
-        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_fog_t);
+        let nvf_fog_lo = main_pass_post_lighting_processing(pbr_input, vec4(nvf_surface_fog_lo(nvf_fog_c), 1.0)).rgb;
+        let nvf_fog_hi = main_pass_post_lighting_processing(pbr_input, vec4(nvf_surface_fog_hi(nvf_fog_c), 1.0)).rgb;
+        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_surface_fog_slope(nvf_fog_lo, nvf_fog_hi, nvf_fog_c));
     }
     return out;
 }

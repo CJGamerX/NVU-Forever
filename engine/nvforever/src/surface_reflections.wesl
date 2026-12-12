@@ -18,13 +18,13 @@
 //
 //     picture += trust x W x (hit - cube_term)
 //
-// with W the buffer's weight squared back (the split-sum weight, the specular occlusion, the
-// holes' edge and this pixel's fog transmittance) and cube_term = the cube's radiance x Bevy's
-// intensity for the view x the view's exposure, as the forward shading wrote it (the hit is a
-// picture value, after the exposure, so the exposure goes with the cube's term). A miss, or a
-// pixel the pass leaves out, adds nothing (discarded). Under the self-test (`ssr.flags.x`) the
-// hit is replaced by cube_term itself, every pixel of the main pass is drawn and each adds
-// exactly zero: the picture must come out bit-for-bit as without the pass
+// with W the buffer's weight squared back (the split-sum weight, the specular occlusion, the holes'
+// edge and this pixel's fog share, the fog's slope at its colour) and cube_term = the cube's
+// radiance x Bevy's intensity for the view x the view's exposure, as the forward shading wrote it
+// (the hit is a picture value, after the exposure, so the exposure goes with the cube's term). A
+// miss, or a pixel the pass leaves out, adds nothing (discarded). Under the self-test
+// (`ssr.flags.x`) the hit is replaced by cube_term itself, every pixel of the main pass is drawn
+// and each adds exactly zero: the picture must come out bit-for-bit as without the pass
 // (surface_reflections_check.wesl counts the pixels that changed).
 
 import bevy_render::view::View;

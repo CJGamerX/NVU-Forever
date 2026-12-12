@@ -20,7 +20,7 @@
 // - r, g, b: the square root of W, the factor the forward shading multiplied the cube's
 //   radiance by on its way into the picture (before the view's exposure): its split-sum
 //   weight, the fragment's specular occlusion (the authored mark, the ORM's occlusion, the
-//   mesh's share) and the fog's transmittance. The square root gives a dielectric's
+//   mesh's share) and the fog's share (`nvf_surface_fog_slope`). The square root gives a dielectric's
 //   F0 = 0.04 about 51 steps instead of 10. Squared back, W.
 // - a: 0, kept.
 
@@ -66,4 +66,36 @@ fn nvf_surface_mark(t0: vec4<f32>) -> u32 {
 // W of target 1's value.
 fn nvf_surface_weight(t1: vec4<f32>) -> vec3<f32> {
     return t1.rgb * t1.rgb;
+}
+
+// The fog's share of W (the writer, nif_material.wesl) [design]: the slope, per channel, of
+// the post-lighting step F at the pixel's own pre-fog colour c, since the reader adds W times
+// a change of the cube's light to the fogged picture. Indoors the step mixes in linear light
+// and its slope is the same everywhere (F(1) - F(0)); outdoors the game's fog mixes in display
+// values (nvforever fog.rs) and the aerial perspective adds per-channel shares and a clamp
+// on luminance, so the slope depends on c: it is taken between two runs of the step, at c
+// less and more a half step of 5 % of c, never under FOG_SLOPE_FLOOR (a dark channel's
+// points 0 and twice the floor at most), so the two values stay far enough apart for 32-bit
+// floats and the slope moves smoothly with c. It is held to [0, 1] as W is stored: near
+// black the display-value mix is steeper than 1, and W never adds more than the cube gave.
+const FOG_SLOPE_HALF: f32 = 0.05;
+const FOG_SLOPE_FLOOR: f32 = 1e-3;
+
+fn nvf_surface_fog_half_step(c: vec3<f32>) -> vec3<f32> {
+    return max(max(c, vec3(0.0)) * FOG_SLOPE_HALF, vec3(FOG_SLOPE_FLOOR));
+}
+
+// The lower point of the slope.
+fn nvf_surface_fog_lo(c: vec3<f32>) -> vec3<f32> {
+    return max(max(c, vec3(0.0)) - nvf_surface_fog_half_step(c), vec3(0.0));
+}
+
+// The upper point of the slope.
+fn nvf_surface_fog_hi(c: vec3<f32>) -> vec3<f32> {
+    return max(c, vec3(0.0)) + nvf_surface_fog_half_step(c);
+}
+
+// The slope from the step's values at the two points (at least FOG_SLOPE_FLOOR apart).
+fn nvf_surface_fog_slope(f_lo: vec3<f32>, f_hi: vec3<f32>, c: vec3<f32>) -> vec3<f32> {
+    return saturate((f_hi - f_lo) / (nvf_surface_fog_hi(c) - nvf_surface_fog_lo(c)));
 }
