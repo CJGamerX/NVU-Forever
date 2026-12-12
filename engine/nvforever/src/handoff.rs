@@ -60,11 +60,16 @@
 //! hands over like the return to the main menu, and gives the new run the reason
 //! (`--load-refused`) for its message box.
 //!
+//! A timed run (`--run-seconds`) keeps its limit across the hand-over: the new run is given
+//! the seconds left ([`Budget`]), and a run whose time is up ends instead of handing over
+//! (log: `load: the run's time (--run-seconds) is up: the run ends ...`) [design, #6186].
+//!
 //! The new run gets this run's arguments but none of its test aids (`NVF_PLAY_TEST_*`:
 //! a console line that loads would load again in every new run), except test aid
 //! `NVF_PLAY_TEST_HANDOFF_EXIT=1`: the new run ends once it has taken over and its world
 //! is in (the save put back) or its main menu is open, so a smoke run does not leave it
-//! running; and the aids that
+//! running; `NVF_PLAY_TEST_HANDOFF_HOLD=<s>`: once the old run has ended, the new run's main
+//! thread stops that long (a slow machine's load or one long frame); and the aids that
 //! only measure (`nvf_play::MEASURING_AIDS`), so a session played by hand logs its hitches
 //! after a load.
 //!
@@ -85,7 +90,7 @@
 
 use bevy::ecs::system::NonSendMarker;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+use bevy::window::{PrimaryWindow, WindowMode};
 use bevy::winit::WINIT_WINDOWS;
 #[cfg(not(target_os = "android"))]
 use bevy::winit::{UpdateMode, WinitSettings};
@@ -118,6 +123,20 @@ pub const SHOW_AFTER_SECS: f64 = 120.0;
 /// [engineering choice: the screen is on screen before the long frame of starting it].
 const COVER_FRAMES: u32 = 3;
 
+/// Maximum frames `Leaving::Covered` waits for exclusive full screen to step down to
+/// borderless before spawning the new run (#3393) [design: prevents spawning the child
+/// while the old run still holds `CDS_FULLSCREEN`, without hanging if Windows refuses
+/// the mode restore].
+const LEAVE_FULLSCREEN_MAX_FRAMES: u32 = 30;
+
+/// Whether `Leaving::Covered` has waited long enough to spawn the new run: at least
+/// [`COVER_FRAMES`], and until exclusive full screen has been left (capped at
+/// [`LEAVE_FULLSCREEN_MAX_FRAMES`]) (#3393) [design].
+// Wait for the requested window mode, not an OS acknowledgement of presentation.
+fn cover_wait_done(frames: u32, exclusive_fullscreen: bool) -> bool {
+    frames >= COVER_FRAMES && (!exclusive_fullscreen || frames >= LEAVE_FULLSCREEN_MAX_FRAMES)
+}
+
 /// Seconds the old run waits for the new run's start marker ([`started_marker`]) before
 /// taking it for a run that is not taking part in the handoff, and ending itself so one
 /// game runs (#1903) [engineering choice: the marker is written before the data loads,
@@ -132,6 +151,12 @@ pub const GIVE_UP_MARGIN_SECS: f64 = 15.0;
 
 /// The one test aid the new run keeps (module notes).
 const EXIT_AID: &str = "NVF_PLAY_TEST_HANDOFF_EXIT";
+/// Test aid `NVF_PLAY_TEST_HANDOFF_HOLD=<seconds>`, kept for the new run like
+/// [`EXIT_AID`]: once the old run has ended, the new run's main thread stops this long
+/// (once), as a slow machine's load or one long frame would (#2407: loads of 20-37 s), so
+/// a check can see what waits on it (split screen's player 2, #7090). A run that is not a
+/// load's new run ignores it.
+const HOLD_AID: &str = "NVF_PLAY_TEST_HANDOFF_HOLD";
 
 /// How often the old run updates while it waits [engineering choice: often enough to see
 /// the new run's file soon, rarely enough to leave the computer to the new run].
@@ -185,12 +210,16 @@ struct Successor {
 #[cfg(not(target_os = "android"))]
 impl Drop for Successor {
     fn drop(&mut self) {
-        if !self.handed_over && matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+        // After handover only end_now can release the markers safely. An abnormal
+        // exit before then leaves them behind until the successor times out.
+        if !self.handed_over {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = std::fs::remove_file(&self.file);
+            let _ = std::fs::remove_file(gpu_file(&self.file));
+            let _ = std::fs::remove_file(started_marker(&self.file));
         }
-        let _ = std::fs::remove_file(&self.file);
-        let _ = std::fs::remove_file(gpu_file(&self.file));
-        let _ = std::fs::remove_file(started_marker(&self.file));
     }
 }
 
@@ -233,8 +262,10 @@ enum Leaving {
     Covered(Option<LoadRequest>, u32),
     #[cfg(not(target_os = "android"))]
     Waiting(Successor),
-    /// The new run is up: this one ends after this frame's `Last` ([`EndNow`]).
-    HandedOver,
+    /// The new run is up: this one ends after this frame's `Last` ([`EndNow`]), removing
+    /// the ready file right before exiting so the new run does not take exclusive full
+    /// screen or restore its save while shutdown (telemetry, DLSS) is still running (#3393).
+    HandedOver(Option<PathBuf>),
 }
 
 /// What this run is doing, and why the load it was started for was refused
@@ -245,19 +276,90 @@ pub struct Handoff(Leaving, Option<String>);
 impl Handoff {
     /// The screen is covered for a load or the main menu, and a new run takes over, or is
     /// about to start: what this run holds for others (the co-op host's port, `crate::coop`)
-    /// goes now. False again when the new run failed and this one stays.
+    /// and exclusive full screen (`crate::window_mode`, #3393) go now. False again when the
+    /// new run failed and this one stays.
     pub fn leaving(&self) -> bool {
         match &self.0 {
-            Leaving::Covered(..) | Leaving::HandedOver => true,
+            Leaving::Covered(..) | Leaving::HandedOver(..) => true,
             #[cfg(not(target_os = "android"))]
             Leaving::Waiting(_) => true,
             _ => false,
         }
     }
 
+    /// The new run's process while this run waits for it to take over (split screen names
+    /// it to player 2's game, `crate::split`).
+    pub fn new_run(&self) -> Option<u32> {
+        match &self.0 {
+            #[cfg(not(target_os = "android"))]
+            Leaving::Waiting(s) => Some(s.child.id()),
+            _ => None,
+        }
+    }
+
     /// Whether what it is leaving for is a load (not the main menu).
     pub fn loading(&self) -> bool {
         matches!(&self.0, Leaving::Covered(Some(_), _) | Leaving::Asked(Some(_)))
+    }
+}
+
+/// Seconds of a timed run's limit (`--run-seconds`) that have counted so far, kept by the
+/// limit's own system (main.rs), so a hand-over to a new run can give it what is left.
+#[derive(Resource, Default)]
+pub struct RunTime(pub f32);
+
+/// A timed run's limit is for the whole run, however many processes it takes: a new run
+/// started by a load or the return to the main menu (a guest whose host's lobby ended,
+/// say) is given the seconds that are left, and no new run starts when none are [design:
+/// the unattended runs that give `--run-seconds` end on time; before this a new run had
+/// the whole limit again, and a second game ran after the first one's end].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Budget {
+    /// No limit given: a game played by hand.
+    Untimed,
+    /// This many seconds are left for the new run.
+    Left(f32),
+    /// The time is up (or too little is left for a new run to show anything): end.
+    Over,
+}
+
+/// Seconds a new run for the main menu needs to be worth starting [design: its loading
+/// screen alone takes longer; a limit that ends sooner would stop before it showed].
+pub const MENU_RUN_MIN_SECS: f32 = 10.0;
+
+/// The `--run-seconds` value in a command line, if there is one.
+fn run_seconds_of(args: &[String]) -> Option<f32> {
+    let mut found = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--run-seconds" {
+            found = it.next().and_then(|v| v.parse().ok());
+        } else if let Some(v) = a.strip_prefix("--run-seconds=") {
+            found = v.parse().ok();
+        }
+    }
+    found
+}
+
+/// What is left of a timed run's limit after `elapsed` seconds counted. `menu`: the new
+/// run is only the main menu, which is not started for a few seconds ([`MENU_RUN_MIN_SECS`]).
+pub fn run_budget(args: &[String], elapsed: f32, menu: bool) -> Budget {
+    let Some(limit) = run_seconds_of(args) else { return Budget::Untimed };
+    let left = limit - elapsed;
+    if left <= 0.0 || (menu && left < MENU_RUN_MIN_SECS) { Budget::Over } else { Budget::Left(left) }
+}
+
+/// The new run's command line with its `--run-seconds` set to what is left.
+pub fn with_run_seconds(args: &mut [String], left: f32) {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--run-seconds" && i + 1 < args.len() {
+            args[i + 1] = format!("{left:.1}");
+            i += 1;
+        } else if args[i].starts_with("--run-seconds=") {
+            args[i] = format!("--run-seconds={left:.1}");
+        }
+        i += 1;
     }
 }
 
@@ -280,7 +382,7 @@ pub fn new_run_args(keep: &[String], what: Option<&LoadRequest>, placement: Opti
 #[cfg(any(not(target_os = "android"), test))]
 fn remove_driving_aids(command: &mut std::process::Command, keys: impl IntoIterator<Item = std::ffi::OsString>) {
     for key in keys {
-        if key.to_str().is_some_and(|key| key == "NVF_PLAY_AIDS_FROM_SCRIPTS" || (nvf_play::drives_run(key) && key != EXIT_AID)) {
+        if key.to_str().is_some_and(|key| key == "NVF_PLAY_AIDS_FROM_SCRIPTS" || (nvf_play::drives_run(key) && key != EXIT_AID && key != HOLD_AID)) {
             command.env_remove(&key);
         }
     }
@@ -339,7 +441,7 @@ fn ready_file() -> PathBuf {
 #[allow(clippy::too_many_arguments)]
 pub fn leave(
     (mut asked, mut to_menu, mut refused): (MessageReader<LoadRequest>, MessageReader<nvf_play::pause::MainMenuRequest>, MessageReader<nvf_play::save::LoadRefused>),
-    (writes, hold): (Res<SaveWrites>, Option<Res<crate::coop::HoldLeave>>),
+    (writes, hold, run_time): (Res<SaveWrites>, Option<Res<crate::coop::HoldLeave>>, Option<Res<RunTime>>),
     mut handoff: ResMut<Handoff>,
     (mut cover, mut uncover): (MessageWriter<CoverRequest>, MessageWriter<Uncover>),
     #[cfg(not(target_os = "android"))]
@@ -363,7 +465,7 @@ pub fn leave(
     }
     match std::mem::take(h) {
         Leaving::No => {}
-        Leaving::HandedOver => *h = Leaving::HandedOver,
+        Leaving::HandedOver(file) => *h = Leaving::HandedOver(file),
         Leaving::Asked(r) if writes.busy() => *h = Leaving::Asked(r),
         // A co-op guest going to the main menu saves its own game first (`crate::coop`;
         // only a guest in a host's world holds).
@@ -372,17 +474,31 @@ pub fn leave(
             cover.write(CoverRequest { to: r.as_ref().and_then(|r| destination_of(r, *location)) });
             *h = Leaving::Covered(r, 0);
         }
-        Leaving::Covered(r, n) if n < COVER_FRAMES => *h = Leaving::Covered(r, n + 1),
+        Leaving::Covered(r, n) if !cover_wait_done(n, window.single().is_ok_and(|(_, w)| matches!(w.mode, WindowMode::Fullscreen(..)))) => {
+            *h = Leaving::Covered(r, n + 1);
+        }
         // A co-op follower (`--pilot-follow`, a test run) has nothing to play once its
         // lobby ends: the run ends instead of starting a new one at the main menu, which
         // stood there until its time ran out (the co-op pilot sweep, 2026-12-01 [observed]).
         #[cfg(not(target_os = "android"))]
         Leaving::Covered(None, _) if crate::command_line().iter().any(|a| a == "--pilot-follow") => {
             info!("load: a co-op follower going to the main menu: the run ends");
-            *h = Leaving::HandedOver;
+            *h = Leaving::HandedOver(None);
+            exit.write(AppExit::Success);
+        }
+        // A timed run (`--run-seconds`) whose time is up ends instead of starting a new run
+        // with the whole limit again (`Budget`): a guest whose host's run ended first
+        // started a second game that ran on for the full time.
+        #[cfg(not(target_os = "android"))]
+        Leaving::Covered(r, _) if run_budget(&crate::command_line(), run_time.as_deref().map_or(0.0, |t| t.0), r.is_none()) == Budget::Over => {
+            info!("load: the run's time (--run-seconds) is up: the run ends instead of handing over to a new run");
+            *h = Leaving::HandedOver(None);
             exit.write(AppExit::Success);
         }
         Leaving::Covered(r, _) => {
+            if window.single().is_ok_and(|(_, w)| matches!(w.mode, WindowMode::Fullscreen(..))) {
+                warn!("load: exclusive full screen did not step down before handoff; starting the new run anyway");
+            }
             let file = ready_file();
             let _ = std::fs::remove_file(&file);
             let _ = std::fs::remove_file(started_marker(&file));
@@ -396,13 +512,16 @@ pub fn leave(
                 args.truncate(args.len() - 2);
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
                 match crate::android::restart(&args) {
-                    Ok(()) => { *h = Leaving::HandedOver; }
+                    Ok(()) => { *h = Leaving::HandedOver(None); }
                     Err(error) => { warn!("load: {error}; staying"); uncover.write(Uncover); }
                 }
             }
             #[cfg(not(target_os = "android"))]
             let started = {
                 let mut args = new_run_args(&keep, r.as_ref(), window.single().ok().map(|(e, w)| placement(w, e)), &file);
+                if let Budget::Left(left) = run_budget(&crate::command_line(), run_time.as_deref().map_or(0.0, |t| t.0), r.is_none()) {
+                    with_run_seconds(&mut args, left);
+                }
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
                 std::env::current_exe()
                     .map_err(|e| format!("cannot find this program to start it again: {e}"))
@@ -437,16 +556,18 @@ pub fn leave(
             // is what ran a 4 GB card out of GPU memory.
             if gpu_file(&s.file).exists() && matches!(s.child.try_wait(), Ok(None)) {
                 info!("load: the new run is about to open its GPU device after {:.2} s; ending this one", s.started.elapsed().as_secs_f64());
+                let file = s.file.clone();
                 s.handed_over = true;
                 exit.write(AppExit::Success);
-                *h = Leaving::HandedOver;
+                *h = Leaving::HandedOver(Some(file));
                 return;
             }
             if s.file.exists() {
                 info!("load: the new run is up after {:.2} s; ending this one", s.started.elapsed().as_secs_f64());
+                let file = s.file.clone();
                 s.handed_over = true;
                 exit.write(AppExit::Success);
-                *h = Leaving::HandedOver;
+                *h = Leaving::HandedOver(Some(file));
                 return;
             }
             let ended = match s.child.try_wait() {
@@ -455,9 +576,10 @@ pub fn leave(
                     if let Some(why) = give_up(waited, started_marker(&s.file).exists()) {
                         // The new run plays on with its own window: one game is left (#1903).
                         warn!("load: the new run (process {}) is running but {why} after {waited:.0} s; ending this one so one game runs", s.child.id());
+                        let file = s.file.clone();
                         s.handed_over = true;
                         exit.write(AppExit::Success);
-                        *h = Leaving::HandedOver;
+                        *h = Leaving::HandedOver(Some(file));
                         return;
                     }
                     *h = Leaving::Waiting(s);
@@ -501,15 +623,31 @@ pub fn add_end_now(app: &mut App) {
 /// at `0xa0` in `libnvidia-glcore` and leaves this run's window and audio up, #1825, #3065);
 /// the process ends here, the system freeing its memory at once.
 fn end_now(world: &mut World) {
-    if matches!(world.resource::<Handoff>().0, Leaving::HandedOver) {
+    let handed_over = match &mut world.resource_mut::<Handoff>().0 {
+        Leaving::HandedOver(file) => Some(file.take()),
+        _ => None,
+    };
+    if let Some(file) = handed_over {
         crate::frame_telemetry::finish_for_exit(world);
         // Before Streamline's shutdown, as in `main`: no Vulkan call alongside it.
         crate::gpu_poll::stop();
         crate::dlss::end_now(world, "the run hands over to a new one");
-        // Android's private restart activity owns termination and relaunch ordering.
+        // Remove the ready file right before exiting so the new run does not take
+        // exclusive full screen or restore its save while this run is still shutting down
+        // (#3393).
+        if let Some(file) = file {
+            let _ = std::fs::remove_file(gpu_file(&file));
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(started_marker(&file));
+        }
         // The log lines still queued (log_queue.rs): the writer threads end with the process.
         crate::crash::flush_logs();
+        // Not `std::process::exit`: that runs the driver's teardown, which faults on NVIDIA
+        // and leaves this run's window up with its audio stream (#3065, #1825).
         #[cfg(not(target_os = "android"))]
+        crate::crash::exit_now(AppExit::Success);
+        // Android's private restart activity owns termination and relaunch ordering.
+        #[cfg(target_os = "android")]
         std::process::exit(0);
     }
 }
@@ -559,6 +697,12 @@ impl Hidden {
     pub fn new(file: PathBuf, maximize: bool) -> Self {
         let exit_after = std::env::var(EXIT_AID).is_ok_and(|v| v == "1");
         Hidden { file, maximize, started: Instant::now(), ready: None, shown: None, exit_after, told: false, told_at: None, released: false }
+    }
+
+    /// Whether the old run has finished handing over (or the ack wait expired), so the
+    /// new run owns the display alone (#3393).
+    pub fn is_released(&self) -> bool {
+        self.released
     }
 }
 
@@ -659,9 +803,35 @@ fn open_process(pid: u32) -> Result<usize, bool> {
 
 #[cfg(not(windows))]
 fn open_process(pid: u32) -> Result<usize, bool> {
-    // Nothing can be waited on here, but a process that is not there is known to have ended
-    // (Linux lists processes under /proc); any other system knows nothing of it.
-    Err(cfg!(target_os = "linux") && !Path::new("/proc").join(pid.to_string()).exists())
+    // Nothing can be waited on here, but a process that is not there is known to have ended;
+    // any other system knows nothing of it.
+    Err(process_gone(pid))
+}
+
+/// Whether process `pid` is known not to exist. Linux lists processes under /proc.
+#[cfg(target_os = "linux")]
+fn process_gone(pid: u32) -> bool {
+    !Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Whether process `pid` is known not to exist: `kill(pid, 0)` delivers no signal and fails
+/// with `ESRCH` when there is no such process [documented: POSIX kill(2), macOS kill(2)];
+/// `EPERM` (another user's process) means it exists. A number above `pid_t`'s range names
+/// no process; 0 is never sent (it names this process group) (#7433).
+#[cfg(target_os = "macos")]
+fn process_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return true };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists; nothing is delivered.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn process_gone(_pid: u32) -> bool {
+    false
 }
 
 /// Whether the process behind `handle` has ended.
@@ -715,8 +885,8 @@ pub fn before_gpu(file: &Path) {
     let note = match old_pid(file) {
         None => (true, "the old run had already ended; this run's GPU device opens".to_string()),
         Some(pid) => match open_process(pid) {
-            // No such process: it ended before this run got here (Windows only; elsewhere
-            // nothing can be waited on).
+            // No such process: it ended before this run got here (Windows only flags it;
+            // elsewhere nothing can be waited on).
             Err(true) => {
                 if cfg!(windows) {
                     OLD_RUN_ENDED.store(true, Ordering::Relaxed);
@@ -901,7 +1071,19 @@ pub fn lower_cover(windows: Query<(&Window, &bevy::window::RawHandleWrapper), Wi
 
 /// The new run's save waits while [`Hidden`] says the old run has not ended
 /// (`ScriptState::held`; module notes, step 2).
-pub fn hold_restore(hidden: Option<Res<Hidden>>, script: Option<ResMut<nvf_play::script::ScriptState>>) {
+pub fn hold_restore(hidden: Option<Res<Hidden>>, script: Option<ResMut<nvf_play::script::ScriptState>>, mut aid: Local<(bool, bool)>) {
+    // Test aid [`HOLD_AID`]: once, as the old run has ended (`Hidden` is there from the
+    // new run's first frame; `reveal` takes it away as soon as it is released).
+    let (seen, stalled) = &mut *aid;
+    *seen |= hidden.is_some();
+    if *seen && !*stalled && hidden.as_deref().is_none_or(|h| h.released) {
+        *stalled = true;
+        if let Some(secs) = std::env::var(HOLD_AID).ok().and_then(|v| v.parse::<f64>().ok()) {
+            info!("test aid {HOLD_AID}: the old run has ended; this run's main thread stops {secs} s");
+            std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+            info!("test aid {HOLD_AID}: this run goes on");
+        }
+    }
     let held = hidden.is_some_and(|h| !h.released);
     if let Some(mut s) = script.filter(|s| s.held != held) {
         s.held = held;
@@ -1027,6 +1209,13 @@ mod tests {
         OLD_RUN_ENDED.store(false, Ordering::Relaxed);
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_running_process_is_not_taken_for_ended() {
+        assert_eq!(open_process(std::process::id()), Err(false));
+        assert_eq!(open_process(u32::MAX - 1), Err(cfg!(any(target_os = "linux", target_os = "macos"))));
+    }
+
     #[test]
     fn the_world_waits_for_the_old_run_or_gives_up_after_telling_it() {
         let t0 = Instant::now();
@@ -1036,6 +1225,44 @@ mod tests {
         assert_eq!(old_run_done(false, None, s(300.0)), None);
         assert_eq!(old_run_done(false, Some(s(5.0)), s(5.0 + OLD_RUN_WAIT_SECS - 0.1)), None);
         assert_eq!(old_run_done(false, Some(s(5.0)), s(5.0 + OLD_RUN_WAIT_SECS)), Some(false));
+    }
+
+    fn line(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn a_timed_run_hands_over_only_the_time_it_has_left() {
+        // Played by hand: no limit.
+        assert_eq!(run_budget(&line(&["--play", "--menu"]), 500.0, true), Budget::Untimed);
+        // The guest of a pair: the host's lobby ended 143 s into a 170 s run.
+        let timed = line(&["--play", "--run-seconds", "170", "--no-music"]);
+        assert_eq!(run_budget(&timed, 143.0, false), Budget::Left(27.0));
+        assert_eq!(run_budget(&timed, 143.0, true), Budget::Left(27.0));
+        // Time up: no new run, with or without a save to load.
+        assert_eq!(run_budget(&timed, 170.0, false), Budget::Over);
+        assert_eq!(run_budget(&timed, 171.5, true), Budget::Over);
+        // A main-menu run for the last seconds is not worth starting; a load still is.
+        assert_eq!(run_budget(&timed, 165.0, true), Budget::Over);
+        assert_eq!(run_budget(&timed, 165.0, false), Budget::Left(5.0));
+        // The `=` form counts too, and the last value wins as it does for the parser.
+        assert_eq!(run_budget(&line(&["--run-seconds=60"]), 20.0, true), Budget::Left(40.0));
+    }
+
+    #[test]
+    fn the_new_run_is_given_the_time_left_not_the_whole_limit() {
+        let keep = crate::restart_args(&line(&["--play", "--run-seconds", "170", "--join", "x", "--no-music"]));
+        let mut args = new_run_args(&keep, None, None, Path::new("ready"));
+        with_run_seconds(&mut args, 27.0);
+        assert_eq!(args, ["--play", "--run-seconds", "27.0", "--no-music", "--menu", "--handoff", "ready"]);
+        assert_eq!(run_seconds_of(&args), Some(27.0));
+        let mut eq = line(&["--run-seconds=90", "--menu"]);
+        with_run_seconds(&mut eq, 12.5);
+        assert_eq!(eq, ["--run-seconds=12.5", "--menu"]);
+        // No limit given: nothing is added.
+        let mut none = line(&["--play"]);
+        with_run_seconds(&mut none, 5.0);
+        assert_eq!(none, ["--play"]);
     }
 
     #[test]
@@ -1085,5 +1312,43 @@ mod tests {
         assert_eq!(give_up(SHOW_AFTER_SECS, true), None);
         assert!(give_up(SHOW_AFTER_SECS + GIVE_UP_MARGIN_SECS, true).is_some());
         assert_eq!(started_marker(Path::new("/tmp/nvforever-handoff-1-2.ready")), PathBuf::from("/tmp/nvforever-handoff-1-2.ready.started"));
+    }
+
+    #[test]
+    fn handoff_waits_for_exclusive_full_screen_to_step_down_within_cap() {
+        // Non-exclusive: spawns after COVER_FRAMES.
+        assert!(!cover_wait_done(COVER_FRAMES - 1, false));
+        assert!(cover_wait_done(COVER_FRAMES, false));
+        // Exclusive full screen: waits past COVER_FRAMES until stepped down or cap reached (#3393).
+        assert!(!cover_wait_done(COVER_FRAMES, true));
+        assert!(!cover_wait_done(LEAVE_FULLSCREEN_MAX_FRAMES - 1, true));
+        assert!(cover_wait_done(LEAVE_FULLSCREEN_MAX_FRAMES, true));
+    }
+
+    #[test]
+    fn leaving_and_released_reflect_handoff_state() {
+        let mut h = Handoff::default();
+        assert!(!h.leaving());
+        assert!(!h.loading());
+        // Asked waits for saves/co-op holds before covering the screen, so leaving() stays false.
+        h.0 = Leaving::Asked(None);
+        assert!(!h.leaving());
+        assert!(!h.loading());
+        h.0 = Leaving::Asked(Some(LoadRequest { path: PathBuf::from("save.nvfsave") }));
+        assert!(!h.leaving());
+        assert!(h.loading());
+        h.0 = Leaving::Covered(None, 0);
+        assert!(h.leaving());
+        assert!(!h.loading());
+        h.0 = Leaving::Covered(Some(LoadRequest { path: PathBuf::from("save.nvfsave") }), 0);
+        assert!(h.leaving());
+        assert!(h.loading());
+        h.0 = Leaving::HandedOver(None);
+        assert!(h.leaving());
+
+        let mut hidden = Hidden::new(PathBuf::new(), false);
+        assert!(!hidden.is_released());
+        hidden.released = true;
+        assert!(hidden.is_released());
     }
 }

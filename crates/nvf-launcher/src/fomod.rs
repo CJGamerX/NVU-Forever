@@ -172,10 +172,6 @@ impl<R: std::io::Read> std::io::Read for Counted<R> {
     }
 }
 
-const LOOSE: &[&str] = &[
-    "meshes", "textures", "sound", "music", "video", "menus", "interface", "scripts", "facegen", "shaders", "lodsettings", "trees", "materials", "distantlod", "lsdata", "nvse", "config", "uio", "plugins",
-];
-
 #[allow(clippy::large_enum_variant)]
 pub enum Staged {
     Tree { name: String, from: PathBuf, temp: Option<PathBuf> },
@@ -1747,13 +1743,11 @@ fn has_game_files(root: &Path) -> bool {
 }
 
 fn loose_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    LOOSE.iter().any(|n| *n == l)
+    crate::modlist::is_data_folder(name)
 }
 
 fn is_game_file(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".bsa") || l.ends_with(".ba2")
+    crate::modlist::is_plugin_or_archive(name)
 }
 
 fn hoist(dir: &Path) -> PathBuf {
@@ -2260,7 +2254,18 @@ fn names_7z(listings: &[String]) -> Result<Vec<String>, String> {
             continue;
         }
         let Some(name) = current.as_deref() else { continue };
-        let Some((key, value)) = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, ""))) else { continue };
+        if line.is_empty() {
+            continue;
+        }
+        // Every other line of an entry's block is `Key = value`, the key words of letters,
+        // digits and spaces. Anything else is the rest of a name holding a line break: the
+        // listing and the unpack would disagree on that entry, so the archive is refused (#4589).
+        // [observed: 7-Zip 26.06 on this machine lists such a name with `_` for the break, so
+        // this guards other builds; every key of its .7z, .zip and .tar listings passes]
+        let pair = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, "")));
+        let Some((key, value)) = pair.filter(|(k, _)| k.starts_with(|c: char| c.is_ascii_uppercase()) && k.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ')) else {
+            return Err(format!("an entry's name in the archive holds a line break ({name}), so its entries could not be checked"));
+        };
         let value = value.trim();
         let refused = match key {
             "Symbolic Link" | "Hard Link" | "Copy Link" => !value.is_empty(),
@@ -2543,7 +2548,17 @@ pub(crate) fn make_temp() -> Result<PathBuf, String> {
     #[cfg(not(unix))]
     let builder = std::fs::DirBuilder::new();
     builder.create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(test)]
+    MADE_HERE.with(|m| m.borrow_mut().push(dir.clone()));
     Ok(dir)
+}
+
+// The temporary folders `make_temp` made on this thread (#7155). A test runs on a thread of
+// its own, so it can tell its own folders from the ones the tests beside it make at the same
+// time in the same process.
+#[cfg(test)]
+thread_local! {
+    static MADE_HERE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The prefix of every install's temporary folder (`make_temp`).
@@ -3244,6 +3259,13 @@ mod tests {
         let one = |s: &str| vec![s.to_string()];
         let seven = "Path = Mod/Plugin.esp\r\nFolder = -\r\nSize = 4\r\nAttributes = A -rw-r--r--\r\nSymbolic Link = \r\n\r\nPath = ../evil.esp\r\nFolder = -\r\n\r\nPath = Mod\r\nAttributes = D drwxr-xr-x\r\n";
         assert_eq!(super::names_7z(&one(seven)).unwrap(), ["Mod/Plugin.esp", "../evil.esp", "Mod"]);
+        // #4589: a name split by a line break is refused; real keys (spaces, digits, capitals) pass.
+        let split = super::names_7z(&one("Path = Mod/a\nb.esp\nSize = 1\n")).unwrap_err();
+        assert!(split.contains("line break"), "{split}");
+        let split = super::names_7z(&one("Path = Mod/a\n../b.esp = x\nSize = 1\n")).unwrap_err();
+        assert!(split.contains("line break"), "{split}");
+        let keys = "Path = Mod/a.esp\nFolder = -\nPacked Size = 6\nCRC = 8CDC1683\nHost OS = Unix\nGroup ID = 1000\nVolume Index = 0\nCharacteristics = 0 GNU ASCII\nMethod = LZMA2:12\n";
+        assert_eq!(super::names_7z(&one(keys)).unwrap(), ["Mod/a.esp"]);
         let tf = "Mod/\nMod/Plugin.esp\n../evil.esp\n\n".to_string();
         let tvf = "drwxr-xr-x  0 a a 0 Nov 27 14:46 Mod/\n-rw-r--r--  0 a a 4 Nov 27 14:46 Mod/Plugin.esp\n-rw-r--r--  0 a a 4 Nov 27 14:46 ../evil.esp\n".to_string();
         assert_eq!(super::names_bsdtar(&[tf, tvf]).unwrap(), ["Mod/", "Mod/Plugin.esp", "../evil.esp"]);
@@ -4387,18 +4409,18 @@ mod tests {
         zip_of(&zip_path, &[("Mod/Mod.esp", b"TES4")]);
         let progress = Progress::default();
         progress.stop.store(true, Ordering::Relaxed);
-        let before: HashSet<PathBuf> = import_temps();
+        MADE_HERE.with(|m| m.borrow_mut().clear());
         let e = with_progress(&progress, || stage(&zip_path, no_facts())).err().unwrap();
         assert_eq!(e, STOPPED);
         assert!(is_stopped(&e));
-        assert!(import_temps().is_subset(&before), "a temporary folder was left");
+        // Only this test's own folders: the tests beside it make theirs in the same process
+        // at the same time (#7155).
+        let made = MADE_HERE.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        assert!(!made.is_empty(), "the unpack made no temporary folder");
+        for dir in &made {
+            assert!(!dir.exists(), "a temporary folder was left: {}", dir.display());
+        }
         let _ = std::fs::remove_dir_all(&t);
-    }
-
-    /// This process's install folders in the system's temporary folder.
-    fn import_temps() -> HashSet<PathBuf> {
-        let mine = format!("nvforever-import-{}-", std::process::id());
-        std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&mine))).collect()
     }
 
     fn no_facts() -> FactsInput {

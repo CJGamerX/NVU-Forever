@@ -43,8 +43,9 @@
 //!   is still what scripts and saves see.
 //! - **No zoom**: through a talking activator (not in this version), a dead speaker, one
 //!   that is not drawn, the free camera, the character creator, a kill camera; the Vigor
-//!   Tester has the field of view for itself and gets it at once. A conversation that ends
-//!   or stops being zoomable eases out.
+//!   Tester, a cinematic camera and classic VATS playback get the unzoomed field of view
+//!   at once. A conversation that ends or stops being zoomable, or a classic VATS screen
+//!   cancelled back to play, eases out.
 //! - **Pausing**: the eases run on the virtual clock, so the Esc pause menu holds them.
 //!   With `--menu-pause original` the picture stands still, so they complete at once.
 //!
@@ -431,7 +432,7 @@ fn distance(a: [f32; 3], b: [f32; 3]) -> f32 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn track(
     (time, real): (Res<Time>, Res<Time<Real>>),
-    (settings, vats): (Res<ZoomSettings>, Option<Res<crate::vats_mode::VatsMode>>),
+    (settings, vats, kill_cam): (Res<ZoomSettings>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::kill_cam::KillCam>>),
     (mode, paused): (Res<MenuPause>, Res<Paused>),
     script: Option<Res<ScriptState>>,
     face: Res<SpeakerFace>,
@@ -448,7 +449,8 @@ pub(crate) fn track(
     }
     let Some(mut player) = player else { return };
     let Ok(Projection::Perspective(p)) = cams.single() else { return };
-    let base = zoom.underlying(p.fov);
+    let base = kill_cam.as_deref().map_or(p.fov, |k| k.underlying(p.fov));
+    let base = zoom.underlying(base);
     let game = script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     let conv = game.and_then(|g| g.dialogue.as_ref());
     // The Vigor Tester has the field of view for itself (`crate::chargen::vigor`).
@@ -465,8 +467,8 @@ pub(crate) fn track(
         },
     };
     // The classic VATS style's selected target, framed whole (the module notes).
-    let vats_target = vats.as_deref().and_then(|v| v.selected()).filter(|_| conv.is_none() && !taken);
-    let found = match vats_target.and_then(|a| phys.world.actor_aim_point(a).map(|p| (FormId(a), (p, FaceFrom::Volume)))) {
+    let vats_target = vats.as_deref().and_then(|v| v.classic_target_point(&phys)).filter(|_| conv.is_none() && !taken);
+    let found = match vats_target.map(|(id, p)| (id, (p, FaceFrom::Volume))) {
         Some(t) => Ok(t),
         None => found,
     };
@@ -479,11 +481,11 @@ pub(crate) fn track(
             info!("dialogue zoom: no zoom in the conversation with {}: {why}", g.data.name(c.actor));
         }
     }
-    let instant = vigor || (*mode == MenuPause::Original && vats_target.is_none());
+    let classic_firing = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_firing);
+    let instant = vigor || control.cinematic || classic_firing || (*mode == MenuPause::Original && vats_target.is_none());
     // A VATS target's ease is in real time and at its own pace: the world's clock may
     // stand still. The ease out after it is real time too, until it is over.
     let vats_ease = vats_target.is_some() || (zoom.vats && conv.is_none());
-    zoom.vats = vats_ease && (vats_target.is_some() || zoom.weight > 0.0);
     let dt = if vats_ease { real.delta_secs().min(0.25) * if vats_target.is_some() { IN_SECONDS / VATS_IN_SECONDS } else { OUT_SECONDS / VATS_OUT_SECONDS } } else { time.delta_secs() };
     let mut said = None;
     let mut seen = None;
@@ -528,6 +530,7 @@ pub(crate) fn track(
         (o.yaw, o.pitch) = (0.0, 0.0);
     }
     zoom.step(want, dt, instant);
+    zoom.vats = vats_ease && (vats_target.is_some() || zoom.weight > 0.0);
     zoom.note_live(base);
     if let (Some(fov), Some(d), true) = (want, seen, zoom.weight >= 1.0) {
         zoom.held = Some(Held::add(zoom.held, fov, d));
@@ -561,13 +564,20 @@ pub(crate) fn track(
 
 /// Put the zoom on the camera. After `crate::aim_zoom::zoom`, the other writer of a frame,
 /// which goes by [`DialogueZoom::underlying`]; a write of its own here is read as the base.
-pub(crate) fn apply(script: Option<Res<ScriptState>>, mut zoom: ResMut<DialogueZoom>, mut cams: Query<&mut Projection, With<PlayerCamera>>) {
+pub(crate) fn apply(
+    script: Option<Res<ScriptState>>,
+    kill_cam: Option<Res<crate::kill_cam::KillCam>>,
+    mut zoom: ResMut<DialogueZoom>,
+    mut cams: Query<&mut Projection, With<PlayerCamera>>,
+) {
     let Ok(mut proj) = cams.single_mut() else { return };
     // Read first: a write every frame would mark the projection changed.
     let Projection::Perspective(p) = &*proj else { return };
+    // What a VATS camera shot laid over the projection is not our base.
+    let seen = kill_cam.as_deref().map_or(p.fov, |k| k.underlying(p.fov));
     // The Vigor Tester may have written its own this frame, before [`track`] saw it open.
     let vigor = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu == Some(menus::LOVE_TESTER));
-    let done = if vigor { zoom.let_go(p.fov) } else { zoom.apply(p.fov) };
+    let done = if vigor { zoom.let_go(seen) } else { zoom.apply(seen) };
     if let Some(fov) = done.write {
         if let Projection::Perspective(p) = &mut *proj {
             p.fov = fov;
@@ -1006,5 +1016,71 @@ mod tests {
         z.step(None, 0.0, true);
         let a = frame(&mut z, &mut fov);
         assert_eq!((fov, a.write), (vigor, None));
+    }
+
+    #[test]
+    fn classic_vats_playback_and_cinematic_snap_zoom_out_while_cancel_eases() {
+        use crate::vats_mode::{Phase, VatsMode};
+        const TARGET: u32 = 0x1234;
+        let setup = || {
+            let mut phys = PhysState::default();
+            phys.world.set_actor_volume(TARGET, fnv_phys::HitVolume { feet: [400.0, 0.0, 0.0], radius: 15.0, height: 128.0, dead: false });
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(50)))
+                .init_resource::<ZoomSettings>()
+                .insert_resource(MenuPause::Living)
+                .insert_resource(Paused(false))
+                .init_resource::<SpeakerFace>()
+                .insert_resource(phys)
+                .insert_resource(SimState::over_placed([]))
+                .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+                .init_resource::<PlayerControl>()
+                .init_resource::<DialogueZoom>()
+                .insert_resource(VatsMode::for_test_classic(Phase::Marking, Some(TARGET)))
+                .add_systems(Update, (track, apply).chain());
+            let cam = app.world_mut().spawn((PlayerCamera, Projection::Perspective(PerspectiveProjection { fov: BASE, ..default() }))).id();
+            // Ease all the way in onto the VATS target (VATS_IN_SECONDS = 0.5 s).
+            for _ in 0..14 {
+                app.update();
+            }
+            let Projection::Perspective(p) = app.world().get::<Projection>(cam).unwrap() else { panic!() };
+            assert_eq!(app.world().resource::<DialogueZoom>().weight, 1.0);
+            assert!(p.fov < BASE, "zoomed in on target: {}", p.fov);
+            (app, cam)
+        };
+        let cam_fov = |app: &App, cam: Entity| {
+            let Projection::Perspective(p) = app.world().get::<Projection>(cam).unwrap() else { panic!() };
+            p.fov
+        };
+
+        // Accepting enters Classic VATS playback: snaps back to base FOV on frame 1 even
+        // before kill_cam sets control.cinematic = true.
+        let (mut app, cam) = setup();
+        app.world_mut().resource_mut::<VatsMode>().phase = Phase::Firing;
+        app.update();
+        assert_eq!(app.world().resource::<DialogueZoom>().weight, 0.0);
+        assert_eq!(cam_fov(&app, cam), BASE);
+
+        // A cinematic camera taking over also restores base FOV immediately on frame 1.
+        let (mut app, cam) = setup();
+        app.world_mut().resource_mut::<PlayerControl>().cinematic = true;
+        app.update();
+        assert_eq!(app.world().resource::<DialogueZoom>().weight, 0.0);
+        assert_eq!(cam_fov(&app, cam), BASE);
+
+        // Cancelling Classic VATS back to normal gameplay still eases out smoothly over
+        // VATS_OUT_SECONDS instead of snapping.
+        let (mut app, cam) = setup();
+        app.world_mut().resource_mut::<VatsMode>().phase = Phase::Off;
+        app.update();
+        let w = app.world().resource::<DialogueZoom>().weight;
+        assert!(w > 0.0 && w < 1.0, "still easing out after 50 ms: weight={w}");
+        assert!(cam_fov(&app, cam) < BASE);
+        for _ in 0..12 {
+            app.update();
+        }
+        assert_eq!(app.world().resource::<DialogueZoom>().weight, 0.0);
+        assert_eq!(cam_fov(&app, cam), BASE);
     }
 }

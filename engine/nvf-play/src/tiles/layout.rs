@@ -23,6 +23,19 @@ pub const OWN_ALPHA: &str = "_NVFOwnAlpha";
 /// model, so the other T15 menus' hotrects stay as they are.
 pub const HOTRECT_FILL: &str = "_NVFHotrectFill";
 
+/// The private trait of a text tile whose zoom scales its glyphs and its written box.
+/// [design] An engine-written mark, in no game file, mirroring CLIP_WINDOW_BY_CLIPS
+/// (fnv_ui::input, PR 7020): an ordinary trait to the tree, so generic trait dumps list
+/// it and a file naming it would be read too. Only mark_zoom_scaled_texts writes it, and
+/// only under a ConditionInfo carrying the mod-only ConditionLabel runs, so no stock
+/// file, whose zoom the original does not apply (menu-xml.md T12e), can trigger scaling.
+pub const ZOOM_SCALE_TEXT: &str = "_NVFZoomScaleText";
+
+/// Whether text_scale may scale this tile: it carries the engine mark above.
+fn zoom_scaled_text(tile: &Tile) -> bool {
+    tile.get(ZOOM_SCALE_TEXT).is_some_and(Value::truthy)
+}
+
 /// [design] Rectangle in the tree's screen units, without viewport scaling.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -236,6 +249,76 @@ fn symbol(tile: &Tile, name: &str) -> Option<String> {
     }
 }
 
+fn is_condition_run(tile: &Tile) -> bool {
+    ["ConditionLabel", "ConditionLabelDiv", "ConditionLabelMax"]
+        .iter()
+        .any(|name| tile.name.eq_ignore_ascii_case(name))
+}
+
+/// Stamp [`ZOOM_SCALE_TEXT`] on each of `texts` standing under a `ConditionInfo` that
+/// carries a live mod-only `ConditionLabel` run ([design]: the engine identifies the
+/// mod's subtree by those names the way `modern_minimap::mark_window` finds its window,
+/// then writes its own mark; written once, guarded like that mark).
+/// `menus::write_text_sizes_of` calls this every frame before reading [`text_scale`], so
+/// the drawing reads the mark already written, as `clips_window_by_clips` does.
+pub(super) fn mark_zoom_scaled_texts(ui: &mut Ui, texts: &[TileId]) {
+    for &t in texts {
+        if zoom_scaled_text(ui.tile(t)) {
+            continue;
+        }
+        let mut ancestor = ui.tile(t).parent;
+        while let Some(id) = ancestor {
+            let tile = ui.tile(id);
+            if tile.name.eq_ignore_ascii_case("ConditionInfo")
+                && tile.children.iter().map(|&c| ui.tile(c)).any(|c| c.live && is_condition_run(c))
+            {
+                ui.set_trait(t, ZOOM_SCALE_TEXT, Value::Num(1.0));
+                break;
+            }
+            ancestor = tile.parent;
+        }
+    }
+}
+
+/// Resolve a marked text tile's scale from its zoom trait (100 = 1.0, non-positive or
+/// omitted = 1.0). Unmarked tiles return 1.0 whatever their zoom: stock text ignores
+/// zoom in the original (menu-xml.md T12e: the Hardcore HUD words at zoom 75 draw full
+/// size), and only the engine mark above, which no stock file triggers, opts a mod tile
+/// in. For TrueCondition's three side-by-side runs inside ConditionInfo, also clamp the
+/// group uniformly to the ConditionMeter backing width so the last glyph stays inside
+/// the meter [design].
+pub(super) fn text_scale(ui: &Ui, id: TileId, measure: &Measure<'_>) -> f64 {
+    let tile = ui.tile(id);
+    if !zoom_scaled_text(tile) {
+        return 1.0;
+    }
+    let zoom = text_zoom(tile);
+    let Some(parent) = tile.parent.map(|parent| ui.tile(parent)).filter(|parent| is_condition_run(tile) && parent.name.eq_ignore_ascii_case("ConditionInfo")) else {
+        return zoom;
+    };
+    let Some(meter) = parent.children.iter().map(|&child| ui.tile(child)).find(|child| child.live && child.name.eq_ignore_ascii_case("ConditionMeter")) else {
+        return zoom;
+    };
+    let authored = zoom.clamp(0.01, 1.0);
+    // Reserve room for the authored inset and a small trailing margin inside the backing.
+    let available = number(meter, "width", 0.0) - 8.0;
+    if available <= 0.0 {
+        return authored;
+    }
+    let width: f64 = parent
+        .children
+        .iter()
+        .map(|&child| ui.tile(child))
+        .filter(|run| run.live && is_condition_run(run))
+        .map(|run| {
+            let text = run.get("string").map(Value::text).unwrap_or_default();
+            let (width, _) = measure(number(run, "font", 0.0), &text, None);
+            width * text_zoom(run).clamp(0.01, 1.0)
+        })
+        .sum();
+    if width > available { authored * available / width } else { authored }
+}
+
 fn text_zoom(tile: &Tile) -> f64 {
     let zoom = number(tile, "zoom", 100.0);
     if zoom > 0.0 && zoom.is_finite() { zoom / 100.0 } else { 1.0 }
@@ -350,10 +433,11 @@ fn children_context(tile: &Tile, is_rect: bool, mut context: Context, above: Con
     // any `<clipwindow> 1` activates `context.window` so descendant `<clips> 1` tiles
     // opt into the ancestor clipwindow (applied in `place` via `window_clip`) rather
     // than self-clipping their own children to a collapsed self-rect. Standard
-    // `Locus::Additive` menus and `Locus::ExplicitFalse` HUD overlays keep the
-    // existing `clips_children` rule unchanged.
+    // `Locus::Additive` menus and `Locus::ExplicitFalse` HUD overlays only activate
+    // `context.window` when marked `CLIP_WINDOW_BY_CLIPS` (`clips_window_by_clips`).
     let by_locus = matches!(context.locus, Locus::Full);
-    if by_locus && tile.get("clipwindow").is_some_and(Value::truthy) {
+    let sets_window = if by_locus { tile.get("clipwindow").is_some_and(Value::truthy) } else { fnv_ui::input::clips_window_by_clips(tile) };
+    if sets_window {
         context.window = Some(context.clip.map_or(context.rect, |clip| clip.intersect(context.rect)));
     }
     // `clips`, or a `clipwindow` its menu turned on: the same rule as under the pointer.
@@ -488,14 +572,34 @@ fn walk_subtree(ui: &Ui, root: TileId, context: Context, measure: &Measure<'_>, 
         let kind = kind(tile);
         let is_rect = matches!(kind, Kind::Rect);
         let context = place(tile, &kind, parent, measure);
-        let fill = matches!(kind, Kind::Hotrect) && tile.get(HOTRECT_FILL).is_some_and(Value::truthy);
+        // Leaf non-target `<hotrect>` tiles with explicit `<alpha>`, no `<filename>`, and either
+        // their own `<systemcolor>`, explicit `<red>`/`<green>`/`<blue>`, or dark
+        // `<brightness>0</brightness>` paint as filled boxes while ordinary unmarked highlight
+        // hotrects keep drawing nothing until `HOTRECT_FILL`
+        // [observed: FalloutNV.exe 1.4.0.525, 2026-12-08, menu-xml.md; design, #6785].
+        let explicit_fill = matches!(kind, Kind::Hotrect)
+            && tile.get("alpha").is_some()
+            && tile.get("filename").is_none()
+            && !tile.get("target").is_some_and(Value::truthy)
+            && !tile.children.iter().any(|&c| ui.tile(c).live)
+            && (tile.get("systemcolor").is_some()
+                || tile.get("red").is_some()
+                || tile.get("green").is_some()
+                || tile.get("blue").is_some()
+                || number(tile, "brightness", 255.0) == 0.0);
+        let fill = matches!(kind, Kind::Hotrect) && (tile.get(HOTRECT_FILL).is_some_and(Value::truthy) || explicit_fill);
         if fill || !matches!(kind, Kind::Menu | Kind::Hotrect) {
+            let alpha = if explicit_fill && !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {
+                parent.alpha * number(tile, "alpha", 255.0).clamp(0.0, 255.0) / 255.0
+            } else {
+                context.alpha
+            };
             out.push(DrawItem {
                 tile: id,
                 kind,
                 rect: context.rect,
                 depth: context.depth,
-                alpha: context.alpha,
+                alpha,
                 visible: context.visible,
                 clip: context.clip,
                 colour: Colour {
@@ -552,6 +656,55 @@ mod tests {
         assert_eq!(clip(&ui, beside).width, 100.0, "the outer window still crops it");
         let inside = ui.find_tile("M/Outer/Inner/In").unwrap();
         assert_eq!(clip(&ui, inside).width, 50.0, "its neighbour keeps both");
+    }
+
+    #[test]
+    fn text_scale_ignores_unmarked_zoom_and_defaults_non_positive_to_one() {
+        let (ui, root) = tree(
+            r#"
+            <menu name="M">
+                <text name="Plain"><string>25</string></text>
+                <text name="Zero"><string>25</string><zoom>0</zoom></text>
+                <text name="Scaled"><string>22 (+4)</string><zoom>75</zoom></text>
+                <text name="Hidden"><string>25</string><zoom>0.1</zoom></text>
+            </menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let tile = |name: &str| ui.find_tile(&format!("M/{name}")).unwrap();
+        assert_eq!(text_scale(&ui, tile("Plain"), &measure), 1.0);
+        assert_eq!(text_scale(&ui, tile("Zero"), &measure), 1.0);
+        assert_eq!(text_scale(&ui, tile("Scaled"), &measure), 1.0, "stock zoom 75, unmarked");
+        assert_eq!(text_scale(&ui, tile("Hidden"), &measure), 1.0, "stock zoom 0.1, unmarked");
+        let items = layout(&ui, root, &measure, true);
+        let scaled = items.iter().find(|i| ui.tile(i.tile).name == "Scaled").unwrap();
+        assert!((scaled.rect.width - 70.0).abs() < 1e-6);
+        assert!((scaled.rect.height - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn text_scale_honors_zoom_only_on_engine_marked_condition_text() {
+        let (mut ui, _root) = tree(
+            r#"<menu name="InventoryMenu"><rect name="ConditionInfo"><rect name="ConditionMeter"><width>120</width><height>16</height></rect><text name="ConditionLabel"><string>45</string><zoom>80</zoom></text><text name="CI_TitleText"><string>CND</string><zoom>80</zoom></text></rect><text name="Stock"><string>H2O</string><zoom>75</zoom></text></menu>"#,
+        );
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64 * 10.0, 20.0);
+        let label = ui.find_tile("InventoryMenu/ConditionInfo/ConditionLabel").unwrap();
+        let title = ui.find_tile("InventoryMenu/ConditionInfo/CI_TitleText").unwrap();
+        let stock = ui.find_tile("InventoryMenu/Stock").unwrap();
+        assert_eq!(text_scale(&ui, label, &measure), 1.0, "unmarked until the engine stamps it");
+        mark_zoom_scaled_texts(&mut ui, &[label, title, stock]);
+        assert!(zoom_scaled_text(ui.tile(label)) && zoom_scaled_text(ui.tile(title)));
+        assert!(!zoom_scaled_text(ui.tile(stock)));
+        assert!((text_scale(&ui, label, &measure) - 0.8).abs() < 1e-9);
+        assert!((text_scale(&ui, title, &measure) - 0.8).abs() < 1e-9);
+        assert_eq!(text_scale(&ui, stock, &measure), 1.0, "stock zoom 75 stays full size");
+        // A stock ConditionInfo (no mod-only ConditionLabel run) never earns the mark.
+        let (mut ui, _root) = tree(
+            r#"<menu name="InventoryMenu"><rect name="ConditionInfo"><rect name="ConditionMeter"><width>120</width></rect><text name="CI_TitleText"><string>CND</string><zoom>80</zoom></text></rect></menu>"#,
+        );
+        let title = ui.find_tile("InventoryMenu/ConditionInfo/CI_TitleText").unwrap();
+        mark_zoom_scaled_texts(&mut ui, &[title]);
+        assert!(!zoom_scaled_text(ui.tile(title)));
+        assert_eq!(text_scale(&ui, title, &measure), 1.0);
     }
 
     #[test]
@@ -991,6 +1144,35 @@ mod tests {
         assert!(matches!(&at("PlainImg").kind, Kind::Image(img) if img.filename == r"Interface\Icons\PipboyImages\plain.dds"));
         assert!(matches!(&at("QuotedNif").kind, Kind::Nif(nif) if nif.filename == r"Meshes\Interface\sample.nif"));
         assert!(matches!(&at("PlainNif").kind, Kind::Nif(nif) if nif.filename == r"Meshes\Interface\plain.nif"));
+    }
+
+    #[test]
+    fn leaf_non_target_hotrect_with_explicit_alpha_emits_fill_while_interactive_and_vanilla_hotrects_do_not() {
+        let (ui, root) = tree(
+            r#"<menu name="BarterMenu">
+              <rect name="PanelBackground">
+                <hotrect name="DarkBackground"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>127.5</alpha><brightness>0</brightness></hotrect>
+                <hotrect name="TintedBackground"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>127.5</alpha><systemcolor>&hudmain;</systemcolor></hotrect>
+                <hotrect name="RgbProbeLeaf"><x>10</x><y>20</y><width>120</width><height>40</height><red>255</red><green>0</green><blue>255</blue><alpha>255</alpha></hotrect>
+                <hotrect name="VanillaHighlight"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>255</alpha></hotrect>
+                <hotrect name="Focus"><x>10</x><y>20</y><width>300</width><height>200</height><alpha>255</alpha><brightness>0</brightness><target>1</target></hotrect>
+                <hotrect name="Row"><x>10</x><y>20</y><width>300</width><height>30</height><alpha>255</alpha><brightness>0</brightness>
+                  <text name="Label"><string>Row</string></text>
+                </hotrect>
+                <hotrect name="OmittedAlpha"><x>10</x><y>20</y><width>300</width><height>200</height><brightness>0</brightness></hotrect>
+              </rect>
+            </menu>"#,
+        );
+        let measure = |_: f64, _: &str, _: Option<f64>| (20.0, 20.0);
+        let items = layout(&ui, root, &measure, true);
+        let names: Vec<&str> = items.iter().map(|i| ui.tile(i.tile).name.as_str()).collect();
+        assert!(names.contains(&"DarkBackground"), "dark explicit-alpha leaf hotrect must paint: {names:?}");
+        assert!(names.contains(&"TintedBackground"), "systemcolor explicit-alpha leaf hotrect must paint: {names:?}");
+        assert!(names.contains(&"RgbProbeLeaf"), "explicit-RGB explicit-alpha leaf hotrect must paint: {names:?}");
+        assert!(!names.contains(&"VanillaHighlight"), "unmarked vanilla highlight hotrect must not paint: {names:?}");
+        assert!(!names.contains(&"Focus"), "target hotrect must not paint: {names:?}");
+        assert!(!names.contains(&"Row"), "parent hotrect must not paint: {names:?}");
+        assert!(!names.contains(&"OmittedAlpha"), "omitted-alpha hotrect must not paint: {names:?}");
     }
 
     #[test]

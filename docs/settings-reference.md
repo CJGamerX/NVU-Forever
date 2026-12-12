@@ -166,13 +166,199 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 
 ### `detached-camera`: Detached third-person camera
 
-- On the page: On: in third person with your weapon away the mouse turns the camera around
-  you and you run whichever way you push. Off: the camera stays behind you.
-- In full: On: in third person with your weapon away the mouse turns the camera around you,
-  not your character, and your character turns to run whichever way you push, as the camera
-  sees it. Drawing your weapon turns you to where the camera looks. Off: the camera stays
-  behind you, as in the original.
+- On the page: On: 360-degree movement in third person: the mouse turns the camera around you
+  and you turn to run whichever way you push. Off: the camera stays behind you.
+- In full: On: 360-degree movement in third person. The mouse turns the camera around you, not
+  your character, and your character turns to whichever way you push, as the camera sees it,
+  and goes straight ahead: every way plays the forward walk, run, sneak and crippled-leg
+  clips, and a jump turns in the air too. Drawing your weapon or aiming turns you to face
+  where the camera looks (the rows below say when and how quickly), and the camera is behind
+  you again until you put it away. Off by default: the camera stays behind you, as in the
+  original.
+- Registered in `engine/nvf-play/src/control.rs`
+
+### `detached-camera-sneak`: 360 while sneaking
+
+- On the page: Full: sneaking, you turn to the way you go, the weapon out or away. Not with
+  the weapon out: only with it away. Off: you face where the camera looks.
+- In full: Which sneaking turns to the way you go. Full (the default): sneaking with the
+  weapon away or out; with it out the weapon points the way you go until you aim. Not with
+  the weapon out: only with it away; drawing it turns you to face where the camera looks.
+  Off: crouching turns you to face the camera's way, and you sneak sideways and back as in
+  the original. Greyed while Detached third-person camera is off.
+- Registered in `engine/nvf-play/src/control.rs`
+
+### `detached-camera-weapon-out`: 360 with the weapon out
+
+- On the page: Experimental. On: with your weapon out you turn to run whichever way you push
+  too, and face the camera's way to aim. Off: you face where the camera looks.
+- In full: Experimental, off by default. On: standing with your weapon out you also turn to
+  walk or run whichever way you push, the weapon pointing the way you go; aiming turns you
+  to face where the camera looks first, and letting go turns you back to the way you go.
+  The original's clips for a drawn weapon are made for facing the aim, so this can look
+  odd, and firing without aiming does not turn you. Off: with the weapon out you face where
+  the camera looks and walk sideways and back as in the original. Greyed while Detached
+  third-person camera is off.
+- Registered in `engine/nvf-play/src/control.rs`
+
+### `detached-camera-idles`: Pause 360 during special idles
+
+- On the page: On: while an idle animation plays on you (drinking at a tap, a script's), you
+  keep your facing and move as you push. Off: you turn to the way you move.
+- In full: On by default: while an idle animation plays on you (whatever a script's
+  IsIdlePlaying sees on the player: a script's PlayIdle, drinking at a tap, a fidget), you do
+  not turn to the way you go; you keep facing as you are and the keys still move you the way
+  the camera sees them, to the side or back as needed. Off: you turn to the way you go even
+  then, so an idle that has its own movement turns with you. Greyed while Detached
+  third-person camera is off.
+- Registered in `engine/nvf-play/src/control.rs`
+
+### `detached-camera-lean`: Lean into starts, stops and turns
+
+- On the page: On: with 360-degree movement your body leans forward as you set off at a run,
+  back as you stop, and into your turns, with your weapon away.
+- In full: On by default: while the Detached camera turns you to the way you go and your
+  weapon is away, your body leans about your feet with how your movement changes: forward as
+  you set off at a run and back as you stop (by how quickly your speed changes, at most 25
+  degrees forward and 17.5 back; a start shows about 12 and a stop about 8), and into a turn
+  at any pace (by your speed and how quickly you turn, at most 12.5 degrees, a quick half
+  turn at a run near that). With Third-person body motion on too, the two leans add up to
+  at most 24 degrees. Walking leans only
+  into turns. It works with Third-person body motion off too. Not in the original. Greyed
+  while Detached third-person camera is off.
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `detached-camera-turn`: Turn speed while moving
+
+- On the page: How quickly you turn to the way you move: the share of the turn left made each
+  60th of a second, at any frame rate. 100% turns at once.
+- In full: How quickly you turn to the way you go: the share of the turn still to make that
+  is made each 60th of a second, worked out from the time that has passed, so you turn the
+  same at any frame rate. From standing the turn first speeds up for up to a tenth of a
+  second, then slows into the way you go. 10% by default: a quarter turn comes within 3
+  degrees in about 0.57 s, a half turn in 0.7 s. A slider, 2% to 100% in steps of 1%; 100%
+  turns at once. Greyed while Detached third-person camera is off.
+- Registered in `engine/nvf-play/src/control.rs`
+
+### `detached-camera-face-turn`: Turn speed, weapon out or aiming
+
+- On the page: How quickly you turn to face the camera's way as you draw your weapon, aim or
+  use Auto Move: the share of the turn left made each 60th of a second.
+- In full: How quickly you turn to face where the camera looks when you draw your weapon,
+  aim (with 360 with the weapon out on), or crouch where 360 while sneaking leaves sneaking
+  out, and to the camera's way on Auto Move: the same kind of share as Turn speed while
+  moving. 20% by default: a half turn comes within 3 degrees in about 0.33 s. Once you face
+  it the camera is behind you again. A slider, 2% to 100% in steps of 1%. Greyed while
+  Detached third-person camera is off.
+- Registered in `engine/nvf-play/src/control.rs`
+
+### `holstered-camera`: Holstered camera spot
+
+- On the page: On: in third person with your weapon away the camera sits at a spot of its
+  own, set below, and moves back over your shoulder as you draw. Off: one spot.
+- In full: On: in third person with your weapon away the camera sits at its own spot,
+  straight behind you by default (sideways 0, height −10), and with the weapon drawn over
+  your right shoulder as before (40 to the right, −10). Drawing or putting the weapon away
+  moves it from one spot to the other, at most 25 units every sixtieth of a second, so the
+  move takes as long at any frame rate. The crosshair stays on the camera's line, so what
+  you activate or shoot is what it shows. Off: the camera keeps the drawn shoulder spot.
+  Not in the original.
+- Off by default (owner decision 2026-12-07, #6536).
 - Registered in `engine/nvf-play/src/player.rs`
+
+### `holstered-camera-x`: Holstered camera sideways
+
+- On the page: How far right of you the camera sits with your weapon away, in game units: 0
+  straight behind you, below 0 to your left (the drawn shoulder is 40).
+- A slider: −60 to 60 in steps of 5; 0 by default. Greyed while Holstered camera spot is off.
+- Registered in `engine/nvf-play/src/player.rs`
+
+### `holstered-camera-z`: Holstered camera height
+
+- On the page: How high the camera sits with your weapon away, in game units: -10 is the
+  drawn shoulder's height; higher numbers raise it over your head.
+- A slider: −40 to 40 in steps of 5; −10 by default. Greyed while Holstered camera spot is
+  off.
+- Registered in `engine/nvf-play/src/player.rs`
+
+### `aim-shoulder-camera`: Closer camera while aiming
+
+- On the page: On: in third person, aiming a gun brings the camera in close behind your right
+  shoulder, set below; letting go takes it back. Off: it stays where it is.
+- In full: On: in third person, holding Block (aim) with a gun drawn brings the camera in
+  close behind your right shoulder, looking past it: 35 to the right, 5 up and 70 behind by
+  default (not aiming: 40, −10 and the mouse wheel's distance, 170 at the start), never
+  farther than the wheel has it. Letting go takes it back. It moves at most 25 units every
+  sixtieth of a second, so as fast at any frame rate. The crosshair is the camera's line
+  there too, so shots still go where it shows. Blocking with fists or a melee weapon leaves
+  the camera where it is. Off: the camera stays put while you aim. Not in the original.
+- Off by default until the owner settles it (owner decision 2026-12-08, #6536).
+- Registered in `engine/nvf-play/src/player.rs`
+
+### `aim-shoulder-camera-x`: Aiming camera sideways
+
+- On the page: How far right of you the camera sits while you aim, in game units (the camera
+  over your shoulder sits at 40 when you do not aim).
+- A slider: −60 to 60 in steps of 5; 35 by default. Greyed while Closer camera while aiming
+  is off.
+- Registered in `engine/nvf-play/src/player.rs`
+
+### `aim-shoulder-camera-z`: Aiming camera height
+
+- On the page: How high the camera sits while you aim, in game units: -10 is the shoulder
+  camera's height when you do not aim; higher numbers raise it.
+- A slider: −40 to 40 in steps of 5; 5 by default. Greyed while Closer camera while aiming is
+  off.
+- Registered in `engine/nvf-play/src/player.rs`
+
+### `aim-shoulder-camera-distance`: Aiming camera distance
+
+- On the page: How far behind you the camera sits while you aim, in game units, never farther
+  than the mouse wheel has it (170 at the start).
+- A slider: 40 to 170 in steps of 5; 70 by default. Greyed while Closer camera while aiming is
+  off.
+- Registered in `engine/nvf-play/src/player.rs`
+
+### `vanity-camera-key`: Vanity camera on a key
+
+- On the page: On: in third person, double-tap the Vanity Camera key (Z, Grab's) to orbit the
+  camera around you with the mouse; holding Z still grabs. Off: Z only grabs.
+- In full: On: in third person, a double tap of the Vanity Camera key (Controls › Actions; Z by
+  default, the same key as Grab) starts a free orbit around you: the mouse swings the camera
+  around you and up and down without turning you, as far as the two sliders below say, and the
+  camera stays within the distance below. Another double tap ends it, and so do moving,
+  Toggle POV, a menu and another camera taking the view; the camera swings back behind you.
+  While the key works (this on, in third person) a single tap of Z picks nothing up, and Grab
+  picks up on a hold of Z, from 0.3 s on; in first person, or with this off, Z grabs at once,
+  as in the original. Not in the original.
+- Off by default (owner decision 2026-12-07, #6536).
+- More: docs/design/player-body.md §1.4
+- Registered in `engine/nvf-play/src/vanity.rs`
+
+### `vanity-camera-swing-x`: Vanity camera turn speed
+
+- On the page: How far the mouse swings the vanity camera around you, as a multiple of how far
+  it turns the view.
+- A slider: 0.5x to 10x in steps of 0.5; 5x by default. Greyed while Vanity camera on a key
+  is off.
+- Registered in `engine/nvf-play/src/vanity.rs`
+
+### `vanity-camera-swing-y`: Vanity camera tilt speed
+
+- On the page: How far the mouse swings the vanity camera up and down, as a multiple of how
+  far it turns the view.
+- A slider: 0.5x to 10x in steps of 0.5; 3x by default. Greyed while Vanity camera on a key
+  is off.
+- Registered in `engine/nvf-play/src/vanity.rs`
+
+### `vanity-camera-distance`: Vanity camera distance
+
+- On the page: The vanity camera stays within this many units of you, however far the mouse
+  wheel zoomed out.
+- A slider: 100 to 450 game units in steps of 25; 300 by default. The wheel's zoom is kept: past
+  this distance it comes back when the vanity camera ends. Greyed while Vanity camera on a key
+  is off.
+- Registered in `engine/nvf-play/src/vanity.rs`
 
 ### `true-iron-sights`: True iron sights
 
@@ -183,6 +369,19 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   with no sights to look down (laser rifle, minigun) aim as the original either way.
 - Command-line switches: `--no-true-iron-sights`
 - Registered in `engine/nvforever/src/settings.rs`
+
+### `aim-down-sights`: Aim down sights
+
+- On the page: Hold: aim while the Block control is held, as in the original. Toggle: with a
+  gun out, a press aims and the next stops; blocking stays held.
+- In full: Hold (the default): you aim down the sights while Block (right mouse button, left
+  trigger) is held, as in the original. Toggle: with a gun drawn, a press of Block aims and
+  the next press stops. The aim also stops by itself when the weapon is put away or swapped,
+  when you sprint, open the weapon wheel or V.A.T.S., a menu, a conversation or the Pip-Boy,
+  or a script takes your controls; a reload keeps it. Blocking with a melee weapon or your
+  fists stays held either way. A controller's own Toggle row on the mobile port toggles its
+  aim already, so this one leaves a controller's aim alone there.
+- Registered in `engine/nvf-play/src/control.rs`
 
 ### `first-person-body`: Body in first person
 
@@ -251,8 +450,8 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 
 ### `dialogue-look`: Turn to Each Other
 
-- On the page: On: at the start of a conversation the actor turns to the player and the view
-  turns to the actor. Off: the actor does not turn; the close-up still aims at the speaker.
+- On the page: On: in a conversation the actor faces the player and the view turns to the
+  actor. Off: no turning; the close-up still aims at the speaker.
 - In full: On: at the start of a conversation the actor turns its head (and, standing, its
   body) to the player, and the view turns to the actor's face. Off: the actor does not
   turn, and without "Close In on the Speaker" neither does the view. With the close-up on
@@ -391,7 +590,7 @@ Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.
 table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
 
 The host's choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
-players join, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
+players join, the difficulty lock, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
 Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-op and Photo Mode, with Co-op on), and are kept in `coop-lobby.ini` beside
 `NVForever.ini` (module notes of `engine/nvf-play/src/lobby_settings.rs`).
 
@@ -417,6 +616,55 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   list; an older slider number in the INI still loads as the choice it stood for.
 - Greyed while Player name tags is off.
 - Registered in `engine/nvf-play/src/world_marks.rs`
+
+### `coop-voice`: Voice chat
+
+- On the page: Talk to the other players by microphone, heard from your character and fading with
+  distance. Off until you choose.
+- In full: Off by default, so nothing is added without your choice. On, in a co-op game: your
+  microphone is opened and your voice sent as Opus frames on the co-op connection; the others'
+  voices play from their characters through the world's sound and the room's reverb.
+  docs/design/coop-voice.md
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-input`: Input device
+
+- On the page: The microphone voice chat uses. The meter shows what it hears while voice chat is on
+  in a co-op game.
+- Its choices: the system's microphones, the first (the default) kept as "the default" so a new
+  default follows.
+- Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-mode`: Talk mode
+
+- On the page: Push to Talk sends while its control is held (B at first; rebind Voice: Push to Talk in Controls).
+  Open Mic sends while you speak.
+- Its choices: Push to Talk (the default), Open Mic. The Push to Talk control starts on B
+  (V is the original's V.A.T.S. key and a control never shares its key).
+- Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-threshold`: Open mic threshold
+
+- On the page: How loud you must be for Open Mic to send, on the level meter's scale. Sending carries on
+  a moment after you stop.
+- Shown only with Open Mic; greyed while Voice chat is off. Default 20%; 200 ms hang.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-mic`: Mic volume
+
+- On the page: How loud your voice is sent: half is the microphone as it is, full is twice that.
+- A slider, default 50%. Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-volume`: Voice volume
+
+- On the page: How loud the other players' voices are, before their distance. Dialogue has its own Voice
+  volume in Sound.
+- A slider, default 100%. Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
 
 ### `coop-connection`: Co-op connection
 
@@ -527,6 +775,34 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   run, the row shows "Set by --physics-hz for this run".
 - Command-line switches: `--physics-hz`
 - Registered in `engine/nvf-play/src/phys_rate.rs`
+
+### `adaptive-quality`: Adaptive quality
+
+- On the page: While the frame rate stays under target, lowers sun shadows, cloud quality and
+  upscaling mode, then raises them when there is room. Aggressive lowers further. Saved
+  choices stay.
+- In full: [design] A list: Off (the default), Balanced,
+  Aggressive. On, a governor watches the mean frame time over 2 s of play (less what the
+  frame limiter waited) against a target: the frame cap, else the display's refresh rate
+  with vertical sync, else 60 fps (held to 30-144). A reading needs at least 30 frames and
+  one frame counts as at most three target frames, so a single long hitch is not a load.
+  Loading screens, the pause menu, other menus, conversations, cells loading around you,
+  the game's window not in front and the 3 s after any of those do not count, nor frames
+  while DLSS frame generation runs. After 5 s at 10 % or more over the target it takes one
+  step: sun shadows in Performance mode (with sun shadows off, nothing until they are turned
+  on), volumetric clouds a level lower and the upscaling mode a step lower (never past
+  Performance, never turning an upscaler on). With the Android thermal adjustment also
+  lowering FSR, each lowers your chosen mode and the lower of the two wins; they do not add
+  up. At 50 % over, Aggressive takes two steps at once (clouds and upscaling two lower);
+  Balanced never takes the second, and switching to it from Aggressive's second step goes
+  back to the first. Each minute of continuous room (15 % under the target, or
+  on it while vertical sync holds the frames) gives one step back; a step back that has to
+  be undone within 30 s holds the next one back by 2 minutes, doubling to 10 at most. The
+  rows themselves, the page and NVForever.ini keep your choices: the steps are only in force
+  while needed, and Off restores everything at once. Each step is one line in the log.
+  The hysteresis is the Android thermal policy's (`mobile_performance_policy.rs`). A
+  benchmark run does not read this row.
+- Registered in `engine/nvforever/src/quality_governor.rs`
 
 ## Display › Upscaling and Anti-Aliasing
 
@@ -661,6 +937,22 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   the two this graphics card uses, or why neither. Not in the original.
 - Command-line switches: `--latency-reduction`
 - Registered in `engine/nvforever/src/settings.rs`
+
+### `deferred-present`: Deferred present (experimental)
+
+- On the page: On: a thread of its own hands each finished frame to the window, so the renderer
+  does not wait for a free image. Up to one frame of delay.
+- In full: The window is drawn into a spare image of its own, and a thread of its own copies
+  that image into the window and shows it, so the render thread no longer waits for a free
+  window image between frames: 304 to 318 frames a second in the strip with the graphics
+  card's work unchanged, and 152 to 264 in Goodsprings, on the reference machine at 1080p.
+  The copy is bit for bit, so the picture is unchanged. It is off by default (experimental);
+  when it is on, the trade is up to one frame more input delay. It is off while Frame
+  generation or Latency reduction is on, and its rows grey then. Desktop only. Not in the
+  original.
+- Command-line switches: none (`NVF_TEST_DEFERRED_PRESENT` is a test aid)
+- More: docs/spec-notes/deferred-present.md
+- Registered in `engine/nvforever/src/settings.rs`, `engine/nvforever/src/deferred_present.rs`
 
 ## Display › Interface
 
@@ -1003,9 +1295,8 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 
 ### `fps-counter-gpu`: Counter: GPU use
 
-- On the page: GPU use, read once a second: on Windows the busiest engine across programs;
-  on Linux the whole device's, or the game's own where the driver tells; on macOS the whole
-  GPU's.
+- On the page: GPU use, once a second. Windows: busiest engine of all programs. Linux: whole
+  device, or the game alone if the driver tells. macOS: whole GPU.
 - In full: GPU use, read once a second while shown. Windows: busiest engine across programs.
   Linux: NVIDIA NVML, then amdgpu, then DRM client time. DRM reads game use and says game;
   the other Linux sources read whole-device use. macOS: the GPU driver's whole-GPU utilisation
@@ -1288,7 +1579,12 @@ below cover them all.
   is off; its note says so. It has no key until the player binds one, and Run keeps Left
   Shift whether Sprint is on or off; a key bound to Sprint that another control has is
   swapped as for any two controls (`sprint` under NVF Features › Gameplay below; #3000, the
-  maintainer's decision on #3002).
+  maintainer's decision on #3002). Vanity Camera (NVForever's own, under Actions after Toggle
+  POV) acts on a double tap of its key and is greyed the same way while Gameplay › Camera ›
+  Vanity camera on a key is off. Its key is Grab's, Z, until it is bound elsewhere: binding
+  Grab elsewhere takes it along, the two never swap with each other, and binding Vanity Camera
+  away from Grab's key leaves the control that had the new key with none (`vanity-camera-key`
+  above; #6536).
 
 ### A control (controller)
 
@@ -1628,13 +1924,87 @@ below cover them all.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.27
 
+### `rt-bounce-light`: Ray-traced bounce light
+
+- On the page: On: light bounces around rooms; outdoors only with its own row on (not with
+  Physical lighting yet). Needs ray tracing. Takes effect at the next start.
+- In full: Lamp and Pip-Boy light bounce around rooms. Indoors, each room's bounce light is
+  solved on the GPU by ray tracing under its
+  loading screen (the screen waits for it up to 1.5 s, else the visit keeps the stock
+  light), and a lamp switched, moved or recoloured, or the Pip-Boy light, lights the room
+  again in play. Outdoors, with Bounce light outdoors on, a grid around the camera measures
+  how much of the sky each spot sees and takes the sky's light away where it is hidden
+  (alleys, porches, under roofs); not under Physical lighting yet. Needs a GPU and driver
+  with ray queries; on one without them, or short of a limit, the run keeps the stock light
+  and the row says the reason for the rest of the run (nothing is saved of it): while on it
+  can still be turned off, and once off it is greyed, so it cannot be turned on again on that
+  GPU (the same for the other three rows). Under Physical lighting it acts
+  with Reflections on authored materials on or off, and leaves a pack's reflections as they
+  are; with them on, in a view with the reflection cube a NIF surface that is not an authored
+  material gets no indirect light under Physical lighting, hence no bounce either. Read at the start. Off by default and in every preset; the original has no bounce light.
+- Command-line switches: `--graphics-only` (`rt-bounce-light`)
+- More: docs/design/rtgi-entry.md, docs/design/rtgi-live.md, docs/design/rtgi-volume.md
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-bounce-light-outdoors`: Bounce light outdoors
+
+- On the page: On: alleys, porches and spots under roofs get less of the sky's light. Not
+  with Physical lighting yet. Takes effect at the next start.
+- In full: The exterior part of Ray-traced bounce light, opt-in: off by default and in every
+  preset, and turning Ray-traced bounce light on leaves it off until it is turned on here
+  (owner decision 2026-12-11 on #4992); off, the bounce light acts indoors only. Greyed while
+  Ray-traced bounce light is off, while Physical lighting is on (its light loop keeps the sky's own light
+  outdoors, so the grid is not run there), and with the reason when the device refused it in
+  this run (while off: an On row can still be turned off). Read at the start.
+- Command-line switches: `--graphics-only` (`rt-bounce-light-outdoors` turns it on, with
+  `rt-bounce-light`; the older `no-rt-bounce-light-outdoors` is still taken and changes nothing)
+- More: docs/design/rtgi-volume.md "The exterior window"
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-bounce-look`: Bounce light look
+
+- On the page: Softer and Pronounced deepen the shade under ledges; with Physical lighting
+  they make the bounce stronger instead. Takes effect at the next start.
+- In full: Faithful (the default) is the bounce light as first tuned and keeps each room's
+  balance. Softer and Pronounced let sheltered surfaces lose more of the cell's ambient light,
+  keep the bounced light's
+  hue, and add short ray-traced contact shadows under overhangs (the counter's lip, shelves),
+  traced at half resolution; Pronounced traces five rays where Softer traces three, and
+  makes the Pip-Boy light's bounce 40% stronger. The contact rays use the same traced scene
+  as Ray-traced lamp shadows, which they build without casting lamp shadows unless that row
+  is on too. Under Physical lighting the look sets how strong the bounce light is and nothing
+  else: Faithful adds the single bounce as solved, Softer twice it (about what further
+  bounces would add in rooms of middling colour), Pronounced four times it; no contact
+  shadows, and the Pip-Boy light's bounce scales with the rest. Greyed while Ray-traced
+  bounce light is off. Read at the start.
+- A list kept in the INI by name (`Faithful`, `Softer`, `Pronounced`).
+- Command-line switches: `--graphics-only` (`rt-bounce-look-softer`,
+  `rt-bounce-look-pronounced`)
+- More: docs/design/rt-shadows.md
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
+### `rt-lamp-shadows`: Ray-traced lamp shadows (experimental)
+
+- On the page: On: up to four lamps in view cast sharp shadows indoors, traced on the GPU.
+  Actors do not cast them yet. Takes effect at the next start. Not in the original.
+- In full: The four lamps that light the view most each trace a hard shadow ray a pixel at
+  half resolution, against the room with its doors and moved objects where they are now;
+  ALCS draws no maps for those lamps. Actors cast none of these shadows yet. Needs
+  Ray-traced bounce light (it traces the room the bounce light keeps); greyed while that is
+  off, while Physical lighting is on (it does not act there yet), and with the reason when
+  the device refused it in this run (while off: an On row can still be turned off). Read at
+  the start. Off by default and in every preset.
+- Command-line switches: `--graphics-only` (`rt-lamp-shadows`)
+- More: docs/design/rt-shadows.md
+- Registered in `engine/nvforever/src/rt_settings.rs`
+
 ### `tonemap-preset`: Tonemapping preset
 
 - On the page: Visual look preset: tonemapping, grading, bloom, post, lighting and
   atmosphere. Default is the shipped look. Presets live in the Tonemapping folder. Not in
   the original.
-- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic), and user TOML
-  presets found in `<NVForever home>\Tonemapping\` at the start
+- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic, Mojave Clarity,
+  Desert Noir), and user TOML presets found in `<NVForever home>\Tonemapping\` at the start
   (docs/design/tonemapping-presets.md has the format). Applies tonemapping curve (under
   Physical lighting), colour grading, bloom/halation scaling, post effects (sharpening,
   warmth, vignette, film grain), time-of-day and interior/exterior lighting multipliers,
@@ -1811,21 +2181,33 @@ graphics preset leaves the switch off. Enhanced turns it on.
 
 ### `authored-reflections`: Reflections on authored materials
 
-- On the page: On: pack materials reflect the sky outside and nearby lights inside. Needs
-  Authored materials on. Takes effect at the next start.
+- On the page: Pack materials reflect: Off, Sky and room (the sky outside, lights inside) or
+  Scene (the world around them, at a cost). Takes effect at the next start.
 - In full: [design, #2981] Surfaces shaded from an authored set reflect a small cube of the
   world camera's surroundings, blurred by their roughness, and the `_orm`'s metallic channel
-  takes effect. Outdoors it reflects the sky, ground and a broad glow toward the sun or
-  moon. Nearby lamps can light the ground in the cube at night. Indoors it approximates
-  the room with a box lit by the cell's ambient light and nearby lamps. The cube omits
-  cloud shapes, the sun disc and nearby objects. A metal's base colour
-  is lifted by its set's metal gain (12 by default) so it reflects
-  as a metal. Only authored materials reflect: the game's own materials, terrain, trees, grass and water are
-  unchanged. Nothing changes without a pack, or with Authored materials off. Off: metallic
-  stays held at 0 and no cube is made. Read once at the start, so a change applies at the
-  next start. Not in the original.
-- Command-line switches: `--graphics-only` (`--graphics-only no-authored-reflections`)
-- More: docs/spec-notes/pbr-materials.md
+  takes effect. With Sky and room (the default in both looks) the cube is drawn from the
+  weather and the cell: outdoors it reflects the sky, ground and a broad glow toward the sun
+  or moon, and nearby lamps can light the ground in it at night; indoors it approximates the
+  room with a box lit by the cell's ambient light and nearby lamps. That cube omits cloud
+  shapes, the sun disc and nearby objects. With Scene [design, #6035] the cube is captured
+  from the scene around the camera instead: a second camera draws the six sides of a small
+  cube, one a frame, after a place is loaded, when the camera has moved some way, and when
+  the hour, weather or room light changed the reflections; the cube is then blurred for
+  rough surfaces. Water, the player, decals and sun shadows are left out of it, and
+  everything in it reflects as if far away. Until the first capture is ready the Sky and
+  room cube is shown; under Physical lighting Scene captures nothing and reflects as Sky and
+  room does. Scene costs frame rate and is chosen in no look. A metal's base colour is lifted
+  by its set's metal gain (12 by default) so it reflects as a metal. Only authored materials
+  reflect: the game's own materials, terrain, trees, grass and water are unchanged. Nothing
+  changes without a pack, or with Authored materials off. Off: metallic stays held at 0 and
+  no cube is made. Read once at the start, so a change applies at the next start. Not in the
+  original.
+- Shown as a list since #6035 (it was an on/off switch); an INI written while it was a
+  switch (`1`/`0`, true/false, on/off, yes/no) still loads as Sky and room or Off.
+- Command-line switches: `--graphics-only` (`no-authored-reflections` is Off,
+  `authored-reflections` Sky and room, `authored-reflections-scene` Scene)
+- More: docs/spec-notes/pbr-materials.md ("Reflections on authored materials", "The
+  captured scene"), docs/design/graphics-enhanced.md §8.9
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `terrain-height-blend`: Terrain height blending
@@ -1856,21 +2238,23 @@ graphics preset leaves the switch off. Enhanced turns it on.
 ### `terrain-parallax`: Terrain parallax
 
 - On the page: On: ground with height maps (textures\pbr\ sets or a ground pack's diffuse
-  alpha) shows depth near you, for some GPU time. Not with anti-tiling.
+  alpha) shows depth near you, for some GPU time, more with anti-tiling.
 - In full: [design, #3322] On: where a texture pack gives a landscape layer's texture a
   height map (`_p` in its set under `textures\pbr\`, the format of
   docs/spec-notes/pbr-materials.md), the ground near the camera shows that relief: one
   march over the layers' heights, blended as the layers are, moves the texture coordinate
   every ground texture is read at, fading out by 2048 units; each layer moves as far as its
   own set's depth asks, and so does the base texture of a quadrant (#3846). A base or layer
-  without a height map counts as flat. Not drawn while Terrain anti-tiling is on, so the
-  row is greyed then, in the game and in the launcher (#5135). The shadows, the depth prepass, the
+  without a height map counts as flat. With Terrain anti-tiling on too (#7343; greyed under
+  it before, #5135), the march runs over anti-tiling's turned and offset reads, so the relief
+  follows the anti-tiled texture; that costs up to three times the march's height reads
+  where three reads blend (the GPU time is to be measured). The shadows, the depth prepass, the
   collision, the mesh terrain blend and the distant landscape keep the plain surface, and
   so do layers drawn on their own (GPUs without bindless textures; a texture repeat that
   does not divide the cell). A layer or base whose texture has no set takes the height from its
   diffuse's alpha where that is a varying DXT5 alpha, as the ground packs for the original's
-  terrain parallax shaders have it (depth 0.03; read only while the switch is on and
-  anti-tiling is off, over some frames when either is switched in a game). Needs
+  terrain parallax shaders have it (depth 0.03; read only while the switch is on, with
+  anti-tiling or without, over some frames when it is switched on in a game). Needs
   Authored materials: in the game, as this run has it
   (greyed until a restart when it was off at the start; still available after turning it
   off for the next start); in the launcher, as saved. The original draws no relief on its
@@ -1880,6 +2264,43 @@ graphics preset leaves the switch off. Enhanced turns it on.
   at once, no restart.
 - Command-line switches: `--graphics-only` (`--graphics-only terrain-parallax`)
 - More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax"
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `terrain-parallax-depth`: Terrain parallax depth
+
+- On the page: How deep ground relief looks: 100% is each height map's own depth, 0% flat.
+  Above 100% costs more GPU time; Terrain parallax off costs none.
+- In full: [design, #7342] 0 % to 200 % in steps of 10 %, 100 % by default; kept in the INI
+  as the slider's part (the factor / 2: `0.5` is 100 %). It scales the depth of every
+  landscape height map Terrain parallax draws: an authored set's `_p` at its `.toml` depth,
+  a lone `_p` at the default 0.03, a ground pack's diffuse-alpha height at 0.03. At 100 %
+  the picture is the one without the row; the self-shadow under Physical lighting reaches
+  as far as the relief does. Applies at once, no restart. Above 100 % the march takes more
+  steps (up to twice as many at 200 %); at 0 % the ground is flat but the parallax pipeline
+  still draws, so Terrain parallax off is the free choice. Greyed while Terrain parallax is
+  off or greyed (Authored materials), in the game and in the launcher; not by Terrain
+  anti-tiling (#7343).
+- More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Depth control")
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `terrain-parallax-contrast`: Terrain parallax contrast
+
+- On the page: How sharp ground relief looks: higher keeps the tops at the surface and makes
+  the cracks narrower and steeper. 0% is each height map as made.
+- In full: [design, #7403] 0 % to 100 % in steps of 10 %, 0 % by default; kept in the INI as
+  the slider's part (`0.5` is 50 %), taken to its nearest step when read. It reshapes every
+  height the terrain march reads: a height h (1 the top, 0 the deepest) is drawn as
+  1 - (1 - h)^(1 + 2 x the part), so the tops widen at the surface and the cracks keep their
+  full depth over a narrower floor with steeper walls (at 100 % a place halfway down is drawn
+  at an eighth of the depth). No place is drawn deeper than at 0 %: the deepest point keeps
+  the depth Terrain parallax depth gives it, so the row does not reduce the floating of
+  shapes standing on low ground, and a height map of only tops and floors looks the same. At
+  0 % the picture is the one without the row. The self-shadow under Physical lighting reads
+  the same reshaped heights; height blending is not changed. Applies at once, no restart; it
+  costs a little arithmetic on heights already read, no texture read. Greyed while Terrain
+  parallax is off or greyed (Authored materials), in the game and in the launcher; not by
+  Terrain anti-tiling (#7343).
+- More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Contrast control")
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `mesh-terrain-blend`: Blend meshes into ground
@@ -2006,11 +2427,12 @@ graphics preset leaves the switch off. Enhanced turns it on.
   and fade away as the sun rises. A lamp that is switched off, or disabled by the game,
   shows none. Sprites only: nothing is lit and no shadow is cast. Off in both presets; not
   in the original. Outdoors only. Under Physical lighting (`physical-pbr`) the reach is
-  24 cells and at most 600 glows are drawn, with a core peak of 1.95 in place of 1.0, added
-  to the picture as linear light so bright cores feed the bloom, and far glows (35,000 to
-  82,000 units) drawn wider and softer [design: look and budget choices of ours,
-  `distant_lights.rs` `Limits::PHYSICAL`]. Twice the reach is about four times the cells
-  read and drawn from.
+  24 cells and at most 1,400 glows are drawn, with a core peak of 4.8 in place of 1.0, added
+  to the picture as linear light so bright cores feed the bloom: each glow a tight core
+  with a glare skirt that widens in haze, towns under a wide soft dome, brighter models
+  brighter, flickering lights crackling and far ones twinkling a little [design: look and
+  budget choices of ours, `distant_lights.rs` `Limits::PHYSICAL`]. Twice the reach is about
+  four times the cells read and drawn from.
 - Command-line switches: `--graphics`, `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.22
 - Registered in `engine/nvforever/src/settings.rs`
@@ -2029,6 +2451,23 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - On the page: On: on slopes and steps actors bend their knees and set each foot on the
   ground under it. Off: the legs play the animation as it is.
 - Command-line switches: `--no-foot-ik`
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `npc-diagonal-movement`: NPC diagonal movement
+
+- On the page: On: NPCs going at an angle while facing a target turn their legs toward where
+  they go; the upper body stays on the target. Off: their feet slide.
+- In full: An NPC plays one walk or run clip of four ways (ahead, back, left, right), the
+  one within 45 degrees of where it goes, so a fighter moving at an angle while it faces its
+  target stepped up to 45 degrees off its way and its feet slid. With this on, its hips and
+  legs turn toward where it goes, at most 40 degrees, easing in and out over about a fifth
+  of a second of game time (slower in VATS and slow motion), and its upper body turns back
+  as far, so its chest, arms and weapon stay on the target. Only actors with a human-type
+  skeleton: people (humans and ghouls), super mutants and feral ghouls; never the player.
+  Not in the original.
+- Command-line switches: `--npc-diagonal-movement`, `--no-npc-diagonal-movement`
+- Off by default (owner decision 2026-12-08, #6536).
+- More: docs/design/combat-ai.md §12.6.3
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `sky-clock`: Sky follows the game clock
@@ -2156,8 +2595,7 @@ graphics preset leaves the switch off. Enhanced turns it on.
 ### `third-person-motion`: Third-person body motion
 
 - On the page: On: in third person your body leans into a run, trails its movement, turns
-  into diagonals and sways on quick turns, and the camera follows softly. Off by default.
-  Visual only.
+  into diagonals and sways on quick turns; the camera follows softly.
 - In full: On: in third person your body tilts toward the way you run, trails a little behind
   as you start, stop and turn, turns its legs into a diagonal run while the upper body keeps
   facing your aim, and sways against a quick turn of the view; the camera trails a climb or a
@@ -2471,3 +2909,64 @@ brightness, beam and shadows), on their body, and see it change as they change t
   is not known yet keep the picture.
 - Command-line switches: `--scope-3d`
 - Registered in `engine/nvforever/src/settings.rs`
+
+## Code Mods › Asset budget
+
+[design, #7445] Each new glTF import uses one set of limits. Standard, High and Total
+Conversion allow, respectively, 16/64/256 MiB per file and for all buffers together,
+64/256/512 buffers, 64/256/1024 MiB of decoded textures, 32/128/512 textures and images,
+2048/4096/4096 pixels per side, 256/1024/4096 nodes and primitives, and
+200,000/1,000,000/4,000,000 vertices. Indices are limited to three times the vertex count.
+Custom allows 512 buffers. Set the preset and texture side by name in `[Settings]` of
+`NVForever.ini`. The six sliders use the usual 0 to 1 scale, in 32 steps (40 for vertices).
+Changing presets keeps the custom values. Larger imports may use more RAM and GPU memory.
+
+### `codemod-asset-budget`: Preset
+
+- On the page: Limits each new model import. Larger budgets can increase memory use and loading time. Changes do not reload existing models.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-texture-dim`: Texture side
+
+- On the page: Maximum width or height of a texture in pixels.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-file-mb`: File and buffer size
+
+- On the page: Maximum size of each file and of all geometry buffers together, from 16 to 512 MiB.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-texture-mb`: Decoded textures
+
+- On the page: Maximum total size of unique decoded images per model, from 64 to 2048 MiB.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-textures`: Texture count
+
+- On the page: Maximum number of textures and images per model, from 32 to 1024 each.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-nodes`: Nodes and primitives
+
+- On the page: Maximum nodes and maximum triangle primitives per model, from 256 to 8192 each.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-vertices`: Vertices
+
+- On the page: Maximum vertices per model, from 200,000 to 8 million. The index limit is three times this value.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-keyframes`: Animation keyframes
+
+- On the page: Maximum total keyframes across all clips and channels of a model, from 16,384 to 524,288.
+- Standard allows 16,384, High 65,536 and Total Conversion 262,144. Custom steps by 16,384.
+  Each channel counts its timestamps, not the extra tangents in a cubic spline.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+## Code Mods
+
+[design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
+shows its ID, version, author, declared permissions and on/off setting. The first enable
+asks for consent to the permission list. Load a game or start a new game to apply the
+selection. Config rows for enabled packages come from their `config.toml`. Values are
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset budget rows belong to the game-wide settings registry.

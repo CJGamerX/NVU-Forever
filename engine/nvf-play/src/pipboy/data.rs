@@ -456,6 +456,9 @@ pub struct DataState {
     outdoors: Option<(u32, [f32; 3], f32)>,
     // The plugins' records, read when first wanted.
     markers: Option<Vec<read::Marker>>,
+    /// Code Mods 0.2 synthetic map markers, kept separate from `markers` so syncing
+    /// codemod markers never poisons `markers: Option<Vec<read::Marker>>` lazy loading.
+    codemod_markers: Vec<read::Marker>,
     notes: HashMap<u32, Option<read::Note>>,
     maps: HashMap<u32, Option<WorldMap>>,
     places: HashMap<PlaceKey, String>,
@@ -833,6 +836,8 @@ pub struct Game<'w> {
     places: Option<Res<'w, RadioPlaces>>,
     phys: Option<ResMut<'w, crate::phys::PhysState>>,
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
+    p2c1: Option<Res<'w, crate::codemod_p2c1::Phase2c1Bridge>>,
+    p2c: Option<Res<'w, crate::codemod_p2c::Phase2cBridge>>,
 }
 
 /// What the player presses.
@@ -1428,19 +1433,25 @@ impl DataState {
         let name = |f: u32| {
             game.and_then(|g| g.map_marker_name_override(FormId(f)))
                 .map(str::to_string)
-                .or_else(|| self.markers.as_ref().and_then(|ms| ms.iter().find(|m| m.form == f)).map(|m| m.name.clone()))
+                .or_else(|| self.find_marker(f).map(|m| m.name.clone()))
                 .unwrap_or_default()
         };
         new.into_iter().map(|f| (f, name(f))).collect()
+    }
+
+    pub(crate) fn all_markers(&self) -> impl Iterator<Item = &read::Marker> {
+        self.markers.iter().flatten().chain(self.codemod_markers.iter())
+    }
+
+    pub(crate) fn find_marker(&self, form: u32) -> Option<&read::Marker> {
+        self.all_markers().find(|m| m.form == form)
     }
 
     /// The named map markers of worldspace `world` the plugins place (read once the DATA
     /// page first tracked the player): reference, place, effective name, and whether the
     /// player found it.
     pub fn named_markers_of<'a>(&'a self, world: u32, game: Option<&'a fnv_game::Game>) -> Vec<(u32, [f32; 3], &'a str, bool)> {
-        self.markers
-            .iter()
-            .flatten()
+        self.all_markers()
             .filter(|m| m.world == world)
             .map(|m| {
                 let name = game.and_then(|g| g.map_marker_name_override(FormId(m.form))).unwrap_or(m.name.as_str());
@@ -1450,16 +1461,48 @@ impl DataState {
     }
 
     pub fn markers_of(&self, world: u32) -> Vec<(u32, [f32; 3], bool)> {
-        self.markers.iter().flatten().filter(|m| m.world == world).map(|m| (m.form, m.pos, self.discovered.contains(&m.form))).collect()
+        self.all_markers().filter(|m| m.world == world).map(|m| (m.form, m.pos, self.discovered.contains(&m.form))).collect()
+    }
+
+    pub fn is_discovered(&self, form: u32) -> bool {
+        self.discovered.contains(&form)
+    }
+
+    pub fn set_codemod_active_quest(&mut self, form: u32) {
+        self.active_quest = Some(form);
+    }
+
+    pub fn active_quest_form(&self) -> Option<u32> {
+        self.active_quest
+    }
+
+    pub fn clear_codemod_active_quest(&mut self) {
+        if self.active_quest.is_some_and(|f| {
+            (fnv_codemod::phase2c1::CODEMOD_QUEST_FORM_BASE
+                ..fnv_codemod::phase2c1::CODEMOD_QUEST_FORM_END)
+                .contains(&f)
+        }) {
+            self.active_quest = None;
+        }
+    }
+
+    /// Replace Code Mods 0.2 Phase 2C.1 synthetic map markers in `DataState` without
+    /// disturbing vanilla markers, lazy vanilla marker loading, or vanilla discovery state.
+    pub fn sync_codemod_markers(&mut self, codemod_markers: Vec<read::Marker>, discovered: &[u32]) {
+        self.codemod_markers = codemod_markers;
+        self.discovered.retain(|&id| !is_codemod_marker(id));
+        for &id in discovered {
+            if is_codemod_marker(id) {
+                self.discovered.insert(id);
+            }
+        }
     }
 
     /// The markers of `world` not found yet that the map does not show either (no
     /// Visible flag, not shown by a script), for the compass's Hide Unmapped Places
     /// tweak [design: docs/design/tweaks.md].
     pub fn unmapped_of(&self, world: u32, game: Option<&fnv_game::Game>) -> std::collections::HashSet<u32> {
-        self.markers
-            .iter()
-            .flatten()
+        self.all_markers()
             .filter(|m| {
                 if m.world != world || self.discovered.contains(&m.form) {
                     return false;
@@ -1473,6 +1516,10 @@ impl DataState {
             .map(|m| m.form)
             .collect()
     }
+}
+
+pub(crate) fn is_codemod_marker(form: u32) -> bool {
+    (fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_BASE..fnv_codemod::phase2c1::CODEMOD_MARKER_FORM_END).contains(&form)
 }
 
 /// The custom map marker in a save (#1954), under `custom_map_marker`: the game's marker
@@ -1582,8 +1629,8 @@ fn track(st: &mut DataState, game: &Game) {
         // Disable) is not found: Fallout3.esm's 42 switched-off design markers (`DC23b`)
         // never are, a quest's marker is once enabled; a found marker disabled later stays
         // found (#3123) [hypothesis: as `known` leaves it off the map].
-        let present = |form: u32| game.sim.as_ref().is_none_or(|s| s.present(form));
-        let found: Vec<u32> = markers(st, game)
+        let present = |form: u32| is_codemod_marker(form) || game.sim.as_ref().is_none_or(|s| s.present(form));
+        let mut found: Vec<u32> = markers(st, game)
             .into_iter()
             .flatten()
             .filter(|m| {
@@ -1592,6 +1639,12 @@ fn track(st: &mut DataState, game: &Game) {
             })
             .map(|m| m.form)
             .collect();
+        for m in st.codemod_markers.iter().filter(|m| m.world == world) {
+            let r = discovery_radius(m.radius, reveal);
+            if r > 0.0 && (m.pos[0] - feet[0]).hypot(m.pos[1] - feet[1]) <= r {
+                found.push(m.form);
+            }
+        }
         for f in found {
             if st.discovered.insert(f) {
                 info!("pipboy data: map marker {} found", FormId(f));
@@ -1729,6 +1782,20 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
         st.active_quest = g.coop_host_quest.as_ref().map(|h| h.quest.0);
     } else {
         out.quests = player_quests(Some(st), g);
+        if let Some(p2c1) = game.p2c1.as_deref() {
+            if let Some(forced_q) = p2c1.take_force_active_quest() {
+                st.active_quest = Some(forced_q);
+            }
+            for q in p2c1.quests_snapshot() {
+                let done = q.is_done();
+                if g.tweaks.hide_completed_quests && done {
+                    continue;
+                }
+                let seen = st.seen.get(&q.form_id).copied().unwrap_or(st.seen_count + 1);
+                out.quests.push(QuestKey { seen, form: q.form_id, done });
+            }
+            model::sort_quests_with_top(&mut out.quests, g.top_ui_quest().map(|q| q.0));
+        }
     }
     // A script's ForceActiveQuest makes its quest the active one [documented: GECK wiki
     // ForceActiveQuest]; the player's pick afterwards wins again.
@@ -1745,7 +1812,8 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
         let by_hand_only = g.tweaks.no_quest_set_on_objective || g.tweaks.no_quest_set_on_complete;
         st.active_quest = if by_hand_only { None } else { out.quests.iter().find(|q| !q.done).map(|q| q.form) };
     }
-    out.has_notes = !g.player.notes.is_empty();
+    let cm_notes = game.p2c1.as_deref().map(|b| b.notes_snapshot()).unwrap_or_default();
+    out.has_notes = !g.player.notes.is_empty() || !cm_notes.is_empty();
     if let Some(w) = game.world.as_ref() {
         for n in &g.player.notes {
             // The player's tweak: notes already read are left out, but for the one on
@@ -1753,8 +1821,8 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
             if g.tweaks.hide_read_notes && g.note_read(*n) && st.note_shown != Some(n.0) {
                 continue;
             }
-            let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0));
-            if let Some(note) = note {
+            let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0)).clone();
+            if let Some(note) = note.as_ref() {
                 // The player's tweak takes in every quest under way [design: docs/design/tweaks.md].
                 let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get_key_value(&FormId(q))).is_some_and(|(q, s)| listed(g, *q, s) && !s.completed && !s.failed);
                 if !st.notes_of_active || (note.quest.is_some() && note.quest == st.active_quest) || under_way {
@@ -1767,6 +1835,22 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
                     out.notes.push(note);
                 }
             }
+        }
+    }
+    for cm_note in cm_notes {
+        let fid = FormId(cm_note.form_id);
+        if g.tweaks.hide_read_notes && g.note_read(fid) && st.note_shown != Some(cm_note.form_id) {
+            continue;
+        }
+        if !st.notes_of_active {
+            out.notes.push(read::Note {
+                form: cm_note.form_id,
+                name: g.expand_codes(&cm_note.spec.title),
+                kind: if cm_note.spec.audio_asset.is_some() { 3 } else { 1 },
+                text: Some(g.expand_codes(&cm_note.spec.text)),
+                image: None,
+                quest: None,
+            });
         }
     }
     out.notes.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.form.cmp(&b.form)));
@@ -2676,11 +2760,48 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
 const CHALLENGES: &str = "Challenges";
 
 fn quest_name(game: &Game, q: u32) -> String {
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        return cq.title;
+    }
     game.script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.data.quests.get(&FormId(q))).and_then(|d| d.name.clone()).unwrap_or_default()
 }
 
 /// The quest's objectives shown or done, with text: on a co-op guest, the host's.
 fn objectives(game: &Game, q: u32) -> Vec<Row> {
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        let mut rows = Vec::new();
+        for o in cq.objectives.values() {
+            let done = matches!(
+                o.state,
+                fnv_codemod::phase2c1::ObjectiveState::Completed
+                    | fnv_codemod::phase2c1::ObjectiveState::Failed
+            );
+            let text = if matches!(o.state, fnv_codemod::phase2c1::ObjectiveState::Failed) {
+                format!("{} (Failed)", o.text)
+            } else {
+                o.text.clone()
+            };
+            rows.push(Row {
+                text,
+                mark: if done { Mark::Filled } else { Mark::Empty },
+                done,
+            });
+        }
+        if let Some(log) = cq.log_entry.as_deref().filter(|s| !s.trim().is_empty()) {
+            rows.push(Row {
+                text: log.trim().to_string(),
+                mark: Mark::None,
+                done: false,
+            });
+        } else if !cq.description.trim().is_empty() {
+            rows.push(Row {
+                text: cq.description.trim().to_string(),
+                mark: Mark::None,
+                done: false,
+            });
+        }
+        return rows;
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return Vec::new() };
     let g = &rt.game;
     let Some(def) = g.data.quests.get(&FormId(q)) else { return Vec::new() };
@@ -2906,7 +3027,8 @@ fn known(st: &DataState, game: &Game, m: &read::Marker) -> Option<bool> {
     let script_visible = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_VISIBLE));
     let script_travel = rt.and_then(|rt| rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_TRAVEL));
     let shown = rt.is_some_and(|rt| rt.game.map_marker_shown(id, hidden));
-    let enabled = game.sim.as_ref().is_none_or(|s| s.present(m.form));
+    let is_cm = is_codemod_marker(m.form);
+    let enabled = is_cm || game.sim.as_ref().is_none_or(|s| s.present(m.form));
     let discovered = st.discovered.contains(&m.form);
     let visible = match script_visible {
         Some(false) => shown,
@@ -2915,7 +3037,9 @@ fn known(st: &DataState, game: &Game, m: &read::Marker) -> Option<bool> {
     if !(enabled && visible) {
         return None;
     }
-    let travel = if let Some(rt) = rt.filter(|rt| rt.game.marker_flags(id).is_some()) {
+    let travel = if is_cm {
+        discovered && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0)
+    } else if let Some(rt) = rt.filter(|rt| rt.game.marker_flags(id).is_some()) {
         if script_travel == Some(false) {
             false
         } else {
@@ -3030,7 +3154,7 @@ fn map_companions(game: &Game, player: Option<(u32, [f32; 3])>, show_down: bool)
         if player.is_some_and(|(w, p)| w == world && (pos[0] - p[0]).hypot(pos[1] - p[1]) < COMPANION_MIN_DISTANCE) {
             continue;
         }
-        let name = sim.ref_name(Some(&rt.game), id.0).map(str::to_string).unwrap_or_else(|| rt.game.data.name(id));
+        let name = sim.ref_name(Some(&rt.game), id.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| rt.game.data.name(id));
         out.push(MapCompanion { form: id, world, pos, name, down });
     }
     out
@@ -3056,7 +3180,8 @@ fn world_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>, aiming: boo
     let mut drawn_other = 0;
     let red_recent = rt.is_some_and(|rt| rt.game.tweaks.recent_markers_red);
     let rep_off = rt.is_some_and(|rt| rt.game.tweaks.hide_marker_reputation);
-    let all = markers(st, game).cloned().unwrap_or_default();
+    let _ = markers(st, game);
+    let all: Vec<read::Marker> = st.all_markers().cloned().collect();
     for mk in &all {
         let Some(projection) = map_for(st, game, mk.world).filter(|p| p.root == m.root) else { continue };
         total += 1;
@@ -3321,6 +3446,50 @@ fn resolve_outline_res_scale(st: &mut DataState, data: Option<&GameData>) -> u32
     scale
 }
 
+fn prepare_outline_frame(st: &mut DataState, interior: Option<u32>, world: u32, feet: [f32; 3], scale: f32, viewport: Rect, res_scale: u32) -> (Outline, bool) {
+    let centre = st.centre[LOCAL].unwrap_or([feet[0], feet[1]]);
+    let window = outline_window(viewport, interior);
+    let frame = Outline::sized_scaled(interior, world, centre, feet[2], window, scale, res_scale);
+    let mag = st.magnify[LOCAL].max(ZOOM.0);
+    let half_vis = viewport.size() * (scale / mag) * 0.5;
+    let (vis_w, vis_e, vis_s, vis_n) = (centre[0] - half_vis.x, centre[0] + half_vis.x, centre[1] - half_vis.y, centre[1] + half_vis.y);
+
+    let replace = st.outline.as_ref().is_none_or(|cur| {
+        if !cur.done() && same_place(&cur.key, &frame.key) && (cur.step - frame.step).abs() <= 1e-4 && cur.size == frame.size && cur.covers_rect(vis_w, vis_e, vis_s, vis_n) {
+            return false;
+        }
+        cur.key != frame.key || cur.origin != frame.origin || cur.size != frame.size || cur.step != frame.step
+    });
+    if replace {
+        let mut next = Outline::new_scaled(interior, world, centre, feet[2], window, scale, res_scale);
+        let east = next.origin[0] + next.size[0] as f32 * next.step;
+        let south = next.origin[1] - next.size[1] as f32 * next.step;
+        let west = next.origin[0];
+        let north = next.origin[1];
+        st.outline_land.retain(|&(x, y), _| {
+            let at = |g: i32| g as f32 * model::CELL;
+            at(x) <= east && at(x) + model::CELL > west && at(y) <= north && at(y) + model::CELL > south
+        });
+        let old = st.outline.take();
+        // Reuse overlapping already-cast heights from the previous active grid and the displayed
+        // finished grid so panning only raycasts the newly exposed strip.
+        match (old.as_ref(), st.outline_last.as_ref()) {
+            (Some(a), Some(b)) => next.seed_from(&[a, b]),
+            (Some(a), None) => next.seed_from(&[a]),
+            (None, Some(b)) => next.seed_from(&[b]),
+            (None, None) => {}
+        }
+        // The picture on screen stays until the new one is made, if it shows the same place.
+        if let Some(old) = old.filter(|o| o.image.is_some()) {
+            st.outline_last = Some(old);
+        }
+        st.outline_last = st.outline_last.take().filter(|o| same_place(&o.key, &frame.key));
+        st.outline = Some(next);
+    }
+    let high_priority = st.outline_last.as_ref().is_none_or(|o| !same_place(&o.key, &frame.key) || !o.covers_rect(vis_w, vis_e, vis_s, vis_n));
+    (frame, high_priority)
+}
+
 /// Make the Local Map's outline of the place (a grid of rays down through the physics
 /// world, [`outline`]; outdoors a ray landing nowhere takes the cell's landscape height)
 /// a few hundred rays a frame, and its picture when it is done; a new one when the map is
@@ -3330,30 +3499,10 @@ fn advance_outline(st: &mut DataState, game: &mut Game, images: &mut Assets<Imag
     let (Some(loc), Some(player)) = (game.location.as_ref(), game.player.as_ref()) else { return };
     let (interior, world, feet) = (loc.interior, loc.world, player.feet);
     let scale = local_scale(interior.is_some());
-    let centre = st.centre[LOCAL].unwrap_or([feet[0], feet[1]]);
-    let window = outline_window(map_window(st, LOCAL), interior);
-    let frame = Outline::sized_scaled(interior, world, centre, feet[2], window, scale, res_scale);
-    // A layout resize can move or enlarge the grid without changing its anchor index.
-    if st.outline.as_ref().is_none_or(|o| o.key != frame.key || o.origin != frame.origin || o.size != frame.size || o.step != frame.step) {
-        let next = Outline::new_scaled(interior, world, centre, feet[2], window, scale, res_scale);
-        let east = next.origin[0] + next.size[0] as f32 * next.step;
-        let south = next.origin[1] - next.size[1] as f32 * next.step;
-        let west = next.origin[0];
-        let north = next.origin[1];
-        st.outline_land.retain(|&(x, y), _| {
-            let at = |g: i32| g as f32 * model::CELL;
-            at(x) <= east && at(x) + model::CELL > west && at(y) <= north && at(y) + model::CELL > south
-        });
-        let old = st.outline.replace(next);
-        // The picture on screen stays until the new one is made, if it shows the same place.
-        if let Some(old) = old.filter(|o| o.image.is_some()) {
-            st.outline_last = Some(old);
-        }
-        st.outline_last = st.outline_last.take().filter(|o| same_place(&o.key, &frame.key));
-    }
-    let cold = st.outline_last.is_none();
+    let viewport = map_window(st, LOCAL);
+    let (_, high_priority) = prepare_outline_frame(st, interior, world, feet, scale, viewport, res_scale);
     let Some(o) = st.outline.as_mut().filter(|o| !o.done()) else { return };
-    cast_outline(o, &mut st.outline_land, game, outline_budget(res_scale, cold));
+    cast_outline(o, &mut st.outline_land, game, outline_budget(res_scale, high_priority));
     if o.done() {
         o.image = Some(images.add(o.picture()));
         st.outline_last = None;
@@ -3390,25 +3539,25 @@ pub(crate) fn advance_outline_batch(
     const PARALLEL_MIN: usize = 128;
     const RAY_CHUNK: usize = 64;
 
-    let start = outline.heights.len();
-    let count = count.min((outline.size[0] * outline.size[1]).saturating_sub(start));
     let cast = |p, reach| queries.ray(p, [0.0, 0.0, -1.0], reach, filter).map(|hit| hit.point[2]);
-    if let Some(pool) = ComputeTaskPool::try_get().filter(|_| count >= PARALLEL_MIN) {
-        let mut rays = Vec::with_capacity(count);
-        outline.advance(count, |p, reach| {
-            rays.push((p, reach));
-            None
-        });
-        let hits = rays.par_chunk_map(pool, RAY_CHUNK, |_, chunk| {
-            let mut hits = [None; RAY_CHUNK];
-            for (height, &(p, reach)) in hits.iter_mut().zip(chunk) {
-                *height = cast(p, reach);
+    if let Some(pool) = ComputeTaskPool::try_get() {
+        let rays = outline.collect_pending(count);
+        if rays.len() >= PARALLEL_MIN {
+            let hits = rays.par_chunk_map(pool, RAY_CHUNK, |_, chunk| {
+                let mut hits = [None; RAY_CHUNK];
+                for (height, &(_, p, reach)) in hits.iter_mut().zip(chunk) {
+                    *height = cast(p, reach);
+                }
+                hits
+            });
+            // Only the last chunk can be short. Zipping with the rays discards padding.
+            for ((idx, p, _), hit) in rays.into_iter().zip(hits.into_iter().flatten()) {
+                outline.heights[idx] = hit.or_else(|| ground(p[0], p[1]));
             }
-            hits
-        });
-        // Only the last chunk can be short. Zipping with the rays discards padding.
-        for ((height, (p, _)), hit) in outline.heights[start..].iter_mut().zip(rays).zip(hits.into_iter().flatten()) {
-            *height = hit.or_else(|| ground(p[0], p[1]));
+        } else {
+            for (idx, p, reach) in rays {
+                outline.heights[idx] = cast(p, reach).or_else(|| ground(p[0], p[1]));
+            }
         }
     } else {
         outline.advance(count, |p, reach| cast(p, reach).or_else(|| ground(p[0], p[1])));
@@ -3540,7 +3689,8 @@ fn local_map(st: &mut DataState, game: &Game, pointer: Option<Vec2>) -> MapShown
         }
     }
     if loc.interior.is_none() {
-        let all = markers(st, game).cloned().unwrap_or_default();
+        let _ = markers(st, game);
+        let all: Vec<read::Marker> = st.all_markers().cloned().collect();
         for mk in all.iter().filter(|mk| mk.world == loc.world) {
             let Some(found) = known(st, game, mk) else { continue };
             let at = on_map(mk.pos[0], mk.pos[1]);
@@ -3731,6 +3881,60 @@ fn quest_targets(st: &mut DataState, game: &Game) -> Vec<Target> {
 fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
     let mut out = Vec::new();
     let Some(sim) = game.sim.as_ref() else { return out };
+    if let Some(cq) = game.p2c1.as_deref().and_then(|b| b.quest_by_form(q)) {
+        for o in cq.objectives.values() {
+            if o.state != fnv_codemod::phase2c1::ObjectiveState::Active {
+                continue;
+            }
+            match o.target {
+                fnv_codemod::phase2c1::ObjectiveTarget::None => {}
+                fnv_codemod::phase2c1::ObjectiveTarget::WorldPos {
+                    worldspace,
+                    position,
+                } => {
+                    out.push(Target {
+                        interior: None,
+                        world: worldspace,
+                        pos: position,
+                        form: q,
+                        world_map: true,
+                    });
+                }
+                fnv_codemod::phase2c1::ObjectiveTarget::RefTarget(raw_ref) => {
+                    let resolved = game
+                        .p2c
+                        .as_deref()
+                        .map(|b| b.resolve_world_ref(raw_ref))
+                        .unwrap_or(raw_ref);
+                    let r = FormId(resolved);
+                    if let Some((Some(cell), pos)) = sim
+                        .world
+                        .peek(r)
+                        .map(|s| (s.cell, s.pos))
+                        .or_else(|| sim.refs.get(r).map(|p| (p.cell, p.pos)))
+                    {
+                        match sim.refs.cell_world.get(&cell) {
+                            Some(w) => out.push(Target {
+                                interior: None,
+                                world: w.0,
+                                pos,
+                                form: resolved,
+                                world_map: true,
+                            }),
+                            None => out.push(Target {
+                                interior: Some(cell.0),
+                                world: 0,
+                                pos,
+                                form: resolved,
+                                world_map: true,
+                            }),
+                        }
+                    }
+                }
+            }
+        }
+        return out;
+    }
     let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) else { return out };
     let refs = sim.refs;
     let here = game.location.as_deref().map(|l| match l.interior {
@@ -4673,6 +4877,7 @@ mod tests {
                 interior: interior.is_some(),
                 feet: 0.0,
                 heights: Vec::new(),
+                preseeded: Vec::new(),
                 image: None,
             };
             let mut expected = new_outline();
@@ -7289,5 +7494,47 @@ mod tests {
         assert_eq!(outline_budget(2, false), OUTLINE_BUDGET);
         assert_eq!(outline_budget(2, true), OUTLINE_BUDGET * 4);
         assert_eq!(outline_budget(4, true), OUTLINE_BUDGET * 6);
+    }
+
+    #[test]
+    fn outline_pan_reuses_overlap_escalates_exposed_viewport_and_does_not_thrash_mid_build() {
+        let viewport = Rect::from_center_size(Vec2::ZERO, Vec2::new(400.0, 300.0));
+        let scale = 28.0;
+        let res_scale = 4;
+        let feet = [0.0, 0.0, 0.0];
+        let mut st = DataState::default();
+        st.magnify[LOCAL] = ZOOM.0;
+
+        // Cold open finishes the initial grid and gets an image handle.
+        let (_, hp0) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert!(hp0, "cold open must use high-priority budget");
+        {
+            let o = st.outline.as_mut().unwrap();
+            o.advance(usize::MAX, |p, _| Some(p[0] * 0.1));
+            o.image = Some(Handle::default());
+        }
+
+        // Pan slightly past the snap boundary while still within `outline_last`: replaces, seeds
+        // overlapping samples immediately, and keeps normal background budget while screen is covered.
+        let half_w = viewport.width() * scale * 0.5;
+        st.centre[LOCAL] = Some([half_w * 0.65, 0.0]);
+        let (_, hp_covered) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert!(!hp_covered, "covered pan can keep 6ms background budget while outline_last covers screen");
+        let cur_ptr = st.outline.as_ref().unwrap().origin;
+        assert!(!st.outline.as_ref().unwrap().preseeded.is_empty(), "panning must pre-seed overlap from outline_last");
+
+        // While that grid is still building (`!done()`), dragging further within its bounds must
+        // NOT discard it mid-build on another snap boundary crossing.
+        st.centre[LOCAL] = Some([half_w * 1.15, 0.0]);
+        let (_, hp_exposed) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert_eq!(st.outline.as_ref().unwrap().origin, cur_ptr, "in-progress outline covering viewport must not thrash mid-build");
+        assert!(hp_exposed, "exposed pan past outline_last must escalate to high-priority budget");
+
+        // Panning completely beyond `outline`'s own bounds replaces it and carries over partial rays too.
+        st.outline.as_mut().unwrap().advance(500, |p, _| Some(p[0]));
+        st.centre[LOCAL] = Some([half_w * 4.5, 0.0]);
+        let (_, hp_far) = prepare_outline_frame(&mut st, None, 0x000D_A726, feet, scale, viewport, res_scale);
+        assert_ne!(st.outline.as_ref().unwrap().origin, cur_ptr, "moving past in-progress bounds must start shifted grid");
+        assert!(hp_far);
     }
 }

@@ -16,10 +16,16 @@ Microsoft or Obsidian Entertainment. See [LEGAL.md](LEGAL.md).
    when asked.
 
 NVForever never writes into the game folder. Its settings, saves and logs live in
-`Documents\My Games\NVForever`.
+`Documents\My Games\NVForever`. To keep them elsewhere (another drive, or out of a
+OneDrive-synced Documents), use **Home folder → Change…** on the launcher's Game folder
+page: it copies your settings, load order, saves and mods to the new folder (or starts
+empty there) and leaves the old folder as it was.
 
 Optional: NVIDIA DLSS upscaling on an RTX graphics card (Windows), with files downloaded
 from NVIDIA: see [docs/dlss.md](docs/dlss.md).
+
+Optional: the launcher's look, from its built-in themes to your own colours: see
+[docs/launcher-themes.md](docs/launcher-themes.md).
 
 ## Mods
 
@@ -27,6 +33,7 @@ from NVIDIA: see [docs/dlss.md](docs/dlss.md).
   **Run**, then **<Edit…>**) and start it from there. It loads the plugins ticked in MO2,
   in MO2's order, and the game folder MO2 manages. See
   [docs/mod-organizer-2.md](docs/mod-organizer-2.md). `--mo2` only reads that instance.
+  Started from MO2, NVForever leaves out the launcher's own mods folder.
 - **Without a mod manager:** put the mod in the game's `Data` folder, then turn its plugin
   on in `Documents\My Games\NVForever\plugins.txt` with a `*` in front of its line. The
   order of the lines is the load order. NVForever keeps its own list, so the original

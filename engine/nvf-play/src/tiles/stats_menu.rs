@@ -822,6 +822,15 @@ fn write_rows(ui: &mut Ui, rows: &[MadeRow], data: &[Row]) {
         ui.write_changed(made.tile, "user1", number.map_or(Value::Num(made.empty_number), Value::Str));
         ui.write_changed(made.tile, "user0", flag(row.mark.is_some()));
         ui.write_changed(made.tile, "user2", Value::Str(row.mark.clone().unwrap_or_default()));
+        // PipBoyUITweaks injects `stats_list_template_extra` whose `_Modifier` defaults to 0
+        // (red) until `OpenStatsMenu.gek` runs; seed `_Modifier` from the row's signed mark when
+        // that tile exists (no-op on vanilla) [design].
+        if let Some(extra) = find_named(ui, made.tile, "stats_list_template_extra") {
+            if ui.tile(extra).get("_Modifier").is_some() {
+                let positive = row.mark.as_deref().is_some_and(|m| m.contains('+'));
+                ui.write_changed(extra, "_Modifier", flag(positive));
+            }
+        }
     }
 }
 
@@ -4302,5 +4311,36 @@ mod tests {
         app.world_mut().resource_mut::<PipBoyScreen>().pointer = Some(Vec2::new(746.0, 355.0));
         app.update();
         assert_eq!(app.world().resource::<StatsView>().aimed(), Some(2));
+    }
+
+    #[test]
+    fn stats_list_template_extra_modifier_is_seeded_from_mark_without_changing_vanilla() {
+        let mut s = snap();
+        s.special[0].mark = Some("(+)".into());
+        s.special[1].mark = Some("(-)".into());
+        s.special[2].mark = None;
+
+        // Vanilla fixture has no `stats_list_template_extra` child and keeps existing row traits.
+        let (mut ui_vanilla, mut v_vanilla, mut t_vanilla) = (tree(), view(), StatsTiles::default());
+        run(&mut ui_vanilla, &s, &mut v_vanilla, true, &mut t_vanilla).unwrap();
+        assert!(find_named(&ui_vanilla, t_vanilla.written.rows[0].tile, "stats_list_template_extra").is_none());
+        assert_eq!(text(&ui_vanilla, t_vanilla.written.rows[0].tile, "user2"), "(+)");
+
+        // Modded template injects `stats_list_template_extra` with `_Modifier`.
+        let modded = |x: &str| {
+            x.replace(
+                r#"<text name="ListItemText"><string>Row</string></text>"#,
+                r#"<text name="ListItemText"><string>Row</string></text><rect name="stats_list_template_extra"><_Modifier>0</_Modifier></rect>"#,
+            )
+        };
+        let (mut ui_mod, mut v_mod, mut t_mod) = (tree_changed(modded), view(), StatsTiles::default());
+        run(&mut ui_mod, &s, &mut v_mod, true, &mut t_mod).unwrap();
+        let modifier_at = |idx: usize| {
+            let extra = find_named(&ui_mod, t_mod.written.rows[idx].tile, "stats_list_template_extra").unwrap();
+            num(&ui_mod, extra, "_Modifier")
+        };
+        assert_eq!(modifier_at(0), 1.0, "positive mark seeds _Modifier = 1");
+        assert_eq!(modifier_at(1), 0.0, "negative mark seeds _Modifier = 0");
+        assert_eq!(modifier_at(2), 0.0, "unmarked row keeps _Modifier = 0");
     }
 }

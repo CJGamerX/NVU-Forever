@@ -155,6 +155,42 @@ fn release(c: u16, keys: &mut ButtonInput<KeyCode>, mouse: &mut ButtonInput<Mous
     }
 }
 
+/// This frame's physical key and mouse-button messages, read beside Bevy's own input
+/// systems; absent in apps without the input plugin.
+type PhysicalMessages<'w> = (
+    Option<Res<'w, Messages<bevy::input::keyboard::KeyboardInput>>>,
+    Option<Res<'w, Messages<bevy::input::mouse::MouseButtonInput>>>,
+);
+
+#[derive(Default)]
+struct PhysicalCursors(
+    bevy::ecs::message::MessageCursor<bevy::input::keyboard::KeyboardInput>,
+    bevy::ecs::message::MessageCursor<bevy::input::mouse::MouseButtonInput>,
+);
+
+/// The key and mouse codes whose last physical message since the previous run was a
+/// press: the player pressed them again while a script's tap held them down, so ending the
+/// tap must not let them go.
+fn physical_downs(physical: &PhysicalMessages, cursors: &mut PhysicalCursors) -> std::collections::BTreeSet<u16> {
+    use bevy::input::ButtonState;
+    let mut last = std::collections::BTreeMap::new();
+    if let Some(m) = physical.0.as_deref() {
+        for e in cursors.0.read(m) {
+            if let Some(c) = key_code(e.key_code) {
+                last.insert(c, e.state == ButtonState::Pressed);
+            }
+        }
+    }
+    if let Some(m) = physical.1.as_deref() {
+        for e in cursors.1.read(m) {
+            if let Some(c) = mouse_code(e.button) {
+                last.insert(c, e.state == ButtonState::Pressed);
+            }
+        }
+    }
+    last.into_iter().filter_map(|(c, down)| down.then_some(c)).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn script_input(
     mut script: Option<ResMut<crate::script::ScriptState>>,
@@ -170,9 +206,15 @@ fn script_input(
     mut tapped: Local<Vec<u16>>,
     mut script_held: Local<Vec<u16>>,
     console: Option<Res<crate::console::Console>>,
+    physical: PhysicalMessages,
+    mut cursors: Local<PhysicalCursors>,
 ) {
-    // Last frame's taps end.
-    for c in tapped.drain(..) {
+    // Last frame's taps end, except where the player's own press holds the input now
+    // [design, #7548]: a tap of a key the player already held never joins `tapped` (below),
+    // and a real press of a tapped key in the frame since keeps it down until the real
+    // key-up, which Bevy applies itself.
+    let down = physical_downs(&physical, &mut cursors);
+    for c in tapped.drain(..).filter(|c| !down.contains(c)) {
         release(c, &mut keys, &mut mouse);
     }
     // Wheel directions are physical pulses, not MouseButton::Other aliases. Drain
@@ -238,11 +280,17 @@ fn script_input(
     blocked.keys = codes.iter().filter(|&&c| c < MOUSE_BASE).filter_map(|&c| dik_key(c as u8)).collect();
     blocked.mouse = codes.iter().filter_map(|&c| mouse_of(c)).collect();
     for c in std::mem::take(&mut input.taps).into_iter().chain(input.script_held.iter().copied()) {
+        // Down already (the player's hold, or a script's): this tap is no press of its own
+        // and so has nothing to let go of next frame [design, #7548].
+        let already = match c.checked_sub(MOUSE_BASE) {
+            Some(_) => mouse_of(c).is_some_and(|b| mouse.pressed(b)),
+            None => dik_key(c as u8).is_some_and(|k| keys.pressed(k)),
+        };
         match c.checked_sub(MOUSE_BASE) {
             Some(_) => mouse_of(c).into_iter().for_each(|b| mouse.press(b)),
             None => dik_key(c as u8).into_iter().for_each(|k| keys.press(k)),
         }
-        if !input.script_held.contains(&c) {
+        if !already && !input.script_held.contains(&c) {
             tapped.push(c);
         }
     }
@@ -458,21 +506,24 @@ fn sync_pad_state(game: &mut fnv_game::game::Game, pads: &crate::pad::ActionPads
 /// GetPCUsingScope/IronSights, IsInKillCam, IsInAir, the controller functions), and
 /// whether the sights are up (`Combat::player_sights_up`: not while blocking with a melee
 /// weapon or while a reload holds them down), for SUP's HUD bars' aiming condition.
+#[allow(clippy::too_many_arguments)]
 fn tell_player_state(
     control: Option<Res<crate::control::PlayerControl>>,
     combat: Option<Res<crate::combat::Combat>>,
     anim: Option<Res<crate::combat::WeaponAnim>>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
+    vats: Option<Res<crate::vats_mode::VatsMode>>,
     phys: Option<Res<crate::phys::PhysState>>,
     pads: crate::pad::ActionPads,
     mut script: Option<ResMut<crate::script::ScriptState>>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     sync_motion_in_air(&mut rt.game, phys.as_deref());
+    let classic_vats = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_holds_aim);
     let told = &mut rt.game.jip2.told;
     if let Some(c) = control {
         told.auto_move = c.auto_move;
-        told.aiming = c.aiming && c.weapon_out;
+        told.aiming = c.aiming && c.weapon_out && !c.cinematic && !classic_vats;
         told.sights_up = match (combat.as_deref(), anim.as_deref()) {
             (Some(cb), Some(a)) => cb.player_sights_up(a, told.aiming),
             _ => false,
@@ -569,6 +620,10 @@ mod page_key_tests;
 #[cfg(test)]
 #[path = "script_input_wheel_tests.rs"]
 mod wheel_tests;
+
+#[cfg(test)]
+#[path = "script_input_tap_hold_tests.rs"]
+mod tap_hold_tests;
 
 #[cfg(test)]
 #[path = "script_input_mcm_page_tests.rs"]
@@ -962,5 +1017,34 @@ mod pad_trigger_event_tests {
         assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.input.key_layout.is_none());
         app.update();
         assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.input.key_layout.is_some());
+    }
+
+    #[test]
+    fn tell_player_state_suppresses_aiming_during_classic_playback_and_exit_frame() {
+        use crate::vats_mode::{Phase, VatsMode};
+        let mut app = App::new();
+        app.insert_resource(ScriptState::over_no_plugins())
+            .insert_resource(crate::control::PlayerControl { aiming: true, weapon_out: true, cinematic: false, ..Default::default() })
+            .insert_resource(VatsMode::for_test_classic(Phase::Firing, None))
+            .add_systems(Update, tell_player_state);
+
+        // During Classic VATS playback (even before cinematic turns on): scripts see aiming = false.
+        app.update();
+        assert!(!app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
+
+        // On the Firing -> Off exit frame (`classic_exit = true`): scripts still see aiming = false.
+        *app.world_mut().resource_mut::<VatsMode>() = VatsMode::for_test_classic_exit();
+        app.update();
+        assert!(!app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
+
+        // Once Classic has fully exited (`classic_exit = false`), normal player aiming reports true.
+        *app.world_mut().resource_mut::<VatsMode>() = VatsMode::for_test_classic(Phase::Off, None);
+        app.update();
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
+
+        // Dead Eye first-person aiming still reports true when not cinematic.
+        *app.world_mut().resource_mut::<VatsMode>() = VatsMode::for_test_dead_eye(Phase::Firing);
+        app.update();
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.jip2.told.aiming);
     }
 }
