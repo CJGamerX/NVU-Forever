@@ -32,6 +32,13 @@
 // (`ssr.flags.x`) the hit is replaced by cube_term itself, every pixel of the main pass is drawn
 // and each adds exactly zero: the picture must come out bit-for-bit as without the pass
 // (surface_reflections_check.wesl counts the pixels that changed).
+//
+// A view with a temporal filter of its own (temporal anti-aliasing, an upscaler) draws the change
+// straight (`trace_reflections`): its jitter averages what varies pixel to pixel. A view without
+// one draws it in two passes: `trace_deferred` writes each traced pixel's change before its own
+// weight, the march's start stratified over 3 x 3 pixels (`stratum`, fixed from frame to frame),
+// into a texture, and `filter_reflections` adds to each traced pixel the edge-aware mean of its
+// 3 x 3 (`filter_weight`) times its own share and W.
 
 import bevy_render::view::View;
 import bevy_render::maths::quat_rotate;
@@ -48,7 +55,8 @@ struct Ssr {
     // the inverse of EnvironmentMapLight::rotation).
     rotation: vec4<f32>,
     // x: 1 under the self-test; y: the cube's smallest specular mip level (its levels - 1, Bevy's
-    // smallest_specular_mip_level_for_view).
+    // smallest_specular_mip_level_for_view); z: 1 on a view without temporal anti-aliasing (the
+    // march's start stratified, `stratum`, and the change filtered, `filter_reflections`).
     flags: vec4<u32>,
 }
 
@@ -66,6 +74,11 @@ struct Ssr {
 // On a multisampled view, the buffer's target 0 with its samples (`surface_0` holds sample 0
 // alone): which samples of an edge pixel lie on sample 0's surface (`same_surface`).
 @if(MULTISAMPLED) @group(0) @binding(9) var surface_0_samples: texture_multisampled_2d<f32>;
+// The filter (`filter_reflections`, a view without temporal anti-aliasing): each traced pixel's
+// change before its own weight (`trace_deferred`: rgb, trust x cone x (hit - cube term); a 1 where
+// traced, a miss included; 0 where not), single-sample at the view's size.
+@if(FILTER && !MULTISAMPLED) @group(0) @binding(9) var changes: texture_2d<f32>;
+@if(FILTER && MULTISAMPLED) @group(0) @binding(10) var changes: texture_2d<f32>;
 
 // The pass's output: the change, and on a multisampled view the samples it goes to.
 struct Output {
@@ -125,6 +138,11 @@ const PLANE_SHARE: f32 = 0.002;
 const PLANE_SLOPE: f32 = 0.02;
 // A neighbour the geometric normal does not take (off the rectangle, the sky, a first-person shape).
 const NO_SIDE: f32 = 1.0e30;
+// The filter on a view without temporal anti-aliasing (`filter_reflections`; surface_buffer/
+// reflect.rs `filter_weight`): a 3 x 3 binomial kernel over the traced pixels, each neighbour
+// weighted down to nothing as its view depth leaves the pixel's by FILTER_DEPTH of it (from half
+// that) and as its normal leaves the pixel's (from 1 down to SAME_SURFACE_COS).
+const FILTER_DEPTH: f32 = 0.03;
 // A multisampled view (`same_surface`): a sample of the pixel takes the change only where its
 // target 0 has a mark and a normal within this cosine of sample 0's (about 26 degrees).
 const SAME_SURFACE_COS: f32 = 0.9;
@@ -245,13 +263,19 @@ fn trust(uv: vec2<f32>, dz: f32, spent: f32, gap: f32) -> f32 {
 // surface it leaves (`depth_normal`; the ray is above its plane). The origin counts as in front:
 // a surface the ray meets within its first step (a rail standing on the traced top, a vise's base)
 // can be hit; the origin's own surface never is (`on_own_plane`).
-fn march(o: vec3<f32>, d: vec3<f32>, n: vec3<f32>) -> Hit {
+// `j` the march's stratum (0, or `stratum` on a view without temporal anti-aliasing): the samples
+// lie at T(i + 1 - j) of the march's sum T(x) = FIRST (GROWTH^x - 1) / (GROWTH - 1), so j = 0 is
+// the march of a view with temporal anti-aliasing and a j in 0..1 puts each sample within its
+// step (surface_buffer/reflect.rs `march_positions`).
+fn march(o: vec3<f32>, d: vec3<f32>, n: vec3<f32>, j: f32) -> Hit {
     var none: Hit;
     // Reverse infinite z: distance along the view axis = near / depth.
     let near = view.clip_from_view[3][2];
+    let shrink = pow(GROWTH, -j);
     var t0 = 0.0;
-    var t = FIRST;
-    var stride = FIRST;
+    var t = select(FIRST * (GROWTH * shrink - 1.0) / (GROWTH - 1.0), FIRST, j == 0.0);
+    var stride = t;
+    var next = FIRST * GROWTH * shrink;
     var seen_front = true;
     for (var i = 0; i < STEPS; i++) {
         let p = o + d * t;
@@ -311,10 +335,21 @@ fn march(o: vec3<f32>, d: vec3<f32>, n: vec3<f32>) -> Hit {
             return Hit(uh, hi, select(-ph.z, near / sh, is_world_depth(sh)), trust(uh, d.z, f32(i) / f32(STEPS), gap));
         }
         t0 = t;
-        stride *= GROWTH;
+        stride = next;
+        next *= GROWTH;
         t += stride;
     }
     return none;
+}
+
+// The march's stratum for pixel `p` on a view without temporal anti-aliasing (surface_buffer/
+// reflect.rs `stratum`): one of nine, laid as a 3 x 3 tile, so every 3 x 3 window of pixels (the
+// filter's) holds each stratum once. Fixed, not a random of the frame: a still view without a
+// temporal filter does not shimmer.
+fn stratum(p: vec2<i32>) -> f32 {
+    var order = array<u32, 9>(0u, 7u, 3u, 6u, 5u, 2u, 4u, 1u, 8u);
+    let q = vec2<u32>(max(p, vec2(0))) % 3u;
+    return (f32(order[q.x + 3u * q.y]) + 0.5) / 9.0;
 }
 
 // Whether the depth at `p` (clamped to the rectangle) is the hit's surface: a world surface
@@ -412,35 +447,50 @@ fn output(change: vec3<f32>, mask: u32) -> Output {
     return out;
 }
 
-@fragment
-fn trace_reflections(@builtin(position) position: vec4<f32>) -> Output {
-    let self_test = ssr.flags.x != 0u;
+// What a pixel's trace found (`trace`): whether it is traced at all (a mark, under the reach, a
+// world surface), its share by roughness and mark (`amount`), its weight W and normal, and the
+// reflection's change before them, `delta` = trust x cone x (hit - cube term) (0 for a miss); the
+// hit's trust (with the cone's) and the level read, for the developer view.
+struct Traced {
+    traced: bool,
+    delta: vec3<f32>,
+    amount: f32,
+    W: vec3<f32>,
+    N: vec3<f32>,
+    trust: f32,
+    level: f32,
+}
+
+// The share a pixel takes by its roughness and mark (surface_buffer/reflect.rs `amount`).
+fn amount_at(perceptual_roughness: f32, mark: u32) -> f32 {
+    var amount = 1.0 - smoothstep(ssr.params.x, ssr.params.y, perceptual_roughness);
+    // A room probe may have taken the place of the view's cube here (mark 2): the cube's term is
+    // then not exactly what was added, so the change is held back.
+    return amount * select(1.0, ssr.params.w, mark == MARK_PROBES);
+}
+
+// The trace of the pixel at `position` (its centre in the target), the march's stratum `j`.
+fn trace(position: vec2<f32>, j: f32) -> Traced {
+    var out: Traced;
     let rect_start = view.main_pass_viewport.xy;
-    let rect_end = rect_start + view.main_pass_viewport.zw;
-    if any(position.xy < rect_start) || any(position.xy >= rect_end) {
-        discard;
-    }
-    let pixel = vec2<i32>(position.xy);
+    let pixel = vec2<i32>(position);
     let t0 = textureLoad(surface_0, pixel, 0);
     let mark = nvf_surface_mark(t0);
     let perceptual_roughness = t0.b;
     let d = depth_at(pixel);
     if mark == MARK_NONE || perceptual_roughness >= ssr.params.y || !is_world_depth(d) {
-        // Nothing to trace. The self-test draws it all the same, adding zero, so the blend and
-        // the resolve are checked on every pixel (and every sample).
-        if self_test {
-            return output(vec3(0.0), 0xffffffffu);
-        }
-        discard;
+        return out;
     }
+    out.traced = true;
     // The position, normal and view vector the forward shading had, in world space (Bevy's R =
     // reflect(-V, N), pbr_functions.wesl), and the ray in view space for the march.
-    let uv = (position.xy - rect_start) / view.main_pass_viewport.zw;
+    let uv = (position - rect_start) / view.main_pass_viewport.zw;
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let o_h = view.view_from_clip * vec4(ndc, d, 1.0);
     let o = o_h.xyz / o_h.w;
     let world = (view.world_from_view * vec4(o, 1.0)).xyz;
     let N = nvf_surface_decode_normal(t0.rg);
+    out.N = N;
     let V = normalize(view.world_position - world);
     let R = reflect(-V, N);
     // The cube's term the forward shading added along this direction: environment_map.wesl's
@@ -451,23 +501,21 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> Output {
     dir.z = -dir.z;
     let level = perceptual_roughness * f32(ssr.flags.y);
     let cube_term = textureSampleLevel(cube, cube_sampler, dir, level).rgb * ssr.params.z * view.exposure;
-    let W = nvf_surface_weight(textureLoad(surface_1, pixel, 0));
+    out.W = nvf_surface_weight(textureLoad(surface_1, pixel, 0));
+    out.amount = amount_at(perceptual_roughness, mark);
     let d_view = normalize((view.view_from_world * vec4(R, 0.0)).xyz);
-    var amount = 1.0 - smoothstep(ssr.params.x, ssr.params.y, perceptual_roughness);
-    // A room probe may have taken the place of the view's cube here (mark 2): the term above is
-    // then not exactly what was added, so the change is held back.
-    amount *= select(1.0, ssr.params.w, mark == MARK_PROBES);
     // The surface's geometric normal from the depth (the buffer's normal is the normal-mapped
     // one): a ray under its plane is not marched, and one just above it is trusted less.
     let n_geometric = depth_normal(pixel, o, normalize((view.view_from_world * vec4(N, 0.0)).xyz));
     let above = dot(d_view, n_geometric);
     var hit: Hit;
     if d_view.z < FACING_END && above > 0.0 {
-        hit = march(o, d_view, n_geometric);
+        hit = march(o, d_view, n_geometric, j);
         hit.trust *= smoothstep(0.0, ABOVE_FADE, above);
     }
-    if hit.trust <= 0.0 && !self_test {
-        discard;
+    if hit.trust <= 0.0 && ssr.flags.x == 0u {
+        // A miss: the change is 0 (the self-test goes on, adding exactly 0 all the same).
+        return out;
     }
     // The hit's colour at the cone's level, and less trust where the cone is wider than the
     // pyramid's top level.
@@ -476,12 +524,20 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> Output {
     let cone = 1.0 - smoothstep(top, top + CONE_FADE, levels.y);
     let texel = (view.main_pass_viewport.xy + hit.uv * view.main_pass_viewport.zw) / vec2<f32>(textureDimensions(opaque));
     var colour = textureSampleLevel(opaque, opaque_sampler, texel, levels.x).rgb;
-    // The self-test: the hit is the cube's term itself (the very value taken away below), so the
-    // change is exactly zero whatever the march, the level or the blur found.
-    if self_test {
+    // The self-test: the hit is the cube's term itself (the very value taken away), so the change
+    // is exactly zero whatever the march, the level, the blur or the filter found.
+    if ssr.flags.x != 0u {
         colour = cube_term;
     }
-    let change = amount * hit.trust * cone * W * (colour - cube_term);
+    out.trust = hit.trust * cone;
+    out.level = levels.x;
+    out.delta = out.trust * (colour - cube_term);
+    return out;
+}
+
+// The output for a pixel's `change`: held so it never takes the picture below zero, to the
+// samples on the traced surface.
+fn finish(pixel: vec2<i32>, change: vec3<f32>, N: vec3<f32>) -> Output {
     // A guard, not the fix: the change never takes the picture below zero (surface_buffer/
     // reflect.rs `added`). W holds every factor the forward shading put on the cube's light, the
     // ambient occlusion's too, so the picture less the cube's share is never negative and a hit
@@ -494,4 +550,99 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> Output {
     var mask = 0xffffffffu;
     @if(MULTISAMPLED) mask = same_surface(pixel, N);
     return output(max(change, -picture), mask);
+}
+
+// Whether the fragment at `position` lies outside the main pass's rectangle.
+fn outside(position: vec2<f32>) -> bool {
+    let rect_start = view.main_pass_viewport.xy;
+    return any(position < rect_start) || any(position >= rect_start + view.main_pass_viewport.zw);
+}
+
+// A view with temporal anti-aliasing: the change of each pixel straight into the picture (the
+// march not stratified; the view's own temporal filter smooths what varies pixel to pixel).
+@fragment
+fn trace_reflections(@builtin(position) position: vec4<f32>) -> Output {
+    let self_test = ssr.flags.x != 0u;
+    if outside(position.xy) {
+        discard;
+    }
+    let found = trace(position.xy, 0.0);
+    if !found.traced || (found.trust <= 0.0 && !self_test) {
+        // Nothing to trace, or a miss. The self-test draws it all the same, adding zero, so the
+        // blend and the resolve are checked on every pixel (and every sample).
+        if self_test {
+            return output(vec3(0.0), 0xffffffffu);
+        }
+        discard;
+    }
+    let pixel = vec2<i32>(position.xy);
+    return finish(pixel, found.amount * found.W * found.delta, found.N);
+}
+
+// A view without temporal anti-aliasing, first pass: each traced pixel's `delta` (a miss's 0
+// included) and a 1 into `changes` (cleared to 0), the march's start stratified.
+@fragment
+fn trace_deferred(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    if outside(position.xy) {
+        discard;
+    }
+    let found = trace(position.xy, select(0.0, stratum(vec2<i32>(position.xy)), ssr.flags.z != 0u));
+    if !found.traced {
+        discard;
+    }
+    return vec4(found.delta, 1.0);
+}
+
+// The filter's weight of a neighbour (surface_buffer/reflect.rs `filter_weight`, its CPU mirror):
+// `z` and `zq` the pixel's and the neighbour's view depths, `cos` the cosine between their normals.
+fn filter_weight(z: f32, zq: f32, cos: f32) -> f32 {
+    return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos);
+}
+
+// A view without temporal anti-aliasing, second pass: each traced pixel takes the weighted mean
+// of the `delta` of the traced pixels in its 3 x 3 (binomial 1 2 1, by `filter_weight`: so not
+// across a depth edge or a crease, nor from a pixel the reach leaves out), times its own share and
+// weight, into the picture; the self-test draws every pixel, adding zero.
+@if(FILTER) @fragment
+fn filter_reflections(@builtin(position) position: vec4<f32>) -> Output {
+    let self_test = ssr.flags.x != 0u;
+    if outside(position.xy) {
+        discard;
+    }
+    let pixel = vec2<i32>(position.xy);
+    let own = textureLoad(changes, pixel, 0);
+    if own.a <= 0.0 {
+        if self_test {
+            return output(vec3(0.0), 0xffffffffu);
+        }
+        discard;
+    }
+    let t0 = textureLoad(surface_0, pixel, 0);
+    let N = nvf_surface_decode_normal(t0.rg);
+    let near = view.clip_from_view[3][2];
+    let z = near / depth_at(pixel);
+    let start = vec2<i32>(view.main_pass_viewport.xy);
+    let end = start + vec2<i32>(view.main_pass_viewport.zw);
+    var sum = vec3(0.0);
+    var weight = 0.0;
+    for (var y = -1; y <= 1; y++) {
+        for (var x = -1; x <= 1; x++) {
+            let q = pixel + vec2(x, y);
+            if any(q < start) || any(q >= end) {
+                continue;
+            }
+            let c = textureLoad(changes, q, 0);
+            let dq = depth_at(q);
+            if c.a <= 0.0 || !is_world_depth(dq) {
+                continue;
+            }
+            let nq = nvf_surface_decode_normal(textureLoad(surface_0, q, 0).rg);
+            let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq));
+            sum += w * c.rgb;
+            weight += w;
+        }
+    }
+    let filtered = select(own.rgb, sum / weight, weight > 0.0);
+    let change = amount_at(t0.b, nvf_surface_mark(t0)) * nvf_surface_weight(textureLoad(surface_1, pixel, 0)) * filtered;
+    return finish(pixel, change, N);
 }

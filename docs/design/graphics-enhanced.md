@@ -6156,8 +6156,9 @@ encodes and decodes). Every value 0 means "no data".
   (nvf_settings_layout `NEEDS`), and, while off, where the adapter refuses the buffer's formats at
   the view's sample count ("Not with this anti-aliasing on this GPU"; on, it stays live so it can
   be turned off, its note saying so, as the ray-traced rows do). Its note gives the memory at the
-  view's size and samples once known, the buffer and the colour pyramid ("Uses about 105.1 MB at
-  1920x1080 with 4x multisampling"). The pass runs where the row is on and the world camera gets a
+  view's size and samples once known, the buffer, the colour pyramid and on a view without
+  temporal anti-aliasing the filter's texture ("Uses about 121.6 MB at 1920x1080 with 4x
+  multisampling"). The pass runs where the row is on and the world camera gets a
   reflection cube this run (both authored rows on and an authored set with an `_orm` in the mount;
   without one the NIF main pass marks nothing). Running, it puts the buffer on (`decide`'s
   "asked"; the aid stays a force) and keeps the world view HDR (graphics.rs `apply`, as the bounce
@@ -6204,8 +6205,9 @@ encodes and decodes). Every value 0 means "no data".
   odd size's last row or column is left out of its neighbour's), one small full-screen pass a level
   (`surface_reflections_downsample.wesl`). Memory [arithmetic]: the copy and its levels, 8 bytes a
   pixel and about a third more: 22.1 MB at 1920x1080 (16.6 MB the copy), 9.8 MB at 1280x720, 88.5
-  MB at 3840x2160; with the buffer, 38.7 MB at 1920x1080 single-sample and 105.1 MB with 4x
-  multisampling (the row's note says the figure for the running view). Per frame: the copy's write
+  MB at 3840x2160; with the buffer, 38.7 MB at 1920x1080 single-sample with temporal
+  anti-aliasing, 55.3 MB single-sample without and 121.6 MB with 4x multisampling (both with the
+  filter's texture, below; the row's note says the figure for the running view). Per frame: the copy's write
   (and on a multisampled view a read of every sample), then the levels, about a third of a
   full-screen pass more in reads and writes.
 - **The march** [design: tuned by eye, not yet against a pack]: from the pixel's view-space
@@ -6227,9 +6229,43 @@ encodes and decodes). Every value 0 means "no data".
   degrees, `ABOVE_FADE`; a floor seen from eye height loses it beyond roughly 30 m), and a sample
   whose surface lies within 0.5 units + 0.2 % of the origin's distance + 2 % of its own distance
   from the origin of the origin's plane is the origin's own (`on_own_plane`): never a hit, and it
-  leaves the ray as it was seen (`march_sample_own`). Four more depth reads a traced pixel. One ray a pixel, no jitter and no temporal
-  accumulation in this version. The sky and the first-person arms and weapon (their depth squeezed
-  into the nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.
+  leaves the ray as it was seen (`march_sample_own`). Four more depth reads a traced pixel.
+  One ray a pixel and no history. On a view without a temporal filter of its own the march's
+  start is stratified (below, "The filter"). The sky and the first-person arms and weapon (their
+  depth squeezed into the nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.
+- **The filter** [design: tuned on paper, not yet by eye; S3's fourth fix round]: what one ray a
+  pixel finds varies pixel to pixel (a hit or a miss, the level read), and a temporal filter
+  averages that away: with temporal anti-aliasing the workbench's rail, the vise's base and the
+  lower shelf were clean, while without anti-aliasing and with 4x multisampling alike they showed
+  a dotted speckle (2026-12-12, 1280x720). So a view with a temporal filter of its own (temporal
+  anti-aliasing, FSR or MetalFX, DLSS, SGSR 2; `temporal_of`, from the camera's components each
+  frame) keeps the pass as it was: one full-screen pass, the change straight into the picture
+  (`trace_reflections`, the march not stratified). A view without one (no anti-aliasing, FXAA,
+  multisampling, a plain render scale) draws it in two passes: `trace_deferred` writes each
+  traced pixel's change before its own share and weight, `trust x cone x (hit - cube)` (0 for a
+  miss), and a 1 where traced, into a single-sample `Rgba16Float` texture at the view's size
+  (cleared each frame), its march's start stratified: the samples at T(i + 1 - j) of the march's
+  sum T(x) = 8 (1.2^x - 1) / 0.2, j one of nine strata laid as a fixed 3 x 3 tile (`stratum`; each
+  3 x 3 window holds each stratum once; not a random of the frame, so a still view does not
+  shimmer; j = 0 is the unstratified march). Then `filter_reflections` adds to each traced pixel
+  its share x W x the weighted mean of the changes of the traced pixels in its 3 x 3: the
+  binomial kernel (1 2 1) times a depth weight (falling from 1 to 0 as the neighbour's view depth
+  leaves the pixel's by 1.5 % to 3 %, `FILTER_DEPTH`) times a normal weight (from 1 down to the
+  cosine 0.9, `SAME_SURFACE_COS`), from the surface buffer and the prepass depth the pass already
+  binds (`filter_weight`, `filtered`, the CPU mirrors). So a dotted hit and miss on one surface
+  average out, and nothing bleeds across a depth edge or a crease or from a pixel the reach leaves
+  out; the guard and the sample mask are applied after the filter, as before. Under the
+  self-test every change is 0 and so is every mean: still exactly zero. The filter is 3 x 3, so
+  noise coarser than that stays (a level step across a wide area; a hit and a miss in blocks
+  larger than 3 pixels). Cost [arithmetic; not measured]: the filter's texture, 8 bytes a pixel
+  (16.6 MB at 1920x1080, 7.4 MB at 1280x720, in the row's note for such a view, `filter_bytes`);
+  a clear and one write of it a traced pixel; then a full-screen pass that for each traced pixel
+  reads 9 changes, 9 depths and 9 buffer normals, its W and the copy (about 29 reads), the same
+  sample mask as before. One line says which case a view is in, when it first draws and when
+  that changes: `screen-space reflections: filtered (no temporal anti-aliasing on this view: the
+  march's start stratified over 3 x 3 pixels, the change smoothed by an edge-aware 3 x 3 filter;
+  its texture 16.6 MB at 1920x1080)` or `... not filtered (the view's temporal anti-aliasing or
+  upscaler smooths it)`.
 - **The blur** [design: tuned by eye, not yet against a pack]: the hit is read from the pyramid at
   the level the reflection's cone covers there. The cone's half-angle has the tangent `roughness`
   (Bevy's, the perceptual roughness squared, clamped as Bevy clamps it; `CONE_SCALE` 1.0); its
@@ -6349,9 +6385,10 @@ encodes and decodes). Every value 0 means "no data".
   footprint corner on the gun as off the surface, so the gun is not blurred into a hit beside it.
 - **Multisampling and upscalers**: both cases are drawn; the trace pipeline is specialised by the
   sample count (`MULTISAMPLED` binds the prepass depth and the buffer's target 0 as multisampled
-  textures and writes the sample mask, above). Without motion
-  vectors there is no history; under TAA, DLSS or FSR the jittered depth and picture are consistent
-  frame by frame, and the upscaler's history smooths what changes with the jitter.
+  textures and writes the sample mask, above; with `FILTER` the filter's texture too). Without
+  motion vectors there is no history; under TAA, DLSS or FSR the jittered depth and picture are
+  consistent frame by frame, and the upscaler's history smooths what changes with the jitter;
+  every other view is filtered (above).
 - **The self-test**, developer aid `NVF_PLAY_DEBUG_SSR_SELF_TEST=1`: each hit is replaced by the
   cube's own term, the very value the composite takes away (after the march, the level choice and
   the pyramid read, which still run), so every drawn pixel adds `trust x W x 0`, exactly zero,

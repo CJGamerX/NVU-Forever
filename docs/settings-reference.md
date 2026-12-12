@@ -2190,7 +2190,7 @@ graphics preset leaves the switch off. Enhanced turns it on.
   surfaces, not only the sky and lamps. Costs frame rate and memory. Takes effect at the next
   start. Not in the original.
 - In full: [design, #6151] Once the view's size is known the game's note gives the memory the
-  row takes there ("Uses about 105.1 MB at 1920x1080 with 4x multisampling"). Where an authored
+  row takes there ("Uses about 121.6 MB at 1920x1080 with 4x multisampling"). Where an authored
   material reflects the small cube of Reflections on authored materials and its roughness is
   under the Reflection reach (below), the reflected ray is followed across the depth of what is
   on the screen, and where it meets something the picture there takes the cube's place, blurred
@@ -2200,8 +2200,10 @@ graphics preset leaves the switch off. Enhanced turns it on.
   blended shapes and the first-person weapon are never reflected. Single-sample and
   multisampled views alike; the world view is kept HDR while it runs. Memory: the thin surface
   buffer (8 bytes a sample, plus a resolved copy with multisampling) and a copy of the picture
-  with its blur levels (8 bytes a pixel, about a third more for the levels): about 38.7 MB at
-  1920x1080 without multisampling, 105.1 MB with 4x. Greyed while Authored materials or
+  with its blur levels (8 bytes a pixel, about a third more for the levels), and on a view
+  without temporal anti-aliasing or an upscaler a texture for its smoothing filter (8 bytes a
+  pixel): about 38.7 MB at 1920x1080 with temporal anti-aliasing, 55.3 MB without
+  anti-aliasing, 121.6 MB with 4x multisampling. Greyed while Authored materials or
   Reflections on authored materials is off, and, while off, where the GPU cannot draw the
   buffer with the view's multisampling (8x is not guaranteed for every format). Off by default
   and in every preset. Read at the start.

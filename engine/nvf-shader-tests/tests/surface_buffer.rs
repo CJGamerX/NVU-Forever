@@ -373,6 +373,34 @@ fn the_reflection_pass_composes() {
         };
         assert_eq!(mask, multisampled, "{defs:?}: the sample mask only on a multisampled view");
     }
+    // A view without temporal anti-aliasing: the deferred trace (into the filter's single-sample
+    // texture, no sample mask) and, with FILTER, the filter into the picture (the sample mask on a
+    // multisampled view), its texture bound as one more sampled 2D texture.
+    let sampled_2d = |compiled: &Compiled| {
+        compiled
+            .module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| matches!(compiled.module.types[v.ty].inner, naga::TypeInner::Image { class: naga::ImageClass::Sampled { multi: false, .. }, dim: naga::ImageDimension::D2, .. }))
+            .count()
+    };
+    let has_mask = |compiled: &Compiled, name: &str| {
+        let entry = compiled.module.entry_points.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(entry.stage, naga::ShaderStage::Fragment, "{name}");
+        match &compiled.module.types[entry.function.result.as_ref().expect("an output").ty].inner {
+            naga::TypeInner::Struct { members, .. } => members.iter().any(|m| m.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))),
+            _ => false,
+        }
+    };
+    for multisampled in [false, true] {
+        let base: &[&str] = if multisampled { &["MULTISAMPLED"] } else { &[] };
+        let plain = compiler.compile("nvforever/surface_reflections.wesl", base);
+        assert!(!has_mask(&plain, "trace_deferred"), "multisampled={multisampled}: the deferred trace writes one sample");
+        assert!(!plain.module.entry_points.iter().any(|e| e.name == "filter_reflections"), "multisampled={multisampled}: the filter only with FILTER");
+        let filter = compiler.compile("nvforever/surface_reflections.wesl", &[base, &["FILTER"][..]].concat());
+        assert_eq!(has_mask(&filter, "filter_reflections"), multisampled, "multisampled={multisampled}: the filter's sample mask");
+        assert_eq!(sampled_2d(&filter), sampled_2d(&plain) + 1, "multisampled={multisampled}: the filter's texture");
+    }
     let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
     assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
     let downsample = compiler.compile("nvforever/surface_reflections_downsample.wesl", &[]);

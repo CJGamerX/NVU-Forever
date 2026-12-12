@@ -306,6 +306,52 @@ pub(crate) fn march_sample(seen_front: bool, ray_z: f32, scene_z: Option<f32>, t
     }
 }
 
+/// The march's sample positions along the ray for stratum `j` (surface_reflections.wesl `march`):
+/// at T(i + 1 - j) of the sum T(x) = FIRST (GROWTH^x - 1) / (GROWTH - 1), i from 0; `j` 0 (a view
+/// with temporal anti-aliasing) gives FIRST, FIRST + FIRST x GROWTH, ..., a `j` in 0..1 puts each
+/// sample within its step. The CPU mirror, for the tests (the shader adds the steps one by one).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn march_positions(j: f32) -> Vec<f32> {
+    let sum = |x: f32| FIRST * (GROWTH.powf(x) - 1.0) / (GROWTH - 1.0);
+    (0..STEPS).map(|i| sum(i as f32 + 1.0 - j)).collect()
+}
+
+/// The march's stratum of pixel (`x`, `y`) on a view without temporal anti-aliasing
+/// (surface_reflections.wesl `stratum`) [design]: one of nine, laid as a 3 x 3 tile, so every 3 x 3
+/// window of pixels (the filter's) holds each stratum once; fixed from frame to frame, so a still
+/// view without a temporal filter does not shimmer. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn stratum(x: u32, y: u32) -> f32 {
+    const ORDER: [u32; 9] = [0, 7, 3, 6, 5, 2, 4, 1, 8];
+    (ORDER[(x % 3 + 3 * (y % 3)) as usize] as f32 + 0.5) / 9.0
+}
+
+/// The filter on a view without temporal anti-aliasing (surface_reflections.wesl
+/// `filter_reflections`) [design: tuned on paper, not yet by eye]: a neighbour's weight falls to
+/// nothing as its view depth leaves the pixel's by this share of it (from half of it) ...
+pub(crate) const FILTER_DEPTH: f32 = 0.03;
+
+/// The weight of a neighbour in the filter (surface_reflections.wesl `filter_weight`): `z` and `zq`
+/// the pixel's and the neighbour's view depths, `cos` the cosine between their buffer normals
+/// (from 1 down to [`SAME_SURFACE_COS`]); the 3 x 3 binomial kernel (1 2 1) multiplies it. The CPU
+/// mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn filter_weight(z: f32, zq: f32, cos: f32) -> f32 {
+    (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, (zq - z).abs() / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos)
+}
+
+/// The filter's result at a pixel from its 3 x 3 neighbours (`(dx, dy, delta, z, cos)`, the
+/// traced ones; the pixel itself at (0, 0)): the weighted mean of their `delta` (trust x cone x
+/// (hit - cube term)), the pixel's own where nothing weighs. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn filtered(z: f32, own: Vec3, neighbours: &[(i32, i32, Vec3, f32, f32)]) -> Vec3 {
+    let (sum, weight) = neighbours.iter().fold((Vec3::ZERO, 0.0f32), |(sum, weight), &(dx, dy, delta, zq, cos)| {
+        let w = ((2 - dx.abs()) * (2 - dy.abs())) as f32 * filter_weight(z, zq, cos);
+        (sum + w * delta, weight + w)
+    });
+    if weight > 0.0 { sum / weight } else { own }
+}
+
 /// The march's start (surface_reflections.wesl `march`): the origin counts as in front of a world
 /// surface, so a surface the ray meets within its first step (a rail standing on the traced top, a
 /// vise's base) can be hit. Until S3's fourth fix round it did not, and next to such a contact the
@@ -554,10 +600,39 @@ pub(crate) fn copy_bytes(width: u32, height: u32, self_test: bool) -> u64 {
     pyramid + if self_test { COPY_BYTES * u64::from(width) * u64::from(height) } else { 0 }
 }
 
+/// The bytes of the filter's texture at a main texture of `width` x `height` on a view without
+/// temporal anti-aliasing (`filtered`; [`ReflectView::changes`], `Rgba16Float`), else none.
+pub(crate) fn filter_bytes(width: u32, height: u32, filtered: bool) -> u64 {
+    if filtered { COPY_BYTES * u64::from(width) * u64::from(height) } else { 0 }
+}
+
 /// The bytes the row takes in all at a main texture of `width` x `height` drawn with `samples`
-/// samples: the surface buffer's textures and the colour pyramid.
-pub(crate) fn total_bytes(width: u32, height: u32, samples: u32) -> u64 {
-    super::bytes_at(width, height, samples) + copy_bytes(width, height, false)
+/// samples: the surface buffer's textures, the colour pyramid and, on a view without temporal
+/// anti-aliasing (`filtered`), the filter's texture.
+pub(crate) fn total_bytes(width: u32, height: u32, samples: u32, filtered: bool) -> u64 {
+    super::bytes_at(width, height, samples) + copy_bytes(width, height, false) + filter_bytes(width, height, filtered)
+}
+
+/// Whether a view has a temporal filter of its own (temporal anti-aliasing, FSR or MetalFX, DLSS,
+/// SGSR 2): the reflections' change then goes straight into the picture; without one it is
+/// stratified and filtered ([`filter_line`]).
+pub(crate) fn temporal_of(taa: bool, fsr: bool, dlss: bool, sgsr2: bool) -> bool {
+    taa || fsr || dlss || sgsr2
+}
+
+/// The line said the first frame the pass draws on a view and again when its case changes: the
+/// spatial filter, or the view's own temporal filter.
+pub(crate) fn filter_line(filtered: bool, size: UVec2) -> String {
+    if filtered {
+        format!(
+            "screen-space reflections: filtered (no temporal anti-aliasing on this view: the march's start stratified over 3 x 3 pixels, the change smoothed by an edge-aware 3 x 3 filter; its texture {} at {}x{})",
+            megabytes(filter_bytes(size.x, size.y, true)),
+            size.x,
+            size.y
+        )
+    } else {
+        "screen-space reflections: not filtered (the view's temporal anti-aliasing or upscaler smooths it)".to_string()
+    }
 }
 
 fn megabytes(bytes: u64) -> String {
@@ -586,6 +661,8 @@ pub(crate) struct RowFacts {
     pub samples: u32,
     /// `None` before the adapter is there.
     pub supported: Option<bool>,
+    /// The view has a temporal filter of its own ([`temporal_of`]): no filter's texture.
+    pub temporal: bool,
 }
 
 /// What the row says in place of its value, greying it: only while it is off (`on` false) and the
@@ -614,7 +691,7 @@ pub(crate) fn note_of(facts: RowFacts, on: bool) -> Option<String> {
     }
     let size = facts.size?;
     let samples = facts.samples.max(1);
-    let (mb, shown_size, count) = (megabytes(total_bytes(size.x, size.y, samples)), format!("{}x{}", size.x, size.y), samples.to_string());
+    let (mb, shown_size, count) = (megabytes(total_bytes(size.x, size.y, samples, !facts.temporal)), format!("{}x{}", size.x, size.y), samples.to_string());
     let note = if samples > 1 { MEMORY_NOTE_MSAA } else { MEMORY_NOTE };
     Some(fnv_util::words::trf(note, &[("mb", &mb), ("size", &shown_size), ("samples", &count)]))
 }
@@ -646,17 +723,21 @@ pub(crate) fn add_row_rules(app: &mut App, group: &'static str) {
 /// every frame with the row off too, so the adapter is asked once a sample count: the buffer's
 /// formats are fixed (`NVF_SURFACE_BUFFER_TARGETS`) and so is the adapter, so the answer for a
 /// sample count is kept in `answers` and nothing is queried while nothing changed.
+#[allow(clippy::type_complexity)]
 fn follow_facts(
-    cameras: Query<(&Camera, &Msaa), With<FlyCam>>,
+    cameras: Query<
+        (&Camera, &Msaa, Has<crate::taa::TemporalAa>, Has<crate::fsr::FsrUpscaling>, Has<crate::upscaler::DlssUpscaling>, Has<crate::upscaler::sgsr2::Sgsr2Upscaling>),
+        With<FlyCam>,
+    >,
     adapter: Option<Res<RenderAdapter>>,
     mut facts: ResMut<RowFacts>,
     mut answers: Local<HashMap<u32, bool>>,
 ) {
-    let Some((camera, msaa)) = cameras.iter().next() else { return };
+    let Some((camera, msaa, taa, fsr, dlss, sgsr2)) = cameras.iter().next() else { return };
     let samples = msaa.samples();
     let supported =
         adapter.map(|a| *answers.entry(samples).or_insert_with(|| super::samples_supported(samples, |format| a.get_texture_format_features(format))));
-    let now = RowFacts { size: camera.physical_target_size(), samples, supported };
+    let now = RowFacts { size: camera.physical_target_size(), samples, supported, temporal: temporal_of(taa, fsr, dlss, sgsr2) };
     if *facts != now {
         *facts = now;
     }
@@ -698,11 +779,12 @@ impl PassSettings {
 /// The uniform's size (surface_reflections.wesl `Ssr`: three `vec4`s).
 pub(crate) const UNIFORM_BYTES: usize = 48;
 
-/// The uniform's bytes (surface_reflections.wesl `Ssr`): params, rotation, flags; 48 bytes.
-pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, rotation: Quat, smallest_mip: u32) -> [u8; UNIFORM_BYTES] {
+/// The uniform's bytes (surface_reflections.wesl `Ssr`): params, rotation, flags (the self-test,
+/// the cube's smallest mip, `stratified` on a view without temporal anti-aliasing); 48 bytes.
+pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, rotation: Quat, smallest_mip: u32, stratified: bool) -> [u8; UNIFORM_BYTES] {
     let rotation = rotation.inverse();
     let floats = [cut.0, cut.1, intensity, PROBE_TRUST, rotation.x, rotation.y, rotation.z, rotation.w];
-    let words = [u32::from(self_test), smallest_mip, 0, 0];
+    let words = [u32::from(self_test), smallest_mip, u32::from(stratified), 0];
     let mut bytes = [0u8; UNIFORM_BYTES];
     for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(floats.iter().map(|v| v.to_le_bytes()).chain(words.iter().map(|v| v.to_le_bytes()))) {
         *slot = value;
@@ -719,6 +801,8 @@ struct ReflectCube {
     diffuse: AssetId<Image>,
     intensity: f32,
     rotation: Quat,
+    /// The camera has a temporal filter of its own ([`temporal_of`]).
+    temporal: bool,
 }
 
 /// The view's textures for this frame and its uniform, kept from frame to frame ([`prepare`]).
@@ -729,6 +813,9 @@ struct ReflectView {
     copy: CachedTexture,
     /// The self-test's "after".
     after: Option<CachedTexture>,
+    /// On a view without temporal anti-aliasing, each traced pixel's change before its weight,
+    /// which the filter reads (surface_reflections.wesl `changes`); `None` with one.
+    changes: Option<CachedTexture>,
     uniform: Buffer,
     /// The roughness cut in the uniform.
     cut: (f32, f32),
@@ -739,9 +826,12 @@ struct ReflectView {
 struct ReflectPipelines {
     single: BindGroupLayoutDescriptor,
     multi: BindGroupLayoutDescriptor,
+    /// The filter's: the trace's and the changes after them.
+    single_filter: BindGroupLayoutDescriptor,
+    multi_filter: BindGroupLayoutDescriptor,
     shader: Handle<Shader>,
-    /// One a sample count.
-    trace: HashMap<u32, CachedRenderPipelineId>,
+    /// One a sample count and kind.
+    trace: HashMap<(u32, TraceKind), CachedRenderPipelineId>,
     downsample_layout: BindGroupLayoutDescriptor,
     downsample: CachedRenderPipelineId,
     /// Linear within and between levels, clamped at the edges: the pyramid's reads.
@@ -906,6 +996,44 @@ fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<Pipeline
             ),
         ),
     );
+    // The filter's: the same and the changes (binding 9 single-sample, 10 multisampled).
+    let single_filter = BindGroupLayoutDescriptor::new(
+        "nvf_surface_reflections_filter_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                uniform_buffer::<ViewUniform>(true),
+                texture_depth_2d(),
+                texture_2d(unfiltered),
+                texture_2d(unfiltered),
+                texture_2d(filtered),
+                texture_cube(filtered),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer_sized(false, NonZeroU64::new(UNIFORM_BYTES as u64)),
+                sampler(SamplerBindingType::Filtering),
+                texture_2d(unfiltered),
+            ),
+        ),
+    );
+    let multi_filter = BindGroupLayoutDescriptor::new(
+        "nvf_surface_reflections_filter_layout_msaa",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                uniform_buffer::<ViewUniform>(true),
+                texture_depth_2d_multisampled(),
+                texture_2d(unfiltered),
+                texture_2d(unfiltered),
+                texture_2d(filtered),
+                texture_cube(filtered),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer_sized(false, NonZeroU64::new(UNIFORM_BYTES as u64)),
+                sampler(SamplerBindingType::Filtering),
+                texture_2d_multisampled(unfiltered),
+                texture_2d(unfiltered),
+            ),
+        ),
+    );
     let downsample_layout = BindGroupLayoutDescriptor::new(
         "nvf_surface_reflections_downsample_layout",
         &BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (texture_2d(filtered), sampler(SamplerBindingType::Filtering))),
@@ -958,6 +1086,8 @@ fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<Pipeline
     commands.insert_resource(ReflectPipelines {
         single,
         multi,
+        single_filter,
+        multi_filter,
         shader: assets.load("embedded://nvforever/surface_reflections.wesl"),
         trace: HashMap::default(),
         downsample_layout,
@@ -975,33 +1105,72 @@ pub(crate) const ADD: BlendState = BlendState {
     alpha: BlendComponent { src_factor: BlendFactor::Zero, dst_factor: BlendFactor::One, operation: BlendOperation::Add },
 };
 
-/// The trace pipeline for `samples` samples a pixel (the depth read multisampled past one).
-fn trace_descriptor(pipelines: &ReflectPipelines, fullscreen: &FullscreenShader, samples: u32) -> RenderPipelineDescriptor {
+/// The pass's pipelines (surface_reflections.wesl's entry points).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TraceKind {
+    /// A view with temporal anti-aliasing: the change straight into the picture (`trace_reflections`).
+    Direct,
+    /// A view without: each traced pixel's change before its weight into the filter's texture
+    /// (`trace_deferred`, single-sample) ...
+    Deferred,
+    /// ... then the filter into the picture (`filter_reflections`).
+    Filter,
+}
+
+/// A pipeline of `kind` for `samples` samples a pixel (the depth read multisampled past one).
+fn trace_descriptor(pipelines: &ReflectPipelines, fullscreen: &FullscreenShader, samples: u32, kind: TraceKind) -> RenderPipelineDescriptor {
     let multisampled = samples > 1;
+    let mut shader_defs = if multisampled { vec![ShaderDefVal::from("MULTISAMPLED")] } else { Vec::new() };
+    let (layout, entry, blend, count) = match kind {
+        TraceKind::Direct => (if multisampled { &pipelines.multi } else { &pipelines.single }, "trace_reflections", Some(ADD), samples),
+        TraceKind::Deferred => (if multisampled { &pipelines.multi } else { &pipelines.single }, "trace_deferred", None, 1),
+        TraceKind::Filter => {
+            shader_defs.push(ShaderDefVal::from("FILTER"));
+            (if multisampled { &pipelines.multi_filter } else { &pipelines.single_filter }, "filter_reflections", Some(ADD), samples)
+        }
+    };
     RenderPipelineDescriptor {
-        label: Some(format!("nvf_surface_reflections_{samples}x").into()),
-        layout: vec![if multisampled { pipelines.multi.clone() } else { pipelines.single.clone() }],
+        label: Some(format!("nvf_surface_reflections_{kind:?}_{samples}x").to_lowercase().into()),
+        layout: vec![layout.clone()],
         vertex: fullscreen.to_vertex_state(),
         fragment: Some(FragmentState {
             shader: pipelines.shader.clone(),
-            entry_point: Some("trace_reflections".into()),
-            shader_defs: if multisampled { vec![ShaderDefVal::from("MULTISAMPLED")] } else { Vec::new() },
-            targets: vec![Some(ColorTargetState { format: HDR_FORMAT, blend: Some(ADD), write_mask: ColorWrites::ALL })],
+            entry_point: Some(entry.into()),
+            shader_defs,
+            targets: vec![Some(ColorTargetState { format: HDR_FORMAT, blend, write_mask: ColorWrites::ALL })],
             ..default()
         }),
-        multisample: MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
+        multisample: MultisampleState { count, mask: !0, alpha_to_coverage_enabled: false },
         ..default()
     }
+}
+
+/// The kinds a view draws with: [`TraceKind::Direct`] with a temporal filter of its own, else the
+/// deferred trace and the filter.
+fn kinds(filtered: bool) -> &'static [TraceKind] {
+    if filtered { &[TraceKind::Deferred, TraceKind::Filter] } else { &[TraceKind::Direct] }
 }
 
 /// Give the world camera's view its cube, as the forward shading takes it, or take it away.
 #[allow(clippy::type_complexity)]
 fn extract_cube(
     mut commands: Commands,
-    cameras: Extract<Query<(RenderEntity, Option<&EnvironmentMapLight>), With<FlyCam>>>,
+    cameras: Extract<
+        Query<
+            (
+                RenderEntity,
+                Option<&EnvironmentMapLight>,
+                Has<crate::taa::TemporalAa>,
+                Has<crate::fsr::FsrUpscaling>,
+                Has<crate::upscaler::DlssUpscaling>,
+                Has<crate::upscaler::sgsr2::Sgsr2Upscaling>,
+            ),
+            With<FlyCam>,
+        >,
+    >,
     with: Query<Entity, With<ReflectCube>>,
 ) {
-    for (entity, light) in &cameras {
+    for (entity, light, taa, fsr, dlss, sgsr2) in &cameras {
         match light {
             Some(light) => {
                 commands.entity(entity).try_insert(ReflectCube {
@@ -1009,6 +1178,7 @@ fn extract_cube(
                     diffuse: light.diffuse_map.id(),
                     intensity: light.intensity,
                     rotation: light.rotation,
+                    temporal: temporal_of(taa, fsr, dlss, sgsr2),
                 });
             }
             None if with.contains(entity) => {
@@ -1057,9 +1227,12 @@ fn prepare(
             continue;
         }
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
-        if !pipelines.trace.contains_key(&samples) {
-            let id = cache.queue_render_pipeline(trace_descriptor(&pipelines, &fullscreen, samples));
-            pipelines.trace.insert(samples, id);
+        let filtered = !cube.temporal;
+        for &kind in kinds(filtered) {
+            if !pipelines.trace.contains_key(&(samples, kind)) {
+                let id = cache.queue_render_pipeline(trace_descriptor(&pipelines, &fullscreen, samples, kind));
+                pipelines.trace.insert((samples, kind), id);
+            }
         }
         let (Some(specular), Some(_)) = (images.get(cube.specular), images.get(cube.diffuse)) else {
             commands.entity(entity).remove::<ReflectView>();
@@ -1078,8 +1251,9 @@ fn prepare(
         };
         let copy = textures.get(&device, descriptor("nvf_surface_reflections_copy", pyramid_levels(size.width, size.height)));
         let after = settings.self_test.then(|| textures.get(&device, descriptor("nvf_surface_reflections_after", 1)));
+        let changes = filtered.then(|| textures.get(&device, descriptor("nvf_surface_reflections_changes", 1)));
         let smallest_mip = specular.texture_descriptor.mip_level_count.saturating_sub(1);
-        let bytes = uniform_bytes(cut, settings.self_test, cube.intensity, cube.rotation, smallest_mip);
+        let bytes = uniform_bytes(cut, settings.self_test, cube.intensity, cube.rotation, smallest_mip, filtered);
         // The uniform is the view's own from frame to frame, written where it is there already
         // (the write lands before the frame's commands); made where the view is new or back.
         match held {
@@ -1087,6 +1261,7 @@ fn prepare(
                 queue.write_buffer(&held.uniform, 0, &bytes);
                 held.copy = copy;
                 held.after = after;
+                held.changes = changes;
                 held.cut = cut;
             }
             None => {
@@ -1095,7 +1270,7 @@ fn prepare(
                     contents: &bytes,
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
-                commands.entity(entity).insert(ReflectView { copy, after, uniform, cut });
+                commands.entity(entity).insert(ReflectView { copy, after, changes, uniform, cut });
             }
         }
     }
@@ -1191,7 +1366,7 @@ fn surface_reflections(
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
-    mut said: Local<Option<(u32, UVec2)>>,
+    (mut said, mut said_filter): (Local<Option<(u32, UVec2)>>, Local<Option<(bool, UVec2)>>),
 ) {
     let (target, prepass, buffer, reflect, cube, offset, over) = view.into_inner();
     // Checked against this frame's textures: in the frame the anti-aliasing or the size changes,
@@ -1226,17 +1401,33 @@ fn surface_reflections(
     // binding arrays the first cube's diffuse, the view's, inserted first): the same here, so a
     // cube whose two images were given different samplers (the captured scene's) reads alike.
     let (Some(specular), Some(diffuse)) = (images.get(cube.specular), images.get(cube.diffuse)) else { return };
-    // Both pipelines or neither: the trace reads every level of the pyramid.
-    let (Some(pipeline), Some(downsample)) =
-        (pipelines.trace.get(&samples).and_then(|id| cache.get_render_pipeline(*id)), cache.get_render_pipeline(pipelines.downsample))
+    // Every pipeline or none: the trace reads every level of the pyramid; on a view without
+    // temporal anti-aliasing the deferred trace and the filter go together, with the filter's
+    // texture at the view's size.
+    let pipeline_of = |kind: TraceKind| pipelines.trace.get(&(samples, kind)).and_then(|id| cache.get_render_pipeline(*id));
+    let changes = reflect.changes.as_ref();
+    let filtered = changes.is_some();
+    let (Some(downsample), Some(first)) = (cache.get_render_pipeline(pipelines.downsample), pipeline_of(if filtered { TraceKind::Deferred } else { TraceKind::Direct }))
     else {
         return;
+    };
+    let filter = match changes {
+        Some(changes) if changes.texture.size() != main_size => return,
+        Some(changes) => match pipeline_of(TraceKind::Filter) {
+            Some(filter) => Some((filter, changes)),
+            None => return,
+        },
+        None => None,
     };
     let size = UVec2::new(main_size.width, main_size.height);
     let rect = over.map_or(size, |o| o.0.min(size)).max(UVec2::ONE);
     if *said != Some((samples, size)) {
         info!("{}", active_line(samples, size, settings.self_test));
         *said = Some((samples, size));
+    }
+    if *said_filter != Some((filtered, size)) {
+        info!("{}", filter_line(filtered, size));
+        *said_filter = Some((filtered, size));
     }
 
     let diagnostics = ctx.diagnostic_recorder();
@@ -1245,12 +1436,13 @@ fn surface_reflections(
     let level0 = level_view(&reflect.copy, 0);
     take_picture(&mut ctx, target, &reflect.copy, &level0, rect);
     build_pyramid(&mut ctx, &device, &pipelines, &cache, downsample, &reflect.copy);
-    let group = match surface_0_samples.filter(|_| samples > 1) {
+    let multisampled = surface_0_samples.filter(|_| samples > 1);
+    let group = match multisampled {
         Some(surface_0_samples) => device.create_bind_group(
             "nvf_surface_reflections_group_msaa",
             &cache.get_bind_group_layout(&pipelines.multi),
             &BindGroupEntries::sequential((
-                view_binding,
+                view_binding.clone(),
                 depth_view,
                 surface_0,
                 surface_1,
@@ -1266,7 +1458,7 @@ fn surface_reflections(
             "nvf_surface_reflections_group",
             &cache.get_bind_group_layout(&pipelines.single),
             &BindGroupEntries::sequential((
-                view_binding,
+                view_binding.clone(),
                 depth_view,
                 surface_0,
                 surface_1,
@@ -1278,18 +1470,89 @@ fn surface_reflections(
             )),
         ),
     };
-    {
-        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-            label: Some("nvf_surface_reflections"),
-            color_attachments: &[Some(target.get_color_attachment())],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &group, &[offset.offset]);
-        pass.draw(0..3, 0..1);
+    match filter {
+        // Without temporal anti-aliasing: each traced pixel's change before its weight into the
+        // filter's texture (cleared: a pixel left out reads 0), then the filter into the picture.
+        Some((filter, changes)) => {
+            {
+                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                    label: Some("nvf_surface_reflections_trace"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &changes.default_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(first);
+                pass.set_bind_group(0, &group, &[offset.offset]);
+                pass.draw(0..3, 0..1);
+            }
+            let filter_group = match multisampled {
+                Some(surface_0_samples) => device.create_bind_group(
+                    "nvf_surface_reflections_filter_group_msaa",
+                    &cache.get_bind_group_layout(&pipelines.multi_filter),
+                    &BindGroupEntries::sequential((
+                        view_binding,
+                        depth_view,
+                        surface_0,
+                        surface_1,
+                        &reflect.copy.default_view,
+                        &specular.texture_view,
+                        &diffuse.sampler,
+                        reflect.uniform.as_entire_binding(),
+                        &pipelines.linear,
+                        &surface_0_samples.default_view,
+                        &changes.default_view,
+                    )),
+                ),
+                None => device.create_bind_group(
+                    "nvf_surface_reflections_filter_group",
+                    &cache.get_bind_group_layout(&pipelines.single_filter),
+                    &BindGroupEntries::sequential((
+                        view_binding,
+                        depth_view,
+                        surface_0,
+                        surface_1,
+                        &reflect.copy.default_view,
+                        &specular.texture_view,
+                        &diffuse.sampler,
+                        reflect.uniform.as_entire_binding(),
+                        &pipelines.linear,
+                        &changes.default_view,
+                    )),
+                ),
+            };
+            let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                label: Some("nvf_surface_reflections_filter"),
+                color_attachments: &[Some(target.get_color_attachment())],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(filter);
+            pass.set_bind_group(0, &filter_group, &[offset.offset]);
+            pass.draw(0..3, 0..1);
+        }
+        // With it: the change straight into the picture.
+        None => {
+            let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+                label: Some("nvf_surface_reflections"),
+                color_attachments: &[Some(target.get_color_attachment())],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(first);
+            pass.set_bind_group(0, &group, &[offset.offset]);
+            pass.draw(0..3, 0..1);
+        }
     }
     // The self-test: the picture after, against level 0 of the copy before.
     if let (Some(after), Some(check), Some(gpu)) = (
@@ -1522,7 +1785,7 @@ mod tests {
         assert!(!on_own_plane(on(20.0, 5.0).unwrap() + 3.0 * want, o, want), "3 units off it, 20 away: another surface");
         let shader = include_str!("../surface_reflections.wesl").replace("\r\n", "\n");
         assert!(shader.contains("    var seen_front = true;\n"), "the origin in front, as FRONT_AT_ORIGIN");
-        assert!(shader.contains("    if d_view.z < FACING_END && above > 0.0 {\n        hit = march(o, d_view, n_geometric);\n        hit.trust *= smoothstep(0.0, ABOVE_FADE, above);\n"));
+        assert!(shader.contains("    if d_view.z < FACING_END && above > 0.0 {\n        hit = march(o, d_view, n_geometric, j);\n        hit.trust *= smoothstep(0.0, ABOVE_FADE, above);\n"));
         assert!(shader.contains("return abs(dot(q - o, n)) <= PLANE_UNITS + PLANE_SHARE * (-o.z) + PLANE_SLOPE * distance(q, o);"));
         assert!(shader.contains("let dx = select(-left.xyz, right.xyz, right.w <= left.w);"));
     }
@@ -1544,6 +1807,73 @@ mod tests {
         let shader = include_str!("../surface_reflections.wesl");
         assert!(shader.contains("let fine = (hi - lo) * THICKNESS_STEP + THICKNESS_UNITS;"));
         assert!(shader.contains("let gap = select(1.0, max(-ph.z - near / sh, 0.0) / fine, is_world_depth(sh));"));
+    }
+
+    /// The stratified march: stratum 0 (a view with temporal anti-aliasing) is the march as it was,
+    /// a stratum in 0..1 puts each sample within its step, never past the march's reach; the
+    /// strata are fixed and every 3 x 3 window holds each once.
+    #[test]
+    fn the_march_is_stratified_over_3_by_3_pixels() {
+        let plain = march_positions(0.0);
+        let mut t = 0.0;
+        let mut stride = FIRST;
+        for (i, &p) in plain.iter().enumerate() {
+            t += stride;
+            assert!((p - t).abs() <= 1e-3 * t, "{i}: {p} against {t}");
+            stride *= GROWTH;
+        }
+        assert!((plain[STEPS as usize - 1] - march_reach()).abs() < 0.1);
+        for j in [0.05f32, 0.5, 0.95] {
+            let shifted = march_positions(j);
+            for i in 0..STEPS as usize {
+                let before = if i == 0 { 0.0 } else { plain[i - 1] };
+                assert!(shifted[i] > before && shifted[i] < plain[i], "j {j}, step {i}: {} not within ({before}, {}]", shifted[i], plain[i]);
+            }
+        }
+        for (x0, y0) in [(0u32, 0u32), (1, 0), (5, 7), (1000, 333)] {
+            let mut seen: Vec<f32> = (0..3).flat_map(|dy| (0..3).map(move |dx| stratum(x0 + dx, y0 + dy))).collect();
+            seen.sort_by(f32::total_cmp);
+            seen.dedup();
+            assert_eq!(seen.len(), 9, "every stratum once in the window at ({x0}, {y0})");
+            assert!(seen.iter().all(|&j| j > 0.0 && j < 1.0));
+        }
+        assert_eq!(stratum(4, 7), stratum(1, 1), "a fixed tile");
+        let shader = include_str!("../surface_reflections.wesl").replace("\r\n", "\n");
+        assert!(shader.contains("var order = array<u32, 9>(0u, 7u, 3u, 6u, 5u, 2u, 4u, 1u, 8u);"));
+        assert!(shader.contains("    var t = select(FIRST * (GROWTH * shrink - 1.0) / (GROWTH - 1.0), FIRST, j == 0.0);\n"));
+        assert!(shader.contains("    let found = trace(position.xy, 0.0);\n"), "a view with temporal anti-aliasing: not stratified");
+        assert!(shader.contains("let found = trace(position.xy, select(0.0, stratum(vec2<i32>(position.xy)), ssr.flags.z != 0u));"));
+    }
+
+    /// The filter on a view without temporal anti-aliasing: a flat surface's neighbours weigh by the
+    /// binomial kernel, one across a depth edge or a crease does not, so a dotted hit and miss
+    /// average out without bleeding over an edge; and under the self-test (every delta 0) the
+    /// result is exactly 0.
+    #[test]
+    fn the_filter_averages_on_the_surface_only() {
+        assert_eq!(filter_weight(300.0, 300.0, 1.0), 1.0);
+        assert_eq!(filter_weight(300.0, 300.0 * (1.0 + FILTER_DEPTH), 1.0), 0.0, "across a depth edge");
+        assert_eq!(filter_weight(300.0, 300.0, SAME_SURFACE_COS), 0.0, "across a crease");
+        assert!(filter_weight(300.0, 301.0, 0.99) > 0.8, "a neighbour on a gently sloped, normal-mapped surface");
+        let hit = Vec3::splat(0.4);
+        // A checker of hits and misses on one surface: the mean, by the kernel.
+        let mut checker = Vec::new();
+        for dy in -1..=1 {
+            for dx in -1i32..=1 {
+                checker.push((dx, dy, if (dx + dy) % 2 == 0 { hit } else { Vec3::ZERO }, 300.0, 1.0));
+            }
+        }
+        let mean = filtered(300.0, hit, &checker);
+        assert!((mean - hit * (8.0 / 16.0)).abs().max_element() < 1e-6, "{mean}");
+        // The same with the right column across a depth edge: it is left out.
+        let edged: Vec<_> = checker.iter().map(|&(dx, dy, delta, z, cos)| (dx, dy, delta, if dx == 1 { 400.0 } else { z }, cos)).collect();
+        let kept = filtered(300.0, hit, &edged);
+        assert!((kept - hit * (6.0 / 12.0)).abs().max_element() < 1e-6, "{kept}");
+        let zeros: Vec<_> = checker.iter().map(|&(dx, dy, _, z, cos)| (dx, dy, Vec3::ZERO, z, cos)).collect();
+        assert_eq!(filtered(300.0, Vec3::ZERO, &zeros), Vec3::ZERO, "the self-test's zero stays zero");
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos);"));
+        assert!(shader.contains("let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq));"));
     }
 
     /// The march reaches about 6,550 units (water's about 9,000), its first step a hand's width.
@@ -1696,6 +2026,7 @@ mod tests {
             format!("const PLANE_UNITS: f32 = {PLANE_UNITS:?};"),
             format!("const PLANE_SHARE: f32 = {PLANE_SHARE:?};"),
             format!("const PLANE_SLOPE: f32 = {PLANE_SLOPE:?};"),
+            format!("const FILTER_DEPTH: f32 = {FILTER_DEPTH:?};"),
         ] {
             assert!(shader.contains(&line), "{line}");
         }
@@ -1729,7 +2060,7 @@ mod tests {
     #[test]
     fn the_uniform() {
         let rotation = Quat::from_rotation_y(0.5);
-        let bytes = uniform_bytes((0.45, 0.6), true, 2.0, rotation, 5);
+        let bytes = uniform_bytes((0.45, 0.6), true, 2.0, rotation, 5, false);
         assert_eq!(bytes.len(), 48);
         let f = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         let u = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
@@ -1737,6 +2068,9 @@ mod tests {
         let inverse = rotation.inverse();
         assert_eq!((f(4), f(5), f(6), f(7)), (inverse.x, inverse.y, inverse.z, inverse.w));
         assert_eq!((u(8), u(9)), (1, 5));
+        assert_eq!(u(10), 0, "a view with temporal anti-aliasing: not stratified");
+        let stratified = uniform_bytes((0.45, 0.6), false, 2.0, rotation, 5, true);
+        assert_eq!(u32::from_le_bytes(stratified[40..44].try_into().unwrap()), 1, "without: stratified");
     }
 
     /// A zero output keeps the destination's bits: one times the destination plus one times zero
@@ -1758,8 +2092,17 @@ mod tests {
         assert_eq!(copy_bytes(1920, 1080, false), 22_116_960); // 22.1 MB: 16.6 MB and its levels
         assert_eq!(copy_bytes(1280, 720, false), 9_830_000);
         assert_eq!(copy_bytes(1280, 720, true), 9_830_000 + 8 * 1280 * 720);
-        assert_eq!(total_bytes(1920, 1080, 1), 8 * 1920 * 1080 + 22_116_960); // 38.7 MB
-        assert_eq!(total_bytes(1920, 1080, 4), 8 * 5 * 1920 * 1080 + 22_116_960); // 105.1 MB
+        assert_eq!(total_bytes(1920, 1080, 1, false), 8 * 1920 * 1080 + 22_116_960); // 38.7 MB
+        assert_eq!(total_bytes(1920, 1080, 4, false), 8 * 5 * 1920 * 1080 + 22_116_960); // 105.1 MB
+        // Without temporal anti-aliasing, the filter's texture: 8 bytes a pixel more.
+        assert_eq!(total_bytes(1920, 1080, 1, true), 8 * 2 * 1920 * 1080 + 22_116_960); // 55.3 MB
+        assert_eq!(total_bytes(1920, 1080, 4, true), 8 * 6 * 1920 * 1080 + 22_116_960); // 121.6 MB
+        assert_eq!(
+            filter_line(true, UVec2::new(1920, 1080)),
+            "screen-space reflections: filtered (no temporal anti-aliasing on this view: the march's start stratified over 3 x 3 pixels, the change smoothed by an edge-aware 3 x 3 filter; its texture 16.6 MB at 1920x1080)"
+        );
+        assert_eq!(filter_line(false, UVec2::new(1920, 1080)), "screen-space reflections: not filtered (the view's temporal anti-aliasing or upscaler smooths it)");
+        assert!(temporal_of(true, false, false, false) && temporal_of(false, false, true, false) && !temporal_of(false, false, false, false));
         let line = active_line(4, UVec2::new(1920, 1080), false);
         assert_eq!(line, "screen-space reflections: active (MSAA 4x, the samples resolved into the copy; the buffer 82.9 MB and the colour pyramid (8 levels) 22.1 MB at 1920x1080)");
         let line = active_line(1, UVec2::new(1280, 720), true);
@@ -1768,18 +2111,20 @@ mod tests {
 
     #[test]
     fn the_row_greys_while_off_where_refused_and_says_its_memory() {
-        let refused = RowFacts { size: Some(UVec2::new(1920, 1080)), samples: 8, supported: Some(false) };
+        let refused = RowFacts { size: Some(UVec2::new(1920, 1080)), samples: 8, supported: Some(false), temporal: false };
         assert_eq!(refused_status(refused, false), Some(REFUSED), "off and refused: greyed");
         assert_eq!(refused_status(refused, true), None, "on: live, so it can be turned off");
         assert_eq!(note_of(refused, true).as_deref(), Some("Not with this anti-aliasing on this GPU, so this does nothing. It can be turned off, not on again."));
-        let fine = RowFacts { size: Some(UVec2::new(1920, 1080)), samples: 4, supported: Some(true) };
+        let fine = RowFacts { size: Some(UVec2::new(1920, 1080)), samples: 4, supported: Some(true), temporal: false };
         assert_eq!(refused_status(fine, false), None);
         let note = note_of(fine, false).unwrap();
-        assert_eq!(note, "On: pack materials also reflect what is on the screen. Uses about 105.1 MB at 1920x1080 with 4x multisampling. Takes effect at the next start. Not in the original.");
+        assert_eq!(note, "On: pack materials also reflect what is on the screen. Uses about 121.6 MB at 1920x1080 with 4x multisampling. Takes effect at the next start. Not in the original.");
         assert!(nvf_play::settings::note_over_budget(&note).is_none());
         assert!(nvf_play::settings::note_says_next_start(&note));
-        let single = note_of(RowFacts { size: Some(UVec2::new(3840, 2160)), samples: 1, supported: Some(true) }, true).unwrap();
+        let single = note_of(RowFacts { size: Some(UVec2::new(3840, 2160)), samples: 1, supported: Some(true), temporal: true }, true).unwrap();
         assert!(single.contains("Uses about 154.8 MB at 3840x2160. Takes effect"), "{single}");
+        let unfiltered = note_of(RowFacts { size: Some(UVec2::new(1920, 1080)), samples: 1, supported: Some(true), temporal: false }, true).unwrap();
+        assert!(unfiltered.contains("Uses about 55.3 MB at 1920x1080. Takes effect"), "without temporal anti-aliasing, the filter's texture: {unfiltered}");
         assert_eq!(note_of(RowFacts::default(), false), None, "before the view's size: its own note");
         assert_eq!(refused_status(RowFacts::default(), false), None, "before the adapter's answer: live");
     }
