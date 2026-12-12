@@ -8,7 +8,8 @@
 //!   the current reach (slice S3). Read back every [`STATS_EVERY`] seconds (Bevy's
 //!   `ReadbackOnce`) and said in one line ([`Stats::line`]): `surface buffer stats: ...`.
 //! - **The picture**, unless the aid asks for the count alone (`stats`): one channel over the
-//!   whole screen after the post-processing, before the interface (surface_buffer_view.wesl):
+//!   whole screen after the post-processing and the save thumbnail's capture, before the HDR
+//!   output's expansion and the interface (surface_buffer_view.wesl):
 //!   `normal` (the decoded world-space normal, 0.5 + 0.5 n), `roughness` (grey), `mark` (blue
 //!   for the view's cube, orange for the probes, white for the mark kept for later) or `weight`
 //!   (the stored square root of W, per channel); a pixel without data is dark purple.
@@ -184,8 +185,17 @@ pub(super) fn build_render(render_app: &mut bevy::app::SubApp, channel: Channel)
                 .after(super::resolve::first_sample_resolve)
                 .before(bevy::pbr::main_transmissive_pass_3d),
         );
+    // The picture after the save thumbnail's capture (a save made with the view on keeps the
+    // game's picture) and before the HDR output's expansion (hdr.rs `hdr_expand`, which comes
+    // before frame generation's HUD-less copy): the view is expanded with the frame it covers.
     if channel != Channel::Stats {
-        render_app.add_systems(Core3d, draw.after(Core3dSystems::PostProcess).before(bevy::ui_render::ui_pass));
+        render_app.add_systems(
+            Core3d,
+            draw.after(Core3dSystems::PostProcess)
+                .after(nvf_play::save::SaveShotSystems)
+                .before(crate::hdr::hdr_expand)
+                .before(bevy::ui_render::ui_pass),
+        );
     }
 }
 
