@@ -5,7 +5,7 @@
 //! validates `.glb`/`.gltf` assets (including PBR textures and full mip chains),
 //! pre-extracts Zero-ESP shell trimesh colliders before player travel commits,
 //! validates/decodes audio/lip assets, and uploads GPU resources on the main
-//! thread strictly within `CodeModAssetBudget::max_upload_bytes_per_frame`.
+//! thread. One indivisible upload may exceed an otherwise empty frame’s pacing target.
 
 use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 use bevy::prelude::*;
@@ -537,7 +537,7 @@ fn drive_asset_prep_pool(
             }
         }
 
-        // 2. Time-sliced GPU uploads strictly capped by `max_upload_bytes_per_frame`.
+        // Pace batches, not individual assets. Admission enforces the hard residency limits.
         let mut uploaded_this_frame: usize = 0;
         loop {
             let next_job = {
@@ -567,10 +567,6 @@ fn drive_asset_prep_pool(
                     legacy_profile,
                     est_bytes,
                 }) => {
-                    if est_bytes > limits.max_upload_bytes_per_frame {
-                        bridge.mark_failed(done.ticket, FailureReason::Budget);
-                        continue;
-                    }
                     if let (
                         Some(ref mut cache),
                         Some(ref mut meshes),
@@ -598,7 +594,7 @@ fn drive_asset_prep_pool(
                             bridge.mark_failed(done.ticket, FailureReason::Budget);
                             continue;
                         }
-                        uploaded_this_frame += est_bytes;
+                        uploaded_this_frame = uploaded_this_frame.saturating_add(est_bytes);
                     } else {
                         bridge.mark_failed(done.ticket, FailureReason::Internal);
                         continue;
@@ -659,6 +655,59 @@ fn drive_asset_prep_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_preload_uses_an_empty_frame_and_defers_the_next_upload() {
+        use nvf_play::codemod_p3_1_assets::{AssetRequest, AssetState};
+        use nvf_play::codemods::host_api::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+
+        let owner = OwnerScope::new(SessionEpoch(1), "scene", InstanceGeneration(1), TierKind::Gameplay);
+        let bridge = Phase3_1AssetsBridge::new();
+        let pool = CodemodAssetPrepPool::default();
+        let slice = CodeModAssetBudget::standard().max_upload_bytes_per_frame;
+        // Inject worker estimates at the handoff rather than allocating large test textures.
+        let queue = |path: &str, est_bytes: usize| {
+            let ticket = bridge.preload(&owner, AssetRequest {
+                kind: AssetKind::StaticGltf, path: path.into(),
+            }).unwrap();
+            assert_eq!(bridge.take_queued_jobs(1)[0].ticket, ticket);
+            assert!(bridge.mark_uploading(ticket, est_bytes as u64));
+            pool.inner.0.lock().unwrap().completed.push_back(CompletedAssetJob {
+                ticket, mod_id: owner.mod_id.to_string(), path: path.into(),
+                result: Ok(CompletedPayload::Gltf {
+                    parsed: ParsedGltfAsset {
+                        roots: Vec::new(), images: BTreeMap::new(), skins: Vec::new(), animations: Vec::new(),
+                        total_vertices: 0, total_indices: 0, total_primitives: 0,
+                    },
+                    legacy_profile: false, est_bytes,
+                }),
+            });
+            ticket
+        };
+        let small = queue("assets/first.glb", 1);
+        let large = queue("assets/large.glb", slice + 1);
+        let last = queue("assets/last.glb", 1);
+        let mut app = App::new();
+        app.insert_resource(pool)
+            .insert_resource(bridge.clone())
+            .init_resource::<CodemodAssetCache>()
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<Assets<CodemodPbrMaterial>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<SkinnedMeshInverseBindposes>>()
+            .add_systems(Update, drive_asset_prep_pool);
+        let status = |id| bridge.get_status(&owner, id).unwrap();
+        app.update();
+        assert_eq!(status(small), AssetState::Ready);
+        assert_eq!(status(large), AssetState::Uploading);
+        app.update();
+        assert_eq!(status(large), AssetState::Ready);
+        assert_eq!(status(last), AssetState::Uploading);
+        assert_eq!(app.world().resource::<CodemodAssetCache>().total_resident_bytes, slice + 2);
+        app.update();
+        assert_eq!(status(last), AssetState::Ready);
+    }
 
     #[test]
     fn failed_shell_is_retried_only_after_limits_change() {
