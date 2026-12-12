@@ -19,7 +19,9 @@
 //     picture += trust x W x (hit - cube_term)
 //
 // with W the buffer's weight squared back (the split-sum weight, the specular occlusion, the holes'
-// edge and this pixel's fog share, the fog's slope at its colour) and cube_term = the cube's
+// edge and this pixel's fog share: the post-lighting step's secant from black to white, exact
+// indoors and with the fog off, an approximation outdoors, nvf_assets surface_buffer.wesl
+// `nvf_surface_fog_share`) and cube_term = the cube's
 // radiance x Bevy's intensity for the view x the view's exposure, as the forward shading wrote it
 // (the hit is a picture value, after the exposure, so the exposure goes with the cube's term). A
 // miss, or a pixel the pass leaves out, adds nothing (discarded). Under the self-test

@@ -84,15 +84,14 @@ const WRITER: &str = "@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERS
 /// the first-person struct's members taken out, its return as it was.
 fn nif_without_the_buffer(source: &str) -> String {
     let mut out = source.to_string();
-    cut(&mut out, &format!("// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).\n{WRITER} import nvf_assets::surface_buffer::{{nvf_surface_0, nvf_surface_1, nvf_surface_fog_lo, nvf_surface_fog_hi, nvf_surface_fog_slope, MARK_VIEW_CUBE, MARK_PROBES}};\n"));
+    cut(&mut out, &format!("// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).\n{WRITER} import nvf_assets::surface_buffer::{{nvf_surface_0, nvf_surface_1, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES}};\n"));
     cut_span(&mut out, "\n// [design, #6151] The thin surface buffer's weight W", "    return MARK_VIEW_CUBE;\n}\n");
     cut_span(&mut out, "    // The thin surface buffer's targets (#6151, bevy_pbr forward_io.wesl's members), written 0:\n", "    @location(2) nvf_surface_1: vec4<f32>,\n");
     cut(&mut out, "    @if(!NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));\n    @if(NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z), vec4(0.0), vec4(0.0));\n");
     out = out.replacen("    let out = nif_fragment(in, is_front);\n", "    let out = nif_fragment(in, is_front);\n    return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));\n", 1);
     cut_span(&mut out, "        // [design, #6151] The thin surface buffer (nvf_assets surface_buffer.wesl), where the\n", "            out.nvf_surface_1 = vec4(nvf_surface_cube_weight(");
     cut(&mut out, "pbr_input.material.base_color.rgb, pbr_input.material.metallic, pbr_input.material.reflectance, pbr_input.material.perceptual_roughness, pbr_input.N, pbr_input.V, pbr_input.specular_occlusion), 0.0);\n        }\n");
-    cut_span(&mut out, "    // [design, #6151] The colour the post-lighting step below takes", "let nvf_fog_c = out.color.rgb;\n");
-    cut_span(&mut out, "    // [design, #6151] The surface buffer's weight: W times what the lit colour kept on its way\n", "        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_surface_fog_slope(nvf_fog_lo, nvf_fog_hi, nvf_fog_c));\n    }\n");
+    cut_span(&mut out, "    // [design: approximate, #6151] The surface buffer's weight: W times what the lit colour kept\n", "        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_surface_fog_share(nvf_fog_white, nvf_fog_black));\n    }\n");
     assert!(!out.contains(DEF) && !out.contains("nvf_surface") && !out.contains("6151"), "every line of the buffer found");
     out
 }
@@ -207,16 +206,17 @@ fn writes(compiled: &Compiled) -> bool {
     has_function(compiled, "nvf_surface_cube_weight")
 }
 
-/// The fog's share of the writer: the post-lighting step's slope at the fragment's own colour
-/// (nvf_assets surface_buffer.wesl), its two points and the slope all in the composed module.
-fn takes_the_fog_slope(compiled: &Compiled) -> bool {
-    ["nvf_surface_fog_lo", "nvf_surface_fog_hi", "nvf_surface_fog_slope"].iter().all(|f| has_function(compiled, f))
+/// Whether the writer's fog share (nvf_assets surface_buffer.wesl `nvf_surface_fog_share`, the
+/// post-lighting step's secant from black to white) is composed in. Only that it is there: its
+/// numbers are held by the CPU mirror's test (nvforever surface_buffer/reflect.rs `fog_share`).
+fn takes_the_fog_share(compiled: &Compiled) -> bool {
+    has_function(compiled, "nvf_surface_fog_share")
 }
 
 /// The NIF writer is there only where the gate lets the fragment read the view's cube, in the
 /// display-value and the Physical light loops; never for skin or a first-person shape. Where it
-/// is, its fog share is the post-lighting step's slope at the fragment's own colour, with the
-/// fog and without. Every variant validates. The probe array (MULTIPLE_LIGHT_PROBES_IN_ARRAY, the
+/// is, its fog share (two runs of the post-lighting step) composes and validates with the
+/// distance fog and without. Every variant validates. The probe array (MULTIPLE_LIGHT_PROBES_IN_ARRAY, the
 /// mark's second value) is left out: its `binding_array` of cubes is beyond the support's
 /// validator.
 #[test]
@@ -243,7 +243,7 @@ fn the_nif_writer_is_where_the_cube_is_read() {
         for (defs, expected) in variants {
             let compiled = compiler.compile(NIF, &defs);
             assert_eq!(writes(&compiled), expected, "physical={physical} {defs:?}");
-            assert_eq!(takes_the_fog_slope(&compiled), expected, "physical={physical} {defs:?}: the fog's share");
+            assert_eq!(takes_the_fog_share(&compiled), expected, "physical={physical} {defs:?}: the fog's share");
         }
     }
     // Skin: its sky reflection is the subsurface hook's own (nvforever sss/hook.rs), not the

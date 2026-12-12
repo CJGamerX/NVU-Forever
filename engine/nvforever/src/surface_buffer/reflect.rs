@@ -316,6 +316,15 @@ pub(crate) fn cone_trust(level: f32, top: f32) -> f32 {
     1.0 - smoothstep(top, top + CONE_FADE, level)
 }
 
+/// The fog's share of W the writer stores (nvf_assets surface_buffer.wesl
+/// `nvf_surface_fog_share`): the post-lighting step `step` on white less on black, per channel,
+/// held to [0, 1], its secant from black to white [design: approximate outdoors, §3.28]. The CPU
+/// mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn fog_share(step: impl Fn(Vec3) -> Vec3) -> Vec3 {
+    (step(Vec3::ONE) - step(Vec3::ZERO)).clamp(Vec3::ZERO, Vec3::ONE)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The developer aids.
 
@@ -1061,6 +1070,28 @@ fn surface_reflections(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fog's share (the writer's secant, made-up steps): 1 with no fog, 1 - f for a linear
+    /// mix of amount f (indoors: exact), within [0, 1] for a mix in display values (outdoors: an
+    /// approximation), and held to [0, 1] for a step steeper than 1 or falling. A developer view
+    /// that draws a value independent of the colour gives 0.
+    #[test]
+    fn the_fog_share_is_the_secant_held_to_0_1() {
+        assert_eq!(fog_share(|c| c), Vec3::ONE);
+        let fog = Vec3::new(0.6, 0.5, 0.4);
+        for f in [0.0f32, 0.25, 0.5, 0.9] {
+            let share = fog_share(|c| c * (1.0 - f) + fog * f);
+            assert!((share - Vec3::splat(1.0 - f)).abs().max_element() < 1e-6, "f={f}: {share}");
+        }
+        let display = |c: Vec3, f: f32| (c.powf(1.0 / 2.2) * (1.0 - f) + fog.powf(1.0 / 2.2) * f).powf(2.2);
+        for f in [0.1f32, 0.5, 0.9] {
+            let share = fog_share(|c| display(c, f));
+            assert!(share.cmpge(Vec3::ZERO).all() && share.cmple(Vec3::ONE).all(), "f={f}: {share}");
+        }
+        assert_eq!(fog_share(|c| c * 2.0), Vec3::ONE, "steeper than 1");
+        assert_eq!(fog_share(|c| Vec3::ONE - c), Vec3::ZERO, "falling");
+        assert_eq!(fog_share(|_| Vec3::new(0.3, 0.7, 0.1)), Vec3::ZERO, "a developer view");
+    }
 
     #[test]
     fn the_rows_read_as_their_kinds() {
