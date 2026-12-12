@@ -2480,6 +2480,13 @@ impl Plugin for PlayerBodyPlugin {
             .add_systems(Update, toggle_iron_sights)
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
+            .add_systems(
+                PostUpdate,
+                sync_codemod_body_visibility_mask
+                    .after(sync_dialogue_rig_visibility)
+                    .after(sync_hidden_biped_slots)
+                    .before(VisibilitySystems::VisibilityPropagate),
+            )
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
             .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
@@ -5076,6 +5083,90 @@ fn sync_dialogue_rig_visibility(body: Res<PlayerBody>, script: Option<Res<Script
     if visible.set_if_neq(if talking { Visibility::Hidden } else { Visibility::Inherited }) {
         debug!("player body: dialogue {} first-person rig (weapon {:?})", if talking { "hides" } else { "releases" }, body.motion.hands.phase);
     }
+}
+
+#[derive(Default)]
+struct CodemodBodyMaskBackup {
+    third_root: Option<(Entity, Visibility)>,
+    first_root: Option<(Entity, Visibility)>,
+}
+
+fn apply_root_hide_mask(
+    target: Option<Entity>,
+    hide: bool,
+    fallback_restore: Option<Visibility>,
+    saved: &mut Option<(Entity, Visibility)>,
+    visibility: &mut Query<&mut Visibility>,
+) {
+    if let Some((old_e, old_vis)) = *saved {
+        if !hide || target != Some(old_e) {
+            if let Ok(mut v) = visibility.get_mut(old_e) {
+                if *v == Visibility::Hidden {
+                    let want = if target == Some(old_e) {
+                        fallback_restore.unwrap_or(old_vis)
+                    } else {
+                        old_vis
+                    };
+                    *v = want;
+                }
+            }
+            *saved = None;
+        }
+    }
+    if hide {
+        if let Some(ent) = target {
+            if let Ok(mut v) = visibility.get_mut(ent) {
+                if *v != Visibility::Hidden {
+                    *saved = Some((ent, *v));
+                    *v = Visibility::Hidden;
+                } else if saved.is_none() {
+                    *saved = Some((ent, Visibility::Hidden));
+                }
+            }
+        }
+    }
+}
+
+/// Apply opt-in Code Mod camera-layer player visibility mask (`BodyVisibility`, A2 v0.3.1)
+/// right before `VisibilityPropagate`, auto-restoring the prior visibility when cleared.
+fn sync_codemod_body_visibility_mask(
+    body: Res<PlayerBody>,
+    cam_layers: Option<Res<nvf_play::codemod_p2b::CameraLayerState>>,
+    mut visibility: Query<&mut Visibility>,
+    mut backup: Local<CodemodBodyMaskBackup>,
+) {
+    let policy = cam_layers
+        .as_deref()
+        .map_or(nvf_play::codemod_p2b::BodyVisibility::Inherit, |c| {
+            c.resolved_body_visibility()
+        });
+    let third_target = body.body.as_ref().map(|b| b.third.root);
+    let first_target = body
+        .body
+        .as_ref()
+        .and_then(|b| b.first.as_ref().map(|f| f.root));
+    let first_vanilla_vis = body
+        .body
+        .as_ref()
+        .and_then(|b| b.first.as_ref())
+        .and_then(|f| f.shown)
+        .map(|s| if s { Visibility::Inherited } else { Visibility::Hidden });
+
+    let hide_third = matches!(
+        policy,
+        nvf_play::codemod_p2b::BodyVisibility::HideThirdPerson
+            | nvf_play::codemod_p2b::BodyVisibility::HideAll
+    );
+    let hide_first = matches!(policy, nvf_play::codemod_p2b::BodyVisibility::HideAll);
+
+    apply_root_hide_mask(third_target, hide_third, None, &mut backup.third_root, &mut visibility);
+    apply_root_hide_mask(
+        first_target,
+        hide_first,
+        first_vanilla_vis,
+        &mut backup.first_root,
+        &mut visibility,
+    );
 }
 
 /// What a conversation's close-up (`nvf_play::dialogue_zoom::DialogueZoom`,
@@ -8100,6 +8191,79 @@ mod tests {
         assert!(should_suppress_first_person(Some(&on_2d), None));
         assert!(!should_suppress_first_person(Some(&on_3d), None));
         assert!(!should_suppress_first_person(Some(&on_2d), Some(&empty)));
+    }
+
+    #[test]
+    fn codemod_body_visibility_mask_hides_and_restores_rigs() {
+        let mut world = World::new();
+        let third_root = world.spawn(Visibility::Inherited).id();
+        let first_root = world.spawn(Visibility::Inherited).id();
+        let skel = Arc::new(PreparedSkeleton::default());
+        let make_rig = |root: Entity, view: View, shown: Option<bool>| Rig {
+            view, root, lens: None, folder: String::new(), skeleton: String::new(),
+            animator: Animator::new(skel.clone(), vec![root], None),
+            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
+            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
+            weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
+            sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
+            since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
+            sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
+        };
+        let pb = PlayerBody {
+            body: Some(Body {
+                worn: Vec::new(), biped_models: Default::default(), look: None, change: fnv_actor::Change::default(),
+                female: false, scale: 1.0,
+                third: make_rig(third_root, View::Third, None),
+                first: Some(make_rig(first_root, View::First, Some(true))),
+                first_addons: Vec::new(),
+            }),
+            ..Default::default()
+        };
+        world.insert_resource(pb);
+        let mut cam = nvf_play::codemod_p2b::CameraLayerState::default();
+        cam.set_layer(
+            "mod_a",
+            "cutscene",
+            nvf_play::codemod_p2b::CameraLayerSpec {
+                priority: 10,
+                weight: 1.0,
+                body_visibility: nvf_play::codemod_p2b::BodyVisibility::HideThirdPerson,
+                ..default()
+            },
+        );
+        world.insert_resource(cam);
+
+        let mut schedule = Schedule::default();
+        schedule.add_systems(sync_codemod_body_visibility_mask);
+        schedule.run(&mut world);
+        assert_eq!(*world.get::<Visibility>(third_root).unwrap(), Visibility::Hidden);
+        assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Inherited);
+
+        // Escalate to HideAll -> both roots hidden.
+        world.resource_mut::<nvf_play::codemod_p2b::CameraLayerState>().set_layer(
+            "mod_a",
+            "cutscene",
+            nvf_play::codemod_p2b::CameraLayerSpec {
+                priority: 10,
+                weight: 1.0,
+                body_visibility: nvf_play::codemod_p2b::BodyVisibility::HideAll,
+                ..default()
+            },
+        );
+        schedule.run(&mut world);
+        assert_eq!(*world.get::<Visibility>(third_root).unwrap(), Visibility::Hidden);
+        assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Hidden);
+
+        // Clear layer -> both restore cleanly.
+        world
+            .resource_mut::<nvf_play::codemod_p2b::CameraLayerState>()
+            .clear_layer("mod_a", "cutscene");
+        schedule.run(&mut world);
+        assert_eq!(*world.get::<Visibility>(third_root).unwrap(), Visibility::Inherited);
+        assert_eq!(*world.get::<Visibility>(first_root).unwrap(), Visibility::Inherited);
     }
 }
 

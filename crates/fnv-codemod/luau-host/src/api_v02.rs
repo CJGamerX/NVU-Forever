@@ -68,14 +68,14 @@ fn wrap_handle(lua: &Lua, h: OwnedHandle) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
 }
 
-fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
+pub(crate) fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([
         Value::Nil,
         Value::Table(error_table(lua, error)?),
     ]))
 }
 
-fn multi_ok_unit() -> Result<MultiValue> {
+pub(crate) fn multi_ok_unit() -> Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::Boolean(true)]))
 }
 
@@ -235,7 +235,7 @@ fn parse_transform(t: &Table) -> Result<Transform> {
     })
 }
 
-fn parse_layer_spec(t: &Table) -> Result<LayerSpec> {
+pub(crate) fn parse_layer_spec(t: &Table) -> Result<LayerSpec> {
     let name = req_str(t, "name")?;
     let priority = opt_i32(t, "priority")?.unwrap_or(0);
     let weight = opt_f32(t, "weight")?.unwrap_or(1.0);
@@ -873,7 +873,7 @@ fn vec3_table(lua: &Lua, v: Vec3) -> Result<Table> {
     Ok(t)
 }
 
-fn parse_camera_patch(t: &Table) -> Result<CameraLayerPatch> {
+pub(crate) fn parse_camera_patch(t: &Table) -> Result<CameraLayerPatch> {
     Ok(CameraLayerPatch {
         local_offset: opt_vec3(t, "local_offset")?,
         world_target: opt_vec3(t, "world_target")?,

@@ -189,3 +189,11 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 - Never redistribute vanilla game archives, plugins, meshes, textures, or audio
   (`.esm`, `.esp`, `.bsa`, `.nif`, `.dds`, `.wav`, `.ogg` extracted from a game
   install).
+
+## API 0.3.1 scene extensions
+
+[design] Select `api = "0.3.1"`. The [WIT contract](../../schemas/codemod/wit-v031/world.wit) and Rust SDK `v031` module expose the same operations. In Luau:
+
+- With `assets.preload`, call `assets.preload` before travel. Poll `assets.get_status`, cancel obsolete requests with `assets.cancel` and drop finished tickets with `assets.release`. Inspect limits with `assets.budget_snapshot()`. Choose Legacy glTF import under Code Mods for base-colour-only models without mipmaps.
+- With `world.build`, use `world_builder.set_cell_environment` and `world_builder.request_travel`. Wait for `travel_status` to report arrival before starting a scene. Use `cancel_travel` or `release_travel` on the same table.
+- With `input.bind`, `camera.set_layer_with_body` can hide the player body or both body and arms. With `events`, subscribe through `events_v031.subscribe_v031` and receive `on_event_v031(kind, data)`.

@@ -447,15 +447,16 @@ fn create_preview_image(images: &mut Assets<Image>, width: u32, height: u32) -> 
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_preview_stage(
+    limits: crate::codemod_gltf::CodeModAssetBudget,
     commands: &mut Commands,
     state: &mut CodemodUiMenusState,
     p2a: Option<&Phase2aBridge>,
-    asset_budget: Option<&crate::codemod_gltf::budget::AssetBudget>,
     mod_id: &str,
     widget_id: &str,
     spec: &UiPreview3dSpec,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
+    mut pbr_materials: Option<&mut Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
     images: &mut Assets<Image>,
 ) -> Option<LivePreview3d> {
     let slot = state.alloc_preview_slot()?;
@@ -465,16 +466,16 @@ fn spawn_preview_stage(
 
     // Load & normalize `.glb`/`.gltf` model onto the isolated preview layer.
     let model_root = if let Some(p2a) = p2a {
-        match crate::codemod_gltf::load_mod_gltf(p2a, asset_budget, mod_id, &spec.asset_path, None) {
+        match crate::codemod_gltf::load_mod_gltf(limits, p2a, mod_id, &spec.asset_path, None) {
             Ok(asset) => {
                 let (min, max) = compute_gltf_bounds(&asset);
                 let (center, scale) = compute_preview_normalization(min, max);
                 let root_tf = Transform::from_translation(stage_origin - center * scale)
                     .with_scale(Vec3::splat(scale));
-                let uploaded: BTreeMap<usize, Handle<Image>> = asset
+                let uploaded: BTreeMap<crate::codemod_gltf_pbr::ImageRoleKey, Handle<Image>> = asset
                     .images
                     .into_iter()
-                    .map(|(idx, img)| (idx, images.add(img)))
+                    .map(|(key, img)| (key, images.add(img)))
                     .collect();
                 let root = commands
                     .spawn((
@@ -484,11 +485,13 @@ fn spawn_preview_stage(
                         layer.clone(),
                     ))
                     .id();
+                #[allow(clippy::too_many_arguments)]
                 fn spawn_on_layer(
                     commands: &mut Commands,
                     meshes: &mut Assets<Mesh>,
                     materials: &mut Assets<StandardMaterial>,
-                    uploaded: &BTreeMap<usize, Handle<Image>>,
+                    mut pbr_materials: Option<&mut Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>,
+                    uploaded: &BTreeMap<crate::codemod_gltf_pbr::ImageRoleKey, Handle<Image>>,
                     parent: Entity,
                     node: crate::codemod_gltf::ParsedGltfNode,
                     layer: &RenderLayers,
@@ -497,26 +500,59 @@ fn spawn_preview_stage(
                         .spawn((node.transform, Visibility::Inherited, layer.clone(), ChildOf(parent)))
                         .id();
                     for mut prim in node.primitives {
-                        if let Some(img_idx) = prim.base_color_image_idx {
-                            prim.material.base_color_texture = uploaded.get(&img_idx).cloned();
-                        }
+                        crate::codemod_gltf::attach_prim_textures(&mut prim, uploaded);
                         let mesh_h = meshes.add(prim.mesh);
-                        let mat_h = materials.add(prim.material);
-                        commands.spawn((
-                            Mesh3d(mesh_h),
-                            MeshMaterial3d(mat_h),
-                            Transform::IDENTITY,
-                            Visibility::Inherited,
-                            layer.clone(),
-                            ChildOf(entity),
-                        ));
+                        if let (Some(ext), Some(pbr_mats)) =
+                            (prim.pbr_ext, pbr_materials.as_deref_mut())
+                        {
+                            let mat_h = pbr_mats.add(crate::codemod_gltf_pbr::CodemodPbrMaterial {
+                                base: prim.material,
+                                extension: ext,
+                            });
+                            commands.spawn((
+                                Mesh3d(mesh_h),
+                                MeshMaterial3d(mat_h),
+                                Transform::IDENTITY,
+                                Visibility::Inherited,
+                                layer.clone(),
+                                ChildOf(entity),
+                            ));
+                        } else {
+                            let mat_h = materials.add(prim.material);
+                            commands.spawn((
+                                Mesh3d(mesh_h),
+                                MeshMaterial3d(mat_h),
+                                Transform::IDENTITY,
+                                Visibility::Inherited,
+                                layer.clone(),
+                                ChildOf(entity),
+                            ));
+                        }
                     }
                     for child in node.children {
-                        spawn_on_layer(commands, meshes, materials, uploaded, entity, child, layer);
+                        spawn_on_layer(
+                            commands,
+                            meshes,
+                            materials,
+                            pbr_materials.as_deref_mut(),
+                            uploaded,
+                            entity,
+                            child,
+                            layer,
+                        );
                     }
                 }
                 for root_node in asset.roots {
-                    spawn_on_layer(commands, meshes, materials, &uploaded, root, root_node, &layer);
+                    spawn_on_layer(
+                        commands,
+                        meshes,
+                        materials,
+                        pbr_materials.as_deref_mut(),
+                        &uploaded,
+                        root,
+                        root_node,
+                        &layer,
+                    );
                 }
                 root
             }
@@ -1495,13 +1531,14 @@ fn push_ui_event(
 /// Apply queued `Phase3fEngineOp`s from `Phase3fBridge` and rebuild dirty panels.
 #[allow(clippy::too_many_arguments)]
 fn apply_phase3f_ops_system(
+    budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut commands: Commands,
     mut state: ResMut<CodemodUiMenusState>,
     bridge: Option<Res<Phase3fBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
-    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut pbr_materials: Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
     mut images: ResMut<Assets<Image>>,
 ) {
     let Some(bridge) = bridge else { return };
@@ -1591,15 +1628,16 @@ fn apply_phase3f_ops_system(
                 let spawned_preview = if needs_new_preview {
                     new_preview_spec.as_ref().and_then(|pspec| {
                         spawn_preview_stage(
+                            budget.as_deref().map(|s| s.effective()).unwrap_or_default(),
                             &mut commands,
                             &mut state,
                             p2a.as_deref(),
-                            asset_budget.as_deref(),
                             &owner.mod_id,
                             &wid,
                             pspec,
                             &mut meshes,
                             &mut materials,
+                            pbr_materials.as_deref_mut(),
                             &mut images,
                         )
                     })

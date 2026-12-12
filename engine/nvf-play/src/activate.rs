@@ -1253,11 +1253,10 @@ pub(crate) fn activate(
                 .as_deref()
                 .map(|p| (p.feet, p.heading.to_degrees()))
                 .unwrap_or(([0.0; 3], 0.0));
-            if let Some((dest_travel, portal_event)) =
+            if let Some(dest_travel) =
                 bridge3b.activate_portal(t.form_id, loc, feet, heading_deg)
             {
                 travel.write(TravelRequest(dest_travel));
-                bridge3b.push_event(portal_event);
             }
             return;
         }

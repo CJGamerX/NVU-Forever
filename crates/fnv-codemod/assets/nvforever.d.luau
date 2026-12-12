@@ -473,8 +473,11 @@ declare input: {
     consume_control: (control_name: string) -> (boolean?, HostError?),
 }
 
+export type BodyVisibility = "inherit" | "hide-third-person" | "hide-all"
+
 declare camera: {
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
+    set_layer_with_body: (spec: LayerSpec, patch: CameraLayerPatch, visibility: BodyVisibility) -> (boolean?, HostError?),
     clear_layer: (name: string) -> (boolean?, HostError?),
 }
 
@@ -752,6 +755,60 @@ type TerrainSculptSpec = {
     splat_color: Rgba?,
 }
 
+export type AssetTicket = typeof(newproxy())
+export type TravelTicket = typeof(newproxy())
+export type AssetKind = "static-gltf" | "skinned-gltf" | "pcm-voice" | "lip"
+export type FailureReason =
+    "invalid-asset"
+    | "unsupported-format"
+    | "budget"
+    | "timeout"
+    | "no-support"
+    | "no-path"
+    | "retired"
+    | "internal"
+
+export type AssetRequest = {
+    path: string,
+    kind: AssetKind,
+}
+
+export type AssetState = {
+    state: "queued" | "preparing" | "uploading" | "ready" | "cancelled" | "failed",
+    reason: FailureReason?,
+}
+
+export type AssetBudgetSnapshot = {
+    cpu_staging_bytes: number,
+    gpu_resident_bytes: number,
+    cpu_staging_cap_bytes: number,
+    gpu_resident_cap_bytes: number,
+    pending_jobs: number,
+    pending_job_cap: number,
+    cache_hits: number,
+    budget_denials: number,
+}
+
+export type EnvironmentKind = "interior" | "exterior" | "sheltered-exterior"
+export type EnvironmentSpec = {
+    kind: EnvironmentKind,
+    climate: number?,
+}
+
+export type TravelArrival = {
+    cell: WorldOwnedHandle,
+    feet: Vec3,
+    heading_deg: number,
+}
+
+export type TravelState = {
+    state: "pending" | "committed" | "cancelled" | "superseded" | "failed",
+    arrival: TravelArrival?,
+    reason: FailureReason?,
+}
+
+export type ExtensionEventKind = "travel-finished" | "asset-finished"
+
 declare world_builder: {
     define_interior_cell: (spec: InteriorCellSpec) -> (WorldOwnedHandle?, HostError?),
     register_door_portal: (spec: DoorPortalSpec) -> (WorldOwnedHandle?, HostError?),
@@ -761,6 +818,25 @@ declare world_builder: {
     clear_navmesh_region: (handle: WorldOwnedHandle) -> (boolean?, HostError?),
     set_terrain_sculpt_layer: (layer: string, spec: TerrainSculptSpec) -> (boolean?, HostError?),
     clear_terrain_sculpt_layer: (layer: string) -> (boolean?, HostError?),
+    -- API 0.3.1 extensions
+    set_cell_environment: (cell: WorldOwnedHandle, spec: EnvironmentSpec) -> (boolean?, HostError?),
+    request_travel: (cell: WorldOwnedHandle, feet: Vec3?, heading_deg: number?) -> (TravelTicket?, HostError?),
+    travel_status: (ticket: TravelTicket) -> (TravelState?, HostError?),
+    cancel_travel: (ticket: TravelTicket) -> (boolean?, HostError?),
+    release_travel: (ticket: TravelTicket) -> (boolean?, HostError?),
+}
+
+declare assets: {
+    preload: (request: AssetRequest) -> (AssetTicket?, HostError?),
+    get_status: (ticket: AssetTicket) -> (AssetState?, HostError?),
+    cancel: (ticket: AssetTicket) -> (boolean?, HostError?),
+    release: (ticket: AssetTicket) -> (boolean?, HostError?),
+    budget_snapshot: () -> (AssetBudgetSnapshot?, HostError?),
+}
+
+declare events_v031: {
+    subscribe_v031: (kind: ExtensionEventKind) -> (),
+    unsubscribe_v031: (kind: ExtensionEventKind) -> (),
 }
 
 --- API 0.3 Render FX: render.rtt cameras and render.material overrides; render.shader requires API 0.3.1 and its own grant. ---

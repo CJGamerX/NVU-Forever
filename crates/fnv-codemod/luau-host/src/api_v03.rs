@@ -435,18 +435,18 @@ fn error_table(lua: &Lua, error: HostError) -> Result<Table> {
     Ok(table)
 }
 
-fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
+pub(crate) fn multi_err(lua: &Lua, error: HostError) -> Result<MultiValue> {
     Ok(MultiValue::from_iter([
         Value::Nil,
         Value::Table(error_table(lua, error)?),
     ]))
 }
 
-fn multi_ok_unit() -> Result<MultiValue> {
+pub(crate) fn multi_ok_unit() -> Result<MultiValue> {
     Ok(MultiValue::from_iter([Value::Boolean(true)]))
 }
 
-fn checked_u32(v: &Value, field: &str) -> Result<u32> {
+pub(crate) fn checked_u32(v: &Value, field: &str) -> Result<u32> {
     match v {
         Value::Integer(n) => u32::try_from(*n)
             .map_err(|_| Error::runtime(format!("{field} must be a non-negative u32 integer"))),
@@ -462,7 +462,7 @@ fn checked_u32(v: &Value, field: &str) -> Result<u32> {
     }
 }
 
-fn checked_f32(v: &Value, field: &str) -> Result<f32> {
+pub(crate) fn checked_f32(v: &Value, field: &str) -> Result<f32> {
     match v {
         Value::Number(n) => {
             if !n.is_finite() || *n < f64::from(f32::MIN) || *n > f64::from(f32::MAX) {
@@ -494,7 +494,7 @@ fn parse_bytes(v: &Value, field: &str) -> Result<Vec<u8>> {
     }
 }
 
-fn parse_vec3(v: &Value, field: &str) -> Result<Vec3> {
+pub(crate) fn parse_vec3(v: &Value, field: &str) -> Result<Vec3> {
     let Value::Table(t) = v else {
         return Err(Error::runtime(format!("expected vec3 table for {field}")));
     };
@@ -515,7 +515,7 @@ fn parse_quat(v: &Value, field: &str) -> Result<Quat> {
     Ok(Quat { x, y, z, w })
 }
 
-fn vec3_table(lua: &Lua, v: Vec3) -> Result<Table> {
+pub(crate) fn vec3_table(lua: &Lua, v: Vec3) -> Result<Table> {
     let t = lua.create_table()?;
     t.set("x", f64::from(v.x))?;
     t.set("y", f64::from(v.y))?;
@@ -554,12 +554,12 @@ fn entity_state_table(lua: &Lua, s: &ReplicatedEntityState) -> Result<Table> {
     Ok(t)
 }
 
-fn wrap_world_handle(lua: &Lua, h: WorldOwnedHandle) -> Result<MultiValue> {
+pub(crate) fn wrap_world_handle(lua: &Lua, h: WorldOwnedHandle) -> Result<MultiValue> {
     let ud: AnyUserData = lua.create_userdata(WorldHandle(h))?;
     Ok(MultiValue::from_iter([Value::UserData(ud)]))
 }
 
-fn extract_world_handle(value: &Value) -> Result<WorldOwnedHandle> {
+pub(crate) fn extract_world_handle(value: &Value) -> Result<WorldOwnedHandle> {
     match value {
         Value::UserData(ud) => ud
             .borrow::<WorldHandle>()

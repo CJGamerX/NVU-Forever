@@ -2000,6 +2000,8 @@ pub fn travel(
     script: Option<Res<nvf_play::script::ScriptState>>,
     (seamless, slots, current, children, layered): TravelSlots,
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+    mut saved_climate_res: Option<ResMut<ZeroEspClimateBackup>>,
+    mut saved_climate_local: Local<Option<fnv_world::sky::Climate>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
     streamer.travels += 1;
@@ -2031,8 +2033,41 @@ pub fn travel(
         effective_cell_lighting(&world, game, id)
             .or_else(|| p3b.as_deref().and_then(|b| crate::codemod_world_builder::zero_esp_cell_lighting(b, id)))
     }));
+    let backup = saved_climate_res
+        .as_deref_mut()
+        .map_or(&mut *saved_climate_local, |r| &mut r.0);
+    sync_zero_esp_cell_climate(&world, &mut sky, p3b.as_deref(), t.interior, backup);
     sky.interior_grade = t.interior.and_then(|id| crate::sky::SkyState::cell_grade(world.lo, world.schema, id));
     lod.set_enabled(&mut commands, t.interior.is_none() && !args.no_lod);
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct ZeroEspClimateBackup(pub(crate) Option<fnv_world::sky::Climate>);
+
+fn sync_zero_esp_cell_climate(
+    world: &WorldData,
+    sky: &mut crate::sky::SkyState,
+    p3b: Option<&nvf_play::codemod_p3b::Phase3bBridge>,
+    interior: Option<u32>,
+    saved_climate: &mut Option<fnv_world::sky::Climate>,
+) {
+    let target_climate_id = interior.and_then(|id| p3b.and_then(|b| b.environment_of(id).climate));
+    if let Some(clim_id) = target_climate_id {
+        if let Some(clim) = fnv_world::sky::climate(world.lo, world.schema, clim_id) {
+            if saved_climate.is_none() {
+                *saved_climate = Some(sky.climate.clone());
+            }
+            if sky.climate != clim {
+                sky.climate = clim;
+                sky.refresh();
+            }
+            return;
+        }
+    }
+    if let Some(orig) = saved_climate.take() {
+        sky.climate = orig;
+        sky.refresh();
+    }
 }
 
 /// The actual cell-lighting reader shared by startup/travel and authored
@@ -2044,7 +2079,7 @@ pub(crate) fn effective_cell_lighting(world: &WorldData, game: Option<&fnv_game:
     }
 }
 
-type CellLightingKey = (Option<u32>, Option<(u64, u64)>);
+type CellLightingKey = (Option<u32>, Option<(u64, u64)>, Option<u64>);
 
 /// Reapply interior cell lighting on travel or a seamless crossing (#5771), runtime
 /// availability/replacement changes, or live session lighting edits (`Game::lighting_token`
@@ -2061,10 +2096,13 @@ pub fn cell_lighting(
     script: Option<Res<nvf_play::script::ScriptState>>,
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
     mut sky: ResMut<crate::sky::SkyState>,
+    mut saved_climate_res: Option<ResMut<ZeroEspClimateBackup>>,
+    mut saved_climate_local: Local<Option<fnv_world::sky::Climate>>,
     mut seen: Local<Option<CellLightingKey>>,
 ) {
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    let key = (streamer.interior, game.map(fnv_game::Game::lighting_token));
+    let p3b_gen = p3b.as_deref().map(|b| b.snapshot_interiors().0);
+    let key = (streamer.interior, game.map(fnv_game::Game::lighting_token), p3b_gen);
     let swapped = swaps.is_some_and(|mut s| s.read().count() > 0);
     let travelled = travels.read().count() > 0 || swapped;
     if *seen == Some(key) && !travelled {
@@ -2078,6 +2116,10 @@ pub fn cell_lighting(
     if sky.interior != light {
         sky.set_interior(light);
     }
+    let backup = saved_climate_res
+        .as_deref_mut()
+        .map_or(&mut *saved_climate_local, |r| &mut r.0);
+    sync_zero_esp_cell_climate(&world, &mut sky, p3b.as_deref(), streamer.interior, backup);
 }
 
 /// Resolve the active exterior worldspace's base image-space FormID (`WRLD INAM`):

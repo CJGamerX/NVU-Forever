@@ -58,6 +58,8 @@ mod codemod_ui_menus;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
+mod codemod_gltf_pbr;
+mod codemod_gltf_prep;
 mod codemod_content;
 mod codemod_hud;
 mod codemod_projectiles;
@@ -2955,6 +2957,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
+            .init_resource::<world::ZeroEspClimateBackup>()
             .add_systems(Update, (worldspace::switch, world::travel, world::cell_image_space, world::cell_lighting).chain().after(nvf_play::PlaySet::Input).before(world::stream).before(sky::weather_region))
             // Seamless doors' render side: the staged place, its swap (#5771).
             .add_plugins(world::SeamlessWorldPlugin)
@@ -2967,6 +2970,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // Animation groups scripts play on objects (object_anims.rs).
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // Owned Code Mods 0.2 Phase 2B animation clip layers, bone-attached props, and weather-tick observer.
+        app.add_plugins(codemod_gltf_pbr::CodemodPbrPlugin);
         app.add_plugins(codemod_anim::CodemodAnimPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
@@ -3399,6 +3403,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         );
         register_codemod_devtools(&mut app, dev_cfg);
     }
+
     if play_settings {
         settings::register(&mut app);
         dlss_download::add(&mut app);
@@ -3696,6 +3701,14 @@ fn install_code_mods(
             }
         }
         app.insert_resource(bridge3b);
+        let bridge3_1_assets = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3_1_assets::Phase3_1AssetsBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3_1_assets_bridge(bridge3_1_assets.clone());
+        app.insert_resource(bridge3_1_assets);
+        app.add_plugins(codemod_gltf_prep::CodemodAssetPrepPlugin);
         app.add_plugins(codemod_world_builder::WorldBuilderPlugin);
         let bridge3c = app
             .world()

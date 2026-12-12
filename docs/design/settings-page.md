@@ -27,7 +27,7 @@ one is broken. Read §1–§4 for how the page works.
    row there is (`KNOWN`), so a new row fails them until it is placed.
 2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
    [design, #7445] When Code Mod packages are discovered, Code Mods appears after Debug.
-   It lists player-wide asset and shader limits before the package rows.
+   It lists player-wide asset limits, Legacy glTF import and shader limits before the package rows.
    Its package-driven rows use `config.toml` and `codemods.ini` (§5 and §8.9 of
    [code-mods.md](code-mods.md)), outside the game-wide settings registry and export.
    Display holds the screen, the frame rate, upscaling, anti-aliasing, frame generation and

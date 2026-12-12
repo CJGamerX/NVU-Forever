@@ -10,7 +10,7 @@
 //!   `BoneOverrides` without disturbing vanilla death `ragdoll.rs`).
 
 use crate::codemod_gltf::{
-    load_mod_gltf, spawn_parsed_gltf_skinned, ParsedGltfAnimChannel, ParsedGltfAnimTrack,
+    load_and_spawn_gltf_skinned, ParsedGltfAnimChannel, ParsedGltfAnimTrack,
     ParsedGltfAnimation, ParsedGltfInterpolation,
 };
 use crate::limbs::ActorRig;
@@ -762,13 +762,16 @@ fn drain_anim_ik_ops(
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
-    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     p2c: Option<Res<Phase2cBridge>>,
     mut runtime: ResMut<AnimIkRuntime>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
     mut inverse_bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
+    (mut pbr_materials, mut asset_cache): (
+        Option<ResMut<Assets<crate::codemod_gltf_pbr::CodemodPbrMaterial>>>,
+        Option<ResMut<crate::codemod_gltf_pbr::CodemodAssetCache>>,
+    ),
     mut transforms: Query<&mut Transform>,
 ) {
     let Some(bridge) = bridge else {
@@ -782,19 +785,23 @@ fn drain_anim_ik_ops(
                     bridge.report_finished_handle(owner, token);
                     continue;
                 };
-                match load_mod_gltf(b2a, asset_budget.as_deref(), &owner.mod_id, &spec.asset_path, None) {
-                    Ok(parsed) => {
-                        let root_tf = game_transform_to_bevy(spec.pos, spec.rot, spec.scale);
-                        let spawned = spawn_parsed_gltf_skinned(
-                            &mut commands,
-                            &mut meshes,
-                            &mut materials,
-                            &mut images,
-                            &mut inverse_bindposes,
-                            parsed,
-                            root_tf,
-                            Visibility::Visible,
-                        );
+                let root_tf = game_transform_to_bevy(spec.pos, spec.rot, spec.scale);
+                match load_and_spawn_gltf_skinned(
+                    &mut commands,
+                    b2a,
+                    &owner.mod_id,
+                    &spec.asset_path,
+                    None,
+                    root_tf,
+                    Visibility::Visible,
+                    asset_cache.as_deref_mut(),
+                    &mut meshes,
+                    &mut materials,
+                    pbr_materials.as_deref_mut(),
+                    &mut images,
+                    &mut inverse_bindposes,
+                ) {
+                    Ok(spawned) => {
                         let mut live = LiveSkinnedRig {
                             owner: owner.clone(),
                             root: spawned.root,

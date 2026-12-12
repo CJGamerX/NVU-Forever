@@ -184,7 +184,7 @@ fn to_wit_precip_kind(kind: phase2a::PrecipitationKind) -> weather_sky::Precipit
     }
 }
 
-fn from_wit_layer_spec(spec: modifier_types::LayerSpec) -> Result<phase2a::LayerMeta, types::Error> {
+pub(super) fn from_wit_layer_spec(spec: modifier_types::LayerSpec) -> Result<phase2a::LayerMeta, types::Error> {
     let name = LayerName::new(&spec.name)
         .map_err(|e| gameplay::error(ErrorCode::InvalidArg, e.to_string()))?;
     if !spec.weight.is_finite() || !(0.0..=1.0).contains(&spec.weight) {
@@ -430,7 +430,7 @@ impl Data {
         Ok(())
     }
 
-    fn load_ordinal(&self) -> u32 {
+    pub(super) fn load_ordinal(&self) -> u32 {
         u32::try_from(self.mod_index).unwrap_or(u32::MAX)
     }
 
@@ -529,7 +529,7 @@ impl Data {
         Ok(token)
     }
 
-    fn upsert_layer_sentinel(
+    pub(super) fn upsert_layer_sentinel(
         &self,
         target: &str,
         meta: &phase2a::LayerMeta,
@@ -1150,7 +1150,7 @@ fn from_wit_axis_kind(kind: input_camera::AxisKind) -> phase2b::AxisKind {
     }
 }
 
-fn from_wit_camera_patch(patch: input_camera::CameraLayerPatch) -> phase2b::CameraLayerPatch {
+pub(super) fn from_wit_camera_patch(patch: input_camera::CameraLayerPatch) -> phase2b::CameraLayerPatch {
     phase2b::CameraLayerPatch {
         local_offset: patch.local_offset.map(from_wit_vec3),
         world_target: patch.world_target.map(from_wit_vec3),
@@ -1164,6 +1164,7 @@ fn from_wit_camera_patch(patch: input_camera::CameraLayerPatch) -> phase2b::Came
         orbit_distance: patch.orbit_distance,
         pitch_min_deg: patch.pitch_min_deg,
         pitch_max_deg: patch.pitch_max_deg,
+        body_visibility: phase2b::BodyVisibility::Inherit,
     }
 }
 

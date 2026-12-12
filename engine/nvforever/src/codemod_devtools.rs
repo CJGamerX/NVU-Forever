@@ -174,6 +174,10 @@ pub struct CodemodDevToolsState {
     cached_portal_count: usize,
     cached_vehicle_count: usize,
     cached_raycast_count: usize,
+    cached_budget: crate::codemod_gltf::CodeModAssetBudget,
+    cached_asset_diag: nvf_play::codemod_p3_1_assets::AssetDiagnosticsSnapshot,
+    cached_cache_entries: usize,
+    cached_cache_evictions: u64,
     repl_runtime: ReplRuntime,
     repl_target_mod: Option<String>,
     repl_input: String,
@@ -197,6 +201,10 @@ impl Default for CodemodDevToolsState {
             cached_portal_count: 0,
             cached_vehicle_count: 0,
             cached_raycast_count: 0,
+            cached_budget: Default::default(),
+            cached_asset_diag: Default::default(),
+            cached_cache_entries: 0,
+            cached_cache_evictions: 0,
             repl_runtime: ReplRuntime::Luau,
             repl_target_mod: None,
             repl_input: String::from("6 * 7"),
@@ -588,6 +596,8 @@ fn refresh_devtools_snapshot_system(
     phase3b: Option<Res<Phase3bBridge>>,
     phase2d: Option<Res<Phase2dBridge>>,
     phase3g: Option<Res<Phase3gBridge>>,
+    phase3_1_assets: Option<Res<nvf_play::codemod_p3_1_assets::Phase3_1AssetsBridge>>,
+    asset_cache: Option<Res<crate::codemod_gltf_pbr::CodemodAssetCache>>,
 ) {
     // Zero snapshot work when DevTools window is closed.
     if !state.open {
@@ -610,6 +620,14 @@ fn refresh_devtools_snapshot_system(
     }
     if let Some(p3g) = phase3g.as_deref() {
         state.cached_raycast_count = p3g.active_raycasts_now().len();
+    }
+    if let Some(a31) = phase3_1_assets.as_deref() {
+        state.cached_asset_diag = a31.diagnostics_snapshot();
+    }
+    if let Some(cache) = asset_cache.as_deref() {
+        state.cached_budget = cache.limits;
+        state.cached_cache_entries = cache.entries.len();
+        state.cached_cache_evictions = cache.evictions;
     }
 }
 
@@ -846,6 +864,36 @@ fn draw_registries_tab(ui: &mut egui::Ui, state: &CodemodDevToolsState) {
                     ag.agent_key, ag.kind, ag.state, ag.pos[0], ag.pos[1], ag.pos[2]
                 ));
             }
+        });
+
+        ui.add_space(6.0);
+        let d = &state.cached_asset_diag;
+        let active_budget = state.cached_budget;
+        egui::CollapsingHeader::new(format!(
+            "Asset Budget & Cache (Preset: {}, {} cached)",
+            active_budget.preset.name(),
+            state.cached_cache_entries
+        ))
+        .default_open(true)
+        .show(ui, |ui| {
+            ui.monospace(format!(
+                "Prep jobs: {} active (Q:{} P:{} U:{}) | Ready retained: {}",
+                d.active_jobs, d.queued_jobs, d.preparing_jobs, d.uploading_jobs, d.ready_tickets
+            ));
+            ui.monospace(format!(
+                "CPU staging: {:.1} / {:.1} MiB | GPU resident: {:.1} / {:.1} MiB",
+                d.cpu_staging_bytes as f64 / (1024.0 * 1024.0),
+                d.cpu_staging_cap_bytes as f64 / (1024.0 * 1024.0),
+                d.gpu_resident_bytes as f64 / (1024.0 * 1024.0),
+                d.gpu_resident_cap_bytes as f64 / (1024.0 * 1024.0),
+            ));
+            ui.monospace(format!(
+                "Cache hits: {} | Evictions: {} | Budget denials: {} | Legacy glTF: {}",
+                d.cache_hits,
+                state.cached_cache_evictions,
+                d.budget_denials,
+                active_budget.legacy_gltf_import
+            ));
         });
     });
 }
