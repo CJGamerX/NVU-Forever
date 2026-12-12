@@ -129,7 +129,8 @@ pub(crate) const FACING_START: f32 = 0.2;
 pub(crate) const FACING_END: f32 = 0.6;
 /// ... the share of the march spent (from here to its end) ...
 pub(crate) const MARCH_FADE_START: f32 = 0.6;
-/// ... and the depth gap at the hit over the thickness there (from here to 1).
+/// ... and the depth gap at the hit over the thickness of the last halving's interval ([`hit_gap`];
+/// from here to 1).
 pub(crate) const GAP_FADE_START: f32 = 0.5;
 /// The blur [design: tuned by eye, not yet against a pack]: the cone's half-angle has the tangent
 /// `CONE_SCALE x roughness` (Bevy's, perceptual squared); its width at the hit in pixels picks
@@ -369,6 +370,19 @@ pub(crate) fn depth_normal(o: Vec3, right: Option<Vec3>, left: Option<Vec3>, dow
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn on_own_plane(q: Vec3, o: Vec3, n: Vec3) -> bool {
     (q - o).dot(n).abs() <= PLANE_UNITS + PLANE_SHARE * -o.z + PLANE_SLOPE * q.distance(o)
+}
+
+/// The depth gap at a hit over the thickness of the march's last halving's interval
+/// (surface_reflections.wesl `march`'s `gap`): `behind` how far the ray is behind the depth at the
+/// refined hit, `lo` and `hi` the interval's ends along the ray. A ray that crossed the surface
+/// within the interval is behind it by about the interval at most; one that was already behind
+/// it before is not. Until S3's fourth fix round the gap was measured against the coarse step's
+/// thickness (1.5 steps + 16 units, about 90 units by the tenth step), so a ray passing 45 units
+/// behind the near face of an edge was fully trusted (isolated dark dots on a shelf under a bench
+/// top). The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn hit_gap(behind: f32, lo: f32, hi: f32) -> f32 {
+    behind.max(0.0) / ((hi - lo) * THICKNESS_STEP + THICKNESS_UNITS)
 }
 
 /// WGSL's `smoothstep`.
@@ -1511,6 +1525,25 @@ mod tests {
         assert!(shader.contains("    if d_view.z < FACING_END && above > 0.0 {\n        hit = march(o, d_view, n_geometric);\n        hit.trust *= smoothstep(0.0, ABOVE_FADE, above);\n"));
         assert!(shader.contains("return abs(dot(q - o, n)) <= PLANE_UNITS + PLANE_SHARE * (-o.z) + PLANE_SLOPE * distance(q, o);"));
         assert!(shader.contains("let dx = select(-left.xyz, right.xyz, right.w <= left.w);"));
+    }
+
+    /// The gap at a hit is measured against the last halving's interval: a ray that crossed the
+    /// surface within it is trusted, one that was already 45 units behind an edge's near face at
+    /// the tenth step is not (it was, against the coarse step's thickness).
+    #[test]
+    fn the_gap_is_measured_against_the_last_halving() {
+        let stride = FIRST * GROWTH.powi(10);
+        let (lo, hi) = (1000.0, 1000.0 + stride / (1u32 << REFINE) as f32);
+        let centre = Vec2::splat(0.5);
+        let crossed = hit_gap(hi - lo, lo, hi);
+        assert_eq!(trust(centre, -1.0, 0.1, crossed), 1.0, "crossed within the interval: {crossed}");
+        let behind_edge = hit_gap(45.0, lo, hi);
+        assert_eq!(trust(centre, -1.0, 0.1, behind_edge), 0.0, "already behind the edge: {behind_edge}");
+        let coarse = 45.0 / (stride * THICKNESS_STEP + THICKNESS_UNITS);
+        assert!(trust(centre, -1.0, 0.1, coarse) > 0.99, "the coarse thickness trusted it: {coarse}");
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("let fine = (hi - lo) * THICKNESS_STEP + THICKNESS_UNITS;"));
+        assert!(shader.contains("let gap = select(1.0, max(-ph.z - near / sh, 0.0) / fine, is_world_depth(sh));"));
     }
 
     /// The march reaches about 6,550 units (water's about 9,000), its first step a hand's width.

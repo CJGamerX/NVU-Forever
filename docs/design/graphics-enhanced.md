@@ -6309,8 +6309,13 @@ encodes and decodes). Every value 0 means "no data".
   (to 0.08 of it), the ray's slope toward the camera (view-space z of its direction 0.2 to 0.6;
   from 0.6 nothing is marched), the share of the march spent (the steps before the hit's over
   all, `march_spent`, from 0.6 to its end; so the last step's hit is trusted a little, not 0) and the depth
-  gap at the hit over the thickness (from 0.5 to 1: a ray that went well behind the depth passed
-  behind something rather than hitting it). A miss adds exactly zero (the pixel is not drawn). The
+  gap at the hit over the thickness of the last halving's interval, 1.5 x its length + 16 units
+  (from 0.5 to 1, `hit_gap`: a ray that crossed the surface within that interval is behind it by
+  about the interval at most; one that was already behind it before passed behind something
+  rather than hitting it). Until S3's fourth fix round the gap was measured against the coarse
+  step's thickness (about 90 units by the tenth step), so a ray from a lower shelf passing 45
+  units behind the near face of the bench top's front edge, whose underside is off the screen,
+  was fully trusted and took the edge's dark colour: isolated black dots on the shelf. A miss adds exactly zero (the pixel is not drawn). The
   same functions on the CPU, `reflect.rs` `trust`, `amount`, `cone_level` and `cone_trust`, with
   their tests; a test holds the shader's numbers to the mirror's.
 - **Fog** [design: approximate]: the hit comes fogged at its own distance from the eye, and W

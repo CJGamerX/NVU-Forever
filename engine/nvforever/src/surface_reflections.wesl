@@ -88,7 +88,8 @@ const THICKNESS_STEP: f32 = 1.5;
 const THICKNESS_UNITS: f32 = 16.0;
 // The trust's fades (surface_buffer/reflect.rs `trust`): the hit's distance from the picture's
 // edge (in UV), the ray's slope toward the camera (view-space z of the unit direction), the
-// share of the march spent and the depth gap at the hit over the thickness.
+// share of the march spent and the depth gap at the hit over the thickness of the last halving's
+// interval.
 const EDGE_FADE: f32 = 0.08;
 const FACING_START: f32 = 0.2;
 const FACING_END: f32 = 0.6;
@@ -296,7 +297,13 @@ fn march(o: vec3<f32>, d: vec3<f32>, n: vec3<f32>) -> Hit {
             let uh = project(ph);
             let ph_pixel = pixel_of(uh);
             let sh = depth_at(ph_pixel);
-            let gap = select(1.0, max(-ph.z - near / sh, 0.0) / thickness, is_world_depth(sh));
+            // The gap is measured against the thickness of the last halving's interval, not the
+            // coarse step's (`hit_gap`): a ray crossing a surface within that interval is behind
+            // it by about the interval at most; one that was already behind it before (passing
+            // behind the near face of an edge whose underside is off the screen) is far more, and
+            // is not trusted.
+            let fine = (hi - lo) * THICKNESS_STEP + THICKNESS_UNITS;
+            let gap = select(1.0, max(-ph.z - near / sh, 0.0) / fine, is_world_depth(sh));
             // The share spent counts the steps before this one, so the last step's trust is
             // small, not 0 (`march_spent`).
             // The hit's depth is the surface's there (the depth prepass), not the ray's, which
