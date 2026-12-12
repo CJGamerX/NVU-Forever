@@ -585,6 +585,14 @@ pub const COLUMN_GAP: f32 = 128.0;
 pub const CATCH_UP_BOOST: f32 = 0.5;
 /// See [`CATCH_UP_BOOST`]; game units.
 pub const CATCH_UP_SPAN: f32 = 1024.0;
+/// A walk after someone that has found no way after it for this many seconds in a row
+/// gives up: the package is set aside as for any other way not found
+/// ([`Ai::follow_no_way`], [`Ai::set_aside`]) [design: review of #7182; a target that
+/// stays out of reach (a rooftop, another navmesh island, behind a locked door) must not
+/// hold the actor standing and searching for good while its next package waits; three
+/// minutes is about a dozen tries at the waits of `alert::NO_WAY_RETRY_SECONDS`, long
+/// enough for a player who stepped off the navmesh or through a door to come back].
+pub const FOLLOW_NO_WAY_GIVE_UP: f64 = 180.0;
 
 /// How much faster than its own pace a follower `gap` units beyond its distance goes
 /// ([`CATCH_UP_BOOST`]): 1 within [`FOLLOW_RUN_BEHIND`].
@@ -710,6 +718,9 @@ pub struct Agent {
     /// how long it waited this time: until then it holds its ground without a new search
     /// (#3785).
     pub(crate) no_way_to: Option<(FormId, f64, f64)>,
+    /// The one a walk after someone found no way after, and when the first of its
+    /// failures in a row was (`Game::time`; [`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
+    pub(crate) no_way_since: Option<(FormId, f64)>,
     /// A target its chase found out of its reach on its last tries in a row, and how many
     /// (`Ai::close_in`; `fnv_game::combat_group::OutOfReach` at
     /// [`crate::alert::REACH_TRIES`]).
@@ -1553,7 +1564,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -2594,7 +2605,7 @@ impl Ai {
                 a.following = Some((target, game.time + REPLAN_SECONDS, target_pace));
                 // A way found again: the next failure waits the shortest time.
                 if a.no_way_to.is_some_and(|(t, _, _)| t == f.target) {
-                    a.no_way_to = None;
+                    (a.no_way_to, a.no_way_since) = (None, None);
                 }
                 if first {
                     let away = away.is_finite().then_some(away);
@@ -2615,7 +2626,10 @@ impl Ai {
     /// from behind a closed door). The actor stands, keeps the package, and tries again
     /// after [`crate::alert::NO_WAY_RETRY_SECONDS`], doubled at each failure in a row up
     /// to [`crate::alert::NO_WAY_RETRY_MAX`] (`Agent::no_way_to`, as `Ai::close_in` does),
-    /// so a way that cannot be found is not searched for at every update (#4788). Other
+    /// so a way that cannot be found is not searched for at every update (#4788). After
+    /// [`FOLLOW_NO_WAY_GIVE_UP`] seconds of failures in a row (`Agent::no_way_since`; a way
+    /// found starts the count again) it gives up and the package is set aside
+    /// ([`AiEvent::Unreachable`]) [design: review of #7182]. Other
     /// packages without a way are set aside for `AiConfig::retry_hours` ([`Ai::set_aside`])
     /// [hypothesis, as `Game::block_package`'s: the original's handling is not documented].
     /// A creature that cannot open doors, the way needing one, has the package set aside
@@ -2632,6 +2646,17 @@ impl Ai {
         }
         let now = game.time;
         let a = self.agents.get_mut(&actor).expect("listed");
+        // The first failure of this run of them; a way found in between started it again.
+        let since = match (a.no_way_to, a.no_way_since) {
+            (Some((t, _, _)), Some((s, at))) if t == after && s == after => at,
+            _ => now,
+        };
+        if now - since >= FOLLOW_NO_WAY_GIVE_UP {
+            (a.no_way_to, a.no_way_since) = (None, None);
+            let why = format!("no way after {after:?} for {:.0} s: {e}", now - since);
+            return self.unreachable(game, actor, package, why);
+        }
+        a.no_way_since = Some((after, since));
         let retry = match a.no_way_to {
             Some((t, _, wait)) if t == after => (wait * 2.0).min(NO_WAY_RETRY_MAX),
             _ => NO_WAY_RETRY_SECONDS,
@@ -2685,7 +2710,7 @@ impl Ai {
                 a.talk = Some(Talking::Approaching { to: target, replan: game.time + REPLAN_SECONDS });
                 // A way found again: the next failure waits the shortest time.
                 if a.no_way_to.is_some_and(|(t, _, _)| t == talk.target) {
-                    a.no_way_to = None;
+                    (a.no_way_to, a.no_way_since) = (None, None);
                 }
                 if first {
                     let away = (from.space == target.space).then(|| goal::dist(from.pos, target.pos));

@@ -2314,6 +2314,68 @@ fn a_follower_keeps_its_package_while_its_target_is_off_the_navmesh() {
     assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
 }
 
+/// A follower whose target never comes back within reach does not stand and search for
+/// good: after `FOLLOW_NO_WAY_GIVE_UP` seconds of failures in a row the package is set
+/// aside as any other way not found (review of #7182).
+#[test]
+fn a_follower_whose_target_stays_out_of_reach_gives_up_after_the_cap() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player, package) = (FormId(R_COMPANION), FormId::PLAYER_REF, FormId(P_WITH_PLAYER));
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    // The player steps off cell C's navmesh and stays there.
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    let set_aside = |s: &Sim<'_>| s.game.extra.get(&mate).is_some_and(|e| e.package_blocked.contains_key(&package));
+    // Short of the cap: it keeps the package and waits.
+    s.run(fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP - 20.0);
+    let ev = s.events(R_COMPANION);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(!set_aside(&s), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.game.extra[&mate].current_package, Some(package));
+    // Past the cap (and its last wait, 16 s): given up, the package set aside.
+    s.run(40.0);
+    let ev = s.events(R_COMPANION);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Unreachable { package: p, .. } if *p == package)), "{ev:?}");
+    assert!(set_aside(&s), "{ev:?}");
+}
+
+/// A way found again before the cap starts the count over: a follower whose target goes
+/// out of reach twice, each time for less than `FOLLOW_NO_WAY_GIVE_UP` but together for
+/// more, keeps its package (review of #7182).
+#[test]
+fn a_way_found_before_the_cap_starts_the_follower_count_over() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player, package) = (FormId(R_COMPANION), FormId::PLAYER_REF, FormId(P_WITH_PLAYER));
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    let short = fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP * 0.75;
+    let follows = |s: &Sim<'_>| s.events(R_COMPANION).iter().filter(|e| matches!(e, AiEvent::Follow { target, .. } if *target == player)).count();
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(short);
+    let before = follows(&s);
+    // Back on the navmesh: it follows again within its wait.
+    s.game.world.get(player).unwrap().pos = [10500.0, 10900.0, 0.0];
+    s.run(25.0);
+    assert!(follows(&s) > before, "{:?}", s.events(R_COMPANION));
+    // Off again for as long: 1.5 times the cap in all, but not in a row.
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(short);
+    let ev = s.events(R_COMPANION);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(s.game.extra[&mate].package_blocked.is_empty(), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.game.extra[&mate].current_package, Some(package));
+}
+
 /// Two actors following one target walk after it in a line: the one nearer the target
 /// at first after the target, the other after it, nearer than the package's distance
 /// (`Ai::ahead_in_column`, `COLUMN_GAP`; the owner's playtest of 2026-10-24).

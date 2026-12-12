@@ -176,8 +176,9 @@ impl Ai {
 
     /// The actor a Find package's walk goes after, while it goes after one: a way there
     /// not found is tried again shortly, the package kept, rather than set aside for a
-    /// game hour, as a Follow's is ([`Ai::follow_no_way`]) [design: the rule of #7047
-    /// on the sibling walk; an object that does not move keeps the set-aside].
+    /// game hour, as a Follow's is ([`Ai::follow_no_way`], up to its
+    /// `FOLLOW_NO_WAY_GIVE_UP`) [design: the rule of #7047 on the sibling walk; an object
+    /// that does not move keeps the set-aside].
     pub(crate) fn find_chases(&self, game: &Game, actor: FormId) -> Option<FormId> {
         match &self.agents[&actor].errand {
             Some(Errand::Find { looking: true, at: Some(object), .. }) if self.moves(game, *object) => Some(*object),
@@ -314,7 +315,7 @@ impl Ai {
                         self.plan(game, nav, actor, package, t, None);
                         let a = self.agents.get_mut(&actor).expect("listed");
                         if a.activity == Activity::Travelling && a.no_way_to.is_some_and(|(r, _, _)| r == object) {
-                            a.no_way_to = None;
+                            (a.no_way_to, a.no_way_since) = (None, None);
                         }
                     }
                 }
@@ -345,10 +346,9 @@ impl Ai {
     /// Whether the one an escort leads is the player and has gone on ahead: already at
     /// the destination (inside its cell, for an interior), or in the escort's space and
     /// nearer the destination than the escort is. The escort then goes on towards the
-    /// destination rather than standing to wait [documented: GECK wiki, Escort Package
-    /// (Fallout 3-era page, cited by #7047): with the player closer to the destination
-    /// "the actor should continue to move towards the target"]. A player behind it is
-    /// waited for as before (packages.md §3.1, §4).
+    /// destination rather than standing to wait [design: LootJunkieAzza/NVForever#7047,
+    /// not checked against a source]. A player behind it is waited for as before
+    /// (packages.md §3.1, §4).
     fn escort_led_ahead(&self, game: &Game, actor: FormId, e: &Escort) -> bool {
         if e.target != FormId::PLAYER_REF {
             return false;

@@ -570,10 +570,14 @@ not work" on Escort]:
   is not waited for [our choice]. Without PKE2, 200 [our choice: the most common value].
   A target that is the player, already at the destination (inside its cell, for an
   interior) or in the escort's cell and nearer the destination than the escort, is not
-  waited for either: the escort goes on (and one already waiting sets off again) [documented: GECK wiki, Escort Package (Fallout 3-era page,
-  cited by #7047; not in the export above): with the player closer to the destination
-  "the actor should continue to move towards the target"]. Once it passes the player,
+  waited for either: the escort goes on (and one already waiting sets off again) [design:
+  LootJunkieAzza/NVForever#7047, which asks for it; not checked against a source, the
+  local wiki export has no Escort Package page]. Once it passes the player,
   the player is behind it and the rule above holds again (`Ai::escort_led_ahead`).
+  It touches the [observed] settler of §4 that stood until the session ended only if the
+  player there stood nearer the destination than the settler; the capture records the
+  player standing still 352 units away, not on which side, and a settler sent off to the
+  Atrium with the player at its starting place had the player behind it [hypothesis].
   The target's own count / distance (256, 800) is not used [hypothesis: unknown meaning].
 - **Joining the target's fights** (since 2026-10-20 for Escort, since 2026-11-16 for
   Follow and Accompany too, #2793; `Game::escorts_assist` in `fnv_game::provocation`,
