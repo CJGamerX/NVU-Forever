@@ -5695,6 +5695,7 @@ limit, occlusion culling, and the World and Animation rows.
 | `anisotropic` | 16x in place of 8x on the game's textures; Bevy's default sampler 16x in place of none, set at the start | same | graphics.rs:803; settings.rs:1759; main.rs:2427-2434 |
 | `authored-materials` | pack maps shade surfaces; metallic factor 1 only while the run's reflections switch is on (else 0), held at 0 in any view without a cube | different: metallic factor 1 with Reflections off too (`NVF_PBR_METAL`), with the same hold in a view without a cube and the metal gain in one that has it, which here includes the sky's image-based light | nvf-assets authored.rs:830-832; nif_material.rs:459-461, :1165; nif_material.wesl:134-136, :1369-1374, :1437 |
 | `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; lights/reflection_gate.rs:34-74, :102-129 |
+| `screen-space-reflections` | (#6151, §3.28) where the world camera has a cube, authored materials' cube reflection replaced by what the depth march hits on the screen, by the surface buffer's weight; the view kept HDR | same pass and weight: the cube it replaces is the reflection cube paired onto the view (the world camera's `EnvironmentMapLight` specular, which is what the pass reads), and where the mount has no authored set with an `_orm` there is no cube and the pass does not run | surface_buffer/reflect.rs (`running`, `extract_cube`); surface_reflections.wesl; main.rs (`ssr_cube`); graphics.rs (`apply`, the HDR rule) |
 | `terrain-height-blend` | height-based layer blending (§3.12) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:634-642; terrain_weights.wesl); the landscape's own def: terrain.rs:679-683 |
 | `terrain-anti-tiling` | layer anti-tiling (§3.13) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:676-678; nvf-assets terrain_sampling.rs, terrain_sampling.wesl, terrain_pbr.wesl) |
 | `terrain-parallax` | parallax from height maps: an authored set's, or the height map a ground pack keeps in the landscape diffuse's DXT5 alpha (#3486) | different: a self-shadow through the height maps toward the directional light brightest on the GPU (its colour times its illuminance, by luminance); its result (darkest at full occlusion, faded in as that light rises above the surface in tangent space, faded with distance) multiplies `directional_shadow_factor`, so it dims every shadow-casting directional light on that surface; main pass only; the march, under both, never runs with Terrain anti-tiling on (#6127) | terrain.wesl:578-627, :1051-1053; terrain.rs:698, :716-724, :749-753, :924-926; vendor bevy_pbr pbr_functions.wesl:685-694, light.rs:2575 |
@@ -5998,14 +5999,15 @@ that turn RTGI on; no player's game reaches it until RTGI gets its row.
   6.49 ms). The trace was 87-89 % of the cost before, 60-65 % after.
 - **Screenshots**: before and after, posted on #4264.
 
-### 3.28 Thin surface buffer (#6151; no row, a developer aid in slices S1 and S2)
+### 3.28 Thin surface buffer and screen-space reflections (#6151; `screen-space-reflections`, experimental, off in every preset)
 
 [design, #6151] An addition of NVForever's own, not a fact about the original. Extra colour
 targets that the world camera's main opaque pass writes beside the picture, for screen-space
-passes that need what the depth alone cannot give. The first reader is to be a screen-space
-reflection pass (the next slice); none reads the buffer yet but a developer view. The plan and
-its milestone 0 (method (a), extra targets on the opaque pass) are on #6151. Slice S1 is the
-plumbing; slice S2 the reflection pass's targets, their encoding and their writers.
+passes that need what the depth alone cannot give. The first reader is the screen-space
+reflection pass on authored materials (slice S3, "The reader" below), behind the row Screen-space
+reflections (experimental); a developer view reads it too. The plan and its milestone 0 (method
+(a), extra targets on the opaque pass) are on #6151. Slice S1 is the plumbing; slice S2 the
+reflection pass's targets, their encoding and their writers; slice S3 the reader and its row.
 
 **The plumbing** (`surface_buffer.rs`; vendored `bevy_core_pipeline` and `bevy_pbr`,
 engine/vendor/README.md):
@@ -6016,8 +6018,9 @@ engine/vendor/README.md):
   `the_targets_match_forward_io` holds them together.
 - **Attached** by the main opaque pass, cleared to 0 ("no data") each frame, on a view with
   `NvfSurfaceBuffer`: the world camera's view, HDR and perspective, inserted at extraction
-  while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` (or the developer view's aid,
-  below) is set (builds with `dev-aids`, §3.23). Under an upscaler the buffer is the main
+  while the screen-space reflections run (the row on and the world camera with a reflection
+  cube this run, below), or while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` (or the
+  developer view's aid, below) forces it (builds with `dev-aids`, §3.23). Under an upscaler the buffer is the main
   texture's size and written inside the main pass's rectangle alone.
 - **Single-sample and multisampled views alike** (owner's decision, 2026-12-12: both presets
   ship with multisampling, so an effect on single-sample views alone would be hidden from most
@@ -6109,14 +6112,14 @@ encodes and decodes). Every value 0 means "no data".
   | 8x: samples + resolve | 132.7 + 16.6 = 149.3 MB | 530.8 + 66.4 = 597.2 MB |
 
   The start line gives the figure for the running view.
-- **Off is main**: without the aids (every release build) one start line,
-  `surface buffer: off: no reader`, and nothing else: no system, component, key bit, def, target
-  or texture; every world material composes to the text it had before the buffer (nvf-shader-tests
-  `no_def_composes_as_main`, the NIF writer's lines taken out too). With the aid, one line says
-  on and which case (`on (single-sample; targets Rgb10a2Unorm, Rgba8Unorm; ...` or
-  `on (MSAA 4x with resolve; ...`, with the memory) or off and why (`off: its formats cannot take
-  8x multisampling on this adapter`, `off: the view is not HDR`, `off: the view is not
-  perspective`), again when that or the sample count changes.
+- **Off is main**: with the row off (every preset), or no cube to reflect, and no aid, one start
+  line, `surface buffer: off: no reader`, and nothing else: no system, component, key bit, def,
+  target or texture; every world material composes to the text it had before the buffer
+  (nvf-shader-tests `no_def_composes_as_main`, the NIF writer's lines taken out too). On, one line
+  says on and which case (`on (single-sample; targets Rgb10a2Unorm, Rgba8Unorm; ...` or
+  `on (MSAA 4x with resolve; ...`, with the memory and its readers) or off and why (`off: its
+  formats cannot take 8x multisampling on this adapter`, `off: the view is not HDR`, `off: the
+  view is not perspective`), again when that or the sample count changes.
 - **The developer view** (`surface_buffer/view.rs`), `NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW`, which
   puts the buffer on too: `normal`, `roughness`, `mark` or `weight` draws that channel over the
   whole screen after the post-processing (a pixel without data dark purple), `stats` draws
@@ -6128,15 +6131,112 @@ encodes and decodes). Every value 0 means "no data".
   `nvf_surface_resolve`. Not measured yet. Smoke: `surface-buffer-off`,
   `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`, `surface-buffer-view-msaa`.
 
-**What the reflection pass (the next slice) takes from this**: `reader_view(0)` and
-`reader_view(1)` after `surface_buffer/resolve.rs`'s pass, both single-sample whatever the view;
-the decode functions of `surface_buffer.wesl`; the mark to skip pixels without data (0) and to
-know whether its cube sample is exact (1) or the room probes may have been read (2); the
-roughness to pick the pixels it traces (the count above) and the cube's mip level (Bevy's
-`perceptual_roughness x smallest_specular_mip_level_for_view` and the direction
-`radiance_sample_direction(N, R, perceptualRoughnessToRoughness(roughness))`, as
-`environment_map.wesl` reads it, times `intensity_for_view`); W squared back and the view's
-exposure for the amount; the ambient occlusion row's specular factor if it wants it exact there.
+**The reader: screen-space reflections** (slice S3; `surface_buffer/reflect.rs`,
+`surface_reflections.wesl`, `surface_reflections_check.wesl`):
+
+- **The row**, Screen-space reflections (experimental), key `screen-space-reflections`, Graphics >
+  Detail and Distance right after Reflections on authored materials: off in both presets (the fork
+  owner's decision, 2026-12-12), read at the start (`--graphics-only screen-space-reflections`,
+  then the INI), greyed while Authored materials or Reflections on authored materials is off
+  (nvf_settings_layout `NEEDS`), and, while off, where the adapter refuses the buffer's formats at
+  the view's sample count ("Not with this anti-aliasing on this GPU"; on, it stays live so it can
+  be turned off, its note saying so, as the ray-traced rows do). Its note gives the memory at the
+  view's size and samples once known ("Uses about 99.5 MB at 1920x1080 with 4x multisampling").
+  The pass runs where the row is on and the world camera gets a reflection cube this run (both
+  authored rows on and an authored set with an `_orm` in the mount; without one the NIF main pass
+  marks nothing). Running, it puts the buffer on (`decide`'s "asked"; the aid stays a force) and
+  keeps the world view HDR (graphics.rs `apply`, as the bounce light does), under Display and
+  Physical lighting alike. Start lines: `screen-space reflections: off (setting)`, `... off (the
+  row is on, but no reflection cube this run: ...)` or `... on (roughness 0.30 to 0.45; 28 steps
+  from 8 units growing 1.2x, 4 halvings, thickness 1.5 steps + 16 units, about 6554 units)`; the first frame it draws, `screen-space reflections: active
+  (single-sample; ... | MSAA 4x, the samples resolved into the copy; ...; the buffer X MB and the
+  colour copy Y MB at WxH)`. Water's own screen-space reflections (§3.8, `water-reflections`) are
+  a separate row, relabelled Water reflections; its key and saved settings are unchanged.
+- **Where**: a `Core3d` system in `MainPass`, after the opaque pass, the buffer's first-sample
+  resolve and the skin pass (sss/screen.rs `ScreenSssPass`), before the transmissive pass and
+  FSR's capture of the opaque picture (`fsr::capture_opaque`, the same place the skin pass takes),
+  on the world camera's view with the buffer, HDR. Under an upscaler it draws at render
+  resolution, in the main pass's rectangle, before the upscaler; the temporal anti-aliasing's
+  jitter is in the view's matrices, which the pass takes from Bevy's view uniform, so the jittered
+  depth is read with the jittered projection.
+- **The colour source**: a copy of the main texture taken by the pass itself just before it
+  draws, `Rgba16Float` at the main texture's size: on a single-sample view a texture copy of the
+  main pass's rectangle; on a multisampled view the samples resolved into it by a render pass that
+  draws nothing (bevy_pbr's transmission node resolves its texture the same way), since with the
+  game's one resolve (vendored bevy_render `set_resolve_deferred`) the single-sample main texture
+  does not hold the opaque picture at this point. It holds what the opaque pass drew: opaque and
+  alpha-tested shapes, each fogged at its own distance by its own post-lighting step, and the
+  skin pass's result. Not in it: the sky, clouds, water, blended shapes and the landscape's
+  blended texture layers (all drawn later, in the transmissive and transparent passes); so a
+  reflected landscape shows its base layer alone, reflected water shows its bed, and the sky is
+  never hit (depth 0). Cost: one more full-size texture (8 bytes a pixel: 16.6 MB at 1920x1080,
+  7.4 MB at 1280x720) and its write each frame plus, on a multisampled view, one read of every
+  sample. No new view binding and no vendored change: the pass binds Bevy's view uniform, the
+  prepass depth, the buffer, the copy and the view's cube image in its own bind group.
+- **The march** [design: tuned by eye, not yet against a pack]: from the pixel's view-space
+  position (prepass depth, sample 0 on a multisampled view) along the view vector reflected about
+  the buffer's world normal (Bevy's `R = reflect(-V, N)`), in view space: 28 steps, the first 8
+  units, each 1.2 times the last (about 6,550 units in all; water's march, §3.8, takes 28 from 24
+  growing by 1.16); a sample is a hit while the ray is behind the depth by less than 1.5 steps plus
+  16 units, and only once the ray has been seen in front of the depth (so a ray a normal map tips
+  under its own surface does not hit itself; the cost: contact reflections within the first step
+  or two are lost); then 4 halvings of the last step. No jitter and no temporal accumulation in
+  this version. The sky and the first-person arms and weapon (their depth squeezed into the
+  nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.
+- **The amount**: `picture += trust x W x (hit - cube)`, drawn with additive blending into the
+  view's main colour attachment (on a multisampled view into every sample of the pixel, so its
+  resolve gains the same amount; at an edge pixel that is sample 0's surface's change, S2's
+  first-sample rule). W is the buffer's weight squared back. `cube` is the term the forward
+  shading added for this pixel, rebuilt from Bevy's own inputs (bevy_pbr environment_map.wesl,
+  the view cube's branch): the view's `EnvironmentMapLight` (its specular image and sampler, used
+  only once both its images are on the GPU, as Bevy does), the direction
+  `radiance_sample_direction(N, R, perceptualRoughnessToRoughness(roughness))` rotated by the
+  inverse of the light's rotation with z negated, the level `roughness x (levels - 1)`, times its
+  intensity and the view's exposure. The hit is a picture value, already after the exposure, so
+  the exposure goes with the cube's term (the same as the plan's `exposure x (hit / exposure -
+  cube)`). Inexact where: the normal and roughness come back through 10 bits each (the cube is
+  read along a direction and at a level as near the forward shading's as the encoding allows, not
+  bit for bit, so `hit - cube` is not exactly what replacing the forward shading's sample would
+  change); the ambient occlusion row's factor on the cube's light is not applied (S2
+  left it out of W), so with that row on the change is a little too strong in occluded corners;
+  mark 2 (room probes in the view): a room probe whose box holds the pixel may have been read in
+  place of the view's cube, so the change is held to 0.5 there (`PROBE_TRUST`, a hedge).
+- **The trust**, the product of: the roughness (full under 0.30, nothing from 0.45, smoothstep;
+  developer aid `NVF_PLAY_DEBUG_SSR_ROUGHNESS=full,none`), the mark (0 nothing, 2 half), the hit's
+  distance from the picture's edge (to 0.08 of it), the ray's slope toward the camera (view-space
+  z of its direction 0.2 to 0.6; from 0.6 nothing is marched), the share of the march spent (from
+  0.6 to its end) and the depth gap at the hit over the thickness (from 0.5 to 1: a ray that went
+  well behind the depth passed behind something rather than hitting it). A miss adds exactly zero
+  (the pixel is not drawn). The same function on the CPU, `reflect.rs` `trust` and `amount`, with
+  its tests; a test holds the shader's numbers to the mirror's.
+- **Fog** [design: approximate]: the hit comes fogged at its own distance from the eye, and W
+  holds this pixel's fog transmittance (S2), so the hit's light is fogged by both; the true path
+  (eye to pixel, then pixel to hit) is fogged once over its length. Indoors and with the usual
+  far fog the two are close; looking across a long distance at a mirror the reflection comes out
+  fogged twice over.
+- **The first-person weapon**: it writes mark 0 (S2), so it neither reflects nor is traced; a ray
+  that meets it on the screen is never stopped by it (its squeezed depth is not a world surface),
+  so a reflection whose hit lies behind the gun on the screen finds the depth there to be the gun's,
+  does not count it, and ends in a miss: the cube's reflection stays there.
+- **Multisampling and upscalers**: both cases are drawn; the trace pipeline is specialised by the
+  sample count (`MULTISAMPLED` binds the prepass depth as a multisampled texture). Without motion
+  vectors there is no history; under TAA, DLSS or FSR the jittered depth and picture are consistent
+  frame by frame, and the upscaler's history smooths what changes with the jitter.
+- **The self-test**, developer aid `NVF_PLAY_DEBUG_SSR_SELF_TEST=1`: each hit is replaced by the
+  cube's own term, and every pixel of the main pass is drawn (adding zero) instead of only those
+  traced, so the copy, the blend and the resolve are exercised on every pixel; a compute pass
+  then takes the picture again (copied or resolved as before) and counts the pixels whose value
+  changed (bits differ and the values are not equal), and every 3 s one line says
+  `screen-space reflections self-test: 0 of N pixels changed (M traced)`. Anything above 0 is a
+  fault of the plumbing (smoke `surface-reflections-self-test`).
+- **Cost**: the GPU span `nvf_surface_reflections` (copy or resolve, trace, and under the
+  self-test the second copy and the count) beside the buffer's `nvf_surface_resolve`, both in
+  `--log-frame-times`. Expected [hypothesis, not measured]: the copy about a tenth of a
+  millisecond at 1920x1080 on a mid-range desktop GPU (16.6 MB written, as much read; more with
+  4x multisampling's samples), and the trace in proportion to the pixels under the roughness cut
+  (the developer view's count): each takes up to 28 + 4 depth reads and one cube sample.
+  Smoke: `surface-reflections-off`, `surface-reflections-taa`, `surface-reflections-msaa`,
+  `surface-reflections-self-test` (4x) and `surface-reflections-self-test-taa`.
 
 ## 4. Tried and dropped
 
