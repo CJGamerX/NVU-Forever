@@ -6231,10 +6231,21 @@ encodes and decodes). Every value 0 means "no data".
   map tips under its own surface from hitting itself is now the surface's geometric normal, from
   the prepass depth around the pixel (`depth_normal`: on each axis the neighbour nearer in depth,
   so an edge's other surface is not taken; the buffer's normal where an axis has none, or where
-  both its neighbours lie on one side in depth, the nearer more than 1 % of the distance away,
-  `NORMAL_JUMP`: a ridge or a feature one pixel wide, a rail before a wall, whose neighbours are
-  both the wall; until S3's fifth fix round such a pixel took the wall across the jump and its
-  normal came out nearly at right angles to the view ray [design]): a ray
+  both its neighbours lie on one side in depth, the nearer's jump steeper than 1 against the
+  sideways step to it measured at the pixel's depth (the neighbour taken along its own view ray to
+  that depth: one pixel's width there), `RIDGE_SLOPE`: a ridge or a feature one pixel wide, a rail
+  before a wall, whose neighbours are both the wall; until S3's fifth fix round such a pixel took
+  the wall across the jump and its normal came out nearly at right angles to the view ray
+  [design]). The fifth round's first rule was a jump of 1 % of the distance (about 5-8 pixels'
+  width at 720p), so a rail standing less than that proud of the wall could still tilt its normal
+  by up to about 80 degrees; as a slope it is a ridge from about a pixel's width proud and tilts by
+  at most 45 degrees below that. The step is not measured between the two points: off the
+  screen's centre that grows with the jump itself (by the jump times the tangent of the angle off
+  the axis), and from about 45 degrees off no jump would be steep enough. A plane's two neighbours
+  lie on opposite sides, a grazing floor's too; a gently curved surface's at its nearest pixel on
+  the same side at a slope of about the step over twice the radius, so only a curve under half a
+  pixel in radius trips; a corner whose faces lie steeper than 45 degrees to the view takes the
+  buffer's normal at its one corner pixel [design, the review of the fifth fix round]): a ray
   under that plane is not marched, its trust fades in over a cosine of 0.05 above it (about 3
   degrees, `ABOVE_FADE`; a floor seen from eye height loses it beyond roughly 30 m), and a sample
   whose surface lies within 0.5 units + 0.2 % of the origin's distance + 2 % of its own distance

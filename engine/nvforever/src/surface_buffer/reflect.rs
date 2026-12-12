@@ -470,28 +470,41 @@ pub(crate) fn above_trust(cos: f32) -> f32 {
     if cos <= 0.0 { 0.0 } else { smoothstep(0.0, ABOVE_FADE, cos) }
 }
 
-/// [design: tuned on paper, S3's fifth fix round] An axis of the geometric normal whose two
-/// neighbours both lie behind the pixel in depth (or both before it), the nearer by more than this
-/// share of the pixel's distance, is a ridge or a feature one pixel wide (a rail before a wall):
-/// neither neighbour is on its surface, so the buffer's normal is taken ([`depth_normal`]). A
-/// plane's two neighbours lie on opposite sides; a gently curved surface's on the same side by far
-/// less (a pipe of radius 5 at 300 units: about 0.01 units at its nearest pixel, the limit 3).
-pub(crate) const NORMAL_JUMP: f32 = 0.01;
+/// [design: tuned on paper, S3's fifth fix round, a slope since its review] An axis of the
+/// geometric normal whose two neighbours both lie behind the pixel in depth (or both before it),
+/// the nearer's depth jump more than this times the sideways step to it, is a ridge or a feature
+/// one pixel wide (a rail before a wall): neither neighbour is on its surface, so the buffer's
+/// normal is taken ([`depth_normal`]). The step is measured at the pixel's depth (the neighbour
+/// taken along its own view ray to it: one pixel's width there, about 0.1-0.2 % of the distance at
+/// 720p), so a rail one pixel wide standing more than about a pixel's width proud of the wall
+/// behind it is a ridge and one nearer the wall tilts its normal by at most 45 degrees; under the
+/// first rule (a jump of 1 % of the distance, about 5-8 pixels' width) up to about 80. Measured
+/// between the two points instead, the step off the screen's centre grows with the jump (by the
+/// jump times the tangent of the pixel's angle off the axis), and from about 45 degrees off it no
+/// jump would be steep enough. A plane's two neighbours lie on opposite sides; a gently curved
+/// surface's at its nearest pixel on the same side at a slope of about the step over twice the
+/// radius (a pipe of radius 5 at 300 units, a step of about 0.5: about 0.05), so only a curve under
+/// half a pixel in radius trips, where the depth says nothing of its normal anyway.
+pub(crate) const RIDGE_SLOPE: f32 = 1.0;
 
 /// The geometric normal at a pixel (surface_reflections.wesl `depth_normal`): `o` the pixel's
 /// view-space point, the neighbours' points to the right, left, below and above on the screen
 /// (`None` off the rectangle, the sky or a first-person shape); on each axis the neighbour nearer
 /// `o` in depth, the normal facing the eye; `fallback` (the buffer's normal) where an axis has no
-/// neighbour, is a ridge (both neighbours on one side in depth, the nearer more than
-/// [`NORMAL_JUMP`] of `o`'s distance away) or the differences are parallel. Until S3's fifth fix
+/// neighbour, is a ridge (both neighbours on one side in depth, the nearer's jump steeper than
+/// [`RIDGE_SLOPE`] against the sideways step to it at `o`'s depth) or the differences are parallel. Until S3's fifth fix
 /// round a pixel one pixel wide in front of a wall took the wall across the jump on that axis, and
 /// its normal came out nearly at right angles to the view ray. The CPU mirror, for the tests.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn depth_normal(o: Vec3, right: Option<Vec3>, left: Option<Vec3>, down: Option<Vec3>, up: Option<Vec3>, fallback: Vec3) -> Vec3 {
-    let limit = NORMAL_JUMP * -o.z;
     let side = |q: Option<Vec3>| q.map(|q| (q - o, (q - o).z.abs()));
+    let ridge = |a: (Vec3, f32), b: (Vec3, f32)| {
+        let near = if a.1 <= b.1 { a } else { b };
+        let q = o + near.0;
+        a.0.z * b.0.z > 0.0 && near.1 > RIDGE_SLOPE * (q.truncate() * (o.z / q.z) - o.truncate()).length()
+    };
     let pick = |ahead: Option<(Vec3, f32)>, behind: Option<(Vec3, f32)>| match (ahead, behind) {
-        (Some(a), Some(b)) if a.0.z * b.0.z > 0.0 && a.1.min(b.1) > limit => None,
+        (Some(a), Some(b)) if ridge(a, b) => None,
         (Some(a), Some(b)) => Some(if a.1 <= b.1 { a.0 } else { -b.0 }),
         (Some(a), None) => Some(a.0),
         (None, Some(b)) => Some(-b.0),
@@ -2102,10 +2115,49 @@ mod tests {
         let sphere = |x: f32, y: f32| Some(Vec3::new(x, y, -250.0 + (2500.0 - x * x - y * y).sqrt()));
         let n = depth_normal(o, sphere(1.0, 0.0), sphere(-1.0, 0.0), sphere(0.0, -1.0), sphere(0.0, 1.0), fallback);
         assert!((n - Vec3::Z).length() < 0.02, "a curved surface at its nearest pixel (one-sided differences): {n}");
-        let shader = include_str!("../surface_reflections.wesl");
-        assert!(shader.contains("return max(a.w, b.w) < NO_SIDE && a.z * b.z > 0.0 && min(a.w, b.w) > limit;"));
-        assert!(shader.contains("let limit = NORMAL_JUMP * (-o.z);"));
-        assert!(shader.contains("if ridge(right, left, limit) || ridge(down, up, limit) {"));
+        let shader = include_str!("../surface_reflections.wesl").replace("\r\n", "\n");
+        assert!(shader.contains("    if max(a.w, b.w) >= NO_SIDE || a.z * b.z <= 0.0 {\n        return false;\n    }\n    let near = select(b, a, a.w <= b.w);\n    let q = o + near.xyz;\n    return near.w > RIDGE_SLOPE * length(q.xy * (o.z / q.z) - o.xy);\n"));
+        assert!(shader.contains("if ridge(o, right, left) || ridge(o, down, up) {"));
+    }
+
+    /// The ridge is a slope against one pixel's step at the pixel's depth (a pixel 0.0016 of the
+    /// distance wide): a wire one pixel wide standing 1.5 units proud of a wall at 300 units (3
+    /// pixels' width, half the first rule's 1 %: its normal tilted about 72 degrees) takes the
+    /// buffer's normal, on the screen's axis and 56 degrees off it (where the step between the two
+    /// points is wider than the jump); a floor seen grazing from 100 units up at 5000 units and a
+    /// pipe of radius 5 at its nearest pixel at 300 units keep the geometric normal.
+    #[test]
+    fn a_ridge_is_a_slope_against_one_pixels_step() {
+        const PIXEL: f32 = 0.0016;
+        let fallback = Vec3::new(0.0, 0.6, 0.8);
+        // Along view ray (u, v) (tangents off the axis) at view depth z.
+        let at = |u: f32, v: f32, z: f32| Some(Vec3::new(u * z, v * z, -z));
+        for u in [0.0, 1.5] {
+            let o = at(u, 0.0, 300.0).unwrap();
+            let (right, left) = (at(u + PIXEL, 0.0, 301.5), at(u - PIXEL, 0.0, 301.5));
+            let (down, up) = (at(u, -PIXEL, 300.0), at(u, PIXEL, 300.0));
+            assert_eq!(depth_normal(o, right, left, down, up, fallback), fallback, "a wire 1.5 units before the wall, {u} off the axis");
+            assert!(1.5 < 0.01 * 300.0, "the first rule's limit, 1 % of the distance, would not take it");
+            if u > 0.0 {
+                assert!((right.unwrap() - o).truncate().length() > 1.5 && (left.unwrap() - o).truncate().length() > 1.5, "between the points the step outgrows the jump");
+            }
+            let close = |x: f32| at(u + x, 0.0, 300.2);
+            let n = depth_normal(o, close(PIXEL), close(-PIXEL), down, up, fallback);
+            assert!(n != fallback && n.dot(Vec3::Z) > 0.7, "0.2 units before the wall, under a pixel: tilted from the wall's normal by under 45 degrees: {n}");
+        }
+        // A floor 100 units under the eye, the view level; the pixel 0.02 below the horizon.
+        let floor = |v: f32| at(0.0, v, 100.0 / -v);
+        let o = floor(-0.02).unwrap();
+        let side = |x: f32| Some(o + Vec3::new(x * 5000.0, 0.0, 0.0));
+        let n = depth_normal(o, side(PIXEL), side(-PIXEL), floor(-0.02 - PIXEL), floor(-0.02 + PIXEL), fallback);
+        assert!((n - Vec3::Y).length() < 1e-3, "a grazing floor: {n}");
+        // A pipe of radius 5 standing upright, its axis 305 units away: its nearest pixel.
+        let o = Vec3::new(0.0, 0.0, -300.0);
+        let x = PIXEL * 300.0;
+        let pipe = |x: f32| Some(Vec3::new(x, 0.0, -305.0 + (25.0 - x * x).sqrt()));
+        let along = |y: f32| Some(Vec3::new(0.0, y, -300.0));
+        let n = depth_normal(o, pipe(x), pipe(-x), along(-x), along(x), fallback);
+        assert!(n != fallback && (n - Vec3::Z).length() < 0.06, "a curved prop at its nearest pixel: {n}");
     }
 
     /// The gap at a hit is measured against the last halving's interval: a ray that crossed the
@@ -2408,7 +2460,7 @@ mod tests {
             format!("const PLANE_UNITS: f32 = {PLANE_UNITS:?};"),
             format!("const PLANE_SHARE: f32 = {PLANE_SHARE:?};"),
             format!("const PLANE_SLOPE: f32 = {PLANE_SLOPE:?};"),
-            format!("const NORMAL_JUMP: f32 = {NORMAL_JUMP:?};"),
+            format!("const RIDGE_SLOPE: f32 = {RIDGE_SLOPE:?};"),
             format!("const FILTER_DEPTH: f32 = {FILTER_DEPTH:?};"),
             format!("const FILTER_ROUGHNESS: f32 = {FILTER_ROUGHNESS:?};"),
         ] {

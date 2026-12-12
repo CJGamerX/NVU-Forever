@@ -138,9 +138,10 @@ const PLANE_SHARE: f32 = 0.002;
 const PLANE_SLOPE: f32 = 0.02;
 // A neighbour the geometric normal does not take (off the rectangle, the sky, a first-person shape).
 const NO_SIDE: f32 = 1.0e30;
-// An axis whose two neighbours both lie behind the pixel in depth (or both before it), the nearer
-// by more than NORMAL_JUMP of the origin's distance, is a ridge (`ridge`): the buffer's normal.
-const NORMAL_JUMP: f32 = 0.01;
+// An axis whose two neighbours both lie behind the pixel in depth (or both before it), the nearer's
+// depth jump more than RIDGE_SLOPE x the sideways step to it at the pixel's depth (about one
+// pixel's width there), is a ridge (`ridge`): the buffer's normal.
+const RIDGE_SLOPE: f32 = 1.0;
 // The filter on a view without temporal anti-aliasing (`filter_reflections`; surface_buffer/
 // reflect.rs `filter_weight`): a 3 x 3 binomial kernel over the traced pixels, each neighbour
 // weighted down to nothing as its view depth leaves the pixel's by FILTER_DEPTH of it (from half
@@ -248,13 +249,21 @@ fn side(o: vec3<f32>, p: vec2<i32>, step: vec2<i32>) -> vec4<f32> {
     return vec4(v, abs(v.z));
 }
 
-// Whether an axis's two neighbours (`side`) both lie on the same side of the origin in depth, the
-// nearer more than `limit` away: the pixel is a ridge or a feature one pixel wide (a rail before a
-// wall, both neighbours the wall), and neither neighbour is on its surface (surface_buffer/
-// reflect.rs `depth_normal`). On a plane the two lie on opposite sides; on a gently curved surface
-// on the same side by far less than the limit.
-fn ridge(a: vec4<f32>, b: vec4<f32>, limit: f32) -> bool {
-    return max(a.w, b.w) < NO_SIDE && a.z * b.z > 0.0 && min(a.w, b.w) > limit;
+// Whether an axis's two neighbours (`side`) of origin `o` both lie on the same side of it in depth,
+// the nearer's depth jump steeper than RIDGE_SLOPE against the sideways step to it: the pixel is a
+// ridge or a feature one pixel wide (a rail before a wall, both neighbours the wall), and neither
+// neighbour is on its surface (surface_buffer/reflect.rs `depth_normal`). The step is measured at
+// the origin's depth (the neighbour taken along its own view ray to it: one pixel's width there),
+// not between the two points, whose sideways distance off the screen's centre grows with the jump
+// itself. On a plane the two lie on opposite sides; on a gently curved surface at its nearest
+// pixel on the same side at a slope of about the step over twice the radius.
+fn ridge(o: vec3<f32>, a: vec4<f32>, b: vec4<f32>) -> bool {
+    if max(a.w, b.w) >= NO_SIDE || a.z * b.z <= 0.0 {
+        return false;
+    }
+    let near = select(b, a, a.w <= b.w);
+    let q = o + near.xyz;
+    return near.w > RIDGE_SLOPE * length(q.xy * (o.z / q.z) - o.xy);
 }
 
 // The geometric normal at pixel `p` (view space, facing the eye) from the prepass depth
@@ -271,8 +280,7 @@ fn depth_normal(p: vec2<i32>, o: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
     if min(right.w, left.w) >= NO_SIDE || min(down.w, up.w) >= NO_SIDE {
         return fallback;
     }
-    let limit = NORMAL_JUMP * (-o.z);
-    if ridge(right, left, limit) || ridge(down, up, limit) {
+    if ridge(o, right, left) || ridge(o, down, up) {
         return fallback;
     }
     let dx = select(-left.xyz, right.xyz, right.w <= left.w);
