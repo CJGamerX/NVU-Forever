@@ -43,6 +43,7 @@ use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::extract_resource::{ExtractResource, ExtractResourcePlugin};
 use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
+use bevy::render::camera::ExtractedCamera;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{
     sampler, storage_buffer_sized, texture_2d, texture_cube, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer,
@@ -788,11 +789,15 @@ fn extract_cube(
 
 /// The copy with its pyramid (the main texture's size and format, a render attachment to resolve
 /// and downsample into and a copy destination), the self-test's second one, the uniform, and the
-/// pipeline of the view's samples.
+/// pipeline of the view's samples. A view without an extracted camera this frame (the world
+/// camera off, the window minimised; Bevy keeps its `ViewTarget`) loses its [`ReflectView`], so
+/// the texture cache frees the copy; the pipelines stay. Nothing is carried from one frame to the
+/// next (the copy and its pyramid are taken afresh each frame from the picture of that frame, and
+/// no history is kept), so the first frame after the camera is back is as any other.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
-    views: Query<(Entity, &ViewTarget, &ReflectCube), With<NvfSurfaceBuffer>>,
+    views: Query<(Entity, &ViewTarget, &ReflectCube, Has<ExtractedCamera>, Has<ReflectView>), With<NvfSurfaceBuffer>>,
     stale: Query<Entity, (With<ReflectView>, Without<NvfSurfaceBuffer>)>,
     (settings, reach): (Res<PassSettings>, Option<Res<ReflectionReach>>),
     mut pipelines: ResMut<ReflectPipelines>,
@@ -801,12 +806,23 @@ fn prepare(
     images: Res<RenderAssets<GpuImage>>,
     mut textures: ResMut<TextureCache>,
     device: Res<RenderDevice>,
+    mut released: Local<bool>,
 ) {
     for entity in &stale {
         commands.entity(entity).remove::<ReflectView>();
     }
     let cut = cut_now(Some(&*settings), reach.as_deref());
-    for (entity, target, cube) in &views {
+    for (entity, target, cube, camera, holds) in &views {
+        if let Some(change) = super::held_change(holds, *released, camera) {
+            info!("{}", change.line("screen-space reflections"));
+            *released = change == super::Held::Released;
+        }
+        if !camera {
+            if holds {
+                commands.entity(entity).remove::<ReflectView>();
+            }
+            continue;
+        }
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
         if !pipelines.trace.contains_key(&samples) {
             let id = cache.queue_render_pipeline(trace_descriptor(&pipelines, &fullscreen, samples));

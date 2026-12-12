@@ -30,6 +30,11 @@
 //!   playing gives the textures of the new count at the next frame and specialises the opaque
 //!   pipelines again.
 //! - **One line** says the decision and why, at the start and again when it changes.
+//! - **The world camera off** (the main menu, a minimised window): Bevy takes the view's
+//!   extracted camera away but leaves its `ViewTarget`, so [`prepare`] lets the textures go
+//!   (the texture cache frees them a few frames later) while the component, and with it the
+//!   pipelines' key bit, stays; the camera back, they are made again before its first pass. One
+//!   line each way ([`held_change`]).
 
 use bevy::camera::Hdr;
 use bevy::core_pipeline::core_3d::{NvfSurfaceBuffer, NvfSurfaceResolve, NvfSurfaceTarget, NvfSurfaceTexture, NVF_SURFACE_BUFFER_TARGETS};
@@ -37,6 +42,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureFormatFeatures, TextureUsages,
 };
+use bevy::render::camera::ExtractedCamera;
 use bevy::render::renderer::{RenderAdapter, RenderDevice};
 use bevy::render::sync_world::RenderEntity;
 use bevy::render::texture::TextureCache;
@@ -280,16 +286,59 @@ fn extract(
     }
 }
 
+/// A change in what a view holds while its camera comes and goes ([`held_change`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// The camera is off this frame and the view held textures: they are let go.
+    Released,
+    /// The camera is back after they were let go: they are made again.
+    Back,
+}
+
+impl Held {
+    /// The line, for `what` (whose textures).
+    pub(crate) fn line(self, what: &str) -> String {
+        match self {
+            Held::Released => format!("{what}: the world camera is off: its textures released"),
+            Held::Back => format!("{what}: the world camera is back: its textures made again"),
+        }
+    }
+}
+
+/// What changes this frame: `holds`, whether the view holds textures from an earlier frame;
+/// `released`, whether they were let go for an earlier camera-off; `camera`, whether the view has
+/// an extracted camera this frame. A camera off from the start (the main menu first) holds
+/// nothing and says nothing.
+pub(crate) fn held_change(holds: bool, released: bool, camera: bool) -> Option<Held> {
+    match (camera, holds, released) {
+        (false, true, _) => Some(Held::Released),
+        (true, _, true) => Some(Held::Back),
+        _ => None,
+    }
+}
+
 /// The buffer's textures ([`descriptors`]) at the view's main texture's size and sample count
 /// (under an upscaler the main pass draws a smaller rectangle of it, and the buffer is written
 /// there alone). The texture cache keeps them from frame to frame; a new sample count asks for
-/// other textures, and the ones no longer asked for are dropped by the cache.
+/// other textures, and the ones no longer asked for are dropped by the cache. A view without an
+/// extracted camera this frame (the camera off, or its window minimised: Bevy keeps its
+/// `ViewTarget`) asks for none and drops its own, so the cache frees them; the component stays,
+/// so the opaque pipelines keep their key bit and nothing is specialised again on its return.
 fn prepare(
-    mut views: Query<(&ViewTarget, &mut NvfSurfaceBuffer)>,
+    mut views: Query<(&ViewTarget, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>,
     mut textures: ResMut<TextureCache>,
     device: Res<RenderDevice>,
+    mut released: Local<bool>,
 ) {
-    for (target, mut buffer) in &mut views {
+    for (target, mut buffer, camera) in &mut views {
+        if let Some(change) = held_change(!buffer.textures.is_empty(), *released, camera) {
+            info!("{}", change.line("surface buffer"));
+            *released = change == Held::Released;
+        }
+        if !camera {
+            buffer.textures.clear();
+            continue;
+        }
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
         let size = target.main_texture().size();
         buffer.textures = NVF_SURFACE_BUFFER_TARGETS
@@ -365,6 +414,20 @@ mod tests {
         assert!(samples_supported(4, with(x4)), "sample 0 is kept by a pass of our own, not the format's resolve");
         assert!(!samples_supported(8, with(x4 | resolve)), "no 8x");
         assert!(samples_supported(8, with(TextureFormatFeatureFlags::MULTISAMPLE_X8)));
+    }
+
+    /// One line each way: let go when the camera goes off, made again when it is back; nothing
+    /// while it stays as it was.
+    #[test]
+    fn the_held_lines() {
+        assert_eq!(held_change(true, false, true), None, "held, the camera on: as every frame");
+        assert_eq!(held_change(false, false, true), None, "the first frame: nothing held yet, nothing let go");
+        assert_eq!(held_change(false, false, false), None, "the camera off from the start: nothing to let go");
+        assert_eq!(held_change(true, false, false), Some(Held::Released));
+        assert_eq!(held_change(false, true, false), None, "already released");
+        assert_eq!(held_change(false, true, true), Some(Held::Back));
+        assert_eq!(Held::Released.line("surface buffer"), "surface buffer: the world camera is off: its textures released");
+        assert_eq!(Held::Back.line("surface buffer"), "surface buffer: the world camera is back: its textures made again");
     }
 
     #[test]
