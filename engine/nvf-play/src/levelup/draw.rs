@@ -229,6 +229,12 @@ fn arrow(row: &mut ChildSpawnerCommands, c: &mut Ctx, picture: &str, x: f32, sig
     }
 }
 
+/// The description's first line shown: the scroll asked, no further than the text reaches
+/// past its box (`most`).
+pub fn first_line(text_scroll: usize, most: usize) -> usize {
+    text_scroll.min(most)
+}
+
 /// The info rectangle; how many lines its text reaches past the box.
 fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) -> usize {
     let bright = amber(255.0);
@@ -248,7 +254,7 @@ fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &View) -> usize {
     let text_w = w - BAR_W - TEXT_BAR_GAP;
     let total = c.kit.body.font.lines(&v.info, Some(wrap)).len();
     let most = total.saturating_sub(tb.shown);
-    let first = v.text_scroll.min(most);
+    let first = first_line(v.text_scroll, most);
     let (ct, ch) = (tb.clip_top, tb.clip_h);
     p.spawn(Node { overflow: Overflow::clip(), ..at(x, ct, text_w, ch) }).with_children(|t| {
         c.wrapped(t, &v.info, 0.0, tb.top - ct - first as f32 * LINE_PITCH, wrap, bright);

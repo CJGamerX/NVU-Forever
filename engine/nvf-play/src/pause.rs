@@ -42,9 +42,10 @@
 //! <path>`, `pause menu: delete cancelled`.
 //!
 //! **The settings page** (#1953; docs/design/settings-page.md) lists the rows of
-//! [`crate::settings`] and the controls of `crate::bindings` in eight tabs, the original's
+//! [`crate::settings`] and the controls of `crate::bindings` in eight standard tabs, the original's
 //! four categories first: Gameplay, Display, Audio, Controls, then Graphics, NVF Features,
-//! Tweaks and Debug (`crate::settings_layout` says each row's tab and category; a row it does
+//! Tweaks and Debug. Code Mods follows Debug when packages are discovered
+//! (`crate::settings_layout` says each row's tab and category; a row it does
 //! not name stays under the group it registered with) [design: #1953, the menu overhaul].
 //! Left of the column, from the rows' top, the rail lists Search, Changed and the tabs; the
 //! chosen tab's rows are in the middle over the darkened band (from near the view's top, as
@@ -1039,8 +1040,6 @@ enum PauseButton {
     SearchField,
     /// A row of the settings page.
     Row(RowId),
-    CodeModsRow(usize),
-    CodeModsMove(i32),
     CodeModsAnswer(bool),
     /// "Previous heading" (-1) or "Next heading" (1) over the settings page's rows: as Page
     /// Up and Page Down [design: #1953].
@@ -1323,7 +1322,7 @@ const VALUE_PAD: f32 = 6.0;
 const METER_MIN: f32 = 100.0;
 /// The settings page's rows' top: higher than the column's (360 with the pause menu's
 /// five entries), where nine rows and the note under them ran off the bottom [design:
-/// #1210]. The rail starts there too: Search, Changed and eight tabs are ten lines
+/// #1210]. The rail starts there too: Search, Changed and the eight standard tabs are ten lines
 /// [design: #1953, the menu overhaul].
 const OPTIONS_TOP: f32 = 120.0;
 /// The search's line over the rows [design: #1953; the heading links were there before the
@@ -1517,7 +1516,7 @@ pub struct MenuFont {
 
 impl MenuFont {
     /// Whether the menus are drawn in the vector font: the row says Sharp, or the game's
-    /// font cannot write the chosen language ([`language_fits_raster`]).
+    /// font and its fallbacks cannot write the chosen language ([`language_fits_raster`]).
     pub fn drawn_sharp(&self) -> bool {
         self.sharp || !language_fits_raster()
     }
@@ -1543,12 +1542,16 @@ impl MenuFont {
     }
 }
 
-/// Whether the game's raster fonts can write the chosen language: its name, written in it,
-/// has a code in this run's code page (`Русский` has none in Windows-1252, the English,
-/// French, German, Italian and Spanish installs' page).
+/// Whether the raster fonts and the active CJK fallback can render the language's name.
 pub fn language_fits_raster() -> bool {
     let id = fnv_util::words::language();
-    fnv_util::words::languages().into_iter().find(|(i, _)| *i == id).is_none_or(|(_, name)| fnv_util::text::encodable(name))
+    fnv_util::words::languages().into_iter().find(|(i, _)| *i == id).is_none_or(|(_, name)| {
+        language_name_fits_raster(name, fnv_util::text::code_page(), crate::cjk_font::enabled())
+    })
+}
+
+fn language_name_fits_raster(name: &str, page: fnv_util::text::CodePage, cjk: bool) -> bool {
+    name.chars().all(|ch| page.code_of(ch).is_some() || (cjk && fnv_font::is_cjk(ch)))
 }
 
 /// The menus' letters may have changed (the Menu Font row, the language): the pause menu's
@@ -2482,7 +2485,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
             if d.page != Page::Main && !d.mod_window {
                 let on = |item| matches!(d.page, Page::Settings { .. }) && d.focus == SettingsFocus::Rail(item);
                 right_entry(root, &f.title, &back_label(), from_right(RIGHT, back_top(), 200.0, ITEM), 200.0, Shade::Bright, on(RailItem::Back), PauseButton::Back, glyphs);
-                if matches!(d.page, Page::Settings { .. }) && d.code_mods.is_none() {
+                if matches!(d.page, Page::Settings { .. }) && d.scope != codemod_settings::SCOPE {
                     right_entry(root, &f.title, tr("Defaults"), from_right(RIGHT, back_top() - ITEM, 200.0, ITEM), 200.0, Shade::Bright, on(RailItem::Defaults), PauseButton::Defaults, glyphs);
                 }
             }
@@ -2543,10 +2546,6 @@ struct KeepLine;
 fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: &[Setting], selected: Option<RowId>, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
     let f = &look.faces;
     rail_column(root, f, d, glyphs);
-    if let Some((panel, rows)) = &d.code_mods {
-        codemod_settings::draw(root, d, look, lb, panel, rows);
-        return;
-    }
     let top = OPTIONS_TOP;
     let left = lb.left;
     let entries = &d.entries;
@@ -2615,6 +2614,9 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     // search too.
     if entries.iter().any(|e| e.titles()) {
         heading_links(root, f, lb, glyphs, note_top + NOTE_LINES as f32 * NOTE_STEP + LINKS_GAP);
+    }
+    if let Some((panel, _)) = &d.code_mods {
+        codemod_settings::draw_prompt(root, f, lb, panel);
     }
     // The open dropdown over the rows under its own (over those above near the bottom).
     let Some((o, names)) = d.dropdown.and_then(|o| Some((o, d.list(o.row)?.0))) else { return };
@@ -2850,6 +2852,11 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
         }
         // The Tweaks tab's Category row: the group shown, in a list's box; Enter, Left and
         // Right step to the next or the one before [design: owner 2026-11-15].
+        RowId::Package(i) => {
+            if let Some(row) = d.code_mods.as_ref().and_then(|(_, rows)| rows.get(i)) {
+                codemod_settings::draw_row(root, f, lb, row, i, y, on && d.focus == SettingsFocus::Rows);
+            }
+        }
         RowId::Group => {
             let group = d.group.unwrap_or("");
             root.spawn((Button, PauseButton::Row(id), node)).with_children(|r| {
@@ -2899,6 +2906,7 @@ fn row_note(list: &[Setting], id: RowId, d: &Drawn) -> String {
             };
         }
         RowId::Control(c) => c,
+        RowId::Package(i) => return d.code_mods.as_ref().and_then(|(panel, rows)| rows.get(i).map(|r| panel.note(r))).unwrap_or_default(),
         RowId::Heading(_) => return tr(HEADING_NOTE).to_string(),
         RowId::Group => return tr(GROUP_NOTE).to_string(),
     };
@@ -3280,7 +3288,9 @@ fn window_bar(root: &mut ChildSpawnerCommands, look: &PauseLook, rows: usize, fi
 /// column's entries in the small face [design: owner 2026-11-15; the original shows its own
 /// at the bottom left, observed].
 fn version(root: &mut ChildSpawnerCommands, f: &Faces, top: f32) {
-    let words = concat!("NVForever ", env!("CARGO_PKG_VERSION"));
+    // A nightly says so: "NVForever Nightly 10 Dec 2026 (after 0.9.2)" (docs/design/nightly-channel.md §3).
+    let words = format!("NVForever {}", nvf_build::display());
+    let words = words.as_str();
     let w = COLUMN - 5.0;
     root.spawn(from_right(RIGHT, top, w, ITEM)).with_children(|t| {
         sm_text(t, &f.small, words, w - f.small.font.width(words) - 10.0, 30.0, color(Shade::Bright));
@@ -3541,6 +3551,13 @@ fn queue_manual_save(menu: &mut SaveMenu, name: String, overwrite: bool) {
 struct DetailLine;
 
 
+type PauseOpenBlocks<'w> = (
+    Option<Res<'w, crate::photo_mode::PhotoMode>>,
+    Option<Res<'w, crate::live_tool::LiveTool>>,
+    Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
+    Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn open(
     keys: crate::pad::ActionButtons<KeyCode>,
@@ -3553,7 +3570,7 @@ fn open(
     mut next: ResMut<NextState<PlayState>>,
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
-    (photo, live_tool): (Option<Res<crate::photo_mode::PhotoMode>>, Option<Res<crate::live_tool::LiveTool>>),
+    (photo, live_tool, phase3f, phase3g): PauseOpenBlocks<'_>,
 ) {
     let keys = keys.snapshot();
     // The stage's clock: nothing is due before it starts (`AidTime::stage_secs`).
@@ -3580,9 +3597,17 @@ fn open(
             _ => None,
         };
     }
-    // Esc closes the weapon wheel (`crate::weapon_wheel`), not the game, and photo mode
-    // (`crate::photo_mode`) and a live tool (`crate::live_tool`, also in the frame it closed).
-    if (wheel.is_some_and(|w| w.holds_input()) || photo.is_some_and(|p| p.on) || live_tool.is_some_and(|t| t.holds())) && !by_aid && by_script.is_none() {
+    // Esc closes the weapon wheel (`crate::weapon_wheel`), photo mode (`crate::photo_mode`),
+    // a live tool (`crate::live_tool`, also in the frame it closed), or an open modal
+    // `ui-menus` panel (`crate::codemod_p3f`), not the game.
+    if (wheel.is_some_and(|w| w.holds_input())
+        || photo.is_some_and(|p| p.on)
+        || live_tool.is_some_and(|t| t.holds())
+        || phase3f.is_some_and(|b| b.has_modal_open())
+        || phase3g.is_some_and(|b| b.is_devtools_open()))
+        && !by_aid
+        && by_script.is_none()
+    {
         return;
     }
     if by_aid {
@@ -3704,17 +3729,22 @@ fn takes_letters(settings: &Settings, id: RowId) -> bool {
         RowId::Setting(i) => settings.choices(i).is_some() || settings.list().get(i).is_some_and(|s| s.slider.is_some()),
         RowId::Control(c) => matches!(c, ControlRow::Sensitivity(_) | ControlRow::Vertical(_) | ControlRow::AimSensitivity(_) | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow),
         RowId::Group => true,
-        RowId::Heading(_) => false,
+        RowId::Heading(_) | RowId::Package(_) => false,
     }
 }
 
 /// Do `action` on row `id` ([`RowAction`]).
 #[allow(clippy::too_many_arguments)]
-fn act_on_row(id: RowId, action: RowAction, settings: &Settings, view: &mut PauseView, fx: &mut RowEffects, controls: ControlState, listening: &mut Listening, commands: &mut Commands, sounds: &mut MessageWriter<crate::ui_sounds::UiSound>) {
+fn act_on_row(id: RowId, action: RowAction, settings: &Settings, launch: Option<&crate::codemods::Launch>, view: &mut PauseView, fx: &mut RowEffects, controls: ControlState, listening: &mut Listening, commands: &mut Commands, sounds: &mut MessageWriter<crate::ui_sounds::UiSound>) {
     use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
     use RowAction::{Activate, Clear, Step};
     let flipped = UiSound { menu: UiMenu::Settings, event: UiEvent::Flipped };
     match id {
+        RowId::Package(i) => {
+            if let (Some(launch), Activate) = (launch, action) {
+                view.code_mods.activate_row(launch, i, commands);
+            }
+        }
         RowId::Setting(i) if settings.choices(i).is_some() => match action {
             Activate => {
                 open_dropdown(view, i);
@@ -3905,14 +3935,14 @@ fn changed_defaults(view: &PauseView, list: &[Setting], commands: &mut Commands)
         .iter()
         .filter_map(|id| match id {
             RowId::Setting(i) => Some(*i),
-            RowId::Control(_) | RowId::Heading(_) | RowId::Group => None,
+            RowId::Control(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => None,
         })
         .collect();
     let controls: Vec<ControlRow> = ids
         .iter()
         .filter_map(|id| match id {
             RowId::Control(c) => Some(*c),
-            RowId::Setting(_) | RowId::Heading(_) | RowId::Group => None,
+            RowId::Setting(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => None,
         })
         .collect();
     commands.queue(move |world: &mut World| {
@@ -4415,9 +4445,8 @@ fn choose(
         *page = Page::Main;
     }
     // The tab kept in the INI, among the tabs there are now.
-    let code_mods_present = menu.code_mods.is_some();
     let kept_tab = tab_store.as_ref().and_then(|t| t.tab.clone()).and_then(|t| {
-        settings_tabs(layout.refresh(settings.list()), code_mods_present).into_iter().find(|n| *n == t)
+        layout.refresh(settings.list()).tab_names().into_iter().find(|n| *n == t)
     });
     let mut log_open = false;
     if let Some(p) = request.0.take() {
@@ -4465,7 +4494,10 @@ fn choose(
     view.set_lines(settings_scale);
     let lines = view.lines();
     let device = bindings.as_ref().map_or(InputDevice::KeyboardMouse, |b| b.device);
-    let vis = Visibility::of(device, colours.as_deref()).with_hidden(hidden.as_deref());
+    let mut vis = Visibility::of(device, colours.as_deref()).with_hidden(hidden.as_deref());
+    if matches!(*page, Page::Settings { .. }) {
+        vis.package_rows = crate::settings_view::package_rows(menu.code_mods.as_deref());
+    }
     let mut fx = RowEffects::default();
     let is_slider = |i: usize| list.get(i).is_some_and(|s| s.slider.is_some());
     let is_list = |i: usize| settings.choices(i).is_some();
@@ -5354,7 +5386,7 @@ fn choose(
             }
         }
         Page::Settings { selected } => {
-            let tabs = settings_tabs(layout, code_mods_present);
+            let tabs = layout.tab_names();
             // The tab `step` from what is listed, round the ends (from a search or the
             // Changed list: the first or the last).
             let tab_from = |scope: SettingsScope, step: i32| -> &'static str {
@@ -5384,20 +5416,9 @@ fn choose(
             // text Down or Enter to its results; every other key in its text is its own.
             let typed = typed_in.as_ref().map_or(&[][..], |k| k.0.as_slice());
             let mut handled = false;
-            if view.scope == codemod_settings::SCOPE {
-                if let Some(launch) = menu.code_mods.as_deref() {
-                    let wheel = menu.scroll.as_ref().map_or(0, |scroll| {
-                        let y = scroll.delta.y;
-                        if y != 0.0 { -y.signum() as i32 } else { 0 }
-                    });
-                    if matches!(clicked, Some(PauseButton::CodeModsRow(_) | PauseButton::CodeModsMove(_))) {
-                        view.focus = SettingsFocus::Rows;
-                    }
-                    let focus = view.focus;
-                    if view.code_mods.input(launch, focus, lines, &pressed, clicked, typed, wheel, &mut commands) {
-                        return;
-                    }
-                }
+            if view.scope == codemod_settings::SCOPE && view.code_mods.modal_open() {
+                view.code_mods.modal_input(&pressed, clicked, typed, &mut commands);
+                return;
             }
             // The frame's typing, in its order: text and Backspace into the text, Enter from
             // the text to the results, Esc closes (what came after it is dropped). An Enter
@@ -5516,7 +5537,7 @@ fn choose(
                 _ => match view.focus {
                     SettingsFocus::Rail(item) => {
                         // A controller's keys pass over Search: it is typed [design: #1953].
-                        let items: Vec<RailItem> = settings_rail(layout, code_mods_present, view.scope).into_iter().filter(|r| !(controller && *r == RailItem::Search)).collect();
+                        let items: Vec<RailItem> = settings_rail(layout, view.scope).into_iter().filter(|r| !(controller && *r == RailItem::Search)).collect();
                         let at = items.iter().position(|r| *r == item).unwrap_or(0);
                         let step = if pressed.any(up.iter().copied()) || act("up") {
                             -1
@@ -5588,7 +5609,7 @@ fn choose(
                     rows = sv::project(layout, list, scope, &vis, &view.found, &view.folding);
                     // On the rail the keys stay there, on the tab's line; a tab taken with
                     // rows to choose gives them to the rows (a click, Enter on the rail).
-                    view.focus = if on_rail && (rail_take.is_none() || (rows.is_empty() && scope != codemod_settings::SCOPE)) { SettingsFocus::Rail(RailItem::of(scope)) } else { SettingsFocus::Rows };
+                    view.focus = if on_rail && (rail_take.is_none() || rows.is_empty()) { SettingsFocus::Rail(RailItem::of(scope)) } else { SettingsFocus::Rows };
                     log_tab = true;
                     sounds.write(UiSound { menu: UiMenu::Settings, event: UiEvent::Picked });
                 }
@@ -5605,7 +5626,7 @@ fn choose(
                     }
                 }
                 if let Some((id, a)) = row_act {
-                    act_on_row(id, a, &settings, &mut view, &mut fx, controls, &mut listening, &mut commands, &mut sounds);
+                    act_on_row(id, a, &settings, menu.code_mods.as_deref(), &mut view, &mut fx, controls, &mut listening, &mut commands, &mut sounds);
                 }
             }
             // Mouse and touch both deliver a position on the actual painted meter.
@@ -6065,19 +6086,8 @@ fn show_status(mut done: MessageReader<crate::save::SaveDone>, mut status: ResMu
 /// The settings page made whole for the state the frame's changes left (a row hidden or
 /// shown since the keys moved): what it lists, its choice, its window, an open dropdown or
 /// drag on a row no longer listed closed; and the lines it lists and its rail.
-fn settings_tabs(layout: &ResolvedLayout, code_mods_present: bool) -> Vec<&'static str> {
-    let mut tabs = layout.tab_names();
-    if code_mods_present {
-        tabs.push(codemod_settings::TAB);
-    }
-    tabs
-}
-
-fn settings_rail(layout: &ResolvedLayout, code_mods_present: bool, scope: SettingsScope) -> Vec<RailItem> {
+fn settings_rail(layout: &ResolvedLayout, scope: SettingsScope) -> Vec<RailItem> {
     let mut rail = crate::settings_view::rail(layout);
-    if code_mods_present {
-        rail.insert(rail.len() - 2, RailItem::Tab(codemod_settings::TAB));
-    }
     if scope == codemod_settings::SCOPE {
         rail.retain(|item| *item != RailItem::Defaults);
     }
@@ -6092,7 +6102,6 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
     }
     let (scope, sel, entries, rail) = world.resource_scope(|world, mut layout: Mut<SettingsLayout>| {
         let l = layout.refresh(list);
-        let code_mods_present = world.contains_resource::<crate::codemods::Launch>();
         let mut view = world.resource_mut::<PauseView>();
         if view.scope == SettingsScope::Search {
             refresh_search(&mut view, l, list);
@@ -6101,7 +6110,7 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
         // A Changed row put back leaves the list: the choice goes to the row after it.
         let before = view.drawn.as_ref().filter(|d| d.scope == SettingsScope::Changed && scope == SettingsScope::Changed).map(|d| d.entries.clone()).unwrap_or_default();
         let sel = sv::reselect(&before, &entries, selected).filter(|id| sv::slot_of(&entries, *id).is_some()).or(sel);
-        (scope, sel, entries, settings_rail(l, code_mods_present, scope))
+        (scope, sel, entries, settings_rail(l, scope))
     });
     let settings_scale = world.get_resource::<SettingsMenuScale>().map_or(1.0, |s| s.scale());
     let mut view = world.resource_mut::<PauseView>();
@@ -6349,6 +6358,7 @@ fn stand_in_name(list: &[Setting], id: RowId) -> String {
             }
         }
         RowId::Heading(p) => tr(p.heading.unwrap_or(p.tab)).to_string(),
+        RowId::Package(_) => tr("Code Mods").to_string(),
         RowId::Group => tr(GROUP_ROW).to_string(),
     }
 }
@@ -6662,6 +6672,18 @@ fn finish_resume(world: &mut World) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raster_language_names_use_cjk_only_when_enabled() {
+        use fnv_util::text::CodePage::{Windows1251, Windows1252};
+        assert!(super::language_name_fits_raster("English", Windows1252, false));
+        assert!(super::language_name_fits_raster("Русский", Windows1251, false));
+        assert!(!super::language_name_fits_raster("Русский", Windows1252, true));
+        for name in ["한국어", "简体中文", "日本語"] {
+            assert!(!super::language_name_fits_raster(name, Windows1252, false));
+            assert!(super::language_name_fits_raster(name, Windows1252, true));
+        }
+    }
+
     #[test]
     fn report_progress_tracks_selection_and_confirmation_without_hover() {
         let mut view = super::PauseView::default();
@@ -7237,9 +7259,13 @@ mod tests {
         assert_eq!(rows_drawn.len(), 5, "{rows_drawn:?}");
         assert_eq!(rows_drawn.iter().filter(|r| matches!(r, RowId::Heading(_))).count(), 2);
         assert!(!rows_drawn.contains(&RowId::Setting(3)));
-        // The rail: Search, Changed, the eight tabs; the heading links.
+        // The rail: Search, Changed, the tabs; the heading links.
         let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
-        assert_eq!(rail.len(), 2 + crate::settings_layout::TAB_ORDER.len());
+        let standard_tabs = crate::settings_layout::TAB_ORDER
+            .into_iter()
+            .filter(|tab| *tab != codemod_settings::TAB)
+            .map(RailItem::Tab);
+        assert_eq!(rail, [RailItem::Search, RailItem::Changed].into_iter().chain(standard_tabs).collect::<Vec<_>>());
         assert!(buttons.contains(&PauseButton::HeadingStep(-1)) && buttons.contains(&PauseButton::HeadingStep(1)));
         // Three rows, two headings and the empty line after the open Game: six lines.
         assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().entries.len(), 6);
