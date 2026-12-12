@@ -6124,15 +6124,19 @@ encodes and decodes). Every value 0 means "no data".
   puts the buffer on too: `normal`, `roughness`, `mark` or `weight` draws that channel over the
   whole screen after the post-processing (a pixel without data dark purple), `stats` draws
   nothing. Either way a compute pass after the resolve counts, every frame, the pixels the main
-  pass drew, those with data and those of them with a roughness under 0.3 and under 0.45, and
-  every 3 s one line says it: `surface buffer stats: 12.3% of 921600 pixels with data; roughness
-  under 0.3: 4.0%, under 0.45: 7.9%`. That count is what the reader's tuning starts from.
+  pass drew, those with data and those of them with a roughness under 0.3, 0.45, 0.6 and 0.75,
+  and those the screen-space reflections trace at the current reach, and every 3 s one line says
+  it: `surface buffer stats: 12.3% of 921600 pixels with data; roughness under 0.3: 4.0%, under
+  0.45: 7.9%, under 0.6: 9.0%, under 0.75: 11.5%; traced at reach 0.60: 9.0%` (`; the
+  screen-space reflections do not run` in place of the last where they do not). That count is
+  what the reader's tuning starts from.
 - **Cost**: the targets sit inside the `main_opaque_pass_3d` span; the resolve has its span
   `nvf_surface_resolve`. Not measured yet. Smoke: `surface-buffer-off`,
   `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`, `surface-buffer-view-msaa`.
 
 **The reader: screen-space reflections** (slice S3; `surface_buffer/reflect.rs`,
-`surface_reflections.wesl`, `surface_reflections_check.wesl`):
+`surface_reflections.wesl`, `surface_reflections_downsample.wesl`,
+`surface_reflections_check.wesl`):
 
 - **The row**, Screen-space reflections (experimental), key `screen-space-reflections`, Graphics >
   Detail and Distance right after Reflections on authored materials: off in both presets (the fork
@@ -6141,17 +6145,30 @@ encodes and decodes). Every value 0 means "no data".
   (nvf_settings_layout `NEEDS`), and, while off, where the adapter refuses the buffer's formats at
   the view's sample count ("Not with this anti-aliasing on this GPU"; on, it stays live so it can
   be turned off, its note saying so, as the ray-traced rows do). Its note gives the memory at the
-  view's size and samples once known ("Uses about 99.5 MB at 1920x1080 with 4x multisampling").
-  The pass runs where the row is on and the world camera gets a reflection cube this run (both
-  authored rows on and an authored set with an `_orm` in the mount; without one the NIF main pass
-  marks nothing). Running, it puts the buffer on (`decide`'s "asked"; the aid stays a force) and
-  keeps the world view HDR (graphics.rs `apply`, as the bounce light does), under Display and
-  Physical lighting alike. Start lines: `screen-space reflections: off (setting)`, `... off (the
-  row is on, but no reflection cube this run: ...)` or `... on (roughness 0.30 to 0.45; 28 steps
-  from 8 units growing 1.2x, 4 halvings, thickness 1.5 steps + 16 units, about 6554 units)`; the first frame it draws, `screen-space reflections: active
-  (single-sample; ... | MSAA 4x, the samples resolved into the copy; ...; the buffer X MB and the
-  colour copy Y MB at WxH)`. Water's own screen-space reflections (§3.8, `water-reflections`) are
-  a separate row, relabelled Water reflections; its key and saved settings are unchanged.
+  view's size and samples once known, the buffer and the colour pyramid ("Uses about 105.1 MB at
+  1920x1080 with 4x multisampling"). The pass runs where the row is on and the world camera gets a
+  reflection cube this run (both authored rows on and an authored set with an `_orm` in the mount;
+  without one the NIF main pass marks nothing). Running, it puts the buffer on (`decide`'s
+  "asked"; the aid stays a force) and keeps the world view HDR (graphics.rs `apply`, as the bounce
+  light does), under Display and Physical lighting alike. Start lines: `screen-space reflections:
+  off (setting)`, `... off (the row is on, but no reflection cube this run: ...)` or `... on (28
+  steps from 8 units growing 1.2x, 4 halvings, thickness 1.5 steps + 16 units, about 6554 units;
+  hits blurred by the cone from a pyramid of up to 8 levels)`; the first frame it draws,
+  `screen-space reflections: active (single-sample; ... | MSAA 4x, the samples resolved into the
+  copy; the buffer X MB and the colour pyramid (N levels) Y MB at WxH)`. Water's own screen-space
+  reflections (§3.8, `water-reflections`) are a separate row, relabelled Water reflections; its key
+  and saved settings are unchanged.
+- **The reach** (the fork owner's decision, 2026-12-12, after the first runs with a real pack:
+  its surfaces are rough almost everywhere, sampled `_orm` files median perceptual roughness 0.71,
+  10th percentile 0.56, so a cut at 0.45 left 2 % of the saloon's pixels traced and the effect
+  nearly invisible): the slider Reflection reach, key `screen-space-reflections-reach`, right after
+  the row, greyed unless it is on: the perceptual roughness from which the reflections add
+  nothing; they fade in (smoothstep) from 0.15 below it. 0.30 to 0.90 in steps of 0.05, shown as
+  the roughness, 0.60 by default [design: to be tuned by eye]; the INI keeps the slider's part (0
+  for 0.30, 1 for 0.90). It applies at once (the pass's uniform, extracted each frame); one line
+  says it at the start and on each change, `screen-space reflections: reach 0.60 (full strength
+  under 0.45)`. The developer aid `NVF_PLAY_DEBUG_SSR_ROUGHNESS=full,none` overrides it (its line
+  says so).
 - **Where**: a `Core3d` system in `MainPass`, after the opaque pass, the buffer's first-sample
   resolve and the skin pass (sss/screen.rs `ScreenSssPass`), before the transmissive pass and
   FSR's capture of the opaque picture (`fsr::capture_opaque`, the same place the skin pass takes),
@@ -6169,10 +6186,17 @@ encodes and decodes). Every value 0 means "no data".
   skin pass's result. Not in it: the sky, clouds, water, blended shapes and the landscape's
   blended texture layers (all drawn later, in the transmissive and transparent passes); so a
   reflected landscape shows its base layer alone, reflected water shows its bed, and the sky is
-  never hit (depth 0). Cost: one more full-size texture (8 bytes a pixel: 16.6 MB at 1920x1080,
-  7.4 MB at 1280x720) and its write each frame plus, on a multisampled view, one read of every
-  sample. No new view binding and no vendored change: the pass binds Bevy's view uniform, the
-  prepass depth, the buffer, the copy and the view's cube image in its own bind group.
+  never hit (depth 0). No new view binding and no vendored change: the pass binds Bevy's view
+  uniform, the prepass depth, the buffer, the copy and the view's cube image in its own bind group.
+- **The colour pyramid**: over the copy, up to 8 levels down to one texel (the top level's texel
+  covers 128 x 128 pixels), each texel the 2 x 2 average of the level below (one bilinear read; an
+  odd size's last row or column is left out of its neighbour's), one small full-screen pass a level
+  (`surface_reflections_downsample.wesl`). Memory [arithmetic]: the copy and its levels, 8 bytes a
+  pixel and about a third more: 22.1 MB at 1920x1080 (16.6 MB the copy), 9.8 MB at 1280x720, 88.5
+  MB at 3840x2160; with the buffer, 38.7 MB at 1920x1080 single-sample and 105.1 MB with 4x
+  multisampling (the row's note says the figure for the running view). Per frame: the copy's write
+  (and on a multisampled view a read of every sample), then the levels, about a third of a
+  full-screen pass more in reads and writes.
 - **The march** [design: tuned by eye, not yet against a pack]: from the pixel's view-space
   position (prepass depth, sample 0 on a multisampled view) along the view vector reflected about
   the buffer's world normal (Bevy's `R = reflect(-V, N)`), in view space: 28 steps, the first 8
@@ -6180,9 +6204,25 @@ encodes and decodes). Every value 0 means "no data".
   growing by 1.16); a sample is a hit while the ray is behind the depth by less than 1.5 steps plus
   16 units, and only once the ray has been seen in front of the depth (so a ray a normal map tips
   under its own surface does not hit itself; the cost: contact reflections within the first step
-  or two are lost); then 4 halvings of the last step. No jitter and no temporal accumulation in
-  this version. The sky and the first-person arms and weapon (their depth squeezed into the
-  nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.
+  or two are lost); then 4 halvings of the last step. One ray a pixel, no jitter and no temporal
+  accumulation in this version. The sky and the first-person arms and weapon (their depth squeezed
+  into the nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.
+- **The blur** [design: tuned by eye, not yet against a pack]: the hit is read from the pyramid at
+  the level the reflection's cone covers there. The cone's half-angle has the tangent `roughness`
+  (Bevy's, the perceptual roughness squared, clamped as Bevy clamps it; `CONE_SCALE` 1.0); its
+  width at the hit is `2 x t x tan`, `t` the distance the ray travelled, and on the screen `width x
+  focal length in pixels / the hit's depth`; the level is its log2 (fractional: the sampler is
+  linear between levels), at most the top. So a rougher surface, or one further from what it
+  reflects, reads a blurrier level. The cube's term this replaces is the cube at the roughness's
+  own level, so a rough pixel compares a blurred screen with a blurred cube.
+  The leak guard: the pyramid's averages are not depth aware, so a level whose footprint straddles
+  a depth edge mixes the hit's surface with what lies behind or before it. Before reading, the four
+  corners of the footprint are checked in the prepass depth; while any is the sky, a first-person
+  shape or more than 5 % of the hit's depth away (`LEAK_TOLERANCE`), the level is lowered by one (at
+  most 8 times, 4 depth reads each). Left [design: accepted for this version]: a thin object between
+  the corners still leaks into a blurred hit; at a depth edge the reflection turns sharper than its
+  neighbours (its level was lowered), which can read as a crisp rim; the pyramid's edge texels
+  under an upscaler mix in the copy's stale area outside the render rectangle at the highest levels.
 - **The amount**: `picture += trust x W x (hit - cube)`, drawn with additive blending into the
   view's main colour attachment (on a multisampled view into every sample of the pixel, so its
   resolve gains the same amount; at an edge pixel that is sample 0's surface's change, S2's
@@ -6201,14 +6241,16 @@ encodes and decodes). Every value 0 means "no data".
   left it out of W), so with that row on the change is a little too strong in occluded corners;
   mark 2 (room probes in the view): a room probe whose box holds the pixel may have been read in
   place of the view's cube, so the change is held to 0.5 there (`PROBE_TRUST`, a hedge).
-- **The trust**, the product of: the roughness (full under 0.30, nothing from 0.45, smoothstep;
-  developer aid `NVF_PLAY_DEBUG_SSR_ROUGHNESS=full,none`), the mark (0 nothing, 2 half), the hit's
-  distance from the picture's edge (to 0.08 of it), the ray's slope toward the camera (view-space
-  z of its direction 0.2 to 0.6; from 0.6 nothing is marched), the share of the march spent (from
-  0.6 to its end) and the depth gap at the hit over the thickness (from 0.5 to 1: a ray that went
-  well behind the depth passed behind something rather than hitting it). A miss adds exactly zero
-  (the pixel is not drawn). The same function on the CPU, `reflect.rs` `trust` and `amount`, with
-  its tests; a test holds the shader's numbers to the mirror's.
+- **The trust**, the product of: the roughness against the reach (full under reach - 0.15, nothing
+  from the reach, smoothstep), the cone's reliability (a cone wider than the pyramid's top level is
+  blurred less than it should be: from the top level to 2 levels beyond it the trust falls to
+  nothing, `CONE_FADE`), the mark (0 nothing, 2 half), the hit's distance from the picture's edge
+  (to 0.08 of it), the ray's slope toward the camera (view-space z of its direction 0.2 to 0.6;
+  from 0.6 nothing is marched), the share of the march spent (from 0.6 to its end) and the depth
+  gap at the hit over the thickness (from 0.5 to 1: a ray that went well behind the depth passed
+  behind something rather than hitting it). A miss adds exactly zero (the pixel is not drawn). The
+  same functions on the CPU, `reflect.rs` `trust`, `amount`, `cone_level` and `cone_trust`, with
+  their tests; a test holds the shader's numbers to the mirror's.
 - **Fog** [design: approximate]: the hit comes fogged at its own distance from the eye, and W
   holds this pixel's fog transmittance (S2), so the hit's light is fogged by both; the true path
   (eye to pixel, then pixel to hit) is fogged once over its length. Indoors and with the usual
@@ -6217,26 +6259,38 @@ encodes and decodes). Every value 0 means "no data".
 - **The first-person weapon**: it writes mark 0 (S2), so it neither reflects nor is traced; a ray
   that meets it on the screen is never stopped by it (its squeezed depth is not a world surface),
   so a reflection whose hit lies behind the gun on the screen finds the depth there to be the gun's,
-  does not count it, and ends in a miss: the cube's reflection stays there.
+  does not count it, and ends in a miss: the cube's reflection stays there. The leak guard counts a
+  footprint corner on the gun as off the surface, so the gun is not blurred into a hit beside it.
 - **Multisampling and upscalers**: both cases are drawn; the trace pipeline is specialised by the
   sample count (`MULTISAMPLED` binds the prepass depth as a multisampled texture). Without motion
   vectors there is no history; under TAA, DLSS or FSR the jittered depth and picture are consistent
   frame by frame, and the upscaler's history smooths what changes with the jitter.
 - **The self-test**, developer aid `NVF_PLAY_DEBUG_SSR_SELF_TEST=1`: each hit is replaced by the
-  cube's own term, and every pixel of the main pass is drawn (adding zero) instead of only those
-  traced, so the copy, the blend and the resolve are exercised on every pixel; a compute pass
-  then takes the picture again (copied or resolved as before) and counts the pixels whose value
-  changed (bits differ and the values are not equal), and every 3 s one line says
-  `screen-space reflections self-test: 0 of N pixels changed (M traced)`. Anything above 0 is a
-  fault of the plumbing (smoke `surface-reflections-self-test`).
-- **Cost**: the GPU span `nvf_surface_reflections` (copy or resolve, trace, and under the
-  self-test the second copy and the count) beside the buffer's `nvf_surface_resolve`, both in
-  `--log-frame-times`. Expected [hypothesis, not measured]: the copy about a tenth of a
-  millisecond at 1920x1080 on a mid-range desktop GPU (16.6 MB written, as much read; more with
-  4x multisampling's samples), and the trace in proportion to the pixels under the roughness cut
-  (the developer view's count): each takes up to 28 + 4 depth reads and one cube sample.
+  cube's own term, the very value the composite takes away (after the march, the level choice and
+  the pyramid read, which still run), so every drawn pixel adds `trust x W x 0`, exactly zero,
+  whatever the blur found; and every pixel of the main pass is drawn (adding zero) instead of only
+  those traced, so the copy, the pyramid, the blend and the resolve are exercised on every pixel (the
+  pyramid's levels are written into the copy, never into the picture; the check reads the copy's
+  level 0). A compute pass then takes the picture again (copied or resolved as before) and counts
+  the pixels whose value changed (bits differ and the values are not equal), and every 3 s one
+  line says `screen-space reflections self-test: 0 of N pixels changed (M traced)`, M the pixels
+  under the reach. Anything above 0 is a fault of the plumbing (smoke
+  `surface-reflections-self-test`).
+- **The test panel**, developer aid `NVF_PLAY_DEBUG_SSR_PANEL=1` (with the mount pack,
+  `NVF_PLAY_TEST_PBR_MOUNT_PACK=1`): 4 s in, a 300 x 300-unit panel of the pack's generated smooth
+  metal (`metal20`, roughness 0.2; nvf_assets `mount_pack_panel`, the real NIF material path) is
+  laid flat 300 units ahead of the world camera and 90 below its eye, so a run without a real pack
+  has a surface to trace (smoke `surface-reflections-self-test-panel` expects M above 0).
+- **Cost**: the GPU span `nvf_surface_reflections` (copy or resolve, the pyramid, the trace, and
+  under the self-test the second copy and the count) beside the buffer's `nvf_surface_resolve`,
+  both in `--log-frame-times`. Expected [hypothesis, not measured]: the copy and the pyramid a few
+  tenths of a millisecond at most at 1920x1080 on a mid-range desktop GPU, and the trace in
+  proportion to the pixels under the reach (the developer view's count): each takes up to 28 + 4
+  depth reads, up to 32 more for the leak guard, one cube sample and one pyramid sample. A higher
+  reach traces more pixels.
   Smoke: `surface-reflections-off`, `surface-reflections-taa`, `surface-reflections-msaa`,
-  `surface-reflections-self-test` (4x) and `surface-reflections-self-test-taa`.
+  `surface-reflections-self-test` (4x), `surface-reflections-self-test-taa`,
+  `surface-reflections-self-test-panel` and `surface-reflections-reach`.
 
 ## 4. Tried and dropped
 
