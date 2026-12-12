@@ -2784,7 +2784,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Update,
         (
             codemod_hud::drive_codemod_hud,
-            codemod_projectiles::drive_codemod_projectiles,
+            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
             codemod_content::drive_codemod_content,
             codemod_vehicles::drive_vehicles,
         )
