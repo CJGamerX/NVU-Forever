@@ -325,6 +325,17 @@ pub(crate) fn fog_share(step: impl Fn(Vec3) -> Vec3) -> Vec3 {
     (step(Vec3::ONE) - step(Vec3::ZERO)).clamp(Vec3::ZERO, Vec3::ONE)
 }
 
+/// What the pass adds to one channel of a picture value `picture` (surface_reflections.wesl, its
+/// output): `change = trust x W x (hit - cube)`, held to `-picture` at the least, a guard so the
+/// picture never goes below zero. The guard is not what keeps the result at or above the picture
+/// without the cube's light: W holding every factor the forward shading put on the cube's light
+/// (the ambient occlusion's too, nvf_assets nif_material.wesl `nvf_surface_cube_ao`) does. The CPU
+/// mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn added(picture: f32, trust: f32, w: f32, hit: f32, cube: f32) -> f32 {
+    (trust * w * (hit - cube)).max(-picture)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The developer aids.
 
@@ -1091,6 +1102,51 @@ mod tests {
         assert_eq!(fog_share(|c| c * 2.0), Vec3::ONE, "steeper than 1");
         assert_eq!(fog_share(|c| Vec3::ONE - c), Vec3::ZERO, "falling");
         assert_eq!(fog_share(|_| Vec3::new(0.3, 0.7, 0.1)), Vec3::ZERO, "a developer view");
+    }
+
+    /// The forward shading writes `rest + ao x W x cube` (rest: everything but the cube's light;
+    /// ao: the ambient occlusion's factor on the cube's light, 1 with the row off), the writer
+    /// stores `ao x W`, and the pass adds `trust x stored x (hit - cube)`: for any hit at or above
+    /// zero the result is never below `rest`, without the guard already, and at full trust it is
+    /// `rest + ao x W x hit`. The weight without the factor (S3 before this fix) took away cube light
+    /// the occlusion had removed: below `rest` with a dark hit. The guard keeps even that at or
+    /// above zero.
+    #[test]
+    fn the_result_never_falls_below_the_picture_without_the_cube() {
+        let mut cases = 0;
+        for rest in [0.0f32, 0.01, 0.3, 2.0] {
+            for cube in [0.0f32, 0.05, 0.2, 1.0, 6.0] {
+                for hit in [0.0f32, 0.02, 0.5, 1.0, 9.0] {
+                    for w in [0.0f32, 0.04, 0.3, 1.0] {
+                        for ao in [0.0f32, 0.1, 0.5, 0.9, 1.0] {
+                            for trust in [0.0f32, 0.25, 0.5, 1.0] {
+                                let picture = rest + ao * w * cube;
+                                let stored = ao * w;
+                                let unguarded = picture + trust * stored * (hit - cube);
+                                let guarded = picture + added(picture, trust, stored, hit, cube);
+                                let tolerance = 1e-5 * (1.0 + picture + hit);
+                                assert!(unguarded >= rest - tolerance, "rest {rest} cube {cube} hit {hit} w {w} ao {ao} trust {trust}: {unguarded}");
+                                assert!((guarded - unguarded).abs() <= tolerance, "the guard changes nothing here");
+                                if trust == 1.0 {
+                                    assert!((unguarded - (rest + ao * w * hit)).abs() <= tolerance, "full trust: rest + ao W hit");
+                                }
+                                cases += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 4 * 5 * 5 * 4 * 5 * 4);
+        // The weight without the factor: a dark hit in an occluded corner goes below `rest`.
+        let (rest, cube, w, ao) = (0.01f32, 1.0f32, 0.3f32, 0.2f32);
+        let picture = rest + ao * w * cube;
+        assert!(picture + (w * (0.0 - cube)) < rest, "the old weight darkened below the picture without the cube");
+        // The guard alone keeps that at zero, not below.
+        assert_eq!(picture + added(picture, 1.0, w, 0.0, cube), 0.0);
+        // Under the self-test (hit = cube) the guard adds exactly nothing.
+        assert_eq!(added(0.0, 1.0, 0.5, 0.7, 0.7), 0.0);
+        assert_eq!(added(0.4, 1.0, 0.5, 0.7, 0.7), 0.0);
     }
 
     #[test]

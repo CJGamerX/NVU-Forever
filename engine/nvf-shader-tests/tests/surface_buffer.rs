@@ -84,7 +84,13 @@ const WRITER: &str = "@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERS
 /// the first-person struct's members taken out, its return as it was.
 fn nif_without_the_buffer(source: &str) -> String {
     let mut out = source.to_string();
-    cut(&mut out, &format!("// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).\n{WRITER} import nvf_assets::surface_buffer::{{nvf_surface_0, nvf_surface_1, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES}};\n"));
+    cut(
+        &mut out,
+        &format!(
+            "// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).\n{WRITER} import nvf_assets::surface_buffer::{{nvf_surface_0, nvf_surface_1, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES}};\n{} && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::nvf_cube_spec_ao;\n",
+            WRITER.trim_end_matches(')')
+        ),
+    );
     cut_span(&mut out, "\n// [design, #6151] The thin surface buffer's weight W", "    return MARK_VIEW_CUBE;\n}\n");
     cut_span(&mut out, "    // The thin surface buffer's targets (#6151, bevy_pbr forward_io.wesl's members), written 0:\n", "    @location(2) nvf_surface_1: vec4<f32>,\n");
     cut(&mut out, "    @if(!NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));\n    @if(NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z), vec4(0.0), vec4(0.0));\n");
@@ -227,6 +233,8 @@ fn the_nif_writer_is_where_the_cube_is_read() {
             (cube.to_vec(), true),
             ([&cube[..], &["MAY_DISCARD"][..]].concat(), true),
             ([&cube[..], &["DISTANCE_FOG", "NVF_AMBIENT_OCCLUSION"][..]].concat(), true),
+            // The ambient occlusion row alone (W takes its factor on the cube's light).
+            ([&cube[..], &["NVF_AMBIENT_OCCLUSION"][..]].concat(), true),
             // The fog alone. Not TONEMAP_IN_SHADER: bevy_core_pipeline's tonemapping is not
             // registered with the support's compiler.
             ([&cube[..], &["DISTANCE_FOG"][..]].concat(), true),
@@ -250,6 +258,77 @@ fn the_nif_writer_is_where_the_cube_is_read() {
     // cube's plain weight, so no writer (physical_pbr.rs's split skin, with the opt-in).
     let skin = ["NVF_PHYSICAL_PBR", "ENVIRONMENT_MAP", "NVF_SKIN_SSS", "NVF_SKIN_SPLIT", "NVF_SKIN_ALBEDO", "DEPTH_PREPASS", "NVF_PBR_REFLECT", DEF];
     assert!(!writes(&Compiler::with_sss(true).compile(NIF, &skin)), "{skin:?}");
+}
+
+/// The global the ambient occlusion's hook leaves its factor on the cube's light in (nvforever
+/// ssao_lighting.wesl `nvf_cube_spec_ao`), if composed.
+fn cube_ao_global(compiled: &Compiled) -> Option<naga::Handle<naga::GlobalVariable>> {
+    compiled.module.global_variables.iter().find(|(_, g)| g.name.as_deref().is_some_and(|n| n.contains("nvf_cube_spec_ao"))).map(|(h, _)| h)
+}
+
+/// The composed functions whose names hold `name`.
+fn functions<'a>(compiled: &'a Compiled, name: &'a str) -> impl Iterator<Item = &'a naga::Function> + 'a {
+    compiled.module.functions.iter().map(|(_, f)| f).filter(move |f| f.name.as_deref().is_some_and(|n| n.contains(name)))
+}
+
+/// Whether `function` stores into `global` anywhere in its body.
+fn stores_into(function: &naga::Function, global: naga::Handle<naga::GlobalVariable>) -> bool {
+    fn walk(block: &naga::Block, f: &naga::Function, g: naga::Handle<naga::GlobalVariable>) -> bool {
+        block.iter().any(|s| match s {
+            naga::Statement::Store { pointer, .. } => matches!(f.expressions[*pointer], naga::Expression::GlobalVariable(h) if h == g),
+            naga::Statement::Block(b) => walk(b, f, g),
+            naga::Statement::If { accept, reject, .. } => walk(accept, f, g) || walk(reject, f, g),
+            naga::Statement::Switch { cases, .. } => cases.iter().any(|c| walk(&c.body, f, g)),
+            naga::Statement::Loop { body, continuing, .. } => walk(body, f, g) || walk(continuing, f, g),
+            _ => false,
+        })
+    }
+    walk(&function.body, function, global)
+}
+
+/// Whether `function` reads `global` (any expression naming it).
+fn names(function: &naga::Function, global: naga::Handle<naga::GlobalVariable>) -> bool {
+    function.expressions.iter().any(|(_, e)| matches!(e, naga::Expression::GlobalVariable(h) if *h == global))
+}
+
+/// The writer's W takes the ambient occlusion's factor on the cube's light from the lighting
+/// itself (#6151): the hook stores the very factor it scales the cube's specular light by in one
+/// private global, in the display-value and in the Physical light loop, and the writer reads that
+/// global and works out no factor of its own. Without the ambient occlusion row there is no such
+/// global and the writer's factor is 1.
+#[test]
+fn the_writers_occlusion_is_the_lightings() {
+    use support::production_ambient_occlusion_hook as hook;
+    // The text: each loop sets the factor once, to the value it multiplies the cube's light by.
+    assert!(hook::ENV_LIGHT_HOOKED.contains("        environment_light.specular *= nvf_ao_spec;\n        nvf_cube_spec_ao = nvf_ao_spec;\n"));
+    assert!(hook::PHYSICAL_IBL_AO_HOOKED.contains("    nvf_cube_spec_ao = nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);\n    @if(NVF_AMBIENT_OCCLUSION)\n    let nvf_ibl_spec_ao = specular_occlusion * nvf_cube_spec_ao;\n"));
+    for edits in [&hook::HOOK_EDITS[..], &hook::PHYSICAL_HOOK_EDITS[..]] {
+        let sets: usize = edits.iter().map(|(_, text, _)| text.matches("nvf_cube_spec_ao = ").count()).sum();
+        assert_eq!(sets, 1, "one place sets the factor in each loop");
+    }
+    let nif = nif_source();
+    assert!(nif.contains("* specular_occlusion * nvf_surface_cube_ao();\n}"), "W takes the factor");
+    assert!(nif.contains("    @if(NVF_AMBIENT_OCCLUSION) ao = nvf_cube_spec_ao;\n"), "read, as the hook left it");
+    let writer = &nif[nif.find("fn nvf_surface_cube_weight(").unwrap()..nif.find("fn nvf_surface_cube_mark(").unwrap()];
+    for formula in ["nvf_specular_visibility(", "nvf_specular_ao(", "nvf_ambient_visibility(", "nvf_physical_occlusion("] {
+        assert!(!writer.contains(formula), "the writer works out no factor of its own: {formula}");
+    }
+    // Composed: the lighting stores into the global, the writer reads it, in both loops.
+    let cube = ["ENVIRONMENT_MAP", "NVF_PBR_REFLECT", DEF];
+    for (physical, mut compiler) in [(false, Compiler::with_reflection_gate()), (true, Compiler::with_physical_pbr_and_pairing())] {
+        let loop_def: &[&'static str] = if physical { &["NVF_PHYSICAL_PBR"] } else { &[] };
+        let on = compiler.compile(NIF, &[&cube[..], loop_def, &["NVF_AMBIENT_OCCLUSION"][..]].concat());
+        let global = cube_ao_global(&on).unwrap_or_else(|| panic!("physical={physical}: the factor's global"));
+        assert_eq!(on.module.global_variables[global].space, naga::AddressSpace::Private, "physical={physical}");
+        assert!(functions(&on, "apply_pbr_lighting").any(|f| stores_into(f, global)), "physical={physical}: the lighting sets it");
+        assert!(functions(&on, "nvf_surface_cube_ao").any(|f| names(f, global)), "physical={physical}: the writer reads it");
+        let off = compiler.compile(NIF, &[&cube[..], loop_def].concat());
+        assert!(writes(&off), "physical={physical}");
+        assert!(
+            cube_ao_global(&off).is_none_or(|g| !functions(&off, "nvf_surface_cube_ao").any(|f| names(f, g))),
+            "physical={physical}: no factor read without the ambient occlusion row"
+        );
+    }
 }
 
 /// nvforever's passes over the buffer: the first-sample resolve, the developer view in each of

@@ -98,6 +98,7 @@ import bevy_pbr::{
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
 // The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES};
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::nvf_cube_spec_ao;
 @if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::prepass::utils as prepass_utils;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::get_world_from_local;
 @if(!PREPASS_PIPELINE) import nvf_assets::first_person_depth;
@@ -186,15 +187,30 @@ import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_mate
 // environment_map.wesl `environment_map_light` makes `.specular` the cube's radiance (its
 // intensity included) times FssEss = (F0 F_ab.x + F_ab.y) x the pre-baked occlusion
 // saturate(dot(F0, 16.5)), mixed by the metallic, which is linear in F0, so this one product.
-// The view's exposure is left out (one number a view, the reader's to apply), and so are the
-// screen-space ambient occlusion's factor on the cube's light (the ambient occlusion row, read
-// inside the lighting call from its own texture) and a clearcoat or anisotropy layer (no
-// writer here: the import's condition).
+// Times the screen-space ambient occlusion's factor on the cube's specular light where the
+// ambient occlusion row is on (`nvf_surface_cube_ao`: the very value the lighting call applied,
+// which it leaves behind, so W cannot differ from it; without it the reader would take away cube
+// light the occlusion had already removed and darken occluded corners below the picture without
+// the cube). Only called after that call. The view's exposure is left out (one number a view,
+// the reader's to apply), and so is a clearcoat or anisotropy layer (no writer here: the
+// import's condition).
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) fn nvf_surface_cube_weight(base_color: vec3<f32>, metallic: f32, reflectance: vec3<f32>, perceptual_roughness: f32, N: vec3<f32>, V: vec3<f32>, specular_occlusion: f32) -> vec3<f32> {
     let NdotV = max(dot(N, V), 0.0001);
     let F_ab = F_AB(perceptual_roughness, NdotV);
     let F0 = calculate_F0(base_color, metallic, reflectance);
-    return (F0 * F_ab.x + F_ab.y) * saturate(dot(F0, vec3(50.0 * 0.33))) * specular_occlusion;
+    return (F0 * F_ab.x + F_ab.y) * saturate(dot(F0, vec3(50.0 * 0.33))) * specular_occlusion * nvf_surface_cube_ao();
+}
+
+// [design, #6151] The ambient occlusion's factor on the cube's specular light in this fragment,
+// as `apply_pbr_lighting` applied it: the value the ambient occlusion's hook leaves in nvforever
+// ssao_lighting.wesl `nvf_cube_spec_ao` (ssao_lighting/hook.rs: display-value lighting's
+// `nvf_ao_spec` in a world view, `ENV_LIGHT_HOOKED`; Physical lighting's specular occlusion of
+// the sky's light, `PHYSICAL_IBL_AO_HOOKED`), read, never worked out again here. 1 without the
+// ambient occlusion row.
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) fn nvf_surface_cube_ao() -> f32 {
+    var ao = 1.0;
+    @if(NVF_AMBIENT_OCCLUSION) ao = nvf_cube_spec_ao;
+    return ao;
 }
 
 // The mark of the cube the fragment reads (surface_buffer.wesl): the view's own, unless Bevy's

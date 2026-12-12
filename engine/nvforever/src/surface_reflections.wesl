@@ -18,12 +18,15 @@
 //
 //     picture += trust x W x (hit - cube_term)
 //
-// with W the buffer's weight squared back (the split-sum weight, the specular occlusion, the holes'
+// with W the buffer's weight squared back (the split-sum weight, the specular occlusion, the
+// ambient occlusion's factor on the cube's light as the lighting applied it, the holes'
 // edge and this pixel's fog share: the post-lighting step's secant from black to white, exact
 // indoors and with the fog off, an approximation outdoors, nvf_assets surface_buffer.wesl
 // `nvf_surface_fog_share`) and cube_term = the cube's
 // radiance x Bevy's intensity for the view x the view's exposure, as the forward shading wrote it
-// (the hit is a picture value, after the exposure, so the exposure goes with the cube's term). A
+// (the hit is a picture value, after the exposure, so the exposure goes with the cube's term).
+// So at full trust the pixel holds what it had without the cube's light plus W x hit, never less
+// for a hit at or above 0; a guard still keeps the change from taking the picture below 0. A
 // miss, or a pixel the pass leaves out, adds nothing (discarded). Under the self-test
 // (`ssr.flags.x`) the hit is replaced by cube_term itself, every pixel of the main pass is drawn
 // and each adds exactly zero: the picture must come out bit-for-bit as without the pass
@@ -296,5 +299,15 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> @location(0) vec
     if self_test {
         colour = cube_term;
     }
-    return vec4(amount * hit.trust * cone * W * (colour - cube_term), 0.0);
+    let change = amount * hit.trust * cone * W * (colour - cube_term);
+    // A guard, not the fix: the change never takes the picture below zero (surface_buffer/
+    // reflect.rs `added`). W holds every factor the forward shading put on the cube's light, the
+    // ambient occlusion's too, so the picture less the cube's share is never negative and a hit
+    // of zero leaves at least that; what this catches is only a mismatch left (the 10-bit normal
+    // and roughness, a room probe read in place of the cube). The picture is the copy's level 0
+    // at the pixel (on a multisampled view the samples' average). Under the self-test the change
+    // is zero and so is what this returns: max(0, -picture) is 0 (or -0, which adds nothing) for
+    // a picture at or above 0.
+    let picture = textureLoad(opaque, pixel, 0).rgb;
+    return vec4(max(change, -picture), 0.0);
 }

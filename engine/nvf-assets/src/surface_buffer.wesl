@@ -20,7 +20,9 @@
 // - r, g, b: the square root of W, the factor the forward shading multiplied the cube's
 //   radiance by on its way into the picture (before the view's exposure): its split-sum
 //   weight, the fragment's specular occlusion (the authored mark, the ORM's occlusion, the
-//   mesh's share) and the fog's share (`nvf_surface_fog_share`). The square root gives a
+//   mesh's share), the screen-space ambient occlusion's factor on the cube's light where that
+//   row is on (the lighting's own, nif_material.wesl `nvf_surface_cube_ao`) and the fog's share
+//   (`nvf_surface_fog_share`). The square root gives a
 //   dielectric's F0 = 0.04 about 51 steps instead of 10. Squared back, W.
 // - a: 0, kept.
 

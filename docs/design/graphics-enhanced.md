@@ -6076,18 +6076,25 @@ encodes and decodes). Every value 0 means "no data".
   `(F0 F_ab.x + F_ab.y) x saturate(dot(F0, 16.5))` (environment_map.wesl `environment_map_light`,
   FssEss: F0 from `calculate_F0`, F_ab from `F_AB(roughness, N.V)`), times the fragment's
   specular occlusion (the reflection gate's weight: the authored mark, the ORM's occlusion, the
-  mesh's share under the mesh terrain blend), times what the colour keeps of it on the way out
+  mesh's share under the mesh terrain blend), times the screen-space ambient occlusion's factor
+  on the cube's specular light where the ambient occlusion row is on (S3's fix round: the very
+  value the lighting applied, which the occlusion's hook leaves in a private global,
+  ssao_lighting.wesl `nvf_cube_spec_ao`, and the writer reads, nif_material.wesl
+  `nvf_surface_cube_ao`: display-value lighting's `nvf_ao_spec` in a world view, Physical
+  lighting's specular occlusion of the sky's light; never worked out a second time, so the two
+  cannot drift; nvf-shader-tests `the_writers_occlusion_is_the_lightings`), times what the colour keeps of it on the way out
   (1 - the holes' edge band, and the fog's share: the post-lighting step on white less on black,
   per channel, held to [0, 1], its secant from black to white; exact indoors, where the step is a
   linear mix, and with the fog off; an approximation outdoors, see the reader's limits below;
   nvf_assets surface_buffer.wesl `nvf_surface_fog_share`; the developer views hooked into the
   step's end draw a value independent of the colour, so the share is 0 there). Computed by the NIF fragment from the very inputs
-  of its `apply_pbr_lighting` call (nif_material.wesl `nvf_surface_cube_weight`), not read back
-  from inside it. Left out: the view's exposure (one number a view; the reader applies it), and
-  the screen-space ambient occlusion's factor on the cube's light where the ambient occlusion
-  row is on (read inside the lighting call from its own texture, a function of the occlusion,
-  N.V and the roughness, which the reader can apply the same way). Stored as its square root: a
-  dielectric's F0 of 0.04 gets about 51 steps of 8 bits instead of 10.
+  of its `apply_pbr_lighting` call (nif_material.wesl `nvf_surface_cube_weight`), the occlusion's
+  factor read back from what that call left. Left out: the view's exposure (one number a view;
+  the reader applies it). S2 left the occlusion's factor out too, for the reader to apply; no
+  reader did, and with the row on the reader took away cube light the occlusion had already
+  removed, darkening occluded corners below the picture without the cube (a dark strip along a
+  workbench's back rail, under the temporal anti-aliasing, gone with the row off). Stored as its
+  square root: a dielectric's F0 of 0.04 gets about 51 steps of 8 bits instead of 10.
 - **Writers**: only the NIF main pass of an opaque or alpha-tested shape writes data, and only
   where the reflection gate lets it read the view's cube (the run's reflections on, the view with
   a cube of its own, the fragment's weight above 0: an authored material, owner's decision of
@@ -6242,10 +6249,17 @@ encodes and decodes). Every value 0 means "no data".
   cube)`). Inexact where: the normal and roughness come back through 10 bits each (the cube is
   read along a direction and at a level as near the forward shading's as the encoding allows, not
   bit for bit, so `hit - cube` is not exactly what replacing the forward shading's sample would
-  change); the ambient occlusion row's factor on the cube's light is not applied (S2
-  left it out of W), so with that row on the change is a little too strong in occluded corners;
-  mark 2 (room probes in the view): a room probe whose box holds the pixel may have been read in
-  place of the view's cube, so the change is held to 0.5 there (`PROBE_TRUST`, a hedge).
+  change); mark 2 (room probes in the view): a room probe whose box holds the pixel may have been
+  read in place of the view's cube, so the change is held to 0.5 there (`PROBE_TRUST`, a hedge);
+  under Physical lighting with the ambient occlusion row on, the cube's light was read along the
+  occlusion's bent normal (ssao_lighting/hook.rs `PHYSICAL_ENV_LIGHT_HOOKED`), which turns the
+  lookup of a rough surface, while the cube's term is rebuilt from the buffer's normal [hypothesis:
+  small, since the bend is weighted by the occlusion and a smooth surface keeps R; not measured].
+  With W holding every factor on the cube's light, the pixel at full trust is what it had
+  without the cube's light plus `W x hit`, never less for a hit at or above zero (`reflect.rs`
+  `added` and its test). A guard still holds the change to at least minus the picture (the copy's
+  level 0 at the pixel), so a mismatch left (those above) cannot drive the picture below zero; it
+  is a guard, not the fix, and under the self-test it adds exactly nothing.
 - **The trust**, the product of: the roughness against the reach (full under reach - 0.15, nothing
   from the reach, smoothstep), the cone's reliability (a cone wider than the pyramid's top level is
   blurred less than it should be: from the top level to 2 levels beyond it the trust falls to
