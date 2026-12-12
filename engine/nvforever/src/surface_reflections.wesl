@@ -647,6 +647,15 @@ fn filter_reflections(@builtin(position) position: vec4<f32>) -> Output {
     }
     let t0 = textureLoad(surface_0, pixel, 0);
     let N = nvf_surface_decode_normal(t0.rg);
+    let filtered = filter_mean(pixel, own.rgb, N);
+    let change = amount_at(t0.b, nvf_surface_mark(t0)) * nvf_surface_weight(textureLoad(surface_1, pixel, 0)) * filtered;
+    return finish(pixel, change, N);
+}
+
+// The filter's mean at traced pixel `pixel` (its own change `own`, its buffer normal `N`): the
+// weighted mean of the changes of the traced pixels in its 3 x 3 (surface_buffer/reflect.rs
+// `filtered`, its CPU mirror).
+@if(FILTER) fn filter_mean(pixel: vec2<i32>, own: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     let near = view.clip_from_view[3][2];
     let z = near / depth_at(pixel);
     let start = vec2<i32>(view.main_pass_viewport.xy);
@@ -670,7 +679,31 @@ fn filter_reflections(@builtin(position) position: vec4<f32>) -> Output {
             weight += w;
         }
     }
-    let filtered = select(own.rgb, sum / weight, weight > 0.0);
-    let change = amount_at(t0.b, nvf_surface_mark(t0)) * nvf_surface_weight(textureLoad(surface_1, pixel, 0)) * filtered;
-    return finish(pixel, change, N);
+    return select(own, sum / weight, weight > 0.0);
+}
+
+// The developer view (surface_buffer/reflect.rs `VIEW_AID`, `NVF_PLAY_DEBUG_SSR_VIEW`): per pixel
+// what the pass found, into the view's own texture (cleared to 0; drawn over the screen after the
+// post-processing, surface_reflections_view.wesl, and counted): red the hit's trust (with the
+// cone's), green the level read over the pyramid's top, blue 1 where the guard holds the change
+// (the pixel's change, the filter's mean on a view without temporal anti-aliasing, would take the
+// picture below zero), else 0.25 for a miss and 0 for a hit; alpha 1 where traced. A pixel not
+// traced: dark purple, alpha 0. The same trace as the pass's (the same stratum), drawn again.
+@fragment
+fn trace_view(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    if outside(position.xy) {
+        discard;
+    }
+    let pixel = vec2<i32>(position.xy);
+    let found = trace(position.xy, select(0.0, stratum(pixel), ssr.flags.z != 0u));
+    if !found.traced {
+        return vec4(0.12, 0.0, 0.12, 0.0);
+    }
+    var delta = found.delta;
+    @if(FILTER) delta = filter_mean(pixel, found.delta, found.N);
+    let change = found.amount * found.W * delta;
+    let clamped = any(change < -textureLoad(opaque, pixel, 0).rgb);
+    let top = max(f32(textureNumLevels(opaque) - 1u), 1.0);
+    let hit = found.trust > 0.0;
+    return vec4(found.trust, select(0.0, found.level / top, hit), select(select(0.25, 0.0, hit), 1.0, clamped), 1.0);
 }

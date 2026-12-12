@@ -6343,7 +6343,11 @@ encodes and decodes). Every value 0 means "no data".
   without the cube's light plus `W x hit`, never less for a hit at or above zero (`reflect.rs`
   `added` and its test). A guard still holds the change to at least minus the picture (the copy's
   level 0 at the pixel), so a mismatch left (those above) cannot drive the picture below zero; it
-  is a guard, not the fix, and under the self-test it adds exactly nothing.
+  is a guard, not the fix, and under the self-test it adds exactly nothing. On a multisampled
+  view the copy's level 0 is the samples' average, so at an edge pixel the guard is measured
+  against a mix of surfaces, not the traced sample's own value [design: accepted; how often the
+  guard holds a change is counted by the developer view below, so a run can tell whether this
+  matters].
 - **The trust**, the product of: the roughness against the reach (full under reach - 0.15, nothing
   from the reach, smoothstep), the cone's reliability (a cone wider than the pyramid's top level is
   blurred less than it should be: from the top level to 2 levels beyond it the trust falls to
@@ -6406,6 +6410,20 @@ encodes and decodes). Every value 0 means "no data".
   line says `screen-space reflections self-test: 0 of N pixels changed (M traced)`, M the pixels
   under the reach. Anything above 0 is a fault of the plumbing (smoke
   `surface-reflections-self-test`).
+- **The developer view** [design; S3's fourth fix round], developer aid
+  `NVF_PLAY_DEBUG_SSR_VIEW=1` (builds with the aids; it needs the pass running: the row on and a
+  cube to reflect): after the pass, its trace runs again (the same stratum; on a view without
+  temporal anti-aliasing with the filter's mean, read from the filter's texture) into a texture
+  of its own (`trace_view`), drawn over the whole screen after the post-processing (the main
+  pass's rectangle stretched over it, as the surface buffer's view; `surface_reflections_view.wesl`):
+  red the hit's trust (with the cone's), green the level read over the pyramid's top, blue 1
+  where the guard holds the change (the pixel's change, the filter's mean where filtered, below
+  minus the copy), else dim blue (0.25) for a miss; dark purple a pixel not traced. So the hit and
+  miss noise and the level's steps can be seen directly. A compute pass counts each frame the
+  pixels traced, hit and held by the guard (words 4 to 7 of the self-test's count buffer, now 32
+  bytes), and every 3 s one line says `screen-space reflections view: T of N pixels traced, H hit;
+  the guard held C` (`view_line`). The picture under it still has the reflections; a save made
+  with the view on keeps the game's picture.
 - **The test panel**, developer aid `NVF_PLAY_DEBUG_SSR_PANEL=1` (with the mount pack,
   `NVF_PLAY_TEST_PBR_MOUNT_PACK=1`): 4 s in, a 160 x 160-unit panel of the pack's generated smooth
   metal (`metal20`, roughness 0.2; nvf_assets `mount_pack_panel`, the real NIF material path) is

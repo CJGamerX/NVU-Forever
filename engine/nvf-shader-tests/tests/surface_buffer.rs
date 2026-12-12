@@ -319,6 +319,8 @@ fn the_writers_occlusion_is_the_lightings() {
         let loop_def: &[&'static str] = if physical { &["NVF_PHYSICAL_PBR"] } else { &[] };
         let on = compiler.compile(NIF, &[&cube[..], loop_def, &["NVF_AMBIENT_OCCLUSION"][..]].concat());
         let global = cube_ao_global(&on).unwrap_or_else(|| panic!("physical={physical}: the factor's global"));
+        let named = on.module.global_variables.iter().filter(|(_, g)| g.name.as_deref().is_some_and(|n| n.contains("nvf_cube_spec_ao"))).count();
+        assert_eq!(named, 1, "physical={physical}: exactly one global of the factor's name (the writer reads the one the lighting sets)");
         assert_eq!(on.module.global_variables[global].space, naga::AddressSpace::Private, "physical={physical}");
         assert!(functions(&on, "apply_pbr_lighting").any(|f| stores_into(f, global)), "physical={physical}: the lighting sets it");
         assert!(functions(&on, "nvf_surface_cube_ao").any(|f| names(f, global)), "physical={physical}: the writer reads it");
@@ -401,6 +403,14 @@ fn the_reflection_pass_composes() {
         assert_eq!(has_mask(&filter, "filter_reflections"), multisampled, "multisampled={multisampled}: the filter's sample mask");
         assert_eq!(sampled_2d(&filter), sampled_2d(&plain) + 1, "multisampled={multisampled}: the filter's texture");
     }
+    // The developer view's trace (with and without the filter's mean), its picture and its count.
+    for defs in [&[][..], &["FILTER"][..], &["MULTISAMPLED"][..], &["MULTISAMPLED", "FILTER"][..]] {
+        let pass = compiler.compile("nvforever/surface_reflections.wesl", defs);
+        assert!(!has_mask(&pass, "trace_view"), "{defs:?}: the view's trace writes one sample");
+    }
+    let view = compiler.compile("nvforever/surface_reflections_view.wesl", &[]);
+    assert!(view.module.entry_points.iter().any(|e| e.name == "view" && e.stage == naga::ShaderStage::Fragment));
+    assert!(view.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
     let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
     assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
     let downsample = compiler.compile("nvforever/surface_reflections_downsample.wesl", &[]);

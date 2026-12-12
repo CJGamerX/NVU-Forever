@@ -104,6 +104,12 @@ pub(crate) const ROUGHNESS_AID: &str = "NVF_PLAY_DEBUG_SSR_ROUGHNESS";
 /// The test panel aid: `1` lays the generated smooth metal panel in front of the world camera
 /// (module notes); needs the mount pack (`NVF_PLAY_TEST_PBR_MOUNT_PACK=1`).
 pub(crate) const PANEL_AID: &str = "NVF_PLAY_DEBUG_SSR_PANEL";
+/// The developer view: `1` draws what the pass found per pixel over the whole screen after the
+/// post-processing (surface_reflections.wesl `trace_view`: red the hit's trust, green the level
+/// read, blue where the guard holds the change, dim blue a miss, dark purple a pixel not traced)
+/// and says every [`CHECK_EVERY`] seconds how many pixels were traced, hit and held by the guard
+/// ([`view_line`]). Needs the pass running (the row on, a cube to reflect).
+pub(crate) const VIEW_AID: &str = "NVF_PLAY_DEBUG_SSR_VIEW";
 
 /// [design] The trust kept where the light-probe array has room probes in the view (mark 2): a
 /// room probe may have taken the view cube's place there, so the cube term this pass takes away
@@ -161,6 +167,9 @@ const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub(crate) const COPY_BYTES: u64 = 8;
 /// Seconds between two self-test counts said.
 pub(crate) const CHECK_EVERY: f32 = 3.0;
+/// The count's words: the self-test's three and a spare (surface_reflections_check.wesl), then the
+/// developer view's four (surface_reflections_view.wesl `count`).
+pub(crate) const COUNT_WORDS: usize = 8;
 /// Seconds of real time before the test panel is laid (the world camera placed).
 const PANEL_AFTER: f32 = 4.0;
 
@@ -778,6 +787,8 @@ pub(crate) struct PassSettings {
     pub aid_cut: Option<(f32, f32)>,
     pub self_test: bool,
     pub panel: bool,
+    /// The developer view ([`VIEW_AID`]).
+    pub view: bool,
 }
 
 impl PassSettings {
@@ -797,6 +808,7 @@ impl PassSettings {
             aid_cut,
             self_test: warned(switch_asked(SELF_TEST_AID, crate::dev_aids::var(SELF_TEST_AID).as_deref())),
             panel: warned(switch_asked(PANEL_AID, crate::dev_aids::var(PANEL_AID).as_deref())),
+            view: warned(switch_asked(VIEW_AID, crate::dev_aids::var(VIEW_AID).as_deref())),
         }
     }
 }
@@ -841,6 +853,8 @@ struct ReflectView {
     /// On a view without temporal anti-aliasing, each traced pixel's change before its weight,
     /// which the filter reads (surface_reflections.wesl `changes`); `None` with one.
     changes: Option<CachedTexture>,
+    /// The developer view's texture ([`VIEW_AID`]).
+    shown: Option<CachedTexture>,
     uniform: Buffer,
     /// The roughness cut in the uniform.
     cut: (f32, f32),
@@ -863,6 +877,10 @@ struct ReflectPipelines {
     linear: Sampler,
     check_layout: BindGroupLayoutDescriptor,
     check: Option<CachedComputePipelineId>,
+    /// The developer view's picture and count (surface_reflections_view.wesl), with its aid.
+    view_layout: BindGroupLayoutDescriptor,
+    view_count_layout: BindGroupLayoutDescriptor,
+    view: Option<(CachedRenderPipelineId, CachedComputePipelineId)>,
 }
 
 /// The self-test's count: made in the main world (where Bevy's readback takes it from), filled in
@@ -888,15 +906,20 @@ pub(super) fn build_main(app: &mut App, settings: PassSettings) {
     if settings.panel {
         app.add_systems(Update, place_panel);
     }
-    if !settings.self_test {
+    if !settings.self_test && !settings.view {
         return;
     }
     app.add_plugins(ExtractResourcePlugin::<CheckCounts>::default())
-        .add_systems(Startup, |mut commands: Commands, mut buffers: ResMut<Assets<ShaderBuffer>>| {
-            let mut buffer = ShaderBuffer::from(vec![0u32; 4]);
+        .add_systems(Startup, move |mut commands: Commands, mut buffers: ResMut<Assets<ShaderBuffer>>| {
+            let mut buffer = ShaderBuffer::from(vec![0u32; COUNT_WORDS]);
             buffer.buffer_usage |= BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
             commands.insert_resource(CheckCounts(buffers.add(buffer)));
-            info!("screen-space reflections: self-test on (developer aid {SELF_TEST_AID}); the count every {CHECK_EVERY} s");
+            if settings.self_test {
+                info!("screen-space reflections: self-test on (developer aid {SELF_TEST_AID}); the count every {CHECK_EVERY} s");
+            }
+            if settings.view {
+                info!("screen-space reflections: developer view on (developer aid {VIEW_AID}); the count every {CHECK_EVERY} s");
+            }
         })
         .add_systems(Update, ask_counts);
 }
@@ -917,6 +940,18 @@ pub(super) fn build_render(render_app: &mut bevy::app::SubApp, settings: PassSet
                 .before(bevy::pbr::main_transmissive_pass_3d)
                 .before(crate::fsr::capture_opaque),
         );
+    // The developer view's picture after the save thumbnail's capture and before the HDR output's
+    // expansion, as the surface buffer's view (view.rs `draw`).
+    if settings.view {
+        render_app.add_systems(
+            Core3d,
+            draw_view
+                .after(Core3dSystems::PostProcess)
+                .after(nvf_play::save::SaveShotSystems)
+                .before(crate::hdr::hdr_expand)
+                .before(bevy::ui_render::ui_pass),
+        );
+    }
 }
 
 /// The reach's line at the start and when it changes.
@@ -954,22 +989,40 @@ fn place_panel(world: &mut World, mut done: Local<bool>) {
 }
 
 /// Every [`CHECK_EVERY`] seconds of real time, one readback of this frame's count.
-fn ask_counts(mut commands: Commands, counts: Option<Res<CheckCounts>>, time: Res<Time<Real>>, mut next: Local<f32>) {
+fn ask_counts(mut commands: Commands, counts: Option<Res<CheckCounts>>, settings: Res<PassSettings>, time: Res<Time<Real>>, mut next: Local<f32>) {
     let Some(counts) = counts else { return };
     let now = time.elapsed_secs();
     if now < *next {
         return;
     }
     *next = now + CHECK_EVERY;
+    let (self_test, view) = (settings.self_test, settings.view);
     commands.spawn((Name::new("Screen-space reflections self-test readback"), ReadbackOnce::buffer(counts.0.clone()))).observe(
-        |ev: On<ReadbackComplete>, mut commands: Commands| {
-            match check_line(&ev.data) {
-                Some(line) => info!("{line}"),
-                None => warn!("screen-space reflections self-test: a readback of {} bytes, not 16", ev.data.len()),
+        move |ev: On<ReadbackComplete>, mut commands: Commands| {
+            if self_test {
+                match check_line(&ev.data) {
+                    Some(line) => info!("{line}"),
+                    None => warn!("screen-space reflections self-test: a readback of {} bytes, not 16", ev.data.len()),
+                }
+            }
+            if view {
+                match view_line(&ev.data) {
+                    Some(line) => info!("{line}"),
+                    None => warn!("screen-space reflections view: a readback of {} bytes, not {}", ev.data.len(), COUNT_WORDS * 4),
+                }
             }
             commands.entity(ev.entity).despawn();
         },
     );
+}
+
+/// The developer view's line from the read-back counts (surface_reflections_view.wesl `count`,
+/// words 4 to 7: traced, hits, clamped, pixels): how often the march hits and how often the guard
+/// that keeps the picture at or above zero holds a change.
+pub(crate) fn view_line(bytes: &[u8]) -> Option<String> {
+    let word = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let (traced, hits, clamped, pixels) = (word(4)?, word(5)?, word(6)?, word(7)?);
+    Some(format!("screen-space reflections view: {traced} of {pixels} pixels traced, {hits} hit; the guard held {clamped}"))
 }
 
 /// The self-test's line from the read-back counts (surface_reflections_check.wesl `counts`:
@@ -1108,7 +1161,45 @@ fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<Pipeline
             ..default()
         })
     });
+    let view_layout = BindGroupLayoutDescriptor::new(
+        "nvf_surface_reflections_view_layout",
+        &BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (texture_2d(unfiltered), uniform_buffer_sized(false, NonZeroU64::new(16)))),
+    );
+    let view_count_layout = BindGroupLayoutDescriptor::new(
+        "nvf_surface_reflections_view_count_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (texture_2d(unfiltered), uniform_buffer_sized(false, NonZeroU64::new(16)), storage_buffer_sized(false, NonZeroU64::new(COUNT_WORDS as u64 * 4))),
+        ),
+    );
+    let view = settings.view.then(|| {
+        let shader: Handle<Shader> = assets.load("embedded://nvforever/surface_reflections_view.wesl");
+        let draw = cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some("nvf_surface_reflections_view".into()),
+            layout: vec![view_layout.clone()],
+            vertex: fullscreen.to_vertex_state(),
+            fragment: Some(FragmentState {
+                shader: shader.clone(),
+                entry_point: Some("view".into()),
+                targets: vec![Some(ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: ColorWrites::ALL })],
+                ..default()
+            }),
+            ..default()
+        });
+        let count = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("nvf_surface_reflections_view_count".into()),
+            layout: vec![view_count_layout.clone()],
+            shader,
+            entry_point: Some("count".into()),
+            zero_initialize_workgroup_memory: true,
+            ..default()
+        });
+        (draw, count)
+    });
     commands.insert_resource(ReflectPipelines {
+        view_layout,
+        view_count_layout,
+        view,
         single,
         multi,
         single_filter,
@@ -1140,6 +1231,11 @@ enum TraceKind {
     Deferred,
     /// ... then the filter into the picture (`filter_reflections`).
     Filter,
+    /// The developer view's trace ([`VIEW_AID`], `trace_view`) on a view with temporal
+    /// anti-aliasing ...
+    View,
+    /// ... and on one without (the filter's mean, read from its texture).
+    ViewFiltered,
 }
 
 /// A pipeline of `kind` for `samples` samples a pixel (the depth read multisampled past one).
@@ -1152,6 +1248,11 @@ fn trace_descriptor(pipelines: &ReflectPipelines, fullscreen: &FullscreenShader,
         TraceKind::Filter => {
             shader_defs.push(ShaderDefVal::from("FILTER"));
             (if multisampled { &pipelines.multi_filter } else { &pipelines.single_filter }, "filter_reflections", Some(ADD), samples)
+        }
+        TraceKind::View => (if multisampled { &pipelines.multi } else { &pipelines.single }, "trace_view", None, 1),
+        TraceKind::ViewFiltered => {
+            shader_defs.push(ShaderDefVal::from("FILTER"));
+            (if multisampled { &pipelines.multi_filter } else { &pipelines.single_filter }, "trace_view", None, 1)
         }
     };
     RenderPipelineDescriptor {
@@ -1253,7 +1354,7 @@ fn prepare(
         }
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
         let filtered = !cube.temporal;
-        for &kind in kinds(filtered) {
+        for &kind in kinds(filtered).iter().chain(settings.view.then_some(if filtered { &TraceKind::ViewFiltered } else { &TraceKind::View })) {
             if !pipelines.trace.contains_key(&(samples, kind)) {
                 let id = cache.queue_render_pipeline(trace_descriptor(&pipelines, &fullscreen, samples, kind));
                 pipelines.trace.insert((samples, kind), id);
@@ -1277,6 +1378,7 @@ fn prepare(
         let copy = textures.get(&device, descriptor("nvf_surface_reflections_copy", pyramid_levels(size.width, size.height)));
         let after = settings.self_test.then(|| textures.get(&device, descriptor("nvf_surface_reflections_after", 1)));
         let changes = filtered.then(|| textures.get(&device, descriptor("nvf_surface_reflections_changes", 1)));
+        let shown = settings.view.then(|| textures.get(&device, descriptor("nvf_surface_reflections_view", 1)));
         let smallest_mip = specular.texture_descriptor.mip_level_count.saturating_sub(1);
         let bytes = uniform_bytes(cut, settings.self_test, cube.intensity, cube.rotation, smallest_mip, filtered);
         // The uniform is the view's own from frame to frame, written where it is there already
@@ -1287,6 +1389,7 @@ fn prepare(
                 held.copy = copy;
                 held.after = after;
                 held.changes = changes;
+                held.shown = shown;
                 held.cut = cut;
             }
             None => {
@@ -1295,7 +1398,7 @@ fn prepare(
                     contents: &bytes,
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
-                commands.entity(entity).insert(ReflectView { copy, after, changes, uniform, cut });
+                commands.entity(entity).insert(ReflectView { copy, after, changes, shown, uniform, cut });
             }
         }
     }
@@ -1304,7 +1407,7 @@ fn prepare(
 /// Each frame's self-test count starts from zero: the write lands before the frame's commands.
 fn reset_counts(counts: Option<Res<CheckCounts>>, buffers: Res<RenderAssets<GpuShaderBuffer>>, queue: Res<RenderQueue>) {
     if let Some(gpu) = counts.and_then(|c| buffers.get(c.0.id())) {
-        queue.write_buffer(&gpu.buffer, 0, &[0u8; 16]);
+        queue.write_buffer(&gpu.buffer, 0, &[0u8; COUNT_WORDS * 4]);
     }
 }
 
@@ -1495,89 +1598,107 @@ fn surface_reflections(
             )),
         ),
     };
-    match filter {
+    // The filter's group: the trace's and the filter's texture after them (also the developer
+    // view's on such a view: it reads the filter's mean).
+    let filter_group = filter.map(|(_, changes)| match multisampled {
+        Some(surface_0_samples) => device.create_bind_group(
+            "nvf_surface_reflections_filter_group_msaa",
+            &cache.get_bind_group_layout(&pipelines.multi_filter),
+            &BindGroupEntries::sequential((
+                view_binding.clone(),
+                depth_view,
+                surface_0,
+                surface_1,
+                &reflect.copy.default_view,
+                &specular.texture_view,
+                &diffuse.sampler,
+                reflect.uniform.as_entire_binding(),
+                &pipelines.linear,
+                &surface_0_samples.default_view,
+                &changes.default_view,
+            )),
+        ),
+        None => device.create_bind_group(
+            "nvf_surface_reflections_filter_group",
+            &cache.get_bind_group_layout(&pipelines.single_filter),
+            &BindGroupEntries::sequential((
+                view_binding.clone(),
+                depth_view,
+                surface_0,
+                surface_1,
+                &reflect.copy.default_view,
+                &specular.texture_view,
+                &diffuse.sampler,
+                reflect.uniform.as_entire_binding(),
+                &pipelines.linear,
+                &changes.default_view,
+            )),
+        ),
+    });
+    // Into a single-sample texture of the pass's own, cleared to 0 (a pixel left out reads 0).
+    let into_texture = |ctx: &mut RenderContext, label: &'static str, texture: &CachedTexture, pipeline: &bevy::render::render_resource::RenderPipeline, group: &bevy::render::render_resource::BindGroup| {
+        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &texture.default_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[offset.offset]);
+        pass.draw(0..3, 0..1);
+    };
+    // Into the picture.
+    let into_picture = |ctx: &mut RenderContext, label: &'static str, pipeline: &bevy::render::render_resource::RenderPipeline, group: &bevy::render::render_resource::BindGroup| {
+        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(target.get_color_attachment())],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, group, &[offset.offset]);
+        pass.draw(0..3, 0..1);
+    };
+    match (filter, filter_group.as_ref()) {
         // Without temporal anti-aliasing: each traced pixel's change before its weight into the
-        // filter's texture (cleared: a pixel left out reads 0), then the filter into the picture.
-        Some((filter, changes)) => {
-            {
-                let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-                    label: Some("nvf_surface_reflections_trace"),
-                    color_attachments: &[Some(RenderPassColorAttachment {
-                        view: &changes.default_view,
-                        depth_slice: None,
-                        resolve_target: None,
-                        ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-                pass.set_pipeline(first);
-                pass.set_bind_group(0, &group, &[offset.offset]);
-                pass.draw(0..3, 0..1);
-            }
-            let filter_group = match multisampled {
-                Some(surface_0_samples) => device.create_bind_group(
-                    "nvf_surface_reflections_filter_group_msaa",
-                    &cache.get_bind_group_layout(&pipelines.multi_filter),
-                    &BindGroupEntries::sequential((
-                        view_binding,
-                        depth_view,
-                        surface_0,
-                        surface_1,
-                        &reflect.copy.default_view,
-                        &specular.texture_view,
-                        &diffuse.sampler,
-                        reflect.uniform.as_entire_binding(),
-                        &pipelines.linear,
-                        &surface_0_samples.default_view,
-                        &changes.default_view,
-                    )),
-                ),
-                None => device.create_bind_group(
-                    "nvf_surface_reflections_filter_group",
-                    &cache.get_bind_group_layout(&pipelines.single_filter),
-                    &BindGroupEntries::sequential((
-                        view_binding,
-                        depth_view,
-                        surface_0,
-                        surface_1,
-                        &reflect.copy.default_view,
-                        &specular.texture_view,
-                        &diffuse.sampler,
-                        reflect.uniform.as_entire_binding(),
-                        &pipelines.linear,
-                        &changes.default_view,
-                    )),
-                ),
-            };
-            let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-                label: Some("nvf_surface_reflections_filter"),
-                color_attachments: &[Some(target.get_color_attachment())],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(filter);
-            pass.set_bind_group(0, &filter_group, &[offset.offset]);
-            pass.draw(0..3, 0..1);
+        // filter's texture, then the filter into the picture.
+        (Some((filter, changes)), Some(filter_group)) => {
+            into_texture(&mut ctx, "nvf_surface_reflections_trace", changes, first, &group);
+            into_picture(&mut ctx, "nvf_surface_reflections_filter", filter, filter_group);
         }
         // With it: the change straight into the picture.
-        None => {
-            let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
-                label: Some("nvf_surface_reflections"),
-                color_attachments: &[Some(target.get_color_attachment())],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(first);
-            pass.set_bind_group(0, &group, &[offset.offset]);
-            pass.draw(0..3, 0..1);
-        }
+        _ => into_picture(&mut ctx, "nvf_surface_reflections", first, &group),
+    }
+    // The developer view: the trace again into its own texture (what each pixel found, the guard
+    // with the filter's mean on a view without temporal anti-aliasing), and its count.
+    let view_kind = if filtered { TraceKind::ViewFiltered } else { TraceKind::View };
+    if let (Some(shown), Some(trace_view), Some(count), Some(gpu)) = (
+        reflect.shown.as_ref().filter(|t| t.texture.size() == main_size),
+        pipeline_of(view_kind),
+        pipelines.view.and_then(|(_, id)| cache.get_compute_pipeline(id)),
+        counts.as_ref().and_then(|c| buffers.get(c.0.id())),
+    ) {
+        into_texture(&mut ctx, "nvf_surface_reflections_view", shown, trace_view, filter_group.as_ref().unwrap_or(&group));
+        let bytes: Vec<u8> = [rect.x, rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_view_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
+        let group = device.create_bind_group(
+            "nvf_surface_reflections_view_count_group",
+            &cache.get_bind_group_layout(&pipelines.view_count_layout),
+            &BindGroupEntries::sequential((&shown.default_view, uniform.as_entire_binding(), gpu.buffer.as_entire_binding())),
+        );
+        let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("nvf_surface_reflections_view_count"), timestamp_writes: None });
+        pass.set_pipeline(count);
+        pass.set_bind_group(0, &group, &[]);
+        pass.dispatch_workgroups(rect.x.div_ceil(8), rect.y.div_ceil(8), 1);
     }
     // The self-test: the picture after, against level 0 of the copy before.
     if let (Some(after), Some(check), Some(gpu)) = (
@@ -1601,6 +1722,49 @@ fn surface_reflections(
         pass.dispatch_workgroups(rect.x.div_ceil(8), rect.y.div_ceil(8), 1);
     }
     span.end(ctx.command_encoder());
+}
+
+/// The developer view's picture ([`VIEW_AID`]): its texture over the whole screen after the
+/// post-processing, the main pass's rectangle stretched over it (as the surface buffer's view,
+/// view.rs `draw`). Every pixel is drawn, so the main texture is cleared rather than loaded.
+fn draw_view(
+    view: ViewQuery<(&ViewTarget, &ReflectView, Option<&MainPassResolutionOverride>)>,
+    pipelines: Res<ReflectPipelines>,
+    cache: Res<PipelineCache>,
+    device: Res<RenderDevice>,
+    mut ctx: RenderContext,
+) {
+    let (target, reflect, over) = view.into_inner();
+    if target.main_texture_format() != HDR_FORMAT {
+        return;
+    }
+    let Some(shown) = reflect.shown.as_ref() else { return };
+    let Some(pipeline) = pipelines.view.and_then(|(id, _)| cache.get_render_pipeline(id)) else { return };
+    let size = UVec2::new(shown.texture.width(), shown.texture.height());
+    let rect = over.map_or(size, |o| o.0.min(size)).max(UVec2::ONE);
+    let bytes: Vec<u8> = [rect.x, rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_view_draw_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
+    let group = device.create_bind_group(
+        "nvf_surface_reflections_view_group",
+        &cache.get_bind_group_layout(&pipelines.view_layout),
+        &BindGroupEntries::sequential((&shown.default_view, uniform.as_entire_binding())),
+    );
+    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+        label: Some("nvf_surface_reflections_view"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: target.main_texture_view(),
+            depth_slice: None,
+            resolve_target: None,
+            ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
+        })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &group, &[]);
+    pass.draw(0..3, 0..1);
 }
 
 #[cfg(test)]
@@ -1711,8 +1875,8 @@ mod tests {
     /// the default's.
     #[test]
     fn the_cut_now() {
-        let aid = PassSettings { aid_cut: Some((0.2, 0.4)), self_test: false, panel: false };
-        let plain = PassSettings { aid_cut: None, self_test: false, panel: false };
+        let aid = PassSettings { aid_cut: Some((0.2, 0.4)), self_test: false, panel: false, view: false };
+        let plain = PassSettings { aid_cut: None, self_test: false, panel: false, view: false };
         assert_eq!(cut_now(Some(&aid), Some(&ReflectionReach(0.9))), (0.2, 0.4));
         assert_eq!(cut_now(Some(&plain), Some(&ReflectionReach(0.9))), ReflectionReach(0.9).cut());
         assert_eq!(cut_now(None, None), ReflectionReach::default().cut());
@@ -2180,5 +2344,18 @@ mod tests {
         let bytes: Vec<u8> = [0u32, 1200, 921600, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(check_line(&bytes).as_deref(), Some("screen-space reflections self-test: 0 of 921600 pixels changed (1200 traced)"));
         assert_eq!(check_line(&bytes[..8]), None);
+        // The developer view's words after the self-test's, in the view shader's order.
+        let both: Vec<u8> = [0u32, 1200, 921600, 0, 1200, 900, 3, 921600].iter().flat_map(|v| v.to_le_bytes()).collect();
+        assert_eq!(both.len(), COUNT_WORDS * 4);
+        assert_eq!(check_line(&both).as_deref(), Some("screen-space reflections self-test: 0 of 921600 pixels changed (1200 traced)"), "the self-test's line reads its words alone");
+        assert_eq!(view_line(&both).as_deref(), Some("screen-space reflections view: 1200 of 921600 pixels traced, 900 hit; the guard held 3"));
+        assert_eq!(view_line(&bytes), None, "16 bytes: no view counts");
+        let view = include_str!("../surface_reflections_view.wesl");
+        for (n, name) in ["traced", "hits", "clamped", "pixels"].iter().enumerate() {
+            assert!(view.contains(&format!("// {}: {name}", n + 4)), "{name}");
+        }
+        assert_eq!(switch_asked(VIEW_AID, Some("1")), Ok(true));
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("let clamped = any(change < -textureLoad(opaque, pixel, 0).rgb);"), "the view's guard is the pass's: change below -picture");
     }
 }

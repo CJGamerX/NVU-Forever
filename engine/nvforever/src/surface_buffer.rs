@@ -224,6 +224,7 @@ impl Plugin for SurfaceBufferPlugin {
             bevy::asset::embedded_asset!(app, "surface_reflections.wesl");
             bevy::asset::embedded_asset!(app, "surface_reflections_check.wesl");
             bevy::asset::embedded_asset!(app, "surface_reflections_downsample.wesl");
+            bevy::asset::embedded_asset!(app, "surface_reflections_view.wesl");
         }
         if let Some(channel) = shown {
             view::build_main(app, channel);
