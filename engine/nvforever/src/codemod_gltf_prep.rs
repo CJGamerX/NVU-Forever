@@ -38,7 +38,7 @@ enum ShellPrepStatus {
         parsed: Option<ParsedGltfAsset>,
         legacy_profile: bool,
     },
-    Failed(String),
+    Failed(String, CodeModAssetBudget),
 }
 
 enum CompletedPayload {
@@ -195,7 +195,7 @@ impl CodemodAssetPrepPool {
                     Err(err) => {
                         guard
                             .shells
-                            .insert((mod_id_spawn, shell_spawn), ShellPrepStatus::Failed(err));
+                            .insert((mod_id_spawn, shell_spawn), ShellPrepStatus::Failed(err, limits));
                     }
                 }
                 pair.1.notify_all();
@@ -212,7 +212,7 @@ impl CodemodAssetPrepPool {
             }
             guard.shells.insert(
                 (mod_id, shell_asset),
-                ShellPrepStatus::Failed(format!("failed to spawn shell prep worker: {spawn_err}")),
+                ShellPrepStatus::Failed(format!("failed to spawn shell prep worker: {spawn_err}"), limits),
             );
             self.inner.1.notify_all();
         }
@@ -253,14 +253,7 @@ impl CodemodAssetPrepPool {
                                     &limits,
                                 ) {
                                     Ok(parsed) => {
-                                        let tex_bytes: usize = parsed
-                                            .images
-                                            .values()
-                                            .map(|img| img.data.as_deref().map_or(0, <[u8]>::len))
-                                            .sum();
-                                        let est = tex_bytes
-                                            .saturating_add(parsed.total_vertices * 48)
-                                            .max(4096);
+                                        let est = parsed.upload_bytes();
                                         if bridge_for_spawn.mark_uploading(job.ticket, est as u64)
                                         {
                                             Ok(CompletedPayload::Gltf {
@@ -372,8 +365,12 @@ impl WorldShellPrepBackend for ShellPrepAdapter {
                 Some(ShellPrepStatus::Ready { collision, .. }) => {
                     return Ok(Some(collision.clone()));
                 }
-                Some(ShellPrepStatus::Failed(err)) => {
-                    return Err(err.clone());
+                Some(ShellPrepStatus::Failed(err, attempted)) => {
+                    // A worker may finish after the player changed the import limits.
+                    if *attempted == self.limits {
+                        return Err(err.clone());
+                    }
+                    guard.shells.remove(&key);
                 }
                 Some(ShellPrepStatus::Preparing) => {
                     if !blocking {
@@ -426,7 +423,7 @@ impl WorldShellPrepBackend for ShellPrepAdapter {
                         }
                         Err(err) => {
                             let mut g = self.pool.inner.0.lock().unwrap_or_else(|e| e.into_inner());
-                            g.shells.insert(key, ShellPrepStatus::Failed(err.clone()));
+                            g.shells.insert(key, ShellPrepStatus::Failed(err.clone(), limits));
                             return Err(err);
                         }
                     }
@@ -507,13 +504,13 @@ fn drive_asset_prep_pool(
             let mut cache_hit_tickets = Vec::new();
             let jobs = bridge.take_queued_jobs_where(|job| {
                 if matches!(job.request.kind, AssetKind::StaticGltf | AssetKind::SkinnedGltf) {
-                    if let Some(ref cache) = asset_cache {
+                    if let Some(ref mut cache) = asset_cache {
                         let key = AssetCacheKey {
                             mod_id: job.mod_id.clone(),
                             asset_path: job.request.path.clone(),
                             legacy_profile: limits.legacy_gltf_import,
                         };
-                        if cache.entries.contains_key(&key) {
+                        if cache.get_hit(&key).is_some() {
                             cache_hit_tickets.push(job.ticket);
                             return true;
                         }
@@ -570,7 +567,10 @@ fn drive_asset_prep_pool(
                     legacy_profile,
                     est_bytes,
                 }) => {
-                    uploaded_this_frame = uploaded_this_frame.saturating_add(est_bytes);
+                    if est_bytes > limits.max_upload_bytes_per_frame {
+                        bridge.mark_failed(done.ticket, FailureReason::Budget);
+                        continue;
+                    }
                     if let (
                         Some(ref mut cache),
                         Some(ref mut meshes),
@@ -586,18 +586,22 @@ fn drive_asset_prep_pool(
                         gpu_res.3.as_deref_mut(),
                         gpu_res.4.as_deref_mut(),
                     ) {
-                        insert_parsed_into_cache(
-                            cache,
-                            &done.mod_id,
-                            &done.path,
-                            legacy_profile,
-                            parsed,
-                            meshes,
-                            materials,
-                            pbr_mats,
-                            images,
-                            ibps,
-                        );
+                        let key = AssetCacheKey { mod_id: done.mod_id, asset_path: done.path, legacy_profile };
+                        if cache.get_hit(&key).is_some() {
+                            bridge.mark_ready(done.ticket, true);
+                            continue;
+                        }
+                        if let Err(reason) = insert_parsed_into_cache(
+                            cache, key, est_bytes, parsed, meshes, materials, pbr_mats, images, ibps,
+                        ) {
+                            warn!("assets: {reason}");
+                            bridge.mark_failed(done.ticket, FailureReason::Budget);
+                            continue;
+                        }
+                        uploaded_this_frame += est_bytes;
+                    } else {
+                        bridge.mark_failed(done.ticket, FailureReason::Internal);
+                        continue;
                     }
                     bridge.mark_ready(done.ticket, false);
                 }
@@ -655,6 +659,22 @@ fn drive_asset_prep_pool(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_shell_is_retried_only_after_limits_change() {
+        let pool = CodemodAssetPrepPool::default();
+        let small = CodeModAssetBudget::standard();
+        let old = pool.backend(Phase2aBridge::default(), small);
+        let new = pool.backend(Phase2aBridge::default(), CodeModAssetBudget::high());
+        let key = ("mod".to_owned(), "assets/shell.glb".to_owned());
+        // Simulate an old worker publishing its failure after the adapter changed.
+        pool.inner.0.lock().unwrap().shells.insert(key.clone(), ShellPrepStatus::Failed("old cap".into(), small));
+        assert!(matches!(old.prepare_shell(&key.0, &key.1, true), Err(e) if e == "old cap"));
+        // No package is installed: a fresh read must replace the cached budget error.
+        assert!(matches!(new.prepare_shell(&key.0, &key.1, true), Err(e) if e != "old cap"));
+        assert!(matches!(pool.inner.0.lock().unwrap().shells.get(&key),
+            Some(ShellPrepStatus::Failed(_, limits)) if *limits == CodeModAssetBudget::high()));
+    }
 
     #[test]
     fn prep_pool_evict_mod_purges_only_retired_mod_shells_and_completed_jobs() {
