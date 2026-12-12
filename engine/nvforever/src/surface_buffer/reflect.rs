@@ -2097,7 +2097,9 @@ mod tests {
             assert!(include_str!("../surface_reflections.wesl").contains(&format!("array<vec2<f32>, {count}>({listed});")), "{count}: {listed}");
         }
         let shader = include_str!("../surface_reflections.wesl");
-        assert!(shader.contains("let uv = (vec2<f32>(p) + 0.5 + sample_0_offset() - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;"));
+        // `position_at` places the point at sample 0's place and `point_at` takes it into UV.
+        assert!(shader.contains("    return point_at(vec2<f32>(p) + 0.5 + sample_0_offset(), d);"));
+        assert!(shader.contains("    let uv = (xy - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;"));
         assert!(shader.contains("    let o = position_at(pixel, d);"));
     }
 
