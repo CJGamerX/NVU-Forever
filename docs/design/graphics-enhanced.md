@@ -6261,16 +6261,25 @@ encodes and decodes). Every value 0 means "no data".
   its share x W x the weighted mean of the changes of the traced pixels in its 3 x 3: the
   binomial kernel (1 2 1) times a depth weight (falling from 1 to 0 as the neighbour's view depth
   leaves the pixel's by 1.5 % to 3 %, `FILTER_DEPTH`) times a normal weight (from 1 down to the
-  cosine 0.9, `SAME_SURFACE_COS`), from the surface buffer and the prepass depth the pass already
-  binds (`filter_weight`, `filtered`, the CPU mirrors). So a dotted hit and miss on one surface
-  average out, and nothing bleeds across a depth edge or a crease or from a pixel the reach leaves
-  out; the guard and the sample mask are applied after the filter, as before. Under the
+  cosine 0.9, `SAME_SURFACE_COS`) times a roughness weight (falling from 1 to 0 as the neighbour's
+  perceptual roughness leaves the pixel's by 0.05 to 0.1, `FILTER_ROUGHNESS`: a change holds the
+  cube's term at its own roughness's level and the hit at its own cone's), and only from a
+  neighbour whose point lies on the pixel's plane (the geometric normal from the depth and the
+  march's own-plane tolerance; a vise's base plate 2 units above a bench top at 150 units is 1.3 %
+  nearer, inside the depth weight's full 1.5 %, and only the plane parts it), from the surface
+  buffer and the prepass depth the pass already binds (`filter_weight`, `filtered`, the CPU
+  mirrors); a neighbour that weighs nothing is skipped, not added times 0, so a change that
+  overflowed the half floats across an edge cannot make the mean NaN (the plane, the roughness
+  and the skip since S3's fifth fix round) [design]. So a dotted hit and miss on one surface
+  average out, and nothing bleeds across a depth edge, a crease or a step to a parallel face, or
+  from a pixel of another roughness or one the reach leaves out; the guard and the sample mask are applied after the filter, as before. Under the
   self-test every change is 0 and so is every mean: still exactly zero. The filter is 3 x 3, so
   noise coarser than that stays (a level step across a wide area; a hit and a miss in blocks
   larger than 3 pixels). Cost [arithmetic; not measured]: the filter's texture, 8 bytes a pixel
   (16.6 MB at 1920x1080, 7.4 MB at 1280x720, in the row's note for such a view, `filter_bytes`);
   a clear and one write of it a traced pixel; then a full-screen pass that for each traced pixel
-  reads 9 changes, 9 depths and 9 buffer normals, its W and the copy (about 29 reads), the same
+  reads 9 changes, 9 depths and 9 buffer targets 0, 4 more depths for its plane, its W and the
+  copy (about 33 reads), the same
   sample mask as before. One line says which case a view is in, when it first draws and when
   that changes: `screen-space reflections: filtered (no temporal anti-aliasing on this view: the
   march's start stratified over 3 x 3 pixels, the change smoothed by an edge-aware 3 x 3 filter;
@@ -6448,7 +6457,7 @@ encodes and decodes). Every value 0 means "no data".
   tenths of a millisecond at most at 1920x1080 on a mid-range desktop GPU, and the trace in
   proportion to the pixels under the reach (the developer view's count): each takes up to 28 + 4
   depth reads, up to 40 more for the leak guard, 4 for the geometric normal, one cube sample and
-  one pyramid sample; on a view without temporal anti-aliasing the filter's pass (about 29 reads
+  one pyramid sample; on a view without temporal anti-aliasing the filter's pass (about 33 reads
   a traced pixel, "The filter"); on a multisampled view the sample mask's plane test (one depth
   read a sample and 5 more once a pixel). A higher reach traces more pixels.
   Smoke: `surface-reflections-off`, `surface-reflections-taa`, `surface-reflections-msaa`,

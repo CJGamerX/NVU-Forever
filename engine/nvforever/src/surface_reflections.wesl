@@ -144,8 +144,12 @@ const NORMAL_JUMP: f32 = 0.01;
 // The filter on a view without temporal anti-aliasing (`filter_reflections`; surface_buffer/
 // reflect.rs `filter_weight`): a 3 x 3 binomial kernel over the traced pixels, each neighbour
 // weighted down to nothing as its view depth leaves the pixel's by FILTER_DEPTH of it (from half
-// that) and as its normal leaves the pixel's (from 1 down to SAME_SURFACE_COS).
+// that), as its normal leaves the pixel's (from 1 down to SAME_SURFACE_COS) and as its perceptual
+// roughness leaves the pixel's by FILTER_ROUGHNESS (from half that: its change holds the cube's
+// term at its own roughness's level and the hit at its own cone's); and left out where its point
+// is off the pixel's plane (`on_plane`).
 const FILTER_DEPTH: f32 = 0.03;
+const FILTER_ROUGHNESS: f32 = 0.1;
 // A multisampled view (`same_surface`): a sample of the pixel takes the change only where its
 // target 0 has a mark and a normal within this cosine of sample 0's (about 26 degrees).
 const SAME_SURFACE_COS: f32 = 0.9;
@@ -660,14 +664,17 @@ fn trace_deferred(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f
 }
 
 // The filter's weight of a neighbour (surface_buffer/reflect.rs `filter_weight`, its CPU mirror):
-// `z` and `zq` the pixel's and the neighbour's view depths, `cos` the cosine between their normals.
-fn filter_weight(z: f32, zq: f32, cos: f32) -> f32 {
-    return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos);
+// `z` and `zq` the pixel's and the neighbour's view depths, `cos` the cosine between their normals,
+// `r` and `rq` their perceptual roughnesses.
+fn filter_weight(z: f32, zq: f32, cos: f32, r: f32, rq: f32) -> f32 {
+    return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos)
+        * (1.0 - smoothstep(0.5 * FILTER_ROUGHNESS, FILTER_ROUGHNESS, abs(rq - r)));
 }
 
 // A view without temporal anti-aliasing, second pass: each traced pixel takes the weighted mean
-// of the `delta` of the traced pixels in its 3 x 3 (binomial 1 2 1, by `filter_weight`: so not
-// across a depth edge or a crease, nor from a pixel the reach leaves out), times its own share and
+// of the `delta` of the traced pixels in its 3 x 3 (binomial 1 2 1, by `filter_weight` and the
+// plane: so not across a depth edge, a crease or a step to a parallel face, nor from a pixel of
+// another roughness or one the reach leaves out), times its own share and
 // weight, into the picture; the self-test draws every pixel, adding zero.
 @if(FILTER) @fragment
 fn filter_reflections(@builtin(position) position: vec4<f32>) -> Output {
@@ -692,10 +699,17 @@ fn filter_reflections(@builtin(position) position: vec4<f32>) -> Output {
 
 // The filter's mean at traced pixel `pixel` (its own change `own`, its buffer normal `N`): the
 // weighted mean of the changes of the traced pixels in its 3 x 3 (surface_buffer/reflect.rs
-// `filtered`, its CPU mirror).
+// `filtered`, its CPU mirror). A neighbour must also lie on the pixel's plane (the geometric
+// normal from the depth, as the march's): a face parallel to the pixel's a step above it passes
+// the depth and the normal (a vise's base plate 2 units above the bench top at 150 units is 1.3 %
+// nearer, inside FILTER_DEPTH's full weight) but not the plane.
 @if(FILTER) fn filter_mean(pixel: vec2<i32>, own: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
     let near = view.clip_from_view[3][2];
-    let z = near / depth_at(pixel);
+    let d = depth_at(pixel);
+    let z = near / d;
+    let o = position_at(pixel, d);
+    let plane = depth_normal(pixel, o, normalize((view.view_from_world * vec4(N, 0.0)).xyz));
+    let r = textureLoad(surface_0, pixel, 0).b;
     let start = vec2<i32>(view.main_pass_viewport.xy);
     let end = start + vec2<i32>(view.main_pass_viewport.zw);
     var sum = vec3(0.0);
@@ -711,8 +725,14 @@ fn filter_reflections(@builtin(position) position: vec4<f32>) -> Output {
             if c.a <= 0.0 || !is_world_depth(dq) {
                 continue;
             }
-            let nq = nvf_surface_decode_normal(textureLoad(surface_0, q, 0).rg);
-            let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq));
+            let tq = textureLoad(surface_0, q, 0);
+            let nq = nvf_surface_decode_normal(tq.rg);
+            let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq), r, tq.b);
+            // A neighbour that weighs nothing is skipped, not added times 0 (0 x a change that
+            // overflowed the texture's half floats is not 0).
+            if w <= 0.0 || !on_plane(position_at(q, dq), o, plane) {
+                continue;
+            }
             sum += w * c.rgb;
             weight += w;
         }

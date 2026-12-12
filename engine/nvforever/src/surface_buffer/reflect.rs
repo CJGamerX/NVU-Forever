@@ -339,24 +339,53 @@ pub(crate) fn stratum(x: u32, y: u32) -> f32 {
 /// `filter_reflections`) [design: tuned on paper, not yet by eye]: a neighbour's weight falls to
 /// nothing as its view depth leaves the pixel's by this share of it (from half of it) ...
 pub(crate) const FILTER_DEPTH: f32 = 0.03;
+/// ... and as its perceptual roughness leaves the pixel's by this much (from half of it; S3's
+/// fifth fix round): its change holds the cube's term at its own roughness's level and the hit at
+/// its own cone's, so a smooth trim's change is not mixed into the duller paint beside it.
+pub(crate) const FILTER_ROUGHNESS: f32 = 0.1;
 
 /// The weight of a neighbour in the filter (surface_reflections.wesl `filter_weight`): `z` and `zq`
 /// the pixel's and the neighbour's view depths, `cos` the cosine between their buffer normals
-/// (from 1 down to [`SAME_SURFACE_COS`]); the 3 x 3 binomial kernel (1 2 1) multiplies it. The CPU
-/// mirror, for the tests.
+/// (from 1 down to [`SAME_SURFACE_COS`]), `r` and `rq` their perceptual roughnesses; the 3 x 3
+/// binomial kernel (1 2 1) multiplies it. The CPU mirror, for the tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn filter_weight(z: f32, zq: f32, cos: f32) -> f32 {
-    (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, (zq - z).abs() / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos)
+pub(crate) fn filter_weight(z: f32, zq: f32, cos: f32, r: f32, rq: f32) -> f32 {
+    (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, (zq - z).abs() / z))
+        * smoothstep(SAME_SURFACE_COS, 1.0, cos)
+        * (1.0 - smoothstep(0.5 * FILTER_ROUGHNESS, FILTER_ROUGHNESS, (rq - r).abs()))
 }
 
-/// The filter's result at a pixel from its 3 x 3 neighbours (`(dx, dy, delta, z, cos)`, the
-/// traced ones; the pixel itself at (0, 0)): the weighted mean of their `delta` (trust x cone x
-/// (hit - cube term)), the pixel's own where nothing weighs. The CPU mirror, for the tests.
+/// One traced pixel of the filter's 3 x 3 (surface_reflections.wesl `filter_mean`), the pixel
+/// itself at (0, 0). The CPU mirror's, for the tests.
+#[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn filtered(z: f32, own: Vec3, neighbours: &[(i32, i32, Vec3, f32, f32)]) -> Vec3 {
-    let (sum, weight) = neighbours.iter().fold((Vec3::ZERO, 0.0f32), |(sum, weight), &(dx, dy, delta, zq, cos)| {
-        let w = ((2 - dx.abs()) * (2 - dy.abs())) as f32 * filter_weight(z, zq, cos);
-        (sum + w * delta, weight + w)
+pub(crate) struct FilterTap {
+    pub dx: i32,
+    pub dy: i32,
+    /// Its change before its share and weight, trust x cone x (hit - cube term).
+    pub delta: Vec3,
+    /// Its view depth.
+    pub z: f32,
+    /// The cosine between its buffer normal and the pixel's.
+    pub cos: f32,
+    /// Its perceptual roughness.
+    pub roughness: f32,
+    /// Its point lies on the pixel's plane (the geometric normal; [`on_own_plane`]'s tolerance).
+    pub on_plane: bool,
+}
+
+/// The filter's result at a pixel (view depth `z`, perceptual roughness `roughness`) from the
+/// traced pixels of its 3 x 3: the weighted mean of their `delta`, the pixel's own where nothing
+/// weighs. A neighbour off the pixel's plane is left out (a face parallel to the pixel's a step
+/// above it, which the depth weight and the normal let through: a vise's base plate 2 units above
+/// a bench top at 150 units is 1.3 % nearer, inside the depth weight's full 1.5 %), and one that
+/// weighs nothing is skipped, not added times 0 (0 x a change that overflowed the half floats is
+/// not 0). Both since S3's fifth fix round. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn filtered(z: f32, roughness: f32, own: Vec3, taps: &[FilterTap]) -> Vec3 {
+    let (sum, weight) = taps.iter().fold((Vec3::ZERO, 0.0f32), |(sum, weight), t| {
+        let w = ((2 - t.dx.abs()) * (2 - t.dy.abs())) as f32 * filter_weight(z, t.z, t.cos, roughness, t.roughness);
+        if w <= 0.0 || !t.on_plane { (sum, weight) } else { (sum + w * t.delta, weight + w) }
     });
     if weight > 0.0 { sum / weight } else { own }
 }
@@ -2092,33 +2121,53 @@ mod tests {
 
     /// The filter on a view without temporal anti-aliasing: a flat surface's neighbours weigh by the
     /// binomial kernel, one across a depth edge or a crease does not, so a dotted hit and miss
-    /// average out without bleeding over an edge; and under the self-test (every delta 0) the
-    /// result is exactly 0.
+    /// average out without bleeding over an edge; a parallel face a step away (off the plane), a
+    /// neighbour of another roughness and one whose change overflowed but weighs nothing are left
+    /// out; and under the self-test (every delta 0) the result is exactly 0.
     #[test]
     fn the_filter_averages_on_the_surface_only() {
-        assert_eq!(filter_weight(300.0, 300.0, 1.0), 1.0);
-        assert_eq!(filter_weight(300.0, 300.0 * (1.0 + FILTER_DEPTH), 1.0), 0.0, "across a depth edge");
-        assert_eq!(filter_weight(300.0, 300.0, SAME_SURFACE_COS), 0.0, "across a crease");
-        assert!(filter_weight(300.0, 301.0, 0.99) > 0.8, "a neighbour on a gently sloped, normal-mapped surface");
+        assert_eq!(filter_weight(300.0, 300.0, 1.0, 0.2, 0.2), 1.0);
+        assert_eq!(filter_weight(300.0, 300.0 * (1.0 + FILTER_DEPTH), 1.0, 0.2, 0.2), 0.0, "across a depth edge");
+        assert_eq!(filter_weight(300.0, 300.0, SAME_SURFACE_COS, 0.2, 0.2), 0.0, "across a crease");
+        assert!(filter_weight(300.0, 301.0, 0.99, 0.2, 0.2) > 0.8, "a neighbour on a gently sloped, normal-mapped surface");
+        assert_eq!(filter_weight(300.0, 300.0, 1.0, 0.2, 0.45), 0.0, "smooth trim beside duller paint");
+        assert!(filter_weight(300.0, 300.0, 1.0, 0.2, 0.22) > 0.9, "a roughness map's small variation");
         let hit = Vec3::splat(0.4);
+        let tap = |dx: i32, dy: i32, delta: Vec3| FilterTap { dx, dy, delta, z: 300.0, cos: 1.0, roughness: 0.2, on_plane: true };
         // A checker of hits and misses on one surface: the mean, by the kernel.
         let mut checker = Vec::new();
         for dy in -1..=1 {
             for dx in -1i32..=1 {
-                checker.push((dx, dy, if (dx + dy) % 2 == 0 { hit } else { Vec3::ZERO }, 300.0, 1.0));
+                checker.push(tap(dx, dy, if (dx + dy) % 2 == 0 { hit } else { Vec3::ZERO }));
             }
         }
-        let mean = filtered(300.0, hit, &checker);
+        let mean = filtered(300.0, 0.2, hit, &checker);
         assert!((mean - hit * (8.0 / 16.0)).abs().max_element() < 1e-6, "{mean}");
         // The same with the right column across a depth edge: it is left out.
-        let edged: Vec<_> = checker.iter().map(|&(dx, dy, delta, z, cos)| (dx, dy, delta, if dx == 1 { 400.0 } else { z }, cos)).collect();
-        let kept = filtered(300.0, hit, &edged);
+        let edged: Vec<_> = checker.iter().map(|&t| FilterTap { z: if t.dx == 1 { 400.0 } else { t.z }, ..t }).collect();
+        let kept = filtered(300.0, 0.2, hit, &edged);
         assert!((kept - hit * (6.0 / 12.0)).abs().max_element() < 1e-6, "{kept}");
-        let zeros: Vec<_> = checker.iter().map(|&(dx, dy, _, z, cos)| (dx, dy, Vec3::ZERO, z, cos)).collect();
-        assert_eq!(filtered(300.0, Vec3::ZERO, &zeros), Vec3::ZERO, "the self-test's zero stays zero");
-        let shader = include_str!("../surface_reflections.wesl");
-        assert!(shader.contains("return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos);"));
-        assert!(shader.contains("let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq));"));
+        // A base plate 2 units above a bench top at 150 units, parallel, in the right column: the
+        // depth (1.3 %) and the normal let it through at full weight, the plane does not.
+        let near = 150.0 - 2.0;
+        assert_eq!(filter_weight(150.0, near, 1.0, 0.2, 0.2), 1.0, "the depth weight alone takes the plate");
+        let plate: Vec<_> = checker.iter().map(|&t| if t.dx == 1 { FilterTap { z: near, on_plane: false, delta: Vec3::splat(-5.0), ..t } } else { FilterTap { z: 150.0, ..t } }).collect();
+        let kept = filtered(150.0, 0.2, hit, &plate);
+        assert!((kept - hit * (6.0 / 12.0)).abs().max_element() < 1e-6, "the plate left out: {kept}");
+        // The same column at another roughness: left out too.
+        let trim: Vec<_> = checker.iter().map(|&t| FilterTap { roughness: if t.dx == 1 { 0.45 } else { t.roughness }, ..t }).collect();
+        assert!((filtered(300.0, 0.2, hit, &trim) - hit * (6.0 / 12.0)).abs().max_element() < 1e-6);
+        // A neighbour across the edge whose change overflowed: skipped, not 0 x infinity.
+        let overflowed: Vec<_> = edged.iter().map(|&t| if t.dx == 1 { FilterTap { delta: Vec3::INFINITY, ..t } } else { t }).collect();
+        let kept = filtered(300.0, 0.2, hit, &overflowed);
+        assert!(kept.is_finite() && (kept - hit * (6.0 / 12.0)).abs().max_element() < 1e-6, "{kept}");
+        let zeros: Vec<_> = checker.iter().map(|&t| FilterTap { delta: Vec3::ZERO, ..t }).collect();
+        assert_eq!(filtered(300.0, 0.2, Vec3::ZERO, &zeros), Vec3::ZERO, "the self-test's zero stays zero");
+        let shader = include_str!("../surface_reflections.wesl").replace("\r\n", "\n");
+        assert!(shader.contains("    return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos)\n        * (1.0 - smoothstep(0.5 * FILTER_ROUGHNESS, FILTER_ROUGHNESS, abs(rq - r)));\n"));
+        assert!(shader.contains("let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq), r, tq.b);"));
+        assert!(shader.contains("            if w <= 0.0 || !on_plane(position_at(q, dq), o, plane) {\n                continue;\n            }\n            sum += w * c.rgb;\n"));
+        assert!(shader.contains("    let plane = depth_normal(pixel, o, normalize((view.view_from_world * vec4(N, 0.0)).xyz));\n    let r = textureLoad(surface_0, pixel, 0).b;\n"));
     }
 
     /// The ray's origin on a multisampled view is where sample 0 lies, whose depth it takes: in the
@@ -2317,6 +2366,7 @@ mod tests {
             format!("const PLANE_SLOPE: f32 = {PLANE_SLOPE:?};"),
             format!("const NORMAL_JUMP: f32 = {NORMAL_JUMP:?};"),
             format!("const FILTER_DEPTH: f32 = {FILTER_DEPTH:?};"),
+            format!("const FILTER_ROUGHNESS: f32 = {FILTER_ROUGHNESS:?};"),
         ] {
             assert!(shader.contains(&line), "{line}");
         }
