@@ -16,7 +16,7 @@ use fnv_world::alt_textures::AltTexture;
 use fnv_world::{cell_of, WorldIndex, CELL_SIZE};
 use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::model::{ModelCtx, PreparedModel, ReadyKey};
-use nvf_assets::read_pool::{ReadClass, ReadPriority};
+use nvf_assets::read_pool::{ReadClass, ReadPriority, ReadTicket};
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::{RefVisual, RenderCell};
 use nvf_play::seamless::{PlaceSwap, StageEvent, StagedRender};
@@ -1193,8 +1193,9 @@ pub struct CellAhead {
     /// Its models were found all prepared.
     ready: bool,
     /// Its landscape and water textures being decoded on the read pool
-    /// ([`warm_cell_textures`]); `None` once done or with none to decode.
-    warm: Option<Task<()>>,
+    /// ([`warm_cell_textures`]), with the ticket to move them up ([`cell_ready`]); `None`
+    /// once done or with none to decode.
+    warm: Option<(Task<()>, ReadTicket)>,
 }
 
 /// The read-ahead of the cells around the loaded ones (docs/design/streaming-hitches.md).
@@ -1202,7 +1203,9 @@ pub struct CellAhead {
 pub struct ReadAhead {
     /// The worldspace the cells are of.
     world: u32,
-    listing: HashMap<(i32, i32), Task<CellAhead>>,
+    /// The cells being listed on the read pool, each with the ticket to move its listing up
+    /// ([`cell_ready`]).
+    listing: HashMap<(i32, i32), (Task<CellAhead>, ReadTicket)>,
     listed: HashMap<(i32, i32), CellAhead>,
     /// When each cell wanted for drawing was first found not ready (seconds).
     waiting: HashMap<(i32, i32), f64>,
@@ -1345,7 +1348,7 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
         let cell_water = cell.has_water().then_some(cell.water_type).flatten();
         let warmer = models.texture_warmer();
         // The place being entered: needed now.
-        let (task, _) = nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
+        let listing = nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
             let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, None, loaded_models);
             if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                 waters.push(w);
@@ -1354,9 +1357,9 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
             POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             CellAhead { models: ahead_keys(models), terrain: None, ready: false, warm }
         });
-        ahead.listing.insert(INTERIOR_KEY, task);
+        ahead.listing.insert(INTERIOR_KEY, listing);
     }
-    if let Some(a) = ahead.listing.get_mut(&INTERIOR_KEY).and_then(check_ready) {
+    if let Some(a) = ahead.listing.get_mut(&INTERIOR_KEY).and_then(|(task, _)| check_ready(task)) {
         ahead.listing.remove(&INTERIOR_KEY);
         ahead.listed.insert(INTERIOR_KEY, a);
     }
@@ -1390,7 +1393,7 @@ pub(crate) fn cell_priority(c: (i32, i32), centre: (i32, i32), near: i32) -> Rea
     let steps = dx.max(dy);
     let class = if steps == 0 {
         ReadClass::Now
-    } else if steps <= near.unsigned_abs() {
+    } else if steps <= near.max(0) as u32 {
         ReadClass::Near
     } else {
         ReadClass::Far
@@ -1485,7 +1488,9 @@ fn read_ahead_cells_with(
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
             let cell_overrides = shared_overrides.get_or_insert_with(|| overrides.filter(|m| !m.is_empty()).map(|m| std::sync::Arc::new(m.clone()))).clone();
             let priority = cell_priority(c, centre, near);
-            let (task, _) = nvf_assets::read_pool::spawn_at(priority, async move {
+            // Its ticket kept with it: a cell the streamer comes to wait on moves its listing up
+            // (`cell_ready`).
+            let listing = nvf_assets::read_pool::spawn_at(priority, async move {
                 let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                     waters.push(w);
@@ -1495,11 +1500,11 @@ fn read_ahead_cells_with(
                 POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 CellAhead { models: ahead_keys(models), terrain, ready: false, warm }
             });
-            ahead.listing.insert(c, task);
+            ahead.listing.insert(c, listing);
         }
     }
     let mut done = Vec::new();
-    ahead.listing.retain(|c, task| match (!late()).then(|| check_ready(task)).flatten() {
+    ahead.listing.retain(|c, (task, _)| match (!late()).then(|| check_ready(task)).flatten() {
         Some(a) => {
             done.push((*c, a));
             false
@@ -1526,18 +1531,30 @@ fn ahead_keys(models: Vec<(String, Vec<AltTexture>)>) -> Vec<ReadyKey> {
 /// Whether the cell `c`'s models are all prepared and its landscape and water textures
 /// decoded ([`warm_cell_textures`]), so it can be drawn without reading a model or texture
 /// file on this thread. A grid square without a cell has nothing to read. `priority`: how
-/// soon the cell is needed; its models still waiting on the read pool move up to it.
+/// soon the cell is needed; its listing, texture warm and models still waiting on the read
+/// pool move up to it, so a cell read ahead as far that the streamer now waits on does not
+/// wait behind nearer cells' work for its listing or textures [design].
 pub(crate) fn cell_ready(world: &WorldData, ahead: &mut ReadAhead, c: (i32, i32), models: &mut ModelCtx, priority: ReadPriority) -> bool {
     match ahead.listed.get_mut(&c) {
         Some(a) => {
-            if a.warm.as_mut().is_some_and(|t| check_ready(t).is_some()) {
-                a.warm = None;
+            if let Some((task, ticket)) = a.warm.as_mut() {
+                if check_ready(task).is_some() {
+                    a.warm = None;
+                } else {
+                    ticket.raise(priority);
+                }
             }
             // Asked again: a model read ahead long ago may have been released since.
             a.ready = models.models_ready_keyed_at(&a.models, priority);
             a.ready && a.warm.is_none()
         }
-        None => !ahead.listing.contains_key(&c) && world.grid_cell(c).is_none(),
+        None => match ahead.listing.get(&c) {
+            Some((_, ticket)) => {
+                ticket.raise(priority);
+                false
+            }
+            None => world.grid_cell(c).is_none(),
+        },
     }
 }
 
@@ -1548,7 +1565,8 @@ pub(crate) fn cell_ready(world: &WorldData, ahead: &mut ReadAhead, c: (i32, i32)
 /// (`nvf_assets::TextureWarmer`). The cell waits for it ([`cell_ready`]); a texture still
 /// missing then (e.g. a water type remapped since) is loaded on the main thread as before.
 /// `None` with nothing to decode. Runs on the read pool, from the cell's listing, and takes
-/// its turn there with the listing's `priority`.
+/// its turn there with the listing's `priority`; its task and ticket (moved up by
+/// [`cell_ready`]).
 fn warm_cell_textures(
     warmer: nvf_assets::TextureWarmer,
     lo: &'static LoadOrder<'static>,
@@ -1556,7 +1574,7 @@ fn warm_cell_textures(
     terrain: Option<&TerrainPrep>,
     waters: Vec<u32>,
     priority: ReadPriority,
-) -> Option<Task<()>> {
+) -> Option<(Task<()>, ReadTicket)> {
     let land = terrain.map(|t| t.textures(lo, schema)).unwrap_or_default();
     if land.is_empty() && waters.is_empty() {
         return None;
@@ -1575,8 +1593,7 @@ fn warm_cell_textures(
             }
         }
         POOL_CELL_WORK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    })
-    .0)
+    }))
 }
 
 /// The distinct models (path, alternate textures) and placed-water (`PWAT`) water types the
@@ -3693,7 +3710,7 @@ pub(crate) mod tests {
         let grid = (3, 4);
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let gate = std::sync::Mutex::new(rx);
-        let warm = nvf_assets::read_pool::read_pool().spawn(async move {
+        let warm = nvf_assets::read_pool::spawn_at(ReadPriority::NOW, async move {
             let _ = gate.lock().unwrap().recv();
         });
         let mut ahead = ReadAhead::default();
@@ -3710,6 +3727,55 @@ pub(crate) mod tests {
             std::thread::yield_now();
         }
         assert!(app.world().resource::<Ahead>().0.listed[&grid].warm.is_none(), "the finished warm is dropped");
+    }
+
+    /// A cell the streamer comes to wait on moves its listing and its texture warm up on the
+    /// read pool, as it does its models: neither waits behind nearer cells' work.
+    #[test]
+    fn a_waited_cell_moves_its_listing_and_warm_up() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_assets::read_pool::{read_pool, spawn_at};
+        #[derive(Resource)]
+        struct Ahead(ReadAhead);
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.insert_resource(crate::outfits::tests::empty_world_data());
+        // Every turn of the pool held by older jobs needed now, so the far jobs below wait.
+        let (go, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Arc::new(std::sync::Mutex::new(gate));
+        let blockers: Vec<_> = (0..read_pool().thread_num())
+            .map(|_| {
+                let gate = gate.clone();
+                spawn_at(ReadPriority::NOW, async move {
+                    let _ = gate.lock().unwrap().recv();
+                })
+                .0
+            })
+            .collect();
+        let far = ReadPriority::new(ReadClass::Far, 5000);
+        let (listed, listing) = ((3, 4), (5, 6));
+        let warm = spawn_at(far, async {});
+        let list = spawn_at(far, async { CellAhead { models: Vec::new(), terrain: None, ready: false, warm: None } });
+        let (warm_ticket, list_ticket) = (warm.1, list.1);
+        assert_eq!((warm_ticket.priority(), list_ticket.priority()), (Some(far), Some(far)), "both wait as far");
+        let mut ahead = ReadAhead::default();
+        ahead.listed.insert(listed, CellAhead { models: Vec::new(), terrain: None, ready: false, warm: Some(warm) });
+        ahead.listing.insert(listing, list);
+        app.insert_resource(Ahead(ahead));
+        for c in [listed, listing] {
+            let ready = app
+                .world_mut()
+                .run_system_once(move |world: Res<WorldData>, mut ahead: ResMut<Ahead>, mut models: ModelCtx| cell_ready(&world, &mut ahead.0, c, &mut models, ReadPriority::NOW))
+                .unwrap();
+            assert!(!ready, "{c:?} still waits for the read pool");
+        }
+        assert_eq!(warm_ticket.priority(), Some(ReadPriority::NOW), "the warm moved up");
+        assert_eq!(list_ticket.priority(), Some(ReadPriority::NOW), "the listing moved up");
+        for _ in &blockers {
+            go.send(()).unwrap();
+        }
+        for task in blockers {
+            bevy::tasks::block_on(task);
+        }
     }
 
     /// Read-ahead lists arrival and inner-ring cells before outer rings so the pool

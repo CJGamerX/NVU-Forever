@@ -229,18 +229,21 @@ impl Queue {
         wake
     }
 
-    /// Whether job `id` has its turn and may begin; if not, `waker` is kept to wake it.
-    fn begin(&mut self, id: u64, waker: &Waker) -> bool {
+    /// Whether job `id` has its turn and may begin; if not, `waker` is kept to wake it. With
+    /// it, the waker it replaced, to drop once the lock is let go (dropping a waker can drop
+    /// a task, whose [`Turn`] takes the lock again).
+    fn begin(&mut self, id: u64, waker: &Waker) -> (bool, Option<Waker>) {
         if let Some(i) = self.granted.iter().position(|&g| g == id) {
             self.granted.swap_remove(i);
-            return true;
+            return (true, None);
         }
+        let mut old = None;
         if let Some(w) = self.waiting.iter_mut().find(|w| w.id == id) {
             if !w.waker.as_ref().is_some_and(|k| k.will_wake(waker)) {
-                w.waker = Some(waker.clone());
+                old = w.waker.replace(waker.clone());
             }
         }
-        false
+        (false, old)
     }
 
     /// A begun job has ended: its turn is free.
@@ -249,18 +252,21 @@ impl Queue {
     }
 
     /// Takes job `id` out before it began (its turn back if it had one) and counts it;
-    /// whether it was still there.
-    fn give_up(&mut self, id: u64) -> bool {
-        if let Some(i) = self.waiting.iter().position(|w| w.id == id) {
-            self.waiting.swap_remove(i);
+    /// `None` if it was not there any more, otherwise the waker it held, to drop once the
+    /// lock is let go (it can be the last hold on a detached task, whose [`Turn`] takes the
+    /// lock again as it drops).
+    fn give_up(&mut self, id: u64) -> Option<Option<Waker>> {
+        let waker = if let Some(i) = self.waiting.iter().position(|w| w.id == id) {
+            self.waiting.swap_remove(i).waker
         } else if let Some(i) = self.granted.iter().position(|&g| g == id) {
             self.granted.swap_remove(i);
             self.out = self.out.saturating_sub(1);
+            None
         } else {
-            return false;
-        }
+            return None;
+        };
         self.cancelled += 1;
-        true
+        Some(waker)
     }
 
     /// Moves waiting job `id` up to `priority` if that comes before its own; whether it did.
@@ -278,6 +284,12 @@ impl Queue {
     /// Whether job `id` is queued and not begun.
     fn waits(&self, id: u64) -> bool {
         self.waiting.iter().any(|w| w.id == id) || self.granted.contains(&id)
+    }
+
+    /// The priority job `id` waits for its turn with (as asked or raised, before ageing);
+    /// `None` once it has its turn or is gone.
+    fn priority(&self, id: u64) -> Option<ReadPriority> {
+        self.waiting.iter().find(|w| w.id == id).map(|w| w.priority)
     }
 
     /// Counts a job of `class` that began after waiting `wait_ns`.
@@ -310,19 +322,33 @@ fn wake_all(wakers: Vec<Waker>) {
     }
 }
 
-/// Ready once the queue gives job `id` its turn ([`Queue::begin`]).
+/// Ready once the queue gives job `id` its turn ([`Queue::begin`]), with how long it waited
+/// since `submitted` in nanoseconds, counted under `class` in the same lock.
 struct WaitTurn {
     id: u64,
+    class: ReadClass,
+    submitted: Instant,
 }
 
 impl Future for WaitTurn {
-    type Output = ();
+    type Output = u64;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if queue().begin(self.id, cx.waker()) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u64> {
+        let (waited, replaced) = {
+            let mut q = queue();
+            let (begun, replaced) = q.begin(self.id, cx.waker());
+            let wait = begun.then(|| {
+                let wait = self.submitted.elapsed().as_nanos() as u64;
+                q.count_begun(self.class, wait);
+                wait
+            });
+            (wait, replaced)
+        };
+        // Dropped with the lock let go (`Queue::begin`).
+        drop(replaced);
+        match waited {
+            Some(wait) => Poll::Ready(wait),
+            None => Poll::Pending,
         }
     }
 }
@@ -340,18 +366,22 @@ struct Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        let wake = {
+        let (wake, held) = {
             let mut q = queue();
-            if self.begun {
+            let held = if self.begun {
                 q.finish();
-            } else if q.give_up(self.id) {
+                None
+            } else if let Some(held) = q.give_up(self.id) {
                 QUEUED_NOW.fetch_sub(1, Ordering::Relaxed);
+                held
             } else {
                 // Given up already through its ticket.
                 return;
-            }
-            q.grant(Instant::now())
+            };
+            (q.grant(Instant::now()), held)
         };
+        // Dropped with the lock let go (`Queue::give_up`).
+        drop(held);
         wake_all(wake);
     }
 }
@@ -372,14 +402,19 @@ impl ReadTicket {
     /// was. A job begun runs to its end (a read is never interrupted). The owner drops the
     /// job's task with it: the task of a job given up never finishes.
     pub fn cancel(self) -> bool {
-        let (gone, wake) = {
+        let (held, wake) = {
             let mut q = queue();
-            let gone = q.give_up(self.0);
-            (gone, if gone { q.grant(Instant::now()) } else { Vec::new() })
+            let held = q.give_up(self.0);
+            let wake = if held.is_some() { q.grant(Instant::now()) } else { Vec::new() };
+            (held, wake)
         };
+        let gone = held.is_some();
         if gone {
             QUEUED_NOW.fetch_sub(1, Ordering::Relaxed);
         }
+        // Dropped with the lock let go (`Queue::give_up`): with a detached task it can be
+        // the task's last hold, whose `Turn` locks the queue as it drops.
+        drop(held);
         wake_all(wake);
         gone
     }
@@ -387,6 +422,12 @@ impl ReadTicket {
     /// Whether the job is queued and not begun.
     pub fn waiting(self) -> bool {
         queue().waits(self.0)
+    }
+
+    /// The priority the job waits for its turn with (as asked for or raised; ageing is not
+    /// counted); `None` once it has its turn or was given up.
+    pub fn priority(self) -> Option<ReadPriority> {
+        queue().priority(self.0)
     }
 }
 
@@ -425,14 +466,13 @@ where
         // The whole guard moves in (naming only its fields would copy them and drop the
         // guard at submit).
         let mut turn = turn;
-        WaitTurn { id: turn.id }.await;
+        // Counted by class as it begins, in the lock that gave it its turn.
+        let wait = WaitTurn { id: turn.id, class: turn.class, submitted: turn.submitted }.await;
         turn.begun = true;
-        let wait = turn.submitted.elapsed().as_nanos() as u64;
         WAIT_NS_TOTAL.fetch_add(wait, Ordering::Relaxed);
         STARTED.fetch_add(1, Ordering::Relaxed);
         WAIT_NS_WORST.fetch_max(wait, Ordering::Relaxed);
         QUEUED_NOW.fetch_sub(1, Ordering::Relaxed);
-        queue().count_begun(turn.class, wait);
         future.await
     });
     (task, ReadTicket(id))
@@ -621,7 +661,10 @@ mod tests {
         let (given_up, ticket) = spawn_at(ReadPriority::new(ReadClass::Far, 0), async move { flag.store(true, Ordering::SeqCst) });
         let (kept, _) = spawn_at(ReadPriority::NOW, async {});
         assert!(ticket.waiting(), "no turn free: it waits");
+        assert_eq!(ticket.priority(), Some(ReadPriority::new(ReadClass::Far, 0)));
+        assert!(ticket.raise(ReadPriority::new(ReadClass::Near, 2)) && ticket.priority() == Some(ReadPriority::new(ReadClass::Near, 2)), "moved up while it waits");
         assert!(ticket.cancel(), "given up before it began");
+        assert_eq!(ticket.priority(), None);
         assert!(!ticket.cancel() && !ticket.waiting(), "given up once");
         drop(given_up);
         for _ in 0..threads {
@@ -698,13 +741,13 @@ mod tests {
         let a = q.submit(ReadPriority::default(), now);
         let b = q.submit(ReadPriority::NOW, now);
         let c = q.submit(ReadPriority::default(), now);
-        assert!(q.give_up(b) && !q.give_up(b));
+        assert!(q.give_up(b).is_some() && q.give_up(b).is_none());
         assert_eq!(q.take_next(now).map(|t| t.0), Some(a));
         // Given its turn and given up before it began: the turn goes to the next.
-        assert!(q.give_up(a));
+        assert!(q.give_up(a).is_some());
         assert_eq!(q.take_next(now).map(|t| t.0), Some(c));
-        assert!(q.begin(c, Waker::noop()));
-        assert!(!q.give_up(c), "begun: it runs to its end");
+        assert!(q.begin(c, Waker::noop()).0);
+        assert!(q.give_up(c).is_none(), "begun: it runs to its end");
         q.finish();
         assert!(q.take_next(now).is_none() && !q.waits(b));
         assert_eq!(q.take_counts().1, 2);
@@ -731,11 +774,34 @@ mod tests {
         let a = q.submit(ReadPriority::default(), now);
         let b = q.submit(ReadPriority::default(), now);
         assert!(q.grant(now).is_empty(), "a was never polled: nothing to wake");
-        assert!(q.begin(a, Waker::noop()));
-        assert!(!q.begin(b, Waker::noop()), "no turn free");
+        assert!(q.begin(a, Waker::noop()).0);
+        assert!(!q.begin(b, Waker::noop()).0, "no turn free");
         q.finish();
         assert_eq!(q.grant(now).len(), 1, "b's waker");
-        assert!(q.begin(b, Waker::noop()));
+        assert!(q.begin(b, Waker::noop()).0);
+    }
+
+    /// The wakers the queue lets go of are handed back, to be dropped once its lock is let
+    /// go: the one a poll with another waker replaces, and the one of a job given up.
+    #[test]
+    fn wakers_let_go_of_are_handed_back() {
+        struct Nothing;
+        impl std::task::Wake for Nothing {
+            fn wake(self: std::sync::Arc<Self>) {}
+        }
+        let now = Instant::now();
+        let mut q = Queue::new(1);
+        let _a = q.submit(ReadPriority::default(), now);
+        let b = q.submit(ReadPriority::default(), now);
+        assert!(q.grant(now).is_empty(), "a has the turn");
+        let first = Waker::from(std::sync::Arc::new(Nothing));
+        let (begun, replaced) = q.begin(b, &first);
+        assert!(!begun && replaced.is_none(), "nothing kept before");
+        let (_, replaced) = q.begin(b, &first);
+        assert!(replaced.is_none(), "the same waker is kept");
+        let (_, replaced) = q.begin(b, Waker::noop());
+        assert!(replaced.is_some_and(|w| w.will_wake(&first)), "the first waker handed back");
+        assert!(q.give_up(b).is_some_and(|w| w.is_some_and(|w| w.will_wake(Waker::noop()))), "the waker it held");
     }
 
     #[test]
