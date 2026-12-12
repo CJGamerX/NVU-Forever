@@ -350,6 +350,12 @@ pub struct RefExtra {
     /// The current package reached its goal ([`Game::package_goal_met`]).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub package_goal_met: bool,
+    /// [`Game::time`] when the current package met its goal ([`Game::package_goal_met`]):
+    /// a finished script package stays current for [`crate::ai::FINISHED_SCRIPT_PACKAGE_HOLD`]
+    /// from then ([`Game::select_package`]). Not saved: the clock is the session's, so
+    /// after a load a finished script package goes at the next choice.
+    #[serde(skip)]
+    pub package_goal_met_at: Option<f64>,
     /// The AI finished an invalidated errand. If reevaluation selects the same package,
     /// take it up afresh.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]

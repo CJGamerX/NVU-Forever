@@ -1136,8 +1136,12 @@ packages, packages in no list, placed actors whose base lists packages).
   §4). One whose goal was met is let go at a later choice: Ringo's travel package read
   DONE for at least 600 game loops and his list package 1,500 loops after it was given,
   with no ResetAI (od_06, owner-decision-captures.md §7), as the Use Item At package
-  above did after 0.12 game hours [observed]. The runtime now drops it at the next
-  choice (`Game::select_package`). Whether one that is not done ever goes without
+  above did after 0.12 game hours [observed]. The runtime drops it at the first choice
+  once it has read DONE for 14.4 s, 0.12 game hours at TimeScale 30 (`ai::FINISHED_SCRIPT_PACKAGE_HOLD`,
+  `Game::select_package`; issue #5175) [observed: both packages have no schedule
+  duration; Ringo's 600 loops are about 10 s, which a drop at the next choice, 0 to 10 s
+  after the goal, could undercut; the Use Item At package's 0.12 h is the one length
+  seen]. Before, it went at the very next choice. Whether one that is not done ever goes without
   ResetAI or RemoveScriptPackage is open: EvaluatePackage kept a sandbox one (od_08).
   One with a schedule duration and no starting hour stays after its goal until the
   duration has run out, counted from when it was given (2026-10-20: the Strip's SS2
