@@ -110,6 +110,19 @@ actor-behaviour.md §1 (packages that send actors to furniture), ai-observer.md 
   [observed]. The picker knows the first eleven and treats an IDLE with any other
   function as not chosen [design], which leaves out only the value-3 extras; those are
   chosen by the game's rules instead (§8).
+- Add-on furniture idles ask about the actor itself [observed: `UseIdles::pick` over the
+  TTW load order, 2026-12-04, #5844]: Honest Hearts' cross-legged floor sit
+  (`NVDLC02CrossLeggedSit` 0x0100DFE6: getting on `NVDLC02FloorSitCrossDown`, loop
+  `NVDLC02FloorSitCrossDynamicIdles`) asks `GetInFaction NVDLC02TribalsFaction
+  (0x0100F675) == 1`; The Pitt's work-spot loop `DLCPittSlaveDynamicIdle` asks
+  `GetCurrentAIProcedure != 50` with `GetSitting == 1`. Procedure 50 is CANNIBAL_FEED
+  [documented: the GECK wiki's GetCurrentAIProcedure table, kept in
+  `tools/capture/observe.py` `PROCEDURES`, ai-observer.md]. The game answers both for the
+  actor picked for, with its own condition functions (`Game::eval_conditions`, the
+  procedure by `fnv_game::functions::ai_state::get_current_ai_procedure`), beside
+  `GetStage` (`engine/nvforever/src/furniture.rs` `game_value`). NVForever's procedure is
+  never 50 (no cannibal feeding procedure is built), so the Pitt loop is taken whenever
+  the actor is in its loop.
 - `IsCurrentFurnitureObj` (and `IsCurrentFurnitureRef`) may name a form list: the
   dance group `NVDance` (00117BAD, under `Sitting` before `ChildBar`) has one condition,
   `IsCurrentFurnitureObj` of FLST `DanceMarkerObjects` (00117E55: DanceMarker03,
@@ -482,6 +495,19 @@ minimum–maximum, replay delays 0 unless given:
   fidget is only asked in state 3, and when the actor starts getting off it fades out
   over the start of the getting-off clip, which starts where the body sits (§4)
   [design].
+- An NPC's fidget on furniture also fades out when a seated Find or Use Item At package
+  has idles of its own, and when the NPC is drawn into a conversation (talking or
+  listening), so the furniture branch's dialogue groups (§8.1), which sit ahead of its
+  fidgets, give the talk and listen clips (idles.md §12.2). A fidget asked just before
+  and still waiting for its clip is dropped then too, so it does not start in the
+  conversation (`furniture_fidget_ends`, `drop_furniture_fidget_waits`) [design,
+  #7413: a looping fidget held the gestures off; reported from a scan of a playthrough
+  video, Deputy Beagle at the slot machine and Ranger Jackson at his desk talking while
+  they fidget [hypothesis]; Easy Pete's first seated gesture waited 3.6 s behind his
+  fidget, `talk gesture: EasyPeteRef waits: another idle plays` [observed 2026-12-08,
+  smoke run on main 524718849]]. Where the branch has no dialogue leaf (beds, the dance
+  marker) the actor shows the bare furniture loop for the conversation. The player's
+  own fidget on furniture is not ended by this rule.
 - Only in the game being played (`--play`): the furniture's state is told to the
   script runtime's game (`nvf_play::furniture::set_use`), not to the residents' own.
 - Log: `idle: … plays SitChairRelaxIdleA (… ) (FurnitureFidget)`, and at exit
@@ -491,8 +517,8 @@ minimum–maximum, replay delays 0 unless given:
 ### 8.4 Open
 
 - Whether the original walks the tree for seated actors continuously (here: every 2 s
-  when nothing else plays), and whether a fidget plays out before getting off (here:
-  it fades out at once).
+  when nothing else plays), and whether a fidget plays out before getting off or before
+  a conversation's first gesture (here: it fades out at once).
 - Work spots (ID 22) need a way onto them before their idles can play.
 
 ## 9. Who may use which furniture (issue #1522) [design]

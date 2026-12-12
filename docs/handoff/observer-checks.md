@@ -2672,16 +2672,15 @@ already talking takes over at once, same topic or another; nothing is queued or 
 186. **Does a Dialogue package walk the player into its trigger location?** (P2; #2453,
      packages.md §3.) The GECK wiki says the target "will walk towards that location when
      the dialogue package starts" when Do Not Control Target Movement is off [documented];
-     ours walks the player, once within the activate distance and in sight, to 48 units
-     inside the trigger box at walking pace and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
+     ours never walks the player [design: owner decision 2026-12-10, #7293]: the actor
+     waits until the player steps into the trigger box and greets there [hypothesis]. On a save before the Hidden Valley bunker, sneak past the
      intercom into HiddenValley01 and stop on the stairs about 300 units from Ramos's
      RamosWaitingMarker: record the player's position every frame, whether the controls
      are taken, the pace, and when the dialogue menu opens, relative to the box
      HVRamosTargetDialogTriggerREF (y from -6132 to -5408).
-     Also record whether the mouse still turns the view on either axis during the walk:
-     ours holds both, the heading turned to the point and the pitch eased to level
-     [design, #5604]. A player report saw only up-down free while walking to Sunny Smiles
-     (VCG02SunnySmilesDialogueSneakStart), so a second case is that walk on a new game.
+     If the original does walk the player, also record whether the mouse still turns the
+     view during the walk. A second case: Sunny Smiles's
+     VCG02SunnySmilesDialogueSneakStart on a new game.
 
 ## Added 2026-11-12 (the player's marker on the compass)
 
@@ -3406,9 +3405,11 @@ already talking takes over at once, same topic or another; nothing is queued or 
        were in combat 0.5 s later (6 on the player), 9 by 1.5 s, and the same 9 for the
        rest of the 10 s, all with the player as their target: those 145-1,872 units from the
        player (TecLegionaryRaider5REF 0x0011F654 among them); none of the 8 at 2,038 units
-       and more joined. None had been in combat before the call. Ours turns the first member
-       in FormID order (0x0011F654) and lets the combat-group alarm spread it: whether that
-       gives the same 9 is to be checked in a headless run.
+       and more joined. None had been in combat before the call. Ours turned the first member
+       in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
+       turns every member present, alive, loaded and not ignoring crime within 1,900 units
+       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
+       in a headless run.
      Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
      guards at the entrance outside the cell.
 

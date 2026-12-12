@@ -155,9 +155,13 @@ pub mod func {
     pub const GET_STAGE: u16 = 0x3A;
     pub const GET_ATTACKED: u16 = 0x3F;
     pub const GET_IS_SEX: u16 = 0x46;
+    /// Answered by the game for the actor (`World`): The Honest Hearts cross-legged sit.
+    pub const GET_IN_FACTION: u16 = 0x47;
     pub const GET_IS_ID: u16 = 0x48;
     pub const GET_RANDOM_PERCENT: u16 = 0x4D;
     pub const GET_IS_ALERTED: u16 = 0x5B;
+    /// Answered by the game for the actor (`World`): The Pitt's work-spot loop.
+    pub const GET_CURRENT_AI_PROCEDURE: u16 = 0x8F;
     pub const GET_SITTING: u16 = 0x9F;
     pub const GET_FURNITURE_MARKER_ID: u16 = 0xA0;
     pub const IS_CURRENT_FURNITURE_REF: u16 = 0xA2;
@@ -240,7 +244,10 @@ impl User {
 /// What the game's state answers for a condition function the user of the furniture
 /// does not decide: the function's index and its first parameter as a form; `None` when
 /// it is not known [observed: Doc Mitchell's own way of getting up from a chair is
-/// chosen by `GetStage` of the opening quest, idles.md §6].
+/// chosen by `GetStage` of the opening quest, idles.md §6]. A game answers it for the
+/// one actor it picks for, so it covers the actor's own state too: its factions
+/// (`GetInFaction`, Honest Hearts' cross-legged sit) and what it is doing
+/// (`GetCurrentAIProcedure`, The Pitt's work-spot loop) [observed: furniture.md §3, #5844].
 pub type World<'a> = &'a dyn Fn(u16, Option<FormId>) -> Option<f32>;
 
 /// A condition with its form parameter resolved against the load order.
@@ -881,6 +888,42 @@ mod tests {
         assert_eq!(at(0.0).as_deref(), Some("front_exit"));
         // Without a game the stage is not known: the plain exit.
         assert_eq!(clip(&t, &u).as_deref(), Some("front_exit"));
+    }
+
+    /// The add-ons' shapes (#5844): Honest Hearts' cross-legged sit asks `GetInFaction` of
+    /// one faction before the plain floor sit; The Pitt's work-spot loop asks
+    /// `GetCurrentAIProcedure != 50` with `GetSitting == 1`. Both are answered by the game
+    /// for the actor; without one they stay unanswered and the plain clips are taken.
+    #[test]
+    fn the_actors_faction_and_procedure_choose_the_add_on_clips() {
+        let faction = FormId(0x0100_F675);
+        let member = Cond { param1: Some(faction), param1_raw: 0xF675, ..cond(func::GET_IN_FACTION, 0, 1.0) };
+        let nodes = vec![
+            node(1, Some("cross_legged_down"), vec![member.clone()], vec![]),
+            node(2, Some("floor_sit_enter"), vec![], vec![]),
+            node(3, None, vec![cond(func::GET_SITTING, 0, 2.0)], vec![0, 1]),
+            node(4, Some("pitt_work_loop"), vec![cond(func::GET_CURRENT_AI_PROCEDURE, 1, 50.0), cond(func::GET_SITTING, 0, 1.0)], vec![]),
+            node(5, Some("plain_loop"), vec![cond(func::GET_SITTING, 0, 1.0)], vec![]),
+        ];
+        let t = UseIdles { nodes, roots: vec![2, 3, 4] };
+        let game = |in_faction: bool, procedure: f32| {
+            move |f: u16, p: Option<FormId>| match f {
+                func::GET_IN_FACTION => Some(if p == Some(faction) && in_faction { 1.0 } else { 0.0 }),
+                func::GET_CURRENT_AI_PROCEDURE => Some(procedure),
+                _ => None,
+            }
+        };
+        let on = user(state::GETTING_ON, 13);
+        let at = |u: &User, w: World| t.pick_in(u, w).map(|p| p.clip);
+        assert_eq!(at(&on, &game(true, 48.0)).as_deref(), Some("cross_legged_down"));
+        assert_eq!(at(&on, &game(false, 48.0)).as_deref(), Some("floor_sit_enter"));
+        assert_eq!(at(&on, NO_WORLD).as_deref(), Some("floor_sit_enter"));
+        let stay = user(state::LOOP, 13);
+        assert_eq!(at(&stay, &game(false, 48.0)).as_deref(), Some("pitt_work_loop"));
+        assert_eq!(at(&stay, &game(false, 0.0)).as_deref(), Some("pitt_work_loop"));
+        // 50 (CANNIBAL_FEED in the wiki's table) is the one procedure that keeps it out.
+        assert_eq!(at(&stay, &game(false, 50.0)).as_deref(), Some("plain_loop"));
+        assert_eq!(at(&stay, NO_WORLD).as_deref(), Some("plain_loop"));
     }
 
     #[test]

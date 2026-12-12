@@ -1163,7 +1163,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "setfullnamealt" => {
             let b = form(args, 1).or(subject).map(|f| base(g, f));
             if let Some(b) = b {
-                g.name_overrides.insert(b, text(args, 0));
+                g.set_name_override(b, text(args, 0));
             }
             zero
         }

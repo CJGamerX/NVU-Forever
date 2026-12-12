@@ -381,6 +381,25 @@ fn a_leveled_creatures_pick_gives_it_immobile_and_flies() {
     assert!(!g.is_immobile(NPC_REF) && !g.flies(NPC_REF), "CREA bits ignored on NPC_");
 }
 
+/// A creature that Flies does not set off a floor mine, owned or not, its flag read
+/// from a leveled list's pick or a "Use Model/Animation" template as anywhere else; a
+/// walking creature does [documented: GECK wiki Animation Tab, "floor projectiles like
+/// mines do not get triggered"] (#7360).
+#[test]
+fn a_flying_creature_does_not_set_off_a_mine() {
+    use fnv_game::functions::sets_off_mine;
+    let f = fixture();
+    let g = game(&f);
+    for owner in [None, Some(FormId(0x7F_0000))] {
+        for flyer in [FLYER_LEVELED_REF, MODEL_CHILD_REF] {
+            assert!(!sets_off_mine(&g, owner, flyer), "{flyer:?} flies (owner {owner:?})");
+        }
+        for walker in [CREA_REF, CREA_LEVELED_REF, BASE_CHILD_REF, NPC_REF] {
+            assert!(sets_off_mine(&g, owner, walker), "{walker:?} walks (owner {owner:?})");
+        }
+    }
+}
+
 /// Flies comes through a template with "Use Model/Animation", Immobile through one with
 /// "Use Base Data" (as `is_fixture` reads it), each not through the other (#7069).
 #[test]

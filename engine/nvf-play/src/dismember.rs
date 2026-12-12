@@ -105,28 +105,35 @@ pub fn resolve(
         d.checks.clear();
         return;
     };
+    roll(&c, &mut d, &mut sim, rt, &parts, &mut out);
+    // The OnDeath blocks of the frame's killing hits, now that IsLimbGone sees what they
+    // took (#7230).
+    with_world(rt, &mut sim, |rt| rt.game.run_held_deaths());
+}
+
+/// [`resolve`]'s rolls.
+fn roll(c: &Combat, d: &mut Dismemberment, sim: &mut SimState, rt: &mut Runtime, parts: &ActorParts, out: &mut MessageWriter<Dismembered>) {
     for kill in std::mem::take(&mut rt.game.pending_scripted_kills) {
         let eligible = (|| {
-            let k = scripted_check(&c, &parts, &sim, kill.actor, kill.location, kill.by, None)?;
+            let k = scripted_check(c, parts, sim, kill.actor, kill.location, kill.by, None)?;
             let id = parts.data_of(k.target.0)?;
             let data = c.forms.body_parts.get(&id)?;
             let fate = k.scripted?;
-            limb_available(rt, &sim, kill.actor, kill.location).then_some((id, data, k, fate))
+            limb_available(rt, sim, kill.actor, kill.location).then_some((id, data, k, fate))
         })();
         let Some((id, data, k, fate)) = eligible else {
-            with_world(rt, &mut sim, |rt| rt.game.finish_vetoed_scripted_kill(kill, &[]));
+            with_world(rt, sim, |rt| rt.game.finish_vetoed_scripted_kill(kill, &[]));
             continue;
         };
         let gone = dismember::parts_gone(data, k.part, fate);
         let locations = locations_gone(data, &gone);
-        let new = with_world(rt, &mut sim, |rt| rt.game.finish_vetoed_scripted_kill(kill, &locations));
+        let new = with_world(rt, sim, |rt| rt.game.finish_vetoed_scripted_kill(kill, &locations));
         let name = sim.ref_name(Some(&rt.game), k.target.0);
-        announce(&mut d, &mut out, &k, (id, data), gone, &new, (name, "KillActor"));
+        announce(d, out, &k, (id, data), gone, &new, (name.as_deref(), "KillActor"));
     }
     if d.checks.is_empty() {
         return;
     }
-    let d = &mut *d;
     let settings = *d.settings.get_or_insert_with(|| Settings::from_forms(&c.forms));
     for k in std::mem::take(&mut d.checks) {
         let Some(data_id) = parts.data_of(k.target.0) else {
@@ -135,13 +142,13 @@ pub fn resolve(
         };
         let Some(data) = c.forms.body_parts.get(&data_id) else { continue };
         let Some(part) = data.parts.get(k.part) else { continue };
-        if !limb_available(rt, &sim, k.target, part.location()) {
+        if !limb_available(rt, sim, k.target, part.location()) {
             continue;
         }
         let (fate, why) = match k.scripted {
             Some(f) => (Some(f), "KillActor".to_string()),
             None => {
-                let bloody_mess = k.by.is_some_and(|a| with_world(rt, &mut sim, |rt| rt.game.has_bloody_mess(a)));
+                let bloody_mess = k.by.is_some_and(|a| with_world(rt, sim, |rt| rt.game.has_bloody_mess(a)));
                 let sole_part = data.parts.len() == 1;
                 let blow = Blow { on_hit: k.on_hit, corpse: k.corpse, crippled: k.crippled, overkill: k.overkill, max_health: k.max_health, bloody_mess, sole_part };
                 let (pe, ps) = dismember::chances(part, &blow, &settings);
@@ -156,9 +163,9 @@ pub fn resolve(
         };
         let gone = dismember::parts_gone(data, k.part, fate);
         let locations = locations_gone(data, &gone);
-        let new = with_world(rt, &mut sim, |rt| rt.game.dismember(k.target, &locations, k.by));
+        let new = with_world(rt, sim, |rt| rt.game.dismember(k.target, &locations, k.by));
         let name = sim.ref_name(Some(&rt.game), k.target.0);
-        announce(d, &mut out, &k, (data_id, data), gone, &new, (name, &why));
+        announce(d, out, &k, (data_id, data), gone, &new, (name.as_deref(), &why));
     }
 }
 
@@ -203,6 +210,8 @@ fn announce(
 
 #[cfg(test)]
 mod itr_predeath_tests;
+#[cfg(test)]
+mod ondeath_order_tests;
 
 /// KillActor's limb (`CombatRequest::Dismember`): the part at that location that can go,
 /// its fate by its flags.

@@ -213,6 +213,74 @@ fn an_enable_parents_children_collide_by_the_parents_state() {
     assert!(untouched(&sim));
 }
 
+/// A save of [`parented_sim`]'s world with its enable parent enabled as `enabled`. The
+/// parent has state of its own in the save (set off and back for `true`); its children
+/// have none.
+fn parented_save(rt: &mut crate::script::Runtime, enabled: bool) -> fnv_game::game::GameSnapshot {
+    let mut played = parented_sim();
+    played.world.set_enabled(FormId(ENABLE_PARENT), false).unwrap();
+    if enabled {
+        played.world.set_enabled(FormId(ENABLE_PARENT), true).unwrap();
+    }
+    let save = crate::script::with_world(rt, &mut played, |rt| rt.game.snapshot());
+    for i in [0, 1, 3] {
+        assert!(!save.sim.refs.contains_key(&FormId(fake_ref(0, 0, i))), "child {i} has no state of its own");
+    }
+    assert!(save.sim.refs.contains_key(&FormId(ENABLE_PARENT)));
+    save
+}
+
+/// Issue #7225: a load builds the cell's collision before the save is put back, as the
+/// plugins place the world; after the restore the children of an enable parent the save
+/// changed collide by the parent's saved state, though only the parent has state in it
+/// (Point Lookout's bookcase, hidden through its parent, kept blocking a doorway).
+#[test]
+fn after_a_load_an_enable_parents_children_collide_by_its_saved_state() {
+    let d = play_data();
+    let (child, opposite, alone, plain) = (fake_ref(0, 0, 0), fake_ref(0, 0, 1), fake_ref(0, 0, 2), fake_ref(0, 0, 3));
+    let cell = PhysCell::Exterior(0, 0);
+    let load = |sim: &mut SimState, save: fnv_game::game::GameSnapshot| {
+        let mut rt = crate::script::ScriptState::over_no_plugins().rt.unwrap();
+        rt.index_enable_children(sim.refs);
+        // The cell as the plugins place it, before the save goes back.
+        let mut p = PhysState { fake: Some(parented_cell), loader: loader::Loader::manual(), ..Default::default() };
+        p.load(&LoadCtx { d: &d, sim, data: None }, cell);
+        let before = [child, opposite, plain].map(|r| p.has_collision(r));
+        let changed = rt.restore_save(sim, save).unwrap();
+        // What `crate::script` sends as `RefChanged::restored`, and `ref_changed` does.
+        for r in &changed {
+            p.sync_ref(&LoadCtx { d: &d, sim, data: None }, r.0);
+        }
+        (before, changed, p)
+    };
+
+    // The parent enabled in the plugins, disabled in the save.
+    let mut sim = parented_sim();
+    let mut rt = crate::script::ScriptState::over_no_plugins().rt.unwrap();
+    let save = parented_save(&mut rt, false);
+    let (before, changed, p) = load(&mut sim, save);
+    assert_eq!(before, [true, false, true], "built by the plugins' state");
+    for r in [child, opposite, plain] {
+        assert!(changed.contains(&FormId(r)), "{r:08X} is named for the redraw and the collision");
+    }
+    assert!(!changed.contains(&FormId(alone)), "no parent, no state: not named");
+    assert!(!p.has_collision(child), "hidden through its parent: no collision");
+    assert!(p.has_collision(opposite), "shown through its parent: solid");
+    assert!(!p.has_collision(plain));
+    assert!(!p.has_collision(alone));
+
+    // The other way round: the parent disabled where the cell was built, enabled in the save.
+    let mut sim = parented_sim();
+    sim.world.set_enabled(FormId(ENABLE_PARENT), false).unwrap();
+    let save = parented_save(&mut rt, true);
+    let (before, _, p) = load(&mut sim, save);
+    assert_eq!(before, [false, true, false]);
+    assert!(p.has_collision(child), "shown through its parent: solid");
+    assert!(!p.has_collision(opposite));
+    assert!(p.has_collision(plain));
+    assert!(!p.has_collision(alone));
+}
+
 #[test]
 fn a_destroyed_reference_collides_as_its_destruction_model_and_back() {
     let (d, sim) = (play_data(), sim());
@@ -851,9 +919,36 @@ fn a_skeleton_part_poses_its_collision_from_the_first_entries() {
     assert!(prepare::pose_stored(&tree, &bones, &mut objects));
     assert_eq!(objects[0].node_transform.translation, [5.0, 0.0, 0.0], "entry 0");
     assert_eq!(objects[1].node_transform.translation, [15.0, 0.0, 0.0], "entry 0 + entry 1");
-    // A single body with several entries is refused (which one is meant is ambiguous).
+    // A single body below the root with several entries is refused (which one is meant is
+    // ambiguous).
     let mut one = vec![standing[0].clone()];
     assert!(!prepare::pose_stored(&tree, &bones, &mut one));
+}
+
+/// A body on the mesh root keeps the reference's place; the bodies below it take their
+/// entries (issue #6068: the globe, whose first entry holds the reference's own world
+/// place). A model whose only body is on the root is left as the file has it.
+#[test]
+fn a_body_on_the_root_stays_with_the_reference() {
+    use fnv_collide::nif::{NodeTree, Similarity};
+    use fnv_world::xrgd::Bone;
+    let at = |t: [f32; 3]| Similarity { iso: Iso { translation: t, rotation: Iso::IDENTITY.rotation }, scale: 1.0 };
+    // Root 0 (the stand's body) → ball 1, 17 up.
+    let tree = NodeTree::from_nodes([(0, None, Similarity::IDENTITY), (1, Some(0), at([0.0, 0.0, 17.0]))]);
+    let body = |block: usize, z: f32| CollisionObject { node: Some(format!("n{block}")), node_block: block, node_transform: Iso { translation: [0.0, 0.0, z], rotation: Iso::IDENTITY.rotation }, ..object(4.0, Motion::Dynamic) };
+    let file = vec![body(0, 0.0), body(1, 17.0)];
+    let world = Bone { position: [1000.0, -2000.0, 500.0], angles: [0.0, 0.0, 0.7] };
+    let tilted = Bone { position: [0.0, 0.0, 17.0], angles: [0.5, 0.0, 0.0] };
+    let mut objects = file.clone();
+    assert!(prepare::pose_stored(&tree, &[world, tilted], &mut objects));
+    assert_eq!(objects[0].node_transform, Iso::IDENTITY, "the stand stays at the reference");
+    assert_eq!(objects[1].node_transform.translation, [0.0, 0.0, 17.0]);
+    assert_eq!(objects[1].node_transform.rotation, tilted.rotation(), "the ball takes its entry under the root");
+    // One body on the root with three entries (the unlit office light): nothing to pose,
+    // left as the file has it.
+    let mut lone = vec![file[0].clone()];
+    assert!(!prepare::pose_stored(&tree, &[world, tilted, tilted], &mut lone));
+    assert_eq!(lone, vec![file[0].clone()]);
 }
 
 /// A small creature's character is its own size, a person's the player's (playtest list

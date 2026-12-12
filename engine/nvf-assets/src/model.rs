@@ -1825,6 +1825,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
     }
     let dec = Decoded::new(&file, &bytes, &schema);
     timed.decoded();
+    // Which textures this mesh names, by its archive (#6069: the reports' missing textures).
+    crate::texture_namers::note_mesh(&game, path, &file, &dec);
     let objects = scene_objects(&file, &dec);
     let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
     let hidden_self = |b: usize| {

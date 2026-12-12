@@ -29,7 +29,7 @@ pub fn plugin_version(name: &str) -> Option<f64> {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Value {
-    Num(f64),
+    Num(#[serde(with = "crate::float_json")] f64),
     Ref(u32),
 }
 
@@ -236,6 +236,12 @@ pub trait Host {
     /// GetModIndex, by the function's lower-case name) and read `answer`: for a host
     /// that keeps what the load order's scripts look for.
     fn plugin_asked(&mut self, _function: &str, _name: &str, _answer: f64) {}
+    /// Dynamic plugin version override for plugins gated on installed mod data (for example
+    /// `"yUI"` reported at `140.0` only when yUI/ySI files exist in Data, leaving unmodded
+    /// vanilla sessions unchanged) [design].
+    fn dynamic_plugin_version(&self, _name: &str) -> Option<f64> {
+        None
+    }
     /// A script error worth the console's attention: a call that crashes the original
     /// game answers its default value here and says so [decision: the owner, 2026-10-26,
     /// "scripts should never crash the game; log it on the console as a script error"].
@@ -1190,7 +1196,7 @@ fn classic_extender_arg(arg: &Arg) -> Option<XExpr> {
 /// the [`ExtStore`]), or an array by id (B3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum XVal {
-    Num(f64),
+    Num(#[serde(with = "crate::float_json")] f64),
     Ref(u32),
     Str(String),
     Array(u32),
@@ -1324,7 +1330,7 @@ fn clip(mut s: String) -> String {
 /// An array's key: a number (lists, maps) or a string (string maps) [documented: Ar Map].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum XKey {
-    Num(f64),
+    Num(#[serde(with = "crate::float_json")] f64),
     Str(String),
 }
 
@@ -3721,7 +3727,7 @@ impl Vm<'_, '_> {
             // (`jip::PLUGINS`): reported installed at the version their functions follow.
             "isplugininstalled" | "getpluginversion" => {
                 let p = text(val(self, 0)?).unwrap_or_default();
-                let found = plugin_version(&p);
+                let found = plugin_version(&p).or_else(|| self.host.dynamic_plugin_version(&p));
                 let answer = match (n, found) {
                     ("isplugininstalled", f) => f64::from(u8::from(f.is_some())),
                     (_, Some(v)) => v,

@@ -803,6 +803,7 @@ impl<'a> Game<'a> {
             self.dialogue_serial = self.dialogue_serial.wrapping_add(1);
             let serial = self.dialogue_serial;
             self.dialogue = Some(Conversation { actor, through, line: None, choices, topic_list: true, lines: 0, then: None, ending: false });
+            self.force_greeter = None;
             self.consume_wake_talk(actor);
             self.emit(EventKind::DialogueStarted { actor, topic });
             self.dialogue_transition();
@@ -857,6 +858,8 @@ impl<'a> Game<'a> {
         self.dialogue_serial = self.dialogue_serial.wrapping_add(1);
         let serial = self.dialogue_serial;
         self.dialogue = Some(Conversation { actor, through, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
+        // Who started it, for GetDialogueSubject (#7074).
+        self.force_greeter = forced.then_some(actor);
         // [design, #2724] Opening by any route fulfils this actor's pending walk-up;
         // consume it before the first line's scripts can run (`Game::speak`).
         self.walk_up_greets.remove(&actor);
@@ -1225,16 +1228,34 @@ impl<'a> Game<'a> {
         if !self.coop_game {
             return false;
         }
-        // The speaker is in a combat state, or something fights the player.
-        let me = FormId::PLAYER_REF;
-        let fight = self.awareness.state(actor).in_combat()
-            || self.awareness.actors.iter().any(|(r, a)| a.state == crate::awareness::State::Combat && self.combat_target_of(*r) == Some(me));
-        if !fight {
-            return false;
-        }
+        let Some(by) = self.talk_fight(actor) else { return false };
         let after = self.last_line_said.unwrap_or(FormId(0));
-        tracing::info!("co-op: dialogue interrupted after {after} by combat");
+        tracing::info!("co-op: dialogue interrupted after {after} by combat: a fight with {by}");
         self.end_dialogue_as(ended::COMBAT)
+    }
+
+    /// The fight that breaks off a co-op conversation with `actor`
+    /// ([`Game::break_off_for_combat`]), named by the actor in it: the speaker itself in a
+    /// combat state, or an actor in Combat with the player that stands in the player's own
+    /// cells. An actor left in Combat in a cell that is not loaded, or loaded only around a
+    /// guest (the host's [`Game::coop_cells`]), cannot reach the talk: before, one such
+    /// fight hours old ended every conversation the host began on its first frame (#6143)
+    /// [design].
+    pub fn talk_fight(&self, actor: FormId) -> Option<FormId> {
+        if self.awareness.state(actor).in_combat() {
+            return Some(actor);
+        }
+        let me = FormId::PLAYER_REF;
+        // The player's own cells, as fast travel reads them: with no guest away
+        // ([`Game::coop_cells`] empty) the loaded cells are the player's; with one away the
+        // loaded cells hold the guest's area too, so only [`Game::own_cells`] count.
+        let own = if self.coop_cells.is_empty() { &self.loaded_cells } else { &self.own_cells };
+        self.awareness
+            .actors
+            .iter()
+            .filter(|(r, a)| a.state == crate::awareness::State::Combat && self.combat_target_of(**r) == Some(me))
+            .map(|(r, _)| *r)
+            .find(|&r| self.cell_of(r).is_some_and(|c| own.contains(&c)) && self.present(r) && !self.is_dead(r))
     }
 
     /// The follow-up of `def` the actor says next in the player's conversation: the first
@@ -2025,6 +2046,7 @@ impl<'a> Game<'a> {
         if self.party.guest.take().is_some() && !self.party.closing_now() {
             self.party.out.push(crate::coop_party::Request::Leave);
         }
+        self.force_greeter = None;
         if let Some(l) = c.line {
             self.emit(EventKind::LineEnded { speaker: c.actor, info: l.info, cut: true });
         }
