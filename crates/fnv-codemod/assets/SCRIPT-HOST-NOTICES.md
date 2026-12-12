@@ -28,10 +28,10 @@ The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
 The bundled API 0.3.1 `luau_host.wasm` was built on Linux for `wasm32-wasip2`
-with Rust 1.100.1 and WASI SDK 34.0. It contains 2,386,838 bytes (SHA-256
-`29cd7fd27afc34e3f35b59d11a62bda441415e8c72a3a188fc5d2da3addcd2fb`). The source revision is
-`6c2500ad4784f17c9612e527111bb805a6b9fc66`. See the pinned build at
-<https://github.com/jojokengly/NVForever/actions/runs/49024146259>.
+with Rust 1.100.1 and WASI SDK 34.0. It contains 2,473,165 bytes (SHA-256
+`b396091b1fb883376b2a642a892b42ee5a3e04b125c2b38d628e1900335bc6e8`). The source revision is
+`caac0ae73fc4a63200cb80350704b474a84df8b7`. See the pinned build at
+<https://github.com/jojokengly/NVForever/actions/runs/49024222348>.
 The locked dependency graph is unchanged. The earlier link-map observations
 below apply to the earlier API 0.3 baseline.
 
