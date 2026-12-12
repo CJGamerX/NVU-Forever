@@ -9,11 +9,12 @@
 //! does not move them.
 
 use super::{draft, rows, Intent, Modal, PresetEditor, Tab, TABS};
+use crate::sky::SkyState;
 use crate::tone_presets::{PresetCurve, TonePreset, TonePresets};
 use crate::tool_panel::ToolPanel;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
-use fnv_util::words::tr;
+use fnv_util::words::{tr, trf};
 use nvf_play::tool_kit::{Density, RowInfo, Surface, Tone, ToolModal, ToolWindow};
 
 const CURVES: [PresetCurve; 4] = [PresetCurve::Default, PresetCurve::TonyMcMapface, PresetCurve::AgX, PresetCurve::BlenderFilmic];
@@ -36,19 +37,46 @@ fn curve_name(c: PresetCurve) -> &'static str {
     }
 }
 
-pub(super) fn draw(mut contexts: EguiContexts, tool: Res<ToolPanel>, mut editor: ResMut<PresetEditor>, presets: Option<Res<TonePresets>>) -> Result {
+/// Slider cap slightly below 24.0 so dragging to the far right end does not wrap to 0.0.
+const PREVIEW_HOUR_MAX: f32 = 23.95;
+
+/// Outdoor time-of-day preview state shown by [`ui`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewHour {
+    hour: f32,
+    outdoors: bool,
+    active: bool,
+}
+
+fn format_hour(hour: f32) -> String {
+    let mins = (hour.rem_euclid(24.0) * 60.0).round() as u32 % (24 * 60);
+    format!("{:02}:{:02}", mins / 60, mins % 60)
+}
+
+pub(super) fn draw(
+    mut contexts: EguiContexts,
+    tool: Res<ToolPanel>,
+    mut editor: ResMut<PresetEditor>,
+    presets: Option<Res<TonePresets>>,
+    sky: Option<Res<SkyState>>,
+) -> Result {
     let Some(presets) = presets else { return Ok(()) };
     if !tool.ready() {
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
-    ui(ctx, &mut editor, &presets, crate::lights::linear_tonemap_active());
+    let preview = sky.as_deref().map(|s| PreviewHour {
+        hour: s.hour,
+        outdoors: s.interior.is_none(),
+        active: s.is_previewing_hour(),
+    });
+    ui(ctx, &mut editor, &presets, crate::lights::linear_tonemap_active(), preview);
     Ok(())
 }
 
 /// Draws the panel (and the dialog up, if any) and pushes what was pressed onto
 /// `e.intents`. The rows drawn, the window's then the dialog's (for the tests).
-fn ui(ctx: &egui::Context, e: &mut PresetEditor, presets: &TonePresets, linear: bool) -> Vec<RowInfo> {
+fn ui(ctx: &egui::Context, e: &mut PresetEditor, presets: &TonePresets, linear: bool, preview: Option<PreviewHour>) -> Vec<RowInfo> {
     let mut out = Vec::new();
     let dirty = presets.is_dirty();
     let active = presets.active_preset_ref();
@@ -73,6 +101,18 @@ fn ui(ctx: &egui::Context, e: &mut PresetEditor, presets: &TonePresets, linear: 
                 let picked = r.enabled(!dirty, Some(tr("Save or revert first.")), |r| r.choice(tr("Presets"), &options, chosen.unwrap_or(usize::MAX)));
                 if let Some(k) = picked {
                     out.push(Intent::Pick(names[k].clone()));
+                }
+                if let Some(p) = preview {
+                    let mut hour = p.hour.clamp(0.0, PREVIEW_HOUR_MAX);
+                    let moved = r.enabled(p.outdoors, Some(tr("Available outdoors only.")), |r| {
+                        r.slider(tr("Preview Hour"), &mut hour, 0.0..=PREVIEW_HOUR_MAX)
+                    });
+                    if moved && (hour - p.hour).abs() > 1e-4 {
+                        out.push(Intent::PreviewHour { hour, log: false });
+                    }
+                    if p.active && r.button(tr("Reset Time"), true) {
+                        out.push(Intent::ResetPreviewHour);
+                    }
                 }
             });
             if let Some(t) = s.tabs(&tabs, tab) {
@@ -112,6 +152,9 @@ fn ui(ctx: &egui::Context, e: &mut PresetEditor, presets: &TonePresets, linear: 
             });
             if presets.bypassed {
                 s.status(tr("Showing Default"), Tone::Dim);
+            }
+            if let Some(p) = preview.filter(|p| p.active) {
+                s.status(&trf("Previewing {time} (resets on close)", &[("time", &format_hour(p.hour))]), Tone::Dim);
             }
             if dirty {
                 s.status(tr("Unsaved changes"), Tone::Normal);
@@ -153,7 +196,7 @@ fn ui(ctx: &egui::Context, e: &mut PresetEditor, presets: &TonePresets, linear: 
     // measured changed); a held slider then asks for the same edit again in the later pass,
     // with no new input. The same edit twice in a row is one edit.
     for intent in out {
-        if matches!(intent, Intent::Edit(_)) && e.intents.last() == Some(&intent) {
+        if matches!(intent, Intent::Edit(_) | Intent::PreviewHour { .. }) && e.intents.last() == Some(&intent) {
             continue;
         }
         e.intents.push(intent);
@@ -174,6 +217,7 @@ mod tests {
         h: Headless,
         e: PresetEditor,
         p: TonePresets,
+        preview: Option<PreviewHour>,
         sent: Vec<Intent>,
     }
 
@@ -181,21 +225,35 @@ mod tests {
         fn new() -> Self {
             let mut p = TonePresets::default();
             assert!(p.pick(MOJAVE_FILMIC_NAME));
-            Bench { h: Headless::new(), e: PresetEditor { open: true, ..Default::default() }, p, sent: Vec::new() }
+            Bench { h: Headless::new(), e: PresetEditor { open: true, ..Default::default() }, p, preview: None, sent: Vec::new() }
         }
 
         fn take(&mut self) {
             for i in std::mem::take(&mut self.e.intents) {
-                if let Intent::Edit(p) = &i {
-                    self.p.draft = (**p != *self.p.base_preset_ref()).then(|| (**p).clone());
+                match &i {
+                    Intent::Edit(p) => {
+                        self.p.draft = (**p != *self.p.base_preset_ref()).then(|| (**p).clone());
+                    }
+                    Intent::PreviewHour { hour, .. } => {
+                        if let Some(p) = self.preview.as_mut().filter(|p| p.outdoors) {
+                            p.hour = *hour;
+                            p.active = true;
+                        }
+                    }
+                    Intent::ResetPreviewHour => {
+                        if let Some(p) = self.preview.as_mut() {
+                            p.active = false;
+                        }
+                    }
+                    _ => {}
                 }
                 self.sent.push(i);
             }
         }
 
         fn pass(&mut self, events: Vec<egui::Event>) -> Vec<RowInfo> {
-            let (e, p) = (&mut self.e, &self.p);
-            let rows = self.h.pass(events, |ctx| ui(ctx, e, p, false));
+            let (e, p, preview) = (&mut self.e, &self.p, self.preview);
+            let rows = self.h.pass(events, |ctx| ui(ctx, e, p, false, preview));
             self.take();
             rows
         }
@@ -479,5 +537,46 @@ mod tests {
         assert_eq!(b.click(save.center()), vec![Intent::Duplicate("My Look".into())]);
         let cancel = bar(&b.settle()).parts[1];
         assert_eq!(b.click(cancel.center()), vec![Intent::Back]);
+    }
+
+    #[test]
+    fn preview_hour_slider_emits_intents_outdoors_and_is_disabled_indoors() {
+        assert_eq!(format_hour(12.5), "12:30");
+        assert_eq!(format_hour(6.0), "06:00");
+        assert_eq!(format_hour(23.95), "23:57");
+
+        // Outdoors: dragging Preview Hour emits PreviewHour intents and reveals Reset Time.
+        let mut b = Bench::new();
+        b.preview = Some(PreviewHour { hour: 12.0, outdoors: true, active: false });
+        let rows = b.settle();
+        assert!(rows.iter().all(|r| r.label != tr("Reset Time")), "Reset Time hidden until preview is active");
+        let row = find(&rows, tr("Preview Hour")).clone();
+        assert!(row.enabled);
+        let track = row.parts[0];
+        let at = |share: f32| egui::pos2(track.left() + track.width() * share, track.center().y);
+        let sent = b.drag(at(0.2), at(0.8));
+        assert!(sent.len() >= 2, "{sent:?}");
+        let hours: Vec<f32> = sent
+            .iter()
+            .map(|i| match i {
+                Intent::PreviewHour { hour, log: false } => *hour,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert!(hours.windows(2).all(|w| w[1] > w[0]), "rising with pointer: {hours:?}");
+        let _ = b.release(at(0.8));
+
+        // Reset Time button appears while active and emits ResetPreviewHour.
+        let reset = find(&b.settle(), tr("Reset Time")).parts[0];
+        assert_eq!(b.click(reset.center()), vec![Intent::ResetPreviewHour]);
+
+        // Indoors: Preview Hour is disabled and ignores drags.
+        b.preview = Some(PreviewHour { hour: 12.0, outdoors: false, active: false });
+        let row = find(&b.settle(), tr("Preview Hour")).clone();
+        assert!(!row.enabled);
+        let track = row.parts[0];
+        let at = |share: f32| egui::pos2(track.left() + track.width() * share, track.center().y);
+        assert!(b.drag(at(0.2), at(0.8)).is_empty());
+        assert!(b.release(at(0.8)).is_empty());
     }
 }

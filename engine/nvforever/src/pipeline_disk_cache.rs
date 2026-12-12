@@ -166,12 +166,13 @@ const STAMP_FILE: &str = "build.txt";
 /// There while the list is being built from ([`prepare_dir`]).
 const WARMING_FILE: &str = "warming";
 
-/// This build, as the cache folder's stamp says it: NVForever's version, and its commit when
-/// the build carries one (`NVF_GIT_COMMIT`, as the player reports).
+/// This build, as the cache folder's stamp says it: NVForever's build (the version, a
+/// nightly's id with it: docs/design/nightly-channel.md §3), and its commit when the build
+/// carries one (`NVF_GIT_COMMIT`, as the player reports).
 fn this_build() -> String {
-    match option_env!("NVF_GIT_COMMIT") {
-        Some(commit) if !commit.is_empty() => format!("{} {commit}", env!("CARGO_PKG_VERSION")),
-        _ => env!("CARGO_PKG_VERSION").to_string(),
+    match nvf_build::commit() {
+        Some(commit) => format!("{} {commit}", nvf_build::describe()),
+        None => nvf_build::describe().to_string(),
     }
 }
 

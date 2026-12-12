@@ -198,6 +198,22 @@ pub(super) fn game_install(ini: &str) -> Option<GameInstall> {
         .or_else(|| crate::launch::game_from_ini(ini))
 }
 
+pub(crate) fn has_package_manifests(home: Option<&EngineHome>, ini: &str) -> bool {
+    let data = game_install(ini).and_then(|game| data_codemods(&game.data));
+    let home = home.map(|home| home.root.join("codemods"));
+    [data, home].iter().flatten().any(|root| contains_package_manifest(root))
+}
+
+fn contains_package_manifest(root: &Path) -> bool {
+    fs::read_dir(root).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && valid_id(&entry.file_name().to_string_lossy())
+                && entry.path().join("codemod.toml").is_file()
+        })
+    })
+}
+
 fn data_codemods(data: &Path) -> Option<PathBuf> {
     fnv_install::child_ci(data, "NVForever")
         .and_then(|folder| fnv_install::child_ci(&folder, "CodeMods"))

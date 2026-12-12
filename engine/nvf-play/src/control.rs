@@ -876,13 +876,20 @@ pub fn read_controls(
     campfire: Option<Res<crate::campfire::SecondAction>>,
     weapon_wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
+    (phase3f, phase3g): (
+        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
+        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
+    ),
     aim: AimContext<'_, '_>,
 ) {
     control.holstered_by_input = false;
     if let Some(held) = held_sneak.as_deref_mut() {
         control.sneak = held.base(control.sneak);
     }
-    if *state.get() != PlayState::Playing {
+    if *state.get() != PlayState::Playing
+        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
+        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+    {
         if (cfg!(target_os = "android") || held_sneak.is_some()) && std::mem::take(&mut *native_sneak_hold) {
             control.sneak = false;
         }
@@ -2380,6 +2387,41 @@ mod tests {
 
     fn control(app: &App) -> PlayerControl {
         *app.world().resource::<PlayerControl>()
+    }
+
+    #[test]
+    fn code_mod_modal_and_devtools_drop_aim_and_require_a_new_fire_press() {
+        for devtools in [false, true] {
+            let mut app = app();
+            app.init_resource::<crate::codemod_p3f::Phase3fBridge>()
+                .init_resource::<crate::codemod_p3g::Phase3gBridge>();
+            app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            assert!(control(&app).trigger);
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+            {
+                let mut c = app.world_mut().resource_mut::<PlayerControl>();
+                c.aiming = true;
+                c.aim_latched = true;
+            }
+            if devtools {
+                app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(true);
+            } else {
+                app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(true);
+            }
+            app.update();
+            let c = control(&app);
+            assert!(!c.trigger && !c.aiming && !c.aim_latched, "devtools={devtools}");
+            app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(false);
+            app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(false);
+            app.update();
+            assert!(!control(&app).trigger, "held fire must not resume on close");
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            assert!(control(&app).trigger, "a new fire press must work");
+        }
     }
 
     #[test]

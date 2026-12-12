@@ -1202,6 +1202,7 @@ pub fn set_actor_full_name(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     let m = a.form(0)?;
     let b = base_of(g, r).unwrap_or(r);
     g.forms.saved_names.remove(&b);
+    g.names_changed();
     g.forms.names.insert(b, m);
     none()
 }

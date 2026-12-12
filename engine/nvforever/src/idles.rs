@@ -27,14 +27,14 @@
 //! - The slot also plays the animation groups scripts ask of actors (`PlayGroup`,
 //!   `actor_groups.rs`); those are not idles for `IsIdlePlaying`.
 //!
-//! - **Drawn-weapon fidgets** (idles.md §11). An NPC standing still with its weapon out
+//! - **Drawn-weapon fidgets** (idles.md Â§11). An NPC standing still with its weapon out
 //!   (a rifle loitering, lifting it one-handed to rest the arm, shifting its weight; an
 //!   automatic rifle scanning), and the player standing still in third person with a
 //!   weapon out and not aiming or firing, is checked every [`FIDGET_CHECK_SECONDS`]
 //!   for a fidget from the IDLE tree (`Game::fidget`); the tree's own random
 //!   percentages decide whether one plays. A fidget ends when its actor moves, puts the
 //!   weapon away, or (the player) aims, fires, reloads or goes to first person.
-//! - **Fidgets with the weapon away** (idles.md §11.4, #2026). An NPC standing still with
+//! - **Fidgets with the weapon away** (idles.md Â§11.4, #2026). An NPC standing still with
 //!   its weapon away (not drawing it), not alerted and under no package flagged No Idle
 //!   Anims is checked as often for a fidget from the tree's branches that want the weapon
 //!   away (`FidgetKind::WeaponAway`): the general fidgets, smoking and the Pip-Boy look,
@@ -45,15 +45,15 @@
 //!   conversation, or something with idles of its own takes over (furniture, a package
 //!   with a collection or No Idle Anims, an idle marker's collection); one waiting for
 //!   its clip is dropped then. The run summary names each NPC looked at and what it
-//!   played (`holstered fidgets: …`). Test aid `NVF_PLAY_TEST_HOLSTERED_ROLL`.
-//! - **Fidgets on furniture** (furniture.md §8). An actor on a chair, a bench, a bed or
+//!   played (`holstered fidgets: â€¦`). Test aid `NVF_PLAY_TEST_HOLSTERED_ROLL`.
+//! - **Fidgets on furniture** (furniture.md Â§8). An actor on a chair, a bench, a bed or
 //!   other furniture (`GetSitting` or `GetSleeping` 3: not getting on or off) is
 //!   checked the same way for a fidget from the tree's furniture branch (a seated man
 //!   relaxing, a sleeper stirring, a dancer, a wall leaner); so is the player on
 //!   furniture in third person. It plays over the furniture's loop and ends (fades
 //!   out) when its actor starts getting off.
 //!
-//! - **Talking gestures** (idles.md §12). An NPC in a conversation (with the player
+//! - **Talking gestures** (idles.md Â§12). An NPC in a conversation (with the player
 //!   in the dialogue screen, or with another actor) is given a gesture from the IDLE
 //!   tree's dialogue groups (`Game::talk_gesture`) when it starts saying a response,
 //!   when it stops (it listens), and whenever the gesture it plays ends while it is
@@ -64,7 +64,7 @@
 //!   conversation does, when the actor walks, or when its furniture posture changes
 //!   (getting off a seat or sitting down).
 //!
-//! - **Cowering** (idles.md §13). An NPC fleeing from a fight that stands still (as
+//! - **Cowering** (idles.md Â§13). An NPC fleeing from a fight that stands still (as
 //!   when its flight begins, or at its flee spot) is checked every
 //!   [`COWER_CHECK_SECONDS`] for the idle the tree plays while fleeing
 //!   (`Game::flee_idle`: `CowerIdles`, `3rdP_Cowering.kf`, by its own conditions
@@ -78,7 +78,7 @@
 //!   the actor next stands still. Flee Not Combat packages (procedure 34) are not
 //!   carried out (`fnv_ai::goal`), so only combat flights cower.
 //!
-//! - **Panic** (pickpocket.md §5). An NPC with a live explosive planted in its pocket
+//! - **Panic** (pickpocket.md Â§5). An NPC with a live explosive planted in its pocket
 //!   (`GetPlantedExplosive` 1: from `fProjectileInventoryGrenadeFreakoutTime` to the
 //!   blast) is given the idle tree's panic idle once (`Game::panic_idle`: the roots whose
 //!   conditions name GetPlantedExplosive, `PanicGrenadePlant.kf` or its power armour
@@ -89,14 +89,14 @@
 //!   (`Game::idle_picks`); the actor's folder walked as for its fidgets, with no branch
 //!   kept out (`Game::pick_idle`), and the pick played as a script's idle.
 //!
-//! - **Activating** (idles.md §16, #2349). The player's activation asks the tree's
+//! - **Activating** (idles.md Â§16, #2349). The player's activation asks the tree's
 //!   activation root (`Game::activate_idles`, `Game::activate_idle`: `ActivateIdles`,
 //!   whose conditions choose): drinking from placeable water plays `1stPersonActWater`
 //!   on the first-person rig in first person, `3rdPersonActWater` on the body in third.
 //!   It holds nothing: unlike a scripted idle that drives the camera node, the player
 //!   keeps mouse look, movement and the HUD [design, #2349].
 //!
-//! - **Creatures' combat idles** (idles.md §14). A creature standing still with its
+//! - **Creatures' combat idles** (idles.md Â§14). A creature standing still with its
 //!   stance drawn (`Game::draws_weapon`: fighting, alerted, or warning the player) is
 //!   checked every [`FIDGET_CHECK_SECONDS`] for an idle from the tree's branch that
 //!   names GetIsAlerted (the gecko's hiss and side hops, the mirelurk's and sentry bot's
@@ -152,8 +152,8 @@ use std::sync::Arc;
 /// The blend layers of an actor's idles: the one playing, then the one before it.
 pub const IDLE_LAYER: usize = 4;
 
-/// The first-person skeleton's camera node [observed: animation.md §9.5]. A clip with a
-/// track for it is a first-person idle (idles.md §4).
+/// The first-person skeleton's camera node [observed: animation.md Â§9.5]. A clip with a
+/// track for it is a first-person idle (idles.md Â§4).
 pub const CAMERA_NODE: &str = "Camera1st";
 
 /// After a collection's idle could not be started (its actor is not drawn, its clip does
@@ -197,7 +197,7 @@ const HOLSTERED_LINES: usize = 200;
 const PLAYER_STILL: f32 = 0.5;
 
 /// The animation folder of people (NPC_ and the player) below `meshes\`
-/// [observed: animation.md §3.1].
+/// [observed: animation.md Â§3.1].
 const PEOPLE_FOLDER: &str = "characters\\_male";
 
 /// One idle playing, with the clip as its rig takes it.
@@ -387,7 +387,7 @@ impl ActorIdle {
 }
 
 /// The NPCs whose legs an idle poses ([`holds_in_place`]) and who stand while it shows,
-/// shared with `residents.rs` (idles.md §15).
+/// shared with `residents.rs` (idles.md Â§15).
 #[derive(Resource, Default)]
 pub struct IdleHolds {
     /// Written here: those whose idle shows (playing or fading out). Their walk waits.
@@ -430,7 +430,7 @@ fn leg_priority(clip: &Clip) -> Option<i32> {
 }
 
 /// Whether an idle poses its actor's legs, so the actor stands while it shows and breaks
-/// out of it (fading it out) to walk (idles.md §15) [design: the original's rule is not
+/// out of it (fading it out) to walk (idles.md Â§15) [design: the original's rule is not
 /// documented, observer check 57; breaking out: owner 2026-10-31]:
 ///
 /// - asked for by a script (`PlayIdle`, `PickIdle`), a package's begin, end or change, a
@@ -440,7 +440,7 @@ fn leg_priority(clip: &Clip) -> Option<i32> {
 /// - its legs win over the walk: one of its leg tracks has a higher priority than the
 ///   actor's walking clip's legs (`CheeringBothArmsUp.kf` 50 over `mtforward.kf` 30),
 ///   so walking on would show its legs standing while the body slides. A cower's legs
-///   (23) lose to the run's (30): it runs with its arms over its head (§13).
+///   (23) lose to the run's (30): it runs with its arms over its head (Â§13).
 pub fn holds_in_place(source: IdleSource, section: u8, idle: &Clip, walk: Option<&Clip>) -> bool {
     let asked = matches!(
         source,
@@ -546,7 +546,7 @@ pub struct Held {
     /// Where the game last put the player if they have not moved by themselves since
     /// (`Player::placed`), else where they stand [observed: the opening's start marker
     /// is in Doc Mitchell's bed, and the collision pushes the character about 10 units
-    /// off it before the wake-up starts; idles.md §4].
+    /// off it before the wake-up starts; idles.md Â§4].
     pub feet: [f32; 3],
     /// Where the character stood when the idle began, clear of what it collides with:
     /// it stands there again when the idles let it go [design: let go at `feet`, the
@@ -736,7 +736,7 @@ fn sequence_info(clip: &Clip) -> SequenceInfo {
 }
 
 /// kNVSE's `PlayAnimationPath` and `ActivateAnim` on the drawn NPCs
-/// (docs/design/knvse-anim.md §5):
+/// (docs/design/knvse-anim.md Â§5):
 /// - `PlayAnimationPath` starts on the actor's idle slot, bound to its skeleton; once if
 ///   the clip says so (cycle type Clamp), else looping until `DeactivateAnim` takes it
 ///   back or another idle replaces it.
@@ -936,7 +936,7 @@ const HOLD_CLAMP_EFFECT_IDLES: bool = true;
 /// the actor picks by itself is a passing gesture: a Securitron's fidgets, looks about,
 /// greeting and hit reactions are CLAMP and key its screen, and held they froze its whole
 /// body (hover, antenna, screen) in their last frame until something replaced them
-/// [observed: `specialidle_fidgeta.kf` … `specialidle_hithead.kf`, CLAMP, Screen01:0 or
+/// [observed: `specialidle_fidgeta.kf` â€¦ `specialidle_hithead.kf`, CLAMP, Screen01:0 or
 /// ScreenStatic:0 material tracks; hypothesis: in the original the actor goes back to its
 /// idle after them].
 fn holds_effects(source: IdleSource) -> bool {
@@ -1111,7 +1111,7 @@ pub fn drive(
     let package_of = |game: &Game, actor: u32| game.extra.get(&FormId(actor)).and_then(|e| e.current_package);
     // Seated by a Find or Use Item At package: its idles play on the seat ("Find: Idles
     // play when 'activating' the target of the find"; Use Item At "at its location"
-    // [documented: Category:Packages, actor-behaviour.md §1.5]), laid over the sitting
+    // [documented: Category:Packages, actor-behaviour.md Â§1.5]), laid over the sitting
     // clip as a seated speaker's gestures are. The G.O.A.T. students (CG03, TTW) write
     // their tests so (`LooseSitTakingTest*`); before, only standing actors played a
     // package's idles and they fidgeted in their chairs.
@@ -1176,6 +1176,18 @@ pub fn drive(
         .map(|(_, v, ..)| v.0)
         .collect();
     drop_stale_gesture_waits(&mut st.waiting, &stale_gestures);
+    // The NPCs whose fidget on furniture ends now (`furniture_fidget_ends`): the one
+    // playing, and one still waiting for its clip (#7413).
+    let furniture_off: HashSet<u32> = actors
+        .iter()
+        .map(|(_, v, ..)| v.0)
+        .filter(|a| {
+            let own_idles = seated_idlers.contains(a) && game.package_idles(FormId(*a)).is_some();
+            let talking = talk_parts.iter().any(|p| p.actor.0 == *a);
+            furniture_fidget_ends(on_furniture(game, *a), own_idles, talking)
+        })
+        .collect();
+    drop_furniture_fidget_waits(&mut st.waiting, &furniture_off);
     for (e, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
         idle.0.check_owner(|s| owner_now(game, v.0, s));
@@ -1194,7 +1206,7 @@ pub fn drive(
             }
         }
         // A collection's idle ends when its actor walks off or is drawn into a
-        // conversation, so it can turn to the other and gesture (idles.md §12) [design].
+        // conversation, so it can turn to the other and gesture (idles.md Â§12) [design].
         let walking = lo.is_some_and(|l| l.velocity != [0.0; 2]) || (!standing.contains_key(&v.0) && !seated_idlers.contains(&v.0));
         let talking = talk_parts.iter().any(|p| p.actor == FormId(v.0));
         if let Some(c) = idle.0.cur.as_mut().filter(|c| (walking || talking) && matches!(c.source, IdleSource::PackageIdles | IdleSource::MarkerIdles)) {
@@ -1215,21 +1227,11 @@ pub fn drive(
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::CalmIdle && (moving || game.draws_weapon(FormId(v.0)) || game.is_dead(FormId(v.0)))) {
             c.play.stop();
         }
-        // A fidget on furniture ends when its actor starts getting off: it fades out over
-        // the start of the getting-off clip, which starts where the body sits
-        // (furniture.md §4) [design].
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && !on_furniture(game, v.0)) {
-            c.play.stop();
-        }
-        // So does one under a seated Find or Use Item At package with idles of its own:
-        // they take its place (a fidget that loops for ever would hold them off; Susie
-        // Mack and Christine Kendall in the G.O.A.T. sat down before their package began).
-        let own_idles = seated_idlers.contains(&v.0) && game.package_idles(FormId(v.0)).is_some();
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && own_idles) {
-            c.play.stop();
-        }
+        // A fidget on furniture ends as `furniture_fidget_ends` says: getting off, a
+        // seated package's own idles, or a conversation (furniture.md Â§8.3).
+        end_furniture_fidget(&mut idle.0, furniture_off.contains(&v.0));
         // A cower goes on while its actor runs and ends when it no longer flees
-        // (idles.md §13.2).
+        // (idles.md Â§13.2).
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::Cower && !fleeing(game, v.0)) {
             c.play.stop();
         }
@@ -1252,7 +1254,7 @@ pub fn drive(
         }
         // An idle that poses its actor's legs ends when the actor has somewhere to go
         // (`residents.rs`), or goes into combat (alerted, fighting or searching): it
-        // breaks out of it [design: owner 2026-10-31, idles.md §15].
+        // breaks out of it [design: owner 2026-10-31, idles.md Â§15].
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.holds && !c.play.ended()) {
             let why = if holds.breaking.contains(&v.0) {
                 Some("to walk")
@@ -1385,7 +1387,7 @@ pub fn drive(
     }
 
     st.clock += dt;
-    // Panic: a live explosive in the pocket (pickpocket.md §5); once per explosive,
+    // Panic: a live explosive in the pocket (pickpocket.md Â§5); once per explosive,
     // before anything else is picked.
     let mut panics: Vec<(u32, FormId)> = Vec::new();
     let mut live_now: HashSet<u32> = HashSet::new();
@@ -1419,7 +1421,7 @@ pub fn drive(
         st.stats.panics += 1;
         game.ask_idle(FormId(actor), idle, IdleSource::Panic);
     }
-    // Cowering: fleeing NPCs standing still (idles.md §13); before their fidgets.
+    // Cowering: fleeing NPCs standing still (idles.md Â§13); before their fidgets.
     let cowering: Vec<(u32, String)> = actors
         .iter()
         .filter(|(_, v, ..)| !live.contains(&v.0) && fleeing(game, v.0) && !game.is_dead(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
@@ -1451,7 +1453,7 @@ pub fn drive(
     // player on furniture or with a weapon out.
     let mut still: Vec<(u32, String, FidgetKind)> = actors
         .iter()
-        // An actor in a conversation has its talking gestures instead (idles.md §12).
+        // An actor in a conversation has its talking gestures instead (idles.md Â§12).
         .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter_map(|(_, v, rig, _, lo, hold)| {
             let folder = skeleton_folder(&rig.skeleton)?;
@@ -1571,7 +1573,7 @@ pub fn drive(
         game.ask_idle(FormId(actor), idle, IdleSource::Standing);
     }
 
-    // Talking gestures: NPCs drawn in a conversation (idles.md §12).
+    // Talking gestures: NPCs drawn in a conversation (idles.md Â§12).
     // Those waiting for their clip were asked for too (#1429).
     let asked_now: Vec<u32> = game.idle_requests.iter().chain(st.waiting.iter().map(|(r, _)| r)).map(|r| r.actor.0).collect();
     st.gesturing.retain(|a, _| talk_parts.iter().any(|p| p.actor.0 == *a));
@@ -1597,11 +1599,11 @@ pub fn drive(
         // Another idle (the response's own, a script's) plays, or was asked for this
         // frame: it comes first. A gesture goes on until the part changes.
         // A standing look gives way to the gestures (House's talking face).
-        let other = playing.is_some_and(|p| !matches!(p.source, IdleSource::Gesture | IdleSource::Standing)) || asked_now.contains(&actor);
+        let other = gesture_held_by(playing.map(|p| p.source), asked_now.contains(&actor));
         let gesture_on = playing.is_some_and(|p| p.source == IdleSource::Gesture);
         // Walking, turning on the spot to face the other fast enough for the turn
         // clips (they step the feet; the walker's heading noise is far below it), or
-        // getting onto/off furniture (idles.md §12.2) [design, #3407].
+        // getting onto/off furniture (idles.md Â§12.2) [design, #3407].
         let furniture_transition = in_furniture_transition(game, actor);
         let busy_body = lo.is_some_and(|l| l.velocity != [0.0; 2] || l.turn.abs() > fnv_actor::locomotion::TURN_RATE) || furniture_transition;
         if other || busy_body || (gesture_on && !changed) || (g.retry > 0.0 && !changed) {
@@ -1689,7 +1691,7 @@ pub fn drive(
 
     // Activating: the player's activation asks the idle tree's activation root, whose
     // conditions choose (`Game::activate_idle`: drinking from placeable water; idles.md
-    // §16, #2349). Played as any idle asked for: a clip that drives the first-person
+    // Â§16, #2349). Played as any idle asked for: a clip that drives the first-person
     // camera node on the first-person rig, any other on the third-person body.
     for actor in std::mem::take(&mut game.activate_idles) {
         let folder = if actor.0 == player_ref { Some(PEOPLE_FOLDER.to_string()) } else { actors.iter().find(|(_, v, ..)| v.0 == actor.0).and_then(|(_, _, rig, ..)| skeleton_folder(&rig.skeleton)) };
@@ -1990,6 +1992,42 @@ fn gesture_ends(moving: bool, talking: bool, gesture_seated: bool, now_seated: b
     moving || !talking || gesture_seated != now_seated
 }
 
+/// Whether an idle other than a gesture holds a talking gesture back: one playing (the
+/// response's own, a script's; a standing look gives way), or one asked for or waiting
+/// for its clip (`asked`) (idles.md Â§12.2).
+fn gesture_held_by(playing: Option<IdleSource>, asked: bool) -> bool {
+    playing.is_some_and(|p| !matches!(p, IdleSource::Gesture | IdleSource::Standing)) || asked
+}
+
+/// Whether an NPC's fidget on furniture ends: its actor is no longer seated (it starts
+/// getting off: the fidget fades out over the start of the getting-off clip, which
+/// starts where the body sits, furniture.md Â§4), a seated Find or Use Item At package
+/// with idles of its own takes its place (a fidget that loops for ever would hold them
+/// off; Susie Mack and Christine Kendall in the G.O.A.T. sat down before their package
+/// began), or it is drawn into a conversation, so the furniture branch's talk and
+/// listen clips take over (furniture.md Â§8.3, idles.md Â§12.2) [design, #7413].
+fn furniture_fidget_ends(seated: bool, own_idles: bool, talking: bool) -> bool {
+    !seated || own_idles || talking
+}
+
+/// The fidget on furniture playing on `slot` fades out when `ends`; nothing else is
+/// touched. Returns whether one was stopped.
+fn end_furniture_fidget<C>(slot: &mut IdleSlot<C>, ends: bool) -> bool {
+    match slot.cur.as_mut().filter(|c| ends && c.source == IdleSource::FurnitureFidget && !c.play.ended()) {
+        Some(c) => {
+            c.play.stop();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Fidgets on furniture still waiting for their clip, of the actors in `off`, are
+/// dropped, so one asked just before a conversation does not start in it (#7413).
+fn drop_furniture_fidget_waits(waiting: &mut Vec<(IdleRequest, std::time::Instant)>, off: &HashSet<u32>) {
+    waiting.retain(|(r, _)| !(r.source == IdleSource::FurnitureFidget && off.contains(&r.actor.0)));
+}
+
 /// Whether a dialogue response's own Speaker/Listener idle ends because it started while
 /// seated on furniture (`state == 3`) and the actor has started getting off or stood up
 /// [design, #3407].
@@ -2106,7 +2144,7 @@ fn weapon_out(game: &Game, actor: u32) -> bool {
 /// [observed: FalloutNV.esm, `fnvtool nif decode`]. The pod's clip keys `Bip01 Yaw` at a
 /// quarter turn about z and `Bip01 Pelvis` at a quarter turn on two axes, the pod
 /// skeleton's own rest pose for those bones; the screen's skeleton has bones of the same
-/// names resting at no turn, so played there the screen swung 90° and tipped. A
+/// names resting at no turn, so played there the screen swung 90Â° and tipped. A
 /// creature's clips are made for the skeleton of their folder, so a creature plays only
 /// its own folder's clips [design; the owner: the monitors never move]. People
 /// (`characters\`) and clips outside `creatures\` are not judged here.
@@ -2123,7 +2161,7 @@ fn foreign_creature_clip(skeleton: &str, clip: &str) -> Option<String> {
 }
 
 /// The animation folder of a skeleton below `meshes\`
-/// (`meshes\characters\_male\skeleton.nif` → `characters\_male`).
+/// (`meshes\characters\_male\skeleton.nif` â†’ `characters\_male`).
 fn skeleton_folder(skeleton: &str) -> Option<String> {
     let s = skeleton.to_ascii_lowercase().replace('/', "\\");
     let s = s.strip_prefix("meshes\\").unwrap_or(&s);
@@ -2981,6 +3019,46 @@ mod tests {
         assert!(slot.playing().is_none(), "stopped gesture immediately yields busy status");
         slot.advance(0.30);
         assert!(slot.is_empty(), "seated gesture fades out well before a 1.53 s exit clip ends");
+    }
+
+    #[test]
+    fn a_conversation_ends_a_seated_fidget_so_a_talk_gesture_is_picked() {
+        // Easy Pete fidgeting on his porch chair (#7413): with no conversation the fidget
+        // goes on and holds the gestures off, as before.
+        let mut slot: IdleSlot<u8> = IdleSlot::default();
+        assert!(slot.start(9, IdleSource::FurnitureFidget, None, 9, play(16.0, 0.67, Some(1))));
+        slot.advance(1.0);
+        assert!(!furniture_fidget_ends(true, false, false));
+        assert!(!end_furniture_fidget(&mut slot, furniture_fidget_ends(true, false, false)));
+        assert_eq!(slot.playing().map(|p| p.source), Some(IdleSource::FurnitureFidget));
+        assert!(gesture_held_by(slot.playing().map(|p| p.source), false), "a fidget playing holds a gesture off");
+        // The player talks to him: the fidget fades out at once and the same frame's
+        // gesture is no longer held off, so the chair's talk clip is picked.
+        assert!(furniture_fidget_ends(true, false, true));
+        assert!(end_furniture_fidget(&mut slot, furniture_fidget_ends(true, false, true)));
+        assert!(slot.playing().is_none());
+        assert!(!gesture_held_by(slot.playing().map(|p| p.source), false));
+        assert!(slot.start(42, IdleSource::Gesture, None, 42, play(6.97, 0.25, Some(1))));
+        assert_eq!(slot.playing().map(|p| (p.idle, p.source)), Some((42, IdleSource::Gesture)));
+        assert!(!gesture_held_by(slot.playing().map(|p| p.source), false), "a gesture goes on until the part changes");
+        assert!(!end_furniture_fidget(&mut slot, true), "a gesture is not a fidget");
+        // The rules that ended it before still do.
+        assert!(furniture_fidget_ends(false, false, false), "getting off");
+        assert!(furniture_fidget_ends(true, true, false), "a seated package's own idles");
+        // Other idles are left alone (the response's own Speaker idle still comes first).
+        let mut t: IdleSlot<u8> = IdleSlot::default();
+        t.start(3, IdleSource::Speaker, None, 3, play(3.0, 0.0, Some(1)));
+        assert!(!end_furniture_fidget(&mut t, true));
+        assert!(gesture_held_by(t.playing().map(|p| p.source), false));
+        // A fidget asked the frame before, still waiting for its clip, is dropped for
+        // the talking actor only; its script idle and another actor's fidget stay.
+        let now = std::time::Instant::now();
+        let req = |actor: u32, idle: u32, source: IdleSource| (IdleRequest { actor: FormId(actor), idle: FormId(idle), source, pov: None }, now);
+        let mut waiting = vec![req(7, 5, IdleSource::FurnitureFidget), req(7, 6, IdleSource::Script), req(8, 5, IdleSource::FurnitureFidget)];
+        assert!(gesture_held_by(None, waiting.iter().any(|(r, _)| r.actor.0 == 7)));
+        drop_furniture_fidget_waits(&mut waiting, &HashSet::from([7]));
+        let left: Vec<(u32, IdleSource)> = waiting.iter().map(|(r, _)| (r.actor.0, r.source)).collect();
+        assert_eq!(left, [(7, IdleSource::Script), (8, IdleSource::FurnitureFidget)]);
     }
 
     #[test]

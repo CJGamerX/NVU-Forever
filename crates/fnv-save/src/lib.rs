@@ -117,6 +117,11 @@ pub struct SaveHeader {
     pub format: String,
     pub kind: SaveKind,
     pub nvforever_version: String,
+    /// The nightly build that made the save (`0.9.2+nightly.20261210.1`,
+    /// docs/design/nightly-channel.md §3); none, and not written, from a stable build, so a
+    /// stable build's saves are as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
     /// Real time saved, seconds since the Unix epoch.
     pub saved_unix: u64,
     /// Game time played, seconds (the script clock).
@@ -154,6 +159,7 @@ impl SaveHeader {
             format: HEADER_FORMAT.into(),
             kind,
             nvforever_version: env!("CARGO_PKG_VERSION").into(),
+            build: nvf_build::nightly_describe().map(str::to_string),
             saved_unix: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
             play_seconds: 0.0,
             game_year: 0,
@@ -1732,6 +1738,26 @@ mod tests {
         let version = engine.lines().skip_while(|l| l.trim() != "[workspace.package]").find_map(|l| l.trim().strip_prefix("version = ")).map(|v| v.trim_matches('"'));
         assert_eq!(version, Some(env!("CARGO_PKG_VERSION")), "bump the root Cargo.toml's [workspace.package] version with engine/Cargo.toml's");
         assert_eq!(SaveHeader::new(SaveKind::Manual).nvforever_version, env!("CARGO_PKG_VERSION"));
+    }
+
+    /// A nightly's save says which nightly made it; a stable build's header has no `build`
+    /// key at all, so its saves are byte for byte as before (docs/design/nightly-channel.md §3).
+    #[test]
+    fn a_nightly_save_names_its_build_and_a_stable_one_does_not() {
+        let stable = header();
+        if option_env!("NVF_CHANNEL").is_none() {
+            assert_eq!(stable.build, None);
+        }
+        let text = serde_json::to_string(&SaveHeader { build: None, ..stable.clone() }).unwrap();
+        assert!(!text.contains("\"build\""), "{text}");
+        let back: SaveHeader = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.build, None, "a save from before the field reads as stable");
+        let nightly = SaveHeader { build: Some("0.9.2+nightly.20261210.1".into()), ..stable };
+        let d = dir("nightly-build");
+        let p = path_of(&d, "Nightly 1").unwrap();
+        write(&p, &nightly, b"png", b"{}", false).unwrap();
+        assert_eq!(read_header(&p).unwrap().header.build.as_deref(), Some("0.9.2+nightly.20261210.1"));
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

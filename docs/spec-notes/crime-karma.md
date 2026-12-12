@@ -223,16 +223,26 @@ The player's hit turning an actor on the player (combat-ai.md §10.1) is a major
 against it (GetMajorCrimeCount) [documented: HelpCrime]. Its friends join through
 assistance (§10.3); the faction enemy flag is **not** set for an assault [design: one
 punch would make a whole town hostile everywhere; owner to decide]. SendAssaultAlarm
-turns the named victim (or, with the player named, the first present member of the
-faction given) on the player and makes it say Assault [documented]. With a faction given
-and no member present and alive, nobody turns and no crime is counted: the calling actor
-is no member of the faction, so it is never the stand-in [documented: the wiki's "it will
-pick an NPC in the … faction"; observed 2026-11-25, observer check 241: in Techatticup
-with all 17 members killed, nobody went into combat for 10 s and the second hostage's box
-still opened]. With members alive the original turned every member within about 1,900
-units on the player (9 of 17, within 1.5 s), not one [observed, same check]. Only the form with no faction falls back to the calling actor [design,
-#2926]; a freed Techatticup hostage's `SendAssaultAlarm Player
-CaesarsLegionTechMineFaction` turned the hostage itself before.
+turns the named victim on the player and makes it say Assault [documented]. With the
+player named and a faction given, the members of the faction near the player turn
+[documented: the wiki's "it will pick an NPC in the … faction"]: with members alive the
+original turned every member within about 1,900 units on the player (9 of 17, within
+1.5 s), not one [observed 2026-11-25, observer check 241]. Ours turns every member that
+is present, alive, in a loaded cell (placed or made by PlaceAtMe), within
+`ASSAULT_ALARM_REACH` (1,900 units, inside the check's gap between 1,872 and 2,038) of
+the player and does not ignore crime; the first of them (placed ones by FormID, then
+made ones) is the crime's victim and says Assault (#7055) [observed for Techatticup;
+that a fixed reach from the player decides it everywhere: hypothesis]. Before #7055 it
+turned only the faction's first member in FormID order, wherever it stood, and left the
+rest to the combat-group alarm (combat-groups.md §1), which reaches 9,216 units, not the
+check's 1,900, and only from a fighter that starts fighting; a first member in an
+unloaded cell or ignoring crime turned nobody. With a faction given and no such member,
+nobody turns and no crime is counted: the calling actor is no member of the faction, so
+it is never the stand-in [documented: the wiki's "an NPC in the … faction"; observed,
+same check: in Techatticup with all 17 members killed, nobody went into combat for 10 s
+and the second hostage's box still opened]. Only the form with no faction falls back to
+the calling actor [design, #2926]; a freed Techatticup hostage's `SendAssaultAlarm
+Player CaesarsLegionTechMineFaction` turned the hostage itself before.
 
 Techatticup (#2926): each NCR hostage (TechMineNCRHostage2REF 0x0012319C,
 TechMineNCRHostage1REF 0x0012319B, SCPT 0x00123191) ends its "Untie him." branch with
@@ -241,7 +251,9 @@ FalloutNV.esm, script decompile and fnvtool esm decode]. With the mine's raiders
 pick works: in a headless run of the untie path, 17 members of the faction are present and
 alive and the victim is TecLegionaryRaider5REF (ACHR 0x0011F654, base 0x00123192)
 [observed: our headless walkthrough techatticup-hostages-2926, its `assault alarm:` log
-line; the reference from fnvtool esm decode]. The reporter's hostage turned because the
+line; the reference from fnvtool esm decode]. That run predates #7055; since then the
+victim is the first of the members within reach of the player, which is raider 5 only if
+it stands within 1,900 units of the player at the hostage (not yet rerun). The reporter's hostage turned because the
 mine had been cleared first, the usual order: no member was alive and the old fallback
 picked the caller [hypothesis, fits the reporter's log]. The walkthrough
 techatticup-hostages-dead-2926 kills the faction's actors first and expects nobody to
