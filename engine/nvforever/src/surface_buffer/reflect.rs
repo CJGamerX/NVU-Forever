@@ -305,6 +305,72 @@ pub(crate) fn march_sample(seen_front: bool, ray_z: f32, scene_z: Option<f32>, t
     }
 }
 
+/// The march's start (surface_reflections.wesl `march`): the origin counts as in front of a world
+/// surface, so a surface the ray meets within its first step (a rail standing on the traced top, a
+/// vise's base) can be hit. Until S3's fourth fix round it did not, and next to such a contact the
+/// boundary between hit and miss was dotted. A ray a normal map tips under its own surface is kept
+/// from hitting it by the geometric normal instead ([`above_trust`], [`on_own_plane`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const FRONT_AT_ORIGIN: bool = true;
+
+/// One sample of the march as the shader takes it: [`march_sample`], except that a sample whose
+/// surface is the origin's own (`own_plane`, [`on_own_plane`]) is never a hit and leaves what the
+/// ray was seen as. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn march_sample_own(seen_front: bool, ray_z: f32, scene_z: Option<f32>, thickness: f32, own_plane: bool) -> (bool, bool) {
+    match march_sample(seen_front, ray_z, scene_z, thickness) {
+        (_, true) if own_plane => (seen_front, false),
+        other => other,
+    }
+}
+
+/// The ray against the surface it leaves [design: tuned on paper, not yet by eye]: the trust fades
+/// in over a cosine of [`ABOVE_FADE`] above the geometric plane (about 3 degrees) ...
+pub(crate) const ABOVE_FADE: f32 = 0.05;
+/// ... and a sample's surface within `PLANE_UNITS + PLANE_SHARE x the origin's distance +
+/// PLANE_SLOPE x its distance from the origin` of the origin's plane is the origin's own.
+pub(crate) const PLANE_UNITS: f32 = 0.5;
+pub(crate) const PLANE_SHARE: f32 = 0.002;
+pub(crate) const PLANE_SLOPE: f32 = 0.02;
+
+/// The trust a ray keeps by its cosine with the surface's geometric normal (surface_reflections.wesl
+/// `trace_reflections`): none under the plane or along it (not marched), full from
+/// [`ABOVE_FADE`]. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn above_trust(cos: f32) -> f32 {
+    if cos <= 0.0 { 0.0 } else { smoothstep(0.0, ABOVE_FADE, cos) }
+}
+
+/// The geometric normal at a pixel (surface_reflections.wesl `depth_normal`): `o` the pixel's
+/// view-space point, the neighbours' points to the right, left, below and above on the screen
+/// (`None` off the rectangle, the sky or a first-person shape); on each axis the neighbour nearer
+/// `o` in depth, the normal facing the eye; `fallback` (the buffer's normal) where an axis has no
+/// neighbour or the differences are parallel. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn depth_normal(o: Vec3, right: Option<Vec3>, left: Option<Vec3>, down: Option<Vec3>, up: Option<Vec3>, fallback: Vec3) -> Vec3 {
+    let side = |q: Option<Vec3>| q.map(|q| (q - o, (q - o).z.abs()));
+    let pick = |ahead: Option<(Vec3, f32)>, behind: Option<(Vec3, f32)>| match (ahead, behind) {
+        (Some(a), Some(b)) => Some(if a.1 <= b.1 { a.0 } else { -b.0 }),
+        (Some(a), None) => Some(a.0),
+        (None, Some(b)) => Some(-b.0),
+        (None, None) => None,
+    };
+    let (Some(dx), Some(dy)) = (pick(side(right), side(left)), pick(side(down), side(up))) else { return fallback };
+    let c = dx.cross(dy);
+    if c.length_squared() <= 1.0e-12 * dx.length_squared() * dy.length_squared() {
+        return fallback;
+    }
+    let n = c.normalize();
+    if n.dot(o) > 0.0 { -n } else { n }
+}
+
+/// Whether the surface point `q` is the origin's own: within the tolerance of the plane through
+/// `o` with normal `n` (surface_reflections.wesl `on_own_plane`). The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn on_own_plane(q: Vec3, o: Vec3, n: Vec3) -> bool {
+    (q - o).dot(n).abs() <= PLANE_UNITS + PLANE_SHARE * -o.z + PLANE_SLOPE * q.distance(o)
+}
+
 /// WGSL's `smoothstep`.
 #[cfg_attr(not(test), allow(dead_code))]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -1401,8 +1467,50 @@ mod tests {
         assert_eq!(first_hit(&[(100.0, Some(150.0)), (160.0, None), (165.0, Some(150.0))]), Some(2), "the gun between says nothing");
         let shader = include_str!("../surface_reflections.wesl").replace("\r\n", "\n");
         assert!(shader.contains("trust(uh, d.z, f32(i) / f32(STEPS), gap)"), "the spent share as `march_spent`");
-        assert!(shader.contains("        if world && behind <= 0.0 {\n            seen_front = true;\n        } else if world && behind >= thickness {\n            seen_front = false;\n        } else if world && seen_front {\n"));
+        assert!(shader.contains("        if world && behind <= 0.0 {\n            seen_front = true;\n        } else if world && behind >= thickness {\n            seen_front = false;\n        } else if world && seen_front && !on_own_plane(pixel, scene, o, n) {\n"));
         assert!(!shader.contains("1.0e9"), "no stand-in depth for the sky");
+    }
+
+    /// The march from the origin: it counts as in front, so a surface met within the first step
+    /// (a rail standing on the traced top) is hit; the origin's own surface never is and leaves the
+    /// ray as it was seen; a ray under the geometric plane is not marched and one just above it is
+    /// trusted less.
+    #[test]
+    fn the_march_starts_in_front_and_leaves_its_own_plane() {
+        let thickness = 20.0;
+        let first_hit = |samples: &[(f32, Option<f32>, bool)]| {
+            let mut seen = FRONT_AT_ORIGIN;
+            samples.iter().position(|&(ray, scene, own)| {
+                let (next, hit) = march_sample_own(seen, ray, scene, thickness, own);
+                seen = next;
+                hit
+            })
+        };
+        assert_eq!(first_hit(&[(160.0, Some(150.0), false)]), Some(0), "a contact within the first step");
+        assert_eq!(first_hit(&[(160.0, Some(150.0), true), (170.0, Some(150.0), true)]), None, "the origin's own surface");
+        assert_eq!(first_hit(&[(160.0, Some(150.0), true), (210.0, Some(200.0), false)]), Some(1), "its own surface says nothing of the ray");
+        assert_eq!(first_hit(&[(200.0, Some(150.0), false), (210.0, Some(200.0), false)]), None, "behind by the thickness: in front again first");
+        assert_eq!(above_trust(-0.1), 0.0);
+        assert_eq!(above_trust(0.0), 0.0, "along the plane: not marched");
+        assert!(above_trust(0.5 * ABOVE_FADE) > 0.0 && above_trust(0.5 * ABOVE_FADE) < 1.0);
+        assert_eq!(above_trust(ABOVE_FADE), 1.0);
+        // A plane z = -200 + 0.3 x + 0.1 y in view space; the screen's down is view -y.
+        let o = Vec3::new(0.0, 0.0, -200.0);
+        let on = |x: f32, y: f32| Some(Vec3::new(x, y, -200.0 + 0.3 * x + 0.1 * y));
+        let want = Vec3::new(-0.3, -0.1, 1.0).normalize();
+        let fallback = Vec3::Y;
+        let n = depth_normal(o, on(1.0, 0.0), on(-1.0, 0.0), on(0.0, -1.0), on(0.0, 1.0), fallback);
+        assert!((n - want).length() < 1e-4, "the plane's normal, facing the eye: {n}");
+        let edge = depth_normal(o, Some(Vec3::new(1.0, 0.0, -260.0)), on(-1.0, 0.0), on(0.0, -1.0), None, fallback);
+        assert!((edge - want).length() < 1e-4, "at an edge the nearer side, and one side alone: {edge}");
+        assert_eq!(depth_normal(o, None, None, on(0.0, -1.0), on(0.0, 1.0), fallback), fallback, "no neighbour on an axis");
+        assert!(on_own_plane(on(20.0, 5.0).unwrap(), o, want), "further along its own plane");
+        assert!(!on_own_plane(on(20.0, 5.0).unwrap() + 3.0 * want, o, want), "3 units off it, 20 away: another surface");
+        let shader = include_str!("../surface_reflections.wesl").replace("\r\n", "\n");
+        assert!(shader.contains("    var seen_front = true;\n"), "the origin in front, as FRONT_AT_ORIGIN");
+        assert!(shader.contains("    if d_view.z < FACING_END && above > 0.0 {\n        hit = march(o, d_view, n_geometric);\n        hit.trust *= smoothstep(0.0, ABOVE_FADE, above);\n"));
+        assert!(shader.contains("return abs(dot(q - o, n)) <= PLANE_UNITS + PLANE_SHARE * (-o.z) + PLANE_SLOPE * distance(q, o);"));
+        assert!(shader.contains("let dx = select(-left.xyz, right.xyz, right.w <= left.w);"));
     }
 
     /// The march reaches about 6,550 units (water's about 9,000), its first step a hand's width.
@@ -1551,6 +1659,10 @@ mod tests {
             format!("const GUARD_STEPS: i32 = {MAX_LEVELS};"),
             format!("const SAME_SURFACE_COS: f32 = {SAME_SURFACE_COS:?};"),
             format!("const PROBE_SCALE: f32 = {PROBE_SCALE:?};"),
+            format!("const ABOVE_FADE: f32 = {ABOVE_FADE:?};"),
+            format!("const PLANE_UNITS: f32 = {PLANE_UNITS:?};"),
+            format!("const PLANE_SHARE: f32 = {PLANE_SHARE:?};"),
+            format!("const PLANE_SLOPE: f32 = {PLANE_SLOPE:?};"),
         ] {
             assert!(shader.contains(&line), "{line}");
         }

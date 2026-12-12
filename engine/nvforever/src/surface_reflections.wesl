@@ -78,8 +78,8 @@ struct Output {
 // the reflected ray in view space, the first FIRST units long, each GROWTH times the one before
 // (about 6,550 units in all), then REFINE halvings of the step that went behind the depth. A
 // sample counts as a hit when the ray is behind the depth there by less than THICKNESS_STEP times
-// the step plus THICKNESS_UNITS, and only once the ray has been seen in front of a world surface
-// since it last went behind one by the thickness or more.
+// the step plus THICKNESS_UNITS, and only while the ray has been seen in front of a world surface
+// (the origin counts) since it last went behind one by the thickness or more.
 const STEPS: i32 = 28;
 const FIRST: f32 = 8.0;
 const GROWTH: f32 = 1.2;
@@ -112,6 +112,18 @@ const GUARD_HALVINGS: i32 = 3;
 // there takes the texels around the hit, each 2^n pixels wide; surface_buffer/reflect.rs
 // `level_reach`).
 const PROBE_SCALE: f32 = 1.5;
+// The ray against the surface it leaves (surface_buffer/reflect.rs `above_trust`, `on_own_plane`):
+// the surface's geometric normal comes from the prepass depth around the pixel (`depth_normal`),
+// not from the buffer's normal, which a normal map tips. A ray under that plane is not marched,
+// and the trust fades in over a cosine of ABOVE_FADE above it (about 3 degrees). A sample whose
+// surface lies within PLANE_UNITS + PLANE_SHARE x the origin's distance + PLANE_SLOPE x its own
+// distance from the origin of the origin's plane is the origin's own surface: never a hit.
+const ABOVE_FADE: f32 = 0.05;
+const PLANE_UNITS: f32 = 0.5;
+const PLANE_SHARE: f32 = 0.002;
+const PLANE_SLOPE: f32 = 0.02;
+// A neighbour the geometric normal does not take (off the rectangle, the sky, a first-person shape).
+const NO_SIDE: f32 = 1.0e30;
 // A multisampled view (`same_surface`): a sample of the pixel takes the change only where its
 // target 0 has a mark and a normal within this cosine of sample 0's (about 26 degrees).
 const SAME_SURFACE_COS: f32 = 0.9;
@@ -150,6 +162,60 @@ fn pixel_of(uv: vec2<f32>) -> vec2<i32> {
     return vec2<i32>(view.main_pass_viewport.xy + clamp(uv * size, vec2(0.0), size - 1.0));
 }
 
+// The view-space point of pixel `p` (in the target) at prepass depth `d`.
+fn position_at(p: vec2<i32>, d: f32) -> vec3<f32> {
+    let uv = (vec2<f32>(p) + 0.5 - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
+    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let h = view.view_from_clip * vec4(ndc, d, 1.0);
+    return h.xyz / h.w;
+}
+
+// One neighbour of pixel `p` for the geometric normal, `step` away: the difference from `o` (xyz)
+// and its size in depth (w), or NO_SIDE in w where it is off the rectangle or not a world surface.
+fn side(o: vec3<f32>, p: vec2<i32>, step: vec2<i32>) -> vec4<f32> {
+    let q = p + step;
+    let start = vec2<i32>(view.main_pass_viewport.xy);
+    let end = start + vec2<i32>(view.main_pass_viewport.zw);
+    if any(q < start) || any(q >= end) {
+        return vec4(0.0, 0.0, 0.0, NO_SIDE);
+    }
+    let d = depth_at(q);
+    if !is_world_depth(d) {
+        return vec4(0.0, 0.0, 0.0, NO_SIDE);
+    }
+    let v = position_at(q, d) - o;
+    return vec4(v, abs(v.z));
+}
+
+// The geometric normal at pixel `p` (view space, facing the eye) from the prepass depth
+// (surface_buffer/reflect.rs `depth_normal`, its CPU mirror): on each axis the neighbour nearer
+// `o` in depth, so at an edge the other surface is not taken; `fallback` (the buffer's normal in
+// view space) where an axis has no neighbour or the two differences are parallel.
+fn depth_normal(p: vec2<i32>, o: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let right = side(o, p, vec2(1, 0));
+    let left = side(o, p, vec2(-1, 0));
+    let down = side(o, p, vec2(0, 1));
+    let up = side(o, p, vec2(0, -1));
+    if min(right.w, left.w) >= NO_SIDE || min(down.w, up.w) >= NO_SIDE {
+        return fallback;
+    }
+    let dx = select(-left.xyz, right.xyz, right.w <= left.w);
+    let dy = select(-up.xyz, down.xyz, down.w <= up.w);
+    let c = cross(dx, dy);
+    if dot(c, c) <= 1.0e-12 * dot(dx, dx) * dot(dy, dy) {
+        return fallback;
+    }
+    let n = normalize(c);
+    return select(n, -n, dot(n, o) > 0.0);
+}
+
+// Whether pixel `p`'s surface (at prepass depth `d`) is the origin's own: within the tolerance of
+// the plane through `o` with normal `n` (surface_buffer/reflect.rs `on_own_plane`).
+fn on_own_plane(p: vec2<i32>, d: f32, o: vec3<f32>, n: vec3<f32>) -> bool {
+    let q = position_at(p, d);
+    return abs(dot(q - o, n)) <= PLANE_UNITS + PLANE_SHARE * (-o.z) + PLANE_SLOPE * distance(q, o);
+}
+
 // Bevy's conversions, as environment_map.wesl and pbr_lighting.wesl write them (vendored
 // bevy_pbr; surface_buffer/reflect.rs tests that their text there is unchanged).
 fn perceptual_roughness_to_roughness(perceptual_roughness: f32) -> f32 {
@@ -174,15 +240,18 @@ fn trust(uv: vec2<f32>, dz: f32, spent: f32, gap: f32) -> f32 {
         * (1.0 - smoothstep(GAP_FADE_START, 1.0, gap));
 }
 
-// The march: from view-space point `o` along unit direction `d`.
-fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
+// The march: from view-space point `o` along unit direction `d`, `n` the geometric normal of the
+// surface it leaves (`depth_normal`; the ray is above its plane). The origin counts as in front:
+// a surface the ray meets within its first step (a rail standing on the traced top, a vise's base)
+// can be hit; the origin's own surface never is (`on_own_plane`).
+fn march(o: vec3<f32>, d: vec3<f32>, n: vec3<f32>) -> Hit {
     var none: Hit;
     // Reverse infinite z: distance along the view axis = near / depth.
     let near = view.clip_from_view[3][2];
     var t0 = 0.0;
     var t = FIRST;
     var stride = FIRST;
-    var seen_front = false;
+    var seen_front = true;
     for (var i = 0; i < STEPS; i++) {
         let p = o + d * t;
         if p.z >= -near {
@@ -192,7 +261,8 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
         if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
             return none;
         }
-        let scene = depth_at(pixel_of(uv));
+        let pixel = pixel_of(uv);
+        let scene = depth_at(pixel);
         let ray_z = -p.z;
         let thickness = stride * THICKNESS_STEP + THICKNESS_UNITS;
         // One sample (surface_buffer/reflect.rs `march_sample`, its CPU mirror). The sky and the
@@ -200,7 +270,8 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
         // them): the ray passes on (behind the gun it finds nothing it can show and so misses).
         // In front of a world surface, the ray is seen in front; behind it by the thickness or
         // more, it passed behind something and must be seen in front again before a hit;
-        // behind it by less, once seen in front, it hits.
+        // behind it by less, once seen in front, it hits, unless what is there is the origin's own
+        // surface (then it neither hits nor changes what the ray was seen as).
         let world = is_world_depth(scene);
         // How far the ray is behind the depth there (in front below 0).
         let behind = ray_z - near / select(1.0, scene, world);
@@ -208,7 +279,7 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
             seen_front = true;
         } else if world && behind >= thickness {
             seen_front = false;
-        } else if world && seen_front {
+        } else if world && seen_front && !on_own_plane(pixel, scene, o, n) {
             var lo = t0;
             var hi = t;
             for (var k = 0; k < REFINE; k++) {
@@ -379,9 +450,14 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> Output {
     // A room probe may have taken the place of the view's cube here (mark 2): the term above is
     // then not exactly what was added, so the change is held back.
     amount *= select(1.0, ssr.params.w, mark == MARK_PROBES);
+    // The surface's geometric normal from the depth (the buffer's normal is the normal-mapped
+    // one): a ray under its plane is not marched, and one just above it is trusted less.
+    let n_geometric = depth_normal(pixel, o, normalize((view.view_from_world * vec4(N, 0.0)).xyz));
+    let above = dot(d_view, n_geometric);
     var hit: Hit;
-    if d_view.z < FACING_END {
-        hit = march(o, d_view);
+    if d_view.z < FACING_END && above > 0.0 {
+        hit = march(o, d_view, n_geometric);
+        hit.trust *= smoothstep(0.0, ABOVE_FADE, above);
     }
     if hit.trust <= 0.0 && !self_test {
         discard;

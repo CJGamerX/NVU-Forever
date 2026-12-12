@@ -6213,12 +6213,21 @@ encodes and decodes). Every value 0 means "no data".
   the buffer's world normal (Bevy's `R = reflect(-V, N)`), in view space: 28 steps, the first 8
   units, each 1.2 times the last (about 6,550 units in all; water's march, §3.8, takes 28 from 24
   growing by 1.16); a sample is a hit while the ray is behind the depth by less than 1.5 steps plus
-  16 units, and only once the ray has been seen in front of a world surface since it last went
-  behind one by the thickness or more (so a ray a normal map tips under its own surface does not
-  hit itself, and a ray that passed behind a thin object does not hit the back of what follows
-  it; the sky and the first-person shapes neither set nor clear this; the cost: contact
-  reflections within the first step or two are lost; `reflect.rs` `march_sample`, its CPU
-  mirror); then 4 halvings of the last step. One ray a pixel, no jitter and no temporal
+  16 units, and only while the ray has been seen in front of a world surface since it last went
+  behind one by the thickness or more (so a ray that passed behind a thin object does not hit the
+  back of what follows it; the sky and the first-person shapes neither set nor clear this;
+  `reflect.rs` `march_sample`, its CPU mirror); then 4 halvings of the last step. The origin
+  counts as in front [design, S3's fourth fix round]: a surface the ray meets within its first
+  step (a rail standing on the traced top, a vise's base) can be hit; until then it could not, and
+  next to such a contact the boundary between hit and miss was dotted. What kept a ray a normal
+  map tips under its own surface from hitting itself is now the surface's geometric normal, from
+  the prepass depth around the pixel (`depth_normal`: on each axis the neighbour nearer in depth,
+  so an edge's other surface is not taken; the buffer's normal where an axis has none): a ray
+  under that plane is not marched, its trust fades in over a cosine of 0.05 above it (about 3
+  degrees, `ABOVE_FADE`; a floor seen from eye height loses it beyond roughly 30 m), and a sample
+  whose surface lies within 0.5 units + 0.2 % of the origin's distance + 2 % of its own distance
+  from the origin of the origin's plane is the origin's own (`on_own_plane`): never a hit, and it
+  leaves the ray as it was seen (`march_sample_own`). Four more depth reads a traced pixel. One ray a pixel, no jitter and no temporal
   accumulation in this version. The sky and the first-person arms and weapon (their depth squeezed
   into the nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.
 - **The blur** [design: tuned by eye, not yet against a pack]: the hit is read from the pyramid at
