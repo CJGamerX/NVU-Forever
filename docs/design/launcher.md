@@ -376,6 +376,22 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   Release page. Closing the dialog lets a download carry on; the Update button opens it again.
   Downloads use their own HTTP agent: 15 s to connect and 30 s for any one read, no limit on
   the whole, so a slow line finishes and a dead one ends in an error.
+- **Stable / Nightly** (#7279, docs/design/nightly-channel.md §5-§7, `src/channel.rs`). The
+  Version card's **Build** row picks Stable or Nightly (experimental), stored as
+  `[Launcher] Channel` (`Stable`, the default, or `Nightly`). The nightly is a second install
+  in `<install>/nightly/` with its own launcher; each launcher drives its own game (the
+  nightly ignores `[Launcher] Exe`). The first switch opens a dialog (what nightlies are, the
+  size, "Copy my saves to Nightly", Install / Cancel), downloads the newest nightly from
+  NVForever-Nightly's `releases/latest` with the same checks as an update
+  (`update::install_new`), then writes the key and restarts into the nightly's launcher with
+  `--channel`. Later switches only write the key and restart. At start, before any window,
+  a launcher that is not the one the key asks for hands over to the other when it is
+  installed (`hand_over_to_wanted_channel`; never after `--channel`, `--updated` or
+  `--rolled-back`). On Nightly the version is the build id (`20261212.1`), shown as
+  "Nightly 12 Dec 2026" with a NIGHTLY mark; its updater compares build ids and keeps one
+  previous nightly as `update/previous/v<build id>/`. Remove Nightly (Stable's Version card,
+  after a question) deletes `nightly/` and the nightly cache; its saves stay in
+  `saves/Nightly`.
 - **Crates.** `zip` 9 (MIT; deflate only, no AES/bzip2/lzma/zstd), `tar` 0.4 (MIT/Apache-2.0,
   no xattr), `flate2` on zlib-rs and `sha2`, both already in the workspace; `cargo deny`
   passes.
