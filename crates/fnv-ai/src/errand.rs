@@ -65,6 +65,8 @@ pub enum Act {
     Harvests,
     /// Sits on (or lies on) furniture.
     Uses,
+    /// Activates an activator (`Game::activate`): its OnActivate block runs.
+    Activates,
     /// Attacks an actor (Allow Killing): combat takes over.
     Attacks,
     /// Buys one of the items it looks for from a vendor (Allow Buying).
@@ -94,9 +96,15 @@ const AREA_HEIGHT: f32 = 512.0;
 /// Fewest exterior cells searched around the centre, each way: an area of radius
 /// infinite or larger than this many cells is cut there [our choice].
 const MAX_CELLS: i32 = 2;
-/// The object types that are weapons: any, ranged, melee [documented: xEdit
-/// wbObjectTypeEnum; our choice: ranged and melee are not told apart].
-const WEAPON_TYPES: [u32; 3] = [12, 21, 22];
+/// The object types that are weapons: any (12), ranged (21), melee (22) [documented:
+/// xEdit wbObjectTypeEnum, "Weapons: Any", "Weapons: Ranged", "Weapons: Melee"]. Ranged
+/// and melee are told apart by the weapon's animation type as the combat AI does
+/// (`fnv_game::style_weapon::reach_of`: hand to hand, one-hand and two-hand melee are
+/// melee, the guns and launchers ranged) [design]; grenades, mines and thrown weapons are
+/// only "Weapons: Any" [hypothesis] (#7376).
+const WEAPON_ANY: u32 = 12;
+const WEAPON_RANGED: u32 = 21;
+const WEAPON_MELEE: u32 = 22;
 /// fBarterBuyBase and fBarterBuyMult when the load order does not set them [documented:
 /// GECK wiki "Barter System Formula"; FalloutNV.esm sets the same, barter-menu.md §4].
 const BUY_BASE: f32 = 1.55;
@@ -153,7 +161,12 @@ pub(crate) fn of_type(game: &Game, r: FormId, base: FormId, sig: &[u8; 4], code:
         9 => sig == b"MISC",
         10 => sig == b"FLOR",
         11 => sig == b"FURN",
-        c if WEAPON_TYPES.contains(&c) => sig == b"WEAP",
+        WEAPON_ANY => sig == b"WEAP",
+        WEAPON_RANGED | WEAPON_MELEE => {
+            use fnv_game::style_weapon::{reach_of, Reach};
+            let reach = reach_of(game.data.weapon_anim_types.get(&base).copied());
+            sig == b"WEAP" && reach == if code == WEAPON_MELEE { Reach::Melee } else { Reach::Ranged }
+        }
         13 => sig == b"AMMO",
         14 => actor && (sig == b"NPC_" || ref_sig.is_some_and(|s| &s == b"ACHR")),
         15 => actor && (sig == b"CREA" || ref_sig.is_some_and(|s| &s == b"ACRE")),
@@ -601,6 +614,13 @@ impl Ai {
         } else if &sig == b"FURN" {
             self.set_using(game, actor, Some(object));
             Act::Uses
+        } else if &sig == b"ACTI" {
+            // An activator is activated [documented: GECK wiki Category:Packages, "Find:
+            // Idles play when 'activating' the target of the find"; hypothesis: with the
+            // default activation, as an item is picked up] (#7376).
+            let _ = game.activate(actor, object, ActMode::Default);
+            game.extra.entry(actor).or_default().used_item = Some(base);
+            Act::Activates
         } else {
             Act::Reaches
         };

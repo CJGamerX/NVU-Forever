@@ -5,6 +5,8 @@
 
 #[path = "errands/ambush_trigger.rs"]
 mod ambush_trigger;
+#[path = "errands/find_kinds.rs"]
+mod find_kinds;
 
 use fnv_ai::errand::{Act, Errand};
 use fnv_ai::{Activity, Ai, AiConfig, AiEvent};

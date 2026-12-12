@@ -646,8 +646,15 @@ normal package behavior"]:
   target's count (at least 1) [hypothesis for every part of this paragraph]:
   - an item (ALCH, AMMO, ARMO, BOOK, INGR, KEYM, MISC, WEAP, NOTE, CHIP, IMOD, CCRD,
     CMNY): it picks it up (the default activation); flora: it harvests it; furniture: it
-    sits (or lies) on it; an actor, a container or anything else: it goes up to it (for a
+    sits (or lies) on it; an activator: it activates it (the default activation, its
+    OnActivate block runs) [documented: "Find: Idles play when 'activating' the target of
+    the find"; #7376]; an actor, a container or anything else: it goes up to it (for a
     specific reference, within the target's distance);
+  - object types "Weapons: Ranged" (21) and "Weapons: Melee" (22) [documented: xEdit
+    wbObjectTypeEnum] are told apart by the weapon's animation type as the combat AI tells
+    them (`style_weapon::reach_of`: hand to hand, one-hand and two-hand melee are melee;
+    the pistols, rifles, automatics and launchers ranged) [design]; grenades, mines and
+    thrown weapons are only "Weapons: Any" (12) [hypothesis] (#7376);
   - the player is looked for only by a package naming them (§10); one looking for NPCs or
     "Actors: Any" (object types 14 / 28), or anything else, passes them over [hypothesis,
     #7076: open. Whether the masters' four NPC and one Actors: Any Find packages mean the
