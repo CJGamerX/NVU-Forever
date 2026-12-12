@@ -482,11 +482,20 @@ pub(crate) fn add_row_rules(app: &mut App, group: &'static str) {
     nvf_play::settings::add_setting(app, nvf_play::settings::Setting::slider(REACH_KEY, group, REACH_LABEL, REACH_NOTE, reach_slider()));
 }
 
-/// The world camera's size and samples and the adapter's answer for them ([`RowFacts`]).
-fn follow_facts(cameras: Query<(&Camera, &Msaa), With<FlyCam>>, adapter: Option<Res<RenderAdapter>>, mut facts: ResMut<RowFacts>) {
+/// The world camera's size and samples and the adapter's answer for them ([`RowFacts`]). It runs
+/// every frame with the row off too, so the adapter is asked once a sample count: the buffer's
+/// formats are fixed (`NVF_SURFACE_BUFFER_TARGETS`) and so is the adapter, so the answer for a
+/// sample count is kept in `answers` and nothing is queried while nothing changed.
+fn follow_facts(
+    cameras: Query<(&Camera, &Msaa), With<FlyCam>>,
+    adapter: Option<Res<RenderAdapter>>,
+    mut facts: ResMut<RowFacts>,
+    mut answers: Local<HashMap<u32, bool>>,
+) {
     let Some((camera, msaa)) = cameras.iter().next() else { return };
     let samples = msaa.samples();
-    let supported = adapter.map(|a| super::samples_supported(samples, |format| a.get_texture_format_features(format)));
+    let supported =
+        adapter.map(|a| *answers.entry(samples).or_insert_with(|| super::samples_supported(samples, |format| a.get_texture_format_features(format))));
     let now = RowFacts { size: camera.physical_target_size(), samples, supported };
     if *facts != now {
         *facts = now;
