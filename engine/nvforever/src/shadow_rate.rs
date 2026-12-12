@@ -115,6 +115,10 @@ pub fn set_sun_shadow_choice(world: &mut World, choice: usize) {
         let governed = world.get_resource::<GovernedShadows>().is_some_and(|g| g.0.is_some());
         if governed {
             world.resource_mut::<GovernedShadows>().0 = Some(performance);
+            // Held while the shadows were off: Performance comes in force as they come on.
+            if !world.resource::<PerformanceShadows>().0 {
+                set_performance(world, true);
+            }
         } else if world.resource::<PerformanceShadows>().0 != performance {
             set_performance(world, performance);
         }
@@ -128,6 +132,9 @@ pub fn set_sun_shadow_choice(world: &mut World, choice: usize) {
 /// go of it, the way the Sun shadows row switches the mode live ([`set_performance`]), without
 /// touching the player's choice: letting go gives back Quality only where the player's row
 /// says Quality. Nothing happens without the shadow resources (a run without sun shadows).
+/// With the sun's shadows off the hold is only recorded: the mode, its log line and the far
+/// trees stay as they are, and Performance comes in force if the row turns them on while it
+/// holds ([`set_sun_shadow_choice`]).
 pub fn govern_performance(world: &mut World, on: bool) {
     if !world.contains_resource::<PerformanceShadows>() || !world.contains_resource::<SkyState>() {
         return;
@@ -137,7 +144,7 @@ pub fn govern_performance(world: &mut World, on: bool) {
         (true, None) => {
             let chosen = world.resource::<PerformanceShadows>().0;
             world.get_resource_or_init::<GovernedShadows>().0 = Some(chosen);
-            if !chosen {
+            if !chosen && world.resource::<SkyState>().shadows {
                 set_performance(world, true);
             }
         }

@@ -7,19 +7,23 @@
 //! **What it watches** [design]: the mean time of a frame over [`WINDOW_SECS`] of play, less
 //! what the frame limiter here waited (`frame_pace::LIMITER_WAITED_NANOS`), so a capped frame
 //! that was done early counts as the room it had; one frame counts as at most [`HITCH_RATIO`]
-//! of the target's frame time, so a single hitch is not a load. It is compared with a target
-//! ([`target`]): the cap the limiter keeps (`frame_pace::own_cap`), else the display's refresh
+//! of the target's frame time, and a window closes only with [`MIN_WINDOW_FRAMES`] in it, so a
+//! single hitch is not a load. It is compared with a target ([`target`]): the cap the limiter
+//! keeps (`frame_pace::own_cap`, with the Android thermal policy's cap standing in for the
+//! page's as `frame_pace::wait_for_cap` has it), else the display's refresh
 //! rate while vertical sync holds the frames, else [`FALLBACK_FPS`], held to
 //! [`MIN_TARGET_FPS`]..[`MAX_TARGET_FPS`]. Frames that are not the GPU's load in play do not
 //! count ([`counts`]): a loading screen, the pause menu, another menu or a conversation, cells
-//! being loaded or unloaded around the player, and [`SETTLE_SECS`] after any of those (a
+//! being loaded or unloaded around the player, the game's window not in front, and
+//! [`SETTLE_SECS`] after any of those (a
 //! travel's first frames, a menu closing). Nor do frames while DLSS frame generation runs:
 //! Reflex paces those, and the room they have cannot be seen here.
 //!
 //! **How it decides**: each window's ratio to the target is a reading of the Android thermal
 //! policy (mobile_performance_policy.rs; [`reading`]), so it has the same hysteresis: a step
 //! down after 5 s of sustained load, two at once under heavy load, one step back up after each
-//! 60 s of continuous room. Balanced never takes the second step. Where vertical sync holds the
+//! 60 s of continuous room. Balanced never takes the second step (switched to from Aggressive
+//! at its second step, it holds the first). Where vertical sync holds the
 //! frames to the refresh rate the room cannot be seen, so a window on the target counts as
 //! room; a step back up that has to be undone within [`PROBE_FAIL_SECS`] holds the next one
 //! back by [`BACKOFF_FIRST_SECS`], twice that each time after, at most [`BACKOFF_MOST_SECS`]
@@ -27,7 +31,8 @@
 //!
 //! **What it lowers** ([`Overrides::for_level`]): only settings that already switch live,
 //! never a row. One step: the sun's shadows in Performance mode (shadow_rate.rs
-//! `govern_performance`, the mode the Sun shadows row sets live), the volumetric clouds a
+//! `govern_performance`, the mode the Sun shadows row sets live; with the sun's shadows off
+//! nothing changes until they come on), the volumetric clouds a
 //! level lower (their far buffer's scale, medium.rs `scale_in_force`, and the probe spacing,
 //! volumetric_clouds.rs `follow_volume`; the buffer is made again once at the change) and the
 //! upscaling mode a step lower (upscaler.rs `follow_request`, never past Performance, never
@@ -35,12 +40,17 @@
 //! the settings page and `NVForever.ini` keep the player's choices; the overrides are only in
 //! force ([`QualityOverrides`]) and are taken from whatever the rows hold, so they compose with
 //! memory_budget.rs's "Giving memory back" (which lowers the Shadow resolution and
-//! Anti-aliasing rows themselves) and with the Android thermal policy's upscaling: the lower
-//! wins. Each change is one log line (`adaptive quality: ...`) with the frame time that
-//! caused it. Turning the row Off restores everything at once.
+//! Anti-aliasing rows themselves) and with the Android thermal policy's upscaling: each lowers
+//! the row's own mode and the lower wins, they do not stack (upscaler.rs `lower_of`). Each
+//! change is one log line (`adaptive quality: ...`) with the frame time that caused it.
+//! Turning the row Off restores everything at once.
 //!
-//! Test aid: `NVF_PLAY_TEST_ADAPTIVE_QUALITY=balanced|aggressive` runs the governor in that
-//! mode whatever the row says (smoke runs); the row and the INI are not changed.
+//! Test aids (smoke runs; the row and the INI are not changed):
+//! `NVF_PLAY_TEST_ADAPTIVE_QUALITY=balanced|aggressive` runs the governor in that mode whatever
+//! the row says; `NVF_PLAY_TEST_ADAPTIVE_QUALITY_TARGET=<fps>` (a whole number over 0) is the
+//! target whatever the cap and the display, not held to [`MIN_TARGET_FPS`]..[`MAX_TARGET_FPS`],
+//! and frames count while the window is not in front (smoke games share one screen), so a
+//! target no frame meets forces the steps down.
 
 use crate::mobile_performance::policy::{Level, Policy, Sample};
 use crate::upscaler::{UpscaleQuality, UpscalerChoice};
@@ -56,11 +66,19 @@ pub const NOTE: &str = "While the frame rate stays under target, lowers sun shad
 
 /// The test aid that forces a mode (module notes).
 pub const TEST_ENV: &str = "NVF_PLAY_TEST_ADAPTIVE_QUALITY";
+/// The test aid that forces the target, frames a second (module notes).
+pub const TARGET_TEST_ENV: &str = "NVF_PLAY_TEST_ADAPTIVE_QUALITY_TARGET";
 
 /// Seconds of counted frames in one reading [design: long enough that a burst of a few frames
 /// (an explosion, a turn into a busy view) is not a load, short enough that the policy's 5 s
 /// of sustained load are two or three readings].
 pub const WINDOW_SECS: f64 = 2.0;
+/// The fewest frames in one reading, however long they took [design: a hitch counts as at
+/// most [`HITCH_RATIO`] targets of work, so among 30 frames otherwise on the target it reads
+/// (3 + 29) / 30 = 1.07 of it, under [`WARM_RATIO`]; a hitch of 2 s alone no longer closes a
+/// window with one or two frames read as heavy load. At the 15 fps of a heavily loaded 30 fps
+/// target, 30 frames are the window's 2 s].
+pub const MIN_WINDOW_FRAMES: u32 = 30;
 /// Seconds not counted after a frame that did not count (module notes) [design: a travel's
 /// and a menu's first frames stream, compile and settle].
 pub const SETTLE_SECS: f64 = 3.0;
@@ -139,6 +157,9 @@ pub struct AdaptiveQuality(pub Mode);
 
 /// The test aid's mode, read once.
 static AID: std::sync::LazyLock<Option<Mode>> = std::sync::LazyLock::new(|| std::env::var(TEST_ENV).ok().and_then(|v| Mode::named(&v)));
+
+/// The target test aid's frames a second (a whole number over 0), read once.
+static TARGET_AID: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| std::env::var(TARGET_TEST_ENV).ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|&fps| fps > 0));
 
 /// The mode in force: the test aid's, else the row's.
 fn mode_in_force(row: Mode) -> Mode {
@@ -239,11 +260,14 @@ pub struct FrameState {
     pub cells_changing: bool,
     /// DLSS frame generation runs (`dlss::frame_generation_running`).
     pub generated_frames: bool,
+    /// The primary window is not focused (`Window::focused`): the player is in another
+    /// program, whose load is not the game's.
+    pub unfocused: bool,
 }
 
 /// Whether a frame counts towards a reading (module notes).
 pub fn counts(s: FrameState) -> bool {
-    s.in_play && !s.paused && !s.loading && !s.cells_changing && !s.generated_frames
+    s.in_play && !s.paused && !s.loading && !s.cells_changing && !s.generated_frames && !s.unfocused
 }
 
 /// The frame rate a reading is compared with, and whether vertical sync holds the frames to it
@@ -367,6 +391,11 @@ impl Governor {
             self.on = true;
             self.settle_until_ms = now_ms.saturating_add(settle_ms());
         }
+        if mode == Mode::Balanced && self.policy.level == Level::Hot {
+            // Switched from Aggressive at its second step: Balanced holds one step, so a
+            // minute of room raises it to the player's settings, not to the first step.
+            self.policy.level = Level::Warm;
+        }
         let mut why = None;
         if !counts(state) {
             if !self.ignoring {
@@ -398,7 +427,9 @@ impl Governor {
         self.window.wall += frame;
         self.window.busy += (frame - waited_secs.max(0.0)).clamp(0.0, HITCH_RATIO * period);
         self.window.frames += 1;
-        if self.window.wall < WINDOW_SECS {
+        // A long hitch can fill the window's time alone: it closes only with enough frames
+        // that one capped hitch among them cannot read as a load.
+        if self.window.wall < WINDOW_SECS || self.window.frames < MIN_WINDOW_FRAMES {
             return None;
         }
         let w = std::mem::take(&mut self.window);
@@ -462,8 +493,8 @@ fn govern(
     row: Res<AdaptiveQuality>,
     mut governor: ResMut<Governor>,
     mut in_force: ResMut<QualityOverrides>,
-    (play, paused, loading, streamer): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::world::Streamer>>),
-    (pace, refresh, fg_cap, dlssg): (Option<Res<crate::frame_pace::FramePace>>, Option<Res<crate::frame_pace::Refresh>>, Option<Res<crate::frame_gen::FrameGenCap>>, Option<Res<crate::frame_gen::DlssgRequest>>),
+    (play, paused, loading, streamer, window): (Option<Res<State<nvf_play::PlayState>>>, Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::world::Streamer>>, Query<&Window, With<bevy::window::PrimaryWindow>>),
+    (pace, refresh, fg_cap, dlssg, thermal): (Option<Res<crate::frame_pace::FramePace>>, Option<Res<crate::frame_pace::Refresh>>, Option<Res<crate::frame_gen::FrameGenCap>>, Option<Res<crate::frame_gen::DlssgRequest>>, Option<Res<crate::mobile_performance::ThermalRuntime>>),
 ) {
     let now_ms = u64::try_from(time.elapsed().as_millis()).unwrap_or(u64::MAX);
     let waited = std::time::Duration::from_nanos(crate::frame_pace::LIMITER_WAITED_NANOS.swap(0, std::sync::atomic::Ordering::Relaxed)).as_secs_f64();
@@ -473,14 +504,20 @@ fn govern(
         loading: loading.as_deref().is_some_and(nvf_play::loading::Loading::active),
         cells_changing: streamer.as_deref().is_some_and(|s| !s.spawning.is_empty() || !s.dying.is_empty()),
         generated_frames: crate::dlss::frame_generation_running(),
+        // Under the target test aid, smoke games share one screen: focus is not asked.
+        unfocused: TARGET_AID.is_none() && window.single().is_ok_and(|w| !w.focused),
     };
-    let goal = match pace.as_deref() {
-        Some(p) => {
+    let goal = match (*TARGET_AID, pace.as_deref()) {
+        (Some(fps), _) => Target { fps, bounded: false },
+        (None, Some(p)) => {
             let r = refresh.as_deref().copied().unwrap_or_default();
-            let cap = crate::frame_pace::own_cap(p, &r, fg_cap.map_or(0, |c| c.0));
+            // The cap the limiter keeps: the thermal policy's stands in for the page's, as in
+            // frame_pace.rs `wait_for_cap` (`mobile_performance::runtime_cap`).
+            let runtime = crate::frame_pace::FramePace { cap: thermal.as_deref().map_or(p.cap, |t| t.cap(p.cap)), ..*p };
+            let cap = crate::frame_pace::own_cap(&runtime, &r, fg_cap.map_or(0, |c| c.0));
             target(cap, p.presents_vsync(dlssg.is_some_and(|d| d.on)), r.millihertz.map(|m| (m + 500) / 1000))
         }
-        None => target(0, false, None),
+        (None, None) => target(0, false, None),
     };
     let Some(change) = governor.frame(now_ms, mode_in_force(row.0), state, time.delta_secs_f64(), waited, goal) else { return };
     info!("adaptive quality: {}", change.describe());
@@ -510,6 +547,9 @@ pub fn register(app: &mut App, group: &'static str) {
     if let Some(mode) = *AID {
         info!("test aid {TEST_ENV}: adaptive quality {} whatever the row says", mode.name());
     }
+    if let Some(fps) = *TARGET_AID {
+        info!("test aid {TARGET_TEST_ENV}: adaptive quality target {fps} fps whatever the cap and display, frames counted unfocused");
+    }
     settings::add_choice_list(
         app,
         Setting { key: KEY, group, label: LABEL, note: NOTE, switches: "", get: |_| false, set: |_, _| {}, slider: None },
@@ -528,7 +568,7 @@ pub fn register(app: &mut App, group: &'static str) {
 mod tests {
     use super::*;
 
-    const PLAYING: FrameState = FrameState { in_play: true, paused: false, loading: false, cells_changing: false, generated_frames: false };
+    const PLAYING: FrameState = FrameState { in_play: true, paused: false, loading: false, cells_changing: false, generated_frames: false, unfocused: false };
     const SIXTY: Target = Target { fps: 60, bounded: false };
 
     /// Frames for `secs` of real time from `*now`, each taking `ratio(in force, readings so
@@ -561,13 +601,15 @@ mod tests {
             FrameState { loading: true, ..PLAYING },
             FrameState { cells_changing: true, ..PLAYING },
             FrameState { generated_frames: true, ..PLAYING },
+            FrameState { unfocused: true, ..PLAYING },
         ] {
             assert!(!counts(off), "{off:?}");
         }
-        // A minute of heavy frames behind a loading screen and in the pause menu: nothing.
+        // A minute of heavy frames behind a loading screen, in the pause menu and in another
+        // program: nothing.
         let mut g = Governor::default();
         let mut now = 0;
-        for state in [FrameState { loading: true, ..PLAYING }, FrameState { paused: true, ..PLAYING }] {
+        for state in [FrameState { loading: true, ..PLAYING }, FrameState { paused: true, ..PLAYING }, FrameState { unfocused: true, ..PLAYING }] {
             for _ in 0..1800 {
                 now += 33;
                 assert_eq!(g.frame(now, Mode::Aggressive, state, 0.033, 0.0, SIXTY), None);
@@ -696,6 +738,43 @@ mod tests {
     }
 
     #[test]
+    fn balanced_after_aggressive_holds_one_step() {
+        let mut g = Governor::default();
+        let mut now = 0;
+        play(&mut g, &mut now, Mode::Aggressive, 10, SIXTY, |_, _| 2.0);
+        assert_eq!((g.in_force(), g.policy.level), (Overrides::TWO, Level::Hot));
+        // Switched to Balanced with room: one step at once, and a minute of room raises it to
+        // the player's settings, not to the first step.
+        let changes = play(&mut g, &mut now, Mode::Balanced, 75, SIXTY, |_, _| 0.6);
+        assert_eq!(changes.iter().map(|(_, c)| c.to).collect::<Vec<_>>(), [Overrides::ONE, Overrides::NONE], "{changes:?}");
+        assert_eq!(g.policy.level, Level::Manual);
+    }
+
+    #[test]
+    fn one_long_hitch_is_not_a_load() {
+        let mut g = Governor::default();
+        let mut now = 0;
+        // On the target (neither load nor room) past the settling.
+        assert!(play(&mut g, &mut now, Mode::Aggressive, 10, SIXTY, |_, _| 1.0).is_empty());
+        // Up to the end of a window, so the hitch would open the next one alone.
+        loop {
+            now += 17;
+            let before = g.window.frames;
+            assert_eq!(g.frame(now, Mode::Aggressive, PLAYING, 1.0 / 60.0, 0.0, SIXTY), None);
+            if before > 0 && g.window.frames == 0 {
+                break;
+            }
+        }
+        // A 2.5 s hitch (a save, a shader compile): longer than a window by itself.
+        now += 2_500;
+        assert_eq!(g.frame(now, Mode::Aggressive, PLAYING, 2.5, 0.0, SIXTY), None);
+        assert_eq!(g.window.frames, 1, "the window stays open for its fewest frames");
+        let changes = play(&mut g, &mut now, Mode::Aggressive, 20, SIXTY, |_, _| 1.0);
+        assert!(changes.is_empty(), "{changes:?}");
+        assert_eq!((g.in_force(), g.policy.level), (Overrides::NONE, Level::Manual));
+    }
+
+    #[test]
     fn turning_it_off_restores_everything_at_once() {
         let mut g = Governor::default();
         let mut now = 0;
@@ -738,6 +817,26 @@ mod tests {
         govern_performance(&mut world, true);
         govern_performance(&mut world, false);
         assert!(world.resource::<PerformanceShadows>().0);
+    }
+
+    /// With the sun's shadows off the governor's hold changes nothing in force; turned on
+    /// while it holds, they come on in Performance, and letting go gives back Quality.
+    #[test]
+    fn governed_shadows_wait_while_the_sun_casts_none() {
+        use crate::shadow_rate::{govern_performance, set_sun_shadow_choice, sun_shadow_choice, GovernedShadows, PerformanceShadows};
+        let mut world = World::new();
+        world.init_resource::<PerformanceShadows>();
+        world.insert_resource(crate::sky::SkyState::default());
+        assert!(!world.resource::<crate::sky::SkyState>().shadows);
+        govern_performance(&mut world, true);
+        assert!(!world.resource::<PerformanceShadows>().0, "nothing in force without shadows");
+        assert_eq!(world.resource::<GovernedShadows>().0, Some(false), "the hold is recorded");
+        set_sun_shadow_choice(&mut world, 2);
+        assert!(world.resource::<crate::sky::SkyState>().shadows);
+        assert!(world.resource::<PerformanceShadows>().0, "Performance in force as they come on");
+        assert_eq!(sun_shadow_choice(&world), 2, "the row reads Quality");
+        govern_performance(&mut world, false);
+        assert!(!world.resource::<PerformanceShadows>().0);
     }
 
     #[test]
