@@ -6239,7 +6239,10 @@ encodes and decodes). Every value 0 means "no data".
   degrees, `ABOVE_FADE`; a floor seen from eye height loses it beyond roughly 30 m), and a sample
   whose surface lies within 0.5 units + 0.2 % of the origin's distance + 2 % of its own distance
   from the origin of the origin's plane is the origin's own (`on_own_plane`): never a hit, and it
-  leaves the ray as it was seen (`march_sample_own`). Four more depth reads a traced pixel.
+  leaves the ray as it was seen (`march_sample_own`); the 4 halvings take each midpoint so too, so
+  a hit within the first step is not pulled back onto the origin's own surface (a concave one
+  curving up within the tolerance) with a gap of about 0 (`refine`, since S3's fifth fix round)
+  [design]. Four more depth reads a traced pixel.
   One ray a pixel and no history. On a view without a temporal filter of its own the march's
   start is stratified (below, "The filter"). The sky and the first-person arms and weapon (their
   depth squeezed into the nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.

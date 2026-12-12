@@ -369,11 +369,15 @@ fn march(o: vec3<f32>, d: vec3<f32>, n: vec3<f32>, j: f32) -> Hit {
         } else if world && seen_front && !on_own_plane(pixel, scene, o, n) {
             var lo = t0;
             var hi = t;
+            // The halvings take a midpoint as the coarse samples do (surface_buffer/reflect.rs
+            // `refine`): behind a world surface that is not the origin's own pulls the hit back;
+            // the origin's own surface (a concave one curving up within the tolerance) does not.
             for (var k = 0; k < REFINE; k++) {
                 let m = 0.5 * (lo + hi);
                 let pm = o + d * m;
-                let sm = depth_at(pixel_of(project(pm)));
-                if is_world_depth(sm) && -pm.z > near / sm {
+                let qm = pixel_of(project(pm));
+                let sm = depth_at(qm);
+                if is_world_depth(sm) && -pm.z > near / sm && !on_own_plane(qm, sm, o, n) {
                     hi = m;
                 } else {
                     lo = m;

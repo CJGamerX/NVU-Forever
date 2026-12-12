@@ -434,6 +434,25 @@ pub(crate) fn march_sample_own(seen_front: bool, ray_z: f32, scene_z: Option<f32
     }
 }
 
+/// The march's halvings of the step that hit (surface_reflections.wesl `march`): from the interval
+/// `lo..hi` along the ray, [`REFINE`] times the midpoint `m` is asked `at(m)`, which gives whether
+/// the ray there is behind a world surface and whether that surface is the origin's own
+/// ([`on_own_plane`]); behind a surface not its own pulls `hi` back to `m`, anything else moves
+/// `lo` up. Until S3's fifth fix round the origin's own surface pulled `hi` back too, so a hit
+/// within the first step on a concave surface could land on the origin's own surface with a gap
+/// of about 0 and be trusted. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn refine(mut lo: f32, mut hi: f32, at: impl Fn(f32) -> (bool, bool)) -> (f32, f32) {
+    for _ in 0..REFINE {
+        let m = 0.5 * (lo + hi);
+        match at(m) {
+            (true, false) => hi = m,
+            _ => lo = m,
+        }
+    }
+    (lo, hi)
+}
+
 /// The ray against the surface it leaves [design: tuned on paper, not yet by eye]: the trust fades
 /// in over a cosine of [`ABOVE_FADE`] above the geometric plane (about 3 degrees) ...
 pub(crate) const ABOVE_FADE: f32 = 0.05;
@@ -2034,6 +2053,23 @@ mod tests {
         assert!(shader.contains("    if d_view.z < FACING_END && above > 0.0 {\n        hit = march(o, d_view, n_geometric, j);\n        hit.trust *= smoothstep(0.0, ABOVE_FADE, above);\n"));
         assert!(shader.contains("return abs(dot(q - o, n)) <= PLANE_UNITS + PLANE_SHARE * (-o.z) + PLANE_SLOPE * distance(q, o);"));
         assert!(shader.contains("let dx = select(-left.xyz, right.xyz, right.w <= left.w);"));
+    }
+
+    /// The halvings within the first step: a concave origin surface the ray runs just under for
+    /// its first 5 units (its own, within the tolerance) and a rail from 7.5 units: the hit is
+    /// refined onto the rail, not pulled back onto the origin's own surface (as it was when the
+    /// halvings did not ask whose surface it was).
+    #[test]
+    fn the_halvings_leave_the_origins_own_surface() {
+        let behind = |m: f32| (m < 5.0) || m >= 7.5;
+        let own = |m: f32| m < 5.0;
+        let (lo, hi) = refine(0.0, FIRST, |m| (behind(m), own(m)));
+        assert_eq!((lo, hi), (7.0, 7.5), "onto the rail");
+        let (_, old) = refine(0.0, FIRST, |m| (behind(m), false));
+        assert_eq!(old, 0.5, "without the own-plane test: onto the origin's own surface");
+        assert_eq!(refine(0.0, FIRST, |m| (m >= 3.0, false)), (2.5, 3.0), "a plain contact");
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("if is_world_depth(sm) && -pm.z > near / sm && !on_own_plane(qm, sm, o, n) {"));
     }
 
     /// A pixel one pixel wide in front of a wall (a strut at 100 units, the wall at 300 on both
