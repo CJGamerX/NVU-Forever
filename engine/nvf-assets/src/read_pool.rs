@@ -258,12 +258,11 @@ impl Queue {
     fn give_up(&mut self, id: u64) -> Option<Option<Waker>> {
         let waker = if let Some(i) = self.waiting.iter().position(|w| w.id == id) {
             self.waiting.swap_remove(i).waker
-        } else if let Some(i) = self.granted.iter().position(|&g| g == id) {
+        } else {
+            let i = self.granted.iter().position(|&g| g == id)?;
             self.granted.swap_remove(i);
             self.out = self.out.saturating_sub(1);
             None
-        } else {
-            return None;
         };
         self.cancelled += 1;
         Some(waker)
@@ -786,6 +785,8 @@ mod tests {
     #[test]
     fn wakers_let_go_of_are_handed_back() {
         struct Nothing;
+        // A waker that is not Waker::noop(), so the two can be told apart.
+        #[allow(clippy::manual_noop_waker)]
         impl std::task::Wake for Nothing {
             fn wake(self: std::sync::Arc<Self>) {}
         }
