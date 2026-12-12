@@ -931,6 +931,10 @@ struct ReflectView {
     changes: Option<CachedTexture>,
     /// The developer view's texture ([`VIEW_AID`]).
     shown: Option<CachedTexture>,
+    /// Whether the pass wrote `shown` this frame (cleared by [`prepare`], set by
+    /// [`surface_reflections`]): [`draw_view`] draws it only then, never a texture the cache
+    /// handed over unwritten (the pipelines still compiling, a frame the pass skipped).
+    shown_drawn: AtomicBool,
     uniform: Buffer,
     /// The roughness cut in the uniform.
     cut: (f32, f32),
@@ -1395,14 +1399,15 @@ fn extract_cube(
 /// and downsample into and a copy destination), the self-test's second one, the uniform, and the
 /// pipeline of the view's samples. A view without an extracted camera this frame (the world
 /// camera off, the window minimised; Bevy keeps its `ViewTarget`) loses its [`ReflectView`], so
-/// the texture cache frees the copy; the pipelines stay. Nothing is carried from one frame to the
+/// the texture cache frees the copy; the pipelines stay. So does a view whose cube went (no
+/// [`ReflectCube`]) while the buffer stays (until S3's fifth fix round it kept its textures). Nothing is carried from one frame to the
 /// next (the copy and its pyramid are taken afresh each frame from the picture of that frame, and
 /// no history is kept), so the first frame after the camera is back is as any other.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
     mut views: Query<(Entity, &ViewTarget, &ReflectCube, Has<ExtractedCamera>, Option<&mut ReflectView>), With<NvfSurfaceBuffer>>,
-    stale: Query<Entity, (With<ReflectView>, Without<NvfSurfaceBuffer>)>,
+    stale: Query<Entity, (With<ReflectView>, Or<(Without<NvfSurfaceBuffer>, Without<ReflectCube>)>)>,
     (settings, reach): (Res<PassSettings>, Option<Res<ReflectionReach>>),
     mut pipelines: ResMut<ReflectPipelines>,
     fullscreen: Res<FullscreenShader>,
@@ -1466,6 +1471,7 @@ fn prepare(
                 held.after = after;
                 held.changes = changes;
                 held.shown = shown;
+                *held.shown_drawn.get_mut() = false;
                 held.cut = cut;
             }
             None => {
@@ -1474,7 +1480,7 @@ fn prepare(
                     contents: &bytes,
                     usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
                 });
-                commands.entity(entity).insert(ReflectView { copy, after, changes, shown, uniform, cut });
+                commands.entity(entity).insert(ReflectView { copy, after, changes, shown, shown_drawn: AtomicBool::new(false), uniform, cut });
             }
         }
     }
@@ -1764,6 +1770,7 @@ fn surface_reflections(
         counts.as_ref().and_then(|c| buffers.get(c.0.id())),
     ) {
         into_texture(&mut ctx, "nvf_surface_reflections_view", shown, trace_view, filter_group.as_ref().unwrap_or(&group));
+        reflect.shown_drawn.store(true, Ordering::Relaxed);
         let bytes: Vec<u8> = [rect.x, rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_view_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
         let group = device.create_bind_group(
@@ -1814,7 +1821,8 @@ fn draw_view(
     if target.main_texture_format() != HDR_FORMAT {
         return;
     }
-    let Some(shown) = reflect.shown.as_ref() else { return };
+    // Only what the pass wrote this frame: else the screen is left as it is.
+    let Some(shown) = reflect.shown.as_ref().filter(|_| reflect.shown_drawn.load(Ordering::Relaxed)) else { return };
     let Some(pipeline) = pipelines.view.and_then(|(id, _)| cache.get_render_pipeline(id)) else { return };
     let size = UVec2::new(shown.texture.width(), shown.texture.height());
     let rect = over.map_or(size, |o| o.0.min(size)).max(UVec2::ONE);
