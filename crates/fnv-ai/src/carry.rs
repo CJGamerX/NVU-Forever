@@ -2640,11 +2640,14 @@ impl Ai {
     #[allow(clippy::too_many_arguments)]
     fn follow_no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, after: FormId, from: Place, to: Place, e: PathError) {
         let params = self.path_params(game, actor);
-        if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params }) {
+        if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
             self.log(game, actor, AiEvent::DoorsClosedToIt { package });
             return self.set_aside(game, actor, package);
         }
         let now = game.time;
+        // The same reasons an unreachable report gives, the door that closes the way among
+        // them (#6806: the reported line names it).
+        let (why, _) = why_unreachable(game, nav, from, to, &params, &e);
         let a = self.agents.get_mut(&actor).expect("listed");
         // The first failure of this run of them; a way found in between started it again.
         let since = match (a.no_way_to, a.no_way_since) {
@@ -2653,8 +2656,7 @@ impl Ai {
         };
         if now - since >= FOLLOW_NO_WAY_GIVE_UP {
             (a.no_way_to, a.no_way_since) = (None, None);
-            let why = format!("no way after {after:?} for {:.0} s: {e}", now - since);
-            return self.unreachable(game, actor, package, why);
+            return self.unreachable_why(game, nav, actor, package, from, to, &params, &e);
         }
         a.no_way_since = Some((after, since));
         let retry = match a.no_way_to {
@@ -2663,7 +2665,7 @@ impl Ai {
         };
         a.no_way_to = Some((after, now + retry, retry));
         (a.walker.follower, a.activity) = (None, Activity::There);
-        self.log(game, actor, AiEvent::FollowNoWay { package, target: after, why: e.to_string(), retry });
+        self.log(game, actor, AiEvent::FollowNoWay { package, target: after, why, retry });
     }
 
     /// Whether `r` is an actor (the player, one handed to the AI, a placed NPC or
