@@ -33,7 +33,7 @@ base_flags="--remap-path-prefix=$registry=/cargo-registry --remap-path-prefix=$G
   printf 'CFLAGS=%s\nRUSTFLAGS=%s\n' "$prefix" "$base_flags"
   find "$WASI_SDK_PATH/share/wasi-sysroot/lib/wasm32-wasip2" -type f -name '*.a' -print0 | sort -z | xargs -0 -r sha256sum
   sha256sum crates/fnv-codemod/luau-host/Cargo.lock crates/fnv-codemod/tests/fixtures/rust-sdk-v02/Cargo.lock
-  sha256sum crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2{a,b,b1,c,c1,d}/Cargo.lock examples/codemods/cape/Cargo.lock
+  sha256sum crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2{a,b,b1,c,c1,d}/Cargo.lock crates/fnv-codemod/tests/fixtures/rust-sdk-v03-{p3a,p3b,p3c,p4,p5,p6,p8}/Cargo.lock examples/codemods/cape/Cargo.lock
   find crates/nvforever-codemod schemas/codemod -name '*.wit' -type f -print0 | sort -z | xargs -0 sha256sum
   printf 'target=wasm32-wasip2 profile=release locked=true incremental=0\nrepo_remap=/nvf-src registry_remap=/cargo-registry\n'
 } > "$out/build-info.txt"
@@ -44,6 +44,9 @@ done
 cargo metadata --manifest-path crates/fnv-codemod/tests/fixtures/rust-sdk-v02/Cargo.toml --locked --format-version 1 --filter-platform wasm32-wasip2 > "$out/scope-fixture-metadata.json"
 for suffix in p2a p2b p2b1 p2c p2c1 p2d; do
   cargo metadata --manifest-path "crates/fnv-codemod/tests/fixtures/rust-sdk-v02-$suffix/Cargo.toml" --locked --format-version 1 --filter-platform wasm32-wasip2 > "$out/$suffix-fixture-metadata.json"
+done
+for suffix in p3a p3b p3c p4 p5 p6 p8; do
+  cargo metadata --manifest-path "crates/fnv-codemod/tests/fixtures/rust-sdk-v03-$suffix/Cargo.toml" --locked --format-version 1 --filter-platform wasm32-wasip2 > "$out/$suffix-fixture-metadata.json"
 done
 cargo metadata --manifest-path examples/codemods/cape/Cargo.toml --locked --format-version 1 --filter-platform wasm32-wasip2 > "$out/cape-fixture-metadata.json"
 python3 tools/codemod_wasm/license_inputs.py "$out"/*-metadata.json --output "$out"
@@ -72,6 +75,14 @@ for suffix in p2a p2b p2b1 p2c p2c1 p2d; do
   export CARGO_TARGET_DIR="$RUNNER_TEMP/codemod-wasm-$suffix"
   if cargo build -vv --manifest-path "crates/fnv-codemod/tests/fixtures/rust-sdk-v02-$suffix/Cargo.toml" --target wasm32-wasip2 --release --locked 2>&1 | tee "$out/$suffix-build.log"; then
     cp "$CARGO_TARGET_DIR/wasm32-wasip2/release/rust_sdk_v02_${suffix}_fixture.wasm" "$out/${suffix}_fixture.wasm"
+  else
+    build_failed=1
+  fi
+done
+for suffix in p3a p3b p3c p4 p5 p6 p8; do
+  export CARGO_TARGET_DIR="$RUNNER_TEMP/codemod-wasm-$suffix"
+  if cargo build -vv --manifest-path "crates/fnv-codemod/tests/fixtures/rust-sdk-v03-$suffix/Cargo.toml" --target wasm32-wasip2 --release --locked 2>&1 | tee "$out/$suffix-build.log"; then
+    cp "$CARGO_TARGET_DIR/wasm32-wasip2/release/rust_sdk_v03_${suffix}_fixture.wasm" "$out/${suffix}_fixture.wasm"
   else
     build_failed=1
   fi

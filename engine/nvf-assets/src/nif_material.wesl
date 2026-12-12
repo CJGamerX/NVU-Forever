@@ -546,7 +546,7 @@ const BODY_CLEARANCE: f32 = 24.0;
     let depth = min(((*cascade).clip_from_world * vec4(at + to_sun * past, 1.0)).z, 0.99999);
     let uv = ndc.xy * vec2(0.5, -0.5) + vec2(0.5);
     let array_index = i32((*light).depth_texture_base_index + cascade_index);
-    return sample_shadow_map(uv, depth, array_index, in.frag_coord.xy, (*cascade).texel_size);
+    return sample_shadow_map(uv, depth, array_index, in.frag_coord.xy, (*cascade).texel_size, false);
 }
 
 // Prepare `PbrInput` for a fragment whose sun shadows are the darker of the shade light's

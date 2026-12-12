@@ -76,7 +76,7 @@ use crate::goal::Goal;
 use fnv_game::package::PackageType;
 use crate::goal;
 use crate::Ai;
-use fnv_game::awareness::{Cause, State};
+use fnv_game::awareness::{Alarm, Cause, State};
 use fnv_game::combat_group::{FleeBy, Flight, OutOfReach, Post, PostKind, POST_ARRIVAL, REACH_PROBE_SECONDS};
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Place, Space};
@@ -416,6 +416,23 @@ fn midway(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0]
 }
 
+/// Where a search about `alarm` centres for an actor standing at `feet`: a hostile only
+/// noticed, or a detection event only almost detected (-20..0), midway between the actor
+/// and it; an event detected above 0, and anything else, where it happened [documented:
+/// GECK wiki Combat Search; #7363].
+fn search_centre(alarm: &Alarm, feet: [f32; 3]) -> [f32; 3] {
+    let almost = match alarm.cause {
+        Cause::Noticed => true,
+        Cause::Event(_) => alarm.size <= 0.0,
+        _ => false,
+    };
+    if almost {
+        midway(feet, alarm.at)
+    } else {
+        alarm.at
+    }
+}
+
 fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
 }
@@ -692,9 +709,7 @@ impl Ai {
             a.activity = Activity::There;
             return true;
         }
-        // A hostile only noticed is searched for midway between the actor and it
-        // [documented: Combat Search]; anything else where it happened.
-        let centre_for = |feet: [f32; 3]| if alarm.cause == Cause::Noticed { midway(feet, alarm.at) } else { alarm.at };
+        let centre_for = |feet: [f32; 3]| search_centre(&alarm, feet);
         let feet = a.walker.feet;
         match a.search {
             // [design, #2010, #3031] Keep waiting for a Lost party on the alarm owner
@@ -793,7 +808,12 @@ impl Ai {
             a.search = Some(Search::Warning { target });
             self.log(game, actor, AiEvent::Warn { target, away });
         }
-        self.face(game, actor, at, dt);
+        // Whom it warns in another interior or worldspace: those coordinates are not this
+        // space's, so it is not turned to them; it still stands [design: as a script's
+        // Look, #7056].
+        if at.space == self.agents[&actor].walker.space {
+            self.face(game, actor, at, dt);
+        }
         true
     }
 
@@ -1162,5 +1182,27 @@ impl Ai {
         }
         self.log(game, actor, AiEvent::SearchOver { why });
         self.back_to_package(game, nav, actor, |package, away| AiEvent::SearchBack { package, away });
+    }
+}
+
+#[cfg(test)]
+mod search_centre_tests {
+    use super::*;
+    use fnv_game::awareness::EventType;
+
+    fn alarm(cause: Cause, size: f64) -> Alarm {
+        Alarm { owner: FormId(0x200), at: [100.0, 0.0, 0.0], size, cause, raised: 0.0, refreshed: 0.0, expires: 30.0, quick_drop: false, hidden_since: None }
+    }
+
+    /// #7363: an almost-detected event (-20..0) is searched for midway, as a noticed
+    /// hostile; an event detected above 0 where it happened [documented: Combat Search].
+    #[test]
+    fn an_almost_detected_event_is_searched_for_midway() {
+        let feet = [0.0, 0.0, 0.0];
+        assert_eq!(search_centre(&alarm(Cause::Event(EventType::Bullet), -10.0), feet), [50.0, 0.0, 0.0]);
+        assert_eq!(search_centre(&alarm(Cause::Event(EventType::Explosion), 0.0), feet), [50.0, 0.0, 0.0]);
+        assert_eq!(search_centre(&alarm(Cause::Event(EventType::Bullet), 5.0), feet), [100.0, 0.0, 0.0]);
+        assert_eq!(search_centre(&alarm(Cause::Noticed, -5.0), feet), [50.0, 0.0, 0.0]);
+        assert_eq!(search_centre(&alarm(Cause::Hurt, 0.0), feet), [100.0, 0.0, 0.0]);
     }
 }

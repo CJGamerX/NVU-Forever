@@ -1357,12 +1357,9 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("dialogue-hints-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
     ("coop-router-port", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
     ("coop-relay", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
-    // #5135: the terrain march never runs where anti-tiling applies (engine terrain.rs
-    // `TerrainLayersKey`), so the row greys while it is on (the game's page also says so by
-    // its own rule, nvforever settings.rs `parallax_status`).
-    ("terrain-parallax", "terrain-anti-tiling", &["Off"], "Not with Terrain anti-tiling."),
-    ("terrain-parallax-depth", "terrain-anti-tiling", &["Off"], "Not with Terrain anti-tiling."),
-    ("terrain-parallax-contrast", "terrain-anti-tiling", &["Off"], "Not with Terrain anti-tiling."),
+    // (#7343: the terrain parallax rows are no longer greyed under Terrain anti-tiling; the
+    // march runs over its taps, engine terrain.wesl `parallax_shift_taps`. #5135 greyed them
+    // while no march ran there.)
     // The presenter cannot run with frame generation (its presenter owns the stand-ins) or
     // latency reduction (whose markers describe the render thread's own present);
     // deferred_present.rs keeps both off whatever the row says. "Off" here is the parent's
