@@ -12,6 +12,7 @@
 
 use crate::audio_out::SoundCategory;
 use crate::music::LayeredMusic;
+use crate::radio::RadioSound;
 use crate::player::Player;
 use crate::reverb::{Preset, RoomReverb, RoomSend};
 use crate::sfx::{
@@ -902,6 +903,8 @@ pub fn apply_start_decision_to_entity(
     panned_pcm_players: &Query<&AudioPlayer<Panned<PcmSound>>>,
     panned_layered_players: &Query<&AudioPlayer<Panned<LayeredMusic>>>,
     panned_source_players: &Query<&AudioPlayer<Panned<AudioSource>>>,
+    radio_players: &Query<&AudioPlayer<Panned<RadioSound>>>,
+    radio_assets: &mut Assets<Panned<RadioSound>>,
     pcm_assets: &mut Assets<PcmSound>,
     panned_pcm_assets: &mut Assets<Panned<PcmSound>>,
     panned_layered_assets: &mut Assets<Panned<LayeredMusic>>,
@@ -972,6 +975,10 @@ pub fn apply_start_decision_to_entity(
         } else if let Ok(player) = panned_source_players.get(entity) {
             if let Some(mut asset) = panned_source_assets.get_mut(&player.0) {
                 asset.reverb = reverb.clone();
+            }
+        } else if let Ok(player) = radio_players.get(entity) {
+            if let Some(mut asset) = radio_assets.get_mut(&player.0) {
+                asset.reverb = reverb;
             }
         }
     }
@@ -1358,8 +1365,9 @@ mod tests {
             Query<&AudioPlayer<Panned<PcmSound>>>,
             Query<&AudioPlayer<Panned<LayeredMusic>>>,
             Query<&AudioPlayer<Panned<AudioSource>>>,
+            Query<&AudioPlayer<Panned<RadioSound>>>,
         )>::new(&mut world);
-        let (q1, q2, q3, q4) = sys_state.get(&world).unwrap();
+        let (q1, q2, q3, q4, radios) = sys_state.get(&world).unwrap();
 
         // Edits to gain or muffle in on-sounds-start must preserve the category-rule reverb.
         let mut edited = params.built_in.clone();
@@ -1379,6 +1387,8 @@ mod tests {
             &q2,
             &q3,
             &q4,
+            &radios,
+            &mut Assets::default(),
             &mut pcm_assets,
             &mut panned_pcm,
             &mut panned_layered,

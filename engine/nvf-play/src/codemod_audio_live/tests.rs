@@ -115,7 +115,7 @@ function-prefix = "Start_"
         r#"
 function on_init()
     audio_live.set_category_rule("shot", { send_scale = 2 })
-    audio_live.register_sound_hook({ "shot" })
+    audio_live.register_sound_hook({ "shot", "radio" })
 end
 function on_sounds_start(items)
     local out = {}
@@ -123,6 +123,7 @@ function on_sounds_start(items)
         local decision = item.built_in
         if item.info.path == "gain" then decision.level_db = -6 end
         if item.info.path == "author" then decision.send = 1.9 end
+        if item.info.category == "radio" then decision.send = 0.25 end
         out[i] = decision
     end
     return out
@@ -148,6 +149,7 @@ end
         .init_resource::<Assets<Panned<PcmSound>>>()
         .init_resource::<Assets<Panned<LayeredMusic>>>()
         .init_resource::<Assets<Panned<AudioSource>>>()
+        .init_resource::<Assets<Panned<RadioSound>>>()
         .add_plugins(CodemodAudioLivePlugin);
     app.update();
     let source = PcmSound::from_samples(vec![0.25; 2048], 1, 8000);
@@ -175,7 +177,20 @@ end
         );
         checks.push((handle, controls, room, send, db));
     }
+    let mut info = shot("placed-radio");
+    info.category = "radio".into();
+    let world = app.world_mut();
+    let params = start_params(&info, world.resource::<AudioPipeline>());
+    let controls = Pan::center();
+    let radio = world.resource_mut::<Assets<Panned<RadioSound>>>().add(Panned {
+        reverb: params.reverb.clone(),
+        ..Panned::new(RadioSound::test_tone(), controls.clone())
+    });
+    let entity = world.spawn(AudioPlayer(radio.clone())).id();
+    world.resource_mut::<AudioPipeline>().register_started(entity, info, controls, &params, false);
     app.update();
+    let radios = app.world().resource::<Assets<Panned<RadioSound>>>();
+    assert_eq!(radios.get(&radio).unwrap().reverb.as_ref().unwrap().send, 0.25);
     for (handle, controls, room, send, db) in checks {
         let asset = app
             .world()

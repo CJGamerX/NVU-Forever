@@ -634,8 +634,8 @@ fn play(
             // Muffled by what stands between (crate::occlusion); not a line said through a
             // talking activator, heard from its speaker.
             if let (Some(o), Some(pl), false) = (occlusion.as_deref_mut(), player, p.through) {
-                if let Some((at, _)) = hearing(&sim, pl, p.place) {
-                    o.track(pan, at);
+                if let (Some(entity), Some((at, _))) = (p.entity, hearing(&sim, pl, p.place)) {
+                    o.track(entity, pan, at);
                 }
             }
             // Heard at the listener while it plays, by the voice's fall-off
@@ -721,9 +721,6 @@ fn play(
             _ => None,
         };
         let pan = heard.map(|_| Pan::new(placed_gains(&sim, player, second, s.place, s.through)));
-        if let (Some(pan), Some(Some((at, _))), Some(o), false) = (&pan, heard, occlusion.as_deref_mut(), s.through) {
-            o.track(pan, at);
-        }
         // A response with a sound of its own plays it instead of the voice (creatures'
         // and robots' combat lines; docs/spec-notes/combat-dialogue.md §3).
         let own_sound = g.data.infos.get(&s.info).and_then(|d| d.responses.get(k)).and_then(|r| r.sound);
@@ -906,6 +903,11 @@ fn play(
                 (None, fitted)
             }
         };
+        if let (Some(e), Some(pan), Some(Some((at, _))), Some(o), false) =
+            (entity, &pan, heard, occlusion.as_deref_mut(), s.through)
+        {
+            o.track(e, pan, at);
+        }
         st.unheard += u64::from(out_of_hearing.is_some());
         st.playing.insert(
             s.speaker,
