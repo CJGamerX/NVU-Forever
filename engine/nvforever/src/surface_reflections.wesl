@@ -96,20 +96,25 @@ const MARCH_FADE_START: f32 = 0.6;
 const GAP_FADE_START: f32 = 0.5;
 // The blur (`hit_level`): the reflection's cone has a half-angle whose tangent is CONE_SCALE
 // times Bevy's roughness (perceptual squared); its width at the hit, in pixels, picks the
-// pyramid's level (log2). The level is lowered while any of the four corners of its footprint
-// lies off the hit's surface (its depth more than LEAK_TOLERANCE of the hit's away, or sky or the
+// pyramid's level (log2). The level is lowered by one while it is above 0 and any of the four
+// corners of its footprint lies off the hit's surface (its depth more than LEAK_TOLERANCE of the hit's away, or sky or the
 // first-person shapes), at most GUARD_STEPS times; a cone wider than the pyramid's top level by
 // CONE_FADE levels is not trusted at all.
 const CONE_SCALE: f32 = 1.0;
 const LEAK_TOLERANCE: f32 = 0.05;
 const CONE_FADE: f32 = 2.0;
 const GUARD_STEPS: i32 = 8;
+// The footprint's corners lie PROBE_SCALE x 2^ceil(level) pixels from the hit on each axis: a
+// trilinear read at that level reaches the texels of its upper level around the hit, each
+// 2^ceil(level) pixels wide (surface_buffer/reflect.rs `probe_radius`).
+const PROBE_SCALE: f32 = 1.5;
 // A multisampled view (`same_surface`): a sample of the pixel takes the change only where its
 // target 0 has a mark and a normal within this cosine of sample 0's (about 26 degrees).
 const SAME_SURFACE_COS: f32 = 0.9;
 
-// A hit of the march: where it is (UV in the main pass's rectangle), how far along the ray, its
-// view-space depth, and the trust of the march's terms (0: none).
+// A hit of the march: where it is (UV in the main pass's rectangle), how far along the ray, the
+// view-space depth of the surface hit (the depth prepass there), and the trust of the march's
+// terms (0: none).
 struct Hit {
     uv: vec2<f32>,
     t: f32,
@@ -219,7 +224,9 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
             let gap = select(1.0, max(-ph.z - near / sh, 0.0) / thickness, is_world_depth(sh));
             // The share spent counts the steps before this one, so the last step's trust is
             // small, not 0 (`march_spent`).
-            return Hit(uh, hi, -ph.z, trust(uh, d.z, f32(i) / f32(STEPS), gap));
+            // The hit's depth is the surface's there (the depth prepass), not the ray's, which
+            // overshoots it by up to the gap: the leak guard compares the footprint with it.
+            return Hit(uh, hi, select(-ph.z, near / sh, is_world_depth(sh)), trust(uh, d.z, f32(i) / f32(STEPS), gap));
         }
         t0 = t;
         stride *= GROWTH;
@@ -247,11 +254,13 @@ fn hit_level(hit: Hit, roughness: f32) -> vec2<f32> {
     let top = f32(textureNumLevels(opaque) - 1u);
     var level = min(wanted, top);
     let centre = view.main_pass_viewport.xy + hit.uv * view.main_pass_viewport.zw;
+    // Every level above 0 is tested (a level of 0.9 still reads mostly the level above 0), each
+    // with corners as far out as a trilinear read there reaches (`probe_radius`).
     for (var k = 0; k < GUARD_STEPS; k++) {
-        if level < 1.0 {
+        if level <= 0.0 {
             break;
         }
-        let r = 0.5 * exp2(level);
+        let r = PROBE_SCALE * exp2(ceil(level));
         if on_surface(centre + vec2(-r, -r), hit.z) && on_surface(centre + vec2(r, -r), hit.z) && on_surface(centre + vec2(-r, r), hit.z) && on_surface(centre + vec2(r, r), hit.z) {
             break;
         }

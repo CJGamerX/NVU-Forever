@@ -6231,9 +6231,15 @@ encodes and decodes). Every value 0 means "no data".
   own level, so a rough pixel compares a blurred screen with a blurred cube.
   The leak guard: the pyramid's averages are not depth aware, so a level whose footprint straddles
   a depth edge mixes the hit's surface with what lies behind or before it. Before reading, the four
-  corners of the footprint are checked in the prepass depth; while any is the sky, a first-person
-  shape or more than 5 % of the hit's depth away (`LEAK_TOLERANCE`), the level is lowered by one (at
-  most 8 times, 4 depth reads each). Left [design: accepted for this version]: a thin object between
+  corners of the footprint, 1.5 x 2^ceil(level) pixels from the hit on each axis (as far as a
+  trilinear read at that level reaches; `PROBE_SCALE`, `reflect.rs` `probe_radius`), are checked in
+  the prepass depth against the depth of the surface hit (the prepass's at the hit, not the ray's,
+  which overshoots it); while the level is above 0 and any corner is the sky, a first-person shape
+  or more than 5 % of that depth away (`LEAK_TOLERANCE`), the level is lowered by one (at most 8
+  times, 4 depth reads each; a level between 0 and 1, which still reads mostly level 1, is tested
+  too; `guarded_level`, the CPU mirror). Until S3's fix round the corners were 0.5 x 2^level out,
+  well inside a trilinear read's reach, levels under 1 were never tested and the depth compared was
+  the ray's. Left [design: accepted for this version]: a thin object between
   the corners still leaks into a blurred hit; at a depth edge the reflection turns sharper than its
   neighbours (its level was lowered), which can read as a crisp rim; the pyramid's edge texels
   under an upscaler mix in the copy's stale area outside the render rectangle at the highest levels.

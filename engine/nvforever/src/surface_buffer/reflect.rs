@@ -140,6 +140,9 @@ pub(crate) const CONE_SCALE: f32 = 1.0;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LEAK_TOLERANCE: f32 = 0.05;
 pub(crate) const CONE_FADE: f32 = 2.0;
+/// The leak guard's corners lie `PROBE_SCALE x 2^ceil(level)` pixels from the hit on each axis
+/// ([`probe_radius`]).
+pub(crate) const PROBE_SCALE: f32 = 1.5;
 /// A multisampled view: a sample of a pixel takes the pixel's change only where the buffer's target
 /// 0 has a mark there and a normal whose cosine with sample 0's is at least this (about 26
 /// degrees) [design: samples of one triangle share their values exactly; this only needs to part
@@ -340,6 +343,29 @@ pub(crate) fn cone_level(perceptual_roughness: f32, t: f32, z: f32, focal_px: f3
     let clamped = perceptual_roughness.clamp(0.089, 1.0);
     let width = 2.0 * t * CONE_SCALE * clamped * clamped * focal_px / z.max(1.0e-3);
     width.max(1.0).log2()
+}
+
+/// How far from the hit, in pixels on each axis, the leak guard looks for the footprint's corners
+/// at `level` (surface_reflections.wesl `hit_level`): [`PROBE_SCALE`] x 2^ceil(level), as far as a
+/// trilinear read there reaches. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn probe_radius(level: f32) -> f32 {
+    PROBE_SCALE * level.ceil().exp2()
+}
+
+/// The level the leak guard leaves (surface_reflections.wesl `hit_level`): from `level` (the cone's,
+/// at most the top), lowered by one while it is above 0 and `clear(radius)` says a corner at
+/// [`probe_radius`] lies off the hit's surface, at most [`MAX_LEVELS`] times; never below 0. The
+/// CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn guarded_level(mut level: f32, clear: impl Fn(f32) -> bool) -> f32 {
+    for _ in 0..MAX_LEVELS {
+        if level <= 0.0 || clear(probe_radius(level)) {
+            break;
+        }
+        level -= 1.0;
+    }
+    level.max(0.0)
 }
 
 /// How much a cone of `level` is trusted with a pyramid whose top level is `top`
@@ -1427,6 +1453,25 @@ mod tests {
         assert!(shader.contains("    @builtin(sample_mask) mask: u32,"));
     }
 
+    /// The leak guard: every level above 0 is tested, a fraction too, with corners as far as a
+    /// trilinear read reaches; the hit's depth is the surface's, not the ray's.
+    #[test]
+    fn the_leak_guard_tests_every_level_above_0() {
+        assert_eq!(probe_radius(0.9), 3.0, "a level of 0.9 reads mostly level 1: its texels");
+        assert_eq!(probe_radius(1.0), 3.0);
+        assert_eq!(probe_radius(2.5), 12.0);
+        assert_eq!(probe_radius(7.0), 192.0);
+        assert_eq!(guarded_level(0.9, |_| false), 0.0, "below 1 the guard still lowers it");
+        assert_eq!(guarded_level(0.9, |_| true), 0.9, "clear: kept");
+        assert_eq!(guarded_level(0.0, |_| false), 0.0, "0 is never tested");
+        assert_eq!(guarded_level(2.5, |r| r <= 6.0), 1.5, "lowered while a corner 12 px out is off the surface");
+        assert_eq!(guarded_level(7.0, |_| false), 0.0, "all the way down");
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("let r = PROBE_SCALE * exp2(ceil(level));"));
+        assert!(shader.contains("if level <= 0.0 {"));
+        assert!(shader.contains("return Hit(uh, hi, select(-ph.z, near / sh, is_world_depth(sh)),"), "the surface's depth at the hit");
+    }
+
     /// The shader holds the same numbers as this mirror.
     #[test]
     fn the_shaders_have_the_numbers() {
@@ -1448,6 +1493,7 @@ mod tests {
             format!("const CONE_FADE: f32 = {CONE_FADE:?};"),
             format!("const GUARD_STEPS: i32 = {MAX_LEVELS};"),
             format!("const SAME_SURFACE_COS: f32 = {SAME_SURFACE_COS:?};"),
+            format!("const PROBE_SCALE: f32 = {PROBE_SCALE:?};"),
         ] {
             assert!(shader.contains(&line), "{line}");
         }
