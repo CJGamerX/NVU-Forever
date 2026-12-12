@@ -422,15 +422,28 @@ pub(crate) fn above_trust(cos: f32) -> f32 {
     if cos <= 0.0 { 0.0 } else { smoothstep(0.0, ABOVE_FADE, cos) }
 }
 
+/// [design: tuned on paper, S3's fifth fix round] An axis of the geometric normal whose two
+/// neighbours both lie behind the pixel in depth (or both before it), the nearer by more than this
+/// share of the pixel's distance, is a ridge or a feature one pixel wide (a rail before a wall):
+/// neither neighbour is on its surface, so the buffer's normal is taken ([`depth_normal`]). A
+/// plane's two neighbours lie on opposite sides; a gently curved surface's on the same side by far
+/// less (a pipe of radius 5 at 300 units: about 0.01 units at its nearest pixel, the limit 3).
+pub(crate) const NORMAL_JUMP: f32 = 0.01;
+
 /// The geometric normal at a pixel (surface_reflections.wesl `depth_normal`): `o` the pixel's
 /// view-space point, the neighbours' points to the right, left, below and above on the screen
 /// (`None` off the rectangle, the sky or a first-person shape); on each axis the neighbour nearer
 /// `o` in depth, the normal facing the eye; `fallback` (the buffer's normal) where an axis has no
-/// neighbour or the differences are parallel. The CPU mirror, for the tests.
+/// neighbour, is a ridge (both neighbours on one side in depth, the nearer more than
+/// [`NORMAL_JUMP`] of `o`'s distance away) or the differences are parallel. Until S3's fifth fix
+/// round a pixel one pixel wide in front of a wall took the wall across the jump on that axis, and
+/// its normal came out nearly at right angles to the view ray. The CPU mirror, for the tests.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn depth_normal(o: Vec3, right: Option<Vec3>, left: Option<Vec3>, down: Option<Vec3>, up: Option<Vec3>, fallback: Vec3) -> Vec3 {
+    let limit = NORMAL_JUMP * -o.z;
     let side = |q: Option<Vec3>| q.map(|q| (q - o, (q - o).z.abs()));
     let pick = |ahead: Option<(Vec3, f32)>, behind: Option<(Vec3, f32)>| match (ahead, behind) {
+        (Some(a), Some(b)) if a.0.z * b.0.z > 0.0 && a.1.min(b.1) > limit => None,
         (Some(a), Some(b)) => Some(if a.1 <= b.1 { a.0 } else { -b.0 }),
         (Some(a), None) => Some(a.0),
         (None, Some(b)) => Some(-b.0),
@@ -1994,6 +2007,34 @@ mod tests {
         assert!(shader.contains("let dx = select(-left.xyz, right.xyz, right.w <= left.w);"));
     }
 
+    /// A pixel one pixel wide in front of a wall (a strut at 100 units, the wall at 300 on both
+    /// sides): on that axis neither neighbour is on its surface, so the buffer's normal; a steep
+    /// plane (its neighbours on opposite sides in depth, however far) and a gently curved surface
+    /// at its nearest pixel (both neighbours a hair behind) keep the geometric normal.
+    #[test]
+    fn a_ridge_takes_the_buffers_normal() {
+        let fallback = Vec3::new(0.0, 0.6, 0.8);
+        let o = Vec3::new(0.0, 0.0, -100.0);
+        let strut = |y: f32| Some(Vec3::new(0.0, y, -100.0));
+        let wall = |x: f32| Some(Vec3::new(x, 0.0, -300.0));
+        assert_eq!(depth_normal(o, wall(3.5), wall(-3.5), strut(-0.12), strut(0.12), fallback), fallback, "both sides across the jump");
+        assert!(depth_normal(o, wall(3.5), None, strut(-0.12), strut(0.12), fallback).dot(Vec3::X).abs() > 0.9, "one side alone cannot tell (as before)");
+        // A plane z = -200 + 5 x: each neighbour 5 units off in depth, on opposite sides.
+        let o = Vec3::new(0.0, 0.0, -200.0);
+        let steep = |x: f32, y: f32| Some(Vec3::new(x, y, -200.0 + 5.0 * x));
+        let want = Vec3::new(-5.0, 0.0, 1.0).normalize();
+        let n = depth_normal(o, steep(1.0, 0.0), steep(-1.0, 0.0), steep(0.0, -1.0), steep(0.0, 1.0), fallback);
+        assert!((n - want).length() < 1e-4, "a steep plane: {n}");
+        // A sphere of radius 50 around (0, 0, -250), at its nearest pixel.
+        let sphere = |x: f32, y: f32| Some(Vec3::new(x, y, -250.0 + (2500.0 - x * x - y * y).sqrt()));
+        let n = depth_normal(o, sphere(1.0, 0.0), sphere(-1.0, 0.0), sphere(0.0, -1.0), sphere(0.0, 1.0), fallback);
+        assert!((n - Vec3::Z).length() < 0.02, "a curved surface at its nearest pixel (one-sided differences): {n}");
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("return max(a.w, b.w) < NO_SIDE && a.z * b.z > 0.0 && min(a.w, b.w) > limit;"));
+        assert!(shader.contains("let limit = NORMAL_JUMP * (-o.z);"));
+        assert!(shader.contains("if ridge(right, left, limit) || ridge(down, up, limit) {"));
+    }
+
     /// The gap at a hit is measured against the last halving's interval: a ray that crossed the
     /// surface within it is trusted, one that was already 45 units behind an edge's near face at
     /// the tenth step is not (it was, against the coarse step's thickness).
@@ -2274,6 +2315,7 @@ mod tests {
             format!("const PLANE_UNITS: f32 = {PLANE_UNITS:?};"),
             format!("const PLANE_SHARE: f32 = {PLANE_SHARE:?};"),
             format!("const PLANE_SLOPE: f32 = {PLANE_SLOPE:?};"),
+            format!("const NORMAL_JUMP: f32 = {NORMAL_JUMP:?};"),
             format!("const FILTER_DEPTH: f32 = {FILTER_DEPTH:?};"),
         ] {
             assert!(shader.contains(&line), "{line}");

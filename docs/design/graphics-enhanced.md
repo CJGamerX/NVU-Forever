@@ -6230,7 +6230,11 @@ encodes and decodes). Every value 0 means "no data".
   next to such a contact the boundary between hit and miss was dotted. What kept a ray a normal
   map tips under its own surface from hitting itself is now the surface's geometric normal, from
   the prepass depth around the pixel (`depth_normal`: on each axis the neighbour nearer in depth,
-  so an edge's other surface is not taken; the buffer's normal where an axis has none): a ray
+  so an edge's other surface is not taken; the buffer's normal where an axis has none, or where
+  both its neighbours lie on one side in depth, the nearer more than 1 % of the distance away,
+  `NORMAL_JUMP`: a ridge or a feature one pixel wide, a rail before a wall, whose neighbours are
+  both the wall; until S3's fifth fix round such a pixel took the wall across the jump and its
+  normal came out nearly at right angles to the view ray [design]): a ray
   under that plane is not marched, its trust fades in over a cosine of 0.05 above it (about 3
   degrees, `ABOVE_FADE`; a floor seen from eye height loses it beyond roughly 30 m), and a sample
   whose surface lies within 0.5 units + 0.2 % of the origin's distance + 2 % of its own distance
