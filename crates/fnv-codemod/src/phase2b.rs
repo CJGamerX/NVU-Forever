@@ -178,6 +178,60 @@ impl EventKindV02 {
     }
 }
 
+/// Maximum rays accepted by a single `spatial-query.raycast-batch` call.
+pub const MAX_RAYCAST_BATCH: usize = 64;
+
+/// Semantic ray filter for `spatial-query.raycast-batch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RayFilter {
+    /// Maps directly to `occlusion::sound_filter()` (blocks static, doors, props, terrain, ground, glass).
+    Sound,
+    /// Line-of-sight filter (blocks static, doors, terrain, glass, and actors).
+    Sight,
+    /// Static architecture and terrain only (no actors or dynamic bodies).
+    StaticOnly,
+}
+
+impl RayFilter {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Sound => "sound",
+            Self::Sight => "sight",
+            Self::StaticOnly => "static-only",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "sound" => Some(Self::Sound),
+            "sight" => Some(Self::Sight),
+            "static-only" | "static_only" => Some(Self::StaticOnly),
+            _ => None,
+        }
+    }
+}
+
+/// One segment in a `spatial-query.raycast-batch` call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaySegment {
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+}
+
+pub fn validate_ray_batch(rays: &[RaySegment]) -> Result<(), String> {
+    if rays.len() > MAX_RAYCAST_BATCH {
+        return Err(format!(
+            "raycast-batch length {} exceeds max of {MAX_RAYCAST_BATCH} rays per call",
+            rays.len()
+        ));
+    }
+    for (idx, r) in rays.iter().enumerate() {
+        validate_vec3(r.from, &format!("rays[{idx}].from"))?;
+        validate_vec3(r.to, &format!("rays[{idx}].to"))?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EffectEndReason {
     Expired,
@@ -616,6 +670,20 @@ pub trait Phase2bHost: Send + Sync {
 
     fn raycast(&self, _from: [f32; 3], _to: [f32; 3]) -> Result<Option<RayHit>, String> {
         Ok(None)
+    }
+
+    /// Batched physics raycast (up to [`MAX_RAYCAST_BATCH`] = 64 rays per call) with
+    /// semantic filter (`sound` maps directly to `occlusion::sound_filter()`).
+    fn raycast_batch(
+        &self,
+        rays: &[RaySegment],
+        _filter: RayFilter,
+    ) -> Result<Vec<Option<RayHit>>, String> {
+        let mut out = Vec::with_capacity(rays.len());
+        for r in rays {
+            out.push(self.raycast(r.from, r.to)?);
+        }
+        Ok(out)
     }
 
     /// Apply a committed Phase 2B command or scope event in chronological order.

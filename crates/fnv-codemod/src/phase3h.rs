@@ -245,6 +245,80 @@ impl ReverbPreset {
     }
 }
 
+/// Maximum `set-listener-override` fade time in ms.
+pub const MAX_LISTENER_OVERRIDE_FADE_MS: u32 = 5_000;
+
+/// Owned 12-field DirectSound I3DL2 reverb preset parameters (`world-sim` & `audio-live`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReverbPresetParams {
+    pub room: i32,
+    pub room_hf: i32,
+    pub room_rolloff: f32,
+    pub decay_time: f32,
+    pub decay_hf_ratio: f32,
+    pub reflections: i32,
+    pub reflections_delay: f32,
+    pub reverb: i32,
+    pub reverb_delay: f32,
+    pub diffusion: f32,
+    pub density: f32,
+    pub hf_reference: f32,
+}
+
+impl Default for ReverbPresetParams {
+    fn default() -> Self {
+        Self {
+            room: -1000,
+            room_hf: -100,
+            room_rolloff: 0.0,
+            decay_time: 1.49,
+            decay_hf_ratio: 0.83,
+            reflections: -2602,
+            reflections_delay: 0.007,
+            reverb: 200,
+            reverb_delay: 0.011,
+            diffusion: 100.0,
+            density: 100.0,
+            hf_reference: 5000.0,
+        }
+    }
+}
+
+impl ReverbPresetParams {
+    /// Strictly clamp all 12 I3DL2 fields into DirectSound safe bounds (converting
+    /// NaN/±Inf to safe defaults before clamping).
+    pub fn clamped(self) -> Self {
+        let cf = |v: f32, def: f32, min: f32, max: f32| {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                def
+            }
+        };
+        Self {
+            room: self.room.clamp(-10_000, 0),
+            room_hf: self.room_hf.clamp(-10_000, 0),
+            room_rolloff: cf(self.room_rolloff, 0.0, 0.0, 10.0),
+            decay_time: cf(self.decay_time, 1.49, 0.1, 20.0),
+            decay_hf_ratio: cf(self.decay_hf_ratio, 0.83, 0.1, 2.0),
+            reflections: self.reflections.clamp(-10_000, 1_000),
+            reflections_delay: cf(self.reflections_delay, 0.007, 0.0, 0.3),
+            reverb: self.reverb.clamp(-10_000, 2_000),
+            reverb_delay: cf(self.reverb_delay, 0.011, 0.0, 0.1),
+            diffusion: cf(self.diffusion, 100.0, 0.0, 100.0),
+            density: cf(self.density, 100.0, 0.0, 100.0),
+            hf_reference: cf(self.hf_reference, 5000.0, 20.0, 20_000.0),
+        }
+    }
+}
+
+/// Named built-in preset or custom validated 12-field I3DL2 preset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ReverbPresetChoice {
+    Named(ReverbPreset),
+    Custom(ReverbPresetParams),
+}
+
 /// Specification for a spatial acoustic reverb & occlusion zone.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ReverbZoneSpec {
@@ -254,6 +328,8 @@ pub struct ReverbZoneSpec {
     pub half_extents: [f32; 3],
     pub shape: ReverbZoneShape,
     pub preset: ReverbPreset,
+    /// Optional custom 12-field I3DL2 preset (takes precedence over `preset` when `Some`).
+    pub custom_preset: Option<ReverbPresetParams>,
     pub wet_scale: f32,
     pub occlusion_boost: f32,
     pub priority: i32,
@@ -296,6 +372,10 @@ pub enum Phase3hCommand {
         layer: LayerName,
     },
     ClearAllReverbZones,
+    SetListenerOverride {
+        preset: Option<ReverbPresetParams>,
+        fade_ms: u32,
+    },
 }
 
 /// Action delivered to [`Phase3hHost`] in exact chronological order.
@@ -326,6 +406,14 @@ pub trait Phase3hHost: Send + Sync {
     fn get_active_reverb_zone(&self) -> Option<ActiveReverbInfo> {
         None
     }
+
+    /// Inspect the effective reverb preset at any world point `pos`.
+    fn preset_at(&self, _pos: [f32; 3]) -> Option<ReverbPresetParams> {
+        None
+    }
+
+    /// Clear any listener reverb override owned by `mod_id` (e.g., on audio fault/overrun).
+    fn clear_listener_override_for_mod(&self, _mod_id: &str) {}
 
     /// Drain pending A-Life simulation events produced by the engine.
     fn drain_events(&self) -> Vec<SimAgentEvent> {
@@ -495,9 +583,30 @@ pub fn validate_reverb_zone_spec(spec: &ReverbZoneSpec) -> Result<ReverbZoneSpec
         half_extents,
         shape: spec.shape,
         preset: spec.preset,
+        custom_preset: spec.custom_preset.map(ReverbPresetParams::clamped),
         wet_scale: spec.wet_scale,
         occlusion_boost: spec.occlusion_boost,
         priority: spec.priority,
         fade_distance: spec.fade_distance,
     })
+}
+
+/// Validate a custom 12-field [`ReverbPresetParams`] (rejects NaN/Inf, clamps to DirectSound bounds).
+pub fn validate_reverb_preset_params(p: &ReverbPresetParams) -> Result<ReverbPresetParams, String> {
+    let floats = [
+        ("room-rolloff", p.room_rolloff),
+        ("decay-time", p.decay_time),
+        ("decay-hf-ratio", p.decay_hf_ratio),
+        ("reflections-delay", p.reflections_delay),
+        ("reverb-delay", p.reverb_delay),
+        ("diffusion", p.diffusion),
+        ("density", p.density),
+        ("hf-reference", p.hf_reference),
+    ];
+    for (name, val) in floats {
+        if !val.is_finite() {
+            return Err(format!("reverb preset {name} must be finite, got {val}"));
+        }
+    }
+    Ok(p.clamped())
 }

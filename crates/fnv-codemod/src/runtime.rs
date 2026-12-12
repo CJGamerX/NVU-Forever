@@ -90,6 +90,9 @@ pub const VISUAL_HOSTCALL_FUEL: usize = 16 * 1024;
 const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
 const VISUAL_EPOCHS: u64 = 2;
+/// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
+/// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
+const AUDIO_EPOCHS: u64 = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GameTime {
@@ -258,6 +261,10 @@ struct Data {
     extensions: extensions::State,
     in_hook: bool,
     in_shutdown: bool,
+    in_audio_decide: bool,
+    audio_hook_registered: bool,
+    audio_hook_categories: std::collections::BTreeSet<String>,
+    audio_clamp_warned: bool,
     api: ApiVersion,
     scope: ownership::TierScope,
 }
@@ -826,6 +833,19 @@ impl Host {
         Ok(())
     }
 
+    /// Install the Code Mods 0.3.1 live audio control engine bridge (`audio-live`).
+    pub fn set_audio_live_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase3_1_audio::AudioLiveHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "audio-live host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_audio_live(adapter);
+        Ok(())
+    }
+
     /// Drain queued API 0.3.1 extension events (`travel-finished`, `asset-finished`)
     /// and deliver each to its owning subscribed API 0.3.1 mod.
     pub fn drain_phase3_1_events(&mut self, mut game: Option<&mut Game<'_>>) {
@@ -1311,13 +1331,21 @@ impl Host {
                 return Err(e).with_context(|| format!("codemod[{id}]: init failed"));
             }
         };
+        let mut acquire = Some(acquire);
+        if manifest.permissions.contains("audio.control") && self.ticker.is_none() {
+            if let Some(acq) = acquire.take() {
+                self.ticker = Some(acq(self.engine)?);
+            }
+        }
         if source.scripts().is_none()
             && manifest.permissions.contains("visual.bones")
             && info.exports.iter().any(|name| name == "on-visual-tick")
         {
             let start = || -> Result<Tier> {
                 if self.ticker.is_none() {
-                    self.ticker = Some(acquire(self.engine)?);
+                    if let Some(acq) = acquire.take() {
+                        self.ticker = Some(acq(self.engine)?);
+                    }
                 }
                 self.instantiate(
                     &pre,
@@ -1366,6 +1394,7 @@ impl Host {
             runtime: manifest.runtime,
             gameplay: Some(gameplay),
             visual,
+            audio_faulted: false,
             frame_fuel: existing.map_or(FRAME_FUEL, |i| self.mods[i].frame_fuel),
             frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].frame_time),
             last_frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].last_frame_time),
@@ -1448,6 +1477,10 @@ impl Host {
                 extensions,
                 in_hook: false,
                 in_shutdown: false,
+                in_audio_decide: false,
+                audio_hook_registered: false,
+                audio_hook_categories: std::collections::BTreeSet::new(),
+                audio_clamp_warned: false,
                 limits,
             },
         );
@@ -1522,6 +1555,18 @@ impl Host {
             .get_func(&mut store, "eval-repl")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_sounds_start = instance
+            .get_func(&mut store, "on-sounds-start")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_audio_tick = instance
+            .get_func(&mut store, "on-audio-tick")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_sounds_stop = instance
+            .get_func(&mut store, "on-sounds-stop")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         store.data_mut().init = true;
         store.data().scope.begin();
         let outcome = {
@@ -1575,6 +1620,9 @@ impl Host {
             game_loaded,
             tick,
             eval_repl,
+            on_sounds_start,
+            on_audio_tick,
+            on_sounds_stop,
         })
     }
 
@@ -1839,6 +1887,10 @@ impl Host {
                 extensions: extensions::State::default(),
                 in_hook: false,
                 in_shutdown: false,
+                in_audio_decide: false,
+                audio_hook_registered: false,
+                audio_hook_categories: std::collections::BTreeSet::new(),
+                audio_clamp_warned: false,
                 limits: Limits {
                     used: 0,
                     total,
@@ -2302,6 +2354,7 @@ impl Host {
 
     pub fn begin_frame(&mut self, time: GameTime) {
         self.drain_finished_phase2a_handles();
+        ownership::lock(&self.scope).reset_frame_sound_rate();
         if time.frame != self.time.frame {
             for module in &mut self.mods {
                 module.frame_fuel = FRAME_FUEL;
@@ -2876,11 +2929,158 @@ impl Host {
             }
         }
     }
+
+    /// Whether any active loaded API 0.3.1 mod has `audio.control` permission and is not faulted.
+    pub fn has_audio_control_mods(&self) -> bool {
+        self.mods.iter().any(|m| {
+            !m.audio_faulted
+                && m.api >= ApiVersion::V031
+                && m.gameplay
+                    .as_ref()
+                    .is_some_and(|t| t.store.data().permissions.contains("audio.control"))
+        })
+    }
+
+    /// Execute Code Mods 0.3.1 `AudioDecideSet` pass in deterministic load order:
+    /// 1. Batched `on-sounds-start(items)` once per frame per subscribed mod (chained).
+    /// 2. Batched `on-sounds-stop(ids)` once per frame.
+    /// 3. `on-audio-tick(dt)` once per frame.
+    ///
+    /// Runs on the gameplay store that registered the hook, bounded by the dedicated
+    /// per-mod cooperative epoch budget (`AUDIO_EPOCHS`).
+    pub fn run_audio_decide(
+        &mut self,
+        dt: f32,
+        mut started: Vec<crate::phase3_1_audio::SoundStartItem>,
+        stopped: Vec<u64>,
+    ) -> Vec<(u64, crate::phase3_1_audio::AudioDecision)> {
+        if !self.call_stack.is_empty() || !self.has_audio_control_mods() {
+            return Vec::new();
+        }
+        let Some(ticker) = &self.ticker else {
+            return Vec::new();
+        };
+        let mut modified_ids = std::collections::BTreeSet::new();
+        let mod_count = self.mods.len();
+        for index in 0..mod_count {
+            if self.mods[index].audio_faulted || self.mods[index].api < ApiVersion::V031 {
+                continue;
+            }
+            let mod_id = self.mods[index].id.clone();
+            let has_perm = self.mods[index]
+                .gameplay
+                .as_ref()
+                .is_some_and(|t| t.store.data().permissions.contains("audio.control"));
+            if !has_perm {
+                continue;
+            }
+
+            let run_on_tier = |tier: &mut Tier| -> Result<_> {
+                let prev_fuel = tier.store.get_fuel().unwrap_or(CALL_FUEL);
+                tier.set_time(self.time);
+                tier.store.set_fuel(u64::MAX)?;
+                tier.store.set_epoch_deadline(AUDIO_EPOCHS);
+                tier.store.data_mut().in_audio_decide = true;
+                tier.store.data().scope.begin();
+                let outcome = contain_host_panic(|| {
+                    let mut edits = Vec::new();
+                    if !started.is_empty() && tier.store.data().audio_hook_registered {
+                        if let Some(func) = tier.on_sounds_start {
+                            let cats = tier.store.data().audio_hook_categories.clone();
+                            let mut matching_indices = Vec::new();
+                            let mut batch = Vec::new();
+                            for (idx, item) in started.iter().enumerate() {
+                                if cats.is_empty() || cats.contains(&item.info.category) {
+                                    matching_indices.push(idx);
+                                    batch.push(v031::to_wit_sound_start_item(item));
+                                }
+                            }
+                            if !batch.is_empty() {
+                                let (decisions,) = Bridge::without_game(
+                                    func.call_async(&mut tier.store, (batch,)),
+                                )?;
+                                for (slot, raw_dec) in
+                                    matching_indices.into_iter().zip(decisions)
+                                {
+                                    let input = &started[slot].built_in;
+                                    let dec = v031::from_wit_audio_decision(raw_dec)
+                                        .validated_against(input);
+                                    if &dec != input {
+                                        edits.push((slot, dec));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !stopped.is_empty() {
+                        if let Some(func) = tier.on_sounds_stop {
+                            Bridge::without_game(
+                                func.call_async(&mut tier.store, (stopped.to_vec(),)),
+                            )?;
+                        }
+                    }
+                    if dt > 0.0 && dt.is_finite() {
+                        if let Some(func) = tier.on_audio_tick {
+                            Bridge::without_game(func.call_async(&mut tier.store, (dt,)))?;
+                        }
+                    }
+                    Ok(edits)
+                });
+                tier.store.data_mut().in_audio_decide = false;
+                tier.store.set_epoch_deadline(u64::MAX / 2);
+                let _ = tier.store.set_fuel(prev_fuel);
+                match outcome {
+                    Ok(edits) => {
+                        tier.store.data().scope.commit();
+                        Ok(edits)
+                    }
+                    Err(e) => {
+                        tier.store.data().scope.rollback();
+                        Err(e)
+                    }
+                }
+            };
+
+            let Some(tier) = self.mods[index].gameplay.as_mut() else { continue };
+            let result = {
+                let _epoch = ticker.enter();
+                contain_host_panic(|| run_on_tier(tier))
+            };
+            match result {
+                Ok(edits) => {
+                    for (slot, decision) in edits {
+                        started[slot].built_in = decision;
+                        modified_ids.insert(started[slot].info.id);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "codemod[{mod_id}]: audio-decide fault/overrun (2ms budget); disabling audio callbacks and releasing overrides: {err:?}"
+                    );
+                    self.mods[index].audio_faulted = true;
+                    self.mods[index]
+                        .telemetry
+                        .record_fault(format!("audio-decide: {err:#}"));
+                    ownership::lock(&self.scope).retire_audio_live_mod(&mod_id);
+                }
+            }
+        }
+
+        started
+            .into_iter()
+            .filter(|item| modified_ids.contains(&item.info.id))
+            .map(|item| (item.info.id, item.built_in))
+            .collect()
+    }
 }
 
 type InteropCallFunc =
     TypedFunc<(String, String, Vec<u8>), (std::result::Result<Vec<u8>, types::Error>,)>;
 type EvalReplFunc = TypedFunc<(String,), (std::result::Result<String, String>,)>;
+type OnSoundsStartFunc = TypedFunc<
+    (Vec<v031::audio_live::SoundStartItem>,),
+    (Vec<v031::audio_live::AudioDecision>,),
+>;
 
 struct Tier {
     store: Store<Data>,
@@ -2910,6 +3110,9 @@ struct Tier {
     game_loaded: Option<TypedFunc<(), ()>>,
     tick: Option<TypedFunc<(), ()>>,
     eval_repl: Option<EvalReplFunc>,
+    on_sounds_start: Option<OnSoundsStartFunc>,
+    on_audio_tick: Option<TypedFunc<(f32,), ()>>,
+    on_sounds_stop: Option<TypedFunc<(Vec<u64>,), ()>>,
 }
 
 impl Tier {
@@ -2945,6 +3148,7 @@ struct RunningMod {
     runtime: Runtime,
     gameplay: Option<Tier>,
     visual: Arc<VisualSlot>,
+    audio_faulted: bool,
     frame_fuel: u64,
     frame_time: Duration,
     last_frame_time: Duration,
@@ -3000,6 +3204,9 @@ mod phase3h_tests;
 
 #[cfg(test)]
 mod phase3_1_world_tests;
+
+#[cfg(test)]
+mod phase3_1_audio_tests;
 
 #[cfg(test)]
 mod tests;

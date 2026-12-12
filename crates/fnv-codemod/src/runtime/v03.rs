@@ -2088,14 +2088,14 @@ fn to_wit_sim_agent_state(s: SimAgentState) -> world_sim::SimAgentState {
     }
 }
 
-fn from_wit_reverb_zone_shape(s: world_sim::ReverbZoneShape) -> ReverbZoneShape {
+pub(super) fn from_wit_reverb_zone_shape(s: world_sim::ReverbZoneShape) -> ReverbZoneShape {
     match s {
         world_sim::ReverbZoneShape::Box => ReverbZoneShape::Box,
         world_sim::ReverbZoneShape::Sphere => ReverbZoneShape::Sphere,
     }
 }
 
-fn from_wit_reverb_preset(p: world_sim::ReverbPreset) -> ReverbPreset {
+pub(super) fn from_wit_reverb_preset(p: world_sim::ReverbPreset) -> ReverbPreset {
     match p {
         world_sim::ReverbPreset::None => ReverbPreset::None,
         world_sim::ReverbPreset::Cave => ReverbPreset::Cave,
@@ -2182,6 +2182,47 @@ fn sim_agent_token(handle: world_sim::OwnedHandle) -> Result<HandleToken, types:
         return Err(invalid_arg("expected sim-agent handle"));
     }
     HandleToken::new(handle.token).ok_or_else(|| invalid_arg("invalid zero handle token"))
+}
+
+impl Data {
+    pub(super) fn commit_reverb_zone_spec(
+        &mut self,
+        layer: String,
+        domain: ReverbZoneSpec,
+    ) -> Result<(), types::Error> {
+        let layer_name = LayerName::new(&layer).map_err(|e| invalid_arg(e.to_string()))?;
+        let validated = phase3h::validate_reverb_zone_spec(&domain).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state
+            .can_insert_reverb_layer(&owner, layer_name.as_str())
+            .map_err(failed)?;
+        let target = format!("{REVERB_LAYER_TARGET_PREFIX}.{}", layer_name.as_str());
+        state
+            .upsert_layers(
+                &owner,
+                0,
+                vec![crate::modifiers::LayerRow {
+                    target,
+                    name: layer_name.clone(),
+                    layer: crate::modifiers::Layer {
+                        priority: validated.priority,
+                        weight: 1.0,
+                        mode: crate::modifiers::BlendMode::Override,
+                        value: f64::from(validated.wet_scale),
+                    },
+                }],
+            )
+            .map_err(scope_error)?;
+        state.record_phase3h_command(
+            &owner,
+            Phase3hCommand::SetReverbZone {
+                layer: layer_name,
+                spec: validated,
+            },
+        );
+        Ok(())
+    }
 }
 
 impl world_sim::Host for Data {
@@ -2359,7 +2400,6 @@ impl world_sim::Host for Data {
         spec: world_sim::ReverbZoneSpec,
     ) -> Result<(), types::Error> {
         self.v03_stage("world-sim", "world.sim", true)?;
-        let layer_name = LayerName::new(&layer).map_err(|e| invalid_arg(e.to_string()))?;
         let domain = ReverbZoneSpec {
             world_id: spec.world_id,
             cell_id: spec.cell_id,
@@ -2367,42 +2407,13 @@ impl world_sim::Host for Data {
             half_extents: from_wit_vec3(spec.half_extents),
             shape: from_wit_reverb_zone_shape(spec.shape),
             preset: from_wit_reverb_preset(spec.preset),
+            custom_preset: None,
             wet_scale: spec.wet_scale,
             occlusion_boost: spec.occlusion_boost,
             priority: spec.priority,
             fade_distance: spec.fade_distance,
         };
-        let validated = phase3h::validate_reverb_zone_spec(&domain).map_err(invalid_arg)?;
-        let owner = self.scope.owner.clone();
-        let mut state = self.scope.state();
-        state
-            .can_insert_reverb_layer(&owner, layer_name.as_str())
-            .map_err(failed)?;
-        let target = format!("{REVERB_LAYER_TARGET_PREFIX}.{}", layer_name.as_str());
-        state
-            .upsert_layers(
-                &owner,
-                0,
-                vec![crate::modifiers::LayerRow {
-                    target,
-                    name: layer_name.clone(),
-                    layer: crate::modifiers::Layer {
-                        priority: validated.priority,
-                        weight: 1.0,
-                        mode: crate::modifiers::BlendMode::Override,
-                        value: f64::from(validated.wet_scale),
-                    },
-                }],
-            )
-            .map_err(scope_error)?;
-        state.record_phase3h_command(
-            &owner,
-            Phase3hCommand::SetReverbZone {
-                layer: layer_name,
-                spec: validated,
-            },
-        );
-        Ok(())
+        self.commit_reverb_zone_spec(layer, domain)
     }
 
     fn clear_reverb_zone(&mut self, layer: String) -> Result<(), types::Error> {

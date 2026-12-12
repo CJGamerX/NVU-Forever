@@ -185,6 +185,7 @@ pub struct Launch {
     phase3f: Option<crate::codemod_p3f::Phase3fBridge>,
     phase3g: Option<crate::codemod_p3g::Phase3gBridge>,
     phase3h: Option<crate::codemod_p3h::Phase3hBridge>,
+    audio_live: Option<crate::codemod_audio_live::AudioLiveBridge>,
 }
 
 impl Launch {
@@ -293,6 +294,7 @@ impl Launch {
             phase3f: None,
             phase3g: None,
             phase3h: None,
+            audio_live: None,
         };
         launch.resolve();
         Some(launch)
@@ -407,6 +409,14 @@ impl Launch {
 
     pub fn phase3h_bridge(&self) -> Option<&crate::codemod_p3h::Phase3hBridge> {
         self.phase3h.as_ref()
+    }
+
+    pub fn set_audio_live_bridge(&mut self, bridge: crate::codemod_audio_live::AudioLiveBridge) {
+        self.audio_live = Some(bridge);
+    }
+
+    pub fn audio_live_bridge(&self) -> Option<&crate::codemod_audio_live::AudioLiveBridge> {
+        self.audio_live.as_ref()
     }
 
     pub(crate) fn phase2d_bridge(&self) -> Option<&crate::codemod_p2d::Phase2dBridge> {
@@ -672,7 +682,7 @@ struct ModStatus {
 }
 
 pub(crate) struct Session {
-    host: Option<Arc<Mutex<Host>>>,
+    pub(crate) host: Option<Arc<Mutex<Host>>>,
     parked: Records,
     status: BTreeMap<String, ModStatus>,
     dev: Option<(String, PinnedPackage)>,
@@ -810,6 +820,10 @@ impl Session {
                         }
                         if let Some(bridge) = &launch.phase3h {
                             host.set_phase3h_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.audio_live {
+                            host.set_audio_live_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
                         host.begin_frame(game_time(game, &game.world));

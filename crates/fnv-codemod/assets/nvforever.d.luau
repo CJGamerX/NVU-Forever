@@ -327,7 +327,23 @@ export type MeshInstanceSpec = {
     visible: boolean?,
 }
 
-export type SoundSource = string | FormId | { asset: string } | { form: FormId }
+export type SoundSource = string | FormId | { asset: string } | { form: FormId } | { vfs_path: string }
+
+export type InitialAudioDecision = {
+    send: number?,
+    no_reverb: boolean?,
+    level_db: number?,
+    muffle: number?,
+    lowpass_hz: number?,
+}
+
+export type PlaySoundOptions = {
+    category: string?,
+    initial_decision: InitialAudioDecision?,
+}
+
+export type RayFilter = "sound" | "sight" | "static-only"
+export type RaySegment = { from: Vec3, to: Vec3 }
 
 export type MusicLayerSpec = {
     name: string,
@@ -370,13 +386,15 @@ declare vfx: {
 }
 
 declare audio: {
-    play_sound_2d: (source: SoundSource, volume: number?, pitch: number?) -> (OwnedHandle?, HostError?),
-    play_sound_3d: (source: SoundSource, pos: Vec3, volume: number, pitch: number, min_dist: number, max_dist: number) -> (OwnedHandle?, HostError?),
-    attach_sound_to_ref: (source: SoundSource, target: FormId, volume: number, pitch: number, min_dist: number, max_dist: number, loop_audio: boolean) -> (OwnedHandle?, HostError?),
+    play_sound_2d: (source: SoundSource, volume: number?, pitch: number?, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
+    play_sound_3d: (source: SoundSource, pos: Vec3, volume: number, pitch: number, min_dist: number, max_dist: number, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
+    attach_sound_to_ref: (source: SoundSource, target: FormId, volume: number, pitch: number, min_dist: number, max_dist: number, loop_audio: boolean, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
     update_sound: (handle: OwnedHandle, volume: number, pitch: number, pos: Vec3?) -> (boolean?, HostError?),
     set_music_layer: (spec: MusicLayerSpec) -> (boolean?, HostError?),
     clear_music_layer: (name: string) -> (boolean?, HostError?),
     stop_sound: (handle: OwnedHandle) -> (boolean?, HostError?),
+    is_playing: (handle: OwnedHandle) -> boolean,
+    stop_sound_fade: (handle: OwnedHandle, fade_ms: number) -> (boolean?, HostError?),
 }
 
 export type SwingMode = "spring" | "pendulum"
@@ -494,6 +512,7 @@ declare spatial: {
     sample_terrain_height: (x: number, y: number) -> number?,
     get_biome: (pos: Vec3) -> string?,
     raycast: (from: Vec3, to: Vec3) -> (SweepHit?, HostError?),
+    raycast_batch: (rays: { RaySegment }, filter: RayFilter?) -> ({ SweepHit? }?, HostError?),
 }
 
 declare events_v02: {
@@ -1144,13 +1163,28 @@ type SimAgentSnapshot = {
     payload: string,
 }
 
+type ReverbPresetParams = {
+    room: number?,
+    room_hf: number?,
+    room_rolloff: number?,
+    decay_time: number?,
+    decay_hf_ratio: number?,
+    reflections: number?,
+    reflections_delay: number?,
+    reverb: number?,
+    reverb_delay: number?,
+    diffusion: number?,
+    density: number?,
+    hf_reference: number?,
+}
+
 type ReverbZoneSpec = {
     world_id: number?,
     cell_id: number?,
     center: Vec3,
     half_extents: Vec3,
     shape: ReverbZoneShape?,
-    preset: ReverbPreset,
+    preset: ReverbPreset | ReverbPresetParams,
     wet_scale: number?,
     occlusion_boost: number?,
     priority: number?,
@@ -1176,4 +1210,65 @@ declare world_sim: {
     clear_reverb_zone: (layer: string) -> (boolean?, HostError?),
     clear_all_reverb_zones: () -> (boolean?, HostError?),
     get_active_reverb_zone: () -> ActiveReverbInfo?,
+    set_listener_override: (preset: ReverbPresetParams?, fade_ms: number?) -> (boolean?, HostError?),
+    preset_at: (pos: Vec3) -> ReverbPresetParams?,
+}
+
+-- API 0.3.1 (audio.control): Live Sound Control, Declarative Rules & Batched Hooks
+export type SoundInfo = {
+    id: number,
+    form: FormId?,
+    path: string,
+    category: string,
+    source: FormId?,
+    position: Vec3?,
+    looping: boolean,
+    reverb_control: number,
+    min_distance: number,
+    max_distance: number,
+    distance_gain: number,
+}
+
+export type ListenerInfo = {
+    position: Vec3,
+    forward: Vec3,
+    up: Vec3,
+    cell: FormId?,
+    interior: boolean,
+}
+
+export type AudioDecision = {
+    send: number?,
+    preset: ReverbPresetParams?,
+    no_reverb: boolean?,
+    level_db: number?,
+    lift: number?,
+    muffle: number?,
+    lowpass_hz: number?,
+}
+
+export type SoundStartItem = {
+    info: SoundInfo,
+    built_in: AudioDecision,
+}
+
+export type CategoryAudioRule = {
+    send_scale: number?,
+    muffle_scale: number?,
+    level_db: number?,
+    lowpass_hz: number?,
+    no_reverb: boolean?,
+}
+
+declare audio_live: {
+    set_category_rule: (category: string, rule: CategoryAudioRule) -> (boolean?, HostError?),
+    clear_category_rule: (category: string) -> (boolean?, HostError?),
+    register_sound_hook: (categories: { string }) -> (boolean?, HostError?),
+    active_sounds: () -> { SoundInfo },
+    listener: () -> ListenerInfo,
+    set_muffle: (id: number, k: number, ease_ms: number?) -> (boolean?, HostError?),
+    set_send: (id: number, send: number, ease_ms: number?) -> (boolean?, HostError?),
+    set_gain: (id: number, db: number, ease_ms: number?) -> (boolean?, HostError?),
+    set_lowpass: (id: number, hz: number, ease_ms: number?) -> (boolean?, HostError?),
+    clear: (id: number) -> (boolean?, HostError?),
 }

@@ -28,8 +28,8 @@ use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 pub use fnv_codemod::phase2b::BodyVisibility;
 use fnv_codemod::phase2b::{
     AxisKind, CameraLayerPatch, EventKindV02, EventV02, FalloffMode, GroundInfo as HostGroundInfo,
-    LedgeHit as HostLedgeHit, Phase2bAction, Phase2bCommand, Phase2bHost, RayHit as HostRayHit,
-    SweepHit as HostSweepHit, SwingMode,
+    LedgeHit as HostLedgeHit, Phase2bAction, Phase2bCommand, Phase2bHost, RayFilter,
+    RayHit as HostRayHit, RaySegment, SweepHit as HostSweepHit, SwingMode, MAX_RAYCAST_BATCH,
 };
 use fnv_codemod::ScopeEvent;
 use fnv_phys::{BlendOp, ModLayer, ModLayerKey, ScalarLayers};
@@ -2307,6 +2307,13 @@ pub trait LivePhase2bQueries {
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32>;
     fn get_biome(&self, pos: [f32; 3]) -> Option<String>;
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit>;
+    fn raycast_batch(&self, rays: &[RaySegment], filter: RayFilter) -> Vec<Option<HostRayHit>> {
+        let _ = filter;
+        rays.iter()
+            .take(MAX_RAYCAST_BATCH)
+            .map(|r| self.raycast(r.from, r.to))
+            .collect()
+    }
     fn estimate_radial_count(&self, origin: [f32; 3], radius: f32, affect_actors: bool) -> u32;
 }
 
@@ -2366,6 +2373,143 @@ impl<'a> ScriptTickPhase2bQueries<'a> {
             worldspace,
             regions,
         }
+    }
+}
+
+/// Map Code Mods `0.3.1` [`RayFilter`] onto an `fnv_phys::world::Filter`.
+///
+/// `RayFilter::Sound` reuses [`crate::occlusion::sound_filter`] directly so acoustic
+/// raycasts share the exact same walls/doors/glass/terrain mask as built-in occlusion.
+pub fn phys_filter_for_ray_filter(filter: RayFilter) -> fnv_phys::world::Filter {
+    match filter {
+        RayFilter::Sound => crate::occlusion::sound_filter(),
+        RayFilter::Sight => fnv_phys::world::Filter {
+            exclude_layers: fnv_phys::layers::character_ignores()
+                .union(fnv_phys::layers::actor_volumes()),
+            ..Default::default()
+        },
+        RayFilter::StaticOnly => fnv_phys::world::Filter {
+            no_actors: true,
+            no_dynamic: true,
+            exclude_layers: fnv_phys::layers::melee_ignores(),
+            ..Default::default()
+        },
+    }
+}
+
+fn cast_ray_batch_on_phys(
+    phys: &mut PhysState,
+    rays: &[RaySegment],
+    filter: RayFilter,
+) -> Vec<Option<HostRayHit>> {
+    let phys_filter = phys_filter_for_ray_filter(filter);
+    let mut out = Vec::with_capacity(rays.len().min(MAX_RAYCAST_BATCH));
+    for r in rays.iter().take(MAX_RAYCAST_BATCH) {
+        let d = [r.to[0] - r.from[0], r.to[1] - r.from[1], r.to[2] - r.from[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !len.is_finite() || len <= 1e-4 {
+            out.push(None);
+            continue;
+        }
+        let dir = [d[0] / len, d[1] / len, d[2] / len];
+        let hit = phys.ray(r.from, dir, len, phys_filter.clone()).map(|h| HostRayHit {
+            point: h.point,
+            normal: h.normal,
+            distance: h.distance,
+            hit_ref: phys_owner_ref(h.owner),
+            material: h.material.map(|m| format!("{m}")),
+        });
+        out.push(hit);
+    }
+    out
+}
+
+/// Minimal live query lender used during `AudioDecideSet` so `spatial-query.raycast-batch`
+/// works cleanly during `on-audio-tick` and `on-sounds-start`.
+pub struct AudioDecidePhase2bQueries<'a> {
+    phys: &'a std::cell::RefCell<&'a mut PhysState>,
+}
+
+impl<'a> AudioDecidePhase2bQueries<'a> {
+    pub fn new(phys: &'a std::cell::RefCell<&'a mut PhysState>) -> Self {
+        Self { phys }
+    }
+}
+
+impl LivePhase2bQueries for AudioDecidePhase2bQueries<'_> {
+    fn get_velocity(&self, r: u32) -> Option<[f32; 3]> {
+        self.phys.borrow().codemod_get_velocity(r)
+    }
+
+    fn sweep_capsule(
+        &self,
+        _from: [f32; 3],
+        _to: [f32; 3],
+        _radius: f32,
+        _height: f32,
+    ) -> Option<HostSweepHit> {
+        None
+    }
+
+    fn find_ledge(
+        &self,
+        _origin: [f32; 3],
+        _forward: [f32; 3],
+        _max_height: f32,
+        _max_reach: f32,
+    ) -> Option<HostLedgeHit> {
+        None
+    }
+
+    fn ground_info(&self, r: u32) -> Option<HostGroundInfo> {
+        let phys = self.phys.borrow();
+        let g = phys.codemod_ground_info(r)?;
+        Some(HostGroundInfo {
+            grounded: g.grounded,
+            slope_angle_deg: g.slope_angle_deg,
+            ground_distance: g.ground_distance.unwrap_or(0.0),
+            surface_material: g.surface_material.map(|m| format!("{m}")),
+            wall_contact_normal: g.wall_contact_normal,
+        })
+    }
+
+    fn actors_in_radius(&self, _pos: [f32; 3], _radius: f32, _max_count: u32) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn refs_in_radius(
+        &self,
+        _pos: [f32; 3],
+        _radius: f32,
+        _form_types: &[[u8; 4]],
+        _max_count: u32,
+    ) -> Vec<u32> {
+        Vec::new()
+    }
+
+    fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32> {
+        sample_terrain_height(&self.phys.borrow(), x, y)
+    }
+
+    fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
+        None
+    }
+
+    fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {
+        let mut phys = self.phys.borrow_mut();
+        cast_ray_batch_on_phys(&mut phys, &[RaySegment { from, to }], RayFilter::Sight)
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    fn raycast_batch(&self, rays: &[RaySegment], filter: RayFilter) -> Vec<Option<HostRayHit>> {
+        let mut phys = self.phys.borrow_mut();
+        cast_ray_batch_on_phys(&mut phys, rays, filter)
+    }
+
+    fn estimate_radial_count(&self, _origin: [f32; 3], _radius: f32, _affect_actors: bool) -> u32 {
+        0
     }
 }
 
@@ -2481,26 +2625,16 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
     }
 
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit> {
-        let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
-        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        if !len.is_finite() || len <= 1e-4 {
-            return None;
-        }
-        let dir = [d[0] / len, d[1] / len, d[2] / len];
-        let filter = fnv_phys::world::Filter {
-            exclude_layers: fnv_phys::layers::character_ignores()
-                .union(fnv_phys::layers::actor_volumes()),
-            ..Default::default()
-        };
         let mut phys = self.phys.borrow_mut();
-        let hit = phys.ray(from, dir, len, filter)?;
-        Some(HostRayHit {
-            point: hit.point,
-            normal: hit.normal,
-            distance: hit.distance,
-            hit_ref: phys_owner_ref(hit.owner),
-            material: hit.material.map(|m| format!("{m}")),
-        })
+        cast_ray_batch_on_phys(&mut phys, &[RaySegment { from, to }], RayFilter::Sight)
+            .into_iter()
+            .next()
+            .flatten()
+    }
+
+    fn raycast_batch(&self, rays: &[RaySegment], filter: RayFilter) -> Vec<Option<HostRayHit>> {
+        let mut phys = self.phys.borrow_mut();
+        cast_ray_batch_on_phys(&mut phys, rays, filter)
     }
 
     fn estimate_radial_count(&self, origin: [f32; 3], radius: f32, affect_actors: bool) -> u32 {
@@ -2777,6 +2911,35 @@ impl Phase2bHost for Phase2bBridge {
             p3g.record_raycast_now(from, dir, len, hit.as_ref().map(|h| h.point));
         }
         Ok(hit)
+    }
+
+    fn raycast_batch(
+        &self,
+        rays: &[RaySegment],
+        filter: RayFilter,
+    ) -> Result<Vec<Option<HostRayHit>>, String> {
+        let hits = with_lent_queries(|q| q.raycast_batch(rays, filter))
+            .unwrap_or_else(|| vec![None; rays.len().min(MAX_RAYCAST_BATCH)]);
+        if let Some(p3g) = self
+            .phase3g
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            for (r, hit) in rays.iter().zip(hits.iter()) {
+                let dx = r.to[0] - r.from[0];
+                let dy = r.to[1] - r.from[1];
+                let dz = r.to[2] - r.from[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                let dir = if len > 1e-6 {
+                    [dx / len, dy / len, dz / len]
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                p3g.record_raycast_now(r.from, dir, len, hit.as_ref().map(|h| h.point));
+            }
+        }
+        Ok(hits)
     }
 
     fn find_navmesh_path(

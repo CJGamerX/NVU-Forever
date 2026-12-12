@@ -14,6 +14,7 @@ pub mod phase2b1;
 pub mod phase2c;
 pub mod phase2c1;
 pub mod phase2d;
+pub mod phase3_1_audio;
 pub mod phase3_1_world;
 pub mod phase3a;
 pub mod phase3b;

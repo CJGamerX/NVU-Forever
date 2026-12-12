@@ -70,14 +70,21 @@ pub mod bindings {
 }
 
 pub use bindings::nvforever::api0_3_1::{
-    assets, events_v031, input_camera_ext, world_builder_ext,
+    assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
+    world_builder_ext, world_sim_ext,
 };
 pub use assets::{
     AssetBudgetSnapshot, AssetKind, AssetRequest, AssetState, AssetTicket, FailureReason,
 };
+pub use audio_3d_ext::{InitialAudioDecision, PlaySoundOptions, SoundSourceEx};
+pub use audio_live::{
+    AudioDecision, CategoryAudioRule, ListenerInfo, SoundId, SoundInfo, SoundStartItem,
+};
 pub use events_v031::{ExtensionEvent, ExtensionEventKind};
 pub use input_camera_ext::BodyVisibility;
+pub use spatial_query_ext::{Ray, RayFilter};
 pub use world_builder_ext::{Arrival, EnvironmentKind, EnvironmentSpec, TravelState, TravelTicket};
+pub use world_sim_ext::{CustomReverbZoneSpec, ReverbPresetChoice, ReverbPresetParams};
 
 use crate::v02::{DamageDecision, DialogueChoiceEvent, DialogueResponse, EventV02, PreDamageEvent};
 use crate::v03::EventV03;
@@ -128,6 +135,14 @@ pub trait CodeModV031 {
     }
 
     fn on_visual_tick(_dt: f32) {}
+
+    fn on_sounds_start(items: Vec<SoundStartItem>) -> Vec<AudioDecision> {
+        items.into_iter().map(|item| item.built_in).collect()
+    }
+
+    fn on_audio_tick(_dt: f32) {}
+
+    fn on_sounds_stop(_ids: Vec<SoundId>) {}
 
     fn on_config_changed(_key: &str) {}
 
@@ -204,6 +219,17 @@ macro_rules! export_codemod_v031 {
             }
             fn on_visual_tick(dt: f32) {
                 <$guest as $crate::v031::CodeModV031>::on_visual_tick(dt);
+            }
+            fn on_sounds_start(
+                items: Vec<$crate::v031::SoundStartItem>,
+            ) -> Vec<$crate::v031::AudioDecision> {
+                <$guest as $crate::v031::CodeModV031>::on_sounds_start(items)
+            }
+            fn on_audio_tick(dt: f32) {
+                <$guest as $crate::v031::CodeModV031>::on_audio_tick(dt);
+            }
+            fn on_sounds_stop(ids: Vec<$crate::v031::SoundId>) {
+                <$guest as $crate::v031::CodeModV031>::on_sounds_stop(ids);
             }
             fn on_config_changed(key: String) {
                 <$guest as $crate::v031::CodeModV031>::on_config_changed(&key);

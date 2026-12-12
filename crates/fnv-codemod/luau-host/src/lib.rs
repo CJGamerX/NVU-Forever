@@ -82,6 +82,10 @@ mod bindings {
             "nvforever:api/assets@0.3.1": nvforever_codemod::v031::assets,
             "nvforever:api/world-builder-ext@0.3.1": nvforever_codemod::v031::world_builder_ext,
             "nvforever:api/events-v031@0.3.1": nvforever_codemod::v031::events_v031,
+            "nvforever:api/audio-3d-ext@0.3.1": nvforever_codemod::v031::audio_3d_ext,
+            "nvforever:api/spatial-query-ext@0.3.1": nvforever_codemod::v031::spatial_query_ext,
+            "nvforever:api/world-sim-ext@0.3.1": nvforever_codemod::v031::world_sim_ext,
+            "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
         },
     });
 }
@@ -373,6 +377,52 @@ impl Guest for GuestHost {
     }
 
     fn on_visual_tick(_: f32) {}
+
+    fn on_sounds_start(
+        items: Vec<nvforever_codemod::v031::SoundStartItem>,
+    ) -> Vec<nvforever_codemod::v031::AudioDecision> {
+        if !is_v031() || items.is_empty() {
+            return items.into_iter().map(|i| i.built_in).collect();
+        }
+        let defaults: Vec<_> = items.iter().map(|i| i.built_in).collect();
+        match with_host(|host| api_v031::invoke_on_sounds_start(&host.lua, &items)) {
+            Ok(decisions) => decisions,
+            Err(error) => {
+                log_error(Err(error));
+                defaults
+            }
+        }
+    }
+
+    fn on_audio_tick(dt: f32) {
+        if is_v031() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_audio_tick",
+                    |_| Ok(MultiValue::from_iter([LuaValue::Number(f64::from(dt))])),
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
+
+    fn on_sounds_stop(ids: Vec<nvforever_codemod::v031::SoundId>) {
+        if is_v031() && !ids.is_empty() {
+            log_error(with_host(|host| {
+                host.callback(
+                    "on_sounds_stop",
+                    |lua| {
+                        let t = lua.create_table()?;
+                        for (i, id) in ids.iter().enumerate() {
+                            t.set(i + 1, *id as f64)?;
+                        }
+                        Ok(MultiValue::from_iter([LuaValue::Table(t)]))
+                    },
+                    |_, _| Ok(()),
+                )
+            }));
+        }
+    }
 
     fn on_shutdown() {
         if is_v02_or_newer() {

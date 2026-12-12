@@ -207,20 +207,28 @@ fn nearer_eye(eye: [f32; 3], second: Option<&SecondListener>, at: [f32; 3]) -> [
 /// Sets each placed sound's muffle from the rays (see the module notes); runs after every
 /// sound of the frame has been started and panned, before they are handed to the output.
 #[allow(clippy::too_many_arguments)]
-fn occlude(
+pub(crate) fn occlude(
     settings: Option<Res<SfxSettings>>,
     mut occ: ResMut<Occlusion>,
     phys: Option<ResMut<PhysState>>,
     player: Option<Res<Player>>,
     second: Option<Res<SecondListener>>,
     time: Res<Time<Real>>,
-    sounds: Query<&SoundAt>,
+    sounds: Query<(Entity, &SoundAt)>,
+    mut pipeline: Option<ResMut<crate::audio_decide::AudioPipeline>>,
 ) {
     let tracked = std::mem::take(&mut occ.tracked);
     let on = settings.is_some_and(|s| s.occlusion);
     occ.was_on |= on;
     let (true, Some(mut phys), Some(player)) = (on, phys, player) else {
-        for p in sounds.iter().map(|s| &s.pan).chain(tracked.iter().map(|(p, _)| p)) {
+        for (entity, s) in &sounds {
+            if let Some(ref mut pipe) = pipeline {
+                pipe.update_occlusion_muffle(entity, &s.pan, 0.0);
+            } else {
+                s.pan.set_muffle(0.0);
+            }
+        }
+        for (p, _) in &tracked {
             p.set_muffle(0.0);
         }
         return;
@@ -232,8 +240,16 @@ fn occlude(
     let eye = player.eye();
     let second = second.as_deref();
     let q = phys.world.queries_no_hitvol();
-    for (pan, at) in sounds.iter().map(|s| (&s.pan, s.at)).chain(tracked.iter().map(|(p, at)| (p, *at))) {
-        let share = occ.share(&q, &filter, nearer_eye(eye, second, at), at, now);
+    for (entity, s) in &sounds {
+        let share = occ.share(&q, &filter, nearer_eye(eye, second, s.at), s.at, now);
+        if let Some(ref mut pipe) = pipeline {
+            pipe.update_occlusion_muffle(entity, &s.pan, share);
+        } else {
+            s.pan.set_muffle(share);
+        }
+    }
+    for (pan, at) in &tracked {
+        let share = occ.share(&q, &filter, nearer_eye(eye, second, *at), *at, now);
         pan.set_muffle(share);
     }
     occ.checks.retain(|_, c| now - c.used < FORGET);

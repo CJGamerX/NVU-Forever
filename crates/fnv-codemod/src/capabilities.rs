@@ -93,6 +93,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "quests",
             "globals",
             "spatial-query",
+            "spatial-query-ext",
         ],
     ),
     v01(
@@ -111,7 +112,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
     v02("vfx.draw", "Draw lights and effects", &["vfx-render"]),
-    v02("audio.play", "Play sounds and music", &["audio-3d"]),
+    v02("audio.play", "Play sounds and music", &["audio-3d", "audio-3d-ext"]),
     v02(
         "physics.write",
         "Change movement and physics",
@@ -180,7 +181,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "world.sim",
         "Run off-screen A-Life simulation agents and spatial audio reverb/occlusion zones",
-        &["world-sim"],
+        &["world-sim", "world-sim-ext"],
     ),
     CapabilityDescriptor {
         token: "render.shader",
@@ -192,6 +193,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "assets.preload",
         "Preload code-mod assets in the background and inspect per-mod asset budgets",
         &["assets"],
+    ),
+    v031(
+        "audio.control",
+        "Control live audio acoustics, declarative category rules, and batched sound hooks",
+        &["audio-live"],
     ),
 ];
 
@@ -288,6 +294,10 @@ const V031_GATED: &[&str] = &[
     "assets",
     "world-builder-ext",
     "events-v031",
+    "audio-3d-ext",
+    "spatial-query-ext",
+    "world-sim-ext",
+    "audio-live",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -417,6 +427,10 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "world-builder-ext" => Some("world.build"),
         "assets" => Some("assets.preload"),
         "events-v031" => Some("events"),
+        "audio-3d-ext" => Some("audio.play"),
+        "spatial-query-ext" => Some("game.read"),
+        "world-sim-ext" => Some("world.sim"),
+        "audio-live" => Some("audio.control"),
         _ => None,
     }
 }
@@ -467,7 +481,7 @@ mod tests {
         for token in v03 {
             validate_permission(ApiVersion::V031, token).unwrap();
         }
-        assert_eq!(tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(), ["render.shader", "assets.preload"]);
+        assert_eq!(tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(), ["render.shader", "assets.preload", "audio.control"]);
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -518,6 +532,9 @@ mod tests {
         let ap_err = validate_permission(ApiVersion::V03, "assets.preload").unwrap_err();
         assert!(ap_err.to_string().contains("requires api = \"0.3.1\""));
         validate_permission(ApiVersion::V031, "assets.preload").unwrap();
+        let ac_err = validate_permission(ApiVersion::V03, "audio.control").unwrap_err();
+        assert!(ac_err.to_string().contains("requires api = \"0.3.1\""));
+        validate_permission(ApiVersion::V031, "audio.control").unwrap();
         assert!(validate_permission(ApiVersion::V03, "net.http")
             .unwrap_err()
             .to_string()

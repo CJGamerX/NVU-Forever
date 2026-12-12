@@ -7,11 +7,21 @@
 use super::ownership::ScopeError;
 use super::{gameplay, types, v02, v03, Data, ErrorCode};
 use crate::owned_handles::{HandleError, HandleKind, HandleToken};
+use crate::phase2a::{self, Phase2aCommand};
 use crate::phase2b::{self, BodyVisibility, Phase2bCommand};
+use crate::phase3_1_audio::{
+    self, AudioDecision, AudioLiveCommand, CategoryAudioRule, ListenerInfo, SoundInfo,
+    SoundStartItem, MAX_EASE_MS, MAX_GAIN_DB, MAX_LOWPASS_HZ, MAX_MUFFLE, MAX_SEND, MIN_GAIN_DB,
+    MIN_LOWPASS_HZ, MIN_MUFFLE, MIN_SEND,
+};
 use crate::phase3_1_world::{
     validate_asset_request, validate_travel_request, Arrival, AssetBudgetSnapshot, AssetKind,
     AssetRequest, AssetState, EnvironmentKind, EnvironmentSpec, ExtensionEvent, ExtensionEventKind,
     FailureReason, TravelState,
+};
+use crate::phase3h::{
+    self, Phase3hCommand, ReverbPreset, ReverbPresetParams, ReverbZoneSpec,
+    MAX_LISTENER_OVERRIDE_FADE_MS,
 };
 
 #[allow(
@@ -77,7 +87,8 @@ mod wit_v031 {
 
 pub(crate) use wit_v031::{CodeModHostV031, CodeModHostV031Pre};
 pub(crate) use wit_v031::nvforever::api0_3_1::{
-    assets, events_v031, input_camera_ext, world_builder_ext,
+    assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
+    world_builder_ext, world_sim_ext,
 };
 
 fn invalid_arg(message: impl Into<String>) -> types::Error {
@@ -235,11 +246,12 @@ fn parse_cell_handle(handle: v03::world_builder::OwnedHandle) -> Result<HandleTo
 }
 
 impl Data {
-    fn v031_stage(
+    fn v031_stage_inner(
         &self,
         interface: &str,
         permission: &str,
         is_mutation: bool,
+        allow_audio_decide: bool,
     ) -> Result<(), types::Error> {
         if self.api < crate::ApiVersion::V031 {
             return Err(denied(format!(
@@ -247,7 +259,7 @@ impl Data {
                 self.api.as_str()
             )));
         }
-        if self.visual_state.is_some() {
+        if self.visual_state.is_some() && !(allow_audio_decide && self.in_audio_decide) {
             return Err(gameplay::error(
                 ErrorCode::WrongStage,
                 format!("{interface} is only available on the gameplay tier"),
@@ -269,6 +281,38 @@ impl Data {
             }
         }
         Ok(())
+    }
+
+    fn v031_stage(
+        &self,
+        interface: &str,
+        permission: &str,
+        is_mutation: bool,
+    ) -> Result<(), types::Error> {
+        self.v031_stage_inner(interface, permission, is_mutation, false)
+    }
+
+    fn v031_audio_stage(
+        &self,
+        interface: &str,
+        permission: &str,
+        is_mutation: bool,
+    ) -> Result<(), types::Error> {
+        self.v031_stage_inner(interface, permission, is_mutation, true)
+    }
+
+    fn audio_load_ordinal(&self) -> u32 {
+        u32::try_from(self.mod_index).unwrap_or(u32::MAX)
+    }
+
+    fn warn_audio_clamp_once(&mut self, what: &str) {
+        if !self.audio_clamp_warned {
+            self.audio_clamp_warned = true;
+            tracing::warn!(
+                "codemod[{}]: audio-live {what} out of range and was clamped by host (further clamp warnings suppressed)",
+                self.id
+            );
+        }
     }
 }
 
@@ -487,5 +531,526 @@ impl events_v031::Host for Data {
             return;
         }
         self.extensions.events_v031_mask &= !from_wit_event_kind_v031(kind).bit();
+    }
+}
+
+fn from_wit_sound_source_ex(source: audio_3d_ext::SoundSourceEx) -> phase2a::SoundSource {
+    match source {
+        audio_3d_ext::SoundSourceEx::Asset(path) => phase2a::SoundSource::Asset(path),
+        audio_3d_ext::SoundSourceEx::Form(id) => phase2a::SoundSource::Form(id),
+        audio_3d_ext::SoundSourceEx::VfsPath(path) => phase2a::SoundSource::VfsPath(path),
+    }
+}
+
+fn from_wit_play_sound_options(opts: audio_3d_ext::PlaySoundOptions) -> phase2a::PlaySoundOptions {
+    phase2a::PlaySoundOptions {
+        category: opts.category,
+        initial_decision: opts.initial_decision.map(|d| phase2a::InitialAudioDecision {
+            send: d.send,
+            no_reverb: d.no_reverb,
+            level_db: d.level_db,
+            muffle: d.muffle,
+            lowpass_hz: d.lowpass_hz,
+        }),
+    }
+}
+
+impl audio_3d_ext::Host for Data {
+    fn is_playing(&mut self, handle: v02::modifier_types::OwnedHandle) -> bool {
+        if self.v031_audio_stage("audio-3d-ext", "audio.play", false).is_err() {
+            return false;
+        }
+        if HandleKind::from(handle.kind) != HandleKind::Sound {
+            return false;
+        }
+        let Some(token) = HandleToken::new(handle.token) else {
+            return false;
+        };
+        let owner = self.scope.owner.clone();
+        self.scope.state().is_sound_playing(&owner, token)
+    }
+
+    fn stop_sound_fade(
+        &mut self,
+        handle: v02::modifier_types::OwnedHandle,
+        fade_ms: u32,
+    ) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-3d-ext", "audio.play", true)?;
+        if self.in_audio_decide {
+            return Err(gameplay::error(
+                ErrorCode::WrongStage,
+                "audio-3d-ext.stop-sound-fade cannot run inside audio hooks",
+            ));
+        }
+        let kind = HandleKind::from(handle.kind);
+        let not_found_err = || not_found(format!("{kind} handle {} is not owned by this mod", handle.token));
+        if kind != HandleKind::Sound {
+            return Err(not_found_err());
+        }
+        let token = HandleToken::new(handle.token).ok_or_else(not_found_err)?;
+        let fade_ms = fade_ms.min(phase2a::MAX_STOP_FADE_MS);
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state
+            .handles()
+            .get(&owner, token, HandleKind::Sound)
+            .map_err(|_| not_found_err())?;
+        // Record StopSoundFade BEFORE HandlesReleased so `drive_codemod_audio` converts the live
+        // sound into a `fading_stops` entry before FIFO handle cleanup runs.
+        state.record_command(
+            &owner,
+            Phase2aCommand::StopSoundFade {
+                owner: owner.clone(),
+                token,
+                fade_ms,
+            },
+        );
+        state
+            .release_handle(&owner, token, HandleKind::Sound)
+            .map_err(|_| not_found_err())?;
+        Ok(())
+    }
+
+    fn play_sound_2d_ex(
+        &mut self,
+        source: audio_3d_ext::SoundSourceEx,
+        volume: f32,
+        pitch: f32,
+        opts: audio_3d_ext::PlaySoundOptions,
+    ) -> Result<v02::modifier_types::OwnedHandle, types::Error> {
+        self.v031_stage("audio-3d-ext", "audio.play", true)?;
+        let source = from_wit_sound_source_ex(source);
+        let opts = from_wit_play_sound_options(opts);
+        self.play_sound_2d_domain(source, volume, pitch, opts)
+    }
+
+    fn play_sound_3d_ex(
+        &mut self,
+        source: audio_3d_ext::SoundSourceEx,
+        pos: types::Vec3,
+        volume: f32,
+        pitch: f32,
+        min_dist: f32,
+        max_dist: f32,
+        opts: audio_3d_ext::PlaySoundOptions,
+    ) -> Result<v02::modifier_types::OwnedHandle, types::Error> {
+        self.v031_stage("audio-3d-ext", "audio.play", true)?;
+        let source = from_wit_sound_source_ex(source);
+        let pos = v02::from_wit_vec3(pos);
+        let opts = from_wit_play_sound_options(opts);
+        self.play_sound_3d_domain(source, pos, volume, pitch, min_dist, max_dist, opts)
+    }
+
+    fn attach_sound_to_ref_ex(
+        &mut self,
+        source: audio_3d_ext::SoundSourceEx,
+        target: u32,
+        volume: f32,
+        pitch: f32,
+        min_dist: f32,
+        max_dist: f32,
+        loop_audio: bool,
+        opts: audio_3d_ext::PlaySoundOptions,
+    ) -> Result<v02::modifier_types::OwnedHandle, types::Error> {
+        self.v031_stage("audio-3d-ext", "audio.play", true)?;
+        let source = from_wit_sound_source_ex(source);
+        let opts = from_wit_play_sound_options(opts);
+        self.attach_sound_to_ref_domain(
+            source,
+            target,
+            volume,
+            pitch,
+            min_dist,
+            max_dist,
+            loop_audio,
+            opts,
+        )
+    }
+}
+
+impl spatial_query_ext::Host for Data {
+    fn raycast_batch(
+        &mut self,
+        rays: Vec<spatial_query_ext::Ray>,
+        filter: spatial_query_ext::RayFilter,
+    ) -> Result<Vec<Option<v02::spatial_query::RayHit>>, types::Error> {
+        self.v031_audio_stage("spatial-query-ext", "game.read", false)?;
+        let domain_rays: Vec<phase2b::RaySegment> = rays
+            .into_iter()
+            .map(|r| phase2b::RaySegment {
+                from: v02::from_wit_vec3(r.from),
+                to: v02::from_wit_vec3(r.to),
+            })
+            .collect();
+        phase2b::validate_ray_batch(&domain_rays).map_err(invalid_arg)?;
+        let domain_filter = match filter {
+            spatial_query_ext::RayFilter::Sound => phase2b::RayFilter::Sound,
+            spatial_query_ext::RayFilter::Sight => phase2b::RayFilter::Sight,
+            spatial_query_ext::RayFilter::StaticOnly => phase2b::RayFilter::StaticOnly,
+        };
+        let Some(host) = self.phase2b_host() else {
+            return Ok(vec![None; domain_rays.len()]);
+        };
+        let hits = host
+            .raycast_batch(&domain_rays, domain_filter)
+            .map_err(v02::p2b_host_err)?;
+        Ok(hits
+            .into_iter()
+            .map(|opt| {
+                opt.map(|h| v02::spatial_query::RayHit {
+                    point: v02::to_wit_vec3(h.point),
+                    normal: v02::to_wit_vec3(h.normal),
+                    distance: h.distance,
+                    hit_ref: h.hit_ref,
+                    material: h.material,
+                })
+            })
+            .collect())
+    }
+}
+
+pub(super) fn from_wit_reverb_preset_params(
+    p: world_sim_ext::ReverbPresetParams,
+) -> ReverbPresetParams {
+    ReverbPresetParams {
+        room: p.room,
+        room_hf: p.room_hf,
+        room_rolloff: p.room_rolloff,
+        decay_time: p.decay_time,
+        decay_hf_ratio: p.decay_hf_ratio,
+        reflections: p.reflections,
+        reflections_delay: p.reflections_delay,
+        reverb: p.reverb,
+        reverb_delay: p.reverb_delay,
+        diffusion: p.diffusion,
+        density: p.density,
+        hf_reference: p.hf_reference,
+    }
+}
+
+pub(super) fn to_wit_reverb_preset_params(
+    p: ReverbPresetParams,
+) -> world_sim_ext::ReverbPresetParams {
+    world_sim_ext::ReverbPresetParams {
+        room: p.room,
+        room_hf: p.room_hf,
+        room_rolloff: p.room_rolloff,
+        decay_time: p.decay_time,
+        decay_hf_ratio: p.decay_hf_ratio,
+        reflections: p.reflections,
+        reflections_delay: p.reflections_delay,
+        reverb: p.reverb,
+        reverb_delay: p.reverb_delay,
+        diffusion: p.diffusion,
+        density: p.density,
+        hf_reference: p.hf_reference,
+    }
+}
+
+impl world_sim_ext::Host for Data {
+    fn set_custom_reverb_zone(
+        &mut self,
+        layer: String,
+        spec: world_sim_ext::CustomReverbZoneSpec,
+    ) -> Result<(), types::Error> {
+        self.v031_stage("world-sim-ext", "world.sim", true)?;
+        let (preset, custom_preset) = match spec.preset {
+            world_sim_ext::ReverbPresetChoice::Named(p) => (v03::from_wit_reverb_preset(p), None),
+            world_sim_ext::ReverbPresetChoice::Custom(params) => {
+                let p = from_wit_reverb_preset_params(params);
+                let validated = phase3h::validate_reverb_preset_params(&p).map_err(invalid_arg)?;
+                (ReverbPreset::None, Some(validated))
+            }
+        };
+        let domain = ReverbZoneSpec {
+            world_id: spec.world_id,
+            cell_id: spec.cell_id,
+            center: v02::from_wit_vec3(spec.center),
+            half_extents: v02::from_wit_vec3(spec.half_extents),
+            shape: v03::from_wit_reverb_zone_shape(spec.shape),
+            preset,
+            custom_preset,
+            wet_scale: spec.wet_scale,
+            occlusion_boost: spec.occlusion_boost,
+            priority: spec.priority,
+            fade_distance: spec.fade_distance,
+        };
+        self.commit_reverb_zone_spec(layer, domain)
+    }
+
+    fn set_listener_override(
+        &mut self,
+        preset: Option<world_sim_ext::ReverbPresetParams>,
+        fade_ms: u32,
+    ) -> Result<(), types::Error> {
+        self.v031_audio_stage("world-sim-ext", "world.sim", true)?;
+        let validated = match preset {
+            Some(p) => Some(
+                phase3h::validate_reverb_preset_params(&from_wit_reverb_preset_params(p))
+                    .map_err(invalid_arg)?,
+            ),
+            None => None,
+        };
+        let fade_ms = fade_ms.min(MAX_LISTENER_OVERRIDE_FADE_MS);
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase3h_command(
+            &owner,
+            Phase3hCommand::SetListenerOverride {
+                preset: validated,
+                fade_ms,
+            },
+        );
+        Ok(())
+    }
+
+    fn preset_at(&mut self, pos: types::Vec3) -> Option<world_sim_ext::ReverbPresetParams> {
+        if self.v031_audio_stage("world-sim-ext", "world.sim", false).is_err() {
+            return None;
+        }
+        let pos = v02::from_wit_vec3(pos);
+        if phase2a::validate_vec3(pos, "pos").is_err() {
+            return None;
+        }
+        self.scope
+            .state()
+            .preset_at(pos)
+            .map(to_wit_reverb_preset_params)
+    }
+}
+
+pub(super) fn to_wit_sound_info(info: &SoundInfo) -> audio_live::SoundInfo {
+    audio_live::SoundInfo {
+        id: info.id,
+        form: info.form,
+        path: info.path.clone(),
+        category: info.category.clone(),
+        source: info.source,
+        position: info.position.map(v02::to_wit_vec3),
+        looping: info.looping,
+        reverb_control: info.reverb_control,
+        min_distance: info.min_distance,
+        max_distance: info.max_distance,
+        distance_gain: info.distance_gain,
+    }
+}
+
+pub(super) fn to_wit_listener_info(info: ListenerInfo) -> audio_live::ListenerInfo {
+    audio_live::ListenerInfo {
+        position: v02::to_wit_vec3(info.position),
+        forward: v02::to_wit_vec3(info.forward),
+        up: v02::to_wit_vec3(info.up),
+        cell: info.cell,
+        interior: info.interior,
+    }
+}
+
+pub(super) fn to_wit_audio_decision(dec: &AudioDecision) -> audio_live::AudioDecision {
+    audio_live::AudioDecision {
+        send: dec.send,
+        preset: dec.preset.map(to_wit_reverb_preset_params),
+        no_reverb: dec.no_reverb,
+        level_db: dec.level_db,
+        lift: dec.lift,
+        muffle: dec.muffle,
+        lowpass_hz: dec.lowpass_hz,
+    }
+}
+
+pub(super) fn from_wit_audio_decision(dec: audio_live::AudioDecision) -> AudioDecision {
+    AudioDecision {
+        send: dec.send,
+        preset: dec.preset.map(from_wit_reverb_preset_params),
+        no_reverb: dec.no_reverb,
+        level_db: dec.level_db,
+        lift: dec.lift,
+        muffle: dec.muffle,
+        lowpass_hz: dec.lowpass_hz,
+    }
+}
+
+pub(super) fn to_wit_sound_start_item(item: &SoundStartItem) -> audio_live::SoundStartItem {
+    audio_live::SoundStartItem {
+        info: to_wit_sound_info(&item.info),
+        built_in: to_wit_audio_decision(&item.built_in),
+    }
+}
+
+impl audio_live::Host for Data {
+    fn set_category_rule(
+        &mut self,
+        category: String,
+        rule: audio_live::CategoryAudioRule,
+    ) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        let category = phase3_1_audio::validate_category(&category).map_err(invalid_arg)?;
+        let domain = CategoryAudioRule {
+            send_scale: rule.send_scale,
+            muffle_scale: rule.muffle_scale,
+            level_db: rule.level_db,
+            lowpass_hz: rule.lowpass_hz,
+            no_reverb: rule.no_reverb,
+        };
+        let validated = phase3_1_audio::validate_category_rule(&domain).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.audio_load_ordinal();
+        self.scope
+            .state()
+            .set_audio_live_rule(&owner, load_ordinal, category, validated);
+        Ok(())
+    }
+
+    fn clear_category_rule(&mut self, category: String) -> Result<bool, types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        let category = phase3_1_audio::validate_category(&category).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let removed = self.scope.state().clear_audio_live_rule(&owner, category);
+        Ok(removed)
+    }
+
+    fn register_sound_hook(&mut self, categories: Vec<String>) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        if !self.init {
+            return Err(gameplay::error(
+                ErrorCode::WrongStage,
+                "register-sound-hook may only be called during init",
+            ));
+        }
+        let validated =
+            phase3_1_audio::validate_hook_categories(&categories).map_err(invalid_arg)?;
+        self.audio_hook_registered = true;
+        self.audio_hook_categories = validated;
+        Ok(())
+    }
+
+    fn active_sounds(&mut self) -> Vec<audio_live::SoundInfo> {
+        if self.v031_audio_stage("audio-live", "audio.control", false).is_err() {
+            return Vec::new();
+        }
+        let Some(host) = self.scope.state().audio_live() else {
+            return Vec::new();
+        };
+        host.active_sounds()
+            .iter()
+            .take(phase3_1_audio::MAX_ACTIVE_SOUNDS)
+            .map(to_wit_sound_info)
+            .collect()
+    }
+
+    fn listener(&mut self) -> audio_live::ListenerInfo {
+        if self.v031_audio_stage("audio-live", "audio.control", false).is_err() {
+            return to_wit_listener_info(ListenerInfo::default());
+        }
+        let info = self
+            .scope
+            .state()
+            .audio_live()
+            .map(|h| h.listener())
+            .unwrap_or_default();
+        to_wit_listener_info(info)
+    }
+
+    fn set_muffle(&mut self, id: u64, k: f32, ease_ms: u32) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        if id == 0 {
+            return Err(invalid_arg("sound-id must be non-zero"));
+        }
+        let (k, clamped) = phase3_1_audio::clamp_live_param(k, MIN_MUFFLE, MAX_MUFFLE, 0.0);
+        if clamped || ease_ms > MAX_EASE_MS {
+            self.warn_audio_clamp_once("set-muffle");
+        }
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.audio_load_ordinal();
+        self.scope.state().record_audio_live_command(
+            &owner,
+            AudioLiveCommand::SetMuffle {
+                load_ordinal,
+                id,
+                k,
+                ease_ms: ease_ms.min(MAX_EASE_MS),
+            },
+        );
+        Ok(())
+    }
+
+    fn set_send(&mut self, id: u64, send: f32, ease_ms: u32) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        if id == 0 {
+            return Err(invalid_arg("sound-id must be non-zero"));
+        }
+        let (send, clamped) = phase3_1_audio::clamp_live_param(send, MIN_SEND, MAX_SEND, 0.0);
+        if clamped || ease_ms > MAX_EASE_MS {
+            self.warn_audio_clamp_once("set-send");
+        }
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.audio_load_ordinal();
+        self.scope.state().record_audio_live_command(
+            &owner,
+            AudioLiveCommand::SetSend {
+                load_ordinal,
+                id,
+                send,
+                ease_ms: ease_ms.min(MAX_EASE_MS),
+            },
+        );
+        Ok(())
+    }
+
+    fn set_gain(&mut self, id: u64, db: f32, ease_ms: u32) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        if id == 0 {
+            return Err(invalid_arg("sound-id must be non-zero"));
+        }
+        let (db, clamped) = phase3_1_audio::clamp_live_param(db, MIN_GAIN_DB, MAX_GAIN_DB, 0.0);
+        if clamped || ease_ms > MAX_EASE_MS {
+            self.warn_audio_clamp_once("set-gain");
+        }
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.audio_load_ordinal();
+        self.scope.state().record_audio_live_command(
+            &owner,
+            AudioLiveCommand::SetGain {
+                load_ordinal,
+                id,
+                db,
+                ease_ms: ease_ms.min(MAX_EASE_MS),
+            },
+        );
+        Ok(())
+    }
+
+    fn set_lowpass(&mut self, id: u64, hz: f32, ease_ms: u32) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        if id == 0 {
+            return Err(invalid_arg("sound-id must be non-zero"));
+        }
+        let (hz, clamped) =
+            phase3_1_audio::clamp_live_param(hz, MIN_LOWPASS_HZ, MAX_LOWPASS_HZ, MAX_LOWPASS_HZ);
+        if clamped || ease_ms > MAX_EASE_MS {
+            self.warn_audio_clamp_once("set-lowpass");
+        }
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.audio_load_ordinal();
+        self.scope.state().record_audio_live_command(
+            &owner,
+            AudioLiveCommand::SetLowpass {
+                load_ordinal,
+                id,
+                hz,
+                ease_ms: ease_ms.min(MAX_EASE_MS),
+            },
+        );
+        Ok(())
+    }
+
+    fn clear(&mut self, id: u64) -> Result<(), types::Error> {
+        self.v031_audio_stage("audio-live", "audio.control", true)?;
+        if id == 0 {
+            return Err(invalid_arg("sound-id must be non-zero"));
+        }
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .record_audio_live_command(&owner, AudioLiveCommand::ClearSound { id });
+        Ok(())
     }
 }
