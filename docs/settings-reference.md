@@ -219,10 +219,11 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   back as you stop, and into your turns, with your weapon away.
 - In full: On by default: while the Detached camera turns you to the way you go and your
   weapon is away, your body leans about your feet with how your movement changes: forward as
-  you set off at a run and back as you stop (by how quickly your speed changes, at most 50
-  degrees forward and 35 back; a start shows about 29 and a stop about 21), and into a turn
-  at any pace (by your speed and how quickly you turn, at most 25 degrees: about 6 for an
-  eighth of a turn at a run, 13 for a quarter turn, 24 for a half turn). Walking leans only
+  you set off at a run and back as you stop (by how quickly your speed changes, at most 25
+  degrees forward and 17.5 back; a start shows about 12 and a stop about 8), and into a turn
+  at any pace (by your speed and how quickly you turn, at most 12.5 degrees, a quick half
+  turn at a run near that). With Third-person body motion on too, the two leans add up to
+  at most 24 degrees. Walking leans only
   into turns. It works with Third-person body motion off too. Not in the original. Greyed
   while Detached third-person camera is off.
 - Registered in `engine/nvforever/src/settings.rs`
@@ -774,6 +775,34 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   run, the row shows "Set by --physics-hz for this run".
 - Command-line switches: `--physics-hz`
 - Registered in `engine/nvf-play/src/phys_rate.rs`
+
+### `adaptive-quality`: Adaptive quality
+
+- On the page: While the frame rate stays under target, lowers sun shadows, cloud quality and
+  upscaling mode, then raises them when there is room. Aggressive lowers further. Saved
+  choices stay.
+- In full: [design] A list: Off (the default), Balanced,
+  Aggressive. On, a governor watches the mean frame time over 2 s of play (less what the
+  frame limiter waited) against a target: the frame cap, else the display's refresh rate
+  with vertical sync, else 60 fps (held to 30-144). A reading needs at least 30 frames and
+  one frame counts as at most three target frames, so a single long hitch is not a load.
+  Loading screens, the pause menu, other menus, conversations, cells loading around you,
+  the game's window not in front and the 3 s after any of those do not count, nor frames
+  while DLSS frame generation runs. After 5 s at 10 % or more over the target it takes one
+  step: sun shadows in Performance mode (with sun shadows off, nothing until they are turned
+  on), volumetric clouds a level lower and the upscaling mode a step lower (never past
+  Performance, never turning an upscaler on). With the Android thermal adjustment also
+  lowering FSR, each lowers your chosen mode and the lower of the two wins; they do not add
+  up. At 50 % over, Aggressive takes two steps at once (clouds and upscaling two lower);
+  Balanced never takes the second, and switching to it from Aggressive's second step goes
+  back to the first. Each minute of continuous room (15 % under the target, or
+  on it while vertical sync holds the frames) gives one step back; a step back that has to
+  be undone within 30 s holds the next one back by 2 minutes, doubling to 10 at most. The
+  rows themselves, the page and NVForever.ini keep your choices: the steps are only in force
+  while needed, and Off restores everything at once. Each step is one line in the log.
+  The hysteresis is the Android thermal policy's (`mobile_performance_policy.rs`). A
+  benchmark run does not read this row.
+- Registered in `engine/nvforever/src/quality_governor.rs`
 
 ## Display › Upscaling and Anti-Aliasing
 
@@ -1974,8 +2003,8 @@ below cover them all.
 - On the page: Visual look preset: tonemapping, grading, bloom, post, lighting and
   atmosphere. Default is the shipped look. Presets live in the Tonemapping folder. Not in
   the original.
-- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic), and user TOML
-  presets found in `<NVForever home>\Tonemapping\` at the start
+- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic, Mojave Clarity,
+  Desert Noir), and user TOML presets found in `<NVForever home>\Tonemapping\` at the start
   (docs/design/tonemapping-presets.md has the format). Applies tonemapping curve (under
   Physical lighting), colour grading, bloom/halation scaling, post effects (sharpening,
   warmth, vignette, film grain), time-of-day and interior/exterior lighting multipliers,
@@ -2209,21 +2238,23 @@ graphics preset leaves the switch off. Enhanced turns it on.
 ### `terrain-parallax`: Terrain parallax
 
 - On the page: On: ground with height maps (textures\pbr\ sets or a ground pack's diffuse
-  alpha) shows depth near you, for some GPU time. Not with anti-tiling.
+  alpha) shows depth near you, for some GPU time, more with anti-tiling.
 - In full: [design, #3322] On: where a texture pack gives a landscape layer's texture a
   height map (`_p` in its set under `textures\pbr\`, the format of
   docs/spec-notes/pbr-materials.md), the ground near the camera shows that relief: one
   march over the layers' heights, blended as the layers are, moves the texture coordinate
   every ground texture is read at, fading out by 2048 units; each layer moves as far as its
   own set's depth asks, and so does the base texture of a quadrant (#3846). A base or layer
-  without a height map counts as flat. Not drawn while Terrain anti-tiling is on, so the
-  row is greyed then, in the game and in the launcher (#5135). The shadows, the depth prepass, the
+  without a height map counts as flat. With Terrain anti-tiling on too (#7343; greyed under
+  it before, #5135), the march runs over anti-tiling's turned and offset reads, so the relief
+  follows the anti-tiled texture; that costs up to three times the march's height reads
+  where three reads blend (the GPU time is to be measured). The shadows, the depth prepass, the
   collision, the mesh terrain blend and the distant landscape keep the plain surface, and
   so do layers drawn on their own (GPUs without bindless textures; a texture repeat that
   does not divide the cell). A layer or base whose texture has no set takes the height from its
   diffuse's alpha where that is a varying DXT5 alpha, as the ground packs for the original's
-  terrain parallax shaders have it (depth 0.03; read only while the switch is on and
-  anti-tiling is off, over some frames when either is switched in a game). Needs
+  terrain parallax shaders have it (depth 0.03; read only while the switch is on, with
+  anti-tiling or without, over some frames when it is switched on in a game). Needs
   Authored materials: in the game, as this run has it
   (greyed until a restart when it was off at the start; still available after turning it
   off for the next start); in the launcher, as saved. The original draws no relief on its
@@ -2247,7 +2278,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
   as far as the relief does. Applies at once, no restart. Above 100 % the march takes more
   steps (up to twice as many at 200 %); at 0 % the ground is flat but the parallax pipeline
   still draws, so Terrain parallax off is the free choice. Greyed while Terrain parallax is
-  off or greyed (Authored materials, Terrain anti-tiling), in the game and in the launcher.
+  off or greyed (Authored materials), in the game and in the launcher; not by Terrain
+  anti-tiling (#7343).
 - More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Depth control")
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -2266,8 +2298,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
   0 % the picture is the one without the row. The self-shadow under Physical lighting reads
   the same reshaped heights; height blending is not changed. Applies at once, no restart; it
   costs a little arithmetic on heights already read, no texture read. Greyed while Terrain
-  parallax is off or greyed (Authored materials, Terrain anti-tiling), in the game and in the
-  launcher.
+  parallax is off or greyed (Authored materials), in the game and in the launcher; not by
+  Terrain anti-tiling (#7343).
 - More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Contrast control")
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -2878,11 +2910,63 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - Command-line switches: `--scope-3d`
 - Registered in `engine/nvforever/src/settings.rs`
 
+## Code Mods › Asset budget
+
+[design, #7445] Each new glTF import uses one set of limits. Standard, High and Total
+Conversion allow, respectively, 16/64/256 MiB per file and for all buffers together,
+64/256/512 buffers, 64/256/1024 MiB of decoded textures, 32/128/512 textures and images,
+2048/4096/4096 pixels per side, 256/1024/4096 nodes and primitives, and
+200,000/1,000,000/4,000,000 vertices. Indices are limited to three times the vertex count.
+Custom allows 512 buffers. Set the preset and texture side by name in `[Settings]` of
+`NVForever.ini`. The six sliders use the usual 0 to 1 scale, in 32 steps (40 for vertices).
+Changing presets keeps the custom values. Larger imports may use more RAM and GPU memory.
+
+### `codemod-asset-budget`: Preset
+
+- On the page: Limits each new model import. Larger budgets can increase memory use and loading time. Changes do not reload existing models.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-texture-dim`: Texture side
+
+- On the page: Maximum width or height of a texture in pixels.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-file-mb`: File and buffer size
+
+- On the page: Maximum size of each file and of all geometry buffers together, from 16 to 512 MiB.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-texture-mb`: Decoded textures
+
+- On the page: Maximum total size of unique decoded images per model, from 64 to 2048 MiB.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-textures`: Texture count
+
+- On the page: Maximum number of textures and images per model, from 32 to 1024 each.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-nodes`: Nodes and primitives
+
+- On the page: Maximum nodes and maximum triangle primitives per model, from 256 to 8192 each.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-vertices`: Vertices
+
+- On the page: Maximum vertices per model, from 200,000 to 8 million. The index limit is three times this value.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-keyframes`: Animation keyframes
+
+- On the page: Maximum total keyframes across all clips and channels of a model, from 16,384 to 524,288.
+- Standard allows 16,384, High 65,536 and Total Conversion 262,144. Custom steps by 16,384.
+  Each channel counts its timestamps, not the extra tangents in a cubic spline.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
 ## Code Mods
 
-[design, M3b] The game shows this tab when it discovers code-mod packages. Each package
+[design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. The tab does not add
-rows to the game-wide settings registry.
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset budget rows belong to the game-wide settings registry.

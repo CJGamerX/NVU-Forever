@@ -212,6 +212,8 @@ fn has_row(c: Control, device: InputDevice) -> bool {
 pub enum RowId {
     /// Its index in `crate::settings::Settings`.
     Setting(usize),
+    /// A package or config entry, never an index in the player settings registry.
+    Package(usize),
     Control(ControlRow),
     /// A category's heading: Enter opens or closes it.
     Heading(Placement),
@@ -234,6 +236,7 @@ impl RowId {
             RowId::Setting(i) => list.get(i).map_or_else(|| format!("row {i}"), |s| s.key.to_string()),
             RowId::Control(c) => c.name(),
             RowId::Heading(p) => format!("[{}]", p.path()),
+        RowId::Package(i) => format!("package {i}"),
             RowId::Group => "category".into(),
         }
     }
@@ -244,6 +247,7 @@ impl RowId {
             RowId::Setting(i) => i,
             RowId::Control(c) => CONTROL_SOUND_BASE + c.ordinal(),
             RowId::Heading(p) => HEADING_SOUND_BASE + 1 + p.path().bytes().fold(0usize, |h, b| (h.wrapping_mul(31).wrapping_add(usize::from(b))) % 1_000_000),
+        RowId::Package(i) => 30_000 + i,
             RowId::Group => HEADING_SOUND_BASE,
         }
     }
@@ -368,6 +372,7 @@ pub fn rail(layout: &ResolvedLayout) -> Vec<RailItem> {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Visibility {
     pub device: InputDevice,
+    pub package_rows: usize,
     /// The HUD's and the Pip-Boy's colour are Custom (their sliders shown).
     pub colours: [bool; 2],
     /// The rows their module hides now, each with the row that stands for it
@@ -375,18 +380,25 @@ pub struct Visibility {
     pub hidden: Vec<(usize, usize)>,
 }
 
+pub(crate) fn package_rows(launch: Option<&crate::codemods::Launch>) -> usize {
+    let Some(launch) = launch else { return 0 };
+    launch.packages().map(|(id, _)| {
+        1 + if launch.enabled(id) { launch.schema(id).map_or(0, |s| s.keys.len()) } else { 0 }
+    }).sum()
+}
+
 impl Visibility {
     /// As the world has it now.
     pub fn of_world(world: &World) -> Visibility {
         let device = world.get_resource::<Bindings>().map_or(InputDevice::default(), |b| b.device);
         let hidden = world.get_resource::<crate::settings::Settings>().map(|s| s.hidden(world)).unwrap_or_default();
-        Visibility { hidden, ..Visibility::of(device, world.get_resource::<crate::ui_colour::CustomColours>()) }
+        Visibility { hidden, package_rows: package_rows(world.get_resource()), ..Visibility::of(device, world.get_resource::<crate::ui_colour::CustomColours>()) }
     }
 
     /// With `device` in use and the colours' Custom choices `flags`, no row hidden by its
     /// module.
     pub fn of(device: InputDevice, flags: Option<&crate::ui_colour::CustomColours>) -> Visibility {
-        Visibility { device, colours: [crate::ui_colour::custom_shown(flags, 0), crate::ui_colour::custom_shown(flags, 1)], hidden: Vec::new() }
+        Visibility { device, package_rows: 0, colours: [crate::ui_colour::custom_shown(flags, 0), crate::ui_colour::custom_shown(flags, 1)], hidden: Vec::new() }
     }
 
     /// The same with the rows their module hides now (`hidden`, [`HiddenRows`]).
@@ -524,6 +536,7 @@ pub fn home_tab(layout: &ResolvedLayout, id: RowId) -> &'static str {
         RowId::Setting(i) => layout.placement_of(i).map_or(TAB_ORDER[0], |p| p.tab),
         RowId::Control(_) => CONTROLS_TAB,
         RowId::Heading(p) => p.tab,
+        RowId::Package(_) => CODE_MODS_TAB,
         RowId::Group => TWEAKS_TAB,
     }
 }
@@ -561,6 +574,10 @@ pub fn project(layout: &ResolvedLayout, list: &[Setting], scope: SettingsScope, 
             LayoutEntry::Gap => ViewEntry::Gap,
         })
     }));
+    if tab == CODE_MODS_TAB && vis.package_rows != 0 {
+        if !out.is_empty() { out.push(ViewEntry::Gap); }
+        out.extend((0..vis.package_rows).map(|i| ViewEntry::Row(RowId::Package(i))));
+    }
     out
 }
 
@@ -772,7 +789,6 @@ pub fn clamp_into_window(entries: &[ViewEntry], first: usize, selected: Option<R
 /// else the first row; and the lines listed.
 pub fn normalize(layout: &ResolvedLayout, list: &[Setting], scope: SettingsScope, selected: Option<RowId>, vis: &Visibility, found: &Found, folding: &Folding) -> (SettingsScope, Option<RowId>, Vec<ViewEntry>) {
     let scope = match (scope, selected) {
-        (SettingsScope::Tab(CODE_MODS_TAB), _) => return (scope, None, Vec::new()),
         (SettingsScope::Tab(_), Some(id)) => SettingsScope::Tab(home_tab(layout, id)),
         (SettingsScope::Tab(t), None) if layout.tab(t).is_none() => SettingsScope::default(),
         (s, _) => s,
@@ -785,14 +801,14 @@ pub fn normalize(layout: &ResolvedLayout, list: &[Setting], scope: SettingsScope
         RowId::Control(ControlRow::Vertical(_)) => Some(RowId::Control(ControlRow::Vertical(vis.device))),
         RowId::Control(ControlRow::AimSensitivity(_)) => Some(RowId::Control(ControlRow::AimSensitivity(vis.device))),
         RowId::Control(ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow) => Some(RowId::Control(ControlRow::Device)),
-        RowId::Control(_) | RowId::Heading(_) | RowId::Group => None,
+        RowId::Control(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => None,
     });
     let listed = |id: &RowId| slot_of(&entries, *id).is_some();
     // A row whose category is closed: its heading.
     let closed = |id: RowId| match id {
         RowId::Setting(i) => layout.placement_of(i).map(RowId::Heading),
         RowId::Control(c) => layout.control_placement(&c.table_name()).map(RowId::Heading),
-        RowId::Heading(_) | RowId::Group => None,
+        RowId::Heading(_) | RowId::Group | RowId::Package(_) => None,
     };
     let selected = selected
         .filter(listed)
@@ -816,7 +832,7 @@ pub fn shown_as(list: &[Setting], id: RowId, vis: &Visibility) -> Option<RowId> 
         }),
         RowId::Control(ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimSensitivity(d)) if d != vis.device => Some(RowId::Control(ControlRow::Device)),
         RowId::Control(ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow) if vis.device != InputDevice::Controller => Some(RowId::Control(ControlRow::Device)),
-        RowId::Control(_) | RowId::Heading(_) | RowId::Group => Some(id),
+        RowId::Control(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => Some(id),
     }
 }
 
@@ -857,6 +873,7 @@ pub fn placement(layout: &ResolvedLayout, id: RowId) -> Placement {
         RowId::Setting(i) => layout.placement_of(i).unwrap_or(Placement::tab(TAB_ORDER[0])),
         RowId::Control(c) => layout.control_placement(&c.table_name()).unwrap_or(Placement::tab(CONTROLS_TAB)),
         RowId::Heading(p) => p,
+        RowId::Package(_) => Placement::tab(CODE_MODS_TAB),
         RowId::Group => Placement::tab(TWEAKS_TAB),
     }
 }
@@ -958,7 +975,7 @@ pub fn search(layout: &ResolvedLayout, list: &[Setting], query: &str, control_wo
                 || match id {
                     RowId::Setting(i) => list.get(*i).is_some_and(|s| matches(&setting_haystack(s), &terms)),
                     RowId::Control(c) => matches(&control_words(*c).to_lowercase(), &terms),
-                    RowId::Heading(_) | RowId::Group => false,
+                    RowId::Heading(_) | RowId::Group | RowId::Package(_) => false,
                 }
         })
         .collect()
@@ -973,7 +990,7 @@ pub fn changed(layout: &ResolvedLayout, settings: &[usize], control_changed: imp
         .filter(|id| match id {
             RowId::Setting(i) => settings.contains(i),
             RowId::Control(c) => control_changed(*c),
-            RowId::Heading(_) | RowId::Group => false,
+            RowId::Heading(_) | RowId::Group | RowId::Package(_) => false,
         })
         .collect()
 }

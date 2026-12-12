@@ -1310,6 +1310,17 @@ LOD noise are prior art only; no code was taken from any of them.
   common case (a base and one or two layers) near the ordinary count. With D diffuse-read
   textures, N contributing normal maps and M contributing height references: at most `3*D + 3*N + M`
   reads before faint reads drop [design, #2551].
+- **With Terrain parallax** (#7343; until then the parallax was off under anti-tiling, #5135).
+  The march runs over the taps: taken once at the plain place, each moved by its own
+  rotation x the shift (terrain.wesl `parallax_shift_taps`; docs/spec-notes/pbr-materials.md
+  "Terrain layers: parallax", "With anti-tiling"), with the same steps as the plain march,
+  #6403's grazing attenuation included (the shift faded out as the view's steepness falls
+  from 0.34 to 0.08, the step's divisor held at 0.25). Each of the march's depth reads (at most
+  22 at 100 %, 38 at the depth row's 200 %) and, under Physical lighting, the self-shadow's
+  (6) costs the live taps' count x one height read per height-mapped texture with a share
+  (at most 7), against one each without anti-tiling; the contributing diffuses are read once
+  more at the moved taps (3 x D more). Ground-pass GPU time with both on against each alone:
+  *to be measured* (#7343; table to come).
 - **Measured GPU frame cost.** At 2560x1440, unpaced (`--log-frame-times 8`,
   `--graphics-cycle`), two passes each, one game on the machine, RTX 4070. These
   measurements predate the final depth-based height blend; its combined cost needs
@@ -1347,7 +1358,8 @@ LOD noise are prior art only; no code was taken from any of them.
   logged by the first cell that has such layers, and the separate pipeline with
   `blend=on`); they want
   `terrain anti-tiling pipeline <n> ready: path=folded|separate height=on|off
-  blend=on|off`
+  blend=on|off parallax=on|off` (`parallax=on`: the march over the taps, #7343; smoke
+  `terrain-parallax-anti-tiling`, `terrain-parallax-anti-tiling-ab`)
   (`NVF_PLAY_TEST_PIPELINE_LOG`, pipeline_gate.rs). Picture and frame-cost evidence is
   recorded above; future visual checks should cover both landscape draw paths.
 
@@ -5466,7 +5478,8 @@ The display-value lighting sum (world.md §8) is replaced by linear lighting:
   measured or pictured yet]:
   - *Terrain self-shadow* (terrain.wesl `parallax_self_shadow`): where the terrain parallax
     march runs (Terrain parallax on, docs/spec-notes/pbr-materials.md "Terrain layers:
-    parallax"; Terrain anti-tiling off, §3.13; a layer with a height map),
+    parallax"; with Terrain anti-tiling too since #7343, from the taps the march moved,
+    §3.13; a layer with a height map),
     five steps from the surface toward the brightest directional light over the blended
     layer heights darken the lee side of stones and ruts, down to 0.28 of the sun's light,
     fading in as the sun rises from a tangent-space height of 0.02 to 0.14 and out with the
@@ -5716,7 +5729,7 @@ limit, occlusion culling, and the World and Animation rows.
 | `authored-reflections` | the run's switch is on with the row and Authored materials (opt-in def, metallic 1); the world camera's cube is made only where the mount has an authored set with an `_orm`; it reaches authored materials only | different: on only where the mount has an authored set with an `_orm`. The pairing edit then goes into every view's loop, and once the cube is ready (gate installed) the world view keeps the sky's diffuse image-based light with the cube's specular paired onto it (#6124): authored materials read the cube, every other surface reflects the sky's diffuse cube along its reflection. That view, its sky diffuse included, stays at `light_unit()` under any visual preset. The cube is made from the directional light (sun, moon or interior light) encoded back to display values, with Physical's gain on it divided out (#5133), and outdoors its sky and sun lobe through Tony McMapface's inverse, so the view's curve gives the dome back. The row's Scene (#6035) adds no capture here and reflects as Sky and room does (scene_cube.rs `run_mode`) | reflection_sky.rs:219-222, :1021-1023, :1029-1045, :1172-1186, :1191-1192, :1218-1228; main.rs:2373-2379; nvf-assets authored.rs:1246-1252; physical_ibl.rs:1328-1343, :1353-1359, :1446-1477; nvf-assets reflection_cube.rs:454-469; lights.rs:316-317, :397-409; lights/reflection_gate.rs:34-74, :102-129 |
 | `terrain-height-blend` | height-based layer blending (§3.12) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:634-642; terrain_weights.wesl); the landscape's own def: terrain.rs:679-683 |
 | `terrain-anti-tiling` | layer anti-tiling (§3.13) | same | no `physical_pbr()` or `NVF_PHYSICAL_PBR` in its code (terrain.rs:676-678; nvf-assets terrain_sampling.rs, terrain_sampling.wesl, terrain_pbr.wesl) |
-| `terrain-parallax` | parallax from height maps: an authored set's, or the height map a ground pack keeps in the landscape diffuse's DXT5 alpha (#3486) | different: a self-shadow through the height maps toward the directional light brightest on the GPU (its colour times its illuminance, by luminance); its result (darkest at full occlusion, faded in as that light rises above the surface in tangent space, faded with distance) multiplies `directional_shadow_factor`, so it dims every shadow-casting directional light on that surface; main pass only; the march, under both, never runs with Terrain anti-tiling on (#6127) | terrain.wesl:578-627, :1051-1053; terrain.rs:698, :716-724, :749-753, :924-926; vendor bevy_pbr pbr_functions.wesl:685-694, light.rs:2575 |
+| `terrain-parallax` | parallax from height maps: an authored set's, or the height map a ground pack keeps in the landscape diffuse's DXT5 alpha (#3486) | different: a self-shadow through the height maps toward the directional light brightest on the GPU (its colour times its illuminance, by luminance); its result (darkest at full occlusion, faded in as that light rises above the surface in tangent space, faded with distance) multiplies `directional_shadow_factor`, so it dims every shadow-casting directional light on that surface; main pass only; the march, under both, runs with Terrain anti-tiling on too since #7343, over its taps (`parallax_shift_taps`; it never did before, #6127), and the self-shadow, under Physical lighting, from the moved taps | terrain.wesl:628-679, :687-736, :1121-1142, :1204-1206; terrain.rs:771-790, :808-816; vendor bevy_pbr pbr_functions.wesl:685-694, light.rs:2575 |
 | `terrain-parallax-depth` | multiplies every landscape height map's depth by its factor (0 to 200 %, #7342), above 100 % with the march's scale and most steps grown alike | different: `terrain-parallax`'s self-shadow reads the same scaled values, so below 100 % its shadows shorten and lighten, and above it they reach farther across the ground at the 100 % darkness | terrain.rs:664-667, :882; terrain.wesl:578-627 |
 | `terrain-parallax-contrast` | reads every landscape height the march reads as 1 - (1 - h)^(1 + 2 s), s the row's part (0 to 100 %, #7403; 0 % leaves each height as read, the uniform's `tile.z` 0) | different: `terrain-parallax`'s self-shadow takes its heights from the march's one reader, so it reads the same reshaped heights and follows the reshaped relief (not judged in pictures); height blending is not changed under either | terrain.rs:750, :995-1014; terrain.wesl:469-507, :648, :657 |
 | `mesh-terrain-blend` | meshes blend into the land (§3.14) | same | no `physical_pbr()` in mesh_terrain_blend.rs; no `NVF_PHYSICAL_PBR` in its shader branch (nvf-assets nif_material.wesl:1328-1356) or nif_surface_bindings.wesl |
