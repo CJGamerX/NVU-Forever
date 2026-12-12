@@ -6211,7 +6211,13 @@ encodes and decodes). Every value 0 means "no data".
   (and on a multisampled view a read of every sample), then the levels, about a third of a
   full-screen pass more in reads and writes.
 - **The march** [design: tuned by eye, not yet against a pack]: from the pixel's view-space
-  position (prepass depth, sample 0 on a multisampled view) along the view vector reflected about
+  position (prepass depth, sample 0 on a multisampled view, placed where sample 0 lies in the
+  pixel: the standard sample locations [documented: the Vulkan specification, Multisampling,
+  "Standard Sample Locations"; Direct3D's standard pattern is the same; hypothesis: wgpu's other
+  back ends place them so too], in the 4x pattern an eighth of a pixel left of the centre and three
+  eighths up, `standard_location`; until S3's fourth fix round the pixel's centre with sample 0's
+  depth, a point off the surface on a slope; the geometric normal's neighbours alike) along the
+  view vector reflected about
   the buffer's world normal (Bevy's `R = reflect(-V, N)`), in view space: 28 steps, the first 8
   units, each 1.2 times the last (about 6,550 units in all; water's march, §3.8, takes 28 from 24
   growing by 1.16); a sample is a hit while the ray is behind the depth by less than 1.5 steps plus

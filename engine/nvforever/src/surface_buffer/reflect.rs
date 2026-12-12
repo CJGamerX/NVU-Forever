@@ -352,6 +352,31 @@ pub(crate) fn filtered(z: f32, own: Vec3, neighbours: &[(i32, i32, Vec3, f32, f3
     if weight > 0.0 { sum / weight } else { own }
 }
 
+/// The standard sample locations of a multisampled pixel, from its top left corner in pixels (y
+/// down), sample 0 first, for 2, 4 and 8 samples (surface_reflections.wesl `standard_location`)
+/// [documented: the Vulkan specification, Multisampling, "Standard Sample Locations",
+/// Vulkan-Docs chapters/primsrast.adoc (read 2026-12-12); Direct3D's standard pattern is the same;
+/// hypothesis: wgpu's other back ends place their samples so too, not checked].
+pub(crate) const STANDARD_LOCATIONS: [&[(f32, f32)]; 3] = [
+    &[(0.75, 0.75), (0.25, 0.25)],
+    &[(0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)],
+    &[(0.5625, 0.3125), (0.4375, 0.6875), (0.8125, 0.5625), (0.3125, 0.1875), (0.1875, 0.8125), (0.0625, 0.4375), (0.6875, 0.9375), (0.9375, 0.0625)],
+];
+
+/// Where sample `s` of `count` lies in its pixel ([`STANDARD_LOCATIONS`]); the centre for a count
+/// they do not list. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn standard_location(count: u32, s: u32) -> Vec2 {
+    let table = match count {
+        2 => STANDARD_LOCATIONS[0],
+        4 => STANDARD_LOCATIONS[1],
+        8 => STANDARD_LOCATIONS[2],
+        _ => return Vec2::splat(0.5),
+    };
+    let (x, y) = table[(s as usize).min(table.len() - 1)];
+    Vec2::new(x, y)
+}
+
 /// The march's start (surface_reflections.wesl `march`): the origin counts as in front of a world
 /// surface, so a surface the ray meets within its first step (a rail standing on the traced top, a
 /// vise's base) can be hit. Until S3's fourth fix round it did not, and next to such a contact the
@@ -1874,6 +1899,27 @@ mod tests {
         let shader = include_str!("../surface_reflections.wesl");
         assert!(shader.contains("return (1.0 - smoothstep(0.5 * FILTER_DEPTH, FILTER_DEPTH, abs(zq - z) / z)) * smoothstep(SAME_SURFACE_COS, 1.0, cos);"));
         assert!(shader.contains("let w = f32((2 - abs(x)) * (2 - abs(y))) * filter_weight(z, near / dq, dot(N, nq));"));
+    }
+
+    /// The ray's origin on a multisampled view is where sample 0 lies, whose depth it takes: in the
+    /// standard 4x pattern an eighth of a pixel left of the centre and three eighths up; each
+    /// pattern centred on the pixel; the shader holds the same tables.
+    #[test]
+    fn the_origin_is_at_sample_0() {
+        assert_eq!(standard_location(4, 0) - Vec2::splat(0.5), Vec2::new(-0.125, -0.375));
+        assert_eq!(standard_location(2, 0) - Vec2::splat(0.5), Vec2::new(0.25, 0.25));
+        assert_eq!(standard_location(8, 0) - Vec2::splat(0.5), Vec2::new(0.0625, -0.1875));
+        assert_eq!(standard_location(1, 0), Vec2::splat(0.5), "single-sample: the centre");
+        for (count, table) in [2u32, 4, 8].into_iter().zip(STANDARD_LOCATIONS) {
+            assert_eq!(table.len(), count as usize);
+            let mean = (0..count).map(|s| standard_location(count, s)).sum::<Vec2>() / count as f32;
+            assert_eq!(mean, Vec2::splat(0.5), "{count}: centred");
+            let listed = table.iter().map(|(x, y)| format!("vec2({x:?}, {y:?})")).collect::<Vec<_>>().join(", ");
+            assert!(include_str!("../surface_reflections.wesl").contains(&format!("array<vec2<f32>, {count}>({listed});")), "{count}: {listed}");
+        }
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains("let uv = (vec2<f32>(p) + 0.5 + sample_0_offset() - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;"));
+        assert!(shader.contains("    let o = position_at(pixel, d);"));
     }
 
     /// The march reaches about 6,550 units (water's about 9,000), its first step a hand's width.

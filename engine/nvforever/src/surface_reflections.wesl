@@ -181,9 +181,39 @@ fn pixel_of(uv: vec2<f32>) -> vec2<i32> {
     return vec2<i32>(view.main_pass_viewport.xy + clamp(uv * size, vec2(0.0), size - 1.0));
 }
 
-// The view-space point of pixel `p` (in the target) at prepass depth `d`.
+// Where sample `s` of `count` lies in its pixel, from its top left corner in pixels (y down): the
+// standard sample locations (surface_buffer/reflect.rs `standard_location`) [documented: the
+// Vulkan specification, Multisampling, "Standard Sample Locations", Vulkan-Docs
+// chapters/primsrast.adoc; the same pattern as Direct3D's standard one; hypothesis: wgpu's other
+// back ends place their samples so too]; the centre for a count it does not list.
+fn standard_location(count: u32, s: u32) -> vec2<f32> {
+    var two = array<vec2<f32>, 2>(vec2(0.75, 0.75), vec2(0.25, 0.25));
+    var four = array<vec2<f32>, 4>(vec2(0.375, 0.125), vec2(0.875, 0.375), vec2(0.125, 0.625), vec2(0.625, 0.875));
+    var eight = array<vec2<f32>, 8>(vec2(0.5625, 0.3125), vec2(0.4375, 0.6875), vec2(0.8125, 0.5625), vec2(0.3125, 0.1875), vec2(0.1875, 0.8125), vec2(0.0625, 0.4375), vec2(0.6875, 0.9375), vec2(0.9375, 0.0625));
+    if count == 2u {
+        return two[min(s, 1u)];
+    }
+    if count == 4u {
+        return four[min(s, 3u)];
+    }
+    if count == 8u {
+        return eight[min(s, 7u)];
+    }
+    return vec2(0.5);
+}
+
+// Where sample 0, whose depth every reader takes, lies from its pixel's centre: off the centre on
+// a multisampled view (in the standard 4x pattern an eighth of a pixel left and three eighths up).
+fn sample_0_offset() -> vec2<f32> {
+    var offset = vec2(0.0);
+    @if(MULTISAMPLED) offset = standard_location(textureNumSamples(depth), 0u) - 0.5;
+    return offset;
+}
+
+// The view-space point of pixel `p` (in the target) at prepass depth `d`, at sample 0's place in
+// the pixel (its depth is sample 0's).
 fn position_at(p: vec2<i32>, d: f32) -> vec3<f32> {
-    let uv = (vec2<f32>(p) + 0.5 - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
+    let uv = (vec2<f32>(p) + 0.5 + sample_0_offset() - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
     let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let h = view.view_from_clip * vec4(ndc, d, 1.0);
     return h.xyz / h.w;
@@ -472,7 +502,6 @@ fn amount_at(perceptual_roughness: f32, mark: u32) -> f32 {
 // The trace of the pixel at `position` (its centre in the target), the march's stratum `j`.
 fn trace(position: vec2<f32>, j: f32) -> Traced {
     var out: Traced;
-    let rect_start = view.main_pass_viewport.xy;
     let pixel = vec2<i32>(position);
     let t0 = textureLoad(surface_0, pixel, 0);
     let mark = nvf_surface_mark(t0);
@@ -483,11 +512,10 @@ fn trace(position: vec2<f32>, j: f32) -> Traced {
     }
     out.traced = true;
     // The position, normal and view vector the forward shading had, in world space (Bevy's R =
-    // reflect(-V, N), pbr_functions.wesl), and the ray in view space for the march.
-    let uv = (position - rect_start) / view.main_pass_viewport.zw;
-    let ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let o_h = view.view_from_clip * vec4(ndc, d, 1.0);
-    let o = o_h.xyz / o_h.w;
+    // reflect(-V, N), pbr_functions.wesl), and the ray in view space for the march. The position
+    // is sample 0's, where its depth was taken (`position_at`; until S3's fourth fix round the
+    // pixel's centre with sample 0's depth).
+    let o = position_at(pixel, d);
     let world = (view.world_from_view * vec4(o, 1.0)).xyz;
     let N = nvf_surface_decode_normal(t0.rg);
     out.N = N;
