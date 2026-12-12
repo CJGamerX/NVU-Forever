@@ -3138,14 +3138,16 @@ pub fn set_shadows(world: &mut World, on: bool) {
     if let Some(mut work) = world.get_resource_mut::<crate::quality_probe::Work>() {
         work.shadow_updates += 1;
     }
-    let distance = {
+    let (distance, indoors) = {
         let mut sky = world.resource_mut::<SkyState>();
         sky.shadows = on;
-        (sky.shadow_distance, sky.shadow_reach, sky.shadow_layout)
+        ((sky.shadow_distance, sky.shadow_reach, sky.shadow_layout), sky.interior.is_some())
     };
     let map = map_side(world.get_resource::<bevy::light::DirectionalLightShadowMap>());
-    // A shadow distance of 0% (the menu overhaul) casts none.
-    let on = casts_sun_shadows(on, distance.0);
+    // A shadow distance of 0% (the menu overhaul) casts none, and indoors the sun (the
+    // cell's directional light) casts none either (#5246, graphics.rs `SunShadows::at`):
+    // the row's change waits for the way out.
+    let on = casts_sun_shadows(on, distance.0) && !indoors;
     let mut suns = world.query_filtered::<(Entity, &mut DirectionalLight), With<Sun>>();
     let lit: Vec<Entity> = suns
         .iter_mut(world)

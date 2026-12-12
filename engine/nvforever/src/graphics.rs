@@ -1112,21 +1112,28 @@ pub const MOON_SHADOW_DISTANCE: f32 = 3_000.0;
 /// shadow is too faint to see go].
 const SHADOW_FADED: f32 = 0.1;
 
-/// Which shadows the sun's light casts at the sun's current height.
+/// Which shadows the sun's light casts at the sun's current height, or indoors.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum SunShadows {
     Day,
     Moon,
     Faded,
+    /// In an interior cell: none ([`SunShadows::at`]).
+    Indoors,
 }
 
 impl SunShadows {
     /// For the sun's height above the horizon (below 0: the moon) and the light's fade.
     /// Indoors the sun is the cell's directional light (XCLL), which has nothing to do with
-    /// the hour outside: it casts the day's shadows.
+    /// the hour outside: it casts no shadow maps at all (#5246) [design: the cell's
+    /// directional light is a fill; the sun's cascades out to the shadow distance (8,000
+    /// units by default) were culled and drawn in every interior, 2.1% + 5.1% of the CPU on
+    /// the Lucky 38's casino floor, 0.17 ms of GPU in Doc Mitchell's house (#5246's trace)
+    /// [observed]; whether the original shadows from it is observer check #101, open].
+    /// Lamps indoors keep their own shadows (rt_shadows.rs), the contact shadows stay.
     fn at(indoors: bool, height: f32, fade: f32) -> Self {
         if indoors {
-            SunShadows::Day
+            SunShadows::Indoors
         } else if fade < SHADOW_FADED {
             SunShadows::Faded
         } else if height < 0.0 {
@@ -1152,18 +1159,18 @@ struct SunShadowKey {
 impl SunShadowKey {
     /// The cascades the sun casts under this key: by day the settings' layout, by night the
     /// moon's single cascade; none with the shadows off, a shadow distance of 0
-    /// (`crate::sky::casts_sun_shadows`) or the light faded at the horizon.
+    /// (`crate::sky::casts_sun_shadows`), the light faded at the horizon or indoors.
     fn wanted(&self) -> Option<CascadeShadowConfig> {
         match self.phase {
             _ if !crate::sky::casts_sun_shadows(self.shadows, self.distance) => None,
-            SunShadows::Faded => None,
+            SunShadows::Faded | SunShadows::Indoors => None,
             SunShadows::Moon => Some(crate::sky::shadow_cascades(MOON_SHADOW_DISTANCE.min(self.distance), 1.0, crate::sky::CascadeLayout::Spaced(1), self.map)),
             SunShadows::Day => Some(crate::sky::shadow_cascades(self.distance, self.reach, self.cascades, self.map)),
         }
     }
 }
 
-/// The phase for the sun's height now (the day's indoors) and the shadow settings, with
+/// The phase for the sun's height now (none indoors) and the shadow settings, with
 /// shadow maps `map` texels on a side.
 fn shadow_key_of(sky: &SkyState, map: usize) -> SunShadowKey {
     let indoors = sky.interior.is_some();
@@ -1210,7 +1217,7 @@ fn sun_shadow_quality(
         info!("sun shadows: {phase:?}");
     }
     *done = Some(key);
-    // None with the shadows off, the light faded or a shadow distance of 0% (the menu
+    // None with the shadows off, the light faded, indoors or a shadow distance of 0% (the menu
     // overhaul): [`SunShadowKey::wanted`].
     let want = key.wanted();
     let on = want.is_some();
@@ -1776,9 +1783,10 @@ mod tests {
         assert_eq!(SunShadows::at(false, 0.005, 0.05), SunShadows::Faded, "sunrise: the light a twentieth of itself");
         assert_eq!(SunShadows::at(false, -0.005, 0.05), SunShadows::Faded, "moonset");
         assert_eq!(SunShadows::at(false, 0.02, SHADOW_FADED), SunShadows::Day, "back on at the threshold");
-        // Indoors the sun is the cell's light: the day's shadows whatever the hour outside.
-        assert_eq!(SunShadows::at(true, -0.5, 1.0), SunShadows::Day, "an interior at night");
-        assert_eq!(SunShadows::at(true, 0.005, 0.05), SunShadows::Day, "an interior at dawn");
+        // Indoors the sun is the cell's light: no shadow maps whatever the hour outside (#5246).
+        assert_eq!(SunShadows::at(true, 0.5, 1.0), SunShadows::Indoors, "an interior at noon");
+        assert_eq!(SunShadows::at(true, -0.5, 1.0), SunShadows::Indoors, "an interior at night");
+        assert_eq!(SunShadows::at(true, 0.005, 0.05), SunShadows::Indoors, "an interior at dawn");
     }
 
     #[derive(Resource)]
@@ -1890,8 +1898,9 @@ mod tests {
         sky.shadows = true;
         sky.shadow_distance = crate::sky::DEFAULT_SHADOW_DISTANCE;
         sky.shadow_reach = 1.0;
-        // Indoors the sun casts the day's cascades whatever the hour.
-        sky.interior = Some(Default::default());
+        // Noon outdoors: the day's cascades.
+        sky.hour = 12.0;
+        assert_eq!(shadow_key_of(&sky, SHADOW_MAP).phase, SunShadows::Day, "the test's sky is by day");
         world.insert_resource(sky);
         world.insert_resource(DirectionalLightShadowMap { size: SHADOW_MAP });
         let day = |map| crate::sky::shadow_cascades(crate::sky::DEFAULT_SHADOW_DISTANCE, 1.0, CascadeLayout::Quality, map);
@@ -1963,20 +1972,67 @@ mod tests {
         assert_eq!(bounds(&app, sun), crate::sky::shadow_cascades(1600.0, 1.0, CascadeLayout::Quality, 2048).bounds);
     }
 
+    /// #5246: indoors the sun (the cell's directional light) casts no shadow maps, by day
+    /// or night, and its cascades are left alone; out again it casts the hour's shadows.
     #[test]
-    fn going_indoors_at_night_gives_the_day_shadows_back() {
-        let mut app = shadow_app(SunShadows::Moon);
+    fn indoors_the_sun_casts_no_shadow_maps_and_outdoors_they_come_back() {
+        let sun_light = |app: &App, sun| app.world().get::<DirectionalLight>(sun).unwrap().shadow_maps_enabled;
+        let day = crate::sky::shadow_cascades(8000.0, 1.0, crate::sky::CascadeLayout::Quality, 2048).bounds;
+        // By day outdoors: the day's cascades.
+        let mut app = shadow_app(SunShadows::at(false, 0.5, 1.0));
         let sun = spawn_day_sun(&mut app);
         app.update();
-        assert_eq!(bounds(&app, sun).len(), 1);
-        // Indoors the key's phase is Day (SunShadows::at with indoors), whatever the hour.
-        app.world_mut().resource_mut::<TestKey>().0.phase = SunShadows::at(true, -0.5, 1.0);
+        assert!(sun_light(&app, sun));
+        // Indoors at noon: no shadow maps, the cascades as they were.
+        app.world_mut().resource_mut::<TestKey>().0.phase = SunShadows::at(true, 0.5, 1.0);
         app.update();
-        assert_eq!(bounds(&app, sun), crate::sky::shadow_cascades(8000.0, 1.0, crate::sky::CascadeLayout::Quality, 2048).bounds);
-        // And back out into the night.
+        assert!(!sun_light(&app, sun), "no sun cascades indoors");
+        assert_eq!(bounds(&app, sun), day);
+        // A new sun spawned indoors (a load into an interior) with shadows on gets them off.
+        let second = spawn_day_sun(&mut app);
+        app.update();
+        assert!(!sun_light(&app, second));
+        app.world_mut().despawn(second);
+        // Out into the night: the moon's single cascade, shadows on again.
         app.world_mut().resource_mut::<TestKey>().0.phase = SunShadows::at(false, -0.5, 1.0);
         app.update();
+        assert!(sun_light(&app, sun), "shadows back outdoors");
         assert_eq!(bounds(&app, sun).len(), 1);
+        // In again at night and out by day: off, then the day's cascades.
+        app.world_mut().resource_mut::<TestKey>().0.phase = SunShadows::at(true, -0.5, 1.0);
+        app.update();
+        assert!(!sun_light(&app, sun));
+        app.world_mut().resource_mut::<TestKey>().0.phase = SunShadows::at(false, 0.5, 1.0);
+        app.update();
+        assert!(sun_light(&app, sun));
+        assert_eq!(bounds(&app, sun), day);
+        // With the Shadows row off the way out casts none still.
+        app.world_mut().resource_mut::<TestKey>().0.phase = SunShadows::at(true, 0.5, 1.0);
+        app.update();
+        app.world_mut().resource_mut::<TestKey>().0.shadows = false;
+        app.world_mut().resource_mut::<TestKey>().0.phase = SunShadows::at(false, 0.5, 1.0);
+        app.update();
+        assert!(!sun_light(&app, sun));
+    }
+
+    /// The Shadows row switched on indoors (`sky::set_shadows`) leaves the sun's maps off
+    /// there (#5246); switched on outdoors it turns them on.
+    #[test]
+    fn the_shadows_row_turned_on_indoors_leaves_the_sun_without_maps() {
+        let mut world = World::new();
+        let mut sky = SkyState::default();
+        sky.shadow_distance = crate::sky::DEFAULT_SHADOW_DISTANCE;
+        sky.shadow_reach = 1.0;
+        sky.interior = Some(Default::default());
+        world.insert_resource(sky);
+        let sun = world.spawn((Sun, DirectionalLight { shadow_maps_enabled: false, ..default() })).id();
+        crate::sky::set_shadows(&mut world, true);
+        assert!(world.resource::<SkyState>().shadows, "the row's value is kept for outdoors");
+        assert!(!world.get::<DirectionalLight>(sun).unwrap().shadow_maps_enabled);
+        world.resource_mut::<SkyState>().interior = None;
+        crate::sky::set_shadows(&mut world, true);
+        assert!(world.get::<DirectionalLight>(sun).unwrap().shadow_maps_enabled);
+        assert!(world.get::<CascadeShadowConfig>(sun).is_some());
     }
 
     #[test]
