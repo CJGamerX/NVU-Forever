@@ -50,6 +50,11 @@ const REMOVE_ITEM: u16 = 0x1052;
 /// timers], with room to spare [design].
 pub const DOCTOR_RUN: f32 = 30.0;
 
+/// How long a control panel's script runs in a guest's game after the guest's own
+/// activation: the animation of its handle ends, then the panel activates its door
+/// [design: room for a panel's handle animation, a few seconds in the original game].
+pub const PANEL_RUN: f32 = 10.0;
+
 /// The masters' (and any mod's) doctors, found once from the data.
 #[derive(Debug, Default)]
 pub struct Services {
@@ -161,6 +166,25 @@ impl Game<'_> {
                 self.guest_own_refs.insert(actor, DOCTOR_RUN);
             }
         }
+    }
+
+    /// A co-op guest's own hand activation of `target` ran its OnActivate block here. A
+    /// control panel whose GameMode block then activates the reference it is linked to,
+    /// with the player (`Compiled::game_mode_activates_link_with_player`), has its script
+    /// run here for [`PANEL_RUN`] seconds ([`Game::guest_own_refs`]): a guest's game runs
+    /// no world reference's script, so the panel never got to open its door for the
+    /// guest (Vault 3, V03ControlPodScript, ACTI 0x000F2DF8). Chosen from the script's
+    /// program, never by name. Does nothing outside a co-op guest's game.
+    pub(crate) fn guest_panel_activated(&mut self, target: FormId) {
+        if !self.coop_guest {
+            return;
+        }
+        let Some(script) = self.ref_script(target) else { return };
+        if !self.data.script(script).is_some_and(|u| u.game_mode_activates_link_with_player()) {
+            return;
+        }
+        tracing::info!("co-op: this guest set {}'s panel script going: it runs here for {PANEL_RUN} s", self.data.name(target));
+        self.guest_own_refs.insert(target, PANEL_RUN);
     }
 
     /// A guest's: the references of [`Game::guest_own_refs`] whose scripts run this frame,

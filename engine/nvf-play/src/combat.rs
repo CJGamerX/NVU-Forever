@@ -132,6 +132,7 @@ use crate::sfx::{LoopSound, PlaySound, ScaledSound, Sfx};
 use crate::hitvol::{ActorParts, WEAPON_PART};
 use fnv_combat::data::{BodyPart, WeaponStats};
 use fnv_game::combat::LimbHit;
+use fnv_game::detection::SoundLevel;
 use crate::control::PlayerControl;
 use crate::script::{with_world, ScriptState};
 use fnv_game::combat::{CombatRequest, DestructionChange, HitInfo, HitResult};
@@ -160,6 +161,8 @@ mod bullet_snap_tests;
 mod showoff_combat_tests;
 #[cfg(test)]
 mod destruction_blast_tests;
+#[cfg(test)]
+mod idle_no_attacking_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
@@ -329,6 +332,25 @@ pub struct By {
     /// The player was sneaking as it left: its hit may be a sneak attack
     /// ([`sneak_attack`]).
     pub sneaking: bool,
+    /// Pre-rolled critical hit roll in `[0, 1)` from Classic VATS (`crate::vats_mode`),
+    /// so actual impact matches the pre-rolled `VatsOutcome::critical` without re-rolling.
+    pub vats_crit_roll: Option<f32>,
+    /// Pre-rolled dismemberment roll in `[0, 1)` from Classic VATS (`crate::vats_mode`),
+    /// so actual dismemberment matches the pre-rolled `VatsOutcome::dismember` / `explode`.
+    pub vats_dismember_roll: Option<f32>,
+    /// The sound level of the shot, the weapon's as it was fired with the unit's mods on
+    /// ([`shot_level`]): its flight and its impacts are heard at it (nvforever
+    /// `detection`, #7418, #7364).
+    pub sound: Option<SoundLevel>,
+}
+
+/// The sound level a shot of `weapon` makes with the mod flags `mods` on (slots 1-3 as
+/// `fnv_combat::data::mod_flag`): the WEAP's level, a Silence mod's Silent
+/// (`WeaponStats::modded`, weapon-mods.md §2, §7); `None` without weapon data or a level.
+pub fn shot_level(weapon: Option<&WeaponStats>, mods: u8) -> Option<SoundLevel> {
+    let w = weapon?;
+    let label = if mods == 0 { w.sound_level.clone() } else { w.modded(mods).sound_level };
+    label.as_deref().and_then(SoundLevel::parse)
 }
 
 /// Debris a destroyed object throws (a destruction stage's DEBR and count) from `at`
@@ -349,11 +371,12 @@ pub struct ObjectDebris {
 struct Cause {
     actor: FormId,
     weapon: FormId,
+    vats: bool,
 }
 
 impl Cause {
     fn of(by: &By) -> Cause {
-        Cause { actor: by.actor, weapon: by.weapon }
+        Cause { actor: by.actor, weapon: by.weapon, vats: by.vats }
     }
 }
 
@@ -461,6 +484,9 @@ pub struct ShotVisual {
     /// How strongly it is drawn, 1 to 0: a beam fades out over its PROJ's Fade Duration
     /// (docs/spec-notes/combat-rules.md §15); everything else is 1.
     pub strength: f32,
+    /// The sound level of the shot it is ([`By::sound`]): in flight it is heard no louder
+    /// (nvforever `detection`, #7418).
+    pub shot: Option<SoundLevel>,
 }
 
 /// The player's projectiles to draw this frame (nvforever `shot_fx` draws their models).
@@ -544,6 +570,11 @@ pub struct ImpactFx {
     /// below it ([`world_blood`], docs/spec-notes/impact-decals.md §4a). It shows no
     /// model, plays no sound and is heard by no one (its `shooter` is no one).
     pub splatter: bool,
+    /// The sound level of the shot that landed ([`By::sound`]); `None` for what is not a
+    /// shot (a blow, an explosion's ground, a severed limb): nvforever `detection` hears a
+    /// shot's impact no louder than its shot, and a blow's at its IPCT's level alone
+    /// (#7418, #7364).
+    pub shot: Option<SoundLevel>,
 }
 
 /// An explosion went off: its EXPL and where.
@@ -893,6 +924,9 @@ fn crit_gib(c: &Combat, parts: &ActorParts, script: Option<&ScriptState>, critic
     }
 }
 
+#[cfg(test)]
+mod corpse_limb_depletion_tests;
+
 /// A hit that may dismember (`crate::dismember`): one that killed the actor, or landed on
 /// its corpse, on a body part. The player is not dismembered.
 pub(crate) fn dismember_check(target: FormId, part: Option<u8>, w: &WeaponStats, r: &HitResult, by: Option<FormId>, point: V3, dir: V3) -> Option<crate::dismember::Check> {
@@ -912,6 +946,7 @@ pub(crate) fn dismember_check(target: FormId, part: Option<u8>, w: &WeaponStats,
         point,
         dir,
         scripted: None,
+        roll: None,
     })
 }
 
@@ -1188,6 +1223,14 @@ struct Flying {
     proj_zones_hit: Vec<FormId>,
 }
 
+/// A VATS mode throw winding up to its clip's `Hit` key: its aim point and any pre-rolled
+/// critical hit and dismemberment rolls.
+struct VatsThrow {
+    point: [f32; 3],
+    crit_roll: Option<f32>,
+    dismember_roll: Option<f32>,
+}
+
 /// A hit waiting for its delivery time (hitscan: distance ÷ speed).
 struct Pending {
     due: f32,
@@ -1219,8 +1262,9 @@ struct Ghost {
     proj: FormId,
     /// Its original script reference, for explicit deletion while the visual remains.
     rref: Option<FormId>,
-    /// Who fired it.
+    /// Who fired it, and its shot's sound level ([`By::sound`]).
     owner: FormId,
+    sound: Option<SoundLevel>,
     from: V3,
     to: V3,
     /// Units per second (a bullet); a beam stays for `left` seconds instead.
@@ -1373,8 +1417,8 @@ pub struct Combat {
     /// The last [`WeaponAnim::ejects`] seen, and when (`time`) the last shot was fired.
     ejects_seen: u32,
     last_shot: f32,
-    /// The point VATS mode's throw goes at, while its clip winds up to the `Hit` key.
-    vats_throw: Option<[f32; 3]>,
+    /// The VATS mode throw winding up to the `Hit` key (its aim point and pre-rolled rolls).
+    vats_throw: Option<VatsThrow>,
     /// The next [`ShotVisual::id`].
     next_visual: u64,
     pending: Vec<Pending>,
@@ -1588,6 +1632,17 @@ impl Combat {
         self.weapon = Some(weapon);
         self.cycle = Some(cycle);
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_sighted_gun(weapon: FormId, sight_fov: f32) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(weapon, WeaponStats { sight_fov, ..Default::default() });
+        let mut c = Self::from_forms(forms);
+        c.weapon = Some(weapon);
+        c.equipped = Some(Some(weapon));
+        c.melee = false;
+        c
+    }
 }
 
 impl Combat {
@@ -1631,6 +1686,129 @@ impl Combat {
         self.flying.iter().find(|f| f.id == id && f.p.alive).map(|f| f.p.pos)
     }
 
+    /// Where projectile `id` is now and its unit forward direction (game space), while it
+    /// flies (`flying`, or a hitscan/beam tracer in `ghosts`).
+    pub fn projectile_pose(&self, id: u64) -> Option<(V3, V3)> {
+        if let Some(f) = self.flying.iter().find(|f| f.id == id && f.p.alive) {
+            let pos = f.seen.at(f.p.pos, f.p.travelled);
+            let vlen = vec::len(f.p.vel);
+            let dir = if vlen > 1e-3 {
+                vec::scale(f.p.vel, 1.0 / vlen)
+            } else if vec::len(f.dir) > 1e-3 {
+                vec::normalize(f.dir)
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            return Some((pos, dir));
+        }
+        if let Some(g) = self.ghosts.iter().find(|g| g.id == id) {
+            let d = vec::sub(g.to, g.from);
+            let len = vec::len(d);
+            let dir = if len > 1e-3 { vec::scale(d, 1.0 / len) } else { [0.0, 1.0, 0.0] };
+            let pos = if g.beam {
+                vec::add(g.from, vec::scale(d, 0.5))
+            } else {
+                vec::add(g.from, vec::scale(dir, g.travelled.min(len)))
+            };
+            return Some((pos, dir));
+        }
+        None
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_flying(&mut self, id: u64, pos: V3, vel: V3) {
+        let speed = vec::len(vel).max(1.0);
+        let dir = if vec::len(vel) > 1e-3 { vec::normalize(vel) } else { [0.0, 1.0, 0.0] };
+        let stats = fnv_combat::data::ProjectileStats { kind: Some("Missile".into()), speed, range: 4000.0, ..Default::default() };
+        let mut p = Projectile::spawn(&stats, None, pos, dir, Some(PLAYER), 0.0, &self.tuning);
+        p.vel = vel;
+        let by = By { actor: FormId::PLAYER_REF, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: true, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        self.flying.push(Flying {
+            p,
+            vats_aim: None,
+            nearest: f32::INFINITY,
+            told_off: false,
+            id,
+            proj: FormId(0x601),
+            shown: true,
+            dir,
+            from_muzzle: false,
+            origin: pos,
+            seen: Seen::ON_PATH,
+            tracer: false,
+            projectiles_per_shot: 1,
+            force: 0.0,
+            by,
+            rref: None,
+            registered: false,
+            speed_mult: 1.0,
+            ended_at: None,
+            gassed: Vec::new(),
+            proj_zones_hit: Vec::new(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_test_grenade(&mut self, id: u64, pos: V3, thrower: FormId) {
+        let explosion = FormId(0x699);
+        self.forms.explosions.entry(explosion).or_insert(fnv_combat::data::ExplosionStats { radius: 250.0, damage: 100.0, ..Default::default() });
+        let stats = fnv_combat::data::ProjectileStats {
+            kind: Some("Lobber".into()),
+            flags: vec!["Explosion".into()],
+            explosion: Some(explosion),
+            speed: 800.0,
+            range: 4000.0,
+            ..Default::default()
+        };
+        let dir = [1.0, 0.0, 0.0];
+        let p = Projectile::spawn(&stats, Some(explosion), pos, dir, Some(thrower.0 as ActorId), 0.0, &self.tuning);
+        let by = By { actor: thrower, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        self.flying.push(Flying {
+            p,
+            vats_aim: None,
+            nearest: f32::INFINITY,
+            told_off: false,
+            id,
+            proj: FormId(0x602),
+            shown: true,
+            dir,
+            from_muzzle: false,
+            origin: pos,
+            seen: Seen::ON_PATH,
+            tracer: false,
+            projectiles_per_shot: 1,
+            force: 0.0,
+            by,
+            rref: None,
+            registered: false,
+            speed_mult: 1.0,
+            ended_at: None,
+            gassed: Vec::new(),
+            proj_zones_hit: Vec::new(),
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn move_test_flying(&mut self, id: u64, pos: V3, vel: V3) {
+        if let Some(f) = self.flying.iter_mut().find(|f| f.id == id) {
+            f.p.pos = pos;
+            f.p.vel = vel;
+            if vec::len(vel) > 1e-3 {
+                f.dir = vec::normalize(vel);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_test_flying(&mut self, id: u64) {
+        self.flying.retain(|f| f.id != id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_weapon(&mut self, weapon: FormId) {
+        self.weapon = Some(weapon);
+    }
+
     /// A marked VATS shot by `by` (actor, weapon) landed on the projectile `id`: it ends
     /// where it is, its explosion going off there, the blast `by`'s hits [design:
     /// docs/design/tweaks.md, Target Projectiles in V.A.T.S.]. Whether it had an
@@ -1640,7 +1818,7 @@ impl Combat {
         f.p.alive = false;
         let (explosion, at) = (f.p.explosion, f.p.pos);
         if let Some(x) = explosion {
-            self.boom.push(QueuedBlast { id: x, at, cause: Some(Cause { actor: by.0, weapon: by.1 }), normal: None, source: None, emitter: None });
+            self.boom.push(QueuedBlast { id: x, at, cause: Some(Cause { actor: by.0, weapon: by.1, vats: true }), normal: None, source: None, emitter: None });
         }
         Some(explosion.is_some())
     }
@@ -1664,7 +1842,7 @@ impl Combat {
     /// A blast with no projectile (a Meltdown, a reverse pickpocket's): its explosion at
     /// `at`, the hits of `by` (an actor and that weapon), when someone. Shared as any blast.
     pub(crate) fn mine_explodes(&mut self, explosion: FormId, at: V3, by: Option<(FormId, FormId)>) {
-        self.boom.push(QueuedBlast { id: explosion, at, cause: by.map(|(actor, weapon)| Cause { actor, weapon }), normal: None, source: None, emitter: None });
+        self.boom.push(QueuedBlast { id: explosion, at, cause: by.map(|(actor, weapon)| Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None });
     }
 
     /// A placed mine goes off (`crate::mines`): as [`Self::mine_explodes`], and marked a
@@ -1712,6 +1890,8 @@ struct Splash {
     dir: V3,
     weapon: FormId,
     shooter: FormId,
+    /// The shot's sound level ([`By::sound`]).
+    sound: Option<SoundLevel>,
     water_impact: Option<WaterImpact>,
 }
 
@@ -2033,8 +2213,9 @@ impl Combat {
             edid,
             cost,
             style,
-            // A burst's rounds are one mark's (§16.1).
-            rounds_per_shot: if free { 1 } else { cy.ammo_use * style.shots_per_mark() },
+            // Rounds per individual shot (Ammo Use); bursts reserve up to
+            // `shots_per_mark() * rounds_per_shot` via `MarkQueue::bursts`.
+            rounds_per_shot: if free { 1 } else { cy.ammo_use },
             rounds,
             reach: if range > 0.0 { range } else { crate::vats_mode::REACH },
             melee_reach: 0.0,
@@ -2156,7 +2337,7 @@ pub struct VatsWeapon {
     pub cost: f32,
     /// How a mark is spent (vats-mode.md §16).
     pub style: fnv_combat::vats::AttackStyle,
-    /// Rounds one mark takes (a burst's all).
+    /// Rounds one shot takes from the magazine (the weapon's Ammo Use, 1 when free).
     pub rounds_per_shot: u32,
     /// Rounds in the magazine now, or the thrown weapons carried (the marks' limit).
     pub rounds: u32,
@@ -2250,7 +2431,7 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
-                (track_limbs, (perk_speed, stat_speed), player_flinch, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
+                (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
             )
             // The fights, shots in flight and their results are the world's: they go on behind
             // this player's menu while another co-op player is in play (`crate::coop_hold`), and
@@ -2266,6 +2447,7 @@ impl Plugin for CombatPlugin {
             // the conversation (`fnv_game::Game::update_dialogue`). Without co-op no
             // [`RemoteHit`] is ever written, so this does nothing [design].
             .add_systems(Update, remote_hits.in_set(PlaySet::Activation).after(fly).before(crate::dismember::resolve).run_if(remote_hits_land).run_if(resource_exists::<Combat>))
+            .add_systems(Update, apply_codemod_projectile_impacts.in_set(PlaySet::Activation).after(fly).before(crate::dismember::resolve).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(crate::codemods::host_active_or_standalone).run_if(resource_exists::<Combat>))
             .add_systems(Update, (draw_marks, watch_hit_effects).run_if(resource_exists::<Combat>))
             // The frame a crossing's swap trades the physics worlds (end of PlaySet::Physics),
             // before the shots step in PlaySet::Activation (#5771). Its message registered here
@@ -2699,6 +2881,18 @@ fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut p
     }
 }
 
+/// While the player plays an idle flagged "No Attacking" (`Game::idle_blocks_attack`: the
+/// first-person `1stPHit*` reactions among the 67 records that set it, idles.md §9), no
+/// attack starts: the trigger counts as released, as during a flinch [documented: GECK
+/// wiki Idle Animations, "No Attacking: When checked this will prevent attacking while the
+/// idle animation is being played"; #7378]. Ranged, melee and thrown attacks all start
+/// from the trigger; a held trigger fires again only once pressed again after the idle.
+fn player_idle_holds_attacks(script: Option<Res<ScriptState>>, mut control: ResMut<PlayerControl>) {
+    if control.trigger && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.idle_blocks_attack(FormId::PLAYER_REF)) {
+        control.trigger = false;
+    }
+}
+
 /// An actor other than the player drops the weapon in its hand when a hit cripples one of
 /// its arms (docs/spec-notes/crippled-limbs.md §3) [observed: FalloutNV.esm MESG
 /// `HelpCrippling`, "Arms: … Enemies will be disarmed at the moment their arm is
@@ -2802,6 +2996,36 @@ struct DeathDrops {
     rng: Option<SplitMix>,
 }
 
+/// Whether this game makes the NPCs' death drops: the host's world and a single-player
+/// one do; a co-op guest's game does not, it is shown the host's ([`death_drops`]).
+pub(crate) fn makes_death_drops(seat: crate::coop_downed::CoopSeat) -> bool {
+    !seat.guest
+}
+
+/// Whether a co-op guest's game takes a dead actor's weapon out of its copy of the body
+/// ([`death_drops`]): whenever the host's world may have dropped it, which is unless the
+/// item can't be dropped (the host keeps that one with the body, and so does the guest).
+fn guest_gives_up_death_weapon(cant_drop: bool) -> bool {
+    !cant_drop
+}
+
+/// The death drops of the actors in `fresh` (died in play since the last frame) that the
+/// host does not draw (`drawn`): the weapon its simulation has them equipped with
+/// (`weapon_of`), as the drop of a drawn actor is its drawn weapon. A drawn one is left to
+/// the armed list (never twice), and no player's actor drops (`player_actor`) [design].
+fn undrawn_death_drops(fresh: &[FormId], drawn: impl Fn(u32) -> bool, player_actor: impl Fn(u32) -> bool, weapon_of: impl Fn(FormId) -> Option<FormId>) -> Vec<(FormId, FormId)> {
+    let mut out: Vec<(FormId, FormId)> = Vec::new();
+    for &a in fresh {
+        if drawn(a.0) || player_actor(a.0) || out.iter().any(|(x, _)| *x == a) {
+            continue;
+        }
+        if let Some(item) = weapon_of(a) {
+            out.push((a, item));
+        }
+    }
+    out
+}
+
 /// An actor other than the player that dies with a weapon in its hand drops it, with the
 /// chance `iDeathDropWeaponChance` (percent; 100 in the masters) [hypothesis: the
 /// setting's meaning, from its name; the original's corpses lie with their gun beside
@@ -2811,11 +3035,18 @@ struct DeathDrops {
 /// actors"; hypothesis: death too]. The dropped weapon stays lootable from the corpse:
 /// its loot menu lists the reference beside the body's own items and taking it there
 /// picks the one reference up (`RefState::dropped_by`; #1032) [hypothesis: the
-/// original's corpses list the weapon lying beside them; owner's report]. Only deaths seen in play count: an actor dead when it
+/// original's corpses list the weapon lying beside them]. Only deaths seen in play count: an actor dead when it
 /// is drawn was never seen holding a weapon, so a corpse laid out by the game keeps its
-/// own (`Game::starts_dead`). Another co-op player's actor drops nothing: its weapon is
-/// that player's, in its own game, and it lies only while it is down (a dropped copy
-/// could be picked up here) [design].
+/// own (`Game::starts_dead`). No player's actor drops anything, in any game
+/// ([`crate::coop_downed::is_player_actor`]): a player's weapon is that player's, in its
+/// own game, and it lies only while it is down (a dropped copy could be picked up here).
+/// The original does not drop the player's weapon on death either [hypothesis: its
+/// corpses carry the player's own items, none lies beside them] [design]. In co-op the
+/// host's world makes each NPC's drop once, shared with every player
+/// (`World::drop_death_weapon`), also for one a guest killed where the host draws
+/// nothing (from its simulated equipment, [`undrawn_death_drops`]); a guest's game makes
+/// no drop: it takes the unit out of its own copy of the body and lets the hand go
+/// (`World::take_death_weapon`), so the host's reference is the only copy [design].
 ///
 /// Under the player's NPCs Drop Live Grenades tweak, one that dies holding a grenade (a
 /// thrown weapon that explodes, as `npc_grenades` throws) lets it fall live at its feet
@@ -2830,10 +3061,20 @@ fn death_drops(
     mut script: Option<ResMut<ScriptState>>,
     (mut c, mut fire): (ResMut<Combat>, MessageWriter<ActorFire>),
     mut broken: MessageWriter<WeaponBroken>,
+    seat: Option<Res<crate::coop_downed::CoopSeat>>,
 ) {
+    // The deaths in play since the last frame, taken only when there are some (so the
+    // script state is not marked changed every frame).
+    let fresh = if script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.deaths.is_empty()) { script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| rt.game.take_deaths()).unwrap_or_default() } else { Vec::new() };
     let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else { return };
+    let seat = seat.as_deref().copied().unwrap_or_default();
+    // A guest's game makes no death drop: the host's is replicated to it [design]. It
+    // still follows who holds what, so the unit the host drops can leave its own copy of
+    // the body (below).
+    let guest = !makes_death_drops(seat);
+    let player_actor = |id: u32| crate::coop_downed::is_player_actor(id, rt.game.coop_actors.contains_key(&FormId(id)));
     for (&id, p) in &parts.by_ref {
-        if id == FormId::PLAYER_REF.0 || rt.game.is_dead(FormId(id)) || rt.game.coop_actors.contains_key(&FormId(id)) {
+        if player_actor(id) || rt.game.is_dead(FormId(id)) {
             continue;
         }
         // The player's tweak: a weapon put away is dropped too [design: docs/design/tweaks.md].
@@ -2847,11 +3088,42 @@ fn death_drops(
             None => st.armed.remove(&id),
         };
     }
-    let died: Vec<(FormId, FormId)> = st.armed.iter().filter(|(id, _)| rt.game.is_dead(FormId(**id))).map(|(id, item)| (FormId(*id), *item)).collect();
+    let mut died: Vec<(FormId, FormId)> = st.armed.iter().filter(|(id, _)| rt.game.is_dead(FormId(**id)) && !player_actor(**id)).map(|(id, item)| (FormId(*id), *item)).collect();
     for (actor, _) in &died {
         st.armed.remove(&actor.0);
     }
+    // The host's actors that died without being drawn (a guest killed them in a place
+    // the host has not loaded, or one it simulates without drawing) were never armed
+    // above: the host makes their drop from the weapon its simulation has them carry.
+    if seat.host {
+        let weapon_of = |a: FormId| sim.world.equipment(a).unwrap_or_default().into_iter().find(|&i| sim.forms.item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon));
+        let drawn_died: Vec<u32> = died.iter().map(|(a, _)| a.0).collect();
+        let undrawn = undrawn_death_drops(&fresh, |id| parts.by_ref.contains_key(&id) || drawn_died.contains(&id), player_actor, weapon_of);
+        died.extend(undrawn);
+    }
     if died.is_empty() {
+        return;
+    }
+    if guest {
+        // The host's world drops the weapon and sends the reference; a body's contents are
+        // not sent (loot stays per player), so this game's copy of the body would keep a
+        // second copy and its hand would still hold the gun. The unit leaves the body here
+        // with no reference placed, and the hand lets go. The roll below is the host's: with
+        // `iDeathDropWeaponChance` under 100 this game cannot know it, and takes the unit
+        // out all the same, so there is never a second copy [design].
+        for (actor, item) in died {
+            if !guest_gives_up_death_weapon(sim.forms.item(item).is_some_and(|it| it.cant_drop)) {
+                continue;
+            }
+            match sim.world.take_death_weapon(actor, item) {
+                Ok(true) => {
+                    info!("combat: {actor} died holding its {} ({item}): the host's world drops it, it leaves this game's copy of the body", item_name(&sim, item));
+                    broken.write(WeaponBroken { form_id: actor.0, weapon: item, dropped: None });
+                }
+                Ok(false) => {}
+                Err(e) => warn!("combat: {actor} died: its {} could not be taken from the body: {e}", item_name(&sim, item)),
+            }
+        }
         return;
     }
     let chance = sim.forms.setting_f32("iDeathDropWeaponChance").unwrap_or(DEATH_DROP_CHANCE);
@@ -2886,20 +3158,13 @@ fn death_drops(
                 game.itr_before_weapon_drop(actor, item);
             });
         }
-        let dropped = match sim.world.drop_equipped(actor, item) {
-            Ok(refs) if !refs.is_empty() => Ok(refs),
-            _ => sim.world.drop_item(actor, item, 1),
-        };
-        match dropped {
+        // The corpse's loot menu lists it, and taking it there picks this reference up
+        // (`World::dropped_beside`, #1032). A co-op host's is every player's to see and
+        // take (`RefState::player_drop`): replication sends it to the guests, whose games
+        // make none of their own.
+        match sim.world.drop_death_weapon(actor, item, seat.host) {
             Ok(refs) => {
                 stats.death_drops += 1;
-                // The corpse's loot menu lists it, and taking it there picks this
-                // reference up (`World::dropped_beside`, #1032).
-                for r in &refs {
-                    if let Ok(s) = sim.world.get(*r) {
-                        s.dropped_by = Some(actor);
-                    }
-                }
                 let dropped = refs.first().copied();
                 info!("combat: {actor} died: it drops its {} ({item}){} (iDeathDropWeaponChance {chance:.0})", item_name(&sim, item), dropped.map_or(String::new(), |r| format!(": reference {r}")));
                 broken.write(WeaponBroken { form_id: actor.0, weapon: item, dropped });
@@ -2915,14 +3180,24 @@ fn death_drops(
 /// crippling text, owner chat 2026-10-18, "the first-person weapon sways, which shows
 /// most through scopes"; design: the shape and size]. The view comes back when the arms
 /// heal or the player stops aiming.
-#[allow(clippy::type_complexity)]
-fn arm_sway(time: Res<Time>, c: Res<Combat>, limbs: Res<PlayerLimbs>, control: Res<PlayerControl>, anim: Res<WeaponAnim>, mut player: ResMut<Player>, mut sway: Local<(f32, [f32; 2], bool)>) {
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn arm_sway(
+    time: Res<Time>,
+    c: Res<Combat>,
+    limbs: Res<PlayerLimbs>,
+    control: Res<PlayerControl>,
+    anim: Res<WeaponAnim>,
+    vats: Option<Res<crate::vats_mode::VatsMode>>,
+    mut player: ResMut<Player>,
+    mut sway: Local<(f32, [f32; 2], bool)>,
+) {
     let amp = match limbs.arms() {
         (true, true) => c.tuning.arms_sway_deg,
         (false, false) => 0.0,
         _ => c.tuning.arm_sway_deg,
     };
-    let on = amp > 0.0 && control.aiming && anim.ready;
+    let classic_vats = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_holds_aim);
+    let on = amp > 0.0 && control.aiming && anim.ready && !control.cinematic && !classic_vats;
     let (t, last, was) = &mut *sway;
     if on != *was {
         info!("combat: the view {} (crippled arms)", if on { "sways while aiming" } else { "stops swaying" });
@@ -3397,7 +3672,7 @@ pub fn world_blood(hit: &ImpactFx, blood: FormId, roll: f32, chance: f32, mut su
     let along = vec::normalize(hit.dir);
     let lines = [along, [0.0, 0.0, -1.0]];
     let (point, normal, dir) = lines.into_iter().filter(|d| vec::len(*d) > 0.5).find_map(|d| surface(hit.point, d, WORLD_BLOOD_REACH).map(|(p, n)| (p, n, d)))?;
-    Some(ImpactFx { impact: blood, shooter: FormId(0), point, normal, dir, actor: None, no_spray: true, no_decal: false, splatter: true })
+    Some(ImpactFx { impact: blood, shooter: FormId(0), point, normal, dir, actor: None, no_spray: true, no_decal: false, splatter: true, shot: None })
 }
 
 /// Whether a projectile of `damage` (the weapon's per projectile, before armour) does not
@@ -3837,6 +4112,28 @@ fn blast_entry_ops(g: &mut fnv_game::Game, cause: Option<Cause>, target: FormId)
     (a, t)
 }
 
+/// The damage threshold `target` shows when no hit is under way (the Pip-Boy ITEMS page's
+/// heading, #7385): its armour and DT actor value (`armour_dt`, [`target_armor`]) with its
+/// own Modify Damage Threshold (defender) entries applied by the code a hit uses
+/// (`damage::PerkHooks::dt_defender`), as [`blast_entry_ops`] gathers them for a blast with no
+/// cause: no attacker and no weapon on the entries' tabs, so an entry with no condition on
+/// them counts (Toughness, Sub-Dermal Armor), one with a condition on them does not (Hit the
+/// Deck, which needs an explosive) [design; hypothesis: that the original's Pip-Boy DT counts
+/// the same entries; observed in the record: Sub-Dermal Armor's one entry, point 56, Add 4,
+/// has no condition, #7385].
+fn shown_dt_of(g: &mut fnv_game::Game, target: FormId, armour_dt: f32) -> f32 {
+    use damage::PerkHooks;
+    blast_entry_ops(g, None, target).1.dt_defender(armour_dt)
+}
+
+/// [`shown_dt_of`] in the played world: the DT the Pip-Boy shows for `target`. Without a
+/// script runtime, its armour and DT actor value alone.
+pub(crate) fn shown_dt(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> f32 {
+    let dt = target_armor(c, script.as_deref_mut(), sim, target).0;
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return dt };
+    with_world(rt, sim, |rt| shown_dt_of(&mut rt.game, target, dt))
+}
+
 /// [`blast_entry_ops`] in the played world; without a script runtime, none.
 fn blast_perks(script: Option<&mut ScriptState>, sim: &mut SimState, cause: Option<Cause>, target: FormId) -> (damage::EntryOps, damage::EntryOps) {
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return Default::default() };
@@ -4053,7 +4350,7 @@ pub(crate) fn fire(
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
     mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::kill_cam::KillCam>>),
 ) {
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
@@ -4076,7 +4373,10 @@ pub(crate) fn fire(
     let eject_now = anim.ejects != c.ejects_seen;
     c.ejects_seen = anim.ejects;
     // VATS mode's marked shot due now: the point it goes straight at (vats-mode.md §9.1).
-    let mut vats_shot = vats.as_deref_mut().and_then(|v| v.take_shot());
+    let (mut vats_shot, mut vats_crit, mut vats_dismember) = match vats.as_deref_mut() {
+        Some(v) => (v.take_shot(), v.take_shot_crit_roll(), v.take_dismember_roll()),
+        None => (None, None, None),
+    };
     // The projectiles VATS mode's marked shots landed on end now (the player's tweak).
     for (id, weapon) in vats.as_deref_mut().map(|v| v.take_shot_down()).unwrap_or_default() {
         match c.shoot_down(id, (FormId::PLAYER_REF, weapon)) {
@@ -4222,8 +4522,10 @@ pub(crate) fn fire(
         } else if c.self_ammo && cycle.timing.fire_delay > 0.0 {
             cycle.phase = fnv_combat::attack::Phase::WindUp { left: cycle.timing.fire_delay };
             anim.wind_ups += 1;
-            c.vats_throw = Some(point);
+            c.vats_throw = Some(VatsThrow { point, crit_roll: vats_crit, dismember_roll: vats_dismember });
             vats_shot = None;
+            vats_crit = None;
+            vats_dismember = None;
             info!("combat: {} winds up for the VATS mode throw, it leaves at the clip's Hit key in {:.2} s", w.edid.as_deref().unwrap_or("?"), cycle.timing.fire_delay);
         } else {
             cycle.phase = fnv_combat::attack::Phase::WindUp { left: 0.0 };
@@ -4298,6 +4600,8 @@ pub(crate) fn fire(
             }
         }
         vats_shot = None;
+        vats_crit = None;
+        vats_dismember = None;
     }
     let own_dt = held_left.map_or(own_dt, |left| (left - 1e-4).max(0.0));
     let events = cycle.step(&c.tuning, Input { trigger: control.trigger && !broken_in_hand(&sim, id), reload: reload && !god, dt: own_dt, carried });
@@ -4310,7 +4614,14 @@ pub(crate) fn fire(
             v.throw_left();
         }
     }
-    let vats_shot = if throw_out { c.vats_throw.take().filter(|_| fired_now) } else { vats_shot };
+    let (vats_shot, vats_crit, vats_dismember) = if throw_out {
+        match c.vats_throw.take().filter(|_| fired_now) {
+            Some(t) => (Some(t.point), t.crit_roll, t.dismember_roll),
+            None => (None, None, None),
+        }
+    } else {
+        (vats_shot, vats_crit, vats_dismember)
+    };
     // A pull whose shot waits for the clip's `Hit` key: the clip starts now (`wind_ups`).
     if !was_winding && cycle.timing.fire_delay > 0.0 && matches!(cycle.phase, fnv_combat::attack::Phase::WindUp { .. }) {
         anim.wind_ups += 1;
@@ -4398,6 +4709,7 @@ pub(crate) fn fire(
                 // one (the Fists) [design].
                 let mods = if c.equipped.flatten() == Some(id) { c.mods } else { 0 };
                 fired.write(ShotFired { projectile: proj, weapon: id, mods, shooter: FormId::PLAYER_REF, at: None, dir: None });
+                let sound = shot_level(c.forms.weapons.get(&id), mods);
                 // A casing for each shot of a weapon with a casing model, from its
                 // `ShellCasingNode` at the game's eject speed (`fGunShellEjectSpeed`):
                 // at the shot, unless the attack clip has an `Eject` key (a bolt, lever
@@ -4563,19 +4875,40 @@ pub(crate) fn fire(
                 stats.projectiles += shots.len() as u32;
                 // ShowOff's SetProjectileTracerChanceOverride and SetForceDrawHitscanProjectiles.
                 let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
+                let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
+                let mut vats_spawned_id = None;
                 for p in shots {
                     let roll = c.rng.next_f32() < tracer_chance;
-                    let rolled = tracer_over.map_or(roll, |o| o && tracer_chance > 0.0) || c.tracer_hold.is_some();
-                    let shown = rolled || DRAW_EVERY_PROJECTILE || (draw_hitscan && p.hitscan);
+                    let rolled = !suppress_tracer && (tracer_over.map_or(roll, |o| o && tracer_chance > 0.0) || c.tracer_hold.is_some());
+                    let suppress_tracer_model = suppress_tracer && p.hitscan && p.motion == Motion::Missile && p.explosion.is_none();
+                    let shown = !suppress_tracer_model && (rolled || DRAW_EVERY_PROJECTILE || (draw_hitscan && p.hitscan));
                     // A line along the shot: for what is too fast to follow (found at
                     // once), and at the tracer chance for the rest [design].
-                    let tracer = rolled || (shown && instant(&p));
+                    let tracer = !suppress_tracer && (rolled || (shown && instant(&p)));
                     let dir = vec::normalize(p.vel);
                     c.next_visual += 1;
+                    if vats_shot.is_some() && vats_spawned_id.is_none() {
+                        vats_spawned_id = Some(c.next_visual);
+                    }
+                    let first_vats_pellet = vats_shot.is_some() && vats_spawned_id == Some(c.next_visual);
                     let from_muzzle = anim.muzzle.is_some() && leaving.seen.at(leaving.origin, 0.0) != eye;
-                    let by = By { actor: FormId::PLAYER_REF, weapon: id, ammo: c.ammo, harmless: false, sure: None, vats: vats_shot.is_some(), sneaking: control.sneak };
+                    let by = By {
+                        actor: FormId::PLAYER_REF,
+                        weapon: id,
+                        ammo: c.ammo,
+                        harmless: false,
+                        sure: None,
+                        vats: vats_shot.is_some(),
+                        sneaking: control.sneak,
+                        vats_crit_roll: if first_vats_pellet { vats_crit } else { None },
+                        vats_dismember_roll: if first_vats_pellet { vats_dismember } else { None },
+                        sound,
+                    };
                     let vats_aim = vats_shot.filter(|_| p.explosion.is_some() && !p.mine);
                     c.flying.push(Flying { p, vats_aim, nearest: f32::INFINITY, told_off: false, id: c.next_visual, proj, shown, dir, from_muzzle, origin: leaving.origin, seen: leaving.seen, tracer, projectiles_per_shot: chain.projectiles_per_shot, force, by, rref: None, registered: false, speed_mult: 1.0, ended_at: None, gassed: Vec::new(), proj_zones_hit: Vec::new() });
+                }
+                if let (Some(pid), Some(v)) = (vats_spawned_id, vats.as_deref_mut()) {
+                    v.note_projectile(pid);
                 }
                 let seen_from = leaving.seen.at(leaving.origin, 0.0);
                 // The flash itself is the renderer's (`ShotFired`); the test aid marks
@@ -4821,10 +5154,124 @@ pub fn vats_hit_estimate(c: &Combat, parts: &ActorParts, mut script: Option<&mut
     let blast = c.forms.chain_with(weapon, &w, c.ammo).explosion.and_then(|e| c.forms.explosions.get(&e)).map_or(0.0, |x| {
         let (dt, dr) = target_armor(c, script.as_deref_mut(), sim, t);
         let raw = damage::explosion_damage(&c.tuning, x.damage, x.radius, 0.0);
-        let (ap, tp) = blast_perks(script, sim, Some(Cause { actor: shooter, weapon }), t);
+        let (ap, tp) = blast_perks(script, sim, Some(Cause { actor: shooter, weapon, vats: true }), t);
         damage::blast_hit(&c.rules, &c.tuning, raw, dt, dr, &ap, &tp).dealt
     });
     Some(hit + blast)
+}
+
+/// Parameters for pre-rolling a Classic VATS attack's [`fnv_game::vats::VatsOutcome`].
+#[derive(Debug, Clone, Copy)]
+pub struct VatsOutcomeQuery {
+    pub weapon: FormId,
+    pub target: u32,
+    pub part: Option<u8>,
+    pub shots: u32,
+    /// Hit chance percentage (`0.0..=100.0`) for trailing burst rounds.
+    pub chance: f32,
+    pub power: f32,
+    pub hit: bool,
+    pub sneaking: bool,
+    pub crit_roll: f32,
+    pub dismember_roll: f32,
+}
+
+/// Pre-roll a Classic VATS attack's [`fnv_game::vats::VatsOutcome`] against the target's
+/// live health, limb condition, and dismemberment odds using the pre-rolled `crit_roll`
+/// and `dismember_roll` [design: #6909].
+pub fn vats_outcome_estimate(
+    c: &Combat,
+    parts: &ActorParts,
+    mut script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    q: VatsOutcomeQuery,
+) -> fnv_game::vats::VatsOutcome {
+    if !q.hit || q.target == 0 {
+        return fnv_game::vats::VatsOutcome::default();
+    }
+    let Some(mut w) = c.player_stats(q.weapon) else {
+        return fnv_game::vats::VatsOutcome::default();
+    };
+    let game_ref = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    script_weapon_critical_damage(game_ref, q.weapon, &mut w);
+    script_weapon_on_hit(game_ref, q.weapon, &mut w);
+    let shooter = FormId::PLAYER_REF;
+    let t = FormId(q.target);
+    let mut a = attacker(script.as_deref_mut(), sim, &c.rules, shooter, &w, true);
+    let melee_only = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.sneak_criticals_melee_only);
+    a.sneaking = (c.melee || !melee_only) && sneak_attack(script.as_deref(), shooter, q.sneaking, t);
+    let bp = c.vats_part(parts, q.target, q.part);
+    let hit_part = bp.as_ref().map_or_else(HitPart::default, BodyPart::hit_part);
+    if !hit_part.head && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.sneak_criticals_head_only) {
+        a.sneaking = false;
+    }
+    let h = HitInput { weapon: &w, projectiles: 1, condition: item_condition(sim, shooter, q.weapon), ammo_effects: &[], part: hit_part, power: q.power };
+    let (ap, tp) = hit_perks(script.as_deref_mut(), sim, shooter, q.weapon, Some(t));
+    let (hit_dt, hit_dr) = target_armor_for_zone(c, script.as_deref_mut(), sim, t, Some(Zone::of(bp.as_ref())));
+    let resist = target_resist(script.as_deref_mut(), sim, t, &w);
+    let nerve = companion_nerve(script.as_deref_mut(), sim, t);
+    let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target { dt: hit_dt, dr: hit_dr, resist, nerve, ..Target::default() }, &ap, &tp, q.crit_roll);
+    let blast = c.forms.chain_with(q.weapon, &w, c.ammo).explosion.and_then(|e| c.forms.explosions.get(&e)).map_or(0.0, |x| {
+        let (dt, dr) = target_armor(c, script.as_deref_mut(), sim, t);
+        let raw = damage::explosion_damage(&c.tuning, x.damage, x.radius, 0.0);
+        let (ap, tp) = blast_perks(script.as_deref_mut(), sim, Some(Cause { actor: shooter, weapon: q.weapon, vats: true }), t);
+        damage::blast_hit(&c.rules, &c.tuning, raw, dt, dr, &ap, &tp).dealt
+    });
+    let mult = if q.shots > 1 {
+        1.0 + (q.shots - 1) as f32 * (q.chance / 100.0).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let total_damage = (d.dealt + blast) * mult;
+    let total_limb_damage = d.limb_damage(w.limb_dmg_mult) * mult;
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else {
+        return fnv_game::vats::VatsOutcome { critical: d.critical, ..Default::default() };
+    };
+    let (hp_now, hp_max, limb_before, bloody_mess, fatal_crits_gib) = with_world(rt, sim, |rt| {
+        let (hp_now, hp_max) = rt.game.health_of(t);
+        let limb_before = bp
+            .as_ref()
+            .and_then(|b| b.actor_value.as_deref())
+            .and_then(fnv_game::combat::limb_condition)
+            .and_then(|av| {
+                let limbs = rt.game.limb_conditions(t);
+                limbs.get(usize::from(av).wrapping_sub(usize::from(*fnv_game::combat::LIMB_CONDITIONS.start()))).copied()
+            });
+        (hp_now, hp_max, limb_before, rt.game.has_bloody_mess(shooter), rt.game.tweaks.fatal_crits_gib)
+    });
+    let fatal = hp_now > 0.0 && f64::from(total_damage) >= hp_now;
+    let cripple = bp.as_ref().zip(limb_before).is_some_and(|(b, before)| {
+        let pool = hp_max * f64::from(b.health_percent) / 100.0;
+        before > 0.0 && pool > 0.0 && f64::from(total_limb_damage) / pool * 100.0 >= before
+    });
+    let (mut dismember, mut explode) = (false, false);
+    if fatal && q.part.is_some_and(|p| p != WEAPON_PART && p != fnv_phys::gore::GORE_PART && p != fnv_phys::actors::WHOLE) {
+        if let Some(bptd) = parts.data_of(q.target).and_then(|id| c.forms.body_parts.get(&id)) {
+            if let Some(part_def) = q.part.and_then(|p| bptd.parts.get(p as usize)) {
+                let fate = if fatal_crits_gib && d.critical && !a.sneaking {
+                    fnv_combat::dismember::scripted(bptd, part_def.location()).map(|(_, f)| f)
+                } else {
+                    let settings = fnv_combat::dismember::Settings::from_forms(&c.forms);
+                    let blow = fnv_combat::dismember::Blow {
+                        on_hit: fnv_combat::dismember::OnHit::from_label(w.on_hit.as_deref()),
+                        corpse: false,
+                        crippled: cripple || limb_before.is_some_and(|c| c <= 0.0),
+                        overkill: (total_damage - hp_now as f32).max(0.0),
+                        max_health: hp_max as f32,
+                        bloody_mess,
+                        sole_part: bptd.parts.len() == 1,
+                    };
+                    fnv_combat::dismember::decide(part_def, &blow, &settings, q.dismember_roll)
+                };
+                match fate {
+                    Some(fnv_combat::dismember::Fate::Explode) => explode = true,
+                    Some(fnv_combat::dismember::Fate::Sever) => dismember = true,
+                    None => {}
+                }
+            }
+        }
+    }
+    fnv_game::vats::VatsOutcome { critical: d.critical, fatal, explode, dismember, cripple, stranger: false }
 }
 
 /// The condition of the unit of `item` that `actor` uses; 1 when it carries none (the
@@ -4834,7 +5281,7 @@ fn item_condition(sim: &SimState, actor: FormId, item: FormId) -> f32 {
 }
 
 fn item_name(sim: &SimState, item: FormId) -> String {
-    sim.name(item).map_or_else(|| item.to_string(), str::to_string)
+    sim.name(item).map_or_else(|| item.to_string(), std::borrow::Cow::into_owned)
 }
 
 /// In god mode (`tgm`) the player's weapon and armour lose no condition: firing, a swing,
@@ -4850,6 +5297,15 @@ pub fn keeps_condition(actor: FormId, god: bool) -> bool {
 /// leave armour condition and floors untouched.
 fn hit_deals_damage(r: Option<&HitResult>, dealt: f32) -> bool {
     dealt > 0.0 && r.is_none_or(|r| !r.immune)
+}
+
+/// Whether a hit landed on an actor already dead with damage to spare: it takes no health
+/// (`immune`), but its whole damage is overkill (`HitResult::overkill`), so a shot through
+/// a corpse still bleeds onto the floor under it, as `world_blood` does for a living
+/// actor [design: #6939's blood-under-corpse; #7398: the zero-damage gate of #6821 had
+/// stopped it]. A shot resisted to nothing leaves no overkill and no blood.
+fn hit_on_corpse(r: Option<&HitResult>) -> bool {
+    r.is_some_and(|r| r.corpse && r.overkill > 0.0)
 }
 
 /// A hit of `damage` (before armour) wears the armour `target` wears in `zone` (§17):
@@ -5188,11 +5644,62 @@ pub(crate) fn apply_hit(
     guard_broken: bool,
     crit: Option<(FormId, bool)>,
 ) -> Option<HitResult> {
-    let (r, hit) = hit_actor(script, sim, target, dealt, info, stats, feedback, hud, effects, guard_broken, crit, &[])?;
+    apply_hit_in_vats(script, sim, target, dealt, info, stats, feedback, hud, messages, effects, guard_broken, crit, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_hit_in_vats(
+    script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    target: FormId,
+    dealt: f32,
+    info: HitInfo,
+    stats: &mut CombatStats,
+    feedback: &mut HitFeedback,
+    hud: Option<&mut HudMessage>,
+    messages: &mut MessageWriter<ActorHit>,
+    effects: &[FormId],
+    guard_broken: bool,
+    crit: Option<(FormId, bool)>,
+    in_vats: bool,
+) -> Option<HitResult> {
+    let mut reflected = Vec::new();
+    let (r, hit) = hit_actor_inner(script, sim, target, dealt, info, stats, feedback, hud, effects, guard_broken, crit, &[], in_vats, true, Some(&mut reflected))?;
     if let Some(h) = hit {
         messages.write(h);
     }
+    for rh in reflected {
+        messages.write(rh);
+    }
     Some(r)
+}
+
+/// Classify a hit into a Code Mods 0.2 `combat-pipeline` `DamageKind` using weapon
+/// animation type (`0..=2` = HandToHand / 1H Melee / 2H Melee) and weapon skill
+/// (`38` = Melee Weapons, `45` = Unarmed) rather than target blocking state.
+fn classify_pre_damage_kind(
+    weapon_anim_types: &std::collections::HashMap<FormId, i64>,
+    weapon_skills: &std::collections::HashMap<FormId, i64>,
+    info: &HitInfo,
+    has_blast: bool,
+) -> fnv_codemod::phase2b1::DamageKind {
+    if info.explosion || has_blast {
+        fnv_codemod::phase2b1::DamageKind::Explosion
+    } else if info.projectile.is_some() {
+        fnv_codemod::phase2b1::DamageKind::Projectile
+    } else if let Some(w) = info.weapon {
+        let is_melee = matches!(weapon_anim_types.get(&w), Some(0..=2))
+            || matches!(weapon_skills.get(&w), Some(38 | 45));
+        if is_melee {
+            fnv_codemod::phase2b1::DamageKind::Melee
+        } else {
+            fnv_codemod::phase2b1::DamageKind::Ballistic
+        }
+    } else if info.attacker.is_some() {
+        fnv_codemod::phase2b1::DamageKind::Melee
+    } else {
+        fnv_codemod::phase2b1::DamageKind::Fall
+    }
 }
 
 /// [`apply_hit`] with an explosion's limb damage (`blast`, [`blast_limb_hits`]; empty for
@@ -5202,11 +5709,11 @@ pub(crate) fn apply_hit(
 /// caller to send once it has decided a knockdown (none for the player, whose
 /// [`PlayerHit`] is in `feedback`).
 #[allow(clippy::too_many_arguments)]
-fn hit_actor(
-    script: Option<&mut ScriptState>,
+fn hit_actor_inner(
+    mut script: Option<&mut ScriptState>,
     sim: &mut SimState,
     target: FormId,
-    dealt: f32,
+    mut dealt: f32,
     info: HitInfo,
     stats: &mut CombatStats,
     feedback: &mut HitFeedback,
@@ -5215,6 +5722,9 @@ fn hit_actor(
     guard_broken: bool,
     crit: Option<(FormId, bool)>,
     blast: &[LimbHit],
+    in_vats: bool,
+    allow_pre_damage: bool,
+    reflected_hits: Option<&mut Vec<ActorHit>>,
 ) -> Option<(HitResult, Option<ActorHit>)> {
     let mine = info.attacker == Some(FormId::PLAYER_REF);
     // A co-op guest's ([`CombatStats::relay`]): the player's hits on others go to the
@@ -5225,6 +5735,69 @@ fn hit_actor(
                 out.push(RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, limb: info.limb });
             }
             return None;
+        }
+    }
+    // Code Mods 0.2 Phase 2B.1: authoritative `on-pre-damage` hook before any HP subtraction.
+    // Skipped for reflected hits (`allow_pre_damage == false`) to prevent infinite reflection loops.
+    if allow_pre_damage && dealt > 0.0 {
+        let folded = script
+            .as_deref_mut()
+            .and_then(|s| s.rt.as_mut())
+            .and_then(|rt| {
+                let damage_kind = classify_pre_damage_kind(
+                    &rt.game.data.weapon_anim_types,
+                    &rt.game.data.weapon_skills,
+                    &info,
+                    !blast.is_empty(),
+                );
+                let is_headshot = info.limb.is_some_and(|l| l.condition == fnv_game::combat::HEAD) || info.location == 1;
+                let pre_event = fnv_codemod::phase2b1::PreDamageEvent {
+                    attacker: info.attacker.map(|f| f.0),
+                    target: target.0,
+                    base_damage: dealt,
+                    weapon: info.weapon.map(|f| f.0),
+                    damage_kind,
+                    is_critical: info.critical,
+                    is_headshot,
+                    hit_pos: ref_pos(sim, target),
+                };
+                crate::codemods::run_pre_damage(rt, sim, &pre_event)
+            });
+        if let Some(folded) = folded {
+            dealt = folded.effective_damage;
+            if folded.reflect_to_attacker > 0.0 {
+                if let Some(attacker) = info.attacker.filter(|&a| a != target) {
+                    let reflect_info = HitInfo {
+                        attacker: Some(target),
+                        weapon: info.weapon,
+                        ..HitInfo::default()
+                    };
+                    if let Some((_, Some(rh))) = hit_actor_inner(
+                        script.as_deref_mut(),
+                        sim,
+                        attacker,
+                        folded.reflect_to_attacker,
+                        reflect_info,
+                        stats,
+                        feedback,
+                        hud.as_deref_mut(),
+                        &[],
+                        false,
+                        None,
+                        &[],
+                        false,
+                        false,
+                        None,
+                    ) {
+                        if let Some(out) = reflected_hits {
+                            out.push(rh);
+                        }
+                    }
+                }
+            }
+            if folded.cancelled {
+                return Some((HitResult { immune: true, ..HitResult::default() }, None));
+            }
         }
     }
     let rt = script.and_then(|s| s.rt.as_mut())?;
@@ -5253,9 +5826,13 @@ fn hit_actor(
     let span = info_span!("combat::game_hit").entered();
     let mut r = with_world(rt, sim, |rt| rt.game.hit(target, dealt as f64, info));
     drop(span);
+    if r.corpse {
+        // Keep the result for selection without live events, disarms or HUD feedback.
+        return Some((r, None));
+    }
     let blasted = blast_limbs(rt, sim, target, info, blast, &r);
     r.crippled |= !blasted.is_empty();
-    let name = sim.ref_name(Some(&rt.game), target.0).map_or_else(|| target.to_string(), str::to_string);
+    let name = sim.ref_name(Some(&rt.game), target.0).map_or_else(|| target.to_string(), std::borrow::Cow::into_owned);
     if let Some((spell, on_death)) = crit.filter(|_| info.critical && !r.immune) {
         let _span = info_span!("combat::crit_effect").entered();
         let done = with_world(rt, sim, |rt| rt.game.apply_crit_effect(target, spell, on_death, r.died, info.attacker));
@@ -5285,9 +5862,14 @@ fn hit_actor(
     }
     if r.died {
         if mine {
-            // For a kill camera outside VATS mode (`crate::kill_cam`, the player's tweak).
-            if let Ok(mut k) = PLAYER_KILLS.lock() {
-                k.push((target, info.weapon.unwrap_or(FormId(0)), r.limb.map(|l| l.0)));
+            // For a kill camera outside VATS mode (`crate::kill_cam`, the player's tweak):
+            // skip VATS-originated hits and hits while VATS is active so they never leak
+            // into real-time kill cameras if VATS ends on the same frame or a slow VATS
+            // projectile lands after `WATCH_AFTER`.
+            if !in_vats && rt.game.vats.mode == fnv_game::vats::MODE_OFF {
+                if let Ok(mut k) = PLAYER_KILLS.lock() {
+                    k.push((target, info.weapon.unwrap_or(FormId(0)), r.limb.map(|l| l.0)));
+                }
             }
             stats.kills += 1;
             stats.xp += r.xp;
@@ -5395,10 +5977,13 @@ pub fn set_god_mode(on: bool) {
 /// through `Game::hit`, and at 0 the player dies.
 #[allow(clippy::too_many_arguments)]
 fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, info: HitInfo, stats: &mut CombatStats, hud: Option<&mut HudMessage>, effects: &[FormId], feedback: &mut HitFeedback, blast: &[LimbHit]) -> Option<HitResult> {
-    let by = info.attacker.map_or("?".to_string(), |a| sim.ref_name(Some(&rt.game), a.0).map_or_else(|| a.to_string(), str::to_string));
+    let by = info.attacker.map_or("?".to_string(), |a| sim.ref_name(Some(&rt.game), a.0).map_or_else(|| a.to_string(), std::borrow::Cow::into_owned));
     stats.player_hits += 1;
     if god_mode() {
         info!("combat: {by} hits the player for {dealt:.1} (god mode: no damage taken)");
+        if rt.game.is_dead(FormId::PLAYER_REF) {
+            return Some(HitResult { immune: true, corpse: true, ..HitResult::default() });
+        }
         // Still a hit: a crippled torso flinches (`player_flinch`).
         let torso_crippled = with_world(rt, sim, |rt| rt.game.is_crippled(FormId::PLAYER_REF, fnv_game::combat::TORSO));
         feedback.player_hits.push(PlayerHit { crippled: false, part_crippled: false, torso_crippled });
@@ -5408,6 +5993,9 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
     with_world(rt, sim, |rt| hit_effects::apply(&mut rt.game, &mut stats.hit_effects, FormId::PLAYER_REF, effects, info.attacker));
     let limb_before = info.limb.and_then(|l| with_world(rt, sim, |rt| fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, l.condition).ok()));
     let mut r = with_world(rt, sim, |rt| rt.game.hit(FormId::PLAYER_REF, dealt as f64, info));
+    if r.corpse {
+        return Some(r);
+    }
     if let Some((before, (code, condition))) = limb_before.zip(r.limb).filter(|(before, (_, after))| before > after) {
         info!("combat: the player's {} takes {:.1}, condition {condition:.1}", limb_name(code), before - condition);
     }
@@ -5429,6 +6017,97 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
         }
     }
     Some(r)
+}
+
+/// Apply authoritative impact & radial splash damage from Code Mods 0.2
+/// `combat-pipeline.spawn-projectile` hits.
+#[allow(clippy::too_many_arguments)]
+fn apply_codemod_projectile_impacts(
+    bridge: Option<Res<crate::codemod_p2b1::Phase2b1Bridge>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+    phys: Res<PhysState>,
+    player: Option<Res<Player>>,
+    mut stats: ResMut<CombatStats>,
+    mut feedback: ResMut<HitFeedback>,
+    mut hud: Option<ResMut<HudMessage>>,
+    mut messages: MessageWriter<ActorHit>,
+) {
+    let Some(bridge) = bridge else {
+        return;
+    };
+    let impacts = bridge.drain_projectile_impacts();
+    if impacts.is_empty() {
+        return;
+    }
+    for impact in impacts {
+        if impact.damage <= 0.0 || !impact.damage.is_finite() {
+            continue;
+        }
+        let shooter = impact.shooter.map(FormId);
+        let mut hit_targets = Vec::new();
+        if let Some(direct) = impact.direct_target {
+            let target = FormId(direct);
+            let info = HitInfo {
+                attacker: shooter,
+                projectile: None,
+                ..HitInfo::default()
+            };
+            let _ = apply_hit(
+                script.as_deref_mut(),
+                &mut sim,
+                target,
+                impact.damage,
+                info,
+                &mut stats,
+                &mut feedback,
+                hud.as_deref_mut(),
+                &mut messages,
+                &[],
+                false,
+                None,
+            );
+            hit_targets.push(target);
+        }
+        if impact.impact_radius > 0.0 {
+            let candidates = crate::codemod_p2b::actors_in_radius(
+                &sim,
+                &phys,
+                player.as_deref(),
+                impact.game_pos,
+                impact.impact_radius,
+                32,
+            );
+            for hit in candidates {
+                let target = hit.form_id;
+                if hit_targets.contains(&target) || shooter == Some(target) {
+                    continue;
+                }
+                let dist = hit.distance;
+                let falloff = (1.0 - (dist / impact.impact_radius).clamp(0.0, 1.0)).max(0.15);
+                let splash_dmg = impact.damage * falloff;
+                let info = HitInfo {
+                    attacker: shooter,
+                    explosion: true,
+                    ..HitInfo::default()
+                };
+                let _ = apply_hit(
+                    script.as_deref_mut(),
+                    &mut sim,
+                    target,
+                    splash_dmg,
+                    info,
+                    &mut stats,
+                    &mut feedback,
+                    hud.as_deref_mut(),
+                    &mut messages,
+                    &[],
+                    false,
+                    None,
+                );
+            }
+        }
+    }
 }
 
 /// Convert reach from the body to the player's actual swing distance.
@@ -5454,7 +6133,7 @@ fn melee(
     (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, mut loops): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, MessageWriter<LoopSound>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, mut p2b_hooks): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
@@ -5505,7 +6184,8 @@ fn melee(
     // Block is enabled (`instant_power`, docs/design/tweaks.md; #3753).
     let blocking = control.aiming && !vats_tap;
     let instant_power = blocking && tweaks.as_ref().is_some_and(|t| t.power_attack_if_blocking);
-    let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power, automatic: w.automatic.then(|| automatic_blow_interval(&w)) };
+    let own_dt = dt * vats.as_deref().map_or(1.0, |v| v.player_rate());
+    let input = MeleeInput { trigger: (control.trigger || vats_tap) && !broken_in_hand(&sim, id), dt: own_dt, forward, right, first: &first, rolls: [c.swing_rng.next_f32(), c.swing_rng.next_f32()], power_override: w.power_attack_override.as_deref(), blocking, instant_power, automatic: w.automatic.then(|| automatic_blow_interval(&w)) };
     let mut strike = None;
     for e in c.swings.tick(input, &c.tuning, SwingTiming::of(None, None, None, speed, fallback)) {
         match e {
@@ -5657,6 +6337,24 @@ fn melee(
         // A blow that lands wears the weapon, once however many it strikes (§17); the
         // blow itself is dealt at the condition the weapon had.
         let weapon_condition = item_condition(&sim, FormId::PLAYER_REF, id);
+        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::ProjectileHit)) {
+            for (actor, h) in hits.iter().map(|(a, h)| (Some(*a), h)).chain(struck_world.iter().map(|h| (None, h))) {
+                if h.part == Some(WEAPON_PART) {
+                    continue;
+                }
+                q.push(crate::codemod_p2b::Phase2bEvent::ProjectileHit {
+                    shooter: FormId::PLAYER_REF,
+                    weapon: id,
+                    projectile: None,
+                    hit_actor: actor.map(|a| FormId(a as u32)),
+                    hit_object: h.object.map(|o| FormId(o as u32)),
+                    point: h.point,
+                    normal: h.normal,
+                    material: h.material,
+                    melee_ray: true,
+                });
+            }
+        }
         // The blow's impacts, as a shot's (the owner's playtest list 5 item 24): blood on
         // the actors struck, dust or sparks on the world, with their sounds.
         if let Some(s) = sfx.as_deref() {
@@ -5671,7 +6369,7 @@ fn melee(
                     Some(impact) => {
                         stats.melee_impacts += 1;
                         debug!("combat: melee impact {impact} ({material}) at ({:.0}, {:.0}, {:.0})", h.point[0], h.point[1], h.point[2]);
-                        show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: FormId::PLAYER_REF, point: h.point, normal: h.normal, dir, actor: actor.map(|a| a as u32), no_spray: false, no_decal: false, splatter: false }, &mut sounds, &mut impacts);
+                        show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: FormId::PLAYER_REF, point: h.point, normal: h.normal, dir, actor: actor.map(|a| a as u32), no_spray: false, no_decal: false, splatter: false, shot: None }, &mut sounds, &mut impacts);
                     }
                     None => debug!("combat: {} has no impact for {material}", w.edid.as_deref().unwrap_or("?")),
                 }
@@ -5703,11 +6401,11 @@ fn melee(
                 let roll = c.rng.next_f32();
                 let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, None);
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                damage_destructible(c, &mut sim, script.as_deref_mut(), r, d.dealt, Some(Cause { actor: FormId::PLAYER_REF, weapon: id }));
+                damage_destructible(c, &mut sim, script.as_deref_mut(), r, d.dealt, Some(Cause { actor: FormId::PLAYER_REF, weapon: id, vats: vats_mark.is_some() }));
                 stats.object_scripts += ran as u32;
                 info!(
                     "combat: blow hits {} {r} at ({:.0}, {:.0}, {:.0}){}",
-                    sim.base_of(obj as u32).and_then(|b| sim.name(b).map(str::to_string)).unwrap_or_else(|| "object".into()),
+                    sim.base_of(obj as u32).and_then(|b| sim.name(b).map(std::borrow::Cow::into_owned)).unwrap_or_else(|| "object".into()),
                     point[0],
                     point[1],
                     point[2],
@@ -5728,7 +6426,7 @@ fn melee(
                 a.sneaking = false;
             }
             let h = HitInput { weapon: &w, projectiles: 1, condition: weapon_condition, ammo_effects: &[], part, power: power_mult };
-            let roll = c.rng.next_f32();
+            let roll = vats.as_deref_mut().and_then(|v| v.take_melee_crit_roll(target)).unwrap_or_else(|| c.rng.next_f32());
             let (ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, Some(target));
             if hit.part == Some(WEAPON_PART) {
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
@@ -5788,7 +6486,7 @@ fn melee(
             items.extend(vats_special.and_then(|s| s.effect));
             note_hit_point(script.as_deref_mut(), target, hit.point);
             note_armour(script.as_deref_mut(), target, &d);
-            let r = apply_hit(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)));
+            let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some());
             armour_lines(script.as_deref_mut(), Some(FormId::PLAYER_REF), target, &d, c.tuning.dt_floor);
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
             if r.as_ref().is_some_and(|r| !r.died && !r.immune && !r.knocked_out) {
@@ -5814,6 +6512,7 @@ fn melee(
                 }
             }
             if let Some(mut check) = r.as_ref().and_then(|r| dismember_check(target, hit.part, &w, r, Some(FormId::PLAYER_REF), hit.point, player.look_dir())) {
+                check.roll = vats.as_deref_mut().and_then(|v| v.take_melee_dismember_roll(target));
                 crit_gib(c, &parts, script.as_deref(), d.critical && !a.sneaking, &mut check);
                 dm.checks.push(check);
             }
@@ -6057,7 +6756,7 @@ fn actor_attacks(
     mut dm: ResMut<crate::dismember::Dismemberment>,
     mut grenade_probe: ResMut<held_grenade_probe::Probe>,
     mut launch_probe: Option<ResMut<projectile_launch_probe::Probe>>,
-    time: Res<Time>,
+    (time, kill_cam): (Res<Time>, Option<Res<crate::kill_cam::KillCam>>),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let c = &mut *c;
@@ -6124,7 +6823,8 @@ fn actor_attacks(
             }
         }
         let (tracer_chance, force) = projectile.map_or((0.0, 0.0), |p| (p.tracer_chance, p.impact_force));
-        let by = By { actor: s.shooter, weapon: s.weapon, ammo, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false };
+        let sound = shot_level(c.forms.weapons.get(&s.weapon), mods);
+        let by = By { actor: s.shooter, weapon: s.weapon, ammo, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound };
         let rng = &mut c.rng;
         let mut rand = || rng.next_f32();
         let mut ps = projectile.map_or_else(Vec::new, |p| shot::fire_projectile(p, &chain, leaving.origin, leaving.aim, s.cone, Some(own), gravity, &c.tuning, &mut rand));
@@ -6140,11 +6840,13 @@ fn actor_attacks(
         }
         let probe_created = ps.len();
         let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
+        let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
         for p in ps {
             let roll = c.rng.next_f32() < tracer_chance;
-            let rolled = tracer_over.map_or(roll, |o| o && tracer_chance > 0.0) || c.tracer_hold.is_some();
-            let shown = rolled || DRAW_EVERY_PROJECTILE || (draw_hitscan && p.hitscan);
-            let tracer = rolled || (shown && instant(&p));
+            let rolled = !suppress_tracer && (tracer_over.map_or(roll, |o| o && tracer_chance > 0.0) || c.tracer_hold.is_some());
+            let suppress_tracer_model = suppress_tracer && p.hitscan && p.motion == Motion::Missile && p.explosion.is_none();
+            let shown = !suppress_tracer_model && (rolled || DRAW_EVERY_PROJECTILE || (draw_hitscan && p.hitscan));
+            let tracer = !suppress_tracer && (rolled || (shown && instant(&p)));
             let dir = vec::normalize(p.vel);
             c.next_visual += 1;
             c.flying.push(Flying { p, vats_aim: None, nearest: f32::INFINITY, told_off: false, id: c.next_visual, proj, shown, dir, from_muzzle: s.muzzle.is_some(), origin: leaving.origin, seen: leaving.seen, tracer, projectiles_per_shot: chain.projectiles_per_shot, force, by, rref: None, registered: false, speed_mult: 1.0, ended_at: None, gassed: Vec::new(), proj_zones_hit: Vec::new() });
@@ -6174,7 +6876,8 @@ fn actor_attacks(
     grenade_probe.receiver_done(time.elapsed_secs());
     for b in blows.read() {
         // The weapon: its own, else the Fists; a creature's own attack damage in the Fists'
-        // place [design: the Fists' other figures stand in for a creature's].
+        // place [design: the Fists' other figures stand in for a creature's], its critical
+        // damage too, and its blow always whole (no Fists' condition).
         let Some(id) = b.weapon.or(c.fists) else { continue };
         // [design] NPCs carrying an already-modded weapon (e.g. player-modded) apply its
         // weapon-mod stats (`WeaponStats::modded`) even when `npc-weapon-mods` is off;
@@ -6184,12 +6887,18 @@ fn actor_attacks(
         let game_ref = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
         script_weapon_critical_damage(game_ref, id, &mut w);
         script_weapon_on_hit(game_ref, id, &mut w);
+        // A creature's blow: its DATA Damage, and a critical adds it again (2× before
+        // armour), not the Fists' critical damage nor a script's change to it
+        // [observed: issue #7420's capture of 2026-12-11, combat-rules.md §2].
         if let Some(d) = b.creature_damage {
             w.base_damage = d.round() as i32;
+            w.crit_damage = d.round().max(0.0) as u32;
         }
         stats.actor_strikes += 1;
         let mut a = attacker(script.as_deref_mut(), &mut sim, &c.rules, b.attacker, &w, false);
         a.sneaking = sneak_attack(script.as_deref(), b.attacker, false, b.target);
+        // …and no UnarmedDamage actor value [observed: the same capture].
+        a.creature = b.creature_damage.is_some();
         // A person's power attack: × its direction's fDamagePowerAttack…Bonus, as the
         // player's (combat-rules.md §10.1); a creature's deals its usual damage.
         let power = b.anim.filter(|_| b.creature_damage.is_none()).and_then(fnv_combat::melee::PowerDir::of_group).map_or(1.0, |d| d.damage(&c.rules));
@@ -6200,7 +6909,7 @@ fn actor_attacks(
         let bp = (b.target == FormId::PLAYER_REF).then(|| player_body_part(c, &phys, player.as_deref(), b.point)).flatten();
         let located = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.npc_melee_part_damage);
         let part = bp.as_ref().filter(|_| located).map_or_else(HitPart::default, BodyPart::hit_part);
-        let h = HitInput { weapon: &w, projectiles: 1, condition: if whole { 1.0 } else { item_condition(&sim, b.attacker, id) }, ammo_effects: &[], part, power };
+        let h = HitInput { weapon: &w, projectiles: 1, condition: if whole || b.creature_damage.is_some() { 1.0 } else { item_condition(&sim, b.attacker, id) }, ammo_effects: &[], part, power };
         if power != 1.0 {
             info!("combat: {}'s power attack {} on {}: damage x{power:.1}", b.attacker, b.anim.unwrap_or("?"), b.target);
         }
@@ -6277,7 +6986,7 @@ fn actor_attacks(
             };
             if let (Some(impact), _) = picked {
                 stats.melee_impacts += 1;
-                show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: b.attacker, point: b.point, normal: vec::scale(b.dir, -1.0), dir: b.dir, actor: Some(b.target.0), no_spray: false, no_decal: false, splatter: false }, &mut sounds, &mut impacts);
+                show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: b.attacker, point: b.point, normal: vec::scale(b.dir, -1.0), dir: b.dir, actor: Some(b.target.0), no_spray: false, no_decal: false, splatter: false, shot: None }, &mut sounds, &mut impacts);
             }
         }
         // A blow that lands wears the weapon once, as the player's (§17); the Fists and
@@ -6462,7 +7171,7 @@ fn sync_live_projectile_edits(c: &mut Combat, game: &mut fnv_game::game::Game<'_
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn fly(
     time: Res<Time>,
     mut c: ResMut<Combat>,
@@ -6479,7 +7188,7 @@ fn fly(
     anim: Res<WeaponAnim>,
     sfx: Option<Res<Sfx>>,
     mut effects: ShotEffects,
-    (mut dm, mut snap): (ResMut<crate::dismember::Dismemberment>, Option<ResMut<crate::bullet_snap::BulletSnap>>),
+    (mut dm, mut snap, kill_cam, mut p2b_hooks): (ResMut<crate::dismember::Dismemberment>, Option<ResMut<crate::bullet_snap::BulletSnap>>, Option<Res<crate::kill_cam::KillCam>>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
 ) {
     sync_condition_penalty(&mut c, script.as_deref());
     let dt = time.delta_secs();
@@ -6551,7 +7260,7 @@ fn fly(
                     continue;
                 }
                 effects.5.write(crate::RefChanged::new(id.0));
-                c.boom.push(QueuedBlast { id: explosion, at: pos, cause: Some(Cause { actor, weapon }), normal: None, source: None, emitter: None });
+                c.boom.push(QueuedBlast { id: explosion, at: pos, cause: Some(Cause { actor, weapon, vats: false }), normal: None, source: None, emitter: None });
                 n += 1;
             }
             info!("combat: {actor} detonates placed explosives: {n}");
@@ -6638,6 +7347,7 @@ fn fly(
     {
         let world = view(&mut phys, script.as_deref(), Some(&sim));
         let hold = c.tracer_hold;
+        let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && hold.is_none();
         for f in &mut c.flying {
             let before = f.p.pos;
             // Where it is drawn: from the muzzle, closing on its path (`Seen`).
@@ -6646,7 +7356,7 @@ fn fly(
             // where it ended.
             let at_once = instant(&f.p) && f.p.age == 0.0;
             let fade = c.forms.projectiles.get(&f.proj).map_or(0.0, |p| p.fade_duration);
-            let (id, proj, speed, beam, owner) = (f.id, f.proj, f.p.speed, f.p.motion == Motion::Beam, f.by.actor);
+            let (id, proj, speed, beam, owner, sound) = (f.id, f.proj, f.p.speed, f.p.motion == Motion::Beam, f.by.actor, f.by.sound);
             // What stays on show after the shot (a beam, the line along the shot) keeps
             // its start on the muzzle: the attack clip moves the gun in the frames after
             // the shot [observed: the laser rifle's muzzle is 10 units higher one frame
@@ -6668,7 +7378,7 @@ fn fly(
             let snap_damage = c.forms.weapons.get(&f.by.weapon).map_or(0.0, |w| w.base_damage as f32);
             let snap_supersonic = c.forms.projectiles.get(&f.proj).is_some_and(|p| p.has("Supersonic"));
             let snap_eligible = f.p.motion == Motion::Missile && !f.p.mine && !f.p.detonates && (f.p.explosion.is_none() || snap_supersonic);
-            let ghost = move |to: V3, hit_player: bool| Ghost { id, proj, rref, owner, from: seen_before, to, speed, travelled: 0.0, beam, left: fade, fade, fresh: true, follow: follow && beam, damage: snap_damage, snap_eligible, hit_player };
+            let ghost = move |to: V3, hit_player: bool| Ghost { id, proj, rref, owner, sound, from: seen_before, to, speed, travelled: 0.0, beam, left: fade, fade, fresh: true, follow: follow && beam, damage: snap_damage, snap_eligible, hit_player };
             let line = move |to: V3, life: f32| Mark { follow, ..Mark::tracer(seen_before, to, life) };
             let touched_before = f.p.first_contact.is_some();
             let first = f.p.age == 0.0;
@@ -6822,7 +7532,7 @@ fn fly(
                             let struck = actor.map(|a| if a == PLAYER { FormId::PLAYER_REF } else { FormId(a as u32) });
                             c.landed.push(LandedThrow { weapon, proj: f.proj, point, normal: Some(normal), dir: f.dir, struck, by: f.by.actor });
                         }
-                        if f.tracer {
+                        if f.tracer && !suppress_tracer {
                             debug!(
                                 "combat: tracer from ({:.1}, {:.1}, {:.1}) to the hit at ({:.1}, {:.1}, {:.1})",
                                 seen_before[0], seen_before[1], seen_before[2], point[0], point[1], point[2]
@@ -6845,7 +7555,7 @@ fn fly(
                     ProjEvent::Splash { point, dir } => {
                         let delay = if at_once && !beam && speed > 0.0 { vec::len(vec::sub(point, f.origin)) / speed } else { 0.0 };
                         let water_impact = timed_water_impact(water_entry_kind(f.p.motion, f.p.explosion.is_some()), delay, detonated_now);
-                        c.splashes.push(Splash { due: c.time + delay, point, dir, weapon: f.by.weapon, shooter: f.by.actor, water_impact });
+                        c.splashes.push(Splash { due: c.time + delay, point, dir, weapon: f.by.weapon, shooter: f.by.actor, sound: f.by.sound, water_impact });
                     }
                     // A tracer that meets nothing is drawn to where it ends.
                     ProjEvent::Expired { point } => {
@@ -6858,7 +7568,7 @@ fn fly(
                             if let Some(weapon) = lands {
                                 c.landed.push(LandedThrow { weapon, proj: f.proj, point: center, normal: Some(normal), dir: f.dir, struck: f.by.sure, by: f.by.actor });
                             }
-                            if f.tracer {
+                            if f.tracer && !suppress_tracer {
                                 c.marks.push(line(center, hold.unwrap_or(0.08)));
                             }
                             if at_once && f.shown {
@@ -6869,7 +7579,7 @@ fn fly(
                             if let Some(weapon) = lands {
                                 c.landed.push(LandedThrow { weapon, proj: f.proj, point, normal: None, dir: f.dir, struck: None, by: f.by.actor });
                             }
-                            if f.tracer {
+                            if f.tracer && !suppress_tracer {
                                 c.marks.push(line(point, hold.unwrap_or(0.08)));
                             }
                             if at_once && f.shown {
@@ -6879,7 +7589,7 @@ fn fly(
                     }
                 }
             }
-            if f.tracer && f.p.alive {
+            if f.tracer && !suppress_tracer && f.p.alive {
                 c.marks.push(Mark::tracer(seen_before, f.seen.at(f.p.pos, f.p.travelled), hold.unwrap_or(0.05)));
             }
             if vec::len(f.p.vel) > 1.0 {
@@ -6993,12 +7703,12 @@ fn fly(
         s.retain_active(|id| c.flying.iter().any(|f| f.id == id) || c.ghosts.iter().any(|g| g.id == id));
     }
     visuals.flying.clear();
-    visuals.flying.extend(c.flying.iter().filter(|f| f.shown).map(|f| ShotVisual { id: f.id, projectile: f.proj, owner: f.by.actor, pos: f.seen.at(f.p.pos, f.p.travelled), dir: f.dir, beam: None, travelled: f.p.travelled, strength: 1.0 }));
+    visuals.flying.extend(c.flying.iter().filter(|f| f.shown).map(|f| ShotVisual { id: f.id, projectile: f.proj, owner: f.by.actor, pos: f.seen.at(f.p.pos, f.p.travelled), dir: f.dir, beam: None, travelled: f.p.travelled, strength: 1.0, shot: f.by.sound }));
     visuals.flying.extend(c.ghosts.iter().map(|g| {
         let d = vec::sub(g.to, g.from);
         let len = vec::len(d);
         let dir = if len > 1e-3 { vec::scale(d, 1.0 / len) } else { [0.0, 1.0, 0.0] };
-        ShotVisual { id: g.id, projectile: g.proj, owner: g.owner, pos: vec::add(g.from, vec::scale(dir, g.travelled)), dir, beam: g.beam.then_some(len), travelled: g.travelled, strength: beam_strength(g.beam, g.left, g.fade) }
+        ShotVisual { id: g.id, projectile: g.proj, owner: g.owner, pos: vec::add(g.from, vec::scale(dir, g.travelled)), dir, beam: g.beam.then_some(len), travelled: g.travelled, strength: beam_strength(g.beam, g.left, g.fade), shot: g.sound }
     }));
     // Record due crossings before this frame's detonations: a lobber can cross
     // the surface and strike the bed on one step. Keep the authored IPCT and its
@@ -7069,7 +7779,7 @@ fn fly(
         // A blast whose object effect burns sets the grass under it alight
         // (`crate::grass_fire`); not one that threw up water.
         if let (Some(item), Some(g), None) = (x.enchantment, ground.as_ref(), water) {
-            c.fire_landed.push(crate::grass_fire::Landed { point: g.point, item, by: cause.map(|k| k.actor) });
+            c.fire_landed.push(crate::grass_fire::Landed { point: g.point, item: Some(item), by: cause.map(|k| k.actor) });
         }
         if let Some(e) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&id)) {
             for sound in e.sound_1.into_iter().chain(e.sound_2) {
@@ -7083,7 +7793,7 @@ fn fly(
             let impact = e.impact_dataset.zip(ground.as_ref().filter(|_| water.is_none())).and_then(|(set, g)| sfx.as_deref()?.forms.impact_id(set, fnv_combat::fx::impact_material(g.material)));
             if let (Some(impact), Some(g)) = (impact, ground.filter(|_| water.is_none())) {
                 // The dirt is the cause's (no one's without one): detection hears it as theirs.
-                effects.1.write(ImpactFx { impact, shooter: cause.map_or(FormId(0), |c| c.actor), point: g.point, normal: g.normal, dir: [0.0, 0.0, -1.0], actor: None, no_spray: false, no_decal: false, splatter: false });
+                effects.1.write(ImpactFx { impact, shooter: cause.map_or(FormId(0), |c| c.actor), point: g.point, normal: g.normal, dir: [0.0, 0.0, -1.0], actor: None, no_spray: false, no_decal: false, splatter: false, shot: None });
                 if let Some(i) = sfx.as_deref().and_then(|s| s.forms.impacts.get(&impact)) {
                     for sound in i.sound_1.into_iter().chain(i.sound_2) {
                         effects.0.write(PlaySound { sound, at: Some(g.point) });
@@ -7145,7 +7855,11 @@ fn fly(
             // Its limb damage, on the torso and legs (crippled-limbs.md §5): from the damage
             // after armour; `Game::blast_limbs` applies the difficulty, as `hit` does to Health.
             let limbs = blast_limb_hits(c, &parts, target, dealt, cause.and_then(|k| c.forms.weapons.get(&k.weapon)));
-            let (r, hit) = hit_actor(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &items, false, None, &limbs).unzip();
+            let mut reflected = Vec::new();
+            let (r, hit) = hit_actor_inner(script.as_deref_mut(), &mut sim, target, dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &items, false, None, &limbs, cause.is_some_and(|c| c.vats), true, Some(&mut reflected)).unzip();
+            for rh in reflected {
+                messages.write(rh);
+            }
             let mut hit = hit.flatten();
             if hit_deals_damage(r.as_ref(), dealt) {
                 wear_armor(c, &mut sim, &mut stats, target, Zone::All, b.damage);
@@ -7313,7 +8027,7 @@ fn fly(
             if let Some(impact) = impact {
                 stats.water_splashes += 1;
                 debug!("combat: splash {impact} at ({:.0}, {:.0}, {:.0})", w.point[0], w.point[1], w.point[2]);
-                show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: w.shooter, point: w.point, normal: [0.0, 0.0, 1.0], dir: w.dir, actor: None, no_spray: false, no_decal: true, splatter: false }, &mut effects.0, &mut effects.1);
+                show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: w.shooter, point: w.point, normal: [0.0, 0.0, 1.0], dir: w.dir, actor: None, no_spray: false, no_decal: true, splatter: false, shot: w.sound }, &mut effects.0, &mut effects.1);
             }
         }
     }
@@ -7359,15 +8073,29 @@ fn fly(
         let shooter = p.by.actor;
         c.marks.push(Mark::at(p.point, 0.3, MarkKind::Impact));
         // A shot that lands on the ground (not on an actor) with a weapon whose object
-        // effect burns sets the grass there alight (`crate::grass_fire`).
-        if let Some(item) = w.enchantment.filter(|_| p.actor.is_none() && !p.by.harmless) {
-            c.fire_landed.push(crate::grass_fire::Landed { point: p.point, item, by: (shooter != FormId(0)).then_some(shooter) });
+        // effect burns sets the grass there alight (`crate::grass_fire`); so does one with
+        // no object effect whose damage Fire Resistance resists (TTW's Flamer).
+        if p.actor.is_none() && !p.by.harmless && (w.enchantment.is_some() || crate::grass_fire::fire_weapon(w.resist.as_deref())) {
+            c.fire_landed.push(crate::grass_fire::Landed { point: p.point, item: w.enchantment, by: (shooter != FormId(0)).then_some(shooter) });
         }
         let bp = p.actor.and_then(|a| body_part(c, &parts, a, p.part)).or_else(|| {
             (p.actor == Some(PLAYER)).then(|| player_body_part(c, &phys, player.as_deref(), p.point)).flatten()
         });
         // The reference struck: the player's, not the shots' sentinel for it.
         let struck = p.actor.map(actor_ref);
+        if let Some(q) = p2b_hooks.as_deref_mut().filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::ProjectileHit)) {
+            q.push(crate::codemod_p2b::Phase2bEvent::ProjectileHit {
+                shooter,
+                weapon: id,
+                projectile: p.rref,
+                hit_actor: struck.map(FormId),
+                hit_object: p.object.map(|o| FormId(o as u32)),
+                point: p.point,
+                normal: p.normal,
+                material: p.material,
+                melee_ray: false,
+            });
+        }
         // The impact the weapon's data set names for what was hit: an actor's is its
         // base's Impact Material Type (NPC_ / CREA `NAM4`), organic without one
         // [design]; anything else's its collision material (docs/spec-notes/audio.md §11).
@@ -7388,7 +8116,7 @@ fn fly(
             };
             impact_material = Some(material);
             if let Some(impact) = impact {
-                show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter, point: p.point, normal: p.normal, dir: p.dir, actor: struck, no_spray: on_weapon, no_decal: stopped || on_weapon, splatter: false }, &mut effects.0, &mut effects.1);
+                show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter, point: p.point, normal: p.normal, dir: p.dir, actor: struck, no_spray: on_weapon, no_decal: stopped || on_weapon, splatter: false, shot: p.by.sound }, &mut effects.0, &mut effects.1);
             }
             let hit = p.actor.map(|a| a as u32).or(p.object.map(|o| o as u32));
             effects.4.write(crate::world_sounds::log_impact(s, hit, p.actor.is_some(), p.material, material, impact));
@@ -7427,7 +8155,7 @@ fn fly(
         }
         let whole = shooter != FormId::PLAYER_REF && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.npc_weapons_whole);
         let h = HitInput { weapon: &w, projectiles: p.projectiles, condition: if whole { 1.0 } else { item_condition(&sim, shooter, id) }, ammo_effects: &ammo_effects, part, power: 1.0 };
-        let roll = c.rng.next_f32();
+        let roll = p.by.vats_crit_roll.unwrap_or_else(|| c.rng.next_f32());
         let Some(actor) = p.actor else {
             stats.world_hits += 1;
             debug!("combat: shot lands at ({:.0}, {:.0}, {:.0}) on {}", p.point[0], p.point[1], p.point[2], p.object.map_or("no object".to_string(), |o| format!("{:08X}", o as u32)));
@@ -7472,7 +8200,7 @@ fn fly(
                 if ran || pushed.is_some() {
                     info!(
                         "combat: shot hits {} {r}{}{}",
-                        sim.base_of(obj as u32).and_then(|b| sim.name(b).map(str::to_string)).unwrap_or_else(|| "object".into()),
+                        sim.base_of(obj as u32).and_then(|b| sim.name(b).map(std::borrow::Cow::into_owned)).unwrap_or_else(|| "object".into()),
                         if ran { ", its hit blocks ran" } else { "" },
                         pushed.map_or(String::new(), |v| format!(", knocked away at {v:.0} units/s"))
                     );
@@ -7526,7 +8254,7 @@ fn fly(
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
         note_hit_point(script.as_deref_mut(), target, p.point);
         note_armour(script.as_deref_mut(), target, &d);
-        let r = apply_hit(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)));
+        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats);
         armour_lines(script.as_deref_mut(), Some(shooter), target, &d, c.tuning.dt_floor);
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
         if fatigue > 0.0 && r.as_ref().is_some_and(|r| !r.immune) {
@@ -7540,10 +8268,12 @@ fn fly(
             perk_knockdown(c, script.as_deref_mut(), &mut sim, shooter, id, target, p.dir);
         }
         if let Some(mut check) = r.as_ref().and_then(|r| dismember_check(target, p.part, &w, r, Some(shooter), p.point, p.dir)) {
+            check.roll = p.by.vats_dismember_roll;
             crit_gib(c, &parts, script.as_deref(), d.critical && !a.sneaking, &mut check);
             dm.checks.push(check);
         }
-        if hit_deals_damage(r.as_ref(), d.dealt) {
+        let deals = hit_deals_damage(r.as_ref(), d.dealt);
+        if deals || hit_on_corpse(r.as_ref()) {
             // Blood on the wall or floor behind or below an organic actor ([`world_blood`]),
             // whatever the weapon's own impact: the struck part's blood impact (a hit on
             // the whole volume of an actor with published parts reads the first part
@@ -7564,7 +8294,7 @@ fn fly(
                     stats.blood_rolls += 1;
                     stats.blood_won += u32::from(roll < chance);
 
-                    let hit = ImpactFx { impact: blood, shooter, point: p.point, normal: p.normal, dir: p.dir, actor: struck, no_spray: false, no_decal, splatter: false };
+                    let hit = ImpactFx { impact: blood, shooter, point: p.point, normal: p.normal, dir: p.dir, actor: struck, no_spray: false, no_decal, splatter: false, shot: p.by.sound };
                     let fx = world_blood(&hit, blood, roll, chance, |from, d, reach| world_surface(&mut phys, from, d, reach));
                     let by = stats.blood_by.entry(struck.unwrap_or(0)).or_default();
                     *by = (by.0 + 1, by.1 + u32::from(fx.is_some()));
@@ -7574,6 +8304,8 @@ fn fly(
                     }
                 }
             }
+        }
+        if deals {
             wear_armor(c, &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.raw);
         }
         match r {
@@ -7943,7 +8675,7 @@ mod tests {
     fn a_shot_actor_bleeds_onto_the_wall_behind_or_the_floor_below() {
         use super::{blood_chance, world_blood, ImpactFx, WORLD_BLOOD_CHANCE};
         use fnv_sim::FormId;
-        let hit = ImpactFx { impact: FormId(0x77), shooter: FormId(0x14), point: [0.0, 0.0, 50.0], normal: [-1.0, 0.0, 0.0], dir: [2.0, 0.0, 0.0], actor: Some(0x1234), no_spray: false, no_decal: false, splatter: false };
+        let hit = ImpactFx { impact: FormId(0x77), shooter: FormId(0x14), point: [0.0, 0.0, 50.0], normal: [-1.0, 0.0, 0.0], dir: [2.0, 0.0, 0.0], actor: Some(0x1234), no_spray: false, no_decal: false, splatter: false, shot: None };
         let floor = ([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let wall = |x: f32| ([x, 0.0, 0.0], [-1.0, 0.0, 0.0]);
         // A wall within reach along the shot: the splatter goes there, facing back.
@@ -8039,6 +8771,13 @@ mod tests {
         assert!(!super::hit_deals_damage(Some(&zero), 0.0));
         assert!(!super::hit_deals_damage(None, 0.0));
         assert!(!super::hit_deals_damage(Some(&immune), 10.0));
+        // #7398: a corpse takes no damage but bleeds onto the world behind it.
+        let corpse = HitResult { immune: true, corpse: true, overkill: 10.0, ..HitResult::default() };
+        assert!(!super::hit_deals_damage(Some(&corpse), 0.0));
+        assert!(super::hit_on_corpse(Some(&corpse)));
+        assert!(!super::hit_on_corpse(Some(&HitResult { overkill: 0.0, ..corpse.clone() })));
+        assert!(!super::hit_on_corpse(Some(&immune)));
+        assert!(!super::hit_on_corpse(None));
     }
 
     use super::*;
@@ -8388,7 +9127,7 @@ mod tests {
 
     #[test]
     fn a_blast_hit_is_its_causes_not_the_players() {
-        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false };
+        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
         let expl = FormId(0xFF00_0042);
         let info = blast_hit_info(Some(Cause::of(&by)), Some(expl), 125.0);
         assert_eq!(
@@ -8825,7 +9564,7 @@ mod tests {
             let f = fixture();
             let mut g = game(&f, &[DEMOLITION, DECK]);
             let (player, npc) = (FormId::PLAYER_REF, FormId(NPC_REF));
-            let mine = |weapon: u32| Some(Cause { actor: player, weapon: FormId(weapon) });
+            let mine = |weapon: u32| Some(Cause { actor: player, weapon: FormId(weapon), vats: false });
             // The player's grenade on an NPC: the damage perk alone.
             assert!(close(blast_on(&mut g, mine(LAUNCHER), npc).dealt, 120.0));
             // On the player too: 100 x 1.2 - 25, each entry once.
@@ -8833,9 +9572,9 @@ mod tests {
             // A blast with another weapon behind it (a Meltdown's) answers neither condition.
             assert!(close(blast_on(&mut g, mine(RIFLE), player).dealt, 100.0));
             // An NPC's grenade: Hit the Deck runs on its weapon; the damage perk is the player's.
-            assert!(close(blast_on(&mut g, Some(Cause { actor: npc, weapon: FormId(LAUNCHER) }), player).dealt, 75.0));
+            assert!(close(blast_on(&mut g, Some(Cause { actor: npc, weapon: FormId(LAUNCHER), vats: false }), player).dealt, 75.0));
             // Nobody on either side holds perks.
-            let (a, t) = blast_entry_ops(&mut g, Some(Cause { actor: npc, weapon: FormId(LAUNCHER) }), npc);
+            let (a, t) = blast_entry_ops(&mut g, Some(Cause { actor: npc, weapon: FormId(LAUNCHER), vats: false }), npc);
             assert!(a.is_empty() && t.is_empty());
         }
 
@@ -8849,6 +9588,21 @@ mod tests {
             assert!(a.is_empty(), "no attacker's perks");
             assert_eq!(t.names(), ["Toughness"]);
             assert!(close(blast_on(&mut g, None, FormId::PLAYER_REF).dealt, 94.0));
+        }
+
+        /// The Pip-Boy's DT (#7385): an unconditioned defender DT entry adds to the armour's,
+        /// one conditioned on the attacker's weapon does not, and a hit with no cause meets
+        /// the same figure.
+        #[test]
+        fn the_shown_dt_counts_the_unconditioned_defender_entries() {
+            let f = fixture();
+            let mut g = game(&f, &[]);
+            assert!(close(shown_dt_of(&mut g, FormId::PLAYER_REF, 3.0), 3.0), "no perks: the armour's DT");
+            let mut g = game(&f, &[DECK, TOUGHNESS]);
+            let shown = shown_dt_of(&mut g, FormId::PLAYER_REF, 0.0);
+            assert!(close(shown, 6.0), "Toughness alone, not Hit the Deck: {shown}");
+            assert!(close(shown_dt_of(&mut g, FormId::PLAYER_REF, 3.0), 9.0));
+            assert!(close(blast_on(&mut g, None, FormId::PLAYER_REF).dt, shown));
         }
 
         #[test]
@@ -8886,7 +9640,7 @@ mod tests {
             let h = HitInput { weapon: &w, projectiles: 1, condition: 1.0, ammo_effects: &[], part: HitPart::default(), power: 1.0 };
             let ap = entry_ops(&mut g, player, &[p::CALCULATE_WEAPON_DAMAGE], &[Some(launcher), target], target);
             let direct = damage::hit(&Rules::defaults(), &CombatTuning::default(), &h, &Attacker::default(), &Target::default(), &ap, &NoPerks, 1.0);
-            let blasted = blast_on(&mut g, Some(Cause { actor: player, weapon: launcher }), npc);
+            let blasted = blast_on(&mut g, Some(Cause { actor: player, weapon: launcher, vats: false }), npc);
             assert!(direct.base > 0.0 && close(direct.modified, direct.base * 1.2), "{direct:?}");
             assert!(close(blasted.base, 100.0) && close(blasted.modified, 120.0), "{blasted:?}");
         }
@@ -10140,5 +10894,169 @@ mod tests {
             assert_eq!(app.world().resource::<WeaponAnim>().swing.as_deref(), Some("counter"));
             assert_eq!(app.world().resource::<Combat>().player_blocked_at, None);
         }
+
+        #[test]
+        fn classify_pre_damage_kind_distinguishes_melee_unarmed_and_ballistic() {
+            use fnv_codemod::phase2b1::DamageKind;
+            let mut anim_types = std::collections::HashMap::new();
+            let mut skills = std::collections::HashMap::new();
+            let sword = FormId(0x1001);
+            let fist_weapon = FormId(0x1002);
+            let rifle = FormId(0x1003);
+            anim_types.insert(sword, 1); // 1H Melee
+            skills.insert(fist_weapon, 45); // Unarmed
+            anim_types.insert(rifle, 5); // 2H Automatic
+
+            // Unblocked melee weapon must still classify as Melee, never Ballistic.
+            let melee_info = HitInfo {
+                attacker: Some(FormId::PLAYER_REF),
+                weapon: Some(sword),
+                blocking: false,
+                ..HitInfo::default()
+            };
+            assert_eq!(
+                classify_pre_damage_kind(&anim_types, &skills, &melee_info, false),
+                DamageKind::Melee
+            );
+
+            // Unarmed weapon skill (45) classifies as Melee.
+            let unarmed_info = HitInfo {
+                attacker: Some(FormId::PLAYER_REF),
+                weapon: Some(fist_weapon),
+                blocking: false,
+                ..HitInfo::default()
+            };
+            assert_eq!(
+                classify_pre_damage_kind(&anim_types, &skills, &unarmed_info, false),
+                DamageKind::Melee
+            );
+
+            // Ranged rifle classifies as Ballistic even if target was blocking.
+            let rifle_info = HitInfo {
+                attacker: Some(FormId::PLAYER_REF),
+                weapon: Some(rifle),
+                blocking: true,
+                ..HitInfo::default()
+            };
+            assert_eq!(
+                classify_pre_damage_kind(&anim_types, &skills, &rifle_info, false),
+                DamageKind::Ballistic
+            );
+
+            // Explosion overrides weapon type.
+            let blast_info = HitInfo {
+                attacker: Some(FormId::PLAYER_REF),
+                weapon: Some(rifle),
+                explosion: true,
+                ..HitInfo::default()
+            };
+            assert_eq!(
+                classify_pre_damage_kind(&anim_types, &skills, &blast_info, false),
+                DamageKind::Explosion
+            );
+        }
+    }
+
+    #[test]
+    fn vats_outcome_estimate_scales_burst_by_chance() {
+        const GUN: FormId = FormId(0x690);
+        const TARGET: FormId = FormId(0x590);
+
+        let mut cf = CombatForms::default();
+        cf.weapons.insert(
+            GUN,
+            WeaponStats {
+                edid: Some("TestSMG".into()),
+                base_damage: 20,
+                crit_damage: 0,
+                crit_mult: 0.0,
+                ..Default::default()
+            },
+        );
+        let combat = Combat::from_forms(cf);
+        let parts = ActorParts::default();
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        let (s_forms, refs) = {
+            let g = &script.rt.as_ref().unwrap().game;
+            (g.world.forms, g.world.placed)
+        };
+        let mut sim = SimState { forms: s_forms, refs, world: fnv_sim::World::new(s_forms, refs, Default::default()) };
+
+        let single = vats_hit_estimate(&combat, &parts, Some(&mut script), &mut sim, GUN, TARGET.0, None, 1.0).expect("single shot estimate");
+        assert!(single > 0.0);
+        // Set target health to 2.5x a single round: a 5-round burst at 10% chance expects
+        // 1 + 4 * 0.1 = 1.4 hits (not fatal), while at 90% chance it expects 1 + 4 * 0.9 = 4.6 hits (fatal).
+        let hp = (f64::from(single) * 2.5).ceil();
+        script
+            .rt
+            .as_mut()
+            .unwrap()
+            .game
+            .run_source(
+                &format!("SetAV Health {hp:.0}"),
+                fnv_game::game::RunCtx { self_ref: Some(TARGET), ..Default::default() },
+            )
+            .unwrap();
+
+        let low = vats_outcome_estimate(
+            &combat,
+            &parts,
+            Some(&mut script),
+            &mut sim,
+            VatsOutcomeQuery {
+                weapon: GUN,
+                target: TARGET.0,
+                part: None,
+                shots: 5,
+                chance: 10.0,
+                power: 1.0,
+                hit: true,
+                sneaking: false,
+                crit_roll: 0.99,
+                dismember_roll: 0.99,
+            },
+        );
+        assert!(!low.fatal, "low-chance burst must not overstate fatal");
+
+        let high = vats_outcome_estimate(
+            &combat,
+            &parts,
+            Some(&mut script),
+            &mut sim,
+            VatsOutcomeQuery {
+                weapon: GUN,
+                target: TARGET.0,
+                part: None,
+                shots: 5,
+                chance: 90.0,
+                power: 1.0,
+                hit: true,
+                sneaking: false,
+                crit_roll: 0.99,
+                dismember_roll: 0.99,
+            },
+        );
+        assert!(high.fatal, "high-chance burst must estimate fatal");
+    }
+}
+
+#[cfg(test)]
+mod undrawn_death_drop_tests {
+    use super::*;
+
+    #[test]
+    fn a_guest_gives_up_a_death_weapon_unless_it_cant_be_dropped() {
+        assert!(guest_gives_up_death_weapon(false), "the host's world may have dropped it: no second copy on the body");
+        assert!(!guest_gives_up_death_weapon(true), "one that can't be dropped stays with the body on the host too");
+    }
+
+    #[test]
+    fn a_death_the_host_does_not_draw_drops_its_simulated_weapon_once_and_a_drawn_one_is_left_to_the_armed_list() {
+        let (far, drawn, player, unarmed) = (FormId(0x0010_4C80), FormId(0x0010_4C81), FormId(0x0010_4C82), FormId(0x0010_4C83));
+        let gun = FormId(0x0010_5000);
+        let weapon_of = |a: FormId| (a != unarmed).then_some(gun);
+        let fresh = [far, drawn, player, unarmed, far];
+        let out = undrawn_death_drops(&fresh, |id| id == drawn.0, |id| id == player.0, weapon_of);
+        assert_eq!(out, vec![(far, gun)], "only the undrawn, non-player, armed actor, and once");
     }
 }

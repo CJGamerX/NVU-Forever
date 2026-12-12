@@ -242,6 +242,15 @@ impl<'a> Game<'a> {
         let new = if high { (cur & 0xFFFF) | (u32::from(half) << 16) } else { (cur & !0xFFFF) | u32::from(half) };
         self.other.acbs_flags.insert(b, new);
         self.field_overrides.insert((b, "ACBS/flags".into()), fnv_script::vm::XVal::Num(f64::from(new)));
+        self.actor_flags_gen += 1;
+    }
+
+    /// A count that changes whenever an actor's movement flags (Immobile, Flies) may have
+    /// changed since it was last read: an ACBS flags write, a leveled pick rolled again,
+    /// a load. The engine compares it each frame and re-reads [`Game::is_immobile`] and
+    /// [`Game::flies`] only when it moved (#7419) [design].
+    pub fn actor_flags_generation(&self) -> u64 {
+        self.actor_flags_gen
     }
 
     /// The resolved `(base_id, ActorDef)` supplying one group of `r`'s data: its base, or
@@ -314,18 +323,13 @@ impl<'a> Game<'a> {
         }
     }
 
-    /// The resolved `(base_id, ActorDef)` supplying `r`'s base data (template flag "Base Data").
-    pub(crate) fn base_data_source(&self, r: FormId) -> Option<(FormId, &'a ActorDef)> {
-        self.source_following(r, |d| d.template_base)
-    }
-
-    /// The definition supplying `r`'s base data: its name and the configuration flags
-    /// (Essential, Respawn, No Low Level Processing) (template flag "Base
+    /// The resolved `(base_id, ActorDef)` supplying `r`'s base data: its name and the
+    /// configuration flags (Essential, Respawn, No Low Level Processing) (template flag "Base
     /// Data") [documented: GECK wiki Category:NPC, Template Data, "Base Data does not
     /// include the Quest Item, No Knockdowns, No VATS Melee, Is CharGen Face Preset, or
     /// Can Be All Races flags"].
-    pub(crate) fn base_data_def(&self, r: FormId) -> Option<&'a ActorDef> {
-        self.def_following(r, |d| d.template_base)
+    pub(crate) fn base_data_source(&self, r: FormId) -> Option<(FormId, &'a ActorDef)> {
+        self.source_following(r, |d| d.template_base)
     }
 
     /// Whether the player may not go into VATS against `r` with a melee weapon: ACBS "No
@@ -392,6 +396,40 @@ impl<'a> Game<'a> {
             && self
                 .movement_source(r)
                 .is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::NO_COMBAT_IN_WATER, |d| d.no_combat_in_water))
+    }
+
+    /// Whether `r` is a creature flagged "Flies" (an Animation tab flag [documented: GECK
+    /// wiki Animation Tab]), from the definition giving it its movement flags
+    /// (`movement_source`, as [`Game::keeps_out_of_water`]): a leveled list's pick, a
+    /// template's with "Use Model/Animation" [hypothesis: the tab goes with the model]
+    /// (#7069).
+    pub fn flies(&self, r: FormId) -> bool {
+        r != FormId::PLAYER_REF && self.movement_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::FLIES, |d| d.flies))
+    }
+
+    /// Whether `r` is a creature flagged "Immobile", "prevents movement" [documented: GECK
+    /// wiki Animation Tab], from the definition supplying its base data, a leveled list's
+    /// pick included, as [`Game::is_fixture`] reads it [hypothesis: the flag goes with
+    /// "Use Base Data"; `can_knock_down` reads the actor's own record and GetIsImmobile
+    /// the spawned base, and those are left as they are] (#7069).
+    pub fn is_immobile(&self, r: FormId) -> bool {
+        r != FormId::PLAYER_REF
+            && self.base_data_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::IMMOBILE, |d| d.immobile))
+    }
+
+    /// `r`'s Energy level (AIDT Energy, 0 to 100) as its AI reads it now: the value
+    /// GetActorValue Energy gives (SetActorValue's base, else the AI data of the
+    /// definition supplying it, following "Use AI Data" templates, a spawned or leveled
+    /// actor's base included; plus ModActorValue, ForceActorValue and damage) [documented:
+    /// GECK wiki Sandbox Package, the Energy level decides how often a sandboxer changes
+    /// what it does; design: read live, as GetAV reads it, #7378]. `None` when neither the
+    /// AI data nor a script gives one, so the caller keeps its own default.
+    pub fn energy_level(&self, r: FormId) -> Option<f64> {
+        let authored = self.def_following(r, |d| d.template_ai).and_then(|d| d.energy).is_some();
+        let scripted = self.extra.get(&r).is_some_and(|e| {
+            e.actor_values.contains_key(&ENERGY) || e.av_permanent.contains_key(&ENERGY) || e.av_temporary.contains_key(&ENERGY) || e.av_damage.contains_key(&ENERGY)
+        }) || self.codemod_av_temporary.contains_key(&(r, ENERGY));
+        (authored || scripted).then(|| actor::inspect_actor_value(self, r, ENERGY).unwrap_or(0.0))
     }
 
     /// The current value of an actor value as the formulas read it: within its range, 0

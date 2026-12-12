@@ -76,8 +76,11 @@
 //! ([`turn_upper_body`]); down the sights the upper body stays the clips' own, square to
 //! the view. It stands aside wherever the body is not the player's own to move (furniture,
 //! an idle, a conversation's close-up, the Pip-Boy, a script's sequence), and while a
-//! script moves the body by nodes of its own above the spine or the neck
-//! ([`script_moves_body`]).
+//! script moves the upper body by nodes, its own put above the spine or the neck or the
+//! rig's own turned or moved by the script ([`script_moves_body`]). Going to the left with
+//! no weapon drawn, where the original's own left clip is no mirror image of the right one
+//! (the unarmed walk and run), the body plays the right one mirrored, the arms their own
+//! (`mirror_legs`).
 
 use crate::actors::{part_uses, ActorWorld};
 use crate::idles::{IdleSlot, PlayerIdles};
@@ -492,6 +495,12 @@ pub(crate) fn arms_material(materials: &mut Assets<NifMaterial>, m: &Handle<NifM
     materials.add(copy)
 }
 
+/// Depth bias for the first-person arms shade cascade (`ARMS_SHADE_REACH = 256` u,
+/// `texel_size ≈ 0.11–0.22` u): ~4 mm (~1.3–2.5 texels) so close-up fingers, iron sights,
+/// and weapon rails do not detach as they would under world-scale `SUN_DEPTH_BIAS` (#6216)
+/// [design].
+pub const ARMS_SHADE_DEPTH_BIAS: f32 = 0.28;
+
 /// Test aid `NVF_PLAY_TEST_NO_ARMS_SHADE=1`: no [`ArmsShade`] light, for measuring what it
 /// costs (#1374; docs/design/frame-rate-audit.md §1).
 fn no_arms_shade() -> bool {
@@ -548,7 +557,13 @@ fn shade_light(
         commands.spawn((
             Name::new("Arms shade light"),
             ArmsShade,
-            DirectionalLight { color: sun_light.color, illuminance, shadow_maps_enabled: true, ..default() },
+            DirectionalLight {
+                color: sun_light.color,
+                illuminance,
+                shadow_maps_enabled: true,
+                shadow_depth_bias: ARMS_SHADE_DEPTH_BIAS,
+                ..default()
+            },
             cascades,
             RenderLayers::from_layers(&[0, ARMS_LAYER, BODY_LAYER]),
             // On the current seamless doors place's slot (place_layers.rs).
@@ -566,6 +581,13 @@ enum ClipKey {
     Idle(Stance, bool, bool),
     /// Posture, female, running, direction, the weapon drawn; limping; toddler.
     Move(Stance, bool, bool, Dir, Option<&'static str>, bool, bool),
+    /// The clip of `Move` with the way mirrored left for right, played mirrored but for the
+    /// arms: its hips, legs, spine, neck, head and root's travel go to the other side, its
+    /// arms stay its own (`mirror_legs`; the third-person body motion's way to the left).
+    /// Only with no weapon drawn, for a set whose own clips to the left and the right are no
+    /// mirror images of each other (`mirror_legs::NOT_MIRRORED`); else `None`, and the set's
+    /// own clips play.
+    MoveMirrored(Stance, bool, bool, Dir, Option<&'static str>, bool, bool),
     Aim(Stance, &'static str, Aim, bool),
     Block(Stance, &'static str),
     Holster(Stance, &'static str),
@@ -605,6 +627,7 @@ impl ClipKey {
             ClipKey::Move(Stance::Stand, female, fast, d, w, _, true) => toddler_move_clips(Stance::Stand, female, fast, d, w),
             ClipKey::Move(Stance::Stand, female, fast, d, w, true, false) => limping_move_clips(female, fast, d, w),
             ClipKey::Move(s, female, fast, d, w, _, _) => move_clips(s, female, fast, d, w),
+            ClipKey::MoveMirrored(s, female, fast, d, w, limping, toddler) => ClipKey::Move(s, female, fast, other_side(d), w, limping, toddler).candidates(),
             ClipKey::Aim(s, p, a, sights) => aim_clips(s, p, a, sights),
             ClipKey::Block(s, p) => block_clips(s, p),
             ClipKey::Holster(s, p) => holster_clips(s, p),
@@ -629,6 +652,15 @@ impl ClipKey {
                 own.into_iter().chain(["locomotion\\male\\pipboy.kf".to_string()]).collect()
             }
         }
+    }
+}
+
+/// The way mirrored left for right: left for right and back, ahead and back as they are.
+fn other_side(d: Dir) -> Dir {
+    match d {
+        Dir::Left => Dir::Right,
+        Dir::Right => Dir::Left,
+        d => d,
     }
 }
 
@@ -897,6 +929,13 @@ impl ClipInfo {
     }
 }
 
+/// The `Weapon` node's rest pose (what it takes where no clip keys it): in the hand,
+/// where the draw clip leaves it; holstered, where the holster clip holds it (`None`:
+/// the node's bind transform, its place under the right hand).
+fn weapon_rest(in_hand: bool, drawn: Option<Transform>, holstered: Option<Transform>) -> Option<Transform> {
+    if in_hand { drawn } else { holstered }
+}
+
 /// Which view a rig is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum View {
@@ -968,6 +1007,10 @@ struct Rig {
     /// each frame in [`pose_rig`] for `anim_state.rs` (`GetPlayingAnimSequencePaths`,
     /// `GetAnimationAttributes`, `GetPlayingAnimBySequenceType`) [design].
     active_clip: Option<(String, Arc<Clip>)>,
+    /// The first-person Pip-Boy device clip path (under meshes) and clip metadata when
+    /// posed, kept separate from [`Self::active_clip`] so body/idle queries stay unchanged
+    /// [design, #6916].
+    pipboy_clip: Option<(String, Arc<Clip>)>,
     /// Third person: the head bone and the eye in its space.
     head: Option<usize>,
     eye_local: Vec3,
@@ -999,6 +1042,8 @@ struct Rig {
     holstered_weapon: Option<Transform>,
     /// The furniture clip [`pose_furniture`] last logged the weapon's place for.
     furniture_logged: Option<u32>,
+    /// The special idle [`pose_rig`] last logged the holstered weapon's place for.
+    idle_weapon_logged: Option<u32>,
     attached: Option<usize>,
     weapon_model: Option<Entity>,
     /// The weapon model's particle systems, when it has any: the holder carrying their
@@ -1264,6 +1309,14 @@ fn loop_time(time: f32, start: f32, end: f32) -> f32 {
 }
 
 impl Rig {
+    /// The device clip's sampled time after posing the rig [design].
+    pub(crate) fn pipboy_clip_time(&self) -> Option<(&str, f32)> {
+        let (path, clip) = self.pipboy_clip.as_ref()?;
+        self.animator.layers.iter()
+            .find(|layer| layer.tag == TAG_PIPBOY && Arc::ptr_eq(&layer.clip, clip))
+            .map(|layer| (path.as_str(), layer.time))
+    }
+
     /// Whether the rig plays the down-the-sights clips (`…aimis…`, `…attack…is`) while
     /// Block is held. The third-person body always does; the arms rig only with a weapon
     /// model that has a sighting node (`iron_sights::SIGHTING_NODES`). Without one the
@@ -1511,8 +1564,45 @@ impl Rig {
     /// The first existing file of a clip choice in this rig's folder (cached, failures
     /// too).
     fn clip(&mut self, ctx: &mut ActorCtx, key: ClipKey) -> Option<Arc<ClipInfo>> {
+        self.clip_for(ctx, key, false)
+    }
+
+    /// [`Self::clip`], `measuring` when read only to measure a mirrored way's own clips
+    /// (its log line says so rather than that it plays).
+    fn clip_for(&mut self, ctx: &mut ActorCtx, key: ClipKey, measuring: bool) -> Option<Arc<ClipInfo>> {
         if let Some(c) = self.clips.get(&key) {
             return c.clone();
+        }
+        // The clip of the mirrored way, mirrored but for the arms, made once: with no weapon
+        // drawn (the arms hold one under the clip's own chest; under the mirrored chest it
+        // swung across the body), for a set whose own clips to the left and the right, as
+        // they resolve, are no mirror images of each other (`mirror_legs::NOT_MIRRORED`). Any
+        // other set plays its own.
+        if let ClipKey::MoveMirrored(s, female, fast, dir, w, limping, toddler) = key {
+            let set = |d| ClipKey::Move(s, female, fast, d, w, limping, toddler);
+            let apart = if w.is_some() {
+                None
+            } else {
+                let (left, right) = (self.clip_for(ctx, set(Dir::Left), true), self.clip_for(ctx, set(Dir::Right), true));
+                left.zip(right).and_then(|(l, r)| Some((mirror_legs::hips_apart(&l.clip, &r.clip, &self.animator.skel)?, l.path.clone())))
+            };
+            let found = match &apart {
+                Some((a, left)) if *a > mirror_legs::NOT_MIRRORED => self.clip(ctx, set(other_side(dir))).and_then(|c| {
+                    let clip = mirror_legs::mirrored_clip(&c.clip, &self.animator.skel)?;
+                    info!("player {:?} rig: {key:?} plays {} mirrored, the arms its own ({left} faces {a:.0}° off its mirror image)", self.view, c.path);
+                    Some(Arc::new(ClipInfo::new(c.path.clone(), Arc::new(clip), c.speed)))
+                }),
+                _ => None,
+            };
+            if found.is_none() {
+                match (&apart, w) {
+                    (_, Some(_)) => info!("player {:?} rig: {key:?}: a weapon drawn, the way's own plays", self.view),
+                    (Some((a, left)), None) if *a <= mirror_legs::NOT_MIRRORED => info!("player {:?} rig: {key:?}: {left} faces within {a:.0}° of the way to the right mirrored: the way's own plays", self.view),
+                    _ => info!("player {:?} rig: {key:?}: no mirrored clip, the way's own plays", self.view),
+                }
+            }
+            self.clips.insert(key, found.clone());
+            return found;
         }
         // A kNVSE replacement of a candidate's file comes first [documented:
         // SetActorAnimationPath, "the anim group that is overridden is specified in the
@@ -1563,6 +1653,7 @@ impl Rig {
             info
         });
         match &found {
+            Some(c) if measuring => info!("player {:?} rig: {key:?} read to measure the mirrored way: {}", self.view, c.path),
             Some(c) if key.limping() => info!("player {:?} rig: limping {key:?} plays {}", self.view, c.path),
             Some(c) if matches!(key, ClipKey::Grip(..)) => info!("player {:?} rig: hand grip {}", self.view, c.path),
             Some(c) if matches!(key, ClipKey::Move(..) | ClipKey::PipBoy(_) | ClipKey::PipBoyCheck) => info!("player {:?} rig: {key:?} plays {}", self.view, c.path),
@@ -1764,9 +1855,11 @@ struct Motion {
     third_square: f32,
     /// The main switch as last logged (`None`: not yet).
     third_told: Option<bool>,
+    /// The body in first person as last logged (`None`: not yet; #5839).
+    first_body_told: Option<bool>,
     /// Seconds since the motion's last debug line.
     third_log: f32,
-    /// A script's nodes above the spine or the neck hold the motion back
+    /// A script moving the upper body by nodes holds the motion back
     /// ([`script_moves_body`]); logged as that starts.
     third_stood_down: bool,
 }
@@ -1837,6 +1930,7 @@ impl Default for Motion {
             third_step: false,
             third_square: 0.0,
             third_told: None,
+            first_body_told: None,
             third_log: 0.0,
             third_stood_down: false,
         }
@@ -1958,8 +2052,12 @@ impl PlayerBody {
         self.body.as_ref().and_then(|b| b.first.as_ref()).is_some_and(|f| f.shown == Some(true))
     }
 
-    /// The active main body clip (path under meshes and decoded clip) for the player's
-    /// selected view, for `anim_state.rs` and `Game::set_sequence_info` [design].
+    /// The device clip's sampled time after posing the first-person rig [design].
+    pub(crate) fn pipboy_clip_time(&self) -> Option<(&str, f32)> {
+        self.body.as_ref()?.first.as_ref()?.pipboy_clip_time()
+    }
+
+    /// The active clip for the player's selected view, for animation queries.
     pub fn active_clip(&self, first_person: bool) -> Option<(&str, &Arc<Clip>)> {
         let b = self.body.as_ref()?;
         let rig = if first_person { b.first.as_ref().unwrap_or(&b.third) } else { &b.third };
@@ -1977,6 +2075,10 @@ impl PlayerBody {
         self.body.as_ref().and_then(|body| body.first.as_ref()
             .and_then(|rig|rig.clips.get(&ClipKey::PipBoy(body.female))))
             .is_some_and(Option::is_none)
+    }
+
+    pub(crate) fn third_person_root(&self) -> Option<Entity> {
+        Some(self.body.as_ref()?.third.root)
     }
 
     /// The root entities of the rigs built (the body's, then the arms rig's).
@@ -2006,6 +2108,34 @@ impl PlayerBody {
     #[cfg(test)]
     pub(crate) fn set_weapon_aim_for_test(&mut self, aim: Option<([f32; 3], [f32; 3])>) {
         self.weapon_aim = aim;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_extra_camera_test(third_root: Entity, first_root: Entity, first_drawn: bool) -> Self {
+        let skel = Arc::new(PreparedSkeleton::default());
+        let make_rig = |root: Entity, view: View, shown: Option<bool>| Rig {
+            view, root, lens: None, folder: String::new(), skeleton: String::new(),
+            animator: Animator::new(skel.clone(), vec![root], None),
+            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
+            eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
+            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
+            weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
+            sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
+            sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
+            spawned_forms: Vec::new(), shown, seen: None, furniture: None, furniture_over: None,
+            since_attack: f32::INFINITY, attack_loop: None, wound_up: None, wound_hit: None,
+            sighting2: None, sighting2_entity: None, attack_eject: None, ejected: false, carry: None,
+        };
+        Self {
+            body: Some(Body {
+                worn: Vec::new(), biped_models: Default::default(), look: None, change: fnv_actor::Change::default(),
+                female: false, scale: 1.0,
+                third: make_rig(third_root, View::Third, Some(!first_drawn)),
+                first: Some(make_rig(first_root, View::First, Some(first_drawn))),
+                first_addons: Vec::new(),
+            }),
+            ..Default::default()
+        }
     }
 
     /// The entity of the muzzle node (`ProjectileNode`) of the weapon in hand, in the
@@ -2075,9 +2205,9 @@ impl PlayerBody {
             Rig {
                 view, root, lens: None, folder: String::new(), skeleton: actor.skeleton,
                 animator: Animator::new(actor.skel, actor.nodes, None),
-                clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, head: None,
+                clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
                 eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None, script_used: None, translate: None,
-                weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, attached: None,
+                weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
                 weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(),
                 idle_logged: false, sights_turned: None, muzzle: None, muzzle_entity: None,
                 casing: None, casing_entity: None, sighting: None, sighting_entity: None, scope_eye: None, sight_relief: None, sights_line: SightsLine::default(),
@@ -2307,6 +2437,9 @@ fn collect_footsteps(mut steps: MessageReader<crate::anim_sounds::PlayerFootstep
 #[path = "player_sequence_pose_aid.rs"]
 mod sequence_pose_aid;
 
+#[path = "player_body/mirror_legs.rs"]
+mod mirror_legs;
+
 pub struct PlayerBodyPlugin {
     /// `--first-person-body`.
     pub first_person_body: bool,
@@ -2535,6 +2668,12 @@ fn report(mut exit: MessageReader<AppExit>, body: Res<PlayerBody>) {
                 p.frames, p.lean_deg, p.diagonal_deg, p.turn_sway_deg, p.lag_units, p.camera_units, p.head_pitch_deg, p.bobs
             );
         }
+        if p.accel_frames > 0 {
+            info!(
+                "detached camera lean summary: {} frames, most lean ahead {:.1} degrees, back {:.1} degrees, to the side {:.1} degrees, in all {:.1} degrees",
+                p.accel_frames, p.accel_ahead_deg, p.accel_back_deg, p.accel_side_deg, p.total_lean_deg
+            );
+        }
     }
 }
 
@@ -2755,12 +2894,14 @@ fn ensure_body(
         for p in rig.weapon_parts.drain(..).filter(|p| p.on_bone) {
             commands.entity(p.entity).despawn();
         }
-        // A weapon whose model is one of its own addons, worn by the arms in first person,
-        // is not drawn there a second time (the boxing gloves, #5859).
-        let worn_as_addon = rig.view == View::First && w.is_some_and(|w| fnv_actor::first_person::model_is_own_addon(&world.actors, w));
-        let model = w.and_then(|w| w.model_for(rig.view == View::First, weapon_mods)).filter(|_| !worn_as_addon);
+        // A weapon whose model is one of its own addons, worn by the arms in first person
+        // and by the body in third, is not drawn in the hand a second time (the boxing
+        // gloves: #5859 in first person, #6595 in third).
+        let model = w.and_then(|w| w.model_for(rig.view == View::First, weapon_mods));
+        let worn_as_addon = w.zip(model).is_some_and(|(w, m)| fnv_actor::first_person::is_own_addon_model(&world.actors, w, m));
+        let model = model.filter(|_| !worn_as_addon);
         if worn_as_addon {
-            info!("player weapon model (First person): not drawn, its model is one of its own addons the arms wear");
+            info!("player weapon model ({:?} person): not drawn, its model is one of its own addons the {}", rig.view, if rig.view == View::First { "arms wear" } else { "body wears" });
         }
         let (Some(path), Some(node)) = (model.map(fnv_actor::resolve::mesh_path), rig.weapon_node) else { continue };
         // In the arms rig's hands the weapon wears its `1stperson` textures where it has
@@ -2882,6 +3023,24 @@ fn ensure_body(
                 rig.weapon_model = Some(holder);
                 rig.seen = None;
                 info!("{}", weapon_model_summary(rig.view, &path, pm.nodes.len(), shapes, extra.len(), rig.muzzle.as_ref().map(Vec::len)));
+                // The shapes hung from a bone of their own (the flamer's tank on the
+                // spine), said apart: a held model without that node hangs all from the
+                // hand (#6040).
+                if rig.view == View::Third {
+                    let mut on_bones: Vec<(String, usize)> = Vec::new();
+                    for s in &pm.shapes {
+                        let Some(b) = s.ancestors.iter().find_map(|a| nvf_assets::actor::upb_bone(&bones, a, &skel.by_name)) else { continue };
+                        let name = skel.names.get(b).cloned().flatten().unwrap_or_default();
+                        match on_bones.iter_mut().find(|(n, _)| *n == name) {
+                            Some((_, k)) => *k += 1,
+                            None => on_bones.push((name, 1)),
+                        }
+                    }
+                    if !on_bones.is_empty() {
+                        let list: Vec<String> = on_bones.iter().map(|(n, k)| format!("{k} on {n}")).collect();
+                        info!("player weapon model (Third person): {path}: shape(s) hung from bones of their own: {}", list.join(", "));
+                    }
+                }
                 if let Some(warning) = weapon_zero_shapes_warning(rig.view, &path, shapes) {
                     warn!("{warning}");
                 }
@@ -2980,20 +3139,72 @@ fn arm_only(name: &str, partitions: &[Partition]) -> bool {
     first_person::arm_only_shape(name, partitions.iter().filter(|p| !p.cap && !p.indices.is_empty()).map(|p| p.body_part))
 }
 
-/// Per partition of a mixed `Arms…` shape (`partitions`, its mesh `cpu`, its skin's bone
-/// names `bones`): whether it is an arm's, by its body part or, labelled body, by its
-/// vertices' weights ([`first_person::arm_weighted`], #6044). Caps are neither.
-fn arm_partitions(cpu: &Mesh, partitions: &[Partition], bones: &[String]) -> Vec<bool> {
+/// [`first_person::limb_in_other_shape`] over the partitions a shape draws.
+fn limb_in_other(name: &str, partitions: &[Partition]) -> bool {
+    first_person::limb_in_other_shape(name, partitions.iter().filter(|p| !p.cap && !p.indices.is_empty()).map(|p| p.body_part))
+}
+
+/// The arms (body parts 3–6) that the shapes of `u` drawn in first person by their names, or
+/// whole as sleeves ([`arm_only`]), sleeve rather than only cuff
+/// ([`first_person::sleeve_weighted`], #5839).
+fn sleeved_limbs(u: &PartUse, meshes: &Assets<Mesh>) -> Vec<u16> {
+    let mut out = Vec::new();
+    for (si, s) in u.part.shapes.iter().enumerate() {
+        let Some(name) = s.name.as_deref() else { continue };
+        if s.cap || !(is_first_person_shape(name) || arm_only(name, &s.partitions)) {
+            continue;
+        }
+        let cpu = part_mesh(u, si, meshes);
+        let bones = s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice());
+        for p in s.partitions.iter().filter(|p| !p.cap && first_person::is_arm_limb_part(p.body_part)) {
+            if !out.contains(&p.body_part) && first_person::sleeve_weighted(partition_top_bones(cpu, p, bones)) {
+                out.push(p.body_part);
+            }
+        }
+    }
+    out
+}
+
+/// Per partition of a shape [`limb_in_other`] accepts: whether the arms rig takes it, an
+/// arm itself ([`first_person::is_arm_limb_part`]) that no shape drawn by name already
+/// sleeves (`sleeved`, [`sleeved_limbs`]); its shoulder pads and torso stay (#5839).
+fn limb_partitions(partitions: &[Partition], sleeved: &[u16]) -> Vec<bool> {
+    partitions.iter().map(|p| !p.cap && first_person::is_arm_limb_part(p.body_part) && !sleeved.contains(&p.body_part)).collect()
+}
+
+/// [`limb_partitions`] of a shape named `name` when it is a [`limb_in_other`] shape giving
+/// the arms rig at least one partition.
+fn limb_shape(name: &str, s: &PartShape, sleeved: &[u16]) -> Option<Vec<bool>> {
+    if s.cap || !limb_in_other(name, &s.partitions) {
+        return None;
+    }
+    let is_arm = limb_partitions(&s.partitions, sleeved);
+    is_arm.iter().any(|&a| a).then_some(is_arm)
+}
+
+/// The heaviest skin bone of each vertex partition `p` of mesh `cpu` draws (`bones`: the
+/// skin's bone names), each vertex once.
+fn partition_top_bones<'a>(cpu: &Mesh, p: &Partition, bones: &'a [String]) -> Vec<&'a str> {
     let joints = match (cpu.attribute(Mesh::ATTRIBUTE_JOINT_INDEX), cpu.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT)) {
         (Some(VertexAttributeValues::Uint16x4(j)), Some(VertexAttributeValues::Float32x4(w))) => Some((j, w)),
         _ => None,
     };
-    let top = |v: u32| -> Option<&str> {
+    let top = |v: u32| -> Option<&'a str> {
         let (j, w) = joints?;
         let (j, w) = (j.get(v as usize)?, w.get(v as usize)?);
         let k = (0..4).max_by(|&a, &b| w[a].total_cmp(&w[b]))?;
         bones.get(usize::from(j[k])).map(String::as_str)
     };
+    let mut vertices = p.indices.clone();
+    vertices.sort_unstable();
+    vertices.dedup();
+    vertices.into_iter().filter_map(top).collect()
+}
+
+/// Per partition of a mixed `Arms…` shape (`partitions`, its mesh `cpu`, its skin's bone
+/// names `bones`): whether it is an arm's, by its body part or, labelled body, by its
+/// vertices' weights ([`first_person::arm_weighted`], #6044). Caps are neither.
+fn arm_partitions(cpu: &Mesh, partitions: &[Partition], bones: &[String]) -> Vec<bool> {
     partitions
         .iter()
         .map(|p| {
@@ -3003,10 +3214,7 @@ fn arm_partitions(cpu: &Mesh, partitions: &[Partition], bones: &[String]) -> Vec
             if first_person::is_arm_body_part(p.body_part) {
                 return true;
             }
-            let mut vertices = p.indices.clone();
-            vertices.sort_unstable();
-            vertices.dedup();
-            first_person::arm_weighted(vertices.into_iter().filter_map(top))
+            first_person::arm_weighted(partition_top_bones(cpu, p, bones))
         })
         .collect()
 }
@@ -3036,6 +3244,7 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
     if !armour || show != Some(Show::Arms) {
         return arms;
     }
+    let sleeved = sleeved_limbs(u, meshes);
     for (si, arm) in arms.iter_mut().enumerate() {
         let s = &u.part.shapes[si];
         // A sleeve by its partitions alone (#5442) is the first-person rig's, whole.
@@ -3043,11 +3252,14 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
             *arm = true;
             continue;
         }
-        if s.cap || !s.name.as_deref().is_some_and(|n| mixed_arm_shape(n, &s.partitions)) {
+        // A sleeve kept beside shoulder pads under another name (#5839): its arm partitions
+        // are the rig's, the pads stay on the body.
+        let limb = s.name.as_deref().and_then(|n| limb_shape(n, s, &sleeved));
+        if limb.is_none() && (s.cap || !s.name.as_deref().is_some_and(|n| mixed_arm_shape(n, &s.partitions))) {
             continue;
         }
         let cpu = part_mesh(u, si, meshes);
-        let is_arm = shape_arm_partitions(cpu, s);
+        let is_arm = limb.unwrap_or_else(|| shape_arm_partitions(cpu, s));
         let arm_mesh = arm_partition_mesh(cpu, &s.partitions, &is_arm, true);
         let body_mesh = arm_partition_mesh(cpu, &s.partitions, &is_arm, false);
         let (mut arm_parts, mut body_parts) = (Vec::new(), Vec::new());
@@ -3177,6 +3389,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
             if shows[*i] == Show::Arms {
                 let p = &a.parts[*i];
                 let by_partition = first_person::arms_by_partition(u.part.shapes.iter().filter_map(|s| s.name.as_deref()));
+                let sleeved = if by_partition { Vec::new() } else { sleeved_limbs(u, &ctx.models.meshes) };
                 let mut cut: Vec<String> = Vec::new();
                 for (si, s) in u.part.shapes.iter().enumerate() {
                     let Some(name) = s.name.as_deref() else { continue };
@@ -3187,16 +3400,30 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
                         cut.push(name.to_string());
                         continue;
                     }
+                    // A sleeve kept beside shoulder pads under another name: its arm
+                    // partitions alone (#5839: Leather Armor, Reinforced's `Armor:0`).
+                    let limb = (!by_partition && p.role == "armor").then(|| limb_shape(name, s, &sleeved)).flatten();
                     let use_partitions = if by_partition {
                         first_person::partition_arm_shape(name, s.partitions.iter().map(|p| p.body_part))
                     } else {
-                        p.role == "armor" && mixed_arm_shape(name, &s.partitions)
+                        limb.is_some() || (p.role == "armor" && mixed_arm_shape(name, &s.partitions))
                     };
                     if s.cap || !use_partitions {
                         continue;
                     }
                     let cpu = part_mesh(u, si, &ctx.models.meshes);
-                    let is_arm: Vec<bool> = if by_partition { s.partitions.iter().map(|p| !p.cap && first_person::is_arm_body_part(p.body_part)).collect() } else { shape_arm_partitions(cpu, s) };
+                    let was_limb = limb.is_some();
+                    let is_arm: Vec<bool> = if by_partition {
+                        s.partitions.iter().map(|p| !p.cap && first_person::is_arm_body_part(p.body_part)).collect()
+                    } else if let Some(l) = limb {
+                        l
+                    } else {
+                        shape_arm_partitions(cpu, s)
+                    };
+                    if was_limb {
+                        let kept: Vec<u16> = s.partitions.iter().zip(&is_arm).filter(|&(_, &a)| a).map(|(q, _)| q.body_part).collect();
+                        info!("player First rig part {} {}: {name} keeps a sleeve beside other pieces: its arm partition(s) {kept:?} alone are drawn", p.form, p.model);
+                    }
                     let by_weight: Vec<u16> = s.partitions.iter().zip(&is_arm).filter(|&(q, &a)| a && !first_person::is_arm_body_part(q.body_part)).map(|(q, _)| q.body_part).collect();
                     if !by_weight.is_empty() {
                         info!("player First rig part {} {}: {name}'s body part(s) {by_weight:?} weighted to the arms: drawn as arms", p.form, p.model);
@@ -3258,6 +3485,12 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     let parent = lens.map_or(parent, |[_, inner]| inner);
     let spawned = spawn_actor(commands, parent, Transform::from_scale(Vec3::splat(a.race_height as f32)), &skel, &uses);
     commands.entity(spawned.root).insert(Name::new(format!("Player body ({view:?} person)")));
+    if view == View::Third {
+        crate::codemod_visual::worn_model_extras(commands, &spawned, FormId::PLAYER_REF.0, &uses, |i| {
+            let part = &a.parts[part_index[i]];
+            world.actors.armors.contains_key(&part.form).then_some(part.form)
+        });
+    }
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
         .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p], arm: arms[p][s] })
         .collect();
@@ -3266,6 +3499,10 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         if slots[part] != 0 {
             commands.entity(entity).insert(BipedShape::new(slots[part]));
         }
+    }
+    // `SwapTexture Player …` draws on these (texture_swap.rs).
+    for &entity in &spawned.drawn {
+        commands.entity(entity).insert(crate::texture_swap::PlayerShape);
     }
     let mut spawned_forms: Vec<FormId> = Vec::new();
     for &p in &spawned.part_of {
@@ -3318,6 +3555,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         variants: HashMap::new(),
         overrides: Arc::default(),
         active_clip: None,
+        pipboy_clip: None,
         head,
         eye_local,
         looking,
@@ -3329,7 +3567,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         weapon_node,
         weapon_parent,
         holstered_weapon: None,
-        furniture_logged: None,
+        furniture_logged: None, idle_weapon_logged: None,
         attached: weapon_parent,
         weapon_model: None,
         weapon_emitter: None,
@@ -3410,6 +3648,10 @@ struct Frame {
     aim_dt: f32,
     stance: Stance,
     dirs: Option<[(Dir, f32); 2]>,
+    /// Third-person body motion on, in third person: the third-person rig going to the left
+    /// may play the clips of the way to the right mirrored ([`ClipKey::MoveMirrored`]: with no
+    /// weapon drawn, where the set's own left clip is no mirror image of its right one).
+    mirror_left: bool,
     fast: bool,
     female: bool,
     /// A leg is crippled and the weapon not drawn: standing, the body limps
@@ -3485,6 +3727,8 @@ struct Posed<'a> {
     pipboy_dt: f32,
     /// The Pip-Boy shows: seconds into its clip (first person).
     pipboy: Option<f32>,
+    /// A script's seek on the currently held first-person device clip.
+    pipboy_seek: Option<(&'a str, f32)>,
     /// The Pip-Boy checked (third person): what the player does and the check playing.
     check: Option<(nvf_play::pipboy::glance::Check, &'a mut crate::pipboy_check::CheckPlay)>,
     /// The sway of the arms (first person, `view_sway.rs`).
@@ -3570,7 +3814,7 @@ fn back_share(dirs: Option<[(Dir, f32); 2]>) -> f32 {
 /// would do by itself [hypothesis: the clips of the opening share track priorities with
 /// the standing idle, so both cannot play; idles.md §4].
 fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &mut ActorCtx, (transforms, parents, script_edited): (&mut Query<&mut Transform>, &Query<&ChildOf>, &ScriptEditedQuery)) -> Option<(Vec3, Option<IdleView>)> {
-    let Posed { root, look_pitch, special, sequences, sequence_dt, pipboy_dt, pipboy, check, sway, sights, motion } = posed;
+    let Posed { root, look_pitch, special, sequences, sequence_dt, pipboy_dt, pipboy, pipboy_seek, check, sway, sights, motion } = posed;
     let motion = motion.filter(|_| rig.view == View::Third);
     rig.carry = None;
     let pipboy = pipboy.filter(|_| rig.view == View::First).and_then(|t| Some((rig.clip(ctx, ClipKey::PipBoy(f.female))?, t)));
@@ -3644,10 +3888,7 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     // movement clips of some types (`2hh`, `1hp`) do not drive it, and the draw, attack
     // and reload clips that do agree on the place [observed: animation.md §9.7;
     // hypothesis: the game leaves the node where the last clip put it].
-    if let Some(n) = rig.weapon_node {
-        let rest = draw.as_ref().filter(|_| f.hands.in_hand).and_then(|c| c.weapon_end(skel.locals[n]));
-        rig.animator.set_rest(n, rest);
-    }
+    let drawn_weapon = rig.weapon_node.and_then(|n| draw.as_ref().filter(|_| f.hands.in_hand)?.weapon_end(skel.locals[n]));
     // So do the weapon's parts the draw clip moves: the 9mm pistol's hammer stays cocked
     // while held, as its draw clip leaves it; the aim clip does not key it [observed:
     // animation.md §9.8, the game's 9mm cocked at idle in the owner's screenshot].
@@ -3672,6 +3913,14 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         }
         rig.holstered_weapon = rig.weapon_node.and_then(|n| holster.as_ref()?.weapon_end(skel.locals[n]));
     }
+    // Holstered, the `Weapon` node rests where the holster clip holds it: a special idle
+    // with no `Weapon` track (the drink from water, `3rdPersonActWater`) takes the place
+    // of the holster clip (below), and at the node's bind transform (its place under the
+    // right hand) a rifle on the back swung round to the front of the body [observed in
+    // NVForever: player report R-8543PPDX, #7149; the same fix as on furniture, #3612].
+    if let Some(n) = rig.weapon_node {
+        rig.animator.set_rest(n, weapon_rest(f.hands.in_hand, drawn_weapon, rig.holstered_weapon));
+    }
 
     // The frame's clips.
     let mut want: Vec<(Arc<ClipInfo>, u32, f32, Mode)> = Vec::with_capacity(8);
@@ -3694,11 +3943,14 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
             want.push((c, TAG_JUMP, 1.0, Mode::Loop));
         }
     } else if let Some(w) = f.dirs {
+        let mirrored = f.mirror_left && rig.view == View::Third && w[1].0 == Dir::Left;
         for (i, (dir, weight)) in w.into_iter().enumerate() {
             if weight <= 0.0 {
                 continue;
             }
-            if let Some(c) = rig.clip(ctx, ClipKey::Move(f.stance, f.female, f.fast, dir, f.drawn, f.limping, f.toddler)) {
+            let key = ClipKey::Move(f.stance, f.female, f.fast, dir, f.drawn, f.limping, f.toddler);
+            let c = if mirrored { rig.clip(ctx, ClipKey::MoveMirrored(f.stance, f.female, f.fast, dir, f.drawn, f.limping, f.toddler)).or_else(|| rig.clip(ctx, key)) } else { rig.clip(ctx, key) };
+            if let Some(c) = c {
                 expected_speed += weight * c.speed.unwrap_or(0.0);
                 want.push((c, TAG_MOVE + i as u32, weight, Mode::Synced));
             }
@@ -3879,9 +4131,19 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         .max_by(|a, b| a.2.total_cmp(&b.2))
         .or_else(|| want.iter().find(|(_, tag, _, _)| *tag == TAG_IDLE));
     rig.active_clip = main_clip.map(|(c, ..)| (c.path.clone(), c.clip.clone()));
+    rig.pipboy_clip = pipboy.as_ref().map(|(c, _)| (c.path.clone(), c.clip.clone()));
+    let covered = special.covers();
+    // Once per idle that covers the rig with the weapon holstered: where the weapon hangs.
+    let idle_serial = special.cur.as_ref().filter(|_| covered && !f.hands.in_hand).map(|c| c.serial);
+    if let (Some(serial), Some(n)) = (idle_serial.filter(|s| rig.idle_weapon_logged != Some(*s)), rig.weapon_node) {
+        rig.idle_weapon_logged = Some(serial);
+        let on = rig.weapon_parent.and_then(|b| skel.names.get(b).cloned().flatten()).unwrap_or_default();
+        let rest = rig.animator.rest_pose(n);
+        let place = if rest.is_some() && rest == rig.holstered_weapon { "at the holster clip's place" } else { "at its bind transform" };
+        info!("player {:?} rig: during an idle, the holstered weapon hangs from {on} {place}", rig.view);
+    }
     let a = &mut rig.animator;
     a.begin();
-    let covered = special.covers();
     let is_aim = |tag: u32| (TAG_AIM..TAG_AIM + 3).contains(&tag);
     let is_move = |tag: u32| tag == TAG_IDLE || (TAG_MOVE..TAG_MOVE + 4).contains(&tag);
     // An aim clip coming in over another aim clip (the hold to the sights, to a block and
@@ -4050,7 +4312,11 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     // The Pip-Boy: its clip at the time the Pip-Boy is at, over the rest (its tracks'
     // priority is above the others' [observed: 98]); it does not turn the view.
     if let Some((c, t)) = &pipboy {
-        set_pipboy_layer(a, &c.clip, pipboy_clip_at(&c.clip, if f.inertia && !f.pipboy_manual { pipboy_clip_time(*t) } else { *t }));
+        let time = if f.inertia && !f.pipboy_manual { pipboy_clip_time(*t) } else { *t };
+        let seek = pipboy_seek.filter(|(path, _)| c.path.strip_prefix("meshes\\")
+            .unwrap_or(&c.path).eq_ignore_ascii_case(path));
+        let time = seek.map_or_else(|| pipboy_clip_at(&c.clip, time), |(_, at)| at.clamp(c.clip.start, c.clip.stop));
+        set_pipboy_layer(a, &c.clip, time);
         // Direct manipulation owns the sampled pose and its original blend law.
         // Ordinary automatic raises retain movement-inertia smoothing.
         if f.pipboy_manual {
@@ -4394,15 +4660,29 @@ mod upper_body_tests {
     }
 }
 
-/// Whether a script put a node of its own (a script's InsertNode: `nif_mirror::InsertedNode`)
-/// above `Bip01 Spine` or `Bip01 Neck1` of the third-person rig `rig`: a script moving the
-/// body by such nodes (SetNifBlockRotation, SetNifBlockTranslation) does the third-person
-/// body motion's work itself, so the motion stands down rather than stack on it [design].
-fn script_moves_body(rig: &Rig, parents: &Query<&ChildOf>, inserted: &Query<(), With<crate::nif_mirror::InsertedNode>>) -> bool {
-    let a = &rig.animator;
-    ["Bip01 Spine", "Bip01 Neck1"].into_iter().filter_map(|n| a.nodes.get(*a.skel.by_name.get(n)?)).any(|&bone| {
-        // Up through the skeleton, the rig's root and what it hangs from.
-        let mut e = bone;
+/// The bones whose turn or place a script holding stands the third-person body motion
+/// down ([`script_moves_body`]), with every node of the rig above them.
+const SCRIPT_HELD_BONES: [&str; 6] = ["Bip01 Spine", "Bip01 Spine1", "Bip01 Spine2", "Bip01 Neck", "Bip01 Neck1", "Bip01 Head"];
+
+/// The script's own nodes in the world: the nodes a script put (InsertNode) and those whose
+/// turn or place a script holds ([`script_moves_body`]).
+type ScriptNodes<'w, 's> = (Query<'w, 's, (), With<crate::nif_mirror::InsertedNode>>, Query<'w, 's, (), With<crate::nif_mirror::ScriptHeldNode>>);
+
+/// Whether a script moves the upper body of the third-person rig posed by `a` by nodes, and
+/// so does the third-person body motion's work itself: the motion stands down rather than
+/// stack on it [design]. Either a node the script put above `Bip01 Spine` or `Bip01 Neck1`
+/// (a script's InsertNode: `nif_mirror::InsertedNode`), or a turn or a place the script
+/// holds (SetNifBlockRotation, SetNifBlockTranslation: `nif_mirror::ScriptHeldNode`) on a
+/// bone of [`SCRIPT_HELD_BONES`] or a node of the rig above one (a custom skeleton's
+/// spine- and head-tracking nodes between the root and the spine or the head). Only the
+/// nodes from those bones up are looked at.
+fn script_moves_body(a: &Animator, parents: &Query<&ChildOf>, (inserted, held): &ScriptNodes) -> bool {
+    let bone = |n: &str| a.nodes.get(*a.skel.by_name.get(n)?).copied();
+    let root = a.nodes.first().copied();
+    // A node of the script's own above the spine or the neck: up through the skeleton,
+    // the rig's root and what it hangs from.
+    let put_above = |from: Entity| {
+        let mut e = from;
         for _ in 0..256 {
             let Ok(p) = parents.get(e) else { return false };
             e = p.parent();
@@ -4411,7 +4691,64 @@ fn script_moves_body(rig: &Rig, parents: &Query<&ChildOf>, inserted: &Query<(), 
             }
         }
         false
-    })
+    };
+    // A held turn or place on the bone or above it, up to the rig's root.
+    let held_on = |from: Entity| {
+        let mut e = from;
+        for _ in 0..256 {
+            if held.contains(e) {
+                return true;
+            }
+            let Some(p) = parents.get(e).ok().filter(|_| Some(e) != root) else { return false };
+            e = p.parent();
+        }
+        false
+    };
+    ["Bip01 Spine", "Bip01 Neck1"].into_iter().filter_map(bone).any(put_above) || SCRIPT_HELD_BONES.into_iter().filter_map(bone).any(held_on)
+}
+
+#[cfg(test)]
+mod script_moves_body_tests {
+    use super::*;
+    use crate::nif_mirror::{InsertedNode, ScriptHeldNode};
+    use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn a_script_holding_the_spine_the_neck_the_head_or_a_node_above_stands_the_motion_down() {
+        // A custom skeleton's tracking node between the root and the spine; an arm off the
+        // chest; the rig hung in the world.
+        let mut world = World::new();
+        let outside = world.spawn_empty().id();
+        let root = world.spawn(ChildOf(outside)).id();
+        let tracking = world.spawn(ChildOf(root)).id();
+        let spine = world.spawn(ChildOf(tracking)).id();
+        let neck = world.spawn(ChildOf(spine)).id();
+        let head = world.spawn(ChildOf(neck)).id();
+        let arm = world.spawn(ChildOf(spine)).id();
+        let names = ["Scene Root", "Bip01 SpineTracking", "Bip01 Spine", "Bip01 Neck1", "Bip01 Head", "Bip01 L UpperArm"];
+        let skel = PreparedSkeleton {
+            names: names.iter().map(|n| Some(n.to_string())).collect(),
+            parents: vec![None, Some(0), Some(1), Some(2), Some(3), Some(2)],
+            locals: vec![Transform::IDENTITY; names.len()],
+            by_name: names.iter().enumerate().map(|(i, n)| (n.to_string(), i)).collect(),
+            ..default()
+        };
+        let a = Arc::new(Animator::new(Arc::new(skel), vec![root, tracking, spine, neck, head, arm], None));
+        let moves = |world: &mut World| {
+            let a = a.clone();
+            world.run_system_once(move |parents: Query<&ChildOf>, nodes: ScriptNodes| script_moves_body(&a, &parents, &nodes)).unwrap()
+        };
+        assert!(!moves(&mut world));
+        for (node, stands_down) in [(head, true), (neck, true), (spine, true), (tracking, true), (root, true), (arm, false), (outside, false)] {
+            world.entity_mut(node).insert(ScriptHeldNode);
+            assert_eq!(moves(&mut world), stands_down, "a turn held on node {node:?}");
+            world.entity_mut(node).remove::<ScriptHeldNode>();
+        }
+        // A node of the script's own put above the neck, as before.
+        let put = world.spawn((InsertedNode, ChildOf(spine))).id();
+        world.entity_mut(neck).insert(ChildOf(put));
+        assert!(moves(&mut world));
+    }
 }
 
 /// Draw the first-person rig `k` times as big across the view about the eye (along the
@@ -5066,19 +5403,19 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (mut pip, glance, mut check, glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
-        (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, Res<nvf_play::pipboy::glance::GlanceFace>),
+        (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
         (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
-        (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
+        (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, inserted, script_edited, location): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, Query<(), With<crate::nif_mirror::InsertedNode>>, ScriptEditedQuery, Option<Res<nvf_play::Location>>),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -5086,6 +5423,12 @@ fn drive_body(
     if state.motion.third_told != Some(motion_on) {
         state.motion.third_told = Some(motion_on);
         info!("third-person motion: {}", if motion_on { "on" } else { "off" });
+    }
+    // The body in first person, said at the start and when it changes: what the view
+    // shows of the worn armour depends on it (#5839).
+    if state.motion.first_body_told != Some(state.first_person_body) {
+        state.motion.first_body_told = Some(state.first_person_body);
+        info!("first-person body: {}", if state.first_person_body { "on" } else { "off" });
     }
     // Photo mode's Hide Player: no rig is drawn (the shadow stays).
     let hidden = photo.as_deref().is_some_and(|p| p.hides_player());
@@ -5184,16 +5527,18 @@ fn drive_body(
         m.third.reset();
     }
     if dt > 0.0 && !placed {
+        // The step's speed, velocity and turn rate, smoothed alike at any frame rate.
+        let follow = |tau: f32| 1.0 - (-dt / tau).exp();
         let step = m.last_feet.map_or(Vec2::ZERO, |l| Vec2::new(feet[0] - l[0], feet[1] - l[1]) / dt);
         let moved = step.length();
-        m.speed += (moved - m.speed) * (dt / 0.15).min(1.0);
+        m.speed += (moved - m.speed) * follow(0.15);
         // In the view's frame: the heading is clockwise from +y.
         let (sin, cos) = player.heading.sin_cos();
         let local = Vec2::new(step.x * cos - step.y * sin, step.x * sin + step.y * cos);
-        m.velocity += (local - m.velocity) * (dt / 0.1).min(1.0);
+        m.velocity += (local - m.velocity) * follow(0.1);
         if let Some(h) = m.last_heading {
             let dh = (player.heading - h + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-            m.turn_rate += (dh / dt - m.turn_rate) * (dt / 0.1).min(1.0);
+            m.turn_rate += (dh / dt - m.turn_rate) * follow(0.1);
         }
     }
     m.last_feet = Some(feet);
@@ -5228,6 +5573,21 @@ fn drive_body(
 
     let script_scale = sim.as_deref().and_then(|s| s.script_scale(FormId::PLAYER_REF.0)).unwrap_or(1.0).max(nvf_play::sim::MIN_DRAWN_SCALE);
     let third_view = control.third_person_view();
+    if seat.seated && furniture.0.is_none() {
+        // Vehicle-mounted seat without a furniture animation clip: suppress the headless
+        // first-person own-body rig so it never stands awkwardly on the vehicle chassis.
+        player.body_eye = None;
+        view.pivot = None;
+        m.head.pivot_reset();
+        anim.ready = false;
+        anim.muzzle = None;
+        anim.casing = None;
+        state.muzzle_entity = None;
+        state.casing_entity = None;
+        state.weapon_aim = None;
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: false, head: false, arms: false, weapon: false }, false, hidden);
+        return;
+    }
     if let Some(o) = furniture.0.as_ref() {
         // On furniture: the third-person body plays the furniture's clip where the
         // furniture has it. In first person the view is that body's eye and the body is
@@ -5491,6 +5851,7 @@ fn drive_body(
         aim_dt,
         stance,
         dirs: direction_weights(forward, right),
+        mirror_left: motion_on && advanced && third_view,
         fast,
         female: body.female,
         // No limp with the weapon drawn: its own walk plays (`locomotion::Locomotion::
@@ -5552,11 +5913,14 @@ fn drive_body(
     // fades in and out, and drawn on the body in third person only. It stands aside where
     // the body is not the player's own to move: an idle playing on it or holding the view, a
     // conversation's close-up, the Pip-Boy (on the arm, or checked on the body), a script's
-    // sequence posing it, the character creator, and a script moving it by nodes of its own
-    // ([`script_moves_body`]); and with Advanced Movement's Global Toggle off, as every row
-    // under it. Furniture, lying down, death and a knockdown leave before this.
+    // sequence posing it, the character creator, and a script moving its upper body by
+    // nodes ([`script_moves_body`]); and with Advanced Movement's Global Toggle off, as every row
+    // under it. Furniture, lying down, death and a knockdown leave before this. The Detached
+    // camera's lean into starts, stops and turns stands aside the same way but for the main
+    // switch and the Global Toggle (`ThirdMotionInput::body_own`).
     let settings = state.third_motion;
-    let stood_down = settings.on && script_moves_body(&body.third, &parents, &inserted);
+    let scripted = (settings.on || settings.accel_lean) && script_moves_body(&body.third.animator, &parents, &script_nodes);
+    let stood_down = settings.on && scripted;
     if stood_down != m.third_stood_down {
         m.third_stood_down = stood_down;
         if stood_down {
@@ -5582,21 +5946,30 @@ fn drive_body(
             // The forward clip leads the blend (a diagonal mixes it with a sideways one) and
             // no jump plays; a strafe, its sideways clip leading, keeps the hips square.
             diagonal_allowed: !m.falling && frame.dirs.is_some_and(|[(along, ahead), (_, aside)]| along == Dir::Forward && ahead >= aside),
-            // Detached, with the weapon away, the body already turns to the way it goes.
-            holstered_free: control.orbit.free && m.hands.phase == WeaponPhase::Holstered,
+            // The Detached camera's 360-degree movement already turns the body to the way it
+            // goes, the weapon away or out (not while it holds still for a special idle).
+            turns_to_travel: free_turn.is_some_and(|t| t.mode == nvf_play::control::FreeMode::Travel),
+            running: fast,
+            body_own: third_view && own && !scripted,
             footstep: third_step,
         },
     );
     let body_motion = if third_view { body_motion } else { ThirdMotionPose::NONE };
-    if m.third.gain() > 0.0 {
+    let (motion_gain, lean_gain) = (m.third.gain(), m.third.accel_gain());
+    if motion_gain > 0.0 || lean_gain > 0.0 {
         m.third_log += dt;
         if m.third_log >= THIRD_LOG_SECONDS {
             m.third_log = 0.0;
             let r = m.third.readout();
-            debug!(
-                "third-person motion: lean {:.1} {:.1} deg, diagonal {:.1} deg, sway {:.1} deg, lag {:.1} units, camera {:.1} units, head {:.1} deg",
-                r.lean_forward_deg, r.lean_side_deg, r.diagonal_deg, r.turn_sway_deg, r.lag_units, r.camera_units, r.head_deg
-            );
+            if motion_gain > 0.0 {
+                debug!(
+                    "third-person motion: lean {:.1} {:.1} deg, diagonal {:.1} deg, sway {:.1} deg, lag {:.1} units, camera {:.1} units, head {:.1} deg",
+                    r.lean_forward_deg, r.lean_side_deg, r.diagonal_deg, r.turn_sway_deg, r.lag_units, r.camera_units, r.head_deg
+                );
+            }
+            if lean_gain > 0.0 {
+                debug!("detached camera lean: {:.1} deg ahead, {:.1} deg to the right", r.accel_forward_deg, r.accel_side_deg);
+            }
         }
     } else {
         m.third_log = 0.0;
@@ -5617,7 +5990,7 @@ fn drive_body(
     // the feet, and its lag in the heading's frame.
     let heading_turn = Quat::from_rotation_z(-player.heading);
     let root = Transform { translation: Vec3::from_array(feet) - sink + heading_turn * body_motion.root_offset, rotation: heading_turn * lean * body_motion.root_rotation, scale: Vec3::splat(body.scale * script_scale) };
-    let third = Posed { root, look_pitch: player.pitch, special: &idles.third, sequences: &sequences.third, sequence_dt: dt, pipboy_dt: 0.0, pipboy: None, check: Some((want, &mut check.0)), sway: SwayPose::NONE, sights: None, motion: (!body_motion.is_none()).then_some((body_motion, m.third_square)) };
+    let third = Posed { root, look_pitch: player.pitch, special: &idles.third, sequences: &sequences.third, sequence_dt: dt, pipboy_dt: 0.0, pipboy: None, pipboy_seek: None, check: Some((want, &mut check.0)), sway: SwayPose::NONE, sights: None, motion: (!body_motion.is_none()).then_some((body_motion, m.third_square)) };
     let third_eye = pose_rig(&mut body.third, &frame, &events, third, &mut ctx, (&mut transforms, &parents, &script_edited)).map(|(e, _)| e + eye_sink);
     // The third-person body's melee attack clip carries the player by its root's travel
     // (actors.md §8.13), turned by the heading and scaled with the body.
@@ -5857,7 +6230,9 @@ fn drive_body(
         m.sights_told = !m.sights_told;
         info!("true iron sights: {}", if m.sights_told { "the sights are on the eye" } else { "off the eye" });
     }
-    let first = Posed { root: Transform { translation: Vec3::from_array(at), rotation: Quat::from_rotation_z(-held), ..root }, look_pitch: pitch, special: &idles.first, sequences: &sequences.first, sequence_dt: dt.max(sequences.first_menu_dt), pipboy_dt, pipboy, check: None, sway, sights, motion: None };
+    let pipboy_seek = game.filter(|_| pip.phase == nvf_play::pipboy::Phase::Up && !pip.manual_pose())
+        .and_then(fnv_game::Game::pipboy_sequence_seek);
+    let first = Posed { root: Transform { translation: Vec3::from_array(at), rotation: Quat::from_rotation_z(-held), ..root }, look_pitch: pitch, special: &idles.first, sequences: &sequences.first, sequence_dt: dt.max(sequences.first_menu_dt), pipboy_dt, pipboy, pipboy_seek, check: None, sway, sights, motion: None };
     // With movement inertia the arms' looping clips have their seams smoothed (the idle's
     // hand turned back in one frame at each loop; `nvf_assets::anim_blend` `Seams`).
     if let Some(f) = body.first.as_mut() {
@@ -5912,6 +6287,8 @@ fn drive_body(
                 shift = at * ease;
                 if !full {
                     turn = Quat::IDENTITY.slerp(Quat::from_rotation_z(glance_face.yaw) * Quat::from_rotation_x(glance_face.pitch), ease);
+                    // What of the turn the pose lacks, for the screen's measure (`GlanceFace::lag`, #5935).
+                    glance_face.bypass_change_detection().lag = 1.0 - ease;
                     // Turned about the screen's middle: the shift moves with it, the middle stays.
                     let (c, base) = (Vec3::from(glance_face.centre), Vec3::new(shift.x, 0.0, shift.y));
                     let moved = turn * (base - c) + c;
@@ -6086,14 +6463,15 @@ fn drive_body(
         Seen { body: third_view || !has_first, head: third_view || has_first, arms: true, weapon: !(m.hands.in_hand && check.0.hides_weapon()) }
     };
     // Through a scope the arms rig is not drawn (docs/spec-notes/weapon-scopes.md §2),
-    // unless the scope is shown in its lens (3D scopes).
-    let scoped = scope.as_deref().is_some_and(|s| s.on && !s.lens_3d);
+    // unless the scope is shown in its lens (3D scopes) or the active scope NIF has zero
+    // drawable shapes (no 2D mask drawn, e.g. scripted 3D PiP scopes) [design].
+    let scoped = should_suppress_first_person(scope.as_deref(), scope_overlay.as_deref());
     // The console's Show1stPerson shows it in third person too, at the eye.
     let s1st = s1st.is_some_and(|s| s.0);
     // Nor while the classic VATS style chooses targets: the view is on the target alone
     // [observed: the owner's screenshots of the original's VATS, 2026-11-10, no arms or
     // weapon in the picture].
-    let targeting = vats.is_some_and(|v| v.selected().is_some());
+    let targeting = vats.is_some_and(|v| v.classic_target().is_some());
     // Nor the body drawn in first person in a conversation's close-up ([`TalkZoom::hides`]).
     let own_hidden = talk.hides(frame.upright);
     note_own_hidden(&mut state.own_hidden, own_hidden);
@@ -6129,9 +6507,31 @@ fn drive_body(
     }
 }
 
+fn should_suppress_first_person(
+    scope: Option<&nvf_play::aim_zoom::Scope>,
+    scope_overlay: Option<&crate::scope_view::ScopeCompositeTargets>,
+) -> bool {
+    scope.is_some_and(|s| s.on && !s.lens_3d) && !scope_overlay.is_some_and(|c| c.empty_model)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7149: holstered, the `Weapon` node rests at the holster clip's place, so an idle
+    /// with no `Weapon` track (the drink from water) leaves a rifle on the back instead of
+    /// at the node's bind transform under the right hand; in the hand it rests where the
+    /// draw clip leaves it.
+    #[test]
+    fn holstered_weapon_rests_at_the_holster_place() {
+        let drawn = Transform::from_xyz(1.0, 2.0, 3.0);
+        let holstered = Transform::from_xyz(-4.0, 5.0, 6.0).with_rotation(Quat::from_rotation_z(1.0));
+        assert_eq!(weapon_rest(false, None, Some(holstered)), Some(holstered), "holstered: the holster clip's place");
+        assert_eq!(weapon_rest(false, Some(drawn), Some(holstered)), Some(holstered), "holstered: never the draw clip's place");
+        assert_eq!(weapon_rest(true, Some(drawn), Some(holstered)), Some(drawn), "in the hand: the draw clip's place");
+        assert_eq!(weapon_rest(true, None, Some(holstered)), None, "in the hand with no draw clip: the bind transform");
+        assert_eq!(weapon_rest(false, None, None), None, "no holster clip: the bind transform");
+    }
 
     #[test]
     fn only_gameplay_overlay_preserves_look_after_first_person_camera_idle() {
@@ -6311,6 +6711,36 @@ mod tests {
         let body = arm_partition_mesh(&mesh, &partitions, &is_arm, false);
         assert_eq!(first_person.indices().unwrap().iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
         assert_eq!(body.indices().unwrap().iter().collect::<Vec<_>>(), [6, 7, 8, 9, 10, 11]);
+    }
+
+    /// #5839: Leather Armor, Reinforced's `Armor:0` (torso 0, right sleeve 5, pads 5000 and
+    /// 3000): the arms rig takes the sleeve alone while no named shape sleeves that arm,
+    /// nothing once one does.
+    #[test]
+    fn a_sleeve_beside_shoulder_pads_gives_the_arms_its_partition_alone() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::{Indices, PrimitiveTopology};
+
+        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; 12]);
+        mesh.insert_indices(Indices::U32((0..12).collect()));
+        let partitions = [
+            Partition { body_part: 0, cap: false, indices: vec![0, 1, 2] },
+            Partition { body_part: 5, cap: false, indices: vec![3, 4, 5] },
+            Partition { body_part: 5000, cap: false, indices: vec![6, 7, 8] },
+            Partition { body_part: 3000, cap: false, indices: vec![9, 10, 11] },
+        ];
+        assert!(limb_in_other("Armor:0", &partitions));
+        assert!(!mixed_arm_shape("Armor:0", &partitions) && !arm_only("Armor:0", &partitions));
+        let is_arm = limb_partitions(&partitions, &[]);
+        assert_eq!(is_arm, [false, true, false, false]);
+        let arms = arm_partition_mesh(&mesh, &partitions, &is_arm, true);
+        let body = arm_partition_mesh(&mesh, &partitions, &is_arm, false);
+        assert_eq!(arms.indices().unwrap().iter().collect::<Vec<_>>(), [3, 4, 5]);
+        assert_eq!(body.indices().unwrap().iter().collect::<Vec<_>>(), [0, 1, 2, 6, 7, 8, 9, 10, 11]);
+        // The radiation suit's `UpperBody:0` (0, 5) beside an `Arms:0` that sleeves the
+        // right arm: nothing more for the arms.
+        assert_eq!(limb_partitions(&partitions, &[5, 3]), [false; 4]);
     }
 
     #[test]
@@ -6694,9 +7124,9 @@ mod tests {
         let third_rig = Rig {
             view: View::Third, root: third_root, lens: None, folder: String::new(), skeleton: String::new(),
             animator: Animator::new(skel, vec![third_root, bone], None),
-            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, head: None,
+            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
-            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, attached: None,
+            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
@@ -6709,9 +7139,9 @@ mod tests {
             animator,
             clips: [(ClipKey::PipBoy(false), Some(pip_clip))].into_iter().collect(),
             clip_info_by_path: HashMap::new(),
-            variants: HashMap::new(), overrides: Arc::default(), active_clip: None, head: None,
+            variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
-            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, attached: None,
+            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
@@ -6780,9 +7210,9 @@ mod tests {
         let make_rig = |root: Entity, view: View, shown: Option<bool>| Rig {
             view, root, lens: None, folder: String::new(), skeleton: String::new(),
             animator: Animator::new(skel.clone(), vec![root], None),
-            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, head: None,
+            clips: HashMap::new(), clip_info_by_path: HashMap::new(), variants: HashMap::new(), overrides: Arc::default(), active_clip: None, pipboy_clip: None, head: None,
             eye_local: Vec3::ZERO, looking: None, camera: None, script_turn: None, posed_root: None,
-            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, attached: None,
+            script_used: None, translate: None, weapon_node: None, weapon_parent: None, holstered_weapon: None, furniture_logged: None, idle_weapon_logged: None, attached: None,
             weapon_model: None, weapon_emitter: None, weapon_materials: None, weapon_parts: Vec::new(), idle_logged: false,
             sights_turned: None, muzzle: None, muzzle_entity: None, casing: None, casing_entity: None,
             sighting: None, sighting_entity: None, scope_eye: None, use_lens: false, sight_relief: None, sights_line: SightsLine::default(), drawn: Vec::new(),
@@ -7659,6 +8089,17 @@ mod tests {
             .unwrap();
         assert_eq!(gated_ent, None, "steady frame (rescan_missing=false) must not walk subtree");
         assert_eq!(rescanned_ent, Some(alt_sight), "dirty frame (rescan_missing=true) discovers new sighting node");
+    }
+
+    #[test]
+    fn empty_scope_overlay_keeps_first_person_rig_visible() {
+        let on_2d = nvf_play::aim_zoom::Scope { on: true, lens_3d: false, ..default() };
+        let on_3d = nvf_play::aim_zoom::Scope { on: true, lens_3d: true, ..default() };
+        let mut empty = crate::scope_view::ScopeCompositeTargets::default();
+        empty.empty_model = true;
+        assert!(should_suppress_first_person(Some(&on_2d), None));
+        assert!(!should_suppress_first_person(Some(&on_3d), None));
+        assert!(!should_suppress_first_person(Some(&on_2d), Some(&empty)));
     }
 }
 

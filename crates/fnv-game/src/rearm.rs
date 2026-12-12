@@ -324,8 +324,9 @@ impl Game<'_> {
     /// against its other carried weapons (Cook-Cook keeps his Incinerator over his Flamer,
     /// observed in the original, actors.md §9.3). Returns the weapon put in its hands.
     pub fn take_up_best_carried(&mut self, actor: FormId) -> Option<FormId> {
-        // Fists by choice (module notes, "Too close"): not an empty hand to fill.
-        if self.held_rank(actor).is_some() || self.rearms.put_away.contains_key(&actor) {
+        // Fists by choice (module notes, "Too close"): not an empty hand to fill; nor
+        // with SetPreventWeaponSwitch.
+        if self.held_rank(actor).is_some() || self.rearms.put_away.contains_key(&actor) || self.prevent_weapon_switch(actor) {
             return None;
         }
         let (w, condition, _) = self.best_carried(actor)?;
@@ -398,6 +399,10 @@ impl Game<'_> {
     /// gives way to one of any class, or to the fists, after [`CORNERED_SECONDS`]; the
     /// fists give way to it again once the target is clear (module notes, "Too close").
     pub fn take_up_for_distance(&mut self, actor: FormId, distance: f32) -> Option<RangeSwap> {
+        // SetPreventWeaponSwitch: what it holds stays (`Game::prevent_weapon_switch`).
+        if self.prevent_weapon_switch(actor) {
+            return None;
+        }
         let recently = self.rearms.range_swapped.get(&actor).is_some_and(|t| self.time - t < RANGE_SWAP_SECONDS);
         let Some((held, _)) = self.held_weapon(actor) else {
             // Its fists, for an explosive weapon put away: that again once it fires here.
@@ -421,7 +426,7 @@ impl Game<'_> {
         }
         let class = match self.actor_class(actor) {
             Some(c) => c,
-            None => weapon_class(self.world.forms.item(held)?),
+            None => weapon_class(&*self.world.forms.item(held)?),
         };
         if let Some(w) = self.best_working_carried(actor, held, distance, Some(class)) {
             self.rearms.too_close_since.remove(&actor);
@@ -462,7 +467,7 @@ impl Game<'_> {
         };
         let mut best: Option<(FormId, f32, Rank)> = None;
         for w in carried {
-            if self.world.forms.item(w).is_none_or(|it| it.kind != ItemKind::Weapon || class.is_some_and(|c| weapon_class(it) != c)) || !self.works_at(actor, w, distance, RANGE_SLACK) {
+            if self.world.forms.item(w).is_none_or(|it| it.kind != ItemKind::Weapon || class.is_some_and(|c| weapon_class(&it) != c)) || !self.works_at(actor, w, distance, RANGE_SLACK) {
                 continue;
             }
             let Some((condition, rank)) = self.best_carried_unit(actor, w) else { continue };

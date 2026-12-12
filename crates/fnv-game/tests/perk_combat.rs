@@ -317,10 +317,10 @@ fn entry_functions_resolve_to_numbers() {
 /// as it was.
 #[test]
 fn vats_to_hit_perks_see_the_mark() {
-    use fnv_game::vats::VatsShot;
+    use fnv_game::vats::{VatsShot, VATS_ACTION_ATTACK};
     let f = fixture();
     let mut g = game(&f);
-    let shot = |condition| VatsShot { weapon: FormId(REVOLVER), target: FormId(NPC_REF), distance: 500.0, condition, success: false, height: 0.0 };
+    let shot = |condition| VatsShot { weapon: FormId(REVOLVER), target: FormId(NPC_REF), distance: 500.0, condition, success: false, height: 0.0, action: VATS_ACTION_ATTACK };
     assert_eq!(g.vats_hit_perks(shot(Some(25))).apply(40.0), 40.0, "no perks");
     g.player.perks.insert(FormId(SNIPER), 1);
     let head = g.vats_hit_perks(shot(Some(25)));

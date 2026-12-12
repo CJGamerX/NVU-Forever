@@ -609,9 +609,10 @@ fn base_summary(active: &Active, plugins: &[String], data: &Path, mo2: bool, now
         install_id: active.install_id.clone(),
         session_id: new_uuid(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        commit: option_env!("NVF_GIT_COMMIT").map(str::to_string),
+        commit: nvf_build::commit().map(str::to_string),
         profile: if cfg!(debug_assertions) { "dev" } else { "release" },
         dirty: None,
+        nightly: (nvf_build::channel() == nvf_build::Channel::Nightly).then(|| nvf_build::build_id().unwrap_or_default().to_string()),
         start_utc: iso_minute(now),
         #[cfg(not(target_os = "ios"))]
         os: System::name(),
@@ -1003,7 +1004,7 @@ fn detect(
         c.detectors.check_memory(&mut c.summary, &c.here, t_s, m.vram_use_mb, m.ram_share);
     }
     if let Some(v) = voice {
-        c.detectors.check_voice(&mut c.summary, &c.here, t_s, v.missing);
+        c.detectors.check_voice(&mut c.summary, &c.here, t_s, v.missing, v.last_missing.as_ref());
     }
 }
 

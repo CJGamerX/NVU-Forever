@@ -271,6 +271,7 @@ impl Game<'_> {
             explode: gone(true),
             dismember: gone(false),
             cripple: false,
+            stranger: false,
         }
     }
 
@@ -278,19 +279,40 @@ impl Game<'_> {
     /// the room about the actors measured (module notes); `None` when no path with shots
     /// passes. GetVATSValue and the VATS area functions answer about it meanwhile.
     pub fn pick_camera_path(&mut self, shot: VatsShot, outcome: VatsOutcome, room: CameraRoom) -> Option<FormId> {
+        self.pick_camera_path_for_action(shot, outcome, room, None)
+    }
+
+    /// Like [`Self::pick_camera_path`], optionally requiring the chosen leaf path to carry
+    /// at least one known camera shot with `action == required` (so Classic VATS `Shoot`
+    /// requests skip `Hit`-only fatal/critical branches and continue walking to a path
+    /// that actually has a `Shoot` shot, #6909).
+    pub fn pick_camera_path_for_action(
+        &mut self,
+        shot: VatsShot,
+        outcome: VatsOutcome,
+        room: CameraRoom,
+        required: Option<ShotAction>,
+    ) -> Option<FormId> {
         let data = self.data;
         if data.camera_paths.is_empty() {
             return None;
         }
-        let tree = CameraPathTree::build(&data.camera_paths);
+        let tree = data.camera_path_tree();
         let was = self.vats;
         self.vats = VatsState { mode: MODE_PLAYBACK, shot: Some(shot), outcome: Some(outcome), room: Some(room), player_damage_mult: self.vats.player_damage_mult };
-        let picked = self.walk_paths(&tree, &tree.roots.clone(), shot.target, 0);
+        let picked = self.walk_paths(tree, &tree.roots, shot.target, required, 0);
         self.vats = was;
         picked
     }
 
-    fn walk_paths(&mut self, tree: &CameraPathTree, list: &[FormId], target: FormId, depth: usize) -> Option<FormId> {
+    fn walk_paths(
+        &mut self,
+        tree: &CameraPathTree,
+        list: &[FormId],
+        target: FormId,
+        required: Option<ShotAction>,
+        depth: usize,
+    ) -> Option<FormId> {
         let data = self.data;
         if depth > 32 {
             return None;
@@ -301,10 +323,12 @@ impl Game<'_> {
             if !self.conditions_pass(&conds, Some(FormId::PLAYER_REF), Some(target), "CPTH") {
                 continue;
             }
-            if let Some(found) = self.walk_paths(tree, tree.children_of(p), target, depth + 1) {
+            if let Some(found) = self.walk_paths(tree, tree.children_of(p), target, required, depth + 1) {
                 return Some(found);
             }
-            if def.shots.iter().any(|s| data.camera_shots.contains_key(s)) {
+            // A shot as it stands now: a script's SetCameraShotValue changes for the
+            // session, else the record's (`nvse_jg5::camera_shot`, what the kill camera plays).
+            if def.shots.iter().any(|&s| crate::nvse_jg5::camera_shot(self, s).is_some_and(|c| required.is_none_or(|a| c.action == a))) {
                 return Some(p);
             }
         }

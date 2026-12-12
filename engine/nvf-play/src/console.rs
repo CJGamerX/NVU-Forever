@@ -2260,7 +2260,7 @@ fn replies(
             match q {
                 ConsoleRequest::Select(id) => select(&mut c, id.0, &play.0, &sim, st.rt.as_mut()),
                 ConsoleRequest::Travel { world, interior, feet, heading_deg, label } => {
-                    info!("console: travelling to {label}");
+                    info!("console: travelling to {label}{}", interior.map_or(String::new(), |i| format!(" (interior {:08X})", i.0)));
                     travel.write(crate::loading::TravelRequest(Travel { world: world.map(|w| w.0), interior: interior.map(|i| i.0), feet, heading_deg, pitch_deg: None }));
                 }
                 ConsoleRequest::Quit => {
@@ -2433,8 +2433,9 @@ pub fn describe(id: u32, d: &PlayData, sim: &SimState, rt: Option<&mut Runtime>)
     out
 }
 
-/// Where `coc <cell>` goes: the cell's COC spot (interiors and exterior cells alike).
-fn coc(sim: &SimState, name: &str) -> Result<(Travel, String), String> {
+/// Where `coc <cell>` goes: the cell's COC spot (interiors and exterior cells alike). Public for test
+/// aids that travel as the console would (nvforever's rtgi live updates).
+pub fn coc(sim: &SimState, name: &str) -> Result<(Travel, String), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("coc <cell>".into());
@@ -3331,6 +3332,11 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
     {
         return compiled(&mut rt.game, call, selected);
     }
+    if on_name.is_none() {
+        if let Some(lines) = crate::codemods::console_command(rt, &func, args) {
+            return Ok(ConsoleReply { lines, ..Default::default() });
+        }
+    }
     if let Some(n) = &on_name {
         if rt.game.has_console_local(n) {
             if let Some((name, run)) = fnv_game::functions::console::lookup_word(&rt.game.data.table, &func) {
@@ -3405,6 +3411,9 @@ fn run_line(rt: &mut Runtime, call: &ConsoleCall) -> Result<ConsoleReply, String
     let tai_alias = on_name.is_none() && args.is_empty() && func.eq_ignore_ascii_case("ToggleActorsAI");
     if call.repl_mode && !tai_alias {
         return compiled(g, call, on);
+    }
+    if let Some(result) = rt.codemods.as_deref().and_then(|mods| mods.call(g, &func, args, on)) {
+        return result.map(|line| ConsoleReply { lines: vec![line], ..Default::default() });
     }
     // Decide before calling any host function so a runtime failure never retries a side effect.
     let explicit_compiler = fnv_game::functions::console::call_has_expression(g, line, &func, args)

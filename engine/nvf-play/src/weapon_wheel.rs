@@ -380,7 +380,7 @@ fn run_aid(time: AidTime, mut aid: ResMut<WheelAid>, mut hotkeys: ResMut<Hotkeys
                 };
                 let kind = sim.forms.item(id).map(|i| i.kind);
                 let (mods, condition) = sim.world.inventory_mut(FormId::PLAYER_REF).ok().and_then(|inv| inv.groups().find(|g| g.0 == id).map(|g| (g.1.mods, g.1.condition))).unwrap_or((0, None));
-                let name = sim.name(id).unwrap_or("?").to_string();
+                let name = sim.name(id).as_deref().unwrap_or("?").to_string();
                 let slot = Slot { item: id.0, mods, condition };
                 match hotkeys.assign(n, slot, kind) {
                     Ok(_) => info!("hotkeys: slot {} holds {name} ({id}){}", n + 1, slot.condition_note()),
@@ -668,7 +668,7 @@ fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerCont
         return "Ammo Swap".into();
     }
     let slot = hotkeys.0[n];
-    let name = slot.map_or_else(String::new, |s| crate::menu::model::display_name(sim.forms, FormId(s.item)));
+    let name = slot.map_or_else(String::new, |s| crate::menu::model::display_name(&sim.world, FormId(s.item)));
     if !put_away {
         if let Some(s) = slot {
             let item = FormId(s.item);
