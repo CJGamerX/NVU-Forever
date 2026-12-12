@@ -133,15 +133,16 @@ pub(crate) const MARCH_FADE_START: f32 = 0.6;
 pub(crate) const GAP_FADE_START: f32 = 0.5;
 /// The blur [design: tuned by eye, not yet against a pack]: the cone's half-angle has the tangent
 /// `CONE_SCALE x roughness` (Bevy's, perceptual squared); its width at the hit in pixels picks
-/// the pyramid's level (log2), lowered while a corner of its footprint is off the hit's surface
-/// (depth further than `LEAK_TOLERANCE` of the hit's, relative); a cone wider than the top level
+/// the pyramid's level (log2), held to the highest level whose footprint's corners lie on the
+/// hit's surface (depth within `LEAK_TOLERANCE` of the hit's, relative; [`guarded_level`]); a
+/// cone wider than the top level
 /// by `CONE_FADE` levels is not trusted at all.
 pub(crate) const CONE_SCALE: f32 = 1.0;
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const LEAK_TOLERANCE: f32 = 0.05;
 pub(crate) const CONE_FADE: f32 = 2.0;
-/// The leak guard's corners lie `PROBE_SCALE x 2^ceil(level)` pixels from the hit on each axis
-/// ([`probe_radius`]).
+/// The leak guard's corners lie `PROBE_SCALE x 2^level` pixels from the hit on each axis
+/// at a whole level ([`level_reach`]).
 pub(crate) const PROBE_SCALE: f32 = 1.5;
 /// A multisampled view: a sample of a pixel takes the pixel's change only where the buffer's target
 /// 0 has a mark there and a normal whose cosine with sample 0's is at least this (about 26
@@ -345,27 +346,54 @@ pub(crate) fn cone_level(perceptual_roughness: f32, t: f32, z: f32, focal_px: f3
     width.max(1.0).log2()
 }
 
-/// How far from the hit, in pixels on each axis, the leak guard looks for the footprint's corners
-/// at `level` (surface_reflections.wesl `hit_level`): [`PROBE_SCALE`] x 2^ceil(level), as far as a
-/// trilinear read there reaches. The CPU mirror, for the tests.
+/// How far a trilinear read at `level` reaches from the hit, in pixels on each axis
+/// (surface_reflections.wesl `level_reach`): at n + f it takes 1 - f of level n, whose texels
+/// reach [`PROBE_SCALE`] x 2^n, and f of level n + 1, reaching twice that; the share-weighted sum,
+/// continuous and rising with the level. The CPU mirror, for the tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn probe_radius(level: f32) -> f32 {
-    PROBE_SCALE * level.ceil().exp2()
+pub(crate) fn level_reach(level: f32) -> f32 {
+    let n = level.floor();
+    PROBE_SCALE * n.exp2() * (1.0 + level - n)
 }
 
-/// The level the leak guard leaves (surface_reflections.wesl `hit_level`): from `level` (the cone's,
-/// at most the top), lowered by one while it is above 0 and `clear(radius)` says a corner at
-/// [`probe_radius`] lies off the hit's surface, at most [`MAX_LEVELS`] times; never below 0. The
-/// CPU mirror, for the tests.
+/// The leak guard's halvings between the last clear level and the first that is not
+/// (surface_reflections.wesl `GUARD_HALVINGS`): the level follows the distance to the nearest
+/// depth edge in steps of 1/8 of a level.
+pub(crate) const GUARD_HALVINGS: u32 = 3;
+
+/// The level the leak guard leaves (surface_reflections.wesl `guarded_level`): `level` (the
+/// cone's, at most the top) where `clear(reach)` says the corners at its [`level_reach`] lie on the
+/// hit's surface; else the highest level whose reach is clear, found out from the hit level by
+/// level (1, 2, ..., up to the first not clear, below `ceil(level)`) and then by
+/// [`GUARD_HALVINGS`] halvings between the last clear level and that one; never below 0. Before
+/// S3's fourth fix round the level dropped by whole levels, so a hit a few pixels nearer a depth
+/// edge than its neighbour read a level sharper. The CPU mirror, for the tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn guarded_level(mut level: f32, clear: impl Fn(f32) -> bool) -> f32 {
-    for _ in 0..MAX_LEVELS {
-        if level <= 0.0 || clear(probe_radius(level)) {
+pub(crate) fn guarded_level(level: f32, clear: impl Fn(f32) -> bool) -> f32 {
+    if level <= 0.0 || clear(level_reach(level)) {
+        return level.max(0.0);
+    }
+    let (mut lo, mut hi) = (0.0f32, level.ceil());
+    for k in 1..=MAX_LEVELS {
+        let k = k as f32;
+        if k >= hi {
             break;
         }
-        level -= 1.0;
+        if !clear(level_reach(k)) {
+            hi = k;
+            break;
+        }
+        lo = k;
     }
-    level.max(0.0)
+    for _ in 0..GUARD_HALVINGS {
+        let mid = 0.5 * (lo + hi);
+        if clear(level_reach(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    level.min(lo)
 }
 
 /// How much a cone of `level` is trusted with a pyramid whose top level is `top`
@@ -1453,23 +1481,52 @@ mod tests {
         assert!(shader.contains("    @builtin(sample_mask) mask: u32,"));
     }
 
-    /// The leak guard: every level above 0 is tested, a fraction too, with corners as far as a
-    /// trilinear read reaches; the hit's depth is the surface's, not the ray's.
+    /// The leak guard: every level above 0 is tested, a fraction too, against the reach of a
+    /// trilinear read there; a whole level is held to its texels' reach exactly as before; the
+    /// hit's depth is the surface's, not the ray's.
     #[test]
     fn the_leak_guard_tests_every_level_above_0() {
-        assert_eq!(probe_radius(0.9), 3.0, "a level of 0.9 reads mostly level 1: its texels");
-        assert_eq!(probe_radius(1.0), 3.0);
-        assert_eq!(probe_radius(2.5), 12.0);
-        assert_eq!(probe_radius(7.0), 192.0);
+        assert_eq!(level_reach(0.0), 1.5);
+        assert_eq!(level_reach(1.0), 3.0, "a whole level: its texels");
+        assert_eq!(level_reach(2.0), 6.0);
+        assert_eq!(level_reach(7.0), 192.0);
+        assert_eq!(level_reach(0.5), 2.25, "half of level 0's reach and half of level 1's");
+        assert!((level_reach(0.999) - 3.0).abs() < 0.01, "continuous at a whole level");
         assert_eq!(guarded_level(0.9, |_| false), 0.0, "below 1 the guard still lowers it");
         assert_eq!(guarded_level(0.9, |_| true), 0.9, "clear: kept");
         assert_eq!(guarded_level(0.0, |_| false), 0.0, "0 is never tested");
-        assert_eq!(guarded_level(2.5, |r| r <= 6.0), 1.5, "lowered while a corner 12 px out is off the surface");
         assert_eq!(guarded_level(7.0, |_| false), 0.0, "all the way down");
+        assert_eq!(guarded_level(7.0, |r| r <= 6.0), 2.0, "clear to 6 px: level 2, whose texels reach 6 px");
+        assert_eq!(guarded_level(2.5, |r| r <= 6.0), 2.0, "level 2 alone, as strict as the old 1.5 at its upper level");
+        assert_eq!(guarded_level(2.5, |r| r <= 9.0), 2.5, "clear at its own reach: kept");
         let shader = include_str!("../surface_reflections.wesl");
-        assert!(shader.contains("let r = PROBE_SCALE * exp2(ceil(level));"));
-        assert!(shader.contains("if level <= 0.0 {"));
+        assert!(shader.contains("return PROBE_SCALE * exp2(n) * (1.0 + level - n);"));
+        assert!(shader.contains("if level <= 0.0 || clear_at(centre, level_reach(level), z) {"));
         assert!(shader.contains("return Hit(uh, hi, select(-ph.z, near / sh, is_world_depth(sh)),"), "the surface's depth at the hit");
+    }
+
+    /// The level follows the distance to the nearest depth edge continuously: as the clear radius
+    /// grows the level never falls and never jumps by more than a halving's step (1/8 of a level),
+    /// so neighbouring hits at neighbouring distances get neighbouring levels. The whole-level
+    /// guard before this round failed this (it jumped by a level).
+    #[test]
+    fn the_leak_guard_is_continuous_in_the_clear_radius() {
+        let step = 1.0 / (1u32 << GUARD_HALVINGS) as f32;
+        for wanted in [0.7f32, 2.5, 4.2, 7.0] {
+            let mut last = guarded_level(wanted, |r| r <= 0.5);
+            let mut radius = 0.5f32;
+            while radius < 400.0 {
+                radius *= 1.002;
+                let level = guarded_level(wanted, |r| r <= radius);
+                assert!(level >= last - 1e-6, "wanted {wanted}, radius {radius}: {level} after {last}");
+                assert!(level - last <= step + 1e-5, "wanted {wanted}, radius {radius}: {level} after {last}");
+                assert!(level == 0.0 || level_reach(level) <= radius, "wanted {wanted}, radius {radius}: the reach of {level} is clear");
+                last = level;
+            }
+            assert_eq!(last, wanted, "clear far enough: the cone's level");
+        }
+        let shader = include_str!("../surface_reflections.wesl");
+        assert!(shader.contains(&format!("const GUARD_HALVINGS: i32 = {GUARD_HALVINGS};")));
     }
 
     /// The shader holds the same numbers as this mirror.

@@ -96,17 +96,21 @@ const MARCH_FADE_START: f32 = 0.6;
 const GAP_FADE_START: f32 = 0.5;
 // The blur (`hit_level`): the reflection's cone has a half-angle whose tangent is CONE_SCALE
 // times Bevy's roughness (perceptual squared); its width at the hit, in pixels, picks the
-// pyramid's level (log2). The level is lowered by one while it is above 0 and any of the four
-// corners of its footprint lies off the hit's surface (its depth more than LEAK_TOLERANCE of the hit's away, or sky or the
-// first-person shapes), at most GUARD_STEPS times; a cone wider than the pyramid's top level by
-// CONE_FADE levels is not trusted at all.
+// pyramid's level (log2). The leak guard (`guarded_level`) holds the level to what the hit's
+// surface around it allows: the four corners of a footprint lie on the hit's surface when none is
+// more than LEAK_TOLERANCE of the hit's depth away, the sky or the first-person shapes; the level
+// is the highest whose reach (`level_reach`) is clear, found continuously (out level by level, at
+// most GUARD_STEPS, then GUARD_HALVINGS halvings between the last clear level and the first that
+// is not), so neighbouring hits get neighbouring levels. A cone wider than the pyramid's top
+// level by CONE_FADE levels is not trusted at all.
 const CONE_SCALE: f32 = 1.0;
 const LEAK_TOLERANCE: f32 = 0.05;
 const CONE_FADE: f32 = 2.0;
 const GUARD_STEPS: i32 = 8;
-// The footprint's corners lie PROBE_SCALE x 2^ceil(level) pixels from the hit on each axis: a
-// trilinear read at that level reaches the texels of its upper level around the hit, each
-// 2^ceil(level) pixels wide (surface_buffer/reflect.rs `probe_radius`).
+const GUARD_HALVINGS: i32 = 3;
+// The texels of level n reach PROBE_SCALE x 2^n pixels from the hit on each axis (a bilinear read
+// there takes the texels around the hit, each 2^n pixels wide; surface_buffer/reflect.rs
+// `level_reach`).
 const PROBE_SCALE: f32 = 1.5;
 // A multisampled view (`same_surface`): a sample of the pixel takes the change only where its
 // target 0 has a mark and a normal within this cosine of sample 0's (about 26 degrees).
@@ -245,6 +249,52 @@ fn on_surface(p: vec2<f32>, z: f32) -> bool {
     return is_world_depth(d) && abs(near / d - z) <= LEAK_TOLERANCE * z;
 }
 
+// How far a trilinear read at `level` reaches from the hit, in pixels on each axis
+// (surface_buffer/reflect.rs `level_reach`, its CPU mirror): at n + f it takes 1 - f of level n,
+// reaching PROBE_SCALE x 2^n, and f of level n + 1, reaching twice that; the reach is the share
+// weighted sum, continuous and rising with the level, the texels' own at a whole level.
+fn level_reach(level: f32) -> f32 {
+    let n = floor(level);
+    return PROBE_SCALE * exp2(n) * (1.0 + level - n);
+}
+
+// Whether the four corners `r` pixels from `centre` on each axis lie on the surface at depth `z`.
+fn clear_at(centre: vec2<f32>, r: f32, z: f32) -> bool {
+    return on_surface(centre + vec2(-r, -r), z) && on_surface(centre + vec2(r, -r), z) && on_surface(centre + vec2(-r, r), z) && on_surface(centre + vec2(r, r), z);
+}
+
+// The leak guard (surface_buffer/reflect.rs `guarded_level`, its CPU mirror): `level` (the cone's,
+// at most the top) where its reach is clear; else the highest level whose reach is clear, found
+// out from the hit level by level (1, 2, ... up to the first not clear) and then by GUARD_HALVINGS
+// halvings between the last clear level and that one, so the level follows the distance to the
+// nearest depth edge in steps of 1 / 2^GUARD_HALVINGS of a level, never below 0.
+fn guarded_level(level: f32, centre: vec2<f32>, z: f32) -> f32 {
+    if level <= 0.0 || clear_at(centre, level_reach(level), z) {
+        return max(level, 0.0);
+    }
+    var lo = 0.0;
+    var hi = ceil(level);
+    for (var k = 1; k <= GUARD_STEPS; k++) {
+        if f32(k) >= hi {
+            break;
+        }
+        if !clear_at(centre, level_reach(f32(k)), z) {
+            hi = f32(k);
+            break;
+        }
+        lo = f32(k);
+    }
+    for (var h = 0; h < GUARD_HALVINGS; h++) {
+        let mid = 0.5 * (lo + hi);
+        if clear_at(centre, level_reach(mid), z) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    return min(level, lo);
+}
+
 // The pyramid's level for a hit (x) and the cone's own level before the pyramid's top and the
 // leak guard (y): the cone's width at the hit in pixels, for Bevy's `roughness`.
 fn hit_level(hit: Hit, roughness: f32) -> vec2<f32> {
@@ -252,21 +302,8 @@ fn hit_level(hit: Hit, roughness: f32) -> vec2<f32> {
     let width = 2.0 * hit.t * CONE_SCALE * roughness * focal_px / max(hit.z, 1.0e-3);
     let wanted = log2(max(width, 1.0));
     let top = f32(textureNumLevels(opaque) - 1u);
-    var level = min(wanted, top);
     let centre = view.main_pass_viewport.xy + hit.uv * view.main_pass_viewport.zw;
-    // Every level above 0 is tested (a level of 0.9 still reads mostly the level above 0), each
-    // with corners as far out as a trilinear read there reaches (`probe_radius`).
-    for (var k = 0; k < GUARD_STEPS; k++) {
-        if level <= 0.0 {
-            break;
-        }
-        let r = PROBE_SCALE * exp2(ceil(level));
-        if on_surface(centre + vec2(-r, -r), hit.z) && on_surface(centre + vec2(r, -r), hit.z) && on_surface(centre + vec2(-r, r), hit.z) && on_surface(centre + vec2(r, r), hit.z) {
-            break;
-        }
-        level -= 1.0;
-    }
-    return vec2(max(level, 0.0), wanted);
+    return vec2(guarded_level(min(wanted, top), centre, hit.z), wanted);
 }
 
 // The samples of the pixel that take its change, on a multisampled view (surface_buffer/

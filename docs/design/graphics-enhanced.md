@@ -6229,20 +6229,33 @@ encodes and decodes). Every value 0 means "no data".
   linear between levels), at most the top. So a rougher surface, or one further from what it
   reflects, reads a blurrier level. The cube's term this replaces is the cube at the roughness's
   own level, so a rough pixel compares a blurred screen with a blurred cube.
-  The leak guard: the pyramid's averages are not depth aware, so a level whose footprint straddles
-  a depth edge mixes the hit's surface with what lies behind or before it. Before reading, the four
-  corners of the footprint, 1.5 x 2^ceil(level) pixels from the hit on each axis (as far as a
-  trilinear read at that level reaches; `PROBE_SCALE`, `reflect.rs` `probe_radius`), are checked in
-  the prepass depth against the depth of the surface hit (the prepass's at the hit, not the ray's,
-  which overshoots it); while the level is above 0 and any corner is the sky, a first-person shape
-  or more than 5 % of that depth away (`LEAK_TOLERANCE`), the level is lowered by one (at most 8
-  times, 4 depth reads each; a level between 0 and 1, which still reads mostly level 1, is tested
-  too; `guarded_level`, the CPU mirror). Until S3's fix round the corners were 0.5 x 2^level out,
-  well inside a trilinear read's reach, levels under 1 were never tested and the depth compared was
-  the ray's. Left [design: accepted for this version]: a thin object between
-  the corners still leaks into a blurred hit; at a depth edge the reflection turns sharper than its
-  neighbours (its level was lowered), which can read as a crisp rim; the pyramid's edge texels
-  under an upscaler mix in the copy's stale area outside the render rectangle at the highest levels.
+  The leak guard [design]: the pyramid's averages are not depth aware, so a level whose footprint
+  straddles a depth edge mixes the hit's surface with what lies behind or before it. A footprint
+  is clear when its four corners, r pixels from the hit on each axis, are all on the hit's surface
+  in the prepass depth: a world surface within 5 % of the depth of the surface hit (the prepass's
+  at the hit, not the ray's, which overshoots it; `LEAK_TOLERANCE`), not the sky or a first-person
+  shape. A level's reach (`level_reach`) is the share-weighted reach of a trilinear read there: at
+  n + f, (1 - f) x 1.5 x 2^n + f x 1.5 x 2^(n+1) pixels (`PROBE_SCALE` 1.5; a whole level reaches
+  its texels' 1.5 x 2^n exactly). The level kept is the cone's where its reach is clear (one probe,
+  4 depth reads); else the highest level whose reach is clear, found out from the hit level by
+  level (1, 2, ... up to the first not clear) and then by 3 halvings between the last clear level
+  and that one (`GUARD_HALVINGS`), never below 0: at most 1 + 6 + 3 probes, 40 depth reads
+  (`guarded_level`, the CPU mirror, and a test that sweeps the clear radius: the level never falls
+  as it grows and never jumps by more than 1/8 of a level). So the level follows the distance to
+  the nearest depth edge continuously, and neighbouring hits get neighbouring levels. Until S3's
+  fourth fix round the guard dropped whole levels from the cone's (the probe 1.5 x 2^ceil(level)
+  out, up to 192 pixels at level 7): a hit a few pixels nearer a depth edge than its neighbour
+  read a whole level sharper, and the sharp reads of a high-contrast rail flickered pixel to pixel
+  (the workbench, no anti-aliasing and 4x multisampling alike, 2026-12-12). A whole level is held
+  as strictly as before; a fractional level now lets the share f of its upper level's texels
+  reach past the clear radius (the price of continuity). Until S3's first fix round the corners
+  were 0.5 x 2^level out, levels under 1 were never tested and the depth compared was the ray's.
+  Left [design: accepted for this version]: a thin object between the corners still leaks into a
+  blurred hit; at a depth edge the reflection is sharper than away from it (now in a gradient,
+  not a step); the pyramid's edge texels under an upscaler mix in the copy's stale area outside
+  the render rectangle at the highest levels; and the pyramid drifts on an odd screen height or
+  width (each level leaves out the odd last row or column, so its texels sit a little off the
+  level below's; not fixed in this slice).
 - **The amount**: `picture += trust x W x (hit - cube)`, drawn with additive blending into the
   view's main colour attachment. The pass runs once a pixel and traces sample 0's surface (S2's
   first-sample rule); on a multisampled view its output's sample mask (`@builtin(sample_mask)`)
@@ -6347,7 +6360,7 @@ encodes and decodes). Every value 0 means "no data".
   both in `--log-frame-times`. Expected [hypothesis, not measured]: the copy and the pyramid a few
   tenths of a millisecond at most at 1920x1080 on a mid-range desktop GPU, and the trace in
   proportion to the pixels under the reach (the developer view's count): each takes up to 28 + 4
-  depth reads, up to 32 more for the leak guard, one cube sample and one pyramid sample. A higher
+  depth reads, up to 40 more for the leak guard, one cube sample and one pyramid sample. A higher
   reach traces more pixels.
   Smoke: `surface-reflections-off`, `surface-reflections-taa`, `surface-reflections-msaa`,
   `surface-reflections-self-test` (4x), `surface-reflections-self-test-taa`,
