@@ -527,6 +527,38 @@ mod tests {
         }
     }
 
+    /// The buffer's bit is bit 35, the last flag (mesh.rs `LAST_FLAG`, which the packed fields
+    /// start above: bits 36 to 56), and every packed field keeps the values put in it with every flag
+    /// set, the bit included.
+    #[test]
+    fn the_bit_is_the_last_flag_below_the_packed_fields() {
+        assert_eq!(MeshPipelineKey::NVF_SURFACE_BUFFER.bits(), 1 << 35);
+        assert_eq!(MeshPipelineKey::LAST_FLAG, MeshPipelineKey::NVF_SURFACE_BUFFER);
+        let flags = MeshPipelineKey::from_bits_retain((MeshPipelineKey::LAST_FLAG.bits() << 1) - 1);
+        assert_eq!(flags.bits() & MeshPipelineKey::ALL_RESERVED_BITS.bits(), 0, "flags below the fields");
+        assert_eq!(MeshPipelineKey::ALL_RESERVED_BITS.bits().trailing_zeros(), 36, "the fields start right above the bit");
+        assert!(MeshPipelineKey::ALL_RESERVED_BITS.bits() < 1 << 57, "the fields end at bit 56, below the base mesh key's");
+        let fields = [
+            MeshPipelineKey::BLEND_ALPHA_TO_COVERAGE,
+            MeshPipelineKey::TONEMAP_METHOD_PBR_NEUTRAL,
+            MeshPipelineKey::SHADOW_FILTER_METHOD_TEMPORAL,
+            MeshPipelineKey::VIEW_PROJECTION_ORTHOGRAPHIC,
+            MeshPipelineKey::SCREEN_SPACE_SPECULAR_TRANSMISSION_ULTRA,
+        ];
+        for samples in [1, 2, 4, 8] {
+            for format in [TextureFormat::Rgba16Float, TextureFormat::Bgra8UnormSrgb, TextureFormat::Rg11b10Ufloat] {
+                let key = fields.iter().fold(flags | MeshPipelineKey::from_msaa_samples(samples) | MeshPipelineKey::from_target_format(format), |k, f| k | *f);
+                assert_eq!((key.msaa_samples(), key.target_format()), (samples, format));
+                assert_eq!(key.intersection(MeshPipelineKey::BLEND_RESERVED_BITS), fields[0]);
+                assert_eq!(key.intersection(MeshPipelineKey::TONEMAP_METHOD_RESERVED_BITS), fields[1]);
+                assert_eq!(key.intersection(MeshPipelineKey::SHADOW_FILTER_METHOD_RESERVED_BITS), fields[2]);
+                assert_eq!(key.intersection(MeshPipelineKey::VIEW_PROJECTION_RESERVED_BITS), fields[3]);
+                assert_eq!(key.intersection(MeshPipelineKey::SCREEN_SPACE_SPECULAR_TRANSMISSION_RESERVED_BITS), fields[4]);
+                assert!(key.contains(flags), "every flag kept");
+            }
+        }
+    }
+
     /// bevy_pbr's view key takes the bit from the component, whatever the view's sample count,
     /// and a view without the component has the key it had without this module.
     #[test]

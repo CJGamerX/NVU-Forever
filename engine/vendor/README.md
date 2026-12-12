@@ -1064,7 +1064,8 @@ built the same way as the skin colour's:
   mesh view bind group (`layout_entries`, `prepare_mesh_view_bind_groups`), present only for
   a view with it.
 - `src/render/mesh.rs`: `MeshPipelineKey::NVF_AERIAL_LUT` (bit 32, after the skin colour's
-  31, so the last flag: `LAST_FLAG` is it now, and the bit fields above it move up by one
+  31, then the last flag: `LAST_FLAG` named it until later flags came (today's last is in the
+  slot table below), and the bit fields above it moved up by one
   more, the colour target format then ending at bit 53, still below the base mesh key's bits
   from 58), set by `check_views_need_specialization` from the same component, and the shader
   def of the same name.
