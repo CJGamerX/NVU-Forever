@@ -37,6 +37,7 @@ mod android_render_diagnostics;
 #[cfg(any(target_os = "android", test))]
 mod android_render_admission;
 mod mobile_performance;
+mod quality_governor;
 mod gpu_occlusion;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
 #[cfg(target_os = "ios")]
@@ -53,6 +54,10 @@ mod native_crash_unix;
 mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
+mod codemod_anim_ik;
+mod codemod_ui_menus;
+mod codemod_devtools;
+mod codemod_world_sim;
 mod codemod_gltf;
 mod codemod_content;
 mod codemod_hud;
@@ -61,6 +66,8 @@ mod codemod_vfx;
 mod codemod_vehicles;
 mod codemod_visual;
 mod codemod_weather;
+mod codemod_world_builder;
+mod codemod_render_fx;
 mod view_hold;
 mod nif_attachments;
 mod extra_camera;
@@ -255,8 +262,10 @@ mod talk_clips;
 mod readahead;
 mod reflection;
 mod reflection_sky;
+mod scene_cube;
 mod rtgi_collect;
 mod rtgi_volume;
+mod rtgi_window;
 mod rt_settings;
 mod rt_shadows;
 mod minimap_render;
@@ -418,6 +427,12 @@ struct Args {
     /// Load an extra code-mod folder and allow reloading that folder from the console.
     #[arg(long, value_name = "FOLDER")]
     codemod: Option<PathBuf>,
+    /// Enable Code Mods 0.3 live dev mode (file-watcher hot-reload & sandboxed REPL).
+    #[arg(long)]
+    codemod_dev: bool,
+    /// Open Code Mod DevTools on boot when developer mode is enabled (test aid).
+    #[arg(long)]
+    codemod_dev_open: bool,
     /// Record schema directory.
     #[arg(long, default_value = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv"))]
     esm_schema: PathBuf,
@@ -732,13 +747,16 @@ struct Args {
     /// Instead of --graphics: exactly these improvements on, by the settings page's keys
     /// (ambient-occlusion, fine-shadows, bloom, sharpen, anisotropic, light-shafts,
     /// water-reflections, water-effects, terrain-height-blend, terrain-anti-tiling, terrain-parallax, cloud-shadows, terrain-shadows, heat-haze, desert-haze, volumetric-clouds, volumetric-light, aerial-perspective, night-sky-detail, distant-lights, physical-pbr,
-    /// subsurface-scattering, ssgi, rt-bounce-light, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
+    /// subsurface-scattering, ssgi, rt-bounce-light, rt-bounce-light-outdoors, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
     /// shadow-filter-hardware or shadow-filter-temporal; full-detail-7x7 or full-detail-9x9;
     /// distant-objects-8 or distant-objects-12; volumetric-clouds-performance or
-    /// volumetric-clouds-high instead of volumetric-clouds, which is Normal; rt-bounce-look-softer or
+    /// volumetric-clouds-high instead of volumetric-clouds, which is Normal; authored-reflections-scene,
+    /// the Reflections on authored materials row's Scene, instead of its Sky and room; rt-bounce-look-softer or
     /// rt-bounce-look-pronounced instead of the bounce light's Faithful look), for comparing them one at a time.
     /// The switches on in vanilla are left on unless named off: no-glow, no-eye-adaptation,
-    /// no-neon-glow, no-water-mirror, no-authored-materials, no-authored-reflections.
+    /// no-neon-glow, no-water-mirror, no-authored-materials, no-authored-reflections. The bounce
+    /// light's outdoor part is off unless named (rt-bounce-light-outdoors, with rt-bounce-light);
+    /// no-rt-bounce-light-outdoors is still taken and changes nothing.
     #[arg(long, value_delimiter = ',', conflicts_with = "graphics")]
     graphics_only: Option<Vec<String>>,
     /// Ambient occlusion on at this level whatever the look (--graphics, --graphics-only)
@@ -1518,6 +1536,19 @@ pub fn run_android() {
             android::stopped(if exit == AppExit::Success { "" } else { "The engine stopped. Check the NVForever log for details." });
         }
         Err(e) => { eprintln!("Android startup failed: {e}"); android::stopped(&e); }
+    }
+}
+
+fn register_codemod_devtools(app: &mut App, dev_cfg: codemod_devtools::CodemodDevToolsConfig) {
+    let bridge3g = app
+        .world()
+        .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
+        .cloned()
+        .unwrap_or_default();
+    bridge3g.set_dev_mode(dev_cfg.dev_mode);
+    app.insert_resource(bridge3g);
+    if dev_cfg.dev_mode {
+        app.add_plugins(codemod_devtools::CodemodDevToolsPlugin { config: dev_cfg });
     }
 }
 
@@ -2429,7 +2460,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // (reflection_sky.rs `run_switch`, the predicate its `decide` asks too; #5131).
     // The mount's set index is then built here, before the log is set up, so its line is
     // logged at the start in its place.
-    let reflections = settings::reflections_after_ini(graphics.authored_reflections, start_given.as_ref());
+    // The row is a list since #6035 (Off, Sky and room, Scene: graphics-enhanced.md §8.9);
+    // every rule below that asks for it on takes Sky and room and Scene alike.
+    let reflection_choice = settings::reflections_after_ini(graphics.reflections(), start_given.as_ref());
+    let reflections = reflection_choice != graphics::Reflections::Off;
     let mut index_line = None;
     let reflection_run = reflection_sky::run_switch(reflections, authored, physical_pbr, || {
         index_line = Some(game.pbr_index().summary());
@@ -2454,7 +2488,27 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             }
         )
     });
-    app.add_plugins(reflection_sky::ReflectionSkyPlugin { row: reflections, authored });
+    // The row's Scene (#6035, scene_cube.rs): the world camera's cube captured from the
+    // scene, fixed at the start with the row; it needs Authored materials too, and under
+    // Physical lighting it is not added (the materials reflect the synthetic cube there, as
+    // with Sky and room). Otherwise nothing of it is added; a start that asked for it says
+    // why in one line. The developer aid NVF_PLAY_DEBUG_SCENE_CUBE overrides the row.
+    let scene_row = reflection_choice == graphics::Reflections::Scene;
+    let scene_aid = dev_aids::var(scene_cube::ENV);
+    let scene_mode = scene_cube::run_mode(scene_row, reflections, authored, physical_pbr, scene_aid.as_deref());
+    // Only with the capture installed is the bound capture's room left without a room probe
+    // (the capture serves it, reflection_sky.rs `wanted_probes`); otherwise every near room keeps one.
+    app.add_plugins(reflection_sky::ReflectionSkyPlugin { row: reflections, authored, scene: scene_mode.is_some() });
+    // The start's line names the choice in effect: the row's Scene, or the row's choice the
+    // developer aid overrides.
+    let scene_source = scene_aid.as_ref().map_or_else(
+        || format!("the {} choice of Reflections on authored materials", reflection_choice.name()),
+        |v| format!("{}={v} over the {} choice of Reflections on authored materials", scene_cube::ENV, reflection_choice.name()),
+    );
+    if let Some(why) = scene_cube::off_reason(scene_row, reflections, authored, physical_pbr, scene_aid.as_deref()) {
+        app.add_systems(Startup, move || info!("scene cube: off ({why})"));
+    }
+    scene_cube::install(&mut app, scene_mode, &scene_source);
     let start_upscaler = {
         let ini = start_given.as_ref().and_then(|_| settings::settings_text_at_start()).map(|text| settings::UpscalerIni::read(&text));
         settings::upscaler_after_ini(graphics.upscaler, ini.as_ref(), start_given.as_ref())
@@ -2730,7 +2784,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Update,
         (
             codemod_hud::drive_codemod_hud,
-            codemod_projectiles::drive_codemod_projectiles,
+            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
             codemod_content::drive_codemod_content,
             codemod_vehicles::drive_vehicles,
         )
@@ -2815,6 +2869,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     // Clips that drive actors' part materials (the Securitron screens), once posed.
     .add_systems(Update, actor_materials::pose.after(locomotion::drive).run_if(nvf_play::photo_mode::view_live))
+    .add_systems(Update, actor_materials::pose_own.run_if(nvf_play::photo_mode::view_live))
     .init_resource::<actor_materials::PlayerRigMaterials>()
     .add_systems(Update, actor_materials::pose_player.after(nvf_play::player::BodySet))
     .add_systems(Update, timelapse.after(sky::update_sky))
@@ -2920,6 +2975,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         rtgi_collect::add(&mut app, rtgi_collect::wanted());
         // The bounce light solved on the GPU under the loading screen: only with its row or developer aid (rtgi_volume/entry.rs).
         rtgi_volume::entry::add(&mut app);
+        // The exterior bounce light's window, solved a frame at a time: only with its row or developer aid (rtgi_window.rs).
+        rtgi_window::add(&mut app);
         // The bounce light's budget: the driver's structure sizes and the ceiling's aid (rtgi_volume/budget.rs).
         rtgi_volume::budget::configure();
         // Ray-traced lamp shadows, slice S1a's plumbing: only with its developer aid (rt_shadows.rs).
@@ -3166,14 +3223,23 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             if has_residents {
                 app.add_systems(
                     Update,
-                    nav::clear_phase2b_nav_graph
+                    (
+                        nav::clear_phase2b_nav_graph,
+                        codemod_world_builder::sync_runtime_navmesh_regions,
+                    )
+                        .chain()
                         .after(nvf_play::PlaySet::Scripts)
                         .before(residents::drive),
                 );
             } else {
                 app.add_systems(
                     Update,
-                    nav::clear_phase2b_nav_graph.after(nvf_play::PlaySet::Scripts),
+                    (
+                        nav::clear_phase2b_nav_graph,
+                        codemod_world_builder::sync_runtime_navmesh_regions,
+                    )
+                        .chain()
+                        .after(nvf_play::PlaySet::Scripts),
                 );
             }
         }
@@ -3328,6 +3394,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(tool_panel::ToolPanelPlugin);
         // The visual preset editor (#5831) on that panel; closed until its binding.
         app.add_plugins(preset_editor::PresetEditorPlugin);
+        let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
+            args.codemod_dev,
+            args.codemod_dev_open,
+        );
+        register_codemod_devtools(&mut app, dev_cfg);
     }
     if play_settings {
         settings::register(&mut app);
@@ -3611,6 +3682,64 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        let bridge3b = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3b::Phase3bBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3b_bridge(bridge3b.clone());
+        {
+            let b3 = bridge3b.clone();
+            if let Some(b2b) = app.world().get_resource::<nvf_play::codemod_p2b::Phase2bBridge>() {
+                b2b.set_terrain_sculpt_provider(Some(std::sync::Arc::new(move |x, y, base_z| {
+                    b3.evaluate_terrain_sculpt(x, y, base_z)
+                })));
+            }
+        }
+        app.insert_resource(bridge3b);
+        app.add_plugins(codemod_world_builder::WorldBuilderPlugin);
+        let bridge3c = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3c::Phase3cBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3c_bridge(bridge3c.clone());
+        app.insert_resource(bridge3c);
+        app.add_plugins(codemod_render_fx::CodemodRenderFxPlugin);
+        let bridge3e = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3e::Phase3eBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3e_bridge(bridge3e.clone());
+        app.insert_resource(bridge3e);
+        app.add_plugins(codemod_anim_ik::CodemodAnimIkPlugin);
+        let bridge3f = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3f::Phase3fBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3f_bridge(bridge3f.clone());
+        app.insert_resource(bridge3f);
+        app.add_plugins(codemod_ui_menus::CodemodUiMenusPlugin);
+        let bridge3g = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(b2b) = app.world().get_resource::<nvf_play::codemod_p2b::Phase2bBridge>() {
+            b2b.set_phase3g_bridge(bridge3g.clone());
+        }
+        launch.set_phase3g_bridge(bridge3g.clone());
+        app.insert_resource(bridge3g);
+        let bridge3h = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3h::Phase3hBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3h_bridge(bridge3h.clone());
+        app.insert_resource(bridge3h);
+        app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }
@@ -3888,7 +4017,7 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
-fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
+pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
     // A short fast travel under the player's Improved Weather tweak keeps the weather.
     if let Some(mut h) = hold.filter(|h| h.0) {
         h.0 = false;
@@ -3900,7 +4029,7 @@ fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sk
             sky.set_live_global(id, v);
         }
     }
-    if sky.time_scale > 0.0 || args.still_sky {
+    if sky.time_scale > 0.0 || args.still_sky || sky.is_previewing_hour() {
         return;
     }
     // The New Game sky follows the calendar. Script startup applies any
@@ -3950,7 +4079,7 @@ fn timelapse(
     args: Res<Args>,
     mut commands: Commands,
 ) {
-    if sky.time_scale <= 0.0 || sky.interior.is_some() {
+    if sky.time_scale <= 0.0 || sky.interior.is_some() || sky.is_previewing_hour() {
         return;
     }
     if !sky.clock_running {

@@ -281,6 +281,13 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
         self.by_target.contains_key(target)
     }
 
+    /// Iterate over every active `(target, layer_id, entry)` in deterministic order.
+    pub fn iter_all(&self) -> impl Iterator<Item = (&K, &ModifierLayerId, &LayerEntry<T>)> {
+        self.by_target.iter().flat_map(|(target, map)| {
+            map.iter().map(move |(id, entry)| (target, id, entry))
+        })
+    }
+
     /// Insert or replace each `(target, owner, name)` row. Every row is
     /// validated against values, weights and quotas before any change.
     pub fn upsert_batch(
@@ -441,6 +448,34 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
             .filter_map(|(target, name)| {
                 let entry = self.take(&target, owner, name)?;
                 Some((target, entry))
+            })
+            .collect()
+    }
+
+    /// Remove all of `owner`'s layers whose target satisfies `pred`.
+    pub fn remove_owner_matching(
+        &mut self,
+        owner: &OwnerScope,
+        mut pred: impl FnMut(&K) -> bool,
+    ) -> Vec<(K, LayerName, LayerEntry<T>)> {
+        let Some(set) = self.by_owner.get_mut(owner) else {
+            return Vec::new();
+        };
+        let keys: Vec<_> = set
+            .iter()
+            .filter(|(target, _)| pred(target))
+            .cloned()
+            .collect();
+        for key in &keys {
+            set.remove(key);
+        }
+        if set.is_empty() {
+            self.by_owner.remove(owner);
+        }
+        keys.into_iter()
+            .filter_map(|(target, name)| {
+                let entry = self.take(&target, owner, name.clone())?;
+                Some((target, name, entry))
             })
             .collect()
     }

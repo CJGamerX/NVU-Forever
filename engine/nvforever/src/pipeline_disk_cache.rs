@@ -147,7 +147,7 @@ const MAX_DRIVER_BYTES: usize = 128 << 20;
 const TRAILER_MAGIC: &[u8; 8] = b"NVFPCH01";
 const TRAILER_LEN: usize = TRAILER_MAGIC.len() + 8;
 /// Pipelines made through the driver cache outside Bevy's pipeline cache (the bounce light's
-/// kernels, `rtgi_volume/entry/device.rs`): counted with Bevy's asked
+/// kernels, `rtgi_volume/entry/device.rs`, `rtgi_window/render.rs`): counted with Bevy's asked
 /// pipelines, so that a save comes after them too ([`outside_pipelines_made`]).
 static OUTSIDE: AtomicU32 = AtomicU32::new(0);
 
@@ -166,12 +166,13 @@ const STAMP_FILE: &str = "build.txt";
 /// There while the list is being built from ([`prepare_dir`]).
 const WARMING_FILE: &str = "warming";
 
-/// This build, as the cache folder's stamp says it: NVForever's version, and its commit when
-/// the build carries one (`NVF_GIT_COMMIT`, as the player reports).
+/// This build, as the cache folder's stamp says it: NVForever's build (the version, a
+/// nightly's id with it: docs/design/nightly-channel.md §3), and its commit when the build
+/// carries one (`NVF_GIT_COMMIT`, as the player reports).
 fn this_build() -> String {
-    match option_env!("NVF_GIT_COMMIT") {
-        Some(commit) if !commit.is_empty() => format!("{} {commit}", env!("CARGO_PKG_VERSION")),
-        _ => env!("CARGO_PKG_VERSION").to_string(),
+    match nvf_build::commit() {
+        Some(commit) => format!("{} {commit}", nvf_build::describe()),
+        None => nvf_build::describe().to_string(),
     }
 }
 

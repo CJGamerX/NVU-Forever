@@ -808,12 +808,7 @@ impl Runtime {
         // their template's items too (template flag "Inventory"), each picked at the
         // level it reads leveled lists at, as `Game::new` picks them (not level 1).
         sim.world.set_inventory_sources(inventory_sources(data, sim, &game));
-        let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
-        for (id, p) in &sim.refs.refs {
-            if let Some(ep) = p.enable_parent {
-                children.entry(ep.reference).or_default().push(*id);
-            }
-        }
+        let children = enable_children_index(sim.refs);
         let mut rt = Runtime {
             game,
             codemods: None,
@@ -859,6 +854,13 @@ impl Runtime {
         rt
     }
 
+    /// [`Runtime::children`] built over `refs` again (tests whose played world is not the
+    /// runtime's own).
+    #[cfg(test)]
+    pub(crate) fn index_enable_children(&mut self, refs: &RefTable) {
+        self.children = enable_children_index(refs);
+    }
+
     /// Put a save's game state in place of the new game's (`crate::save`): the
     /// simulation's world and the game's own state. The random numbers start from a
     /// fresh position unless `NVF_PLAY_TEST_SAVE_SAME_ROLLS=1` (docs/design/save-load.md
@@ -874,7 +876,18 @@ impl Runtime {
         let world = World::restore(sim.forms, sim.refs, &s.sim)?;
         // Moves the save caught during their fade are made as the game restores: those
         // references are redrawn too, changed by the save or not.
-        let mut changed: Vec<FormId> = s.sim.refs.keys().chain(s.fade_moves.keys()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+        // A reference shown or hidden only through its enable parent has no state of its
+        // own in the save, so its parent's children (every level) are named too, as a
+        // script's Enable and Disable name them: the collision built for the cell before
+        // the restore, as the plugins place it, follows each one's effective state then
+        // (#7225: Point Lookout's bookcase, hidden through its parent, kept blocking the
+        // doorway after a load).
+        let saved: BTreeSet<FormId> = s.sim.refs.keys().chain(s.fade_moves.keys()).copied().collect();
+        let mut changed: BTreeSet<FormId> = saved.clone();
+        for &r in &saved {
+            changed.extend(enable_children(&self.children, r));
+        }
+        let mut changed: Vec<FormId> = changed.into_iter().collect();
         let data = self.game.data;
         let cfg = self.game.cfg;
         // The game restores on the played world, so that what it does there stays (the
@@ -1341,14 +1354,30 @@ impl Runtime {
                 info!("companion wheel: {} is a teammate, but a menu or conversation is open: talked to instead", g.data.name(actor));
             }
             // Asleep in its bed: it wakes and gets up first; the conversation starts
-            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`).
-            if g.asleep(actor) && g.wake_talk.is_none() {
-                g.wake(actor);
+            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`). An actor still
+            // in its bed never talks [design, #7366]: activated again while its wake talk
+            // is pending, the activation is swallowed and the pending talk kept; another
+            // sleeper woken meanwhile takes the one pending talk over, so the first does
+            // not open a conversation later.
+            if g.asleep(actor) {
                 self.skip.insert(i);
-                let request = WakeTalkId::next();
-                self.wake_talk_request = Some(request);
-                g.wake_talk = Some((actor, g.time));
-                info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                let pending = g.wake_talk.is_some_and(|(woken, _)| woken == actor);
+                let request = match self.wake_talk_request.filter(|_| pending) {
+                    Some(request) => {
+                        info!("dialogue: the player talks to {} again, still getting up: it talks once it is up", g.data.name(actor));
+                        request
+                    }
+                    None => {
+                        if !pending {
+                            g.wake(actor);
+                            g.wake_talk = Some((actor, g.time));
+                        }
+                        let request = WakeTalkId::next();
+                        self.wake_talk_request = Some(request);
+                        info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                        request
+                    }
+                };
                 done = Some(ByHand::Woken(request));
                 continue;
             }
@@ -1822,6 +1851,33 @@ pub(crate) fn scripted_pickups(events: &[Event], skip: &BTreeSet<usize>) -> Vec<
 
 // ---- effects context -----------------------------------------------------------------
 
+/// The references each reference is the enable parent of, from the plugins' placements.
+fn enable_children_index(refs: &RefTable) -> HashMap<FormId, Vec<FormId>> {
+    let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    for (id, p) in &refs.refs {
+        if let Some(ep) = p.enable_parent {
+            children.entry(ep.reference).or_default().push(*id);
+        }
+    }
+    children
+}
+
+/// The references `r` is the enable parent of, at every level (`r` itself left out).
+fn enable_children(children: &HashMap<FormId, Vec<FormId>>, r: FormId) -> Vec<FormId> {
+    let mut out = Vec::new();
+    let mut todo = vec![r];
+    let mut seen = BTreeSet::from([r]);
+    while let Some(p) = todo.pop() {
+        for &c in children.get(&p).map_or(&[][..], |v| v.as_slice()) {
+            if seen.insert(c) {
+                out.push(c);
+                todo.push(c);
+            }
+        }
+    }
+    out
+}
+
 struct PlayCtx<'a> {
     sim: &'a SimState,
     data: &'a GameData,
@@ -1893,18 +1949,7 @@ impl EffectCtx for PlayCtx<'_> {
     }
 
     fn enable_children(&self, r: FormId) -> Vec<FormId> {
-        let mut out = Vec::new();
-        let mut todo = vec![r];
-        let mut seen = BTreeSet::from([r]);
-        while let Some(p) = todo.pop() {
-            for &c in self.children.get(&p).map_or(&[][..], |v| v.as_slice()) {
-                if seen.insert(c) {
-                    out.push(c);
-                    todo.push(c);
-                }
-            }
-        }
-        out
+        enable_children(self.children, r)
     }
 
     fn player_heading_deg(&self) -> f32 {

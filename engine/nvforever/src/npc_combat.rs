@@ -194,7 +194,7 @@ use crate::attack_anims::{AttackTimes, Move, PlayAttack, Power, PowerClip, Swing
 use crate::combat_stance::{self as stance, Temperament};
 use crate::combat_tactics::{self as tactics, Battle, Phase, Tactic};
 use crate::nav::NavState;
-use fnv_game::combat_group::{Post, PostKind, Strength};
+use fnv_game::combat_group::{Post, PostKind};
 use fnv_nav::Space;
 use nvf_play::Location;
 use crate::idles::ActorIdle;
@@ -222,7 +222,7 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, EYE_HEIGHT};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Test aid `NVF_PLAY_TEST_SEE_THROUGH_WALLS=1` (module notes).
 fn sees_through_walls() -> bool {
@@ -815,6 +815,11 @@ struct Pose {
 #[derive(Resource, Default)]
 pub struct Fighters {
     fighters: HashMap<u32, Fighter>,
+    /// Creatures taking turns with their body guns (`body_weapons`, `body_weapon::
+    /// takes_turns`): each gun has a magazine, and one spent goes in `spent` for
+    /// `body_weapons` to hand the turn on (#2739).
+    turns: HashSet<u32>,
+    spent: HashSet<u32>,
     /// When each gunman may next throw a grenade, and at whom that wait was rolled
     /// (`npc_grenades`): kept over a change of fighter, rolled again for a new target.
     grenade_at: HashMap<u32, (FormId, f32)>,
@@ -915,6 +920,21 @@ impl Fighters {
     /// docs/spec-notes/actors.md §8.13) [design].
     pub fn lunge_room(&self, actor: u32) -> Option<f32> {
         self.poses.get(&actor).and_then(|p| Some((p.distance - p.contact.or(p.stop)?).max(0.0)))
+    }
+
+    /// `actor` takes turns with its body guns or not (`body_weapons`, #2739).
+    pub fn set_takes_turns(&mut self, actor: u32, on: bool) {
+        if on {
+            self.turns.insert(actor);
+        } else {
+            self.turns.remove(&actor);
+            self.spent.remove(&actor);
+        }
+    }
+
+    /// Whether `actor`'s body gun has spent its magazine since last asked (#2739).
+    pub fn take_spent(&mut self, actor: u32) -> bool {
+        self.spent.remove(&actor)
     }
 
     /// Whether a fighting actor reloads (it moves slower then, limping.rs).
@@ -1996,7 +2016,9 @@ pub(crate) fn fight(
             let (health, full) = g.health_now_and_full(me);
             // How spent it is, for its dodges and power attacks (§17.1, §17.3).
             let fatigue = g.fatigue_share(me);
-            g.awareness.tactics.strengths.insert(me, Strength { health, dps: dps(c, &arm) as f64 });
+            // Its health counts its armour (`Game::combat_strength`, #5542).
+            let mine = g.combat_strength(me, dps(c, &arm) as f64);
+            g.awareness.tactics.strengths.insert(me, mine);
             // What its target fights with: close combat or a gun (§14).
             let tarm = if target == FormId::PLAYER_REF { player_arm(c) } else { f.fighters.get(&target.0).map(|x| x.arm.clone()).unwrap_or_else(|| arm_of(c, g, weapons.get(&target.0).copied(), target, 1.0, false, rigs.get(&target.0).map(|r| r.skeleton.as_str()))) };
             let target_close = !matches!(tarm, Arm::Gun(_));
@@ -2005,8 +2027,8 @@ pub(crate) fn fight(
             // well as a placed ACHR (#5541).
             let person = g.is_human_npc(me);
             if !f.fighters.contains_key(&target.0) || target == FormId::PLAYER_REF {
-                let (th, _) = g.health_now_and_full(target);
-                g.awareness.tactics.strengths.insert(target, Strength { health: th, dps: dps(c, &tarm) as f64 });
+                let theirs = g.combat_strength(target, dps(c, &tarm) as f64);
+                g.awareness.tactics.strengths.insert(target, theirs);
             }
             battle.side_of(g, id);
             battle.side_of(g, target.0);
@@ -2044,6 +2066,8 @@ pub(crate) fn fight(
                 Vec::new()
             };
             let fresh = f.fighters.get(&id).is_none_or(|x| x.target != target || x.arm != arm);
+            // Taking turns with its body guns, each has a magazine (#2739).
+            let turns = f.turns.contains(&id);
             if fresh {
                 // The same firearm on a new target keeps its magazine; a grenade
                 // has only its own controller, whose deadlines live in grenade_at.
@@ -2058,7 +2082,7 @@ pub(crate) fn fight(
                             let timing = Timing::of(ws, &ClipTiming::default(), &c.tuning).with_attack_rate(rate);
                             // A body weapon has no magazine until its creature's reload
                             // clip for it is known (below; `body_weapon::has_magazine`, #2739).
-                            Cycle::new(ws, timing, !fnv_combat::body_weapon::has_magazine(ws.embedded, None), ws.clip_size.max(1))
+                            Cycle::new(ws, timing, !(turns || fnv_combat::body_weapon::has_magazine(ws.embedded, None)), ws.clip_size.max(1))
                         })
                     }),
                     _ => None,
@@ -2176,26 +2200,28 @@ pub(crate) fn fight(
                 Some(fl) => {
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
-                        let hurt = health < at_spot - 0.5;
                         let cornered = sees_now && away <= gs.flee_boost_radius;
                         let waited = g.time - arrived >= gs.flee_wait;
-                        if hurt || cornered || waited {
-                            if hurt || cornered {
-                                g.boost_confidence(me);
+                        // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
+                        // checks again; only hurt or cornered raise its confidence first
+                        // (`fnv_game::combat_group::spot_check`).
+                        if let Some(why) = fnv_game::combat_group::spot_check(health, at_spot, cornered, waited) {
+                            if why.boosts() {
                                 battle.boosts += 1;
                             }
                             fighter.tactic.fled_health = Some(health);
-                            let check = g.flee_check(me, fighter.confidence_mod);
-                            let why = if hurt { "hurt at its flee spot" } else if cornered { "cornered" } else { "waited at its flee spot" };
+                            let check = g.recheck_at_flee_spot(me, why, fighter.confidence_mod);
+                            let why_text = why.why();
                             if !check.flees {
-                                g.end_flight(me);
                                 battle.back_to_fight += 1;
-                                info!("npc combat: {me_name} turns to fight {target_name} again ({why}; confidence rating now {})", check.rating);
-                            } else if hurt || cornered {
+                                info!("npc combat: {me_name} turns to fight {target_name} again ({why_text}; confidence rating now {})", check.rating);
+                            } else if why.flees_on() {
                                 g.start_flight(me, target, tfeet);
-                                info!("npc combat: {me_name} flees on from {target_name} ({why})");
-                            } else if let Some(fl) = g.awareness.tactics.flights.get_mut(&me) {
-                                fl.arrived = Some(g.time);
+                                info!("npc combat: {me_name} flees on from {target_name} ({why_text})");
+                            } else if why == fnv_game::combat_group::SpotCheck::Waited {
+                                if let Some(fl) = g.awareness.tactics.flights.get_mut(&me) {
+                                    fl.arrived = Some(g.time);
+                                }
                             }
                         }
                     }
@@ -3198,7 +3224,7 @@ pub(crate) fn fight(
                                 };
                                 info!("npc combat: {me_name}'s body gun {} {pace}; {mag}", ws.edid.as_deref().unwrap_or("?"));
                             }
-                            cycle.no_ammo = !magazine;
+                            cycle.no_ammo = !(magazine || turns);
                         }
                     }
                     let reloading = cycle.reloading();
@@ -3270,6 +3296,12 @@ pub(crate) fn fight(
                     // An empty magazine is reloaded at once, whether it can fire or not;
                     // it carries what it loads (module notes).
                     let empty = cycle.magazine < cycle.ammo_use && cycle.regen.is_none();
+                    // Taking turns with its body guns: a spent one hands the turn on
+                    // (`body_weapons`); it reloads meanwhile, and goes on reloading when
+                    // no other gun suits (#2739).
+                    if empty && !reloading && turns && f.spent.insert(id) {
+                        info!("npc combat: {me_name} has spent its {}'s magazine", ws.edid.as_deref().unwrap_or("?"));
+                    }
                     let rounds = cycle.timing.rounds;
                     let events = cycle.step(&c.tuning, Input { trigger, reload: empty && !reloading, dt, carried: u32::MAX / 2 });
                     let (magazine, reload_secs) = ((cycle.magazine, cycle.clip_size), cycle.timing.reload);

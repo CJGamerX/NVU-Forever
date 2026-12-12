@@ -147,14 +147,17 @@ point].
   2026-12-08, #6536): while it turns the body to travel (`FreeMode::Travel`) with the weapon
   away, the third-person body leans about its feet: at a run, forward into a start and back
   against a stop by the change of the smoothed forward speed (full at 100 motion units/s²,
-  at most 50° ahead and 35° back; a standing start peaks at 67), and at any gait into a
-  turn by the forward speed times the turn (full at 150, at most 25°), each following its
-  target over 0.05 s, so a start shows about 29°, a stop 21° and a quarter turn at a run
-  13°. It has a fade of its own (0.2 s) and needs the player's own body in third person but
+  at most 25° ahead and 17.5° back; a standing start peaks at 67), and at any gait into a
+  turn by the forward speed times the turn (full at 150, at most 12.5°), each following its
+  target over 0.12 s, so a start shows about 12°, a stop 8° and a quick half turn at a run
+  about 12° (half the first maximums and peaks, which the owner found over-exaggerated,
+  #7657). It has a fade of its own (0.2 s) and needs the player's own body in third person but
   not Third-person body motion's switch or the Global Toggle, and adds to that motion's
-  lean when both are on (`third_motion.rs`, `ThirdMotionSettings::accel_lean`). The log
+  lean when both are on, the sum within 24° (a soft clamp from 12°, `MAX_TOTAL_LEAN`; a
+  start with both on shows about 16°, where it passed 35° before #7657) (`third_motion.rs`,
+  `ThirdMotionSettings::accel_lean`). The log
   says `detached camera lean: …` while it shows (debug) and `detached camera lean summary:
-  …` at exit [design: not in the original; the maximums from the owner's request, #6536].
+  …, in all N degrees` (the most whole lean) at exit [design: not in the original; the maximums from the owner's request, #6536].
 - Holstered spot (the settings page's Gameplay › Camera switch "Holstered camera spot",
   off by default; the owner 2026-12-07, #6536): in third person with the weapon away the
   camera sits at a shoulder offset of its own (Holstered camera sideways and height, 0

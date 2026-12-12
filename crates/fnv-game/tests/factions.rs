@@ -3183,3 +3183,45 @@ fn start_combat_from_another_space_does_nothing() {
 }
 
 mod silver_rush_tests;
+
+#[test]
+fn healed_at_its_flee_spot_it_checks_again_without_a_boost() {
+    // #5542 [documented: GECK wiki Confidence, Flee Behavior, "In this case, Confidence is
+    // NOT modified"]: a fleeing actor that heals at its flee spot checks again whether to
+    // flee, its confidence as it was; healed enough, it fights again.
+    use fnv_game::combat_group::{spot_check, SpotCheck, Strength};
+    let f = fixture();
+    let mut g = game(&f);
+    let (helper, player) = (FormId(HELPER_REF), FormId::PLAYER_REF);
+    fighting(&mut g, HELPER_REF, PLAYER);
+    // Wounded to 10 against the player's 100 at even DPS: ratio 0.1, below Average's 0.1875.
+    g.awareness.tactics.strengths.insert(helper, Strength { health: 10.0, dps: 10.0 });
+    g.awareness.tactics.strengths.insert(player, Strength { health: 100.0, dps: 10.0 });
+    let first = g.flee_check(helper, 0.0);
+    assert!(first.flees, "{first:?}");
+    g.start_flight(helper, player, [0.0; 3]);
+    let now = g.time;
+    g.awareness.tactics.flights.get_mut(&helper).unwrap().arrived = Some(now);
+    // Unchanged and the wait not over: no check.
+    assert_eq!(spot_check(10.0, 10.0, false, false), None);
+    // A little healing (15, ratio 0.15): it checks, still flees, and stays hidden there.
+    g.awareness.tactics.strengths.insert(helper, Strength { health: 15.0, dps: 10.0 });
+    let why = spot_check(15.0, 10.0, false, false).unwrap();
+    assert_eq!(why, SpotCheck::Healed);
+    assert!(!why.flees_on());
+    let check = g.recheck_at_flee_spot(helper, why, 0.0);
+    assert!(check.flees && check.rating == first.rating, "{check:?}");
+    assert!(g.awareness.tactics.flights.contains_key(&helper));
+    // A stimpak's worth more (60, ratio 0.6): it fights again, confidence not raised.
+    g.awareness.tactics.strengths.insert(helper, Strength { health: 60.0, dps: 10.0 });
+    let why = spot_check(60.0, 15.0, false, false).unwrap();
+    assert_eq!(why, SpotCheck::Healed);
+    let check = g.recheck_at_flee_spot(helper, why, 0.0);
+    assert!(!check.flees && check.rating == first.rating, "{check:?}");
+    assert!(!g.awareness.tactics.boosts.contains_key(&helper), "healing raises no confidence");
+    assert!(!g.awareness.tactics.flights.contains_key(&helper), "it fights again");
+    // Hurt there instead, the same check raises it a level first.
+    g.start_flight(helper, player, [0.0; 3]);
+    let hurt = g.recheck_at_flee_spot(helper, spot_check(5.0, 60.0, false, false).unwrap(), 0.0);
+    assert_eq!(hurt.rating, first.rating + 1);
+}

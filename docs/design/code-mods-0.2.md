@@ -356,6 +356,11 @@ and `nvf.hud_overlay`/`nvf.combat`):
     ray sweeps with gravity, bounce reflection (`max-bounces <= 16`), homing steering, impact
     damage + radial splash (honoring `on-pre-damage`), brief impact VFX flash, and handle
     reclamation on hit, expiry, or unload.
+    A `form(id)` visual is drawn with that `PROJ`'s own model (`MODL`), its +y along the
+    flight; a form that is no loaded `PROJ`, a `PROJ` without a model or a model that does
+    not load is drawn as the tinted default orb, as is an asset that is neither
+    `procedural:*` nor a loadable glTF (`engine/nvforever/src/codemod_projectiles.rs`
+    `select_visual`, #7551) [design].
 
 ---
 
