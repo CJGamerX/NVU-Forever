@@ -78,7 +78,8 @@ struct Output {
 // the reflected ray in view space, the first FIRST units long, each GROWTH times the one before
 // (about 6,550 units in all), then REFINE halvings of the step that went behind the depth. A
 // sample counts as a hit when the ray is behind the depth there by less than THICKNESS_STEP times
-// the step plus THICKNESS_UNITS, and only once the ray has been seen in front of the depth.
+// the step plus THICKNESS_UNITS, and only once the ray has been seen in front of a world surface
+// since it last went behind one by the thickness or more.
 const STEPS: i32 = 28;
 const FIRST: f32 = 8.0;
 const GROWTH: f32 = 1.2;
@@ -184,13 +185,21 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
         }
         let scene = depth_at(pixel_of(uv));
         let ray_z = -p.z;
-        // The sky and the first-person shapes are never hit: the ray passes on (behind the gun it
-        // finds nothing it can show and so misses).
-        let scene_z = select(1.0e9, near / scene, is_world_depth(scene));
         let thickness = stride * THICKNESS_STEP + THICKNESS_UNITS;
-        if ray_z <= scene_z {
+        // One sample (surface_buffer/reflect.rs `march_sample`, its CPU mirror). The sky and the
+        // first-person shapes are never hit and say nothing of the ray (it is not "in front" of
+        // them): the ray passes on (behind the gun it finds nothing it can show and so misses).
+        // In front of a world surface, the ray is seen in front; behind it by the thickness or
+        // more, it passed behind something and must be seen in front again before a hit;
+        // behind it by less, once seen in front, it hits.
+        let world = is_world_depth(scene);
+        // How far the ray is behind the depth there (in front below 0).
+        let behind = ray_z - near / select(1.0, scene, world);
+        if world && behind <= 0.0 {
             seen_front = true;
-        } else if seen_front && ray_z - scene_z < thickness {
+        } else if world && behind >= thickness {
+            seen_front = false;
+        } else if world && seen_front {
             var lo = t0;
             var hi = t;
             for (var k = 0; k < REFINE; k++) {
@@ -208,7 +217,9 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
             let ph_pixel = pixel_of(uh);
             let sh = depth_at(ph_pixel);
             let gap = select(1.0, max(-ph.z - near / sh, 0.0) / thickness, is_world_depth(sh));
-            return Hit(uh, hi, -ph.z, trust(uh, d.z, f32(i + 1) / f32(STEPS), gap));
+            // The share spent counts the steps before this one, so the last step's trust is
+            // small, not 0 (`march_spent`).
+            return Hit(uh, hi, -ph.z, trust(uh, d.z, f32(i) / f32(STEPS), gap));
         }
         t0 = t;
         stride *= GROWTH;

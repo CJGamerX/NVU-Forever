@@ -6213,9 +6213,12 @@ encodes and decodes). Every value 0 means "no data".
   the buffer's world normal (Bevy's `R = reflect(-V, N)`), in view space: 28 steps, the first 8
   units, each 1.2 times the last (about 6,550 units in all; water's march, §3.8, takes 28 from 24
   growing by 1.16); a sample is a hit while the ray is behind the depth by less than 1.5 steps plus
-  16 units, and only once the ray has been seen in front of the depth (so a ray a normal map tips
-  under its own surface does not hit itself; the cost: contact reflections within the first step
-  or two are lost); then 4 halvings of the last step. One ray a pixel, no jitter and no temporal
+  16 units, and only once the ray has been seen in front of a world surface since it last went
+  behind one by the thickness or more (so a ray a normal map tips under its own surface does not
+  hit itself, and a ray that passed behind a thin object does not hit the back of what follows
+  it; the sky and the first-person shapes neither set nor clear this; the cost: contact
+  reflections within the first step or two are lost; `reflect.rs` `march_sample`, its CPU
+  mirror); then 4 halvings of the last step. One ray a pixel, no jitter and no temporal
   accumulation in this version. The sky and the first-person arms and weapon (their depth squeezed
   into the nearest 1/64, first_person_depth.wesl) are never hit: the ray passes on.
 - **The blur** [design: tuned by eye, not yet against a pack]: the hit is read from the pyramid at
@@ -6276,7 +6279,8 @@ encodes and decodes). Every value 0 means "no data".
   blurred less than it should be: from the top level to 2 levels beyond it the trust falls to
   nothing, `CONE_FADE`), the mark (0 nothing, 2 half), the hit's distance from the picture's edge
   (to 0.08 of it), the ray's slope toward the camera (view-space z of its direction 0.2 to 0.6;
-  from 0.6 nothing is marched), the share of the march spent (from 0.6 to its end) and the depth
+  from 0.6 nothing is marched), the share of the march spent (the steps before the hit's over
+  all, `march_spent`, from 0.6 to its end; so the last step's hit is trusted a little, not 0) and the depth
   gap at the hit over the thickness (from 0.5 to 1: a ray that went well behind the depth passed
   behind something rather than hitting it). A miss adds exactly zero (the pixel is not drawn). The
   same functions on the CPU, `reflect.rs` `trust`, `amount`, `cone_level` and `cone_trust`, with

@@ -275,6 +275,32 @@ pub(crate) fn march_reach() -> f32 {
     (0..STEPS).map(|i| FIRST * GROWTH.powi(i as i32)).sum()
 }
 
+/// The share of the march spent at its step `i` (0 the first; surface_reflections.wesl `march`):
+/// the steps before it, so the last step's trust is small but not 0 and a hit there still counts.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn march_spent(i: u32) -> f32 {
+    i as f32 / STEPS as f32
+}
+
+/// One sample of the march (surface_reflections.wesl `march`): the ray at view distance `ray_z`
+/// over the depth there, `scene_z` (`None` for the sky or a first-person shape, which are never
+/// hit and say nothing of the ray), with the thickness `thickness`, `seen_front` whether the ray
+/// has been seen in front of a world surface since it last went behind one by the thickness or
+/// more. Returns that flag after the sample and whether the sample is a hit. The CPU mirror, for
+/// the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn march_sample(seen_front: bool, ray_z: f32, scene_z: Option<f32>, thickness: f32) -> (bool, bool) {
+    let Some(scene_z) = scene_z else { return (seen_front, false) };
+    let behind = ray_z - scene_z;
+    if behind <= 0.0 {
+        (true, false)
+    } else if behind >= thickness {
+        (false, false)
+    } else {
+        (seen_front, seen_front)
+    }
+}
+
 /// WGSL's `smoothstep`.
 #[cfg_attr(not(test), allow(dead_code))]
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -1299,6 +1325,32 @@ mod tests {
         assert!(roughness_cut(Some("0.3")).is_err());
     }
 
+    /// The march's samples: a hit needs the ray seen in front of a world surface first, the sky
+    /// and the first-person shapes do not count as that, and a ray that went behind something by
+    /// the thickness or more must be seen in front again.
+    #[test]
+    fn the_march_needs_the_ray_in_front_first() {
+        let thickness = 20.0;
+        let first_hit = |samples: &[(f32, Option<f32>)]| {
+            let mut seen = false;
+            samples.iter().position(|&(ray, scene)| {
+                let (next, hit) = march_sample(seen, ray, scene, thickness);
+                seen = next;
+                hit
+            })
+        };
+        assert_eq!(first_hit(&[(100.0, Some(150.0)), (160.0, Some(150.0))]), Some(1), "in front, then just behind: a hit");
+        assert_eq!(first_hit(&[(160.0, Some(150.0)), (170.0, Some(150.0))]), None, "never in front (a normal map tips the ray under its own surface)");
+        assert_eq!(first_hit(&[(100.0, None), (160.0, Some(150.0))]), None, "the sky does not set it");
+        assert_eq!(first_hit(&[(100.0, Some(150.0)), (200.0, Some(150.0)), (310.0, Some(300.0))]), None, "behind a thin object by the thickness: not in front of the next");
+        assert_eq!(first_hit(&[(100.0, Some(150.0)), (200.0, Some(150.0)), (250.0, Some(300.0)), (310.0, Some(300.0))]), Some(3), "in front again, then a hit");
+        assert_eq!(first_hit(&[(100.0, Some(150.0)), (160.0, None), (165.0, Some(150.0))]), Some(2), "the gun between says nothing");
+        let shader = include_str!("../surface_reflections.wesl").replace("\r\n", "\n");
+        assert!(shader.contains("trust(uh, d.z, f32(i) / f32(STEPS), gap)"), "the spent share as `march_spent`");
+        assert!(shader.contains("        if world && behind <= 0.0 {\n            seen_front = true;\n        } else if world && behind >= thickness {\n            seen_front = false;\n        } else if world && seen_front {\n"));
+        assert!(!shader.contains("1.0e9"), "no stand-in depth for the sky");
+    }
+
     /// The march reaches about 6,550 units (water's about 9,000), its first step a hand's width.
     #[test]
     fn the_march_reaches() {
@@ -1331,7 +1383,10 @@ mod tests {
         assert_eq!(trust(centre, FACING_START, 0.1, 0.0), 1.0);
         assert_eq!(trust(centre, FACING_END, 0.1, 0.0), 0.0, "facing the camera");
         assert_eq!(trust(centre, -1.0, MARCH_FADE_START, 0.0), 1.0);
-        assert_eq!(trust(centre, -1.0, 1.0, 0.0), 0.0, "the last step");
+        assert_eq!(trust(centre, -1.0, 1.0, 0.0), 0.0, "the march's whole length");
+        let last = trust(centre, -1.0, march_spent(STEPS - 1), 0.0);
+        assert!(last > 0.0 && last < 0.1, "the last step can hit, trusted little: {last}");
+        assert_eq!(march_spent(0), 0.0);
         assert_eq!(trust(centre, -1.0, 0.1, GAP_FADE_START), 1.0);
         assert_eq!(trust(centre, -1.0, 0.1, 1.0), 0.0, "behind the depth by the whole thickness: a gap, not a hit");
     }
