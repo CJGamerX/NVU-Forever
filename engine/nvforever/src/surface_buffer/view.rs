@@ -23,7 +23,7 @@ use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{storage_buffer_sized, texture_2d, uniform_buffer_sized};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BufferInitDescriptor, BufferUsages, CachedComputePipelineId,
+    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferDescriptor, BufferUsages, CachedComputePipelineId,
     CachedRenderPipelineId, ColorTargetState, ColorWrites, ComputePassDescriptor, ComputePipelineDescriptor, FragmentState, LoadOp, Operations,
     PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, ShaderStages, StoreOp, TextureFormat, TextureSampleType,
 };
@@ -225,9 +225,13 @@ struct ViewPipelines {
     count: CachedComputePipelineId,
     view_layout: BindGroupLayoutDescriptor,
     view: Option<CachedRenderPipelineId>,
+    /// The count's and the picture's rectangles ([`rect_bytes`]), written each frame: two, as
+    /// their reach differs and both writes land before the frame's commands.
+    count_rect: Buffer,
+    view_rect: Buffer,
 }
 
-fn init(mut commands: Commands, channel: Res<ViewChannel>, cache: Res<PipelineCache>, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
+fn init(mut commands: Commands, channel: Res<ViewChannel>, cache: Res<PipelineCache>, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>, device: Res<RenderDevice>) {
     let unfiltered = TextureSampleType::Float { filterable: false };
     let count_layout = BindGroupLayoutDescriptor::new(
         "nvf_surface_count_layout",
@@ -266,7 +270,9 @@ fn init(mut commands: Commands, channel: Res<ViewChannel>, cache: Res<PipelineCa
             ..default()
         })
     });
-    commands.insert_resource(ViewPipelines { count_layout, count, view_layout, view });
+    let rect = |label: &'static str| device.create_buffer(&BufferDescriptor { label: Some(label), size: 16, usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST, mapped_at_creation: false });
+    let (count_rect, view_rect) = (rect("nvf_surface_count_rect"), rect("nvf_surface_view_rect"));
+    commands.insert_resource(ViewPipelines { count_layout, count, view_layout, view, count_rect, view_rect });
 }
 
 /// Each frame's count starts from zero: the write lands before the frame's commands.
@@ -277,11 +283,14 @@ fn reset_stats(buffer: Option<Res<StatsBuffer>>, buffers: Res<RenderAssets<GpuSh
 }
 
 /// The rectangle the main pass drew into, from the origin: the override's under an upscaler,
-/// else the whole texture; as the shaders' uniform (x, y, 0, 0).
-fn rect_uniform(device: &RenderDevice, size: UVec2, over: Option<&MainPassResolutionOverride>, reach: f32) -> (UVec2, bevy::render::render_resource::Buffer) {
+/// else the whole texture; as the shaders' uniform (x, y, the reach's bits, 0).
+fn rect_bytes(size: UVec2, over: Option<&MainPassResolutionOverride>, reach: f32) -> (UVec2, [u8; 16]) {
     let rect = over.map_or(size, |o| o.0.min(size));
-    let bytes: Vec<u8> = [rect.x, rect.y, reach.to_bits(), 0].iter().flat_map(|v| v.to_le_bytes()).collect();
-    (rect, device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_rect"), contents: &bytes, usage: BufferUsages::UNIFORM }))
+    let mut bytes = [0u8; 16];
+    for (i, v) in [rect.x, rect.y, reach.to_bits(), 0].iter().enumerate() {
+        bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    (rect, bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -293,6 +302,7 @@ fn count(
     (pass, reach): (Option<Res<super::reflect::PassSettings>>, Option<Res<super::reflect::ReflectionReach>>),
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
     let (buffer, over) = view.into_inner();
@@ -302,12 +312,13 @@ fn count(
     let size = texture.resolved.texture.size();
     // The reach the reflections trace at, where they run (0 otherwise).
     let reach = pass.as_deref().map_or(0.0, |p| super::reflect::cut_now(Some(p), reach.as_deref()).1);
-    let (rect, uniform) = rect_uniform(&device, UVec2::new(size.width, size.height), over, reach);
+    let (rect, bytes) = rect_bytes(UVec2::new(size.width, size.height), over, reach);
+    queue.write_buffer(&pipelines.count_rect, 0, &bytes);
     let layout = cache.get_bind_group_layout(&pipelines.count_layout);
     let group = device.create_bind_group(
         "nvf_surface_count_group",
         &layout,
-        &BindGroupEntries::sequential((surface_0, uniform.as_entire_binding(), gpu.buffer.as_entire_binding())),
+        &BindGroupEntries::sequential((surface_0, pipelines.count_rect.as_entire_binding(), gpu.buffer.as_entire_binding())),
     );
     let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("nvf_surface_count"), timestamp_writes: None });
     pass.set_pipeline(pipeline);
@@ -316,12 +327,14 @@ fn count(
 }
 
 /// The channel over the whole screen, the buffer's rectangle stretched over it (the picture is
-/// the output's size after an upscaler).
+/// the output's size after an upscaler). Every pixel is drawn (the shader never discards), so
+/// the main texture is cleared rather than loaded.
 fn draw(
     view: ViewQuery<(&ViewTarget, &NvfSurfaceBuffer, Option<&MainPassResolutionOverride>)>,
     pipelines: Res<ViewPipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
     mut ctx: RenderContext,
 ) {
     let (target, buffer, over) = view.into_inner();
@@ -331,16 +344,17 @@ fn draw(
     let (Some(surface_0), Some(surface_1), Some(texture)) = (buffer.reader_view(0), buffer.reader_view(1), buffer.textures.first()) else { return };
     let Some(pipeline) = pipelines.view.and_then(|id| cache.get_render_pipeline(id)) else { return };
     let size = texture.resolved.texture.size();
-    let (_, uniform) = rect_uniform(&device, UVec2::new(size.width, size.height), over, 0.0);
+    let (_, bytes) = rect_bytes(UVec2::new(size.width, size.height), over, 0.0);
+    queue.write_buffer(&pipelines.view_rect, 0, &bytes);
     let layout = cache.get_bind_group_layout(&pipelines.view_layout);
-    let group = device.create_bind_group("nvf_surface_view_group", &layout, &BindGroupEntries::sequential((surface_0, surface_1, uniform.as_entire_binding())));
+    let group = device.create_bind_group("nvf_surface_view_group", &layout, &BindGroupEntries::sequential((surface_0, surface_1, pipelines.view_rect.as_entire_binding())));
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
         label: Some("nvf_surface_view"),
         color_attachments: &[Some(RenderPassColorAttachment {
             view: target.main_texture_view(),
             depth_slice: None,
             resolve_target: None,
-            ops: Operations { load: LoadOp::Load, store: StoreOp::Store },
+            ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
         })],
         depth_stencil_attachment: None,
         timestamp_writes: None,

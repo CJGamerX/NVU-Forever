@@ -508,7 +508,7 @@ struct ReflectCube {
     rotation: Quat,
 }
 
-/// The view's textures and uniform for this frame ([`prepare`]).
+/// The view's textures for this frame and its uniform, kept from frame to frame ([`prepare`]).
 #[derive(Component)]
 struct ReflectView {
     /// The main texture before the pass with its pyramid, read for the hits (and level 0 is the
@@ -797,7 +797,7 @@ fn extract_cube(
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
-    views: Query<(Entity, &ViewTarget, &ReflectCube, Has<ExtractedCamera>, Has<ReflectView>), With<NvfSurfaceBuffer>>,
+    mut views: Query<(Entity, &ViewTarget, &ReflectCube, Has<ExtractedCamera>, Option<&mut ReflectView>), With<NvfSurfaceBuffer>>,
     stale: Query<Entity, (With<ReflectView>, Without<NvfSurfaceBuffer>)>,
     (settings, reach): (Res<PassSettings>, Option<Res<ReflectionReach>>),
     mut pipelines: ResMut<ReflectPipelines>,
@@ -805,14 +805,15 @@ fn prepare(
     cache: Res<PipelineCache>,
     images: Res<RenderAssets<GpuImage>>,
     mut textures: ResMut<TextureCache>,
-    device: Res<RenderDevice>,
+    (device, queue): (Res<RenderDevice>, Res<RenderQueue>),
     mut released: Local<bool>,
 ) {
     for entity in &stale {
         commands.entity(entity).remove::<ReflectView>();
     }
     let cut = cut_now(Some(&*settings), reach.as_deref());
-    for (entity, target, cube, camera, holds) in &views {
+    for (entity, target, cube, camera, held) in &mut views {
+        let holds = held.is_some();
         if let Some(change) = super::held_change(holds, *released, camera) {
             info!("{}", change.line("screen-space reflections"));
             *released = change == super::Held::Released;
@@ -846,12 +847,25 @@ fn prepare(
         let copy = textures.get(&device, descriptor("nvf_surface_reflections_copy", pyramid_levels(size.width, size.height)));
         let after = settings.self_test.then(|| textures.get(&device, descriptor("nvf_surface_reflections_after", 1)));
         let smallest_mip = specular.texture_descriptor.mip_level_count.saturating_sub(1);
-        let uniform = device.create_buffer_with_data(&BufferInitDescriptor {
-            label: Some("nvf_surface_reflections_uniform"),
-            contents: &uniform_bytes(cut, settings.self_test, cube.intensity, cube.rotation, smallest_mip),
-            usage: BufferUsages::UNIFORM,
-        });
-        commands.entity(entity).insert(ReflectView { copy, after, uniform, cut });
+        let bytes = uniform_bytes(cut, settings.self_test, cube.intensity, cube.rotation, smallest_mip);
+        // The uniform is the view's own from frame to frame, written where it is there already
+        // (the write lands before the frame's commands); made where the view is new or back.
+        match held {
+            Some(mut held) => {
+                queue.write_buffer(&held.uniform, 0, &bytes);
+                held.copy = copy;
+                held.after = after;
+                held.cut = cut;
+            }
+            None => {
+                let uniform = device.create_buffer_with_data(&BufferInitDescriptor {
+                    label: Some("nvf_surface_reflections_uniform"),
+                    contents: &bytes,
+                    usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+                });
+                commands.entity(entity).insert(ReflectView { copy, after, uniform, cut });
+            }
+        }
     }
 }
 
