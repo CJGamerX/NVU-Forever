@@ -576,8 +576,8 @@ not work" on Escort]:
   the player is behind it and the rule above holds again (`Ai::escort_led_ahead`).
   It touches the [observed] settler of §4 that stood until the session ended only if the
   player there stood nearer the destination than the settler; the capture records the
-  player standing still 352 units away, not on which side, and a settler sent off to the
-  Atrium with the player at its starting place had the player behind it [hypothesis].
+  player standing still 352 units away, not on which side. A rerun with the player
+  placed between the settler and the Atrium would settle it.
   The target's own count / distance (256, 800) is not used [hypothesis: unknown meaning].
 - **Joining the target's fights** (since 2026-10-20 for Escort, since 2026-11-16 for
   Follow and Accompany too, #2793; `Game::escorts_assist` in `fnv_game::provocation`,
