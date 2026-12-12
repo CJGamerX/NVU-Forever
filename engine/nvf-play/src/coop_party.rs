@@ -342,6 +342,9 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     g.party.talks.retain(|id, _| tables.names.contains_key(id));
     held.items.retain(|id, _| tables.names.contains_key(id));
     g.party.traits.retain(|id, _| tables.names.contains_key(id));
+    g.party.echo.retain(|id, _| tables.names.contains_key(id));
+    // The lines of the guests' talks, heard in this world (`Game::party_echo_tick`).
+    g.party_echo_tick();
     for (from, table, blob) in tables.take_actions(game::PARTY) {
         let (0, Some(msg)) = (table, Msg::decode(&blob)) else { continue };
         let at = tables.actors.get(&from).map(|r| FormId(*r));
