@@ -10,18 +10,28 @@
 //!   samples ([`status`]); its note gives the memory it takes at the view's size and samples
 //!   ([`note_now`]). On with a cube to reflect ([`running`]), it is what puts the surface buffer
 //!   on (surface_buffer.rs `decide`) and it keeps the world view HDR (graphics.rs `apply`).
+//! - **The reach** ([`REACH_KEY`], a slider right after the row, greyed unless it is on): the
+//!   perceptual roughness from which the reflections add nothing ([`ReflectionReach`]); they fade
+//!   in over [`FADE_WIDTH`] below it. Applies at once (the pass's uniform), from 0.30 to 0.90 in
+//!   steps of 0.05, 0.60 by default [design: to be tuned by eye; the fork owner's decision of
+//!   2026-12-12 to reach the rough surfaces today's packs have].
 //! - **The pass** ([`surface_reflections`]; surface_reflections.wesl), on the world camera's view
 //!   with the buffer, after the opaque pass, the buffer's first-sample resolve and the skin pass,
 //!   before the transmissive pass and FSR's capture of the opaque picture: the main texture is
-//!   copied ([`ReflectView::copy`]; on a multisampled view its samples are resolved into the
-//!   copy by a pass that draws nothing, as the transmission texture is), then one full-screen
-//!   triangle adds `trust x W x (hit - cube term)` to the main colour attachment (additive
-//!   blending; on a multisampled view to every sample). The march's numbers, the trust's fades
-//!   and their CPU mirror are below ([`trust`], [`amount`]).
+//!   copied ([`ReflectView::copy`]; on a multisampled view its samples are resolved into the copy
+//!   by a pass that draws nothing, as the transmission texture is), a pyramid of 2x2 averages is
+//!   built over it (up to [`MAX_LEVELS`] levels; surface_reflections_downsample.wesl), then one
+//!   full-screen triangle adds `trust x W x (hit - cube term)` to the main colour attachment
+//!   (additive blending; on a multisampled view to every sample), the hit read at the level the
+//!   reflection's cone covers. The march's numbers, the trust's fades and their CPU mirror are
+//!   below ([`trust`], [`amount`], [`cone_level`], [`cone_trust`]).
 //! - **The self-test** ([`SELF_TEST_AID`], builds with `dev-aids`): the hit is replaced by the cube
 //!   term, every pixel of the main pass is drawn (adding zero), and a compute pass compares the
 //!   picture before and after (surface_reflections_check.wesl); every [`CHECK_EVERY`] seconds one
-//!   line says how many pixels changed, which must be 0.
+//!   line says how many pixels changed, which must be 0, and how many were traced.
+//! - **The test panel** ([`PANEL_AID`], builds with `dev-aids`): a smooth generated metal panel
+//!   (nvf_assets `mount_pack_panel`, the mount pack's `metal20`) laid flat in front of the world
+//!   camera, so a run with the generated sets has a surface to trace.
 
 use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::core_3d::NvfSurfaceBuffer;
@@ -39,11 +49,12 @@ use bevy::render::render_resource::binding_types::{
     uniform_buffer_sized,
 };
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent, BlendFactor, BlendOperation, BlendState, Buffer,
-    BufferInitDescriptor, BufferUsages, CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites, ComputePassDescriptor,
-    ComputePipelineDescriptor, Extent3d, FragmentState, LoadOp, MultisampleState, Operations, PipelineCache, RenderPassColorAttachment,
-    RenderPassDescriptor, RenderPipelineDescriptor, SamplerBindingType, ShaderStages, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
-    TextureSampleType, TextureUsages,
+    AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BlendComponent, BlendFactor, BlendOperation, BlendState,
+    Buffer, BufferInitDescriptor, BufferUsages, CachedComputePipelineId, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+    ComputePassDescriptor, ComputePipelineDescriptor, Extent3d, FilterMode, FragmentState, LoadOp, MipmapFilterMode, MultisampleState,
+    Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType,
+    SamplerDescriptor, ShaderStages, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType, TextureUsages,
+    TextureView, TextureViewDescriptor,
 };
 use bevy::render::renderer::{RenderAdapter, RenderContext, RenderDevice, RenderQueue, ViewQuery};
 use bevy::render::storage::{GpuShaderBuffer, ShaderBuffer};
@@ -52,6 +63,7 @@ use bevy::render::texture::{CachedTexture, GpuImage, TextureCache};
 use bevy::render::view::{ViewTarget, ViewUniform, ViewUniformOffset, ViewUniforms};
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::ShaderDefVal;
+use nvf_play::settings::Slider;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -62,23 +74,34 @@ use crate::fly::FlyCam;
 pub(crate) const KEY: &str = "screen-space-reflections";
 pub(crate) const LABEL: &str = "Screen-space reflections (experimental)";
 pub(crate) const NOTE: &str =
-    "On: smooth pack materials also reflect what is on the screen, not only the sky and lamps. Costs frame rate and memory. Takes effect at the next start. Not in the original.";
+    "On: pack materials also reflect what is on the screen, blurred on duller surfaces, not only the sky and lamps. Costs frame rate and memory. Takes effect at the next start. Not in the original.";
 /// The command-line switch the row weighs against the INI at the start.
 pub(crate) const SWITCHES: &str = "--graphics-only";
+
+/// The reach slider's key, label and note (our words).
+pub(crate) const REACH_KEY: &str = "screen-space-reflections-reach";
+pub(crate) const REACH_LABEL: &str = "Reflection reach";
+pub(crate) const REACH_NOTE: &str =
+    "How rough a surface may be and still show screen reflections. Higher reaches duller surfaces, at more cost and with softer reflections.";
+/// The reach's range and step (perceptual roughness), its default, and how far below it the
+/// reflections start to fade [design: to be tuned by eye].
+pub(crate) const REACH_LEAST: f32 = 0.30;
+pub(crate) const REACH_MOST: f32 = 0.90;
+pub(crate) const REACH_STEP: f32 = 0.05;
+pub(crate) const REACH_DEFAULT: f32 = 0.60;
+pub(crate) const FADE_WIDTH: f32 = 0.15;
 
 /// The self-test aid: `1` replaces each hit by the cube's own term and counts the pixels that
 /// changed ([`CHECK_EVERY`]); unset, empty or `0` leaves it off. Read once at the start.
 pub(crate) const SELF_TEST_AID: &str = "NVF_PLAY_DEBUG_SSR_SELF_TEST";
 /// The roughness aid: `full,none` (for example `0.3,0.45`), the roughness under which the pass
-/// is at full strength and the one from which it adds nothing, both in 0..1, full below none.
+/// is at full strength and the one from which it adds nothing, both in 0..1, full below none. It
+/// overrides the reach slider.
 pub(crate) const ROUGHNESS_AID: &str = "NVF_PLAY_DEBUG_SSR_ROUGHNESS";
+/// The test panel aid: `1` lays the generated smooth metal panel in front of the world camera
+/// (module notes); needs the mount pack (`NVF_PLAY_TEST_PBR_MOUNT_PACK=1`).
+pub(crate) const PANEL_AID: &str = "NVF_PLAY_DEBUG_SSR_PANEL";
 
-/// [design: tuned by eye, a start; the developer view's count of S2 gives the share of pixels under
-/// each] Full strength under this perceptual roughness ...
-pub(crate) const ROUGHNESS_FULL: f32 = 0.30;
-/// ... and nothing from this one up; between them it fades (smoothstep). A sharp hit stands for
-/// the cube's blurred sample, which is right only for smooth surfaces: no blur in this version.
-pub(crate) const ROUGHNESS_NONE: f32 = 0.45;
 /// [design] The trust kept where the light-probe array has room probes in the view (mark 2): a
 /// room probe may have taken the view cube's place there, so the cube term this pass takes away
 /// (the view's cube) may not be what was added; half the change is a hedge, not a measure.
@@ -105,6 +128,17 @@ pub(crate) const FACING_END: f32 = 0.6;
 pub(crate) const MARCH_FADE_START: f32 = 0.6;
 /// ... and the depth gap at the hit over the thickness there (from here to 1).
 pub(crate) const GAP_FADE_START: f32 = 0.5;
+/// The blur [design: tuned by eye, not yet against a pack]: the cone's half-angle has the tangent
+/// `CONE_SCALE x roughness` (Bevy's, perceptual squared); its width at the hit in pixels picks
+/// the pyramid's level (log2), lowered while a corner of its footprint is off the hit's surface
+/// (depth further than `LEAK_TOLERANCE` of the hit's, relative); a cone wider than the top level
+/// by `CONE_FADE` levels is not trusted at all.
+pub(crate) const CONE_SCALE: f32 = 1.0;
+pub(crate) const LEAK_TOLERANCE: f32 = 0.05;
+pub(crate) const CONE_FADE: f32 = 2.0;
+/// The pyramid's levels at most (the copy itself the first): the top level's texel covers 128 x
+/// 128 pixels; also the leak guard's most steps (`GUARD_STEPS`).
+pub(crate) const MAX_LEVELS: u32 = 8;
 
 /// The main texture's format of an HDR view (the buffer is on HDR views alone), which the pass
 /// draws into and copies.
@@ -113,6 +147,8 @@ const HDR_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 pub(crate) const COPY_BYTES: u64 = 8;
 /// Seconds between two self-test counts said.
 pub(crate) const CHECK_EVERY: f32 = 3.0;
+/// Seconds of real time before the test panel is laid (the world camera placed).
+const PANEL_AFTER: f32 = 4.0;
 
 // ---------------------------------------------------------------------------------------------
 // The run's state.
@@ -139,19 +175,94 @@ pub(crate) fn start_line(row: bool, cube: bool) -> String {
         (false, _) => "screen-space reflections: off (setting)".to_string(),
         (true, false) => "screen-space reflections: off (the row is on, but no reflection cube this run: Reflections on authored materials off, or no pack set with an _orm)".to_string(),
         (true, true) => format!(
-            "screen-space reflections: on (roughness {:.2} to {:.2}; {STEPS} steps from {FIRST} units growing {GROWTH}x, {REFINE} halvings, thickness {THICKNESS_STEP} steps + {THICKNESS_UNITS} units, about {:.0} units)",
-            ROUGHNESS_FULL,
-            ROUGHNESS_NONE,
-            reach()
+            "screen-space reflections: on ({STEPS} steps from {FIRST} units growing {GROWTH}x, {REFINE} halvings, thickness {THICKNESS_STEP} steps + {THICKNESS_UNITS} units, about {:.0} units; hits blurred by the cone from a pyramid of up to {MAX_LEVELS} levels)",
+            march_reach()
         ),
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// The march and the trust, the CPU mirror of surface_reflections.wesl.
+// The reach.
+
+/// The reach: the perceptual roughness from which the reflections add nothing (module notes).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ReflectionReach(pub f32);
+
+impl Default for ReflectionReach {
+    fn default() -> Self {
+        ReflectionReach(REACH_DEFAULT)
+    }
+}
+
+impl ExtractResource<RenderApp> for ReflectionReach {
+    type Source = ReflectionReach;
+
+    fn extract_resource(source: &Self::Source) -> Self {
+        *source
+    }
+}
+
+impl ReflectionReach {
+    /// The steps from the least to the most.
+    const STEPS: usize = 12;
+
+    /// The slider's part (0 to 1) for the reach.
+    pub(crate) fn part(self) -> f32 {
+        ((self.0 - REACH_LEAST) / (REACH_MOST - REACH_LEAST)).clamp(0.0, 1.0)
+    }
+
+    /// The reach of a part, at its nearest step.
+    pub(crate) fn from_part(part: f32) -> ReflectionReach {
+        let step = (part.clamp(0.0, 1.0) * Self::STEPS as f32).round();
+        ReflectionReach(REACH_LEAST + step * REACH_STEP)
+    }
+
+    /// A part as the page and the log show it: the roughness, two decimals.
+    pub(crate) fn shown(part: f32) -> String {
+        format!("{:.2}", ReflectionReach::from_part(part).0)
+    }
+
+    /// Full strength under the first, nothing from the second.
+    pub(crate) fn cut(self) -> (f32, f32) {
+        ((self.0 - FADE_WIDTH).max(0.0), self.0)
+    }
+}
+
+/// The reach slider (13 steps; [`ReflectionReach`], made when it is not there yet: the INI is
+/// read before every plugin's resource may exist).
+pub(crate) fn reach_slider() -> Slider {
+    Slider::choice(
+        ReflectionReach::STEPS + 1,
+        |w| w.get_resource::<ReflectionReach>().copied().unwrap_or_default().part(),
+        |w, v| {
+            let next = ReflectionReach::from_part(v);
+            match w.get_resource_mut::<ReflectionReach>() {
+                Some(mut r) => {
+                    r.set_if_neq(next);
+                }
+                None => w.insert_resource(next),
+            }
+        },
+        ReflectionReach::shown,
+    )
+}
+
+/// The cut the pass uses: the aid's, else the reach's, else the default reach's.
+pub(crate) fn cut_now(settings: Option<&PassSettings>, reach: Option<&ReflectionReach>) -> (f32, f32) {
+    settings.and_then(|s| s.aid_cut).unwrap_or_else(|| reach.copied().unwrap_or_default().cut())
+}
+
+/// The reach's line.
+pub(crate) fn reach_line(cut: (f32, f32), aid: bool) -> String {
+    let from = if aid { format!(", from the developer aid {ROUGHNESS_AID}; the slider is not used") } else { String::new() };
+    format!("screen-space reflections: reach {:.2} (full strength under {:.2}{from})", cut.1, cut.0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The march, the blur and the trust, the CPU mirror of surface_reflections.wesl.
 
 /// How far the march reaches: the sum of its steps.
-pub(crate) fn reach() -> f32 {
+pub(crate) fn march_reach() -> f32 {
     (0..STEPS).map(|i| FIRST * GROWTH.powi(i as i32)).sum()
 }
 
@@ -176,51 +287,75 @@ pub(crate) fn trust(uv: Vec2, dz: f32, spent: f32, gap: f32) -> f32 {
 }
 
 /// The share of a hit's change a pixel takes by its roughness and mark (as surface_reflections.wesl
-/// computes its `amount`): none without data (mark 0) or from `none` up, full under `full`, [`PROBE_TRUST`] of
-/// it with the room probes (mark 2). The CPU mirror, for the tests.
+/// computes its `amount`): none without data (mark 0) or from the reach (`cut.1`) up, full under
+/// `cut.0`, [`PROBE_TRUST`] of it with the room probes (mark 2). The CPU mirror, for the tests.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn amount(perceptual_roughness: f32, mark: u32, full: f32, none: f32) -> f32 {
-    if mark == 0 || perceptual_roughness >= none {
+pub(crate) fn amount(perceptual_roughness: f32, mark: u32, cut: (f32, f32)) -> f32 {
+    if mark == 0 || perceptual_roughness >= cut.1 {
         return 0.0;
     }
-    (1.0 - smoothstep(full, none, perceptual_roughness)) * if mark == 2 { PROBE_TRUST } else { 1.0 }
+    (1.0 - smoothstep(cut.0, cut.1, perceptual_roughness)) * if mark == 2 { PROBE_TRUST } else { 1.0 }
+}
+
+/// The cone's level at a hit before the pyramid's top and the leak guard (surface_reflections.wesl
+/// `hit_level`'s `wanted`): `t` the distance along the ray, `z` the hit's view-space depth,
+/// `focal_px` the projection's focal length in pixels. The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cone_level(perceptual_roughness: f32, t: f32, z: f32, focal_px: f32) -> f32 {
+    let clamped = perceptual_roughness.clamp(0.089, 1.0);
+    let width = 2.0 * t * CONE_SCALE * clamped * clamped * focal_px / z.max(1.0e-3);
+    width.max(1.0).log2()
+}
+
+/// How much a cone of `level` is trusted with a pyramid whose top level is `top`
+/// (surface_reflections.wesl `cone`). The CPU mirror, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn cone_trust(level: f32, top: f32) -> f32 {
+    1.0 - smoothstep(top, top + CONE_FADE, level)
 }
 
 // ---------------------------------------------------------------------------------------------
 // The developer aids.
 
-/// Whether the self-test aid asks for the self-test; `Err` with the warning for an unknown value
-/// (which leaves it off).
-pub(crate) fn self_test_asked(value: Option<&str>) -> Result<bool, String> {
+/// Whether a switch aid asks (`1`); `Err` with the warning for an unknown value (which leaves it
+/// off).
+pub(crate) fn switch_asked(name: &str, value: Option<&str>) -> Result<bool, String> {
     match value.map(str::trim) {
         None | Some("" | "0") => Ok(false),
         Some("1") => Ok(true),
-        Some(other) => Err(format!("{SELF_TEST_AID}={other:?} is not 1 or 0; the self-test stays off")),
+        Some(other) => Err(format!("{name}={other:?} is not 1 or 0; it stays off")),
     }
 }
 
-/// The roughness cut the aid asks for, else the defaults; `Err` with the warning for a value it
-/// cannot take (which keeps the defaults).
-pub(crate) fn roughness_cut(value: Option<&str>) -> Result<(f32, f32), String> {
-    let Some(text) = value.map(str::trim).filter(|t| !t.is_empty()) else { return Ok((ROUGHNESS_FULL, ROUGHNESS_NONE)) };
+/// The roughness cut the aid asks for, if any; `Err` with the warning for a value it cannot take
+/// (which leaves the reach to the slider).
+pub(crate) fn roughness_cut(value: Option<&str>) -> Result<Option<(f32, f32)>, String> {
+    let Some(text) = value.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
     let parsed: Option<(f32, f32)> = text.split_once(',').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)));
     match parsed {
-        Some((full, none)) if (0.0..=1.0).contains(&full) && (0.0..=1.0).contains(&none) && full < none => Ok((full, none)),
-        _ => Err(format!("{ROUGHNESS_AID}={text:?} is not two roughnesses 0..1, the first below the second; using {ROUGHNESS_FULL},{ROUGHNESS_NONE}")),
+        Some((full, none)) if (0.0..=1.0).contains(&full) && (0.0..=1.0).contains(&none) && full < none => Ok(Some((full, none))),
+        _ => Err(format!("{ROUGHNESS_AID}={text:?} is not two roughnesses 0..1, the first below the second; the reach slider is used")),
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Memory, the lines and the row's facts.
 
-/// The bytes the pass's own textures take at a main texture of `width` x `height`: the colour
-/// copy (and under the self-test the second copy).
+/// The pyramid's levels at a main texture of `width` x `height`: down to one texel, at most
+/// [`MAX_LEVELS`].
+pub(crate) fn pyramid_levels(width: u32, height: u32) -> u32 {
+    (u32::BITS - width.max(height).max(1).leading_zeros()).min(MAX_LEVELS)
+}
+
+/// The bytes of the colour copy with its pyramid at a main texture of `width` x `height`, and
+/// under the self-test its second copy (one level).
 pub(crate) fn copy_bytes(width: u32, height: u32, self_test: bool) -> u64 {
-    COPY_BYTES * u64::from(width) * u64::from(height) * if self_test { 2 } else { 1 }
+    let pyramid: u64 = (0..pyramid_levels(width, height)).map(|k| COPY_BYTES * u64::from((width >> k).max(1)) * u64::from((height >> k).max(1))).sum();
+    pyramid + if self_test { COPY_BYTES * u64::from(width) * u64::from(height) } else { 0 }
 }
 
 /// The bytes the row takes in all at a main texture of `width` x `height` drawn with `samples`
-/// samples: the surface buffer's textures and the colour copy.
+/// samples: the surface buffer's textures and the colour pyramid.
 pub(crate) fn total_bytes(width: u32, height: u32, samples: u32) -> u64 {
     super::bytes_at(width, height, samples) + copy_bytes(width, height, false)
 }
@@ -230,14 +365,13 @@ fn megabytes(bytes: u64) -> String {
 }
 
 /// The line said the first frame the pass draws (and again when the case changes).
-pub(crate) fn active_line(samples: u32, size: UVec2, self_test: bool, cut: (f32, f32)) -> String {
+pub(crate) fn active_line(samples: u32, size: UVec2, self_test: bool) -> String {
     let case = if samples > 1 { format!("MSAA {samples}x, the samples resolved into the copy") } else { "single-sample".to_string() };
     let test = if self_test { format!("; self-test ({SELF_TEST_AID}): hits replaced by the cube's term") } else { String::new() };
     format!(
-        "screen-space reflections: active ({case}; roughness {:.2} to {:.2}; the buffer {} and the colour copy {} at {}x{}{test})",
-        cut.0,
-        cut.1,
+        "screen-space reflections: active ({case}; the buffer {} and the colour pyramid ({} levels) {} at {}x{}{test})",
         megabytes(super::bytes_at(size.x, size.y, samples)),
+        pyramid_levels(size.x, size.y),
         megabytes(copy_bytes(size.x, size.y, self_test)),
         size.x,
         size.y
@@ -266,9 +400,9 @@ pub(crate) fn refused_status(facts: RowFacts, on: bool) -> Option<&'static str> 
 pub(crate) const REFUSED: &str = "Not with this anti-aliasing on this GPU";
 /// The note of a refused row that is on.
 pub(crate) const REFUSED_NOTE: &str = "{why}, so this does nothing. It can be turned off, not on again.";
-/// The note with the memory at the view's size and samples.
+/// The note with the memory at the view's size and samples (the buffer and the colour pyramid).
 pub(crate) const MEMORY_NOTE: &str =
-    "On: smooth pack materials also reflect what is on the screen. Uses about {mb} at {size}{aa}. Takes effect at the next start. Not in the original.";
+    "On: pack materials also reflect what is on the screen. Uses about {mb} at {size}{aa}. Takes effect at the next start. Not in the original.";
 
 /// The row's note now: the refusal while on and refused, else the memory once the view's size is
 /// known; `None` (its own note) before.
@@ -297,13 +431,15 @@ fn note_now(w: &World) -> Option<String> {
     note_of(w.get_resource::<RowFacts>().copied().unwrap_or_default(), row_on(w))
 }
 
-/// The row's rules on the settings page (settings.rs adds the row itself): read at the start, its
-/// grey and its note now, and the facts they read.
-pub(crate) fn add_row_rules(app: &mut App) {
+/// The rows' rules on the settings page (settings.rs adds the switch row itself): the row read at
+/// the start, its grey and its note now and the facts they read; and the reach slider, which
+/// applies at once.
+pub(crate) fn add_row_rules(app: &mut App, group: &'static str) {
     nvf_play::settings::set_applies_at_start(app, KEY);
     nvf_play::settings::set_disabled_status(app, KEY, status);
     nvf_play::settings::set_note_now(app, KEY, note_now);
-    app.init_resource::<RowFacts>().add_systems(Update, follow_facts);
+    app.init_resource::<RowFacts>().init_resource::<ReflectionReach>().add_systems(Update, follow_facts);
+    nvf_play::settings::add_setting(app, nvf_play::settings::Setting::slider(REACH_KEY, group, REACH_LABEL, REACH_NOTE, reach_slider()));
 }
 
 /// The world camera's size and samples and the adapter's answer for them ([`RowFacts`]).
@@ -323,32 +459,39 @@ fn follow_facts(cameras: Query<(&Camera, &Msaa), With<FlyCam>>, adapter: Option<
 /// The pass's settings, fixed at the start.
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PassSettings {
-    pub full: f32,
-    pub none: f32,
+    /// The roughness aid's cut, which overrides the reach.
+    pub aid_cut: Option<(f32, f32)>,
     pub self_test: bool,
+    pub panel: bool,
 }
 
 impl PassSettings {
     /// From the aids (warning for a value they cannot take).
     pub(crate) fn from_aids() -> Self {
-        let (full, none) = roughness_cut(crate::dev_aids::var(ROUGHNESS_AID).as_deref()).unwrap_or_else(|warning| {
+        let warned = |r: Result<bool, String>| {
+            r.unwrap_or_else(|warning| {
+                warn!("{warning}");
+                false
+            })
+        };
+        let aid_cut = roughness_cut(crate::dev_aids::var(ROUGHNESS_AID).as_deref()).unwrap_or_else(|warning| {
             warn!("{warning}");
-            (ROUGHNESS_FULL, ROUGHNESS_NONE)
+            None
         });
-        let self_test = self_test_asked(crate::dev_aids::var(SELF_TEST_AID).as_deref()).unwrap_or_else(|warning| {
-            warn!("{warning}");
-            false
-        });
-        PassSettings { full, none, self_test }
+        PassSettings {
+            aid_cut,
+            self_test: warned(switch_asked(SELF_TEST_AID, crate::dev_aids::var(SELF_TEST_AID).as_deref())),
+            panel: warned(switch_asked(PANEL_AID, crate::dev_aids::var(PANEL_AID).as_deref())),
+        }
     }
 }
 
 /// The uniform's bytes (surface_reflections.wesl `Ssr`): params, rotation, flags; 48 bytes.
-pub(crate) fn uniform_bytes(settings: PassSettings, intensity: f32, rotation: Quat, smallest_mip: u32) -> Vec<u8> {
+pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, rotation: Quat, smallest_mip: u32) -> Vec<u8> {
     let rotation = rotation.inverse();
-    let floats = [settings.full, settings.none, intensity, PROBE_TRUST, rotation.x, rotation.y, rotation.z, rotation.w];
+    let floats = [cut.0, cut.1, intensity, PROBE_TRUST, rotation.x, rotation.y, rotation.z, rotation.w];
     let mut bytes: Vec<u8> = floats.iter().flat_map(|v| v.to_le_bytes()).collect();
-    bytes.extend([u32::from(settings.self_test), smallest_mip, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+    bytes.extend([u32::from(self_test), smallest_mip, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
     bytes
 }
 
@@ -366,14 +509,17 @@ struct ReflectCube {
 /// The view's textures and uniform for this frame ([`prepare`]).
 #[derive(Component)]
 struct ReflectView {
-    /// The main texture before the pass, read for the hits (and the self-test's "before").
+    /// The main texture before the pass with its pyramid, read for the hits (and level 0 is the
+    /// self-test's "before").
     copy: CachedTexture,
     /// The self-test's "after".
     after: Option<CachedTexture>,
     uniform: Buffer,
+    /// The roughness cut in the uniform.
+    cut: (f32, f32),
 }
 
-/// The layouts and pipelines.
+/// The layouts, pipelines and the pyramid's sampler.
 #[derive(Resource)]
 struct ReflectPipelines {
     single: BindGroupLayoutDescriptor,
@@ -381,6 +527,10 @@ struct ReflectPipelines {
     shader: Handle<Shader>,
     /// One a sample count.
     trace: HashMap<u32, CachedRenderPipelineId>,
+    downsample_layout: BindGroupLayoutDescriptor,
+    downsample: CachedRenderPipelineId,
+    /// Linear within and between levels, clamped at the edges: the pyramid's reads.
+    linear: Sampler,
     check_layout: BindGroupLayoutDescriptor,
     check: Option<CachedComputePipelineId>,
 }
@@ -398,8 +548,16 @@ impl ExtractResource<RenderApp> for CheckCounts {
     }
 }
 
-/// The main world's part: the self-test's count and its readback.
+/// The main world's part: the reach (extracted each frame, said when it changes), the test panel,
+/// and the self-test's count and its readback.
 pub(super) fn build_main(app: &mut App, settings: PassSettings) {
+    app.init_resource::<ReflectionReach>()
+        .insert_resource(settings)
+        .add_plugins(ExtractResourcePlugin::<ReflectionReach>::default())
+        .add_systems(Update, say_reach);
+    if settings.panel {
+        app.add_systems(Update, place_panel);
+    }
     if !settings.self_test {
         return;
     }
@@ -431,6 +589,37 @@ pub(super) fn build_render(render_app: &mut bevy::app::SubApp, settings: PassSet
         );
 }
 
+/// The reach's line at the start and when it changes.
+fn say_reach(reach: Res<ReflectionReach>, settings: Res<PassSettings>, mut said: Local<Option<(f32, f32)>>) {
+    let cut = cut_now(Some(&*settings), Some(&*reach));
+    if *said != Some(cut) {
+        info!("{}", reach_line(cut, settings.aid_cut.is_some()));
+        *said = Some(cut);
+    }
+}
+
+/// The test panel ([`PANEL_AID`]): once, [`PANEL_AFTER`] seconds in, 300 x 300 units of the
+/// generated smooth metal laid flat 300 units ahead of the world camera and 90 below its eye.
+fn place_panel(world: &mut World, mut done: Local<bool>) {
+    if *done || world.resource::<Time<Real>>().elapsed_secs() < PANEL_AFTER {
+        return;
+    }
+    let Some(eye) = world.query_filtered::<&GlobalTransform, With<FlyCam>>().iter(world).next().copied() else { return };
+    *done = true;
+    match nvf_assets::mount_pack_panel(world) {
+        Ok((mesh, material)) => {
+            let ahead = (eye.forward().as_vec3() * Vec3::new(1.0, 0.0, 1.0)).normalize_or(Vec3::NEG_Z);
+            let at = eye.translation() + ahead * 300.0 - Vec3::Y * 90.0;
+            let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+            let material = world.resource_mut::<Assets<nvf_assets::NifMaterial>>().add(material);
+            let transform = Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::Z, Vec3::Y)).with_scale(Vec3::new(150.0, 150.0, 1.0));
+            world.spawn((Name::new("Screen-space reflections test panel"), Mesh3d(mesh), MeshMaterial3d(material), transform));
+            info!("screen-space reflections: test panel (developer aid {PANEL_AID}; the generated metal, roughness 0.2) at ({:.0}, {:.0}, {:.0})", at.x, at.y, at.z);
+        }
+        Err(why) => warn!("screen-space reflections: no test panel: {why}"),
+    }
+}
+
 /// Every [`CHECK_EVERY`] seconds of real time, one readback of this frame's count.
 fn ask_counts(mut commands: Commands, counts: Option<Res<CheckCounts>>, time: Res<Time<Real>>, mut next: Local<f32>) {
     let Some(counts) = counts else { return };
@@ -458,8 +647,9 @@ pub(crate) fn check_line(bytes: &[u8]) -> Option<String> {
     Some(format!("screen-space reflections self-test: {changed} of {pixels} pixels changed ({traced} traced)"))
 }
 
-fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<PipelineCache>, assets: Res<AssetServer>) {
+fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<PipelineCache>, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>, device: Res<RenderDevice>) {
     let unfiltered = TextureSampleType::Float { filterable: false };
+    let filtered = TextureSampleType::Float { filterable: true };
     let layout = |label: &'static str, multisampled: bool| {
         BindGroupLayoutDescriptor::new(
             label,
@@ -470,14 +660,41 @@ fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<Pipeline
                     if multisampled { texture_depth_2d_multisampled() } else { texture_depth_2d() },
                     texture_2d(unfiltered),
                     texture_2d(unfiltered),
-                    texture_2d(unfiltered),
-                    texture_cube(TextureSampleType::Float { filterable: true }),
+                    texture_2d(filtered),
+                    texture_cube(filtered),
                     sampler(SamplerBindingType::Filtering),
                     uniform_buffer_sized(false, NonZeroU64::new(48)),
+                    sampler(SamplerBindingType::Filtering),
                 ),
             ),
         )
     };
+    let downsample_layout = BindGroupLayoutDescriptor::new(
+        "nvf_surface_reflections_downsample_layout",
+        &BindGroupLayoutEntries::sequential(ShaderStages::FRAGMENT, (texture_2d(filtered), sampler(SamplerBindingType::Filtering))),
+    );
+    let downsample = cache.queue_render_pipeline(RenderPipelineDescriptor {
+        label: Some("nvf_surface_reflections_downsample".into()),
+        layout: vec![downsample_layout.clone()],
+        vertex: fullscreen.to_vertex_state(),
+        fragment: Some(FragmentState {
+            shader: assets.load("embedded://nvforever/surface_reflections_downsample.wesl"),
+            entry_point: Some("downsample".into()),
+            targets: vec![Some(ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: ColorWrites::ALL })],
+            ..default()
+        }),
+        ..default()
+    });
+    let linear = device.create_sampler(&SamplerDescriptor {
+        label: Some("nvf_surface_reflections_linear"),
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        address_mode_w: AddressMode::ClampToEdge,
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        mipmap_filter: MipmapFilterMode::Linear,
+        ..default()
+    });
     let check_layout = BindGroupLayoutDescriptor::new(
         "nvf_surface_reflections_check_layout",
         &BindGroupLayoutEntries::sequential(
@@ -506,6 +723,9 @@ fn init(mut commands: Commands, settings: Res<PassSettings>, cache: Res<Pipeline
         multi: layout("nvf_surface_reflections_layout_msaa", true),
         shader: assets.load("embedded://nvforever/surface_reflections.wesl"),
         trace: HashMap::default(),
+        downsample_layout,
+        downsample,
+        linear,
         check_layout,
         check,
     });
@@ -562,14 +782,15 @@ fn extract_cube(
     }
 }
 
-/// The copy (the main texture's size and format, a render attachment to resolve into and a copy
-/// destination), the self-test's second one, the uniform, and the pipeline of the view's samples.
+/// The copy with its pyramid (the main texture's size and format, a render attachment to resolve
+/// and downsample into and a copy destination), the self-test's second one, the uniform, and the
+/// pipeline of the view's samples.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
     views: Query<(Entity, &ViewTarget, &ReflectCube), With<NvfSurfaceBuffer>>,
     stale: Query<Entity, (With<ReflectView>, Without<NvfSurfaceBuffer>)>,
-    settings: Res<PassSettings>,
+    (settings, reach): (Res<PassSettings>, Option<Res<ReflectionReach>>),
     mut pipelines: ResMut<ReflectPipelines>,
     fullscreen: Res<FullscreenShader>,
     cache: Res<PipelineCache>,
@@ -580,6 +801,7 @@ fn prepare(
     for entity in &stale {
         commands.entity(entity).remove::<ReflectView>();
     }
+    let cut = cut_now(Some(&*settings), reach.as_deref());
     for (entity, target, cube) in &views {
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
         if !pipelines.trace.contains_key(&samples) {
@@ -591,25 +813,25 @@ fn prepare(
             continue;
         };
         let size = target.main_texture().size();
-        let descriptor = |label: &'static str| TextureDescriptor {
+        let descriptor = |label: &'static str, mip_level_count: u32| TextureDescriptor {
             label: Some(label),
             size,
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: TextureDimension::D2,
             format: HDR_FORMAT,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             view_formats: &[],
         };
-        let copy = textures.get(&device, descriptor("nvf_surface_reflections_copy"));
-        let after = settings.self_test.then(|| textures.get(&device, descriptor("nvf_surface_reflections_after")));
+        let copy = textures.get(&device, descriptor("nvf_surface_reflections_copy", pyramid_levels(size.width, size.height)));
+        let after = settings.self_test.then(|| textures.get(&device, descriptor("nvf_surface_reflections_after", 1)));
         let smallest_mip = specular.texture_descriptor.mip_level_count.saturating_sub(1);
         let uniform = device.create_buffer_with_data(&BufferInitDescriptor {
             label: Some("nvf_surface_reflections_uniform"),
-            contents: &uniform_bytes(*settings, cube.intensity, cube.rotation, smallest_mip),
+            contents: &uniform_bytes(cut, settings.self_test, cube.intensity, cube.rotation, smallest_mip),
             usage: BufferUsages::UNIFORM,
         });
-        commands.entity(entity).insert(ReflectView { copy, after, uniform });
+        commands.entity(entity).insert(ReflectView { copy, after, uniform, cut });
     }
 }
 
@@ -620,10 +842,17 @@ fn reset_counts(counts: Option<Res<CheckCounts>>, buffers: Res<RenderAssets<GpuS
     }
 }
 
-/// The main texture as it stands into `into`: copied on a single-sample view (the main pass's
-/// rectangle), on a multisampled one its samples resolved by a pass that draws nothing (the
-/// samples kept, as bevy_pbr's transmission node resolves them into its texture).
-fn take_picture(ctx: &mut RenderContext, target: &ViewTarget, into: &CachedTexture, rect: UVec2) {
+/// One level of `texture` alone in its view (a render attachment, a resolve target or a source
+/// must be one level).
+fn level_view(texture: &CachedTexture, level: u32) -> TextureView {
+    texture.texture.create_view(&TextureViewDescriptor { base_mip_level: level, mip_level_count: Some(1), ..default() })
+}
+
+/// The main texture as it stands into level 0 of `into` (`level0`, its view): copied on a
+/// single-sample view (the main pass's rectangle), on a multisampled one its samples resolved by a
+/// pass that draws nothing (the samples kept, as bevy_pbr's transmission node resolves them into
+/// its texture).
+fn take_picture(ctx: &mut RenderContext, target: &ViewTarget, into: &CachedTexture, level0: &TextureView, rect: UVec2) {
     match target.sampled_main_texture_view() {
         Some(samples) => {
             drop(ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -631,7 +860,7 @@ fn take_picture(ctx: &mut RenderContext, target: &ViewTarget, into: &CachedTextu
                 color_attachments: &[Some(RenderPassColorAttachment {
                     view: samples,
                     depth_slice: None,
-                    resolve_target: Some(&into.default_view),
+                    resolve_target: Some(level0),
                     ops: Operations { load: LoadOp::Load, store: StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
@@ -648,8 +877,34 @@ fn take_picture(ctx: &mut RenderContext, target: &ViewTarget, into: &CachedTextu
     }
 }
 
-/// The pass (module notes): the copy, the reflections added, and under the self-test the second
-/// copy and the count.
+/// The pyramid over level 0 of `copy`: each level from the one below.
+fn build_pyramid(ctx: &mut RenderContext, device: &RenderDevice, pipelines: &ReflectPipelines, cache: &PipelineCache, downsample: &bevy::render::render_resource::RenderPipeline, copy: &CachedTexture) {
+    let layout = cache.get_bind_group_layout(&pipelines.downsample_layout);
+    for level in 1..copy.texture.mip_level_count() {
+        let source = level_view(copy, level - 1);
+        let destination = level_view(copy, level);
+        let group = device.create_bind_group("nvf_surface_reflections_downsample_group", &layout, &BindGroupEntries::sequential((&source, &pipelines.linear)));
+        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some("nvf_surface_reflections_downsample"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations { load: LoadOp::Clear(Default::default()), store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(downsample);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// The pass (module notes): the copy and its pyramid, the reflections added, and under the
+/// self-test the second copy and the count.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn surface_reflections(
     view: ViewQuery<(
@@ -693,18 +948,25 @@ fn surface_reflections(
         return;
     };
     let Some(specular) = images.get(cube.specular) else { return };
-    let Some(pipeline) = pipelines.trace.get(&samples).and_then(|id| cache.get_render_pipeline(*id)) else { return };
+    // Both pipelines or neither: the trace reads every level of the pyramid.
+    let (Some(pipeline), Some(downsample)) =
+        (pipelines.trace.get(&samples).and_then(|id| cache.get_render_pipeline(*id)), cache.get_render_pipeline(pipelines.downsample))
+    else {
+        return;
+    };
     let size = UVec2::new(main_size.width, main_size.height);
     let rect = over.map_or(size, |o| o.0.min(size)).max(UVec2::ONE);
     if *said != Some((samples, size)) {
-        info!("{}", active_line(samples, size, settings.self_test, (settings.full, settings.none)));
+        info!("{}", active_line(samples, size, settings.self_test));
         *said = Some((samples, size));
     }
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = diagnostics.time_span(ctx.command_encoder(), "nvf_surface_reflections");
-    take_picture(&mut ctx, target, &reflect.copy, rect);
+    let level0 = level_view(&reflect.copy, 0);
+    take_picture(&mut ctx, target, &reflect.copy, &level0, rect);
+    build_pyramid(&mut ctx, &device, &pipelines, &cache, downsample, &reflect.copy);
     let layout = cache.get_bind_group_layout(if samples > 1 { &pipelines.multi } else { &pipelines.single });
     let group = device.create_bind_group(
         "nvf_surface_reflections_group",
@@ -718,6 +980,7 @@ fn surface_reflections(
             &specular.texture_view,
             &specular.sampler,
             reflect.uniform.as_entire_binding(),
+            &pipelines.linear,
         )),
     );
     {
@@ -733,20 +996,21 @@ fn surface_reflections(
         pass.set_bind_group(0, &group, &[offset.offset]);
         pass.draw(0..3, 0..1);
     }
-    // The self-test: the picture after, against the copy before.
+    // The self-test: the picture after, against level 0 of the copy before.
     if let (Some(after), Some(check), Some(gpu)) = (
         reflect.after.as_ref(),
         pipelines.check.and_then(|id| cache.get_compute_pipeline(id)),
         counts.and_then(|c| buffers.get(c.0.id())),
     ) {
-        take_picture(&mut ctx, target, after, rect);
-        let bytes: Vec<u8> = [rect.x as f32, rect.y as f32, settings.none, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let after_view = level_view(after, 0);
+        take_picture(&mut ctx, target, after, &after_view, rect);
+        let bytes: Vec<u8> = [rect.x as f32, rect.y as f32, reflect.cut.1, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
         let uniform = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_reflections_check_rect"), contents: &bytes, usage: BufferUsages::UNIFORM });
         let layout = cache.get_bind_group_layout(&pipelines.check_layout);
         let group = device.create_bind_group(
             "nvf_surface_reflections_check_group",
             &layout,
-            &BindGroupEntries::sequential((&reflect.copy.default_view, &after.default_view, surface_0, uniform.as_entire_binding(), gpu.buffer.as_entire_binding())),
+            &BindGroupEntries::sequential((&level0, &after_view, surface_0, uniform.as_entire_binding(), gpu.buffer.as_entire_binding())),
         );
         let mut pass = ctx.command_encoder().begin_compute_pass(&ComputePassDescriptor { label: Some("nvf_surface_reflections_check"), timestamp_writes: None });
         pass.set_pipeline(check);
@@ -761,29 +1025,73 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_row_reads_as_its_kind() {
+    fn the_rows_read_as_their_kinds() {
         assert!(LABEL.ends_with("(experimental)"));
         assert!(nvf_play::settings::note_over_budget(NOTE).is_none(), "{NOTE}");
         assert!(nvf_play::settings::note_says_next_start(NOTE));
         assert!(NOTE.ends_with("Not in the original."));
+        assert!(nvf_play::settings::note_over_budget(REACH_NOTE).is_none(), "{REACH_NOTE}");
+        assert!(!nvf_play::settings::note_says_next_start(REACH_NOTE), "the reach applies at once");
+    }
+
+    /// The reach: 0.30 to 0.90 in 13 steps of 0.05, 0.60 by default (the part 0.5), shown as the
+    /// roughness; the fade starts 0.15 below it.
+    #[test]
+    fn the_reach_slider() {
+        assert_eq!(ReflectionReach::default(), ReflectionReach(0.60));
+        assert!((ReflectionReach::default().part() - 0.5).abs() < 1e-6, "the default is the slider's middle");
+        assert_eq!(ReflectionReach::shown(0.0), "0.30");
+        assert_eq!(ReflectionReach::shown(1.0), "0.90");
+        assert_eq!(ReflectionReach::shown(0.5), "0.60");
+        assert_eq!(ReflectionReach::shown(0.26), "0.45", "the nearest step");
+        for i in 0..=12 {
+            let part = i as f32 / 12.0;
+            let reach = ReflectionReach::from_part(part);
+            assert!((reach.part() - part).abs() < 1e-5, "{i}: {reach:?}");
+            assert!((reach.0 - (0.30 + 0.05 * i as f32)).abs() < 1e-5, "{i}: {reach:?}");
+        }
+        let slider = reach_slider();
+        assert!((slider.step - 1.0 / 12.0).abs() < 1e-6);
+        let (full, none) = ReflectionReach(0.60).cut();
+        assert!((full - 0.45).abs() < 1e-6 && (none - 0.60).abs() < 1e-6);
+        assert_eq!(ReflectionReach(0.30).cut().1, 0.30);
+    }
+
+    /// The aid's cut wins over the reach; without the pass's settings (no aid) the reach's, else
+    /// the default's.
+    #[test]
+    fn the_cut_now() {
+        let aid = PassSettings { aid_cut: Some((0.2, 0.4)), self_test: false, panel: false };
+        let plain = PassSettings { aid_cut: None, self_test: false, panel: false };
+        assert_eq!(cut_now(Some(&aid), Some(&ReflectionReach(0.9))), (0.2, 0.4));
+        assert_eq!(cut_now(Some(&plain), Some(&ReflectionReach(0.9))), ReflectionReach(0.9).cut());
+        assert_eq!(cut_now(None, None), ReflectionReach::default().cut());
+        assert_eq!(reach_line((0.45, 0.6), false), "screen-space reflections: reach 0.60 (full strength under 0.45)");
+        assert_eq!(
+            reach_line((0.3, 0.45), true),
+            "screen-space reflections: reach 0.45 (full strength under 0.30, from the developer aid NVF_PLAY_DEBUG_SSR_ROUGHNESS; the slider is not used)"
+        );
     }
 
     #[test]
     fn the_run_needs_the_row_and_a_cube() {
         assert_eq!(start_line(false, true), "screen-space reflections: off (setting)");
         assert!(start_line(true, false).starts_with("screen-space reflections: off (the row is on, but no reflection cube"));
-        assert_eq!(start_line(true, true), "screen-space reflections: on (roughness 0.30 to 0.45; 28 steps from 8 units growing 1.2x, 4 halvings, thickness 1.5 steps + 16 units, about 6554 units)");
+        assert_eq!(
+            start_line(true, true),
+            "screen-space reflections: on (28 steps from 8 units growing 1.2x, 4 halvings, thickness 1.5 steps + 16 units, about 6554 units; hits blurred by the cone from a pyramid of up to 8 levels)"
+        );
     }
 
     #[test]
     fn the_aids() {
-        assert_eq!(self_test_asked(None), Ok(false));
-        assert_eq!(self_test_asked(Some("0")), Ok(false));
-        assert_eq!(self_test_asked(Some(" 1 ")), Ok(true));
-        assert!(self_test_asked(Some("yes")).is_err());
-        assert_eq!(roughness_cut(None), Ok((ROUGHNESS_FULL, ROUGHNESS_NONE)));
-        assert_eq!(roughness_cut(Some("")), Ok((ROUGHNESS_FULL, ROUGHNESS_NONE)));
-        assert_eq!(roughness_cut(Some("0.2, 0.5")), Ok((0.2, 0.5)));
+        assert_eq!(switch_asked(SELF_TEST_AID, None), Ok(false));
+        assert_eq!(switch_asked(SELF_TEST_AID, Some("0")), Ok(false));
+        assert_eq!(switch_asked(PANEL_AID, Some(" 1 ")), Ok(true));
+        assert!(switch_asked(PANEL_AID, Some("yes")).is_err());
+        assert_eq!(roughness_cut(None), Ok(None));
+        assert_eq!(roughness_cut(Some("")), Ok(None));
+        assert_eq!(roughness_cut(Some("0.2, 0.5")), Ok(Some((0.2, 0.5))));
         assert!(roughness_cut(Some("0.5,0.2")).is_err(), "full below none");
         assert!(roughness_cut(Some("0.2,1.5")).is_err());
         assert!(roughness_cut(Some("0.3")).is_err());
@@ -792,22 +1100,23 @@ mod tests {
     /// The march reaches about 6,550 units (water's about 9,000), its first step a hand's width.
     #[test]
     fn the_march_reaches() {
-        let reach = reach();
+        let reach = march_reach();
         assert!((6500.0..6600.0).contains(&reach), "{reach}");
     }
 
     #[test]
     fn the_amount_by_roughness_and_mark() {
-        let (full, none) = (ROUGHNESS_FULL, ROUGHNESS_NONE);
-        assert_eq!(amount(0.1, 0, full, none), 0.0, "no data: nothing");
-        assert_eq!(amount(0.1, 1, full, none), 1.0);
-        assert_eq!(amount(full, 1, full, none), 1.0);
-        assert_eq!(amount(none, 1, full, none), 0.0);
-        assert_eq!(amount(0.9, 1, full, none), 0.0);
-        let mid = amount(0.375, 1, full, none);
-        assert!((mid - 0.5).abs() < 1e-6, "{mid}");
-        assert_eq!(amount(0.1, 2, full, none), PROBE_TRUST, "room probes: held back");
-        assert_eq!(amount(0.1, 3, full, none), 1.0);
+        let cut = ReflectionReach(0.60).cut();
+        assert_eq!(amount(0.1, 0, cut), 0.0, "no data: nothing");
+        assert_eq!(amount(0.1, 1, cut), 1.0);
+        assert_eq!(amount(0.45, 1, cut), 1.0);
+        assert_eq!(amount(0.60, 1, cut), 0.0);
+        assert_eq!(amount(0.9, 1, cut), 0.0);
+        let mid = amount(0.525, 1, cut);
+        assert!((mid - 0.5).abs() < 1e-5, "{mid}");
+        assert_eq!(amount(0.1, 2, cut), PROBE_TRUST, "room probes: held back");
+        assert_eq!(amount(0.1, 3, cut), 1.0);
+        assert_eq!(amount(0.85, 1, ReflectionReach(0.90).cut()), 1.0 - smoothstep(0.75, 0.90, 0.85), "the highest reach takes duller surfaces");
     }
 
     #[test]
@@ -825,9 +1134,27 @@ mod tests {
         assert_eq!(trust(centre, -1.0, 0.1, 1.0), 0.0, "behind the depth by the whole thickness: a gap, not a hit");
     }
 
+    /// The cone: a mirror reads the sharp copy, a rough surface far from its hit a blurred level,
+    /// and a cone wider than the pyramid's top is no longer trusted.
+    #[test]
+    fn the_cone_picks_the_level() {
+        // 1280 x 720 with a vertical field of view of 46 degrees: about 848 px of focal length.
+        let focal = 360.0 / (23.0f32).to_radians().tan();
+        assert_eq!(cone_level(0.0, 300.0, 600.0, focal), (2.0 * 300.0 * 0.089 * 0.089 * focal / 600.0).max(1.0).log2(), "Bevy's floor on the roughness");
+        assert!(cone_level(0.089, 300.0, 600.0, focal) < 3.0, "a smooth surface reads near the sharp copy");
+        let rough = cone_level(0.6, 300.0, 600.0, focal);
+        assert!((6.0..9.0).contains(&rough), "{rough}");
+        assert!(cone_level(0.6, 100.0, 600.0, focal) < rough, "a nearer hit is sharper");
+        assert!(cone_level(0.6, 300.0, 1200.0, focal) < rough, "a hit further from the eye covers fewer pixels");
+        let top = (MAX_LEVELS - 1) as f32;
+        assert_eq!(cone_trust(top, top), 1.0);
+        assert_eq!(cone_trust(top + CONE_FADE, top), 0.0);
+        assert!(cone_trust(top + 1.0, top) > 0.0 && cone_trust(top + 1.0, top) < 1.0);
+    }
+
     /// The shader holds the same numbers as this mirror.
     #[test]
-    fn the_shader_has_the_numbers() {
+    fn the_shaders_have_the_numbers() {
         let shader = include_str!("../surface_reflections.wesl");
         for line in [
             format!("const STEPS: i32 = {STEPS};"),
@@ -841,13 +1168,19 @@ mod tests {
             format!("const FACING_END: f32 = {FACING_END:?};"),
             format!("const MARCH_FADE_START: f32 = {MARCH_FADE_START:?};"),
             format!("const GAP_FADE_START: f32 = {GAP_FADE_START:?};"),
+            format!("const CONE_SCALE: f32 = {CONE_SCALE:?};"),
+            format!("const LEAK_TOLERANCE: f32 = {LEAK_TOLERANCE:?};"),
+            format!("const CONE_FADE: f32 = {CONE_FADE:?};"),
+            format!("const GUARD_STEPS: i32 = {MAX_LEVELS};"),
         ] {
             assert!(shader.contains(&line), "{line}");
         }
+        assert!(shader.contains("let width = 2.0 * hit.t * CONE_SCALE * roughness * focal_px / max(hit.z, 1.0e-3);"), "the cone as `cone_level` has it");
         let check = include_str!("../surface_reflections_check.wesl");
         for (n, name) in ["changed", "traced", "pixels"].iter().enumerate() {
             assert!(check.contains(&format!("// {n}: {name}")), "{name}");
         }
+        assert!(include_str!("../surface_reflections_downsample.wesl").contains("fn downsample("));
     }
 
     /// The cube's direction and level are Bevy's: the vendored functions the shader repeats are
@@ -868,16 +1201,15 @@ mod tests {
         assert!(functions.contains("let R = reflect(-in.V, in.N);"));
     }
 
-    /// 48 bytes: the rotation is the inverse of the light's, as Bevy passes `view_rotation`.
+    /// 48 bytes: the cut, the rotation the inverse of the light's (as Bevy passes `view_rotation`).
     #[test]
     fn the_uniform() {
-        let settings = PassSettings { full: 0.3, none: 0.45, self_test: true };
         let rotation = Quat::from_rotation_y(0.5);
-        let bytes = uniform_bytes(settings, 2.0, rotation, 5);
+        let bytes = uniform_bytes((0.45, 0.6), true, 2.0, rotation, 5);
         assert_eq!(bytes.len(), 48);
         let f = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
         let u = |i: usize| u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
-        assert_eq!((f(0), f(1), f(2), f(3)), (0.3, 0.45, 2.0, PROBE_TRUST));
+        assert_eq!((f(0), f(1), f(2), f(3)), (0.45, 0.6, 2.0, PROBE_TRUST));
         let inverse = rotation.inverse();
         assert_eq!((f(4), f(5), f(6), f(7)), (inverse.x, inverse.y, inverse.z, inverse.w));
         assert_eq!((u(8), u(9)), (1, 5));
@@ -892,19 +1224,22 @@ mod tests {
         assert_eq!(ADD.alpha.dst_factor, BlendFactor::One);
     }
 
+    /// The pyramid: down to one texel, at most 8 levels; about a third more than the copy.
     #[test]
     fn the_memory() {
-        // The colour copy: 8 bytes a pixel, two under the self-test.
-        assert_eq!(copy_bytes(1920, 1080, false), 8 * 1920 * 1080);
-        assert_eq!(copy_bytes(1920, 1080, true), 16 * 1920 * 1080);
-        // The buffer (surface_buffer.rs `bytes_at`) and the copy.
-        assert_eq!(total_bytes(1920, 1080, 1), 16 * 1920 * 1080); // 33.2 MB
-        assert_eq!(total_bytes(1920, 1080, 4), (8 * 5 + 8) * 1920 * 1080); // 99.5 MB
-        assert_eq!(total_bytes(1280, 720, 4), 48 * 1280 * 720); // 44.2 MB
-        let line = active_line(4, UVec2::new(1920, 1080), false, (0.3, 0.45));
-        assert_eq!(line, "screen-space reflections: active (MSAA 4x, the samples resolved into the copy; roughness 0.30 to 0.45; the buffer 82.9 MB and the colour copy 16.6 MB at 1920x1080)");
-        let line = active_line(1, UVec2::new(1280, 720), true, (0.3, 0.45));
-        assert!(line.starts_with("screen-space reflections: active (single-sample; roughness 0.30 to 0.45; the buffer 7.4 MB and the colour copy 14.7 MB at 1280x720; self-test"), "{line}");
+        assert_eq!(pyramid_levels(1920, 1080), 8);
+        assert_eq!(pyramid_levels(1280, 720), 8);
+        assert_eq!(pyramid_levels(64, 32), 7);
+        assert_eq!(pyramid_levels(1, 1), 1);
+        assert_eq!(copy_bytes(1920, 1080, false), 22_116_960); // 22.1 MB: 16.6 MB and its levels
+        assert_eq!(copy_bytes(1280, 720, false), 9_830_000);
+        assert_eq!(copy_bytes(1280, 720, true), 9_830_000 + 8 * 1280 * 720);
+        assert_eq!(total_bytes(1920, 1080, 1), 8 * 1920 * 1080 + 22_116_960); // 38.7 MB
+        assert_eq!(total_bytes(1920, 1080, 4), 8 * 5 * 1920 * 1080 + 22_116_960); // 105.1 MB
+        let line = active_line(4, UVec2::new(1920, 1080), false);
+        assert_eq!(line, "screen-space reflections: active (MSAA 4x, the samples resolved into the copy; the buffer 82.9 MB and the colour pyramid (8 levels) 22.1 MB at 1920x1080)");
+        let line = active_line(1, UVec2::new(1280, 720), true);
+        assert!(line.starts_with("screen-space reflections: active (single-sample; the buffer 7.4 MB and the colour pyramid (8 levels) 17.2 MB at 1280x720; self-test"), "{line}");
     }
 
     #[test]
@@ -916,11 +1251,11 @@ mod tests {
         let fine = RowFacts { size: Some(UVec2::new(1920, 1080)), samples: 4, supported: Some(true) };
         assert_eq!(refused_status(fine, false), None);
         let note = note_of(fine, false).unwrap();
-        assert_eq!(note, "On: smooth pack materials also reflect what is on the screen. Uses about 99.5 MB at 1920x1080 with 4x multisampling. Takes effect at the next start. Not in the original.");
+        assert_eq!(note, "On: pack materials also reflect what is on the screen. Uses about 105.1 MB at 1920x1080 with 4x multisampling. Takes effect at the next start. Not in the original.");
         assert!(nvf_play::settings::note_over_budget(&note).is_none());
         assert!(nvf_play::settings::note_says_next_start(&note));
         let single = note_of(RowFacts { size: Some(UVec2::new(3840, 2160)), samples: 1, supported: Some(true) }, true).unwrap();
-        assert!(single.contains("Uses about 132.7 MB at 3840x2160. Takes effect"), "{single}");
+        assert!(single.contains("Uses about 154.8 MB at 3840x2160. Takes effect"), "{single}");
         assert_eq!(note_of(RowFacts::default(), false), None, "before the view's size: its own note");
         assert_eq!(refused_status(RowFacts::default(), false), None, "before the adapter's answer: live");
     }

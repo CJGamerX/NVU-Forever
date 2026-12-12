@@ -250,8 +250,8 @@ fn the_buffer_passes_compose() {
 }
 
 /// The buffer's reader (slice S3): the screen-space reflection pass on a single-sample view and
-/// on a multisampled one (the depth prepass read as a multisampled texture), and its self-test's
-/// count; each composes and validates, and the multisampled variant binds the multisampled depth.
+/// on a multisampled one (the depth prepass read as a multisampled texture), its self-test's
+/// count and its colour pyramid's downsample; each composes and validates, and the multisampled variant binds the multisampled depth.
 #[test]
 fn the_reflection_pass_composes() {
     let mut compiler = Compiler::with_ambient_occlusion_hook();
@@ -266,6 +266,8 @@ fn the_reflection_pass_composes() {
     }
     let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
     assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
+    let downsample = compiler.compile("nvforever/surface_reflections_downsample.wesl", &[]);
+    assert!(downsample.module.entry_points.iter().any(|e| e.name == "downsample" && e.stage == naga::ShaderStage::Fragment));
 }
 
 /// The production local is a plain `var out: FragmentOutput;`: no value of its own, so each

@@ -6,13 +6,15 @@
 // view into every sample of the pixel, so its resolve gains the same amount).
 //
 // For each pixel the NIF main pass marked (nvf_assets surface_buffer.wesl: a mark above 0, an
-// authored material that read the view's reflection cube) with a perceptual roughness under
-// `ssr.params.y`: its position from the depth prepass, the view vector reflected about the
-// buffer's world normal, a march of the depth prepass along it (`march`), and where it hits, the
-// opaque picture there (`opaque`: a copy of the main texture taken just before this pass, the
-// samples resolved into it on a multisampled view). What the forward shading added for the cube
-// along the same direction (`cube_term`: Bevy's own inputs, environment_map.wesl) is replaced by
-// the hit by the same weight:
+// authored material that read the view's reflection cube) with a perceptual roughness under the
+// reach (`ssr.params.y`): its position from the depth prepass, the view vector reflected about
+// the buffer's world normal, a march of the depth prepass along it (`march`), and where it hits,
+// the opaque picture there, blurred by the reflection's cone (`opaque`: a copy of the main
+// texture taken just before this pass, the samples resolved into it on a multisampled view, with
+// a mip pyramid of 2x2 averages; `hit_level` picks the level). What the forward shading added for
+// the cube along the same direction (`cube_term`: Bevy's own inputs, environment_map.wesl, at the
+// roughness's own level, so a rough pixel compares a blurred screen with a blurred cube) is
+// replaced by the hit by the same weight:
 //
 //     picture += trust x W x (hit - cube_term)
 //
@@ -32,7 +34,7 @@ import nvf_assets::first_person_depth::FIRST_PERSON_DEPTH_SHARE;
 
 struct Ssr {
     // x: the roughness under which the pass is at full strength, y: the roughness from which it
-    // adds nothing (surface_buffer/reflect.rs `ROUGHNESS_FULL`, `ROUGHNESS_NONE`), z: Bevy's
+    // adds nothing (the reach; surface_buffer/reflect.rs `ReflectionReach::cut`), z: Bevy's
     // intensity for the view's cube (EnvironmentMapLight::intensity, light_probes.intensity_for_view),
     // w: the trust kept where room probes may have been read (mark 2, `PROBE_TRUST`).
     params: vec4<f32>,
@@ -53,6 +55,8 @@ struct Ssr {
 @group(0) @binding(5) var cube: texture_cube<f32>;
 @group(0) @binding(6) var cube_sampler: sampler;
 @group(0) @binding(7) var<uniform> ssr: Ssr;
+// Linear within and between the pyramid's levels, clamped at the edges.
+@group(0) @binding(8) var opaque_sampler: sampler;
 
 // The march (surface_buffer/reflect.rs holds the same numbers and tests them): STEPS steps along
 // the reflected ray in view space, the first FIRST units long, each GROWTH times the one before
@@ -73,6 +77,25 @@ const FACING_START: f32 = 0.2;
 const FACING_END: f32 = 0.6;
 const MARCH_FADE_START: f32 = 0.6;
 const GAP_FADE_START: f32 = 0.5;
+// The blur (`hit_level`): the reflection's cone has a half-angle whose tangent is CONE_SCALE
+// times Bevy's roughness (perceptual squared); its width at the hit, in pixels, picks the
+// pyramid's level (log2). The level is lowered while any of the four corners of its footprint
+// lies off the hit's surface (its depth more than LEAK_TOLERANCE of the hit's away, or sky or the
+// first-person shapes), at most GUARD_STEPS times; a cone wider than the pyramid's top level by
+// CONE_FADE levels is not trusted at all.
+const CONE_SCALE: f32 = 1.0;
+const LEAK_TOLERANCE: f32 = 0.05;
+const CONE_FADE: f32 = 2.0;
+const GUARD_STEPS: i32 = 8;
+
+// A hit of the march: where it is (UV in the main pass's rectangle), how far along the ray, its
+// view-space depth, and the trust of the march's terms (0: none).
+struct Hit {
+    uv: vec2<f32>,
+    t: f32,
+    z: f32,
+    trust: f32,
+}
 
 // The depth prepass at a pixel (sample 0 on a multisampled view, as every reader takes it).
 fn depth_at(p: vec2<i32>) -> f32 {
@@ -122,9 +145,9 @@ fn trust(uv: vec2<f32>, dz: f32, spent: f32, gap: f32) -> f32 {
         * (1.0 - smoothstep(GAP_FADE_START, 1.0, gap));
 }
 
-// The march: from view-space point `o` along unit direction `d`. Returns the opaque picture at the
-// hit (as the copy holds it: fogged at the hit's own distance) and in w the trust (0: no hit).
-fn march(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
+// The march: from view-space point `o` along unit direction `d`.
+fn march(o: vec3<f32>, d: vec3<f32>) -> Hit {
+    var none: Hit;
     // Reverse infinite z: distance along the view axis = near / depth.
     let near = view.clip_from_view[3][2];
     var t0 = 0.0;
@@ -134,11 +157,11 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
     for (var i = 0; i < STEPS; i++) {
         let p = o + d * t;
         if p.z >= -near {
-            return vec4(0.0);
+            return none;
         }
         let uv = project(p);
         if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
-            return vec4(0.0);
+            return none;
         }
         let scene = depth_at(pixel_of(uv));
         let ray_z = -p.z;
@@ -166,14 +189,45 @@ fn march(o: vec3<f32>, d: vec3<f32>) -> vec4<f32> {
             let ph_pixel = pixel_of(uh);
             let sh = depth_at(ph_pixel);
             let gap = select(1.0, max(-ph.z - near / sh, 0.0) / thickness, is_world_depth(sh));
-            let colour = textureLoad(opaque, ph_pixel, 0).rgb;
-            return vec4(colour, trust(uh, d.z, f32(i + 1) / f32(STEPS), gap));
+            return Hit(uh, hi, -ph.z, trust(uh, d.z, f32(i + 1) / f32(STEPS), gap));
         }
         t0 = t;
         stride *= GROWTH;
         t += stride;
     }
-    return vec4(0.0);
+    return none;
+}
+
+// Whether the depth at `p` (clamped to the rectangle) is the hit's surface: a world surface
+// within LEAK_TOLERANCE of view-space depth `z`.
+fn on_surface(p: vec2<f32>, z: f32) -> bool {
+    let start = view.main_pass_viewport.xy;
+    let q = clamp(p, start, start + view.main_pass_viewport.zw - 1.0);
+    let d = depth_at(vec2<i32>(q));
+    let near = view.clip_from_view[3][2];
+    return is_world_depth(d) && abs(near / d - z) <= LEAK_TOLERANCE * z;
+}
+
+// The pyramid's level for a hit (x) and the cone's own level before the pyramid's top and the
+// leak guard (y): the cone's width at the hit in pixels, for Bevy's `roughness`.
+fn hit_level(hit: Hit, roughness: f32) -> vec2<f32> {
+    let focal_px = view.clip_from_view[1][1] * view.main_pass_viewport.w * 0.5;
+    let width = 2.0 * hit.t * CONE_SCALE * roughness * focal_px / max(hit.z, 1.0e-3);
+    let wanted = log2(max(width, 1.0));
+    let top = f32(textureNumLevels(opaque) - 1u);
+    var level = min(wanted, top);
+    let centre = view.main_pass_viewport.xy + hit.uv * view.main_pass_viewport.zw;
+    for (var k = 0; k < GUARD_STEPS; k++) {
+        if level < 1.0 {
+            break;
+        }
+        let r = 0.5 * exp2(level);
+        if on_surface(centre + vec2(-r, -r), hit.z) && on_surface(centre + vec2(r, -r), hit.z) && on_surface(centre + vec2(-r, r), hit.z) && on_surface(centre + vec2(r, r), hit.z) {
+            break;
+        }
+        level -= 1.0;
+    }
+    return vec2(max(level, 0.0), wanted);
 }
 
 @fragment
@@ -221,15 +275,24 @@ fn trace_reflections(@builtin(position) position: vec4<f32>) -> @location(0) vec
     // A room probe may have taken the place of the view's cube here (mark 2): the term above is
     // then not exactly what was added, so the change is held back.
     amount *= select(1.0, ssr.params.w, mark == MARK_PROBES);
-    var hit = vec4(0.0);
+    var hit: Hit;
     if d_view.z < FACING_END {
         hit = march(o, d_view);
     }
-    var colour = hit.rgb;
-    if self_test {
-        colour = cube_term;
-    } else if hit.a <= 0.0 {
+    if hit.trust <= 0.0 && !self_test {
         discard;
     }
-    return vec4(amount * hit.a * W * (colour - cube_term), 0.0);
+    // The hit's colour at the cone's level, and less trust where the cone is wider than the
+    // pyramid's top level.
+    let levels = hit_level(hit, perceptual_roughness_to_roughness(perceptual_roughness));
+    let top = f32(textureNumLevels(opaque) - 1u);
+    let cone = 1.0 - smoothstep(top, top + CONE_FADE, levels.y);
+    let texel = (view.main_pass_viewport.xy + hit.uv * view.main_pass_viewport.zw) / vec2<f32>(textureDimensions(opaque));
+    var colour = textureSampleLevel(opaque, opaque_sampler, texel, levels.x).rgb;
+    // The self-test: the hit is the cube's term itself (the very value taken away below), so the
+    // change is exactly zero whatever the march, the level or the blur found.
+    if self_test {
+        colour = cube_term;
+    }
+    return vec4(amount * hit.trust * cone * W * (colour - cube_term), 0.0);
 }

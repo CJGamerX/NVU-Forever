@@ -2156,26 +2156,43 @@ graphics preset leaves the switch off. Enhanced turns it on.
 
 ### `screen-space-reflections`: Screen-space reflections (experimental)
 
-- On the page: On: smooth pack materials also reflect what is on the screen, not only the sky
-  and lamps. Costs frame rate and memory. Takes effect at the next start. Not in the original.
+- On the page: On: pack materials also reflect what is on the screen, blurred on duller
+  surfaces, not only the sky and lamps. Costs frame rate and memory. Takes effect at the next
+  start. Not in the original.
 - In full: [design, #6151] Once the view's size is known the game's note gives the memory the
-  row takes there ("Uses about 99.5 MB at 1920x1080 with 4x multisampling"). Where an authored
-  material reflects the small cube of Reflections
-  on authored materials and is smooth (perceptual roughness under 0.45, at full strength
-  under 0.30), the reflected ray is followed across the depth of what is on the screen, and
-  where it meets something the picture there takes the cube's place. Where it meets nothing,
-  leaves the screen or faces the camera, the cube's reflection stays as it was. Only what is on
-  the screen can be reflected: the sky, water, blended shapes and the first-person weapon are
-  never reflected. Single-sample and multisampled views alike; the world view is kept HDR
-  while it runs. Memory: the thin surface buffer (8 bytes a sample, plus a resolved copy with
-  multisampling) and a copy of the picture (8 bytes a pixel): about 33.2 MB at 1920x1080
-  without multisampling, 99.5 MB with 4x. Greyed while Authored materials or Reflections on
-  authored materials is off, and, while off, where the GPU cannot draw the buffer with the
-  view's multisampling (8x is not guaranteed for every format). Off by default and in every
-  preset. Read at the start.
+  row takes there ("Uses about 105.1 MB at 1920x1080 with 4x multisampling"). Where an authored
+  material reflects the small cube of Reflections on authored materials and its roughness is
+  under the Reflection reach (below), the reflected ray is followed across the depth of what is
+  on the screen, and where it meets something the picture there takes the cube's place, blurred
+  as much as the surface's roughness and the distance to what it reflects spread the
+  reflection. Where it meets nothing, leaves the screen or faces the camera, the cube's
+  reflection stays as it was. Only what is on the screen can be reflected: the sky, water,
+  blended shapes and the first-person weapon are never reflected. Single-sample and
+  multisampled views alike; the world view is kept HDR while it runs. Memory: the thin surface
+  buffer (8 bytes a sample, plus a resolved copy with multisampling) and a copy of the picture
+  with its blur levels (8 bytes a pixel, about a third more for the levels): about 38.7 MB at
+  1920x1080 without multisampling, 105.1 MB with 4x. Greyed while Authored materials or
+  Reflections on authored materials is off, and, while off, where the GPU cannot draw the
+  buffer with the view's multisampling (8x is not guaranteed for every format). Off by default
+  and in every preset. Read at the start.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.28
 - Registered in `engine/nvforever/src/settings.rs` (its rules: `engine/nvforever/src/surface_buffer/reflect.rs`)
+
+### `screen-space-reflections-reach`: Reflection reach
+
+- On the page: How rough a surface may be and still show screen reflections. Higher reaches
+  duller surfaces, at more cost and with softer reflections.
+- In full: [design, #6151] The roughness (0 smooth, 1 fully rough) from which the screen-space
+  reflections add nothing; they fade in from 0.15 below it. 0.30 to 0.90 in steps of 0.05, shown
+  as the roughness; 0.60 by default [design: to be tuned by eye]. A higher reach traces more of
+  the picture, so it costs more, and the duller surfaces it adds show blurred reflections.
+  Applies at once. Greyed unless Screen-space reflections is on (and so also while Authored
+  materials or Reflections on authored materials is off). The INI keeps the slider's part, 0 for
+  0.30 to 1 for 0.90.
+- Command-line switches: none
+- More: docs/design/graphics-enhanced.md §3.28
+- Registered in `engine/nvforever/src/surface_buffer/reflect.rs`
 
 ### `terrain-height-blend`: Terrain height blending
 

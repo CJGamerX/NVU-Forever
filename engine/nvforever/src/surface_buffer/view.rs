@@ -4,9 +4,9 @@
 //! - **The count**, every frame, by a compute pass right after the first-sample resolve
 //!   (surface_buffer_count.wesl): of the pixels the main pass drew (the main pass's rectangle
 //!   under an upscaler), those with data (a mark above 0), and of those the ones with a
-//!   roughness under 0.3 and under 0.45, the two cut-offs the reflection pass's tuning starts
-//!   from. Read back every [`STATS_EVERY`] seconds (Bevy's `ReadbackOnce`) and said in one line
-//!   ([`Stats::line`]): `surface buffer stats: ...`.
+//!   roughness under 0.3, 0.45, 0.6 and 0.75, and the ones the screen-space reflections trace at
+//!   the current reach (slice S3). Read back every [`STATS_EVERY`] seconds (Bevy's
+//!   `ReadbackOnce`) and said in one line ([`Stats::line`]): `surface buffer stats: ...`.
 //! - **The picture**, unless the aid asks for the count alone (`stats`): one channel over the
 //!   whole screen after the post-processing, before the interface (surface_buffer_view.wesl):
 //!   `normal` (the decoded world-space normal, 0.5 + 0.5 n), `roughness` (grey), `mark` (blue
@@ -83,21 +83,38 @@ pub(crate) fn asked(value: Option<&str>) -> Result<Option<Channel>, String> {
     }
 }
 
-/// One count: the pixels with data, those of them with a roughness under 0.3 and under 0.45, and
-/// the pixels counted (surface_buffer_count.wesl `counts`, in that order).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One count: the pixels with data, those of them with a roughness under 0.3, 0.45, 0.6 and
+/// 0.75, the pixels counted, those the reflections trace, and the reach they were counted at
+/// (surface_buffer_count.wesl `counts`; 0: the reflections do not run).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Stats {
     pub data: u32,
     pub under_0_3: u32,
     pub under_0_45: u32,
     pub pixels: u32,
+    pub under_0_6: u32,
+    pub under_0_75: u32,
+    pub traced: u32,
+    pub reach: f32,
 }
 
+/// The read-back buffer's bytes (eight little-endian u32s).
+pub(crate) const STATS_BYTES: usize = 32;
+
 impl Stats {
-    /// The read-back buffer's four little-endian u32s.
+    /// The read-back buffer's eight little-endian u32s.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let word = |i: usize| bytes.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        Some(Stats { data: word(0)?, under_0_3: word(1)?, under_0_45: word(2)?, pixels: word(3)? })
+        Some(Stats {
+            data: word(0)?,
+            under_0_3: word(1)?,
+            under_0_45: word(2)?,
+            pixels: word(3)?,
+            under_0_6: word(4)?,
+            under_0_75: word(5)?,
+            traced: word(6)?,
+            reach: f32::from_bits(word(7)?),
+        })
     }
 
     /// The line said every [`STATS_EVERY`] seconds: each share of the pixels counted.
@@ -106,12 +123,19 @@ impl Stats {
             return "surface buffer stats: no pixel counted this frame".to_string();
         }
         let share = |n: u32| 100.0 * f64::from(n) / f64::from(self.pixels);
+        let traced = if self.reach > 0.0 {
+            format!("; traced at reach {:.2}: {:.1}%", self.reach, share(self.traced))
+        } else {
+            "; the screen-space reflections do not run".to_string()
+        };
         format!(
-            "surface buffer stats: {:.1}% of {} pixels with data; roughness under 0.3: {:.1}%, under 0.45: {:.1}%",
+            "surface buffer stats: {:.1}% of {} pixels with data; roughness under 0.3: {:.1}%, under 0.45: {:.1}%, under 0.6: {:.1}%, under 0.75: {:.1}%{traced}",
             share(self.data),
             self.pixels,
             share(self.under_0_3),
-            share(self.under_0_45)
+            share(self.under_0_45),
+            share(self.under_0_6),
+            share(self.under_0_75)
         )
     }
 }
@@ -138,7 +162,7 @@ pub(super) fn build_main(app: &mut App, channel: Channel) {
     let channel_name = format!("{channel:?}").to_lowercase();
     app.add_plugins(ExtractResourcePlugin::<StatsBuffer>::default())
         .add_systems(Startup, move |mut commands: Commands, mut buffers: ResMut<Assets<ShaderBuffer>>| {
-            let mut buffer = ShaderBuffer::from(vec![0u32; 4]);
+            let mut buffer = ShaderBuffer::from(vec![0u32; STATS_BYTES / 4]);
             buffer.buffer_usage |= BufferUsages::STORAGE | BufferUsages::COPY_SRC | BufferUsages::COPY_DST;
             commands.insert_resource(StatsBuffer(buffers.add(buffer)));
             info!("surface buffer view: {channel_name} (developer aid {AID}); stats every {STATS_EVERY} s");
@@ -177,7 +201,7 @@ fn ask_stats(mut commands: Commands, buffer: Option<Res<StatsBuffer>>, time: Res
         |ev: On<ReadbackComplete>, mut commands: Commands| {
             match Stats::decode(&ev.data) {
                 Some(stats) => info!("{}", stats.line()),
-                None => warn!("surface buffer stats: a readback of {} bytes, not 16", ev.data.len()),
+                None => warn!("surface buffer stats: a readback of {} bytes, not {STATS_BYTES}", ev.data.len()),
             }
             commands.entity(ev.entity).despawn();
         },
@@ -199,7 +223,7 @@ fn init(mut commands: Commands, channel: Res<ViewChannel>, cache: Res<PipelineCa
         "nvf_surface_count_layout",
         &BindGroupLayoutEntries::sequential(
             ShaderStages::COMPUTE,
-            (texture_2d(unfiltered), uniform_buffer_sized(false, NonZeroU64::new(16)), storage_buffer_sized(false, NonZeroU64::new(16))),
+            (texture_2d(unfiltered), uniform_buffer_sized(false, NonZeroU64::new(16)), storage_buffer_sized(false, NonZeroU64::new(STATS_BYTES as u64))),
         ),
     );
     let count = cache.queue_compute_pipeline(ComputePipelineDescriptor {
@@ -238,23 +262,25 @@ fn init(mut commands: Commands, channel: Res<ViewChannel>, cache: Res<PipelineCa
 /// Each frame's count starts from zero: the write lands before the frame's commands.
 fn reset_stats(buffer: Option<Res<StatsBuffer>>, buffers: Res<RenderAssets<GpuShaderBuffer>>, queue: Res<RenderQueue>) {
     if let Some(gpu) = buffer.and_then(|b| buffers.get(b.0.id())) {
-        queue.write_buffer(&gpu.buffer, 0, &[0u8; 16]);
+        queue.write_buffer(&gpu.buffer, 0, &[0u8; STATS_BYTES]);
     }
 }
 
 /// The rectangle the main pass drew into, from the origin: the override's under an upscaler,
 /// else the whole texture; as the shaders' uniform (x, y, 0, 0).
-fn rect_uniform(device: &RenderDevice, size: UVec2, over: Option<&MainPassResolutionOverride>) -> (UVec2, bevy::render::render_resource::Buffer) {
+fn rect_uniform(device: &RenderDevice, size: UVec2, over: Option<&MainPassResolutionOverride>, reach: f32) -> (UVec2, bevy::render::render_resource::Buffer) {
     let rect = over.map_or(size, |o| o.0.min(size));
-    let bytes: Vec<u8> = [rect.x, rect.y, 0, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bytes: Vec<u8> = [rect.x, rect.y, reach.to_bits(), 0].iter().flat_map(|v| v.to_le_bytes()).collect();
     (rect, device.create_buffer_with_data(&BufferInitDescriptor { label: Some("nvf_surface_rect"), contents: &bytes, usage: BufferUsages::UNIFORM }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn count(
     view: ViewQuery<(&NvfSurfaceBuffer, Option<&MainPassResolutionOverride>)>,
     pipelines: Res<ViewPipelines>,
     stats: Option<Res<StatsBuffer>>,
     buffers: Res<RenderAssets<GpuShaderBuffer>>,
+    (pass, reach): (Option<Res<super::reflect::PassSettings>>, Option<Res<super::reflect::ReflectionReach>>),
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
@@ -264,7 +290,9 @@ fn count(
     let Some(gpu) = stats.and_then(|s| buffers.get(s.0.id())) else { return };
     let Some(pipeline) = cache.get_compute_pipeline(pipelines.count) else { return };
     let size = texture.resolved.texture.size();
-    let (rect, uniform) = rect_uniform(&device, UVec2::new(size.width, size.height), over);
+    // The reach the reflections trace at, where they run (0 otherwise).
+    let reach = pass.as_deref().map_or(0.0, |p| super::reflect::cut_now(Some(p), reach.as_deref()).1);
+    let (rect, uniform) = rect_uniform(&device, UVec2::new(size.width, size.height), over, reach);
     let layout = cache.get_bind_group_layout(&pipelines.count_layout);
     let group = device.create_bind_group(
         "nvf_surface_count_group",
@@ -293,7 +321,7 @@ fn draw(
     let (Some(surface_0), Some(surface_1), Some(texture)) = (buffer.reader_view(0), buffer.reader_view(1), buffer.textures.first()) else { return };
     let Some(pipeline) = pipelines.view.and_then(|id| cache.get_render_pipeline(id)) else { return };
     let size = texture.resolved.texture.size();
-    let (_, uniform) = rect_uniform(&device, UVec2::new(size.width, size.height), over);
+    let (_, uniform) = rect_uniform(&device, UVec2::new(size.width, size.height), over, 0.0);
     let layout = cache.get_bind_group_layout(&pipelines.view_layout);
     let group = device.create_bind_group("nvf_surface_view_group", &layout, &BindGroupEntries::sequential((surface_0, surface_1, uniform.as_entire_binding())));
     let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
@@ -340,18 +368,24 @@ mod tests {
             assert!(view.contains(&format!("@if({})", channel.def().unwrap())), "{channel:?}");
         }
         let count = include_str!("../surface_buffer_count.wesl");
-        for (n, name) in ["data", "under 0.3", "under 0.45", "pixels"].iter().enumerate() {
+        for (n, name) in ["data", "under 0.3", "under 0.45", "pixels", "under 0.6", "under 0.75", "traced", "reach"].iter().enumerate() {
             assert!(count.contains(&format!("// {n}: {name}")), "{name}");
         }
     }
 
     #[test]
     fn the_stats_line() {
-        let bytes: Vec<u8> = [250u32, 50, 100, 1000].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bytes: Vec<u8> = [250u32, 50, 100, 1000, 150, 200, 120, 0.6f32.to_bits()].iter().flat_map(|v| v.to_le_bytes()).collect();
         let stats = Stats::decode(&bytes).unwrap();
-        assert_eq!(stats, Stats { data: 250, under_0_3: 50, under_0_45: 100, pixels: 1000 });
-        assert_eq!(stats.line(), "surface buffer stats: 25.0% of 1000 pixels with data; roughness under 0.3: 5.0%, under 0.45: 10.0%");
-        assert_eq!(Stats::decode(&bytes[..12]), None);
-        assert_eq!(Stats { data: 0, under_0_3: 0, under_0_45: 0, pixels: 0 }.line(), "surface buffer stats: no pixel counted this frame");
+        assert_eq!(stats, Stats { data: 250, under_0_3: 50, under_0_45: 100, pixels: 1000, under_0_6: 150, under_0_75: 200, traced: 120, reach: 0.6 });
+        assert_eq!(
+            stats.line(),
+            "surface buffer stats: 25.0% of 1000 pixels with data; roughness under 0.3: 5.0%, under 0.45: 10.0%, under 0.6: 15.0%, under 0.75: 20.0%; traced at reach 0.60: 12.0%"
+        );
+        let off = Stats { reach: 0.0, ..stats };
+        assert!(off.line().ends_with("under 0.75: 20.0%; the screen-space reflections do not run"), "{}", off.line());
+        assert_eq!(Stats::decode(&bytes[..28]), None);
+        assert_eq!(bytes.len(), STATS_BYTES);
+        assert_eq!(Stats { data: 0, pixels: 0, ..stats }.line(), "surface buffer stats: no pixel counted this frame");
     }
 }
