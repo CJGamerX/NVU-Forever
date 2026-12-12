@@ -596,8 +596,8 @@ pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, ro
     let floats = [cut.0, cut.1, intensity, PROBE_TRUST, rotation.x, rotation.y, rotation.z, rotation.w];
     let words = [u32::from(self_test), smallest_mip, 0, 0];
     let mut bytes = [0u8; UNIFORM_BYTES];
-    for (slot, value) in bytes.chunks_exact_mut(4).zip(floats.iter().map(|v| v.to_le_bytes()).chain(words.iter().map(|v| v.to_le_bytes()))) {
-        slot.copy_from_slice(&value);
+    for (slot, value) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(floats.iter().map(|v| v.to_le_bytes()).chain(words.iter().map(|v| v.to_le_bytes()))) {
+        *slot = value;
     }
     bytes
 }
