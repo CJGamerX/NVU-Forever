@@ -45371,7 +45371,7 @@ expect = [
 ]
 forbid = [
   { re = 'screen-space reflections self-test: [1-9]\d* of', label = "a pixel the self-test changed: the copy, the blend or the resolve alters the picture (self-test, MSAA 4x)" },
-  { text = "screen-space reflections self-test: a readback of", label = "the count's readback has its 16 bytes (self-test, MSAA 4x)" },
+  { text = "screen-space reflections self-test: a readback of", label = "the count's readback has its 32 bytes (self-test, MSAA 4x)" },
   { text = "Caught rendering error", label = "a rendering (validation) error (self-test, MSAA 4x)" },
   { text = "GPU validation error", label = "a validation error (self-test, MSAA 4x)" },
   { text = "Shader validation error", label = "a shader that does not compile (self-test, MSAA 4x)" },
@@ -45399,7 +45399,7 @@ expect = [
 ]
 forbid = [
   { re = 'screen-space reflections self-test: [1-9]\d* of', label = "a pixel the self-test changed: the copy, the blend or the resolve alters the picture (self-test, TAA)" },
-  { text = "screen-space reflections self-test: a readback of", label = "the count's readback has its 16 bytes (self-test, TAA)" },
+  { text = "screen-space reflections self-test: a readback of", label = "the count's readback has its 32 bytes (self-test, TAA)" },
   { text = "Caught rendering error", label = "a rendering (validation) error (self-test, TAA)" },
   { text = "GPU validation error", label = "a validation error (self-test, TAA)" },
   { text = "Shader validation error", label = "a shader that does not compile (self-test, TAA)" },

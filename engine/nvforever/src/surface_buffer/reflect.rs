@@ -1017,7 +1017,7 @@ fn ask_counts(mut commands: Commands, counts: Option<Res<CheckCounts>>, settings
             if self_test {
                 match check_line(&ev.data) {
                     Some(line) => info!("{line}"),
-                    None => warn!("screen-space reflections self-test: a readback of {} bytes, not 16", ev.data.len()),
+                    None => warn!("screen-space reflections self-test: a readback of {} bytes, not {}", ev.data.len(), COUNT_WORDS * 4),
                 }
             }
             if view {
