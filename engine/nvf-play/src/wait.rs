@@ -966,6 +966,13 @@ const MARKER_GAP: f32 = 17.0;
 
 /// A button's width: room for its label, which ends at its right [design].
 const BUTTON_WIDTH: f32 = 200.0;
+/// How far inside the box's right side the buttons' labels end. The original's labels
+/// end a few pixels outside the corner lines [observed: docs/spec-notes/wait-menu.md §2],
+/// which players reported as the labels overlapping the frame (#6516); here they end
+/// inside it [design].
+const BUTTON_INSET: f32 = 16.0;
+/// The width of the outline's lines.
+const OUTLINE: f32 = 1.5;
 
 /// A length of the screenshot (720 pixels high) as a part of the view's height, at the UI
 /// scale (`crate::interface::unit_scale`, #1631; at 100% `px / 7.2` exactly).
@@ -1013,6 +1020,19 @@ fn line(y: f32) -> Node {
     Node { justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..at(0.0, y - 15.0, BOX.x, 30.0) }
 }
 
+/// A button centred on `y`: `BUTTON_WIDTH` wide, ending `BUTTON_INSET` inside the box's
+/// right side.
+fn button_node(y: f32) -> Node {
+    at(BOX.x - BUTTON_INSET - BUTTON_WIDTH, y - 15.0, BUTTON_WIDTH, 30.0)
+}
+
+/// Where a text `width` long starts in a node `w` wide: ending at its right, or centred.
+/// A right-aligned text longer than its node runs out to the left, so its right end stays
+/// where the node's is, whatever the label.
+fn text_x(w: f32, width: f32, right: bool) -> f32 {
+    if right { w - width } else { (w - width) / 2.0 }
+}
+
 fn spawn_menu(commands: &mut Commands) {
     let screen = Node {
         position_type: PositionType::Absolute,
@@ -1026,14 +1046,14 @@ fn spawn_menu(commands: &mut Commands) {
         root.spawn((Node { width: u(BOX.x), height: u(BOX.y), ..default() }, BackgroundColor(SHADE))).with_children(|b| {
             // The outline: a line along the top and the bottom, and at each corner a
             // short side that fades out.
-            for y in [0.0, BOX.y - 1.5] {
-                b.spawn((at(0.0, y, BOX.x, 1.5), BackgroundColor(AMBER)));
+            for y in [0.0, BOX.y - OUTLINE] {
+                b.spawn((at(0.0, y, BOX.x, OUTLINE), BackgroundColor(AMBER)));
             }
-            for x in [0.0, BOX.x - 1.5] {
+            for x in [0.0, BOX.x - OUTLINE] {
                 for (i, part) in [0.85, 0.55, 0.25].into_iter().enumerate() {
                     let step = 10.0 * i as f32;
-                    b.spawn((at(x, step, 1.5, 10.0), BackgroundColor(shade(part))));
-                    b.spawn((at(x, BOX.y - 10.0 - step, 1.5, 10.0), BackgroundColor(shade(part))));
+                    b.spawn((at(x, step, OUTLINE, 10.0), BackgroundColor(shade(part))));
+                    b.spawn((at(x, BOX.y - 10.0 - step, OUTLINE, 10.0), BackgroundColor(shade(part))));
                 }
             }
             b.spawn((TitleText, Glyphs::new(TITLE_FONT, false), line(61.0)));
@@ -1061,10 +1081,9 @@ fn spawn_menu(commands: &mut Commands) {
             b.spawn((SliderTrack, Button, RelativeCursorPosition::default(), at(MARK_X0, LINE_Y - 34.0, MARK_STEP * (MAX_HOURS + 1) as f32, 46.0)));
             b.spawn((HoursText, Glyphs::new(HOURS_FONT, false), line(168.0)));
             b.spawn((DateText, Glyphs::new(TIME_FONT, false), line(243.0)));
-            // The two buttons, their right ends a little outside the box's.
+            // The two buttons, their right ends inside the box's right side (#6516).
             for (y, cmd) in [(205.0, Command::Accept), (243.0, Command::Cancel)] {
-                let node = Node { position_type: PositionType::Absolute, right: u(-5.0), top: u(y - 15.0), width: u(BUTTON_WIDTH), height: u(30.0), ..default() };
-                b.spawn((Button, WaitButton(cmd), node, Glyphs { color: shade(NORMAL), ..Glyphs::new(BUTTON_FONT, true) }));
+                b.spawn((Button, WaitButton(cmd), button_node(y), Glyphs { color: shade(NORMAL), ..Glyphs::new(BUTTON_FONT, true) }));
             }
         });
     });
@@ -1185,7 +1204,7 @@ fn set_glyphs(
         let mut entity = commands.entity(e);
         entity.despawn_related::<Children>();
         let width = crate::pad::hint_width(face, &g.text, &glyphs);
-        let x = if g.right { w - width } else { (w - width) / 2.0 };
+        let x = text_x(w, width, g.right);
         // The glyphs stand on a line a little below the middle [design].
         let base = h / 2.0 + face.font.size * 0.3;
         entity.with_children(|p| { crate::pad::set_hint(p, face, &g.text, x, base, now.1, &glyphs); });
@@ -1196,6 +1215,36 @@ fn set_glyphs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A length `u` gives, back in the screenshot's pixels.
+    fn px(v: Val) -> f32 {
+        match v {
+            Val::Vh(x) => x * 7.2 / crate::interface::unit_scale(),
+            other => panic!("not a length of the view's height: {other:?}"),
+        }
+    }
+
+    /// #6516: the buttons' labels end inside the box, clear of its right corner lines, at
+    /// any label width.
+    #[test]
+    fn wait_buttons_end_inside_the_right_border() {
+        let border = BOX.x - OUTLINE;
+        for y in [205.0, 243.0] {
+            let node = button_node(y);
+            assert_eq!(node.right, Val::Auto, "placed from the left only");
+            let (left, width) = (px(node.left), px(node.width));
+            assert!(left >= OUTLINE, "starts inside the left side: {left}");
+            let end = left + width;
+            assert!(end < border, "button ends at {end}, past the border at {border}");
+            let top = px(node.top);
+            assert!(top >= OUTLINE && top + px(node.height) <= BOX.y - OUTLINE);
+            for label in [0.0, 1.0, 40.0, 87.5, 120.0, width, width + 50.0, 600.0] {
+                let start = left + text_x(width, label, true);
+                assert!((start + label - end).abs() < 1e-3, "label {label} ends at {}, not {end}", start + label);
+                assert!(start + label < border, "label {label} overlaps the border");
+            }
+        }
+    }
 
     #[test]
     fn distant_hostile_in_combat_does_not_block_wait_or_sleep() {
