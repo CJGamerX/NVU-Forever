@@ -175,6 +175,10 @@ impl Ai {
 
     /// The best weapon within reach that ranks above the one `actor` holds (module notes).
     fn look_for_weapon(&mut self, game: &mut Game, actor: FormId) -> Option<Found> {
+        // SetNoWeaponSearch: it looks for nothing (`Game::no_weapon_search`).
+        if game.no_weapon_search(actor) {
+            return None;
+        }
         let w = &self.agents[&actor].walker;
         let feet = Place { space: w.space, pos: w.feet };
         let held = game.held_rank(actor);
@@ -299,6 +303,11 @@ impl Ai {
 
     /// One update of a fetch under way.
     fn fetch_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, mut f: Fetch, dt: f32) -> bool {
+        // SetNoWeaponSearch since the fetch began: it is dropped.
+        if game.no_weapon_search(actor) {
+            game.rearms.fetches.remove(&actor);
+            return false;
+        }
         let now = game.time;
         let space = self.agents[&actor].walker.space;
         // Standing for the pick-up idle.

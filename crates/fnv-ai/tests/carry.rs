@@ -8184,3 +8184,99 @@ fn a_target_moving_on_the_ground_is_never_out_of_reach() {
     }
     assert!(reach_events(&s).is_empty(), "{:?}", s.events(R_SB_NOTHING));
 }
+
+// ---- ITR's SetNoWeaponSearch and SetPreventWeaponSwitch (#7379) ---------------------
+
+#[test]
+fn a_fighter_set_to_no_weapon_search_fetches_nothing() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    let feet = s.feet(R_SB_NOTHING);
+    let gun = lay(&mut s, PISTOL, [feet[0] + 250.0, feet[1], 0.0]);
+    lay(&mut s, ROUNDS, [feet[0] + 120.0, feet[1] + 60.0, 0.0]);
+    s.game.other.itr.kept.no_weapon_search.insert(me);
+    assert!(s.game.no_weapon_search(me));
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.run(8.0);
+    let ev = s.events(R_SB_NOTHING);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Fetch { .. })), "{ev:?}");
+    assert!(s.game.held_weapon(me).is_none());
+    assert!(s.game.present(gun), "the gun stays on the ground");
+}
+
+#[test]
+fn a_fetch_under_way_is_dropped_once_weapon_search_is_switched_off() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    let feet = s.feet(R_SB_NOTHING);
+    let gun = lay(&mut s, PISTOL, [feet[0] + 600.0, feet[1], 0.0]);
+    lay(&mut s, ROUNDS, [feet[0] + 600.0, feet[1] + 40.0, 0.0]);
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.ai.update(&mut s.game, &s.nav, 0.5);
+    assert!(s.game.rearms.fetches.contains_key(&me), "{:?}", s.events(R_SB_NOTHING));
+    s.game.other.itr.kept.no_weapon_search.insert(me);
+    s.run(8.0);
+    assert!(!s.game.rearms.fetches.contains_key(&me));
+    assert!(s.game.held_weapon(me).is_none(), "{:?}", s.events(R_SB_NOTHING));
+    assert!(s.game.present(gun));
+}
+
+#[test]
+fn a_fighter_set_to_prevent_weapon_switch_keeps_what_it_holds() {
+    const MELEE_ONLY: u32 = 0xC51;
+    let mut f = with_arms(fixture());
+    f.data.combat_styles.insert(FormId(MELEE_ONLY), fnv_game::data::CombatStyleDef { weapon_restrictions: 1, ..Default::default() });
+    let me = FormId(R_SB_NOTHING);
+    // The style rule: a Melee Only fighter holding a gun keeps the gun.
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    for (item, n) in [(KNIFE, 1), (PISTOL, 1), (ROUNDS, 5)] {
+        s.game.world.add_item(me, FormId(item), n).unwrap();
+    }
+    assert!(s.game.world.outfit(me).unwrap());
+    s.game.world.equip(me, FormId(PISTOL)).unwrap();
+    s.game.extra.entry(me).or_default().combat_style = Some(FormId(MELEE_ONLY));
+    s.game.other.itr.kept.prevent_weapon_switch.insert(me);
+    assert!(s.game.prevent_weapon_switch(me));
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.run(2.0);
+    s.game.arm_by_style();
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(PISTOL)), "{:?}", s.events(R_SB_NOTHING));
+    // The distance rule: a flamer with its target beyond the flame stays.
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    for (item, n) in [(FLAMER, 1), (INCINERATOR, 1), (ROUNDS, 5)] {
+        s.game.world.add_item(me, FormId(item), n).unwrap();
+    }
+    assert!(s.game.world.outfit(me).unwrap());
+    s.game.world.equip(me, FormId(FLAMER)).unwrap();
+    s.game.other.itr.kept.prevent_weapon_switch.insert(me);
+    let feet = s.feet(R_SB_NOTHING);
+    fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 1500.0, 0.0]);
+    s.run(1.5);
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(FLAMER)), "{:?}", s.events(R_SB_NOTHING));
+    assert_eq!(s.game.take_up_for_distance(me, 1500.0), None);
+    // The knife it held is lost: the pistol it carries is not taken up in its place; a
+    // scripted equip still works.
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    for (item, n) in [(KNIFE, 1), (PISTOL, 1), (ROUNDS, 5)] {
+        s.game.world.add_item(me, FormId(item), n).unwrap();
+    }
+    assert!(s.game.world.outfit(me).unwrap());
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
+    s.game.other.itr.kept.prevent_weapon_switch.insert(me);
+    fighting(&mut s, R_SB_NOTHING, [10450.0, 10950.0, 0.0]);
+    s.run(1.0);
+    s.game.world.remove_item(me, FormId(KNIFE), 1).unwrap();
+    s.run(2.0);
+    s.game.arm_by_style();
+    assert_eq!(s.game.take_up_best_carried(me), None);
+    assert!(s.game.held_weapon(me).is_none(), "{:?}", s.events(R_SB_NOTHING));
+    s.game.world.equip(me, FormId(PISTOL)).unwrap();
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(PISTOL)));
+}
