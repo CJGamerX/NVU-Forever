@@ -3804,6 +3804,7 @@ version = "0.9.2"
 dependencies = [
  "fnv-install",
  "fnv-util",
+ "nvf-build",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5787,6 +5788,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nvf-build"
+version = "0.9.2"
+
+[[package]]
 name = "nvf-coop"
 version = "0.9.2"
 dependencies = [
@@ -5794,6 +5799,7 @@ dependencies = [
  "igd-next",
  "log",
  "netdev",
+ "nvf-build",
  "nvf-nat",
  "nvf-signal",
  "proptest",
@@ -5824,6 +5830,7 @@ dependencies = [
  "fnv-install",
  "fnv-save",
  "fnv-util",
+ "nvf-build",
  "nvf-settings-layout",
  "serde",
  "serde_json",
@@ -5867,6 +5874,7 @@ dependencies = [
  "infinitier_bik_decoder",
  "jiff",
  "nvf-assets",
+ "nvf-build",
  "nvf-settings-layout",
  "png",
  "proptest",
@@ -5991,6 +5999,7 @@ dependencies = [
  "libloading",
  "mimalloc",
  "nvf-assets",
+ "nvf-build",
  "nvf-coop",
  "nvf-dlss-files",
  "nvf-play",

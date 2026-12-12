@@ -36,6 +36,7 @@ fnv-install.workspace = true
 fnv-util.workspace = true
 # The settings page's tabs, categories and row order, shared with the launcher (settings_layout.rs).
 nvf-settings-layout.workspace = true
+nvf-build.workspace = true
 fnv-combat.workspace = true
 fnv-actor.workspace = true
 fnv-voice.workspace = true
