@@ -420,7 +420,7 @@ FalloutNV.esm sets the middle three), scaled by a confidence modifier drawn per 
 from fCombatConfidenceModifierMin −0.25 to Max 1.0, not for the foolhardy [documented:
 GECK wiki Confidence; how the modifier applies, threshold × (1 − modifier):
 hypothesis]. Damage per second is the weapon's damage times its shots or blows per
-second [design]; armour is not counted yet. Fleeing was not built when this was written (the engine
+second [design]; health counts armour since #5542 (§12.2). Fleeing was not built when this was written (the engine
 logged `npc combat: … would flee …` and counted it); it is now, §12.2.
 
 ### 10.6 Aiming down the sights (NPCs)
@@ -545,7 +545,7 @@ for a later workstream (2026-10-12). Every behaviour in the second column is
 | Combat Style | Ignore Threats; Ignore Damaging Self / Group / Spectators; iAvoidHurtingNonTargetsResponsibility | have | §17.6, §17.7: live grenades only; the setting's value guessed |
 | Combat Style | Flee Based on Personal Survival | missing | read; next with fleeing |
 | Confidence | Ratings and thresholds; threat ratio from health × DPS | have | §10.5, the decision only |
-| Confidence | Health counts armour | partial | armour not counted yet |
+| Confidence | Health counts armour | have | §12.2 (#5542); the armour rating read as DR: hypothesis |
 | Confidence | Checks every 0–fCombatThreatRatioUpdateTime, only after damage; a confidence modifier per combat | have | §10.5 |
 | Confidence | Group threat ratio; the personal survival check | missing | next (combat groups) |
 | Confidence | Avoiding threats out of combat | missing | next |
@@ -681,8 +681,16 @@ a way that stops short.
   2,315 units within 1 s in procedure 16, Frenzied with Confidence 1 to 4 fought on]
   (`Game::flee_check`); whether it also flees unhurt from the start, as other cowards do,
   is not measured, so `Game::always_flees` leaves it out [hypothesis]. Each fighter's strength goes to
-  `Tactics::strengths` every frame. Health does not count armour yet (the gap row stays
-  partial).
+  `Tactics::strengths` every frame, its target's too (`Game::combat_strength`).
+- **Health counts armour** (#5542): the health in every threat ratio (group, personal
+  survival, alarm confidence) is `health / (1 − armour rating / 100)`, the rating capped
+  at 95 [documented: GECK wiki Confidence, Health Calculation;
+  `fnv_game::combat_style::effective_health`; the cap: design]. The armour rating is the
+  summed DR of the armour the actor has equipped, what `GetArmorRating` returns
+  (`Game::armour_rating`) [hypothesis: the formula's percentage is DR, not New Vegas's
+  DT]. Most New Vegas armour has DR 0 and protects by DT [observed: `fnvtool esm
+  decode`], so in the shipped data this changes few ratios; counting DT instead would be
+  an owner's decision.
 - **Where to**: in the wiki's order, a door within fCombatFleeMaxDoorDistance (FalloutNV.esm
   1,400) that is not nearer the attacker than the actor is; cover between
   fCombatFleeMinCoverDistance and fCombatFleeMaxCoverDistance (1,000–2,000) from the
@@ -694,8 +702,14 @@ a way that stops short.
   within fCombatFleeBoostConfidenceTargetRadius (512), its confidence rises one level for
   the rest of the fight and it checks again: it turns to fight, or flees on to a new
   spot. After fCombatFleeWaitTime (30 s) at the spot it checks again without a boost
-  [hypothesis: the wiki lists the setting without saying what it does]. Healing is not
-  built, so the wiki's third case does not happen.
+  [hypothesis: the wiki lists the setting without saying what it does]. **Healed there**
+  (its health above what it had at the spot, by more than half a point: a stimpak,
+  `npc_stimpaks.rs`, which an NPC may use in any combat state) it checks again at once,
+  its confidence not raised [documented: Confidence, Flee Behavior, "In this case,
+  Confidence is NOT modified"] (#5542): it fights again if the check passes, else it
+  stays hidden at the same spot and its wait goes on [design]
+  (`fnv_game::combat_group::spot_check`, `Game::recheck_at_flee_spot`). Before, it hid
+  until fCombatFleeWaitTime was over.
 - It does not attack while it flees.
 - **Children never fight** [owner decision 2026-11-13, #2438]: an actor whose race has
   the Child flag (`Game::never_fights`) fails every flee check, whatever its confidence,
@@ -711,7 +725,8 @@ a way that stops short.
   still only flees. Smoke `child-fights-startcombat-target`.
 - Log: `npc combat: … flees from … : group threat ratio … below its confidence …`,
   `ai … flees from … away / to cover / through door …`, `reached its flee spot`,
-  `is cornered`, `turns to fight … again (hurt at its flee spot …)`, `flees on`.
+  `is cornered`, `turns to fight … again (hurt at its flee spot …)` (or `healed at its
+  flee spot`), `flees on`.
 
 ### 12.2.1 Running and hiding (owner request 2026-10-17)
 
@@ -1119,8 +1134,8 @@ Smoke scenarios (`tools/smoke/scenarios.toml`), observed on this branch 2026-10-
 | Confidence | Group threat ratio; the personal survival check | have (§12.2) |
 | Confidence | Alarms by Alarm Confidence | have (§12.3) |
 | Confidence | Frenzied actors never flee (a frenzied coward does, once hurt) | have (§12.2) |
-| Confidence | Health counts armour | partial (not counted) |
-| Combat Flee | Door, cover or run away; at the flee spot wait, more confident when hurt or cornered | have (§12.2); healing not built |
+| Confidence | Health counts armour | have (§12.2, #5542) |
+| Combat Flee | Door, cover or run away; at the flee spot wait, more confident when hurt or cornered, a check without a boost when healed | have (§12.2; healing #5542) |
 | Combat Style | Flee Based on Personal Survival | have (§12.2) |
 | Combat Style | Cover: search radius, take-cover chance, wait / wait-to-fire / fire timers | have (§12.6) |
 | Combat Search | The combat group's searches; iCombatTargetLostRemoveSearchCount | have, by sectors (§12.5); fCombatSearchTargetHiddenRemoveTime/MaxTime: alert.md §2's timers stand in |
@@ -1130,8 +1145,8 @@ Smoke scenarios (`tools/smoke/scenarios.toml`), observed on this branch 2026-10-
 
 Left for later: grenades and threats, blocking, dodging and power attacks, combat barks
 other than Flee, Combat Radius and Max Targeting FOV, Follow and Guard radii in combat,
-Pretend In Combat, weapon choice and ammunition, armour in the threat ratio, healing in
-combat, crouching behind low cover (NPCs do not sneak), cover on a Continue During Combat
+Pretend In Combat, weapon choice and ammunition (armour in the threat ratio and healing
+in combat were built later: §12.2, §21), crouching behind low cover (NPCs do not sneak), cover on a Continue During Combat
 travel, the navmesh cover field's heights.
 
 ## 13. Creature data: aggro radius, cowards, template data (playtest list 4, 2026-10-13)
