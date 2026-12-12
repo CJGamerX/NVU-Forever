@@ -219,10 +219,11 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   back as you stop, and into your turns, with your weapon away.
 - In full: On by default: while the Detached camera turns you to the way you go and your
   weapon is away, your body leans about your feet with how your movement changes: forward as
-  you set off at a run and back as you stop (by how quickly your speed changes, at most 50
-  degrees forward and 35 back; a start shows about 29 and a stop about 21), and into a turn
-  at any pace (by your speed and how quickly you turn, at most 25 degrees: about 6 for an
-  eighth of a turn at a run, 13 for a quarter turn, 24 for a half turn). Walking leans only
+  you set off at a run and back as you stop (by how quickly your speed changes, at most 25
+  degrees forward and 17.5 back; a start shows about 12 and a stop about 8), and into a turn
+  at any pace (by your speed and how quickly you turn, at most 12.5 degrees, a quick half
+  turn at a run near that). With Third-person body motion on too, the two leans add up to
+  at most 24 degrees. Walking leans only
   into turns. It works with Third-person body motion off too. Not in the original. Greyed
   while Detached third-person camera is off.
 - Registered in `engine/nvforever/src/settings.rs`
