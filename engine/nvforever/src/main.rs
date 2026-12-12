@@ -37,6 +37,7 @@ mod android_render_diagnostics;
 #[cfg(any(target_os = "android", test))]
 mod android_render_admission;
 mod mobile_performance;
+mod quality_governor;
 mod gpu_occlusion;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
 #[cfg(target_os = "ios")]
