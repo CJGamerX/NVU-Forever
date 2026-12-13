@@ -761,6 +761,8 @@ fn melee_push(dir: [f32; 3], power: bool) -> [f32; 3] {
 const BIPED_IMPULSE: &str = "fGameplayImpulseMultBiped";
 
 /// [observed: fnvtool esm decode --schema schemas/fnv --edid fGameplayImpulseMultBiped FalloutNV.esm -> GMST 00018940 = 0.04]
+/// [hypothesis] In the original game, projectile push on a biped grows with
+/// `fGameplayImpulseMultBiped`. Zero means no push.
 /// [design] Normalize at impact
 /// against vanilla, even when a plugin replaces the record. Reject overflow.
 fn projectile_push(world: &fnv_sim::World<'_>, dir: [f32; 3]) -> Option<[f32; 3]> {
@@ -8662,9 +8664,9 @@ mod tests {
             assert!(matches!(result, XVal::Num(1.0)));
             let want = (expected > 0.0).then(|| vec::scale(dir, expected).map(f32::to_bits));
             assert_eq!(projectile_push(&game.world, dir).map(|v| v.map(f32::to_bits)), want);
-            assert_eq!(melee_push([1.0, 0.0, 0.0], false), [220.0, 0.0, 0.0]);
-            assert_eq!(melee_push([1.0, 0.0, 0.0], true), [352.0, 0.0, 0.0]);
         }
+        assert_eq!(melee_push([1.0, 0.0, 0.0], false), [220.0, 0.0, 0.0]);
+        assert_eq!(melee_push([1.0, 0.0, 0.0], true), [352.0, 0.0, 0.0]);
         let mut loaded = fresh();
         loaded.put_session(game.world.take_session());
         assert_eq!(projectile_push(&loaded, dir), None);

@@ -4,6 +4,10 @@
 
 [documented: GECK wiki GetNumericGameSetting / SetNumericGameSetting]
 
+[hypothesis] In the original game, projectile push on a biped grows with
+`fGameplayImpulseMultBiped`. Zero means no push. See observer check
+7844-projectile-biped-impulse.
+
 [design] At each non-player actor projectile impact, read the simulation
 world's current GMST. A script override takes precedence over the winning
 record. A missing value uses 0.04. A load in the same session carries
