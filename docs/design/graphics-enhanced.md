@@ -6039,6 +6039,77 @@ that turn RTGI on; no player's game reaches it until RTGI gets its row.
   6.49 ms). The trace was 87-89 % of the cost before, 60-65 % after.
 - **Screenshots**: before and after, posted on #4264.
 
+### 3.28 Thin surface buffer (#6151; no row, a developer aid in slice S1)
+
+[design, #6151] An addition of NVForever's own, not a fact about the original. Extra colour
+targets that the world camera's main opaque pass writes beside the picture, for screen-space
+passes that need what the depth alone cannot give. The first reader is to be a screen-space
+reflection pass (a later slice); none reads the buffer yet. The plan and its milestone 0
+(method (a), extra targets on the opaque pass) are on #6151.
+
+**Slice S1, the plumbing** (`surface_buffer.rs`; vendored `bevy_core_pipeline` and
+`bevy_pbr`, engine/vendor/README.md):
+
+- **One list of targets**: bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`, today one
+  `Rgb10a2Unorm` target (`nvf_surface_0`, 4 bytes a pixel: 8.3 MB at 1920 x 1080), at fragment
+  location 1. A later slice adds a target there and a member in `FragmentOutput`; the test
+  `the_targets_match_forward_io` holds the two together.
+- **Attached** by the main opaque pass, cleared to 0 ("no data") each frame, on a view with
+  `NvfSurfaceBuffer`: the world camera's view, HDR and perspective, inserted at extraction
+  while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` is set (builds with `dev-aids`,
+  §3.23). Under an upscaler the buffer is the main texture's size and written inside the main
+  pass's rectangle alone.
+- **Single-sample and multisampled views alike** [design]: a played game starts with 4x
+  multisampling whatever the look (`--msaa`'s default, main.rs), so an effect that worked on
+  single-sample views alone would be hidden from most players. Every colour attachment of a pass shares its sample count, so on a view with N
+  samples each target is drawn with N samples and resolved at the end of the opaque pass into a
+  single-sample texture; on a single-sample view the target is that texture. A reader binds
+  `NvfSurfaceBuffer::reader_view` and does not see which case it is in. A view whose sample
+  count a target's format cannot take on the adapter (8x is not guaranteed for every format),
+  or cannot resolve, stays off and says so.
+- **The resolve** is chosen in one place, the target's `NvfSurfaceResolve` in the list. In S1
+  every target uses `Average`, the pass's own attachment resolve (the samples are averaged and
+  then discarded), which is right for a colour and costs no pass of its own. It is wrong for an
+  encoded value: an octahedral normal or packed fields averaged across an edge give a value no
+  surface had. Such a target needs another variant, with its samples stored and a small pass
+  after the opaque pass that keeps one of them (sample 0), added by the slice whose writers
+  encode them.
+- **One key bit**, `MeshPipelineKey::NVF_SURFACE_BUFFER` (35), whatever the number of targets:
+  with it a mesh pipeline gets the targets after the main one and the def
+  `NVF_SURFACE_BUFFER`, under which `FragmentOutput` gains its `nvf_surface_<n>` members. The
+  bit is taken off every draw the transmissive or transparent pass makes (water, refraction,
+  blended shapes, the sky, clouds, distant lights), by the queue's own phase rule, so only the
+  opaque and alpha-tested draws carry it; prepass, shadow and wireframe pipelines never do.
+- **Writers**: none of its own yet. A shader that returns `FragmentOutput` writes zero there (a
+  WGSL `var` is zero-initialised; nvf-shader-tests `surface_buffer` checks what Naga writes on
+  SPIR-V, HLSL and MSL). The first-person shapes' entry point returns its own struct, so their
+  pipelines keep the targets with their writes off (`nvf_surface_buffer_writes_off`): the
+  pixels under the arms and weapon keep what the world wrote there, which the first writing
+  slice has to settle.
+- **Memory** [design: arithmetic; 1 MB = 10^6 bytes; allocations, before any compression a
+  driver does]: an `Rgb10a2Unorm` and an `Rgba8Unorm` target both take 4 bytes a sample. A
+  multisampled target holds N samples a pixel plus its single-sample resolve texture.
+
+  | One 4-byte target (`Rgb10a2Unorm` or `Rgba8Unorm`) | 1920 x 1080 | 3840 x 2160 |
+  |---|---|---|
+  | 1x (the target is what readers bind) | 8.3 MB | 33.2 MB |
+  | 4x: samples + resolve | 33.2 + 8.3 = 41.5 MB | 132.7 + 33.2 = 165.9 MB |
+  | 8x: samples + resolve | 66.4 + 8.3 = 74.6 MB | 265.4 + 33.2 = 298.6 MB |
+
+  S1 has one target. Two (an `Rgb10a2Unorm` and an `Rgba8Unorm`, as the reflection slice
+  plans) double each figure: 82.9 MB at 1080p with 4x, 597.2 MB at 2160p with 8x. The start
+  line gives the figure for the running view.
+- **Off is main**: without the aid (every release build) one start line,
+  `surface buffer: off: no reader`, and nothing else: no system, component, key bit, def, target
+  or texture; every world material composes to the text it had before (nvf-shader-tests
+  `no_def_composes_as_main`). With the aid, one line says on and which case
+  (`on (single-sample; ...` or `on (MSAA 4x with resolve; ...`, with the targets and their
+  memory) or off and why (`off: its formats cannot take 8x multisampling on this adapter`,
+  `off: the view is not HDR`, `off: the view is not perspective`), again when that or the sample
+  count changes, as when multisampling is switched while playing.
+- **Cost**: it sits inside the `main_opaque_pass_3d` span; not measured yet. Smoke:
+  `surface-buffer-off`, `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`.
+
 ## 4. Tried and dropped
 
 - **Bevy `ContactShadows`** on the sun (16 steps, 40 units, thickness 12): the right effect on

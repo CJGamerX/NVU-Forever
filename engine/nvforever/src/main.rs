@@ -309,6 +309,8 @@ mod ssao;
 mod ssao_lighting;
 mod sss;
 mod ssgi;
+// The thin surface buffer (#6151), slice S1: plumbing behind a developer aid.
+mod surface_buffer;
 mod taa;
 mod fg_presenter;
 mod ffx_api;
@@ -2644,6 +2646,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(ssao_lighting::SsaoLightingPlugin)
     // Subsurface scattering (the row, part 6 of #3828's split): skin, eyes, hair, outfits.
     .add_plugins(sss::SssPlugin)
+    // The thin surface buffer (#6151): one start line unless its developer aid asks for it.
+    .add_plugins(surface_buffer::SurfaceBufferPlugin)
     // The bounce light volume: its shader for the lighting (imported only under its def), its bindings (only on request).
     .add_plugins(rtgi_volume::RtgiVolumePlugin)
     // Shadows of placed lights, the ALC shadows row (off by default).
