@@ -923,7 +923,8 @@ pub struct CloudArchetypeUniform {
     pub lab11: Vec4,
     /// LAB per-cloud range ([`EdgeLab`]): x `varsoft`; yzw unused (0).
     pub lab12: Vec4,
-    /// Unused (0): the slot is kept so the slots after it keep their places.
+    /// LAB x `softshade` ([`EdgeLab::uniform_soft_shade`]); yzw unused (0). The slot keeps the
+    /// slots after it in their places.
     pub pad13: Vec4,
     /// LAB per-cloud body ([`EdgeLab::uniform_cloud`]): x the depth of the thinning (`vardens`),
     /// y `varcarve`, z `varwarp`, w `varmix`.
@@ -1155,6 +1156,12 @@ pub struct EdgeLab {
     /// or anisotropic cirrus fibres along the upper wind (1). 0.5 the day's own. Read only with
     /// `high`.
     pub highwisp: f32,
+    /// `softshade`, 0..1: how wide a footprint the medium-scale sun-ward light tap (1,400 units)
+    /// reads the clouds at: 0 a point at the view's level of detail, as before, whose crossing of a
+    /// smooth lobe drew a crisp lit-to-shaded curve inside a cloud seen from below; 1 a footprint
+    /// as wide as the tap's distance (cloud_archetype_march.wesl `arch_light_tap_dist`), so the
+    /// light turns over about that distance [design]. 0 off.
+    pub softshade: f32,
     /// `deckfog`, 0..1: how much less of the weather's distance fog the clouds take. The weather's
     /// fog stands for the low air: at 1 a cloud takes the fog of only the stretch of its ray that
     /// lies in a layer a twentieth of the fog's range deep (that depth over the ray's rise, read on
@@ -1211,6 +1218,7 @@ impl EdgeLab {
         high: 0.0,
         highscale: 1.0,
         highwisp: 0.5,
+        softshade: 0.0,
         deckfog: 0.0,
         underlight: 0.0,
     };
@@ -1242,6 +1250,7 @@ impl EdgeLab {
         fragments: 0.5,
         varheight: 1.0,
         high: 1.0,
+        softshade: 1.0,
         relief: 1.0,
         deckshade: 1.0,
         storm: 1.0,
@@ -1308,6 +1317,11 @@ impl EdgeLab {
     /// no lattice read).
     pub fn uniform_height(&self) -> Vec4 {
         Vec4::new(self.varheight.clamp(0.0, 1.0), 0.0, 0.0, 0.0)
+    }
+
+    /// `pad13.x` of the uniform: `softshade` held to 0..1. 0 at the off value (the light tap a point).
+    pub fn uniform_soft_shade(&self) -> f32 {
+        self.softshade.clamp(0.0, 1.0)
     }
 
     /// `lab20.w` of the uniform: `deckfog` held to 0..1. 0 at the off value (the clouds' aerial
@@ -2139,6 +2153,7 @@ impl CloudLab {
                 "high" => lab.edges.high = v,
                 "highscale" => lab.edges.highscale = v,
                 "highwisp" => lab.edges.highwisp = v,
+                "softshade" => lab.edges.softshade = v,
                 "deckfog" => lab.edges.deckfog = v,
                 "underlight" => lab.edges.underlight = v,
                 _ => {}
@@ -3474,7 +3489,7 @@ fn update_cloud_archetype_uniform(
         lab10: edges[1],
         lab11: edges[2],
         lab12: edges[3],
-        pad13: Vec4::ZERO,
+        pad13: Vec4::new(day_edges.uniform_soft_shade(), 0.0, 0.0, 0.0),
         lab14: day_edges.uniform_cloud(day_dens),
         lab15,
         lab16: day_edges.uniform_thin(),
@@ -3985,6 +4000,7 @@ mod tests {
             high: 1.0,
             highscale: 1.0,
             highwisp: 0.5,
+            softshade: 1.0,
             // The rain and overcast deck.
             relief: 1.0,
             deckshade: 1.0,
@@ -4219,6 +4235,7 @@ mod tests {
             ("high", |l| Some(l.edges.high)),
             ("highscale", |l| Some(l.edges.highscale)),
             ("highwisp", |l| Some(l.edges.highwisp)),
+            ("softshade", |l| Some(l.edges.softshade)),
             ("deckfog", |l| Some(l.edges.deckfog)),
             ("underlight", |l| Some(l.edges.underlight)),
         ];
@@ -4518,6 +4535,48 @@ mod tests {
             "/ (ARCH_HIGH_CELL_ROUND_FINE * s_c2);",
         ] {
             assert!(march.contains(line), "high layer: {line}");
+        }
+    }
+
+    /// softshade: the medium-scale sun-ward light tap (1,400 units) reads the clouds at a footprint
+    /// at least as wide as its own distance at the shipped value, so its density, and the light it
+    /// gives, cannot step within a few hundred units (the crisp lit-to-shaded curves inside a cloud
+    /// seen from below); at 0 it is the point tap it was. The near detailed tap is untouched, and so
+    /// is a full overcast or storm deck (the footprint goes by the fair and broken share).
+    #[test]
+    fn soft_shade_reads_the_light_tap_wide() {
+        // Mirrors of cloud_archetype_march.wesl's level of detail: a footprint of `dist` times
+        // ARCH_FOOT_PER_UNIT, the shape volume's texel ARCH_SHAPE_TEXEL, the maps' level from 220,000.
+        let (foot_per_unit, shape_texel, cone) = (0.0032f32, 256.0f32, 1.0f32);
+        let tap_dist = |dist: f32, sd: f32, soft: f32| {
+            let c = cone * sd / foot_per_unit;
+            (dist + sd) + ((dist + sd).max(c) - (dist + sd)) * soft
+        };
+        let march = include_str!("cloud_archetype_march.wesl");
+        for line in [
+            "const ARCH_SHAPE_TEXEL: f32 = 256.0;",
+            "const ARCH_FOOT_PER_UNIT: f32 = 0.0032;",
+            "const ARCH_TAP_CONE: f32 = 1.0;",
+            "let cone = ARCH_TAP_CONE * sd / ARCH_FOOT_PER_UNIT;",
+            "return mix(dist + sd, max(dist + sd, cone), clamp(vc_arch.pad13.x, 0.0, 1.0) * (1.0 - arch_deck_share()));",
+            "arch_sample_density(pos + ldir * sd1, cam_xz, arch_light_tap_dist(dist, sd1), false,",
+            "arch_sample_density(pos + ldir * sd0, cam_xz, dist + sd0, true,",
+        ] {
+            assert!(march.contains(line), "{line}");
+        }
+        assert_eq!(EdgeLab::SHIPPED.uniform_soft_shade(), 1.0);
+        assert_eq!(EdgeLab::OFF.uniform_soft_shade(), 0.0);
+        for dist in [0.0f32, 2_000.0, 20_000.0, 80_000.0, 300_000.0, 600_000.0] {
+            // Off: the point tap at the view's own level, exactly as before.
+            assert_eq!(tap_dist(dist, 1_400.0, 0.0), dist + 1_400.0);
+            // Shipped: a footprint at least the tap's distance, so the shape volume is read at
+            // texels of 1,400 units or more and the maps a level coarser, near or far.
+            let foot = tap_dist(dist, 1_400.0, 1.0) * foot_per_unit;
+            assert!(foot >= 1_400.0 - 1e-2, "{dist}: {foot}");
+            assert!((foot / shape_texel).log2() >= 2.45 - 1e-3, "{dist}");
+            assert!((tap_dist(dist, 1_400.0, 1.0) / 220_000.0).log2() >= 0.99, "{dist}");
+            // Never finer than the view's own level.
+            assert!(tap_dist(dist, 1_400.0, 1.0) >= dist + 1_400.0);
         }
     }
 

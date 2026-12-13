@@ -93,7 +93,8 @@ struct CloudArchetypeUniform {
     lab11: vec4<f32>,
     // LAB per-cloud range (0 every cloud alike): x varsoft; yzw unused (0).
     lab12: vec4<f32>,
-    // Unused (0): its slot is kept so the slots after it keep their places.
+    // x LAB softshade (`arch_light_tap_dist`); yzw unused (0). The slot keeps the slots after it in
+    // their places.
     pad13: vec4<f32>,
     // LAB per-cloud body (0 every cloud alike, no second lattice): x the depth of the thinning
     // (vardens), y the carve's own share (varcarve), z varwarp, w varmix.
@@ -1135,6 +1136,25 @@ fn arch_under_light(tau_above: f32, sky_top: vec3<f32>) -> vec3<f32> {
     return clamp(vc_arch.lab21.y, 0.0, 2.0) * (sky_top * clamp(t_rel, 0.30, 1.6) + arch_sky_horizon * 0.10);
 }
 
+// LAB softshade (pad13.x; 0 the point tap as before, 1 shipped) [design]: the footprint the
+// medium-scale sun-ward light tap reads the clouds at. That tap stands for the light coming
+// through about ARCH_TAP_CONE of its 1,400 units of cloud, but read at the view's own level of
+// detail it was a point: where it crossed a smooth lobe's surface (its shape alone, no detail) the
+// light stepped from lit to fully shaded (its optical depth, times the billow gain, takes the
+// light to a few percent), and the step traced the lobe's surface as a long crisp curve inside a
+// cloud seen from below. Read at a footprint as wide as the tap's own distance (the shape volume a
+// level of about 2.5 coarser at 1,400 units, the maps' a level coarser), the tap's density changes
+// over about its own distance, so the terminator turns over some 1,400 units instead of a few
+// hundred. The detailed near tap (480 units) is not changed: it carries the fine billow relief.
+// The fair and broken skies only: the overcast and storm deck (approved with the point tap) keeps
+// it, by the deck's share of the sky.
+const ARCH_TAP_CONE: f32 = 1.0;
+
+fn arch_light_tap_dist(dist: f32, sd: f32) -> f32 {
+    let cone = ARCH_TAP_CONE * sd / ARCH_FOOT_PER_UNIT;
+    return mix(dist + sd, max(dist + sd, cone), clamp(vc_arch.pad13.x, 0.0, 1.0) * (1.0 - arch_deck_share()));
+}
+
 // 6-step exponentially-spaced sun shadow march (tight near taps catch individual 3D Worley
 // cauliflower billows and protruding edge tufts!) + 3-octave Bauer multi-scattering lighting.
 fn arch_eval_light(
@@ -1175,7 +1195,7 @@ fn arch_eval_light(
             // Medium-scale puff-on-puff shadow uses `detailed = false` (128^3 shape volume only),
             // skipping 2x curl + 64^3 detail fetches while keeping crisp sculpted billow contrast.
             let sd1 = 1400.0;
-            let s1 = arch_sample_density(pos + ldir * sd1, cam_xz, dist + sd1, false, noise_base, noise_sampler, noise_erosion).x;
+            let s1 = arch_sample_density(pos + ldir * sd1, cam_xz, arch_light_tap_dist(dist, sd1), false, noise_base, noise_sampler, noise_erosion).x;
             tau_local += s1 * 1250.0;
             handoff = 2200.0;
         }
