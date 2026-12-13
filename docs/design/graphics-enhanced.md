@@ -5142,16 +5142,44 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     under Physical lighting when it has a front; under the archetype march it has none, so the air
     then takes no cloud shadow either, rather than the lean model's. medium_air_local.rs binds the
     same published image as the grid (`AirState::cloud_view`), so it follows the same choice.
-  - *Look keys* [design, for tuning by eye] (cloud_archetypes.rs `EdgeLab`, the uniform's `lab9` to
-    `lab21`): the edges, per-cloud and per-day variety, thin fade, forms, raised bases and a high layer
-    of the fair and broken skies, and the overcast and storm deck's relief, shade, storm, lid, fog and
-    underside light. Each has an off value (`EdgeLab::OFF`) at which its code is skipped or its term is
-    the one it replaced; all are off, so the clouds draw as described above (tests
-    `edge_lab_at_off_values_changes_nothing`, `per_cloud_terms_are_shared`). Not kept: rain shafts
+  - *The look that ships* [design: the values the user approved from stills on 13 Dec 2026, set with
+    `NVF_CLOUD_LAB` on a lab branch; cloud_archetypes.rs `EdgeLab::SHIPPED`, test
+    `shipped_defaults_are_the_approved_look`]: whenever Physical lighting and Volumetric clouds are on, a
+    normal build (no `dev-aids` feature, no variable) draws the archetype clouds with the values below.
+    There is no settings row for it; with Volumetric clouds off nothing here runs. Every key also has an
+    off value (`EdgeLab::OFF`) at which its code is skipped or its term is the one it replaced, so the
+    clouds draw as they did before the keys existed; the tests hold each switch to that
+    (`edge_lab_at_off_values_changes_nothing`, `per_cloud_terms_are_shared`). The fair and broken skies:
+
+    | Key | Shipped | What it does [design] |
+    |---|---|---|
+    | `feather`, `vapour`, `toe` | 0.5, 0.3, 0.28 | the edge ramp's outer part relaxes toward the thin pieces' soft ramp (0.85), thin vapour reaches 0.3 of the ramp past the noise's cut, the thinnest density eases in over 0.28 of the ramp (off: 0, 0, 0.10) |
+    | `carvevar` | -0.45 | the shape noise's carve swings with the map's regime channel: stretches of big merged heaps and of small broken ones |
+    | `shapewarp` | 6000 | the slow bulge field moves the shape lookup by up to 6,000 world units |
+    | `shapemix`, `shapescale` | 0.6, 0.45 | a second, coarser lookup of the shape volume (0.45 of the frequency) mixed in where the regime is high: one more read of the shape volume per density sample |
+    | `varsoft`, `vardens`, `varcarve`, `varwarp`, `varmix` | 0.6, 1, 1, 0.8, 0.8 | each cloud's own values (value noise on a 13-cell lattice across the maps' 280,000-unit repeat, about 21,500 units a cell, integer hashes, no texture) move its edge softness, thin its density (never under 0.6 of the global density), and set its carve swing, bulge move and coarse-lookup share |
+    | `dayvar`, `daylayout` | 1, 1 | the game day deals the per-cloud values afresh (turning to the next day's between 21:00 and midnight) and moves the look keys' centres by a slow swing of the day within the user's limits; the maps' lookup moves on about 78,000 units a day, continuously, so each day has its own layout |
+    | `thinfade`, `thinstart` | 0.6, 0.5 | thin columns let the sky through: a column keeps 0.4 of its extinction at a cloud's outline, all of it from half a coverage window above the threshold; the shadow field, the cloud IBL and the ground shadows take it |
+    | `varsize`, `tufts`, `varflat`, `fragments` | 0.7, 0.35, 0.6, 0.5 | each cloud's footprint grows or shrinks by up to 0.35 of the window; about a third of the sky's clouds, by a slow 70,000-unit field, shrink to small tufts while the rest merge (the cover about kept); clouds are flattened toward wide, low forms; small detached pieces stand in a ring outside the outlines (one more map read there) |
+    | `varheight` | 1 | the clouds' base is raised by a smooth 70,000-unit field, up to 0.14 of the slab, less under a deck; no cloud is cut (at most 551 units of base change across 5,000 units of ground) |
+    | `high`, `highscale`, `highwisp` | 1, 1, 0.5 | a thin high layer well above the slab, drawn by the march's own pass: cirrocumulus cells, cirrus fibres or both, its amount from the weather's upper cloud layer and cloud amount times the day's cover, its form from the day; capped at 0.35 opacity, no ground shadow; the shipped cirrus veil fades out as it comes in |
+
+    Keys of the lab not in the look keep their off values: `edgewisp`, `edgeero`, `edgewarp`,
+    `varwisp`, `varscale`, `varero` (0) and `varcell` (13). Known limits: the skies for a given save and
+    day differ from those before the update (the per-cloud values, the day's deal and the layout all
+    change), and the same date may look different from one release to the next if a key moves
+    [design]; the day keys read the calendar's own day count of the date plus the hour
+    (sky.rs `SkyState::cloud_day_clock`), so a date has one sky whatever hour a session began and in
+    every save [design]; the high layer costs about a dozen texture reads per sky pixel that sees it
+    (`arch_eval_high`), and the variety keys a few more reads and hashes per density sample; neither is
+    measured [hypothesis: affordable on the reference machines, not profiled].
+    The rain and overcast deck keeps its look from before: the deck's keys (`relief`, `deckshade`,
+    `storm`, `rainstorm`, `lidcap`, `deckfog`, `underlight`) are in the code at their off values, for
+    tuning with the developer aid below [design]. Not shipped and removed from the code: rain shafts
     under the deck, a pale band low on the sky under a high-cover deck and a glow of the deck around a
-    lightning strike.
+    lightning strike (the scene's lightning flash and the clouds' broad flash light are as before).
   - *Developer aid*: `NVF_CLOUD_LAB="key=value,..."` sets the look's values without a rebuild (`dens`,
-    `light`, `shadow`, `phase`, the lobes and gains, and every look key;
+    `light`, `shadow`, `phase`, the lobes and gains, and every key of the table above and those left off;
     cloud_archetypes.rs `CloudLab`, `EdgeLab`). Unset keys keep the shipped values. It is read only
     through `dev_aids::var`, so like the aids above it exists in tests, debug builds and a build with the
     `dev-aids` feature; a release build never reads it and draws with the values given here (test

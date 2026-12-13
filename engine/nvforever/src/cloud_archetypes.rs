@@ -1247,9 +1247,35 @@ impl EdgeLab {
         underlight: 0.0,
     };
 
-    /// The values the clouds are drawn with without the lab: every key off for now, the clouds
-    /// as before.
-    pub const SHIPPED: EdgeLab = EdgeLab::OFF;
+    /// The look that ships [design: the values the user approved from stills on 13 Dec 2026, set
+    /// with `NVF_CLOUD_LAB` on the lab branch]: the fair and broken skies' edges, per-cloud and
+    /// per-day variety, thin fade, forms, raised bases and the high layer. The keys not named here
+    /// keep their off values (the overcast and storm deck's among them: the deck as before).
+    pub const SHIPPED: EdgeLab = EdgeLab {
+        carvevar: -0.45,
+        shapewarp: 6000.0,
+        shapemix: 0.6,
+        shapescale: 0.45,
+        feather: 0.5,
+        vapour: 0.3,
+        toe: 0.28,
+        vardens: 1.0,
+        varcarve: 1.0,
+        varwarp: 0.8,
+        varmix: 0.8,
+        varsoft: 0.6,
+        dayvar: 1.0,
+        daylayout: 1.0,
+        thinfade: 0.6,
+        thinstart: 0.5,
+        varsize: 0.7,
+        tufts: 0.35,
+        varflat: 0.6,
+        fragments: 0.5,
+        varheight: 1.0,
+        high: 1.0,
+        ..EdgeLab::OFF
+    };
 
     /// `lab9` to `lab12` of the uniform, each value held to the range it was meant for.
     pub fn uniform(&self) -> [Vec4; 4] {
@@ -4108,6 +4134,61 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
+    }
+
+    /// The defaults are the look the user approved from stills on 13 Dec 2026, key for key (every
+    /// field named, so a key added later must be placed here too); the keys not in that look keep
+    /// their off values; the global density stays 1.
+    #[test]
+    fn shipped_defaults_are_the_approved_look() {
+        let approved = EdgeLab {
+            // The fair and broken skies.
+            carvevar: -0.45,
+            shapewarp: 6000.0,
+            shapemix: 0.6,
+            shapescale: 0.45,
+            feather: 0.5,
+            vapour: 0.3,
+            toe: 0.28,
+            vardens: 1.0,
+            varcarve: 1.0,
+            varwarp: 0.8,
+            varmix: 0.8,
+            varsoft: 0.6,
+            dayvar: 1.0,
+            daylayout: 1.0,
+            thinfade: 0.6,
+            thinstart: 0.5,
+            varsize: 0.7,
+            tufts: 0.35,
+            varflat: 0.6,
+            fragments: 0.5,
+            varheight: 1.0,
+            high: 1.0,
+            highscale: 1.0,
+            highwisp: 0.5,
+            // The rain and overcast deck: as before (off).
+            relief: 0.0,
+            deckshade: 0.0,
+            storm: 0.0,
+            rainstorm: 0.0,
+            lidcap: 0.0,
+            deckfog: 0.0,
+            underlight: 0.0,
+            // Not in the look: off.
+            edgewisp: 0.0,
+            edgeero: 0.0,
+            edgewarp: 0.0,
+            varwisp: 0.0,
+            varscale: 0.0,
+            varero: 0.0,
+            varcell: 13.0,
+        };
+        assert_eq!(EdgeLab::SHIPPED, approved);
+        let o = EdgeLab::OFF;
+        assert_eq!((o.highscale, o.highwisp, o.varcell, o.thinstart), (approved.highscale, approved.highwisp, approved.varcell, approved.thinstart));
+        assert_eq!(CloudLab::shipped().edges, approved);
+        assert_eq!(CloudLab::shipped().dens, 1.0);
     }
 
     /// A build without the developer aids draws the shipped look whatever `NVF_CLOUD_LAB` says:
