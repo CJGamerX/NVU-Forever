@@ -3,10 +3,10 @@
 //! Thread-safe `Arc<Mutex<Inner>>` bridge between `fnv-codemod`'s `Phase3cHost`
 //! and `engine/nvforever`'s `CodemodRenderFxPlugin`:
 //! - Tracks secondary RTT cameras, HUD/mesh RTT bindings and PBR material layers.
-//!   Legacy post-shader commands are refused and reclaimed by the engine.
+//! - Carries validated shader pairs and player-selected admission limits.
 //! - Queues `Phase3cEngineOp`s for the Bevy main/render worlds.
 //! - Supports `report_finished_handle` -> `drain_finished_handles()` reclamation
-//!   when a reserved shader command is refused or another resource fails.
+//!   when a resource fails.
 //! - Retires every resource cleanly on `HandlesReleased`, `LayersCleared`, and
 //!   `OwnerRetired` with zero vanilla impact when no render mod is active.
 
@@ -15,7 +15,7 @@ use fnv_codemod::modifiers::{LayerName, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase3c::{
     HudRttSpec, MaterialOverrideSpec, MaterialTarget, Phase3cAction, Phase3cCommand, Phase3cHost,
-    PostShaderSpec, RenderCameraSpec, MATERIAL_LAYER_TARGET_PREFIX,
+    PostShaderSpec, RenderCameraSpec, ShaderBudget, MATERIAL_LAYER_TARGET_PREFIX,
 };
 use fnv_codemod::ScopeEvent;
 use std::collections::BTreeMap;
@@ -92,6 +92,7 @@ pub struct ActiveMaterialLayer {
 
 #[derive(Default)]
 struct Inner {
+    shader_budget: ShaderBudget,
     post_shaders: BTreeMap<(OwnerScope, HandleToken), String>,
     render_cameras: BTreeMap<(OwnerScope, HandleToken), String>,
     hud_rtts: BTreeMap<(OwnerScope, HandleToken), HandleToken>,
@@ -107,6 +108,10 @@ pub struct Phase3cBridge {
 }
 
 impl Phase3cBridge {
+    pub fn set_shader_budget(&self, budget: ShaderBudget) {
+        self.lock().shader_budget = budget;
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -159,6 +164,8 @@ impl Phase3cBridge {
 }
 
 impl Phase3cHost for Phase3cBridge {
+    fn shader_budget(&self) -> ShaderBudget { self.lock().shader_budget }
+
     fn apply_actions(&self, actions: &[Phase3cAction]) {
         let mut inner = self.lock();
         for action in actions {

@@ -620,8 +620,9 @@ the bullet and note the ruling in the spec it links to.
     icon setting `sCriticalStrikeIcon`. Show a message or the icon?
     ([combat-rules §4](spec-notes/combat-rules.md))
 33. **3D scopes (test version built, off by default).** The gun stays on screen and the
-    zoomed world shows in its scope's lens: "3D scopes (test)" on the settings page, or
-    `--scope-3d`. It works for 17 scope models (sniper, hunting, varmint/Ratslayer, 9mm,
+    zoomed world shows in its scope's lens: `--scope-3d` on the command line
+    (its settings-page row was removed at the owner's request, #7806). It works for 17 scope models
+    (sniper, hunting, varmint/Ratslayer, 9mm,
     laser, trail carbine); other scoped guns keep the original overlay. It costs about
     1.7 ms a frame while aiming (5.7 → 7.4 ms in Goodsprings). Keep it, make it the default, and should the view around
     the lens zoom a little (now 0.2 of the way) or not at all? ([scope-3d-lens](design/scope-3d-lens.md))

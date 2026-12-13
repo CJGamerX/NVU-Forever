@@ -471,13 +471,22 @@ impl Game<'_> {
             return;
         }
         let Some(x) = self.extra.get(&r) else { return };
+        // The sources of `r`'s permanent effects that are not a worn item's, read in one
+        // walk of every active effect (and only when `r` lists an ability), not one walk
+        // per ability in its spell list. IsSpellTarget and IsSpellTargetAlt sync their
+        // subject first, and cost 11 and 16 µs a call [observed: 2026-12-12, the script
+        // profiler on a 244-plugin load order, 4.3 and 2.7 calls a frame]; these walks,
+        // one per ability (many on the player, perks and traits included), are most of
+        // it [hypothesis: read from the code, not timed apart].
+        let effects = &self.effects;
+        let mut have: Option<Vec<FormId>> = None;
         let mut missing: Vec<FormId> = Vec::new();
         for &s in &x.spells {
-            if self.spell_type(s) == Some(SPELL_ABILITY)
-                && !x.dispelled.contains(&s)
-                && !self.effects.iter().any(|e| e.target == r && e.source == s && e.permanent && e.worn.is_none())
-            {
-                missing.push(s);
+            if self.spell_type(s) == Some(SPELL_ABILITY) && !x.dispelled.contains(&s) {
+                let have = have.get_or_insert_with(|| effects.iter().filter(|e| e.target == r && e.permanent && e.worn.is_none()).map(|e| e.source).collect());
+                if !have.contains(&s) {
+                    missing.push(s);
+                }
             }
         }
         for spell in missing {
@@ -629,7 +638,11 @@ impl Game<'_> {
         } else {
             false
         };
-        if worn.is_empty() && !self.effects.iter().any(|e| e.target == r && e.worn.is_some()) {
+        // `r`'s worn items' effects, read once: whether there are any decides the early
+        // way out, and the list is what is compared below (was two walks of every active
+        // effect; `Game::sync_abilities` has the IsSpellTarget cost, observed 2026-12-12).
+        let mut have: Vec<(FormId, FormId)> = self.effects.iter().filter(|e| e.target == r).filter_map(|e| Some((e.worn?, e.source))).collect();
+        if worn.is_empty() && have.is_empty() {
             return;
         }
         let loaded = self.effects_loaded(r);
@@ -641,7 +654,6 @@ impl Game<'_> {
             let off = self.extra.get(&r).map(|x| x.worn_dispelled.as_slice()).unwrap_or(&[]);
             worn.into_iter().filter(|w| !off.contains(&w.0)).collect()
         };
-        let mut have: Vec<(FormId, FormId)> = self.effects.iter().filter(|e| e.target == r).filter_map(|e| Some((e.worn?, e.source))).collect();
         have.sort();
         have.dedup();
         for &(item, ench) in &have {
