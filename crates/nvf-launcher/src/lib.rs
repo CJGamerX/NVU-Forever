@@ -19,6 +19,8 @@ mod fomod;
 mod fonts;
 #[cfg(feature = "desktop")]
 mod home_folder;
+#[cfg(feature = "desktop")]
+mod intro;
 pub mod launch;
 #[cfg(feature = "desktop")]
 mod modlist;
