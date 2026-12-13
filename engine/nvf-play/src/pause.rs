@@ -8418,7 +8418,8 @@ mod tests {
     /// the tab's line.
     #[test]
     fn the_rails_up_from_its_first_line_reaches_the_box_and_f6_leaves_it() {
-        let mut app = tab_app(SettingsFocus::Rail(RailItem::Changed));
+        // The rail's first line: the Simple and Advanced views' View line (#7674), over Changed.
+        let mut app = tab_app(SettingsFocus::Rail(RailItem::View(false)));
         app.world_mut().resource_mut::<PauseAid>().actions = vec![(0.0, "up".into())];
         app.update();
         assert_eq!(page_state(&app).1, SettingsFocus::SearchText);
