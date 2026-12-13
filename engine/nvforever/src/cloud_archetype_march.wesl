@@ -283,6 +283,10 @@ fn arch_sample_shape(world_xz: vec2<f32>, mip: f32) -> vec3<f32> {
 // is whole) and ARCH_SCUD_AMB, so the torn pieces under the deck, lit only by what comes through
 // it, read darker than the underside behind them. With no scud exactly (sigma, h, amb).
 const ARCH_SCUD_AMB: f32 = 0.15;
+// The scud lookup's domain warp: the field's repeat in world units (no whole multiple of the
+// scud's 14,250-unit repeat) and its reach in units of the shape volume [design].
+const ARCH_SCUD_WARP: f32 = 91500.0;
+const ARCH_SCUD_WARP_AMP: f32 = 0.35;
 
 fn arch_scud_out(sigma: f32, scud: f32, h: f32, amb: f32) -> vec3<f32> {
     if scud <= 0.0 {
@@ -359,7 +363,15 @@ fn arch_density_deck(
     if scud_band > 0.0 {
         let foot_s = max(dist * ARCH_FOOT_PER_UNIT, 1.0);
         let adv_s = vec3<f32>(vc_arch.wind.x * 1.6, -vc_arch.sun_color.w * 30.0, vc_arch.wind.y * 1.6);
-        let q_s = (pos + adv_s) * vec3<f32>(2.3, 3.0, 2.3) * ARCH_INV_SHAPE + vec3<f32>(0.21, 0.47, 0.83);
+        // The shape volume repeats every 32,768 units, so read 2.3 times across it repeats every
+        // 14,250 units of ground: low over the horizon, where many repeats stand side by side, the
+        // same tufts showed again and again. A slow field (the curl map over ARCH_SCUD_WARP units,
+        // incommensurate with that repeat) moves the lookup by up to ARCH_SCUD_WARP_AMP of the
+        // volume (about 5,000 units of ground), more than a tuft is wide, so neighbours a repeat
+        // apart differ; the noise and its cut are the same, so the band holds as much scud as before.
+        let scud_warp = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pos.xz + adv_s.xz) * (1.0 / ARCH_SCUD_WARP) + vec2<f32>(0.61, 0.29), 4.0).rg * 2.0 - 1.0;
+        let q_s = (pos + adv_s) * vec3<f32>(2.3, 3.0, 2.3) * ARCH_INV_SHAPE + vec3<f32>(0.21, 0.47, 0.83)
+            + vec3<f32>(scud_warp.x, 0.0, scud_warp.y) * ARCH_SCUD_WARP_AMP;
         let n_sc = textureSampleLevel(vc_shape_volume, noise_sampler, q_s, clamp(log2(foot_s * 2.3 / ARCH_SHAPE_TEXEL), 0.0, 5.0)).r;
         scud = vc_arch.ground_bounce.w * 0.8 * scud_band * (1.0 - smoothstep(0.26, 0.40, n_sc));
     }
