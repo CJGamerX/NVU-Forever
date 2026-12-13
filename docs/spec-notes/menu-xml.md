@@ -386,7 +386,9 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   (`Locus::Full`) menus unchanged pending separate verification. With the whole
   `HUDMainMenu` drawn from its tiles, the mods' tiles in it are laid out by
   `layout_hud_overlay` too, the file's own tiles by `layout()` as before [design]: a mod
-  prompt whose `<rect>` sets `<locus> &false;` and whose children copy that rect's `x` and
+  prompt (Dynamic Interaction Prompts, Nexus `#91449`, version 1.6,
+  `menus\prefabs\Naughtilus\DIP_Prompt.xml`, its `DIP_P` rect) whose `<rect>` sets
+  `<locus> &false;` and whose children copy that rect's `x` and
   `y` (written for the screen's middle) stood at twice its place, off the screen, with
   the whole menu drawn and at its place with only the mods' tiles drawn [hypothesis: the
   original places such children from the nearest tile above with its locus on, as the
