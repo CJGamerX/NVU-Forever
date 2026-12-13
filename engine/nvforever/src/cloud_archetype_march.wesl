@@ -1505,15 +1505,18 @@ fn arch_eval_cirrus(
 // layered non-harmonic noise octaves with only gentle wind-aligned shear and broad undulation:
 // - Cirrocumulus cells (`form` -> 0): two slightly fanned, offset reads of `vc_detail_volume` B and A
 //   (3D Worley billows at 4+8 and 12 cells/repeat across non-harmonic repeats `ARCH_HIGH_CELL_COARSE`
-//   and `ARCH_HIGH_CELL_FINE`, stretched 1.10x and 1.05x along the wind on a cell day, toward the
-//   fibres' 1.50x and 1.35x as the form turns to fibres), modulated across each
+//   and `ARCH_HIGH_CELL_FINE`, kept at constant `ARCH_HIGH_CELL_ROUND_*` 1.10x and 1.05x stretch and
+//   `ARCH_HIGH_CELL_SHEAR_*` 600 by 150-unit warp so mixed days never divide large drifted coordinates
+//   by a spatially varying stretch), modulated across each
 //   patch by `vc_curl_map` A (cell size) and B (loose clustering and uneven gaps) with a smooth
 //   threshold-free remap, varying veil-to-dapple contrast, and fine-cell erosion at the margins so
 //   patches fray into isolated soft tufts.
-// - Cirrus fibres (`form` -> 1): three anisotropic wind-aligned scales stretched 5.0x, 7.3x and
-//   5.7x along the upper wind with slight fanning (0 deg, +6.5 deg, -5.5 deg) from
-//   `vc_detail_volume` B/A (Worley spindles) and `vc_curl_map` A/B (smooth brushed fBm), plus an
-//   upwind mid-scale read so strands start with a denser generating head and thin downwind.
+// - Cirrus fibres (`form` -> 1): three anisotropic wind-aligned scales stretched 3.75x, 5.5x and
+//   4.25x along the upper wind with slight fanning (0 deg, +6.5 deg, -5.5 deg) from
+//   `vc_detail_volume` B/A (Worley spindles) and `vc_curl_map` A/B (smooth brushed fBm), rotated
+//   into each scale's fanned frame before adding purely along-strand shear and per-strand stagger
+//   (zero across-strand bending), plus an upwind mid-scale read so strands start with a denser
+//   generating head and thin downwind.
 // - Mixed days (`highwisp` around 0.5): an upwind macro read shifts `form` toward fibres on the
 //   downwind half of each patch so cells dissolve into streaming fibres downwind.
 // Fine octaves fade smoothly with projected footprint `foot_h` toward the horizon. Opacity stays
@@ -1521,27 +1524,26 @@ fn arch_eval_cirrus(
 // no dark base, and floored above the sky behind the ray.
 const ARCH_HIGH_ALT: f32 = 16000.0;
 // Non-harmonic repeats (world units at highscale 1) for cirrocumulus cells and anisotropic cirrus
-// fibres, along-wind cell stretch ratios, gentle wind-shear warp amplitudes, and peak opacity cap
-// [design].
+// fibres, along-strand shear and stagger amplitudes, and peak opacity cap [design].
 const ARCH_HIGH_CELL_COARSE: f32 = 28000.0;
 const ARCH_HIGH_CELL_FINE: f32 = 15400.0;
-const ARCH_HIGH_CELL_STRETCH_COARSE: f32 = 1.50;
-const ARCH_HIGH_CELL_STRETCH_FINE: f32 = 1.35;
 const ARCH_HIGH_FIBRE_MAIN: f32 = 15000.0;
 const ARCH_HIGH_FIBRE_LONG: f32 = 24500.0;
 const ARCH_HIGH_FIBRE_SHEET: f32 = 34000.0;
-// The three fibre scales' length along the wind over their width (were 7.5, 11 and 8.5).
-const ARCH_HIGH_FIBRE_ASPECT_MAIN: f32 = 5.0;
-const ARCH_HIGH_FIBRE_ASPECT_LONG: f32 = 7.3;
-const ARCH_HIGH_FIBRE_ASPECT_SHEET: f32 = 5.7;
+// The three fibre scales' length along the wind over their width (half of the original 7.5, 11
+// and 8.5; were 5.0, 7.3 and 5.7) [design].
+const ARCH_HIGH_FIBRE_ASPECT_MAIN: f32 = 3.75;
+const ARCH_HIGH_FIBRE_ASPECT_LONG: f32 = 5.5;
+const ARCH_HIGH_FIBRE_ASPECT_SHEET: f32 = 4.25;
+// Purely along-strand shear and mid-scale per-strand phase/length stagger for fibres (zero
+// across-strand warp so strands stay unbent; was 1500 along by 350 across) [design].
 const ARCH_HIGH_SHEAR_ALONG: f32 = 1500.0;
-const ARCH_HIGH_SHEAR_ACROSS: f32 = 350.0;
+const ARCH_HIGH_FIBRE_STAGGER: f32 = 1200.0;
 const ARCH_HIGH_CELL_NUDGE_ALONG: f32 = 150.0;
-// The cells' own shear and stretch at the cell end of the form (form 0): round dapples again, the
-// warp only as strong as keeps the swirl loops away and still directional (4 : 1 along the wind,
-// never even all round, which is what curled the lattice into loops) [design: tuned by eye from
-// stills, 13 Dec 2026, cells read as streaks with the fibres' values]. Toward the fibre end
-// (form 1) the cells take the fibres' values above, blended by the fibres' weight.
+// The cells' own constant shear and stretch: round dapples under a 4 : 1 directional warp
+// (never even all round, which curled the lattice into loops, and never varied spatially with
+// `w_fib`, which divided large drifted coordinates by a moving denominator and drew concentric
+// contour ribs on mixed days) [design: tuned by eye from stills, 13 Dec 2026].
 const ARCH_HIGH_CELL_SHEAR_ALONG: f32 = 600.0;
 const ARCH_HIGH_CELL_SHEAR_ACROSS: f32 = 150.0;
 const ARCH_HIGH_CELL_ROUND_COARSE: f32 = 1.10;
@@ -1628,8 +1630,8 @@ fn arch_high_cell_density(
 }
 
 // Anisotropic cirrus fibre density in [0, 1] from three fanned non-harmonic wind-stretched noise
-// scales (`s1_b`/`s1_a` primary 5.0x spindles, `s2_b`/`s2_a` longer 7.3x fanned spindles,
-// `s3_a`/`s3_b` 5.7x brushed fBm sheets) plus upwind-correlated head/tail modulation (`head_noise`
+// scales (`s1_b`/`s1_a` primary 3.75x spindles, `s2_b`/`s2_a` longer 5.5x fanned spindles,
+// `s3_a`/`s3_b` 4.25x brushed fBm sheets) plus upwind-correlated head/tail modulation (`head_noise`
 // here vs `tail_noise` upwind) so strands start denser at their head and thin downwind, with
 // varying veil-to-strand contrast and footprint-aware horizon softening [design].
 fn arch_high_fibre_density(
@@ -1650,9 +1652,9 @@ fn arch_high_fibre_density(
     let keep_f_fine = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
     let keep_f_mid = 1.0 - smoothstep(750.0 * scale, 2300.0 * scale, foot_h);
     let s1_broad = smoothstep(0.18, 0.86, mix(0.5, s1_b, keep_f_mid));
-    let s1_fine = smoothstep(0.24, 0.88, mix(0.5, s1_a, keep_f_fine));
+    let s1_fine = smoothstep(0.18, 0.90, mix(0.5, s1_a, keep_f_fine));
     let s2_broad = smoothstep(0.20, 0.86, mix(0.5, s2_b, keep_f_mid));
-    let s2_fine = smoothstep(0.22, 0.88, mix(0.5, s2_a, keep_f_fine));
+    let s2_fine = smoothstep(0.18, 0.90, mix(0.5, s2_a, keep_f_fine));
     let s3_sheet = smoothstep(0.16, 0.84, mix(0.5, s3_a, keep_f_mid));
     let s3_brush = smoothstep(0.20, 0.86, mix(0.5, s3_b, keep_f_mid));
 
@@ -1660,9 +1662,15 @@ fn arch_high_fibre_density(
     let tail = smoothstep(0.26, 0.82, tail_noise);
     let head_body = (0.55 * s1_broad + 0.45 * s3_brush) * (0.35 + 0.65 * s1_broad)
                   * (0.30 + 0.70 * head) * (0.55 + 0.45 * s3_sheet);
-    let tail_strands = (0.48 * s2_broad * (0.35 + 0.65 * s3_brush)
-                      + 0.32 * s2_fine * s2_fine
-                      + 0.28 * s1_fine * s1_fine)
+    // Gate the single-octave 12-cell Worley scales (`s1_fine`, `s2_fine`) by incommensurate
+    // differently-fanned broad scales and drop their squaring so they add irregular fine wisps
+    // rather than an evenly spaced bright comb [design].
+    let fine_s2 = s2_fine * (0.25 + 0.75 * s1_broad) * (0.30 + 0.70 * s3_brush);
+    let fine_s1 = s1_fine * (0.25 + 0.75 * s2_broad) * (0.30 + 0.70 * s3_sheet);
+    let tail_strands = (0.62 * s2_broad * (0.35 + 0.65 * s3_brush)
+                      + 0.30 * fine_s2
+                      + 0.22 * fine_s1
+                      + 0.08 * s1_broad * s3_sheet)
                      * (0.28 + 0.72 * max(tail, 0.55 * head));
 
     let fib_contrast = mix(0.32, 0.94, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_f_mid);
@@ -1732,39 +1740,36 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
     let form = arch_high_form(vc_arch.lab21.x, wisp, pc.b - pc.a, downwind);
     let w_fib = smoothstep(0.08, 0.92, form);
     let w_cell = 1.0 - w_fib;
-    // Broad wind-aligned shear (A varies slowly across the wind, nearly constant along it) plus a
-    // subtle broad cross-wind undulation (B), using smooth Perlin fBm rather than a rotational curl.
+    // Broad wind-aligned shear field (`sh.a`, `sh.b`), using smooth Perlin fBm rather than a
+    // rotational curl; the cell path keeps its own 600 by 150-unit warp and the fibre path applies
+    // shear strictly along each fanned strand axis (zero across-strand warp) [design].
     let along_raw = dot(p, wind_dir);
     let across_raw = dot(p, wind_perp);
     let shear_uv = vec2<f32>(along_raw / (220000.0 * scale), across_raw / (100000.0 * scale)) + vec2<f32>(0.17, 0.43);
     let mip_sh = clamp(log2(foot_h * 256.0 / (100000.0 * scale)), 2.0, 5.0);
     let sh = textureSampleLevel(vc_curl_map, vc_repeat_sampler, shear_uv, mip_sh);
-    let along_m = along_raw + (sh.a * 2.0 - 1.0) * (ARCH_HIGH_SHEAR_ALONG * scale);
-    let across_m = across_raw + (sh.b * 2.0 - 1.0) * (ARCH_HIGH_SHEAR_ACROSS * scale);
     let contrast_noise = 0.55 * wm.a + 0.45 * pc.b;
     var shape = 0.0;
     // 3. Cirrocumulus cells: two slightly fanned, offset, non-harmonic 3D Worley reads (B & A).
-    // Their shear and stretch follow the form: round dapples at the cell end (the CELL_SHEAR and
-    // CELL_ROUND values), the fibres' wind-stretched values at the fibre end, blended by `w_fib`.
+    // Held at constant cell shear and stretch (`ARCH_HIGH_CELL_SHEAR_*`, `ARCH_HIGH_CELL_ROUND_*`)
+    // at every form: bit-identical at form 0, and on mixed days avoids dividing ~10^6-unit drifted
+    // coordinates by a spatially varying stretch (which compressed cells into concentric curved
+    // ribs along `w_fib` contours) [design].
     if w_cell > 0.001 {
-        let shear_along = mix(ARCH_HIGH_CELL_SHEAR_ALONG, ARCH_HIGH_SHEAR_ALONG, w_fib);
-        let shear_across = mix(ARCH_HIGH_CELL_SHEAR_ACROSS, ARCH_HIGH_SHEAR_ACROSS, w_fib);
-        let stretch_c1 = mix(ARCH_HIGH_CELL_ROUND_COARSE, ARCH_HIGH_CELL_STRETCH_COARSE, w_fib);
-        let stretch_c2 = mix(ARCH_HIGH_CELL_ROUND_FINE, ARCH_HIGH_CELL_STRETCH_FINE, w_fib);
-        let along_s = along_raw + (sh.a * 2.0 - 1.0) * (shear_along * scale);
-        let across_c = across_raw + (sh.b * 2.0 - 1.0) * (shear_across * scale);
+        let along_s = along_raw + (sh.a * 2.0 - 1.0) * (ARCH_HIGH_CELL_SHEAR_ALONG * scale);
+        let across_c = across_raw + (sh.b * 2.0 - 1.0) * (ARCH_HIGH_CELL_SHEAR_ACROSS * scale);
         let along_c = along_s + dot(wm.rg * 2.0 - 1.0, wind_dir) * (ARCH_HIGH_CELL_NUDGE_ALONG * scale);
         let s_c1 = ARCH_HIGH_CELL_COARSE * scale;
         let mip_c1 = clamp(log2(foot_h * 64.0 / s_c1), 0.0, 4.5);
-        // Coarse clumps stretched 1.10x (cells) to 1.50x (fibres) along the wind, fanned +4 deg.
-        let u_c1 = (along_c * 0.9976 + across_c * 0.0698) / (stretch_c1 * s_c1);
+        // Coarse clumps stretched 1.10x along the wind, fanned +4 deg.
+        let u_c1 = (along_c * 0.9976 + across_c * 0.0698) / (ARCH_HIGH_CELL_ROUND_COARSE * s_c1);
         let v_c1 = (-along_c * 0.0698 + across_c * 0.9976) / s_c1;
         let q_c1 = vec3<f32>(u_c1 + 0.13, 0.19 + 0.12 * pc.b, v_c1 + 0.37);
         let e_c1 = textureSampleLevel(vc_detail_volume, noise_sampler, q_c1, mip_c1);
-        // Non-harmonic finer octave stretched 1.05x to 1.35x along the wind, counter-fanned -6 deg.
+        // Non-harmonic finer octave stretched 1.05x along the wind, counter-fanned -6 deg.
         let s_c2 = ARCH_HIGH_CELL_FINE * scale;
         let mip_c2 = clamp(log2(foot_h * 64.0 / s_c2), 0.0, 4.5);
-        let u_c2 = (along_c * 0.9945 - across_c * 0.1045) / (stretch_c2 * s_c2);
+        let u_c2 = (along_c * 0.9945 - across_c * 0.1045) / (ARCH_HIGH_CELL_ROUND_FINE * s_c2);
         let v_c2 = (along_c * 0.1045 + across_c * 0.9945) / s_c2;
         let q_c2 = vec3<f32>(u_c2 + 0.59, 0.64 - 0.10 * pc.a, v_c2 + 0.83);
         let e_c2 = textureSampleLevel(vc_detail_volume, noise_sampler, q_c2, mip_c2);
@@ -1783,32 +1788,36 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
         shape += w_cell * cell_d;
     }
     // 4. Anisotropic cirrus fibres: three fanned, non-harmonic wind-stretched noise scales plus
-    // an upwind mid-scale head read for denser generating heads tapering downwind.
+    // an upwind mid-scale head read for denser generating heads tapering downwind. Rotate into each
+    // scale's fanned frame before adding along-strand shear and per-strand stagger so across-strand
+    // displacement is identically zero on every scale (no curved comb bending, no isotropic warp)
+    // [design].
     if w_fib > 0.001 {
-        let along_f = along_m;
-        let across_f = across_m;
         let warp_up_uv = warp_uv - wind_dir * (6500.0 / 38000.0);
         let wm_up = textureSampleLevel(vc_curl_map, vc_repeat_sampler, warp_up_uv, mip_w);
-        // The fibres' aspect along the wind: two thirds of the first 7.5, 11 and 8.5, which drew long
-        // soft smears at the fibre end [design: tuned by eye from stills, 13 Dec 2026]; the warp
-        // (1,500 by 350) and the cells' stretch are unchanged, so no isotropic warp comes in.
-        // Primary 5.0x stretched Worley spindles (0 deg).
+        let shear_a = (sh.a * 2.0 - 1.0) * (ARCH_HIGH_SHEAR_ALONG * scale);
+        let shear_b = (sh.b * 2.0 - 1.0) * (ARCH_HIGH_SHEAR_ALONG * 0.6 * scale);
+        let stagger = (wm.a * 2.0 - 1.0) * (ARCH_HIGH_FIBRE_STAGGER * scale);
+        // The fibres' aspect along the wind: half of the first 7.5, 11 and 8.5 (3.75, 5.5 and 4.25;
+        // 5.0, 7.3 and 5.7 still read a little stretched) [design: tuned by eye from stills, 13 Dec 2026].
+        // Primary 3.75x stretched Worley spindles (0 deg).
         let s_f1 = ARCH_HIGH_FIBRE_MAIN * scale;
         let mip_f1 = clamp(log2(foot_h * 64.0 / s_f1), 0.0, 4.5);
-        let q_f1 = vec3<f32>(along_f / (ARCH_HIGH_FIBRE_ASPECT_MAIN * s_f1) + 0.17, 0.29 + 0.12 * pc.b, across_f / s_f1 + 0.41);
+        let along_f1 = along_raw + shear_a + stagger;
+        let q_f1 = vec3<f32>(along_f1 / (ARCH_HIGH_FIBRE_ASPECT_MAIN * s_f1) + 0.17, 0.29 + 0.05 * sh.a, across_raw / s_f1 + 0.41);
         let e_f1 = textureSampleLevel(vc_detail_volume, noise_sampler, q_f1, mip_f1);
-        // Longer 7.3x stretched Worley spindles fanned +6.5 deg at a non-harmonic scale.
+        // Longer 5.5x stretched Worley spindles fanned +6.5 deg at a non-harmonic scale.
         let s_f2 = ARCH_HIGH_FIBRE_LONG * scale;
         let mip_f2 = clamp(log2(foot_h * 64.0 / s_f2), 0.0, 4.5);
-        let along_f2 = along_f * 0.9936 + across_f * 0.1132;
-        let across_f2 = -along_f * 0.1132 + across_f * 0.9936;
-        let q_f2 = vec3<f32>(along_f2 / (ARCH_HIGH_FIBRE_ASPECT_LONG * s_f2) + 0.53, 0.71 - 0.10 * pc.a, across_f2 / s_f2 + 0.19);
+        let along_f2 = (along_raw * 0.9936 + across_raw * 0.1132) + shear_a * 0.6 + shear_b - stagger;
+        let across_f2 = -along_raw * 0.1132 + across_raw * 0.9936;
+        let q_f2 = vec3<f32>(along_f2 / (ARCH_HIGH_FIBRE_ASPECT_LONG * s_f2) + 0.53, 0.71 - 0.05 * pc.a, across_f2 / s_f2 + 0.19);
         let e_f2 = textureSampleLevel(vc_detail_volume, noise_sampler, q_f2, mip_f2);
-        // Smooth 5.7x wind-brushed Perlin fBm sheets fanned -5.5 deg from `vc_curl_map` A/B.
+        // Smooth 4.25x wind-brushed Perlin fBm sheets fanned -5.5 deg from `vc_curl_map` A/B.
         let s_f3 = ARCH_HIGH_FIBRE_SHEET * scale;
         let mip_f3 = clamp(log2(foot_h * 256.0 / s_f3), 0.0, 5.0);
-        let along_f3 = along_f * 0.9954 - across_f * 0.0958;
-        let across_f3 = along_f * 0.0958 + across_f * 0.9954;
+        let along_f3 = (along_raw * 0.9954 - across_raw * 0.0958) + shear_a;
+        let across_f3 = along_raw * 0.0958 + across_raw * 0.9954;
         let uv_f3 = vec2<f32>(along_f3 / (ARCH_HIGH_FIBRE_ASPECT_SHEET * s_f3) + 0.37, across_f3 / s_f3 + 0.61);
         let e_f3 = textureSampleLevel(vc_curl_map, vc_repeat_sampler, uv_f3, mip_f3);
         let fib_d = arch_high_fibre_density(
