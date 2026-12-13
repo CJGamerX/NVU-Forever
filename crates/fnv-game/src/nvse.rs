@@ -643,12 +643,7 @@ pub fn probe_handler(g: &mut Game, name: &str) -> HandlerProbe {
         return probe;
     }
     let on = Some(FormId::PLAYER_REF);
-    for (label, dispatch) in NVSE_DISPATCHERS {
-        let answered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(g, &RunCtx::default(), &lower, on, on, &[]).is_some()));
-        if answered.unwrap_or(true) {
-            probe.dispatchers.push(label);
-        }
-    }
+    probe.dispatchers = answering_dispatchers(g, &lower, &[]);
     if probe.dispatchers.is_empty() {
         probe.call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(g, &RunCtx::default(), &lower, on, &[]).is_some())).unwrap_or(true);
         if !probe.call {
@@ -656,6 +651,21 @@ pub fn probe_handler(g: &mut Game, name: &str) -> HandlerProbe {
         }
     }
     probe
+}
+
+/// Every dispatcher of [`NVSE_DISPATCHERS`] that answers `name` (lower case) called with
+/// `args` on the player in `g` (or panics: it took the name), in dispatch order. The
+/// registry's jump to a name's dispatcher is the ordered walk's answer only while no
+/// earlier one answers it, whatever the arguments (the `extender_registry` test).
+pub fn answering_dispatchers(g: &mut Game, name: &str, args: &[XVal]) -> Vec<&'static str> {
+    let on = Some(FormId::PLAYER_REF);
+    NVSE_DISPATCHERS
+        .iter()
+        .filter(|(_, dispatch)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(g, &RunCtx::default(), name, on, on, args).is_some())).unwrap_or(true)
+        })
+        .map(|(label, _)| *label)
+        .collect()
 }
 
 /// The names of [`NVSE_DISPATCHERS`], in dispatch order.

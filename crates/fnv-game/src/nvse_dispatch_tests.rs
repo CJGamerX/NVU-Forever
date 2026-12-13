@@ -31,9 +31,11 @@ fn dispatch_cache_hits_and_preserves_precedence_and_unknown_miss() {
     assert!(matches!(first, Some(Ok(XVal::Num(n))) if n == 0.0));
     assert!(g.player.hardcore_was_off);
 
-    // A registered name goes straight to its dispatcher and is not cached (#7895).
-    assert_eq!(registered_dispatcher("disablehardcoretracking").map(|i| NVSE_DISPATCHERS[i].0), Some("hardcore_tracking"));
-    assert!(NVSE_DISPATCH_CACHE.with(|c| c.borrow().get("disablehardcoretracking").is_none()));
+    // A base-game function the extender registry does not list (#7895) is found by the
+    // walk and cached to its dispatcher.
+    assert!(registered_dispatcher("disablehardcoretracking").is_none());
+    let cached_idx = NVSE_DISPATCH_CACHE.with(|c| c.borrow().get("disablehardcoretracking").copied());
+    assert_eq!(cached_idx.map(|i| NVSE_DISPATCHERS[i].0), Some("hardcore_tracking"), "resolved function must populate dispatch cache");
     let second = call(&mut g, &ctx, "disablehardcoretracking", None, &[]);
     assert!(matches!(second, Some(Ok(XVal::Num(n))) if n == 0.0));
 
@@ -42,13 +44,9 @@ fn dispatch_cache_hits_and_preserves_precedence_and_unknown_miss() {
     let r1 = call(&mut g, &ctx, "getuifloat", None, &ui_args);
     let r2 = call(&mut g, &ctx, "getuifloat", None, &ui_args);
     assert_eq!(r1, r2);
+    // A registered extender function goes straight to its dispatcher, not cached (#7895).
     assert_eq!(registered_dispatcher("getuifloat").map(|i| NVSE_DISPATCHERS[i].0), Some("ui_functions"));
-
-    // A name the registry does not list is found by the walk and cached to its dispatcher.
-    assert!(registered_dispatcher("setcasinowinningslevel").is_some());
-    let unlisted = "nvf_test_unlisted_name";
-    assert!(registered_dispatcher(unlisted).is_none());
-    assert!(call(&mut g, &ctx, unlisted, None, &[]).is_none());
+    assert!(!NVSE_DISPATCH_CACHE.with(|c| c.borrow().contains_key("getuifloat")));
 
     // enablekey clears ITR key_masks both cold and warm.
     g.other.itr.key_masks.insert(42, std::collections::BTreeSet::from([1]));

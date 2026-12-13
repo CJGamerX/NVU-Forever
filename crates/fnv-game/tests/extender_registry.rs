@@ -24,7 +24,8 @@ use fnv_game::game::{Game, GameConfig};
 use fnv_game::nvse::{self, OWNER_CALL, OWNER_SCRIPT};
 use fnv_game::GameData;
 use fnv_script::FunctionTable;
-use fnv_sim::{FormStore, RefTable, SimConfig, World};
+use fnv_script::vm::XVal;
+use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -84,7 +85,6 @@ fn extender_registry_matches_what_the_code_answers() {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let probes: BTreeMap<String, nvse::HandlerProbe> = names.iter().map(|n| (n.clone(), nvse::probe_handler(&mut g, n))).collect();
-    std::panic::set_hook(hook);
 
     let actual: BTreeMap<&str, &str> = probes.iter().filter_map(|(n, p)| Some((n.as_str(), p.owner()?))).collect();
     let mut problems = Vec::new();
@@ -93,6 +93,26 @@ fn extender_registry_matches_what_the_code_answers() {
             problems.push(format!("{name}: answered by {} dispatchers ({}); only the first runs: drop the others", probe.dispatchers.len(), probe.dispatchers.join(", ")));
         }
     }
+    // `nvse::call` jumps to a name's dispatcher; the ordered walk would give the same
+    // answer only while no earlier dispatcher answers the name with other arguments.
+    let order: BTreeMap<&str, usize> = nvse::dispatcher_names().enumerate().map(|(i, n)| (n, i)).collect();
+    let shapes: [&[XVal]; 4] = [
+        &[XVal::Num(1.0)],
+        &[XVal::Str("someVar".into())],
+        &[XVal::Ref(FormId::PLAYER_REF.0), XVal::Num(1.0)],
+        &[XVal::Str("someVar".into()), XVal::Num(1.0), XVal::Ref(FormId::PLAYER_REF.0)],
+    ];
+    for (name, owner) in &actual {
+        let Some(&at) = order.get(owner) else { continue };
+        for args in shapes {
+            let earlier: Vec<_> = nvse::answering_dispatchers(&mut g, name, args).into_iter().filter(|d| order[d] < at).collect();
+            if !earlier.is_empty() {
+                problems.push(format!("{name}: owned by {owner}, but the earlier {} answer it with {args:?}", earlier.join(", ")));
+                break;
+            }
+        }
+    }
+    std::panic::set_hook(hook);
 
     if std::env::var_os(BLESS).is_some_and(|v| v == "1") {
         let mut text = HEADER.to_string();
