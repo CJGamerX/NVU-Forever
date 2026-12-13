@@ -22,7 +22,7 @@ A row whose module is not part of a run (lip sync without lip data, the draw dis
 quality presets without the install's preset files) is not on the page then. Some rows are
 hidden while they cannot apply: the upscaler's own rows (Upscaling mode shows only with an
 upscaler on, DLSS model only with DLSS, FSR library only with FSR, Anti-aliasing only with
-the upscaler off) and Generated frames (only with DLSS frame generation). Others stay on the
+the upscaler off or Bilinear) and Generated frames (only with DLSS frame generation). Others stay on the
 page greyed out while the row they need is off, their value kept and the reason in the note
 (`crates/nvf-settings-layout/src/lib.rs`, `NEEDS`; Shadow distance needs Sun shadows, for
 one).
@@ -31,7 +31,18 @@ The Controls tab's own rows (Input Device, Automatic Input Switching, Rumble, In
 sensitivities, the controls) stand under the Controls headings the page shows them in. The
 Tweaks tab's rows (#1892) are listed in docs/design/settings-tweaks-layout.md (including
 `tweak-keep-chosen-ammo` — Keep Chosen Ammo, under Tweaks › Combat › Weapons and Armour,
-off by default, saved in `NVForever.ini` `[Settings]` [design: #3305]); the flashlight's
+off by default, saved in `NVForever.ini` `[Settings]` [design: #3305]; and #6527's two
+rows, both off by default and not in the original [design]: `tweak-breath-sights` — Held
+breath: down the sights, under Tweaks › Gameplay › Weapons and Reloading right after Hold
+Breath Through a Scope's Activate key row and greyed while Hold Breath Through a Scope is
+off: holding the breath (Shift, or Activate with its option) down a gun's iron sights with
+no scope steadies the aim's sway there (a crippled arm's sway of the view and the gun's own
+drift) to Held Breath Sway's share, at Held Breath AP's cost, as through a scope; and
+`tweak-hotkey-two` — Hotkey 2, under Tweaks › Quality of Life › Weapons and Aiming right
+after Double-Tap Reload Changes Ammo: key 2 (the Ammo Swap control, D-pad right on a
+controller) uses hotkey slot 2 like the other seven instead of swapping the ammo, and the
+Pip-Boy's hotkey panel and the weapon wheel take an item in slot 2; the ammo is then changed
+with Double-Tap Reload Changes Ammo or in the Pip-Boy); the flashlight's
 own rows, on that tab too, are listed here (Tweaks › Flashlight).
 
 Android-specific rows and HUD compatibility are documented in [the Android settings supplement](settings-reference-android.md); they are not part of the desktop launcher's built-in table.
@@ -131,6 +142,18 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   `bSneakBoundingBoxFix` behaviour in JIP LN NVSE Plugin v57.30
   (`docs/spec-notes/sneak-bounding-box.md`, #3845).
 - Registered in `engine/nvf-play/src/player.rs`
+
+### `child-world-door-handoff`: Actors behind world doors
+
+- On the page: Let persistent actors beyond a load door into a child worldspace start their routines before you enter. This door trigger is unconfirmed in the original game.
+- In full: [design] A loaded exterior or interior cell with a load door into a
+  child worldspace lets the AI take its persistent actors early. Offscreen actors
+  start in Low, with their first updates spread over 18 seconds. The destination
+  counts as buffered while the door is loaded. Root worlds are excluded.
+  Turning this off stops new handovers and removes the extra buffering. Actors
+  already admitted keep their normal AI lifecycle. See `docs/design/actor-behaviour.md` §5.9.
+- Off by default (maintainer decision on #4286, 2026-12-13).
+- Registered in `engine/nvf-play/src/door_handoff.rs`
 
 ## Gameplay › V.A.T.S.
 
@@ -447,6 +470,22 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   speaker and the mouse moves only the cursor. Off: no close-up; you can look around.
 - Command-line switches: `--no-dialogue-zoom`
 - Registered in `engine/nvf-play/src/dialogue_look.rs`
+
+### `dialogue-free-camera`: Free camera in conversations
+
+- On the page: On: in the close-up, hold the right mouse button and move the mouse (or use
+  the right stick) to circle the speaker; the wheel, held so, zooms out. Off: the close-up
+  stays put.
+- In full: On: while "Close In on the Speaker" holds the view in a conversation, the mouse
+  moved with the right button held (or the right stick) circles the camera round the
+  speaker, and the wheel with the right button held (or Page Up / Page Down, a
+  controller's bumpers) pulls it back, up to 300 units, the view widening back to your
+  field of view as it goes; the middle button or R3 puts it back on the close-up. Choosing
+  a line and scrolling the choices work as before. When the conversation ends the camera
+  comes back onto the close-up, which then eases out as usual. Off (the default): the
+  close-up stays fixed, as in the original. Needs "Close In on the Speaker".
+- Command-line switches: `--dialogue-free-camera`
+- Registered in `engine/nvf-play/src/dialogue_orbit.rs`
 
 ### `dialogue-look`: Turn to Each Other
 
@@ -808,8 +847,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `upscaler`: Upscaler
 
-- On the page: SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution.
-  DLSS needs an NVIDIA RTX card and its files in the dlss folder.
+- On the page: SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution;
+  Bilinear only stretches it, for weak GPUs. DLSS needs an RTX card and the dlss folder.
 - In full: Reconstruct the world at display resolution with SGSR 2, FSR 3.1 or NVIDIA DLSS.
   Off is the default. Upscaling replaces MSAA, FXAA, SMAA and TAA. Menus draw at display
   resolution. SGSR 2 uses built-in WGSL compute shaders. FSR and DLSS require Vulkan.
@@ -821,8 +860,13 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   Frame generation works with FSR 3.1 and DLSS according to its own requirements. MetalFX, listed
   last, has Apple's MetalFX Temporal scaler rebuild the picture at FSR's render sizes; it needs
   macOS and the Metal renderer and is held out of reach with that reason elsewhere. Sharpening then
-  runs as the separate pass it is without an upscaler.
-- Command-line switches: `--upscaler` (`off`, `fsr`, `dlss`, `sgsr2`, `metalfx`), `--upscaler-quality`, `--fsr`
+  runs as the separate pass it is without an upscaler. Bilinear, for GPUs too weak for the
+  others (integrated graphics), draws the world at the Upscaling mode's size and stretches it
+  to the window with a plain bilinear filter: no motion vectors, jitter or temporal pass, so it
+  runs on every GPU and costs almost nothing itself, but the picture is softer than the
+  others make it. Native AA draws at full size, nothing to stretch. Multisampling and TAA
+  step aside under it; FXAA, SMAA and Sharpening stay. Off is still the default.
+- Command-line switches: `--upscaler` (`off`, `fsr`, `dlss`, `sgsr2`, `bilinear`, `metalfx`), `--upscaler-quality`, `--fsr`
 - More: docs/dlss.md, docs/design/fsr-upscaling.md, docs/design/dlss-upscaling.md, docs/design/sgsr2-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -835,7 +879,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   the sharpest upscaled look, for 1440p and 4K. Balanced: more speed with little visible
   loss. Performance: the highest frame rate, for 4K or heavy scenes. Ultra Performance: for
   very high resolutions only. Takes effect at once. With Upscaler Off there is nothing to
-  set.
+  set. With Bilinear the steps are FSR's sizes, stretched rather than rebuilt, and Native AA
+  draws at full size.
 - Command-line switches: `--upscaler-quality`, `--upscaler`, `--fsr`
 - More: docs/design/fsr-upscaling.md, docs/design/dlss-upscaling.md, docs/design/sgsr2-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
@@ -868,7 +913,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 ### `anti-aliasing`: Anti-aliasing
 
 - On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or
-  FXAA, SMAA or TAA afterwards. Shown while no upscaler is chosen.
+  FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
   edges of plants too), or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
   (sharper, a little dearer) or TAA (over the frames; plants too, soft while moving;
@@ -877,7 +922,9 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   ms (Goodsprings and Novac at noon); FXAA, SMAA and TAA cost less than 4x. Where the
   processor sets the pace (the Strip at night) the choice costs next to nothing. While an
   upscaler is active it handles anti-aliasing. The row is hidden while an upscaler is
-  selected. Your saved choice comes back when Upscaler is Off.
+  selected, except Bilinear, which only stretches the picture: under it FXAA and SMAA still
+  apply, while multisampling and TAA step aside. Your saved choice comes back when Upscaler
+  is Off.
 - Shown as a list since the menu overhaul; an older slider number in the INI still loads as
   the nearest choice.
 - Command-line switches: `--msaa`, `--graphics-only`
@@ -3035,10 +3082,42 @@ Changing presets keeps the custom values. Larger imports may use more RAM and GP
   Each channel counts its timestamps, not the extra tangents in a cubic spline.
 - Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
 
+## Code Mods › Shader budget
+
+[design, #7469] Limits for new post-process shader registrations, not permissions.
+These controls apply only to shader registrations with separate `render.shader` consent.
+Higher limits can reduce frame rates. Choose a number in
+`[Settings]`; the middle choice is the default. Asset presets never change these limits.
+
+### `codemod-shader-max-loops`: Loop iterations
+
+- On the page: Maximum iterations of a proven bounded loop. Unbounded loops remain unavailable. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 16, 32, 64, 128, 256.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-textures`: Texture operations
+
+- On the page: Maximum texture operations per fragment, including calls and repeated samples. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 16, 32, 64, 128, 256.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-statements`: Dynamic statements
+
+- On the page: Maximum statements per fragment, including repeated work in loops and calls. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 256, 512, 1024, 2048, 4096.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-expressions`: Dynamic expressions
+
+- On the page: Maximum expressions per fragment, including repeated work in loops and calls. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 512, 1024, 2048, 4096, 8192.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
 ## Code Mods
 
 [design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. Only the asset budget rows belong to the game-wide settings registry.
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset and shader budget
+rows belong to the game-wide settings registry.

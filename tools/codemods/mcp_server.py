@@ -63,10 +63,16 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
         "ui.menus",
         "world.sim",
     },
+    "0.3.1": {"render.shader"},
 }
 
-# Reserved 0.3 tokens are recognized by validation and excluded from grants.
-RESERVED_CAPABILITIES = {"render.shader", "net.sync"}
+API_VERSIONS = tuple(CAPABILITIES_BY_API)
+WIT_V03_APIS = ("0.3", "0.3.1")
+RESERVED_CAPABILITIES = {"net.sync"}
+KNOWN_CAPABILITIES = set().union(*CAPABILITIES_BY_API.values(), RESERVED_CAPABILITIES)
+POST_SHADER_MEMBERS = (
+    "register-post-shader", "update-post-shader-uniforms", "remove-post-shader",
+)
 
 # Disallowed game-data & binary extensions (grounded in .github/workflows/game-data-guard.yml).
 FORBIDDEN_EXTENSIONS: set[str] = {
@@ -113,11 +119,9 @@ FN_PREFIX_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 def capabilities_for_api(api: str) -> set[str]:
-    allowed = set(CAPABILITIES_BY_API["0.1"])
-    if api in ("0.2", "0.3"):
-        allowed |= CAPABILITIES_BY_API["0.2"]
-    if api == "0.3":
-        allowed |= CAPABILITIES_BY_API["0.3"]
+    allowed = set()
+    for version in API_VERSIONS[:API_VERSIONS.index(api) + 1]:
+        allowed.update(CAPABILITIES_BY_API[version])
     return allowed
 
 
@@ -172,12 +176,12 @@ def tool_list_wit_interfaces(
     version_map = {
         "0.1": "schemas/codemod/wit/world.wit",
         "0.2": "schemas/codemod/wit-v02/world.wit",
-        "0.3": "schemas/codemod/wit-v03/world.wit",
+        **{api: "schemas/codemod/wit-v03/world.wit" for api in WIT_V03_APIS},
     }
     if version_filter is not None:
         if version_filter not in version_map:
             return {
-                "error": f"Unsupported version {version_filter!r}; expected one of '0.1', '0.2', '0.3'."
+                "error": f"Unsupported version {version_filter!r}; expected one of {', '.join(API_VERSIONS)}."
             }
         targets = [(version_filter, repo_root / version_map[version_filter])]
     else:
@@ -188,6 +192,13 @@ def tool_list_wit_interfaces(
         if path.is_file():
             entry = _wit_summary(path, repo_root)
             entry["api_version"] = ver
+            if ver in WIT_V03_APIS:
+                for interface in entry["interfaces"]:
+                    if interface["name"] == "render-fx":
+                        interface["function_requirements"] = {
+                            name: {"min_api": "0.3.1", "permission": "render.shader"}
+                            for name in POST_SHADER_MEMBERS if name in interface["functions"]
+                        }
             results.append(entry)
     return {"wit_files": results}
 
@@ -267,8 +278,8 @@ def tool_validate_mod_manifest(args: dict[str, Any]) -> dict[str, Any]:
         errors.append(f"invalid semver version {version!r}")
 
     api = data.get("api")
-    if isinstance(api, str) and api not in ("0.1", "0.2", "0.3"):
-        errors.append(f"unsupported api {api!r}; expected '0.1', '0.2', or '0.3'")
+    if isinstance(api, str) and api not in API_VERSIONS:
+        errors.append(f"unsupported api {api!r}; expected one of {', '.join(API_VERSIONS)}")
 
     authors = data.get("authors")
     if not isinstance(authors, list) or not authors or not all(
@@ -306,17 +317,13 @@ def tool_validate_mod_manifest(args: dict[str, Any]) -> dict[str, Any]:
     perms = data.get("permissions", [])
     if not isinstance(perms, list) or not all(isinstance(p, str) for p in perms):
         errors.append("permissions must be a list of capability token strings")
-    elif isinstance(api, str) and api in ("0.1", "0.2", "0.3"):
-        all_known = (
-            CAPABILITIES_BY_API["0.1"]
-            | CAPABILITIES_BY_API["0.2"]
-            | CAPABILITIES_BY_API["0.3"] | RESERVED_CAPABILITIES
-        )
+    elif isinstance(api, str) and api in API_VERSIONS:
+
         allowed = capabilities_for_api(api)
         for token in perms:
-            if token in RESERVED_CAPABILITIES and api == "0.3":
+            if token in RESERVED_CAPABILITIES and api in WIT_V03_APIS:
                 errors.append(f"capability token {token!r} is reserved and not available")
-            elif token not in all_known:
+            elif token not in KNOWN_CAPABILITIES:
                 errors.append(f"unknown capability token {token!r}")
             elif token not in allowed:
                 errors.append(
@@ -329,18 +336,14 @@ def tool_validate_mod_manifest(args: dict[str, Any]) -> dict[str, Any]:
             errors.append("script-permissions must be a list of capability token strings")
         elif runtime == "wasm":
             errors.append("script-permissions is only valid for Luau script-host mods")
-        elif isinstance(api, str) and api in ("0.1", "0.2", "0.3"):
-            all_known = (
-                CAPABILITIES_BY_API["0.1"]
-                | CAPABILITIES_BY_API["0.2"]
-                | CAPABILITIES_BY_API["0.3"] | RESERVED_CAPABILITIES
-            )
+        elif isinstance(api, str) and api in API_VERSIONS:
+
             allowed = capabilities_for_api(api)
             granted = set(perms) if isinstance(perms, list) else set()
             for token in script_perms:
-                if token in RESERVED_CAPABILITIES and api == "0.3":
+                if token in RESERVED_CAPABILITIES and api in WIT_V03_APIS:
                     errors.append(f"script-permissions token {token!r} is reserved and not available")
-                elif token not in all_known:
+                elif token not in KNOWN_CAPABILITIES:
                     errors.append(f"unknown script-permissions token {token!r}")
                 elif token not in allowed:
                     errors.append(
@@ -354,8 +357,8 @@ def tool_validate_mod_manifest(args: dict[str, Any]) -> dict[str, Any]:
     if deps is not None:
         if not isinstance(deps, dict):
             errors.append("[dependencies] must be a TOML table")
-        elif api != "0.3":
-            errors.append("[dependencies] requires api = '0.3'")
+        elif api not in WIT_V03_APIS:
+            errors.append("[dependencies] requires API 0.3 or later")
         else:
             for dep_id in deps:
                 if dep_id == mod_id:
@@ -394,14 +397,14 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
 
     if not isinstance(mod_id, str) or not MOD_ID_RE.match(mod_id):
         raise ValueError("id must match ^[a-z0-9-]{3,40}$")
-    if api not in ("0.1", "0.2", "0.3"):
-        raise ValueError("api must be '0.1', '0.2', or '0.3'")
+    if api not in API_VERSIONS:
+        raise ValueError(f"api must be one of {', '.join(API_VERSIONS)}")
     if lang not in ("luau", "rust"):
         raise ValueError("lang must be 'luau' or 'rust'")
 
     fn_prefix = "".join(part.capitalize() for part in mod_id.split("-")) + "_"
     permissions = ["events"]
-    if api == "0.3":
+    if api in WIT_V03_APIS:
         permissions.append("ui.menus")
     perms_toml = ", ".join(f'"{p}"' for p in permissions)
 
@@ -425,7 +428,7 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
             "\nfunction on_event_v03(kind, data)\n"
             "    log.info(\"v03 event: \" .. tostring(kind))\n"
             "end\n"
-            if api == "0.3"
+            if api in WIT_V03_APIS
             else ""
         )
         files["main.luau"] = (
@@ -512,13 +515,13 @@ def tool_scaffold_codemod(args: dict[str, Any]) -> dict[str, Any]:
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
         "name": "list_wit_interfaces",
-        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3).",
+        "description": "List and summarize NVForever Code Mods WIT interfaces under schemas/codemod/ (0.1, 0.2, 0.3, 0.3.1).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "version": {
                     "type": "string",
-                    "enum": ["0.1", "0.2", "0.3"],
+                    "enum": list(API_VERSIONS),
                     "description": "Optional API version filter.",
                 }
             },
@@ -538,7 +541,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
     },
     {
         "name": "validate_mod_manifest",
-        "description": "Validate a codemod.toml string via tomllib against NVForever API 0.1/0.2/0.3 schemas and game-data-guard rules.",
+        "description": "Validate a codemod.toml string via tomllib against NVForever API 0.1 through 0.3.1 schemas and game-data-guard rules.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -560,7 +563,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
             "properties": {
                 "id": {"type": "string"},
                 "name": {"type": "string"},
-                "api": {"type": "string", "enum": ["0.1", "0.2", "0.3"]},
+                "api": {"type": "string", "enum": list(API_VERSIONS)},
                 "lang": {"type": "string", "enum": ["luau", "rust"]},
             },
         },
@@ -754,17 +757,17 @@ def run_self_test(repo_root: pathlib.Path = REPO_ROOT) -> int:
     init = handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize"}, repo_root)
     assert init and init["result"]["serverInfo"]["name"] == SERVER_INFO["name"]
     wit = tool_list_wit_interfaces({}, repo_root)
-    assert len(wit["wit_files"]) == 3, f"expected 3 WIT versions, got {len(wit['wit_files'])}"
+    assert {entry["api_version"] for entry in wit["wit_files"]} == set(API_VERSIONS)
     doc = tool_read_codemod_doc({"path": "docs/codemods/api-0.3.md", "max_chars": 120}, repo_root)
     assert "Code Mods API 0.3" in doc["content"]
-    scaf = tool_scaffold_codemod({"id": "demo-mod", "api": "0.3", "lang": "luau"})
+    scaf = tool_scaffold_codemod({"id": "demo-mod", "api": "0.3.1", "lang": "luau"})
     val = tool_validate_mod_manifest({"manifest_toml": scaf["files"]["codemod.toml"]})
     assert val["valid"], f"scaffold manifest invalid: {val}"
     res = list_resources(repo_root)
     assert any(r["uri"].endswith("llms.txt") for r in res)
     print(
         f"PASS nvforever-codemods-mcp self-test: "
-        f"{len(wit['wit_files'])} WIT files, {len(TOOLS_SPEC)} tools, {len(res)} resources"
+        f"{len(wit['wit_files'])} API selections, {len(TOOLS_SPEC)} tools, {len(res)} resources"
     )
     return 0
 

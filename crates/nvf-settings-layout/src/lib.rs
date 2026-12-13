@@ -174,7 +174,7 @@ pub const NVF_FEATURES_KEYS: [&str; 28] = [
 pub const SECTIONS: &[Section] = &[
     // #2688's sound cover with the game's own rules (a bigger gameplay change: NVF Features is the
     // owner's call, recommended to them, not moved there).
-    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box"]),
+    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
     // "V.A.T.S." as the data spells it (MESG `HelpVATS`).
     section("Gameplay", Some("V.A.T.S."), &["vats-style", "vats-slowdown", "kill-camera"]),
     // The detached camera's 360-degree movement rows right after its switch: the list, the
@@ -185,7 +185,7 @@ pub const SECTIONS: &[Section] = &[
     // The vanity camera on a key after the holstered camera spot, its three sliders right
     // after it [owner 2026-12-07, #6536].
     section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "aim-down-sights", "first-person-body", "weapon-lower", "gore-shake", "field-of-view", "viewmodel-field-of-view"]),
-    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync"]),
+    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync"]),
     section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
     section("Gameplay", Some("Combat"), &["localized-dt-dr"]),
     section("Gameplay", Some("Menus"), &["quantity-select-short-keys"]),
@@ -437,6 +437,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-full-reload-swaps",
             "tweak-hold-breath",
             "tweak-breath-activate",
+            "tweak-breath-sights",
             "tweak-breath-ap",
             "tweak-breath-sway",
             "tweak-jam-reload-pace",
@@ -705,6 +706,7 @@ pub const SECTIONS: &[Section] = &[
         &[
             "tweak-dpad-cycles-hotkeys",
             "tweak-double-tap-ammo",
+            "tweak-hotkey-two",
             "tweak-hi-res-npc-weapons",
             "tweak-holster-real-time",
             "tweak-hotkey-toggles-in-hand",
@@ -1137,6 +1139,12 @@ pub const SECTIONS: &[Section] = &[
         "codemod-gltf-max-vertices",
         "codemod-gltf-max-keyframes",
     ]),
+    section("Code Mods", Some("Shader budget"), &[
+        "codemod-shader-max-loops",
+        "codemod-shader-max-textures",
+        "codemod-shader-max-statements",
+        "codemod-shader-max-expressions",
+    ]),
 ];
 
 /// Rows that cannot apply while another row is off: (the row, the row it needs, why), the
@@ -1150,6 +1158,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("pipboy-native-res", "upscaler", "Needs an upscaler."),
     ("subsurface-scattering", "physical-pbr", "Needs Physical Lighting."),
     ("dialogue-recentre", "dialogue-look", "Needs Turn to Each Other."),
+    ("dialogue-free-camera", "dialogue-zoom", "Needs Close In on the Speaker."),
     // What only a co-op game uses greys with the Co-op switch off (#4875); a name tag's
     // distances say Co-op first, then the name tags' own switch.
     ("name-tags", "coop", "Needs Co-op."),
@@ -1233,6 +1242,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("fps-counter-low", "fps-counter-fps", "Needs Counter: Frame Rate."),
     ("tweak-hack-keep-matching-chars", "tweak-hack-mark-guesses-as-duds", "Needs Hacking: Mark Guesses as Duds."),
     ("tweak-breath-activate", "tweak-hold-breath", "Needs Hold Breath Through a Scope."),
+    ("tweak-breath-sights", "tweak-hold-breath", "Needs Hold Breath Through a Scope."),
     ("tweak-sync-categories-keep-empty", "tweak-sync-categories", "Needs Matching Categories."),
     ("tweak-revive-on-cell-change", "tweak-revive-companions", "Needs Revive Unconscious Companions."),
     // The three Hardcore rules are read only with their master switch on
@@ -1394,10 +1404,11 @@ pub const CONTROLLER_DEVICE: &str = "Controller";
 /// (`nvf_play::settings::Settings::hidden`) and the launcher both go by this table: a row
 /// hidden by another row's choice is written here, not in code, so the two stay one.
 pub const SHOWN_WITH: &[(&str, &str, &[&str])] = &[
-    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2", "MetalFX"]),
+    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"]),
     ("dlss-model", "upscaler", &["DLSS"]),
     ("fsr-library", "upscaler", &["FSR 3.1"]),
-    ("anti-aliasing", "upscaler", &["Off"]),
+    // Bilinear (#2414) only stretches the picture: FXAA and SMAA stay under it.
+    ("anti-aliasing", "upscaler", &["Off", "Bilinear"]),
     ("frame-generation-frames", "frame-generation", &["DLSS"]),
     // Open Mic's threshold only means something in Open Mic (#5224).
     ("coop-voice-threshold", "coop-voice-mode", &["Open Mic"]),

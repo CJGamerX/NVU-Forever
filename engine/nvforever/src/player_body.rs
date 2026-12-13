@@ -290,10 +290,8 @@ pub fn arms_magnification(view_vfov: f32, arms_fov: f32) -> f32 {
 const TAG_SPECIAL: u32 = 1000;
 
 /// Biped slots of headgear hidden in first person when the third-person body has to stand
-/// in for the first-person rig: Head, Hair, Headband, Hat, Eye Glasses, Nose Ring,
-/// Earrings, Mask, Mouth Object [documented: xEdit biped flag names, bits 0, 1, 9–14,
-/// 16; engineering choice: which ones block the view].
-const HEAD_SLOTS: u32 = 1 | 1 << 1 | 0x7E << 8 | 1 << 16;
+/// in for the first-person rig ([`first_person::HEAD_SLOTS`]).
+const HEAD_SLOTS: u32 = first_person::HEAD_SLOTS;
 
 /// Time in the air before the jump loop plays, and the shortest fall that plays a
 /// landing, seconds [engineering choice: steps and slopes leave the ground briefly].
@@ -3245,49 +3243,106 @@ fn part_mesh<'a>(u: &'a PartUse, index: usize, meshes: &'a Assets<Mesh>) -> &'a 
     u.meshes.get(index).and_then(|h| h.as_ref()).and_then(|h| meshes.get(h)).unwrap_or(&u.part.shapes[index].cpu)
 }
 
-/// Split mixed arm shapes of worn armour into two draws on the body skeleton.
-/// The arm draw can move to the shadow layer while the rest stays on the camera's layer.
+/// Split shape `si` of `u` into two draws on the body skeleton by `split` (per partition, in
+/// the partitions' order, caps false): the partitions `split` marks move to a new shape
+/// pushed after the others, the rest stay at `si`. Each draw can then go on its own layer.
+fn split_shape(u: &mut PartUse, meshes: &mut Assets<Mesh>, si: usize, split: &[bool]) {
+    let s = &u.part.shapes[si];
+    let cpu = part_mesh(u, si, meshes);
+    let moved_mesh = arm_partition_mesh(cpu, &s.partitions, split, true);
+    let kept_mesh = arm_partition_mesh(cpu, &s.partitions, split, false);
+    let (mut moved, mut kept) = (Vec::new(), Vec::new());
+    for (p, &m) in s.partitions.iter().zip(split) {
+        if m { moved.push(p.clone()) } else { kept.push(p.clone()) }
+    }
+    let mut moved_shape = s.clone();
+    moved_shape.partitions = Arc::new(moved);
+    moved_shape.mesh = meshes.add(moved_mesh);
+    let shapes = &mut Arc::make_mut(&mut u.part).shapes;
+    shapes[si].partitions = Arc::new(kept);
+    shapes[si].mesh = meshes.add(kept_mesh);
+    shapes.push(moved_shape);
+    u.meshes[si] = None;
+    u.meshes.push(None);
+    u.materials.push(u.materials[si].clone());
+}
+
+/// The body part and cap flag of each partition of `s`, for the headless rules.
+fn partition_parts(s: &PartShape) -> Vec<(u16, bool)> {
+    s.partitions.iter().map(|p| (p.body_part, p.cap || p.indices.is_empty())).collect()
+}
+
+/// Per shape of part `u` of the third-person body (`show`: how the part appears in first
+/// person), whether the first-person rig's arms stand in for it while they are up. Shapes
+/// of which only some partitions are arms are split into two draws, the arm one pushed after
+/// the others. The body hides what overlaps the arms rig's arms
+/// ([`first_person::hidden_arm_partitions`], #5863) and the mixed `Arms…` shapes' arm
+/// partitions of worn armour (#4977, #6044).
 fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show>, armour: bool) -> Vec<bool> {
     let mut arms: Vec<_> = u.part.shapes.iter().map(|s| shape_shows(show, s.name.as_deref())).collect();
-    if !armour || show != Some(Show::Arms) {
+    if show != Some(Show::Arms) {
         return arms;
     }
-    let sleeved = sleeved_limbs(u, meshes);
-    for (si, arm) in arms.iter_mut().enumerate() {
+    let by_partition = first_person::arms_by_partition(u.part.shapes.iter().filter_map(|s| s.name.as_deref()));
+    // The race's upper body names its arms (`Arms:0`, `Arms:1`): drawn by name alone, as
+    // the arms rig draws it.
+    if !armour && !by_partition {
+        return arms;
+    }
+    for si in 0..arms.len() {
         let s = &u.part.shapes[si];
-        // A sleeve by its partitions alone (#5442) is the first-person rig's, whole.
-        if !s.cap && s.name.as_deref().is_some_and(|n| arm_only(n, &s.partitions)) {
-            *arm = true;
+        let Some(name) = s.name.as_deref().filter(|_| !s.cap && !arms[si]) else { continue };
+        let is_arm = match first_person::hidden_arm_partitions(name, by_partition, &partition_parts(s)) {
+            Some(h) => h,
+            None if armour && !by_partition && mixed_arm_shape(name, &s.partitions) => shape_arm_partitions(part_mesh(u, si, meshes), s),
+            None => continue,
+        };
+        // Every partition drawn is the arms': the whole shape.
+        if s.partitions.iter().zip(&is_arm).all(|(p, &a)| a || p.cap || p.indices.is_empty()) {
+            arms[si] = true;
             continue;
         }
-        // A sleeve kept beside shoulder pads under another name (#5839): its arm partitions
-        // are the rig's, the pads stay on the body.
-        let limb = s.name.as_deref().and_then(|n| limb_shape(n, s, &sleeved));
-        if limb.is_none() && (s.cap || !s.name.as_deref().is_some_and(|n| mixed_arm_shape(n, &s.partitions))) {
-            continue;
-        }
-        let cpu = part_mesh(u, si, meshes);
-        let is_arm = limb.unwrap_or_else(|| shape_arm_partitions(cpu, s));
-        let arm_mesh = arm_partition_mesh(cpu, &s.partitions, &is_arm, true);
-        let body_mesh = arm_partition_mesh(cpu, &s.partitions, &is_arm, false);
-        let (mut arm_parts, mut body_parts) = (Vec::new(), Vec::new());
-        for (p, &a) in s.partitions.iter().zip(&is_arm) {
-            if a { arm_parts.push(p.clone()) } else { body_parts.push(p.clone()) }
-        }
-        let mut arm_shape = s.clone();
-        arm_shape.partitions = Arc::new(arm_parts);
-        arm_shape.mesh = meshes.add(arm_mesh);
-        let shapes = &mut Arc::make_mut(&mut u.part).shapes;
-        shapes[si].partitions = Arc::new(body_parts);
-        shapes[si].mesh = meshes.add(body_mesh);
-        shapes.push(arm_shape);
-        u.meshes[si] = None;
-        u.meshes.push(None);
-        u.materials.push(u.materials[si].clone());
-        *arm = false;
+        split_shape(u, meshes, si, &is_arm);
+        arms[si] = false;
     }
     arms.resize(u.part.shapes.len(), true);
     arms
+}
+
+/// Per shape of part `u` of the third-person body, whether it is of the head (`whole`: the
+/// head itself, the hair or headgear, every shape; `by_shape`: a piece covering the upper
+/// body and a head slot, [`first_person::head_by_shape`], its hood alone). Of such a piece
+/// a shape with partitions of both is split, the head's pushed after the others; a shape
+/// labelled as the body whose vertices hang on the head is the head's
+/// ([`first_person::head_weighted`]); a shape no partition says anything of goes with the
+/// head, as the whole piece did before (#6525).
+fn body_head_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, whole: bool, by_shape: bool) -> Vec<bool> {
+    let n = u.part.shapes.len();
+    if !by_shape {
+        return vec![whole; n];
+    }
+    let mut head = vec![false; n];
+    for si in 0..n {
+        let s = &u.part.shapes[si];
+        let Some(split) = first_person::head_partitions(&partition_parts(s)) else {
+            head[si] = true;
+            continue;
+        };
+        if !split.iter().any(|&h| h) {
+            let bones = s.skin.as_ref().map_or(&[][..], |(_, names)| names.as_slice());
+            let cpu = part_mesh(u, si, meshes);
+            let tops = s.partitions.iter().filter(|p| !p.cap).flat_map(|p| partition_top_bones(cpu, p, bones));
+            head[si] = first_person::head_weighted(tops);
+            continue;
+        }
+        if s.partitions.iter().zip(&split).all(|(p, &h)| h || p.cap || p.indices.is_empty()) {
+            head[si] = true;
+            continue;
+        }
+        split_shape(u, meshes, si, &split);
+    }
+    head.resize(u.part.shapes.len(), true);
+    head
 }
 
 /// Slot ownership follows the resolved part, including its first-person variants.
@@ -3475,11 +3530,6 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         }
         View::First => Vec3::ZERO,
     };
-    let head_part = |i: usize| {
-        let p = &a.parts[i];
-        p.role.starts_with("head") || p.role == "hair" || world.actors.armors.get(&p.form).is_some_and(|ar| ar.slots & HEAD_SLOTS != 0)
-    };
-    let hide: Vec<bool> = uses.iter().map(|(i, _)| head_part(*i)).collect();
     // Third person: per shape, whether the first-person rig takes its place.
     let arms: Vec<_> = uses
         .iter_mut()
@@ -3489,6 +3539,28 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
             body_arm_shapes(u, &mut ctx.models.meshes, show, p.role == "armor")
         })
         .collect();
+    // Per shape, whether it is of the head: the head, the hair and headgear whole; of a
+    // suit with a hood, the hood alone (#6525).
+    let hide: Vec<Vec<bool>> = uses
+        .iter_mut()
+        .map(|(i, u)| {
+            let p = &a.parts[*i];
+            let slots = world.actors.armors.get(&p.form).map_or(0, |ar| ar.slots);
+            let whole = p.role.starts_with("head") || p.role == "hair" || slots & HEAD_SLOTS != 0;
+            let by_shape = view == View::Third && p.role == "armor" && first_person::head_by_shape(slots);
+            let head = body_head_shapes(u, &mut ctx.models.meshes, whole, by_shape);
+            if by_shape {
+                let kept: Vec<&str> = u.part.shapes.iter().zip(&head).filter(|(s, &h)| !h && !s.cap).filter_map(|(s, _)| s.name.as_deref()).collect();
+                info!("player {view:?} rig part {} {}: covers the head and the upper body; with the head hidden, {kept:?} stay", p.form, p.model);
+            }
+            head
+        })
+        .collect();
+    // A head split pushed shapes after the arm flags were made: none of them is an arm.
+    let arms: Vec<Vec<bool>> = arms.into_iter().zip(&hide).map(|(mut a, h)| {
+        a.resize(h.len(), false);
+        a
+    }).collect();
     let part_index: Vec<usize> = uses.iter().map(|(i, _)| *i).collect();
     let mut uses: Vec<PartUse> = uses.into_iter().map(|(_, u)| u).collect();
     if view == View::First {
@@ -3514,7 +3586,7 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
         });
     }
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
-        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p], arm: arms[p][s] })
+        .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p][s], arm: arms[p][s] })
         .collect();
     if view == View::Third {
         for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
@@ -6162,6 +6234,8 @@ fn drive_body(
             reloading: if live { 0.0 } else { f32::from(u8::from(f.animator.layers.iter().any(|l| l.tag == TAG_RELOAD && !l.finished() && !l.is_leaving()))) },
             on: sway_runs(advanced, state.weapon_sway, third_view, idles.held.is_some() || idles.first.covers(), pipboy.is_some(), live),
             sprint: sprint_share,
+            // The player's held breath down a gun's sights (#6527, the Hold Breath tweak).
+            steady: if live { 1.0 } else { nvf_play::tweaks::sights_steady() },
         })
     });
     let sway = crate::view_sway::rescale(sway, sway_share * if live { GLANCE_SWAY } else { 1.0 });
@@ -6851,6 +6925,108 @@ mod tests {
         // The radiation suit's `UpperBody:0` (0, 5) beside an `Arms:0` that sleeves the
         // right arm: nothing more for the arms.
         assert_eq!(limb_partitions(&partitions, &[5, 3]), [false; 4]);
+    }
+
+    /// A part of authored shapes (no game mesh): each `(name, body parts, bone)` a shape of
+    /// one triangle per partition, every vertex on `bone` (index 0 of its skin).
+    fn fixture_part(shapes: &[(&str, &[u16], &str)]) -> PartUse {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::{Indices, PrimitiveTopology};
+        let shapes = shapes
+            .iter()
+            .map(|&(name, parts, bone)| {
+                let n = parts.len() * 3;
+                let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; n]);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0; 4]; n]));
+                mesh.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, VertexAttributeValues::Float32x4(vec![[1.0, 0.0, 0.0, 0.0]; n]));
+                mesh.insert_indices(Indices::U32((0..n as u32).collect()));
+                let partitions = parts.iter().enumerate().map(|(i, &bp)| Partition { body_part: bp, cap: false, indices: (3 * i as u32..3 * i as u32 + 3).collect() }).collect();
+                nvf_assets::actor::PartShape::fixture(name, mesh, partitions, vec![bone.to_string()])
+            })
+            .collect::<Vec<_>>();
+        let n = shapes.len();
+        PartUse {
+            part: Arc::new(nvf_assets::actor::PreparedPart { shapes, ..Default::default() }),
+            materials: vec![Handle::default(); n],
+            layers: vec![],
+            meshes: vec![None; n],
+            hidden_shapes: vec![],
+            by_ancestor: false,
+            no_shadow: false,
+        }
+    }
+
+    fn body_parts_of(u: &PartUse, si: usize) -> Vec<u16> {
+        u.part.shapes[si].partitions.iter().map(|p| p.body_part).collect()
+    }
+
+    /// #5863: while the arms rig's arms are up the third-person body hides every arm of the
+    /// worn armour, the ones the arms rig draws by name too, whatever the weapon's pose puts
+    /// in the view; its torso, legs and shoulder pads stay.
+    #[test]
+    fn the_body_hides_its_arms_wherever_the_arms_rig_draws_arms() {
+        let mut meshes = Assets::<Mesh>::default();
+        // A suit whose `Arms:0` sleeves the right arm, its `UpperBody:0` doubling that arm;
+        // a left sleeve named for something else; a shape of pads and a sleeve; the legs.
+        let mut u = fixture_part(&[
+            ("Arms:0", &[5], "Bip01 R Forearm"),
+            ("UpperBody:0", &[0, 5], "Bip01 Spine2"),
+            ("body:0", &[3000, 3], "Bip01 L Forearm"),
+            ("Armor:0", &[0, 5000, 3000], "Bip01 Spine2"),
+            ("Legs:0", &[7, 10], "Bip01 Pelvis"),
+        ]);
+        let arms = body_arm_shapes(&mut u, &mut meshes, Some(Show::Arms), true);
+        assert_eq!(arms, [true, false, true, false, false, true], "the doubled right arm goes in a draw of its own, hidden");
+        assert_eq!(u.part.shapes.len(), 6);
+        assert_eq!(body_parts_of(&u, 1), [0], "the torso stays");
+        assert_eq!(body_parts_of(&u, 5), [5]);
+        assert_eq!(u.materials.len(), 6);
+        assert_eq!(u.meshes.len(), 6);
+        // Not worn armour (the race's body, named `Arms…`): by name alone.
+        let mut race = fixture_part(&[("Arms:0", &[0, 3000], "Bip01 Spine2"), ("UpperBody", &[0, 5], "Bip01 Spine2")]);
+        assert_eq!(body_arm_shapes(&mut race, &mut meshes, Some(Show::Arms), false), [true, false]);
+        // A part the arms rig does not draw (the legs, a hat): none.
+        let mut hat = fixture_part(&[("Hat", &[5], "Bip01 Head")]);
+        assert_eq!(body_arm_shapes(&mut hat, &mut meshes, None, true), [false]);
+    }
+
+    /// #2457, #5863: of an outfit with no `Arms…` shape the arms rig draws every arm
+    /// partition, the upper-arm sections too; the body hides the same.
+    #[test]
+    fn the_body_hides_the_arm_partitions_of_an_outfit_drawn_by_partition() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut u = fixture_part(&[("hest:0", &[0, 3000, 3, 7], "Bip01 Spine2"), ("objdefault01:0", &[5, 5000], "Bip01 R Forearm"), ("legs", &[7, 10], "Bip01 Pelvis")]);
+        let arms = body_arm_shapes(&mut u, &mut meshes, Some(Show::Arms), true);
+        assert_eq!(arms, [false, true, false, true]);
+        assert_eq!(body_parts_of(&u, 0), [0, 7]);
+        assert_eq!(body_parts_of(&u, 3), [3000, 3]);
+    }
+
+    /// #6525: a suit covering the upper body and the head (the radiation suits) is hidden
+    /// with the head by its hood alone; headgear alone and the head go whole.
+    #[test]
+    fn a_suit_with_a_hood_is_hidden_with_the_head_by_its_hood_alone() {
+        let mut meshes = Assets::<Mesh>::default();
+        let mut suit = fixture_part(&[
+            ("UpperBody:1", &[1], "Bip01 Head"),
+            ("UpperBody:81", &[1000], "Bip01 Neck1"),
+            ("UpperBody:10", &[0, 5, 7, 10, 3000, 5000, 7000, 10000], "Bip01 Spine2"),
+            ("Collar", &[0, 1], "Bip01 Spine2"),
+            ("Visor", &[0], "Bip01 Head"),
+        ]);
+        let head = body_head_shapes(&mut suit, &mut meshes, true, true);
+        assert_eq!(head, [true, true, false, false, true, true], "hood, neck and visor go; torso, legs and the collar's body stay");
+        assert_eq!(body_parts_of(&suit, 3), [0]);
+        assert_eq!(body_parts_of(&suit, 5), [1]);
+        // Headgear alone, the head and the hair: whole; anything else: never.
+        let mut hat = fixture_part(&[("Hat", &[0], "Bip01 Spine2"), ("Brim", &[], "Bip01 Head")]);
+        assert_eq!(body_head_shapes(&mut hat, &mut meshes, true, false), [true, true]);
+        let mut shirt = fixture_part(&[("UpperBody", &[0, 1], "Bip01 Head")]);
+        assert_eq!(body_head_shapes(&mut shirt, &mut meshes, false, false), [false]);
+        // A shape no partition says anything of: with the head, as the whole suit was.
+        let mut odd = fixture_part(&[("Rigid", &[], "Bip01 Spine2")]);
+        assert_eq!(body_head_shapes(&mut odd, &mut meshes, true, true), [true]);
     }
 
     #[test]

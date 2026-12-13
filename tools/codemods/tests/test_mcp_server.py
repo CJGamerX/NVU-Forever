@@ -40,7 +40,14 @@ class McpServerTests(unittest.TestCase):
     def test_list_wit_interfaces_parses_live_repo(self) -> None:
         res = mcp_server.tool_list_wit_interfaces({})
         versions = {entry["api_version"] for entry in res["wit_files"]}
-        self.assertEqual(versions, {"0.1", "0.2", "0.3"})
+        self.assertEqual(versions, {"0.1", "0.2", "0.3", "0.3.1"})
+        patch = mcp_server.tool_list_wit_interfaces({"version": "0.3.1"})["wit_files"][0]
+        render_fx = next(i for i in patch["interfaces"] if i["name"] == "render-fx")
+        self.assertEqual(patch["package"], "nvforever:api@0.3.0")
+        self.assertEqual(render_fx["function_requirements"], {
+            name: {"min_api": "0.3.1", "permission": "render.shader"}
+            for name in ("register-post-shader", "update-post-shader-uniforms", "remove-post-shader")
+        })
         v03 = next(e for e in res["wit_files"] if e["api_version"] == "0.3")
         iface_names = {i["name"] for i in v03["interfaces"]}
         coop_net = next(i for i in v03["interfaces"] if i["name"] == "coop-net")
@@ -163,7 +170,7 @@ class McpServerTests(unittest.TestCase):
             )
             self.assertTrue(ok["valid"], f"expected valid for {mod_id!r}/{prefix!r}: {ok}")
 
-    def test_reserved_shader_and_split_render_capabilities(self) -> None:
+    def test_versioned_shader_and_split_render_capabilities(self) -> None:
         def manifest(api: str, tokens: list[str]) -> str:
             return (
                 'id = "render-mod"\nname = "Render Mod"\nversion = "1.0.0"\n'
@@ -174,29 +181,34 @@ class McpServerTests(unittest.TestCase):
                 f'script-permissions = {json.dumps(tokens)}\n'
             )
 
-        for api in ("0.1", "0.2", "0.3"):
+        for api in ("0.1", "0.2", "0.3", "0.3.1"):
             with self.subTest(api=api):
                 rejected = mcp_server.tool_validate_mod_manifest(
                     {"manifest_toml": manifest(api, ["render.shader"])}
                 )
-                self.assertFalse(rejected["valid"], rejected)
-                errors = "\n".join(rejected["errors"])
-                self.assertIn("render.shader", errors)
-                self.assertIn("reserved" if api == "0.3" else "not available", errors)
+                self.assertEqual(rejected["valid"], api == "0.3.1", rejected)
+                if api != "0.3.1":
+                    errors = "\n".join(rejected["errors"])
+                    self.assertIn("render.shader", errors)
+                    self.assertIn("not available", errors)
                 for token in ("render.rtt", "render.material"):
                     result = mcp_server.tool_validate_mod_manifest(
                         {"manifest_toml": manifest(api, [token])}
                     )
-                    self.assertEqual(result["valid"], api == "0.3", result)
+                    self.assertEqual(result["valid"], api in ("0.3", "0.3.1"), result)
 
+        self.assertEqual(
+            mcp_server.capabilities_for_api("0.3.1"),
+            mcp_server.capabilities_for_api("0.3") | {"render.shader"},
+        )
         unavailable = mcp_server.handle_request({
             "jsonrpc": "2.0", "id": 11, "method": "tools/call",
             "params": {"name": "validate_post_wgsl", "arguments": {"wgsl_source": "anything"}},
         })
         self.assertEqual(unavailable["error"]["code"], -32601)
 
-    def test_reserved_shader_declaration_is_refused_without_a_grant(self) -> None:
-        package = mcp_server.tool_scaffold_codemod({"id": "reserved-mod", "api": "0.3", "lang": "luau"})
+    def test_shader_requirement_is_refused_without_a_grant(self) -> None:
+        package = mcp_server.tool_scaffold_codemod({"id": "reserved-mod", "api": "0.3.1", "lang": "luau"})
         lines = [
             line for line in package["files"]["codemod.toml"].splitlines()
             if not line.startswith("script-permissions")
@@ -204,11 +216,11 @@ class McpServerTests(unittest.TestCase):
         text = "\n".join(lines) + '\nscript-permissions = ["render.shader"]\n'
         rejected = mcp_server.tool_validate_mod_manifest({"manifest_toml": text})
         self.assertFalse(rejected["valid"], rejected)
-        self.assertTrue(any("render.shader" in e and "reserved" in e for e in rejected["errors"]))
+        self.assertTrue(any("render.shader" in e and "not declared" in e for e in rejected["errors"]))
 
     def test_reserved_network_grants_and_requirements(self) -> None:
         scaffold = mcp_server.tool_scaffold_codemod(
-            {"id": "reserved-net", "api": "0.3", "lang": "luau"}
+            {"id": "reserved-net", "api": "0.3.1", "lang": "luau"}
         )
         manifest = scaffold["files"]["codemod.toml"]
         for key in ("permissions", "script-permissions"):
@@ -224,8 +236,9 @@ class McpServerTests(unittest.TestCase):
             "0.1": "use nvforever_codemod::{events, export_codemod, log, CodeMod, Event};",
             "0.2": "use nvforever_codemod::{export_codemod_v02, v02::CodeModV02};",
             "0.3": "use nvforever_codemod::{export_codemod_v03, v03::CodeModV03};",
+            "0.3.1": "use nvforever_codemod::{export_codemod_v03, v03::CodeModV03};",
         }
-        for api in ("0.1", "0.2", "0.3"):
+        for api in ("0.1", "0.2", "0.3", "0.3.1"):
             for lang in ("luau", "rust"):
                 res = mcp_server.tool_scaffold_codemod(
                     {"id": "starter-mod", "name": "Starter Mod", "api": api, "lang": lang}
