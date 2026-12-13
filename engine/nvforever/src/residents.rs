@@ -5514,7 +5514,7 @@ pub(crate) mod tests {
         residents.core.list[0].walkless = false;
         super::set_rooted(&mut residents.core.list[0], &g);
         residents.core.notice_flag_changes(&g);
-        residents.core.join(&g);
+        residents.core.join(&g, None);
         let rooted = |r: &Residents| (r.core.list[0].rooted, r.core.ai.agents[&gecko].rooted);
         assert_eq!(rooted(&residents), (Some(false), false), "it walks");
         let ctx = fnv_game::game::RunCtx { self_ref: None, action_ref: None, quest: None };
