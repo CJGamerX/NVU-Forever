@@ -1811,6 +1811,9 @@ struct Motion {
     velocity: Vec2,
     /// The first-person arms' sway (`view_sway.rs`).
     sway: ViewSway,
+    /// The stride's phase the walking bob and the head bob follow: the arms rig's, else the
+    /// ground covered (`view_sway::StridePhase`, #7866).
+    stride: crate::view_sway::StridePhase,
     /// Under the full Pip-Boy: seconds of its clock since it came up, and whether the
     /// sway and bob were out (logged once, #6141). `None` with no full Pip-Boy.
     pipboy_rig: Option<(f32, bool)>,
@@ -1916,6 +1919,7 @@ impl Default for Motion {
             names: HashMap::new(),
             velocity: Vec2::ZERO,
             sway: ViewSway::default(),
+            stride: crate::view_sway::StridePhase::default(),
             pipboy_rig: None,
             head: crate::head_bob::HeadBob::default(),
             moved_at: [None; 2],
@@ -3289,6 +3293,8 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
     if !armour && !by_partition {
         return arms;
     }
+    // The body splits shapes of `u` and writes the flag of `si`: an index, not an iterator.
+    #[allow(clippy::needless_range_loop)]
     for si in 0..arms.len() {
         let s = &u.part.shapes[si];
         let Some(name) = s.name.as_deref().filter(|_| !s.cap && !arms[si]) else { continue };
@@ -3322,6 +3328,8 @@ fn body_head_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, whole: bool, by_
         return vec![whole; n];
     }
     let mut head = vec![false; n];
+    // The body splits shapes of `u` and writes the flag of `si`: an index, not an iterator.
+    #[allow(clippy::needless_range_loop)]
     for si in 0..n {
         let s = &u.part.shapes[si];
         let Some(split) = first_person::head_partitions(&partition_parts(s)) else {
@@ -6202,6 +6210,9 @@ fn drive_body(
         0.0
     };
     let rig_dt = rig_dt(dt, pipboy_dt, pipboy.is_some() && !live);
+    // The stride the bobs follow: the arms rig's movement phase, or with none moving it (a
+    // two-handed weapon's rig, #7866) the ground covered.
+    let stride_phase = body.first.as_ref().map(|f| m.stride.update(f.animator.phase, m.speed, fast, rig_dt));
     let sway = body.first.as_ref().map_or(SwayPose::NONE, |f| {
         m.sway.update(SwayInput {
             // Down the sights while VATS mode marks, the sway and breathing at their usual pace.
@@ -6210,7 +6221,7 @@ fn drive_body(
             pitch: player.pitch,
             velocity: m.velocity,
             vertical,
-            phase: f.animator.phase,
+            phase: stride_phase.unwrap_or(f.animator.phase),
             sights: control.aiming && !live,
             sneaking: stance == Stance::Sneak,
             airborne: m.falling,
@@ -6246,7 +6257,7 @@ fn drive_body(
         let o = m.head.first_person(crate::head_bob::BobInput {
             dt: rig_dt,
             speed: m.speed,
-            phase: f.animator.phase,
+            phase: stride_phase.unwrap_or(f.animator.phase),
             heading: player.heading,
             sights: control.aiming,
             sneaking: stance == Stance::Sneak,
@@ -6478,7 +6489,7 @@ fn drive_body(
     apply_idle_view(&mut player, &mut m.idle_view, idle_view);
     // Sprint's side sway (`sprint_view.rs`, Camera Motion): a small roll of the first-person
     // view about its own line, so the crosshair's point and the aim stay.
-    let stride = body.first.as_ref().map_or(0.0, |f| f.animator.phase);
+    let stride = stride_phase.unwrap_or(0.0);
     // None started in a conversation's close-up, whose view is upright ([`TalkZoom::view`]).
     let roll_on = advanced && state.head_bob && !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && !talk.aim;
     let roll = m.sprint.roll(stride, sprint_share, roll_on, dt);
