@@ -36,12 +36,20 @@ leaves open:
   page gives 0.21 for running, §9].
 - The distance falloff is 0 at and beyond the reach, so only the base and the target's
   skill remain there: a target out of reach is hidden (−35 or lower).
-- The target's Sneak (TargetSkill) counts only against a detector that sees the target
-  or hears it (Sound above 0): an unseen, silent target reads the same sneaking or
-  standing, by distance alone [observed: jip_detection, observer-jip-audit-2026-10-25.md
-  §3.2: −12 to −14 within 500 units, −32 to −33 at 3,000–4,000, −34 to −35 beyond, day
-  or night, standing or sneaking; #969]. Kept when the target is heard [hypothesis: no
-  unseen, noisy case was captured].
+- The target's Sneak (TargetSkill) counts whenever it sneaks, seen or not, heard or not,
+  as the formula reads [documented: GECK wiki Category:Detection]. Behind a solid interior
+  wall the original reads standing −27, sneaking at Sneak 15 −62 and at Sneak 100 −97;
+  outside the field of view (95° to 180°) standing −14, sneaking at Sneak 50 −67; beyond
+  the exterior reach standing −35, sneaking at Sneak 50 −87; and behind a hostile NPC's
+  back at 500 units at Sneak 80 a Silent detection event leaves it undetected (−74)
+  [observed: probes w7_s1_03_fov_cone_and_wall_los, w7_s1_04_exterior_day_night_pipboy,
+  w7_s2_02_sound_levels_and_unseen_sneak, 1.4.0.525; #7031].
+  History: until #7031 the engine left TargetSkill out for an unseen, silent target, from
+  a capture that read the same sneaking or standing [observed then: jip_detection,
+  observer-jip-audit-2026-10-25.md §3.2: −12 to −14 within 500 units, −32 to −33 at
+  3,000–4,000, −34 to −35 beyond, day or night, standing or sneaking; #969]. The later,
+  controlled probes above contradict it; why that capture showed no difference is not
+  known [hypothesis: the probe's sneak state or Sneak value did not take].
 
 ## 3. What the engine measures
 
