@@ -1088,8 +1088,9 @@ module notes).
   Attack is added to the attack chance now too [documented]. The fields are CSTD's
   `power_attack_chance` (u8), `recoil_stagger_bonus_to_power`,
   `unconscious_bonus_to_power_attack` (f32) [documented: schemas/fnv/ai.json, xEdit
-  layout]. Recoiling is the existing test (its blow was blocked); staggering is not told
-  to the decision yet. Every actor gets a style (its own, else `DefaultCombatstyle`); with
+  layout]. Recoiling is its blow blocked; staggering is a hit reaction still playing on
+  it, an NPC's or creature's (`Flinch`, its clip not over) or the player's
+  (`Combat::player_flinching`) (#7379). Every actor gets a style (its own, else `DefaultCombatstyle`); with
   no style record at all the chance is the creatures' fallback 25 % [design: owner
   2026-10-16, random power attacks where the rule is not found].
 - **Which.** With the flag "Choose Attack using % Chance" (CSTD flags bit 0) a roll of
