@@ -18304,7 +18304,7 @@ expect = [
   "settings layout: grass -> Graphics > Detail and Distance",
   "settings layout: sky-clock -> Graphics > World and Animation",
   "settings layout: god-mode -> Debug",
-  "settings layout: scope-3d -> Debug",
+  "settings layout: terrain-wireframe -> Debug",
   { text = "pause menu: tab Tweaks; selected category", label = "the Tweaks tab opens on its Category row" },
   { re = 'pause menu: inspect: Tweaks, keys on the rows, selected category, lines 1-\d+ of \d+', label = "its group's categories under it" },
   { re = 'pause menu: inspect: words Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "the rail's words" },
