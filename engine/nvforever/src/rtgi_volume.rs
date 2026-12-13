@@ -416,10 +416,20 @@ impl RtgiRequest {
     }
 
     fn uniform(&self) -> RtgiVolumeUniform {
+        // The scales are read (once for the run) only where a room's volume is there to take them.
+        match &self.solved {
+            Some(s) if s.sky.is_none() => self.uniform_with(crate::rt_settings::room_scales()),
+            _ => self.uniform_with((1.0, 1.0)),
+        }
+    }
+
+    /// The uniform with a room's g and b times these after the fit (rt_settings.rs `room_scales`:
+    /// the kept ambient's [`crate::rt_settings::KEPT_SCALE`] and the look's developer aids, #7082);
+    /// the window's constants as they are whatever they are (its bounce has its own gain, `sky.z`),
+    /// and the empty texture's the stock light's.
+    fn uniform_with(&self, scales: (f32, f32)) -> RtgiVolumeUniform {
         self.solved.as_ref().map_or_else(RtgiVolumeUniform::empty, |s| {
-            // A room's constants with the look's developer aids after the fit (#7082); the window's
-            // as they are (its bounce has its own gain, `sky.z`).
-            let fit = if s.sky.is_none() { scaled(s.fit, crate::rt_settings::room_scales()) } else { s.fit };
+            let fit = if s.sky.is_none() { scaled(s.fit, scales) } else { s.fit };
             let uniform = RtgiVolumeUniform::new(&s.volume, fit, s.share).viewed(s.view);
             s.sky.map_or(uniform, |[strength, gain, open]| uniform.sky(strength, gain).with_open(open))
         })
@@ -427,8 +437,8 @@ impl RtgiRequest {
 }
 
 /// A room's constants with its bounce gain g times `bounce` and its kept ambient b times `kept`
-/// (rt_settings.rs `room_scales`, developer aids of #7082) [design]. At 1 and 1 it is `fit` to the
-/// bit: a product with 1 is exact.
+/// (rt_settings.rs `room_scales`: 1 and `KEPT_SCALE` by default, the developer aids of #7082
+/// where set) [design]. At 1 and 1 it is `fit` to the bit: a product with 1 is exact.
 fn scaled(fit: Fit, (bounce, kept): (f32, f32)) -> Fit {
     Fit { g: fit.g * bounce, b: fit.b * kept, ..fit }
 }

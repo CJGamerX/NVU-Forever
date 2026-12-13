@@ -210,8 +210,9 @@ pub(crate) const PHYSICAL_GAIN_AID: &str = "NVF_PLAY_DEBUG_RTGI_PHYSICAL_GAIN";
 pub(crate) const PHYSICAL_FLOOR_AID: &str = "NVF_PLAY_DEBUG_RTGI_PHYSICAL_FLOOR";
 
 // Look development for #7082 (docs/design/rtgi-volume.md "Look development aids") [design]: three
-// developer aids for the shoot that settles the look, each unset by default, which leaves the light
-// as it is to the bit. Display lighting only (the physical hook reads none of the display fit).
+// developer aids for the shoot that settles the look. Unset, the knee and the bounce scale leave the
+// light as it is to the bit and the kept scale is [`KEPT_SCALE`]. Display lighting only (the
+// physical hook reads none of the display fit).
 /// The fit's knee (nvf_rtgi `FitConfig::knee`, a factor on the fitted `pay`, 1/16..16): how soon
 /// the light around takes the whole share. On the look's fit, or on the default (Faithful) one.
 pub(crate) const KNEE_AID: &str = "NVF_PLAY_DEBUG_RTGI_FIT_KNEE";
@@ -219,8 +220,18 @@ pub(crate) const KNEE_AID: &str = "NVF_PLAY_DEBUG_RTGI_FIT_KNEE";
 /// while the ambient it was fitted against stays; the room's mean is not kept.
 pub(crate) const BOUNCE_SCALE_AID: &str = "NVF_PLAY_DEBUG_RTGI_BOUNCE_SCALE";
 /// After the fit, a factor on a room's b, the share of the flat ambient that stays where the
-/// bounce is around (0..1): the ambient steps back while the bounce stays; the mean is not kept.
+/// bounce is around (0..1), in place of [`KEPT_SCALE`]: 1 is the light as fitted, the look before
+/// #7082's decision; the mean is not kept.
 pub(crate) const KEPT_SCALE_AID: &str = "NVF_PLAY_DEBUG_RTGI_KEPT_SCALE";
+/// The factor on a room's b after the fit (`RtgiRequest::uniform`, rtgi_volume.rs `scaled`): with
+/// the bounce light on, the share of the cell's flat ambient that stays where the bounce is around
+/// steps back to half [design, decided from stills, 13 Dec 2026, #7082 question 2 (the ambient and
+/// the bounce added up, or one steps back while the other is on): the ambient steps back, the
+/// bounce stays].
+/// Every look row alike (Faithful's b is 1 - 0.75 = 0.25, Softer's 0.07, Pronounced's 0.05 where
+/// uncapped: each keeps half of its own); rooms only, the exterior window's constants are left
+/// alone; the room's mean is not kept (the fit is not run again). [`KEPT_SCALE_AID`] wins where set.
+pub(crate) const KEPT_SCALE: f32 = 0.5;
 
 /// The knee where its aid is set (a number within 1/16..16; one outside or not a number keeps 1
 /// with a warning, as [`crate::dev_aids::bounded`] does), else none: the fit's own.
@@ -230,15 +241,15 @@ pub(crate) fn knee() -> Option<f32> {
 }
 
 /// The factors on a room's bounce gain and on its kept ambient after the fit (rtgi_volume.rs
-/// `RtgiRequest::uniform`), 1 each where their aids are not set; read once for the run, and said
-/// once where either is set.
+/// `RtgiRequest::uniform`): 1 and [`KEPT_SCALE`] where their aids are not set; read once for the
+/// run (the first room's uniform), and said once where either aid is set.
 pub(crate) fn room_scales() -> (f32, f32) {
     static SCALES: OnceLock<(f32, f32)> = OnceLock::new();
     *SCALES.get_or_init(|| {
         let bounce = crate::dev_aids::bounded(BOUNCE_SCALE_AID, 1.0, 0.0..=4.0);
-        let kept = crate::dev_aids::bounded(KEPT_SCALE_AID, 1.0, 0.0..=1.0);
+        let kept = crate::dev_aids::bounded(KEPT_SCALE_AID, KEPT_SCALE, 0.0..=1.0);
         if crate::dev_aids::var(BOUNCE_SCALE_AID).is_some() || crate::dev_aids::var(KEPT_SCALE_AID).is_some() {
-            info!("rtgi: test aids after the fit: a room's bounce x {bounce:.3} ({BOUNCE_SCALE_AID}), its kept ambient b x {kept:.3} ({KEPT_SCALE_AID}); the room's mean is not kept");
+            info!("rtgi: test aids after the fit: a room's bounce x {bounce:.3} ({BOUNCE_SCALE_AID}), its kept ambient b x {kept:.3} ({KEPT_SCALE_AID}; the default {KEPT_SCALE:.3}); the room's mean is not kept");
         }
         (bounce, kept)
     })

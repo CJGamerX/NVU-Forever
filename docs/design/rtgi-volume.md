@@ -122,11 +122,46 @@ being 94/255 or 122/255. See [the lamp shadow settings](rt-shadows.md#the-settin
 
 No value of b, g, pay, least, thin, pull or the offset is in this code: all come with the uniform.
 
+## The look (#7082)
+
+[design, decided from stills on 13 Dec 2026; #7082 asks three questions] The rows keep their
+"(experimental)" mark until question 3 and the frame times are settled.
+
+1. **The contrast curve and its amount: today's values, indoors and outdoors.** In a room, k's
+   ramp as fitted (`least + (1 - least) min(pay v, 1)`, the knee 1: `pay` as the even fit makes
+   it) with each look's fit: Faithful share 0.75, least 0.25, pull 0.7, cap 10 (nvf_rtgi
+   `FitConfig::default`); Softer share 0.93, least 0.72, pull 0.25, directional spill 0.16;
+   Pronounced share 0.95, least 0.8, pull 0.15, no spill (both cap 20, rt_settings.rs `LOOKS`).
+   Outdoors the window as it is: the sky's strength 0.6, the sun's gain 1, the openness 0 / 0.5 / 1
+   for Faithful / Softer / Pronounced ("The exterior window", "The exterior window: the sun").
+2. **The ambient steps back while the bounce is on.** In a room the kept share of the cell's flat
+   ambient, b (`light.x`: what stays where k is 1), is halved after the fit (rt_settings.rs
+   `KEPT_SCALE` 0.5, applied by rtgi_volume.rs `scaled` as the uniform takes it), in every look:
+   Faithful's 0.25 (1 - share, uncapped) becomes 0.125, Softer's 0.07 0.035, Pronounced's 0.05
+   0.025. The bounce (g) and the rest of the fit are as fitted, and the fit is not run again, so
+   the room's mean is not kept. The exterior window's constants (b 1) are left alone. The entry's
+   line keeps the fit's own b (`fit b .. g ..`); F8's k view shows k, which b is not in. Under
+   Physical lighting nothing changes (the physical hook reads no b).
+3. **A light split among spread lamps: open.** The source sums the lamps in sight before the 2.2
+   power ("Look development aids" below); nothing is decided or changed.
+
+What the halving costs in brightness [design, worked from the formula in "The light"; not
+measured]: it takes a further `(b / 2) k A` from the display sum, so with Faithful's b at most
+0.125 A where k is 1 and 0.031 A where k is `least`. That bound is met where the bounce adds
+little (a lamp-lit surface keeps its lamp's light and loses an eighth of the ambient more). Where
+the bounce pays for what is taken (k 1 and the light the stock light, as the fit aims on average),
+an ambient-lit surface loses 3.7 % of its linear light (its remnant `(0.25 A)^2.2` becomes
+`(0.125 A)^2.2`), 1.7 % of A in display value. A room with strong bounce everywhere therefore
+darkens by about that, not by the bound. Softer and Pronounced, whose b is already small, lose
+at most 0.035 A and 0.025 A (0.2 % and 0.1 % of linear light at the balance point). Eye adaptation
+meters the picture and reads none of the fit; nothing downstream assumes the mean is kept.
+
 ## Look development aids
 
 [design, for #7082, which settles the look in pictures] Three developer aids (builds with the
-developer aids only, `rt_settings.rs`), each unset by default, which leaves the light as it is
-to the bit. Display lighting only: the physical hook reads none of the display fit.
+developer aids only, `rt_settings.rs`). Unset, the knee and the bounce scale leave the light as it
+is to the bit and the kept scale is the decided 0.5 ("The look"). Display lighting only: the
+physical hook reads none of the display fit.
 
 - `NVF_PLAY_DEBUG_RTGI_FIT_KNEE` (1/16..16): a factor on the fitted `pay` (nvf_rtgi
   `FitConfig::knee`), so the shape of k's ramp: above 1 a dimmer bounce around a surface already
@@ -137,7 +172,9 @@ to the bit. Display lighting only: the physical hook reads none of the display f
   the fit, factors on a room's g and on its b (the share of the flat ambient that stays where k
   is 1) as the uniform takes them (`rtgi_volume.rs` `scaled`): the bounce steps back while the
   ambient it was fitted against stays, or the other way round. The room's mean is not kept. The
-  exterior window's constants are left alone. Said once (`rtgi: test aids after the fit: ...`).
+  exterior window's constants are left alone. The kept scale, where set, replaces the default 0.5
+  (1 gives the light as fitted, the look before the decision). Said once (`rtgi: test aids after
+  the fit: ...`).
 
 With the look's own aids (`NVF_PLAY_DEBUG_RTGI_FIT_SHARE`, `_LEAST`, `_PULL`, read only where a look
 sets a fit: the Softer or Pronounced row, or `NVF_PLAY_DEBUG_RTGI_LOOK=pronounced`, whose cap is

@@ -214,6 +214,37 @@ fn the_room_scales_leave_the_fit_at_one() {
     assert_eq!(s, Fit { g: fit.g * 0.5, b: 0.0, ..fit });
 }
 
+/// The kept ambient's default (#7082 question 2, rt_settings.rs `KEPT_SCALE`) [design]: a room's b at
+/// half after the fit and the rest of its uniform as fitted; the aid at 1 the light as fitted, to the
+/// bit; the empty texture (the stock light) and the exterior window as they were.
+#[test]
+fn a_room_keeps_half_its_ambient() {
+    use super::made::{made_sky, sky_low};
+    use crate::rt_settings::{BOUNCE_SCALE_AID, KEPT_SCALE, KEPT_SCALE_AID};
+    assert_eq!(KEPT_SCALE, 0.5, "decided from stills, 13 Dec 2026 (#7082)");
+    let here = Place { cell: 0x0010_4C1A, travels: 0, game: Some(7) };
+    let volume = Arc::new(made::made([0; 3]));
+    let fitted = RtgiVolumeUniform::new(&volume, made::FIT, 1.0);
+    let room = RtgiRequest::fitted(here, 2, volume, made::FIT, 1.0, Arc::new(()));
+    // The run's scales with neither aid set: the bounce as fitted, b at half.
+    if crate::dev_aids::var(KEPT_SCALE_AID).is_none() && crate::dev_aids::var(BOUNCE_SCALE_AID).is_none() {
+        assert_eq!(crate::rt_settings::room_scales(), (1.0, KEPT_SCALE));
+        assert_eq!(room.uniform(), room.uniform_with((1.0, KEPT_SCALE)));
+    }
+    let mut half = fitted;
+    half.light.x = made::FIT.b * 0.5;
+    assert_eq!(room.uniform_with((1.0, KEPT_SCALE)), half, "b halved, g, the share, the fit's row and the volume's as fitted");
+    assert_eq!(room.uniform_with((1.0, 1.0)), fitted, "the aid at 1: the light as fitted, the look before the decision");
+    // The stock light's uniform is no room's: nothing to scale.
+    let empty = RtgiRequest::empty(here, 1);
+    assert_eq!((empty.uniform(), empty.uniform_with((1.0, KEPT_SCALE))), (RtgiVolumeUniform::empty(), RtgiVolumeUniform::empty()));
+    // Outdoors the window's constants are left alone, whatever the scales.
+    let out = Place { cell: 0x000D_A726, travels: 2, game: Some(7) };
+    let window = RtgiRequest::window(out, 1, Arc::new(made_sky(sky_low(Vec3::new(-68_000.0, 4_800.0, 8_700.0)))), 0.6, 1.0).expect("the made window");
+    assert_eq!(window.uniform_with((1.0, KEPT_SCALE)), window.uniform_with((1.0, 1.0)));
+    assert_eq!(window.uniform().light, Vec4::new(1.0, 1.0, 1.0, 0.0), "the window's b 1 and g 1");
+}
+
 /// The light under Physical lighting as designed (docs/design/rtgi-volume.md "Under Physical
 /// lighting"), statement by statement: the cube's light as the stock, the volume's support up to
 /// the thin support times the share, the bounce with the gain alone, the cube's light exactly at
