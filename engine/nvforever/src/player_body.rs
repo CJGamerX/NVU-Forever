@@ -3293,6 +3293,8 @@ fn body_arm_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, show: Option<Show
     if !armour && !by_partition {
         return arms;
     }
+    // The body splits shapes of `u` and writes the flag of `si`: an index, not an iterator.
+    #[allow(clippy::needless_range_loop)]
     for si in 0..arms.len() {
         let s = &u.part.shapes[si];
         let Some(name) = s.name.as_deref().filter(|_| !s.cap && !arms[si]) else { continue };
@@ -3326,6 +3328,8 @@ fn body_head_shapes(u: &mut PartUse, meshes: &mut Assets<Mesh>, whole: bool, by_
         return vec![whole; n];
     }
     let mut head = vec![false; n];
+    // The body splits shapes of `u` and writes the flag of `si`: an index, not an iterator.
+    #[allow(clippy::needless_range_loop)]
     for si in 0..n {
         let s = &u.part.shapes[si];
         let Some(split) = first_person::head_partitions(&partition_parts(s)) else {
