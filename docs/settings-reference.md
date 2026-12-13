@@ -1000,6 +1000,21 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   menus keep the game's font.
 - Registered in `engine/nvf-play/src/pause.rs` (`MenuFont`), the font in
   `engine/nvf-play/src/vector_font.rs`
+### `settings-view`: Settings view
+
+- On the page: Simple lists the settings most players change, Advanced every one; the rail's
+  View line or F2 switches between them. Off: one list of every row, as before.
+- In full: Simple and Advanced (the default) opens the page in its Simple view, Advanced first
+  in its Advanced view; with either the page's rows stand in columns (two in Simple, up to
+  three in Advanced, as many as the view's width allows), the pause column folds away while
+  the page is open (Back goes to it), and the page is drawn a little smaller to fit them.
+  Off keeps the single list beside the pause column. The Simple view's rows are
+  `nvf_settings_layout::SIMPLE`; a tab with none (Tweaks, Debug, Code Mods) leaves the rail
+  in Simple, and the search and the Changed list always reach every row (choosing a row
+  Simple does not list goes to the Advanced view) [design proposal: #7674]. The launcher
+  shows every row whatever this says (owner 2026-12-12).
+- Registered in `engine/nvf-play/src/pause.rs`
+
 ### `sneak-gauges`: Light and noise gauges while sneaking
 
 - On the page: On: two bars under the sneak word show how lit you are and how much noise you
