@@ -165,7 +165,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Gameplay | Game | `difficulty`, `hardcore`, `kill-camera`, `vats-style`, `vats-slowdown`, `reload-slows`, `UsePipBoy`, `npc-weapon-mods` (#3876), `sneak-bounding-box` (#3845) |
 | Gameplay | Saving | `autosave-travel`, `autosave-fast-travel`, `autosave-wait`, `autosave-sleep`, `autosave-scripts` |
 | Gameplay | Combat | `localized-dt-dr` (#3843) |
-| Gameplay | Menus | `quantity-select-short-keys` (#3799) |
+| Gameplay | Menus | `quantity-select-short-keys` (#3799), `restart-prompt` (#5091) |
 | Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `dialogue-free-camera`, `lip-sync` |
 | Gameplay | Camera | `detached-camera`, `detached-camera-sneak`, `detached-camera-weapon-out`, `detached-camera-idles`, `detached-camera-lean`, `detached-camera-turn`, `detached-camera-face-turn`, `holstered-camera`, `holstered-camera-x`, `holstered-camera-z`, `aim-shoulder-camera`, `aim-shoulder-camera-x`, `aim-shoulder-camera-z`, `aim-shoulder-camera-distance`, `vanity-camera-key`, `vanity-camera-swing-x`, `vanity-camera-swing-y`, `vanity-camera-distance`, `true-iron-sights`, `first-person-body`, `weapon-lower`, `gore-shake`, `field-of-view`, `viewmodel-field-of-view` |
 | Gameplay | World | `grass-fire` (#2662), `sound-cover` (#2688) |
@@ -677,6 +677,30 @@ scenario `settings-note-budget` reads the two summaries. The page still cuts a n
 three lines when one is longer (a translation, a narrow view: at 4:3 the list is about 609
 units wide and a two-line note at 16:9 may take three or four).
 
+
+## 11. The restart question on leaving the page (#5091)
+
+[design: #5091] A row read once when the game starts (`settings::set_applies_at_start`;
+its note says "next start" or "restart") changes nothing in the running game. With the
+Gameplay › Menus row **Offer a restart after changes** on (`restart-prompt`, off by
+default), leaving the page after changing such a row asks once, over the pause menu's
+column or the main menu, in a form over the menu (`FormOver`):
+
+- **Save to a new slot and restart** (only in a game that can be saved now): a manual save
+  under the next free `Save <n>` name (`pause::new_save_name`), then a load of it, which
+  nvforever's hand-over (`handoff.rs`) carries out by starting the program again with this
+  run's arguments (`restart_args`: `--data` and the rest kept) and `--load`. A failed save
+  says why and the question stays without that choice.
+- **Restart without saving** (**Restart now** at the main menu): the return to the main
+  menu (`MainMenuRequest`), started again the same way with `--menu`; in a game the note
+  says what was not saved is lost.
+- **Later** (Esc): nothing; the same values do not ask again, a further change does.
+
+What is compared: those rows' values when the page was first opened this run against their
+values on leaving it, so a row changed and changed back asks nothing. The page left by
+closing the pause menu asks when the column is next shown. The question writes no file of
+its own: the save goes to the saves folder, the hand-over's marker to the temporary folder,
+never the game folder. Code and tests: `engine/nvf-play/src/pause/restart_prompt.rs`.
 
 ## Performance usage availability (#2249)
 
