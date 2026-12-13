@@ -2549,7 +2549,7 @@ mod bc5_model_tests {
         assert_eq!(main_material.base.normal_map_texture.as_ref(), Some(&worker_normal));
         assert_eq!(main_material.base.base_color_texture, worker_material.base.base_color_texture);
         let snapshot = cache.snapshot(&images);
-        assert!(snapshot[&("textures\\signed.dds".into(), TextureUsage::Normal)].2);
+        assert!(snapshot.get(&("textures\\signed.dds".into(), TextureUsage::Normal)).unwrap().2);
         deferred.cached = Arc::new(snapshot);
         deferred.workers = Arc::new(WorkerTextures::default());
         assert_eq!(deferred.normal("signed.dds"), Some((worker_normal, true)));
@@ -2631,8 +2631,8 @@ mod bc5_model_tests {
         assert_eq!(cache.take_workers(&mut images, 1.0), 1);
 
         let snapshot = cache.snapshot(&images);
-        let (_, format, _) = &snapshot[&(r"textures\pbr\walls\stone_p.dds".to_string(), TextureUsage::Linear)];
-        assert_eq!(*format, TextureFormat::R8Unorm, "the aligned file takes the CPU fallback");
+        let (_, format, _) = snapshot.get(&(r"textures\pbr\walls\stone_p.dds".to_string(), TextureUsage::Linear)).unwrap();
+        assert_eq!(format, TextureFormat::R8Unorm, "the aligned file takes the CPU fallback");
         assert!(!snapshot.contains_key(&(r"textures\pbr\walls\oddbc4_p.dds".to_string(), TextureUsage::Linear)), "the refused file was never decoded");
         deferred.cached = Arc::new(snapshot);
 

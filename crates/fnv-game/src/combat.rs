@@ -628,10 +628,20 @@ impl Game<'_> {
         e.died_day = day;
         e.killer = killer;
         e.killing_hit = fatal;
+        // Off the furniture it was on: GetSitting and its kin read 0 from now, and the seat
+        // is free; only ResurrectActor cleared it before (#7043). The player's own use is
+        // the engine's.
+        if r != FormId::PLAYER_REF {
+            e.furniture = None;
+        }
         self.deaths.push(r);
         // A dead actor immediately stops detecting on the same tick
         // [observed: w4g_05_isactordetected_and_setclass_invalid].
         self.detection.forget_detector(r);
+        // Its weapon use ends with it, as `drop_weapon_use` says (#7043), and so do its
+        // own script Look and a StartConversation walk-up it still owed, as on Disable:
+        // a body turns to nobody and walks up to nobody [design, #7043].
+        crate::functions::refs::drop_orders(self, r);
         // JIP's ragdoll handlers: any actor ragdolled on death [documented:
         // SetOnRagdollEventHandler].
         if !lying {
