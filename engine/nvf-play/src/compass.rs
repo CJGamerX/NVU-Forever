@@ -327,7 +327,7 @@ impl Plugin for CompassPlugin {
     }
 }
 
-const SAVE_HOOK: SaveHook = SaveHook {
+pub(crate) const SAVE_HOOK: SaveHook = SaveHook {
     key: "map_markers_found",
     save: |w| serde_json::to_value(w.get_resource::<DataState>()?.discovered()).ok(),
     load: |w, v| {
@@ -376,9 +376,9 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
     if found.is_empty() {
         return;
     }
-    // A co-op guest sharing quest progress keeps what it found for its own save
-    // (coop-shared-progress.md §2).
-    if rt.game.coop_guest && rt.game.coop_joint_on {
+    // A co-op guest keeps what it found for its own save (coop-shared-progress.md §2),
+    // with joint progress on or off: the live found set is the host's (#6221).
+    if rt.game.coop_guest {
         rt.game.player.claims.markers.extend(found.iter().map(|(f, _)| FormId(*f)));
     }
     let mut messages = messages;

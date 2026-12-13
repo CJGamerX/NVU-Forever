@@ -10,6 +10,10 @@ use nvf_launcher::App;
 const ICON: &[u8] = include_bytes!("../assets/icon-64.png");
 
 fn main() -> eframe::Result {
+    // The INI may want the other build (Stable / Nightly): its launcher opens instead.
+    if nvf_launcher::hand_over_to_wanted_channel() {
+        return Ok(());
+    }
     let mut viewport = eframe::egui::ViewportBuilder::default()
         .with_title("NVForever Launcher")
         .with_inner_size([1180.0, 760.0])
