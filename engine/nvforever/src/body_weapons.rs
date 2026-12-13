@@ -22,7 +22,8 @@
 //! - **Switching** ([`switch`], the rule: `fnv_combat::body_weapon`): while it fights,
 //!   every [`body_weapon::SWITCH_SECONDS`] at most it takes up the arm the rule chooses
 //!   for its target's distance; the new arm's equip clip plays and it attacks once that
-//!   is drawn. A gun whose projectile explodes suits no target within its blast (the
+//!   is drawn. With ITR's SetPreventWeaponSwitch (`Game::prevent_weapon_switch`) the
+//!   drawn arm stays and a spent gun reloads; the first arm is still chosen. A gun whose projectile explodes suits no target within its blast (the
 //!   rule's `Arm::blast`, `npc_combat` holding fire there), unless the creature's combat
 //!   style has Ignore Damaging Self: a sentry bot keeps its minigun inside its missile
 //!   launcher's 1000 units (#1621). Its first choice in a fight is made at once (the arm drawn before the fight
@@ -431,14 +432,22 @@ fn switch(
         // ignores damaging itself; a Ranged Only style leaves the melee arms out while a
         // gun can be used (#2351).
         let limbs: Vec<Option<u16>> = body.arms.iter().map(|a| a.limb).collect();
-        let (usable, ignores_self, ranged_only): (Vec<bool>, bool, bool) = match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        let (usable, ignores_self, ranged_only, held_fast): (Vec<bool>, bool, bool, bool) = match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
             Some(rt) => with_world(rt, &mut sim, |rt| {
                 let usable = limbs.iter().map(|l| l.is_none_or(|code| !rt.game.is_crippled(FormId(id), code))).collect();
                 let style = rt.game.combat_style(FormId(id));
-                (usable, style.as_ref().is_some_and(|s| s.ignore_damaging_self), style.as_ref().is_some_and(|s| s.weapon_restrictions == 2))
+                let held_fast = rt.game.prevent_weapon_switch(FormId(id));
+                (usable, style.as_ref().is_some_and(|s| s.ignore_damaging_self), style.as_ref().is_some_and(|s| s.weapon_restrictions == 2), held_fast)
             }),
-            None => (vec![true; limbs.len()], false, false),
+            None => (vec![true; limbs.len()], false, false, false),
         };
+        // SetPreventWeaponSwitch: the arm it has drawn stays, a spent gun reloads instead
+        // of handing on its turn (`Game::prevent_weapon_switch`, #7379); a creature with
+        // no arm chosen yet still takes up its first.
+        if held_fast && body.current.is_some() {
+            fighters.set_takes_turns(id, false);
+            continue;
+        }
         for (a, u) in body.arms.iter_mut().zip(usable) {
             if a.rule.usable && !u {
                 stats.crippled += 1;

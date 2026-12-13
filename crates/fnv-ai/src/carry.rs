@@ -201,19 +201,53 @@ pub fn drawn_walk_share(game: &Game, actor: FormId) -> f32 {
     if game.awareness.state(actor).in_combat() || !game.weapon_is_out(actor) {
         return 1.0;
     }
-    // The weapon it holds by the rules (none: its fists); only an actor the simulation
-    // holds no equipment for falls back on the one the animating side last drew for it,
-    // which is not cleared when the weapon is taken off (`Game::set_held_weapon`).
-    let weapon = match game.world.equipment(actor) {
-        Some(items) => items.into_iter().find(|i| game.world.forms.item(*i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon)),
-        None => game.extra.get(&actor).and_then(|e| e.held_weapon),
-    };
-    let stance = weapon.and_then(|w| game.data.weapon_anim_types.get(&w).copied());
+    let stance = held_stance(game, actor);
     let light = || fnv_game::combat::worn_armor_class(&game.world, actor) == fnv_sim::forms::ArmorClass::Light;
     if !stance.is_some_and(|t| DRAWN_WALK_ANIM_TYPES.contains(&t)) || crate::alert::creature(game, actor) || !light() {
         return 1.0;
     }
     1.0 / game.world.forms.setting_f32("fMoveNoWeaponMult").filter(|m| *m > 0.0).unwrap_or(NO_WEAPON_MULT)
+}
+
+/// The WEAP DNAM animation type of the weapon `actor` holds by the rules (none: its
+/// fists); only an actor the simulation holds no equipment for falls back on the one the
+/// animating side last drew for it, which is not cleared when the weapon is taken off
+/// (`Game::set_held_weapon`).
+fn held_stance(game: &Game, actor: FormId) -> Option<i64> {
+    let weapon = match game.world.equipment(actor) {
+        Some(items) => items.into_iter().find(|i| game.world.forms.item(*i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon)),
+        None => game.extra.get(&actor).and_then(|e| e.held_weapon),
+    };
+    weapon.and_then(|w| game.data.weapon_anim_types.get(&w).copied())
+}
+
+/// The two-handed weapon stances, by WEAP DNAM animation type: Melee (2 Hand) 2, the
+/// rifles 5-7, Handle (2 Hand) 8 and Launcher (2 Hand) 9 [documented: xEdit
+/// wbWeaponAnimTypeEnum, schemas/fnv/objects.json], the "(2 Hand)" types
+/// `fnv_combat::WeaponStats::two_handed` reads.
+pub const TWO_HANDED_ANIM_TYPES: [i64; 6] = [2, 5, 6, 7, 8, 9];
+
+/// fMove2HBigPenalty when the load order does not set it [observed: 0.1 in FalloutNV.esm,
+/// as `fnv_combat::tuning` reads it].
+const MOVE_2H_PENALTY: f32 = 0.1;
+
+/// The share of its run a person keeps running outside combat with a two-handed weapon
+/// drawn: 1 − fMove2HBigPenalty (0.9), as a fighter's (the engine's `npc_combat::pace`,
+/// which sets `Awarenesses::pace` in combat) and the player's always [documented: GECK
+/// wiki Movement Settings, the settings "apply to all actors unless otherwise noted";
+/// observed: two fiends with a baseball bat or pool cue drawn ran 309.2 and 309.9, the
+/// people's 344 × 0.9, actors.md §8.10]. 1 in combat (the combat AI's pace holds there),
+/// holstered, with another weapon, and for a creature [design: as the combat AI leaves out
+/// a creature's body weapon; every two-handed stance pays the one setting, the owner's
+/// playtest list 5 item 61] (#7377).
+pub fn drawn_run_share(game: &Game, actor: FormId) -> f32 {
+    if game.awareness.state(actor).in_combat() || !game.weapon_is_out(actor) || crate::alert::creature(game, actor) {
+        return 1.0;
+    }
+    if !held_stance(game, actor).is_some_and(|t| TWO_HANDED_ANIM_TYPES.contains(&t)) {
+        return 1.0;
+    }
+    (1.0 - game.world.setting_f32("fMove2HBigPenalty").unwrap_or(MOVE_2H_PENALTY)).clamp(0.1, 1.0)
 }
 
 impl Default for AiConfig {
@@ -678,6 +712,9 @@ pub struct Agent {
     pub(crate) goal: Option<Goal>,
     /// Index of the patrol point being walked to.
     pub(crate) route_at: usize,
+    /// A repeatable patrol whose chain ends walks it back towards its first point
+    /// ([`Ai::patrol_on`]).
+    pub(crate) route_back: bool,
     pub(crate) trip_started: f64,
     pub(crate) trip_from: f32,
     /// The door that opens in place the actor is standing at, waiting for it to open.
@@ -860,6 +897,8 @@ pub struct Ai {
     /// The world's epoch and presence serial last brought into the graph's load doors
     /// ([`Ai::apply_door_presence`]).
     applied_presence: Option<(u64, u64)>,
+    /// The game's `minimal_use_serial` last brought into the graph ([`Ai::apply_minimal_use`]).
+    applied_minimal_use: Option<u64>,
     /// Lazily-built reverse index of doors and obstacles by FormID and enable-parent
     /// ancestors so presence ticks stay O(changed) instead of scanning every door/obstacle
     /// in the world on dynamic or unrelated presence changes [design].
@@ -1062,7 +1101,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1280,6 +1319,19 @@ impl Ai {
             }
         }
         Some(again)
+    }
+
+    /// Bring the graph's Minimal Use doors in line with the game's: the authored flag with
+    /// a script's SetMinimalUse over it (`fnv_nav::NavGraph::sync_minimal_use`), when the
+    /// game's `minimal_use_serial` moved since the last call. Paths planned from then on
+    /// leave such a door out while another way leads there; a walk under way goes on
+    /// [design]. Returns whether any door changed.
+    pub fn apply_minimal_use(&mut self, game: &Game, nav: &mut NavGraph) -> bool {
+        if self.applied_minimal_use == Some(game.minimal_use_serial) {
+            return false;
+        }
+        self.applied_minimal_use = Some(game.minimal_use_serial);
+        nav.sync_minimal_use(game.minimal_use_overrides())
     }
 
     /// Bring the graph's load doors in line with whether the game has them in the world
@@ -1549,7 +1601,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -1747,6 +1799,27 @@ impl Ai {
             a.goal = Some(Goal::Near { place, radius, reference: None });
         }
         let a = &self.agents[&actor];
+        // A patroller taken off its point during the point's idle time (a random
+        // conversation walks it to its partner and turns it to face him; a push) goes
+        // back to the point for the rest of the wait, its clock running on, and faces
+        // the point's heading there (`arrived`); one left on its point, the partner of
+        // such a conversation, turns back to the heading. Before, the wait kept it where
+        // it was left, turned round, for the rest of a 10,000 s wait (#6519)
+        // [documented: a patrol point carries a facing, packages.md Patrol; GECK wiki,
+        // the heading marker "shows which way an actor standing there will face";
+        // hypothesis: that the original takes it back for the rest of the wait and does
+        // not run the point's script and topic again].
+        if let (Some(package), Activity::There, None, Some(_), None, Some(Goal::Route(route))) = (a.package, a.activity, &a.sandbox, a.wait_until, a.talk, &a.goal) {
+            let Some(&(point, place)) = route.points.get(a.route_at) else { return };
+            let feet = Place { space: a.walker.space, pos: a.walker.feet };
+            if self.within(feet, place, 0.0) {
+                self.face_patrol_point(game, actor, point);
+            } else {
+                self.log(game, actor, why(package, hdist(feet.pos, place.pos)));
+                self.plan(game, nav, actor, package, place, Some(point));
+            }
+            return;
+        }
         let (Some(package), Activity::There, None, None, None) = (a.package, a.activity, &a.sandbox, a.wait_until, a.talk) else { return };
         let feet = Place { space: a.walker.space, pos: a.walker.feet };
         let Some(goal) = a.goal.clone() else { return };
@@ -3183,8 +3256,9 @@ impl Ai {
                 }
             }
             Goal::Route(route) => {
-                let start = self.patrol_start(game, actor, package, route, feet);
-                self.agents.get_mut(&actor).expect("listed").route_at = start;
+                let (start, back) = self.patrol_start(game, actor, package, route, feet);
+                let a = self.agents.get_mut(&actor).expect("listed");
+                (a.route_at, a.route_back) = (start, back);
                 let (point, place) = route.points[start];
                 self.plan(game, nav, actor, package, place, Some(point));
             }
@@ -3217,14 +3291,14 @@ impl Ai {
     /// The point a patrol taken up begins at: a repeatable patrol starts at the nearest
     /// point, another at the first [documented: GECK wiki, Patrol Package]; after a load,
     /// where the save had it ([`crate::progress`]).
-    fn patrol_start(&mut self, game: &mut Game, actor: FormId, package: FormId, route: &Route, feet: Place) -> usize {
+    fn patrol_start(&mut self, game: &mut Game, actor: FormId, package: FormId, route: &Route, feet: Place) -> (usize, bool) {
         match self.restored_patrol(actor, package, route.points.len()) {
-            Some(i) => {
+            Some((i, back)) => {
                 self.log(game, actor, AiEvent::Resumed { package, patrol_point: Some(route.points[i].0), sandbox: false });
-                i
+                (i, back)
             }
-            None if route.repeatable => nearest_point(route, feet),
-            None => 0,
+            None if route.repeatable => (nearest_point(route, feet), false),
+            None => (0, false),
         }
     }
 
@@ -3263,8 +3337,9 @@ impl Ai {
         // A patrol taken up while restrained starts, once released, where `begin` would
         // have started it (the release plans the walk to `route_at`).
         if let Goal::Route(route) = &goal {
-            let start = self.patrol_start(game, actor, package, route, feet);
-            self.agents.get_mut(&actor).expect("listed").route_at = start;
+            let (start, back) = self.patrol_start(game, actor, package, route, feet);
+            let a = self.agents.get_mut(&actor).expect("listed");
+            (a.route_at, a.route_back) = (start, back);
         }
         self.agents.get_mut(&actor).expect("listed").goal = Some(goal);
         if near {
@@ -3294,12 +3369,13 @@ impl Ai {
 
     /// The pace of a package's walk: the walking or running speed, the walk times
     /// [`drawn_walk_share`] (a person walking with a pistol drawn outside combat, #2124),
+    /// the run times [`drawn_run_share`] (a two-handed weapon drawn, #7377),
     /// times fMoveSneakMult (0.57 in FalloutNV.esm [observed]) while the actor sneaks
     /// (`Game::sneaks`: SetForceSneak, the package's Always Sneak) [hypothesis: the
     /// setting's name; the player's sneaking pace uses it too].
     pub(crate) fn pace(&self, game: &Game, actor: FormId, running: bool) -> f32 {
         let own = self.calm_speeds(actor);
-        let speed = if running { own.run } else { own.walk * drawn_walk_share(game, actor) };
+        let speed = if running { own.run * drawn_run_share(game, actor) } else { own.walk * drawn_walk_share(game, actor) };
         speed * sneak_share(game, actor)
     }
 
@@ -3838,6 +3914,18 @@ impl Ai {
             self.errand_arrived(game, nav, actor, package);
             return;
         }
+        // Back at the patrol point whose wait it was taken from (`back_to_package`): it
+        // stands out the rest of the wait facing the point, not arriving afresh.
+        if a.wait_until.is_some() {
+            if let Some(Goal::Route(r)) = &a.goal {
+                let point = r.points.get(a.route_at).map(|p| p.0);
+                a.activity = Activity::There;
+                if let Some(point) = point {
+                    self.face_patrol_point(game, actor, point);
+                }
+                return;
+            }
+        }
         let route = match &a.goal {
             Some(Goal::Route(r)) => Some((r.clone(), a.route_at)),
             _ => None,
@@ -3909,18 +3997,30 @@ impl Ai {
     }
 
     /// From the patrol point just reached (and waited at) to the next: along the chain;
-    /// where the chain loops, round again; a repeatable patrol whose chain ends starts
-    /// over at its first point [hypothesis: the documentation says "loop or go back and
-    /// forth"]; else the patrol is done.
+    /// where the chain loops, round again; a repeatable patrol whose chain ends walks it
+    /// back to its first point and out again, point by point [documented: repeatable
+    /// patrols "loop or go back and forth", GECK wiki Patrol Package; hypothesis: that a
+    /// chain that comes back to a point is the loop and one that ends goes back and forth;
+    /// before #7376 such a patrol walked from its last point straight to its first];
+    /// else the patrol is done.
     pub(crate) fn patrol_on(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         let a = &self.agents[&actor];
         let (Some(package), Some(Goal::Route(route))) = (a.package, a.goal.clone()) else { return };
         let at = a.route_at;
         let on_point = a.using.is_some() && a.using == route.points.get(at).map(|p| p.0);
-        let next = if at + 1 < route.points.len() {
-            Some(at + 1)
+        let len = route.points.len();
+        let (next, back) = if route.loops_to.is_none() && route.repeatable && len > 1 {
+            // Back and forth: turn at either end.
+            match (a.route_back, at) {
+                (true, 0) => (Some(1), false),
+                (true, _) => (Some(at - 1), true),
+                (false, _) if at + 1 < len => (Some(at + 1), false),
+                (false, _) => (Some(at.saturating_sub(1)), true),
+            }
+        } else if at + 1 < len {
+            (Some(at + 1), false)
         } else {
-            route.loops_to.or(route.repeatable.then_some(0)).filter(|_| route.points.len() > 1)
+            (route.loops_to.filter(|_| len > 1), false)
         };
         match next {
             Some(n) => {
@@ -3928,7 +4028,8 @@ impl Ai {
                 if on_point {
                     self.set_using(game, actor, None);
                 }
-                self.agents.get_mut(&actor).expect("listed").route_at = n;
+                let a = self.agents.get_mut(&actor).expect("listed");
+                (a.route_at, a.route_back) = (n, back);
                 let (point, place) = route.points[n];
                 self.plan(game, nav, actor, package, place, Some(point));
             }
@@ -3949,6 +4050,21 @@ impl Ai {
 
     /// Use the patrol point `point` when it is furniture that is free (or kept for
     /// `actor`) and fits it (`crate::furniture`).
+    /// Back on the patrol point it waits at (`back_to_package`, #6519): furniture at a
+    /// point with an idle time is used again, as on arrival (a conversation's starter gets
+    /// off it, `crate::social`); otherwise it turns to the point's heading.
+    fn face_patrol_point(&mut self, game: &mut Game, actor: FormId, point: FormId) {
+        if game.world.placed.get(point).and_then(|p| p.patrol_idle).is_some_and(|s| s > 0.0) {
+            self.use_patrol_furniture(game, actor, point);
+        }
+        if self.agents[&actor].using.is_some() {
+            return;
+        }
+        let Some(heading) = game.world.placed.get(point).map(|p| p.rot[2]) else { return };
+        self.agents.get_mut(&actor).expect("listed").face_to = Some(heading);
+        self.log(game, actor, AiEvent::ArrivalFacing { heading });
+    }
+
     fn use_patrol_furniture(&mut self, game: &Game, actor: FormId, point: FormId) {
         let furniture = game.world.placed.get(point).is_some_and(|p| game.data.furniture.contains_key(&p.base));
         if furniture && self.taken.get(&point).is_none_or(|u| *u == actor) && self.furniture.fits_assigned(game, actor, point) {

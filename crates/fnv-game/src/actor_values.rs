@@ -78,6 +78,13 @@ pub const UNARMED: u16 = 45;
 pub const INVENTORY_WEIGHT: u16 = 46;
 pub const UNARMED_DAMAGE: u16 = 56;
 pub const ASSISTANCE: u16 = 57;
+/// Ignore Crippled Limbs: while it is above 0, crippled legs neither slow the actor nor
+/// change its movement animations, and crippled arms or a crippled head add no gun spread
+/// [documented: GECK wiki Stats List, "If this is non-zero, movement animations and
+/// speed are unaffected by having crippled legs, and gun spread is unaffected by having
+/// crippled arms or a crippled head"; xEdit ActorValue, 72 IgnoreCrippledLimbs]. The
+/// limbs stay crippled (`Game::is_crippled`, IsLimbCrippled, sleep healing).
+pub const IGNORE_CRIPPLED_LIMBS: u16 = 72;
 
 /// The S.P.E.C.I.A.L. codes, Strength to Luck.
 pub const SPECIALS: std::ops::RangeInclusive<u16> = STRENGTH..=LUCK;
@@ -277,10 +284,13 @@ impl<'a> Game<'a> {
     }
 
     /// A creature's type (CREA DATA type code: 0 Animal … 5 Feral Ghoul … 7 Giant),
-    /// from the definition supplying its stats, as GetIsCreatureType reads it; `None`
-    /// for NPCs.
+    /// from the definition supplying its traits, its leveled list's pick included: the
+    /// Creature Type is on the creatures' Traits tab, which "Use Traits" supplies
+    /// [documented: GECK wiki Traits Tab - Creatures; Category:Creatures, Template Data,
+    /// "Each checkbox corresponds to a tab"; issue #7380]. GetIsCreatureType,
+    /// GetCreatureType, the kill challenges and re-arming all read it. `None` for NPCs.
     pub fn creature_type(&self, r: FormId) -> Option<i64> {
-        self.stats_def(r).and_then(|d| d.creature_type)
+        self.traits_def(r).and_then(|d| d.creature_type)
     }
 
     /// A creature's CREA `TNAM` "Turning Speed" ("How quickly the creature rotates", on
@@ -415,6 +425,21 @@ impl<'a> Game<'a> {
     pub fn is_immobile(&self, r: FormId) -> bool {
         r != FormId::PLAYER_REF
             && self.base_data_source(r).is_some_and(|(id, d)| &d.sig == b"CREA" && self.acbs_flag(id, d, acbs::IMMOBILE, |d| d.immobile))
+    }
+
+    /// `r`'s Energy level (AIDT Energy, 0 to 100) as its AI reads it now: the value
+    /// GetActorValue Energy gives (SetActorValue's base, else the AI data of the
+    /// definition supplying it, following "Use AI Data" templates, a spawned or leveled
+    /// actor's base included; plus ModActorValue, ForceActorValue and damage) [documented:
+    /// GECK wiki Sandbox Package, the Energy level decides how often a sandboxer changes
+    /// what it does; design: read live, as GetAV reads it, #7378]. `None` when neither the
+    /// AI data nor a script gives one, so the caller keeps its own default.
+    pub fn energy_level(&self, r: FormId) -> Option<f64> {
+        let authored = self.def_following(r, |d| d.template_ai).and_then(|d| d.energy).is_some();
+        let scripted = self.extra.get(&r).is_some_and(|e| {
+            e.actor_values.contains_key(&ENERGY) || e.av_permanent.contains_key(&ENERGY) || e.av_temporary.contains_key(&ENERGY) || e.av_damage.contains_key(&ENERGY)
+        }) || self.codemod_av_temporary.contains_key(&(r, ENERGY));
+        (authored || scripted).then(|| actor::inspect_actor_value(self, r, ENERGY).unwrap_or(0.0))
     }
 
     /// The current value of an actor value as the formulas read it: within its range, 0
