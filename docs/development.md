@@ -82,6 +82,8 @@ python tools/smoke run --exe engine/target/release/nvforever.exe --data "$D" --f
 # --size 3840x2160 runs every game in that window size, --extra-args "--graphics enhanced"
 # adds arguments to every nvforever launch (not fnvtool); plan shows both, the summary and
 # summary.json record them)
+# Every scenario against main's head, compared with the last such run (below: "The run on main").
+python tools/smoke/main_run.py --worktree ../nvf-main-run --state ../nvf-main-run-state --data "$D"
 # Stress tests: long trips, every cell, big fights; crashes, hangs, memory, slow frames
 # (design/stress-tests.md).
 python tools/stress --help
@@ -93,6 +95,40 @@ cd parity-lab && python -m fnvlab run                             # summary in r
 The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)
 and [adr/](adr/).
+
+### The run on main (#7892)
+
+CI has no game data, so no scenario runs there, and a branch's own run takes only the
+scenarios its changed files call for. `tools/smoke/main_run.py` is the run of all of them
+on main as a whole, for a machine with the game installed:
+
+```bash
+python tools/smoke/main_run.py --worktree ../nvf-main-run --state ../nvf-main-run-state --data "$D"
+```
+
+- It owns the `--worktree` checkout (made on the first run): puts it at `origin/main`,
+  builds `nvforever` and `fnvtool` there with `--release --locked` and runs that checkout's
+  `python tools/smoke run --all`, so the programs judged are the commit it names.
+- It compares with the last recorded run (`<state>/runs.jsonl`). A scenario that fails now
+  and did not then is new; new failures run once more with one game on the machine, and one
+  that passes then is listed as flaky instead.
+- `<state>/runs/<commit>/report.md` lists the new failures, main's first-parent commits
+  since the compared run and, for each failure, which of them changed a file the scenario's
+  `paths` name. Exit code 1 when there is a new failure, 2 when the run could not be made.
+- `--area nvse jip …` runs part of the scenarios (recorded apart from the full runs), for a
+  shorter check more often. `--report --issue-repo OWNER/NAME` opens an issue for new
+  failures and, with `--log-issue N`, comments each run's one-line result on that issue;
+  the report names this machine's folders as `<Data>`, `<home>` and so on.
+- The state folder holds game logs: keep it outside the repository.
+
+Once a night on Windows (Task Scheduler; the task runs as the signed-in user, since the
+games need a desktop):
+
+```
+schtasks /Create /TN "NVForever main smoke" /SC DAILY /ST 02:00 /TR "python C:\path\to\NVForever\tools\smoke\main_run.py --worktree C:\path\to\nvf-main-run --state C:\path\to\nvf-main-run-state --data \"C:\path\to\Data\" --report --issue-repo LootJunkieAzza/NVForever"
+```
+
+A stable release is cut only from a commit this run passed on (releasing.md).
 
 ## Running
 

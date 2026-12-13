@@ -214,10 +214,11 @@ impl SectionGrading {
     }
 }
 
-/// Optional bloom and halation controls (`[bloom]`) laid on `post.rs` [design].
-/// All defaults (`intensity = 1.0, threshold = 0.0, halation = 0.0`) are exact no-ops.
+/// Resolved bloom and halation controls for one period (day, sunset, night, or interior),
+/// passed to `post.rs` [design, #7524]. All defaults (`intensity = 1.0, threshold = 0.0,
+/// halation = 0.0`) are exact no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct BloomPreset {
+pub struct BloomSlot {
     /// Multiplier on active HDR light glow and enhanced bloom strength (0..=3; 1 = unchanged).
     pub intensity: f32,
     /// Additive offset on the enhanced bloom's threshold (-0.5..=1.0; 0 = unchanged).
@@ -226,9 +227,95 @@ pub struct BloomPreset {
     pub halation: f32,
 }
 
-impl Default for BloomPreset {
+impl Default for BloomSlot {
     fn default() -> Self {
         Self { intensity: 1.0, threshold: 0.0, halation: 0.0 }
+    }
+}
+
+impl BloomSlot {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+}
+
+/// Optional per-period overrides on `[bloom]` (`[bloom.exterior.*]`, `[bloom.interior]`)
+/// [design, #7524]. Any `None` field inherits from the base `[bloom]` table.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct BloomOverride {
+    pub intensity: Option<f32>,
+    pub threshold: Option<f32>,
+    pub halation: Option<f32>,
+}
+
+impl BloomOverride {
+    pub const NONE: Self = Self { intensity: None, threshold: None, halation: None };
+
+    pub fn is_empty(self) -> bool {
+        self.intensity.is_none() && self.threshold.is_none() && self.halation.is_none()
+    }
+
+    fn or(self, fallback: Self) -> Self {
+        Self {
+            intensity: self.intensity.or(fallback.intensity),
+            threshold: self.threshold.or(fallback.threshold),
+            halation: self.halation.or(fallback.halation),
+        }
+    }
+
+    fn from_toml_table(table: &toml::Table, prefix: &str) -> Result<Self, String> {
+        Ok(Self {
+            intensity: parse_optional_clamped_f32(table.get("intensity"), &format!("{prefix}.intensity"), BLOOM_INTENSITY_RANGE)?,
+            threshold: parse_optional_clamped_f32(table.get("threshold"), &format!("{prefix}.threshold"), BLOOM_THRESHOLD_RANGE)?,
+            halation: parse_optional_clamped_f32(table.get("halation"), &format!("{prefix}.halation"), BLOOM_HALATION_RANGE)?,
+        })
+    }
+
+    fn append_toml(self, out: &mut String, header: &str) {
+        if self.is_empty() {
+            return;
+        }
+        out.push_str(&format!("\n[{header}]\n"));
+        if let Some(v) = self.intensity {
+            out.push_str(&format!("intensity = {:?}\n", v));
+        }
+        if let Some(v) = self.threshold {
+            out.push_str(&format!("threshold = {:?}\n", v));
+        }
+        if let Some(v) = self.halation {
+            out.push_str(&format!("halation = {:?}\n", v));
+        }
+    }
+}
+
+/// Optional bloom and halation controls (`[bloom]`, plus optional `[bloom.exterior.{day,sunset,night}]`
+/// and `[bloom.interior]` overrides) laid on `post.rs` [design, #7524].
+/// All defaults (`intensity = 1.0, threshold = 0.0, halation = 0.0`, no overrides) are exact no-ops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BloomPreset {
+    /// Base multiplier on active HDR light glow and enhanced bloom strength (0..=3; 1 = unchanged).
+    pub intensity: f32,
+    /// Base additive offset on the enhanced bloom's threshold (-0.5..=1.0; 0 = unchanged).
+    pub threshold: f32,
+    /// Base low-frequency boost added to HDR light glow for wider halation (0..=0.7; 0 = unchanged).
+    pub halation: f32,
+    pub day: BloomOverride,
+    pub sunset: BloomOverride,
+    pub night: BloomOverride,
+    pub interior: BloomOverride,
+}
+
+impl Default for BloomPreset {
+    fn default() -> Self {
+        Self {
+            intensity: 1.0,
+            threshold: 0.0,
+            halation: 0.0,
+            day: BloomOverride::NONE,
+            sunset: BloomOverride::NONE,
+            night: BloomOverride::NONE,
+            interior: BloomOverride::NONE,
+        }
     }
 }
 
@@ -237,30 +324,76 @@ impl BloomPreset {
         self == Self::default()
     }
 
+    pub fn has_period_overrides(self) -> bool {
+        !self.day.is_empty() || !self.sunset.is_empty() || !self.night.is_empty() || !self.interior.is_empty()
+    }
+
+    fn base_slot(self) -> BloomSlot {
+        BloomSlot { intensity: self.intensity, threshold: self.threshold, halation: self.halation }
+    }
+
+    fn apply_override(self, ov: BloomOverride) -> BloomSlot {
+        BloomSlot {
+            intensity: ov.intensity.unwrap_or(self.intensity),
+            threshold: ov.threshold.unwrap_or(self.threshold),
+            halation: ov.halation.unwrap_or(self.halation),
+        }
+    }
+
+    /// Resolve active bloom controls for the current scene (`interior`, `sun_elevation_deg`).
+    /// Returns exact `BloomSlot::default()` when neutral so `Default` is bit-identical.
+    pub fn resolve(self, interior: bool, sun_elevation_deg: f32) -> BloomSlot {
+        if self.is_default() {
+            return BloomSlot::default();
+        }
+        if !self.has_period_overrides() {
+            return self.base_slot();
+        }
+        if interior {
+            return self.apply_override(self.interior);
+        }
+        let d = self.apply_override(self.day);
+        let s = self.apply_override(self.sunset);
+        let n = self.apply_override(self.night);
+        if d == s && s == n {
+            return d;
+        }
+        let (wd, ws, wn) = day_sunset_night_weights(sun_elevation_deg);
+        BloomSlot {
+            intensity: mix3(d.intensity, s.intensity, n.intensity, wd, ws, wn),
+            threshold: mix3(d.threshold, s.threshold, n.threshold, wd, ws, wn),
+            halation: mix3(d.halation, s.halation, n.halation, wd, ws, wn),
+        }
+    }
+
     fn from_toml_table(table: &toml::Table) -> Result<Self, String> {
         let d = Self::default();
-        Ok(Self {
-            intensity: parse_clamped_f32(table.get("intensity"), "bloom.intensity", d.intensity, BLOOM_INTENSITY_RANGE)?,
-            threshold: parse_clamped_f32(table.get("threshold"), "bloom.threshold", d.threshold, BLOOM_THRESHOLD_RANGE)?,
-            halation: parse_clamped_f32(table.get("halation"), "bloom.halation", d.halation, BLOOM_HALATION_RANGE)?,
-        })
+        let intensity = parse_clamped_f32(table.get("intensity"), "bloom.intensity", d.intensity, BLOOM_INTENSITY_RANGE)?;
+        let threshold = parse_clamped_f32(table.get("threshold"), "bloom.threshold", d.threshold, BLOOM_THRESHOLD_RANGE)?;
+        let halation = parse_clamped_f32(table.get("halation"), "bloom.halation", d.halation, BLOOM_HALATION_RANGE)?;
+        let (day, sunset, night, interior) =
+            parse_period_overrides(table, "bloom", BloomOverride::from_toml_table, BloomOverride::or)?;
+        Ok(Self { intensity, threshold, halation, day, sunset, night, interior })
     }
 
     fn append_toml(self, out: &mut String) {
-        if self.is_default() {
-            return;
-        }
         let d = Self::default();
-        out.push_str("\n[bloom]\n");
-        if self.intensity != d.intensity {
-            out.push_str(&format!("intensity = {:?}\n", self.intensity));
+        if self.intensity != d.intensity || self.threshold != d.threshold || self.halation != d.halation {
+            out.push_str("\n[bloom]\n");
+            if self.intensity != d.intensity {
+                out.push_str(&format!("intensity = {:?}\n", self.intensity));
+            }
+            if self.threshold != d.threshold {
+                out.push_str(&format!("threshold = {:?}\n", self.threshold));
+            }
+            if self.halation != d.halation {
+                out.push_str(&format!("halation = {:?}\n", self.halation));
+            }
         }
-        if self.threshold != d.threshold {
-            out.push_str(&format!("threshold = {:?}\n", self.threshold));
-        }
-        if self.halation != d.halation {
-            out.push_str(&format!("halation = {:?}\n", self.halation));
-        }
+        self.day.append_toml(out, "bloom.exterior.day");
+        self.sunset.append_toml(out, "bloom.exterior.sunset");
+        self.night.append_toml(out, "bloom.exterior.night");
+        self.interior.append_toml(out, "bloom.interior");
     }
 }
 
@@ -458,8 +591,56 @@ pub fn day_sunset_night_weights(sun_elevation_deg: f32) -> (f32, f32, f32) {
     (day, sunset, night)
 }
 
-/// Direct, sky, ambient, and ambient-occlusion multipliers for one period (exterior day,
-/// sunrise/sunset, night, or interior) [design]. All defaults (`1.0`) are exact no-ops.
+fn mix3(a: f32, b: f32, c: f32, w_day: f32, w_sunset: f32, w_night: f32) -> f32 {
+    if a == b && b == c {
+        a
+    } else {
+        a * w_day + b * w_sunset + c * w_night
+    }
+}
+
+/// Optional per-period exposure overrides (`[tonemapping.exterior.{day,sunset,night}]` and
+/// `[tonemapping.interior]` `exposure = ...`) [design, #7524]. Any `None` inherits the
+/// preset's base `exposure`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ExposurePeriods {
+    pub day: Option<f32>,
+    pub sunset: Option<f32>,
+    pub night: Option<f32>,
+    pub interior: Option<f32>,
+}
+
+impl ExposurePeriods {
+    pub fn is_empty(self) -> bool {
+        self.day.is_none() && self.sunset.is_none() && self.night.is_none() && self.interior.is_none()
+    }
+
+    fn from_toml_table(table: &toml::Table) -> Result<Self, String> {
+        let parse_one = |t: &toml::Table, prefix: &str| {
+            parse_optional_clamped_f32(t.get("exposure"), &format!("{prefix}.exposure"), EXPOSURE_RANGE)
+        };
+        let (day, sunset, night, interior) =
+            parse_period_overrides(table, "tonemapping", parse_one, Option::or)?;
+        Ok(Self { day, sunset, night, interior })
+    }
+
+    fn append_toml(self, out: &mut String) {
+        for (header, val) in [
+            ("tonemapping.exterior.day", self.day),
+            ("tonemapping.exterior.sunset", self.sunset),
+            ("tonemapping.exterior.night", self.night),
+            ("tonemapping.interior", self.interior),
+        ] {
+            if let Some(v) = val {
+                out.push_str(&format!("\n[{header}]\nexposure = {:?}\n", v));
+            }
+        }
+    }
+}
+
+/// Direct, sky, ambient, ambient-occlusion, and placed point/spot-light multipliers for one
+/// period (exterior day, sunrise/sunset, night, or interior) [design, #7524]. All defaults
+/// (`1.0`) are exact no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LightingSlot {
     /// Direct sun/moon (or interior directional) illuminance multiplier (0..=3; 1 = unchanged).
@@ -470,11 +651,13 @@ pub struct LightingSlot {
     pub ambient: f32,
     /// Ambient occlusion strength multiplier (0..=2; 1 = unchanged; respects AO off switch).
     pub ao: f32,
+    /// Placed LIGH point/spot light intensity multiplier (0..=3; 1 = unchanged) [design, #7524].
+    pub point_lights: f32,
 }
 
 impl Default for LightingSlot {
     fn default() -> Self {
-        Self { sun: 1.0, sky: 1.0, ambient: 1.0, ao: 1.0 }
+        Self { sun: 1.0, sky: 1.0, ambient: 1.0, ao: 1.0, point_lights: 1.0 }
     }
 }
 
@@ -489,6 +672,12 @@ impl LightingSlot {
             sky: parse_clamped_f32(table.get("sky"), &format!("{prefix}.sky"), base.sky, LIGHTING_SCALE_RANGE)?,
             ambient: parse_clamped_f32(table.get("ambient"), &format!("{prefix}.ambient"), base.ambient, LIGHTING_SCALE_RANGE)?,
             ao: parse_clamped_f32(table.get("ao"), &format!("{prefix}.ao"), base.ao, AO_SCALE_RANGE)?,
+            point_lights: parse_clamped_f32(
+                table.get("point_lights"),
+                &format!("{prefix}.point_lights"),
+                base.point_lights,
+                LIGHTING_SCALE_RANGE,
+            )?,
         })
     }
 
@@ -509,6 +698,9 @@ impl LightingSlot {
         }
         if self.ao != d.ao {
             out.push_str(&format!("ao = {:?}\n", self.ao));
+        }
+        if self.point_lights != d.point_lights {
+            out.push_str(&format!("point_lights = {:?}\n", self.point_lights));
         }
     }
 }
@@ -542,18 +734,12 @@ impl LightingPreset {
             return self.day;
         }
         let (w_day, w_sunset, w_night) = day_sunset_night_weights(sun_elevation_deg);
-        let mix3 = |a: f32, b: f32, c: f32| {
-            if a == b && b == c {
-                a
-            } else {
-                a * w_day + b * w_sunset + c * w_night
-            }
-        };
         LightingSlot {
-            sun: mix3(self.day.sun, self.sunset.sun, self.night.sun),
-            sky: mix3(self.day.sky, self.sunset.sky, self.night.sky),
-            ambient: mix3(self.day.ambient, self.sunset.ambient, self.night.ambient),
-            ao: mix3(self.day.ao, self.sunset.ao, self.night.ao),
+            sun: mix3(self.day.sun, self.sunset.sun, self.night.sun, w_day, w_sunset, w_night),
+            sky: mix3(self.day.sky, self.sunset.sky, self.night.sky, w_day, w_sunset, w_night),
+            ambient: mix3(self.day.ambient, self.sunset.ambient, self.night.ambient, w_day, w_sunset, w_night),
+            ao: mix3(self.day.ao, self.sunset.ao, self.night.ao, w_day, w_sunset, w_night),
+            point_lights: mix3(self.day.point_lights, self.sunset.point_lights, self.night.point_lights, w_day, w_sunset, w_night),
         }
     }
 
@@ -592,19 +778,87 @@ impl LightingPreset {
     }
 }
 
-/// Optional eye-adaptation controls (`[adaptation]`) laid on `eye_adapt.rs` [design].
+/// Resolved eye-adaptation controls for one period, passed to `eye_adapt.rs` [design, #7524].
 /// Defaults (`ev_bias = 0.0, speed = 1.0`) are exact no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AdaptationPreset {
+pub struct AdaptationSlot {
     /// EV bias added to the eye-adaptation target luminance (-2..=2 EV; 0 = unchanged).
     pub ev_bias: f32,
     /// Multiplier on eye-adaptation speed (0.1..=4; 1 = unchanged).
     pub speed: f32,
 }
 
-impl Default for AdaptationPreset {
+impl Default for AdaptationSlot {
     fn default() -> Self {
         Self { ev_bias: 0.0, speed: 1.0 }
+    }
+}
+
+/// Optional per-period overrides on `[adaptation]` (`[adaptation.exterior.*]`,
+/// `[adaptation.interior]`) [design, #7524].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AdaptationOverride {
+    pub ev_bias: Option<f32>,
+    pub speed: Option<f32>,
+}
+
+impl AdaptationOverride {
+    pub const NONE: Self = Self { ev_bias: None, speed: None };
+
+    pub fn is_empty(self) -> bool {
+        self.ev_bias.is_none() && self.speed.is_none()
+    }
+
+    fn or(self, fallback: Self) -> Self {
+        Self { ev_bias: self.ev_bias.or(fallback.ev_bias), speed: self.speed.or(fallback.speed) }
+    }
+
+    fn from_toml_table(table: &toml::Table, prefix: &str) -> Result<Self, String> {
+        Ok(Self {
+            ev_bias: parse_optional_clamped_f32(table.get("ev_bias"), &format!("{prefix}.ev_bias"), ADAPT_EV_BIAS_RANGE)?,
+            speed: parse_optional_clamped_f32(table.get("speed"), &format!("{prefix}.speed"), ADAPT_SPEED_RANGE)?,
+        })
+    }
+
+    fn append_toml(self, out: &mut String, header: &str) {
+        if self.is_empty() {
+            return;
+        }
+        out.push_str(&format!("\n[{header}]\n"));
+        if let Some(v) = self.ev_bias {
+            out.push_str(&format!("ev_bias = {:?}\n", v));
+        }
+        if let Some(v) = self.speed {
+            out.push_str(&format!("speed = {:?}\n", v));
+        }
+    }
+}
+
+/// Optional eye-adaptation controls (`[adaptation]`, plus optional `[adaptation.exterior.*]`
+/// and `[adaptation.interior]` overrides) laid on `eye_adapt.rs` [design, #7524].
+/// Defaults (`ev_bias = 0.0, speed = 1.0`, no overrides) are exact no-ops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdaptationPreset {
+    /// Base EV bias added to the eye-adaptation target luminance (-2..=2 EV; 0 = unchanged).
+    pub ev_bias: f32,
+    /// Base multiplier on eye-adaptation speed (0.1..=4; 1 = unchanged).
+    pub speed: f32,
+    pub day: AdaptationOverride,
+    pub sunset: AdaptationOverride,
+    pub night: AdaptationOverride,
+    pub interior: AdaptationOverride,
+}
+
+impl Default for AdaptationPreset {
+    fn default() -> Self {
+        Self {
+            ev_bias: 0.0,
+            speed: 1.0,
+            day: AdaptationOverride::NONE,
+            sunset: AdaptationOverride::NONE,
+            night: AdaptationOverride::NONE,
+            interior: AdaptationOverride::NONE,
+        }
     }
 }
 
@@ -613,33 +867,75 @@ impl AdaptationPreset {
         self == Self::default()
     }
 
+    pub fn has_period_overrides(self) -> bool {
+        !self.day.is_empty() || !self.sunset.is_empty() || !self.night.is_empty() || !self.interior.is_empty()
+    }
+
+    fn base_slot(self) -> AdaptationSlot {
+        AdaptationSlot { ev_bias: self.ev_bias, speed: self.speed }
+    }
+
+    fn apply_override(self, ov: AdaptationOverride) -> AdaptationSlot {
+        AdaptationSlot { ev_bias: ov.ev_bias.unwrap_or(self.ev_bias), speed: ov.speed.unwrap_or(self.speed) }
+    }
+
+    /// Resolve active adaptation controls for the current scene (`interior`, `sun_elevation_deg`).
+    /// Returns exact `AdaptationSlot::default()` when neutral so `Default` is bit-identical.
+    pub fn resolve(self, interior: bool, sun_elevation_deg: f32) -> AdaptationSlot {
+        if self.is_default() {
+            return AdaptationSlot::default();
+        }
+        if !self.has_period_overrides() {
+            return self.base_slot();
+        }
+        if interior {
+            return self.apply_override(self.interior);
+        }
+        let d = self.apply_override(self.day);
+        let s = self.apply_override(self.sunset);
+        let n = self.apply_override(self.night);
+        if d == s && s == n {
+            return d;
+        }
+        let (wd, ws, wn) = day_sunset_night_weights(sun_elevation_deg);
+        AdaptationSlot {
+            ev_bias: mix3(d.ev_bias, s.ev_bias, n.ev_bias, wd, ws, wn),
+            speed: mix3(d.speed, s.speed, n.speed, wd, ws, wn),
+        }
+    }
+
     fn from_toml_table(table: &toml::Table) -> Result<Self, String> {
         let d = Self::default();
-        Ok(Self {
-            ev_bias: parse_clamped_f32(table.get("ev_bias"), "adaptation.ev_bias", d.ev_bias, ADAPT_EV_BIAS_RANGE)?,
-            speed: parse_clamped_f32(table.get("speed"), "adaptation.speed", d.speed, ADAPT_SPEED_RANGE)?,
-        })
+        let ev_bias = parse_clamped_f32(table.get("ev_bias"), "adaptation.ev_bias", d.ev_bias, ADAPT_EV_BIAS_RANGE)?;
+        let speed = parse_clamped_f32(table.get("speed"), "adaptation.speed", d.speed, ADAPT_SPEED_RANGE)?;
+        let (day, sunset, night, interior) =
+            parse_period_overrides(table, "adaptation", AdaptationOverride::from_toml_table, AdaptationOverride::or)?;
+        Ok(Self { ev_bias, speed, day, sunset, night, interior })
     }
 
     fn append_toml(self, out: &mut String) {
-        if self.is_default() {
-            return;
-        }
         let d = Self::default();
-        out.push_str("\n[adaptation]\n");
-        if self.ev_bias != d.ev_bias {
-            out.push_str(&format!("ev_bias = {:?}\n", self.ev_bias));
+        if self.ev_bias != d.ev_bias || self.speed != d.speed {
+            out.push_str("\n[adaptation]\n");
+            if self.ev_bias != d.ev_bias {
+                out.push_str(&format!("ev_bias = {:?}\n", self.ev_bias));
+            }
+            if self.speed != d.speed {
+                out.push_str(&format!("speed = {:?}\n", self.speed));
+            }
         }
-        if self.speed != d.speed {
-            out.push_str(&format!("speed = {:?}\n", self.speed));
-        }
+        self.day.append_toml(out, "adaptation.exterior.day");
+        self.sunset.append_toml(out, "adaptation.exterior.sunset");
+        self.night.append_toml(out, "adaptation.exterior.night");
+        self.interior.append_toml(out, "adaptation.interior");
     }
 }
 
-/// Optional atmosphere controls (`[atmosphere]`) laid on `sky.rs`, `haze.rs`, `shafts.rs`,
-/// and `medium_air_light.rs` [design]. All defaults (`1.0`) are exact no-ops.
+/// Resolved atmosphere multipliers for one period, passed to `sky.rs`, `haze.rs`, `shafts.rs`,
+/// `medium_air_light.rs`, `aerial.rs`, `physical_aerial.rs`, `underwater.rs`, and
+/// `volumetric_clouds.rs` [design, #7524]. All defaults (`1.0`) are exact no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AtmospherePreset {
+pub struct AtmosphereSlot {
     /// Fog density multiplier (0..=3; 0 clears fog, 1 unchanged, >1 brings fog closer).
     pub fog_density: f32,
     /// Desert haze density multiplier (0..=3; 1 unchanged; respects Desert haze switch).
@@ -650,9 +946,98 @@ pub struct AtmospherePreset {
     pub shafts: f32,
 }
 
-impl Default for AtmospherePreset {
+impl Default for AtmosphereSlot {
     fn default() -> Self {
         Self { fog_density: 1.0, haze: 1.0, sky_saturation: 1.0, shafts: 1.0 }
+    }
+}
+
+/// Optional per-period overrides on `[atmosphere]` (`[atmosphere.exterior.*]`,
+/// `[atmosphere.interior]`) [design, #7524].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AtmosphereOverride {
+    pub fog_density: Option<f32>,
+    pub haze: Option<f32>,
+    pub sky_saturation: Option<f32>,
+    pub shafts: Option<f32>,
+}
+
+impl AtmosphereOverride {
+    pub const NONE: Self = Self { fog_density: None, haze: None, sky_saturation: None, shafts: None };
+
+    pub fn is_empty(self) -> bool {
+        self.fog_density.is_none() && self.haze.is_none() && self.sky_saturation.is_none() && self.shafts.is_none()
+    }
+
+    fn or(self, fallback: Self) -> Self {
+        Self {
+            fog_density: self.fog_density.or(fallback.fog_density),
+            haze: self.haze.or(fallback.haze),
+            sky_saturation: self.sky_saturation.or(fallback.sky_saturation),
+            shafts: self.shafts.or(fallback.shafts),
+        }
+    }
+
+    fn from_toml_table(table: &toml::Table, prefix: &str) -> Result<Self, String> {
+        Ok(Self {
+            fog_density: parse_optional_clamped_f32(table.get("fog_density"), &format!("{prefix}.fog_density"), FOG_DENSITY_RANGE)?,
+            haze: parse_optional_clamped_f32(table.get("haze"), &format!("{prefix}.haze"), HAZE_SCALE_RANGE)?,
+            sky_saturation: parse_optional_clamped_f32(table.get("sky_saturation"), &format!("{prefix}.sky_saturation"), SKY_SATURATION_RANGE)?,
+            shafts: parse_optional_clamped_f32(table.get("shafts"), &format!("{prefix}.shafts"), SHAFTS_SCALE_RANGE)?,
+        })
+    }
+
+    fn append_toml(self, out: &mut String, header: &str) {
+        if self.is_empty() {
+            return;
+        }
+        out.push_str(&format!("\n[{header}]\n"));
+        if let Some(v) = self.fog_density {
+            out.push_str(&format!("fog_density = {:?}\n", v));
+        }
+        if let Some(v) = self.haze {
+            out.push_str(&format!("haze = {:?}\n", v));
+        }
+        if let Some(v) = self.sky_saturation {
+            out.push_str(&format!("sky_saturation = {:?}\n", v));
+        }
+        if let Some(v) = self.shafts {
+            out.push_str(&format!("shafts = {:?}\n", v));
+        }
+    }
+}
+
+/// Optional atmosphere controls (`[atmosphere]`, plus optional `[atmosphere.exterior.*]` and
+/// `[atmosphere.interior]` overrides) laid on `sky.rs`, `haze.rs`, `shafts.rs`, and
+/// `medium_air_light.rs` [design, #7524]. All defaults (`1.0`, no overrides) are exact no-ops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AtmospherePreset {
+    /// Base fog density multiplier (0..=3; 0 clears fog, 1 unchanged, >1 brings fog closer).
+    pub fog_density: f32,
+    /// Base desert haze density multiplier (0..=3; 1 unchanged; respects Desert haze switch).
+    pub haze: f32,
+    /// Base sky dome saturation multiplier (0..=2; 1 unchanged; outdoors).
+    pub sky_saturation: f32,
+    /// Base light shafts and volumetric light strength multiplier (0..=3; 1 unchanged; respects switches).
+    pub shafts: f32,
+    pub day: AtmosphereOverride,
+    pub sunset: AtmosphereOverride,
+    pub night: AtmosphereOverride,
+    pub interior: AtmosphereOverride,
+}
+
+impl Default for AtmospherePreset {
+    fn default() -> Self {
+        Self {
+            fog_density: 1.0,
+            haze: 1.0,
+            sky_saturation: 1.0,
+            shafts: 1.0,
+            day: AtmosphereOverride::NONE,
+            sunset: AtmosphereOverride::NONE,
+            night: AtmosphereOverride::NONE,
+            interior: AtmosphereOverride::NONE,
+        }
     }
 }
 
@@ -661,34 +1046,82 @@ impl AtmospherePreset {
         self == Self::default()
     }
 
+    pub fn has_period_overrides(self) -> bool {
+        !self.day.is_empty() || !self.sunset.is_empty() || !self.night.is_empty() || !self.interior.is_empty()
+    }
+
+    fn base_slot(self) -> AtmosphereSlot {
+        AtmosphereSlot { fog_density: self.fog_density, haze: self.haze, sky_saturation: self.sky_saturation, shafts: self.shafts }
+    }
+
+    fn apply_override(self, ov: AtmosphereOverride) -> AtmosphereSlot {
+        AtmosphereSlot {
+            fog_density: ov.fog_density.unwrap_or(self.fog_density),
+            haze: ov.haze.unwrap_or(self.haze),
+            sky_saturation: ov.sky_saturation.unwrap_or(self.sky_saturation),
+            shafts: ov.shafts.unwrap_or(self.shafts),
+        }
+    }
+
+    /// Resolve active atmosphere multipliers for the current scene (`interior`, `sun_elevation_deg`).
+    /// Returns exact `AtmosphereSlot::default()` when neutral so `Default` is bit-identical.
+    pub fn resolve(self, interior: bool, sun_elevation_deg: f32) -> AtmosphereSlot {
+        if self.is_default() {
+            return AtmosphereSlot::default();
+        }
+        if !self.has_period_overrides() {
+            return self.base_slot();
+        }
+        if interior {
+            return self.apply_override(self.interior);
+        }
+        let d = self.apply_override(self.day);
+        let s = self.apply_override(self.sunset);
+        let n = self.apply_override(self.night);
+        if d == s && s == n {
+            return d;
+        }
+        let (wd, ws, wn) = day_sunset_night_weights(sun_elevation_deg);
+        AtmosphereSlot {
+            fog_density: mix3(d.fog_density, s.fog_density, n.fog_density, wd, ws, wn),
+            haze: mix3(d.haze, s.haze, n.haze, wd, ws, wn),
+            sky_saturation: mix3(d.sky_saturation, s.sky_saturation, n.sky_saturation, wd, ws, wn),
+            shafts: mix3(d.shafts, s.shafts, n.shafts, wd, ws, wn),
+        }
+    }
+
     fn from_toml_table(table: &toml::Table) -> Result<Self, String> {
         let d = Self::default();
-        Ok(Self {
-            fog_density: parse_clamped_f32(table.get("fog_density"), "atmosphere.fog_density", d.fog_density, FOG_DENSITY_RANGE)?,
-            haze: parse_clamped_f32(table.get("haze"), "atmosphere.haze", d.haze, HAZE_SCALE_RANGE)?,
-            sky_saturation: parse_clamped_f32(table.get("sky_saturation"), "atmosphere.sky_saturation", d.sky_saturation, SKY_SATURATION_RANGE)?,
-            shafts: parse_clamped_f32(table.get("shafts"), "atmosphere.shafts", d.shafts, SHAFTS_SCALE_RANGE)?,
-        })
+        let fog_density = parse_clamped_f32(table.get("fog_density"), "atmosphere.fog_density", d.fog_density, FOG_DENSITY_RANGE)?;
+        let haze = parse_clamped_f32(table.get("haze"), "atmosphere.haze", d.haze, HAZE_SCALE_RANGE)?;
+        let sky_saturation = parse_clamped_f32(table.get("sky_saturation"), "atmosphere.sky_saturation", d.sky_saturation, SKY_SATURATION_RANGE)?;
+        let shafts = parse_clamped_f32(table.get("shafts"), "atmosphere.shafts", d.shafts, SHAFTS_SCALE_RANGE)?;
+        let (day, sunset, night, interior) =
+            parse_period_overrides(table, "atmosphere", AtmosphereOverride::from_toml_table, AtmosphereOverride::or)?;
+        Ok(Self { fog_density, haze, sky_saturation, shafts, day, sunset, night, interior })
     }
 
     fn append_toml(self, out: &mut String) {
-        if self.is_default() {
-            return;
-        }
         let d = Self::default();
-        out.push_str("\n[atmosphere]\n");
-        if self.fog_density != d.fog_density {
-            out.push_str(&format!("fog_density = {:?}\n", self.fog_density));
+        if self.fog_density != d.fog_density || self.haze != d.haze || self.sky_saturation != d.sky_saturation || self.shafts != d.shafts {
+            out.push_str("\n[atmosphere]\n");
+            if self.fog_density != d.fog_density {
+                out.push_str(&format!("fog_density = {:?}\n", self.fog_density));
+            }
+            if self.haze != d.haze {
+                out.push_str(&format!("haze = {:?}\n", self.haze));
+            }
+            if self.sky_saturation != d.sky_saturation {
+                out.push_str(&format!("sky_saturation = {:?}\n", self.sky_saturation));
+            }
+            if self.shafts != d.shafts {
+                out.push_str(&format!("shafts = {:?}\n", self.shafts));
+            }
         }
-        if self.haze != d.haze {
-            out.push_str(&format!("haze = {:?}\n", self.haze));
-        }
-        if self.sky_saturation != d.sky_saturation {
-            out.push_str(&format!("sky_saturation = {:?}\n", self.sky_saturation));
-        }
-        if self.shafts != d.shafts {
-            out.push_str(&format!("shafts = {:?}\n", self.shafts));
-        }
+        self.day.append_toml(out, "atmosphere.exterior.day");
+        self.sunset.append_toml(out, "atmosphere.exterior.sunset");
+        self.night.append_toml(out, "atmosphere.exterior.night");
+        self.interior.append_toml(out, "atmosphere.interior");
     }
 }
 
@@ -740,6 +1173,48 @@ fn parse_clamped_f32(value: Option<&toml::Value>, label: &str, default: f32, (lo
     }
 }
 
+fn parse_optional_clamped_f32(value: Option<&toml::Value>, label: &str, (lo, hi): (f32, f32)) -> Result<Option<f32>, String> {
+    match value {
+        None => Ok(None),
+        Some(toml::Value::Float(f)) if f.is_finite() => Ok(Some((*f as f32).clamp(lo, hi))),
+        Some(toml::Value::Integer(i)) => Ok(Some((*i as f32).clamp(lo, hi))),
+        Some(_) => Err(format!("{label} is not a number")),
+    }
+}
+
+/// Parse optional `[<section>.exterior]` (inherited by `day`, `sunset`, `night`),
+/// `[<section>.exterior.{day,sunset,night}]`, and `[<section>.interior]` override tables.
+fn parse_period_overrides<T: Copy + Default>(
+    table: &toml::Table,
+    section: &str,
+    parse: impl Fn(&toml::Table, &str) -> Result<T, String>,
+    merge: impl Fn(T, T) -> T,
+) -> Result<(T, T, T, T), String> {
+    let ext_table = match table.get("exterior") {
+        None => None,
+        Some(toml::Value::Table(t)) => Some(t),
+        Some(_) => return Err(format!("{section}.exterior is not a table")),
+    };
+    let ext_base = match ext_table {
+        Some(t) => parse(t, &format!("{section}.exterior"))?,
+        None => T::default(),
+    };
+    let ext_slot = |key: &str| -> Result<T, String> {
+        let Some(et) = ext_table else { return Ok(ext_base) };
+        match et.get(key) {
+            None => Ok(ext_base),
+            Some(toml::Value::Table(t)) => Ok(merge(parse(t, &format!("{section}.exterior.{key}"))?, ext_base)),
+            Some(_) => Err(format!("{section}.exterior.{key} is not a table")),
+        }
+    };
+    let interior = match table.get("interior") {
+        None => T::default(),
+        Some(toml::Value::Table(t)) => parse(t, &format!("{section}.interior"))?,
+        Some(_) => return Err(format!("{section}.interior is not a table")),
+    };
+    Ok((ext_slot("day")?, ext_slot("sunset")?, ext_slot("night")?, interior))
+}
+
 fn parse_optional_text(value: Option<&toml::Value>, label: &str, max_chars: usize) -> Result<Option<String>, String> {
     match value {
         None => Ok(None),
@@ -756,7 +1231,15 @@ fn parse_optional_text(value: Option<&toml::Value>, label: &str, max_chars: usiz
 }
 
 /// Built-in Mojave Filmic bloom defaults.
-const MOJAVE_FILMIC_BLOOM: BloomPreset = BloomPreset { intensity: 1.08, threshold: 0.0, halation: 0.15 };
+const MOJAVE_FILMIC_BLOOM: BloomPreset = BloomPreset {
+    intensity: 1.08,
+    threshold: 0.0,
+    halation: 0.15,
+    day: BloomOverride::NONE,
+    sunset: BloomOverride::NONE,
+    night: BloomOverride::NONE,
+    interior: BloomOverride::NONE,
+};
 
 /// Copyable per-frame subset of a [`TonePreset`] read by rendering systems without heap
 /// allocation or `String` cloning.
@@ -772,20 +1255,38 @@ pub struct SceneVisualValues {
 
 /// The tonemapping values: in `[tonemapping]`, or at the top level (0.9.0's place).
 const TONEMAPPING_KEYS: &[&str] = &["curve", "exposure", "contrast", "highlights", "temperature", "tint", "post_saturation"];
+/// Keys allowed in `[tonemapping.exterior.*]` and `[tonemapping.interior]`.
+const TONEMAPPING_PERIOD_KEYS: &[&str] = &["exposure"];
 /// The metadata keys, top level only.
 const METADATA_KEYS: &[&str] = &["format", "name", "author", "description"];
 const SECTION_KEYS: &[&str] = &["saturation", "gamma", "gain", "lift"];
+/// The keys of every `[bloom…]` table.
+const BLOOM_KEYS: &[&str] = &["intensity", "threshold", "halation"];
 /// The multipliers of every `[lighting…]` table.
-const LIGHTING_KEYS: &[&str] = &["sun", "sky", "ambient", "ao"];
+const LIGHTING_KEYS: &[&str] = &["sun", "sky", "ambient", "ao", "point_lights"];
+/// The keys of every `[adaptation…]` table.
+const ADAPTATION_KEYS: &[&str] = &["ev_bias", "speed"];
+/// The keys of every `[atmosphere…]` table.
+const ATMOSPHERE_KEYS: &[&str] = &["fog_density", "haze", "sky_saturation", "shafts"];
 /// The tables a preset file may hold, by dotted path, and the keys each takes. A table this
 /// build reads is one line here; a path that is the start of another (`grade`) is a plain
 /// holder of tables.
 const KNOWN_TABLES: &[(&str, &[&str])] = &[
     ("tonemapping", TONEMAPPING_KEYS),
+    ("tonemapping.exterior", TONEMAPPING_PERIOD_KEYS),
+    ("tonemapping.exterior.day", TONEMAPPING_PERIOD_KEYS),
+    ("tonemapping.exterior.sunset", TONEMAPPING_PERIOD_KEYS),
+    ("tonemapping.exterior.night", TONEMAPPING_PERIOD_KEYS),
+    ("tonemapping.interior", TONEMAPPING_PERIOD_KEYS),
     ("grade.shadows", SECTION_KEYS),
     ("grade.midtones", SECTION_KEYS),
     ("grade.highlights", SECTION_KEYS),
-    ("bloom", &["intensity", "threshold", "halation"]),
+    ("bloom", BLOOM_KEYS),
+    ("bloom.exterior", BLOOM_KEYS),
+    ("bloom.exterior.day", BLOOM_KEYS),
+    ("bloom.exterior.sunset", BLOOM_KEYS),
+    ("bloom.exterior.night", BLOOM_KEYS),
+    ("bloom.interior", BLOOM_KEYS),
     ("post", &["sharpening", "warmth", "vignette", "film_grain", "imagespace_tint"]),
     ("split_tone", &["shadows", "shadows_strength", "highlights", "highlights_strength", "balance"]),
     ("lighting", LIGHTING_KEYS),
@@ -794,8 +1295,18 @@ const KNOWN_TABLES: &[(&str, &[&str])] = &[
     ("lighting.exterior.sunset", LIGHTING_KEYS),
     ("lighting.exterior.night", LIGHTING_KEYS),
     ("lighting.interior", LIGHTING_KEYS),
-    ("adaptation", &["ev_bias", "speed"]),
-    ("atmosphere", &["fog_density", "haze", "sky_saturation", "shafts"]),
+    ("adaptation", ADAPTATION_KEYS),
+    ("adaptation.exterior", ADAPTATION_KEYS),
+    ("adaptation.exterior.day", ADAPTATION_KEYS),
+    ("adaptation.exterior.sunset", ADAPTATION_KEYS),
+    ("adaptation.exterior.night", ADAPTATION_KEYS),
+    ("adaptation.interior", ADAPTATION_KEYS),
+    ("atmosphere", ATMOSPHERE_KEYS),
+    ("atmosphere.exterior", ATMOSPHERE_KEYS),
+    ("atmosphere.exterior.day", ATMOSPHERE_KEYS),
+    ("atmosphere.exterior.sunset", ATMOSPHERE_KEYS),
+    ("atmosphere.exterior.night", ATMOSPHERE_KEYS),
+    ("atmosphere.interior", ATMOSPHERE_KEYS),
     ("lut", &["file", "strength"]),
 ];
 
@@ -849,6 +1360,9 @@ pub struct TonePreset {
     pub curve: PresetCurve,
     /// Exposure compensation in EV, before the curve.
     pub exposure: f32,
+    /// Optional per-period exposure overrides (`[tonemapping.exterior.*]`,
+    /// `[tonemapping.interior]`), inheriting [`Self::exposure`] when omitted [design, #7524].
+    pub exposure_periods: ExposurePeriods,
     /// Contrast of shadows, midtones and highlights alike (1: none).
     pub contrast: f32,
     /// Highlight roll-off, 0 (none) to 1.
@@ -889,6 +1403,7 @@ impl TonePreset {
             description: None,
             curve: PresetCurve::Default,
             exposure: 0.0,
+            exposure_periods: ExposurePeriods::default(),
             contrast: 1.0,
             highlights: 0.0,
             temperature: 0.0,
@@ -961,9 +1476,9 @@ impl TonePreset {
             shadows: SectionGrading { saturation: 0.98, gamma: 0.98, gain: 1.0, lift: 0.002 },
             midtones: SectionGrading { saturation: 1.04, gamma: 1.0, gain: 1.0, lift: 0.0 },
             highlights_grade: SectionGrading { saturation: 0.98, gamma: 1.0, gain: 1.0, lift: 0.0 },
-            bloom: BloomPreset { intensity: 0.85, threshold: 0.05, halation: 0.0 },
+            bloom: BloomPreset { intensity: 0.85, threshold: 0.05, halation: 0.0, ..BloomPreset::default() },
             post: PostPreset { sharpening: 1.25, warmth: -0.10, vignette: 0.0, film_grain: 0.0, imagespace_tint: 1.0 },
-            atmosphere: AtmospherePreset { fog_density: 0.85, haze: 0.80, sky_saturation: 1.08, shafts: 1.0 },
+            atmosphere: AtmospherePreset { fog_density: 0.85, haze: 0.80, sky_saturation: 1.08, shafts: 1.0, ..AtmospherePreset::default() },
             ..Self::default_preset()
         }
     }
@@ -985,15 +1500,15 @@ impl TonePreset {
             shadows: SectionGrading { saturation: 0.85, gamma: 1.06, gain: 0.96, lift: -0.004 },
             midtones: SectionGrading { saturation: 0.92, gamma: 1.02, gain: 1.0, lift: 0.0 },
             highlights_grade: SectionGrading { saturation: 0.90, gamma: 1.0, gain: 1.04, lift: 0.0 },
-            bloom: BloomPreset { intensity: 1.15, threshold: 0.05, halation: 0.22 },
+            bloom: BloomPreset { intensity: 1.15, threshold: 0.05, halation: 0.22, ..BloomPreset::default() },
             post: PostPreset { sharpening: 1.0, warmth: -0.06, vignette: 0.18, film_grain: 0.08, imagespace_tint: 1.0 },
             lighting: LightingPreset {
-                day: LightingSlot { sun: 1.05, sky: 0.95, ambient: 0.95, ao: 1.15 },
-                sunset: LightingSlot { sun: 1.12, sky: 0.95, ambient: 0.90, ao: 1.15 },
-                night: LightingSlot { sun: 0.95, sky: 0.85, ambient: 0.82, ao: 1.15 },
-                interior: LightingSlot { sun: 1.0, sky: 1.0, ambient: 0.90, ao: 1.15 },
+                day: LightingSlot { sun: 1.05, sky: 0.95, ambient: 0.95, ao: 1.15, point_lights: 1.0 },
+                sunset: LightingSlot { sun: 1.12, sky: 0.95, ambient: 0.90, ao: 1.15, point_lights: 1.0 },
+                night: LightingSlot { sun: 0.95, sky: 0.85, ambient: 0.82, ao: 1.15, point_lights: 1.0 },
+                interior: LightingSlot { sun: 1.0, sky: 1.0, ambient: 0.90, ao: 1.15, point_lights: 1.0 },
             },
-            atmosphere: AtmospherePreset { fog_density: 1.05, haze: 1.10, sky_saturation: 0.90, shafts: 1.25 },
+            atmosphere: AtmospherePreset { fog_density: 1.05, haze: 1.10, sky_saturation: 0.90, shafts: 1.25, ..AtmospherePreset::default() },
             ..Self::default_preset()
         }
     }
@@ -1026,10 +1541,35 @@ impl TonePreset {
         BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(name))
     }
 
+    /// Resolve exposure compensation in EV for the current scene (`interior`,
+    /// `sun_elevation_deg`), falling back to [`Self::exposure`] when no period override applies.
+    pub fn resolve_exposure(&self, interior: bool, sun_elevation_deg: f32) -> f32 {
+        if self.exposure_periods.is_empty() {
+            return self.exposure;
+        }
+        if interior {
+            return self.exposure_periods.interior.unwrap_or(self.exposure);
+        }
+        let d = self.exposure_periods.day.unwrap_or(self.exposure);
+        let s = self.exposure_periods.sunset.unwrap_or(self.exposure);
+        let n = self.exposure_periods.night.unwrap_or(self.exposure);
+        let (wd, ws, wn) = day_sunset_night_weights(sun_elevation_deg);
+        mix3(d, s, n, wd, ws, wn)
+    }
+
     /// The grading the preset lays on the world camera. Default's is Bevy's default.
     pub fn grading(&self) -> ColorGrading {
+        self.grading_with_exposure(self.exposure)
+    }
+
+    /// [`Self::grading`] with exposure resolved for `interior` and `sun_elevation_deg`.
+    pub fn grading_at(&self, interior: bool, sun_elevation_deg: f32) -> ColorGrading {
+        self.grading_with_exposure(self.resolve_exposure(interior, sun_elevation_deg))
+    }
+
+    fn grading_with_exposure(&self, exposure: f32) -> ColorGrading {
         let mut g = ColorGrading::default();
-        g.global.exposure = self.exposure;
+        g.global.exposure = exposure;
         g.global.temperature = self.temperature;
         g.global.tint = self.tint;
         g.global.post_saturation = self.post_saturation;
@@ -1150,6 +1690,10 @@ impl TonePreset {
             Some(toml::Value::Table(t)) => AtmospherePreset::from_toml_table(t)?,
             Some(_) => return Err("atmosphere is not a table".into()),
         };
+        let exposure_periods = match tone_table {
+            Some(t) => ExposurePeriods::from_toml_table(t)?,
+            None => ExposurePeriods::default(),
+        };
         let lut = match table.get("lut") {
             None => LutPreset::default(),
             Some(toml::Value::Table(t)) => LutPreset::from_toml_table(t)?,
@@ -1161,6 +1705,7 @@ impl TonePreset {
             description,
             curve,
             exposure: value("exposure", d.exposure, EXPOSURE_RANGE)?,
+            exposure_periods,
             contrast: value("contrast", d.contrast, CONTRAST_RANGE)?,
             highlights: value("highlights", d.highlights, HIGHLIGHTS_RANGE)?,
             temperature: value("temperature", d.temperature, TEMPERATURE_RANGE)?,
@@ -1218,6 +1763,7 @@ impl TonePreset {
             out.push_str("\n[tonemapping]\n");
             out.push_str(&tone);
         }
+        self.exposure_periods.append_toml(&mut out);
         self.shadows.append_toml(&mut out, "grade.shadows");
         self.midtones.append_toml(&mut out, "grade.midtones");
         self.highlights_grade.append_toml(&mut out, "grade.highlights");
@@ -1243,10 +1789,17 @@ impl TonePreset {
             }
         }
         parts.push(format!("exposure {:+.2} EV", self.exposure));
+        if !self.exposure_periods.is_empty() {
+            parts.push("exposure overrides".into());
+        }
         parts.push(format!("contrast {:.2}", self.contrast));
         parts.push(format!("highlights {:.2}", self.highlights));
         if !self.bloom.is_default() {
-            parts.push(format!("bloom x{:.2} halation {:.2}", self.bloom.intensity, self.bloom.halation));
+            if self.bloom.has_period_overrides() {
+                parts.push(format!("bloom x{:.2} halation {:.2} (per-period)", self.bloom.intensity, self.bloom.halation));
+            } else {
+                parts.push(format!("bloom x{:.2} halation {:.2}", self.bloom.intensity, self.bloom.halation));
+            }
         }
         if !self.post.is_default() {
             let mut s = format!(
@@ -1270,13 +1823,24 @@ impl TonePreset {
             parts.push("lighting overrides".into());
         }
         if !self.adaptation.is_default() {
-            parts.push(format!("adapt {:+.2} EV x{:.2}", self.adaptation.ev_bias, self.adaptation.speed));
+            if self.adaptation.has_period_overrides() {
+                parts.push(format!("adapt {:+.2} EV x{:.2} (per-period)", self.adaptation.ev_bias, self.adaptation.speed));
+            } else {
+                parts.push(format!("adapt {:+.2} EV x{:.2}", self.adaptation.ev_bias, self.adaptation.speed));
+            }
         }
         if !self.atmosphere.is_default() {
-            parts.push(format!(
-                "atmo fog x{:.2} haze x{:.2} sky-sat x{:.2} shafts x{:.2}",
-                self.atmosphere.fog_density, self.atmosphere.haze, self.atmosphere.sky_saturation, self.atmosphere.shafts
-            ));
+            if self.atmosphere.has_period_overrides() {
+                parts.push(format!(
+                    "atmo fog x{:.2} haze x{:.2} sky-sat x{:.2} shafts x{:.2} (per-period)",
+                    self.atmosphere.fog_density, self.atmosphere.haze, self.atmosphere.sky_saturation, self.atmosphere.shafts
+                ));
+            } else {
+                parts.push(format!(
+                    "atmo fog x{:.2} haze x{:.2} sky-sat x{:.2} shafts x{:.2}",
+                    self.atmosphere.fog_density, self.atmosphere.haze, self.atmosphere.sky_saturation, self.atmosphere.shafts
+                ));
+            }
         }
         if let Some(file) = &self.lut.file {
             parts.push(format!("lut {file} {:.0}%", self.lut.strength * 100.0));
@@ -1513,6 +2077,24 @@ impl TonePresets {
         self.effective_values(in_studio).lighting.resolve(interior, sun_elevation_deg)
     }
 
+    /// Resolve time-of-day / interior bloom controls for the active preset (exact defaults on
+    /// `Default`, when bypassed, or inside the character creator studio).
+    pub fn effective_bloom(&self, in_studio: bool, interior: bool, sun_elevation_deg: f32) -> BloomSlot {
+        self.effective_values(in_studio).bloom.resolve(interior, sun_elevation_deg)
+    }
+
+    /// Resolve time-of-day / interior eye-adaptation controls for the active preset (exact
+    /// defaults on `Default`, when bypassed, or inside the character creator studio).
+    pub fn effective_adaptation(&self, in_studio: bool, interior: bool, sun_elevation_deg: f32) -> AdaptationSlot {
+        self.effective_values(in_studio).adaptation.resolve(interior, sun_elevation_deg)
+    }
+
+    /// Resolve time-of-day / interior atmosphere multipliers for the active preset (exact
+    /// defaults on `Default`, when bypassed, or inside the character creator studio).
+    pub fn effective_atmosphere(&self, in_studio: bool, interior: bool, sun_elevation_deg: f32) -> AtmosphereSlot {
+        self.effective_values(in_studio).atmosphere.resolve(interior, sun_elevation_deg)
+    }
+
     /// Whether a non-Default preset is active and can be toggled for A/B comparison.
     pub fn can_toggle_bypass(&self) -> bool {
         !self.active_preset_ref().name.eq_ignore_ascii_case(DEFAULT_NAME)
@@ -1680,8 +2262,9 @@ impl Plugin for TonePresetsPlugin {
 /// The smoke tests' preset (test aid `NVF_PLAY_TEST_TONE_PRESET=1` writes `"Smoke Dusk"`,
 /// `=2` writes `"Smoke Stage 2"` with `[lighting]`/`[adaptation]`/`[atmosphere]`, `=3` writes
 /// `"Smoke Stage 3"` with a `[lut]` and its `smoke-warm.cube`, `=4` writes `"Smoke Stage 4"`
-/// with `[post] imagespace_tint` and `[split_tone]`, only under an explicit
-/// `NVFOREVER_HOME`, as the ground pack's aid: never into a player's home).
+/// with `[post] imagespace_tint` and `[split_tone]`, `=5` writes `"Smoke Stage 4 Periods"`
+/// with per-period overrides and `point_lights`, only under an explicit `NVFOREVER_HOME`, as
+/// the ground pack's aid: never into a player's home).
 pub const TEST_PRESET_NAME: &str = "Smoke Dusk";
 
 /// The `.cube` the `=3` test aid writes beside its preset.
@@ -1690,7 +2273,7 @@ const TEST_LUT_FILE: &str = "smoke-warm.cube";
 fn seed_test_preset(dir: &Path) {
     let mode = std::env::var("NVF_PLAY_TEST_TONE_PRESET").ok();
     let mode = mode.as_deref().map(str::trim);
-    if !matches!(mode, Some("1" | "2" | "3" | "4")) {
+    if !matches!(mode, Some("1" | "2" | "3" | "4" | "5")) {
         return;
     }
     if !explicit_home(std::env::var_os("NVFOREVER_HOME")) {
@@ -1718,7 +2301,55 @@ LUT_3D_SIZE 2
             return;
         }
     }
-    let (preset, filename) = if mode == Some("4") {
+    let (preset, filename) = if mode == Some("5") {
+        (
+            TonePreset {
+                name: "Smoke Stage 4 Periods".into(),
+                exposure: 0.0,
+                exposure_periods: ExposurePeriods {
+                    day: Some(0.05),
+                    sunset: Some(-0.1),
+                    night: Some(-0.25),
+                    interior: Some(0.2),
+                },
+                bloom: BloomPreset {
+                    intensity: 1.0,
+                    threshold: 0.0,
+                    halation: 0.0,
+                    day: BloomOverride::NONE,
+                    sunset: BloomOverride { intensity: Some(1.2), threshold: None, halation: Some(0.15) },
+                    night: BloomOverride { intensity: Some(1.5), threshold: Some(-0.08), halation: Some(0.25) },
+                    interior: BloomOverride { intensity: Some(1.35), threshold: None, halation: Some(0.2) },
+                },
+                lighting: LightingPreset {
+                    day: LightingSlot { sun: 1.1, sky: 1.0, ambient: 0.95, ao: 1.05, point_lights: 1.0 },
+                    sunset: LightingSlot { sun: 1.2, sky: 1.05, ambient: 0.9, ao: 1.0, point_lights: 1.25 },
+                    night: LightingSlot { sun: 0.85, sky: 0.75, ambient: 0.7, ao: 1.1, point_lights: 1.85 },
+                    interior: LightingSlot { sun: 0.9, sky: 1.0, ambient: 0.8, ao: 1.1, point_lights: 1.75 },
+                },
+                adaptation: AdaptationPreset {
+                    ev_bias: 0.0,
+                    speed: 1.0,
+                    day: AdaptationOverride::NONE,
+                    sunset: AdaptationOverride { ev_bias: Some(-0.1), speed: None },
+                    night: AdaptationOverride { ev_bias: Some(-0.3), speed: Some(1.25) },
+                    interior: AdaptationOverride { ev_bias: Some(0.25), speed: Some(1.4) },
+                },
+                atmosphere: AtmospherePreset {
+                    fog_density: 1.0,
+                    haze: 1.0,
+                    sky_saturation: 1.0,
+                    shafts: 1.0,
+                    day: AtmosphereOverride { fog_density: Some(0.95), haze: Some(1.15), sky_saturation: Some(1.05), shafts: Some(1.1) },
+                    sunset: AtmosphereOverride { fog_density: Some(1.15), haze: Some(1.35), sky_saturation: Some(1.15), shafts: Some(1.4) },
+                    night: AtmosphereOverride { fog_density: Some(1.25), haze: Some(0.8), sky_saturation: Some(0.9), shafts: Some(0.85) },
+                    interior: AtmosphereOverride { fog_density: Some(0.7), haze: None, sky_saturation: None, shafts: None },
+                },
+                ..TonePreset::default_preset()
+            },
+            "smoke-stage4-s2.toml",
+        )
+    } else if mode == Some("4") {
         (
             TonePreset {
                 name: "Smoke Stage 4".into(),
@@ -1735,7 +2366,7 @@ LUT_3D_SIZE 2
                 name: "Smoke Stage 3".into(),
                 curve: PresetCurve::AgX,
                 exposure: 0.15,
-                bloom: BloomPreset { intensity: 1.1, threshold: 0.0, halation: 0.15 },
+                bloom: BloomPreset { intensity: 1.1, threshold: 0.0, halation: 0.15, ..BloomPreset::default() },
                 lut: LutPreset { file: Some(TEST_LUT_FILE.into()), strength: 0.75 },
                 ..TonePreset::default_preset()
             },
@@ -1746,16 +2377,16 @@ LUT_3D_SIZE 2
             TonePreset {
                 name: "Smoke Stage 2".into(),
                 curve: PresetCurve::AgX,
-                bloom: BloomPreset { intensity: 1.15, threshold: 0.0, halation: 0.2 },
+                bloom: BloomPreset { intensity: 1.15, threshold: 0.0, halation: 0.2, ..BloomPreset::default() },
                 post: PostPreset { sharpening: 0.9, warmth: 0.08, vignette: 0.1, film_grain: 0.02, imagespace_tint: 1.0 },
                 lighting: LightingPreset {
-                    day: LightingSlot { sun: 1.15, sky: 1.1, ambient: 0.95, ao: 1.1 },
-                    sunset: LightingSlot { sun: 1.25, sky: 1.05, ambient: 0.9, ao: 1.0 },
-                    night: LightingSlot { sun: 0.85, sky: 0.75, ambient: 0.7, ao: 1.15 },
-                    interior: LightingSlot { sun: 0.9, sky: 1.0, ambient: 0.85, ao: 1.1 },
+                    day: LightingSlot { sun: 1.15, sky: 1.1, ambient: 0.95, ao: 1.1, point_lights: 1.0 },
+                    sunset: LightingSlot { sun: 1.25, sky: 1.05, ambient: 0.9, ao: 1.0, point_lights: 1.0 },
+                    night: LightingSlot { sun: 0.85, sky: 0.75, ambient: 0.7, ao: 1.15, point_lights: 1.0 },
+                    interior: LightingSlot { sun: 0.9, sky: 1.0, ambient: 0.85, ao: 1.1, point_lights: 1.0 },
                 },
-                adaptation: AdaptationPreset { ev_bias: -0.15, speed: 1.25 },
-                atmosphere: AtmospherePreset { fog_density: 1.1, haze: 1.25, sky_saturation: 1.1, shafts: 1.2 },
+                adaptation: AdaptationPreset { ev_bias: -0.15, speed: 1.25, ..AdaptationPreset::default() },
+                atmosphere: AtmospherePreset { fog_density: 1.1, haze: 1.25, sky_saturation: 1.1, shafts: 1.2, ..AtmospherePreset::default() },
                 ..TonePreset::default_preset()
             },
             "smoke-stage2.toml",
@@ -1853,26 +2484,40 @@ fn watch_active_preset(
 }
 
 /// Lay the effective preset's grading and (when linear-light tonemapping is active) curve on
-/// the world camera when the preset, creator studio state, or camera changes; logged once a
-/// change.
+/// the world camera when the preset, creator studio state, camera, or per-period exposure
+/// changes; preset selection/reload is logged once a change.
 pub(crate) fn apply_preset(
     state: Res<TonePresets>,
     creator: Option<Res<nvf_play::creator::CreatorMenu>>,
+    sky: Option<Res<crate::sky::SkyState>>,
     mut was_studio: Local<bool>,
+    mut last_exposure: Local<Option<f32>>,
     mut cams: Query<(Ref<FlyCam>, &mut ColorGrading, Option<&mut Tonemapping>)>,
 ) {
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let studio_changed = in_studio != *was_studio && state.can_toggle_bypass() && !state.bypassed;
     *was_studio = in_studio;
     let state_changed = state.is_changed() || studio_changed;
+    let (interior, sun_elev) = sky.as_deref().map_or((false, 0.0), |s| (s.interior.is_some(), s.sun_elevation()));
+    let preset = state.effective_for_scene_ref(in_studio);
+    let want_exposure = preset.resolve_exposure(interior, sun_elev);
+    let exposure_changed = !preset.exposure_periods.is_empty()
+        && last_exposure.is_none_or(|prev| (prev - want_exposure).abs() > 1e-4 || (prev == 0.0) != (want_exposure == 0.0));
     let mut linear_tonemap = None;
     let mut shown = false;
+    let mut updated_exposure = false;
     for (cam, mut grading, tonemapping) in &mut cams {
         if !state_changed && !cam.is_added() {
+            if exposure_changed && grading.global.exposure != want_exposure {
+                grading.global.exposure = want_exposure;
+            }
+            if exposure_changed {
+                updated_exposure = true;
+            }
             continue;
         }
         let linear = *linear_tonemap.get_or_insert_with(crate::lights::linear_tonemap_active);
-        let (want_grading, want_tm) = camera_look(&state, in_studio, linear);
+        let (want_grading, want_tm) = camera_look_at(&state, in_studio, linear, interior, sun_elev);
         if *grading != want_grading {
             *grading = want_grading;
         }
@@ -1881,21 +2526,31 @@ pub(crate) fn apply_preset(
                 *tm = want_tm;
             }
         }
+        updated_exposure = true;
         // Not each change of the editor's draft (a dragged slider changes it every frame);
         // the editor logs its own lines.
         if !shown && state.draft.is_none() {
-            info!("tonemapping presets: {}", state.effective_for_scene_ref(in_studio).log_summary(linear));
+            info!("tonemapping presets: {}", preset.log_summary(linear));
         }
         shown = true;
+    }
+    if updated_exposure {
+        *last_exposure = Some(want_exposure);
     }
 }
 
 /// What [`apply_preset`] lays on the world camera: the effective preset's grading and its
 /// tonemapper (`linear`: [`crate::lights::linear_tonemap_active`], passed in so both sides
 /// can be tested without a GPU or global state).
+#[cfg_attr(not(test), allow(dead_code))]
 fn camera_look(state: &TonePresets, in_studio: bool, linear: bool) -> (ColorGrading, Tonemapping) {
     let preset = state.effective_for_scene_ref(in_studio);
     (preset.grading(), preset.effective_tonemapping(linear))
+}
+
+fn camera_look_at(state: &TonePresets, in_studio: bool, linear: bool, interior: bool, sun_elevation_deg: f32) -> (ColorGrading, Tonemapping) {
+    let preset = state.effective_for_scene_ref(in_studio);
+    (preset.grading_at(interior, sun_elevation_deg), preset.effective_tonemapping(linear))
 }
 
 #[cfg(test)]
@@ -1970,6 +2625,7 @@ mod tests {
             description: Some("Warm sunset look with gentle halation.".into()),
             curve: PresetCurve::BlenderFilmic,
             exposure: -0.2,
+            exposure_periods: ExposurePeriods::default(),
             contrast: 1.08,
             highlights: 0.15,
             temperature: 0.06,
@@ -1978,17 +2634,17 @@ mod tests {
             shadows: SectionGrading { saturation: 0.95, gamma: 0.97, gain: 1.02, lift: 0.005 },
             midtones: SectionGrading::default(),
             highlights_grade: SectionGrading { saturation: 0.9, gamma: 1.05, gain: 0.95, lift: 0.0 },
-            bloom: BloomPreset { intensity: 1.35, threshold: -0.1, halation: 0.25 },
+            bloom: BloomPreset { intensity: 1.35, threshold: -0.1, halation: 0.25, ..BloomPreset::default() },
             post: PostPreset { sharpening: 0.8, warmth: 0.15, vignette: 0.12, film_grain: 0.04, imagespace_tint: 0.5 },
             split_tone: SplitTonePreset { shadows: [0.15, 0.35, 0.75], shadows_strength: 0.3, highlights: [1.0, 0.82, 0.55], highlights_strength: 0.25, balance: -0.15 },
             lighting: LightingPreset {
-                day: LightingSlot { sun: 1.15, sky: 1.05, ambient: 0.95, ao: 1.1 },
-                sunset: LightingSlot { sun: 1.25, sky: 1.1, ambient: 0.9, ao: 1.0 },
-                night: LightingSlot { sun: 0.8, sky: 0.7, ambient: 0.65, ao: 1.2 },
-                interior: LightingSlot { sun: 0.9, sky: 1.0, ambient: 0.8, ao: 1.15 },
+                day: LightingSlot { sun: 1.15, sky: 1.05, ambient: 0.95, ao: 1.1, point_lights: 1.0 },
+                sunset: LightingSlot { sun: 1.25, sky: 1.1, ambient: 0.9, ao: 1.0, point_lights: 1.15 },
+                night: LightingSlot { sun: 0.8, sky: 0.7, ambient: 0.65, ao: 1.2, point_lights: 1.6 },
+                interior: LightingSlot { sun: 0.9, sky: 1.0, ambient: 0.8, ao: 1.15, point_lights: 1.4 },
             },
-            adaptation: AdaptationPreset { ev_bias: -0.25, speed: 1.5 },
-            atmosphere: AtmospherePreset { fog_density: 1.2, haze: 1.4, sky_saturation: 1.1, shafts: 1.3 },
+            adaptation: AdaptationPreset { ev_bias: -0.25, speed: 1.5, ..AdaptationPreset::default() },
+            atmosphere: AtmospherePreset { fog_density: 1.2, haze: 1.4, sky_saturation: 1.1, shafts: 1.3, ..AtmospherePreset::default() },
             lut: LutPreset::default(),
         };
         assert_eq!(TonePreset::from_toml(&rich.to_toml(), "x").unwrap(), rich);
@@ -2017,7 +2673,7 @@ mod tests {
             ("Wild", PresetCurve::AgX, 3.0, 0.5, 0.0, 0.5, -0.5, 2.0)
         );
         assert_eq!((wild.shadows.saturation, wild.shadows.gamma, wild.shadows.gain, wild.shadows.lift), (0.0, 2.0, 0.25, 0.25));
-        assert_eq!(wild.bloom, BloomPreset { intensity: 3.0, threshold: -0.5, halation: 0.7 });
+        assert_eq!(wild.bloom, BloomPreset { intensity: 3.0, threshold: -0.5, halation: 0.7, ..BloomPreset::default() });
         assert_eq!(wild.post, PostPreset { sharpening: 2.0, warmth: -1.0, vignette: 1.0, film_grain: 0.0, imagespace_tint: 1.0 });
     }
 
@@ -2361,12 +3017,12 @@ mod tests {
             "enb",
         )
         .unwrap();
-        assert_eq!(p.lighting.day, LightingSlot { sun: 1.2, sky: 1.3, ambient: 1.0, ao: 1.1 });
-        assert_eq!(p.lighting.sunset, LightingSlot { sun: 1.2, sky: 1.3, ambient: 1.0, ao: 1.1 });
-        assert_eq!(p.lighting.night, LightingSlot { sun: 0.7, sky: 1.3, ambient: 0.5, ao: 1.1 });
-        assert_eq!(p.lighting.interior, LightingSlot { sun: 1.2, sky: 1.0, ambient: 0.8, ao: 1.1 });
-        assert_eq!(p.adaptation, AdaptationPreset { ev_bias: 2.0, speed: 0.1 });
-        assert_eq!(p.atmosphere, AtmospherePreset { fog_density: 0.0, haze: 3.0, sky_saturation: 2.0, shafts: 3.0 });
+        assert_eq!(p.lighting.day, LightingSlot { sun: 1.2, sky: 1.3, ambient: 1.0, ao: 1.1, point_lights: 1.0 });
+        assert_eq!(p.lighting.sunset, LightingSlot { sun: 1.2, sky: 1.3, ambient: 1.0, ao: 1.1, point_lights: 1.0 });
+        assert_eq!(p.lighting.night, LightingSlot { sun: 0.7, sky: 1.3, ambient: 0.5, ao: 1.1, point_lights: 1.0 });
+        assert_eq!(p.lighting.interior, LightingSlot { sun: 1.2, sky: 1.0, ambient: 0.8, ao: 1.1, point_lights: 1.0 });
+        assert_eq!(p.adaptation, AdaptationPreset { ev_bias: 2.0, speed: 0.1, ..AdaptationPreset::default() });
+        assert_eq!(p.atmosphere, AtmospherePreset { fog_density: 0.0, haze: 3.0, sky_saturation: 2.0, shafts: 3.0, ..AtmospherePreset::default() });
 
         // Resolution blends night -> sunset cleanly and selects interior directly indoors.
         let mid_dusk = p.lighting.resolve(false, -1.0);
@@ -2537,6 +3193,173 @@ mod tests {
         assert!(s.selected_lut().is_none() && s.effective_lut(false).is_none());
         assert!(s.pick(DEFAULT_NAME));
         assert!(s.selected_lut().is_none());
+    }
+
+    #[test]
+    fn per_period_overrides_and_point_lights_inherit_blend_and_round_trip() {
+        // Default resolves bit-identically across all periods and scenes.
+        let def = TonePreset::default_preset();
+        for (interior, elev) in [(false, 45.0), (false, 4.0), (false, -12.0), (true, 45.0)] {
+            assert_eq!(def.resolve_exposure(interior, elev), 0.0);
+            assert_eq!(def.bloom.resolve(interior, elev), BloomSlot::default());
+            assert_eq!(def.adaptation.resolve(interior, elev), AdaptationSlot::default());
+            assert_eq!(def.atmosphere.resolve(interior, elev), AtmosphereSlot::default());
+            assert_eq!(def.lighting.resolve(interior, elev), LightingSlot::default());
+        }
+
+        let toml = "\
+format = 1
+name = \"Stage 4 Periods\"
+exposure = 0.1
+
+[tonemapping.exterior]
+exposure = -0.1
+
+[tonemapping.exterior.night]
+exposure = -0.5
+
+[tonemapping.interior]
+exposure = 0.4
+
+[bloom]
+intensity = 1.1
+halation = 0.1
+
+[bloom.exterior]
+threshold = -0.05
+
+[bloom.exterior.night]
+intensity = 1.7
+
+[bloom.interior]
+intensity = 0.8
+halation = 0.25
+
+[lighting]
+point_lights = 1.2
+
+[lighting.exterior.night]
+point_lights = 2.0
+
+[lighting.interior]
+point_lights = 1.6
+
+[adaptation]
+ev_bias = -0.1
+speed = 1.2
+
+[adaptation.exterior.night]
+ev_bias = -0.5
+
+[adaptation.interior]
+ev_bias = 0.3
+speed = 1.5
+
+[atmosphere]
+fog_density = 1.1
+haze = 1.2
+
+[atmosphere.exterior]
+shafts = 1.3
+
+[atmosphere.exterior.sunset]
+haze = 1.8
+shafts = 2.0
+
+[atmosphere.interior]
+fog_density = 0.6
+";
+        let (p, unknown) = TonePreset::from_toml_checked(toml, "s4").unwrap();
+        assert!(unknown.is_empty(), "known tables should warn nothing: {unknown:?}");
+
+        // Round-trip preserves all per-period overrides cleanly.
+        let written = p.to_toml();
+        let (back, back_unknown) = TonePreset::from_toml_checked(&written, "s4").unwrap();
+        assert!(back_unknown.is_empty(), "{back_unknown:?}");
+        assert_eq!(back, p);
+
+        // Exterior day inherits `.exterior` (and base for unset keys).
+        assert!((p.resolve_exposure(false, 35.0) - (-0.1)).abs() < 1e-6);
+        assert_eq!(p.bloom.resolve(false, 35.0), BloomSlot { intensity: 1.1, threshold: -0.05, halation: 0.1 });
+        assert_eq!(p.lighting.resolve(false, 35.0).point_lights, 1.2);
+        assert_eq!(p.adaptation.resolve(false, 35.0), AdaptationSlot { ev_bias: -0.1, speed: 1.2 });
+        assert_eq!(p.atmosphere.resolve(false, 35.0), AtmosphereSlot { fog_density: 1.1, haze: 1.2, sky_saturation: 1.0, shafts: 1.3 });
+
+        // Exterior night takes night overrides and inherits unset keys.
+        assert!((p.resolve_exposure(false, -15.0) - (-0.5)).abs() < 1e-6);
+        assert_eq!(p.bloom.resolve(false, -15.0), BloomSlot { intensity: 1.7, threshold: -0.05, halation: 0.1 });
+        assert_eq!(p.lighting.resolve(false, -15.0).point_lights, 2.0);
+        assert_eq!(p.adaptation.resolve(false, -15.0), AdaptationSlot { ev_bias: -0.5, speed: 1.2 });
+
+        // Exterior sunset takes sunset overrides and blends smoothly toward night at -1 deg (50/50).
+        assert_eq!(p.atmosphere.resolve(false, 4.0).haze, 1.8);
+        assert_eq!(p.atmosphere.resolve(false, 4.0).shafts, 2.0);
+        let mid_dusk_exp = p.resolve_exposure(false, -1.0);
+        assert!((mid_dusk_exp - (-0.3)).abs() < 1e-5, "{mid_dusk_exp}");
+        let mid_dusk_bloom = p.bloom.resolve(false, -1.0);
+        assert!((mid_dusk_bloom.intensity - 1.4).abs() < 1e-5, "{mid_dusk_bloom:?}");
+        let mid_dusk_pl = p.lighting.resolve(false, -1.0).point_lights;
+        assert!((mid_dusk_pl - 1.6).abs() < 1e-5, "{mid_dusk_pl}");
+
+        // Interior ignores `.exterior` overrides and uses base + `.interior`.
+        assert!((p.resolve_exposure(true, -15.0) - 0.4).abs() < 1e-6);
+        assert_eq!(p.bloom.resolve(true, -15.0), BloomSlot { intensity: 0.8, threshold: 0.0, halation: 0.25 });
+        assert_eq!(p.lighting.resolve(true, -15.0).point_lights, 1.6);
+        assert_eq!(p.adaptation.resolve(true, -15.0), AdaptationSlot { ev_bias: 0.3, speed: 1.5 });
+        assert_eq!(p.atmosphere.resolve(true, -15.0), AtmosphereSlot { fog_density: 0.6, haze: 1.2, sky_saturation: 1.0, shafts: 1.0 });
+
+        // In studio and while bypassed, every resolver returns exact defaults.
+        let mut s = TonePresets::default();
+        s.presets.push(p);
+        assert!(s.pick("Stage 4 Periods"));
+        assert_eq!(s.effective_bloom(true, true, -10.0), BloomSlot::default());
+        assert_eq!(s.effective_adaptation(true, true, -10.0), AdaptationSlot::default());
+        assert_eq!(s.effective_atmosphere(true, true, -10.0), AtmosphereSlot::default());
+        assert_eq!(s.effective_lighting(true, true, -10.0), LightingSlot::default());
+        assert!(s.toggle_bypass().is_some());
+        assert_eq!(s.effective_bloom(false, true, -10.0), BloomSlot::default());
+        assert_eq!(s.effective_adaptation(false, true, -10.0), AdaptationSlot::default());
+        assert_eq!(s.effective_atmosphere(false, true, -10.0), AtmosphereSlot::default());
+        assert_eq!(s.effective_lighting(false, true, -10.0), LightingSlot::default());
+
+        // Malformed period sub-tables are rejected and typos in sub-tables are flagged.
+        assert!(TonePreset::from_toml("format = 1\n[bloom]\nexterior = 1\n", "b").unwrap_err().contains("bloom.exterior"));
+        assert!(TonePreset::from_toml("format = 1\n[adaptation]\ninterior = 1\n", "b").unwrap_err().contains("adaptation.interior"));
+        assert!(TonePreset::from_toml("format = 1\n[atmosphere.exterior]\nnight = 1\n", "b").unwrap_err().contains("atmosphere.exterior.night"));
+        assert!(TonePreset::from_toml("format = 1\n[tonemapping]\ninterior = 1\n", "b").unwrap_err().contains("tonemapping.interior"));
+        let (_, bad) = TonePreset::from_toml_checked("format = 1\n[tonemapping.interior]\ncontrast = 1.2\n[bloom.exterior.dusk]\nintensity = 2\n", "t").unwrap();
+        assert_eq!(bad, vec!["bloom.exterior.dusk", "tonemapping.interior.contrast"]);
+    }
+
+    #[test]
+    fn apply_preset_updates_per_period_exposure_when_sky_changes() {
+        let mut app = App::new();
+        let p = TonePreset::from_toml(
+            "format = 1\nname = \"Period Exp\"\nexposure = 0.0\n[tonemapping.exterior.day]\nexposure = -0.2\n[tonemapping.interior]\nexposure = 0.45\n",
+            "pe",
+        )
+        .unwrap();
+        let mut state = TonePresets::default();
+        state.presets.push(p);
+        assert!(state.pick("Period Exp"));
+        app.insert_resource(state);
+        let mut sky = crate::sky::authored_session_sky();
+        sky.climate.sunrise = (5.0, 7.0);
+        sky.climate.sunset = (18.0, 20.0);
+        sky.hour = 12.0; // midday exterior
+        app.insert_resource(sky);
+        app.add_systems(Update, apply_preset);
+        let cam = app
+            .world_mut()
+            .spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, ColorGrading::default(), Tonemapping::TonyMcMapface))
+            .id();
+        app.update();
+        assert!((app.world().get::<ColorGrading>(cam).unwrap().global.exposure - (-0.2)).abs() < 1e-5);
+
+        // Moving indoors updates exposure without needing TonePresets to change.
+        app.world_mut().resource_mut::<crate::sky::SkyState>().interior = Some(fnv_world::lighting::CellLighting::default());
+        app.update();
+        assert!((app.world().get::<ColorGrading>(cam).unwrap().global.exposure - 0.45).abs() < 1e-5);
     }
 
     #[test]

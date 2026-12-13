@@ -16,6 +16,7 @@ mod anh;
 mod itr;
 mod jip;
 mod quat;
+mod route;
 pub use jip::{JIP_NAMES, JIP_VERSION};
 
 /// The version NVForever reports for a supported extender plugin, matched case-insensitively.
@@ -3841,10 +3842,19 @@ impl Vm<'_, '_> {
 
     /// The extender's own functions, by catalogue name (task D): the conversions of B1,
     /// the arrays of D2, the strings of D1, output and the version reports so far.
+    ///
+    /// The stages run in this order, each one only when [`route::route`] says it can take
+    /// the name: one table lookup in place of a string comparison per arm of every stage
+    /// before the host [observed: 2026-12-12, the script profiler, 244-plugin load order:
+    /// GetModelPath 3 µs a call, GetVariable 5 µs, though their bodies are field reads;
+    /// hypothesis: the arm comparisons, about 210 for such a name, were part of that].
     fn ext_function(&mut self, name: &str, c: &XCall) -> Result<XVal, VmError> {
         let lname = name.to_ascii_lowercase();
-        if let Some(v) = self.string_function(&lname, c)? {
-            return Ok(v);
+        let stages = route::route(&lname);
+        if stages & route::STRING != 0 {
+            if let Some(v) = self.string_function(&lname, c)? {
+                return Ok(v);
+            }
         }
         // JIP LN's and lutana's functions (catalogue origins JIP, LU). Borrowed from the
         // table (which outlives the VM), not copied: one `String` per named call saved.
@@ -3853,8 +3863,10 @@ impl Vm<'_, '_> {
         if lname == "validateregex" {
             return self.regex_function(&lname, c);
         }
-        if let Some(v) = self.quat_function(&lname, c)? {
-            return Ok(v);
+        if stages & route::QUAT != 0 {
+            if let Some(v) = self.quat_function(&lname, c)? {
+                return Ok(v);
+            }
         }
         if origin == "Anh" {
             if let Some(v) = self.anh_function(&lname, c)? {
@@ -3866,35 +3878,15 @@ impl Vm<'_, '_> {
                 return Ok(v);
             }
         }
-        // [documented: the catalogue's parameters (schemas/script/functions.json, from the
-        // pages SetUIStringEx, SetUIStringAlt, InjectUIComponent, AttachUIComponent,
-        // AddTileFromTemplate)]:
-        // the first string (AddTileFromTemplate's path) or the one after the path is a
-        // format string with its values, formatted here; the game gets the text in their
-        // place (fnv_game::ui_functions).
-        let format_at = match lname.as_str() {
-            "addtilefromtemplate" => Some(0),
-            // [documented: ShowTextInputMenu `callback width height "title" values…`,
-            // SetTextInputString `"text" values…`] (fnv_game::nvse_jip12).
-            "settextinputstring" => Some(0),
-            "showtextinputmenu" => Some(3),
-            "setuistringex" | "setuistringalt" | "injectuicomponent" | "attachuicomponent" | "modelhasblock" | "cccsetstring" => Some(1),
-            _ => None,
-        };
-        if let Some(at) = format_at {
+        // A format string with its values, formatted here; the game gets the text in their
+        // place (`format_at`).
+        let host_format = if stages & route::FORMAT_AT != 0 { format_at(&lname) } else { None };
+        if let Some(at) = host_format {
             return self.formatted_host_call(&lname, c, at)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name}")));
         }
-        // [documented: SetFormDescription `form "format" values…`, observed: gaps6,
-        // "NVF desc %g" 3 reads "NVF desc 3"; MessageExAlt `seconds "format" values…`,
-        // the game reading the icon and sound off the front]: formatted here, done by
-        // the game.
-        // [documented: SetBipedModelPathAlt `armor slot "format" values…`; observed:
-        // gaps8, "NVF\Ground%g.nif" 7 reads NVF\Ground7.nif]: the format third.
-        // RunScriptSnippet `delay "format" values…` likewise [documented].
-        // [documented: SetObjectiveText `quest index "format" valuesâ€¦`, WriteStringToFile
-        // `path append "format" valuesâ€¦`, ModLogPrint `indent "format" valuesâ€¦`] likewise.
-        if matches!(lname.as_str(), "setformdescription" | "messageexalt" | "setbipedmodelpathalt" | "runscriptsnippet" | "setobjectivetext" | "writestringtofile" | "modlogprint") {
-            let at = if matches!(lname.as_str(), "setbipedmodelpathalt" | "setobjectivetext" | "writestringtofile") { 2 } else { 1 };
+        // A format string formatted here, the call done by the game (`formatted_at`).
+        let formatted = if stages & route::FORMATTED != 0 { formatted_at(&lname) } else { None };
+        if let Some(at) = formatted {
             let mut first = Vec::new();
             for e in c.args.iter().take(at) {
                 first.push(self.xeval(e)?);
@@ -3939,7 +3931,8 @@ impl Vm<'_, '_> {
         }
         // Functions that give their results in script variables: the host answers with an
         // array of the return value and then each output, written to the variables here.
-        if let Some(outs) = out_params(&lname) {
+        let outs = if stages & route::OUT != 0 { out_params(&lname) } else { None };
+        if let Some(outs) = outs {
             return self.out_call(&lname, c, outs);
         }
         // ShowOff's string maps live with JIP's stores (`vm::jip`).
@@ -3949,10 +3942,15 @@ impl Vm<'_, '_> {
             }
         }
         if origin == "JIP" || origin == "LU" {
-            return match self.jip_function(&lname, c)? {
+            let built = if stages & route::JIP != 0 { self.jip_function(&lname, c)? } else { None };
+            return match built {
                 Some(v) => Ok(v),
                 None => self.host_function(&lname, c)?.ok_or_else(|| VmError::NotBuilt(format!("the JIP LN function {name} (tasks J5–J10)"))),
             };
+        }
+        // None of the own arms below: straight to their `_` arm.
+        if stages & route::OWN == 0 {
+            return self.host_function(&lname, c)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name} (tasks C, D)")));
         }
         let arg = |vm: &mut Self, k: usize| -> Result<XVal, VmError> {
             match c.args.get(k) {
@@ -3961,6 +3959,7 @@ impl Vm<'_, '_> {
             }
         };
         // `lname` is already the lowered name: no second copy per call.
+        // ext-route: the own arms begin (`route::OWN_ARM_NAMES` lists them; a test reads them here).
         match lname.as_str() {
             // `(eval Expression)` inside an expression: coerces string and array results
             // to `1.0`/`0.0` via `xeval_truthy` [observed: 2026-11-23 & 2026-11-24,
@@ -4283,6 +4282,7 @@ impl Vm<'_, '_> {
                     None => Err(VmError::NotBuilt(format!("the extender function {name} (tasks C, D)"))),
                 }
             }
+            // ext-route: the own arms end.
             _ => self.host_function(&lname, c)?.ok_or_else(|| VmError::NotBuilt(format!("the extender function {name} (tasks C, D)"))),
         }
     }
@@ -4387,6 +4387,44 @@ impl Vm<'_, '_> {
             Some(r) => r.map(Some).map_err(VmError::Host),
             None => Ok(None),
         }
+    }
+}
+
+/// The argument holding the format string of a function whose text the host gets
+/// formatted.
+///
+/// Its values are replaced by the text [documented: the catalogue's parameters
+/// (schemas/script/functions.json, from the pages SetUIStringEx, SetUIStringAlt,
+/// InjectUIComponent, AttachUIComponent, AddTileFromTemplate)]: the first string
+/// (AddTileFromTemplate's path) or the one after the path (fnv_game::ui_functions).
+fn format_at(lname: &str) -> Option<usize> {
+    match lname {
+        "addtilefromtemplate" => Some(0),
+        // [documented: ShowTextInputMenu `callback width height "title" values…`,
+        // SetTextInputString `"text" values…`] (fnv_game::nvse_jip12).
+        "settextinputstring" => Some(0),
+        "showtextinputmenu" => Some(3),
+        "setuistringex" | "setuistringalt" | "injectuicomponent" | "attachuicomponent" | "modelhasblock" | "cccsetstring" => Some(1),
+        _ => None,
+    }
+}
+
+/// The argument holding the format string of a function formatted here and then done by
+/// the game, with the arguments before it.
+///
+/// [documented: SetFormDescription `form "format" values…`, observed: gaps6,
+/// "NVF desc %g" 3 reads "NVF desc 3"; MessageExAlt `seconds "format" values…`,
+/// the game reading the icon and sound off the front].
+/// [documented: SetBipedModelPathAlt `armor slot "format" values…`; observed:
+/// gaps8, "NVF\Ground%g.nif" 7 reads NVF\Ground7.nif]: the format third.
+/// RunScriptSnippet `delay "format" values…` likewise [documented].
+/// [documented: SetObjectiveText `quest index "format" values…`, WriteStringToFile
+/// `path append "format" values…`, ModLogPrint `indent "format" values…`] likewise.
+fn formatted_at(lname: &str) -> Option<usize> {
+    match lname {
+        "setbipedmodelpathalt" | "setobjectivetext" | "writestringtofile" => Some(2),
+        "setformdescription" | "messageexalt" | "runscriptsnippet" | "modlogprint" => Some(1),
+        _ => None,
     }
 }
 
