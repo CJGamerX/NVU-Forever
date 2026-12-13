@@ -222,19 +222,6 @@ pub fn register(app: &mut App) {
                 slider: None,
             },
         );
-        add_setting(
-            app,
-            Setting {
-                key: "scope-3d",
-                group: GROUP_MENUS,
-                label: "3D scopes (test)",
-                note: "On: a scoped gun stays on screen and shows the zoomed view in its lens. Off: the full-screen scope picture, as in the original.",
-                switches: "--scope-3d",
-                get: |w| w.resource::<nvf_play::aim_zoom::Scope3d>().on,
-                set: |w, on| w.resource_mut::<nvf_play::aim_zoom::Scope3d>().on = on,
-                slider: None,
-            },
-        );
     }
     register_picture_rows(app);
     register_display(app);

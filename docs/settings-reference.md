@@ -2922,17 +2922,6 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - More: docs/spec-notes/world.md §3 "Smoothing"
 - Registered in `engine/nvforever/src/settings.rs` (drawn by `engine/nvforever/src/terrain_wireframe.rs`)
 
-### `scope-3d`: 3D scopes (test)
-
-- On the page: On: a scoped gun stays on screen and shows the zoomed view in its lens. Off:
-  the full-screen scope picture, as in the original.
-- In full: On: aiming a scoped gun keeps the gun on screen and shows the zoomed view in its
-  scope's lens, with the reticle; the view around it zooms only a little. Off: the
-  full-screen scope picture with its black border, as in the original. Guns whose scope lens
-  is not known yet keep the picture.
-- Command-line switches: `--scope-3d`
-- Registered in `engine/nvforever/src/settings.rs`
-
 ## Code Mods › Asset budget
 
 [design, #7445] Each new glTF import uses one set of limits. Standard, High and Total
