@@ -374,7 +374,7 @@ fn away_mines(m: &Mines, sim: &SimState, loaded: &std::collections::BTreeSet<For
     let kinds = m.kinds.as_ref();
     let made = sim.world.non_actor_created().filter(|(_, r)| !r.deleted() && kinds.is_some_and(|k| k.contains(&r.base))).map(|(id, _)| id);
     let cell_of = |id: FormId| sim.world.peek(id).map(|r| r.cell).unwrap_or_else(|| sim.refs.get(id).and_then(|p| p.cell));
-    m.placed.iter().copied().chain(made).filter(|&id| cell_of(id).is_some_and(|c| loaded.contains(&c))).collect()
+    m.placed.iter().copied().chain(made).filter(|&id| cell_of(id).is_some_and(|c| loaded.contains(&c)) && sim.present(id.0)).collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -929,5 +929,52 @@ mod tests {
         assert_eq!(mines.disabled_count, 2);
         assert!(!sim.present(MINE));
         assert_eq!(changed, vec![MINE]);
+    }
+
+    #[test]
+    fn away_mine_idle_cache_does_not_skip_live_mine_after_disabled_placed_mine_in_previous_cell() {
+        const CELL_A: u32 = 0x0001_0010;
+        const CELL_B: u32 = 0x0001_0011;
+        const MINE_A: u32 = 0x0008_4251;
+        const MINE_B: u32 = 0x0008_4252;
+        const MINE_PROJ: u32 = 0x0008_0001;
+
+        let placed_mine = |id: u32, cell: u32| fnv_sim::refs::PlacedRef {
+            base: FormId(MINE_PROJ),
+            sig: *b"PGRE",
+            cell: Some(FormId(cell)),
+            ..crate::sim::placed_ref(id)
+        };
+        let mut sim = SimState::over_placed([placed_mine(MINE_A, CELL_A), placed_mine(MINE_B, CELL_B)]);
+        // Cell A's plugin-placed mine was already disabled (detonated or disarmed).
+        put_out(&mut sim.world, FormId(MINE_A)).unwrap();
+        assert!(!sim.present(MINE_A));
+        assert!(sim.present(MINE_B));
+
+        let mut mines = Mines {
+            kinds: Some(HashSet::from([FormId(MINE_PROJ)])),
+            placed: vec![FormId(MINE_A), FormId(MINE_B)],
+            ..Default::default()
+        };
+        let phys = PhysState::default();
+        let mut idle_key = None;
+        let loaded = |c: u32| std::collections::BTreeSet::from([FormId(c)]);
+
+        // 1) Guest is in Cell A (only the disabled mine): away_mines must exclude it and
+        //    cache an idle key with away == 0.
+        let away_a = away_mines(&mines, &sim, &loaded(CELL_A));
+        assert!(away_a.is_empty(), "disabled placed mine must not be counted as an away mine");
+        let res_a = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, None, false, &away_a, &mut idle_key, |_| {});
+        assert!(res_a.is_none());
+        assert!(idle_key.is_some());
+
+        // 2) Guest moves to Cell B (1 live placed mine), with host physics and world
+        //    counters unchanged: away_mines returns [MINE_B], missing the idle cache.
+        let away_b = away_mines(&mines, &sim, &loaded(CELL_B));
+        assert_eq!(away_b, vec![FormId(MINE_B)]);
+        let res_b = scan_and_apply_disable_all_mines(&mut mines, &mut sim, &phys, None, false, &away_b, &mut idle_key, |_| {});
+        let live_b = res_b.expect("live away mine in Cell B must not be skipped by idle cache");
+        assert!(live_b.contains_key(&FormId(MINE_B)));
+        assert!(idle_key.is_none());
     }
 }

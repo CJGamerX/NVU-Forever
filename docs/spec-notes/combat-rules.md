@@ -1359,6 +1359,7 @@ The host's world holds every mine; a guest's game draws them.
 - Stand-ins and NPCs trigger mines. A player's mine spares its placer and teammates; other players only with the lobby's Friendly Fire off, and then a player's blast or hit does not hurt another player either. With it on, the original rules apply.
 - The blast is dealt once, by the host, and shown on each guest without damage.
 - Scripted traps are not part of this; they wait on the guest scripted-activation relay.
+- Known gap: with a guest's Disarm Requires Skill tweak on, a failed disarm that should set the mine off does nothing (the guest's `Mines::set_off` is ignored and not relayed to the host).
 
 ## 11b. Thrown weapons land (2026-10-24)
 

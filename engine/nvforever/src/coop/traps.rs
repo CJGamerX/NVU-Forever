@@ -49,6 +49,33 @@ type Skilled = HashMap<u8, CoopSkills>;
 /// What a guest last told the host, and when.
 type ToldAt = Option<(Told, f32)>;
 
+/// Whether any co-op field on [`Mines`] holds session state that must be reset on disconnect.
+fn has_coop_state(mines: &Mines) -> bool {
+    mines.coop_host
+        || mines.friendly_fire_off
+        || !mines.coop_skills.is_empty()
+        || !mines.lay_out.is_empty()
+        || !mines.lay_in.is_empty()
+        || !mines.returned_out.is_empty()
+        || !mines.returned_in.is_empty()
+        || !mines.fuse_out.is_empty()
+        || !mines.fuse_in.is_empty()
+}
+
+/// Clear all co-op flags and queued mine events when leaving a session so stale state
+/// cannot leak into solo play or a subsequent session.
+fn clear_coop_state(mines: &mut Mines) {
+    mines.coop_host = false;
+    mines.friendly_fire_off = false;
+    mines.coop_skills.clear();
+    mines.lay_out.clear();
+    mines.lay_in.clear();
+    mines.returned_out.clear();
+    mines.returned_in.clear();
+    mines.fuse_out.clear();
+    mines.fuse_in.clear();
+}
+
 /// The mine messages, both ways, each frame (module notes).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn traps(
@@ -67,9 +94,8 @@ pub(super) fn traps(
         if let Some(st) = stats.as_deref_mut().filter(|st| st.coop_friendly_fire_off) {
             st.coop_friendly_fire_off = false;
         }
-        if mines.coop_host || !mines.coop_skills.is_empty() {
-            mines.coop_host = false;
-            mines.coop_skills.clear();
+        if has_coop_state(&mines) {
+            clear_coop_state(&mut mines);
         }
         *told = None;
         skills.clear();
@@ -146,6 +172,7 @@ pub(super) fn traps(
     } else {
         let m = &mut *mines;
         m.coop_host = false;
+        m.friendly_fire_off = false;
         m.lay_in.clear();
         m.returned_out.clear();
         m.fuse_out.clear();
@@ -173,5 +200,51 @@ pub(super) fn traps(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnect_clears_coop_mine_flags_and_queued_events() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Mines>()
+            .init_resource::<nvf_play::combat::CombatStats>()
+            .insert_resource(Coop::new("A".into()))
+            .add_systems(Update, traps);
+
+        let lay = MineLay { proj: FormId(0x4300), cell: Some(FormId(0x200)), pos: [1.0, 2.0, 3.0], heading: 0.5 };
+        {
+            let mut mines = app.world_mut().resource_mut::<Mines>();
+            mines.coop_host = true;
+            mines.friendly_fire_off = true;
+            mines.coop_skills.insert(FormId(0x30C), CoopSkills::clamped(50, true));
+            mines.lay_out.push(lay);
+            mines.lay_in.push((lay, FormId(0x30C), 1));
+            mines.returned_out.push((1, FormId(0x433C)));
+            mines.returned_in.push(FormId(0x433C));
+            mines.fuse_out.push((FormId(0x1001), 1.5));
+            mines.fuse_in.push((FormId(0x1002), 2.0));
+        }
+        app.world_mut().resource_mut::<nvf_play::combat::CombatStats>().coop_friendly_fire_off = true;
+        app.world_mut().resource_mut::<Coop>().repl.traps_in.push((1, Trap::Fuse { reference: 0x1003, millis: 500 }, None));
+
+        app.update();
+
+        let mines = app.world().resource::<Mines>();
+        assert!(!mines.coop_host);
+        assert!(!mines.friendly_fire_off);
+        assert!(mines.coop_skills.is_empty());
+        assert!(mines.lay_out.is_empty());
+        assert!(mines.lay_in.is_empty());
+        assert!(mines.returned_out.is_empty());
+        assert!(mines.returned_in.is_empty());
+        assert!(mines.fuse_out.is_empty());
+        assert!(mines.fuse_in.is_empty());
+        assert!(!app.world().resource::<nvf_play::combat::CombatStats>().coop_friendly_fire_off);
+        assert!(app.world().resource::<Coop>().repl.traps_in.is_empty());
     }
 }
