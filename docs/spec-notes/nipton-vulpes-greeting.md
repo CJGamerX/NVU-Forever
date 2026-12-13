@@ -109,6 +109,17 @@ too [observed: smoke runs, 2026-12-12].
 The smoke scenario `nipton-captives-death-stops-vnipton` kills both captives and checks
 VNipton is stopped at stage 35 and that Vulpes then has nothing to say;
 `nipton-crucified-death-keeps-vnipton` kills two crucified men and checks VNipton runs on
-and Vulpes greets. Whether the original's Vulpes is silent in the same case is observer
-check 7356-nipton-captives-stop-vnipton; until then it is [hypothesis], read from the data
-and the StopQuest page.
+and Vulpes greets.
+
+The original does the same [observed: observer campaigns `o42b_nipton_killed` and
+`o42b_nipton_control`, 2026-12-13, save `nvftest`, #7739]. With a script `Kill` on both
+captives at the camp, VNipton went from running to stopped, stage 35, within a second.
+Then, from the south road trigger (0x0016B0AC) to the marker 0x0016B095, both runs went
+alike up to the meeting: Vulpes (vLegionaryVulpesIncultaREF 0x0013BF5B) was enabled and
+walked out on vNiptonVulpesTravel (0x0013BF76), VNipton stopped or not. With the captives
+alive, a conversation opened (MenuMode 1009) with Vulpes talking, and stayed open until
+the run closed it 180 samples later. With them dead, a conversation opened and closed
+by itself within about 15 game loops, Vulpes never talking, and he went on to
+vNiptonVulpesTravelCC (0x0016B47B, travel near 0x00132F44 while the code box's variable 12
+is 1). So the original's Vulpes is silent too: he comes up, the conversation has no line,
+and he leaves. Talk on him afterwards was not tried.
