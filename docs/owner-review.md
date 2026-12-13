@@ -651,11 +651,6 @@ the bullet and note the ruling in the spec it links to.
    killed in one spot: if corpses lying inside each other look wrong, the size limit can
    come down or the rule go. [ragdoll.md](spec-notes/ragdoll.md), "Corpse against corpse".
 
-40. **Hotkeyed weapons come in holstered (your ruling, #1106).** A weapon picked by a
-   number key or the weapon wheel is equipped holstered; a weapon in hand is put away
-   first, and Ready Item draws the new one. The original may draw it. Kept here only so
-   it is on record as a difference; if you want a drawn weapon to stay drawn on a swap,
-   it is one function (`holster_for_new_weapon`). [weapon-wheel.md §4](design/weapon-wheel.md)
 42. **Cheaper moon shadows (#1369, #1371): a look by eye.** By night the moon's shadows
    reach 3,000 units in one cascade at 2048² (by day: the settings' cascades and reach,
    2048² since #1367), and while the light is under a tenth of its strength at the
