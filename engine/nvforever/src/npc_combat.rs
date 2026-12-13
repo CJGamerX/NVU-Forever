@@ -1632,6 +1632,18 @@ pub(crate) fn is_gun(c: &Combat, w: &WeaponStats, id: FormId) -> bool {
 /// The navmesh, the player's place, the battle's counts, and who the AI moves.
 type Where<'w> = (Option<Res<'w, NavState>>, Option<Res<'w, Location>>, ResMut<'w, Battle>, Option<Res<'w, crate::residents::Residents>>);
 
+/// Whether a hit reaction that began at `at` and lasts `length` seconds still plays at
+/// `clock`: the actor staggers (`Flinch` stays on it after the clip ends).
+fn staggers(at: f32, length: f32, clock: f32) -> bool {
+    clock < at + length
+}
+
+/// Whether an opponent counts as recoiling for its attacker's combat style (Recoil/Stagger
+/// Bonus): its blow was blocked and it still recoils, or it staggers (#7379).
+fn recoils(recoil_until: f32, staggering: bool, clock: f32) -> bool {
+    recoil_until > clock || staggering
+}
+
 type Fought<'w> = (Entity, &'w ActorRig, &'w GlobalTransform, &'w InheritedVisibility, Option<&'w WeaponHold>, Has<Dying>, Has<Corpse>, Option<&'w Flinch>, Option<&'w ActorIdle>, Option<&'w Locomotion>);
 
 /// The share of its running speed a fighter keeps (`Awarenesses::pace`, read by the AI
@@ -1892,6 +1904,12 @@ pub(crate) fn fight(
     f.player_swings = swings;
     let player_close = matches!(player_arm(c), Arm::Melee(_));
     let player_blocking = player_close && control.as_deref().is_some_and(|k| k.aiming);
+    // Who staggers now (a hit reaction still playing; `Flinch` stays after its clip,
+    // `locomotion.rs`): an opponent staggering counts for the combat style's Recoil/Stagger
+    // Bonus as one recoiling does [documented: GECK wiki Combat Style] (#7379).
+    let staggering_now: std::collections::HashSet<u32> =
+        actors.iter().filter(|(.., flinch, _, _)| flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))).map(|(_, rig, ..)| rig.reference).collect();
+    let player_staggering = c.player_flinching();
     with_world(rt, &mut sim, |rt| {
         // Each actor's factions, read by every comrade and hostility check below, are kept
         // for the frame (`Game::begin_faction_frame`). Begun on the played world: it reads
@@ -2048,10 +2066,11 @@ pub(crate) fn fight(
             // Its opponent: blows begun, in a blow, blocking, recoiling, and when its blow on
             // the way lands (seconds).
             let (opp_blows, opp_attacking, opp_blocking, opp_recoiling, opp_hit_in) = if target == FormId::PLAYER_REF {
-                (swings, clock - f.player_swing_at < stance::PLAYER_SWING_SECONDS, player_blocking, false, stance::PLAYER_SWING_HIT)
+                (swings, clock - f.player_swing_at < stance::PLAYER_SWING_SECONDS, player_blocking, player_staggering, stance::PLAYER_SWING_HIT)
             } else {
-                f.fighters.get(&target.0).map_or((0, false, false, false, DEFAULT_HIT), |t| {
-                    (t.blows_begun, !t.blows.is_empty(), t.block.is_some(), t.recoil_until > clock, t.blows.iter().map(|b| b.0).fold(f32::MAX, f32::min).min(1.0))
+                let opp_staggers = staggering_now.contains(&target.0);
+                f.fighters.get(&target.0).map_or((0, false, false, opp_staggers, DEFAULT_HIT), |t| {
+                    (t.blows_begun, !t.blows.is_empty(), t.block.is_some(), recoils(t.recoil_until, opp_staggers, clock), t.blows.iter().map(|b| b.0).fold(f32::MAX, f32::min).min(1.0))
                 })
             };
             // Gunmen of its group with it in a fight, where they are (a melee person may
@@ -2198,9 +2217,14 @@ pub(crate) fn fight(
             let me_name = tactics::who(g, me);
             match g.awareness.tactics.flights.get(&me).copied() {
                 Some(fl) => {
+                    // Its foe, seen, within the boost radius corners it once, not on every
+                    // update it stays there: again after the flee wait, a fresh hit or the
+                    // foe leaving the radius (`Game::cornered_anew`, #7053).
+                    let near = sees_now && away <= gs.flee_boost_radius;
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
-                        let cornered = sees_now && away <= gs.flee_boost_radius;
+                        let hurt = health < at_spot - 0.5;
+                        let cornered = g.cornered_anew(me, near, hurt);
                         let waited = g.time - arrived >= gs.flee_wait;
                         // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
                         // checks again; only hurt or cornered raise its confidence first
@@ -2224,6 +2248,10 @@ pub(crate) fn fight(
                                 }
                             }
                         }
+                    } else {
+                        // On its way: never cornered, but the foe out of the radius ends
+                        // the last cornering.
+                        g.cornered_anew(me, near, false);
                     }
                 }
                 // A coward or a child checks at once, hurt or not (`Game::always_flees`,
@@ -2845,7 +2873,7 @@ pub(crate) fn fight(
                 None => fighter.evading = None,
             }
             // A dodge ends with its timer (§17.1).
-            if fighter.dodge.is_some() && (clock >= fighter.maneuver_until || fleeing || flinch.is_some_and(|fl| clock < fl.at + fl.clip.clip.length())) {
+            if fighter.dodge.is_some() && (clock >= fighter.maneuver_until || fleeing || flinch.is_some_and(|fl| staggers(fl.at, fl.clip.clip.length(), clock))) {
                 fighter.dodge = None;
             }
             let urgent = fighter.evading.and_then(|e| e.1).or(fighter.dodge);
@@ -2864,7 +2892,7 @@ pub(crate) fn fight(
             // A hit reaction (the stagger of a crippled limb, `deaths.rs`) playing: no attack
             // until it has ended, and a blow being swung is cut short (owner's playtest
             // list 4 item 21) [design].
-            let staggering = flinch.filter(|fl| clock < fl.at + fl.clip.clip.length());
+            let staggering = flinch.filter(|fl| staggers(fl.at, fl.clip.clip.length(), clock));
             if let Some(fl) = staggering {
                 if fighter.stagger_seen != Some(fl.at.to_bits()) {
                     fighter.stagger_seen = Some(fl.at.to_bits());
@@ -3928,9 +3956,21 @@ mod tests {
     /// (a Freeside thug fleeing to cover ran backwards facing his pursuer, 2026-12-10); at a
     /// cover spot it is locked again, facing the attacker as it waits (combat-ai.md §12.2).
     #[test]
+    fn an_opponent_staggering_counts_as_recoiling_until_its_reaction_ends() {
+        // A reaction 0.8 s long from 10 s: it staggers at 10.5, no longer at 10.9 though
+        // its `Flinch` stays on it.
+        assert!(staggers(10.0, 0.8, 10.5));
+        assert!(!staggers(10.0, 0.8, 10.9));
+        // Recoil/Stagger Bonus: a blocked blow's recoil, or a stagger, or neither.
+        assert!(recoils(0.0, true, 10.5));
+        assert!(recoils(11.0, false, 10.5));
+        assert!(!recoils(10.0, false, 10.5));
+    }
+
+    #[test]
     fn a_fleeing_actor_on_its_way_is_not_locked_on_its_attacker() {
         use fnv_game::combat_group::{FleeBy, Flight};
-        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false };
+        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false, cornered: None };
         // Not fleeing: the lock is free to hold.
         assert!(!runs_off(None));
         // On its way, whatever it flees to (and before its way is planned): no lock.

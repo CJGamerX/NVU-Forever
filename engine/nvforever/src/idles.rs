@@ -1017,6 +1017,14 @@ fn describe(game: &Game, idle: FormId, play: &IdlePlay) -> String {
     format!("{} ({:.2} s{range}{loops}, fades {:.2} / {:.2} s)", game.data.name(idle), k.length, k.blend_in, k.blend_out)
 }
 
+/// Whether an idle stops when its actor is shown dead or knocked out (#7043): all but
+/// those a script asked for (PlayIdle, PickIdle), which may be the very clip it falls by
+/// [hypothesis: a script that plays an idle and then kills its actor wants the idle seen].
+/// The fall itself (`Dying`, the ragdoll) is no idle and is not touched.
+fn stops_when_fallen(source: IdleSource) -> bool {
+    !matches!(source, IdleSource::Script | IdleSource::Picked)
+}
+
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
@@ -1068,7 +1076,8 @@ pub fn drive(
     held: Query<&HeldWeapon>,
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
-    mut scratch: Local<DriveScratch>,
+    // One parameter for two: a system takes at most 16.
+    (fallen, mut scratch): (Query<(), crate::furniture::Fallen>, Local<DriveScratch>),
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1179,9 +1188,15 @@ pub fn drive(
         })
         .collect();
     drop_furniture_fidget_waits(&mut st.waiting, &furniture_off);
-    for (_, v, _, idle, lo, _) in &mut actors {
+    for (e, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
         idle.0.check_owner(|s| owner_now(game, v.0, s));
+        // Shown dead, or knocked out until it has got up: what it was playing stops, but
+        // for an idle a script asked for (`stops_when_fallen`). Before, a corpse went on
+        // with its marker's or package's idle (#7043).
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| fallen.contains(e) && stops_when_fallen(c.source)) {
+            c.play.stop();
+        }
         for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == v.0) {
             idle.0.stop_package(package);
         }
@@ -1317,6 +1332,11 @@ pub fn drive(
     let mut live: Vec<u32> = Vec::new();
     let mut ask: Vec<(u32, FormId, IdleSource)> = Vec::new();
     for (actor, marker) in candidates {
+        // Nobody dead or out cold plays its collection's idles (#7043); residents' standing
+        // already leaves them out, a seated Find or Use Item At actor and the player not.
+        if game.extra.get(&FormId(actor)).is_some_and(|e| e.dead || e.out_cold()) {
+            continue;
+        }
         // A script's SetIdleMarkerAnimation(s) first (`fnv_game::nvse_jg4::idle_marker`),
         // copied out so the game can be changed below; the record's is borrowed.
         let edited = |m: FormId| game.other.idle_markers.get(&m).map(|c| Cow::Owned(c.clone()));
@@ -2192,6 +2212,18 @@ pub fn report(mut exit: MessageReader<AppExit>, st: Res<Idles>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A corpse's or a knocked-out actor's idles stop, but those a script asked for
+    /// (#7043).
+    #[test]
+    fn a_fallen_actors_idles_stop_but_those_a_script_asked_for() {
+        for source in [IdleSource::PackageIdles, IdleSource::MarkerIdles, IdleSource::Fidget, IdleSource::FurnitureFidget, IdleSource::Gesture, IdleSource::Standing, IdleSource::PackageBegin] {
+            assert!(stops_when_fallen(source), "{source:?}");
+        }
+        for source in [IdleSource::Script, IdleSource::Picked] {
+            assert!(!stops_when_fallen(source), "{source:?}");
+        }
+    }
 
     #[test]
     fn a_creature_plays_only_its_own_folders_clips() {

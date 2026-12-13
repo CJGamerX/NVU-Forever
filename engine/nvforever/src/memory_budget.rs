@@ -62,6 +62,23 @@
 //! [`TELL_SHARE`] of the GPU budget the player gets a corner message that the graphics
 //! memory is almost full, and the log a line.
 //!
+//! **A travel trim** [design, #5439: a worldspace travel ran 6-12 GB cards out of GPU
+//! memory 3-10 s after it, the place left still cached for up to five minutes while the
+//! place entered loaded on top]: at a travel, once its cells are despawned
+//! (`world::travel`), when the last check found this process holding over
+//! [`TRAVEL_TRIM_SHARE`] of the GPU budget (the test aid's cap counting as the budget),
+//! the release sweep drops at once every cache entry nothing uses
+//! (`nvf_assets::release::TravelTrim`), behind the loading screen. Under that share, or with
+//! no reading of this process's use (no extension and no amdgpu fdinfo, an integrated GPU),
+//! nothing changes.
+//!
+//! **A byte bound on unused textures** [design]: with a GPU budget known
+//! (read, or the test aid's), the start sets `nvf_assets::release::TextureByteBound` to
+//! [`TEXTURE_IDLE_SHARE`] of it ([`texture_bound_for`]); the release sweep then lets the
+//! longest unused textures go while the unused ones hold more, none unused for less than a
+//! few seconds. With no budget figure there is no bound and the sweep is as before. The
+//! start-up line says which.
+//!
 //! **Giving memory back** [design, #2754: an 8 GB RTX 4060 at 2560x1440 with 4096 shadow
 //! maps held 7,037 MB of a 6,844 MB budget and stalled 1-2 s at a time; #3349: a GTX 1080
 //! at 3840x2160 with 8x multisampling went past its budget and lost the device]. The caches
@@ -134,6 +151,19 @@ pub const SHED_AFTER_CHECKS: u32 = 2;
 /// The least time between two steps, seconds [design: the memory of the step before is
 /// back by then; checked in `gpu-sheds-over-budget`].
 pub const SHED_WAIT_SECS: f64 = 10.0;
+/// The share of the GPU budget held at a travel over which the caches drop at once what
+/// the place left no longer uses (module notes, #5439) [design: a travel loads a whole
+/// place while the one left stays cached, so the two come to about twice what one place
+/// holds; over half the budget the place entered may not fit beside the one left, under
+/// it there is room and nothing changes. Below the 85 % that presses the caches, so the
+/// trim comes before the pressure, behind the loading screen].
+pub const TRAVEL_TRIM_SHARE: f64 = 0.5;
+/// The share of the GPU budget the texture cache's unused images may hold before the sweep
+/// lets the longest unused go (module notes, `nvf_assets::release::TextureByteBound`)
+/// [design: a quarter of the budget left to textures nothing draws leaves the rest for
+/// what is drawn, the view targets and the allocator's empty blocks (#898); the bound
+/// lets nothing go younger than `BYTE_BOUND_MIN_AGE_SECS`].
+pub const TEXTURE_IDLE_SHARE: f64 = 0.25;
 
 /// A step that gives GPU memory back (module notes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -320,6 +350,14 @@ pub fn limits_for(ram_mb: Option<u64>, vram_mb: Option<u64>) -> KeepLimits {
     KeepLimits { secs: (full.secs * s).round().max(MIN_LIMITS.secs), max: ((full.max as f64 * s).round() as usize).max(MIN_LIMITS.max) }
 }
 
+/// The byte bound on the texture cache's unused images for a GPU budget of `vram_mb` (the
+/// test aid's cap applied): [`TEXTURE_IDLE_SHARE`] of it. No budget known (none read, an
+/// integrated GPU), or a budget of 0: no bound, the sweep as before.
+pub fn texture_bound_for(vram_mb: Option<u64>) -> nvf_assets::release::TextureByteBound {
+    let bytes = vram_mb.filter(|&mb| mb > 0).map(|mb| (mb as f64 * TEXTURE_IDLE_SHARE * MB as f64) as u64);
+    nvf_assets::release::TextureByteBound(bytes)
+}
+
 /// Whether the caches are pressed now, from each budget's share used with its
 /// (press, let go) thresholds: over a press threshold presses them, under every let-go
 /// threshold lets go, between keeps `was`.
@@ -330,6 +368,30 @@ pub fn pressed(was: bool, shares: &[(f64, (f64, f64))]) -> bool {
         false
     } else {
         was
+    }
+}
+
+/// The share of the GPU budget held when a travel should trim the caches: over
+/// [`TRAVEL_TRIM_SHARE`], from the last check's (use, budget) in MB ([`MemoryBudget::vram_use_mb`],
+/// the test aid's cap applied). No reading: never.
+pub fn travel_trim_share(vram_use_mb: Option<(u64, u64)>) -> Option<f64> {
+    let (used, budget) = vram_use_mb?;
+    let share = used as f64 / budget.max(1) as f64;
+    (share > TRAVEL_TRIM_SHARE).then_some(share)
+}
+
+/// `world::travel`, once it has despawned the place left's cells: ask the release sweep for
+/// a travel trim when the GPU budget is tight ([`travel_trim_share`]).
+pub fn ask_travel_trim(budget: Option<&MemoryBudget>, trim: Option<&mut nvf_assets::release::TravelTrim>) {
+    let (Some(budget), Some(trim)) = (budget, trim) else { return };
+    match (budget.vram_use_mb, travel_trim_share(budget.vram_use_mb)) {
+        (Some((used, mb)), Some(share)) => trim.request(format!(
+            "this process held {used} of {mb} MB of the GPU budget, {:.0} %, over {:.0} %",
+            share * 100.0,
+            TRAVEL_TRIM_SHARE * 100.0
+        )),
+        (Some((used, mb)), None) => debug!("memory budget: a travel with {used} of {mb} MB of the GPU budget held: no trim"),
+        (None, _) => debug!("memory budget: a travel with no reading of this process's GPU use: no trim"),
     }
 }
 
@@ -645,7 +707,9 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
         (_, Some(mb)) => format!("GPU budget {mb} MB ({source})"),
         (_, None) => format!("GPU budget {source}"),
     };
-    info!("memory budget: {ram_text}, {vram_text}; caches keep unused models and textures {:.0} s, at most {} per cache", base.secs, base.max);
+    let bound = texture_bound_for(vram_mb);
+    let bound_text = bound.0.map_or("no byte bound on unused textures".to_string(), |b| format!("unused textures at most {} MB", b / MB));
+    info!("memory budget: {ram_text}, {vram_text}; caches keep unused models and textures {:.0} s, at most {} per cache; {bound_text}", base.secs, base.max);
     if let Ok(v) = &vram {
         if let Some(detail) = &v.detail {
             info!("memory budget: {detail}");
@@ -664,6 +728,7 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
     let ram_in_use = ram.map(|r| ram_share(r, aid_ram));
     *budget = MemoryBudget { vram_mb, vram_use_mb, ram_share: ram_in_use, aid_vram, aid_ram, base, pressed: false, told: false, vram_peak_mb: vram_use_mb.map_or(0, |u| u.0), ..default() };
     commands.insert_resource(base);
+    commands.insert_resource(bound);
 }
 
 /// Every 2 s: this process's use of the GPU budget (both read again: other programs change
@@ -747,7 +812,7 @@ fn watch_use(
 /// `memory budget: held when <why>: ...`: what is resident as a budget is neared, so a
 /// crash report tells what a travel left behind (#5439): the main world's images and their
 /// GPU bytes, its meshes, the cells drawn (and dying or still spawning) and the distant
-/// land.
+/// land; then, on a line of its own, the texture cache's bytes by the GPU ledger.
 fn say_held(world: &mut World, why: &str) {
     let (images, image_bytes) = world.get_resource::<Assets<Image>>().map_or((0, 0), |a| (a.len(), a.iter().map(|(_, i)| nvf_assets::release::image_bytes(i)).sum::<u64>()));
     let meshes = world.get_resource::<Assets<Mesh>>().map_or(0, |a| a.len());
@@ -762,6 +827,10 @@ fn say_held(world: &mut World, why: &str) {
     });
     let land = world.get_resource::<crate::lod::LodState>().map_or("no distant land".to_string(), crate::lod::LodState::held_text);
     info!("memory budget: held when {why}: {images} images ({:.0} MB), {meshes} meshes; {cells}; {land}", image_bytes as f64 / (1024.0 * 1024.0));
+    // The engine's own count beside the driver's (measurement only; `GpuLedger`).
+    if let Some(l) = world.get_resource::<nvf_assets::release::GpuLedger>() {
+        info!("memory budget: the engine's own count when {why}: {}", l.text());
+    }
 }
 
 /// At the exit: the most of the GPU budget the run held.
@@ -905,6 +974,37 @@ mod tests {
         assert_eq!(capped(Some(1000), Some(2048)), Some(1000));
         assert_eq!(capped(None, Some(2048)), Some(2048));
         assert_eq!(capped(Some(12000), None), Some(12000));
+    }
+
+    /// #5439: a travel trims only over half the GPU budget, and never without a reading;
+    /// the test aid's cap is the budget the reading carries (`watch_use`).
+    #[test]
+    fn a_travel_trims_only_when_the_gpu_budget_is_tight() {
+        assert_eq!(travel_trim_share(None), None, "no reading: never");
+        assert_eq!(travel_trim_share(Some((2000, 6000))), None, "a third: room");
+        assert_eq!(travel_trim_share(Some((3072, 6144))), None, "half exactly: not over");
+        assert_eq!(travel_trim_share(Some((4000, 6000))).map(|s| (s * 100.0).round()), Some(67.0));
+        assert_eq!(travel_trim_share(Some((3000, 12000))), None, "a 12 GB card a quarter used");
+        assert!(travel_trim_share(Some((3000, capped(Some(12000), Some(4096)).unwrap()))).is_some(), "the same use under a 4 GB test cap");
+        let mut trim = nvf_assets::release::TravelTrim::default();
+        ask_travel_trim(Some(&MemoryBudget { vram_use_mb: Some((3000, 12000)), ..default() }), Some(&mut trim));
+        assert!(!trim.busy(), "room: nothing asked");
+        ask_travel_trim(Some(&MemoryBudget::default()), Some(&mut trim));
+        assert!(!trim.busy(), "no reading: nothing asked");
+        ask_travel_trim(Some(&MemoryBudget { vram_use_mb: Some((4000, 6000)), ..default() }), Some(&mut trim));
+        assert!(trim.busy(), "tight: a trim asked");
+    }
+
+    /// T2.1: the byte bound on unused textures is a quarter of a known GPU budget, and
+    /// none without one.
+    #[test]
+    fn the_texture_byte_bound_follows_a_known_gpu_budget_only() {
+        use nvf_assets::release::TextureByteBound;
+        assert_eq!(texture_bound_for(None), TextureByteBound(None), "no budget: no bound");
+        assert_eq!(texture_bound_for(Some(0)), TextureByteBound(None));
+        assert_eq!(texture_bound_for(Some(8 * 1024)), TextureByteBound(Some(2 * 1024 * MB)));
+        assert_eq!(texture_bound_for(Some(512)), TextureByteBound(Some(128 * MB)), "the test aid's 512 MB cap");
+        assert_eq!(TextureByteBound::default(), TextureByteBound(None), "off unless the budget sets it");
     }
 
     /// macOS: the machine's RAM reads, and what is free is part of the total.

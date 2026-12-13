@@ -55,6 +55,17 @@ impl GameData {
         })
     }
 
+    /// Whether the VFS holds a material pack: any file under `textures\pbr\` (what
+    /// `fnv_pbr::PbrIndex::is_empty` says of the index), asked of the built index when there
+    /// is one, else of the VFS's paths without building it (Physical lighting's start rule,
+    /// #7711, asks with Authored materials off too, when the index is never built).
+    pub fn has_material_pack(&self) -> bool {
+        match self.pbr.index.get() {
+            Some(index) => !index.is_empty(),
+            None => !self.vfs.paths(|k| k.starts_with(fnv_pbr::PBR_DIR)).is_empty(),
+        }
+    }
+
     /// Whether [`GameData::pbr_index`] has been built (the setting off never asks: tests and
     /// the field, `pbr_field.rs`).
     pub(crate) fn pbr_index_built(&self) -> bool {
@@ -240,13 +251,19 @@ mod tests {
         }
         let data = GameData::new(Arc::new(Vfs::open(&dir, &[]).unwrap()), Arc::new(Schema::default()));
         assert!(data.pbr.index.get().is_none(), "built before it was asked for");
+        assert!(data.has_material_pack(), "files under textures\\pbr\\: a pack");
+        assert!(data.pbr.index.get().is_none(), "asking for a pack builds no index");
         let clone = data.clone();
         assert_eq!(data.pbr_index().counts().authored, 1);
+        assert!(data.has_material_pack());
         assert!(clone.pbr.index.get().is_some(), "a clone shares the built index");
         assert!(data.pbr_index().lookup(r"textures\walls\brick07.dds").is_some());
         let fresh = GameData::new(Arc::new(Vfs::open(&other, &[]).unwrap()), data.schema.clone());
         assert!(fresh.pbr.index.get().is_none());
+        assert!(!fresh.has_material_pack(), "no file under textures\\pbr\\: no pack");
+        assert!(fresh.pbr.index.get().is_none(), "asking for a pack builds no index");
         assert!(fresh.pbr_index().is_empty());
+        assert!(!fresh.has_material_pack(), "the built index says the same");
         // Mounting another VFS in place renews the index; the clone keeps the old pair.
         let mut moved = data.clone();
         moved.set_vfs(Arc::new(Vfs::open(&other, &[]).unwrap()));

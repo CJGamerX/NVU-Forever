@@ -478,6 +478,27 @@ expect = [
 ]
 
 [[scenario]]
+name = "memory-travel-trim"
+source = "#5439, PR #7501: with a GPU budget known the start sets a byte bound on the texture cache's unused images (a quarter of it), and a travel while this process holds over half the budget trims the caches at once behind the loading screen, logging the texture cache's bytes before and after (the GPU ledger, nvf_assets::release::GpuLedger); the stress samples carry the ledger's fields before the window's counts (engine/nvf-assets/src/release.rs, engine/nvforever/src/memory_budget.rs, engine/nvforever/src/stress_sample.rs)"
+note = "the test aid caps the GPU budget at 2048 MB, so the bound is 512 MB; Goodsprings on foot holds about 1,100 MB with small blocks (gpu-blocks-small-card's note), over the 1,024 MB half, so the console's coc into the Prospector Saloon at 15 s (rtgi-entry-travel's way) asks for the trim; the trim's line comes on the frame after the travel"
+areas = ["renderer", "loading"]
+paths = ["engine/nvforever/src/memory_budget.rs", "engine/nvf-assets/src/release.rs", "engine/nvf-assets/src/texture.rs", "engine/nvforever/src/stress_sample.rs"]
+env = { NVF_PLAY_TEST_VRAM_MB = "2048", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SAMPLE = "4", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "15:coc GSProspectorSaloonInterior;15.3:close" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 30
+expect = [
+  { re = 'memory budget: .*; unused textures at most 512 MB$', count = 1, label = "the byte bound is a quarter of the test aid's 2048 MB" },
+  { re = 'assets released at a travel \(this process held \d+ of 2048 MB of the GPU budget, \d+ %, over 50 %\): \d+ models, \d+ actor parts, \d+ part materials, \d+ textures; before: textures [\d.]+ MB in use, [\d.]+ MB idle, in \d+ images .*; after: textures [\d.]+ MB in use, [\d.]+ MB idle, in \d+ images', count = 1, label = "the travel trims the caches once, with the ledger's bytes before and after" },
+  { re = 'stress sample: .*, ledger textures mb [\d.]+, ledger textures idle mb [\d.]+, ledger textures \d+, ledger bound released \d+, ledger bound released mb [\d.]+, startup frames \d+, hidden frames \d+, phase changes \d+, window \d+ ms, at ', min = 2, label = "the samples carry the ledger before the window's counts" },
+]
+order = [[
+  { re = 'memory budget: .*; unused textures at most 512 MB$', label = "the bound, at the start" },
+  "Travelling to",
+  { re = 'assets released at a travel \(', label = "the trim, after the travel" },
+]]
+forbid = ["Caught rendering error", "Mismatched pop_error_scope"]
+
+[[scenario]]
 name = "lod-grid-origin-freeside"
 source = "#1533: Freeside's LOD files sit on a grid from the south-west cell of lodsettings/freesideworld.dlodsettings (-10, -8), not on multiples of 4; aligned there, its object blocks (the Strip towers' stand-ins Lucky38WL, Gamorrah01WL, TheTopsWL, UltraLuxHotelWL in block x-6.y-8) and its game terrain chunks are found and drawn (0 of each on main before the fix)"
 areas = ["renderer"]
@@ -10095,6 +10116,23 @@ order = [[
 ]]
 
 [[scenario]]
+name = "vault34-north-gate-password"
+source = "#7536 player report: Vault 34's North Gate terminal (0x0012FC74, Very Hard) refused after a password was taken from the flooded area. The doorway trigger v34AssignKeycards (0x0013312D, a 256 x 24 x 224 box at -2288,-2864,6432; script V34Keycards 0x001330F8, OnTriggerEnter Player, once) gives V34F2Keycard (Utility Terminal Password, the terminal's PNAM) to v34Floater02REF and V34F3Keycard to v34Floater01REF [documented: FalloutNV.esm, fnvtool]"
+note = "The player is put just north of the doorway and walks south through it (GOTO, LOOK 180, MOVE), as a player heading for the flooded rooms does; then takes everything from v34Floater02REF (RemoveAllItems to the player, a stand-in for the loot menu: a note reaching the player's inventory files with the notes either way) and opens the terminal. Science 15, so only the note opens it. Teleporting past the doorway skips the trigger, as in the original's data"
+areas = ["terminal", "scripts"]
+paths = ["crates/fnv-game/src/terminal.rs", "engine/nvf-play/src/script_trigger.rs"]
+env = { NVFOREVER_HOME = "vault34-gate-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOTO = "8:-2288:-2650:6400", NVF_PLAY_TEST_LOOK = "9:180:0", NVF_PLAY_TEST_MOVE = "10:1:0,13:0:0", NVF_PLAY_TEST_CONSOLE = "15:v34Floater02REF.removeallitems player;15.8:close", NVF_PLAY_TEST_TERMINAL = "20:open:0012FC74,24:exit" }
+args = ["--cell", "Vault34a", "--play", "--no-voice", "--no-messages"]
+run_seconds = 30
+expect = [
+  { text = "script: player entered trigger 0x0013312D", label = "the player walks into the doorway trigger" },
+  { text = "OnTriggerEnter of FalloutNV.esm|SCPT 0x001330F8 ran on Some(0x0013312D)", label = "V34Keycards runs and puts the passwords on the floaters" },
+  { text = "V34F2Keycard 0x00133108 filed with the player's notes", label = "the Utility password taken from floater 02 is one of the player's notes" },
+  { text = "terminal: open 0x0012FC74 V34NorthGateTerminal: its menu", label = "the North Gate terminal opens at its menu with the note" },
+]
+forbid = ["V34NorthGateTerminal refused"]
+
+[[scenario]]
 name = "beyond-the-beef-ted-follows"
 source = "#5175: the quest pilot's beyond-the-beef run, step 64: VMS18TedGundersonREF did not come to the player in 60 s once the player was put at VMS18TedReturnTriggerREF on the casino floor. VMS18TedFollowPlayer (Follow, target the player, condition VMS18.bTedFollowing == 1) [documented: FalloutNV.esm, fnvtool ai show]"
 note = "In the Ultra-Luxe kitchen: Ted is enabled (as INFO 0x0010FB10 does), the player put beside him, VMS18.bTedFollowing set to 1 and Ted's packages chosen again (as his follow-me topic does); then the player is put on the return trigger in ULCasino, as the pilot does. On main 2026-12-12 Ted comes along as a follower, walks to Heck and says his returned line (INFO 0x00119500)"
@@ -10145,6 +10183,25 @@ order = [[
   'menu of V21SheldonTerminal (1 of 1 items listed)',
   'menu of V21SheldonTerminalMail (2 of 2 items listed)',
   'menu of V21SheldonTerminal (1 of 1 items listed)',
+]]
+
+[[scenario]]
+name = "terminal-barter-suite-upgrade"
+source = "#7737: a terminal item's result script that calls ShowBarterMenu closes the terminal and opens the barter menu (engine/nvf-play/src/terminal.rs `leave_for_barter`, menu.rs `scripts_open_barter`)"
+note = "Lucky38SuiteUpgradeTerminal (0015ECA6) placed as 0015EF62 in Lucky38SuiteFloor22; its item's result script is 0015EF5D.ShowBarterMenu [observed: fnvtool script decompile --form 0015ECA6]. That the original closes the terminal is the owner's recollection [hypothesis]"
+areas = ["terminal", "barter"]
+paths = ["engine/nvf-play/src/terminal*", "engine/nvf-play/src/terminal/**", "engine/nvf-play/src/menu.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_TERMINAL = "20:open:0015EF62,22:item:0" }
+args = ["--cell", "Lucky38SuiteFloor22", "--play", "--no-voice", "--no-messages"]
+run_seconds = 28
+expect = [
+  { text = "terminal: closed (a script opens the barter menu)", count = 1, label = "the terminal closes for the barter menu" },
+  { re = 'menu: a script opens the barter menu with .*15EF5D', count = 1, label = "the upgrade vendor's barter menu opens" },
+  { text = "menu request ignored: a menu is already open", count = 0, label = "the request is not dropped" },
+]
+order = [[
+  'terminal: closed (a script opens the barter menu)',
+  'menu: a script opens the barter menu with',
 ]]
 
 [[scenario]]
@@ -10780,12 +10837,14 @@ env = { NVF_PLAY_TEST_DEVICE_LOST = "10" }
 args = ["--cell", "Goodsprings"]
 run_seconds = 30
 exit = 1
-# The run ends at the first panic after the loss: its last lines are that panic's.
-ends = "panicked at"
+# Since #5336 the loss stops the game through Bevy's error handler: no panic follows it, and
+# the run ends at the loss's crash report.
+ends = "render: crash report written to"
 expect = [
   "test aid: destroying the graphics device (NVF_PLAY_TEST_DEVICE_LOST)",
-  { re = 'render: the graphics device was lost \(Destroyed by the test aid NVF_PLAY_TEST_DEVICE_LOST\); the panic below is its consequence and the game stops', label = "the loss named before the panic that followed it" },
-  { re = 'panic on thread .* crash report written to .*crash-\d{8}-\d{6}-\d+\.txt', label = "one crash report, written by the first panic after the loss" },
+  { re = 'render: DeviceLost GPU error, the game stops', count = 1, label = "the game stops at the loss, once" },
+  { re = 'render: crash report written to .*crash-\d{8}-\d{6}-\d+\.txt', count = 1, label = "one crash report, written for the loss" },
+  { text = "panicked at", max = 0, label = "no panic follows the loss" },
   { text = "run log: the game exited normally", max = 0, label = "the run stops at the loss" },
 ]
 
@@ -21656,10 +21715,10 @@ expect = [
 [[scenario]]
 name = "knockdown-push-then-kill"
 source = "issue #2749 (engine/nvforever/src/deaths.rs; crates/fnv-game/src/unconscious.rs DEAD_SHOVE_KEPT): Kimball's visit, the Legion route. The end script of the Legion sniper's package 0x00164F88 is PushActorAway on the Ranger and then KillActor on him. The Ranger was dead before he was ever shown knocked down, so the push's shove was never taken and his body dropped where it stood instead of going off the tower"
-note = "knockdown-push's placement (Easy Pete 300 units north of the player at 14 s); at 16 s one console line pushes him with force 10 from the player and kills him. He dies thrown as a ragdoll: the shove is taken by the death, not lost"
+note = "knockdown-push's placement (Easy Pete 300 units north of the player at 14 s); at 16 s the script test aid pushes him with force 10 from the player and kills him in the same frame, as one script does (the console runs each statement of a line in its own frame, so the knockdown was shown between them, #7658). He dies thrown as a ragdoll: the shove is taken by the death, not lost"
 areas = ["combat", "knockouts", "scripts"]
 paths = ["crates/fnv-game/src/unconscious.rs", "engine/nvforever/src/deaths.rs", "engine/nvforever/src/knockouts.rs", "engine/nvforever/src/ragdoll.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "14:moveto:EasyPeteRef:player:0:300:0", NVF_PLAY_TEST_CONSOLE = "16:player.pushactoraway EasyPeteRef 10;EasyPeteRef.killactor;16.6:close" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "14:moveto:EasyPeteRef:player:0:300:0,16:call:player:PushActorAway:EasyPeteRef:10,16:call:EasyPeteRef:KillActor" }
 args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 30
 expect = [
@@ -23929,6 +23988,21 @@ expect = [
 ]
 
 [[scenario]]
+name = "rooms-repconn-office-2f"
+source = "issue #7669 (player report R-NQYTHQ92, 0.9.2; docs/spec-notes/level-design.md §3.1): \"missing section of interior\" on REPCONN's office 2nd floor, the camera in room 000E8ABB at (1087, -1070, 1). On main the culled picture there is the same as with --no-room-culling at 72 views (12 headings, 3 pitches) from that spot and from the floor's door; #6342 (meshes kept in the rooms of their unplaced transform, fixed after 0.9.2) is the likely cause"
+note = "RepconHQ02 0x000E5A8D, the report's spot looking north-west: the doorways west (portal 000E8AC6 to 000E8AC1) and north (000E8AC4 and 000E8AC7 to 000E8ABC) show the rooms beyond, and those rooms' own portals on. Unseen, so the robots stay where they are; one frame in target/smoke (repconn_office_2f.png)"
+areas = ["renderer"]
+paths = ["engine/nvforever/src/rooms.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SHOTS = "9:repconn_office_2f.png" }
+args = ["--cell", "RepconHQ02", "--pos=1087,-1070,1", "--heading", "315", "--play", "--no-voice", "--no-messages"]
+run_seconds = 12
+expect = [
+  "rooms: 000E5A8D: 9 rooms, 11 portals",
+  { re = 'rooms: 000E5A8D: camera in room 000E8ABB, (?P<n>\d+) of 9 rooms in view, [1-9]\d* meshes hidden', range = [5, 9], label = "the rooms seen through the doorways west and north are drawn" },
+]
+manual = "repconn_office_2f.png: the corridor and the rooms through its doorways drawn whole; no fog colour or empty space where walls or floor should be"
+
+[[scenario]]
 name = "rooms-repconn-basement-catwalk"
 source = "issue #6938 (player report R-3YKB37DX; docs/spec-notes/level-design.md §3.1): in the REPCONN basement the camera on the catwalk stands where the hall's room box 0008D54B and the catwalk's 000CD148 overlap; only the hall's portals were followed, so the rooms past the catwalk were culled and the fog colour showed through"
 note = "RocketLabBasement 0x0007EA61, the report's spot (-1266, -2756, 8129) looking south along the catwalk (portals 000CD162 to 000CD815 and 000CD163 to 000CD150 ahead). Before the fix the log read 'camera in room 0008D54B, 1 of 22 rooms in view'. Unseen, so the Nightkin stay where they are; one frame in target/smoke (repconn_basement_catwalk.png)"
@@ -24174,10 +24248,10 @@ expect = [
 [[scenario]]
 name = "ragdoll-killed-getting-up"
 source = "#2218 (owner's playtest): actors killed by grenade rifle rounds stood upright, dead; a blast knocks the actor down, it gets up, and the next blast kills it while its get-up clip plays: its ragdoll had left the world and the clip held the bones, so the corpse stood (engine/nvforever/src/knockouts.rs)"
-note = "Chet in the general store is pushed down at 6 s (PushActorAway), starts getting up about 2.4 s later (a 2 s clip) and is killed by a test-aid hit at 9.2 s, part way up; the base game alone"
+note = "Chet in the general store is put back on his own spot at 5.5 s (where the data places him: his sweeping walks him onto the desk behind the counter, where he got up on the desk, #7658), pushed down at 6 s (PushActorAway), starts getting up about 2.4 s later (a 2 s clip) and is killed by a test-aid hit at 9.2 s, part way up; the base game alone"
 areas = ["ragdoll", "combat"]
 paths = ["engine/nvforever/src/knockouts.rs", "engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/deaths.rs"]
-env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "6:player.pushactoraway 00104C79 20;7:close", NVF_PLAY_TEST_HIT = "9.2:0x00104C79:1000" }
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "5.5:moveto:GSChetRef:player:-581:-61:0", NVF_PLAY_TEST_CONSOLE = "6:player.pushactoraway 00104C79 20;7:close", NVF_PLAY_TEST_HIT = "9.2:0x00104C79:1000" }
 args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm"]
 run_seconds = 18
 order = [[
@@ -42554,6 +42628,27 @@ forbid = [
 ]
 
 [[scenario]]
+name = "visual-preset-split-tone"
+source = "#7524 stage 4 slice 1, docs/design/tonemapping-presets.md: a user preset with [post] imagespace_tint and [split_tone] loads, applies live through imagespace.wesl without a rendering error, and toggles cleanly A/B against Default"
+areas = ["graphics", "ui"]
+paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvforever/src/imagespace.rs", "engine/nvforever/src/imagespace.wesl"]
+note = "The test aid overwrites smoke-stage4.toml each run, so the home does not grow. Default is picked first, then Smoke Stage 4, then Toggle Visual Preset bypasses and restores it."
+env = { NVFOREVER_HOME = "visual-preset-split-tone-home", NVF_PLAY_TEST_TONE_PRESET = "4", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:12", NVF_PLAY_TEST_SETTINGS = "9:page,10:tonemap-preset=Default,11:tonemap-preset=Smoke Stage 4,11.5:bind:Toggle Visual Preset=F11", NVF_PLAY_TEST_KEYS = "14:f11,16:f11" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "12.35", "--graphics-only", "physical-pbr,glow,bloom", "--no-voice", "--no-lodgen", "--no-messages"]
+run_seconds = 19
+order = [[
+  { text = "NVF_PLAY_TEST_TONE_PRESET: wrote", label = "the stage 4 test preset is written into the run's home" },
+  { text = "settings: tonemap-preset Smoke Stage 4", label = "the settings row picks Smoke Stage 4" },
+  { text = "tonemapping presets: Smoke Stage 4 (curve agx, exposure +0.00 EV, contrast 1.00, highlights 0.00, post sharp x1.00 warmth +0.00 vig 0.00 grain 0.00 imgs-tint 0.20, split-tone sh 45% hi 35% bal +0.00)", label = "the preset with imagespace_tint and [split_tone] applies live" },
+  { text = "tonemapping presets: Smoke Stage 4 bypassed (showing Default)", label = "Toggle Visual Preset bypasses to Default" },
+  { text = "tonemapping presets: Smoke Stage 4 restored", label = "the second press restores the preset" },
+]]
+forbid = [
+  { re = 'tonemapping presets: .* left out: ', label = "the stage 4 preset file refused" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
+
+[[scenario]]
 name = "occlusion-culling-row-pick"
 source = "#3783, docs/settings-reference.md occlusion-culling: the Graphics row Occlusion culling is off by default and is read once at the start; turning it on in the page keeps this run as it was (off) and writes the next start's choice. occlusion-culling-row starts in the same home"
 areas = ["graphics", "ui"]
@@ -42581,6 +42676,35 @@ args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--no-vo
 run_seconds = 14
 expect = [{ text = "occlusion culling: on for the main camera", count = 1, label = "the saved row turns it on at the next start" }]
 forbid = [{ text = "occlusion culling: off", label = "the saved row not read" }, { text = "Caught rendering error", label = "a rendering (validation) error" }]
+
+[[scenario]]
+name = "texture-size-row-pick"
+source = "#3780, docs/settings-reference.md texture-size: the Graphics row Texture size is Full by default and is read once at the start; picking Half in the page keeps this run at Full and writes the next start's choice. texture-size-row starts in the same home"
+areas = ["graphics", "ui"]
+paths = ["engine/nvforever/src/texture_size.rs", "engine/nvf-assets/src/texture.rs", "engine/nvforever/src/settings.rs", "crates/nvf-settings-layout/src/lib.rs", "engine/nvf-play/src/settings.rs"]
+note = "The home's INI may hold the row from an earlier run: the test aid keeps this run at Full, Defaults puts the row back to Full, then Half is picked."
+env = { NVFOREVER_HOME = "texture-size-row-home", NVF_TEXTURE_SIZE = "Full", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:page,13:texture-size=Half", NVF_PLAY_TEST_PAUSE_MENU = "12:defaults" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--no-voice", "--no-lodgen", "--no-messages"]
+run_seconds = 18
+expect = [
+  { text = "texture size: Full", count = 1, label = "the test aid keeps this run at Full" },
+  { text = "pause menu: settings back to their defaults", label = "Defaults puts the row back to Full" },
+  { text = "settings: texture-size Half", label = "Half picked in the page" },
+]
+order = [["pause menu: settings back to their defaults", "settings: texture-size Half"]]
+forbid = [{ text = "texture size: Half", label = "the run's size changed before the next start" }, { text = "Caught rendering error", label = "a rendering (validation) error" }]
+
+[[scenario]]
+name = "texture-size-row"
+source = "#3780, docs/settings-reference.md texture-size: a start in texture-size-row-pick's home reads the saved row and loads the world's textures without their largest level, with nothing failing to load or draw"
+note = "runs after texture-size-row-pick in the same home."
+areas = ["graphics", "ui"]
+paths = ["engine/nvforever/src/texture_size.rs", "engine/nvf-assets/src/texture.rs", "engine/nvforever/src/settings.rs", "crates/nvf-settings-layout/src/lib.rs", "engine/nvf-play/src/settings.rs"]
+env = { NVFOREVER_HOME = "texture-size-row-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--size", "1280x720", "--no-voice", "--no-lodgen", "--no-messages"]
+run_seconds = 14
+expect = [{ text = "texture size: Half (largest mip level left out)", count = 1, label = "the saved row is read at the next start" }]
+forbid = [{ text = "texture size: Full", label = "the saved row not read" }, { text = "Caught rendering error", label = "a rendering (validation) error" }]
 
 [[scenario]]
 name = "gpu-light-clustering"
@@ -43333,6 +43457,40 @@ forbid = [
   { text = "Pip-Boy check Full", label = "no check for the full Tab Pip-Boy" },
 ]
 manual = "check_before.png: third-person body, arms down; check_glance_*after_*.png: arms down, no left arm raised to the wrist; check_*_up.png: the glance up with the weapon hidden"
+
+[[scenario]]
+name = "physical-no-pack-write"
+source = "[design, #7711] docs/design/graphics-enhanced.md §3.25 (engine/nvforever/src/settings.rs `physical_pbr_start`): the first half of the no-pack round trip (physical-no-pack-read starts in the same home): Physical lighting asked on the command line on data without a material pack stays on and the start says there is no pack; a switch changed on the page writes every row, so the home's NVForever.ini keeps Physical lighting on"
+note = "The same paths as physical-no-pack-read, so a change that selects that one selects this one, which writes the INI it reads. Needs a Data folder with no file under textures\\pbr\\ (the game's own data)."
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-assets/src/data.rs"]
+env = { NVFOREVER_HOME = "physical-no-pack-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:page,13:glow" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics-only", "physical-pbr"]
+run_seconds = 17
+expect = [
+  { text = 'physical PBR: on (asked on the command line; no material pack under textures\pbr\)', count = 1, label = "the command line's ask keeps it on without a pack, and the start says so" },
+  { text = "settings: glow on", label = "a row changed on the page: every row is written, Physical lighting's on with them" },
+]
+forbid = [{ text = "Caught rendering error", label = "a rendering (validation) error" }]
+
+[[scenario]]
+name = "physical-no-pack-read"
+source = "[design, #7711] docs/design/graphics-enhanced.md §3.25 (engine/nvforever/src/settings.rs `physical_pbr_start`, `physical_pbr_status`): the second half: a start in physical-no-pack-write's home reads Physical lighting on from NVForever.ini, but the data has no material pack, so the run starts with it off and says why in one line; the page's row is greyed with the reason and the test aid cannot flip it"
+note = "Needs a Data folder with no file under textures\\pbr\\ (the game's own data); physical-no-pack-write runs first and leaves the row on in the home's INI."
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-assets/src/data.rs"]
+env = { NVFOREVER_HOME = "physical-no-pack-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:page,13:physical-pbr" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 17
+expect = [
+  { text = 'physical PBR: off (no material pack under textures\pbr\)', count = 1, label = "the INI's on is held off without a pack, the reason in one line" },
+  { text = 'test aid NVF_PLAY_TEST_SETTINGS: physical-pbr is greyed now (Needs a material pack (textures\pbr\).): not changed', label = "the row is greyed with the reason; the stored choice is kept" },
+]
+forbid = [
+  { text = "lights: physical PBR linear lighting installed", label = "the physical light loop installed although the run holds it off" },
+  { text = "subsurface scattering: on", label = "skin scattering, which needs Physical lighting" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
 
 [[scenario]]
 name = "physical-lighting"
@@ -45215,7 +45373,11 @@ env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_T
 args = ["--cell", "Vault11c", "--play", "--pos=-100,-3584,5390", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all,CraigBooneREF"]
 run_seconds = 60
 expect = [
-  { re = 'CraigBooneREF: cannot reach the place of FollowersBooneFollowPlayerDEFAULT: the goal cannot be reached \(\d+ triangles searched\); the way is closed by door 0x000E6A7C \(locked, level 50\)', count = 1, label = "locked, the door closes his way to the player (the reported line), once: not again after the unlock" },
+  # #7047/#7182: a follower with no way keeps its package and tries again (2, 4, 8 s ...)
+  # instead of having it set aside, so the reported line is the first retry's, naming the
+  # same door; the set-aside line must not come before the unlock.
+  { re = 'CraigBooneREF: finds no way after 0x00000014 \(FollowersBooneFollowPlayerDEFAULT\): the goal cannot be reached \(\d+ triangles searched\); the way is closed by door 0x000E6A7C \(locked, level 50\); stands, tries again in 2s', count = 1, label = "locked, the door closes his way to the player (the reported line), once" },
+  { re = 'CraigBooneREF: cannot reach the place of FollowersBooneFollowPlayerDEFAULT', count = 0, label = "his follow package is kept, not set aside, while the door is locked" },
   { re = 'GetDistance on CraigBooneREF >> (\d+)', range = [0, 400], label = "30 s after the unlock he is near the player" },
 ]
 order = [[
@@ -45522,6 +45684,22 @@ forbid = [
 ]
 
 [[scenario]]
+name = "lucky38-kicker-wall-lit"
+source = "issue #6060 (player report: the Lucky 38 casino's two identical wall lights RCLightRounded01 0011D8E0 and 0011D8E2 by the elevator looked different, one in a lit disc, the wall near black, with ALC shadows on), engine/nvforever/src/light_shadows.rs `edge_on_slab`, docs/design/graphics-enhanced.md §3.17: the kicker BasementLightKickerWarm 0011DA0E that lights that wall hangs 28 units off the rim of the ceiling ring NVLucky38CenterpieceRing 0011F2AB at the ring's height; the ring, a slab 55 units thick it hangs edge-on beside, is out of the kicker's shadow maps"
+note = "the report's spot and view (player at 908,-2384,7662 facing the elevator). [observed 2026-12-10, this scenario on main: the wall black but for a red patch beside the right light, the left one in a pale halo of its glow card alone; a ray test from the kicker to the wall found the ring in the way of all 128 rays of a 16 x 8 grid]"
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/light_shadows.rs"]
+env = { NVF_LIGHT_SHADOW_FIXTURES = "1", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_LOOK = "3:20:14,9:350:14,13:45:14", NVF_PLAY_TEST_SHOTS = "8:lucky38_kicker_wall.png,12:lucky38_kicker_wall_left.png,16:lucky38_kicker_wall_right.png" }
+args = ["--play", "--cell", "Lucky38CasinoFloor01", "--pos=908,-2384,7662", "--no-voice", "--no-messages", "--light-shadows=quality"]
+run_seconds = 18
+manual = "lucky38_kicker_wall.png (and _left, _right): the elevator wall lit a dim warm red across both round red wall lights alike, neither in a pool of light the other lacks; before the fix the wall was black but for a red patch beside the right light"
+expect = [
+  { re = 'light shadows: light \S+ at 1023 -2496 7959 skips [^;]*0011F2AB \d+x\d+x5[5-6] gap large slab edge-on', label = "the kicker skips the ceiling ring it hangs edge-on beside" },
+  { re = 'light shadows: light \S+ at 1023 -2496 7959 skips [^;]*0011D8E2 fixture', label = "and the wall lights' own shapes, as fixtures" },
+  { re = 'test aid: screenshot .*lucky38_kicker_wall_right\.png', label = "the frames are saved" },
+]
+
+[[scenario]]
 name = "voice-sloan-unrecorded"
 source = "issue #6810: the reports' missing voice files at Sloan were Snuffles' GREETING 0x00140E1F, a written dog sound, which no voice folder of the archives holds (his voice type VoiceDoNotRecordF has no folder); a response no voice has a file of is now no missing file (fnv-voice VoiceBank::recorded), and one that has a file elsewhere still is"
 note = "Sloan from the new-game state (vFreeformSloan variable 3 is 0, so Snuffles' line is the crippled one): at 3 s Snuffles says his GREETING to the player, at 8 s a quarry worker (QJWorkerCM03, MaleAdult01Default) says his; vDialogueSloanGeneric's lines are recorded for MaleAdult01Default and MaleAdult08 only"
@@ -45574,3 +45752,69 @@ order = [[
   { re = 'test aid: script Walk\("0x0016B095"\)', label = "the player is put in front of the town hall" },
   { text = "dialogue: conversation with vLegionaryVulpesIncultaREF started (topic GREETING)", label = "Vulpes greets the player" },
 ]]
+
+[[scenario]]
+name = "surface-buffer-off"
+source = "[design, #6151] docs/design/graphics-enhanced.md §3.28: slice S1 of the thin surface buffer is off without its developer aid (engine/nvforever/src/surface_buffer.rs): one start line says so and nothing of it is made"
+note = "Runs in a release build too (the aid is not read there). Written 2026-12-12 for #6151 S1; first run 2026-12-13 on a dev-aids build (passes)."
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/surface_buffer.rs", "engine/vendor/bevy_core_pipeline/src/core_3d/main_opaque_pass_3d_node.rs", "engine/vendor/bevy_pbr/src/material.rs", "engine/vendor/bevy_pbr/src/render/mesh.rs", "engine/vendor/bevy_pbr/src/render/forward_io.wesl", "engine/vendor/bevy_pbr/src/wireframe.rs"]
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 12
+expect = [
+  { text = "surface buffer: off: no reader", count = 1, label = "the start line says it is off and why" },
+]
+forbid = [
+  { text = "surface buffer: on", label = "never on without the aid" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+  { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
+name = "surface-buffer-on-single-sample"
+source = "[design, #6151] docs/design/graphics-enhanced.md §3.28: with NVF_PLAY_DEBUG_SURFACE_BUFFER=1 and one sample, the world camera's opaque pass writes the buffer's targets (engine/nvforever/src/surface_buffer.rs, vendored bevy_core_pipeline main_opaque_pass_3d_node.rs, bevy_pbr mesh.rs and material.rs): every opaque and alpha-tested material compiles with NVF_SURFACE_BUFFER and draws without a validation error, the landscape, grass and trees of Goodsprings at noon among them; the picture is checked against a run without the aid by hand"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). Written 2026-12-12 for #6151 S1; first run 2026-12-13 on a dev-aids build (passes). Run it with the Vulkan validation layers on as well (plan of #6151, risk 2)."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/surface_buffer.rs", "engine/vendor/bevy_core_pipeline/src/core_3d/main_opaque_pass_3d_node.rs", "engine/vendor/bevy_pbr/src/material.rs", "engine/vendor/bevy_pbr/src/render/mesh.rs", "engine/vendor/bevy_pbr/src/render/forward_io.wesl", "engine/vendor/bevy_pbr/src/wireframe.rs"]
+env = { NVF_PLAY_DEBUG_SURFACE_BUFFER = "1", NVF_PLAY_TEST_SHOTS = "10:surface_buffer_on.png" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "12", "--msaa", "1", "--no-voice", "--no-messages"]
+run_seconds = 15
+manual = "surface_buffer_on.png in the run's folder: the same picture as a run without NVF_PLAY_DEBUG_SURFACE_BUFFER (nothing reads the buffer in slice S1)"
+expect = [
+  { re = 'surface buffer: on \(single-sample; targets Rgb10a2Unorm; [0-9.]+ MB at \d+x\d+;', count = 1, label = "said on once, with its size" },
+]
+forbid = [
+  { text = "surface buffer: a view's opaque pass drew nothing", label = "the buffer's textures fit the main texture every frame" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the buffer's targets" },
+  { text = "GPU validation error", label = "a validation error with the buffer's targets" },
+  { text = "Shader validation error", label = "a material shader with NVF_SURFACE_BUFFER does not compile" },
+  { text = "failed and will not be tried again", label = "a pipeline that failed for good" },
+  { text = "DeviceLost", label = "the GPU device was lost with the buffer's targets" },
+  { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
+name = "surface-buffer-on-msaa"
+source = "[design, #6151] docs/design/graphics-enhanced.md §3.28: with NVF_PLAY_DEBUG_SURFACE_BUFFER=1 a view with 4x multisampling (the presets' kind) gets the buffer too: its targets drawn with 4 samples and resolved into single-sample textures at the end of the opaque pass (engine/nvforever/src/surface_buffer.rs, vendored bevy_core_pipeline main_opaque_pass_3d_node.rs); every opaque and alpha-tested material compiles and draws with them without a validation error, the landscape, grass and trees of Goodsprings at noon among them; the picture is checked against a run without the aid by hand"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). Written 2026-12-12 for #6151 S1; first run 2026-12-13 on a dev-aids build (passes). Run it with the Vulkan validation layers on as well (plan of #6151, risk 2)."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/surface_buffer.rs", "engine/vendor/bevy_core_pipeline/src/core_3d/main_opaque_pass_3d_node.rs", "engine/vendor/bevy_pbr/src/material.rs", "engine/vendor/bevy_pbr/src/render/mesh.rs", "engine/vendor/bevy_pbr/src/render/forward_io.wesl", "engine/vendor/bevy_pbr/src/wireframe.rs"]
+env = { NVF_PLAY_DEBUG_SURFACE_BUFFER = "1", NVF_PLAY_TEST_SHOTS = "10:surface_buffer_on_msaa.png" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "12", "--msaa", "4", "--no-voice", "--no-messages"]
+run_seconds = 15
+manual = "surface_buffer_on_msaa.png in the run's folder: the same picture as a run without NVF_PLAY_DEBUG_SURFACE_BUFFER (nothing reads the buffer in slice S1)"
+expect = [
+  { re = 'surface buffer: on \(MSAA 4x with resolve; targets Rgb10a2Unorm; [0-9.]+ MB at \d+x\d+;', count = 1, label = "said on once, multisampled, with its size" },
+]
+forbid = [
+  { text = "surface buffer: off", label = "not off with multisampling" },
+  { text = "surface buffer: a view's opaque pass drew nothing", label = "the buffer's textures fit the 4x view every frame" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with multisampled targets" },
+  { text = "GPU validation error", label = "a validation error with multisampled targets" },
+  { text = "Shader validation error", label = "a shader that does not compile with multisampled targets" },
+  { text = "failed and will not be tried again", label = "a pipeline that failed for good with multisampled targets" },
+  { text = "DeviceLost", label = "the GPU device was lost with multisampled targets" },
+  { text = "panicked", label = "no panic with multisampled targets" },
+]

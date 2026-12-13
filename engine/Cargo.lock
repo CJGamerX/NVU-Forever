@@ -5803,6 +5803,7 @@ dependencies = [
  "nvf-build",
  "nvf-nat",
  "nvf-signal",
+ "nvf-signal-server",
  "proptest",
  "serde",
  "serde_json",
