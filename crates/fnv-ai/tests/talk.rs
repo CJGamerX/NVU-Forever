@@ -727,6 +727,34 @@ fn without_a_trigger_location_the_actor_comes_to_the_player_at_once() {
     assert_eq!(s.talks(), 1);
 }
 
+/// An actor going up to the player while the player stands off the navmesh, farther
+/// than a way can end (`fnv_nav::path::SNAP_RADIUS`), keeps its Dialogue package: it
+/// waits where it stands and looks for a way again only every few seconds; once the
+/// player is back on the navmesh it comes and talks (#7047, as a Follow's). Before, one
+/// failed way set the package aside for a game hour.
+#[test]
+fn an_actor_going_up_to_a_player_off_the_navmesh_keeps_its_dialogue_package() {
+    let f = fixture();
+    // 1,800 units past the room's navmesh (x 1,200).
+    let mut s = sim(&f, R_COME, [3000.0, 600.0, 0.0]);
+    s.run(7.0);
+    let ev = s.events();
+    // Tried at once, 2 s later and 4 s after that.
+    let tries = ev.iter().filter(|e| matches!(e, AiEvent::FollowNoWay { target, .. } if target.0 == PLAYER)).count();
+    assert!((1..=4).contains(&tries), "{tries} tries: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(s.game.extra[&FormId(R_COME)].package_blocked.is_empty(), "{:?}", s.game.extra[&FormId(R_COME)].package_blocked);
+    assert_eq!(s.game.extra[&FormId(R_COME)].current_package, Some(FormId(P_COME)));
+    assert_eq!(s.agent(R_COME).talk, Some(Talking::Waiting));
+    assert_eq!(s.agent(R_COME).activity, Activity::There);
+    // Back on the navmesh: within the next wait it sets off and talks.
+    s.player_to([1000.0, 200.0, 0.0]);
+    s.run(25.0);
+    let ev = s.events();
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Approach { target, .. } if target.0 == PLAYER)), "{ev:?}");
+    assert_eq!(s.talks(), 1, "{ev:?}");
+}
+
 /// The documented case 1: the actor goes to its wait location and stays there until the
 /// target is in the trigger location, however near the target comes meanwhile.
 #[test]
@@ -1444,11 +1472,30 @@ fn a_spectator_runs_from_a_fight_that_comes_too_close() {
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::FleeArrived { .. })), "{:?}", s.events());
     let fled = s.agent(R_IDLE).walker.feet;
     assert!(dist(fled, close) > before + 200.0, "{fled:?} from {close:?}");
+    // Watching from its spot, a script reads procedure 9 OBSERVE_COMBAT and IsInCombat 0
+    // (#7376; npc-behaviour-compare.md, `hv_knights`, `geckos`).
+    assert_eq!(s.game.extra[&FormId(R_IDLE)].ai_phase, Some(fnv_game::ai::AiPhase::ObservingCombat));
+    let package_before = script_reads(&mut s, "IdlerRef", "GetCurrentAIPackage");
+    assert_eq!(script_reads(&mut s, "IdlerRef", "GetCurrentAIProcedure"), 9.0);
+    assert_eq!(script_reads(&mut s, "IdlerRef", "IsInCombat"), 0.0);
     // The fight over: back to its package.
     s.game.awareness.actors.remove(&foe);
     s.run_social(1.0);
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::SearchOver { why } if why.contains("fight"))), "{:?}", s.events());
     assert!(s.agent(R_IDLE).search.is_none());
+    assert_ne!(s.game.extra[&FormId(R_IDLE)].ai_phase, Some(fnv_game::ai::AiPhase::ObservingCombat));
+    assert_ne!(script_reads(&mut s, "IdlerRef", "GetCurrentAIProcedure"), 9.0);
+    // Its package reads the same throughout (9 SPECTATOR is not settled: observer check
+    // 7376-observe-combat-onlookers).
+    assert_eq!(script_reads(&mut s, "IdlerRef", "GetCurrentAIPackage"), package_before);
+}
+
+/// What a script reads of `editor_id` with the function `f` (no arguments).
+fn script_reads(s: &mut Sim, editor_id: &str, f: &str) -> f64 {
+    match s.game.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({editor_id}.{f})\nEnd\n"), Default::default()) {
+        Ok(fnv_script::vm::XVal::Num(x)) => x,
+        other => panic!("{editor_id}.{f}: {other:?}"),
+    }
 }
 
 /// Who does not run from a fight (review of #1216): nobody while its foe only searches
@@ -1584,4 +1631,40 @@ fn a_find_package_for_the_player_goes_to_them_anywhere_and_greets() {
     // which ends Cachino's package.
     assert!(s.game.extra.get(&FormId(R_FINDER)).is_some_and(|e| e.talked_to_pc), "it talked to the player");
     assert!(flat(s.agent(R_FINDER).walker.feet, far) < 120.0, "it went up to the player");
+}
+
+/// A Find package going after the player whom it found while a conversation held its
+/// greeting, the player then off the navmesh, farther than a way can end: it keeps the
+/// package and looks for a way again only every few seconds; once the player is back on
+/// the navmesh it goes up to them and greets (#7047, as a Follow's). Before, one failed
+/// way set the package aside for a game hour.
+#[test]
+fn a_find_package_after_a_player_off_the_navmesh_keeps_its_package() {
+    let f = fixture();
+    let actor = FormId(R_FINDER);
+    let mut s = sim(&f, R_FINDER, CORNER);
+    // Found at once, the greeting held by a conversation (as `find_force_greet`).
+    s.game.tick();
+    assert_eq!(s.game.evaluate_package(actor), Some(FormId(P_FIND_PLAYER)));
+    s.game.start_dialogue(actor, None).unwrap();
+    s.run(0.25);
+    assert!(matches!(s.agent(R_FINDER).errand, Some(fnv_ai::errand::Errand::Find { at: Some(FormId::PLAYER_REF), .. })));
+    // The player steps 1,800 units past the room's navmesh (x 1,200), the talk over.
+    s.player_to([3000.0, 600.0, 0.0]);
+    assert!(s.game.end_dialogue());
+    s.run(7.0);
+    let ev = s.events();
+    let tries = ev.iter().filter(|e| matches!(e, AiEvent::FollowNoWay { target, .. } if *target == FormId::PLAYER_REF)).count();
+    assert!((1..=4).contains(&tries), "{tries} tries: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(s.game.extra[&actor].package_blocked.is_empty(), "{:?}", s.game.extra[&actor].package_blocked);
+    assert_eq!(s.game.extra[&actor].current_package, Some(FormId(P_FIND_PLAYER)));
+    assert_eq!(s.agent(R_FINDER).activity, Activity::There);
+    // Back on the navmesh: within the next wait it goes up to them and greets.
+    let back = [600.0, 600.0, 0.0];
+    s.player_to(back);
+    s.run(25.0);
+    let ev = s.events();
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Found { object, act: Act::Greets, .. } if *object == FormId::PLAYER_REF)), "{ev:?}");
+    assert!(flat(s.agent(R_FINDER).walker.feet, back) < 200.0, "it went up to the player");
 }

@@ -34,6 +34,12 @@ use fnv_sim::FormId;
 pub fn reset_ai(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let e = g.extra.entry(r).or_default();
+    // A finished package (its end script ran) that is chosen again begins afresh: its
+    // duration, start doors and begin script run again [hypothesis: as a completed re-add,
+    // #7046; no source read says what ResetAI does with a package it did not finish, so one
+    // still running is only taken up afresh by the AI, `ai_reset`]. A finished errand
+    // (`package_invalidated`) is restarted by the choice itself (`Game::set_package`).
+    let finished = e.current_package.filter(|_| e.package_goal_met && !e.package_invalidated);
     e.script_package = None;
     e.package_goal_met = false;
     e.package_reached = false;
@@ -56,6 +62,9 @@ pub fn reset_ai(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     } else if let Some(e) = g.extra.get_mut(&r) {
         // The runner's inputs choose packages: the choice is asked for again.
         e.current_package = None;
+    }
+    if let Some(p) = finished {
+        g.restart_package_or_hold(r, p);
     }
     none()
 }
@@ -119,6 +128,12 @@ enum Doing {
     /// §15.5, §16.9]. The package the original runs meanwhile was not recorded: its own
     /// package is read [hypothesis].
     TakingBack,
+    /// A spectator of a fight nearby, out of a combat state ([`AiPhase::ObservingCombat`]):
+    /// procedure 9 OBSERVE_COMBAT [observed: `hv_knights`, `geckos`, 606 samples,
+    /// npc-behaviour-compare.md]; its package reads as the one underneath [hypothesis:
+    /// whether the original reads 9 SPECTATOR there is observer check
+    /// 7376-observe-combat-onlookers's to settle].
+    ObservingCombat(Option<PackageType>),
     Package(Option<PackageType>),
 }
 
@@ -149,7 +164,11 @@ fn doing(g: &mut Game, r: FormId) -> Doing {
     if g.flees_by_package(r) {
         return Doing::FleeingByPackage;
     }
-    Doing::Package(package_type(g, r))
+    let ty = package_type(g, r);
+    if g.extra.get(&r).and_then(|e| e.ai_phase) == Some(AiPhase::ObservingCombat) {
+        return Doing::ObservingCombat(ty);
+    }
+    Doing::Package(ty)
 }
 
 /// The type of the package `r` runs, if any.
@@ -173,7 +192,7 @@ pub fn get_current_ai_package(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Valu
         Doing::FleeingByPackage => 10,
         Doing::Warning => 35,
         Doing::TakingBack => package_type(g, r).map_or(0, package_code),
-        Doing::Package(t) => t.map_or(0, package_code),
+        Doing::ObservingCombat(t) | Doing::Package(t) => t.map_or(0, package_code),
     };
     Ok(Value::Num(code as f64))
 }
@@ -224,6 +243,7 @@ pub fn get_current_ai_procedure(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Va
         Doing::Fleeing | Doing::FleeingByPackage => 16,
         Doing::Warning => 44,
         Doing::TakingBack => crate::crime::TAKE_BACK_PROCEDURE,
+        Doing::ObservingCombat(_) => 9,
         Doing::Package(None) => 0,
         Doing::Package(Some(t)) => package_procedure(t, phase, furniture.map(|u| (u.state, bed(&u))), goal_met),
     };
@@ -276,7 +296,7 @@ pub fn package_procedure(t: PackageType, phase: Option<AiPhase>, furniture: Opti
                 SandboxPhase::Sleeping => 8,
                 SandboxPhase::GotUp => 21,
             },
-            Some(AiPhase::Travelling | AiPhase::There | AiPhase::Fleeing) => 0,
+            Some(AiPhase::Travelling | AiPhase::There | AiPhase::Fleeing | AiPhase::ObservingCombat) => 0,
             None => match seated {
                 Some((_, true)) => 8,
                 Some((_, false)) => 48,

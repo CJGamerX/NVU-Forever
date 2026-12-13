@@ -163,6 +163,8 @@ mod showoff_combat_tests;
 mod destruction_blast_tests;
 #[cfg(test)]
 mod idle_no_attacking_tests;
+#[cfg(test)]
+mod steady_sights_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
@@ -416,6 +418,8 @@ fn sync_condition_penalty(c: &mut Combat, script: Option<&ScriptState>) {
         c.rules.condition_damage_penalty = if t.no_condition_damage_penalty { 0.0 } else { rt.game.condition_damage_penalty() };
         c.rules.condition_damage_threshold = if t.no_condition_damage_buffer { 1.0 } else { fnv_combat::damage::CONDITION_DAMAGE_THRESHOLD };
         apply_critical_tweaks(&mut c.rules, t);
+        // JIP's SetDamageToArmorMaxPercent: each piece's most wear from one hit (§17).
+        c.rules.damage_to_armor_max = rt.game.other.jip7.damage_to_armor_max.unwrap_or(1.0) as f32;
         // The Explosion Radius Buff: the inner 30% at full damage, 20% at the edge (the
         // tweak's own numbers as its description gives them).
         c.tuning.explosion_inner = if t.explosion_radius_buff { 0.3 } else { 0.0 };
@@ -1643,6 +1647,21 @@ impl Combat {
         self.cycle.as_ref().is_some_and(Cycle::reloading)
     }
 
+    /// The player's gun's magazine for VATS mode's queue (#6480): the rounds loaded, the
+    /// spare rounds carried of its ammunition and the rounds a shot takes (0 for a weapon
+    /// that spends none, regenerates its rounds, or under god mode: those always fire).
+    /// `None` without a gun's firing cycle (melee, thrown).
+    pub fn player_magazine(&self, sim: &SimState) -> Option<(u32, u32, u32)> {
+        if self.melee || self.self_ammo {
+            return None;
+        }
+        let cy = self.cycle.as_ref()?;
+        if cy.no_ammo || cy.ammo_use == 0 || cy.regen.is_some() || god_mode() {
+            return Some((cy.magazine, 0, 0));
+        }
+        Some((cy.magazine, player_count(sim, self.ammo).saturating_sub(cy.magazine), cy.ammo_use))
+    }
+
     #[cfg(test)]
     pub(crate) fn begin_reload_for_swap_test(&mut self, weapon: FormId) {
         let stats = &self.forms.weapons[&weapon];
@@ -2185,6 +2204,8 @@ impl Combat {
                 style: AttackStyle::Melee,
                 rounds_per_shot: 1,
                 rounds: u32::MAX / 2,
+                spare: 0,
+                clip_size: 0,
                 reach: crate::vats_mode::MELEE_MARK_REACH,
                 // From the eye, as the player's swing reaches (`melee`): the reach is
                 // from the body, the capsule's radius further.
@@ -2205,7 +2226,7 @@ impl Combat {
             let p = self.forms.projectiles.get(&proj);
             let range = p.map_or(0.0, |p| if p.range > 0.0 { p.range } else { crate::vats_mode::REACH });
             let lob = p.map_or(f32::INFINITY, |p| throw_reach(p.speed, p.fall() * gravity));
-            return Ok(VatsWeapon { id, edid, cost, style: AttackStyle::Thrown, rounds_per_shot: 1, rounds: carried, reach: range.min(lob), melee_reach: 0.0, classic_reach: None });
+            return Ok(VatsWeapon { id, edid, cost, style: AttackStyle::Thrown, rounds_per_shot: 1, rounds: carried, spare: 0, clip_size: 0, reach: range.min(lob), melee_reach: 0.0, classic_reach: None });
         }
         if AttackKind::of(w) != AttackKind::Gun {
             return Err(no_gun);
@@ -2218,14 +2239,20 @@ impl Combat {
         // God mode keeps the magazine full (the shots take nothing).
         // A weapon of Ammo Use 0 spends none (#3023): as one with no ammo.
         let free = cy.no_ammo || cy.ammo_use == 0;
+        let god = god_mode() && cy.regen.is_none();
         let rounds = if free {
             u32::MAX / 2
-        } else if god_mode() && cy.regen.is_none() {
+        } else if god {
             cy.clip_size
         } else {
             cy.magazine
         };
-        if !free && rounds < cy.ammo_use {
+        // The rounds of the same ammunition carried outside the magazine, which a reload
+        // between the marks loads (vats-mode.md §7.2, #6480). Not for a weapon that
+        // regenerates its rounds (it cannot be reloaded by hand) or under god mode (the
+        // magazine stays full).
+        let spare = if free || god || cy.regen.is_some() { 0 } else { player_count(sim, self.ammo).saturating_sub(cy.magazine) };
+        if !free && rounds.saturating_add(spare) < cy.ammo_use {
             return Err(tr("Out of ammo."));
         }
         let range = self.forms.projectiles.get(&proj).map_or(0.0, |p| p.range);
@@ -2238,6 +2265,8 @@ impl Combat {
             // `shots_per_mark() * rounds_per_shot` via `MarkQueue::bursts`.
             rounds_per_shot: if free { 1 } else { cy.ammo_use },
             rounds,
+            spare,
+            clip_size: cy.clip_size,
             reach: if range > 0.0 { range } else { crate::vats_mode::REACH },
             melee_reach: 0.0,
             classic_reach: None,
@@ -2362,6 +2391,11 @@ pub struct VatsWeapon {
     pub rounds_per_shot: u32,
     /// Rounds in the magazine now, or the thrown weapons carried (the marks' limit).
     pub rounds: u32,
+    /// A gun's rounds of the same ammunition carried outside the magazine, which a reload
+    /// between the marks loads (vats-mode.md §7.2, #6480); 0 for the other kinds.
+    pub spare: u32,
+    /// A gun's magazine size (what a reload fills up to); 0 for the other kinds.
+    pub clip_size: u32,
     /// How far the crosshair's ray looks for a target: the projectile's range, else
     /// `vats_mode::REACH`; a thrown weapon's no farther than it throws; a melee
     /// weapon's `vats_mode::MELEE_MARK_REACH`.
@@ -3232,8 +3266,9 @@ fn arm_sway(
     }
     let want = if on {
         *t += time.delta_secs();
-        let a = *t / c.tuning.arm_sway_period.max(0.1) * std::f32::consts::TAU;
-        [amp * a.sin(), 0.5 * amp * (2.0 * a).sin()]
+        // The player's held breath down a gun's sights steadies it (#6527, the Hold
+        // Breath tweak's option, `crate::tweaks::sights_steady`).
+        arm_sway_turn(amp * crate::tweaks::sights_steady(), *t, c.tuning.arm_sway_period)
     } else {
         *t = 0.0;
         [0.0, 0.0]
@@ -3244,6 +3279,13 @@ fn arm_sway(
     player.heading += (want[0] - last[0]).to_radians();
     player.pitch = (player.pitch + (want[1] - last[1]).to_radians()).clamp(-MAX_PITCH, MAX_PITCH);
     *last = want;
+}
+
+/// A crippled arm's sway (degrees: across, up and down) `t` seconds into the aim: a
+/// figure of eight of `amp` over `period` seconds.
+fn arm_sway_turn(amp: f32, t: f32, period: f32) -> [f32; 2] {
+    let a = t / period.max(0.1) * std::f32::consts::TAU;
+    [amp * a.sin(), 0.5 * amp * (2.0 * a).sin()]
 }
 
 /// Tell the script runtime whether the player's weapon is out (`IsWeaponOut`): drawn and
@@ -4434,6 +4476,9 @@ pub(crate) fn fire(
     // Logged with this frame's crosshair cone, below.
     c.kick_just_settled |= !was_settled && c.kick.settled();
     let reload = std::mem::take(&mut control.reload);
+    // VATS mode's queue found the magazine short of the next shot with rounds to load
+    // (vats-mode.md §9.1, #6480): it holds the player's own Reload and asks here instead.
+    let vats_reload = vats.as_deref_mut().is_some_and(crate::vats_mode::VatsMode::take_reload);
     let swap = std::mem::take(&mut control.ammo_swap);
     // The player's tweak: reloading a full magazine swaps the ammo [design:
     // docs/design/tweaks.md].
@@ -4594,7 +4639,7 @@ pub(crate) fn fire(
     }
     // The player's tweak: no reload until the magazine is empty [design: docs/design/tweaks.md].
     let empty_only = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.reload_only_when_empty);
-    let reload = reload && !(empty_only && cycle.magazine > 0);
+    let reload = (reload && !(empty_only && cycle.magazine > 0)) || vats_reload;
     if c.self_ammo && control.trigger {
         if !c.grenade_held {
             (c.grenade_hold, c.grenade_held) = (0.0, true);
@@ -5352,6 +5397,7 @@ fn wear_armor(c: &Combat, sim: &mut SimState, stats: &mut CombatStats, target: F
     let points = condition::armor_wear(&c.rules, damage) / struck.len() as f32;
     for item in struck {
         let health = c.forms.item_health(item);
+        let points = condition::armor_wear_capped(&c.rules, points, health);
         let Some(w) = sim.world.inventory_mut(target).ok().and_then(|inv| condition::wear_item(inv, item, points, health)) else { continue };
         stats.armor_wear += (w.before - w.after) * health as f32;
         info!("combat: {target}'s {} ({zone:?} hit) loses {points:.1}: condition {:.1}% -> {:.1}%", item_name(sim, item), w.before * 100.0, w.after * 100.0);

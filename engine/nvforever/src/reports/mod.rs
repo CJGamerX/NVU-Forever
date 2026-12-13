@@ -349,7 +349,8 @@ pub(crate) fn hand_destination(endpoint_env: Option<&str>, forced_off: Option<&s
 }
 
 /// Made by the release workflow (`.github/workflows/release.yml` sets it at build time).
-pub const OFFICIAL_BUILD: bool = option_env!("NVF_OFFICIAL_BUILD").is_some();
+/// The one check, shared with the overlays' build tag: `nvf_build::OFFICIAL` (#5092).
+pub const OFFICIAL_BUILD: bool = nvf_build::OFFICIAL;
 
 /// `NVF_REPORTS_PRODUCTION=1`: a local build may send to the project's server.
 fn production_allowed() -> bool {

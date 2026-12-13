@@ -107,12 +107,39 @@ impl std::ops::Index<&(FormId, String)> for FieldOverrides {
 #[path = "weapon_model_stamp_tests.rs"]
 mod weapon_model_stamp_tests;
 
+thread_local! {
+    /// The `(form, "SUB/path")` key [`field_override`] looks up, kept so a lookup builds
+    /// it in place instead of allocating a `String` (it keeps its capacity).
+    static FIELD_KEY: std::cell::RefCell<(FormId, String)> = std::cell::RefCell::new((FormId(0), String::with_capacity(32)));
+}
+
+/// What a setter put in `form`'s `sub`/`path` field this session (`g.field_overrides`,
+/// key `"SUB/path"`), without allocating: the map is skipped when empty, and the key is
+/// built in [`FIELD_KEY`]. The same answer as `g.field_overrides.get(&(form,
+/// format!("{sub}/{path}")))`, which cost one `String` a lookup and up to two a [`field`]
+/// [observed: 2026-12-12, the script profiler, 244-plugin load order: GetEquippedObject
+/// (a lookup per worn item) 3.7–4.5 µs × 34–66 calls a frame, GetModelPath 3 µs × 49].
+fn field_override(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
+    if g.field_overrides.is_empty() {
+        return None;
+    }
+    FIELD_KEY.with(|key| {
+        let mut key = key.borrow_mut();
+        key.0 = form;
+        key.1.clear();
+        key.1.push_str(sub);
+        key.1.push('/');
+        key.1.push_str(path);
+        g.field_overrides.get(&*key).cloned()
+    })
+}
+
 /// A record field of `form`: a number, a form or a string (`GameData::record_field`),
 /// or what a setter put there this session.
 fn field(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
     use serde_json::Value as Json;
-    if let Some(v) = g.field_overrides.get(&(form, format!("{sub}/{path}"))) {
-        return Some(v.clone());
+    if let Some(v) = field_override(g, form, sub, path) {
+        return Some(v);
     }
     // A clone reads its original's fields (TempCloneForm).
     // Cloned PROJ records snapshot all active overrides at clone creation time
@@ -123,8 +150,8 @@ fn field(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
     // post-clone source edits.
     let orig = g.unclone(form);
     if orig != form && g.data.sig(orig) != Some(*b"PROJ") && sub != "MODL" {
-        if let Some(v) = g.field_overrides.get(&(orig, format!("{sub}/{path}"))) {
-            return Some(v.clone());
+        if let Some(v) = field_override(g, orig, sub, path) {
+            return Some(v);
         }
     }
     Some(match g.data.record_field(orig, sub, path)? {
@@ -701,6 +728,31 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::with_capacity(256));
 }
 
+/// Names [`call`]'s own arms answer (below the dispatchers) and that no dispatcher of
+/// [`NVSE_DISPATCHERS`] takes, so [`call`] skips the dispatcher walk for them. The
+/// [`NVSE_DISPATCH_CACHE`] only remembers a dispatcher that answered, so before this each
+/// call of these names asked all 92 dispatchers by name first [observed: 2026-12-12, the
+/// script profiler, 244-plugin load order: GetEquippedObject 3.7–4.5 µs × 34–66 calls a
+/// frame, GetVariable 4.7–5.1 µs × 13–18, GetModelPath 3 µs × 49 (NS.esp
+/// SOAMainSCRIPT), where SetUIFloatAlt, cached to its dispatcher, took 0.9 µs;
+/// hypothesis: the walk was most of their time, the arms themselves read a field]. A name
+/// may only be listed while no dispatcher answers it (`nvse_dispatch_tests` checks each
+/// against every dispatcher); skipping a walk that ends in `None` changes nothing.
+const OWN_NAMES: [&str; 12] = [
+    "getequippedobject",
+    "getvariable",
+    "getrefvariable",
+    "hasvariable",
+    "getstringvariable",
+    "getarrayvariable",
+    "setvariable",
+    "setrefvariable",
+    "setstringvariable",
+    "getmodelpath",
+    "geticonpath",
+    "gettexturepath",
+];
+
 pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let subject = on.or(ctx.self_ref);
     let cached = NVSE_DISPATCH_CACHE.with(|c| c.borrow().get(name).copied());
@@ -709,15 +761,17 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
             return Some(r);
         }
     }
-    for (idx, dispatch) in NVSE_DISPATCHERS.iter().enumerate() {
-        if let Some(r) = dispatch(g, ctx, name, on, subject, args) {
-            NVSE_DISPATCH_CACHE.with(|c| {
-                let mut m = c.borrow_mut();
-                if m.len() < 4096 {
-                    m.insert(name.to_string(), idx);
-                }
-            });
-            return Some(r);
+    if !OWN_NAMES.contains(&name) {
+        for (idx, dispatch) in NVSE_DISPATCHERS.iter().enumerate() {
+            if let Some(r) = dispatch(g, ctx, name, on, subject, args) {
+                NVSE_DISPATCH_CACHE.with(|c| {
+                    let mut m = c.borrow_mut();
+                    if m.len() < 4096 {
+                        m.insert(name.to_string(), idx);
+                    }
+                });
+                return Some(r);
+            }
         }
     }
     // The item a getter reads: its argument, else the calling reference's base form.
@@ -906,10 +960,17 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
                 XVal::Ref(crate::functions::items::equipped_weapon(g, a).map_or(0, |w| w.0))
             } else {
                 let worn = g.world.inventory_mut(a).map(|inv| inv.equipped()).unwrap_or_default();
-                let hit = worn.into_iter().find(|&i| match field(g, i, "BMDT", "biped_flags") {
-                    Some(XVal::Num(bits)) => (0..32).contains(&slot) && (bits as u64) & (1 << slot) != 0,
-                    _ => false,
-                });
+                // A slot outside 0–31 matches no item, so its fields are not read; each
+                // read is `field`'s allocation-free override lookup, then the record's
+                // decoded BMDT (`field_override`).
+                let hit = if (0..32).contains(&slot) {
+                    worn.into_iter().find(|&i| match field(g, i, "BMDT", "biped_flags") {
+                        Some(XVal::Num(bits)) => (bits as u64) & (1 << slot) != 0,
+                        _ => false,
+                    })
+                } else {
+                    None
+                };
                 XVal::Ref(hit.map_or(0, |f| f.0))
             }
         }
@@ -919,13 +980,14 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
         // argument, else the calling reference.
         "getvariable" | "getrefvariable" | "hasvariable" | "getstringvariable" | "getarrayvariable" | "setvariable" | "setrefvariable" | "setstringvariable" => {
             let setter = name.starts_with("set");
-            let var = match args.first() {
-                Some(XVal::Str(v)) => v.clone(),
-                _ => String::new(),
+            // Borrowed from the arguments, not copied: one `String` a call less.
+            let var: &str = match args.first() {
+                Some(XVal::Str(v)) => v.as_str(),
+                _ => "",
             };
             let parent = as_form(args.get(if setter { 2 } else { 1 })).or(subject).unwrap_or(FormId(0));
             // AddScriptVariable's variables too (`crate::nvse_jip10`).
-            let slot = g.instance_of(parent).and_then(|(key, script)| Some((key, script, g.data.script(script).and_then(|u| u.var_index(&var)).or_else(|| g.added_var_index(script, &var))?)));
+            let slot = g.instance_of(parent).and_then(|(key, script)| Some((key, script, g.data.script(script).and_then(|u| u.var_index(var)).or_else(|| g.added_var_index(script, var))?)));
             let Some((key, script, i)) = slot else {
                 return Some(Ok(match name {
                     "getstringvariable" => XVal::Str(String::new()),
