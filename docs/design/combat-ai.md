@@ -710,11 +710,20 @@ a way that stops short.
   stays hidden at the same spot and its wait goes on [design]
   (`fnv_game::combat_group::spot_check`, `Game::recheck_at_flee_spot`). Before, it hid
   until fCombatFleeWaitTime was over.
+- **Cornered is an event**, the target coming within the radius [documented: Confidence,
+  Flee Behavior, "An enemy comes within (gamesetting) distance"], not a check repeated
+  every update: an actor that stays cornered (flees on, finds no way and stands where it
+  is) is cornered again only after fCombatFleeWaitTime since the last time, a fresh hit
+  (which counts as that cornering: one hit, one boost) or the target leaving the radius
+  and coming back (`Game::cornered_anew`, `Flight::cornered`) [design, #7053: before, a
+  coward boosted every update turned to fight within four, and a child searched for a
+  way out every update].
 - It does not attack while it flees.
 - **Children never fight** [owner decision 2026-11-13, #2438]: an actor whose race has
   the Child flag (`Game::never_fights`) fails every flee check, whatever its confidence,
   aggression or style, and makes its first one at once, unhurt (it takes no damage, so
-  the "once hurt" rule would never start it). At its flee spot it only flees on, and its
+  the "once hurt" rule would never start it). At its flee spot it only flees on (cornered,
+  once per fCombatFleeWaitTime or hit, as above), and its
   weapon stays away (`Game::wants_weapon_out`). It still turns hostile, so crime,
   faction and reputation rules are unchanged. Smoke `child-flees-never-fights`; what the
   original does is observer check 178. **Except a scripted fight** [owner decision
@@ -2019,7 +2028,9 @@ bloatfly and protectron folders also keep stance clips there.
 
 - A creature without a drawable weapon gets as its arms each embedded weapon it carries
   whose stance its skeleton has (root or `specialanims`), and its own attack where its
-  folder has `h2hattack…` clips (a fire gecko bites and breathes fire).
+  folder has `h2hattack…` clips (a fire gecko bites and breathes fire). Only weapons its
+  weapon list (CREA LNAM) holds count (#6656, spec-notes/creature-weapon-list.md): the
+  golden geckos carry the fire geckos' breath with no list, and only bite.
 - The arm in use is drawn as a weapon without a model (its stance's draw cycle and aim);
   `npc_combat` fights with it as with any weapon: a gun shoots its projectile from the
   WEAP NNAM node, a melee weapon strikes with its damage and reach, its clips are the

@@ -353,7 +353,7 @@ mod shared_table_tests {
     /// full-detail scenery row; #3014's distant objects row; #2993's aerial perspective row;
     /// #2995's night sky detail row; #3013's distant lights row; #3322's terrain parallax row;
     /// #2991's volumetric clouds row; #3348's HDR output row; #3783's occlusion culling row;
-    /// #3032's volumetric light row and its strength; #3776's world decal limit row;
+    /// #3032's volumetric light row and its strength; #3776's world decal limit row; #3780's texture size row;
     /// #3843's localized armor DT/DR row; the casino screens' poker tables and Caravan tips
     /// rows; the physical lighting, subsurface scattering and screen-space bounce light rows; the Light campfires row;
     /// #4690's tonemapping preset row; the Pip-Boy glance row; the third-person body motion
@@ -449,7 +449,6 @@ mod shared_table_tests {
         ("lip-sync", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
         ("aim-down-sights", "Gameplay"),
-        ("scope-3d", "Gameplay"),
         ("button-style", "Controller"),
         ("aim-assist", "Controller"),
         ("aim-slowdown", "Controller"),
@@ -469,6 +468,7 @@ mod shared_table_tests {
         ("pipboy-blue", "Interface"),
         ("language", "Interface"),
         ("menu-font", "Interface"),
+        ("settings-view", "Interface"),
         ("location-load-screens", "Interface"),
         ("head-tracking", "World"),
         ("foot-ik", "World"),
@@ -511,6 +511,7 @@ mod shared_table_tests {
         ("fps-counter-ram", "Display"),
         ("fps-counter-loaded", "Display"),
         ("fps-counter-upscaling", "Display"),
+        ("fps-counter-version", "Display"),
         ("display-sync", "Display"),
         ("frame-cap", "Display"),
         ("physics-rate", "Display"),
@@ -541,6 +542,7 @@ mod shared_table_tests {
         ("eye-adaptation", "Graphics"),
         ("neon-glow", "Graphics"),
         ("sharpen", "Graphics"),
+        ("pipboy-native-res", "Graphics"),
         ("anisotropic", "Graphics"),
         ("authored-materials", "Graphics"),
         ("authored-reflections", "Graphics"),
@@ -551,6 +553,7 @@ mod shared_table_tests {
         ("terrain-parallax-contrast", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
         ("occlusion-culling", "Graphics"),
+        ("texture-size", "Graphics"),
         ("full-detail", "Graphics"),
         ("distant-objects", "Graphics"),
         ("smooth-terrain", "Graphics"),
@@ -600,6 +603,10 @@ mod shared_table_tests {
         ("codemod-gltf-max-nodes", "Code Mods"),
         ("codemod-gltf-max-vertices", "Code Mods"),
         ("codemod-gltf-max-keyframes", "Code Mods"),
+        ("codemod-shader-max-loops", "Code Mods"),
+        ("codemod-shader-max-textures", "Code Mods"),
+        ("codemod-shader-max-statements", "Code Mods"),
+        ("codemod-shader-max-expressions", "Code Mods"),
         ("send-reports", "Reports"),
         ("reports-delete", "Reports"),
         ("coop", "Gameplay"),
@@ -893,7 +900,7 @@ mod shared_table_tests {
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe"]);
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         // These registry rows cover the flashlight and the optional list setting.
         let mut tweaks = vec!["[Flashlight]"];
@@ -1308,7 +1315,7 @@ mod android_profile_tests {
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe"]);
         // The Tweaks tab holds the flashlight's category alone (#3280), no #1892 tweak.
         let mut tweaks = vec!["[Flashlight]"];
         tweaks.extend(FLASHLIGHT_ROWS);

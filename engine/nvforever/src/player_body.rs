@@ -373,6 +373,10 @@ const LYING_PIVOT_UP: f32 = 40.0;
 /// [engineering choice: 10 degrees; the head is on the pillow, and lower is the inside of
 /// the mattress].
 const LYING_DOWN: f32 = 10.0 * std::f32::consts::PI / 180.0;
+/// Getting on or off a bed in first person: a hit nearer the pelvis than this, game units,
+/// is a shape the pelvis is inside (the mattress: a solid ray starts its hit there) and
+/// says nothing of what lies between it and the eye [engineering choice, #6956].
+const BED_EYE_INSIDE: f32 = 1.0;
 /// An attack clip with a `Loop` key goes round its repeated part while the shots come no
 /// further apart than this, seconds [engineering choice: the clips that have the key are
 /// the `attackspin` ones, of weapons that fire many times a second; animation.md §9.8].
@@ -1793,6 +1797,9 @@ struct Motion {
     seat_facing: Option<f32>,
     /// Lying on a bed in first person: where the view looks in the body's own frame.
     lying: Option<LyingView>,
+    /// Getting on or off a bed in first person: the eye was pulled clear of the bed last
+    /// frame (logged once per pull).
+    bed_eye_pulled: bool,
     /// The attack, reload, reload round and spin-up counts last acted on (`WeaponAnim`).
     attacks_seen: u32,
     reloads_seen: u32,
@@ -1901,6 +1908,7 @@ impl Default for Motion {
             seat_settled: false,
             seat_facing: None,
             lying: None,
+            bed_eye_pulled: false,
             attacks_seen: 0,
             reloads_seen: 0,
             reload_rounds_seen: 0,
@@ -3372,6 +3380,15 @@ fn sync_hidden_biped_slots(
 #[path = "player_body/hidden_biped_slots_tests.rs"]
 mod hidden_biped_slots_tests;
 
+/// Draw the Pip-Boy light's glow shapes that `part_uses` leaves out of every actor
+/// (`fnv_actor::mesh::hidden_for_pipboy`): the player's third-person rig spawns them,
+/// hidden until the light is on (`flashlight::PipBoyLightGlow`, #6620).
+fn keep_light_glow(uses: &mut [(usize, PartUse)]) {
+    for (_, u) in uses {
+        u.hidden_shapes.retain(|n| !fnv_actor::mesh::is_light_effect_shape(n));
+    }
+}
+
 /// Spawn one rig of appearance `a` under `parent` (its transform set each frame).
 /// `shows` (first person): per part of `a`, how it shows.
 fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, a: &Appearance, view: View, shows: Option<&[Show]>) -> Result<Rig, String> {
@@ -3380,6 +3397,11 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     let mut uses = part_uses(a, world, ctx, &mut stats);
     if stats.parts_missing > 0 {
         warn!("player {view:?} rig: {} parts not loaded", stats.parts_missing);
+    }
+    if view == View::Third {
+        // The Pip-Boy light's glow (`PipboyLightEffect`), left out of every other actor,
+        // is drawn on the player's body while the light is on (flashlight.rs, #6620).
+        keep_light_glow(&mut uses);
     }
     if let Some(shows) = shows {
         // Upper-body models show their `Arms` shapes and the worn forearm sleeve.
@@ -3494,6 +3516,15 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
         .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p], arm: arms[p][s] })
         .collect();
+    if view == View::Third {
+        for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
+            if uses[p].part.shapes[s].name.as_deref().is_some_and(fnv_actor::mesh::is_light_effect_shape) {
+                // Hidden until the light is on (`flashlight::show_pipboy_glow`); a sheet of
+                // light casts no shadow.
+                commands.entity(e).insert((crate::flashlight::PipBoyLightGlow, Visibility::Hidden, bevy::light::NotShadowCaster));
+            }
+        }
+    }
     let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
     for (&entity, &part) in spawned.drawn.iter().zip(&spawned.part_of) {
         if slots[part] != 0 {
@@ -4964,6 +4995,38 @@ fn lying_view(last: Option<LyingView>, frame: Quat, heading: f32, pitch: f32, lo
     (LyingView { turn, tilt, wrote: view_angles(forward, up, heading) }, [forward, up], within)
 }
 
+/// Whether the first-person eye is kept clear of the bed this frame: on a bed's getting-on
+/// or getting-off clip (played once; the lying loop is not) and not in third person
+/// [design, #6956].
+fn bed_clip_eye_guarded(lying: bool, looped: bool, third_view: bool) -> bool {
+    lying && !looped && !third_view
+}
+
+/// What the eye's ray from the pelvis may stop on: the world's solid shapes, not actors,
+/// their hit volumes or loose clutter (as the death camera's, `death_cam::clear`).
+fn bed_eye_filter() -> fnv_phys::Filter {
+    fnv_phys::Filter {
+        exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+        no_dynamic: true,
+        ..Default::default()
+    }
+}
+
+/// `to`, or `margin` short of the nearest of `hits` (distances along the ray from `from`
+/// towards `to`, game space) that is not a shape `from` is inside ([`BED_EYE_INSIDE`]); never
+/// behind `from`.
+fn clear_eye(from: Vec3, to: Vec3, hits: impl Iterator<Item = f32>, margin: f32) -> Vec3 {
+    let d = to - from;
+    let len = d.length();
+    if len < 1e-3 {
+        return to;
+    }
+    match hits.filter(|&h| h > BED_EYE_INSIDE).min_by(f32::total_cmp) {
+        Some(h) if h - margin < len => from + d / len * (h - margin).clamp(0.0, len),
+        _ => to,
+    }
+}
+
 /// What of the third-person rig the camera sees. All of it casts the shadow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Seen {
@@ -5016,6 +5079,15 @@ impl Seen {
     fn upright(in_hand: bool, weapon_moving: bool, pipboy_up: bool) -> Self {
         let arms_up = in_hand || weapon_moving || pipboy_up;
         Seen { body: true, head: false, arms: !arms_up, weapon: !in_hand }
+    }
+
+    /// Seen on furniture: in third person all of it, in first person all but the head
+    /// when the body is drawn there (`drawn`, `--first-person-body`), and on a bed
+    /// (`lying`: getting on, lying, getting off) not its arms either: the bed clips hold a
+    /// hand by the face (`DynamicIdle_Sleep`, docs/spec-notes/furniture.md §7), and with
+    /// the eye at the posed head that hand hung in front of the view (#6956) [design].
+    fn on_furniture(third_view: bool, drawn: bool, out_of_view: bool, lying: bool) -> Self {
+        Seen { body: (third_view || drawn) && !out_of_view, head: third_view, arms: third_view || !lying, weapon: true }
     }
 
     /// The render layer of a drawn entity: the seen body's when the camera sees it, else
@@ -5650,6 +5722,24 @@ fn drive_body(
         let own_hidden = talk.hides(own_body);
         note_own_hidden(&mut state.own_hidden, own_hidden);
         let own_body = own_body && !own_hidden;
+        // Getting on or off a bed in first person, the eye keeps in front of what lies
+        // between it and the pelvis (a bunk's upper rails, #6956); lying, the view is
+        // left as it is ([`lying_view`], #177).
+        if let (true, Some(e), Some(b)) = (bed_clip_eye_guarded(o.lying, o.looped, third_view), eye.as_mut(), pelvis) {
+            let root_m = Affine3A::from_scale_rotation_translation(root.scale, root.rotation, root.translation);
+            let from = Vec3::from((root_m * body.third.animator.model_space(b)).translation);
+            let d = *e - from;
+            let len = d.length();
+            if len > 1e-3 {
+                let hits = phys.ray_all(from.to_array(), d.to_array(), len + crate::death_cam::WALL_MARGIN, bed_eye_filter());
+                let cleared = clear_eye(from, *e, hits.iter().map(|h| h.distance), crate::death_cam::WALL_MARGIN);
+                if cleared != *e && !m.bed_eye_pulled {
+                    debug!("player view: getting on or off a bed, the eye pulled {:.1} units towards the pelvis, clear of the bed", (cleared - *e).length());
+                }
+                m.bed_eye_pulled = cleared != *e;
+                *e = cleared;
+            }
+        }
         player.body_eye = eye.map(|e| e.to_array());
         state.head_eye = eye.filter(|_| third_view).map(|e| e.to_array());
         // Third person: the pivot is above the body; the further the body has lain
@@ -5665,7 +5755,7 @@ fn drive_body(
         state.muzzle_entity = None;
         state.casing_entity = None;
         state.weapon_aim = None;
-        show_rigs(body, &mut commands, &mut visibility, Seen { body: (third_view || own_body) && !state.out_of_view, head: third_view, arms: true, weapon: true }, false, hidden);
+        show_rigs(body, &mut commands, &mut visibility, Seen::on_furniture(third_view, own_body, state.out_of_view, o.lying), false, hidden);
         return;
     }
     if body.third.furniture.take().is_some() {
@@ -6518,6 +6608,26 @@ fn should_suppress_first_person(
 mod tests {
     use super::*;
 
+    /// #6620: the player's third-person rig keeps the Pip-Boy light's glow shape that
+    /// `part_uses` leaves out (spawned hidden, shown with the light), and leaves every
+    /// other hidden shape (the other sleeve, the hair's hat shape) hidden.
+    #[test]
+    fn the_third_person_rig_keeps_the_pipboy_light_glow() {
+        let use_of = |hidden: &[&str]| PartUse {
+            part: Arc::new(nvf_assets::actor::PreparedPart::default()),
+            materials: vec![],
+            layers: vec![],
+            meshes: vec![],
+            hidden_shapes: hidden.iter().map(|n| n.to_string()).collect(),
+            by_ancestor: false,
+            no_shadow: false,
+        };
+        let mut uses = vec![(0, use_of(&["PipboyLightEffect:0", "PipBoyOff"])), (1, use_of(&["Hat"]))];
+        keep_light_glow(&mut uses);
+        assert_eq!(uses[0].1.hidden_shapes, ["PipBoyOff"]);
+        assert_eq!(uses[1].1.hidden_shapes, ["Hat"]);
+    }
+
     /// #7149: holstered, the `Weapon` node rests at the holster clip's place, so an idle
     /// with no `Weapon` track (the drink from water) leaves a rifle on the back instead of
     /// at the node's bind transform under the right hand; in the hand it rests where the
@@ -7255,6 +7365,47 @@ mod tests {
         // Weapon out or moving, as before.
         assert_eq!(Seen::upright(true, true, false), Seen { body: true, head: false, arms: false, weapon: false });
         assert!(!Seen::upright(false, true, false).arms);
+    }
+
+    #[test]
+    fn on_a_bed_the_bodys_arms_are_hidden_from_the_first_person_view() {
+        // #6956: first person with the body drawn, on a bed (getting on, lying, getting
+        // off): the body but neither its head nor its arms.
+        assert_eq!(Seen::on_furniture(false, true, false, true), Seen { body: true, head: false, arms: false, weapon: true });
+        // On a seat the arms stay seen, as before.
+        assert_eq!(Seen::on_furniture(false, true, false, false), Seen { body: true, head: false, arms: true, weapon: true });
+        // Third person on a bed: all of it.
+        assert_eq!(Seen::on_furniture(true, false, false, true), Seen { body: true, head: true, arms: true, weapon: true });
+        // First person, body not drawn (or out of view): nothing of it, bed or not.
+        for lying in [false, true] {
+            assert!(!Seen::on_furniture(false, false, false, lying).body);
+            assert!(!Seen::on_furniture(false, true, true, lying).body);
+        }
+    }
+
+    #[test]
+    fn the_eye_is_kept_clear_of_the_bed_only_on_its_clips_in_first_person() {
+        assert!(bed_clip_eye_guarded(true, false, false), "getting on or off a bed, first person");
+        assert!(!bed_clip_eye_guarded(true, true, false), "lying: the view is #177's, left as it is");
+        assert!(!bed_clip_eye_guarded(true, false, true), "third person: the camera's own");
+        assert!(!bed_clip_eye_guarded(false, false, false), "a seat's clips");
+    }
+
+    #[test]
+    fn the_eye_stops_short_of_what_lies_between_it_and_the_pelvis() {
+        let (from, to) = (Vec3::ZERO, Vec3::new(0.0, 0.0, 50.0));
+        // Nothing hit: the eye where the clip has it.
+        assert_eq!(clear_eye(from, to, std::iter::empty(), 8.0), to);
+        // A rail 30 units up: the eye 8 short of it.
+        assert_eq!(clear_eye(from, to, [40.0, 30.0].into_iter(), 8.0), Vec3::new(0.0, 0.0, 22.0));
+        // Just past the eye but within the margin: pulled back too.
+        assert_eq!(clear_eye(from, to, [54.0].into_iter(), 8.0), Vec3::new(0.0, 0.0, 46.0));
+        // Beyond the margin: left as it is.
+        assert_eq!(clear_eye(from, to, [58.5].into_iter(), 8.0), to);
+        // The pelvis inside the mattress (a hit at the start) is no obstacle.
+        assert_eq!(clear_eye(from, to, [0.0, 0.5].into_iter(), 8.0), to);
+        // A rail right by the pelvis: the eye at the pelvis, never behind it.
+        assert_eq!(clear_eye(from, to, [3.0].into_iter(), 8.0), from);
     }
 
     #[test]

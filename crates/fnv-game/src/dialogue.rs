@@ -793,7 +793,7 @@ impl<'a> Game<'a> {
                 return self.party_ask_open(actor);
             }
             let choices = self.guest_opening(actor, topic);
-            if !choices.iter().any(|c| Some(c.topic) != data.goodbye) {
+            if !choices.iter().any(|c| self.guest_offers(c)) {
                 if self.coop_view.lost {
                     return Err("The host cannot find you yet.".to_string());
                 }
