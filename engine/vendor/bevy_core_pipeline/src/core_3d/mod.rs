@@ -136,6 +136,7 @@ impl Plugin for Core3dPlugin {
             .add_systems(
                 Render,
                 (
+                    reset_preserve_main_pass_attachments.in_set(RenderSystems::Specialize),
                     sort_phase_system::<Transparent3d>.in_set(RenderSystems::PhaseSort),
                     configure_occlusion_culling_view_targets
                         .after(prepare_view_targets)

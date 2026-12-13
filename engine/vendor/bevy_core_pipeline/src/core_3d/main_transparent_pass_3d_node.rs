@@ -19,23 +19,61 @@ use bevy_render::{
 };
 
 /// Allows the transparent pass to discard the view's main depth and multisampled color
-/// after their last use. The app must keep later passes from attaching either texture or
-/// copying the main depth. Later passes can still read the prepass depth and resolved color.
+/// after their last use. Downstream passes that still load either attachment after
+/// [`main_transparent_pass_3d`] must set [`PreserveMainPassAttachments`] before
+/// `Core3dSystems::MainPass` (or declare `TextureUsages::TEXTURE_BINDING` when sampling
+/// depth in a shader). Later passes can still read the prepass depth and resolved color.
 /// Shared attachments and depth with shader access are retained even on an opted-in view.
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
 pub struct DiscardUnusedMainPassAttachments;
 
-fn main_pass_store_ops(
+/// Marks a render-world view whose post-transparent passes still load the view's main depth or
+/// multisampled color attachment as a render-pass attachment (without necessarily declaring
+/// [`TextureUsages::TEXTURE_BINDING`]).
+///
+/// Cleared each frame in [`RenderSystems::Specialize`](bevy_render::RenderSystems::Specialize)
+/// before downstream pass systems set the flags they require for the frame.
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PreserveMainPassAttachments {
+    /// Keep [`ViewDepthStencilTexture`] stored (`StoreOp::Store`) at the end of
+    /// [`main_transparent_pass_3d`].
+    pub depth: bool,
+    /// Keep the multisampled [`ViewTarget`] color texture stored (`StoreOp::Store`) at the end
+    /// of [`main_transparent_pass_3d`].
+    pub msaa_color: bool,
+}
+
+/// Resets per-frame [`PreserveMainPassAttachments`] flags on all views before preparation and
+/// queuing systems mark post-transparent consumers for the current frame.
+pub fn reset_preserve_main_pass_attachments(
+    mut commands: Commands,
+    mut preserved: Query<&mut PreserveMainPassAttachments>,
+    missing: Query<Entity, (With<ExtractedView>, Without<PreserveMainPassAttachments>)>,
+) {
+    for mut flags in &mut preserved {
+        *flags = PreserveMainPassAttachments::default();
+    }
+    for entity in &missing {
+        commands
+            .entity(entity)
+            .insert(PreserveMainPassAttachments::default());
+    }
+}
+
+/// Resolves the [`StoreOp`] for the main depth and multisampled color attachments at the end of
+/// [`main_transparent_pass_3d`].
+pub fn main_pass_store_ops(
     discard: bool,
     has_oit: bool,
     depth_usage: TextureUsages,
     depth_shared: bool,
     has_resolve_target: bool,
     msaa_color_shared: bool,
+    preserve: PreserveMainPassAttachments,
 ) -> (StoreOp, StoreOp) {
-    let store = |discard| {
-        if discard {
+    let store = |should_discard| {
+        if should_discard {
             StoreOp::Discard
         } else {
             StoreOp::Store
@@ -45,8 +83,14 @@ fn main_pass_store_ops(
     let depth_is_attachment =
         (depth_usage - TextureUsages::COPY_SRC) == TextureUsages::RENDER_ATTACHMENT;
     (
-        store(discard && !has_oit && depth_is_attachment && !depth_shared),
-        store(discard && !has_oit && has_resolve_target && !msaa_color_shared),
+        store(discard && !has_oit && depth_is_attachment && !depth_shared && !preserve.depth),
+        store(
+            discard
+                && !has_oit
+                && has_resolve_target
+                && !msaa_color_shared
+                && !preserve.msaa_color,
+        ),
     )
 }
 
@@ -61,6 +105,7 @@ pub fn main_transparent_pass_3d(
         Has<OrderIndependentTransparencySettings>,
         Option<&OitResolvePipelineId>,
         Has<DiscardUnusedMainPassAttachments>,
+        Option<&PreserveMainPassAttachments>,
     )>,
     depth_textures: Query<(Entity, &ViewDepthStencilTexture)>,
     view_targets: Query<(Entity, &ViewTarget)>,
@@ -78,7 +123,9 @@ pub fn main_transparent_pass_3d(
         has_oit,
         oit_resolve_pipeline_id,
         discard,
+        preserve,
     ) = view.into_inner();
+    let preserve = preserve.copied().unwrap_or_default();
 
     let Some(transparent_phase) = transparent_phases.get(&extracted_view.retained_view_entity)
     else {
@@ -128,6 +175,7 @@ pub fn main_transparent_pass_3d(
                                 .is_some_and(|other| other.id() == sampled.id())
                     })
                 }),
+            preserve,
         );
         color_attachment.ops.store = color_store;
         let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
@@ -188,7 +236,15 @@ mod tests {
     #[test]
     fn opted_in_view_discards_depth_and_msaa_source_after_resolving() {
         assert_eq!(
-            main_pass_store_ops(true, false, PREPASS_SOURCE, false, true, false),
+            main_pass_store_ops(
+                true,
+                false,
+                PREPASS_SOURCE,
+                false,
+                true,
+                false,
+                PreserveMainPassAttachments::default(),
+            ),
             (StoreOp::Discard, StoreOp::Discard)
         );
     }
@@ -196,11 +252,27 @@ mod tests {
     #[test]
     fn single_sample_color_and_the_default_path_are_stored() {
         assert_eq!(
-            main_pass_store_ops(true, false, PREPASS_SOURCE, false, false, false),
+            main_pass_store_ops(
+                true,
+                false,
+                PREPASS_SOURCE,
+                false,
+                false,
+                false,
+                PreserveMainPassAttachments::default(),
+            ),
             (StoreOp::Discard, StoreOp::Store)
         );
         assert_eq!(
-            main_pass_store_ops(false, false, PREPASS_SOURCE, false, true, false),
+            main_pass_store_ops(
+                false,
+                false,
+                PREPASS_SOURCE,
+                false,
+                true,
+                false,
+                PreserveMainPassAttachments::default(),
+            ),
             (StoreOp::Store, StoreOp::Store)
         );
     }
@@ -208,7 +280,15 @@ mod tests {
     #[test]
     fn oit_and_sampled_depth_keep_their_inputs() {
         assert_eq!(
-            main_pass_store_ops(true, true, PREPASS_SOURCE, false, true, false),
+            main_pass_store_ops(
+                true,
+                true,
+                PREPASS_SOURCE,
+                false,
+                true,
+                false,
+                PreserveMainPassAttachments::default(),
+            ),
             (StoreOp::Store, StoreOp::Store)
         );
         assert_eq!(
@@ -219,6 +299,7 @@ mod tests {
                 false,
                 true,
                 false,
+                PreserveMainPassAttachments::default(),
             ),
             (StoreOp::Store, StoreOp::Discard)
         );
@@ -227,11 +308,61 @@ mod tests {
     #[test]
     fn each_shared_attachment_is_stored_independently() {
         assert_eq!(
-            main_pass_store_ops(true, false, PREPASS_SOURCE, true, true, false),
+            main_pass_store_ops(
+                true,
+                false,
+                PREPASS_SOURCE,
+                true,
+                true,
+                false,
+                PreserveMainPassAttachments::default(),
+            ),
             (StoreOp::Store, StoreOp::Discard)
         );
         assert_eq!(
-            main_pass_store_ops(true, false, PREPASS_SOURCE, false, true, true),
+            main_pass_store_ops(
+                true,
+                false,
+                PREPASS_SOURCE,
+                false,
+                true,
+                true,
+                PreserveMainPassAttachments::default(),
+            ),
+            (StoreOp::Discard, StoreOp::Store)
+        );
+    }
+
+    #[test]
+    fn preserve_flags_retain_depth_and_msaa_color_independently() {
+        assert_eq!(
+            main_pass_store_ops(
+                true,
+                false,
+                PREPASS_SOURCE,
+                false,
+                true,
+                false,
+                PreserveMainPassAttachments {
+                    depth: true,
+                    msaa_color: false,
+                },
+            ),
+            (StoreOp::Store, StoreOp::Discard)
+        );
+        assert_eq!(
+            main_pass_store_ops(
+                true,
+                false,
+                PREPASS_SOURCE,
+                false,
+                true,
+                false,
+                PreserveMainPassAttachments {
+                    depth: false,
+                    msaa_color: true,
+                },
+            ),
             (StoreOp::Discard, StoreOp::Store)
         );
     }
