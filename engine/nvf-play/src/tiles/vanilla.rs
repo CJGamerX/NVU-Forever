@@ -159,12 +159,15 @@ impl TileMenus {
     /// The switches for a run from its list ([`TileMenus::parse`]) with the defaults: the
     /// start menu's Mods page on unless the list names `-StartMenu` (its entry shows only
     /// when a mod added tiles to the start menu, `super::mods`) [design: owner 2026-11-12,
-    /// issue #976]. A missing list selects [`DEFAULT_PIPBOY_MENUS`]; an explicit list,
-    /// including an empty one, replaces those six defaults [design, #2215].
+    /// issue #976]. A list naming both `StartMenu` and `-StartMenu`, in either order, turns
+    /// it off: the opt-out wins, as #976's "on unless the list names `-StartMenu`" reads
+    /// (#7552; owner to confirm, docs/owner-review.md). A missing list selects
+    /// [`DEFAULT_PIPBOY_MENUS`]; an explicit list, including an empty one, replaces those six
+    /// defaults [design, #2215].
     pub fn for_run(list: Option<&str>) -> (TileMenus, Vec<String>) {
         let (mut menus, mut other) = TileMenus::parse(list.unwrap_or(DEFAULT_PIPBOY_MENUS));
         let off = |n: &String| n.eq_ignore_ascii_case(&format!("-{}", super::mods::START_MENU));
-        menus.start |= !other.iter().any(off);
+        menus.start = !other.iter().any(off);
         other.retain(|n| !off(n));
         (menus, other)
     }
@@ -725,6 +728,26 @@ mod tests {
         assert_eq!(TileMenus::for_run(Some("")), (TileMenus { start: true, ..Default::default() }, vec![]));
         assert_eq!(TileMenus::for_run(Some("MapMenu")), (TileMenus { map: true, start: true, ..Default::default() }, vec![]));
         assert_eq!(TileMenus::for_run(Some("HUDMainMenu,-StartMenu")), (TileMenus { hud: true, ..Default::default() }, vec![]));
+    }
+
+    #[test]
+    fn the_start_menu_opt_out_wins_over_its_name() {
+        // [design: #976's wording; #7552] Both tokens, in either order and any case, turn the
+        // Mods page off; each alone and the empty list keep their meaning.
+        let on = (TileMenus { start: true, ..TileMenus::default() }, Vec::new());
+        let off = (TileMenus::default(), Vec::new());
+        for list in ["StartMenu,-StartMenu", "-StartMenu,StartMenu", "startmenu, -STARTMENU", " -startMenu , STARTmenu "] {
+            assert_eq!(TileMenus::for_run(Some(list)), off, "{list:?}");
+        }
+        assert_eq!(TileMenus::for_run(Some("StartMenu")), on);
+        assert_eq!(TileMenus::for_run(Some("startmenu")), on);
+        assert_eq!(TileMenus::for_run(Some("-StartMenu")), off);
+        assert_eq!(TileMenus::for_run(Some("-startmenu")), off);
+        assert_eq!(TileMenus::for_run(Some("")), on);
+        // The other switches are kept beside the conflict.
+        let hud = TileMenus { hud: true, ..TileMenus::default() };
+        assert_eq!(TileMenus::for_run(Some("StartMenu,HUDMainMenu,-StartMenu")), (hud, Vec::new()));
+        assert_eq!(off.0.line(), "no menu drawn from tiles");
     }
 
     #[test]

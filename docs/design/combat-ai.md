@@ -1788,8 +1788,19 @@ beyond that distance. Log: `npc combat: … rushes … from … units (… %)`.
 
 [documented: Combat Style, Advanced]: base + mult × fatigue percent is added to the
 power attack chance, for people (§10.4, with the recoil and unconscious bonuses) and for
-creatures (their style's chance). The masters' 5 and −10 make a rested actor's chance 5
-points higher than before.
+creatures, with the same bonuses (#7371). The masters' 5 and −10 make a rested actor's
+chance 5 points higher than before. A style's Power Attack % Chance of 0 is never, for
+creatures as for people (#7371): FalloutNV.esm's fire ants, raven, street securitron,
+Protectrons, Mister Gutsies, turrets, Liberty Prime and `VCSUnaggressive` set 0
+[observed: `fnvtool esm decode`, 11 of the 84 CSTY records]. All of them but
+`VCSUnaggressive` carry a non-zero Power Attack Fatigue Modifier, and most the recoil and
+unconscious bonuses too [observed: `fnvtool esm decode --edid`, the same 11 records,
+2026-12-13], so a 0 that only started the sum would still make them power attack about one
+blow in twenty. We read the 0 as never instead: neither the modifier nor the bonuses are
+added to it (`combat_style::power_attack_chance`) [hypothesis: those are fighters with no
+power attack of their own; an observer check could settle it]. Before, a creature read a
+style's 0 as no style and took the 25 % fallback, which is now only for a creature with
+no style record at all.
 
 ### 17.4 Combat Radius
 
@@ -2028,7 +2039,9 @@ bloatfly and protectron folders also keep stance clips there.
 
 - A creature without a drawable weapon gets as its arms each embedded weapon it carries
   whose stance its skeleton has (root or `specialanims`), and its own attack where its
-  folder has `h2hattack…` clips (a fire gecko bites and breathes fire).
+  folder has `h2hattack…` clips (a fire gecko bites and breathes fire). Only weapons its
+  weapon list (CREA LNAM) holds count (#6656, spec-notes/creature-weapon-list.md): the
+  golden geckos carry the fire geckos' breath with no list, and only bite.
 - The arm in use is drawn as a weapon without a model (its stance's draw cycle and aim);
   `npc_combat` fights with it as with any weapon: a gun shoots its projectile from the
   WEAP NNAM node, a melee weapon strikes with its damage and reach, its clips are the

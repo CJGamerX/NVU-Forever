@@ -102,11 +102,11 @@ thread_local! {
 }
 
 fn is_v02_or_newer() -> bool {
-    matches!(nvforever_codemod::codemod::api_version().as_str(), "0.2" | "0.3")
+    matches!(nvforever_codemod::codemod::api_version().as_str(), "0.2" | "0.3" | "0.3.1")
 }
 
 fn is_v03() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.3"
+    matches!(nvforever_codemod::codemod::api_version().as_str(), "0.3" | "0.3.1")
 }
 
 impl ScriptHost {
