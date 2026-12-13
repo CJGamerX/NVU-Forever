@@ -3364,7 +3364,9 @@ pub(crate) fn fight(
                                 // player's [design: the same settings, actors.md §8.12,
                                 // crippled-limbs.md §3].
                                 use fnv_game::combat::{HEAD, LEFT_ARM, RIGHT_ARM};
-                                let (left_arm_crippled, right_arm_crippled, head_crippled) = (g.is_crippled(me, LEFT_ARM), g.is_crippled(me, RIGHT_ARM), g.is_crippled(me, HEAD));
+                                // Ignore Crippled Limbs (72): no crippled-limb spread [documented: GECK wiki Stats List].
+                                let ignore = g.ignores_crippled_limbs(me);
+                                let (left_arm_crippled, right_arm_crippled, head_crippled) = (!ignore && g.is_crippled(me, LEFT_ARM), !ignore && g.is_crippled(me, RIGHT_ARM), !ignore && g.is_crippled(me, HEAD));
                                 // Walking or running widens it as the player's (#2125): its most
                                 // recent gait, up to a frame old at a start, stop or walk/run change.
                                 let gait = shot_gait(loco.map(|l| (l.velocity, l.pace, l.blend.cur.mv)));
