@@ -1404,10 +1404,11 @@ pub const CONTROLLER_DEVICE: &str = "Controller";
 /// (`nvf_play::settings::Settings::hidden`) and the launcher both go by this table: a row
 /// hidden by another row's choice is written here, not in code, so the two stay one.
 pub const SHOWN_WITH: &[(&str, &str, &[&str])] = &[
-    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2", "MetalFX"]),
+    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"]),
     ("dlss-model", "upscaler", &["DLSS"]),
     ("fsr-library", "upscaler", &["FSR 3.1"]),
-    ("anti-aliasing", "upscaler", &["Off"]),
+    // Bilinear (#2414) only stretches the picture: FXAA and SMAA stay under it.
+    ("anti-aliasing", "upscaler", &["Off", "Bilinear"]),
     ("frame-generation-frames", "frame-generation", &["DLSS"]),
     // Open Mic's threshold only means something in Open Mic (#5224).
     ("coop-voice-threshold", "coop-voice-mode", &["Open Mic"]),

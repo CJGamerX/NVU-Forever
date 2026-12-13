@@ -44,10 +44,12 @@ use bevy::core_pipeline::prepass::{DepthPrepass, MotionVectorPrepass};
 use bevy::prelude::*;
 use bevy::render::camera::{MipBias, TemporalJitter};
 
-/// The backend kind (`--upscaler off|fsr|dlss|sgsr2|metalfx`). MetalFX (Apple's `MTLFXTemporalScaler`,
+/// The backend kind (`--upscaler off|fsr|dlss|sgsr2|bilinear|metalfx`). MetalFX (Apple's `MTLFXTemporalScaler`,
 /// `metalfx.rs`) runs on macOS only; every platform knows the kind (a Mac's INI loads anywhere) and
 /// lists it with the reason it cannot run. It shares FSR's preparation and pass (`fsr.rs`), with
-/// Apple's scaler in place of FSR's reconstruction.
+/// Apple's scaler in place of FSR's reconstruction. Bilinear (#2414, `scale.rs`) is no temporal
+/// upscaler: the scene drawn smaller and stretched, with no jitter, motion vectors or history,
+/// on every GPU.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, clap::ValueEnum)]
 pub enum Upscaler {
     #[default]
@@ -55,6 +57,7 @@ pub enum Upscaler {
     Fsr,
     Dlss,
     Sgsr2,
+    Bilinear,
     #[value(name = "metalfx")]
     MetalFx,
 }
@@ -62,7 +65,7 @@ pub enum Upscaler {
 impl Upscaler {
     // The tests' list of every kind.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Upscaler; 5] = [Upscaler::Off, Upscaler::Fsr, Upscaler::Dlss, Upscaler::Sgsr2, Upscaler::MetalFx];
+    pub const ALL: [Upscaler; 6] = [Upscaler::Off, Upscaler::Fsr, Upscaler::Dlss, Upscaler::Sgsr2, Upscaler::Bilinear, Upscaler::MetalFx];
 
     /// The name for log lines (not a settings label: those come from the language files).
     pub fn name(self) -> &'static str {
@@ -71,6 +74,7 @@ impl Upscaler {
             Self::Fsr => "FSR 3.1",
             Self::Dlss => "DLSS",
             Self::Sgsr2 => "SGSR 2",
+            Self::Bilinear => "Bilinear",
             Self::MetalFx => "MetalFX",
         }
     }
@@ -164,6 +168,9 @@ pub enum UpscalerChoice {
     Fsr(UpscaleQuality),
     Dlss(UpscaleQuality),
     Sgsr2(UpscaleQuality),
+    /// The plain bilinear stretch at a quality (#2414, `scale.rs`): FSR's render sizes, no
+    /// jitter, motion vectors or history. Not temporal ([`Self::is_temporal`]).
+    Bilinear(UpscaleQuality),
     /// Apple MetalFX Temporal at a quality (macOS): FSR's render sizes and preparation.
     MetalFx(UpscaleQuality),
 }
@@ -175,6 +182,7 @@ impl UpscalerChoice {
             Upscaler::Fsr => Self::Fsr(quality),
             Upscaler::Dlss => Self::Dlss(quality),
             Upscaler::Sgsr2 => Self::Sgsr2(quality),
+            Upscaler::Bilinear => Self::Bilinear(quality),
             Upscaler::MetalFx => Self::MetalFx(quality),
         }
     }
@@ -190,6 +198,7 @@ impl UpscalerChoice {
             Self::Fsr(_) => Upscaler::Fsr,
             Self::Dlss(_) => Upscaler::Dlss,
             Self::Sgsr2(_) => Upscaler::Sgsr2,
+            Self::Bilinear(_) => Upscaler::Bilinear,
             Self::MetalFx(_) => Upscaler::MetalFx,
         }
     }
@@ -197,7 +206,7 @@ impl UpscalerChoice {
     pub fn quality(self) -> Option<UpscaleQuality> {
         match self {
             Self::Off => None,
-            Self::Fsr(q) | Self::Dlss(q) | Self::Sgsr2(q) | Self::MetalFx(q) => Some(q),
+            Self::Fsr(q) | Self::Dlss(q) | Self::Sgsr2(q) | Self::Bilinear(q) | Self::MetalFx(q) => Some(q),
         }
     }
 
@@ -222,6 +231,21 @@ impl UpscalerChoice {
             Self::Sgsr2(q) => Some(q),
             _ => None,
         }
+    }
+
+    /// The quality when this is the bilinear stretch.
+    pub fn bilinear(self) -> Option<UpscaleQuality> {
+        match self {
+            Self::Bilinear(q) => Some(q),
+            _ => None,
+        }
+    }
+
+    /// A temporal upscaler (FSR, DLSS, SGSR 2, MetalFX): jitter, motion vectors and a history,
+    /// the HDR view, the prepasses and the native anti-aliasing replaced. Off and Bilinear are
+    /// not: Bilinear only stretches a smaller picture, and the anti-aliasing stays.
+    pub fn is_temporal(self) -> bool {
+        matches!(self, Self::Fsr(_) | Self::Dlss(_) | Self::Sgsr2(_) | Self::MetalFx(_))
     }
 
     /// The quality when this is MetalFX.
@@ -399,6 +423,7 @@ pub struct Resolution {
 /// - MetalFX asked for: off macOS native with `MetalFxUnsupported`. On a Mac it draws where it
 ///   can; where it cannot (another renderer, its scaler failed) FSR draws in its place with the
 ///   reason, as the render world then runs FSR's port [design], else native with the reason.
+/// - Bilinear asked for: draws at once on every GPU (the common spatial fallback's one pass).
 /// - Off: native at once.
 pub fn resolve(requested: UpscalerChoice, previous: Option<UpscalerChoice>, session: Session) -> Resolution {
     let now = |effective: UpscalerChoice, reason: Option<Unavailable>| Resolution { effective, restart_pending: false, reason };
@@ -425,6 +450,7 @@ pub fn resolve(requested: UpscalerChoice, previous: Option<UpscalerChoice>, sess
             (true, Some(why), None) => now(UpscalerChoice::Fsr(quality), Some(why)),
             (true, Some(why), Some(_)) => now(UpscalerChoice::Off, Some(why)),
         },
+        UpscalerChoice::Bilinear(_) => now(requested, None),
         UpscalerChoice::Off => now(UpscalerChoice::Off, None),
     }
 }
@@ -782,9 +808,10 @@ pub fn effective(world: &World) -> UpscalerChoice {
 
 /// Whether a temporal upscaler draws the main camera on this device: the
 /// question for what both need (the HDR view, the prepasses, cut-outs drawn alpha-tested, the
-/// native anti-aliasing replaced). `graphics::fsr_active` is FSR's own.
+/// native anti-aliasing replaced). `graphics::fsr_active` is FSR's own. Bilinear is not one
+/// ([`UpscalerChoice::is_temporal`]).
 pub fn temporal_active(world: &World) -> bool {
-    effective(world) != UpscalerChoice::Off
+    effective(world).is_temporal()
 }
 
 #[cfg(test)]
@@ -861,7 +888,7 @@ mod tests {
 
     #[test]
     fn command_line_names_parse() {
-        for (name, upscaler) in [("off", Upscaler::Off), ("fsr", Upscaler::Fsr), ("dlss", Upscaler::Dlss), ("sgsr2", Upscaler::Sgsr2), ("metalfx", Upscaler::MetalFx)] {
+        for (name, upscaler) in [("off", Upscaler::Off), ("fsr", Upscaler::Fsr), ("dlss", Upscaler::Dlss), ("sgsr2", Upscaler::Sgsr2), ("bilinear", Upscaler::Bilinear), ("metalfx", Upscaler::MetalFx)] {
             assert_eq!(Upscaler::from_str(name, true), Ok(upscaler));
         }
         assert!(Upscaler::from_str("xess", true).is_err());
@@ -893,6 +920,8 @@ mod tests {
                 assert_eq!(choice.dlss(), (upscaler == Upscaler::Dlss).then_some(quality));
                 assert_eq!(choice.sgsr2(), (upscaler == Upscaler::Sgsr2).then_some(quality));
                 assert_eq!(choice.is_dlss(), upscaler == Upscaler::Dlss);
+                assert_eq!(choice.bilinear(), (upscaler == Upscaler::Bilinear).then_some(quality));
+                assert_eq!(choice.is_temporal(), !matches!(upscaler, Upscaler::Off | Upscaler::Bilinear), "{upscaler:?}");
             }
         }
         assert_eq!(UpscalerChoice::from_fsr(None), UpscalerChoice::Off);
@@ -901,6 +930,28 @@ mod tests {
         assert_eq!(UpscalerChoice::Off.describe(), "Off");
         assert_eq!(UpscalerChoice::Fsr(Quality).describe(), "FSR 3.1 Quality");
         assert_eq!(UpscalerChoice::Dlss(NativeAa).describe(), "DLSS Native AA");
+    }
+
+    /// Bilinear (#2414) draws on every GPU at once: whatever the session lacks (no FSR, no SGSR 2,
+    /// no DLSS, no MetalFX), the request is what draws, with no reason and no restart.
+    #[test]
+    fn bilinear_draws_on_every_gpu() {
+        let none = Session {
+            streamline_loaded: false,
+            dlss: DlssState::Unavailable(Unavailable::NotWindows),
+            fsr: Some(Unavailable::FsrUnsupported),
+            sgsr2: Some(Unavailable::Sgsr2Unsupported),
+            metalfx: Some(Unavailable::MetalFxUnsupported),
+        };
+        for session in [READY, STOCK, none] {
+            for quality in UpscaleQuality::ALL {
+                for previous in [None, Some(UpscalerChoice::Off), Some(UpscalerChoice::Dlss(Quality))] {
+                    assert_eq!(resolve(UpscalerChoice::Bilinear(quality), previous, session), ok(UpscalerChoice::Bilinear(quality)));
+                }
+            }
+        }
+        assert_eq!(UpscalerChoice::Bilinear(Performance).describe(), "Bilinear Performance");
+        assert_eq!(command_line_choice(None, Some(Upscaler::Bilinear), Some(Balanced)), Ok(UpscalerChoice::Bilinear(Balanced)));
     }
 
     #[test]
