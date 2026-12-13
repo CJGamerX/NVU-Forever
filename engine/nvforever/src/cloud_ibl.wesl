@@ -48,7 +48,7 @@ struct CloudArchetypeUniform {
     lab10: vec4<f32>,
     lab11: vec4<f32>,
     lab12: vec4<f32>,
-    lab13: vec4<f32>,
+    pad13: vec4<f32>,
     lab14: vec4<f32>,
     lab15: vec4<f32>,
     lab16: vec4<f32>,
@@ -83,13 +83,10 @@ const IBL_SPEC_MIPS: u32 = 5u;
 const IBL_LIP: f32 = 780.0;
 const IBL_RAMP_FLOOR: f32 = 0.15;
 
-// cloud_archetype_march.wesl `ARCH_DETAIL_WISP_MIX` and `ARCH_DETAIL_BILLOW_MIX` (the shared block).
-const ARCH_DETAIL_WISP_MIX: f32 = 0.45;
-const ARCH_DETAIL_BILLOW_MIX: f32 = 0.40;
 
 // The same as in cloud_archetype_march.wesl, word for word (test `per_cloud_terms_are_shared`).
-// LAB per-cloud values [design]: value noise on a lattice of `lab13.z` cells across the archetype
-// maps' repeat, read in the maps' own drifting coordinates (the lean included), so a cloud, its
+// LAB per-cloud values [design]: value noise on a lattice of ARCH_CLOUD_CELLS cells across the
+// archetype maps' repeat, read in the maps' own drifting coordinates (the lean included), so a cloud, its
 // shadow and its share of the sky light take the same values. An integer hash only, no texture.
 fn arch_hash3(x: u32, y: u32) -> vec3<f32> {
     var h = (x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ 0x2c1b3c6du;
@@ -106,9 +103,12 @@ fn arch_hash3_deal(x: u32, y: u32, deal: u32, salt: u32) -> vec3<f32> {
     return arch_hash3(x ^ (deal * 0x9e3779b9u) ^ (salt * 0x632be5abu), y + deal * 0x85ebca6bu + salt * 0x27d4eb2fu);
 }
 
+// The per-cloud lattice's cells across the maps' repeat (cloud_archetypes.rs `CLOUD_CELLS`).
+const ARCH_CLOUD_CELLS: f32 = 13.0;
+
 // `ramp`: where between two lattice points (in cells) the value turns from one to the other.
 fn arch_lattice(uv: vec2<f32>, deal: u32, salt: u32, ramp: vec2<f32>) -> vec3<f32> {
-    let n = max(round(vc_arch.lab13.z), 2.0);
+    let n = ARCH_CLOUD_CELLS;
     let q = fract(uv) * n;
     let cell = min(floor(q), vec2<f32>(n - 1.0));
     let f = smoothstep(vec2<f32>(ramp.x), vec2<f32>(ramp.y), q - cell);
@@ -334,9 +334,9 @@ fn arch_cloud_raise(uv: vec2<f32>) -> f32 {
     return clamp(vc_arch.lab19.x, 0.0, 1.0) * ARCH_RAISE_SPAN * (1.0 - 0.6 * deck) * (0.5 + 0.5 * clamp(v, -1.0, 1.0));
 }
 
-// One cloud's edge terms: the LAB centre values (lab9, lab10) moved within the ranges (lab12) by
-// the cloud's own values. Every range at 0 skips the hash and gives each term its centre value as
-// the march read it before the per-cloud ranges existed. The body terms likewise (lab14; all 0:
+// One cloud's edge terms: the LAB centre values (lab9) moved within the range (lab12.x, varsoft;
+// its other three components unused, 0) by the cloud's own values. The range at 0 skips the hash and gives each
+// term its centre value as the march read it before the per-cloud ranges existed. The body terms likewise (lab14; all 0:
 // density multiplier 1, warp factor 1, the coarse shape lookup's share `shapemix`, no lattice):
 // `dens` the cloud's density multiplier (vardens), `carve` its own value for the carve's swing
 // (varcarve), `warp` its shapewarp factor (varwarp), `mix_share` its shapemix (varmix).
@@ -344,12 +344,6 @@ struct ArchEdge {
     feather: f32,
     vapour: f32,
     toe: f32,
-    wisp: f32,
-    ero: f32,
-    wmix: f32,
-    bmix: f32,
-    mean_w: f32,
-    mean_b: f32,
     dens: f32,
     carve: f32,
     warp: f32,
@@ -372,34 +366,16 @@ fn arch_edge_terms(uv: vec2<f32>) -> ArchEdge {
             e.mix_share = clamp(vc_arch.lab11.x * (1.0 + vc_arch.lab14.w * cm.x), 0.0, 1.0);
         }
     }
+    e.vapour = max(vc_arch.lab9.y, 0.0);
     if all(vc_arch.lab12 == vec4<f32>(0.0)) {
         e.feather = vc_arch.lab9.x;
-        e.vapour = max(vc_arch.lab9.y, 0.0);
         e.toe = max(vc_arch.lab9.z, 0.02);
-        e.wisp = vc_arch.lab9.w;
-        e.ero = vc_arch.lab10.x;
-        e.wmix = ARCH_DETAIL_WISP_MIX;
-        e.bmix = ARCH_DETAIL_BILLOW_MIX;
-        e.mean_w = vc_arch.carve.y;
-        e.mean_b = vc_arch.carve.z;
         return e;
     }
     let cv = arch_cloud_vars(uv);
     // varsoft (x): edge softness.
     e.feather = clamp(vc_arch.lab9.x * (1.0 + 0.7 * vc_arch.lab12.x * cv.x), 0.0, 1.0);
     e.toe = max(vc_arch.lab9.z * (1.0 + 0.5 * vc_arch.lab12.x * cv.x), 0.02);
-    // varwisp and varscale (y): fine frayed rims or broad smooth lobes.
-    e.wisp = vc_arch.lab9.w * max(1.0 + vc_arch.lab12.y * cv.y, 0.0);
-    let s = vc_arch.lab12.z * cv.y;
-    e.wmix = clamp(ARCH_DETAIL_WISP_MIX + 0.45 * s, 0.0, 1.0);
-    e.bmix = clamp(ARCH_DETAIL_BILLOW_MIX + 0.45 * s, 0.0, 1.0);
-    e.mean_w = vc_arch.carve.y + vc_arch.lab13.x * (e.wmix - ARCH_DETAIL_WISP_MIX);
-    e.mean_b = vc_arch.carve.z + vc_arch.lab13.y * (e.bmix - ARCH_DETAIL_BILLOW_MIX);
-    // varero (z): erosion and vapour, the vapour held to 0.2 (or its centre if higher).
-    let ero_k = max(1.0 + vc_arch.lab12.w * cv.z, 0.0);
-    e.ero = vc_arch.lab10.x * ero_k;
-    let vapour_c = max(vc_arch.lab9.y, 0.0);
-    e.vapour = min(vapour_c * ero_k, max(vapour_c, 0.2));
     return e;
 }
 

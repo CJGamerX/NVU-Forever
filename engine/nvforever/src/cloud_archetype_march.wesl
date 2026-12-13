@@ -83,18 +83,18 @@ struct CloudArchetypeUniform {
     // LAB: x vigour tower exponent (tower), y shape-volume vertical stretch (yshape),
     // z phase mode (0 dual HG, 1 Draine + soft g1), w far horizon haze assist (farhaze).
     lab8: vec4<f32>,
-    // LAB edges (cloud_archetypes.rs `EdgeLab`; each 0 is off, the toe 0.10 the shipped one): x the
-    // feather (feather), y the vapour (vapour), z the toe (toe), w the margin's wisp shift (edgewisp).
+    // LAB edges (cloud_archetypes.rs `EdgeLab`; each 0 is off, the toe 0.10 the off one): x the
+    // feather (feather), y the vapour (vapour), z the toe (toe); w unused (0).
     lab9: vec4<f32>,
-    // LAB: x the margin's extra detail erosion (edgeero), y the margin's curl warp floor (edgewarp),
-    // z the carve's swing with the regime (carvevar), w the bulge's move of the shape lookup (shapewarp).
+    // LAB: xy unused (0), z the carve's swing with the regime (carvevar), w the bulge's move of the
+    // shape lookup (shapewarp).
     lab10: vec4<f32>,
     // LAB: x the coarser shape lookup's share (shapemix; 0 no read), y its scale (shapescale); zw 0.
     lab11: vec4<f32>,
-    // LAB per-cloud ranges (0 every cloud alike): x varsoft, y varwisp, z varscale, w varero.
+    // LAB per-cloud range (0 every cloud alike): x varsoft; yzw unused (0).
     lab12: vec4<f32>,
-    // LAB per-cloud: xy the detail's spreads (G - R, A - B means), z the lattice's cells (varcell).
-    lab13: vec4<f32>,
+    // Unused (0): its slot is kept so the slots after it keep their places.
+    pad13: vec4<f32>,
     // LAB per-cloud body (0 every cloud alike, no second lattice): x the depth of the thinning
     // (vardens), y the carve's own share (varcarve), z varwarp, w varmix.
     lab14: vec4<f32>,
@@ -485,8 +485,8 @@ const ARCH_LIP: f32 = 780.0;
 // The shortest ramp from a cloud's edge to its core, in units of the profile D [design].
 const ARCH_RAMP_FLOOR: f32 = 0.15;
 
-// LAB per-cloud values [design]: value noise on a lattice of `lab13.z` cells across the archetype
-// maps' repeat (13: about 21,500 units, a cloud's size), read in the maps' own drifting coordinates
+// LAB per-cloud values [design]: value noise on a lattice of ARCH_CLOUD_CELLS cells across the
+// archetype maps' repeat (13: about 21,500 units, a cloud's size), read in the maps' own drifting coordinates
 // (`uv`, the lean included, the bulge left out), so a cloud carries its values as it drifts. The
 // weights stay flat over the middle 60 % around each lattice point and blend between 0.3 and 0.7
 // of a cell, so a cloud mostly holds one value and one over a border blends, with no seam; the
@@ -506,9 +506,12 @@ fn arch_hash3_deal(x: u32, y: u32, deal: u32, salt: u32) -> vec3<f32> {
     return arch_hash3(x ^ (deal * 0x9e3779b9u) ^ (salt * 0x632be5abu), y + deal * 0x85ebca6bu + salt * 0x27d4eb2fu);
 }
 
+// The per-cloud lattice's cells across the maps' repeat (cloud_archetypes.rs `CLOUD_CELLS`).
+const ARCH_CLOUD_CELLS: f32 = 13.0;
+
 // `ramp`: where between two lattice points (in cells) the value turns from one to the other.
 fn arch_lattice(uv: vec2<f32>, deal: u32, salt: u32, ramp: vec2<f32>) -> vec3<f32> {
-    let n = max(round(vc_arch.lab13.z), 2.0);
+    let n = ARCH_CLOUD_CELLS;
     let q = fract(uv) * n;
     let cell = min(floor(q), vec2<f32>(n - 1.0));
     let f = smoothstep(vec2<f32>(ramp.x), vec2<f32>(ramp.y), q - cell);
@@ -734,9 +737,9 @@ fn arch_cloud_raise(uv: vec2<f32>) -> f32 {
     return clamp(vc_arch.lab19.x, 0.0, 1.0) * ARCH_RAISE_SPAN * (1.0 - 0.6 * deck) * (0.5 + 0.5 * clamp(v, -1.0, 1.0));
 }
 
-// One cloud's edge terms: the LAB centre values (lab9, lab10) moved within the ranges (lab12) by
-// the cloud's own values. Every range at 0 skips the hash and gives each term its centre value as
-// the march read it before the per-cloud ranges existed. The body terms likewise (lab14; all 0:
+// One cloud's edge terms: the LAB centre values (lab9) moved within the range (lab12.x, varsoft;
+// its other three components unused, 0) by the cloud's own values. The range at 0 skips the hash and gives each
+// term its centre value as the march read it before the per-cloud ranges existed. The body terms likewise (lab14; all 0:
 // density multiplier 1, warp factor 1, the coarse shape lookup's share `shapemix`, no lattice):
 // `dens` the cloud's density multiplier (vardens), `carve` its own value for the carve's swing
 // (varcarve), `warp` its shapewarp factor (varwarp), `mix_share` its shapemix (varmix).
@@ -744,12 +747,6 @@ struct ArchEdge {
     feather: f32,
     vapour: f32,
     toe: f32,
-    wisp: f32,
-    ero: f32,
-    wmix: f32,
-    bmix: f32,
-    mean_w: f32,
-    mean_b: f32,
     dens: f32,
     carve: f32,
     warp: f32,
@@ -772,34 +769,16 @@ fn arch_edge_terms(uv: vec2<f32>) -> ArchEdge {
             e.mix_share = clamp(vc_arch.lab11.x * (1.0 + vc_arch.lab14.w * cm.x), 0.0, 1.0);
         }
     }
+    e.vapour = max(vc_arch.lab9.y, 0.0);
     if all(vc_arch.lab12 == vec4<f32>(0.0)) {
         e.feather = vc_arch.lab9.x;
-        e.vapour = max(vc_arch.lab9.y, 0.0);
         e.toe = max(vc_arch.lab9.z, 0.02);
-        e.wisp = vc_arch.lab9.w;
-        e.ero = vc_arch.lab10.x;
-        e.wmix = ARCH_DETAIL_WISP_MIX;
-        e.bmix = ARCH_DETAIL_BILLOW_MIX;
-        e.mean_w = vc_arch.carve.y;
-        e.mean_b = vc_arch.carve.z;
         return e;
     }
     let cv = arch_cloud_vars(uv);
     // varsoft (x): edge softness.
     e.feather = clamp(vc_arch.lab9.x * (1.0 + 0.7 * vc_arch.lab12.x * cv.x), 0.0, 1.0);
     e.toe = max(vc_arch.lab9.z * (1.0 + 0.5 * vc_arch.lab12.x * cv.x), 0.02);
-    // varwisp and varscale (y): fine frayed rims or broad smooth lobes.
-    e.wisp = vc_arch.lab9.w * max(1.0 + vc_arch.lab12.y * cv.y, 0.0);
-    let s = vc_arch.lab12.z * cv.y;
-    e.wmix = clamp(ARCH_DETAIL_WISP_MIX + 0.45 * s, 0.0, 1.0);
-    e.bmix = clamp(ARCH_DETAIL_BILLOW_MIX + 0.45 * s, 0.0, 1.0);
-    e.mean_w = vc_arch.carve.y + vc_arch.lab13.x * (e.wmix - ARCH_DETAIL_WISP_MIX);
-    e.mean_b = vc_arch.carve.z + vc_arch.lab13.y * (e.bmix - ARCH_DETAIL_BILLOW_MIX);
-    // varero (z): erosion and vapour, the vapour held to 0.2 (or its centre if higher).
-    let ero_k = max(1.0 + vc_arch.lab12.w * cv.z, 0.0);
-    e.ero = vc_arch.lab10.x * ero_k;
-    let vapour_c = max(vc_arch.lab9.y, 0.0);
-    e.vapour = min(vapour_c * ero_k, max(vapour_c, 0.2));
     return e;
 }
 
@@ -952,18 +931,15 @@ fn arch_density_cells(
         return vec3<f32>(0.0, h_local, amb_h);
     }
     let s1 = clamp(raw1, 0.0, 1.0);
-    // The margin: 1 at the shape noise's cut, 0 from half the ramp in (the LAB edge terms' weight).
-    let margin = 1.0 - smoothstep(0.0, 0.5, s1);
 
     // 4. The detail noise: the core is untouched by it, so the core skips it (and the curl map).
     // `s2raw` is the result before the clamp: under 0 outside the cut, where the LAB vapour reaches.
     var s2raw = min(raw1, 1.0);
     var n_d_billow = vc_arch.carve.z;
     {
-        // Dense and high: billows. Thin and low: wisps. LAB edgewisp (lab9.w; 0 off): the margin
-        // leans toward the wisps' filaments.
-        let f_bil = clamp(0.5 + 0.8 * s1 - 1.2 * wisp - edge.wisp * margin, 0.0, 1.0);
-        var n_d = mix(edge.mean_w, edge.mean_b, f_bil);
+        // Dense and high: billows. Thin and low: wisps.
+        let f_bil = clamp(0.5 + 0.8 * s1 - 1.2 * wisp, 0.0, 1.0);
+        var n_d = mix(vc_arch.carve.y, vc_arch.carve.z, f_bil);
         let detail_mip = log2(foot / ARCH_DETAIL_TEXEL) + vc_arch.wind.z;
         if detailed && detail_mip < 4.5 {
             var pd = pos + adv;
@@ -974,17 +950,14 @@ fn arch_density_cells(
             let curl_mip = clamp(log2(foot / ARCH_CURL_TEXEL) + 0.5, 0.0, 6.0);
             let c_xz = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pd.xz + pos.y * vec2<f32>(0.55, 0.45)) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
             let c_xy = textureSampleLevel(vc_curl_map, vc_repeat_sampler, vec2<f32>(pd.x + pd.z * 0.5, pd.y) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
-            // LAB edgewarp (lab10.y; 0 off): a floor on that warp at the margin, so firm crowns
-            // fray into sheared strands at their edge while their body stays sculpted.
-            let body_keep = max(mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp)), vc_arch.lab10.y * margin);
+            let body_keep = max(mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp)), 0.0);
             pd += vec3<f32>(c_xz.x + 0.5 * c_xy.x, 0.25 * c_xy.y, c_xz.y) * (ARCH_WISP_AMP * vc_arch.lab2.z * body_keep);
             let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, max(detail_mip, 0.0));
-            let live = mix(mix(e.r, e.g, edge.wmix), mix(e.b, e.a, edge.bmix), f_bil);
+            let live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);
             n_d = mix(live, n_d, smoothstep(3.0, 4.5, detail_mip));
         }
         n_d_billow = n_d;
-        // LAB edgeero (lab10.x; 0 off): the detail erodes the margin harder than the body.
-        let c_d = mix(0.60, 0.80, wisp) * n_d * (ARCH_DETAIL_GAIN * vc_arch.lab1.x) * (1.0 + edge.ero * margin);
+        let c_d = mix(0.60, 0.80, wisp) * n_d * (ARCH_DETAIL_GAIN * vc_arch.lab1.x);
         // The billows crease full-density crowns too (the divisor no longer cancels the carve there).
         s2raw = (s2raw - c_d) / max(1.0 - vc_arch.lab5.z * c_d, 0.25);
     }
@@ -1095,7 +1068,7 @@ fn arch_deck_shade(uv: vec2<f32>, here_a: f32) -> f32 {
 // light of its own. Under a thick deck every term of the light model saturates (each exp(-tau)
 // toward the sun is ~0, the sky light is cut by the column above to its floor several times
 // over), so the underside reads one near-black value however thick or thin the deck is above
-// it [observed in sweep-7 exp "r2-nofog" and "c6-nofog"]. What lights a thick layer's underside
+// it [observed in stills of a thick deck without fog, 2026-12-13]. What lights a thick layer's underside
 // is the diffuse light coming through it, which falls with the optical depth of the column
 // above as 1 / (1 + 3/4 (1 - g) tau) and never runs out [hypothesis: the two-stream form for a
 // thick layer that scatters without absorbing, g about 0.85 for cloud droplets; constants not
