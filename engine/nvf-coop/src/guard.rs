@@ -138,6 +138,9 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
+        // An automatic weapon's shots, a few a second each with its spark, decal and blood
+        // [design: a burst of 40, 30 a second, as a hit's].
+        Kind::Item(repl_kind::IMPACT) => r(40.0, 30.0),
         Kind::Item(_) => None,
     }
 }
@@ -201,8 +204,18 @@ pub trait FormCheck: Send + Sync {
         let _ = form;
         true
     }
+    /// An impact record (IPCT). By default every form passes.
+    fn impact(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
     /// An explosion record (EXPL). By default every form passes.
     fn explosion(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
+    /// An ammunition record (AMMO). By default every form passes.
+    fn ammo(&self, form: u32) -> bool {
         let _ = form;
         true
     }
