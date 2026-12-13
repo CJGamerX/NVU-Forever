@@ -2476,6 +2476,9 @@ pub const MAX_NAVMESH_WAYPOINTS: usize = 256;
 pub type NavPathProvider =
     Arc<dyn Fn([f32; 3], [f32; 3]) -> Result<Vec<[f32; 3]>, String> + Send + Sync>;
 
+/// Thread-safe terrain sculpt evaluator wired from `Phase3bBridge`.
+pub type TerrainSculptProvider = Arc<dyn Fn(f32, f32, f32) -> f32 + Send + Sync>;
+
 /// Shared lock-free-snapshot + queued-command bridge connecting `fnv_codemod::Host`
 /// to `nvf-play` (physics, input, camera, time-scale, events) and `nvforever` (animations).
 #[derive(Resource, Clone, Default)]
@@ -2483,6 +2486,8 @@ pub struct Phase2bBridge {
     queues: Arc<Mutex<Phase2bBridgeQueues>>,
     input: Arc<RwLock<InputSnapshotMirror>>,
     nav_provider: Arc<RwLock<Option<NavPathProvider>>>,
+    terrain_sculpt_provider: Arc<RwLock<Option<TerrainSculptProvider>>>,
+    phase3g: Arc<RwLock<Option<crate::codemod_p3g::Phase3gBridge>>>,
 }
 
 impl Phase2bBridge {
@@ -2492,6 +2497,22 @@ impl Phase2bBridge {
             .nav_provider
             .write()
             .unwrap_or_else(PoisonError::into_inner) = provider;
+    }
+
+    /// Register or clear the live Phase 3B terrain sculpt evaluator (`world-builder`).
+    pub fn set_terrain_sculpt_provider(&self, provider: Option<TerrainSculptProvider>) {
+        *self
+            .terrain_sculpt_provider
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = provider;
+    }
+
+    /// Attach the Pillar 7 (`3G`) DevTools bridge to record raycasts for debug gizmos.
+    pub fn set_phase3g_bridge(&self, bridge: crate::codemod_p3g::Phase3gBridge) {
+        *self
+            .phase3g
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(bridge);
     }
 
     pub fn drain_play(&self) -> Vec<Phase2bAction> {
@@ -2650,7 +2671,16 @@ impl Phase2bHost for Phase2bBridge {
     }
 
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32> {
-        with_lent_queries(|q| q.sample_terrain_height(x, y)).flatten()
+        let base_z = with_lent_queries(|q| q.sample_terrain_height(x, y)).flatten()?;
+        let provider = self
+            .terrain_sculpt_provider
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Some(match provider {
+            Some(f) => f(x, y, base_z),
+            None => base_z,
+        })
     }
 
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
@@ -2658,7 +2688,25 @@ impl Phase2bHost for Phase2bBridge {
     }
 
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Result<Option<HostRayHit>, String> {
-        Ok(with_lent_queries(|q| q.raycast(from, to)).flatten())
+        let hit = with_lent_queries(|q| q.raycast(from, to)).flatten();
+        if let Some(p3g) = self
+            .phase3g
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            let dx = to[0] - from[0];
+            let dy = to[1] - from[1];
+            let dz = to[2] - from[2];
+            let len = (dx * dx + dy * dy + dz * dz).sqrt();
+            let dir = if len > 1e-6 {
+                [dx / len, dy / len, dz / len]
+            } else {
+                [0.0, 1.0, 0.0]
+            };
+            p3g.record_raycast_now(from, dir, len, hit.as_ref().map(|h| h.point));
+        }
+        Ok(hit)
     }
 
     fn find_navmesh_path(

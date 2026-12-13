@@ -2,14 +2,14 @@ use crate::files::{read_bounded_file, MAX_MANIFEST_BYTES};
 use anyhow::{bail, ensure, Context, Result};
 use semver::{Version, VersionReq};
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
 
 /// The original code-mod API spelling. Kept for 0.1 source compatibility;
 /// [`ApiVersion`] names every supported version.
 pub const API_VERSION: &str = "0.1";
 /// Every manifest `api` spelling this host accepts, oldest first.
-pub const API_VERSIONS: &[&str] = &["0.1", "0.2"];
+pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
@@ -55,12 +55,13 @@ fn safe_relative_script_path(name: &str) -> bool {
         })
 }
 
-/// The code-mod API a manifest selects with `api = "0.1"` or `api = "0.2"`.
+/// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, or `"0.3"`.
 /// Package `version` is independent of this contract version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ApiVersion {
     V01,
     V02,
+    V03,
 }
 
 impl ApiVersion {
@@ -69,6 +70,7 @@ impl ApiVersion {
         match api {
             "0.1" => Ok(Self::V01),
             "0.2" => Ok(Self::V02),
+            "0.3" => Ok(Self::V03),
             _ => bail!("unsupported code-mod API {api}"),
         }
     }
@@ -78,6 +80,7 @@ impl ApiVersion {
         match self {
             Self::V01 => "0.1",
             Self::V02 => "0.2",
+            Self::V03 => "0.3",
         }
     }
 }
@@ -115,7 +118,40 @@ pub struct Manifest {
     #[serde(default)]
     pub load: Load,
     #[serde(default)]
+    pub dependencies: BTreeMap<String, DependencySpec>,
+    #[serde(default)]
     pub limits: Limits,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum DependencySpec {
+    Simple(VersionReq),
+    Detailed(DetailedDependency),
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetailedDependency {
+    pub version: VersionReq,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+impl DependencySpec {
+    pub fn version(&self) -> &VersionReq {
+        match self {
+            Self::Simple(req) => req,
+            Self::Detailed(d) => &d.version,
+        }
+    }
+
+    pub fn is_optional(&self) -> bool {
+        match self {
+            Self::Simple(_) => false,
+            Self::Detailed(d) => d.optional,
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -174,7 +210,29 @@ fn relative_file(name: &str, extension: &str) -> bool {
 }
 
 impl Manifest {
-    /// The selected code-mod API. Fails for spellings other than `0.1`/`0.2`,
+    /// Required dependencies from both `[dependencies]` (non-optional) and `[load.requires]`.
+    pub fn required_dependencies(&self) -> impl Iterator<Item = (&str, &VersionReq)> {
+        self.load
+            .requires
+            .iter()
+            .map(|r| (r.id.as_str(), &r.version))
+            .chain(
+                self.dependencies
+                    .iter()
+                    .filter(|(_, spec)| !spec.is_optional())
+                    .map(|(id, spec)| (id.as_str(), spec.version())),
+            )
+    }
+
+    /// Optional dependencies from `[dependencies]` (`optional = true`).
+    pub fn optional_dependencies(&self) -> impl Iterator<Item = (&str, &VersionReq)> {
+        self.dependencies
+            .iter()
+            .filter(|(_, spec)| spec.is_optional())
+            .map(|(id, spec)| (id.as_str(), spec.version()))
+    }
+
+    /// The selected code-mod API. Fails for spellings other than `0.1`/`0.2`/`0.3`,
     /// so callers holding a hand-built manifest see the same error as `parse`.
     pub fn api_version(&self) -> Result<ApiVersion> {
         ApiVersion::parse(&self.api)
@@ -280,6 +338,14 @@ impl Manifest {
             .chain(manifest.load.requires.iter().map(|r| &r.id))
         {
             validate_id(id)?;
+        }
+        for dep_id in manifest.dependencies.keys() {
+            validate_id(dep_id)?;
+            ensure!(
+                dep_id != &manifest.id,
+                "code mod {:?} cannot depend on itself",
+                manifest.id
+            );
         }
         Ok(manifest)
     }

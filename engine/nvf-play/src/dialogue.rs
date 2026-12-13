@@ -589,6 +589,16 @@ impl DialogueScreen {
         (self.list, self.selected, self.framed)
     }
 
+    /// After an act: the selection on a choice still offered. A failed speech challenge
+    /// with no failure line takes its own row away and leaves the list (the lines said, so
+    /// [`DialogueScreen::list`]) as it was; the last row's selection stood past the end and
+    /// the draw before the next input framed nothing (#7553, BUG-0192) [design].
+    fn keep_in(&mut self, conv: Option<&fnv_game::dialogue::Conversation>) {
+        if let Some(c) = conv {
+            self.selected = self.selected.min(c.choices.len().saturating_sub(1));
+        }
+    }
+
     fn new(talks: Vec<TalkScript>, unattended: bool) -> DialogueScreen {
         let aid_delay = std::env::var("NVF_PLAY_TEST_TALK_DELAY").ok().and_then(|d| d.trim().parse().ok()).unwrap_or(AID_CHOOSE_SECONDS);
         let debug_break = debug_switch(std::env::var("NVF_PLAY_DEBUG_TALK_BREAK").ok().as_deref());
@@ -1005,7 +1015,14 @@ pub(crate) fn input(
     // The player.
     if act.is_none() && *state.get() == PlayState::Dialogue {
         let shift = keys.any_pressed([ShiftLeft, ShiftRight]);
-        let confirm = keys.any_just_pressed([Enter, NumpadEnter, Space]) || controls.just_pressed(Control::Activate);
+        // On a controller pad A is Enter here (`crate::pad::menu_keys`, as it goes down); an
+        // Activate on that button is not read again (#7322).
+        let confirm = confirm_of(
+            keys.any_just_pressed([Enter, NumpadEnter, Space]),
+            activate_is_enter(&controls.bindings),
+            controls.just_pressed(Control::Activate),
+            crate::bindings::keys_with_pad() && controls.physical_just_pressed(Control::Activate),
+        );
         if keys.just_pressed(Tab) && shift {
             // Only with the debug switch; otherwise Shift+Tab does nothing (it is not Tab).
             if sc.debug_break {
@@ -1082,10 +1099,40 @@ pub(crate) fn input(
             (None, _) => info!("dialogue: {op} {index:?} by {by}"),
         }
         notes.push(serde_json::json!({"kind": "talk_input", "op": op, "index": index, "by": by, "error": error}));
+        sc.keep_in(rt.game.dialogue.as_ref());
     }
     for n in notes {
         st.trace_note(n);
     }
+}
+
+/// Whether the controller's Activate sits on the button that is Enter in a conversation
+/// (`crate::pad::menu_keys`: pad A, as it goes down), so the conversation takes that press
+/// from Enter alone. Read as Activate too it would count twice when Activate shares its
+/// button with a hold or a double tap (`Grab=Hold A`): the resolver gives that Activate
+/// on the release, after Enter already skipped the line on the press, and the release
+/// then chose the reply shown next [observed: #7322's report, a DualSense through
+/// DS4Windows; the two readings: this module and `crate::pad::resolver`]. A combo on the
+/// button is still read as Activate (its own press, not A's alone). The keyboard and
+/// mouse keep their Activate.
+pub(crate) fn activate_is_enter(b: &crate::bindings::Bindings) -> bool {
+    use crate::pad::binding::PadBinding;
+    if b.device != crate::bindings::InputDevice::Controller {
+        return false;
+    }
+    let button = match b.pad_binding(Control::Activate) {
+        Some(PadBinding::Press(crate::pad::PadInput::Button(x)) | PadBinding::Hold(x) | PadBinding::Double(x)) => x,
+        _ => return false,
+    };
+    let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::DIALOGUE), tab: 0 };
+    crate::pad::menu_key_at(button, at) == Some(KeyCode::Enter)
+}
+
+/// The conversation's confirm this frame: Enter or Space gone down, or Activate. When
+/// Activate sits on the controller's Enter button ([`activate_is_enter`]) only its keyboard
+/// key counts (`keys_activate`, with Keys With Pad): the button's press is Enter's.
+fn confirm_of(enter: bool, activate_on_enter: bool, activate: bool, keys_activate: bool) -> bool {
+    enter || if activate_on_enter { keys_activate } else { activate }
 }
 
 /// `PlayState::Dialogue` exactly while a conversation runs, unless an engine menu
@@ -1167,6 +1214,104 @@ pub(crate) fn install_classic_input_fixture(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #7322: a conversation worked by a controller, frame by frame, as `input` reads it:
+    /// pad A as Enter on its way down (`crate::pad::menu_keys`), Activate as the resolver
+    /// gives it (`crate::pad::resolver`), and [`confirm_of`]. A confirm while a line is said
+    /// skips it and the replies come up; a confirm on the replies chooses.
+    struct PadTalk {
+        bindings: crate::bindings::Bindings,
+        resolver: crate::pad::resolver::PadResolver,
+        /// A down last frame.
+        was: bool,
+        /// The replies are up (the line was skipped).
+        choosing: bool,
+        chosen: usize,
+        /// Whether Activate is left to Enter ([`activate_is_enter`]); off: as before the fix.
+        fixed: bool,
+    }
+
+    impl PadTalk {
+        fn new(fixed: bool) -> PadTalk {
+            use crate::pad::binding::PadBinding;
+            use crate::pad::PadInput;
+            let mut bindings = crate::bindings::Bindings::game_defaults();
+            bindings.device = crate::bindings::InputDevice::Controller;
+            bindings.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+            bindings.set_pad_binding(Control::Grab, Some(PadBinding::Hold(GamepadButton::South)));
+            PadTalk { bindings, resolver: Default::default(), was: false, choosing: false, chosen: 0, fixed }
+        }
+
+        /// One frame with A down or up.
+        fn frame(&mut self, a: bool) {
+            use crate::pad::resolver::{ButtonNow, Timing};
+            let now = ButtonNow { pressed: a, just_pressed: a && !self.was, just_released: !a && self.was };
+            self.was = a;
+            let binds = self.bindings.pad_bindings();
+            self.resolver.step(&binds, Timing::default(), |b| if b == GamepadButton::South { now } else { ButtonNow::default() }, 1.0 / 60.0);
+            let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::DIALOGUE), tab: 0 };
+            let enter = now.just_pressed && crate::pad::menu_key_at(GamepadButton::South, at) == Some(KeyCode::Enter);
+            let activate = self.resolver.get(Control::Activate).map_or(now.just_pressed, |v| v.just_pressed());
+            let on_enter = self.fixed && activate_is_enter(&self.bindings);
+            if confirm_of(enter, on_enter, activate, false) {
+                if self.choosing {
+                    self.chosen += 1;
+                } else {
+                    self.choosing = true;
+                }
+            }
+        }
+
+        fn press(&mut self, held: usize, after: usize) {
+            for _ in 0..held {
+                self.frame(true);
+            }
+            for _ in 0..after {
+                self.frame(false);
+            }
+        }
+    }
+
+    #[test]
+    fn one_pad_a_press_that_skips_a_line_chooses_no_reply() {
+        // As reported: Activate=A and Grab=Hold A. Before the fix the press skipped (Enter)
+        // and its release chose (the resolver's Activate).
+        let mut before = PadTalk::new(false);
+        before.press(6, 4);
+        assert!(before.choosing && before.chosen == 1, "the reported double reading: skip and choose");
+
+        let mut t = PadTalk::new(true);
+        assert!(activate_is_enter(&t.bindings));
+        t.press(6, 4);
+        assert!(t.choosing, "the press skipped the line");
+        assert_eq!(t.chosen, 0, "and chose no reply");
+        // A later, separate press chooses.
+        t.press(6, 4);
+        assert_eq!(t.chosen, 1, "a second press chooses");
+        // Held past the Hold time (Grab's hold): still one press, one choice.
+        t.press(40, 4);
+        assert_eq!(t.chosen, 2, "a long press is one choice too");
+    }
+
+    #[test]
+    fn activate_is_read_as_before_off_the_controllers_enter() {
+        use crate::pad::binding::PadBinding;
+        use crate::pad::PadInput;
+        let mut b = crate::bindings::Bindings::game_defaults();
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+        // Keyboard and mouse: Activate as ever.
+        b.device = crate::bindings::InputDevice::KeyboardMouse;
+        assert!(!activate_is_enter(&b));
+        assert!(confirm_of(false, false, true, false), "E confirms");
+        // A controller with Activate on another button: Activate confirms.
+        b.device = crate::bindings::InputDevice::Controller;
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::West))));
+        assert!(!activate_is_enter(&b));
+        // On A: Enter's, and E with Keys With Pad still confirms.
+        b.set_pad_binding(Control::Activate, Some(PadBinding::Press(PadInput::Button(GamepadButton::South))));
+        assert!(activate_is_enter(&b));
+        assert!(!confirm_of(false, true, true, false) && confirm_of(false, true, false, true) && confirm_of(true, true, false, false));
+    }
 
     #[test]
     fn tab_leaves_a_topic_list_without_goodbye() {

@@ -7,7 +7,7 @@
 //! **Eight tabs, the original's four categories first** [design: #1953; the original's
 //! Settings opens Gameplay, Display, Audio and Controls, observed in the original's pause
 //! menu, 2026-11-09; the owner's menu overhaul, 2026-11-15]: Gameplay, Display, Audio,
-//! Controls, then Graphics, NVF Features, Tweaks and Debug ([`TAB_ORDER`]). Each tab lists
+//! Controls, then Graphics, NVF Features, Tweaks and Debug. Code Mods follows Debug when packages are discovered. Each tab lists
 //! its [`SECTIONS`] in order, each a **category**: a heading the player can open and close,
 //! an empty line after each open one ([`ResolvedLayout::tab_entries`]).
 //!
@@ -21,7 +21,7 @@
 //!
 //! **A row the table does not name** stays under the group it registered with, used as its
 //! tab with no heading, after the tab's named rows, in registry order; a group that is
-//! none of the tabs becomes a tab of its own after Debug ([`resolve_layout`]). The engine's
+//! none of the tabs becomes a tab of its own after the named tabs ([`resolve_layout`]). The engine's
 //! own rows are all named (a test keeps it so); the fallback is for what a later change
 //! adds before it places its row.
 //!
@@ -46,11 +46,11 @@ pub use nvf_settings_layout::*;
 use crate::settings::Setting;
 
 #[cfg(test)]
-pub const DESKTOP_TAB_ORDER: [&str; 8] = nvf_settings_layout::TAB_ORDER;
+pub const DESKTOP_TAB_ORDER: [&str; 9] = nvf_settings_layout::TAB_ORDER;
 #[cfg(target_os = "android")]
-pub const TAB_ORDER: [&str; 9] = MOBILE_TAB_ORDER;
+pub const TAB_ORDER: [&str; 10] = MOBILE_TAB_ORDER;
 #[cfg(not(target_os = "android"))]
-pub const TAB_ORDER: [&str; 8] = nvf_settings_layout::TAB_ORDER;
+pub const TAB_ORDER: [&str; 9] = nvf_settings_layout::TAB_ORDER;
 
 /// One line of a section: a registered row (its index in the registry) or a Controls row
 /// (its name after [`CONTROL_PREFIX`]).
@@ -133,11 +133,14 @@ pub struct ResolvedLayout {
 /// missing optional row left out, a section left with none dropped), then each tab's
 /// unnamed rows, then the unnamed groups' tabs. Every registered row is in it once.
 pub fn resolve_layout(list: &[Setting]) -> ResolvedLayout {
-    if cfg!(target_os = "android") {
+    let mut layout = if cfg!(target_os = "android") {
         resolve_layout_with(list, &TAB_ORDER, MOBILE_SECTIONS, ANDROID_SECTIONS)
     } else {
         resolve_layout_with(list, &TAB_ORDER, &[], &[])
-    }
+    };
+    // Budget rows register only after package discovery. Keep other empty tabs.
+    layout.tabs.retain(|tab| tab.name != "Code Mods" || !tab.sections.is_empty());
+    layout
 }
 
 #[cfg(test)]
@@ -562,6 +565,7 @@ mod shared_table_tests {
         ("subsurface-scattering", "Graphics"),
         ("ssgi", "Graphics"),
         ("rt-bounce-light", "Graphics"),
+        ("rt-bounce-light-outdoors", "Graphics"),
         ("rt-bounce-look", "Graphics"),
         ("rt-lamp-shadows", "Graphics"),
         ("tonemap-preset", "Graphics"),
@@ -572,6 +576,8 @@ mod shared_table_tests {
         ("water-effects", "Graphics"),
         ("water-mirror", "Graphics"),
         ("quality", "Graphics"),
+        // Adaptive quality (nvforever quality_governor.rs).
+        ("adaptive-quality", "Graphics"),
         ("volume-master", "Sound"),
         ("volume-music", "Sound"),
         ("volume-footstep", "Sound"),
@@ -586,6 +592,14 @@ mod shared_table_tests {
         ("god-mode", "Debug"),
         ("navmesh", "Debug"),
         ("terrain-wireframe", "Debug"),
+        ("codemod-asset-budget", "Code Mods"),
+        ("codemod-gltf-max-texture-dim", "Code Mods"),
+        ("codemod-gltf-max-file-mb", "Code Mods"),
+        ("codemod-gltf-max-texture-mb", "Code Mods"),
+        ("codemod-gltf-max-textures", "Code Mods"),
+        ("codemod-gltf-max-nodes", "Code Mods"),
+        ("codemod-gltf-max-vertices", "Code Mods"),
+        ("codemod-gltf-max-keyframes", "Code Mods"),
         ("send-reports", "Reports"),
         ("reports-delete", "Reports"),
         ("coop", "Gameplay"),
@@ -839,11 +853,21 @@ mod shared_table_tests {
     }
 
     #[test]
+    fn runtime_layout_shows_code_mods_only_with_registered_budgets() {
+        let stock = super::resolve_layout(&registry(&[("difficulty", "Gameplay")]));
+        assert!(stock.tab("Code Mods").is_none());
+        assert!(stock.tab("Tweaks").is_some());
+
+        let installed = super::resolve_layout(&registry(&[("codemod-asset-budget", "Code Mods")]));
+        assert_eq!(installed.tab("Code Mods").unwrap().sections[0].placement.heading, Some("Asset budget"));
+    }
+
+    #[test]
     fn desktop_layout_excludes_android_sections_and_stamp() {
         let list = registry(&[("difficulty", "Gameplay"), ("hud-scale-v2", "Display"), ("touch-dialogue", "Gameplay"), ("controller-ads-v1", "Controller")]);
         let at = |k: &str| list.iter().position(|s| s.key == k).unwrap();
         let l = super::resolve_desktop_layout(&list);
-        assert_eq!(l.tab_names()[..8], DESKTOP_TAB_ORDER);
+        assert_eq!(l.tab_names()[..DESKTOP_TAB_ORDER.len()], DESKTOP_TAB_ORDER);
         // None of the Android-only keys are named by desktop SECTIONS; they remain unnamed.
         assert_eq!(l.unnamed(), 3);
         assert_eq!(l.placement_of(at("hud-scale-v2")), Some(Placement::tab("Display")));
@@ -893,8 +917,10 @@ mod shared_table_tests {
         assert_eq!(at("authored-reflections"), "Graphics > Detail and Distance", "right after Authored materials (#2981 reflections)");
         assert_eq!(at("mesh-terrain-blend"), "Graphics > Detail and Distance", "beside the terrain rows (#2661)");
         assert_eq!(at("terrain-parallax"), "Graphics > Detail and Distance", "after terrain anti-tiling (#3322)");
-        assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials", "terrain-anti-tiling"], "it draws the authored height maps, and never marches under anti-tiling (#5135)");
-        assert!(needs("terrain-parallax").iter().any(|r| r.parent == "terrain-anti-tiling" && r.choices == ["Off"]), "greyed while anti-tiling is on");
+        assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials"], "it draws the authored height maps (#3322)");
+        for key in ["terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast"] {
+            assert!(!needs(key).iter().any(|r| r.parent == "terrain-anti-tiling"), "{key}: not greyed under anti-tiling: the march runs over its taps (#7343; #5135 greyed it)");
+        }
         assert_eq!(at("terrain-parallax-depth"), "Graphics > Detail and Distance", "right after Terrain parallax (#7342)");
         let detail = nvf_settings_layout::SECTIONS.iter().find(|s| s.keys.contains(&"terrain-parallax")).unwrap().keys;
         assert_eq!(detail.iter().position(|k| *k == "terrain-parallax-depth"), detail.iter().position(|k| *k == "terrain-parallax").map(|i| i + 1));
@@ -903,7 +929,6 @@ mod shared_table_tests {
             vec![
                 Rule { parent: "authored-materials", choices: &[], why: "Needs Authored Materials." },
                 Rule { parent: "terrain-parallax", choices: &[], why: "Needs Terrain Parallax." },
-                Rule { parent: "terrain-anti-tiling", choices: &["Off"], why: "Not with Terrain anti-tiling." },
             ],
             "greyed whenever Terrain parallax is greyed or off"
         );
@@ -932,11 +957,13 @@ mod shared_table_tests {
         // Sun shafts have no shared rule: whether Volumetric light replaces them depends on its
         // strength (nvforever settings.rs `shafts_status`, the game's page alone).
         assert_eq!(needs("light-shafts"), vec![]);
-        // #3009's ray-traced rows: the last two need the bounce light; the lamp shadows need
-        // Physical lighting off as well, the look does not (it sets the bounce's gain there).
+        // #3009's ray-traced rows: the last three need the bounce light; the outdoors row and the
+        // lamp shadows need Physical lighting off as well, the look does not (it sets the
+        // bounce's gain there).
         let bounce = Rule { parent: "rt-bounce-light", choices: &[], why: "Needs Ray-traced bounce light." };
         let not_physical = Rule { parent: "physical-pbr", choices: &["Off"], why: "Not with Physical lighting yet." };
         assert_eq!(needs("rt-bounce-light"), vec![]);
+        assert_eq!(needs("rt-bounce-light-outdoors"), vec![bounce, not_physical], "the window is not made under Physical lighting");
         assert_eq!(needs("rt-bounce-look"), vec![bounce], "the look acts under Physical lighting");
         assert_eq!(needs("rt-lamp-shadows"), vec![bounce, not_physical]);
         assert_eq!(l.control_placement("bind:Jump").unwrap().path(), "Controls > Movement");
@@ -981,7 +1008,7 @@ mod shared_table_tests {
         let list = registry(&[("difficulty", "Gameplay"), ("new-switch", "Gameplay"), ("odd-sound", "Sound"), ("x1", "Mods"), ("volume-master", "Sound"), ("x2", "Extras"), ("x3", "Mods")]);
         let l = resolve_layout(&list);
         // After Debug, in the order the groups first appear in the registry; Sound is not Audio.
-        assert_eq!(l.tab_names()[8..], ["Sound", "Mods", "Extras"]);
+        assert_eq!(l.tab_names()[TAB_ORDER.len()..], ["Sound", "Mods", "Extras"]);
         assert_eq!(keys(&list, &l, "Gameplay"), ["[Game]", "difficulty", "", "new-switch"]);
         assert_eq!(keys(&list, &l, "Sound"), ["odd-sound"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master"]);
@@ -1337,7 +1364,7 @@ mod android_profile_tests {
         let list = registry(&[("difficulty", "Gameplay"), ("new-switch", "Gameplay"), ("odd-sound", "Sound"), ("x1", "Mods"), ("volume-master", "Sound"), ("x2", "Extras"), ("x3", "Mods")]);
         let l = resolve_layout(&list);
         // After Debug, in the order the groups first appear in the registry; Sound is not Audio.
-        assert_eq!(l.tab_names()[8..], ["Sound", "Mods", "Extras"]);
+        assert_eq!(l.tab_names()[TAB_ORDER.len()..], ["Sound", "Mods", "Extras"]);
         assert_eq!(keys(&list, &l, "Gameplay"), ["[Game]", "difficulty", "", "new-switch"]);
         assert_eq!(keys(&list, &l, "Sound"), ["odd-sound"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master"]);
@@ -1477,7 +1504,7 @@ mod android_profile_tests {
             }
         }
         assert_eq!(before, list.iter().map(|s| (s.key, s.group, s.label, s.note)).collect::<Vec<_>>());
-        assert_eq!(resolve_desktop_layout(&list).tab_names()[..8], DESKTOP_TAB_ORDER);
+        assert_eq!(resolve_desktop_layout(&list).tab_names()[..DESKTOP_TAB_ORDER.len()], DESKTOP_TAB_ORDER);
     }
 
     #[test]
@@ -1576,11 +1603,13 @@ mod android_profile_tests {
     #[test]
     fn platform_profile_and_missing_optional_mobile_rows_keep_the_shared_page() {
         let list = registry(&[("difficulty", "Gameplay"), ("touch-gyro-v1", "Controller"), ("odd", "Mods")]);
-        let expected = if cfg!(target_os = "android") {
+        let mut expected = if cfg!(target_os = "android") {
             resolve_mobile_layout(&list)
         } else {
             resolve_desktop_layout(&list)
         };
+        // The explicit profile includes the optional tab in its table.
+        expected.tabs.retain(|tab| tab.name != "Code Mods");
         assert_eq!(super::resolve_layout(&list), expected);
         let mobile = resolve_mobile_layout(&list);
         assert_eq!(keys(&list, &mobile, MOBILE_TAB), ["[Gyroscope]", "touch-gyro-v1"]);

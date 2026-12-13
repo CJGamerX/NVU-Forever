@@ -69,9 +69,11 @@ pub struct Triggers {
     /// aid (nvforever game_digest.rs).
     pub entered: u64,
     /// The volumes of each candidate, once read (empty: no usable primitive or model
-    /// trigger), with the pose they were built at: a reference a script moves, turns
-    /// or rescales gets them built again at its new pose (#1091).
-    shapes: HashMap<FormId, (Pose, Vec<TriggerShape>)>,
+    /// trigger), with the pose they were built at and the script's primitive they were
+    /// built from (`Game::script_primitive`): a reference a script moves, turns or
+    /// rescales gets them built again at its new pose (#1091), one whose primitive a
+    /// script adds or resizes (AddPrimitive, SetPrimitiveBound) with its new bounds (#7547).
+    shapes: HashMap<FormId, (Pose, ScriptPrim, Vec<TriggerShape>)>,
     /// Candidates whose model had not been read yet.
     waiting: HashMap<FormId, Lookup>,
     /// When each candidate first waited for its model (game time): its script's
@@ -105,6 +107,9 @@ pub struct Triggers {
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,
+    /// OnTriggerLeave runs so far (test aid, the counterpart of [`Triggers::entered`]).
+    #[cfg(test)]
+    left: u64,
 }
 
 /// Cached Projectile Zone (`XTRI 23`) lookup state for a scripted non-actor reference (#3662).
@@ -171,12 +176,12 @@ impl Triggers {
     /// Every trigger volume built so far, at the pose it was built at (the collision
     /// view draws them, `crate::collision_view`).
     pub fn volumes(&self) -> impl Iterator<Item = &TriggerShape> {
-        self.shapes.values().flat_map(|(_, v)| v.iter()).chain(self.projectile_zones.values().filter_map(ProjectileZoneEntry::shape))
+        self.shapes.values().flat_map(|(_, _, v)| v.iter()).chain(self.projectile_zones.values().filter_map(ProjectileZoneEntry::shape))
     }
 
     /// A trigger reference's volumes, once built.
     pub fn shapes_of(&self, r: FormId) -> Option<&[TriggerShape]> {
-        self.shapes.get(&r).map(|(_, v)| v.as_slice())
+        self.shapes.get(&r).map(|(_, _, v)| v.as_slice())
     }
 
     /// The gas clouds' volumes built so far, by reference (`crate::gas_traps`); a
@@ -214,6 +219,9 @@ fn is_actor(sig: &[u8; 4]) -> bool {
 /// A reference's pose as its trigger volumes take it: position, rotation (the reference's
 /// angles) and scale.
 type Pose = ([f32; 3], [f32; 3], f32);
+/// A reference's primitive as the scripts left it (`Game::script_primitive`): whether a
+/// sphere, and its half extents; `None` when no script gave or changed one.
+type ScriptPrim = Option<(bool, [f32; 3])>;
 
 /// `r`'s pose now: its state's position and rotation (else its placement's) and its
 /// scale as GetScale reads it (SetScale's, else the placement's).
@@ -403,13 +411,24 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
             continue;
         }
         let Some(pose) = pose_of(rt, r) else { continue };
+        let prim = rt.game.script_primitive(r);
         // Moved, turned or rescaled since its volumes were built: build them again.
-        if rt.triggers.shapes.get(&r).is_some_and(|(at, _)| *at != pose) {
+        if rt.triggers.shapes.get(&r).is_some_and(|(at, _, _)| *at != pose) {
             rt.triggers.shapes.remove(&r);
             rt.triggers.gas.remove(&r);
             bevy::log::info!("script: trigger {} moved: its volumes follow", rt.game.data.name(r));
         }
-        if rt.triggers.waiting.get(&r).is_some_and(|l| matches!(l, Lookup::Model(.., at) if *at != pose)) {
+        // A script added or resized its primitive (AddPrimitive, SetPrimitiveBound) while
+        // it stood still: the new volume from this frame on [documented: SetPrimitiveBound
+        // changes the bound, AddPrimitive gives a trigger volume (docs/spec-notes/
+        // jip-last-14.md §2); design: the next update after the call, #7547].
+        if rt.triggers.shapes.get(&r).is_some_and(|(_, was, _)| *was != prim) {
+            rt.triggers.shapes.remove(&r);
+            rt.triggers.gas.remove(&r);
+            bevy::log::info!("script: trigger {} changed its primitive: its volume follows", rt.game.data.name(r));
+        }
+        // A primitive a script gave while the model was awaited wins over the model's.
+        if rt.triggers.waiting.get(&r).is_some_and(|l| matches!(l, Lookup::Model(.., at) if *at != pose || prim.is_some())) {
             rt.triggers.waiting.remove(&r);
         }
         if guest && !rt.triggers.from_model.contains(&r) && rt.triggers.shapes.contains_key(&r) {
@@ -423,7 +442,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
             match l {
                 Lookup::Shapes(s) => {
                     rt.triggers.from_model.remove(&r);
-                    rt.triggers.shapes.insert(r, (pose, s));
+                    rt.triggers.shapes.insert(r, (pose, prim, s));
                     if guest {
                         continue;
                     }
@@ -441,7 +460,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
                             bevy::log::info!("script: {} has {} gas volume(s) in its model", rt.game.data.name(r), gas.len());
                             rt.triggers.gas.insert(r, gas);
                         }
-                        rt.triggers.shapes.insert(r, (at, s));
+                        rt.triggers.shapes.insert(r, (at, prim, s));
                     }
                     // The model is not read yet: ask again on the next frame.
                     None => {
@@ -457,7 +476,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
             }
             rt.triggers.waiting_since.remove(&r);
         }
-        shapes.extend(rt.triggers.shapes[&r].1.iter().map(|s| (r, *s)));
+        shapes.extend(rt.triggers.shapes[&r].2.iter().map(|s| (r, *s)));
     }
     rt.triggers.prune_unloaded_projectile_zones(&rt.game);
     for r in hit_candidates {
@@ -536,6 +555,10 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
     for &(t, a) in &ch.left {
         let loaded = g.cell_of(t).is_some_and(|c| g.loaded_cells.contains(&c));
         if leave_reported(a, g.present(t), loaded) {
+            #[cfg(test)]
+            {
+                rt.triggers.left += 1;
+            }
             bevy::log::info!("script: {} left trigger {}", who(g, a), g.data.name(t));
             g.ref_event(t, event::ON_TRIGGER_LEAVE, Some(Value::Ref(a.0)), Some(a));
         }
@@ -623,6 +646,12 @@ mod tests {
         const PLAIN_REFR: FormId = FormId(0xA32);
         const NPC_REF: FormId = FormId(0xA33);
         const CREA_REF: FormId = FormId(0xA34);
+        const SCPT_TRIG: FormId = FormId(0xA12);
+        const ACTI_TRIG_BASE: FormId = FormId(0xA23);
+        /// A plain scripted trigger (OnTriggerEnter, an `XPRM` box of half extents 50,
+        /// no `XTRI`) far from the other references, for #7547.
+        const TRIG_REF: FormId = FormId(0xA35);
+        const TRIG_AT: [f32; 3] = [1000.0, -1000.0, 0.0];
 
         fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
             Subrecord { sig: *sig, data, extended: false }
@@ -689,14 +718,24 @@ mod tests {
                 &[sub(b"EDID", z("ScriptedNpc")), sub(b"SCRI", SCPT_HIT.0.to_le_bytes().to_vec()), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())],
             );
             let crea = record(b"CREA", 0, CREA_BASE.0, &[sub(b"EDID", z("ScriptedCrea")), sub(b"SCRI", SCPT_HIT_WITH.0.to_le_bytes().to_vec())]);
-            let acti = record(b"ACTI", 0, ACTI_BASE.0, &[sub(b"EDID", z("ScriptedActi")), sub(b"SCRI", SCPT_HIT.0.to_le_bytes().to_vec())]);
-            let scpts = [scpt_event(SCPT_HIT, "HitScript", event::ON_HIT), scpt_event(SCPT_HIT_WITH, "HitWithScript", event::ON_HIT_WITH)].concat();
+            let acti = [
+                record(b"ACTI", 0, ACTI_BASE.0, &[sub(b"EDID", z("ScriptedActi")), sub(b"SCRI", SCPT_HIT.0.to_le_bytes().to_vec())]),
+                record(b"ACTI", 0, ACTI_TRIG_BASE.0, &[sub(b"EDID", z("TriggerActi")), sub(b"SCRI", SCPT_TRIG.0.to_le_bytes().to_vec())]),
+            ]
+            .concat();
+            let scpts = [
+                scpt_event(SCPT_HIT, "HitScript", event::ON_HIT),
+                scpt_event(SCPT_HIT_WITH, "HitWithScript", event::ON_HIT_WITH),
+                scpt_event(SCPT_TRIG, "TriggerScript", event::ON_TRIGGER_ENTER),
+            ]
+            .concat();
             let cell_a_refs = [
                 placed_rec(b"REFR", ZONE_REF, "ZoneRef", ACTI_BASE, [0.0, 200.0, 64.0], Some([50.0, 50.0, 50.0]), Some(23)),
                 placed_rec(b"REFR", OTHER_LAYER_REF, "OtherLayerRef", ACTI_BASE, [100.0, 200.0, 64.0], Some([50.0, 50.0, 50.0]), Some(22)),
                 placed_rec(b"REFR", PLAIN_REFR, "PlainRefr", ACTI_BASE, [200.0, 200.0, 64.0], None, None),
                 placed_rec(b"ACHR", NPC_REF, "NpcRef", NPC_BASE, [300.0, 200.0, 64.0], None, None),
                 placed_rec(b"ACRE", CREA_REF, "CreaRef", CREA_BASE, [400.0, 200.0, 64.0], None, None),
+                placed_rec(b"REFR", TRIG_REF, "TriggerRef", ACTI_TRIG_BASE, TRIG_AT, Some([50.0, 50.0, 50.0]), None),
             ]
             .concat();
             let cells_inner = [cell_entry(CELL_A, "CacheCellA", &cell_a_refs), cell_entry(CELL_B, "CacheCellB", &[])].concat();
@@ -828,6 +867,102 @@ mod tests {
                 update(rt, &play, &phys, None, false);
             });
             assert!(rt.triggers.projectile_zones.is_empty(), "update() prunes unloaded cell entries");
+        }
+
+        /// The player standing still, its feet 120 units east of the trigger's centre:
+        /// outside its 50-unit box, inside once the box reaches 200 on X.
+        fn still_player() -> Capsule {
+            Capsule { feet: [TRIG_AT[0] + 120.0, TRIG_AT[1], TRIG_AT[2]], radius: 20.0, height: 128.0 }
+        }
+
+        /// One update with the player still: the frame's (entered, left) counts.
+        fn frame(rt: &mut Runtime, sim: &mut SimState, play: &PlayWorld, phys: &PhysState) -> (u64, u64) {
+            let (e, l) = (rt.triggers.entered, rt.triggers.left);
+            with_world(rt, sim, |rt| update(rt, play, phys, Some(still_player()), false));
+            (rt.triggers.entered - e, rt.triggers.left - l)
+        }
+
+        /// The trigger's script calls `name` (`SetPrimitiveBound X 200`, …) through the
+        /// script engine, as a script on it would: the value it returns.
+        fn on_trigger(rt: &mut Runtime, sim: &mut SimState, call: &str) -> f64 {
+            let ctx = fnv_game::game::RunCtx { self_ref: Some(TRIG_REF), ..Default::default() };
+            let v = with_world(rt, sim, |rt| rt.game.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({call})\nEnd\n"), ctx)).unwrap_or_else(|e| panic!("{call}: {e}"));
+            match v {
+                fnv_script::vm::XVal::Num(x) => x,
+                v => panic!("{call}: {v:?}"),
+            }
+        }
+
+        fn half_x(rt: &Runtime) -> f32 {
+            match rt.triggers.shapes_of(TRIG_REF).expect("the trigger's volumes are built") {
+                [TriggerShape { kind: TriggerKind::Box { half_extents }, .. }] => half_extents[0],
+                v => panic!("one box expected: {v:?}"),
+            }
+        }
+
+        /// #7547: SetPrimitiveBound on a trigger that does not move, with a player who does
+        /// not move either, changes the volume the next update tests (the spec note:
+        /// "the setter changes a trigger's volume from the next frame",
+        /// docs/spec-notes/jip-last-14.md §2): one enter after it grows over the player,
+        /// one leave after it shrinks back, none on the frames between.
+        #[test]
+        fn set_primitive_bound_on_a_still_trigger_enters_and_leaves_without_movement() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            // Warm the cache: the player stands outside the record's box, frame after frame.
+            for _ in 0..3 {
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "outside the 50-unit box");
+            }
+            assert!(!rt.triggers.inside.contains(&(TRIG_REF, FormId::PLAYER_REF)));
+            assert_eq!(half_x(rt), 50.0, "the cached volume is the record's");
+            assert_eq!(on_trigger(rt, &mut sim, "GetPrimitiveBound X"), 50.0, "the getter reads the record's bound");
+
+            // Grow X over the player; nobody moves.
+            assert_eq!(on_trigger(rt, &mut sim, "SetPrimitiveBound X 200"), 200.0);
+            assert_eq!(on_trigger(rt, &mut sim, "GetPrimitiveBound X"), 200.0, "the getter reads the new bound at once");
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0), "the next update enters the grown volume");
+            assert!(rt.triggers.inside.contains(&(TRIG_REF, FormId::PLAYER_REF)));
+            assert_eq!(half_x(rt), 200.0, "the cached volume follows the bound");
+            // The cached volume is the one a fresh lookup builds.
+            let fresh = with_world(rt, &mut sim, |rt| {
+                let pose = pose_of(rt, TRIG_REF).unwrap();
+                match lookup(&play, rt, TRIG_REF, pose) {
+                    Lookup::Shapes(s) => s,
+                    Lookup::Model(..) => panic!("a primitive, not a model"),
+                }
+            });
+            assert_eq!(rt.triggers.shapes_of(TRIG_REF).unwrap(), fresh.as_slice(), "cache = fresh lookup");
+            for _ in 0..3 {
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "no repeated enter on unchanged frames");
+            }
+
+            // Shrink it back; nobody moves.
+            assert_eq!(on_trigger(rt, &mut sim, "SetPrimitiveBound X 50"), 50.0);
+            assert_eq!(on_trigger(rt, &mut sim, "GetPrimitiveBound X"), 50.0);
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1), "the next update leaves the shrunk volume");
+            assert!(!rt.triggers.inside.contains(&(TRIG_REF, FormId::PLAYER_REF)));
+            assert_eq!(half_x(rt), 50.0);
+            for _ in 0..3 {
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "no repeated leave on unchanged frames");
+            }
+        }
+
+        /// #7547 control: the same enter and leave when the box keeps its bounds and the
+        /// trigger moves over the still player and back (#1091's path).
+        #[test]
+        fn moving_a_still_sized_trigger_over_the_player_enters_and_leaves() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            for _ in 0..3 {
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+            }
+            sim.world.get(TRIG_REF).unwrap().pos = [TRIG_AT[0] + 120.0, TRIG_AT[1], TRIG_AT[2]];
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (1, 0), "moved over the player: one enter");
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+            sim.world.get(TRIG_REF).unwrap().pos = TRIG_AT;
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1), "moved back: one leave");
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+            assert_eq!(half_x(rt), 50.0, "the bounds never changed");
         }
     }
 }
