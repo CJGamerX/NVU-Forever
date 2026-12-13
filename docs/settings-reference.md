@@ -2636,7 +2636,10 @@ graphics preset leaves the switch off. Enhanced turns it on.
   camera looks), or While moving (only as you move).
 - In full: A list: Off, Always, While moving; Always by default. With your weapon away the
   head turns up and down to where the camera looks (Always), or only while you move (While
-  moving); with the weapon out the upper body follows the view's quick tilts instead.
+  moving), and left and right too when the camera looks off your body's heading (the
+  Detached camera, Toggle POV circling), at most 60°; with the camera come round to your
+  face the head goes back ahead (#7805). With the weapon out the upper body follows the
+  view's quick tilts instead.
   Greyed while Third-person body motion is off.
 - Registered in `engine/nvforever/src/settings.rs`
 
