@@ -1,4 +1,4 @@
-# Spec notes: display sync and variable refresh (G-Sync, FreeSync) on Windows
+# Spec notes: display sync and variable refresh (G-Sync, FreeSync) on Windows and Wayland
 
 Not a behaviour of the original game: how NVForever's frames meet the screen's refresh
 (#1082). Tags: **[documented]** cites a public vendor, Microsoft, Khronos or crate source,
@@ -119,3 +119,23 @@ with "full screen only" too); on AMD, FreeSync is reported to support borderless
   the NVIDIA control panel's "G-SYNC Indicator"), and whether it feels smoother than
   Vertical sync in Primm. docs/owner-review.md.
 - The present modes this machine's surface offers, from the start-up log line (§1).
+
+## 4. Borderless full screen after a Wayland handoff (#7097)
+
+- [documented] In [#7097](https://github.com/LootJunkieAzza/NVForever/issues/7097)
+  the new window reaches full size before it is shown. On GNOME Wayland the monitor
+  then alternates between 48 and 96 Hz until the player changes Display sync. The
+  report covers all three starting choices.
+- [documented] `engine/nvforever/src/handoff.rs` (`reveal`) releases the save after
+  showing the window and waiting for the old run's acknowledgement or timeout.
+  In `engine/vendor/bevy_render/src/view/window/mod.rs`, `extract_windows` compares
+  the size and present mode on each frame. Neither has to change at release.
+  `present_mode_changed` makes `create_surfaces` configure the surface again with
+  the current mode.
+- [hypothesis] A swapchain configured while the successor is still taking over can
+  leave variable refresh stuck. Configuring it again after release may restore
+  normal refresh timing. The report does not establish the cause in the compositor.
+- [design] Once at release, request that configuration on the primary borderless
+  full-screen window with a native Wayland handle on Linux. Keep the player's
+  present mode and frame cap throughout. Check by loading a save with each Display
+  sync choice and watching the monitor's refresh counter without touching the row.
