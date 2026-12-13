@@ -8796,14 +8796,6 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<PauseView>().load_ask, Some((0, warning.clone())));
         assert!(loads(&app).is_empty());
-        app.update();
-        let world = app.world_mut();
-        let mut texts = world.query::<&Text>();
-        let text = texts.iter(world).map(|t| t.0.as_str()).collect::<Vec<_>>().join(" | ");
-        assert!(text.contains(&warning) && text.contains("Load it anyway?") && text.contains("Made by a newer build"), "{text}");
-        let mut buttons = world.query::<&PauseButton>();
-        let buttons: Vec<PauseButton> = buttons.iter(world).copied().collect();
-        assert!(buttons.contains(&PauseButton::LoadAnswer(true)) && buttons.contains(&PauseButton::LoadAnswer(false)) && !buttons.contains(&PauseButton::Delete), "{buttons:?}");
 
         // Cancel: no load, the page stays.
         press_only(&mut app, KeyCode::Escape);
@@ -8830,6 +8822,26 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<PauseView>().load_ask, None);
         assert_eq!(loads(&app), [PathBuf::from("From stable.nvfsave")]);
+    }
+
+    /// The newer-build question is drawn in the thumbnail's place, with Load and Cancel where
+    /// Delete was (docs/design/nightly-channel.md §6).
+    #[test]
+    fn the_newer_build_question_shows_the_warning_and_its_answers() {
+        let warning = "Made by Nightly 10 Dec 2026 (after 0.9.2); it may not load in 0.9.2.";
+        let mut app = settings_app(&[], Page::Load { selected: 0 });
+        app.init_resource::<Settings>();
+        app.world_mut().resource_mut::<LoadList>().saves = vec![(PathBuf::from("From nightly.nvfsave"), SaveHeader::new(SaveKind::Manual))];
+        app.world_mut().resource_mut::<PauseView>().load_ask = Some((0, warning.to_string()));
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().load_ask, Some((0, warning.to_string())));
+        let mut texts = world.query::<&Text>();
+        let text = texts.iter(world).map(|t| t.0.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains(warning) && text.contains("Load it anyway?") && text.contains("Made by a newer build"), "{text}");
+        let mut buttons = world.query::<&PauseButton>();
+        let buttons: Vec<PauseButton> = buttons.iter(world).copied().collect();
+        assert!(buttons.contains(&PauseButton::LoadAnswer(true)) && buttons.contains(&PauseButton::LoadAnswer(false)) && !buttons.contains(&PauseButton::Delete), "{buttons:?}");
     }
 
     fn temp_save_dir(tag: &str) -> PathBuf {
