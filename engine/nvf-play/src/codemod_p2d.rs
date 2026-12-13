@@ -1353,7 +1353,7 @@ impl Plugin for CodemodPhase2dPlugin {
                 pre_physics_vehicles
                     .in_set(crate::PlaySet::Input),
                 post_physics_vehicles
-                    .in_set(crate::PlaySet::Scripts)
+                    .in_set(crate::ScriptStep::CodeModVehicles)
                     .after(crate::PlaySet::Physics),
             )
                 .run_if(crate::codemods::host_active_or_standalone),

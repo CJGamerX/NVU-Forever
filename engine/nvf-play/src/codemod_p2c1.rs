@@ -1102,8 +1102,8 @@ impl Plugin for CodemodPhase2c1Plugin {
             .add_systems(
                 Update,
                 sync_phase2c1_world
+                    .in_set(crate::ScriptStep::CodeModWorld)
                     .after(crate::codemod_p2c::sync_phase2c_world)
-                    .in_set(crate::PlaySet::Scripts)
                     .run_if(crate::codemods::host_active_or_standalone),
             )
             .add_systems(

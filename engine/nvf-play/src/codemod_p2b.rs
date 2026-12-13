@@ -1914,7 +1914,7 @@ impl Plugin for CodemodPhase2bPlugin {
                 Update,
                 (drain_reload_hooks, drive_phase2b_play)
                     .chain()
-                    .in_set(PlaySet::Scripts)
+                    .in_set(crate::ScriptStep::CodeModHooks)
                     .after(crate::script::run_scripts)
                     .run_if(crate::codemods::host_active_or_standalone),
             )

@@ -570,7 +570,7 @@ impl Plugin for SprintPlugin {
         app.init_resource::<Sprint>()
             .init_resource::<StanceMotion>()
             .insert_resource(SprintTuning::from_env())
-            .add_systems(Update, update.after(crate::control::detach_camera).after(crate::PlaySet::Input).before(crate::PlaySet::Physics));
+            .add_systems(Update, update.in_set(crate::player::MoveStep::Sprint).after(crate::control::detach_camera));
     }
 }
 

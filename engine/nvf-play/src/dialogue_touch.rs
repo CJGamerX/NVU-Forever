@@ -167,7 +167,7 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(
             Update,
             read.before(crate::dialogue::input)
-                .in_set(crate::PlaySet::Scripts),
+                .in_set(crate::ScriptStep::Dialogue),
         )
         .add_systems(
             Update,

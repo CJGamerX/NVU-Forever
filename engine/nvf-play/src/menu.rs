@@ -217,7 +217,7 @@ impl Plugin for MenuPlugin {
         barter_touch::install(app);
         normal_touch::install(app);
         normal_services::install(app);
-        app.configure_sets(Update, WheelHoldSet.before(MenuSystems)).add_systems(Update, wheel_hold.in_set(WheelHoldSet));
+        app.configure_sets(Update, WheelHoldSet.after(PlaySet::Physics).before(MenuSystems)).add_systems(Update, wheel_hold.in_set(WheelHoldSet));
         app.init_resource::<ActiveMenu>()
             .init_resource::<QuantitySelectShortKeys>()
             .insert_resource(DevKeys::from_env())

@@ -1674,9 +1674,13 @@ impl Plugin for KillCamPlugin {
                     .in_set(crate::PlaySet::Activation)
                     .after(crate::vats_mode::VatsUpdate)
                     .after(crate::dismember::resolve)
+                    // After every kill of the frame: combat's, a fall's, a blast's (#7899).
+                    .after(crate::combat::CombatSteps)
+                    .after(crate::falls::hurt)
+                    .after(crate::pickpocket::blasts)
                     .run_if(resource_exists::<PhysState>),
             )
-            .add_systems(Update, hold_input.after(crate::control::enforce_locks).after(crate::PlaySet::Input).before(crate::vats_mode::VatsReadKeys).before(crate::PlaySet::Physics))
+            .add_systems(Update, hold_input.in_set(crate::player::MoveStep::KillCamHold).after(crate::control::enforce_locks).before(crate::vats_mode::VatsReadKeys))
             .add_systems(
                 PostUpdate,
                 place

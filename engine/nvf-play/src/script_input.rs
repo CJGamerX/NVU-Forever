@@ -23,25 +23,24 @@ impl Plugin for ScriptInputPlugin {
         crate::os_key_layout::capture_main_thread();
         app.init_resource::<ScriptBlocked>()
             .add_message::<MouseWheel>()
-            .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems))
+            .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems).after(crate::codemods::FrameBegin).before(crate::pipboy::TouchPointerSet))
             // [design, #2200] Scripts see consumed switching presses as absent too.
             .add_systems(PreUpdate, script_input.in_set(ScriptInputSet).after(crate::pad::device::automatic).after(crate::pad::update_stick_buttons))
-            .add_systems(PreUpdate, publish_virtual_controls.run_if(resource_exists::<Bindings>).after(script_input).after(crate::pad::PlatformInputSystems::Remember).before(bevy::ui::UiSystems::Focus))
+            .add_systems(PreUpdate, publish_virtual_controls.run_if(resource_exists::<Bindings>).after(script_input).before(crate::pipboy::TouchPointerSet).after(crate::pad::PlatformInputSystems::Remember).before(bevy::ui::UiSystems::Focus))
             // The player's state the scripts read (sights up, for the HUD bars' aiming
             // condition) is handed over after combat has updated it this frame and before
             // the scripts run [design]; so is the magazine's count (GetPlayerCurrentAmmoRounds
             // reads this frame's, after a shot, #7899).
-            .add_systems(Update, tell_player_state.after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts))
-            // `tell_magazine` applies the scripts' pending ammo writes
-            // (SetPlayerCurrentAmmoRounds), which must reach combat before it steps: before
-            // PlaySet::Activation, where the player fires (#7899).
-            .add_systems(Update, tell_magazine.before(crate::PlaySet::Activation))
-            // The mod-file roots are in place before the scripts run [design, #7899].
-            .add_systems(Update, mod_file_roots.before(crate::PlaySet::Scripts))
+            .add_systems(Update, tell_player_state.in_set(crate::ScriptStep::Handover).after(crate::PlaySet::Activation))
+            // The mod-file roots are in place, and `tell_magazine` applies the scripts' pending
+            // ammo writes (SetPlayerCurrentAmmoRounds), which must reach combat before it
+            // steps: first in the frame, before any system of `Update` reads the script
+            // runtime or the magazine (#7899).
+            .add_systems(First, (mod_file_roots, tell_magazine).chain())
             // The scripts' moves (SetPlayerMovementFlags, Jump, SetAutoMove, SetVelEx) go on
             // the controls once they are read and before the player's body steps on them;
             // after the step, the next frame's controls would overwrite them (#7899).
-            .add_systems(Update, script_moves.after(crate::PlaySet::Input).before(crate::PlaySet::Physics));
+            .add_systems(Update, script_moves.in_set(crate::player::MoveStep::Scripts).after(crate::PlaySet::Input).before(crate::PlaySet::Physics));
     }
 }
 
