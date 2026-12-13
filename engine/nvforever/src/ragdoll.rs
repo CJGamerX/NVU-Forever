@@ -357,7 +357,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0 })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
 }
 
@@ -431,6 +431,23 @@ pub struct Corpse {
     /// ragdoll, then its fastest-turning body: `RagdollContacts::summary`).
     hits: u32,
     settle_contacts: Option<(fnv_phys::RagdollContacts, String)>,
+    /// Where the player was when its ragdoll was put in the world: the physics space and
+    /// worldspace (`PhysState::space`, `PhysState::worldspace`). Its bodies stay in the
+    /// world for a moment after the player travels, and are measured against the new
+    /// place's ground at the same x and y until it is set aside; it is not built again
+    /// until the player is back there ([`same_place`], #2753).
+    place: Option<(nvf_play::phys::cells::Space, u32)>,
+}
+
+/// Whether a ragdoll put in the world at `built` (space, worldspace) is in the place the
+/// player is in now (`here`). One built in another place (an interior's corpse while the
+/// player has just stepped outside) is set aside, its resting pose kept for its return,
+/// and is not checked against this place's terrain: the Silver Rush's corpses, 290 units
+/// below Freeside's land at their x and y, were read as fallen through and lifted 318
+/// units, and lay at the ceiling when the player came back in [observed: player report
+/// ed1c6222, build 0.9.2, #2753]. One with no place recorded counts as here.
+pub(crate) fn same_place(built: Option<(nvf_play::phys::cells::Space, u32)>, here: (nvf_play::phys::cells::Space, u32)) -> bool {
+    built.is_none_or(|b| b == here)
 }
 
 /// What set a ragdoll moving, for its time limit.
@@ -631,6 +648,11 @@ fn start(
         if c.live || !vis.get() {
             continue;
         }
+        // Set aside in another place (`pose`): built again only once the player is back
+        // there, not against this place's ground at the same x and y (#2753).
+        if !same_place(c.place, (phys.space, phys.worldspace)) {
+            continue;
+        }
         if c.lifts > MAX_LIFTS {
             // Fallen through the terrain once too often (`pose`): shown dead without it.
             if actor && !c.laid_out {
@@ -722,6 +744,7 @@ fn start(
             continue;
         }
         c.live = true;
+        c.place = Some((phys.space, phys.worldspace));
         // Its sinking is logged again for this start (`note_sinking`).
         ragdolls.sank.remove(&rig.reference);
         c.ragdolled = true;
@@ -922,7 +945,11 @@ pub(crate) fn pose(
         };
         let Some(first) = nodes.iter().flatten().next().map(|b| b.translation) else { continue };
         let rest = || nodes.iter().map(|b| b.as_ref().map(iso_of)).collect::<Vec<_>>();
-        if !phys.ready_at(first) {
+        let moved_away = !same_place(c.place, (phys.space, phys.worldspace));
+        if moved_away || !phys.ready_at(first) {
+            if moved_away {
+                info!("ragdoll: actor {id:08X} set aside: the player left the place it lies in (its pose kept)");
+            }
             // The ground under it is gone: keep the pose for when it is back.
             ragdolls.rest.insert(id, rest());
             if !phys.world.ragdoll_asleep(id) {
@@ -1326,6 +1353,21 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_ragdoll_built_in_another_place_is_not_here() {
+        use nvf_play::phys::cells::Space;
+        const FREESIDE: u32 = 0x0010_BEEA;
+        let silver_rush = Some((Space::Interior(0x0010_E029), FREESIDE));
+        // The player stepped out of the Silver Rush into Freeside: its corpses are not here.
+        assert!(!super::same_place(silver_rush, (Space::Exterior, FREESIDE)));
+        // Back inside, they are.
+        assert!(super::same_place(silver_rush, (Space::Interior(0x0010_E029), FREESIDE)));
+        // From one worldspace to another, both outdoors.
+        assert!(!super::same_place(Some((Space::Exterior, FREESIDE)), (Space::Exterior, 0x000D_A726)));
+        // No place recorded: counts as here.
+        assert!(super::same_place(None, (Space::Exterior, FREESIDE)));
+    }
 
     /// #2083: a ragdoll held at its time limit counts as still moving only when its last
     /// calm window was not calm; one calm by then (or whose settle its calm began) is held

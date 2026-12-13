@@ -5,6 +5,8 @@ mod app;
 pub mod bench;
 pub mod catalog;
 #[cfg(feature = "desktop")]
+mod channel;
+#[cfg(feature = "desktop")]
 mod codemods;
 pub mod display;
 #[cfg(feature = "desktop")]
@@ -15,6 +17,10 @@ mod dlss;
 mod fomod;
 #[cfg(feature = "desktop")]
 mod fonts;
+#[cfg(feature = "desktop")]
+mod home_folder;
+#[cfg(feature = "desktop")]
+mod intro;
 pub mod launch;
 #[cfg(feature = "desktop")]
 mod modlist;
@@ -39,6 +45,9 @@ mod theme_picture;
 mod tools;
 #[cfg(feature = "desktop")]
 mod update;
+pub mod watch;
 
 #[cfg(feature = "desktop")]
 pub use app::App;
+#[cfg(feature = "desktop")]
+pub use app::hand_over_to_wanted_channel;
