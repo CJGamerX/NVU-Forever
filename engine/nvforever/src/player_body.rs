@@ -6162,6 +6162,8 @@ fn drive_body(
             reloading: if live { 0.0 } else { f32::from(u8::from(f.animator.layers.iter().any(|l| l.tag == TAG_RELOAD && !l.finished() && !l.is_leaving()))) },
             on: sway_runs(advanced, state.weapon_sway, third_view, idles.held.is_some() || idles.first.covers(), pipboy.is_some(), live),
             sprint: sprint_share,
+            // The player's held breath down a gun's sights (#6527, the Hold Breath tweak).
+            steady: if live { 1.0 } else { nvf_play::tweaks::sights_steady() },
         })
     });
     let sway = crate::view_sway::rescale(sway, sway_share * if live { GLANCE_SWAY } else { 1.0 });

@@ -163,6 +163,8 @@ mod showoff_combat_tests;
 mod destruction_blast_tests;
 #[cfg(test)]
 mod idle_no_attacking_tests;
+#[cfg(test)]
+mod steady_sights_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
@@ -3262,8 +3264,9 @@ fn arm_sway(
     }
     let want = if on {
         *t += time.delta_secs();
-        let a = *t / c.tuning.arm_sway_period.max(0.1) * std::f32::consts::TAU;
-        [amp * a.sin(), 0.5 * amp * (2.0 * a).sin()]
+        // The player's held breath down a gun's sights steadies it (#6527, the Hold
+        // Breath tweak's option, `crate::tweaks::sights_steady`).
+        arm_sway_turn(amp * crate::tweaks::sights_steady(), *t, c.tuning.arm_sway_period)
     } else {
         *t = 0.0;
         [0.0, 0.0]
@@ -3274,6 +3277,13 @@ fn arm_sway(
     player.heading += (want[0] - last[0]).to_radians();
     player.pitch = (player.pitch + (want[1] - last[1]).to_radians()).clamp(-MAX_PITCH, MAX_PITCH);
     *last = want;
+}
+
+/// A crippled arm's sway (degrees: across, up and down) `t` seconds into the aim: a
+/// figure of eight of `amp` over `period` seconds.
+fn arm_sway_turn(amp: f32, t: f32, period: f32) -> [f32; 2] {
+    let a = t / period.max(0.1) * std::f32::consts::TAU;
+    [amp * a.sin(), 0.5 * amp * (2.0 * a).sin()]
 }
 
 /// Tell the script runtime whether the player's weapon is out (`IsWeaponOut`): drawn and

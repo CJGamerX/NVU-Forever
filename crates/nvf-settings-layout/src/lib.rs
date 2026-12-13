@@ -437,6 +437,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-full-reload-swaps",
             "tweak-hold-breath",
             "tweak-breath-activate",
+            "tweak-breath-sights",
             "tweak-breath-ap",
             "tweak-breath-sway",
             "tweak-jam-reload-pace",
@@ -705,6 +706,7 @@ pub const SECTIONS: &[Section] = &[
         &[
             "tweak-dpad-cycles-hotkeys",
             "tweak-double-tap-ammo",
+            "tweak-hotkey-two",
             "tweak-hi-res-npc-weapons",
             "tweak-holster-real-time",
             "tweak-hotkey-toggles-in-hand",
@@ -1239,6 +1241,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("fps-counter-low", "fps-counter-fps", "Needs Counter: Frame Rate."),
     ("tweak-hack-keep-matching-chars", "tweak-hack-mark-guesses-as-duds", "Needs Hacking: Mark Guesses as Duds."),
     ("tweak-breath-activate", "tweak-hold-breath", "Needs Hold Breath Through a Scope."),
+    ("tweak-breath-sights", "tweak-hold-breath", "Needs Hold Breath Through a Scope."),
     ("tweak-sync-categories-keep-empty", "tweak-sync-categories", "Needs Matching Categories."),
     ("tweak-revive-on-cell-change", "tweak-revive-companions", "Needs Revive Unconscious Companions."),
     // The three Hardcore rules are read only with their master switch on

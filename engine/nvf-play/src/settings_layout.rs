@@ -734,8 +734,8 @@ mod shared_table_tests {
         hack-no-repeat-words hack-dud-when-full hack-spare-guessed hack-mark-guesses-as-duds \
         hack-keep-matching-chars hack-compact-guesses hack-replenish-bonus run-overencumbered over-run-ap over-jump-ap \
         npc-melee-part-damage disarm-needs-skill disarm-mult disarm-explode-mult cap-skills-by-special skill-cap-base \
-        skill-cap-per-special skill-cap-per-luck skill-cap-most cap-skills-spare-tagged hold-breath breath-activate breath-sway \
-        breath-ap scope-wheel-zoom wheel-cycles-hotkeys dpad-cycles-hotkeys keys-with-pad double-tap-ammo \
+        skill-cap-per-special skill-cap-per-luck skill-cap-most cap-skills-spare-tagged hold-breath breath-activate breath-sights breath-sway \
+        breath-ap scope-wheel-zoom wheel-cycles-hotkeys dpad-cycles-hotkeys keys-with-pad double-tap-ammo hotkey-two \
         improved-weather vats-stop-following-dead night-vision-toggle night-vision-off-first night-vision-by-day \
         kill-cam-outside-vats kill-cam-hit-location weather-trip-distance compass-pips-fade compass-places-fade \
         buffed-health-bars recent-dead-secs armor-sounds-3d mine-blasts-heard blasts-spare-items grabbed-weighs \
@@ -1086,6 +1086,12 @@ mod shared_table_tests {
         assert_eq!(next("tweak-revive-down-seconds"), "tweak-revive-on-cell-change");
         assert_eq!(next("tweak-hack-mark-guesses-as-duds"), "tweak-hack-keep-matching-chars");
         assert_eq!(next("tweak-hold-breath"), "tweak-breath-activate");
+        // #6527: the sights' held breath under Hold Breath, greyed without it; Hotkey 2 by
+        // Double-Tap Reload Changes Ammo, which frees key 2.
+        assert_eq!(next("tweak-breath-activate"), "tweak-breath-sights");
+        assert_eq!(next("tweak-double-tap-ammo"), "tweak-hotkey-two");
+        assert_eq!(at("tweak-breath-sights"), "Tweaks > Gameplay > Weapons and Reloading");
+        assert_eq!(at("tweak-hotkey-two"), "Tweaks > Quality of Life > Weapons and Aiming");
         assert_eq!(next("tweak-sync-categories"), "tweak-sync-categories-keep-empty");
         assert_eq!(next("tweak-jump-ap-cost"), "tweak-jump-ap-danger-only");
         assert_eq!(next("tweak-jump-ap-danger-only"), "tweak-jump-without-enough-ap");
@@ -1094,6 +1100,9 @@ mod shared_table_tests {
         assert_eq!(next("tweak-no-self-explosion-damage"), "tweak-no-self-explosion-non-hostiles");
         assert_eq!(needs("tweak-breath-activate").len(), 1);
         assert_eq!(needs("tweak-breath-activate")[0].parent, "tweak-hold-breath");
+        assert_eq!(needs("tweak-breath-sights").len(), 1);
+        assert_eq!(needs("tweak-breath-sights")[0].parent, "tweak-hold-breath");
+        assert!(needs("tweak-hotkey-two").is_empty());
         assert_eq!(needs("tweak-sync-categories-keep-empty").len(), 1);
         assert_eq!(needs("tweak-sync-categories-keep-empty")[0].parent, "tweak-sync-categories");
         assert_eq!(needs("tweak-revive-on-cell-change")[0].parent, "tweak-revive-companions");
