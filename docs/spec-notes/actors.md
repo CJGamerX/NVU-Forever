@@ -2533,6 +2533,20 @@ Per prefix (length of equip / unequip in seconds; where the weapon hangs, §9.2)
 - That NPCs show holstered weapons at the pelvis or on the back is [hypothesis, from the
   holster clips]; an in-game screenshot of an NPC with a holstered pistol and one with a
   rifle would settle it.
+- **The held model's own root** (#4721). A shape of the held model hangs at bone ∘
+  `Weapon` (the clip's place) ∘ the model root's own transform ∘ the shape's place below
+  the root, the rule observed for a creature's rigid parts (§ on creature head parts:
+  "bone ∘ root ∘ shape") [hypothesis: held weapons are attached the same way]. NPCs
+  (`weapons::spawn_model`) always did; the player's third-person rig hung the model at
+  the identity under `Weapon` and dropped the root until #4721
+  (`player_body::held_model_root`); its first-person rig (`WNAM` files) still does
+  [design: not checked]. The 9mm pistol's root is the identity (above), so this alone
+  does not move it. The gap a player saw between a holstered pistol or dynamite and the
+  right thigh is the holster clips' own place: `1hpholster.kf` holds `Weapon` at (1.7,
+  −2.2, −15.6) under `Bip01 Pelvis`, `1gtholster.kf` at (2.4, 0.2, −14.6), about 8 units
+  off the right thigh bone's line posed with `mtidle.kf` (pistol 8.8, dynamite 7.5)
+  [observed: #4721, `hand_probe`]. Whether the original shows the same gap: observer
+  check 4721-holstered-weapon-gap.
 
 ### 9.3 Which weapon, which stance
 
