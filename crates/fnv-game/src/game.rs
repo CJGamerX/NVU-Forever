@@ -10848,6 +10848,29 @@ impl Exec<'_, '_> {
     }
 }
 
+/// Put [`Exec::unit_plugin`]'s answer for `plugin` (its lower case; empty for `query` and
+/// `console`) in `slot`, as `*slot = unit_plugin().unwrap_or_default()` does, but without
+/// a new `String` when `slot` already holds it, which is every extender call after the
+/// first of a script: `Exec::ext_call` sets it before each call [observed: 2026-12-12, the
+/// script profiler, 244-plugin load order: GetEquippedObject, GetVariable, GetModelPath
+/// and the UI float functions alone make 150–170 calls a frame]. Bytes
+/// compare as `str::to_ascii_lowercase` maps them.
+fn store_unit_plugin(slot: &mut String, plugin: &str) {
+    let empty = matches!(plugin, "query" | "console");
+    let same = if empty {
+        slot.is_empty()
+    } else {
+        slot.len() == plugin.len() && slot.bytes().zip(plugin.bytes()).all(|(have, want)| have == want.to_ascii_lowercase())
+    };
+    if !same {
+        slot.clear();
+        if !empty {
+            slot.push_str(plugin);
+            slot.make_ascii_lowercase();
+        }
+    }
+}
+
 /// Whether a script unit belongs to a runtime caller with no load-order plugin of its own
 /// (`query`, `console`, `CompileScript`, `ScriptRunner\...`, or `SR`-owned units), or an
 /// empty plugin name [design]. Shared by [`Exec::calling_plugin`] (private auxiliary
@@ -11588,7 +11611,7 @@ impl Host for Exec<'_, '_> {
         let ctx = self.ctx;
         // Who calls: DisablePlayerControlsAlt keeps its locks by plugin, GetNthExplicitRef
         // reads the calling script.
-        self.game.other.plugin = self.unit_plugin().unwrap_or_default();
+        store_unit_plugin(&mut self.game.other.plugin, &self.unit.unit.plugin);
         self.game.other.runtime_caller = is_runtime_caller(&self.unit.unit.plugin, Some(&self.unit.unit.owner));
         self.game.other.script = self.current_script().map(FormId);
         let timed = self.game.sr.is_running().then(std::time::Instant::now);
