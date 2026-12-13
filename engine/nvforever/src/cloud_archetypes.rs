@@ -5049,7 +5049,7 @@ mod tests {
             let [cover, form] = high_day_terms(day_deal_terms(day + 0.5, 1.0));
             assert!((0.0..1.0).contains(&form), "{form}");
             match cover {
-                c if c == 0.0 => none += 1,
+                0.0 => none += 1,
                 c if (0.3..=0.7).contains(&c) => patch += 1,
                 c if (1.3..=1.6).contains(&c) => sheet += 1,
                 c => panic!("day {d}: {c}"),
