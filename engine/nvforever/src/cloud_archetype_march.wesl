@@ -1480,7 +1480,8 @@ fn arch_eval_cirrus(
 // layered non-harmonic noise octaves with only gentle wind-aligned shear and broad undulation:
 // - Cirrocumulus cells (`form` -> 0): two slightly fanned, offset reads of `vc_detail_volume` B and A
 //   (3D Worley billows at 4+8 and 12 cells/repeat across non-harmonic repeats `ARCH_HIGH_CELL_COARSE`
-//   and `ARCH_HIGH_CELL_FINE`, stretched 1.50x and 1.35x along the wind), modulated across each
+//   and `ARCH_HIGH_CELL_FINE`, stretched 1.10x and 1.05x along the wind on a cell day, toward the
+//   fibres' 1.50x and 1.35x as the form turns to fibres), modulated across each
 //   patch by `vc_curl_map` A (cell size) and B (loose clustering and uneven gaps) with a smooth
 //   threshold-free remap, varying veil-to-dapple contrast, and fine-cell erosion at the margins so
 //   patches fray into isolated soft tufts.
@@ -1507,6 +1508,15 @@ const ARCH_HIGH_FIBRE_SHEET: f32 = 34000.0;
 const ARCH_HIGH_SHEAR_ALONG: f32 = 1500.0;
 const ARCH_HIGH_SHEAR_ACROSS: f32 = 350.0;
 const ARCH_HIGH_CELL_NUDGE_ALONG: f32 = 150.0;
+// The cells' own shear and stretch at the cell end of the form (form 0): round dapples again, the
+// warp only as strong as keeps the swirl loops away and still directional (4 : 1 along the wind,
+// never even all round, which is what curled the lattice into loops) [design: tuned by eye from
+// stills, 13 Dec 2026, cells read as streaks with the fibres' values]. Toward the fibre end
+// (form 1) the cells take the fibres' values above, blended by the fibres' weight.
+const ARCH_HIGH_CELL_SHEAR_ALONG: f32 = 600.0;
+const ARCH_HIGH_CELL_SHEAR_ACROSS: f32 = 150.0;
+const ARCH_HIGH_CELL_ROUND_COARSE: f32 = 1.10;
+const ARCH_HIGH_CELL_ROUND_FINE: f32 = 1.05;
 const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;
 
 // The high layer's shell hit along the ray, or -1 (looking down, or beyond 420,000 units).
@@ -1704,22 +1714,28 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
     let across_m = across_raw + (sh.b * 2.0 - 1.0) * (ARCH_HIGH_SHEAR_ACROSS * scale);
     let contrast_noise = 0.55 * wm.a + 0.45 * pc.b;
     var shape = 0.0;
-    // 3. Cirrocumulus cells: two slightly fanned, offset, non-harmonic 3D Worley reads (B & A),
-    // stretched gently along the wind so clumps read as elongated and wind-aligned.
+    // 3. Cirrocumulus cells: two slightly fanned, offset, non-harmonic 3D Worley reads (B & A).
+    // Their shear and stretch follow the form: round dapples at the cell end (the CELL_SHEAR and
+    // CELL_ROUND values), the fibres' wind-stretched values at the fibre end, blended by `w_fib`.
     if w_cell > 0.001 {
-        let along_c = along_m + dot(wm.rg * 2.0 - 1.0, wind_dir) * (ARCH_HIGH_CELL_NUDGE_ALONG * scale);
-        let across_c = across_m;
+        let shear_along = mix(ARCH_HIGH_CELL_SHEAR_ALONG, ARCH_HIGH_SHEAR_ALONG, w_fib);
+        let shear_across = mix(ARCH_HIGH_CELL_SHEAR_ACROSS, ARCH_HIGH_SHEAR_ACROSS, w_fib);
+        let stretch_c1 = mix(ARCH_HIGH_CELL_ROUND_COARSE, ARCH_HIGH_CELL_STRETCH_COARSE, w_fib);
+        let stretch_c2 = mix(ARCH_HIGH_CELL_ROUND_FINE, ARCH_HIGH_CELL_STRETCH_FINE, w_fib);
+        let along_s = along_raw + (sh.a * 2.0 - 1.0) * (shear_along * scale);
+        let across_c = across_raw + (sh.b * 2.0 - 1.0) * (shear_across * scale);
+        let along_c = along_s + dot(wm.rg * 2.0 - 1.0, wind_dir) * (ARCH_HIGH_CELL_NUDGE_ALONG * scale);
         let s_c1 = ARCH_HIGH_CELL_COARSE * scale;
         let mip_c1 = clamp(log2(foot_h * 64.0 / s_c1), 0.0, 4.5);
-        // Coarse clumps stretched 1.50x along the wind, fanned +4 deg.
-        let u_c1 = (along_c * 0.9976 + across_c * 0.0698) / (ARCH_HIGH_CELL_STRETCH_COARSE * s_c1);
+        // Coarse clumps stretched 1.10x (cells) to 1.50x (fibres) along the wind, fanned +4 deg.
+        let u_c1 = (along_c * 0.9976 + across_c * 0.0698) / (stretch_c1 * s_c1);
         let v_c1 = (-along_c * 0.0698 + across_c * 0.9976) / s_c1;
         let q_c1 = vec3<f32>(u_c1 + 0.13, 0.19 + 0.12 * pc.b, v_c1 + 0.37);
         let e_c1 = textureSampleLevel(vc_detail_volume, noise_sampler, q_c1, mip_c1);
-        // Non-harmonic finer octave stretched 1.35x along the wind, counter-fanned -6 deg.
+        // Non-harmonic finer octave stretched 1.05x to 1.35x along the wind, counter-fanned -6 deg.
         let s_c2 = ARCH_HIGH_CELL_FINE * scale;
         let mip_c2 = clamp(log2(foot_h * 64.0 / s_c2), 0.0, 4.5);
-        let u_c2 = (along_c * 0.9945 - across_c * 0.1045) / (ARCH_HIGH_CELL_STRETCH_FINE * s_c2);
+        let u_c2 = (along_c * 0.9945 - across_c * 0.1045) / (stretch_c2 * s_c2);
         let v_c2 = (along_c * 0.1045 + across_c * 0.9945) / s_c2;
         let q_c2 = vec3<f32>(u_c2 + 0.59, 0.64 - 0.10 * pc.a, v_c2 + 0.83);
         let e_c2 = textureSampleLevel(vc_detail_volume, noise_sampler, q_c2, mip_c2);
