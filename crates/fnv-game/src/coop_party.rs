@@ -82,8 +82,9 @@ pub const WAIT: f64 = 8.0;
 pub const GOODBYE_WAIT: f64 = 1.0;
 /// Seconds between two requests of a guest at least; a click or an E sooner is not taken
 /// [design: one request is a few messages (its character, its items, the ask), and the host's
-/// guard takes `nvforever` `coop::social` PARTY's rate of them; at this pace a guest stays
-/// well under it however fast it clicks, so no request is dropped unanswered].
+/// guard takes `nvforever` `coop::social` PARTY's rate of them; pacing requests keeps normal
+/// inventories and short rapid-click bursts within that budget so asks are not dropped
+/// unanswered].
 pub const MIN_GAP: f64 = 0.35;
 
 /// Why the host does not run a request.

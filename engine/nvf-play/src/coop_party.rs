@@ -324,7 +324,7 @@ fn talks(
     mut tables: Option<ResMut<Tables>>,
     lobby: Option<Res<LobbySettings>>,
     mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
-    time: Res<Time<Real>>,
+    time: Option<Res<Time<Real>>>,
     phys: Option<Res<crate::phys::PhysState>>,
     mut held: Local<Held>,
 ) {
@@ -347,7 +347,9 @@ fn talks(
         }
         host_talks(g, tables, party_on(lobby.as_deref()), &mut held);
     } else {
-        g.party.clock = time.elapsed_secs_f64();
+        if let Some(time) = time.as_deref() {
+            g.party.clock = time.elapsed_secs_f64();
+        }
         guest_talks(g, tables, party_on(lobby.as_deref()), &mut held, &mut corner);
     }
 }
@@ -385,8 +387,11 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             Msg::Open { seq, .. } | Msg::Pick { seq, .. } if !party => {
                 tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::Off)));
             }
+            // Incomplete or missing item snapshot for this sequence (e.g. a dropped items
+            // message): retryable `Busy` rather than `NotAvailable`, so the guest keeps the
+            // choice on screen and can try again.
             Msg::Open { seq, .. } | Msg::Pick { seq, .. } if held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
-                tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::NotAvailable)));
+                tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::Busy)));
             }
             Msg::Open { seq, actor } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
@@ -603,5 +608,54 @@ mod tests {
         assert!(party_on(Some(&l)));
         l.set_host(None);
         assert!(party_on(Some(&l)), "the session ended: its own row");
+    }
+
+    #[test]
+    fn incomplete_or_missing_item_snapshot_refuses_as_busy_not_not_available() {
+        use fnv_esm::{LoadOrder, Plugin, Schema};
+        use fnv_game::game::GameConfig;
+        use fnv_game::{Game, GameData};
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+        let hedr = [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat();
+        let sub = [&b"HEDR"[..], &(hedr.len() as u16).to_le_bytes(), &hedr].concat();
+        let tes4 = [&b"TES4"[..], &(sub.len() as u32).to_le_bytes(), &1u32.to_le_bytes(), &[0; 4], &[0; 4], &15u16.to_le_bytes(), &[0; 2], &sub].concat();
+        let plugins = vec![Plugin::parse(&tes4, "PartyHost.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let functions = root.join("script/functions.json");
+        let json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&functions).unwrap()).unwrap();
+        let (forms, refs) = (FormStore::build(&lo, &schema), RefTable::build(&lo, &schema));
+        let data = GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, &refs);
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+
+        let mut tables = Tables { on: true, host: true, ..Default::default() };
+        tables.names.insert(1, "Guest".into());
+        let mut held = Held::default();
+
+        // 1. Missing item snapshot for seq 1: host answers Busy (retryable), not NotAvailable.
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Pick { seq: 1, index: 0, info: 42 }.encode()));
+        host_talks(&mut g, &mut tables, true, &mut held);
+        assert_eq!(tables.actions_out.len(), 1);
+        let (table, kind, blob) = tables.actions_out.remove(0);
+        assert_eq!((table, kind), (1, game::PARTY));
+        assert_eq!(Msg::decode(&blob), Some(Msg::Reply { seq: 1, reply: Reply::refused(Refusal::Busy) }));
+
+        // 2. Incomplete item snapshot (last: false) for seq 2: still Busy.
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 2, last: false, entries: vec![(0xF, 10)] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Pick { seq: 2, index: 0, info: 42 }.encode()));
+        host_talks(&mut g, &mut tables, true, &mut held);
+        assert_eq!(tables.actions_out.len(), 1);
+        let (_, _, blob) = tables.actions_out.remove(0);
+        assert_eq!(Msg::decode(&blob), Some(Msg::Reply { seq: 2, reply: Reply::refused(Refusal::Busy) }));
+
+        // 3. Stale snapshot (seq 2 complete, request is seq 3): still Busy.
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 2, last: true, entries: vec![] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Open { seq: 3, actor: 100 }.encode()));
+        host_talks(&mut g, &mut tables, true, &mut held);
+        assert_eq!(tables.actions_out.len(), 1);
+        let (_, _, blob) = tables.actions_out.remove(0);
+        assert_eq!(Msg::decode(&blob), Some(Msg::Reply { seq: 3, reply: Reply::refused(Refusal::Busy) }));
     }
 }

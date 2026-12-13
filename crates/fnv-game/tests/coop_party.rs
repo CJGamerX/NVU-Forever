@@ -746,6 +746,16 @@ fn a_line_the_host_cannot_say_now_leaves_the_list_and_the_rest_stays() {
     let mut guest = talking(&f, &mut host, stand_in);
     let before = shown(&guest);
     let at = before.iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    // A transient Busy refusal (e.g. incomplete item snapshot on the host) keeps every
+    // choice on screen so the guest can retry.
+    guest.choose(at).unwrap();
+    guest.party_reply(Reply::refused(Refusal::Busy));
+    assert_eq!(shown(&guest), before, "Busy keeps the picked line retryable");
+    assert!(guest.party.guest.is_some(), "the talk stays open");
+    assert_eq!(guest.party.notice, Some(Notice::PickRefused(Refusal::Busy)));
+    // An unsayable refusal removes only that line and keeps the rest.
+    later(&mut guest);
+    guest.party.notice = None;
     guest.choose(at).unwrap();
     guest.party_reply(Reply::refused(Refusal::NotAvailable));
     let left: Vec<FormId> = before.iter().copied().filter(|i| *i != FormId(I_CHAT)).collect();
