@@ -2149,6 +2149,10 @@ type TravelSlots<'w, 's> = (
     Query<'w, 's, (), Layered>,
 );
 
+/// [`travel`]'s part in the GPU memory budget (#5439, #7877): the budget, the release
+/// sweep's travel trim and the caches' keep limits.
+type TravelMemory<'w> = (Option<ResMut<'w, crate::memory_budget::MemoryBudget>>, Option<ResMut<'w, nvf_assets::release::TravelTrim>>, Option<ResMut<'w, nvf_assets::KeepLimits>>);
+
 /// `nvf_play::Travel` (door teleports): drop the loaded cells, switch between the
 /// worldspace and an interior; streaming reloads around the camera, which the player
 /// systems have moved to the destination. With `--play` this happens behind a loading
@@ -2166,7 +2170,7 @@ pub fn travel(
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     (seamless, slots, current, children, layered): TravelSlots,
-    (mut budget, mut trim, mut limits): (Option<ResMut<crate::memory_budget::MemoryBudget>>, Option<ResMut<nvf_assets::release::TravelTrim>>, Option<ResMut<nvf_assets::KeepLimits>>),
+    (mut budget, mut trim, mut limits): TravelMemory,
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
