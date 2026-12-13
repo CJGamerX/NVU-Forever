@@ -304,6 +304,8 @@ fn stand(st: Res<ArmEnd>, sim: Option<Res<nvf_play::sim::SimState>>, mut player:
     }
     *done = Some(since);
     let (Some(player), Some(sim), Some(e)) = (player.as_deref_mut(), sim.as_deref(), st.ended) else { return };
+    // Leave the downward match angle behind when the pair stand up.
+    player.pitch = 0.0;
     if let Some(t) = sim.world.peek(fnv_sim::FormId(e.table)) {
         if let Some(h) = facing_out([t.pos[0], t.pos[1]], arm_seats(), [player.feet[0], player.feet[1]]) {
             player.heading = h;
@@ -323,6 +325,8 @@ fn step(real: Res<Time<Real>>, mut st: ResMut<ArmEnd>, mut hold: ResMut<ArmEndHo
         Phase::FadeOut { since } if now - since >= FADE_OUT => {
             st.phase = Phase::FadeIn { since: now };
             stop_own(&mut st, pi.as_deref_mut());
+            // Return to the player’s previous view while the screen is black.
+            hold.0 = false;
             info!("arm end: black; back to the player's view");
         }
         Phase::FadeIn { since } if now - since >= HOLD + FADE_IN => {
@@ -330,9 +334,6 @@ fn step(real: Res<Time<Real>>, mut st: ResMut<ArmEnd>, mut hold: ResMut<ArmEndHo
             st.ended = None;
             st.pending.clear();
             st.face = None;
-            if hold.0 {
-                hold.0 = false;
-            }
         }
         _ => {}
     }
@@ -423,6 +424,7 @@ fn react(
 #[allow(clippy::too_many_arguments)]
 fn camera(
     st: Res<ArmEnd>,
+    end_hold: Option<Res<ArmEndHold>>,
     player: Option<Res<Player>>,
     body: Option<Res<BodyView>>,
     mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
@@ -431,8 +433,10 @@ fn camera(
     (mut last, mut frozen): (Local<Option<GlobalTransform>>, Local<Option<GlobalTransform>>),
 ) {
     let Ok((mut t, mut g, parented)) = cams.single_mut() else { return };
-    // Waiting for the pair to stand: the bout's last frame, held.
-    if matches!(st.phase, Phase::Hold { .. }) {
+    // Waiting for the pair to stand (including the hand-off frame before `begin` runs):
+    // the bout's last frame, held.
+    let holding = matches!(st.phase, Phase::Hold { .. }) || (st.phase == Phase::Off && end_hold.as_deref().is_some_and(|h| h.0));
+    if holding {
         let f = *frozen.get_or_insert_with(|| last.unwrap_or(*g));
         *g = f;
         if !parented {
@@ -547,5 +551,61 @@ mod tests {
         assert_eq!(look, [0.0, 0.0, 100.0 - ARM_VIEW.drop]);
         let dist = (at[0] - look[0]).hypot(at[1] - look[1]);
         assert!(dist > 100.0 && dist <= ARM_VIEW.distance + 1.0, "{dist}");
+    }
+
+    #[test]
+    fn end_view_releases_the_camera_hold_at_black() {
+        let mut app = App::new();
+        app.insert_resource(Time::<Real>::default())
+            .insert_resource(ArmEnd { phase: Phase::Hold { since: 0.0 }, ended: Some(ended(true, Some(0x0010_4F08), None)), ..default() })
+            .insert_resource(ArmEndHold(true))
+            .add_systems(Update, step);
+
+        app.update();
+        assert!(app.world().resource::<ArmEndHold>().0);
+
+        app.world_mut().resource_mut::<ArmEnd>().phase = Phase::Result { since: 0.0 };
+        app.update();
+        assert!(app.world().resource::<ArmEndHold>().0);
+
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(TIMED + 0.1));
+        app.update();
+        assert!(matches!(app.world().resource::<ArmEnd>().phase, Phase::FadeOut { .. }));
+        assert!(app.world().resource::<ArmEndHold>().0);
+
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(FADE_OUT + 0.1));
+        app.update();
+        assert!(matches!(app.world().resource::<ArmEnd>().phase, Phase::FadeIn { .. }));
+        assert!(!app.world().resource::<ArmEndHold>().0);
+
+        // FadeIn completes -> Off.
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f32(HOLD + FADE_IN + 0.1));
+        app.update();
+        assert_eq!(app.world().resource::<ArmEnd>().phase, Phase::Off);
+        assert!(!app.world().resource::<ArmEndHold>().0);
+    }
+
+    #[test]
+    fn camera_freezes_last_frame_across_handoff_before_begin_runs() {
+        let mut app = App::new();
+        let overhead = Transform::from_xyz(349.0, 3612.0, -323.0);
+        let snapped = Transform::from_xyz(300.0, 3580.0, -290.0);
+        let cam = app.world_mut().spawn((PlayerCamera, overhead, GlobalTransform::from(overhead))).id();
+        app.init_resource::<ArmEnd>()
+            .init_resource::<ArmEndHold>()
+            .add_systems(Update, camera);
+
+        // Frame T_up - 1: bout camera is active (`ArmEnd` Off, `ArmEndHold` false); `last` records overhead.
+        app.update();
+        assert_eq!(app.world().get::<Transform>(cam).unwrap().translation, overhead.translation);
+
+        // Frame T_up: `leave` sets `ArmEndHold(true)` before `armwrestle_end::begin` runs next frame,
+        // and the regular camera snaps `*t`/`*g` to `snapped`. `camera` must hold `overhead`, not `snapped`.
+        app.world_mut().resource_mut::<ArmEndHold>().0 = true;
+        *app.world_mut().get_mut::<Transform>(cam).unwrap() = snapped;
+        *app.world_mut().get_mut::<GlobalTransform>(cam).unwrap() = GlobalTransform::from(snapped);
+        app.update();
+        assert_eq!(app.world().get::<Transform>(cam).unwrap().translation, overhead.translation);
+        assert_eq!(app.world().get::<GlobalTransform>(cam).unwrap().translation(), overhead.translation);
     }
 }

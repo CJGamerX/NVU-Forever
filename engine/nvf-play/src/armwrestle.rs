@@ -575,14 +575,14 @@ fn match_camera(
 ) {
     use crate::control::Pov;
     let now = time.elapsed_secs();
-    let seated = screen.0.as_ref().filter(|a| a.left_at.is_none()).map(|a| a.stool);
-    match (seated, st.as_mut()) {
-        (Some(stool), None) => {
+    let active = screen.0.as_ref().map(|a| (a.stool, a.left_at.is_none()));
+    match (active, st.as_mut()) {
+        (Some((stool, true)), None) => {
             info!("arm wrestle: the match's view: third person (was {:?})", control.pov);
             *st = Some((stool, control.pov, Some(now)));
             control.pov = Pov::Third;
         }
-        (Some(stool), Some((_, _, since))) => {
+        (Some((stool, true)), Some((_, _, since))) => {
             let Some(started) = *since else { return };
             let at = |r: FormId| sim.world.peek(r).map(|x| x.pos).or_else(|| sim.world.placed.get(r).map(|p| p.pos));
             let using = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.furniture_use(FormId::PLAYER_REF));
@@ -598,6 +598,9 @@ fn match_camera(
             }
             *since = None;
         }
+        // Getting up from the chair: keep third person until the screen closes (and the
+        // end view, if a bout settled, has finished).
+        (Some((_, false)), Some(_)) => {}
         // The end view has the third-person view still.
         (None, Some(_)) if end.0 => {}
         (None, Some((_, was, _))) => {
@@ -607,7 +610,7 @@ fn match_camera(
             info!("arm wrestle: the match's view ends ({:?} again)", control.pov);
             *st = None;
         }
-        (None, None) => {}
+        (Some((_, false)), None) | (None, None) => {}
     }
 }
 
@@ -620,6 +623,7 @@ fn leave(
     mut screen: ResMut<ArmScreen>,
     mut seat: ResMut<PlayerSeat>,
     mut ended: MessageWriter<ArmEnded>,
+    mut end: ResMut<ArmEndHold>,
     mut arm: ResMut<ArmSeat>,
     extra: Option<Res<ExtraGames>>,
 ) {
@@ -653,6 +657,9 @@ fn leave(
     if a.left_at.is_some() && seat.hold.is_none() {
         if let Some(won) = a.won() {
             ended.write(ArmEnded { table: table.table.map_or(a.stool.0, |t| t.0), won, opponent: a.foe.map(|r| r.0), peer: a.foe_player });
+            // Hold third person immediately so `match_camera` (chained right after this)
+            // does not restore first person before `armwrestle_end::begin` runs next frame.
+            end.0 = true;
         }
         info!("arm wrestle: up; closed");
         screen.0 = None;
@@ -827,5 +834,103 @@ mod tests {
         let b = Bindings::game_defaults();
         let name = key_of(Some(&b), TAP);
         assert!(!name.contains('[') && !name.contains(']') && !name.is_empty(), "{name}");
+    }
+
+    fn camera_test_app(settled: bool) -> App {
+        let stool = FormId(0xFF7F_A001);
+        let other = FormId(0xFF7F_A002);
+        let mut extra = ExtraGames::default();
+        extra.set_own(true);
+        let bout = settled.then_some(Bout {
+            phase: Phase::Done,
+            started: 0.0,
+            meter: 1.0,
+            taps: [20, 10],
+            strength: [5.0, 5.0],
+            winner: Some(0),
+            ended: Some(5.0),
+        });
+        let arm = Arm {
+            stool,
+            other,
+            page: if settled { Page::Result } else { Page::Offer },
+            bout,
+            npc: None,
+            foe: Some(FormId(0x0010_4F08)),
+            foe_name: "Opponent".into(),
+            foe_strength: 5.0,
+            foe_player: None,
+            foe_state: Foe::Seated,
+            foe_seated_at: Some(1.0),
+            side: 0,
+            player_strength: 5.0,
+            leaving: false,
+            left_at: None,
+            opened: 0.0,
+        };
+        let mut app = App::new();
+        app.insert_resource(Time::<()>::default())
+            .init_resource::<crate::pause::PlayClock>()
+            .insert_resource(extra)
+            .insert_resource(ArmTable { table: Some(FormId(0xFF7F_A000)), stools: [Some(stool), Some(other)] })
+            .insert_resource(SimState::over_placed([]))
+            .insert_resource(ArmScreen(Some(arm)))
+            .init_resource::<ArmEndHold>()
+            .init_resource::<ArmSeat>()
+            .insert_resource(PlayerSeat { hold: Some([315.0, 338.0, 3482.0]), on: Some(stool.0), seated: true, ..default() })
+            .insert_resource(crate::control::PlayerControl::default())
+            .insert_resource(crate::player::Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [315.0, 338.0, 3482.0], body_eye: None, body_view: None, placed: None })
+            .add_message::<ArmEnded>()
+            .add_systems(Update, (leave, match_camera).chain());
+        app
+    }
+
+    #[test]
+    fn match_camera_keeps_third_person_through_getting_up_and_end_hold() {
+        use crate::control::{PlayerControl, Pov};
+        let mut app = camera_test_app(true);
+        // Seated: switches from first person to third person.
+        app.update();
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
+        assert!(!app.world().resource::<ArmEndHold>().0);
+
+        // Getting up starts (`left_at` set while still on the chair): must stay in third person.
+        app.world_mut().resource_mut::<ArmScreen>().0.as_mut().unwrap().leaving = true;
+        app.update();
+        assert!(app.world().resource::<ArmScreen>().0.as_ref().unwrap().left_at.is_some());
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third, "must not drop to first person while getting off the chair");
+        assert!(app.world().resource::<PlayerControl>().third_person_view());
+
+        // Finished standing up: `leave` sets `ArmEndHold(true)` before `match_camera` runs in
+        // the same frame, so third person stays active across the hand-off to `armwrestle_end`.
+        app.world_mut().resource_mut::<PlayerSeat>().hold = None;
+        app.update();
+        assert!(app.world().resource::<ArmScreen>().0.is_none());
+        assert!(app.world().resource::<ArmEndHold>().0);
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third, "must hold third person on the hand-off frame");
+        assert!(app.world().resource::<PlayerControl>().third_person_view());
+
+        // End view finishes and releases `ArmEndHold`: pre-match first-person POV comes back.
+        app.world_mut().resource_mut::<ArmEndHold>().0 = false;
+        app.update();
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
+    }
+
+    #[test]
+    fn leaving_before_bout_settles_restores_first_person_without_end_hold() {
+        use crate::control::{PlayerControl, Pov};
+        let mut app = camera_test_app(false);
+        app.update();
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
+
+        app.world_mut().resource_mut::<ArmScreen>().0.as_mut().unwrap().leaving = true;
+        app.update();
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
+
+        app.world_mut().resource_mut::<PlayerSeat>().hold = None;
+        app.update();
+        assert!(app.world().resource::<ArmScreen>().0.is_none());
+        assert!(!app.world().resource::<ArmEndHold>().0);
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
     }
 }
