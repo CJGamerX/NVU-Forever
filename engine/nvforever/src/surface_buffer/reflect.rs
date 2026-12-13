@@ -1413,14 +1413,20 @@ fn extract_cube(
 /// pipeline of the view's samples. A view without an extracted camera this frame (the world
 /// camera off, the window minimised; Bevy keeps its `ViewTarget`) loses its [`ReflectView`], so
 /// the texture cache frees the copy; the pipelines stay. So does a view whose cube went (no
-/// [`ReflectCube`]) while the buffer stays (until S3's fifth fix round it kept its textures). Nothing is carried from one frame to the
+/// [`ReflectCube`]) while the buffer stays (until S3's fifth fix round it kept its textures), and
+/// one that lost its `ViewTarget` while the buffer and the cube stay (vendored bevy_render
+/// `prepare_view_targets` takes it away from a camera still extracted whose output has no
+/// attachment this frame, a window's swap-chain texture not acquired, when the camera clears;
+/// until the review of S3's fifth fix round it kept its textures until the `ViewTarget` came
+/// back). That one is let go without a line (the lines speak of the camera, which is still on) and
+/// made again without one when the `ViewTarget` is back. Nothing is carried from one frame to the
 /// next (the copy and its pyramid are taken afresh each frame from the picture of that frame, and
 /// no history is kept), so the first frame after the camera is back is as any other.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn prepare(
     mut commands: Commands,
     mut views: Query<(Entity, &ViewTarget, &ReflectCube, Has<ExtractedCamera>, Option<&mut ReflectView>), With<NvfSurfaceBuffer>>,
-    stale: Query<Entity, (With<ReflectView>, Or<(Without<NvfSurfaceBuffer>, Without<ReflectCube>)>)>,
+    stale: Query<Entity, (With<ReflectView>, Or<(Without<NvfSurfaceBuffer>, Without<ReflectCube>, Without<ViewTarget>)>)>,
     (settings, reach): (Res<PassSettings>, Option<Res<ReflectionReach>>),
     mut pipelines: ResMut<ReflectPipelines>,
     fullscreen: Res<FullscreenShader>,

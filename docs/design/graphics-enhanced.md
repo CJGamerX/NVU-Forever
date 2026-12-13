@@ -6457,7 +6457,10 @@ encodes and decodes). Every value 0 means "no data".
   are kept by their systems, not per view: right for the one world camera; a second view with the
   buffer would share them. A view whose environment cube goes lets its
   reflection textures go too, as one whose camera is off (until S3's fifth fix round they were
-  kept while the buffer stayed); the developer view draws its texture only in a frame the pass
+  kept while the buffer stayed), and so does one that loses its `ViewTarget` while its camera is
+  still extracted (vendored bevy_render `prepare_view_targets`, a frame whose output has no
+  attachment; until the review of S3's fifth fix round they were kept until it came back), without
+  a "released" line, the camera being on [design]; the developer view draws its texture only in a frame the pass
   wrote it, never one the texture cache handed over unwritten.
 - **The first-person weapon**: it writes mark 0 (S2), so it neither reflects nor is traced; a ray
   that meets it on the screen is never stopped by it (its squeezed depth is not a world surface),
