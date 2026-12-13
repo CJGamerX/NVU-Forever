@@ -763,7 +763,7 @@ declare world_builder: {
     clear_terrain_sculpt_layer: (layer: string) -> (boolean?, HostError?),
 }
 
---- API 0.3 Render FX: render.rtt cameras and render.material overrides; render.shader is reserved/refused. ---
+--- API 0.3 Render FX: render.rtt cameras and render.material overrides; render.shader requires API 0.3.1 and its own grant. ---
 
 export type RenderFxOwnedHandle = typeof(newproxy())
 

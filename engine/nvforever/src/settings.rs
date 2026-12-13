@@ -40,6 +40,8 @@ use bevy::prelude::*;
 use nvf_play::pause::GROUP_MENUS;
 use nvf_play::settings::{add_choice_list, add_setting, choice_index, ChoiceList, Setting, Slider};
 
+mod shader_budget;
+
 // The groups the rows register with, one short word each; which tab and heading the pause
 // menu shows each row under is nvf_play::settings_layout's table, not the group (#1953).
 const GROUP_WORLD: &str = "World";
@@ -297,6 +299,7 @@ pub fn register(app: &mut App) {
     register_terrain_wireframe(app);
     if app.world().contains_resource::<nvf_play::codemods::Launch>() {
         crate::codemod_gltf::budget::register(app);
+        shader_budget::register(app);
     }
     if app.world().contains_resource::<FlashlightLook>() {
         register_flashlight(app);

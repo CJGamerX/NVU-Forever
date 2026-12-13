@@ -1137,6 +1137,12 @@ pub const SECTIONS: &[Section] = &[
         "codemod-gltf-max-vertices",
         "codemod-gltf-max-keyframes",
     ]),
+    section("Code Mods", Some("Shader budget"), &[
+        "codemod-shader-max-loops",
+        "codemod-shader-max-textures",
+        "codemod-shader-max-statements",
+        "codemod-shader-max-expressions",
+    ]),
 ];
 
 /// Rows that cannot apply while another row is off: (the row, the row it needs, why), the
