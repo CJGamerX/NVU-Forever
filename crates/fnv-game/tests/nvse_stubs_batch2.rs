@@ -627,6 +627,36 @@ fn get_calculated_actor_spread_crippled_arms_across_anim_types() {
     }
 }
 
+/// Ignore Crippled Limbs (72) non-zero: crippled arms add no gun spread and crippled legs
+/// do not slow the actor, while the limbs still count as crippled [documented: GECK wiki
+/// Stats List] (issue #7380, gap 4).
+#[test]
+fn ignore_crippled_limbs_drops_spread_and_leg_penalties_but_keeps_the_limbs_crippled() {
+    use fnv_game::combat::{LEFT_ARM, LEFT_MOBILITY, RIGHT_ARM, RIGHT_MOBILITY};
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "player.SetActorValue Strength 6\nplayer.SetActorValue Guns 35\nplayer.AddItem TestRifle 1\nplayer.EquipItem TestRifle");
+    q(&mut g, "player.CrippleLimb 2\nplayer.CrippleLimb 3\nplayer.CrippleLimb 4\nplayer.CrippleLimb 5");
+    let p = FormId::PLAYER_REF;
+    // Both arms on a two-handed gun: +0.6 (0.225 + 0.75 * 0.6 = 0.675); both legs 0.75.
+    assert!((num(&mut g, "player.GetCalculatedActorSpread") - 0.675).abs() < 1e-6);
+    assert_eq!(g.leg_speed_mult(p), 0.75);
+    assert!(!g.ignores_crippled_limbs(p));
+    q(&mut g, "player.SetActorValue IgnoreCrippledLimbs 1");
+    assert!(g.ignores_crippled_limbs(p));
+    let spread = num(&mut g, "player.GetCalculatedActorSpread");
+    assert!((spread - 0.225).abs() < 1e-6, "no crippled-arm spread, got {spread}");
+    assert_eq!(g.leg_speed_mult(p), 1.0);
+    for limb in [LEFT_ARM, RIGHT_ARM, LEFT_MOBILITY, RIGHT_MOBILITY] {
+        assert!(g.is_crippled(p, limb), "limb {limb} still crippled");
+    }
+    assert_eq!(num(&mut g, "player.IsLimbCrippled 4"), 1.0);
+    // Back to 0: the penalties return.
+    q(&mut g, "player.SetActorValue IgnoreCrippledLimbs 0");
+    assert_eq!(g.leg_speed_mult(p), 0.75);
+    assert!((num(&mut g, "player.GetCalculatedActorSpread") - 0.675).abs() < 1e-6);
+}
+
 #[test]
 fn toggle_item_unique_and_is_item_unique_filter_repair_sources_and_ignore_alch() {
     let f = fixture();
