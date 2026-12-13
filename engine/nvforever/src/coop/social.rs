@@ -23,6 +23,7 @@ use nvf_play::coop_social::duel::DELAY_MS;
 use nvf_play::coop_social::trade::{cost, PRICE_MAX};
 use nvf_play::coop_social::wire::Msg;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use nvf_play::coop_tables::{game, Tables, R};
@@ -39,7 +40,7 @@ fn a_player(id: u32) -> bool {
 /// guard's rule ([`Social`]) and [`pump`] (the host's own invitations) [design: a guest
 /// cannot speak for a duel or a trade it is not in].
 #[derive(Clone, Default)]
-pub(super) struct Open(Arc<Mutex<OpenInner>>);
+pub(super) struct Open(Arc<Mutex<OpenInner>>, Arc<AtomicBool>, Arc<AtomicU32>);
 
 #[derive(Default)]
 struct OpenInner {
@@ -54,6 +55,34 @@ const OPEN_PER_INVITER: usize = 2;
 const INVITE_GAP: Duration = Duration::from_secs(1);
 
 impl Open {
+    /// The host's "Extra co-op games" row (`nvf_play::extra_games`), told each frame by
+    /// [`pump`]: off, the host takes no Caravan invitation or message from a guest.
+    pub(super) fn set_extra(&self, on: bool) {
+        self.1.store(on, Ordering::Relaxed);
+    }
+
+    fn extra(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
+    }
+
+    /// The host's "Extra co-op games" row as [`pump`] last told it (for the other games'
+    /// rules, `arm.rs`).
+    pub(super) fn extra_on(&self) -> bool {
+        self.extra()
+    }
+
+    /// The key arm wrestling matches go under in the host's game (the saloon's cell, found
+    /// by editor ID: `nvf_play::armwrestle_coop::ArmBodies::table`), told each frame by
+    /// [`pump`]; `None` while the host is not at the table. A guest's message for any other
+    /// table is dropped (`arm.rs`).
+    pub(super) fn set_arm_table(&self, key: Option<u32>) {
+        self.2.store(key.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub(super) fn arm_table(&self) -> Option<u32> {
+        Some(self.2.load(Ordering::Relaxed)).filter(|k| *k != 0)
+    }
+
     fn lock(&self) -> MutexGuard<'_, OpenInner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -115,6 +144,13 @@ impl GameRule for Social {
         }
         let to = table as u8;
         let nonce = m.nonce();
+        // Play Caravan is a game NVForever adds: with the Extra co-op games off nobody may
+        // start one on this host's party; a game already begun is carried on, and its messages
+        // still pass, whatever the row says now [design].
+        let caravan = matches!(m, Msg::Invite { kind: nvf_play::coop_social::wire::Kind::Caravan, .. });
+        if caravan && !self.0.extra() {
+            return Verdict::Drop(Reason::Rule("social: the extra co-op games are off"));
+        }
         let known = match m {
             Msg::Invite { .. } => {
                 if nonce >> 12 != u16::from(from & 0xF) {
@@ -144,6 +180,13 @@ impl GameRule for Social {
             Msg::DuelFreeze { delay_ms, .. } => (DELAY_MS.0..=DELAY_MS.1).contains(&delay_ms),
             Msg::DuelOver { winner, .. } => winner == from || winner == to || winner == u8::MAX, // 255: nobody
             Msg::Thrown { velocity, .. } => velocity.iter().all(|v| v.abs() <= THROW_MAX),
+            // A Caravan deck: card forms this load order has, at most what a deck holds.
+            Msg::CaravanDeck { cards, .. } => cards.len() <= nvf_play::coop_social::wire::DECK_PAGE && cards.iter().all(|&c| ctx.forms.is_none_or(|f| f.caravan_card(c))),
+            // A move's side is one of the two, its track and cards within the board's.
+            Msg::CaravanMove { mv, .. } => nvf_play::coop_social::wire::CaravanMove::in_bounds(&mv),
+            // A stake offer is no more than the caps the sender says it holds, and only the
+            // inviter (whose id is in the nonce) announces the stake as agreed.
+            Msg::CaravanBet { funds, offer, agreed, .. } => offer.is_none_or(|o| o <= funds) && (!agreed || nonce >> 12 == u16::from(from & 0xF)),
             // The rest carry nothing to bound: a session's own words.
             Msg::Invite { .. } | Msg::Answer { .. } | Msg::Quit { .. } | Msg::DuelReady { .. } | Msg::DuelHit { .. } | Msg::TradeBrowse { .. } => true,
         };
@@ -318,7 +361,7 @@ pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
     // [design: a wheel's exchange is a few messages a second; a trade's stock pages come
     // in a burst.]
-    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open)));
+    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open.clone())));
     // [design: a ping a second is plenty; a few at once to place one and clear it.]
     a.register(game::PING, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Ping));
     // [design: told on a change and again every few seconds.]
@@ -346,12 +389,20 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a.register(game::PARTY, Rate { burst: 16.0, per_sec: 8.0 }, Box::new(Party));
     // The co-op matches' asks (`super::matches`).
     super::matches::register(&mut a);
+    // [design: a drinking contest's steering goes 12 times a second; answers, a leave and the rest are a
+    // few a minute.]
+    a.register(game::DRINK, Rate { burst: 30.0, per_sec: 20.0 }, Box::new(super::drink::Drink::new(open.clone())));
+    // [design: the count of taps goes every 0.08 s while tapping and again every few seconds; a
+    // seat, a leave and a call for the opponent are a few a minute.]
+    a.register(game::ARMWRESTLE, Rate { burst: 20.0, per_sec: 14.0 }, Box::new(super::arm::ArmWrestle::new(open)));
     a
 }
 
 /// The actions out and in (module notes), and the session [`Tables`] shows.
-pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>) {
+pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
     let coop = &mut *coop;
+    coop.social_open.set_extra(coop.extra_games);
+    coop.social_open.set_arm_table(arm.and_then(|a| a.table));
     let inbox = std::mem::take(&mut coop.actions_in);
     let Some(link) = coop.link.as_ref() else {
         if tables.on {
@@ -379,6 +430,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         tables.actions_out.clear();
         return;
     }
+    // The host's own drinking contest messages, noted for its checks before they go.
+    super::drink::note_own(&tables);
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
@@ -497,6 +550,9 @@ mod tests {
         }
         fn item(&self, form: u32) -> bool {
             (0x100..0x200).contains(&form) || form == 0xF
+        }
+        fn caravan_card(&self, form: u32) -> bool {
+            (0x300..0x400).contains(&form)
         }
         fn actor(&self, reference: u32) -> bool {
             matches!(reference, 0x0010_C1DB | 0x0010_C1DC)
@@ -875,6 +931,67 @@ mod tests {
         assert_eq!(check(&acts, 2, game::SOCIAL, 0, thrown([-226, 226, 180]), now), Verdict::Accept);
         assert_eq!(check(&acts, 2, game::SOCIAL, 0, thrown([0, 0, 50_000]), now), Verdict::Drop(Reason::Bounds), "faster than a duel throws");
         assert_eq!(check(&acts, 3, game::SOCIAL, 0, thrown([0, 0, 10]), now), NO_SUCH, "not in the duel");
+    }
+
+    #[test]
+    fn a_caravan_deck_is_checked_as_caravan_cards_not_as_inventory_items() {
+        let open = Open::default();
+        open.set_extra(true);
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 6;
+        open.invited(nonce, 1, 2);
+        let deck = |cards: Vec<u32>| Msg::CaravanDeck { nonce, page: 0, pages: 1, cards }.encode();
+        // 0x300..0x400 are cards in the test's load order, and are not items.
+        assert_eq!(check_forms(&acts, 1, game::SOCIAL, 2, deck(vec![0x300, 0x301, 0x3FF]), now), Verdict::Accept, "cards the load order has");
+        assert_eq!(check_forms(&acts, 1, game::SOCIAL, 2, deck(vec![0x300, 0x100]), now + Duration::from_secs(5)), Verdict::Drop(Reason::Bounds), "an item is no card");
+        assert_eq!(check_forms(&acts, 1, game::SOCIAL, 2, deck(vec![0x300, 0x9999]), now + Duration::from_secs(10)), Verdict::Drop(Reason::Bounds), "a form it does not have");
+    }
+
+    #[test]
+    fn a_caravan_move_may_go_deep_and_only_the_inviter_announces_the_stake() {
+        use nvf_play::coop_social::wire::CaravanMove;
+        let open = Open::default();
+        open.set_extra(true);
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 5;
+        open.invited(nonce, 1, 2);
+        let mv = |on| Msg::CaravanMove { nonce, mv: CaravanMove::Play { card: 3, side: 1, track: 2, on } }.encode();
+        for on in [None, Some(0), Some(16), Some(17), Some(60)] {
+            assert_eq!(check(&acts, 1, game::SOCIAL, 2, mv(on), now), Verdict::Accept, "a legal place {on:?}");
+        }
+        let off_board = Msg::CaravanMove { nonce, mv: CaravanMove::Play { card: 9, side: 1, track: 2, on: None } }.encode();
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, off_board, now), Verdict::Drop(Reason::Bounds));
+        let bet = |funds, offer, agreed| Msg::CaravanBet { nonce, funds, offer, agreed }.encode();
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, bet(100, Some(40), true), now), Verdict::Accept, "the inviter agrees");
+        assert_eq!(check(&acts, 2, game::SOCIAL, 1, bet(100, Some(40), true), now), Verdict::Drop(Reason::Bounds), "the other cannot announce");
+        assert_eq!(check(&acts, 2, game::SOCIAL, 1, bet(100, Some(40), false), now), Verdict::Accept, "but may offer");
+        assert_eq!(check(&acts, 2, game::SOCIAL, 1, bet(30, Some(40), false), now), Verdict::Drop(Reason::Bounds), "more than it holds");
+    }
+
+    #[test]
+    fn a_caravan_invitation_is_dropped_while_the_extra_games_are_off() {
+        use nvf_play::coop_social::wire::{CaravanMove, Kind};
+        let open = Open::default();
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 7;
+        let invite = |kind| Msg::Invite { kind, nonce }.encode();
+        let off = Verdict::Drop(Reason::Rule("social: the extra co-op games are off"));
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Caravan), now), off, "off by default");
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Duel), now + Duration::from_secs(2)), Verdict::Accept, "duels are not gated: they are NVForever's own");
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Trade), now + Duration::from_secs(4)), Verdict::Accept, "trades too");
+        open.invited(nonce, 1, 2);
+        let mv = Msg::CaravanMove { nonce, mv: CaravanMove::Play { card: 3, side: 1, track: 2, on: None } }.encode();
+        let bet = Msg::CaravanBet { nonce, funds: 10, offer: None, agreed: false }.encode();
+        // A game already begun carries on whatever the row says now.
+        for blob in [mv.clone(), bet] {
+            assert_eq!(check(&acts, 1, game::SOCIAL, 2, blob, now), Verdict::Accept);
+        }
+        open.set_extra(true);
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, mv, now), Verdict::Accept, "on: the host lets it through");
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Caravan), now + Duration::from_secs(6)), Verdict::Accept);
     }
 
     #[test]

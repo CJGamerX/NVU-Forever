@@ -201,6 +201,11 @@ pub trait FormCheck: Send + Sync {
         let _ = form;
         true
     }
+    /// A Caravan card (a CCRD) a player can hold in a deck. By default every form passes.
+    fn caravan_card(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
     /// An explosion record (EXPL). By default every form passes.
     fn explosion(&self, form: u32) -> bool {
         let _ = form;
