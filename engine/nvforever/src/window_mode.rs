@@ -337,6 +337,10 @@ pub fn monitor_load(world: &mut World, text: &str) -> bool {
     true
 }
 
+/// The primary window, its monitor and its handle (for the window system), as
+/// [`watch_monitor`] reads them.
+type PrimaryWindowOn = (&'static Window, Option<&'static OnMonitor>, Option<&'static bevy::window::RawHandleWrapper>);
+
 /// Note the monitor full screen goes to ([`chosen_index`]) for the resolution list (its
 /// video modes and, while not in exclusive full screen, its size), and the window's actual
 /// monitor (from `OnMonitor`, for comparing against a chosen display). The modes are those
@@ -344,7 +348,7 @@ pub fn monitor_load(world: &mut World, text: &str) -> bool {
 /// display for a 1920x1080 at 160 Hz mode read from the other one.
 #[allow(clippy::too_many_arguments)]
 fn watch_monitor(
-    windows: Query<(&Window, Option<&OnMonitor>, Option<&bevy::window::RawHandleWrapper>), With<PrimaryWindow>>,
+    windows: Query<PrimaryWindowOn, With<PrimaryWindow>>,
     monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
     choice: Res<MonitorChoice>,
     full: Res<FullScreenSize>,
