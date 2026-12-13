@@ -1211,8 +1211,11 @@ struct Resident {
     /// Put at its package's place this frame after a script moved the clock
     /// ([`Core::after_hour_jump`]): off its furniture at once, as `moved`.
     jumped: bool,
-    /// Whether it cannot walk ([`cannot_walk`]), once looked up.
+    /// Whether it cannot walk ([`cannot_walk`], or flagged Immobile), once looked up.
     rooted: Option<bool>,
+    /// Whether it has no movement animations ([`cannot_walk`]), once looked up: kept
+    /// so a change of its Immobile flag re-roots it without looking again (#7419).
+    walkless: bool,
     /// It cannot walk and it is flagged Flies: a perched bird, in nobody's way
     /// (`Game::flies`).
     perched: bool,
@@ -1411,6 +1414,9 @@ struct Core {
     guard_wander: Option<guard_wander::Probe>,
     list: Vec<Resident>,
     known: HashSet<u32>,
+    /// `Game::actor_flags_generation` when the residents' Immobile and Flies flags were
+    /// last read ([`Core::check_rooted`], #7419).
+    flags_gen: u64,
     /// Cells whose actors were handed over (`all`), and the worldspace whose grid squares
     /// the exterior ones are: a grid square names another cell in another worldspace.
     cells_seen: HashSet<CellKey>,
@@ -1933,6 +1939,23 @@ impl Residents {
         true
     }
 
+    /// `actor` got up on another level than the one it was knocked down on (it fell while
+    /// it lay, `knockouts`): the game has it where it stands, its walker starts there, and
+    /// it takes up its package afresh as after a script's move ([`Ai::relocate`]), so the
+    /// walk it was on is not kept and it is not moved back along it (#7421). False for an
+    /// actor the AI does not look after.
+    pub fn got_up_elsewhere(&mut self, game: &mut fnv_game::Game, actor: FormId, feet: [f32; 3], heading: f32) -> bool {
+        if let Ok(st) = game.world.get(actor) {
+            st.pos = feet;
+            st.rot[2] = heading;
+        }
+        if !self.core.ai.agents.contains_key(&actor) {
+            return false;
+        }
+        self.core.ai.relocate(game, actor);
+        true
+    }
+
     /// The walking and running speeds of actors without their own.
     pub fn default_speeds(&self) -> fnv_ai::Speeds {
         fnv_ai::Speeds { walk: self.core.ai.cfg.walk_speed, run: self.core.ai.cfg.run_speed }
@@ -1993,6 +2016,7 @@ impl Residents {
             guard_wander: guard_wander::Probe::from_env(refs),
             list: Vec::new(),
             known: HashSet::new(),
+            flags_gen: 0,
             cells_seen: HashSet::new(),
             far_seen: HashSet::new(),
             far_persistent: HashMap::new(),
@@ -2260,25 +2284,83 @@ fn brought_onto_navmesh(game: &mut Game, nav: &NavGraph) {
     }
 }
 
+/// Whether `r` is rooted, perched and Immobile, from its movement animations looked up
+/// already and its flags now. An Immobile creature (the turrets, Mr. House's screens) is
+/// held too: the flag "prevents movement" [documented: GECK wiki Animation Tab]. The two
+/// flags are each resident's own, through its leveled list's pick and its templates
+/// (`Game::is_immobile`, `Game::flies`), not its base record's (#7069).
+fn set_rooted(r: &mut Resident, game: &Game) {
+    let immobile = game.is_immobile(r.actor);
+    let rooted = r.walkless || immobile;
+    r.rooted = Some(rooted);
+    r.perched = rooted && game.flies(r.actor);
+    r.immobile = immobile;
+}
+
+/// Hand the AI a resident that cannot move: rooted, and its heading fixed when it never
+/// turns.
+fn root_in_ai(ai: &mut Ai, game: &Game, r: &Resident) {
+    ai.root(game, r.actor);
+    info!("ai: {} cannot move (no movement animations, or flagged Immobile): it stays where it is{}", r.label, if r.perched { "; it flies, so it is in nobody's way" } else { "" });
+    if never_turns(r.immobile, game.creature_turning_speed(FormId(r.base), r.actor)) {
+        ai.fix_heading(r.actor);
+        info!("ai: {} never turns (flagged Immobile, Turning Speed 0): it keeps its heading", r.label);
+    } else if game.is_fixture(r.actor) {
+        // A fixture that never fights (`fnv_game::Game::is_fixture`): Mr. House's
+        // chamber, Turning Speed 30, never turns either (#2431).
+        ai.fix_heading(r.actor);
+        info!("ai: {} never turns (a fixture: Immobile, Unaggressive, Helps Nobody, unarmed): it keeps its heading", r.label);
+    }
+}
+
 impl Core {
     /// Look up who of the listed creatures cannot walk ([`cannot_walk`], or flagged
     /// Immobile), before they are handed to the AI.
     fn check_rooted(&mut self, game: &Game, world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>) {
+        // A flag changed at runtime (SetActorBaseFlagsLow/High, a leveled pick rolled
+        // again): those already looked up are read again, and the AI roots or lets go
+        // of each that changed. The flags take effect at once, with no cell reload
+        // [observed: issue #7419, a gecko made Immobile by SetActorBaseFlagsHigh stood
+        // through a Fatigue knockdown at once]. Only when the count moved (#7419) [design].
+        self.notice_flag_changes(game);
         let mut by_base: HashMap<u32, bool> = HashMap::new();
         for r in self.list.iter_mut().filter(|r| r.rooted.is_none()) {
             let reference = r.actor.0;
             // A leveled template's pick is the first resident's of that base
             // [hypothesis: the picks of one base share a skeleton family].
-            let walkless = *by_base.entry(r.base).or_insert_with(|| cannot_walk(world, data, actors, r.base, reference));
-            // An Immobile creature (the turrets, Mr. House's screens) is held too: the
-            // flag "prevents movement" [documented: GECK wiki Animation Tab]. The two
-            // flags are each resident's own, through its leveled list's pick and its
-            // templates (`Game::is_immobile`, `Game::flies`), not its base record's (#7069).
-            let immobile = game.is_immobile(r.actor);
-            let rooted = walkless || immobile;
-            r.rooted = Some(rooted);
-            r.perched = rooted && game.flies(r.actor);
-            r.immobile = immobile;
+            r.walkless = *by_base.entry(r.base).or_insert_with(|| cannot_walk(world, data, actors, r.base, reference));
+            set_rooted(r, game);
+        }
+    }
+
+    /// When `Game::actor_flags_generation` moved since the last frame,
+    /// [`Core::refresh_rooted`]: one comparison a frame otherwise (#7419) [design].
+    fn notice_flag_changes(&mut self, game: &Game) {
+        let generation = game.actor_flags_generation();
+        if generation != self.flags_gen {
+            self.flags_gen = generation;
+            self.refresh_rooted(game);
+        }
+    }
+
+    /// Read again the Immobile and Flies flags of the creatures looked up already, and
+    /// root, let go of or fix the heading of each joined one whose rooting changed
+    /// (#7419).
+    fn refresh_rooted(&mut self, game: &Game) {
+        for r in self.list.iter_mut().filter(|r| r.creature && r.rooted.is_some()) {
+            let before = (r.rooted, r.immobile);
+            set_rooted(r, game);
+            if (r.rooted, r.immobile) == before || !r.joined || r.failed {
+                continue;
+            }
+            if before.0 == Some(true) {
+                self.ai.unroot(r.actor);
+            }
+            if r.rooted == Some(true) {
+                root_in_ai(&mut self.ai, game, r);
+            } else {
+                info!("ai: {} can move again (no longer flagged Immobile)", r.label);
+            }
         }
     }
 
@@ -2371,6 +2453,7 @@ impl Core {
             restart: false,
             // Only creatures: people walk with the race's clips.
             rooted: (!creature).then_some(false),
+            walkless: false,
             perched: false,
             immobile: false,
             moved: false,
@@ -2771,17 +2854,7 @@ impl Core {
                 }
                 r.failed = true;
             } else if r.rooted == Some(true) {
-                self.ai.root(game, r.actor);
-                info!("ai: {} cannot move (no movement animations, or flagged Immobile): it stays where it is{}", r.label, if r.perched { "; it flies, so it is in nobody's way" } else { "" });
-                if never_turns(r.immobile, game.creature_turning_speed(FormId(r.base), r.actor)) {
-                    self.ai.fix_heading(r.actor);
-                    info!("ai: {} never turns (flagged Immobile, Turning Speed 0): it keeps its heading", r.label);
-                } else if game.is_fixture(r.actor) {
-                    // A fixture that never fights (`fnv_game::Game::is_fixture`): Mr.
-                    // House's chamber, Turning Speed 30, never turns either (#2431).
-                    self.ai.fix_heading(r.actor);
-                    info!("ai: {} never turns (a fixture: Immobile, Unaggressive, Helps Nobody, unarmed): it keeps its heading", r.label);
-                }
+                root_in_ai(&mut self.ai, game, r);
             }
         }
     }
@@ -3109,6 +3182,11 @@ impl Core {
         if let Some(again) = doors {
             let who: Vec<String> = again.iter().map(|a| format!("{:08X}", a.0)).collect();
             info!("nav: doors enabled or disabled; {} not in the world now; {} actors choose their package again [{}]", graph.disabled_doors.len(), again.len(), who.join(", "));
+        }
+        // A script's SetMinimalUse reaches the paths planned from now on
+        // (`fnv_ai::Ai::apply_minimal_use`, #7377).
+        if self.ai.apply_minimal_use(game, graph) {
+            info!("nav: SetMinimalUse changed doors; {} Minimal Use doors now", graph.minimal_use_doors.len());
         }
         // A door that opens in place that closed someone's way has opened (#2405,
         // `fnv_ai::Ai::apply_doors_opened`): the packages set aside come back.
@@ -3804,6 +3882,7 @@ impl Core {
                         | AiEvent::Resumed { .. }
                         | AiEvent::Approach { .. }
                         | AiEvent::Follow { .. }
+                        | AiEvent::FollowNoWay { .. }
                         | AiEvent::Talk { .. }
                         | AiEvent::NoTalk { .. }
                         | AiEvent::TalkUnseen { .. }
@@ -3971,15 +4050,21 @@ impl Core {
                     b.standing.insert(r.actor.0, [agent.walker.feet[0], agent.walker.feet[1]]);
                 }
             }
-            // The furniture it is to use, once it stands there.
-            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0)).map(|f| f.0);
+            // The furniture it is to use, once it stands there. None while it is dead or
+            // knocked out, also before the AI has let go of it (an update it skipped): a
+            // body that fell is not seated (#7043). SetUnconscious alone keeps it (a
+            // sleeper in bed, `RefExtra::fallen`).
+            let extra = game.extra.get(&r.actor);
+            let fallen = extra.is_some_and(|e| e.fallen());
+            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !fallen).map(|f| f.0);
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
                 r.restart = true;
             }
             // `held` dates from before this frame's `social`: a talk begun since counts too.
-            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !game.extra.get(&r.actor).is_some_and(|e| e.dead || e.out_cold());
-            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none();
+            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !extra.is_some_and(|e| e.dead || e.out_cold());
+            // No idle marker's idles for one dead or out cold (#7043).
+            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none() && !extra.is_some_and(|e| e.dead || e.out_cold());
             r.stand = still.then(|| match agent.sandbox.as_ref().map(|s| s.doing) {
                 Some(Doing::AtIdleMarker(m)) => game.world.placed.get(m).map(|p| p.base),
                 _ => None,
@@ -4127,6 +4212,7 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             doors.len()
         ),
         AiEvent::CaughtUp { target, away, stop_at, .. } => format!("has caught up with {}: {away:.0} units away, stops within {stop_at:.0}", n(target)),
+        AiEvent::FollowNoWay { package, target, why, retry } => format!("finds no way after {} ({}): {why}; stands, tries again in {retry:.0}s", n(target), n(package)),
         AiEvent::NoTalk { package, why } => format!("does not talk ({}): {why}", n(package)),
         AiEvent::AwaitsTrigger { package, away } => format!("waits for the player to step into its trigger location ({}): {away:.0} units away; the player is not walked", n(package)),
         AiEvent::TalkUnseen { package, target, away } => format!("waits to talk to {} ({}): {away:.0} units away, with something solid between", n(target), n(package)),
@@ -5334,6 +5420,60 @@ pub(crate) mod tests {
         assert!(!never_turns(true, None));
     }
 
+    /// #7419: a creature made Immobile at runtime (SetActorBaseFlagsHigh) is rooted by
+    /// the AI at once, with no cell reload, and one cleared of Immobile walks again.
+    #[test]
+    fn a_creature_made_immobile_at_runtime_is_rooted_and_walks_again_when_cleared() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::empty_world_data;
+        use fnv_script::vm::XVal;
+        use fnv_game::game::Game;
+        use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+        const GECKO: FormId = FormId(0x40);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(GECKO, *b"CREA");
+        forms.bases.insert(GECKO, BaseForm {
+            id: GECKO, sig: *b"CREA", edid: None, name: None, script: None, prompt: None,
+            voice_filter: false, data: BaseData::Actor(ActorBase { entries: vec![], attributes: None }),
+        });
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut world = fnv_sim::World::new(forms, refs, Default::default());
+        let gecko = world.place(GECKO, Some(FormId(0x500)), [0.0; 3], [0.0; 3], 1).unwrap();
+        let empty = empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let table = fnv_script::FunctionTable::load(&path).unwrap();
+        let mut data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, world.placed);
+        data.actors.insert(GECKO, fnv_game::data::ActorDef { sig: *b"CREA", ..Default::default() });
+        let mut g = Game::new(Box::leak(Box::new(data)), world, Default::default());
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.add_resident(gecko, GECKO.0, true, 1.0, [0.0; 3], "gecko".into(), false);
+        // Looked up as one that walks (it has its movement animations), and handed over.
+        residents.core.list[0].walkless = false;
+        super::set_rooted(&mut residents.core.list[0], &g);
+        residents.core.notice_flag_changes(&g);
+        residents.core.join(&g);
+        let rooted = |r: &Residents| (r.core.list[0].rooted, r.core.ai.agents[&gecko].rooted);
+        assert_eq!(rooted(&residents), (Some(false), false), "it walks");
+        let ctx = fnv_game::game::RunCtx { self_ref: None, action_ref: None, quest: None };
+        let set_high = |g: &mut Game, half: f64| fnv_game::nvse::call(g, &ctx, "setactorbaseflagshigh", Some(gecko), &[XVal::Num(half)]).unwrap().unwrap();
+        // Immobile is ACBS bit 23, bit 7 of the high half [documented: GECK wiki
+        // Animation Tab; the issue's run set 128].
+        set_high(&mut g, 128.0);
+        assert!(g.is_immobile(gecko));
+        residents.core.notice_flag_changes(&g);
+        assert_eq!(rooted(&residents), (Some(true), true), "made Immobile: rooted at once");
+        assert!(residents.core.list[0].immobile);
+        // Nothing changed: the next frame leaves it alone.
+        residents.core.notice_flag_changes(&g);
+        assert_eq!(rooted(&residents), (Some(true), true));
+        set_high(&mut g, 0.0);
+        residents.core.notice_flag_changes(&g);
+        assert_eq!(rooted(&residents), (Some(false), false), "cleared: it walks again");
+        assert!(!residents.core.ai.agents[&gecko].fixed);
+    }
+
     /// ResetAI on a seated actor whose package gives it the same chair again: it gets up
     /// by the exit clip, nothing tells it to sit while that plays, and once off it may sit
     /// down again (issue #2119). Without the restart the same chair changes nothing.
@@ -5565,7 +5705,7 @@ pub(crate) mod tests {
         let way = heading_of([0.0, -100.0]);
         let attacker = [0.0, 400.0, 0.0];
         residents.core.ai.agents.get_mut(&actor).unwrap().walker.heading = way;
-        let fleeing = Flight { from: FormId(0x4E00_0EC3), from_at: attacker, since: 1.0, spot: Some(([0.0, -1700.0, 0.0], FleeBy::Cover)), arrived: None, forced: false };
+        let fleeing = Flight { from: FormId(0x4E00_0EC3), from_at: attacker, since: 1.0, spot: Some(([0.0, -1700.0, 0.0], FleeBy::Cover)), arrived: None, forced: false, cornered: None };
         let lock = (!crate::npc_combat::runs_off(Some(fleeing))).then_some((0x4E00_0EC3, attacker));
         assert!(lock.is_none(), "fleeing to cover, on its way: no lock on its attacker");
         let dt = 1.0 / 60.0;

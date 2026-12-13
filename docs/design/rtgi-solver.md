@@ -87,6 +87,47 @@ point. What a ray brings depends on what it meets:
   and with a brighter ambient the same lamp adds more, up to the clip.
 - [design] A lamp counts where a shadow ray finds it. The directional part is taken without one,
   on both sides of the difference.
+- [design] A shadow ray starts off the surface by the lift (Numbers) and ends short of the lamp by
+  the lamp's own lift, and **nothing within half the lift of its start stops it** (#7336), in the
+  solver and in the GPU kernel alike. That holds for both kinds of shadow ray, each of which starts
+  at a hit lifted off its surface: a lamp's segment (`trace.rs` `sees`, `kernel.wgsl`
+  `clear_from_lift`) and the exterior window's sun ray towards a directional, which has no far end
+  (`sees_towards`, `clear_towards_from_lift`); both take their start from one rule (`trace.rs`
+  `free_from_lift`, `kernel.wgsl` `past_half_lift`). It does not hold for an emission sample's
+  segment from a probe point (`gather.rs` `probe_in`'s samples, `kernel.wgsl` `clear_segment` in
+  `gather_point`): a probe point is not a hit and is not lifted, and its segment starts at an open 0
+  as before; nor for the volume's reach test between two points (`trace.rs` `open`), whose ends are
+  drawn outward, not lifted.
+  Where a hit is rounded onto an edge or a corner, a neighbouring surface's plane passes through the
+  start or a float step off it; that surface meets the segment at a distance of about 0 whose sign is
+  a rounding's, which the solver's triangle test and a GPU's hardware one may take either way. What
+  is met within half the lift along the segment no longer stops it: a plane through the start
+  always, one a float step off it unless the segment grazes it at less than asin(2 x step / lift),
+  where it is met further than half the lift and a rounding can still decide. At |p| = 60,100 that
+  is asin(2 x 2^-8 / 0.2404) = asin(0.0325) = 1.86 degrees. The surface the ray leaves is a whole
+  lift away, or more along a segment that goes back through it, and still stops it.
+  - [design] What this leaves out: whatever the segment meets within half the lift of its start
+    does not stop it, a single sheet there, or a thing drawn on both sides that the start abuts and
+    that is no thicker than that along the segment (a sheet parallel to the surface counts at a
+    lower height the more the segment slants). Half the lift is half of max(0.01, 4e-6 x the hit's
+    largest coordinate): 0.005 units where no coordinate is past 2,500, 0.016 at 8,000, 0.12 at
+    60,000, 0.20 at 100,000 (the corners' limit, `tables.rs`). At 70 units a metre ([observed],
+    `combat-ai.md`), 1 unit is about 14.3 mm, so that is 0.07 mm near the origin, 0.23 mm at
+    8,000, 1.7 mm at 60,000 and 2.9 mm at the limit. In the game's scenes that is paper on a
+    surface, a decal-like sheet laid on it, or the foot of a thin panel where it meets the surface:
+    at a hit that close, a lamp behind such a thing counts as seen. What is lost is a contact
+    shadow of that width.
+  - [observed, reported on #3009] Before this rule, on an RX 9070 XT (Vulkan, AMD 26.11.2), one ray
+    of 1,024 of the checker's fixture "outgoing light, far from the origin" was in shadow on the GPU
+    and lit on the CPU, the same hit [60100, 2090, -40011.79] and start [60100, 2089.7595,
+    -40011.79] on both; the RTX 5070 Ti agreed with the CPU.
+  - [documented: the fixture in `examples/rtgi-live-check/corpus.rs`, the solver's f32 arithmetic
+    worked by hand, not run] That ray crosses the ceiling's plane at x = 60099.9974, 0.0026 inside
+    the +x wall and less than an f32 step there (1/256), so the hit's x is the wall's plane, and so
+    is the start's. The solver's test gives the wall t = -2e-10 and -0 along the two shadow rays,
+    which it does not count (t > 0).
+  - [hypothesis] The hardware's test gave the wall a t at or just above 0, which a query from 1e-30
+    counts. The rule takes the wall out on both sides; it has not been run on that card yet.
 - [design] A single-sided surface's back is black. A double-sided one is lit on the side that is met,
   by the interpolated normal turned round, and its rays leave from that side.
 - [design] A surface drawn on both sides without being double-sided keeps its front's normal. A lamp
@@ -145,8 +186,8 @@ unlit, explicit     L = emission_gain × clamp(albedo × e, 0, 1)
 [design] Operations are per channel. For an explicitly emissive unlit hit the tint modulates the
 drawn base, including XEMI, as the renderer tints an unlit picture. This replaces the legacy share
 so a black glow texel stays dark. Display caps the result at one for both kinds of hit. Hidden
-backs and cut-out holes contribute as before. An opaque textured non-emitter keeps its 0.4 base
-approximation.
+backs and cut-out holes contribute as before. The exterior uses the same rules and keeps both
+textures for emitters. An opaque textured non-emitter keeps its 0.4 base approximation.
 
 [design] In display mode `reflected` is the existing difference of the two clipped `lit()` values.
 Lamp display values enter *before* the 2.2 power. Emission enters *after* it in linear outgoing-light
@@ -203,10 +244,17 @@ keep the same samples and the sign still draws and animates, for a matched in-ga
 
 [design] Material state lasts for one interior entry. Switching a terminal, flickering a sign,
 changing its texture or advancing an XEMI drive during the visit does not refresh the material
-tables. Lamp-triggered live rounds reuse them. Re-entry takes a fresh snapshot.
+tables. Lamp-triggered live rounds reuse them. Re-entry takes a fresh snapshot. Outdoors, every
+scene build captures the current driven values. A sweep, a sun/weather relight or moving the
+probe grid within the same scene reuses the snapshot. The driver normally rebuilds after moving
+more than 2,048 units from its scene centre once the relevant cells are ready. A sustained change
+in a translucent source's selected animation, activation, or a fourfold change in linear scale requests another
+exterior scene. The driver polls known shapes every half second and requires three seconds of
+persistence. Short animation cycles and UV changes keep the current samples.
 
 [hypothesis] Small emitters may appear weak when few probe rays hit them or when a bright region
-occupies less than a colour-mip texel. More retained textures can bring a scene closer to its byte limit.
+occupies less than a colour-mip texel. Outdoors the existing 50-unit shape-size filter can also
+exclude an entire fixture. More retained textures can bring a scene closer to its byte limit.
 
 [design] Authored placed lamps and emitting surfaces supply their own contributions. Calibrating
 their combined strength on a particular fixture and tracking animated texture changes remain open.
@@ -500,9 +548,10 @@ light is 0 exactly where its display light is (both at u >= 1). The directional 
 not in the display mode: the solver's rays stop at both sides of a surface, so a ray towards it would find
 every closed room's ceiling, where Bevy's directional shadow map takes the room's meshes with their cull
 mode [hypothesis: single-sided walls seen from outside do not shadow]; it is therefore light on every
-surface that faces it. In the library's window mode (nvf-rtgi-live `Config::window`), it is traced:
-a shadow ray towards each directional that faces a hit, those in sight bounced in both source modes
-(nvf-rtgi `window_gathered`). Unlit surfaces use the
+surface that faces it. Outdoors, in the exterior window (nvf-rtgi-live `Config::window`), it is traced:
+a shadow ray towards each directional that faces a hit (from the lamps' start, half its lift left out
+as theirs, #7336), those in sight bounced in both source modes
+(rtgi-volume.md "The exterior window: the sun"; nvf-rtgi `window_gathered`). Unlit surfaces use the
 same unlit rule as in display mode. The explicit term is applied as specified in “Glowing surfaces”.
 `decode_hdr(s)` is computed once on the CPU (nvf-rtgi `physical_colour`) and packed in each lamp's row
 (tables.rs `LAMP_LINEAR`), so the kernel and the CPU have the same bits of it; the rest is in the same
@@ -543,6 +592,7 @@ All are ours, none is a claim about the original game.
 |---|---|---|
 | alpha and colour mips (`levels_read`) | the largest level of at most 256 and of at most 64 texels a side, else the smallest there is | [design] one fixed level a lookup: a ray has no pixel to choose it by |
 | rays' lift | 0.01 units, or 4e-6 of the largest coordinate | [design] a ray does not meet the surface it leaves |
+| a shadow ray's start | half its lift left out along the segment, of a lamp's and of the window's sun ray alike | [design] a neighbouring surface whose plane passes through the start, or within half the lift of it along the ray, does not stop it by a rounding (#7336); one a float step off, met at a graze (below 1.86 degrees at 60,100) beyond half the lift, still can. Nor does a single sheet, or a thing on both sides no thicker than that, within half the lift of the start (0.005 units up to 2,500, 0.12 at 60,000). The surface left, a whole lift away, still stops it |
 | roundings | a box's far side 6e-7 of itself further, boxes kept 4e-6 of it past the nearest hit | [design] without the first, rays aimed at edges and corners slip out of a closed room; without the second a nearer hit can be passed over. A test fails without either |
 | tree | 16 bins, leaves of at most 8, halves by count below depth 48 | [design] the stack of a walk is bounded |
 | limit of a scene | 2,097,152 triangles of all instances together (`SceneLimits`) | [design] a budget for play: about 288 bytes each while they are prepared, 576 MiB for the triangles alone by their sizes, not measured (the input and its textures come on top), refused before any is made |

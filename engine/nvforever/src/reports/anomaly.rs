@@ -15,7 +15,7 @@
 //! | `script_loop` | one script has errored [`SCRIPT_ERRORS`] times; the event says the first `error`, the `last_error` when it differs (each cut to [`SCRIPT_ERROR_CHARS`]) and the `function` the error names, if it names one ([`named_function`], #6809) |
 //! | `missing_asset` | a model, texture, actor file or particles failed to load (nvf-assets guard.rs); a model or actor file a plugin's record names says the `plugin`, and one the base game's own data names and no archive has is not reported (asset_sources.rs, #3045), nor a texture no archive has that only base-archive meshes named (nvf-assets texture_namers.rs, #6069) |
 //! | `save_trouble` | a save failed to write, or a load fell back to the main menu |
-//! | `audio` | no audio output device; a spoken line without its voice file (not a line with no words, such as `...`) |
+//! | `audio` | no audio output device; a spoken line without the voice file its voice has (not a line with no words, such as `...`, nor one no voice has a file of); names the `line` (#6810) |
 //! | `hitch` | a frame over [`HITCH_MS`] outside a load and the [`HITCH_SETTLE_SECS`] after one, and not with the game away (the window unfocused, covered or minimised, the app suspended, the second after each, or a frame of 30 s or more: `mod.rs` `away_frame`, #3043) |
 //! | `slow_load` | a loading screen up longer than [`SLOW_LOAD_MS`] |
 //! | `player_stuck` | movement held [`STUCK_SECS`] with under [`STUCK_UNITS`] moved, while playing |
@@ -458,13 +458,40 @@ impl Detectors {
         self.memory_high = high;
     }
 
-    /// Spoken lines without their file, counted by the voice player.
-    pub fn check_voice(&mut self, s: &mut Summary, here: &Here, t_s: u64, missing: u64) {
+    /// Spoken lines without their file, counted by the voice player; the event names the
+    /// last of them (`line`: speaker, line, voice type and the path tried, #6810).
+    pub fn check_voice(&mut self, s: &mut Summary, here: &Here, t_s: u64, missing: u64, line: Option<&nvf_play::voice::MissingLine>) {
         let before = self.voice_missing.replace(missing);
         if before.is_some_and(|b| missing > b) {
-            self.fire(s, here, t_s, "audio", json!({ "what": "a spoken line without its voice file", "missing_so_far": missing }));
+            let mut detail = json!({ "what": "a spoken line without its voice file", "missing_so_far": missing });
+            if let Some(l) = line {
+                detail["line"] = missing_line(l);
+            }
+            self.fire(s, here, t_s, "audio", detail);
         }
     }
+}
+
+/// A response without its file, for the `audio` event: load-order FormIDs in hex, the
+/// quest's and topic's Editor IDs, the response number, the voice type and the path tried.
+fn missing_line(l: &nvf_play::voice::MissingLine) -> Value {
+    let hex = |f: fnv_sim::FormId| format!("{:08X}", f.0);
+    json!({
+        "speaker": hex(l.speaker),
+        "base": l.base.map(hex),
+        "info": hex(l.info),
+        "quest": l.quest.as_deref().map(cut),
+        "topic": l.topic.as_deref().map(cut),
+        "response": l.response,
+        "voice_type": l.voice_type.as_deref().map(cut),
+        "tried": l.tried.as_deref().map(cut),
+    })
+}
+
+/// A name cut to [`CONTROLS_LOCKED_LABEL_CHARS`] (a mod's Editor IDs and paths are not
+/// bounded).
+fn cut(label: &str) -> String {
+    label.chars().take(CONTROLS_LOCKED_LABEL_CHARS).collect()
 }
 
 #[cfg(test)]
@@ -693,5 +720,38 @@ mod tests {
         h.state = "playing";
         d.check_memory(&mut s, &h, 60, Some((30, 8000)), Some(0.96));
         assert_eq!(s.events.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_voice_names_the_line() {
+        use fnv_sim::FormId;
+        let mut d = Detectors::default();
+        let mut s = Summary::default();
+        let h = Here::default();
+        let line = nvf_play::voice::MissingLine {
+            speaker: FormId(0x0010_A1B2),
+            base: Some(FormId(0x0001_2345)),
+            info: FormId(0x0006_789A),
+            quest: Some("VMS16".into()),
+            topic: Some("GREETING".into()),
+            response: Some(1),
+            voice_type: Some("MaleAdult01Default".into()),
+            tried: Some(r"sound\voice\falloutnv.esm\maleadult01default\vms16_greeting_0006789a_1.ogg".into()),
+        };
+        d.check_voice(&mut s, &h, 0, 0, None);
+        assert!(s.events.is_empty(), "the first count is the start");
+        d.check_voice(&mut s, &h, 1, 1, Some(&line));
+        assert_eq!(s.events.len(), 1);
+        let l = &s.events[0]["line"];
+        assert_eq!(l["speaker"], "0010A1B2");
+        assert_eq!(l["base"], "00012345");
+        assert_eq!(l["info"], "0006789A");
+        assert_eq!(l["quest"], "VMS16");
+        assert_eq!(l["topic"], "GREETING");
+        assert_eq!(l["response"], 1);
+        assert_eq!(l["voice_type"], "MaleAdult01Default");
+        assert!(l["tried"].as_str().unwrap().ends_with("_0006789a_1.ogg"));
+        d.check_voice(&mut s, &h, 2, 1, Some(&line));
+        assert_eq!(s.events.len(), 1, "no new line missing");
     }
 }

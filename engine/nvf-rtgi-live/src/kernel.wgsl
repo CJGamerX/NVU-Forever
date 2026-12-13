@@ -643,16 +643,11 @@ fn as_rays_go(d: vec3<f32>) -> vec3<f32> {
     return select(d, vec3<f32>(0.0), a < vec3<f32>(times(1e-20, max(a.x, max(a.y, a.z)))));
 }
 
-// Ordinary world visibility to a finite light source. The open segment excludes rounding at its endpoint.
-fn clear_segment(start: vec3<f32>, to: vec3<f32>) -> bool {
-    let d = to - start;
-    let end = 1.0 - lift(to) / max(length(d), 1e-6);
-    if end <= 1e-20 {
-        return true;
-    }
-    let last = bitcast<f32>(bitcast<u32>(end) - 1u);
+// Whether nothing solid, of either side, is met along `start + t d` for t from `first` to `last`, both taken, as the
+// hardware takes a query's window.
+fn clear_window(start: vec3<f32>, d: vec3<f32>, first: f32, last: f32) -> bool {
     var q: ray_query;
-    rayQueryInitialize(&q, scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xffu, min(p.near, last), last, start, as_rays_go(d)));
+    rayQueryInitialize(&q, scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xffu, first, last, start, as_rays_go(d)));
     while rayQueryProceed(&q) {
         let c = rayQueryGetCandidateIntersection(&q);
         if c.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
@@ -662,6 +657,54 @@ fn clear_segment(start: vec3<f32>, to: vec3<f32>) -> bool {
         }
     }
     return rayQueryGetCommittedIntersection(&q).kind == RAY_QUERY_INTERSECTION_NONE;
+}
+
+// Ordinary world visibility to a finite light source from a point that is not lifted off a surface (an emission
+// sample seen from a probe point, `gather_point`). The open segment excludes rounding at its endpoint.
+fn clear_segment(start: vec3<f32>, to: vec3<f32>) -> bool {
+    let d = to - start;
+    let end = 1.0 - lift(to) / max(length(d), 1e-6);
+    if end <= 1e-20 {
+        return true;
+    }
+    let last = bitcast<f32>(bitcast<u32>(end) - 1u);
+    return clear_window(start, d, min(p.near, last), last);
+}
+
+// Where a shadow ray from a start lifted `l` off a surface begins, of a ray `len` long in units of its direction:
+// nothing within half the lift of the start stops it (trace.rs `sees`, #7336). A neighbouring surface's plane through
+// the start, where the hit was rounded onto an edge, is met at a distance of about 0 whose sign is the rounding's of
+// the triangle test, the hardware's here and the solver's there. The number above half the lift over the length,
+// after `near`: the solver's open start.
+fn past_half_lift(l: f32, len: f32) -> f32 {
+    return max(p.near, bitcast<f32>(bitcast<u32>(times(0.5, l) / len) + 1u));
+}
+
+// A lamp's shadow ray from `start`, lifted `l` off a surface, to `to` (trace.rs `sees`): stopped in the open
+// (half the lift, end) alone, from `past_half_lift` up to the last number below the end. None is in it where the two
+// meet, and of an end at 1e-20 or below nothing is traced: no number below it is taken, nor one that is none.
+fn clear_from_lift(start: vec3<f32>, l: f32, to: vec3<f32>) -> bool {
+    let d = to - start;
+    let len = max(length(d), 1e-6);
+    let end = 1.0 - lift(to) / len;
+    let begin = past_half_lift(l, len);
+    let last = bitcast<f32>(bitcast<u32>(max(end, 1e-20)) - 1u);
+    if end <= 1e-20 || begin > last {
+        return true;
+    }
+    return clear_window(start, d, begin, last);
+}
+
+// A directional's shadow ray from `start`, lifted `l` off a surface, along `toward` to no end (FAR, past every corner;
+// trace.rs `sees_towards`): stopped from `past_half_lift` on, as a lamp's. Of a length of 1e-6 at least and half a
+// lift of 0.2 at most (100,000, the corners' limit) the window starts by 2e5, before FAR; a `near` past FAR, for
+// looking into differences, traces nothing rather than a window that starts past its end. The solver has no FAR there.
+fn clear_towards_from_lift(start: vec3<f32>, l: f32, toward: vec3<f32>) -> bool {
+    let begin = past_half_lift(l, max(length(toward), 1e-6));
+    if begin > FAR {
+        return true;
+    }
+    return clear_window(start, toward, begin, FAR);
 }
 
 // Whether a triangle is one of a list's.
@@ -853,7 +896,7 @@ fn gather(at: vec3<f32>, first: u32, step: u32, list: vec2<u32>, shade: bool) ->
                     continue;
                 }
                 shadows += 1u;
-                if clear_segment(start, lf3(lamp)) {
+                if clear_from_lift(start, l, lf3(lamp)) {
                     lamps += add;
                     seen.free += 1u;
                 }
@@ -874,16 +917,7 @@ fn gather(at: vec3<f32>, first: u32, step: u32, list: vec2<u32>, shade: bool) ->
                         continue;
                     }
                     shadows += 1u;
-                    rayQueryInitialize(&sq, scene, RayDesc(RAY_FLAG_TERMINATE_ON_FIRST_HIT, 0xffu, p.near, FAR, start, as_rays_go(toward)));
-                    while rayQueryProceed(&sq) {
-                        let c = rayQueryGetCandidateIntersection(&sq);
-                        if c.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
-                            if solid(number(c.geometry_index, c.primitive_index), weights(c.barycentrics)) {
-                                rayQueryConfirmIntersection(&sq);
-                            }
-                        }
-                    }
-                    if rayQueryGetCommittedIntersection(&sq).kind == RAY_QUERY_INTERSECTION_NONE {
+                    if clear_towards_from_lift(start, l, toward) {
                         sunlit += add;
                     }
                 }

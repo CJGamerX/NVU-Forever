@@ -237,7 +237,7 @@ fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Com
         return HubView { name: "Empty".into(), note: Some("Pip-Boy: select an item, press 1, 3-8".into()), ..default() };
     };
     let id = FormId(slot.item);
-    let name = crate::menu::model::display_name(sim.forms, id);
+    let name = crate::menu::model::display_name(&sim.world, id);
     let Some(item) = sim.forms.item(id) else { return HubView { name, ..default() } };
     let (carried, _) = crate::hotkeys::carried(&mut sim.world, slot);
     let mut h = HubView { kind: kind_name(item.kind).into(), name, ..default() };

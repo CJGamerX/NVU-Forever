@@ -258,7 +258,7 @@ fn local(a: &Affine3A) -> Transform {
 
 /// Spawn `pm` under `parent` at `place` as its node tree, so that its billboards can
 /// turn; returns the entity above it.
-fn spawn_model(commands: &mut Commands, parent: Entity, pm: &PreparedModel, place: Transform) -> Entity {
+pub(crate) fn spawn_model(commands: &mut Commands, parent: Entity, pm: &PreparedModel, place: Transform) -> Entity {
     let holder = commands.spawn((place, Visibility::Inherited, ChildOf(parent))).id();
     let nodes: Vec<Entity> = pm
         .nodes
