@@ -5189,7 +5189,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     map (512x512, composed on the main thread) is composed again only when its key moves: the raise's
     shift along the light in half texels at the most raise, the per-cloud thinning in 1/64, the
     evening turn in sixteenths, so a raised cloud's shadow lags the sun by under half a texel (about
-    270 world units) and the map is composed about every 4 s with the sun 20 degrees up and every 26 s
+    270 world units; the raised clouds are read between the map's texels, so a recompose moves their
+    shadows by that half texel, not by a whole 547-unit texel) and the map is composed about every 4 s with the sun 20 degrees up and every 26 s
     at 60 (timescale 30; test `ground_key_follows_the_sun_slowly`) [design]. Composing it off the main
     thread is a follow-up if a profile shows the compose [design].
     The rain and overcast deck (the overcast and storm archetypes' share of the sky):

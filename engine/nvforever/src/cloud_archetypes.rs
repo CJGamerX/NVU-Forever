@@ -2525,13 +2525,23 @@ impl CloudArchetypeCpuMaps {
                         let r0 = cloud_raise(lab.l19, weights, raise_field(uv, lab.l15));
                         let uv_s = uv + lab.raise_shift * r0;
                         let uv_s = uv_s - uv_s.floor();
-                        let j = ((uv_s.y * side as f32) as usize).min(side - 1) * side + ((uv_s.x * side as f32) as usize).min(side - 1);
+                        // Read between the texels (bilinear, wrapping), not the nearest one: a key
+                        // step of half a texel then moves a raised cloud's shadow by half a texel,
+                        // not a whole one on the frames it crosses a texel's middle.
+                        let (x, y) = (uv_s.x * side as f32 - 0.5, uv_s.y * side as f32 - 0.5);
+                        let (x0, y0) = (x.floor(), y.floor());
+                        let (fx, fy) = (x - x0, y - y0);
+                        let wrap = |c: f32| (c as i64).rem_euclid(side as i64) as usize;
+                        let (xa, xb, ya, yb) = (wrap(x0), wrap(x0 + 1.0), wrap(y0), wrap(y0 + 1.0));
+                        let taps = [(ya * side + xa, (1.0 - fx) * (1.0 - fy)), (ya * side + xb, fx * (1.0 - fy)), (yb * side + xa, (1.0 - fx) * fy), (yb * side + xb, fx * fy)];
                         let (mut ps, mut vs) = (0.0f32, 0.0f32);
                         for (k, &w) in weights[..2].iter().enumerate() {
                             if w > 1e-4 {
-                                let [r, g] = self.rg[k][j];
-                                ps += w * f32::from(r);
-                                vs += w * f32::from(g);
+                                for &(j, t) in &taps {
+                                    let [r, g] = self.rg[k][j];
+                                    ps += w * t * f32::from(r);
+                                    vs += w * t * f32::from(g);
+                                }
                             }
                         }
                         (uv_s, ps, vs, cloud_raise(lab.l19, weights, raise_field(uv_s, lab.l15)))
