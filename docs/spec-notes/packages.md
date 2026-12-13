@@ -745,6 +745,11 @@ ambush location, then will drop out of combat and perform the normal package beh
   always; a base form or faction: its members) or, with no target, an actor it
   would attack (`Game::would_attack`) [hypothesis]. Without a location 2, within 1,024 of
   where it waits [our choice; every master Ambush has one].
+- It is not sprung on an actor its factions count as an Ally or a Friend, even one the
+  package names, unless either is Frenzied, as StartCombat (`Game::spring_ambush`,
+  #7376) [documented: GECK wiki Ambush Package, "Note that this will not force an actor
+  to attack a friend/ally"; hypothesis: that the faction relation is the test, and that
+  the ambusher then lies on in wait]. A Neutral target is still attacked.
 - In the original an ambusher on QJDeathclawAmbushPackage did not spring on the player
   hidden inside its ambush location, nor on the player detected outside it; it sprang
   when the player was both detected and inside [observed: npc-behaviour-compare.md
