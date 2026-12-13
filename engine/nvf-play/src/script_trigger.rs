@@ -55,7 +55,8 @@
 //!   and put back on load, so an actor saved inside a trigger is not entered into it a
 //!   second time on the first frame after the load; one no longer touching it then
 //!   leaves it with a Leave [hypothesis: trigger occupancy lasting through a save is not
-//!   observed in the original, observer check 301; design: NellisArtilleryScript counts
+//!   observed in the original, observer check
+//!   7353-trigger-occupancy-across-a-save; design: NellisArtilleryScript counts
 //!   the actors in its field in and out, and a player saved inside it before VMS15 was
 //!   counted twice by the load's Enter, so one Leave left the barrage aimed at the player
 //!   for good].
@@ -551,8 +552,6 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
     rt.triggers.inside = now;
 }
 
-/// The triggers whose scripts wait for their volumes at game time `now`: those that
-/// began waiting less than [`HOLD_SECS`] ago.
 /// The (trigger, actor) pairs inside, kept with the save (module notes, #7353).
 pub const SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
     key: "triggers_inside",
@@ -592,6 +591,8 @@ fn inside_from_save(pairs: &[[u32; 2]]) -> BTreeSet<(FormId, FormId)> {
     pairs.iter().map(|&[t, a]| (FormId(t), FormId(a))).collect()
 }
 
+/// The triggers whose scripts wait for their volumes at game time `now`: those that
+/// began waiting less than [`HOLD_SECS`] ago.
 fn held(since: &HashMap<FormId, f64>, now: f64) -> BTreeSet<FormId> {
     since.iter().filter(|(_, &t)| now - t < HOLD_SECS).map(|(r, _)| *r).collect()
 }

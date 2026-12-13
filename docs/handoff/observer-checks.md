@@ -4403,18 +4403,3 @@ capture setup, so every part of a check that needs an interior is still open.
      10 % health (`SetEquippedCurrentHealth <points> 5`): the card's DAM and DPS. Ours
      moves the card to the heading's figure if (a) shows the card falling below half
      condition [hypothesis: the issue's "done when"].
-
-## Added 2026-12-12 (who is inside a trigger across a save, #7353)
-
-301. **Does loading a save made inside a trigger run its OnTriggerEnter again?** (P2;
-     #7353, level-design.md §13.) Ours keeps who is inside each trigger with the save
-     (`script_trigger::SAVE_HOOK`), so a player saved inside one is not entered again on
-     load; before that, NellisArtilleryScript (SCPT 0x000FF29C) counted a player saved
-     inside its field twice and its barrage outlasted Volare! [observed: smoke
-     nellis-artillery-load-inside with and without the change]. In the original: stand
-     inside NellisArtilleryActivatorREF (0x000FF806, about (28955, 121500)) before
-     VMS15 starts and save; load, then read `NellisArtilleryActivatorREF.ActorCount`
-     (or watch whether the shelling stops once the player walks out north past
-     y 124200). ActorCount 1 after the load, and the shelling stopping on leaving,
-     confirm ours; 2, or shells following the player, mean the original enters again
-     and our save keeps a state it does not [hypothesis].
