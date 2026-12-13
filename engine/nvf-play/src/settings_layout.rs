@@ -576,6 +576,8 @@ mod shared_table_tests {
         ("water-effects", "Graphics"),
         ("water-mirror", "Graphics"),
         ("quality", "Graphics"),
+        // Adaptive quality (nvforever quality_governor.rs).
+        ("adaptive-quality", "Graphics"),
         ("volume-master", "Sound"),
         ("volume-music", "Sound"),
         ("volume-footstep", "Sound"),

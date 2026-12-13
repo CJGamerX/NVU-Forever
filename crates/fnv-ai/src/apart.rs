@@ -133,8 +133,12 @@ impl Ai {
     /// Move apart the actors that stand or walk inside each other (see the module).
     /// `fixed`: actors whose position another system decides this frame (the character
     /// controller's, those on or getting off furniture); they are kept clear of but not
-    /// moved. Returns how many actors were moved.
-    pub fn keep_apart(&mut self, game: &Game, nav: &NavGraph, dt: f32, fixed: &HashSet<u32>) -> usize {
+    /// moved. Actors with ACBS Not Pushable are kept clear of but not moved either
+    /// [documented: GECK wiki, Animation Tab]. A moved actor's new place is the game's too
+    /// (`Game::set_actor_place`): one standing still is not walked, so nothing else would
+    /// tell GetPos, trigger volumes or a save where it was pushed to (#7377). Returns how
+    /// many actors were moved.
+    pub fn keep_apart(&mut self, game: &mut Game, nav: &NavGraph, dt: f32, fixed: &HashSet<u32>) -> usize {
         if !self.cfg.keep_apart || dt <= 0.0 {
             return 0;
         }
@@ -142,7 +146,7 @@ impl Ai {
             .agents
             .iter()
             .filter(|(id, a)| a.using.is_none() && game.present(**id) && !game.extra.get(*id).is_some_and(|e| e.dead))
-            .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) && !game.in_player_conversation(*id) })
+            .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) && !game.in_player_conversation(*id) && !game.not_pushable(*id) })
             .collect();
         probe::separated(bodies.len());
         let (moves, touched) = separate(&bodies, dt);
@@ -169,6 +173,9 @@ impl Ai {
             if let Some(tri) = nav.locate(b.space, to, 64.0) {
                 a.walker.feet = [to[0], to[1], nav.height_on(tri, to[0], to[1])];
                 a.walker.tri = tri;
+                let place = fnv_nav::Place { space: b.space, pos: a.walker.feet };
+                let cell = crate::goal::cell_of_place(game.world.placed, &place);
+                let _ = game.set_actor_place(FormId(b.id), cell, a.walker.feet, a.walker.heading);
                 moved += 1;
             }
         }

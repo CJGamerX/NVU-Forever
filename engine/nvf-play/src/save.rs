@@ -93,6 +93,7 @@ use std::sync::{
 };
 
 mod death_recovery;
+mod null_floats;
 #[cfg(test)]
 mod codemod_tests;
 
@@ -1606,9 +1607,16 @@ pub fn missing_content_text(missing: &[String]) -> String {
 /// when the remap would move its lambda index (callable-identity.md). Called before the log
 /// is set up: its lines go straight to the output, as nvforever's first `load:` line.
 pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<(SaveHeader, SaveBody, Option<OrderChange>), String> {
-    let f = fnv_save::read(path).map_err(|e| e.to_string())?;
+    let mut f = fnv_save::read(path).map_err(|e| e.to_string())?;
     let remap = fnv_save::PluginRemap::new(&f.header.plugins, current);
-    let with_path = |e: serde_json::Error| format!("{}: {e}", path.display());
+    let with_path = |e: String| format!("{}: {e}", path.display());
+    // Number fields a NaN or an infinity was written into as `null` (#7649): read as 0.
+    let mut repaired = Vec::new();
+    let said = |repaired: &[String]| {
+        if !repaired.is_empty() {
+            eprintln!("load: {} held no number in {} field(s), read as 0 (a NaN or an infinity when saved): {}", path.display(), repaired.len(), repaired.join(", "));
+        }
+    };
     let checked = |body: SaveBody| -> Result<SaveBody, String> {
         check_body(&body).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(body)
@@ -1617,10 +1625,11 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        let body = serde_json::from_slice(&f.body).map_err(with_path)?;
+        let body = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        said(&repaired);
         return Ok((f.header, checked(body)?, None));
     }
-    let mut split: fnv_save::RemappableSaveBody = serde_json::from_slice(&f.body).map_err(with_path)?;
+    let mut split: fnv_save::RemappableSaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
     // Retired aliases are reserved identities, not plugin-indexed records. This
     // first persistence format supports identical/appended load orders only;
     // refuse before the generic walker can remap or discard their provenance.
@@ -1655,7 +1664,8 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     fields.insert("engine".into(), split.engine);
     let mut raw = serde_json::Value::Object(fields);
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
-    let mut body = checked(serde_json::from_value(raw).map_err(with_path)?)?;
+    let mut body = checked(null_floats::from_value(&mut raw, &mut repaired).map_err(with_path)?)?;
+    said(&repaired);
     body.codemods = code_mods;
     body.runtime_forms_v1 = runtime_forms_v1;
     body.codemod_world_v1 = codemod_world_v1;
@@ -2087,6 +2097,30 @@ mod tests {
         assert_eq!(cfg.path_of("Before Primm").unwrap(), PathBuf::from("saves").join("Before Primm.nvfsave"));
         assert_eq!(cfg.path_of("C:/x/y.nvfsave").unwrap(), PathBuf::from("C:/x/y.nvfsave"));
         assert!(cfg.path_of("bad:name").is_err());
+    }
+
+    /// A NaN saved into a number field is written as `null` by JSON; the save still loads,
+    /// with the field read as 0, under the same and under another load order (#7649).
+    #[test]
+    fn a_save_with_a_nan_written_as_null_loads() {
+        let st = ScriptState::over_no_plugins();
+        let mut body = SaveBody::new(st.rt.as_ref().unwrap().game.snapshot(), EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
+        body.game.time = f64::NAN;
+        let bytes = serde_json::to_vec(&body).unwrap();
+        assert!(String::from_utf8_lossy(&bytes).contains("\"time\":null"));
+        let dir = std::env::temp_dir().join(format!("nvf-null-float-save-{}", std::process::id()));
+        let path = dir.join("nan.nvfsave");
+        let plugin = |name: &str| PluginEntry { name: name.into(), size: 1 };
+        let mut header = SaveHeader::new(SaveKind::Manual);
+        header.plugins = vec![plugin("A.esm")];
+        fnv_save::write(&path, &header, &[], &bytes, false).unwrap();
+        let (_, loaded, order) = read_for_load(&path, &[plugin("A.esm")]).unwrap();
+        assert!(order.is_none());
+        assert_eq!(loaded.game.time, 0.0);
+        let (_, loaded, order) = read_for_load(&path, &[plugin("B.esm"), plugin("A.esm")]).unwrap();
+        assert!(order.is_some(), "another load order: the remapping path");
+        assert_eq!(loaded.game.time, 0.0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A change that spoils a save's body.

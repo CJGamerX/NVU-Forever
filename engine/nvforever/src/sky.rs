@@ -250,8 +250,9 @@ const SUN_SOUTH: f32 = 9.0 * PI / 180.0;
 /// Elevation (radians) below which the directional light fades out towards the horizon.
 const HORIZON_FADE: f32 = 0.1;
 /// Game hours per real second at the default TimeScale of 30 [documented: GECK wiki
-/// TimeScale]: a weather's transition, given in real seconds
-/// (`Weather::transition_seconds`), fades over that many game hours.
+/// TimeScale]: a transition-time override, given in real seconds
+/// (SetWeatherTransitionTimeOverride), fades over that many game hours. A weather's own
+/// transition is in game hours already (`Weather::transition_hours`).
 const GAME_HOURS_PER_SECOND: f32 = 30.0 / 3600.0;
 /// Transparent sky parts are drawn before everything else. Bevy sorts transparent meshes
 /// by view-space z plus depth bias, ascending, and that value grows towards the camera
@@ -1543,11 +1544,10 @@ impl SkyState {
     /// Advance a weather fade by `hours` of game time.
     fn advance_fade(&mut self, hours: f32) {
         if self.prev.is_some() {
-            let secs = self
+            let length = self
                 .weather_visual_overrides
                 .transition_seconds
-                .unwrap_or_else(|| self.weather.transition_seconds());
-            let length = secs * GAME_HOURS_PER_SECOND;
+                .map_or_else(|| self.weather.transition_hours(), |secs| secs * GAME_HOURS_PER_SECOND);
             self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
             if self.fade >= 1.0 {
                 self.prev = None;
@@ -4466,6 +4466,20 @@ mod tests {
         let weather = Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() };
         sky.script_weather(weather, [None; 6], false, true);
         sky
+    }
+
+    /// A weather of Trans Delta 0 is not at once: it fades over 0.01 game hours, 1.2 s at
+    /// TimeScale 30 [observed: #5491].
+    #[test]
+    fn a_trans_delta_0_weather_fades_over_a_hundredth_of_an_hour() {
+        let mut sky = sky_started_on_held();
+        sky.set_hour(12.0, true);
+        sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(0), ..Default::default() }, [None; 6], false, true);
+        assert!(sky.prev.is_some());
+        sky.advance_fade(0.005);
+        assert!((sky.fade - 0.5).abs() < 1e-4, "{}", sky.fade);
+        sky.advance_fade(0.005);
+        assert!(sky.prev.is_none());
     }
 
     #[test]
