@@ -70,6 +70,13 @@ pub enum AiPhase {
     /// VMS49MaxREF: runtime package 0xFF00130B, 10 / 16 / IsFleeing 1 on 160 of 160
     /// samples; docs/spec-notes/packages.md §4].
     Fleeing,
+    /// A spectator of a fight nearby (Observe Combat) runs from it, or watches it from
+    /// where it ran to, out of a combat state: GetCurrentAIProcedure reads 9
+    /// OBSERVE_COMBAT (`functions::ai_state`) [observed: onlookers in procedure
+    /// OBSERVE_COMBAT read IsInCombat 0, `hv_knights` and `geckos`, 606 samples,
+    /// docs/spec-notes/npc-behaviour-compare.md; documented: GECK wiki
+    /// GetCurrentAIProcedure, 9 OBSERVE_COMBAT]. Issue #7376.
+    ObservingCombat,
 }
 
 /// What a sandboxing actor does ([`AiPhase::Sandbox`]).
@@ -415,7 +422,7 @@ impl<'a> Game<'a> {
         self.start_schedule_duration(actor);
         if self.runs_packages() {
             self.package_doors(actor, package, flags::LOCK_DOORS_AT_START, flags::UNLOCK_DOORS_AT_START);
-            self.package_doors(actor, package, flags::LOCK_DOORS_AT_LOCATION, flags::UNLOCK_DOORS_AT_LOCATION);
+            self.package_location_doors(actor, package);
             self.run_package_event(actor, package, 0);
         }
     }

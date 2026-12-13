@@ -994,7 +994,7 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V03, _) | (ApiVersion::V01 | ApiVersion::V02, true) => {
+            (ApiVersion::V03 | ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v03
                 } else {

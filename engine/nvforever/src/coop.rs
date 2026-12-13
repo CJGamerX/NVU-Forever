@@ -2678,14 +2678,16 @@ fn draw(
         // The furniture holding the player: its puppet gets on, sits or lies there, and
         // gets off, as an NPC does (`crate::furniture`) [observed: buckallobill, in game,
         // FNV 1.4.0.525: without it players stood on beds, chairs and couches]. Meanwhile
-        // the furniture, not the network, places the body (`actors` leaves it out).
+        // the furniture, not the network, places the body (`actors` leaves it out). A body
+        // lying down or dead is told to sit nowhere: `furniture::drive_actors` would take
+        // the order away again every frame (#7043).
         if let Ok((sitting, on, leaving)) = seats.get(e) {
             match newest.furniture {
                 0 if on && !leaving => {
                     commands.entity(e).insert(crate::furniture::GetUp);
                     info!("co-op: {} gets off its furniture", label(id, &p.name));
                 }
-                f if f != 0 && !sitting && !on => {
+                f if f != 0 && !sitting && !on && !lying.contains(e) => {
                     commands.entity(e).insert(crate::furniture::SitOn { furniture: f, stay: None, at_once: false });
                     info!("co-op: {} uses furniture {f:#010X}", label(id, &p.name));
                 }

@@ -717,6 +717,8 @@ impl Mover for Passed {}
 
 /// One actor the AI moves.
 pub struct Agent {
+    /// Off-screen handovers share the 18-second interval for their first low update.
+    pub(crate) first_low: bool,
     pub walker: Walker,
     pub activity: Activity,
     /// The package the actor was last seen with.
@@ -944,6 +946,10 @@ pub struct Ai {
     restrained: std::collections::BTreeSet<FormId>,
     /// Actors the player woke and who stay up (`Game::woken`).
     woken: std::collections::BTreeSet<FormId>,
+    /// Actors put off the furniture their package gave them by a death, a knockout or a
+    /// Disable ([`Game::lets_go_of_furniture`]), whose package begins again once they are
+    /// up or enabled again (#7043).
+    unseated: std::collections::BTreeSet<FormId>,
     /// The columns of followers: for each one followed, its followers in their order
     /// in the line ([`Ai::ahead_in_column`]).
     columns: BTreeMap<FormId, Vec<FormId>>,
@@ -1116,7 +1122,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1616,7 +1622,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -1662,7 +1668,7 @@ impl Ai {
         // #3041: VERStalkersSouth01 moves 18 stalkers at 0.1 s intervals before clearing
         // StalkersOn 1.8 s later) [design: matches `SCRIPT_MOVE_HOLD`].
         if !self.coming.contains(&actor) {
-            let every = if self.far.contains(&actor) {
+            let every = if self.far.contains(&actor) && !self.agents.get(&actor).is_some_and(|a| a.first_low) {
                 crate::process::FAR_PROCESS_SECONDS
             } else {
                 crate::process::LOW_PROCESS_SECONDS
@@ -2051,6 +2057,20 @@ impl Ai {
         for a in unwalked {
             game.walk_up_arrived(a);
         }
+        // Out of the high process an actor is stepped only now and then (`crate::process`),
+        // with No Low Level Processing not at all: one dead or disabled there lets go of
+        // what it kept now, not at its next update, so no other actor is refused the seat
+        // or marker meanwhile [design, #7043].
+        let fallen: std::collections::BTreeSet<FormId> = self
+            .taken
+            .values()
+            .chain(self.markers.values())
+            .copied()
+            .filter(|a| self.low.contains_key(a) && self.agents.contains_key(a) && game.lets_go_of_furniture(*a))
+            .collect();
+        for a in fallen {
+            self.let_go_if_fallen(game, a);
+        }
         let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
         for actor in actors {
             self.step_actor(game, nav, actor, dt, open, quiet);
@@ -2074,12 +2094,17 @@ impl Ai {
     /// Tell the game what `actor` does within its package (`fnv_game::ai::AiPhase`), for
     /// GetCurrentAIProcedure: nothing for an actor out of the high process (the original
     /// reads its package's main procedure there, 45 for a Sandbox; docs/spec-notes/packages.md
-    /// §4, procedure codes), its sandbox's doing in a sandbox, fleeing while a Flee Not
-    /// Combat package has a threat, else on its way or there.
+    /// §4, procedure codes), observing combat while it runs from or watches a fight as
+    /// a spectator, its sandbox's doing in a sandbox, fleeing while a Flee Not Combat
+    /// package has a threat, else on its way or there.
     pub(crate) fn publish_phase(&self, game: &mut Game, actor: FormId) {
         let Some(a) = self.agents.get(&actor) else { return };
         let phase = if self.low.contains_key(&actor) || a.package.is_none() {
             None
+        } else if self.social.fleeing.contains_key(&actor) {
+            // A spectator running from a fight, or watching it from its flee spot
+            // (`crate::social`): its package waits meanwhile.
+            Some(AiPhase::ObservingCombat)
         } else if let Some(sb) = &a.sandbox {
             Some(AiPhase::Sandbox(sb.phase()))
         } else if matches!(a.errand, Some(crate::errand::Errand::Flee { from: Some(_), .. })) {
@@ -2102,9 +2127,44 @@ impl Ai {
         // actors "will not move from their current position, or enter combat, but will
         // continue to \"think\" (pick packages ...)"; "will still attempt to run the
         // package and perform various animations"]: see [`RESTRAINED_REACH`].
+        //
+        // Dead, knocked out or not present (disabled, deleted): the furniture and idle
+        // marker it used or had kept are free for others, and a sandbox chooses afresh
+        // once it is up again, as after combat ([`Ai::interrupt_sandbox`]). Not for
+        // SetUnconscious alone: the scheduled sleepers (SCPT 0x00159A99) set it lying in
+        // bed and stay there (docs/spec-notes/unconscious.md §5.1, §5.2 rule 6)
+        // [hypothesis, from those scripts]. Before, a dead or disabled sitter kept its
+        // seat from every other actor for good (#7043).
+        self.let_go_if_fallen(game, actor);
         let held = game.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold());
         if !game.present(actor) || held {
             return;
+        }
+        // Up or enabled again after it lost the furniture its package gave it: its
+        // package begins again and takes it back there, as for an actor the player woke
+        // (below) [design, #7043]; else it would stand by its seat until its package
+        // changed.
+        //
+        // Begun again here, only this layer's start runs: the game's begin script, start
+        // doors and OnPackageStart run from `Game::set_package`, which the package
+        // staying the same does not reach, and the goal met before keeps its end script
+        // from running twice (`Game::package_goal_met`). Not a patrol, though: begun
+        // again it starts over at its nearest or first point and runs the arrival
+        // script of every point it walks to again (as after a restraint, #3458). It
+        // goes on from the point it sat at instead: back on that point's furniture while
+        // the point's wait (or the patrol's end) holds it there, else on to the next
+        // point once the wait is over (`patrol_on`) [design, furniture.md].
+        if self.unseated.remove(&actor) {
+            let a = &self.agents[&actor];
+            let patrol = match (&a.goal, a.package) {
+                (Some(Goal::Route(route)), Some(_)) => Some(route.points.get(a.route_at).map(|p| p.0).filter(|_| a.wait_until.is_none_or(|t| t > game.time))),
+                _ => None,
+            };
+            match patrol {
+                Some(Some(point)) => self.use_patrol_furniture(game, actor, point),
+                Some(None) => {}
+                None => self.agents.get_mut(&actor).expect("listed").package = None,
+            }
         }
         if self.agents[&actor].rooted {
             // A rooted actor's weapon use (a script's UseWeapon, or its Use Weapon
@@ -3003,6 +3063,23 @@ impl Ai {
         let a = &self.agents[&actor];
         let place = Place { space: a.walker.space, pos: a.walker.feet };
         goal::cell_of_place(game.world.placed, &place).is_some_and(|c| game.loaded_cells.contains(&c))
+    }
+
+    /// A dead, knocked-out or absent `actor` ([`Game::lets_go_of_furniture`]) lets go of
+    /// the furniture and idle markers it used or had kept ([`Ai::step_actor`], #7043).
+    fn let_go_if_fallen(&mut self, game: &Game, actor: FormId) {
+        if !game.lets_go_of_furniture(actor) {
+            return;
+        }
+        let a = &self.agents[&actor];
+        // Not a Dialogue package that has talked from its seat: begun again it would
+        // greet a second time (as for a restraint, in `step_actor_inner`).
+        if a.using.is_some() && a.sandbox.is_none() && !matches!(a.talk, Some(Talking::Speaking | Talking::Done)) {
+            self.unseated.insert(actor);
+        }
+        self.interrupt_sandbox(game, actor);
+        self.set_using(game, actor, None);
+        self.release(actor);
     }
 
     /// What `actor` had kept for it, furniture and idle markers, is free again.

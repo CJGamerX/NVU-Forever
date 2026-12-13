@@ -174,6 +174,50 @@ jobs:
           done
           exit $fail
 
+      # Authenticode signing of the four Windows programs, before they are zipped (#6163).
+      # Runs only when the repository has a code-signing certificate in its secrets
+      # (WINDOWS_CERT_PFX_BASE64, the .pfx file in base64; WINDOWS_CERT_PASSWORD, its
+      # password); otherwise it logs that it was skipped and the programs ship unsigned.
+      # docs/releasing.md says how to set them. The secrets reach this job alone: it runs
+      # no dependency's build script (the build jobs do) and holds no write token.
+      - name: Sign the Windows programs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        run: |
+          if (-not $env:WINDOWS_CERT_PFX_BASE64) {
+            Write-Output "::notice title=Code signing skipped::WINDOWS_CERT_PFX_BASE64 is not set; the Windows programs ship unsigned."
+            exit 0
+          }
+          $files = @(
+            "target/release/nvforever-launcher.exe",
+            "target/release/fnvtool.exe",
+            "engine/target/release/nvforever.exe",
+            "engine/target/release/nvf-viewer.exe"
+          )
+          # The newest signtool of the Windows SDKs on the runner.
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Where-Object { $_.Directory.Parent.Name -match '^\d+(\.\d+)+$' } |
+            Sort-Object { [version]$_.Directory.Parent.Name } |
+            Select-Object -Last 1
+          if (-not $signtool) { throw "signtool.exe not found in the Windows SDK" }
+          Write-Output "Signing with $($signtool.FullName), timestamps from $env:TIMESTAMP_URL"
+          $pfx = Join-Path $env:RUNNER_TEMP "nvf-signing.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+          try {
+            $pass = @()
+            if ($env:WINDOWS_CERT_PASSWORD) { $pass = @("/p", $env:WINDOWS_CERT_PASSWORD) }
+            & $signtool.FullName sign /f $pfx @pass /fd SHA256 /tr $env:TIMESTAMP_URL /td SHA256 /d NVForever @files
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed ($LASTEXITCODE)" }
+            & $signtool.FullName verify /pa @files
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Package
         shell: bash
         run: |
@@ -217,11 +261,22 @@ jobs:
           merge-multiple: true
       - name: Checksums
         run: cd dist && sha256sum * > SHA256SUMS.txt
+      # The tag's notes, then the note on code signing (#6163): which one follows from
+      # whether the package job had a certificate to sign with. Only whether the secret is
+      # set reaches this job, never its value.
+      - name: Release notes
+        shell: bash
+        env:
+          SIGNED: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
+        run: |
+          if [ "$SIGNED" = "true" ]; then note=windows-signed.md; else note=windows-unsigned.md; fi
+          { cat "tools/release/notes/${TAG}.md"; echo; cat "tools/release/notes-footer/$note"; } > "$RUNNER_TEMP/notes.md"
+          echo "Release notes end with tools/release/notes-footer/$note"
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
         with:
           tag_name: ${{ env.TAG }}
           target_commitish: ${{ github.sha }}
           name: NVForever ${{ env.TAG }}
-          body_path: tools/release/notes/${{ env.TAG }}.md
+          body_path: ${{ runner.temp }}/notes.md
           prerelease: true
           files: dist/*
