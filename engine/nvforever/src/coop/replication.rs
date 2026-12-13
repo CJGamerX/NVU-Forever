@@ -56,7 +56,7 @@
 //! Solo: every system returns at once without a lobby (R1).
 
 use super::*;
-use nvf_coop::repl::{self, comp, ActorPose, Blast, Change, Digest, Effect, Loose, PoseBone, Shadow, Value};
+use nvf_coop::repl::{self, comp, ActorPose, Blast, Change, Digest, Effect, Loose, PoseBone, Shadow, Shot, ShotGate, Value};
 use std::collections::BTreeSet;
 use std::time::Instant;
 use bevy::text::FontSize;
@@ -155,6 +155,13 @@ pub(super) struct Repl {
     blasts: Vec<(Option<u8>, Option<u8>, Blast)>,
     /// Explosions the other players' games sent, to show and sound here ([`blasts_in`]).
     blasts_in: Vec<Blast>,
+    /// The host's: shots of this game that left, to send to the guests in sight of them
+    /// ([`shots_out`]); a guest's: none.
+    shots: Vec<Shot>,
+    /// What lets a shooter's shots through no faster than [`repl::SHOT_GAP`].
+    shot_gate: ShotGate,
+    /// Shots the host sent, to draw here for show only ([`shots_in`]).
+    shots_in: Vec<Shot>,
     /// The host's: guests that asked for the syncing screen's answer (`Effect::Sync`),
     /// with their serial: their whole area goes again at the next sweep, then the answer.
     sync_asked: Vec<(u8, u32)>,
@@ -674,6 +681,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         r.dirty.clear();
         r.blasts.clear();
         r.blasts_in.clear();
+        r.shots.clear();
         if let Some(g) = game {
             g.coop_effects = None;
         }
@@ -911,6 +919,21 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             let _ = link.send_reliable(Some(id), item.clone());
         }
     }
+    // The shots of this game that left, to the guests in sight of them (their flights are
+    // drawn there for show; the damage is this world's).
+    let shot_at = r.host_was.map(|(p, _)| p);
+    for shot in std::mem::take(&mut r.shots) {
+        let to = shot_audience(&shot, shot_at, &guests);
+        if to.is_empty() {
+            continue;
+        }
+        let item = repl::pack_shot(&shot);
+        r.effects_sent += to.len() as u64;
+        for id in to {
+            // A full stream refuses it; the guest misses a stretch of flame, not the world.
+            let _ = link.send_reliable(Some(id), item.clone());
+        }
+    }
     if now - r.last_tick < TICK {
         return moved;
     }
@@ -1116,6 +1139,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                     guest_loose(link, r, sim, l, &mut moved);
                 } else if let Some(b) = repl::unpack_blast(&item) {
                     r.blasts_in.push(b);
+                } else if let Some(shot) = repl::unpack_shot(&item) {
+                    if r.shots_in.len() < SHOTS_IN_MAX {
+                        r.shots_in.push(shot);
+                    }
                 } else if let Some(effects) = repl::unpack_effects(&item) {
                     // Played as this game's own scripts' would be (the sound at the
                     // reference, which this game has too).
@@ -1799,6 +1826,62 @@ pub(super) fn blasts_in(
     }
 }
 
+/// Shots waiting to be drawn here at most (a guest's); the rest are not kept [design].
+const SHOTS_IN_MAX: usize = 64;
+
+/// The host's: the shots that left in this game ([`nvf_play::combat::Combat::take_launched`]:
+/// flames, sprays, beams and flying rounds) to send on to the guests, no more often than
+/// [`repl::SHOT_GAP`] for one shooter and projectile ([`shots_for`]). A projectile exists only in its
+/// shooter's game, so a guest saw the muzzle flash alone. A guest's own: nothing goes (its
+/// shots reach the host as hits, and the other guests see them as a flash).
+pub(super) fn shots_out(mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::combat::Combat>>, time: Res<Time>) {
+    let Some(mut combat) = combat else { return };
+    let launched = combat.take_launched();
+    let Some(link) = coop.link.as_ref() else { return };
+    if launched.is_empty() || !link.is_host() || !coop.peers.values().any(|p| !p.lost) {
+        return;
+    }
+    // A guest's stand-in fires in this world too: that guest has its shot already.
+    let theirs: Vec<u32> = coop.peers.values().filter_map(|p| p.actor.map(|a| a.0)).collect();
+    let coop = &mut *coop;
+    let sent = shots_for(&launched, &theirs, &mut coop.repl.shot_gate, time.elapsed_secs());
+    coop.repl.shots.extend(sent);
+}
+
+/// The wire shots for the `launched` ones of this game: not a guest's stand-in's (`theirs`:
+/// their references) and no faster than [`repl::SHOT_GAP`] a shooter and projectile.
+fn shots_for(launched: &[nvf_play::combat::Launch], theirs: &[u32], gate: &mut ShotGate, now: f32) -> Vec<Shot> {
+    launched
+        .iter()
+        .filter(|l| !theirs.contains(&l.shooter.0))
+        .filter(|l| gate.allow(l.shooter.0, l.projectile.0, now))
+        .map(|l| Shot { projectile: l.projectile.0, weapon: l.weapon.0, shooter: l.shooter.0, origin: l.at, dir: l.dir, age_ms: 0 })
+        .collect()
+}
+
+/// A guest's: the shots the host sent, drawn here as this game's own flights would be
+/// but for show only, with no hit and no damage ([`nvf_play::remote_shot`]); they land as
+/// the weapon's impact where they meet the guest's world.
+pub(super) fn shots_in(mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::combat::Combat>>) {
+    let shots = std::mem::take(&mut coop.repl.shots_in);
+    let Some(mut combat) = combat else { return };
+    for s in shots {
+        combat.show_remote_shot(shot_remote(&s));
+    }
+}
+
+/// The flight to start for a shot that came.
+fn shot_remote(s: &Shot) -> nvf_play::remote_shot::Remote {
+    nvf_play::remote_shot::Remote {
+        projectile: FormId(s.projectile),
+        weapon: FormId(s.weapon),
+        shooter: FormId(s.shooter),
+        origin: s.origin,
+        dir: s.dir,
+        lead: f32::from(s.age_ms.min(Shot::AGE_MAX_MS)) / 1000.0,
+    }
+}
+
 /// The host's: each body at rest here (`crate::ragdoll::Ragdolls::rest`, not one still
 /// falling) as a [`Value::Pose`], for the guests ([`corpses_in`]). Sent with the actors the
 /// host draws or simulates (`host_side`), so a guest that comes by later gets it too.
@@ -1941,6 +2024,13 @@ fn blast_audience(b: &Blast, from: Option<u8>, at: Option<Place>, guests: &[Gues
     guests.iter().filter(|g| Some(g.0) != from && g.1 == at && near_blast(b, g.2)).map(|g| g.0).collect()
 }
 
+/// The guests a shot that left the host's game in `at` (None: not known, so to nobody) is
+/// sent to: those in that place and within sight of where it left [design: as a blast's].
+fn shot_audience(s: &Shot, at: Option<Place>, guests: &[GuestAt]) -> Vec<u8> {
+    let Some(at) = at else { return Vec::new() };
+    guests.iter().filter(|g| g.1 == at && (0..3).map(|i| (s.origin[i] - g.2[i]).powi(2)).sum::<f32>() <= BLAST_SIGHT * BLAST_SIGHT).map(|g| g.0).collect()
+}
+
 /// A guest, where it is: its id, place, feet and yaw.
 type GuestAt = (u8, Place, [f32; 3], f32);
 
@@ -2024,6 +2114,43 @@ fn no_way(graph: &fnv_nav::NavGraph, world: &fnv_sim::World, from: fnv_nav::Plac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn launch(shooter: u32, projectile: u32) -> nvf_play::combat::Launch {
+        nvf_play::combat::Launch { projectile: FormId(projectile), weapon: FormId(0x77), shooter: FormId(shooter), at: [10.0, 20.0, 30.0], dir: [0.0, 1.0, 0.0] }
+    }
+
+    #[test]
+    fn the_host_sends_a_flame_as_a_shot_and_not_faster_than_the_gap_or_a_guests_own() {
+        let mut gate = ShotGate::default();
+        let flame = launch(0x100, 0x55);
+        let sent = shots_for(&[flame], &[], &mut gate, 1.0);
+        assert_eq!(sent, vec![Shot { projectile: 0x55, weapon: 0x77, shooter: 0x100, origin: [10.0, 20.0, 30.0], dir: [0.0, 1.0, 0.0], age_ms: 0 }]);
+        // The same shooter's next flame a frame later is not sent; one a gap later is.
+        assert!(shots_for(&[flame], &[], &mut gate, 1.0 + 1.0 / 60.0).is_empty());
+        assert_eq!(shots_for(&[flame], &[], &mut gate, 1.0 + repl::SHOT_GAP + 0.01).len(), 1);
+        // A guest's stand-in's shot goes nowhere: that guest has it already.
+        assert!(shots_for(&[launch(0x200, 0x55)], &[0x200], &mut ShotGate::default(), 5.0).is_empty());
+        // What went is what the guest unpacks.
+        assert_eq!(repl::unpack_shot(&repl::pack_shot(&sent[0])), Some(sent[0]));
+    }
+
+    #[test]
+    fn a_shot_goes_to_the_guests_in_the_hosts_place_and_in_sight() {
+        let here = Place::Exterior(0xDA726);
+        let s = Shot { projectile: 0x55, weapon: 0x77, shooter: 0x100, origin: [0.0; 3], dir: [1.0, 0.0, 0.0], age_ms: 0 };
+        let guests: Vec<GuestAt> = vec![(0, here, [100.0, 0.0, 0.0], 0.0), (1, here, [BLAST_SIGHT * 2.0, 0.0, 0.0], 0.0), (2, Place::Interior(5), [0.0; 3], 0.0)];
+        assert_eq!(shot_audience(&s, Some(here), &guests), vec![0]);
+        assert!(shot_audience(&s, None, &guests).is_empty());
+    }
+
+    #[test]
+    fn the_guest_starts_the_flight_late_by_the_age_it_was_told_and_no_more_than_the_cap() {
+        let s = Shot { projectile: 0x55, weapon: 0x77, shooter: 0x100, origin: [1.0, 2.0, 3.0], dir: [0.0, 0.0, 1.0], age_ms: 100 };
+        let r = shot_remote(&s);
+        assert_eq!((r.projectile, r.weapon, r.shooter, r.origin, r.dir), (FormId(0x55), FormId(0x77), FormId(0x100), [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]));
+        assert!((r.lead - 0.1).abs() < 1e-6);
+        assert!((shot_remote(&Shot { age_ms: 60_000, ..s }).lead - 0.25).abs() < 1e-6);
+    }
 
     #[test]
     fn a_blast_goes_to_the_guests_in_its_place_and_in_sight_not_back_to_its_sender() {

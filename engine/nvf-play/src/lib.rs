@@ -31,6 +31,7 @@ pub mod clutter_pose;
 pub mod collision_view;
 pub mod creator;
 pub mod combat;
+pub mod remote_shot;
 pub mod compass;
 pub mod compass_strip;
 pub mod clipboard;

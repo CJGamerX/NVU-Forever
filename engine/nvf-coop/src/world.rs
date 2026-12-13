@@ -105,6 +105,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::EFFECTS), Box::new(EffectsRule));
     add(Kind::Item(kind::DIGEST), Box::new(DigestRule));
     add(Kind::Item(kind::CHANGES), Box::new(HostOnlyItem));
+    add(Kind::Item(kind::SHOT), Box::new(HostOnlyItem));
 }
 
 fn rule(why: &'static str) -> Verdict {

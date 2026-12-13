@@ -497,6 +497,42 @@ pub struct ShotVisuals {
     pub water_entries: Vec<ShotWaterEntry>,
 }
 
+/// A shot that left in this game whose flight another player's game can draw (co-op: a
+/// projectile exists only where it is simulated, so a guest saw an NPC's flame breath or
+/// beam as a muzzle flash alone). Only the flights worth the bytes: a flame, a beam or
+/// a missile that flies, not a hitscan bullet or a lobbed grenade ([`launch_worth`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Launch {
+    pub projectile: FormId,
+    pub weapon: FormId,
+    pub shooter: FormId,
+    /// Where it was drawn leaving (the muzzle) and the way it flew (unit).
+    pub at: V3,
+    pub dir: V3,
+}
+
+/// Launches kept at most for co-op to take; the oldest go first [design].
+const LAUNCHED_MAX: usize = 64;
+
+/// Note that a shot whose first projectile was `first` left `shooter`'s `weapon` at `at`
+/// along `first`'s way, for the other co-op players' games ([`Launch`]; only a flight worth
+/// sending is kept, [`launch_worth`]).
+fn note_launch(launched: &mut Vec<Launch>, first: Option<&Projectile>, projectile: FormId, weapon: FormId, shooter: FormId, at: V3) {
+    let Some(p) = first.filter(|p| launch_worth(p)) else { return };
+    if launched.len() >= LAUNCHED_MAX {
+        launched.remove(0);
+    }
+    launched.push(Launch { projectile, weapon, shooter, at, dir: vec::normalize(p.vel) });
+}
+
+/// Whether a projectile's flight is worth sending to the other players' games: a flame, a
+/// beam and a missile that is not found at once (hitscan: a bullet's tracer is not worth a
+/// packet each, and a lobbed grenade's bounces depend on the world it lands in); a mine
+/// never flies [design].
+pub fn launch_worth(p: &Projectile) -> bool {
+    !p.mine && (matches!(p.motion, Motion::Flame | Motion::Beam) || (p.motion == Motion::Missile && !p.hitscan))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ShotWaterEntry {
     pub point: V3,
@@ -1415,6 +1451,12 @@ pub struct Combat {
     cycle: Option<Cycle>,
     kick: Kick,
     flying: Vec<Flying>,
+    /// The shots that left this frame whose flight another player's game can draw, for
+    /// co-op to send on ([`Combat::take_launched`]); bounded, the oldest go first.
+    launched: Vec<Launch>,
+    /// The shots other players' games sent, waiting or flying here for show only
+    /// ([`Combat::show_remote_shot`], [`fly_remote`]).
+    remote: crate::remote_shot::Remotes,
     /// Actors whose next shot is a live grenade dropped as they died (the player's NPCs
     /// Drop Live Grenades tweak, `death_drops`): it leaves at [`LIVE_DROP_SPEED`] of its
     /// speed.
@@ -1534,6 +1576,24 @@ pub struct Combat {
 }
 
 impl Combat {
+    /// The shots that left since the last call, for co-op to send on (nothing without it).
+    pub fn take_launched(&mut self) -> Vec<Launch> {
+        std::mem::take(&mut self.launched)
+    }
+
+    /// Another player's game's shot, to draw here for show only: its flight is stepped
+    /// through this world and lands as an impact, and it hurts no one ([`fly_remote`]).
+    pub fn show_remote_shot(&mut self, r: crate::remote_shot::Remote) {
+        self.remote.push(r);
+    }
+
+    /// Whether any remote shot is waiting or flying.
+    pub fn remote_shots_active(&self) -> bool {
+        !self.remote.is_empty()
+    }
+}
+
+impl Combat {
     /// [design, #2652] Run normal combat initialization over authored plugin tables,
     /// without the game/render plugins, for downstream engine tests.
     #[cfg(feature = "test-support")]
@@ -1578,6 +1638,8 @@ impl Combat {
             cycle: None,
             kick: Kick::default(),
             flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
             dropped_live: Vec::new(),
             settled: Vec::new(),
             landed: Vec::new(),
@@ -2460,7 +2522,7 @@ impl Plugin for CombatPlugin {
             // screen (`crate::seamless::world_runs`, #5771).
             .add_systems(
                 Update,
-                ((actor_attacks, sync_player_anim_events).chain(), fly, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(PlaySet::Activation).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
+                ((actor_attacks, sync_player_anim_events).chain(), fly, fly_remote, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(PlaySet::Activation).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
             )
             // Another player's hits land while this player talks, too: the world stands
             // still behind a conversation, and a guest's hit that came then would be
@@ -4900,6 +4962,7 @@ pub(crate) fn fire(
                     }
                 }
                 stats.projectiles += shots.len() as u32;
+                note_launch(&mut c.launched, shots.first(), proj, id, FormId::PLAYER_REF, leaving.seen.at(leaving.origin, 0.0));
                 // ShowOff's SetProjectileTracerChanceOverride and SetForceDrawHitscanProjectiles.
                 let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
                 let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
@@ -6866,6 +6929,7 @@ fn actor_attacks(
             ps.iter_mut().for_each(|p| p.speed_up(LIVE_DROP_SPEED));
         }
         let probe_created = ps.len();
+        note_launch(&mut c.launched, ps.first(), proj, s.weapon, s.shooter, seen_from);
         let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
         let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
         for p in ps {
@@ -7122,6 +7186,7 @@ fn leave_space_shots(
     c.mine_blasts.clear();
     c.ghosts.clear();
     visuals.water_entries.clear();
+    c.remote.clear();
     visuals.flying.clear();
     let n = c.flying.len() + c.pending.len() + c.boom.len();
     if n == 0 {
@@ -7139,6 +7204,70 @@ fn leave_space_shots(
         });
     }
     info!("combat: {} drops {n} shot(s) and blast(s) of the space left", if travelled { "a door travel" } else { "a seamless crossing" });
+}
+
+/// The other players' games' shots ([`Combat::show_remote_shot`]): started where they left,
+/// flown through this world by the projectile rules and drawn as this game's own are
+/// ([`ShotVisuals`]); where one lands, the weapon's impact is shown and heard there (the
+/// model, the decal, the sound). They hurt no one: nothing here writes a hit, a push or a
+/// blast, and the flights have no explosion ([`crate::remote_shot`]); the host's world's
+/// damage reaches this game as its own items [design].
+#[allow(clippy::too_many_arguments)]
+fn fly_remote(
+    time: Res<Time>,
+    mut c: ResMut<Combat>,
+    sim: Res<SimState>,
+    mut phys: ResMut<PhysState>,
+    script: Option<Res<ScriptState>>,
+    mut visuals: ResMut<ShotVisuals>,
+    sfx: Option<Res<Sfx>>,
+    mut sounds: MessageWriter<PlaySound>,
+    mut impacts: MessageWriter<ImpactFx>,
+) {
+    let c = &mut *c;
+    if c.remote.is_empty() {
+        return;
+    }
+    let dt = time.delta_secs();
+    let gravity = phys.world.params.gravity;
+    let waiting = std::mem::take(&mut c.remote.waiting);
+    let mut started: Vec<(crate::remote_shot::Flight, f32)> = Vec::new();
+    for r in waiting {
+        if c.remote.flying.len() + started.len() >= crate::remote_shot::MAX_FLIGHTS {
+            break;
+        }
+        let Some(stats) = c.forms.projectiles.get(&r.projectile) else { continue };
+        let id = c.remote.next_id();
+        if let Some(f) = crate::remote_shot::Flight::new(id, &r, stats, gravity, &c.tuning) {
+            started.push((f, r.lead.clamp(0.0, 0.25)));
+        }
+    }
+    let mut landed: Vec<(FormId, FormId, Vec<crate::remote_shot::Landed>)> = Vec::new();
+    {
+        let world = view(&mut phys, script.as_deref(), Some(&sim));
+        for f in &mut c.remote.flying {
+            let l = f.step(&world, dt);
+            landed.push((f.weapon, f.owner, l));
+        }
+        for (mut f, lead) in started {
+            // Run up to the present, with this frame's step, so it is drawn where it is.
+            let mut l = crate::remote_shot::advance(&mut f, &world, lead);
+            l.extend(f.step(&world, dt));
+            landed.push((f.weapon, f.owner, l));
+            c.remote.flying.push(f);
+        }
+    }
+    c.remote.flying.retain(crate::remote_shot::Flight::alive);
+    visuals.flying.extend(c.remote.flying.iter().filter_map(crate::remote_shot::Flight::visual));
+    let Some(s) = sfx.as_deref() else { return };
+    for (weapon, shooter, hits) in landed {
+        for h in hits {
+            let (impact, _) = impact_for(s, script.as_deref(), &sim, weapon, h.actor, h.material);
+            let Some(impact) = impact else { continue };
+            let actor = h.actor.map(actor_ref);
+            show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter, point: h.point, normal: h.normal, dir: h.dir, actor, no_spray: false, no_decal: false, splatter: false }, &mut sounds, &mut impacts);
+        }
+    }
 }
 
 /// The charges `actor` put down that wait for their detonator (#1986): the references
@@ -9756,6 +9885,8 @@ mod tests {
                 cycle: Some(cycle.clone()),
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -9986,6 +10117,8 @@ mod tests {
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -10357,6 +10490,8 @@ mod tests {
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -10701,6 +10836,8 @@ mod tests {
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -11078,6 +11215,54 @@ mod tests {
             },
         );
         assert!(high.fatal, "high-chance burst must estimate fatal");
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use fnv_combat::data::ProjectileStats;
+
+    fn proj(kind: &str, hitscan: bool) -> Projectile {
+        let stats = ProjectileStats { kind: Some(kind.to_string()), speed: 600.0, range: 500.0, flags: if hitscan { vec!["Hitscan".to_string()] } else { Vec::new() }, ..Default::default() };
+        Projectile::spawn(&stats, None, [0.0, 0.0, 50.0], [0.0, 1.0, 0.0], Some(0x100), 0.0, &CombatTuning::default())
+    }
+
+    /// The gecko's flame, a laser's beam and a plasma bolt are sent on to the other players;
+    /// a bullet found at once and a lobbed grenade are not.
+    #[test]
+    fn the_flights_worth_sending_are_flames_beams_and_missiles_that_fly() {
+        assert!(launch_worth(&proj("Flame", false)));
+        assert!(launch_worth(&proj("Beam", false)));
+        assert!(launch_worth(&proj("Continuous Beam", false)));
+        assert!(launch_worth(&proj("Missile", false)));
+        assert!(!launch_worth(&proj("Missile", true)), "a bullet");
+        assert!(!launch_worth(&proj("Lobber", false)), "a grenade");
+    }
+
+    #[test]
+    fn a_flame_that_leaves_is_noted_once_for_co_op_and_taken_once() {
+        let mut c = Combat::from_forms(CombatForms::default());
+        note_launch(&mut c.launched, Some(&proj("Flame", false)), FormId(0x55), FormId(0x77), FormId(0x100), [1.0, 2.0, 3.0]);
+        note_launch(&mut c.launched, Some(&proj("Missile", true)), FormId(0x56), FormId(0x78), FormId(0x100), [1.0, 2.0, 3.0]);
+        note_launch(&mut c.launched, None, FormId(0x57), FormId(0x78), FormId(0x100), [1.0, 2.0, 3.0]);
+        let l = c.take_launched();
+        assert_eq!(l, vec![Launch { projectile: FormId(0x55), weapon: FormId(0x77), shooter: FormId(0x100), at: [1.0, 2.0, 3.0], dir: [0.0, 1.0, 0.0] }]);
+        assert!(c.take_launched().is_empty());
+        for i in 0..200 {
+            note_launch(&mut c.launched, Some(&proj("Flame", false)), FormId(i + 1), FormId(0x77), FormId(0x100), [0.0; 3]);
+        }
+        assert_eq!(c.take_launched().len(), LAUNCHED_MAX, "bounded");
+    }
+
+    /// A shot another game sent starts no projectile of this one: nothing that can hit,
+    /// explode or hurt is made.
+    #[test]
+    fn a_remote_shot_makes_no_projectile_of_this_game() {
+        let mut c = Combat::from_forms(CombatForms::default());
+        c.show_remote_shot(crate::remote_shot::Remote { projectile: FormId(0x55), weapon: FormId(0x77), shooter: FormId(0x100), origin: [0.0; 3], dir: [1.0, 0.0, 0.0], lead: 0.0 });
+        assert!(c.remote_shots_active());
+        assert_eq!((c.in_flight(), c.pending.len(), c.boom.len(), c.ghosts.len()), (0, 0, 0, 0));
     }
 }
 
