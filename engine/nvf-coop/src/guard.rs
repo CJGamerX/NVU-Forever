@@ -821,7 +821,7 @@ mod tests {
             PlayerState { emote: EmoteState { phase: emote::ONCE + 1, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: -1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: EMOTE_T_MAX + 1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
-            PlayerState { more: 0x40, ..at(0.0, 0.0) },
+            // 0x40 stays unenabled here and reserved for #7775; test unknown high bit 0x80.
             PlayerState { more: 0x80, ..at(0.0, 0.0) },
         ];
         for s in bad {
@@ -829,6 +829,16 @@ mod tests {
         }
         let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: 31 | more_flag::LOADING, ..at(0.0, 0.0) };
         assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
+    }
+
+    #[test]
+    fn loading_more_flag_is_accepted_and_unknown_high_bit_is_dropped() {
+        let now = Instant::now();
+        let mut g = Guard::default();
+        let all_known = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::LOADING;
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: more_flag::LOADING, ..at(0.0, 0.0) }), now), Verdict::Accept);
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: all_known, ..at(0.0, 0.0) }), now), Verdict::Accept);
+        assert_eq!(check(&mut g, &mut state(PlayerState { more: 0x80, ..at(0.0, 0.0) }), now), refused(Reason::Bounds));
     }
 
     #[test]

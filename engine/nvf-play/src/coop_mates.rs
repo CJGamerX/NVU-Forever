@@ -29,11 +29,11 @@ use crate::PlaySet;
 pub const HEAD: &str = "interface\\icons\\message icons\\glow_message_vaultboy_neutral.dds";
 
 /// The part of the head picture that holds the face, as parts of its width and height (left,
-/// top, right, bottom): a square round the art, which fills about 0.23-0.79 across and
-/// 0.17-0.84 down of the 127 square (the glow's strokes, alpha over 40 of 255) [observed: the
-/// message icon's own file]. The whole picture drawn at a marker's 24 units leaves the face a
-/// few pixels, and the map marker template's zoom and crop (made for the marker icons' small
-/// textures) show only a corner of it, so the maps draw this part, stretched over the box.
+/// top, right, bottom): a square round the face art in [`HEAD`] [design: visual crop choice,
+/// pending independent visual verification]. The whole picture drawn at a marker's 24 units
+/// leaves the face a few pixels, and the map marker template's zoom and crop (made for the
+/// marker icons' small textures) show only a corner of it, so the maps draw this part,
+/// stretched over the box.
 pub const HEAD_ART: [f32; 4] = [0.165, 0.165, 0.845, 0.845];
 
 /// Whether `path` names the head picture ([`HEAD`]) by its file name.

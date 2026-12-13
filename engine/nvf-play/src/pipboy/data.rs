@@ -3888,10 +3888,6 @@ pub(crate) fn refresh_quest_targets(time: Res<Time<Real>>, state: Option<ResMut<
 /// picture is the custom icon, [`crate::coop_mates::HEAD`]).
 const HEAD_KIND: u8 = 0;
 
-/// The other co-op players for the World Map: each one with the worldspace and spot its head
-/// stands at, and the line under its name. Outdoors: where it stands. Indoors: at a door
-/// outdoors into its interior (`Game::doors_into`, as a quest target indoors, [`targets_of`]),
-/// "In <the cell's name>"; one whose interior has no way outdoors is not drawn [design].
 /// One co-op player's head for the World Map: the player, the worldspace and spot, the line under its name.
 type MateSpot = (crate::coop_mates::Mate, (u32, [f32; 3]), Option<String>);
 
@@ -3901,6 +3897,10 @@ fn inside_line(full_name: Option<&str>) -> Option<String> {
     full_name.map(str::trim).filter(|n| !n.is_empty()).map(|n| format!("In {n}"))
 }
 
+/// The other co-op players for the World Map: each one with the worldspace and spot its head
+/// stands at, and the line under its name. Outdoors: where it stands. Indoors: at a door
+/// outdoors into its interior (`Game::doors_into`, as a quest target indoors, [`targets_of`]),
+/// "In <the cell's name>"; one whose interior has no way outdoors is not drawn [design].
 fn mate_spots(st: &mut DataState, game: &Game) -> Vec<MateSpot> {
     let mut out = Vec::new();
     for mate in game.mates.iter().flat_map(|m| m.mates.iter()).filter(|m| !m.lost && !m.loading) {

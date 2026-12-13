@@ -391,7 +391,6 @@ pub fn answer(
     });
 }
 
-/// A trip waiting for the Pip-Boy to go away.
 /// Where a trip to a co-op player lands: beside it, this far to its right (game units).
 pub const BESIDE: f32 = 64.0;
 
@@ -401,6 +400,7 @@ pub fn landing_beside(feet: [f32; 3], yaw: f32) -> [f32; 3] {
     [feet[0] + yaw.cos() * BESIDE, feet[1] - yaw.sin() * BESIDE, feet[2]]
 }
 
+/// A trip waiting for the Pip-Boy to go away.
 #[derive(Resource, Default)]
 pub struct Pending(Option<Trip>);
 
@@ -427,10 +427,11 @@ pub(in crate::pipboy) fn systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy:
 
 /// Resolve the linked arrival before offering the confirmed trip to ITR.
 ///
-/// A trip to a co-op player's head goes straight on: its reference is that player's
-/// stand-in, not one of the map's markers and not a placed reference with an arrival, so
-/// there is no marker to offer; [`go`] works that trip out and refuses it by its own rules
-/// [design].
+/// [design] A trip to a co-op player's head deliberately bypasses
+/// `itr_pre_fast_travel_allows`: its reference is that player's moving stand-in, not a
+/// placed map marker or linked arrival to pass to the hook, so a mod's pre-fast-travel
+/// handler cannot veto a trip to a teammate. Ordinary map markers still invoke the hook,
+/// and [`go`] rechecks teammate eligibility on confirmation before departing.
 #[allow(clippy::too_many_arguments)]
 fn approve_confirmed(
     mut confirmed: MessageReader<FastTravelConfirmed>,
@@ -681,6 +682,43 @@ mod tests {
         // Any other reference that is no marker still stops here, in co-op or not.
         assert_eq!(approved_for(0x1234, Some(mates)), Vec::<u32>::new());
         assert_eq!(approved_for(mate, None), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_confirmed_trip_to_a_players_head_bypasses_itr_pre_fast_travel_veto() {
+        use crate::coop_mates::{Mate, SocialMates};
+        #[derive(Resource, Default)]
+        struct Went(Vec<u32>);
+        let mate = 0xFE00_C001;
+        let mates = SocialMates { me: Some(0), interior: false, mates: vec![Mate { id: 1, name: "Two".into(), reference: mate, ..Default::default() }] };
+        let mut script = ScriptState::over_no_plugins();
+        script
+            .rt
+            .as_mut()
+            .unwrap()
+            .game
+            .run_source(
+                r#"SetEventHandler "ITR:OnPreFastTravel" (begin function {ref rPlayer, ref rMarker, ref rWorld, float fDistance}
+PrintC "veto"
+SetFunctionValue 0
+end)"#,
+                Default::default(),
+            )
+            .unwrap();
+        let mut app = App::new();
+        app.add_message::<FastTravelConfirmed>()
+            .add_message::<FastTravelGo>()
+            .init_resource::<Went>()
+            .insert_resource(SimState::over_placed([]))
+            .init_resource::<PhysState>()
+            .insert_resource(Location { world: 0xDA726, interior: None })
+            .insert_resource(script)
+            .insert_resource(mates)
+            .add_systems(Update, (approve_confirmed, |mut goes: MessageReader<FastTravelGo>, mut went: ResMut<Went>| went.0.extend(goes.read().map(|g| g.0))).chain());
+        app.world_mut().write_message(FastTravelConfirmed(mate));
+        app.update();
+        assert_eq!(app.world().resource::<Went>().0, vec![mate]);
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.console_out.is_empty(), "teammate stand-in trip deliberately bypasses ITR:OnPreFastTravel");
     }
 
     #[test]
