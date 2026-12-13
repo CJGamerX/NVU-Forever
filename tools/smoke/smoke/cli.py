@@ -90,8 +90,9 @@ def parser() -> argparse.ArgumentParser:
         q.add_argument("--out", type=Path, default=None, help="logs (default <repo>/target/smoke or NVF_SMOKE_OUT)")
         if name == "migrate":
             q.add_argument("--base", default=None, metavar="REV",
-                           help="where main's last old scenarios.toml is found: REV's, or the one before the commit "
-                                "that deleted it (default MERGE_HEAD during a merge, else origin/main)")
+                           help="the old scenarios.toml the branch started from: REV's, or the one before the commit "
+                                "that deleted it (default the merge base with main: of HEAD and MERGE_HEAD "
+                                "during a merge, else of HEAD and origin/main)")
         if name in ("list", "verify", "migrate"):
             continue
         g = q.add_mutually_exclusive_group()
