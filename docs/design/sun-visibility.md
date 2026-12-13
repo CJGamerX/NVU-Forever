@@ -230,7 +230,7 @@ pipeline; the cost, on and off.
 - The producer drops compositions from before a worldspace or weather change and clears
   its output on world travel; the wind's displacement is accumulated, so a direction
   change turns the drift and never moves the pattern (cloud_shadows.rs module notes).
-- Smoke: `cloud-shadows` (tools/smoke/scenarios.toml).
+- Smoke: `cloud-shadows` (tools/smoke/scenarios/).
 - The label says "(experimental)", after the existing parenthesised suffix of "3D scopes
   (test)" (settings.rs; translated in each lang file), and the note says the look is still
   being tuned: the relative rule (§7a) and the calibration (§8) are first values.
@@ -300,3 +300,13 @@ aid `NVF_PLAY_DEBUG_CLOUD_SHADOW=<plane height>,<repeat>,<strength>[,<direction>
   are still open.
 - Night: the moon's light takes the same factor at the same strength [engineering choice,
   not looked at].
+
+## 9. One sun contact term a frame
+
+[design: roadmap decision of 2026-12-09, #6214; graphics-enhanced.md §8.4] A frame has at
+most one screen-space term that darkens the sun's direct light near a contact. Today that
+is the occlusion pass's sun contact under Physical lighting (with Ambient occlusion on;
+graphics-enhanced.md §3.25). Where the Bend
+screen-space sun shadows row (#5963) is on, Bend is that term and the occlusion pass's contact is skipped, so
+the two never both darken a pixel. A feature that adds another such term says here which
+one it replaces.

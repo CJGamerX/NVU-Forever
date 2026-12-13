@@ -338,6 +338,11 @@ were not read.
   route, which has no script playback ID. `GetSoundPlayers` and `StopSoundLooping` ignore
   these animation-key entries, preserving stock script behavior and avoiding a false
   report that an engine one-shot was stopped.
+- `SoundPath:` keys (kNVSE, [ext-knvse.md §8](ext-knvse.md#8-kf-soundpath-text-keys-7948),
+  #7948) play a `.wav`/`.ogg` file or a random file from a folder relative to
+  `Data\Sound\` through `nvf_play::sfx::PlaySoundPath`: 2D at the listener in player first
+  person, 3D at the actor's position in player third person and for NPCs within
+  `ACTOR_RANGE`.
 - `Enum: Left`/`Right`: a ray down from the feet; on the landscape, the texture showing
   most there (the default texture where none shows on more than half) gives the
   material, on a placed object the triangle's code; the family by
@@ -995,7 +1000,9 @@ creature_sound_survey` (FalloutNV.esm alone; `--show <CREA edid>`, `--near x,y,r
   within the sound's reach, Play At Random rolls its chance once a second, hours apply).
   Sounds with neither flag are not played.
 - **Load doors** [hypothesis]: activating a door that leads elsewhere plays its open sound
-  (DOOR `SNAM`) at the listener as the player goes through.
+  (DOOR `SNAM`) at the listener as the player goes through. A locked door the player
+  cannot open (no key, before a lockpick) plays only the lock's sound, not its open
+  sound [design, #6980: a player report heard both].
 
 ### 14.4 Shell casings
 

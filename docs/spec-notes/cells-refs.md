@@ -222,7 +222,7 @@ picked through that floor by the bounds fallback. It can still win through the
 down through the floor cannot select the buried door. The transformed OBND above
 does not prove that the actual top ladder geometry is wholly buried.
 
-**Sweep and activation checks.** [design: `tools/smoke/scenarios.toml`,
+**Sweep and activation checks.** [design: `tools/smoke/scenarios/`,
 `engine/nvf-play/src/test_aid/activation_sweep.rs`, `reticle.rs::draw`]
 `helipad-ladder-top-crosshair` uses three configured standing spots and three
 headings per spot (the configured heading, plus/minus 30 degrees), at pitch
@@ -252,7 +252,7 @@ the supplied run settled spot 3 below the deck, as recorded above.
 activation target. [documented: offline GECK wiki GetCrosshairRef,
 https://geckwiki.com/index.php?title=GetCrosshairRef, snapshot 2026-10-28]
 The documented query includes non-activatable references and ignores objects
-without collision. [design: `tools/smoke/scenarios.toml`] The unchanged
+without collision. [design: `tools/smoke/scenarios/`] The unchanged
 `helipad-ladder-top-direct`, `helipad-ladder-bottom-crosshair` and
 `helipad-ladder-bottom-direct` scenarios retain their separate E/direct paths;
 their console XATO diagnostic is an override, not necessarily the drawn prompt.
@@ -298,7 +298,8 @@ is saved: the partner remains the source. Existing snapshots keep their format.
 
 [hypothesis, #2538: not tested in capture run15b_a] A key, pick or script `Unlock`
 through either side unlocks that one source lock. `Lock` on the lockless side creates
-its own lock, as on any door. An own lock always wins, even when unlocked or keyless;
+its own lock, as on any door. A package's lock-doors flag locks the source lock
+instead, keeping its level and key (#7050). An own lock always wins, even when unlocked or keyless;
 two locks on a pair remain independent. Broken-lock and Infiltrator second-try state
 also use the source reference. Only one XTEL hop is followed; an empty pair or a
 missing partner gives no lock [design, #2538: bounded lookup].

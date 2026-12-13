@@ -97,7 +97,11 @@ pub(crate) fn accepts_new_user_traits(game: &Game<'_>, root: fnv_ui::TileId) -> 
     accepts_missing_trait(game, root, always_loaded)
 }
 
-/// A resident menu such as a Pip-Boy tab still has to be open for default visibility.
+/// Menu roots and synchronous `OnMenuClose` callbacks still require a closable
+/// resident menu (such as a Pip-Boy tab) to be logically open for default
+/// visibility; non-root child tiles of closed always-loaded resident menus are
+/// handled outside `OnMenuClose` via `accepts_new_user_traits`
+/// (`docs/spec-notes/menu-xml.md`).
 pub(crate) fn accepts_default_visibility(game: &Game<'_>, root: fnv_ui::TileId) -> bool {
     accepts_missing_trait(game, root, |name| name.eq_ignore_ascii_case("HUDMainMenu"))
 }
@@ -334,23 +338,39 @@ impl LoadReport {
 /// unavailable. Keep the HUD prefab's layout by skipping the exact override
 /// (menu-xml.md §11).
 fn keep_modern_minimap_on_hud(ui: &mut Ui) {
-    use fnv_ui::uio::Target;
-
     if fnv_script::vm::plugin_version("Depth Resolve").is_some() {
         return;
     }
 
     for decision in &mut ui.uio.decisions {
-        let entry = &decision.entry;
-        if decision.enabled
-            && entry.include == r"stentorious\realtimepipboymap\modernminimap.xml"
-            && matches!(&entry.target, Target::Prefab(path) if path == r"menus\prefabs\stentorious\modernminimap\main.xml")
-            && entry.tile.as_deref() == Some("modernminimap")
-        {
+        if decision.enabled && is_realtime_minimap_override(&decision.entry) {
             decision.enabled = false;
-            decision.reason = "Depth Resolve unavailable for Realtime Pip-Boy Map".into();
+            decision.reason = REALTIME_WITHHELD.into();
         }
     }
+}
+
+/// Why [`keep_modern_minimap_on_hud`] withheld Realtime Pip-Boy Map's override.
+const REALTIME_WITHHELD: &str = "Depth Resolve unavailable for Realtime Pip-Boy Map";
+
+/// Realtime Pip-Boy Map's UIO entry over Modern Minimap's HUD window.
+fn is_realtime_minimap_override(entry: &fnv_ui::uio::Entry) -> bool {
+    entry.include == r"stentorious\realtimepipboymap\modernminimap.xml"
+        && matches!(&entry.target, fnv_ui::uio::Target::Prefab(path) if path == r"menus\prefabs\stentorious\modernminimap\main.xml")
+        && entry.tile.as_deref() == Some("modernminimap")
+}
+
+/// Whether this tree withheld Realtime Pip-Boy Map's override of Modern Minimap's window
+/// ([`keep_modern_minimap_on_hud`]). The mod's Script Runner file then stays unrun
+/// (`crate::script_runner`): it is written for that override, which moves the window off
+/// screen as the Pip-Boy's render source, and without it its HUD writes break the minimap
+/// itself: `_ToggleUpdate` 0 hides both map pictures, and `_BackgroundPad` 192 grows the
+/// window's background into a large dark box [documented: Realtime Pip-Boy Map,
+/// `NVSE\plugins\scripts\ln_RealtimePipBoyMap.txt` lines 8 and 116-118; Modern Minimap -
+/// ESPless `main.xml` `MapRender`/`WorldMap` `visible` and `Background`; no DLL or source
+/// code consulted] [design].
+pub fn realtime_pip_boy_map_withheld(ui: &Ui) -> bool {
+    ui.uio.decisions.iter().any(|d| !d.enabled && d.reason == REALTIME_WITHHELD && is_realtime_minimap_override(&d.entry))
 }
 
 pub fn load(game: &mut Game<'_>, files: Box<dyn Source + Send + Sync>, paths: impl IntoIterator<Item = String>) -> LoadReport {

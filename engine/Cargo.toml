@@ -38,6 +38,7 @@ fnv-install = { path = "../crates/fnv-install" }
 fnv-util = { path = "../crates/fnv-util" }
 nvf-dlss-files = { path = "../crates/nvf-dlss-files" }
 nvf-settings-layout = { path = "../crates/nvf-settings-layout" }
+nvf-build = { path = "../crates/nvf-build" }
 fnv-save = { path = "../crates/fnv-save" }
 infinitier_bik_decoder = "=0.0.14"
 fnv-voice = { path = "../crates/fnv-voice" }
@@ -70,7 +71,12 @@ debug = "line-tables-only"
 # (more, smaller codegen units): profile, measure and ship from `--release`.
 [profile.release-quick]
 inherits = "release"
+opt-level = 1
+debug = 0
 incremental = true
+
+[profile.release-quick.package."*"]
+opt-level = 3
 
 [profile.dev]
 opt-level = 1

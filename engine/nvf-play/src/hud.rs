@@ -36,7 +36,6 @@ use bevy::window::PrimaryWindow;
 use fnv_sim::FormId;
 use fnv_font::Font;
 use fnv_game::actor_values::ACTION_POINTS;
-use fnv_game::awareness::State as Awake;
 use nvf_assets::GameData;
 
 // ---- the interface files' numbers [documented: hud.md §2, §3] -------------------------
@@ -380,18 +379,11 @@ pub(crate) fn sneak_now(g: &fnv_game::Game) -> Sneak {
 /// for `[HIDDEN]` (the HUD's log names it, #6106: a report's `[DANGER]` (then `[COMBAT]`)
 /// with no enemy about, which the log could not explain).
 pub(crate) fn sneak_why(g: &fnv_game::Game) -> (Sneak, Option<FormId>) {
-    let me = FormId::PLAYER_REF;
-    let (mut fighting, mut searching) = (None, None);
-    for (id, a) in &g.awareness.actors {
-        if g.is_dead(*id) {
-            continue;
-        }
-        match a.state {
-            Awake::Combat if a.combat_target().is_some_and(|(t, _)| t == me) => fighting = fighting.min(Some(*id)).or(Some(*id)),
-            Awake::Alert | Awake::Lost if !g.with_player(*id) && (a.targets.contains_key(&me) || a.alarms.iter().any(|x| x.owner == me)) => searching = searching.min(Some(*id)).or(Some(*id)),
-            _ => {}
-        }
-    }
+    // Who fights and who searches: `Game::fights_player` and `Game::searches_for_player`
+    // (alive, enabled, AI on, no fixture; a searcher would attack the player, #3139).
+    // The table is ordered by FormID: the first of each is the lowest.
+    let fighting = g.awareness.actors.keys().copied().find(|&id| g.fights_player(id));
+    let searching = g.awareness.actors.keys().copied().find(|&id| g.searches_for_player(id));
     let detector = g.player_detectors_for_sneak().first().copied();
     let word = Sneak::of(fighting.is_some(), searching.is_some(), detector.is_some());
     let who = match word {
@@ -595,7 +587,8 @@ fn gather(
     // Nor while a kill camera plays (`crate::kill_cam`) [owner's playtest request #1034].
     // Nor while the classic VATS style plays its queued attacks (`VatsMode::playing_back`).
     let playback = vats.as_ref().is_some_and(|v| v.playing_back());
-    let camera = kill_cam.is_some_and(|k| k.active());
+    let camera = kill_cam.as_deref().is_some_and(|k| k.active());
+    let kill_playing = kill_cam.as_deref().is_some_and(|k| k.kill_playing());
     let killcam = camera || playback;
     if killcam != view.kill_cam {
         let why = if camera { "the kill camera has the view" } else { "the VATS attacks play" };
@@ -619,9 +612,9 @@ fn gather(
     let mut now = HudView { shown: hidden.is_none(), kill_cam: killcam, hidden, ..view.clone() };
     let mut sneak_who: Option<String> = None;
     // [design, #2659] Only the classic enemy piece survives playback, including its
-    // attack camera. All other HUD visibility rules keep using `shown`.
+    // attack camera, but not a kill camera. All other HUD visibility rules keep using `shown`.
     now.enemy_shown = *state.get() == PlayState::Playing && !held && !creating && !posed && !wheel_open
-        && (!killcam || vats.as_ref().is_some_and(|v| v.style() == crate::vats_classic::VatsStyle::Classic && v.active()));
+        && (!killcam || (!kill_playing && vats.as_ref().is_some_and(|v| v.style() == crate::vats_classic::VatsStyle::Classic && v.active())));
     if let Some(p) = &player {
         // Where the camera looks, not where the character faces (third person).
         now.heading = control.as_deref().map_or(p.heading, |c| c.view_heading(p.heading)).to_degrees();
@@ -661,7 +654,7 @@ fn gather(
         });
         // The player's tweak names who detects the player [design: docs/design/tweaks.md].
         now.detected_by = tweaks.as_ref().filter(|t| t.detected_by_whom && now.sneak == Some(Sneak::Detected)).map(|t| {
-            let names: Vec<String> = rt.game.player_detectors_for_sneak().into_iter().filter_map(|d| sim.ref_name(Some(&rt.game), d.0).map(str::to_string)).collect();
+            let names: Vec<String> = rt.game.player_detectors_for_sneak().into_iter().filter_map(|d| sim.ref_name(Some(&rt.game), d.0).map(std::borrow::Cow::into_owned)).collect();
             detected_word(&names, t.detected_names as usize)
         });
         (now.health, now.action_points) = with_world(rt, &mut sim, |rt| {

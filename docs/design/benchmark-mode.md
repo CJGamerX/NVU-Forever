@@ -355,7 +355,8 @@ and `--graphics enhanced` over every row a look sets (`--benchmark-presets` is n
 | Left out | Why |
 | --- | --- |
 | Quality preset | It reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI |
-| Head tracking, feet follow the ground, sky follows the game clock | Animation and the clock, not the picture; a benchmark's clock stands still |
+| Adaptive quality | A benchmark measures fixed settings, which the governor would lower while it measures |
+| Head tracking, feet follow the ground, NPC diagonal movement, sky follows the game clock | Animation and the clock, not the picture; a benchmark's clock stands still |
 | Head tracking, feet follow the ground with `--benchmark-actors` | They cost processor time there, and keep the command line's state (`--no-head-tracking`, `--no-foot-ik`) |
 | Monitor, resolution, full screen, split layout, HDR output | The window is the benchmark's own (`--size`) |
 | Display sync, frame rate limit | Every benchmark presents its frames uncapped |
@@ -1094,10 +1095,13 @@ p95 and p99 use nearest rank. Each low is the mean of the slowest
 reciprocal FPS. Hitch counts use strict cutoffs of 33.3 ms and 50 ms. Overall statistics
 pool the raw frame intervals for a preset.
 
-[design] Main and render wall times reuse the performance overlay's schedule spans.
-The render span includes surface wait, which is also given separately. A missing
-reading is null. Cell and entity counts are snapshots. GPU memory uses the latest
-engine-tracked VRAM reading in MiB, which can be reused across consecutive frames.
+[design] Main and render wall times reuse the performance overlay's schedule spans. The
+main thread's frame is its own schedule plus what comes between two runs of it: the
+pipelined-rendering handoff, the extraction, the window events, and a frame limit's wait
+where the anti-lag plugin moves it to the handoff; it is given separately as
+`extract_wait_ms`. The render span includes surface wait, which is also given separately.
+A missing reading is null. Cell and entity counts are snapshots. GPU memory uses the
+latest engine-tracked VRAM reading in MiB, which can be reused across consecutive frames.
 GPU samples are asynchronous and carry the encoder recording offset in nanoseconds
 from the measurement start. They include the encoder timestamp envelope and
 individual top-level pass intervals when supported. Benchmark mode enables timestamps

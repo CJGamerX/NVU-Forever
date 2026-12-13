@@ -50,6 +50,8 @@ pub struct OtherState {
     pub ccc: crate::nvse_jip_ccc::CccState,
     /// Bounded SetMaxAniso request; last call wins until the renderer consumes it. Not saved.
     pub(crate) texture_filter_level: Option<u16>,
+    /// Reload/jam transitions captured at `Game::set_anim_state` for Code Mods 0.2 Phase 2B. Not saved.
+    pub(crate) codemod_reload_events: Vec<(FormId, FormId, bool)>,
     /// The immutable placed-door graph, built lazily; run-time lock state is read
     /// for every route. Not persisted or rebuilt on each minimap callback.
     pub objective_doors: Option<crate::quest_targets::DoorGraph>,
@@ -472,16 +474,23 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             zero
         }
-        // [documented: AddSpellNS] AddSpell without its message, with a void return.
+        // [documented: AddSpellNS] AddSpell without its message. The catalogue lists a
+        // void return, but it reads as AddSpell does: 1 when newly added, 0 when the actor
+        // had it or the form is no SPEL [observed: #4615,
+        // `w6d12_01_addspell_addspellns_removespell_returns_and_pools`, `ns(1,0,is=1,r=1)`;
+        // docs/spec-notes/aid-items.md].
         "addspellns" => {
             let (Some(a), Some(s)) = (subject, form(args, 0)) else { return Some(Ok(zero)) };
             if g.data.sig(g.unclone(s)) != Some(*b"SPEL") {
                 return Some(Ok(zero));
             }
-            if let Err(e) = crate::functions::console::call_words(g, Some(a), "AddSpell", &[format!("{:08X}", s.0)], "AddSpellNS") {
-                return Some(Err(e));
+            match crate::functions::console::call_words(g, Some(a), "AddSpell", &[format!("{:08X}", s.0)], "AddSpellNS") {
+                Ok(called) => match called.value {
+                    fnv_script::vm::Value::Num(x) => XVal::Num(x),
+                    _ => zero,
+                },
+                Err(e) => return Some(Err(e)),
             }
-            zero
         }
         // [documented: EndVATScam] exits VATS mode and queues a one-shot camera/mode exit
         // request for the engine (`Game::end_vats_cam`, `Game::take_end_vats_cam_request`).

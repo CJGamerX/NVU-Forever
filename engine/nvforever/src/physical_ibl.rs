@@ -98,7 +98,7 @@ impl Plugin for PhysicalIblPlugin {
 }
 
 #[derive(Resource, Default)]
-struct PhysicalIblState {
+pub(crate) struct PhysicalIblState {
     last: Option<IblParams>,
     diffuse: Option<Handle<Image>>,
     specular: Option<Handle<Image>>,
@@ -1334,12 +1334,15 @@ fn select_specular_map<'a>(
 }
 
 /// The view's reflection cube when its specular is paired onto the view's light
-/// ([`select_specular_map`]): ready, with the reflection pairing installed.
+/// ([`select_specular_map`]): some fill on the GPU, with the reflection pairing installed.
+/// Not the last fill's `ready`: the texture shows the previous fill until the next is
+/// written, and dropping the pair for that frame flashed the sky's specular on authored
+/// surfaces at every refill (#6954; nvf_assets reflection_cube.rs, "On the GPU").
 fn paired_cube(
     cube: Option<&nvf_assets::reflection_cube::ReflectionCube>,
     gate_installed: bool,
 ) -> Option<&nvf_assets::reflection_cube::ReflectionCube> {
-    cube.filter(|c| gate_installed && c.ready())
+    cube.filter(|c| gate_installed && c.on_gpu())
 }
 
 /// The intensity of a view's environment map light, and whether it is exact (the
@@ -1364,6 +1367,68 @@ fn ibl_preset_scale(slot: crate::tone_presets::LightingSlot, interior: bool) -> 
     }
     let scale = if interior { slot.ambient } else { slot.sky * slot.ambient };
     scale.clamp(0.0, 4.0)
+}
+
+/// The visual preset's scale on the sky's light now ([`ibl_preset_scale`] of the lighting slot
+/// in effect): what [`update_physical_ibl`] gives [`view_ibl_intensity`], and what the developer
+/// aid env_light_log.rs logs.
+pub(crate) fn preset_scale(
+    sky: &SkyState,
+    presets: Option<&crate::tone_presets::TonePresets>,
+    creator: Option<&nvf_play::creator::CreatorMenu>,
+) -> f32 {
+    let in_studio = creator.is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let slot = presets.map_or(crate::tone_presets::LightingSlot::default(), |t| {
+        t.effective_lighting(in_studio, sky.interior.is_some(), sky.sun_elevation())
+    });
+    ibl_preset_scale(slot, sky.interior.is_some())
+}
+
+/// What the developer aid env_light_log.rs (#6467 slice S0) reads of the sky's cubes, from
+/// the CPU side only: no texture is read back.
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+impl PhysicalIblState {
+    /// Rebuilds of the sky's cubes so far, the first included (0 before the first).
+    pub(crate) fn rebuilds(&self) -> u64 {
+        self.base_sent
+    }
+
+    /// The sky's diffuse and specular images, once made.
+    pub(crate) fn map_ids(&self) -> (Option<AssetId<Image>>, Option<AssetId<Image>>) {
+        (self.diffuse.as_ref().map(Handle::id), self.specular.as_ref().map(Handle::id))
+    }
+
+    /// The diffuse cube's value toward each of `normals` (unit, Bevy world), as the last
+    /// rebuild computed its texels ([`convolve_diffuse`] of the same table, the 0.85 of
+    /// [`CompiledEnvironment::eval_diffuse_sky`] included): irradiance / π, before the f16
+    /// rounding and before the GPU cloud pass (`compute_cloud_ibl`), which may rewrite the
+    /// cube outdoors. `None` before the first rebuild.
+    pub(crate) fn diffuse_toward(&self, normals: &[Vec3]) -> Option<Vec<Vec3>> {
+        let env = CompiledEnvironment::new(self.last?);
+        Some(normals.iter().map(|&n| convolve_diffuse(&env, n)).collect())
+    }
+
+    /// The specular cube's level 0 as linear texels (`SPECULAR_SIZE`² a face, faces in layer
+    /// order, rows top down, the layout of nvf_assets `reflection_cube::specular_levels`'s
+    /// level 0), decoded from the bytes the last rebuild wrote; `None` before it.
+    pub(crate) fn specular_level0(&self) -> Option<Vec<Vec3>> {
+        if self.spec_bytes.len() != cubemap_total_bytes(SPECULAR_SIZE, SPECULAR_MIPS) {
+            return None;
+        }
+        let texel = |b: &[u8]| {
+            let channel = |i: usize| half::f16::from_le_bytes([b[i], b[i + 1]]).to_f32();
+            Vec3::new(channel(0), channel(2), channel(4))
+        };
+        Some(
+            cubemap_subresources(SPECULAR_SIZE, SPECULAR_MIPS)
+                .filter(|sub| sub.mip == 0)
+                .flat_map(|sub| self.spec_bytes[sub.offset..sub.offset + sub.len].as_chunks::<{ BYTES_PER_TEXEL as usize }>().0.iter().map(|b| texel(&b[..])))
+                .collect(),
+        )
+    }
+
+    /// The face side of [`specular_level0`](Self::specular_level0).
+    pub(crate) const SPECULAR_SIDE: usize = SPECULAR_SIZE as usize;
 }
 
 /// Relative change of the environment map's intensity below which it is not written again
@@ -1443,11 +1508,7 @@ fn update_physical_ibl(
     let (Some(diffuse_map), Some(specular_map)) = (&state.diffuse, &state.specular) else {
         return;
     };
-    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
-    let slot = presets.as_deref().map_or(crate::tone_presets::LightingSlot::default(), |t| {
-        t.effective_lighting(in_studio, sky.interior.is_some(), sky.sun_elevation())
-    });
-    let scale = ibl_preset_scale(slot, sky.interior.is_some());
+    let scale = preset_scale(&sky, presets.as_deref(), creator.as_deref());
 
     let gate_installed = nvf_assets::reflection_cube::gate_state() == nvf_assets::reflection_cube::GateState::Installed;
     let mut attached = false;
@@ -2012,6 +2073,26 @@ mod tests {
         assert_eq!(select_specular_map(&phys_spec, Some(&cube), true), &phys_spec);
     }
 
+    /// #6954: once a fill is on the GPU the view keeps the cube through a refill (the texture
+    /// shows the previous fill until the next is written) and through a fade's every step, so
+    /// authored surfaces never flash the sky's specular for a frame.
+    #[test]
+    fn a_refill_keeps_the_reflection_cube_paired() {
+        let mut images = Assets::<Image>::default();
+        let phys_spec = images.add(Image::default());
+        let mut cube = nvf_assets::reflection_cube::ReflectionCube::new(&mut images);
+        cube.fill(|_, _| Vec3::splat(0.5));
+        nvf_assets::reflection_cube::test_support::mark_uploaded(&cube);
+        assert_eq!(select_specular_map(&phys_spec, Some(&cube), true), &cube.specular);
+        cube.fill(|_, _| Vec3::splat(0.2));
+        assert!(!cube.ready(), "the refill is not written yet");
+        assert_eq!(select_specular_map(&phys_spec, Some(&cube), true), &cube.specular, "still paired");
+        cube.fade_to(nvf_assets::reflection_cube::specular_levels(|_, _| Vec3::splat(0.8)), 0.5);
+        cube.advance_fade(0.1);
+        assert_eq!(select_specular_map(&phys_spec, Some(&cube), true), &cube.specular, "paired while it fades");
+        assert_eq!(select_specular_map(&phys_spec, Some(&cube), false), &phys_spec, "never without the pairing");
+    }
+
     /// Review of #6124: a view whose reflection cube is paired keeps the cube's unit intensity
     /// under any visual preset; an unpaired view takes the preset's scale. With the default
     /// preset (scale 1) both are the unit, exactly.
@@ -2136,5 +2217,73 @@ mod tests {
         // A value that is not finite is always replaced.
         assert!(ibl_intensity_needs_write(f32::NAN, scaled, false));
         assert!(ibl_intensity_needs_write(f32::NAN, unit, true));
+    }
+
+    /// An outdoor environment without a sky table (clearness 0): `sky` toward every direction
+    /// above the horizon, and below it the blend from `sky` to `ground` of
+    /// `eval_sky_with_boost` (whose 0.85 only touches a table).
+    fn flat_environment(sky: Vec3, ground: Vec3) -> CompiledEnvironment {
+        CompiledEnvironment {
+            outdoors: true,
+            horizon: sky,
+            mid: sky,
+            zenith: sky,
+            sky_scale: Vec3::ONE,
+            target_sky: sky,
+            ground,
+            sun_color: Vec3::ZERO,
+            sun_dir: Vec3::Y,
+            dir_color: Vec3::ZERO,
+            dir_to_light: Vec3::Y,
+            sky_lut: None,
+        }
+    }
+
+    /// The diffuse cube's unit, which the developer aid env_light_log.rs logs: a constant
+    /// radiance c gives c toward every direction (irradiance / π: the irradiance is π c, and
+    /// Bevy multiplies the texel by the light's intensity with no 1/π), and a sky lit from
+    /// above gives up > horizon > down.
+    #[test]
+    fn convolve_diffuse_holds_irradiance_over_pi() {
+        let c = Vec3::new(0.2, 0.5, 1.0);
+        let env = flat_environment(c, c);
+        for n in [Vec3::Y, Vec3::NEG_Y, Vec3::X, Vec3::NEG_Z, Vec3::ONE.normalize()] {
+            let e = convolve_diffuse(&env, n);
+            assert!((e - c).abs().max_element() < 1e-5, "{n}: {e}");
+        }
+        // Sky 1 above, black ground below: every sample about +Y lies above the horizon, so up
+        // is 1 exactly; toward the horizon about half the samples see the sky (the rest the
+        // blend toward the ground); straight down only the blend near the horizon.
+        let env = flat_environment(Vec3::ONE, Vec3::ZERO);
+        let (up, side, down) = (convolve_diffuse(&env, Vec3::Y), convolve_diffuse(&env, Vec3::X), convolve_diffuse(&env, Vec3::NEG_Y));
+        assert!((up - Vec3::ONE).abs().max_element() < 1e-5, "{up}");
+        assert!(up.x > side.x && side.x > down.x && down.x >= 0.0, "up {up}, horizon {side}, down {down}");
+        assert!(side.x > 0.45 && side.x < 0.75, "{side}");
+    }
+
+    /// The aid's accessors read the last rebuild: the diffuse value matches the rebuild's own
+    /// arithmetic and level 0 of the specular cube decodes to the texels it wrote.
+    #[test]
+    fn the_aid_reads_the_last_rebuild_without_a_read_back() {
+        let mut state = PhysicalIblState::default();
+        assert_eq!(state.rebuilds(), 0);
+        assert!(state.diffuse_toward(&[Vec3::Y]).is_none() && state.specular_level0().is_none());
+        let params = IblParams::Indoors { ambient: Vec3::new(0.4, 0.5, 0.6), dir_color: Vec3::ZERO, dir_to_light: Vec3::Y };
+        write_cubemap_bytes(params, &mut state.diff_bytes, &mut state.spec_bytes);
+        state.last = Some(params);
+        state.base_sent = 1;
+        assert_eq!(state.rebuilds(), 1);
+        let up = state.diffuse_toward(&[Vec3::Y]).unwrap()[0];
+        assert_eq!(up, convolve_diffuse(&CompiledEnvironment::new(params), Vec3::Y));
+        let level0 = state.specular_level0().unwrap();
+        let side = PhysicalIblState::SPECULAR_SIDE;
+        assert_eq!(level0.len(), 6 * side * side);
+        // The +Y face's texel (row 0, column 0) toward its direction, through f16.
+        let env = CompiledEnvironment::new(params);
+        let inv = 1.0 / SPECULAR_SIZE as f32;
+        let dir = cube_to_world(sample_cube_dir(0.5 * inv, 0.5 * inv, 2));
+        let want = env.eval_specular_sky(dir);
+        let got = level0[2 * side * side];
+        assert!((got - want).abs().max_element() <= want.max_element() * 0.002 + 1e-4, "{got} against {want}");
     }
 }

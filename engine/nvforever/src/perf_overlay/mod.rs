@@ -148,6 +148,8 @@ impl Plugin for PerfOverlayPlugin {
         // In Update: the panel is drawn at the UI scale, fixed once the INI is read
         // (`nvf_play::interface::fix_ui_scale`, PostStartup).
         app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
+        // The build the version row and the text overlay name, once in the log (#5092).
+        app.add_systems(Startup, || info!("build: {}", nvf_build::tag()));
         // The GPU timestamps are a plugin, added now or not at all: from the INI as the
         // settings will apply it (`split::timestamps_at_start`).
         split::build(app, split::timestamps_at_start(self.0, self.1.as_ref()));
@@ -381,19 +383,24 @@ fn log_every() -> Option<f64> {
 }
 
 /// The rows on one line as the panel shows them: each label (with the mark of a row that
-/// warns) and its value, `; ` between rows, the graph row (no text) left out:
+/// warns) and its value, `; ` between rows, the graph row (no text) and the version row
+/// (the same all run; the log's start says the build) left out:
 /// `FPS 156  (78 rendered)  12.8 ms  1% low 14.0; CPU 34%  game 1.6 cores; GPU 71%`.
 fn rows_log(rows: &[readings::Row]) -> String {
     rows.iter()
-        .filter(|r| !r.graph)
+        .filter(|r| !r.graph && r.label != readings::VERSION_LABEL)
         .map(|r| format!("{}{} {}", r.label, if r.warn { draw::MARK } else { "" }, r.value.trim_start()))
         .collect::<Vec<_>>()
         .join("; ")
 }
 
-/// `main 5.5 ms, render 6.3 ms (wait 4.0 ms), GPU 2.4 ms`, each part only when read.
+/// `main 8.0 ms (extract 6.0 ms), render 6.3 ms (wait 4.0 ms), GPU 2.4 ms`, each part
+/// only when read.
 fn split_log(s: &readings::Split) -> String {
     let mut out = format!("main {:.1} ms", s.main_ms);
+    if s.extract_ms > 0.0 {
+        out += &format!(" (extract {:.1} ms)", s.extract_ms);
+    }
     if let Some(r) = s.render_ms {
         out += &format!(", render {r:.1} ms");
         if let Some(w) = s.wait_ms {
@@ -533,8 +540,10 @@ mod tests {
 
     #[test]
     fn the_split_log_says_each_part_read() {
-        let s = readings::Split { main_ms: 5.54, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
+        let s = readings::Split { main_ms: 5.54, extract_ms: 0.0, render_ms: Some(6.32), wait_ms: Some(4.04), gpu_ms: Some(2.38) };
         assert_eq!(split_log(&s), "main 5.5 ms, render 6.3 ms (wait 4.0 ms), GPU 2.4 ms");
+        let with_extract = readings::Split { main_ms: 8.0, extract_ms: 6.04, ..s };
+        assert_eq!(split_log(&with_extract), "main 8.0 ms (extract 6.0 ms), render 6.3 ms (wait 4.0 ms), GPU 2.4 ms");
         assert_eq!(split_log(&readings::Split { gpu_ms: None, ..s }), "main 5.5 ms, render 6.3 ms (wait 4.0 ms)");
         assert_eq!(split_log(&readings::Split { render_ms: None, wait_ms: None, ..s }), "main 5.5 ms, GPU 2.4 ms");
     }
@@ -550,8 +559,10 @@ mod tests {
             vram_warn: true,
             ..Readings::default()
         };
-        // The graph row has no text; the RAM row nothing to read.
+        // The graph row has no text; the RAM row nothing to read; the version row (on by
+        // default, #5092) is the same all run and left out.
         let on = Rows { graph: true, ..Rows::default() };
+        assert!(on.version);
         assert_eq!(rows_log(&readings::rows(&r, &on)), "FPS 156  (78 rendered)  12.8 ms  1% low 14.0; CPU 34%  game 1.6 cores; GPU 71%; VRAM! 10.9 / 11.4 GB");
         let plain = Readings { frame: r.frame.map(|f| readings::FrameReading { shown_fps: None, ..f }), ..Readings::default() };
         assert_eq!(rows_log(&readings::rows(&plain, &on)), "FPS 78  12.8 ms  1% low 14.0; CPU Not available; GPU Not available");

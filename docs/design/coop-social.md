@@ -107,7 +107,19 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   throw's or a charge's (item kind 0x13, net `VERSION` 150), so a grenade or a missile
   that goes off in one game is seen and heard in all. Damage is not part of it: it already
   reaches the host's world as hits.
-- Authority: the host sends every blast its own player and its NPCs caused. A guest sends
+- [design] A guest runs none of the host world's scripts, so a script's blast (a
+  `PlaceAtMe` of an explosion, which has no cause) exists only in the host's game. The
+  host shares it like any other. [observed: FalloutNV.esm] The Boomers' artillery at Nellis is such a
+  blast: the field's script (`NellisArtilleryScript`, SCPT 0x000FF29C) places the effect
+  activator `FXNellisArtilleryStrike01` (ACTI 0x0016657C), and the script written for that
+  activator (`FXNellisArtilleryStrikeScript`, SCPT 0x0016657D) places the explosion record
+  `NellisArtilleryExplosion` (EXPL 0x001011C3) with a `PlaceAtMe`, so the blast has no
+  cause actor. Read with the project's own tool: `fnvtool esm inventory
+  <Data folder>/FalloutNV.esm` for the EditorIDs and FormIDs, then `fnvtool script decompile --schema
+  schemas/fnv <Data folder> FalloutNV.esm --form 0x000FF29C` and `--form 0x0016657D` for
+  which records each script places (issue #6189). The shell's flight is not part of this item.
+- Authority: the host sends every blast its own simulation makes (its player's, its NPCs'
+  and its scripts'). A guest sends
   only the blasts its own player caused. The host checks a guest's blast (the position
   finite and within 30000 units of the guest's feet by its last state, an explosion
   record when the host knows its forms), shows it and forwards it to the other guests,
@@ -115,8 +127,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   (`ExplosionFx.own` false) and does not send it on.
 - Limits: a guest's blasts are rate-limited by the host's guard to a burst of 24 and
   12 a second (a volley or a thrown handful, each with a water splash beside it).
-- Known limits: mines, scripts', destructibles' and gas clouds' blasts stay in their own game,
-  as they do outside co-op. The missile and Meltdown legs are covered by unit tests only.
+- Known limits: mines', destructibles' stage blasts and gas clouds' blasts stay in their own
+  game, as they do outside co-op: each game runs the destructible stages its own shots and
+  fires cause (nothing replays them), so sharing a stage blast would show it twice. The missile and Meltdown legs are covered by unit tests only.
 - A guest's Meltdown: the guest's stand-in holds no perks, so the guest's state carries
   `more_flag::MELTDOWN` (0x10, net `VERSION` 162) while its player has the perk. For an
   Energy Weapons kill by that guest the host gives off one Meltdown explosion at the killer's
@@ -141,11 +154,14 @@ with three tabs; Back closes it to the pause menu. The Co-op screen has no Lobby
 `nvf_play::lobby_settings` (one place to add a setting):
 
 - **Gameplay** (the host's): friendly fire (off by default), players can kill NPCs in conversation
-  (`kill-in-conversation`), asking before players join.
+  (`kill-in-conversation`), the difficulty lock, asking before players join.
+  The difficulty lock (`difficulty-lock`: Off, the five levels, or Custom; Off by default) applies the host's level to every
+  player while a session is open: every player's own Difficulty rows, the host's too (the host owns the lock instead), are greyed and the lock's level is handed to the game
+  each frame, and the player's own choice returns when the lock is Off or the session ends (single player is never locked). While the lock is Custom, the host's own three Custom rows (shown while its own level is Custom) stay editable: they are the numbers it sends; a guest's stay greyed.
 - **Progression**: a guest's own switch, Quest Sync (and its Questlines): whether the host's quest progress
   also counts in the guest's own save (`quest-sync`; a guest in a lobby with a character has it as the Quest
   Sync button, the same answer). It does nothing for the host of an open lobby and is greyed there. The rest
-  of Progression is the host's (party mode lands here as a host row of its own, which does not need the
+  of Progression is the host's (party mode is on the Social tab, as a host row of its own, which does not need the
   guest's switch).
 - **Social**: **Emotes** (the wheel's eight slots, a slot then its emote, each player's own, kept in their
   home: `crate::emotes::EmoteSlots`; the list scrolls with the cursor (Up/Down, Page Up/Down, Home/End,

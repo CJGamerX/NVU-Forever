@@ -32,6 +32,11 @@
 //! - **The narrower frustum** is a screen rectangle: a portal's corners projected, their
 //!   bounding rectangle cut by the rectangle the room was seen through. A portal with a
 //!   corner behind the camera passes the whole rectangle on (the camera is in or near it).
+//! - **Overlapping rooms**: with the camera in the boxes of several rooms (boxes that
+//!   overlap, as REPCONN's basement hall 0008D54B and the catwalk 000CD148 above it do),
+//!   it is in all of them: each is seen whole and the portals of each are followed
+//!   [design, #6938: from the hall's box alone the catwalk's portals were never followed,
+//!   and the rooms past the catwalk showed the fog colour].
 //! - **No room**: with the camera in no room (outside the boxes, in a cell without rooms,
 //!   or with no player camera), everything is drawn: never the void.
 //! - **Occlusion planes** (§3.2, `occlusion.rs`), in interiors (outdoors only with
@@ -54,8 +59,9 @@
 //! off|on (test aid)`), to compare frame times in one run.
 //!
 //! Logged: `rooms: <cell>: <n> rooms, <p> portals` when an interior with rooms loads, and
-//! `rooms: <cell>: camera in room <id>, <v> of <n> rooms in view, <h> meshes hidden`
-//! when that changes (at most a line a second), and at the exit
+//! `rooms: <cell>: camera in room <id>, <v> of <n> rooms in view, <h> meshes hidden` (and
+//! `, camera also in room <id>[, <id>…]` when the camera is in overlapping rooms) when that
+//! changes (at most a line a second), and at the exit
 //! `rooms summary: …` with the frames culled and the most meshes hidden. For the planes:
 //! `occlusion: <cell>: <n> planes` when an interior with planes loads, `occlusion: <n>
 //! planes in the loaded cells` outdoors when that changes, `occlusion: <n> planes in
@@ -156,9 +162,10 @@ pub struct Rooms {
     pub links: Vec<[usize; 2]>,
     /// The spaces in view this frame (`None` in it: the unbounded space); `None`: all.
     pub visible: Option<HashSet<Space>>,
+    /// The first room whose box holds the camera (others may too: module notes).
     pub camera_room: Option<usize>,
     last_log: f32,
-    logged: Option<(Option<usize>, usize, usize)>,
+    logged: Option<(Vec<usize>, usize, usize)>,
     pub frames_culled: u64,
     pub most_hidden: usize,
     /// `--no-occlusion-planes`.
@@ -516,13 +523,14 @@ fn portal_rect(corners: &[Vec3], clip_from_game: &Mat4) -> Option<Rect2> {
     }
 }
 
-/// The spaces seen from `start` through the portals and linked rooms (module notes); a
-/// portal wholly in one of the planes' `shadows` is not followed (counted in `blocked`).
-pub fn visible_spaces(portals: &[Portal], links: &[[usize; 2]], start: Space, clip_from_game: &Mat4, shadows: &[Shadow], blocked: &mut usize) -> HashSet<Space> {
+/// The spaces seen from the `starts` (the spaces the camera is in, each seen whole)
+/// through the portals and linked rooms (module notes); a portal wholly in one of the
+/// planes' `shadows` is not followed (counted in `blocked`).
+pub fn visible_spaces(portals: &[Portal], links: &[[usize; 2]], starts: &[Space], clip_from_game: &Mat4, shadows: &[Shadow], blocked: &mut usize) -> HashSet<Space> {
     let hidden: Vec<bool> = portals.iter().map(|p| shadows.iter().any(|s| s.hides_points(&p.corners))).collect();
     *blocked = hidden.iter().filter(|h| **h).count();
-    let mut seen: HashMap<Space, Rect2> = HashMap::from([(start, FULL)]);
-    let mut queue: VecDeque<(Space, Rect2)> = VecDeque::from([(start, FULL)]);
+    let mut seen: HashMap<Space, Rect2> = starts.iter().map(|s| (*s, FULL)).collect();
+    let mut queue: VecDeque<(Space, Rect2)> = seen.iter().map(|(s, r)| (*s, *r)).collect();
     let mut steps = 0;
     while let Some((space, rect)) = queue.pop_front() {
         steps += 1;
@@ -606,15 +614,18 @@ fn cull(
         Some(eye) if !rooms.planes_off && !rooms.planes_cycled_off => rooms.planes.iter().filter_map(|p| p.shadow_from(eye)).collect(),
         _ => Vec::new(),
     };
-    let start = eye.and_then(|p| rooms.rooms.iter().position(|r| r.contains(p, 0.0)));
+    // Every room whose box holds the eye: boxes may overlap (module notes).
+    let starts: Vec<usize> = eye.map(|p| rooms.rooms.iter().enumerate().filter(|(_, r)| r.contains(p, 0.0)).map(|(i, _)| i).collect()).unwrap_or_default();
+    let start = starts.first().copied();
     let mut blocked = 0;
     let visible = match (rooms.off || rooms.cycled_off, cam, start) {
-        (false, Some((c, gt)), Some(start)) => {
+        (false, Some((c, gt)), Some(_)) => {
             // Game space → Bevy world space is the world root's rotation (world.rs
             // `game_to_bevy`; an interior's cell entity sits at the origin).
             let bevy_from_game = crate::world::game_to_bevy().to_matrix();
             let clip_from_game = c.clip_from_view() * gt.to_matrix().inverse() * bevy_from_game;
-            Some(visible_spaces(&rooms.portals, &rooms.links, Some(start), &clip_from_game, &shadows, &mut blocked))
+            let spaces: Vec<Space> = starts.iter().map(|i| Some(*i)).collect();
+            Some(visible_spaces(&rooms.portals, &rooms.links, &spaces, &clip_from_game, &shadows, &mut blocked))
         }
         _ => None,
     };
@@ -669,19 +680,24 @@ fn cull(
         rooms.visible = visible;
         return;
     }
-    let state = (start, visible.as_ref().map_or(rooms.rooms.len() + 1, |v| v.len()), hidden);
-    if rooms.logged != Some(state) && now - rooms.last_log >= 1.0 {
+    let state = (starts.clone(), visible.as_ref().map_or(rooms.rooms.len() + 1, |v| v.len()), hidden);
+    if rooms.logged.as_ref() != Some(&state) && now - rooms.last_log >= 1.0 {
         rooms.logged = Some(state);
         rooms.last_log = now;
         let cell = rooms.cell.unwrap_or(0);
         match (visible.as_ref(), start) {
-            (Some(v), Some(s)) => info!(
-                "rooms: {cell:08X}: camera in room {:08X}, {} of {} rooms in view{}, {hidden} meshes hidden",
-                rooms.rooms[s].id,
-                v.iter().filter(|x| x.is_some()).count(),
-                rooms.rooms.len(),
-                if v.contains(&None) { " and the unbounded space" } else { "" }
-            ),
+            (Some(v), Some(s)) => {
+                let also: Vec<String> = starts[1..].iter().map(|i| format!("{:08X}", rooms.rooms[*i].id)).collect();
+                info!(
+                    "rooms: {cell:08X}: camera in room {:08X}, {} of {} rooms in view{}, {hidden} meshes hidden{}{}",
+                    rooms.rooms[s].id,
+                    v.iter().filter(|x| x.is_some()).count(),
+                    rooms.rooms.len(),
+                    if v.contains(&None) { " and the unbounded space" } else { "" },
+                    if also.is_empty() { "" } else { ", camera also in room " },
+                    also.join(", ")
+                )
+            }
             _ => info!("rooms: {cell:08X}: camera in no room, every room drawn"),
         }
     }
@@ -747,12 +763,12 @@ mod tests {
         // behind the camera's back, far off; room 3 behind room 1's far portal.
         let p = |id, x: f32, a, b| Portal { id, corners: portal_corners(Vec3::new(x, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [a, b] };
         let portals = vec![p(10, 200.0, Some(0), Some(1)), p(11, -300.0, Some(0), Some(2)), p(12, 600.0, Some(1), Some(3)), p(13, 900.0, Some(3), None)];
-        let v = visible_spaces(&portals, &[], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &[], &mut 0);
         assert!(v.contains(&Some(0)) && v.contains(&Some(1)) && v.contains(&Some(3)) && v.contains(&None));
         assert!(!v.contains(&Some(2)), "the room behind the camera is not seen");
         // A portal off to the side, outside the first portal's rectangle, is not followed.
         let side = vec![p(10, 200.0, Some(0), Some(1)), Portal { id: 14, corners: portal_corners(Vec3::new(600.0, 2000.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [Some(1), Some(4)] }];
-        let v = visible_spaces(&side, &[], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&side, &[], &[Some(0)], &camera(), &[], &mut 0);
         assert!(v.contains(&Some(1)) && !v.contains(&Some(4)));
     }
 
@@ -764,13 +780,26 @@ mod tests {
     fn linked_rooms_are_seen_together() {
         let p = |id, x: f32, a, b| Portal { id, corners: portal_corners(Vec3::new(x, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [a, b] };
         let portals = vec![p(10, -300.0, Some(0), Some(4)), p(11, 600.0, Some(1), Some(2))];
-        let v = visible_spaces(&portals, &[[0, 1], [1, 3]], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&portals, &[[0, 1], [1, 3]], &[Some(0)], &camera(), &[], &mut 0);
         assert!(v.contains(&Some(1)) && v.contains(&Some(3)), "linked rooms: {v:?}");
         assert!(v.contains(&Some(2)), "through the linked room's portal: {v:?}");
         assert!(!v.contains(&Some(4)), "the portal behind the camera");
         // Without links only the camera's room.
-        let v = visible_spaces(&portals, &[], Some(0), &camera(), &[], &mut 0);
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &[], &mut 0);
         assert_eq!(v, HashSet::from([Some(0)]));
+    }
+
+    /// REPCONN's basement (#6938): the camera stands where the hall's box (0) and the
+    /// catwalk's (1) overlap. The hall has a portal only behind the camera; the catwalk one
+    /// ahead to room 2. From both starts the room past the catwalk is seen.
+    #[test]
+    fn a_camera_in_overlapping_rooms_follows_the_portals_of_each() {
+        let p = |id, x: f32, a, b| Portal { id, corners: portal_corners(Vec3::new(x, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [a, b] };
+        let portals = vec![p(10, -300.0, Some(0), None), p(11, 400.0, Some(1), Some(2))];
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &[], &mut 0);
+        assert_eq!(v, HashSet::from([Some(0)]), "from the hall's box alone");
+        let v = visible_spaces(&portals, &[], &[Some(0), Some(1)], &camera(), &[], &mut 0);
+        assert_eq!(v, HashSet::from([Some(0), Some(1), Some(2)]));
     }
 
     #[test]
@@ -789,7 +818,7 @@ mod tests {
         let wall = Plane::new(1, Vec3::new(400.0, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 200.0, 200.0));
         let shadows: Vec<Shadow> = wall.shadow_from(Vec3::ZERO).into_iter().collect();
         let mut blocked = 0;
-        let v = visible_spaces(&portals, &[], Some(0), &camera(), &shadows, &mut blocked);
+        let v = visible_spaces(&portals, &[], &[Some(0)], &camera(), &shadows, &mut blocked);
         assert!(v.contains(&Some(1)) && !v.contains(&Some(3)));
         assert_eq!(blocked, 1);
     }

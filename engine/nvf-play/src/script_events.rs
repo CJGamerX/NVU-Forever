@@ -73,6 +73,28 @@ pub struct Note {
     /// (`ShowMessage`, `MessageEx`, `MessageExAlt`), so `nvf-play` does not fire it a
     /// second time [design].
     pub already_queued: bool,
+    /// The record the line comes from, for the log only (smoke matches on it, not on the
+    /// words, #6546): `message 0010A214` for a MESG, `setting sName` for the game
+    /// setting whose text the line is; none for NVForever's own lines.
+    pub source: Option<String>,
+}
+
+impl Note {
+    /// A MESG's line (`source`); none for a form-less one (MessageEx: FormId 0).
+    pub fn message_source(message: u32) -> Option<String> {
+        (message != 0).then(|| format!("message {message:08X}"))
+    }
+
+    /// A game setting's line (`source`), named also when the line is NVForever's stand-in
+    /// for a setting the plugins lack.
+    pub fn setting_source(name: &str) -> Option<String> {
+        Some(format!("setting {name}"))
+    }
+
+    /// ` [message 0010A214]` after the line in the log; nothing without a source.
+    pub fn log_tag(&self) -> String {
+        self.source.as_deref().map_or(String::new(), |s| format!(" [{s}]"))
+    }
 }
 
 impl From<String> for Note {
@@ -101,12 +123,21 @@ pub enum QuestNotice {
     Objectives(Vec<Objective>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct Objective {
     /// The quest's FormID: a waiting list takes only its own quest's objectives.
     pub quest: u32,
+    /// The objective's index in its quest, for the log only (`quest_messages::describe`):
+    /// two objectives are the same line by quest, text and state, as before it was kept.
+    pub index: i32,
     pub text: String,
     pub completed: bool,
+}
+
+impl PartialEq for Objective {
+    fn eq(&self, other: &Self) -> bool {
+        (self.quest, &self.text, self.completed) == (other.quest, &other.text, other.completed)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -191,10 +222,13 @@ pub trait EffectCtx {
     }
 }
 
+/// The game setting whose text follows the name in [`unconscious_line`].
+pub const UNCONSCIOUS_SETTING: &str = "sNoTalkUnConscious";
+
 /// "<Name> is unconscious.": the name, then `sNoTalkUnConscious` ("is unconscious."
 /// [observed: FalloutNV.esm]), that text without the masters.
 pub fn unconscious_line(ctx: &dyn EffectCtx, actor: FormId) -> String {
-    let tail = ctx.setting_text("sNoTalkUnConscious").map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "is unconscious.".into());
+    let tail = ctx.setting_text(UNCONSCIOUS_SETTING).map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| "is unconscious.".into());
     format!("{} {tail}", ctx.name(actor))
 }
 
@@ -403,18 +437,18 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
             // §4); a fatigue knockout shows nothing [owner request 2026-10-17].
             // The player's tweak keeps this line off [design: docs/design/tweaks.md].
             EventKind::KnockedOut { cause: "essential", .. } | EventKind::TalkedToUnconscious { .. } if ctx.tweaks().is_some_and(|t| t.no_unconscious_message) => {}
-            EventKind::KnockedOut { actor, cause: "essential" } | EventKind::TalkedToUnconscious { actor } => push_notify(&mut out, i, unconscious_line(ctx, *actor).into()),
+            EventKind::KnockedOut { actor, cause: "essential" } | EventKind::TalkedToUnconscious { actor } => push_notify(&mut out, i, Note { text: unconscious_line(ctx, *actor), source: Note::setting_source(UNCONSCIOUS_SETTING), ..Note::default() }),
             EventKind::MessageShown { message, text, buttons, hidden } => {
                 let text = text.clone().unwrap_or_default();
                 if !buttons.is_empty() || ctx.is_message_box(*message) {
                     out.push(ScriptEffect::MessageBox(BoxMessage { message: message.0, text, buttons: buttons.clone(), hidden: hidden.clone() }));
                 } else if !text.trim().is_empty() {
                     let (icon, seconds) = ctx.message_look(*message);
-                    push_notify(&mut out, i, Note { text, icon, seconds, already_queued: true });
+                    push_notify(&mut out, i, Note { text, icon, seconds, already_queued: true, source: Note::message_source(message.0) });
                 }
             }
             EventKind::NoteShown { text, icon, seconds } if !text.trim().is_empty() => {
-                push_notify(&mut out, i, Note { text: text.clone(), icon: icon.clone(), seconds: Some(*seconds), already_queued: true })
+                push_notify(&mut out, i, Note { text: text.clone(), icon: icon.clone(), seconds: Some(*seconds), already_queued: true, source: None })
             }
             // The first objective of a quest to be shown adds the quest [documented: GECK
             // wiki SetObjectiveDisplayed]; an objective without text or a quest without a
@@ -425,14 +459,14 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
                 if announced.insert(*quest) && !ctx.quest_listed(*quest, &shown(*quest)) {
                     out.push(ScriptEffect::Quest(QuestNotice::Added(name)));
                 }
-                out.push(ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: quest.0, text, completed: false }])));
+                out.push(ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: quest.0, index: *index, text, completed: false }])));
             }
             EventKind::ObjectiveCompleted { quest, index, on: true, silent: false } => {
                 if ctx.quest_title(*quest).is_none_or(|n| n.trim().is_empty()) {
                     continue;
                 }
                 if let Some(text) = ctx.objective_text(*quest, *index).filter(|t| !t.trim().is_empty()) {
-                    out.push(ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: quest.0, text, completed: true }])));
+                    out.push(ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: quest.0, index: *index, text, completed: true }])));
                 }
             }
             EventKind::QuestCompleted { quest } => out.extend(ctx.quest_title(*quest).map(|n| ScriptEffect::Quest(QuestNotice::Completed(n)))),
@@ -975,14 +1009,14 @@ mod tests {
         }
         fn objective_text(&self, quest: FormId, index: i32) -> Option<String> {
             match (quest, index) {
-                (QUEST, 10) => Some("Talk to Sunny Smiles.".into()),
-                (QUEST, 30) => Some("Use the Vit-o-matic Vigor Tester".into()),
-                (QUEST, 35) => Some("Follow Sunny.".into()),
+                (QUEST, 10) => Some("Talk to Wanda Briggs.".into()),
+                (QUEST, 30) => Some("Use the grip-strength machine".into()),
+                (QUEST, 35) => Some("Follow Wanda.".into()),
                 _ => None,
             }
         }
         fn quest_title(&self, quest: FormId) -> Option<String> {
-            (quest == QUEST).then(|| "Back in the Saddle".into())
+            (quest == QUEST).then(|| "Dust on the Boots".into())
         }
         fn quest_listed(&self, quest: FormId, besides: &[i32]) -> bool {
             // Objective 10 was shown before this batch.
@@ -1129,8 +1163,8 @@ mod tests {
     #[test]
     fn messages_objectives_and_items() {
         let e = run(vec![
-            EventKind::MessageShown { message: FormId(0xAA), text: Some("To jump, press Space.".into()), buttons: vec![], hidden: vec![] },
-            EventKind::MessageShown { message: FormId(0xBB), text: Some("Old World Blues has been loaded.".into()), buttons: vec![], hidden: vec![] },
+            EventKind::MessageShown { message: FormId(0xAA), text: Some("Press Space to hop.".into()), buttons: vec![], hidden: vec![] },
+            EventKind::MessageShown { message: FormId(0xBB), text: Some("The Dusty Expansion is ready.".into()), buttons: vec![], hidden: vec![] },
             EventKind::MessageShown { message: FormId(0xCC), text: Some("Hardcore?".into()), buttons: vec!["No".into(), "Yes".into()], hidden: vec![] },
             EventKind::ObjectiveDisplayed { quest: QUEST, index: 30, on: true },
             EventKind::ObjectiveCompleted { quest: QUEST, index: 10, on: true, silent: false },
@@ -1144,13 +1178,13 @@ mod tests {
             e,
             vec![
                 // A message's line has its record's icon and time; the others have neither.
-                ScriptEffect::Notify(Note { text: "To jump, press Space.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true }),
-                ScriptEffect::MessageBox(BoxMessage { message: 0xBB, text: "Old World Blues has been loaded.".into(), buttons: vec![], hidden: vec![] }),
+                ScriptEffect::Notify(Note { text: "Press Space to hop.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()) }),
+                ScriptEffect::MessageBox(BoxMessage { message: 0xBB, text: "The Dusty Expansion is ready.".into(), buttons: vec![], hidden: vec![] }),
                 ScriptEffect::MessageBox(BoxMessage { message: 0xCC, text: "Hardcore?".into(), buttons: vec!["No".into(), "Yes".into()], hidden: vec![] }),
                 // The quest was listed already: no "Quest added".
-                ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: QUEST.0, text: "Use the Vit-o-matic Vigor Tester".into(), completed: false }])),
-                ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: QUEST.0, text: "Talk to Sunny Smiles.".into(), completed: true }])),
-                ScriptEffect::Quest(QuestNotice::Completed("Back in the Saddle".into())),
+                ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: QUEST.0, index: 30, text: "Use the grip-strength machine".into(), completed: false }])),
+                ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: QUEST.0, index: 10, text: "Talk to Wanda Briggs.".into(), completed: true }])),
+                ScriptEffect::Quest(QuestNotice::Completed("Dust on the Boots".into())),
                 ScriptEffect::Notify("form 15169 removed".into()),
                 ScriptEffect::Notify("form 15169 (5) added".into()),
             ]
@@ -1168,7 +1202,7 @@ mod tests {
 
     #[test]
     fn the_first_objective_shown_adds_the_quest() {
-        let objective = |text: &str, completed| ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: QUEST.0, text: text.into(), completed }]));
+        let objective = |index, text: &str, completed| ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: QUEST.0, index, text: text.into(), completed }]));
         // Objective 10 is the quest's first: "Quest added" comes before it, once, though
         // two are shown in the same frame. Objectives without text and quests without a
         // name show nothing.
@@ -1179,10 +1213,10 @@ mod tests {
             EventKind::ObjectiveDisplayed { quest: FormId(0x77), index: 10, on: true },
             EventKind::QuestFailed { quest: FormId(0x77) },
         ]);
-        assert_eq!(e, vec![ScriptEffect::Quest(QuestNotice::Added("Back in the Saddle".into())), objective("Talk to Sunny Smiles.", false), objective("Follow Sunny.", false)]);
+        assert_eq!(e, vec![ScriptEffect::Quest(QuestNotice::Added("Dust on the Boots".into())), objective(10, "Talk to Wanda Briggs.", false), objective(35, "Follow Wanda.", false)]);
         // Shown again later, with 10 listed before: no "Quest added".
         let e = run(vec![EventKind::ObjectiveDisplayed { quest: QUEST, index: 35, on: true }, EventKind::QuestFailed { quest: QUEST }]);
-        assert_eq!(e, vec![objective("Follow Sunny.", false), ScriptEffect::Quest(QuestNotice::Failed("Back in the Saddle".into()))]);
+        assert_eq!(e, vec![objective(35, "Follow Wanda.", false), ScriptEffect::Quest(QuestNotice::Failed("Dust on the Boots".into()))]);
     }
 
     #[test]
@@ -1213,7 +1247,7 @@ mod tests {
             got,
             vec![
                 ScriptEffect::MessageBox(BoxMessage { message: 0xBB, text: "Box survives".into(), buttons: vec![], hidden: vec![] }),
-                ScriptEffect::Quest(QuestNotice::Completed("Back in the Saddle".into())),
+                ScriptEffect::Quest(QuestNotice::Completed("Dust on the Boots".into())),
                 ScriptEffect::Notify(Note { text: "after clear".into(), already_queued: true, ..Note::default() }),
                 ScriptEffect::ItemAddedSound(CAPS),
                 ScriptEffect::Notify("form 15169 added".into()),
@@ -1250,7 +1284,7 @@ mod tests {
             vec![
                 ScriptEffect::Notify(Note { text: "Guns increased to 53".into(), ..Note::default() }),
                 ScriptEffect::Notify(Note { text: "Critical hit on Giant Soldier Ant".into(), seconds: Some(2.0), already_queued: true, ..Note::default() }),
-                ScriptEffect::Notify(Note { text: "With icon.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true }),
+                ScriptEffect::Notify(Note { text: "With icon.".into(), icon: Some("icons\\pain.dds".into()), seconds: Some(10.0), already_queued: true, source: Some("message 000000AA".into()) }),
             ]
         );
     }

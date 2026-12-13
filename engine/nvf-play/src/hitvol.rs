@@ -293,11 +293,50 @@ pub fn part_capsules(segments: &[PartSegment], size: f32) -> Vec<PartCapsule> {
     out
 }
 
+/// Where a guest's stand-in is hit on the host, by its reference: the guest's own newest
+/// position carried forward (dead-reckoned, `nvforever::coop`), and whether it crouches.
+/// The stand-in's drawn body is smoothed some tenths of a second behind its player, and the
+/// hit volume and part capsules are made from that drawn body's bounds, so a shot met the
+/// guest where it was a moment ago: late when it stepped out of cover, still hit when it
+/// stepped back. An entry here moves the actor's volume and capsules to this place without
+/// moving the drawn body [design]. Empty outside co-op and on guests.
+#[derive(Resource, Default, Debug)]
+pub struct CoopHitPoses(pub HashMap<u32, CoopHitPose>);
+
+/// One guest stand-in's hit pose ([`CoopHitPoses`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoopHitPose {
+    /// Where its feet are now (game space).
+    pub feet: [f32; 3],
+    /// Crouching: the hit volume is [`fnv_phys::character::CROUCH_HEIGHT_SCALE`] as tall as
+    /// the standing body's [design: the crouch capsule's share; the drawn body's bounds
+    /// are the standing bind pose].
+    pub crouched: bool,
+}
+
+/// The stand-in's volume and part capsules carried to its hit pose ([`CoopHitPoses`]): moved
+/// by the distance its drawn feet are from `pose.feet`. Only the volume (from the standing
+/// bind-pose bounds) is shortened when it crouches: the part capsules come from the
+/// animated bones, and the puppet already plays the sneak, so they are not scaled again.
+pub fn lead_shape(volume: HitVolume, caps: &mut [PartCapsule], pose: CoopHitPose) -> HitVolume {
+    let by: [f32; 3] = std::array::from_fn(|k| pose.feet[k] - volume.feet[k]);
+    let scale = if pose.crouched { fnv_phys::character::CROUCH_HEIGHT_SCALE } else { 1.0 };
+    for c in caps.iter_mut() {
+        for end in [&mut c.a, &mut c.b] {
+            for k in 0..3 {
+                end[k] += by[k];
+            }
+        }
+    }
+    HitVolume { feet: pose.feet, height: (volume.height * scale).max(2.0 * MIN_RADIUS), ..volume }
+}
+
 pub struct HitVolumePlugin;
 
 impl Plugin for HitVolumePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HitVolumes>()
+            .init_resource::<CoopHitPoses>()
             .init_resource::<ActorParts>()
             .init_resource::<ActorBlocks>()
             .add_systems(First, reclassify_candidates)
@@ -406,6 +445,7 @@ fn sync_volumes(
     mut phys: ResMut<PhysState>,
     mut vols: ResMut<HitVolumes>,
     mut blocks: ResMut<ActorBlocks>,
+    lead: Option<Res<CoopHitPoses>>,
     staged: Option<Res<crate::seamless::StagedActors>>,
 ) {
     // No way out of here when nothing is found: no bounds is what clears the volumes,
@@ -466,16 +506,18 @@ fn sync_volumes(
             let block = if not_pushable { block } else { blocks.standing_now(id).map_or(block, |at| block.standing_at(at)) };
             blocks.list.push(held.get(&id).copied().unwrap_or(block));
         }
+        let lead = lead.as_deref().and_then(|l| l.0.get(&id)).copied().filter(|_| !dead);
         match posed {
             Some(p) => {
                 let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
-                let caps = part_capsules(&p.segments, size);
+                let mut caps = part_capsules(&p.segments, size);
                 if phys.world.actor_part_count(id) != caps.len() {
                     debug!("actor {id:08X}: {} part capsules (size {size:.0}, bounds {lo:?}..{hi:?}): {caps:?}", caps.len());
                 }
+                let v = lead.map_or(v, |pose| lead_shape(v, &mut caps, pose));
                 phys.world.set_actor_parts(id, v, &caps);
             }
-            None => phys.world.set_actor_volume(id, v),
+            None => phys.world.set_actor_volume(id, lead.map_or(v, |pose| lead_shape(v, &mut [], pose))),
         }
     }
     if bounds.len() != vols.count {
@@ -925,6 +967,7 @@ mod tests {
         app.insert_resource(sim)
             .init_resource::<PhysState>()
             .init_resource::<HitVolumes>()
+            .init_resource::<CoopHitPoses>()
             .init_resource::<ActorParts>()
             .init_resource::<ActorBlocks>()
             .init_resource::<ScanLog>()
@@ -986,6 +1029,40 @@ mod tests {
         assert!(world.resource::<PhysState>().actor_heights.contains_key(&id));
         assert!(world.resource::<ActorBlocks>().list.iter().any(|b| b.actor == id));
         assert!(world.resource::<HitVolumes>().living.iter().any(|l| l.0 == id));
+    }
+
+    /// A guest's stand-in is hit where its hit pose puts it, not where its drawn body is,
+    /// and a crouching one is hit as the shorter body it is.
+    #[test]
+    fn a_hit_pose_moves_the_volume_off_the_drawn_body_and_crouches_it() {
+        let mut app = app(sim());
+        mesh(&mut app, ACHR_REF, [100.0, 0.0, 0.0]);
+        app.update();
+        let drawn = app.world().resource::<PhysState>().world.actor_volume(ACHR_REF).unwrap();
+        let ahead = [drawn.feet[0] + 50.0, drawn.feet[1], drawn.feet[2]];
+        app.world_mut().resource_mut::<CoopHitPoses>().0.insert(ACHR_REF, CoopHitPose { feet: ahead, crouched: false });
+        app.update();
+        let led = app.world().resource::<PhysState>().world.actor_volume(ACHR_REF).unwrap();
+        assert_eq!(led.feet, ahead);
+        assert_eq!(led.height, drawn.height);
+        app.world_mut().resource_mut::<CoopHitPoses>().0.insert(ACHR_REF, CoopHitPose { feet: ahead, crouched: true });
+        app.update();
+        let low = app.world().resource::<PhysState>().world.actor_volume(ACHR_REF).unwrap();
+        assert!((low.height - drawn.height * fnv_phys::character::CROUCH_HEIGHT_SCALE).abs() < 1e-3, "{low:?}");
+        app.world_mut().resource_mut::<CoopHitPoses>().0.clear();
+        app.update();
+        assert_eq!(app.world().resource::<PhysState>().world.actor_volume(ACHR_REF).unwrap(), drawn);
+    }
+
+    #[test]
+    fn lead_shape_carries_part_capsules_and_shortens_only_the_volume() {
+        let v = HitVolume { feet: [0.0, 0.0, 0.0], radius: 15.0, height: 128.0, dead: false };
+        let mut caps = [PartCapsule { part: 1, a: [0.0, 0.0, 100.0], b: [0.0, 0.0, 60.0], radius: 6.0 }];
+        let out = lead_shape(v, &mut caps, CoopHitPose { feet: [40.0, 0.0, 0.0], crouched: true });
+        assert_eq!(out.feet, [40.0, 0.0, 0.0]);
+        let s = fnv_phys::character::CROUCH_HEIGHT_SCALE;
+        assert!((out.height - 128.0 * s).abs() < 1e-3);
+        assert!((caps[0].a[0] - 40.0).abs() < 1e-4 && (caps[0].a[2] - 100.0).abs() < 1e-3 && (caps[0].b[2] - 60.0).abs() < 1e-3, "{caps:?}");
     }
 
     #[test]

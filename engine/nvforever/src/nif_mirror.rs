@@ -17,7 +17,7 @@ use bevy::prelude::*;
 use bevy::camera::primitives::Aabb;
 use fnv_game::nif_blocks::{ModelView, NodeInfo, SceneEdit, SceneIdentity, SceneNode, SceneTarget};
 use fnv_sim::FormId;
-use nvf_assets::{GameData, NifHidden, NifMaterial};
+use nvf_assets::{bone_overrides::BoneOverrideSystems, GameData, NifHidden, NifMaterial};
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
 pub(crate) use nvf_play::visual_root_cache::VisualRootCache;
@@ -34,11 +34,13 @@ impl Plugin for NifMirrorPlugin {
         crate::camera_overlay::install(app);
         crate::nif_attachments::install(app);
         nvf_play::visual_root_cache::install(app);
+        app.configure_sets(PostUpdate, MirrorSystems.before(BoneOverrideSystems::Record));
         app.add_systems(
             PostUpdate,
             (
                 crate::camera_overlay::sync,
                 crate::nif_attachments::produce,
+                attach_model_nodes,
                 mirror,
             )
                 .chain()
@@ -52,6 +54,12 @@ impl Plugin for NifMirrorPlugin {
 /// changes applied (mesh_terrain_blend.rs converts after them).
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct MirrorSystems;
+
+/// Monotonic counter bumped whenever `nif_mirror` writes bit 0 (`NifHidden`) on a node,
+/// so temporary overrides like Pip-Boy glow unhiding can detect a script's later flag write
+/// even when `NifHidden` was already absent on the entity [design, #6697].
+#[derive(Component, Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct NifHiddenRevision(pub u64);
 
 /// Cache key for the last published drawn-tree snapshot of `(ref, view)` [design].
 #[derive(Clone, Copy, PartialEq)]
@@ -104,6 +112,70 @@ struct Memory {
     /// transforms/hierarchy/visibility did not change skip `compute_node_bounds` and
     /// `Vec<SceneNode>` rebuilding [design].
     published_models: HashMap<(u32, ModelView), PublishedModelKey>,
+    /// The nodes marked [`ScriptHeldNode`] as of the last frame, and those found holding a
+    /// turn or a place this frame (gathered, then swapped in).
+    held_nodes: HashSet<Entity>,
+    held_nodes_now: HashSet<Entity>,
+    /// Which of the watched references are looked at each frame.
+    watch: WatchedDrawn,
+}
+
+/// The watched references worth a look in a frame. A load order's scripts may watch
+/// thousands of references of which a handful are drawn [observed: 9,104 watched, 3 drawn,
+/// 300+ plugins, standing in Goodsprings], and the walk over all of them each frame was
+/// most of this system's time there. A reference that is not drawn and was not told last
+/// frame has nothing to tell or to forget, so only these are walked: the ones newly
+/// watched (once, as before), the ones told last frame (so a model that went is
+/// forgotten), and the ones with something drawn now [design].
+#[derive(Default)]
+struct WatchedDrawn {
+    /// SceneMirror::watched_stamp when seen was taken.
+    stamp: Option<u64>,
+    /// The watched references.
+    seen: HashSet<u32>,
+    /// VisualRootCache::refs_revision when isual was taken.
+    cache_revision: Option<u64>,
+    /// The watched references with a marked entity.
+    visual: Vec<u32>,
+    /// The watched references with a model last frame.
+    told: Vec<u32>,
+}
+
+impl WatchedDrawn {
+    /// This frame's references, each once: watched is read only when stamp differs
+    /// from the last call's, marked (the references with a marked entity) only then or
+    /// when marked_revision differs; others are the references drawn some other way
+    /// (rigs, dropped items, the player).
+    fn candidates(
+        &mut self,
+        stamp: u64,
+        watched: impl Iterator<Item = FormId>,
+        marked_revision: u64,
+        marked: impl Iterator<Item = u32>,
+        others: impl Iterator<Item = u32>,
+    ) -> Vec<FormId> {
+        let mut out: Vec<u32> = Vec::new();
+        let same = self.stamp == Some(stamp);
+        if !same {
+            let before = std::mem::replace(&mut self.seen, watched.map(|r| r.0).collect());
+            out.extend(self.seen.iter().filter(|r| !before.contains(r)));
+            self.stamp = Some(stamp);
+        }
+        if !same || self.cache_revision != Some(marked_revision) {
+            self.visual.clear();
+            self.visual.extend(marked.filter(|r| self.seen.contains(r)));
+            self.cache_revision = Some(marked_revision);
+        }
+        let mut have: HashSet<u32> = out.iter().copied().collect();
+        // Watched ones only: what another mirror was told (a loaded game) is not this one's.
+        let drawn = self.told.iter().chain(&self.visual).copied().chain(others).filter(|r| self.seen.contains(r));
+        for r in drawn {
+            if have.insert(r) {
+                out.push(r);
+            }
+        }
+        out.into_iter().map(FormId).collect()
+    }
 }
 
 /// A node of a model file: its name, its parent's index, its local transform.
@@ -175,6 +247,33 @@ fn file_tree(data: &GameData, model: &str) -> Vec<FileNode> {
         stack.extend(o.children.iter().rev().map(|&c| (c, Some(at))));
     }
     out
+}
+
+/// The node trees of the model files AttachModel attaches, read for the scene mirror
+/// (`SceneMirror::wanted_models`), so a script reads an attached model's nodes in the
+/// statement after its AttachModel (#5922): names, parents and local transforms as the
+/// file holds them, a few files a frame [design].
+fn attach_model_nodes(mut script: Option<ResMut<ScriptState>>, data: Option<Res<GameData>>) {
+    let (Some(rt), Some(data)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), data) else { return };
+    for model in rt.game.scene.wanted_models().into_iter().take(4) {
+        let nodes = file_tree(&data, &model)
+            .into_iter()
+            .map(|f| {
+                let (z, y, x) = f.rotation.to_euler(EulerRot::ZYX);
+                SceneNode {
+                    name: f.name,
+                    parent: f.parent,
+                    translation: f.translation.to_array(),
+                    rotation: [x.to_degrees(), y.to_degrees(), z.to_degrees()],
+                    scale: f.scale,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                }
+            })
+            .collect();
+        rt.game.scene.set_model_nodes(&model, nodes);
+    }
 }
 
 /// A shape's alpha (flags, threshold) and stencil (flags, reference, mask) properties.
@@ -525,6 +624,20 @@ pub(crate) struct RenamedNifNode;
 #[derive(Component)]
 pub(crate) struct InsertedNode;
 
+/// Marks a node entity whose transform has been written by `nif_mirror` from a script
+/// (`SetNifBlockTranslation`, `SetNifBlockRotation`, `SetNifBlockScale`) so `PlayerBody`
+/// only walks live ECS transforms on sighting chains that scripts actually edited [design].
+#[derive(Component)]
+pub(crate) struct ScriptTransformedNode;
+
+/// Marks a node a script holds a turn or a place on (SetNifBlockRotation,
+/// SetNifBlockTranslation: the mirror's bound holds) for as long as the hold lives, so other
+/// systems can ask it of a node: the third-person body motion stands down while a script
+/// turns or moves the player's spine, neck or head, or a node above them
+/// (`player_body::script_moves_body`) [design].
+#[derive(Component)]
+pub(crate) struct ScriptHeldNode;
+
 pub(crate) type NodeQuery<'w, 's> = Query<'w, 's, (Option<&'static Name>, &'static mut Transform, Option<&'static Children>, Has<NifHidden>, Has<RenamedNifNode>, Option<&'static crate::nif_attachments::AttachedNode>)>;
 
 /// The actors' rigs and both built player models.
@@ -768,19 +881,24 @@ fn merge_held(target: &mut OrderedHeld, source: OrderedHeld) {
 
 /// A held rotation is in the scripts' angles, whose rotation is the transpose (the
 /// inverse) of the one a node is drawn with (`fnv_game::nif_blocks::SceneNode::rotation`).
-fn apply_value(entity: Entity, held: Held, nodes: &mut NodeQuery) {
+fn apply_value(entity: Entity, held: Held, nodes: &mut NodeQuery, commands: &mut Commands) {
+    if held.translation.is_none() && held.rotation.is_none() && held.scale.is_none() {
+        return;
+    }
     if let Ok(mut t) = nodes.get_mut(entity) {
         if let Some(v) = held.translation { t.1.translation = v; }
         if let Some(q) = held.rotation { t.1.rotation = q.inverse(); }
         if let Some(s) = held.scale { t.1.scale = Vec3::splat(s); }
+        commands.entity(entity).insert_if_new(ScriptTransformedNode);
     }
 }
 
-fn apply_held(root: Entity, node: &str, held: Held, nodes: &mut NodeQuery, rig: &RigNames) {
-    if let Some(mut t) = find(root, node, nodes, rig).and_then(|e| nodes.get_mut(e).ok()) {
-        if let Some(v) = held.translation { t.1.translation = v; }
-        if let Some(q) = held.rotation { t.1.rotation = q.inverse(); }
-        if let Some(s) = held.scale { t.1.scale = Vec3::splat(s); }
+fn apply_held(root: Entity, node: &str, held: Held, nodes: &mut NodeQuery, rig: &RigNames, commands: &mut Commands) {
+    if held.translation.is_none() && held.rotation.is_none() && held.scale.is_none() {
+        return;
+    }
+    if let Some(entity) = find(root, node, nodes, rig) {
+        apply_value(entity, held, nodes, commands);
     }
 }
 
@@ -790,6 +908,13 @@ type Materials<'w, 's> = (Option<Res<'w, GameData>>, DrawnMaterials<'w, 's>, Opt
 /// The roots of created items (`nvf_play::dropped`) and the entities with children: an
 /// item whose shapes hang straight from its root is drawn flat.
 type Dropped<'w, 's> = (Query<'w, 's, (&'static nvf_play::dropped::DroppedRoot, Option<&'static nvf_play::dropped::DroppedModel>, Option<&'static Children>)>, Query<'w, 's, (), With<Children>>);
+
+/// On the node of a light a script attached (JIP's AttachLight) to the player's or an actor's
+/// model: it goes with them, so the bounce light's capture leaves it out of the room
+/// (rtgi_collect/capture.rs) [design]. Said when it is attached, as the player's rigs hang under
+/// the world's root and not under its reference.
+#[derive(Component)]
+pub(crate) struct OnActor;
 
 /// Per-frame O(1) lookup index for [`mirror_game`], built with a single scan over
 /// `rigs`, `dropped`, and `visuals` instead of rescanning every `RefVisual` for each
@@ -1137,6 +1262,9 @@ fn mirror_game_impl(
         flat_published,
         bounds_scratch,
         published_models,
+        held_nodes,
+        held_nodes_now,
+        watch,
     } = mem;
     game.scene.use_separate_player_models();
     let edits = game.scene.take_targeted_edits();
@@ -1155,7 +1283,19 @@ fn mirror_game_impl(
     }
     // Collect watched refs and wanted vertices upfront so a single per-frame pass
     // indexes rigs, flat drops, and RefVisual roots for every ref touched this frame.
-    let mut watched: Vec<FormId> = game.scene.watched().collect();
+    // With the marked entities' index, only the watched references that can have a model
+    // ([WatchedDrawn]); without it (tests) all of them.
+    let mut watched: Vec<FormId> = match visual_cache {
+        Some(cache) => watch.candidates(
+            game.scene.watched_stamp(),
+            game.scene.watched(),
+            cache.refs_revision(),
+            cache.references(),
+            rigs.0.iter().map(|(_, a)| a.reference).chain(dropped.0.iter().map(|(d, _, _)| d.0)).chain([FormId::PLAYER_REF.0]),
+        ),
+        None => game.scene.watched().collect(),
+    };
+    let mut told_now: Vec<u32> = Vec::new();
     // The player's and created references' trees, every frame from the first, when the
     // load order's scripts use NIF block functions; a load order without them walks
     // only the watched trees (docs/design/nif-blocks.md, #2133, #5247).
@@ -1288,6 +1428,8 @@ fn mirror_game_impl(
                             node.remove::<NifHidden>();
                             Visibility::Inherited
                         };
+                        let next_rev = node.get::<NifHiddenRevision>().map_or(1, |r| r.0.wrapping_add(1));
+                        node.insert(NifHiddenRevision(next_rev));
                         if !node.get_mut::<crate::player_body::BipedShape>().is_some_and(|mut shape| shape.remember_visibility(visibility)) {
                             node.insert(visibility);
                         }
@@ -1333,6 +1475,10 @@ fn mirror_game_impl(
                 let Some(t) = entity else { continue };
                 let data = world.as_deref().and_then(|w| fnv_world::lighting::light_data(w.lo, w.schema, light.0));
                 let new = commands.spawn((Name::new(name), Transform::from_translation(Vec3::from(offset)), Visibility::Inherited)).id();
+                // Under the player's or an actor's node, said here: their rigs need not be above it.
+                if r.0 == FormId::PLAYER_REF.0 || index.rig_of(r.0, view).is_some() {
+                    commands.entity(new).insert(OnActor);
+                }
                 if let Some(l) = data.filter(|l| l.radius > 0.0) {
                     let color = crate::lights::display_color(l.color.map(|b| b as f32 / 255.0));
                     let intensity = crate::lights::lumens(l.fade.max(0.0), crate::sky::light_unit());
@@ -1476,7 +1622,7 @@ fn mirror_game_impl(
         let Some(root) = index.root_of(r, view) else { continue };
         let rig = index.rig_names(r, view);
         let h = held[&(r, view, node.clone())];
-        apply_held(root, &node, h, &mut nodes, &rig);
+        apply_held(root, &node, h, &mut nodes, &rig, &mut commands);
     }
     // Name-based startup holds acquire a model as soon as it exists. They may
     // wait for a late child only in that model, then become concrete node holds.
@@ -1500,9 +1646,21 @@ fn mirror_game_impl(
         let Some(root) = index.root_of(r, view) else { return false };
         let rig = index.rig_names(r, view);
         let Some(entity) = bound_entity(root, identity, &nodes, &rig) else { return false };
-        apply_value(entity, value.value, &mut nodes);
+        apply_value(entity, value.value, &mut nodes, &mut commands);
+        if value.value.translation.is_some() || value.value.rotation.is_some() {
+            held_nodes_now.insert(entity);
+        }
         true
     });
+    // Mark the nodes a turn or a place is held on, writing only the changes.
+    for &e in held_nodes_now.difference(held_nodes) {
+        commands.entity(e).try_insert(ScriptHeldNode);
+    }
+    for &e in held_nodes.difference(held_nodes_now) {
+        commands.entity(e).try_remove::<ScriptHeldNode>();
+    }
+    std::mem::swap(held_nodes, held_nodes_now);
+    held_nodes_now.clear();
     attachment_materials.retain(|e, _| {
         let alive = nodes.get(*e).is_ok_and(|n| n.5.is_some());
         if !alive { owned.remove(e); }
@@ -1532,7 +1690,15 @@ fn mirror_game_impl(
     // reference is told from the frame after a script first asks about it. A game whose
     // scripts never use them walks no tree here.
     let placed_particle_refs: HashSet<u32> = particles.as_deref().map(crate::particles::placed_ref_set).unwrap_or_default();
+    let mut undrawn_new = 0usize;
+    let mut undrawn_first: Option<u32> = None;
     for r in watched {
+        let views: &[ModelView] = if r == FormId::PLAYER_REF {
+            &[ModelView::ThirdPerson, ModelView::FirstPerson]
+        } else { &[ModelView::Reference] };
+        if watch.seen.contains(&r.0) && (index.drawn_flat(r.0).is_some() || views.iter().any(|v| index.root_of(r.0, *v).is_some())) {
+            told_now.push(r.0);
+        }
         if let Some(model) = index.drawn_flat(r.0) {
             if flat_published.get(&r.0).is_some_and(|(m, rev)| m == model && *rev == *flat_revision)
                 && game.scene.has_tree(r, ModelView::Reference)
@@ -1551,13 +1717,14 @@ fn mirror_game_impl(
             continue;
         }
         flat_published.remove(&r.0);
-        let views: &[ModelView] = if r == FormId::PLAYER_REF {
-            &[ModelView::ThirdPerson, ModelView::FirstPerson]
-        } else { &[ModelView::Reference] };
         for &view in views {
             let Some(root) = index.root_of(r.0, view) else {
+                // Each such reference is counted once per run and told in one line per
+                // frame below: a load order whose scripts give runtime nodes to thousands
+                // of forms watches them all, and a line each flooded the log [design].
                 if logged.insert(r.0) {
-                    info!("nif mirror: {:08X} watched, not drawn", r.0);
+                    undrawn_new += 1;
+                    undrawn_first.get_or_insert(r.0);
                 }
                 published_models.remove(&(r.0, view));
                 game.scene.forget_model(r, view);
@@ -1731,6 +1898,10 @@ fn mirror_game_impl(
                 published_models.insert((r.0, view), publish_key);
             }
         }
+    }
+    watch.told = told_now;
+    if let Some(first) = undrawn_first {
+        info!("nif mirror: {undrawn_new} more watched reference(s) not drawn, first {first:08X}");
     }
     // The vertices of the shapes scripts asked about (SUP's NifBlockGetVerticles), in the
     // shape's own space as its mesh holds them; none for a mesh kept on the GPU only
@@ -2345,11 +2516,11 @@ mod tests {
             assert!(remember_transform(view, &edit, &mut held));
         }
         assert_eq!(held.len(), 2, "one held entry per concrete player model");
-        world.run_system_once(move |mut nodes: NodeQuery| {
+        world.run_system_once(move |mut nodes: NodeQuery, mut commands: Commands| {
             for view in [ModelView::ThirdPerson, ModelView::FirstPerson] {
                 let (root, names) = selected_player_rig(view, || Some((third, &third_names)), || Some((first, &first_names))).unwrap();
                 assert_eq!(find(root, "SharedBone", &nodes, names), Some(if view == ModelView::FirstPerson { first_bone } else { third_bone }));
-                apply_held(root, "SharedBone", held[&(FormId::PLAYER_REF.0, view, "SharedBone".into())], &mut nodes, names);
+                apply_held(root, "SharedBone", held[&(FormId::PLAYER_REF.0, view, "SharedBone".into())], &mut nodes, names, &mut commands);
             }
         }).unwrap();
         assert_eq!(world.get::<Transform>(first_bone).unwrap().translation, Vec3::new(1.0, 2.0, 3.0));

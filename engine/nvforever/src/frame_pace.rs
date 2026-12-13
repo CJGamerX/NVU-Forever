@@ -219,6 +219,11 @@ pub(crate) static PRESENTER_LAG_NANOS: AtomicU64 = AtomicU64::new(0);
 /// reached before, the wait in the presenter still 3 ms over the GPU's].
 pub(crate) static HELD_FOR_PRESENTER_NANOS: AtomicU64 = AtomicU64::new(0);
 
+/// What the limiter here waited ([`wait_for_cap`]), nanoseconds, summed since the adaptive
+/// quality governor last took it (quality_governor.rs): it judges a frame by its time less
+/// this, so a capped frame that was done early counts as the room it had.
+pub(crate) static LIMITER_WAITED_NANOS: AtomicU64 = AtomicU64::new(0);
+
 /// `NVF_FG_LAG_FEEDBACK=0`: the limiter ignores the presenter's lag, for comparisons.
 static LAG_FEEDBACK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("NVF_FG_LAG_FEEDBACK").is_ok_and(|v| v.trim() == "0"));
 
@@ -305,7 +310,37 @@ impl Plugin for FramePacePlugin {
             #[cfg(target_vendor = "apple")]
             let diagnostic = diagnostic.after(create_surfaces);
             render.add_systems(Render, diagnostic);
+            #[cfg(target_os = "linux")]
+            render.add_systems(
+                bevy::render::ExtractSchedule,
+                refresh_wayland_surface.after(bevy::render::view::extract_windows).run_if(handoff_just_released),
+            );
         }
+    }
+}
+
+/// `reveal` normally removes Hidden on the release frame. The handoff test aid keeps
+/// it until the world is in, so count either form of release, once per successor.
+#[cfg(target_os = "linux")]
+fn handoff_just_released(hidden: bevy::render::Extract<Option<Res<crate::handoff::Hidden>>>, mut waiting: Local<bool>) -> bool {
+    let still_waiting = hidden.as_ref().is_some_and(|h| !h.is_released());
+    let was_waiting = std::mem::replace(&mut *waiting, still_waiting);
+    was_waiting && !still_waiting
+}
+
+/// On Wayland the window may have reached full size while still hidden (#7097).
+/// Ask Bevy to configure it again now that it owns the display. Set the flag after
+/// `extract_windows` computes it, leaving the actual present mode and cap alone.
+#[cfg(target_os = "linux")]
+fn refresh_wayland_surface(
+    windows: bevy::render::Extract<Query<&Window, With<PrimaryWindow>>>,
+    mut extracted: Query<(&mut ExtractedWindow, &RawHandleWrapper), With<PrimaryWindow>>,
+) {
+    let Ok(window) = windows.single() else { return };
+    let Ok((mut surface, handle)) = extracted.single_mut() else { return };
+    if matches!(window.mode, WindowMode::BorderlessFullscreen(_)) && matches!(handle.get_window_handle(), wgpu::rwh::RawWindowHandle::Wayland(_)) {
+        surface.present_mode_changed = true;
+        info!("frame pace: refreshing the Wayland surface after handoff ({:?})", surface.present_mode);
     }
 }
 
@@ -520,6 +555,7 @@ fn wait_for_cap(world: &mut World) {
     }
     clock.0 = Some(next);
     let Some(left) = start.checked_duration_since(now).filter(|d| !d.is_zero()) else { return };
+    LIMITER_WAITED_NANOS.fetch_add(u64::try_from(left.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
     if let Some(sleep) = left.checked_sub(Duration::from_millis(1)) {
         std::thread::sleep(sleep);
     }
@@ -591,6 +627,25 @@ fn log_present_modes(windows: Query<(&ExtractedWindow, &RawHandleWrapper)>, inst
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_surface_refresh_runs_once_when_the_handoff_releases_the_window() {
+        use crate::handoff::Hidden;
+        use bevy::render::MainWorld;
+
+        let mut render = World::new();
+        render.init_resource::<MainWorld>();
+        let mut released = IntoSystem::into_system(handoff_just_released);
+        released.initialize(&mut render);
+        assert!(!released.run((), &mut render).unwrap(), "an ordinary launch");
+        render.resource_mut::<MainWorld>().insert_resource(Hidden::new(default(), false));
+        assert!(!released.run((), &mut render).unwrap(), "hidden");
+        assert!(!released.run((), &mut render).unwrap(), "still waiting for the old run");
+        render.resource_mut::<MainWorld>().remove_resource::<Hidden>();
+        assert!(released.run((), &mut render).unwrap());
+        assert!(!released.run((), &mut render).unwrap(), "only on the release frame");
+    }
 
     #[test]
     fn a_frame_waits_out_what_is_left_of_its_time_at_the_cap() {

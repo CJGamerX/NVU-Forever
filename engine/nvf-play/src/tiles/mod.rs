@@ -146,12 +146,18 @@ impl MenuFiles<'_, '_> {
         }
     }
 
-    pub(crate) fn load(&self, game: &mut fnv_game::Game<'_>, world: &fnv_sim::World<'_>) {
+    pub(crate) fn load(&self, game: &mut fnv_game::Game<'_>, world: &fnv_sim::World<'_>, code_mods: Option<&crate::codemods::Launch>) {
         self.sync_window_and_cursor(game);
         let Some(data) = self.data.as_ref() else { return };
         let files = UiFiles::new(data.vfs.clone(), world);
         let paths = files.menu_paths();
-        let report = ui_loading::load(game, Box::new(files), paths);
+        let xml = code_mods.map_or_else(Vec::new, crate::codemods::Launch::xml);
+        let source: Box<dyn fnv_ui::Source + Send + Sync> = if xml.is_empty() {
+            Box::new(files)
+        } else {
+            Box::new(crate::codemods::MenuSource::new(files, xml))
+        };
+        let report = ui_loading::load(game, source, paths);
         self.write(game);
         game.ui_tree.update();
         for (file, messages) in &report.warnings {
@@ -193,6 +199,7 @@ impl MenuFiles<'_, '_> {
         }
         let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu.as_ref().is_some_and(|m| m.open));
         write_has_controller(&mut game.ui_tree, !self.pads.is_empty());
+        modern_minimap::mark_window(&mut game.ui_tree);
         for line in report.changes {
             info!("ui: {line}");
         }
@@ -430,6 +437,7 @@ impl HudTiles<'_> {
                 text: note.text.clone(),
                 icon: note.icon.clone().unwrap_or_else(|| crate::corner_messages::DEFAULT_ICON.into()),
                 strength: f64::from(c.strength()),
+                source: note.source.clone(),
             })
         });
         let quest = self.quests.as_ref().filter(|_| shown.quests || shown.location).and_then(|q| {
@@ -1021,6 +1029,7 @@ fn write_container(
     let menu = if container_menu::tiled(true, game, true) { game.ui_tree.menu(container_menu::CONTAINER_MENU) } else { None };
     st.menu = menu;
     let Some(menu) = menu else { return };
+    let mode_changed = st.set_virtualization(fonts.virtualize_lists());
     // What the model shows is read when it changed: an aid's figures run its conditions.
     let due = active.is_changed() || st.needs_snapshot(menu);
     // The load order's setting over NVForever's label.
@@ -1038,11 +1047,16 @@ fn write_container(
     let ui = &mut rt.game.ui_tree;
     let mut told = false;
     if let Some(s) = new {
+        let resized = st.shown().is_none_or(|old| old.lists.iter().zip(&s.lists).any(|(before, after)| before.rows != after.rows));
         if st.is_new(menu, &s) {
+            if mode_changed || resized {
+                item_menu::measure_list_rows(ui, &s, &mut st, &mut fonts);
+            }
             container_menu::write(ui, &s, &mut st);
             told = true;
         }
     }
+    item_menu::refresh_shown_windows(ui, &mut st, &mut fonts);
     let texts = menus::texts(ui, menu);
     // Each round's fonts as the tree stands then: a computed font follows what was just written.
     let mut write_sizes = |ui: &mut fnv_ui::Ui, sizes: &mut menus::SizesWritten| {

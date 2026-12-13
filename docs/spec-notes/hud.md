@@ -294,7 +294,7 @@ the compass the eight directions' letters in Bevy's font.
 
 - Smoke scenarios `hud-sneak-target` (the sneak word and a bighorner's health on the
   enemy bar) and `hud-dialogue` (Trudy's lines while Sunny talks to the player are logged
-  `(not drawn: in dialogue)`), `tools/smoke/scenarios.toml`.
+  `(not drawn: in dialogue)`), `tools/smoke/scenarios/`.
 
 ## 7. Not built, and open
 
@@ -477,6 +477,20 @@ same rule, observer-checks.md P3 16]. Other actors, hostile or not, still count
 [hypothesis: a neutral seeing the player is what theft and pickpocketing care about;
 not checked in the original, observer-checks.md P3 16]. An actor with the player that
 is in Combat with the player still gives `[DANGER]` [design].
+Who counts for `[DANGER]` and `[CAUTION]` (`Game::fights_player`,
+`Game::searches_for_player`; the level-up gate, `fnv_game::experience::hunters`, by the
+same rule) [design, #3139]: only an actor alive, present (enabled, not deleted), with its
+AI running (not SetActorsAI 0, not `tai`: such an actor detects nothing and searches for
+nobody [documented: GECK wiki SetActorsAI]) and neither a fixture nor combat-disabled
+(`Game::is_fixture`, `Game::combat_disabled`). A searcher must also be one that would
+attack the player at its last settle (`Game::would_attack`, kept in
+`Awarenesses::calm_to_player`): Alert and Lost are the states of an actor that noticed or
+lost "an actor it would attack" [documented: GECK wiki Category:Detection], so an
+Unaggressive creature's search carried over in a save, which held a player's `[CAUTION]`
+and level-up menu at the Mojave Pit Stop (#3139, dead-on-spawn.md §4.1), counts no more
+[hypothesis: the original's word leaves it out too; observer check
+3139-caution-from-calm-searchers]. A fight is still a fight: an actor in Combat with
+the player gives `[DANGER]` whether or not the rule would make it hostile now.
 Logged as `hud: sneak [WORD]` on each change. (`fnv_game::detection::Band::meter`
 names the bands HIDDEN, CAUTION, DANGER for the detection log; that older mapping is not
 what the HUD shows.)
@@ -1597,6 +1611,75 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   Smoke `tiles-hud-breath` (new, shot `tiles_hud_breath.png`); the six other `tiles-*`
   scenarios that quote the start line now expect `hand-built HUD hidden` with nothing
   after it.
+
+### 14.3 Script relocation of `HUDMainMenu/Info` and `ReticleCenter` (#6842)
+
+- [design] **Write-on-change layout traits**: `HUDMainMenu/Info` (and its `InfoWrap`
+  wrapper when present) and `HUDMainMenu/ReticleCenter` seed their engine-owned `x`/`y`
+  layout traits once at HUD build time via `Ui::seed_code_trait` and write them each frame
+  only when the computed layout value changes (`Ui::write_changed`). Startup or runtime
+  script relocations via `SetUIFloat` (for example, **Dynamic Interaction Prompts** v1.6,
+  Nexus Mods `#91449` [observed: `nvse/plugins/scripts/ln_DynamicInteractionPrompts.txt`,
+  `DIP_HandlerUDF.gek`, `DIP_ProcessUDF.gek`], which moves `HUDMainMenu/ReticleCenter`
+  `x`/`y` offscreen when hiding the vanilla crosshair and reads/modifies
+  `HUDMainMenu/Info` children; and **JLM Grab Tweak** v1.1.0, Nexus Mods `#83847`
+  [observed: `NVSE/user_defined_functions/JLMGrabCrosshair.txt`, `JLMGrabHide.txt`,
+  `JLMGrabShow.txt`], which toggles `HUDMainMenu/Info/visible` and
+  `HUDMainMenu/InfoWrap/Info/visible`) therefore
+  persist across steady frames while still updating on resolution or UI-scale changes.
+- [design] **Suppression of hand-built prompt and crosshair**: in `reticle::draw`, the
+  hand-built crosshair prompt is suppressed whenever `hud_info_suppressed` sees `Info` or
+  `InfoWrap` hidden (`visible == 0` while `HUDMainMenu` is visible, or `alpha <= 0`) or
+  moved outside the virtual viewport (`tile_hidden_or_offscreen`), and the hand-built
+  crosshair is suppressed whenever `hud_reticle_suppressed` sees `ReticleCenter` hidden or
+  offscreen. Unmodded vanilla installs leave both tiles visible and onscreen, so vanilla
+  rendering is unchanged.
+- [design] **Thresholds in `hud_info_suppressed`**: when screen dimensions are unavailable,
+  both `tile_hidden_or_offscreen` and `hud_info_suppressed` fall back to a `1707 × 960`
+  virtual viewport (16:9 at 960 interface units high). As defense-in-depth for scripts that
+  push `Info`'s caption children (`justify_center_text:2`, `justify_center_hotrect`) far
+  offscreen rather than moving `Info` itself, `hud_info_suppressed` also treats child
+  positions outside a `±1000` margin (`x <= -1000`, `x >= view_w + 1000`, `y <= -1000`, or
+  `y >= 1960` at the 960-unit reference height) as suppressed.
+- [design] **Why `HardcoreMode` is the model to follow**: on `main`,
+  `crates/fnv-game/src/ui_hud.rs` already writes the `HardcoreMode` need-word `string`
+  traits (`Dehydration`, `Hunger`, `Sleep`, `Rads`, `LMBs`) only on change via
+  `Ui::write_changed`. That behaviour is backed by the `jip-probes` `gaps1` observation
+  (§14; golden `gaps1.json`), where `SetUIString "HUDMainMenu/HardcoreMode/Dehydration/string"`
+  persisted across frames (`"NVF one"`, then `"NVF 2"`) until the probe wrote `"H20"`
+  back — showing the original game keeps a script's write on those tiles until the HUD's
+  own value changes. Following that same `Ui::write_changed` pattern for
+  `HUDMainMenu/Info` and `ReticleCenter` coordinates preserves startup and runtime script
+  relocations without needing per-frame script re-writes.
+- [hypothesis] **The prompt flag before the crosshair events**: DIP's OnCrosshairOn handler
+  (`DIP_HandlerUDF.gek`) draws its prompt only when `GetIsActivationPromptShown` is 1 (or
+  the target is the one it last prompted for), so the original must have the flag for
+  the new target when the event runs. `activate::find_target` therefore sets
+  `senses.activation_prompt_shown` for this frame's target first and only then publishes
+  the crosshair reference (OnCrosshairOff/On). Before, the handler read the last frame's
+  flag: a look from nothing to a door read 0 and DIP's prompt never showed. Test:
+  `activate::tests::crosshair_prompt_tests::on_crosshair_on_handlers_read_the_new_targets_prompt_flag`.
+
+### 14.13 The meter-wrapper `NO_ORIGIN` gate (#7015)
+
+- **Stock shape** [documented: installed `Fallout - Misc.bsa`, sha256
+  `61A2FDCFF07EDA5A19CEEA6BB9CF661B250D36A231818E33D3D23BE94F9299C2`,
+  `menus/prefabs/hudtemplates.xml` extracted with `fnvtool`]: the stock
+  `template_meter` root is an `<image>`; both compass group rect templates
+  (`compass_icon_group`, `compass_npc_icon_group`) explicitly set
+  `<locus>1</locus>` with authored `y` 5. NVForever's runtime copies set
+  `y` 30 for the icon groups and 10 for the NPC group [observed: §14.4].
+  The installed Vanilla UI Plus meter template instead wraps
+  `<image name="meter">` in a `<rect name="meter">` that omits `<locus>`,
+  whose child copies the wrapper's parent `x`/`y` (zero DLL/source consulted).
+- **[design, #7014] Narrow NVForever policy:** only a `template_meter`
+  subtree whose rect wrapper omits `<locus>` and whose child copies the
+  wrapper's parent `x` and `y` receives `NO_ORIGIN`, so HUD additive layout
+  does not double-apply the wrapper. Explicit-locus rects keep their
+  authored behaviour, and every other copied rect — compass groups
+  included — is untouched. The HUD mod-overlay rule in `menu-xml.md`
+  §3.1.2 is unchanged. No claim is made about the original's omitted-locus
+  semantics; a native A/B fixture would be needed for that.
 
 ## 15. The grenade indicator (2026-11-13, #1891)
 
