@@ -493,6 +493,9 @@ const ARCH_DETAIL_BILLOW_MIX: f32 = 0.40;
 const ARCH_LIP: f32 = 780.0;
 // The shortest ramp from a cloud's edge to its core, in units of the profile D [design].
 const ARCH_RAMP_FLOOR: f32 = 0.15;
+// The share of the profile D over which the LAB vapour fades in from the profile's contour [design:
+// a tenth, narrower than the vapour's own reach of about 0.2 of D at the shipped 0.3].
+const ARCH_VAPOUR_FADE: f32 = 0.1;
 
 // LAB per-cloud values [design]: value noise on a lattice of ARCH_CLOUD_CELLS cells across the
 // archetype maps' repeat (13: about 21,500 units, a cloud's size), read in the maps' own drifting coordinates
@@ -939,7 +942,9 @@ fn arch_density_cells(
     let raw1 = (d_prof - c_s) / max(z_soft - c_s, ARCH_RAMP_FLOOR);
     // LAB vapour (lab9.y; 0 off): thin vapour reaches past the noise's cut by this share of the ramp
     // (step 5), instead of the cut being where the density starts.
-    let vapour = edge.vapour;
+    // It fades out over the last ARCH_VAPOUR_FADE of the profile, so the vapour ends at 0 on the
+    // profile's own contour (`d_prof` 0, where the column ends) instead of in a step there.
+    let vapour = edge.vapour * smoothstep(0.0, ARCH_VAPOUR_FADE, d_prof);
     if raw1 <= -vapour {
         return vec3<f32>(0.0, h_local, amb_h);
     }

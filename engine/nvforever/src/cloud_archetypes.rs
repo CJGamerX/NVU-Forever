@@ -1987,6 +1987,8 @@ pub fn cell_extinction_share(
     let [l9, l10, l11, l12] = e.uniform();
     let l14 = e.uniform_cloud(dens);
     let [feather, veil, toe] = cloud_edge_terms(l9, l12, cv);
+    // The vapour fades out at the profile's contour (`ARCH_VAPOUR_FADE`).
+    let veil = veil * smoothstep(0.0, 0.1, d_prof);
     let [dens_k, carve_own, _, _] = cloud_body_terms(l11, l14, cw, 0.0);
     let swing = (2.0 * regime - 1.0) + (carve_own - (2.0 * regime - 1.0)) * l14.y;
     let carve_k = (1.0 + l10.z * swing).max(0.2);

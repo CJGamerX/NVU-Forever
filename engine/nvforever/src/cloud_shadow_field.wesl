@@ -58,6 +58,8 @@ const ARCH_EDGE_FALLBACK: f32 = 0.45;
 // cloud_archetype_march.wesl `ARCH_EDGE_THIN`.
 const ARCH_EDGE_THIN: f32 = 0.85;
 const ARCH_DETAIL_GAIN: f32 = 1.6;
+// cloud_archetype_march.wesl `ARCH_VAPOUR_FADE`.
+const ARCH_VAPOUR_FADE: f32 = 0.1;
 
 @group(0) @binding(0) var<uniform> vc_arch: CloudArchetypeUniform;
 @group(0) @binding(1) var vc_archetypes: texture_2d_array<f32>;
@@ -439,7 +441,7 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
                     let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * regime - 1.0, edge.carve, vc_arch.lab14.y), 0.2);
                     let c_s = vc_arch.carve.x * carve_k * 0.46 * frag_k;
                     let raw1 = (d_prof - c_s) / max(z_soft - c_s, ARCH_RAMP_FLOOR);
-                    let vapour = edge.vapour;
+                    let vapour = edge.vapour * smoothstep(0.0, ARCH_VAPOUR_FADE, d_prof);
                     if raw1 > -vapour {
                         let s1 = clamp(raw1, 0.0, 1.0);
                         let wisp = lut.b;
