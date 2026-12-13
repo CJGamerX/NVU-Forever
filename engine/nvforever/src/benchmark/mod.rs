@@ -116,8 +116,8 @@ impl QualityArg {
 
 /// The quality preset every scene process of a run applies: its name and the folder its
 /// files are read from, which the driver found (the scene processes do not see the test
-/// aid `NVF_PLAY_TEST_QUALITY_PRESETS`: `run` takes every `NVF_PLAY_TEST_*` variable out of
-/// their environment) [design: #5085].
+/// aid `NVF_PLAY_TEST_QUALITY_PRESETS`: `run` takes every `NVF_PLAY_TEST_*` variable but
+/// the mute out of their environment) [design: #5085].
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(crate) struct QualityJob {
     pub(crate) label: String,
@@ -185,6 +185,9 @@ const OVERLAY_ROWS: crate::perf_overlay::Rows = crate::perf_overlay::Rows {
     ram: false,
     loaded: false,
     upscale: false,
+    // The result carries its build (`build` in the report): the measured picture stays the
+    // two rows (#5092).
+    version: false,
     low: crate::perf_overlay::Low::OnePercent,
 };
 
@@ -366,7 +369,7 @@ pub(crate) fn run(args: &Args, selection: &str, line: &[String]) -> Result<(), S
     let revision = revision();
     let mut report = report::Report {
         schema_version: report::SCHEMA_VERSION,
-        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+        engine_version: nvf_build::describe().to_owned(),
         engine_revision: revision.as_ref().ok().cloned(),
         revision_unavailable: revision.err().map(str::to_owned),
         builtin,
@@ -507,11 +510,13 @@ pub(crate) fn run(args: &Args, selection: &str, line: &[String]) -> Result<(), S
 fn run_job(executable: &std::path::Path, args: &[String], job: &Job, label: &str) -> Result<(), String> {
     let mut command = Command::new(executable);
     command.args(args).arg("--benchmark-job").stdin(Stdio::piped());
-    // Test aids can move the camera, override the renderer or write extra output.
+    // Test aids can move the camera, override the renderer or write extra output. The
+    // mute only silences the output device, so a muted run's scenes stay muted (the
+    // smoke runner mutes every game it starts, `nvf_play::audio_out::MUTE_AID`).
     for (key, _) in std::env::vars_os() {
         if key.to_str().is_some_and(|key| {
             let key = key.to_ascii_uppercase();
-            key.starts_with("NVF_PLAY_TEST_") || key == "NVF_PLAY_AIDS_FROM_SCRIPTS"
+            (key.starts_with("NVF_PLAY_TEST_") && key != nvf_play::audio_out::MUTE_AID) || key == "NVF_PLAY_AIDS_FROM_SCRIPTS"
         }) {
             command.env_remove(key);
         }

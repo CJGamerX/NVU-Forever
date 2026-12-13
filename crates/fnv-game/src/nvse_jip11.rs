@@ -41,6 +41,8 @@ pub struct Jip11State {
     pub stage_effects: BTreeMap<FormId, Option<FormId>>,
     /// SetConditionDamagePenalty's multiplier.
     pub condition_penalty: Option<f32>,
+    /// [design] Active Project Nevada gameplay override, independent of JIP readback.
+    pub pn_condition_penalty: Option<f32>,
 }
 
 fn num(args: &[XVal], k: usize) -> Option<f64> {
@@ -96,7 +98,7 @@ fn field_num(g: &Game, f: FormId, sub: &str, path: &str) -> Option<f64> {
 }
 
 /// A weapon mod slot's effect (WEAP DNAM `effect_mod1..3`), by the schema's name.
-fn mod_effect(g: &Game, w: FormId, slot: u8) -> Option<String> {
+pub(crate) fn mod_effect(g: &Game, w: FormId, slot: u8) -> Option<String> {
     match crate::nvse::record_value(g, w, "DNAM", &format!("effect_mod{slot}"))? {
         XVal::Str(s) => Some(s),
         // WeaponModEffect [documented: the Layer 1 schema, objects.json].
@@ -118,8 +120,13 @@ fn mod_effect(g: &Game, w: FormId, slot: u8) -> Option<String> {
 mod w6d12_getactiveeffects_tests;
 
 impl Game<'_> {
-    /// SetConditionDamagePenalty's multiplier, else the hard-coded 0.67 [documented].
+    /// [design] The most recent accepted setter controls gameplay.
     pub fn condition_damage_penalty(&self) -> f32 {
+        self.other.jip11.pn_condition_penalty.unwrap_or_else(|| self.jip_condition_damage_penalty())
+    }
+
+    /// JIP readback stays independent of PN writes [observed: wpn_05].
+    pub(crate) fn jip_condition_damage_penalty(&self) -> f32 {
         self.other.jip11.condition_penalty.unwrap_or(fnv_sim::inventory::CONDITION_DAMAGE_PENALTY)
     }
 
@@ -250,15 +257,24 @@ impl Game<'_> {
         self.other.jip11.removed_effects.get(&item).is_some_and(|g| g.contains(&index))
     }
 
-    /// SetBaseFactionRank's rank of the actor base `source` (the one supplying the
-    /// factions) in `faction`.
+    /// Base faction rank override for the actor base `source` (the one supplying the
+    /// factions) in `faction`: JIP's session-only `SetBaseFactionRank` first, then
+    /// saved `SetFactionRank` (`FormChanges::base_faction_ranks`).
     pub(crate) fn base_rank_override(&self, source: FormId, faction: FormId) -> Option<i8> {
-        self.other.jip11.base_ranks.get(&(source, faction)).copied()
+        self.other.jip11.base_ranks
+            .get(&(source, faction))
+            .or_else(|| self.forms.base_faction_ranks.get(&source).and_then(|m| m.get(&faction)))
+            .copied()
     }
 
-    /// SetBaseFactionRank's factions of the actor base `source`.
+    /// Base faction rank overrides for the actor base `source`: saved `SetFactionRank`
+    /// entries merged with session-only `SetBaseFactionRank` (session wins on duplicates).
     pub(crate) fn base_rank_overrides(&self, source: FormId) -> Vec<(FormId, i8)> {
-        self.other.jip11.base_ranks.range((source, FormId(0))..=(source, FormId(u32::MAX))).map(|(&(_, f), &r)| (f, r)).collect()
+        let mut merged: BTreeMap<FormId, i8> = self.forms.base_faction_ranks.get(&source).cloned().unwrap_or_default();
+        for (&(_, f), &r) in self.other.jip11.base_ranks.range((source, FormId(0))..=(source, FormId(u32::MAX))) {
+            merged.insert(f, r);
+        }
+        merged.into_iter().collect()
     }
 
     /// A hardcore stage's effect: SetHardcoreStageEffect's, else the record's.
@@ -690,6 +706,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // the engine's damage reads it (`Game::condition_damage_penalty`).
         "setconditiondamagepenalty" => {
             if let Some(m) = num(args, 0) {
+                g.other.jip11.pn_condition_penalty = None;
                 g.other.jip11.condition_penalty = Some(m.max(0.0) as f32);
             }
             zero

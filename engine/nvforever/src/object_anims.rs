@@ -84,6 +84,8 @@ pub struct GroupRig {
     nodes: HashMap<String, Entity>,
     /// The group playing: its code and the index of its clip in the rig's groups.
     current: Option<(u16, usize)>,
+    /// The selected clip also stays selected when its final pose is held.
+    selected: Option<usize>,
     /// A group waiting for what plays to finish (flag 0).
     next: Option<(u16, usize)>,
     /// Sequence time and cycle count last seen, to find passed keys and cycle ends.
@@ -104,6 +106,7 @@ impl GroupRig {
             source: source.to_string(),
             nodes,
             current: None,
+            selected: None,
             next: None,
             last: None,
             run_time: false,
@@ -124,6 +127,11 @@ impl GroupRig {
     /// The model drawn (its rig's nodes and shapes).
     pub fn model(&self) -> &PreparedModel {
         &self.model
+    }
+
+    /// The sequence whose pose is shown, independent of playback time and queued requests.
+    pub(crate) fn selected_clip(&self) -> Option<usize> {
+        self.selected
     }
 
     fn clip(&self, i: usize) -> Option<&Clip> {
@@ -249,6 +257,7 @@ fn start(
     commands.entity(root).insert(p);
     rig.freq_overridden = overridden;
     rig.current = Some((group, i));
+    rig.selected = Some(i);
     rig.next = None;
     // From its start, keys at the start time included; shown at its end, none.
     rig.last = (!at_end).then_some((clip_start - 1.0, 0));
@@ -259,14 +268,16 @@ fn describe(clip: &Clip) -> String {
 }
 
 /// Take the game's requests and play them; follow each playing group's end, its queued
-/// successor and its sound keys.
+/// successor and its sound keys. The sound keys of an object in the place staged behind a
+/// seamless door are not sent: nobody hears that place, whose coordinates the listener's
+/// can share (`world::in_staged_place`) [design, #5771].
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn drive(
     mut commands: Commands,
     mut st: ResMut<ObjectAnims>,
     mut script: Option<ResMut<ScriptState>>,
     mut rigs: Query<(Entity, &mut GroupRig, Option<&mut Playing>, Option<&mut RigMaterials>, &GlobalTransform)>,
-    mut sounds: MessageWriter<ObjectSound>,
+    (mut sounds, staged): (MessageWriter<ObjectSound>, crate::world::StagedHold),
     actors: Query<&ActorRig>,
     sim: Option<Res<nvf_play::sim::SimState>>,
     mut for_actors: ResMut<ActorGroups>,
@@ -352,6 +363,7 @@ pub fn drive(
         let drawn = by_ref.get(&on.0).and_then(|&e| rigs.get_mut(e).ok());
         if let Some((root, mut rig, ..)) = drawn {
             rig.current = None;
+            rig.selected = None;
             rig.next = None;
             rig.last = None;
             commands.entity(root).remove::<Playing>();
@@ -433,7 +445,7 @@ pub fn drive(
         let ended = clamped_ended(p_ref);
         let wrapped = rig.last.is_some_and(|(_, c)| c != cycles);
         // Sound keys of the group playing, passed since last frame.
-        if let (Some((_, i)), Some((t0, c0))) = (rig.current, rig.last) {
+        if let (Some((_, i)), Some((t0, c0)), false) = (rig.current, rig.last, crate::world::in_staged_place(&staged, root)) {
             if let Some(clip) = rig.clip(i) {
                 for (kt, k) in &clip.text_keys {
                     if passed(*kt, (t0, c0), (t, cycles), p_start) {
@@ -706,6 +718,7 @@ mod tests {
         assert_eq!(p.frequency, 1.25);
         assert!((p.time - 0.5).abs() < 1e-4, "expected 0.5, got {}", p.time);
         assert!(!app.world().get::<GroupRig>(root).unwrap().freq_overridden);
+        assert_eq!(app.world().get::<GroupRig>(root).unwrap().selected_clip(), Some(0));
 
         // Completes normally on next step and clears game.anims.playing.
         step_app(&mut app, 0.5);
@@ -713,6 +726,9 @@ mod tests {
         step_app(&mut app, 0.1);
         let playing = app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.anims.playing(FormId(ref_id));
         assert_eq!(playing, None);
+        let rig = app.world().get::<GroupRig>(root).unwrap();
+        assert!(rig.current.is_none());
+        assert_eq!(rig.selected_clip(), Some(0), "the final pose still belongs to Forward");
     }
 
     #[test]

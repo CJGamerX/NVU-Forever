@@ -349,10 +349,10 @@ pub struct ActionPads<'w, 's> {
 }
 impl ActionPads<'_, '_> {
     /// Explicit per-stick Tweaks override the saved generic preference only while on.
-    /// Disabling restores that preference without rewriting either setting.
+    /// Disabling restores that preference without rewriting either setting. Without one
+    /// (a desktop run), each stick's own default (`super::chosen_dead_zone`).
     pub(crate) fn dead_zone(&self, left: bool) -> f32 {
-        super::custom_dead_zone(left)
-            .unwrap_or_else(||self.aim.as_deref().map_or(super::STICK_DEAD, |o|o.dead_zone))
+        super::chosen_dead_zone(super::custom_dead_zone(left), self.aim.as_deref().map(|o| o.dead_zone), left)
     }
     /// Filter current stick activity while retaining physical previous edges
     /// [design, #2200; super::update_stick_buttons].
@@ -760,7 +760,8 @@ pub(crate) mod tests {
         crate::bindings::set_device(app.world_mut(), InputDevice::Controller);
         assert_eq!(*app.world().resource::<PlayerControl>(), PlayerControl {
             orbit: Orbit { held: false, moved: false, ..before.orbit },
-            ready_held: None, aiming: false, trigger: false, ..before
+            // A toggled aim drops too, and waits for Block to be let go (#5952).
+            ready_held: None, aiming: false, aim_held: true, trigger: false, ..before
         });
     }
 

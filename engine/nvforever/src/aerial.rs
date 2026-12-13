@@ -498,8 +498,20 @@ const PATCH_PENDING: u8 = 0;
 const PATCH_IN_PLACE: u8 = 1;
 const PATCH_FAILED: u8 = 2;
 
+pub(crate) fn edits_in_place() -> bool {
+    PATCH.load(Ordering::Relaxed) == PATCH_IN_PLACE
+}
+
+pub(crate) fn edits_failed() -> bool {
+    PATCH.load(Ordering::Relaxed) == PATCH_FAILED
+}
+
+pub(crate) fn patch_aerial_system(state: ResMut<AerialShader>, shaders: ResMut<Assets<Shader>>) {
+    patch_aerial(state, shaders);
+}
+
 #[derive(Resource)]
-struct AerialShader {
+pub(crate) struct AerialShader {
     handle: Handle<Shader>,
     patched: bool,
 }
@@ -557,7 +569,7 @@ impl Plugin for AerialPlugin {
 /// reflection camera in PostUpdate (reflection.rs), so neither shows a frame with the sun's
 /// side not yet turned at a horizon crossing, or without the haze.
 fn add_systems(app: &mut App) {
-    app.add_systems(PreUpdate, patch_aerial.after(crate::haze::patch_haze)).add_systems(Update, update_aerial.after(crate::sky::update_sky).in_set(crate::fog::FogWriters));
+    app.add_systems(PreUpdate, patch_aerial_system.after(crate::haze::patch_haze)).add_systems(Update, update_aerial.after(crate::sky::update_sky).in_set(crate::fog::FogWriters));
 }
 
 /// What the log last said.
@@ -664,7 +676,8 @@ fn update_aerial(
     let raw = [ColorType::Fog, ColorType::Horizon, ColorType::SkyLower, ColorType::SkyUpper, ColorType::Sun].map(|t| sky.color(t));
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset_vals = presets.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
-    let preset_sky = [preset_vals.lighting.resolve(false, sky.sun_elevation()).sky, preset_vals.atmosphere.sky_saturation];
+    let sun_elev = sky.sun_elevation();
+    let preset_sky = [preset_vals.lighting.resolve(false, sun_elev).sky, preset_vals.atmosphere.resolve(false, sun_elev).sky_saturation];
     let key: DeriveKey = (weight * multiplier, raw, [sky.sky_scale(), sky.sun_elevation()], preset_sky, sky.sun_elevation_at(sky.sun_light_hour()) >= 0.0, state.dome.as_ref().map(|(id, _)| *id));
     let now = match &state.derived {
         Some((k, a)) if *k == key => *a,

@@ -46,7 +46,7 @@ fn carry_sky(from: &SkyState, s: &mut SkyState) {
     s.shadow_layout = from.shadow_layout;
     s.grade = from.grade;
     s.time_scale = from.time_scale;
-    s.clock_running = from.clock_running;
+    s.carry_clock_from(from);
     s.days_passed = from.days_passed;
     s.clock_seen = from.clock_seen;
     s.fog_override = from.fog_override;
@@ -101,7 +101,7 @@ pub fn script_sky(
     let mut remake = false;
     if let Some(c) = climate.filter(|&c| c != sky.climate.form_id && *failed != Some(c)) {
         let weather = sky.weather.edid.clone();
-        match SkyState::with_climate(&world, c, args.weather.as_deref(), weather.as_deref(), sky.hour, sky.rng) {
+        match SkyState::with_climate(&world, c, args.weather.as_deref(), weather.as_deref(), sky.real_hour(), sky.rng) {
             Ok(mut s) => {
                 // Preserve live SetWorldspaceImagespace / exterior SetCellImageSpace across
                 // same-worldspace climate rebuilds before carry_climate_sky runs.
@@ -114,6 +114,9 @@ pub fn script_sky(
                     s.image_space = active_space.and_then(|id| crate::world::effective_image_space(&world, Some(g), id));
                 }
                 carry_climate_sky(&sky, &mut s, |id| sim.world.global(fnv_sim::FormId(id)).ok());
+                if sky.is_previewing_hour() {
+                    s.set_preview_hour(sky.hour);
+                }
                 info!("sky: climate {:08X} -> {c:08X}{}: {}", sky.climate.form_id, if wanted.is_some() { " (a script's)" } else { "" }, s.describe());
                 *sky = s;
                 remake = true;
@@ -149,6 +152,7 @@ pub fn switch(
     sky_entities: Query<Entity, SkyEntity>,
     game: Res<GameData>,
     args: Res<Args>,
+    mut start_sky: Option<ResMut<crate::pilot::batch::StartSky>>,
 ) {
     let drawn = world.world;
     let Some(to) = msgs.read().last().and_then(|t| t.world).filter(|&w| w != drawn) else { return };
@@ -159,20 +163,25 @@ pub fn switch(
     let pinned = args.weather.as_deref();
     // Not strict: a door keeps the previous sky or goes on without generated LOD.
     let _ = switch_to(&mut commands, to, &mut world, &mut sky, &mut lod, &mut water, &sky_entities, &game, &args, false, |world, sky| {
-        let mut s = SkyState::new(world, pinned, None, sky.hour, sky.rng)?;
+        if start_sky.as_mut().is_some_and(|start| start.take_destination(to)) {
+            return Ok(None);
+        }
+        let mut s = SkyState::new(world, pinned, None, sky.real_hour(), sky.rng)?;
         carry_sky(sky, &mut s);
-        Ok(s)
+        Ok(Some(s))
     });
 }
 
 /// Draw worldspace `to` (which must be in the world index), even when it is the one drawn:
 /// its persistent references, the sky `make_sky` builds from the world and the sky it
-/// replaces, a fresh distant LOD state and no distant water. `world::travel`, run after it,
-/// drops the loaded cells. A sky or generated-LOD error is a warning (the previous sky
+/// replaces, a fresh distant LOD state and no distant water. The sky builder can return
+/// `Ok(None)` to retain Pilot's restored sky while rebuilding its entities.
+/// `world::travel`, run after it, drops the loaded cells.
+/// A sky or generated-LOD error is a warning (the previous sky
 /// stays, the LOD goes without generated terrain) unless `strict`, where it is returned at
 /// once, as the start fails on it.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn switch_to(
+pub(crate) fn switch_to<S: Into<Option<SkyState>>>(
     commands: &mut Commands,
     to: u32,
     world: &mut WorldData,
@@ -183,16 +192,18 @@ pub(crate) fn switch_to(
     game: &GameData,
     args: &Args,
     strict: bool,
-    make_sky: impl FnOnce(&WorldData, &SkyState) -> Result<SkyState, String>,
+    make_sky: impl FnOnce(&WorldData, &SkyState) -> Result<S, String>,
 ) -> Result<(), String> {
     let name = world.index.worldspaces.get(&to).and_then(|ws| ws.edid.clone()).unwrap_or_default();
     info!("render: worldspace {:08X} -> {to:08X} ({name})", world.world);
     world.set_world(to);
 
     match make_sky(world, sky) {
-        Ok(s) => {
-            info!("render: {name}: {}", s.describe());
-            *sky = s;
+        Ok(replacement) => {
+            if let Some(s) = replacement.into() {
+                info!("render: {name}: {}", s.describe());
+                *sky = s;
+            }
             for e in sky_entities {
                 commands.entity(e).despawn();
             }

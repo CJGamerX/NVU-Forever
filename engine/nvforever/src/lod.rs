@@ -108,8 +108,9 @@ use std::sync::Arc;
 /// Terrain LOD levels in the data, finest first [observed: WastelandNV has 1,024 / 256 /
 /// 64 / 16 chunks; its `.dlodsettings` reads 4 and 32 as the smallest and largest].
 pub const LEVELS: [i32; 4] = [4, 8, 16, 32];
-/// The finest level: object blocks and generated terrain use its squares.
-const LEVEL: i32 = LEVELS[0];
+/// The finest level: object blocks and generated terrain use its squares (so does the
+/// sun heightfield's object-block rasterising, `sun_heightfield.rs`).
+pub(crate) const LEVEL: i32 = LEVELS[0];
 /// Cells in a level-4 square (bit `y * LEVEL + x` of the masks below).
 const CELLS: usize = (LEVEL * LEVEL) as usize;
 
@@ -229,7 +230,7 @@ pub fn block_squares(p: Vec2, s: &LodSettings, origin: Grid) -> Vec<Grid> {
 }
 
 /// The first cell of the level-`l` chunk holding cell `c`, on a grid starting at `o`.
-fn align(c: i32, o: i32, l: i32) -> i32 {
+pub(crate) fn align(c: i32, o: i32, l: i32) -> i32 {
     o + (c - o).div_euclid(l) * l
 }
 
@@ -237,13 +238,29 @@ fn align(c: i32, o: i32, l: i32) -> i32 {
 /// (bytes 12–15, two i16 [observed: WastelandNV -64, -64; FreesideWorld -10, -8;
 /// FreesideNorthWorld -9, -7; world.md §7]); (0, 0) without the file.
 pub fn grid_origin(game: &nvf_assets::GameData, world: &WorldData) -> Grid {
-    // A child with Use LOD Data shows its parent's files (`WorldIndex::lod_world`, #2345).
-    let name = world.index.worldspaces.get(&world.index.lod_world(world.world)).and_then(|w| w.edid.clone()).unwrap_or_default().to_ascii_lowercase();
+    named_grid_origin(game, &lod_world_name(world.index, world.world))
+}
+
+/// The lower-case editor ID of the worldspace whose LOD files `world` shows: a child with
+/// Use LOD Data shows its parent's files (`WorldIndex::lod_world`, #2345). Empty when that
+/// worldspace has no editor ID.
+pub(crate) fn lod_world_name(index: &fnv_world::WorldIndex, world: u32) -> String {
+    index.worldspaces.get(&index.lod_world(world)).and_then(|w| w.edid.clone()).unwrap_or_default().to_ascii_lowercase()
+}
+
+/// [`grid_origin`] for a LOD world named as [`lod_world_name`] gives it.
+pub(crate) fn named_grid_origin(game: &nvf_assets::GameData, name: &str) -> Grid {
     game.read(&format!("lodsettings\\{name}.dlodsettings")).as_deref().and_then(settings_origin).unwrap_or((0, 0))
 }
 
+/// The object LOD block file of the level-4 square whose south-west cell is (`x`, `y`) in
+/// the LOD world `world_name` (module docs).
+pub(crate) fn block_path(world_name: &str, x: i32, y: i32) -> String {
+    format!("meshes\\landscape\\lod\\{world_name}\\blocks\\{world_name}.level{LEVEL}.x{x}.y{y}.nif")
+}
+
 /// The south-west cell a `.dlodsettings` file names.
-fn settings_origin(b: &[u8]) -> Option<Grid> {
+pub(crate) fn settings_origin(b: &[u8]) -> Option<Grid> {
     let i = |k: usize| b.get(k..k + 2).map(|s| i16::from_le_bytes([s[0], s[1]]) as i32);
     Some((i(12)?, i(14)?))
 }
@@ -658,7 +675,7 @@ impl LodState {
     }
 
     fn block_path(&self, x: i32, y: i32) -> String {
-        format!("meshes\\landscape\\lod\\{0}\\blocks\\{0}.level{LEVEL}.x{x}.y{y}.nif", self.world_name)
+        block_path(&self.world_name, x, y)
     }
 }
 
@@ -1199,20 +1216,27 @@ fn apply_lod_matte_surface(mat: &mut NifMaterial, physical: bool) {
 }
 
 /// Whether a game-shipped LOD terrain chunk's material still needs its terrain overrides
-/// (`depth_bias`, model-space normal Y orientation, and matte roughness/reflectance under
-/// Physical lighting, #6158).
+/// (`depth_bias`, model-space normal Y orientation and, under Physical lighting, the
+/// LOD-terrain mark for the macro/strata breakup (#6176) and matte roughness/reflectance,
+/// #6158).
 fn lod_terrain_material_needs_setup(mat: &NifMaterial, physical: bool) -> bool {
     mat.base.depth_bias == 0.0
         || mat.base.flip_normal_map_y
+        || (physical && !mat.extension.lod_terrain)
         || lod_surface_needs_matte(mat, physical)
 }
 
 /// Apply the terrain surface overrides to a game-shipped LOD terrain chunk material (#6158).
 /// Leaves display-value lighting untouched (`physical == false`) and respects specular-masked
-/// or authored PBR materials.
+/// or authored PBR materials. The LOD-terrain mark is part of the pipeline key
+/// (`NifSurfaceKey`), so it is set under Physical lighting only, the one mode that reads it:
+/// under display-value lighting a chunk keeps the pipeline of any other surface like it.
 fn apply_lod_terrain_surface(mat: &mut NifMaterial, physical: bool) {
     mat.base.depth_bias = -50.0;
     mat.base.flip_normal_map_y = false;
+    if physical {
+        mat.extension.lod_terrain = true;
+    }
     apply_lod_matte_surface(mat, physical);
 }
 
@@ -1273,7 +1297,8 @@ fn spawn_terrain(
         // in model space (green = north, module docs), so it must not get the
         // green flip that tangent-space NIF normal maps need. Under Physical lighting,
         // align unflagged terrain chunks with loaded and generated terrain roughness
-        // and reflectance (#6158).
+        // and reflectance (#6158), and mark it as LOD terrain for the Physical
+        // macro/strata breakup (#6176).
         let physical = nvf_assets::authored::physical_pbr();
         if models.materials.get(&s.material).is_some_and(|m| lod_terrain_material_needs_setup(m, physical)) {
             if let Some(mut mat) = models.materials.get_mut(&s.material) {
@@ -1544,14 +1569,17 @@ fn poll_generated(lod: &mut LodState, models: &mut ModelCtx) {
             gen.skip.insert(chunk);
             continue;
         };
-        let material = models.materials.add(nif_material(StandardMaterial {
+        let mut terrain_mat = nif_material(StandardMaterial {
             base_color_texture: Some(models.images.add(d)),
             normal_map_texture: Some(models.images.add(n)),
             // As the loaded terrain's materials (terrain.rs).
             perceptual_roughness: LOD_TERRAIN_ROUGHNESS,
             reflectance: LOD_TERRAIN_REFLECTANCE,
             ..default()
-        }));
+        });
+        // The mark is read under Physical lighting only (see `apply_lod_terrain_surface`).
+        terrain_mat.extension.lod_terrain = nvf_assets::authored::physical_pbr();
+        let material = models.materials.add(terrain_mat);
         let hs: Vec<Option<&[f32]>> = baked.heights.iter().map(|h| h.as_deref()).collect();
         let full = lodgen::chunk_mesh(&hs, &[true; 16], gen.job.params.step).map(|m| models.meshes.add(m));
         if baked.baked {
@@ -1757,6 +1785,7 @@ mod tests {
         assert!(chosen.contains(&(4, -2, -4)), "the camera's own square, freesideworld.level4.x-2.y-4");
         assert_eq!((align(-3, -10, 4), align(-6, -8, 4)), (-6, -8));
         assert_eq!((align(-11, -10, 4), align(0, 0, 32)), (-14, 0));
+        assert_eq!(block_path("freesideworld", -2, -4), "meshes\\landscape\\lod\\freesideworld\\blocks\\freesideworld.level4.x-2.y-4.nif");
     }
 
     #[test]
@@ -2069,6 +2098,7 @@ mod tests {
         assert!(!phys.base.flip_normal_map_y);
         assert_eq!(phys.base.perceptual_roughness, LOD_TERRAIN_ROUGHNESS);
         assert_eq!(phys.base.reflectance, LOD_TERRAIN_REFLECTANCE);
+        assert!(phys.extension.lod_terrain, "marked for the Physical macro/strata breakup (#6176)");
         assert!(!lod_terrain_material_needs_setup(&phys, true));
 
         // Display-value mode keeps its matte 0.0 reflectance and original roughness.
@@ -2081,6 +2111,10 @@ mod tests {
         apply_lod_terrain_surface(&mut disp, false);
         assert_eq!(disp.base.perceptual_roughness, 0.72);
         assert_eq!(disp.base.reflectance, 0.0);
+        // The mark is set under Physical lighting only: it is part of the pipeline key, and
+        // only Physical turns it into NVF_TERRAIN_MACRO (nif_material.rs specialize), so a
+        // Display chunk keeps the pipeline it had and is not set up again for the mark.
+        assert!(!disp.extension.lod_terrain);
         assert!(!lod_terrain_material_needs_setup(&disp, false));
 
         // Authored PBR or specular-masked materials are left alone.
@@ -2094,6 +2128,9 @@ mod tests {
         apply_lod_terrain_surface(&mut authored, true);
         assert_eq!(authored.base.perceptual_roughness, 0.60);
         assert_eq!(authored.base.reflectance, 0.5);
+        // They are still marked for the macro breakup, and not set up again.
+        assert!(authored.extension.lod_terrain);
+        assert!(!lod_terrain_material_needs_setup(&authored, true));
 
         let mut masked = nif_material(StandardMaterial {
             perceptual_roughness: 0.65,

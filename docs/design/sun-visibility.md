@@ -188,6 +188,19 @@ formulas, their reasons, what is unmeasured and what is open for tuning:
 [terrain-shadows.md, "T2: the receivers"](terrain-shadows.md#t2-the-receivers). Smoke:
 `terrain-shadows`.
 
+Since #6074 the shadow-height map behind T is marched with a maximum mipmap of the
+heights [documented: A. Tevs, I. Ihrke, H.-P. Seidel, "Maximum mipmaps for fast, accurate,
+and scalable dynamic height field rendering", I3D 2008], so narrow distant ridges are no
+longer stepped over; under Physical lighting (§3.25 of graphics-enhanced.md) the heights
+are a 1,024 × 1,024 grid of 128-unit texels over the same 131,072 units, raised by the
+Level-4 object LOD blocks (mesas, cliffs, large buildings), with a cache of at most 128
+rasterised LOD squares [design]. T reads the texel size from the uniform, so nothing here
+changes with the grid. The details and constants:
+[terrain-shadows.md, "T0: the height source" and "The march"](terrain-shadows.md#t0-the-height-source).
+The sun's cascades (C) are not changed by it: Longer sun shadows reaches 1.5 times the
+shadow distance in both lighting modes, and T takes over where the last cascade ends
+(terrain-shadows.md, "The sun's cascades are not changed by this feature").
+
 ## 6. Not yet proved
 
 Unit tests resolve the shader defs this feature writes in the complete patched lighting
@@ -287,3 +300,13 @@ aid `NVF_PLAY_DEBUG_CLOUD_SHADOW=<plane height>,<repeat>,<strength>[,<direction>
   are still open.
 - Night: the moon's light takes the same factor at the same strength [engineering choice,
   not looked at].
+
+## 9. One sun contact term a frame
+
+[design: roadmap decision of 2026-12-09, #6214; graphics-enhanced.md §8.4] A frame has at
+most one screen-space term that darkens the sun's direct light near a contact. Today that
+is the occlusion pass's sun contact under Physical lighting (with Ambient occlusion on;
+graphics-enhanced.md §3.25). Where the Bend
+screen-space sun shadows row (#5963) is on, Bend is that term and the occlusion pass's contact is skipped, so
+the two never both darken a pixel. A feature that adds another such term says here which
+one it replaces.

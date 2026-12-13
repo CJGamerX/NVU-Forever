@@ -18,6 +18,7 @@ pub mod check;
 pub mod compile;
 pub mod decode;
 pub mod decompile;
+pub mod float_json;
 pub mod ir;
 pub mod keys;
 pub mod resolve;

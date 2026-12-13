@@ -68,14 +68,18 @@ this list, CONTRIBUTING.md, docs/development.md, the `[[check]]` entries and ci.
 cargo test --workspace --release --locked
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 (cd engine && cargo test --release --locked)
+(cd engine && cargo test --release --locked -p nvforever --lib)
+(cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
 (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
 cargo deny check licenses advisories bans sources
 cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources
+python -m unittest discover -s tools/codemod_wasm
 python -m unittest discover -s parity-lab/tests
 python -m unittest discover -s tools/capture/tests
 python -m unittest discover -s tools/smoke/tests
 python -m unittest discover -s tools/stress/tests
 python -m unittest discover -s tools/profile/tests
+python -m unittest discover -s tools/codemods/tests
 python -m unittest discover -s tools/release/tests
 ```
 
@@ -129,6 +133,11 @@ python tools/smoke run --exe <engine target>/release/nvforever.exe --data <Data>
 - **Stop only your own runner, by the PID you started.** Never stop processes by a
   command-line match or with `taskkill /T` on a shell you did not start: on 2026-10-24 one
   such match stopped every session's smoke runner on the machine.
+- **Main as a whole: `python tools/smoke/main_run.py`** (#7892; docs/development.md, "The run on
+  main"). It builds main's head in a checkout of its own, runs every scenario, compares with
+  the last such run and reports the new failures with the commits since. A session does not
+  start it unasked (hours of games); its issues ("Smoke on main: … newly fail at …") are
+  regressions on main and come before new work in the same area.
 - Fix or explain every FAIL. KNOWN marks a check that fails on main for a stated reason;
   it does not fail the run, and a "now passes" line says the mark can go.
 - **After merging anything into a branch: `python tools/smoke verify`** (fails when the
@@ -188,6 +197,17 @@ there without their word. The layout, notes and slider checks fail when a row br
 End commit messages with the session's attribution lines and sign them off
 (`git commit -s`, the Developer Certificate of Origin; CONTRIBUTING.md). Keep commits focused; write
 what changed and what was verified.
+
+## While main is red, only the fix is merged
+
+Main has no merge queue and cannot require up-to-date branches (#7891), so two pull
+requests that each passed can break main together. **Before merging anything:
+`python tools/release/main_red.py status`** (exit code 1 and the commits since the last
+green run when main's `ci` is red). While it is red, or while an issue titled "CI: main is
+red …" is open (`.github/workflows/main-red.yml` opens and closes it), merge only the pull
+request that fixes it; find the cause among the commits the issue lists before anything
+else. A check that failed for a reason outside the code (a lost runner) is run again with
+`gh run rerun --failed`, never with an empty commit.
 
 ## Pull requests from other people
 

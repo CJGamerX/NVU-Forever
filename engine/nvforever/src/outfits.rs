@@ -388,6 +388,10 @@ fn follow_inventory(
         for e in &spawned.drawn {
             commands.entity(*e).insert(RefVisual(rig.reference));
         }
+        crate::codemod_visual::worn_model_extras(&mut commands, &spawned, rig.reference, &uses, |i| {
+            let part = &put_on.parts[part_index[i]];
+            world.actors.armors.contains_key(&part.form).then_some(part.form)
+        });
         let added = grouped(&put_on, &part_index, &spawned, pipboy);
         stats.parts_on += added.len();
         kept.extend(added);
@@ -532,7 +536,7 @@ pub(crate) mod tests {
             dt: 0.0, dr_raw: 0, power_armor: false, ragdoll_template: None, addons: vec![],
         });
         actors.weapons.insert(WEAPON, Weapon {
-            edid: None, model: None, anim_type: None, damage: 0, projectile: None,
+            edid: None, model: None, anim_type: None, damage: 10, projectile: None,
             explosion_damage: 0.0, skill: None, embedded: false, non_playable: false, not_for_npcs: false,
             first_person: None, first_person_model: None, mod_models: Default::default(),
             mod_first_person: Default::default(), mod_first_person_models: Default::default(),

@@ -33,6 +33,16 @@ size: it replaces a scenario's `--size X` / `--size=X`, or is added. `--extra-ar
 arguments to every nvforever launch, e.g. "--graphics enhanced"; fnvtool runs get neither.
 Both go on the summary line and into every game scenario's summary.json row
 (`size`, `extra_args`); <launch>.cmd.txt has the full command line.
+`run --hands-on` lets whoever watches a game play it with the keys, the mouse (looking around
+and aiming) and a controller while its test aids drive it (NVF_PLAY_HANDS_ON=1;
+engine/nvf-play/src/test_aid.rs); the run's results are then the watcher's as much as the
+scenario's. Without it a game takes none of the desktop's keys, mouse buttons or
+controllers and leaves the pointer free, so a key pressed in its window, or a controller in
+use for another game, changes nothing.
+Every game launch starts muted (NVF_PLAY_TEST_MUTE=1; engine/nvf-play/src/audio_out.rs): its
+output device plays silence while every sound still plays, ends, is logged and is measured as
+heard, so the sound scenarios judge it as ever. `run --audible` lets the games be heard; a
+scenario can set NVF_PLAY_TEST_MUTE = "0" to be heard on its own.
 """
 from __future__ import annotations
 
@@ -114,6 +124,15 @@ def parser() -> argparse.ArgumentParser:
             q.add_argument("--context", type=int, default=3, help="log lines shown per failed expectation")
             q.add_argument("--fail-fast", action="store_true",
                            help="start no launch after the first FAIL (the rest are reported as SKIP)")
+            q.add_argument("--hands-on", action="store_true",
+                           help="the games take the desktop's keys, mouse and controllers (the mouse grabbed "
+                                "while their window has the focus), so you can play along while the test aids "
+                                "drive them (NVF_PLAY_HANDS_ON=1); without it they take no keys, mouse buttons "
+                                "or controllers; best with --slots 1")
+            q.add_argument("--audible", action="store_true",
+                           help="the games play their sound out loud; without it each starts muted "
+                                "(NVF_PLAY_TEST_MUTE=1: silence on the output device, every sound still "
+                                "played, logged and measured)")
     return p
 
 
@@ -165,12 +184,13 @@ def selection(a, suite: Suite, say) -> tuple[list, list[str] | None]:
 def with_home_writers(chosen: list, scen: list, say) -> list:
     """`chosen` with the game scenarios earlier in the file that share a chosen game
     scenario's NVFOREVER_HOME: they write the settings or the save it reads (ui-scale-write
-    before ui-scale-menus), so it reads what it was written for, not what an earlier run
-    left in the home (or nothing, in a new tree). Homes under `{repo}` are fixtures kept in
-    the repository, which no scenario writes first. In the scenario file's order."""
+    before ui-scale-menus), so it reads what it was written for: each run starts the home
+    empty (`runner.fresh_home`, #7338), so without them it would read nothing. Homes under `{repo}` count too: a fixture
+    home is copied once per run and shared by the run's launches (`runner.fresh_home`), so
+    pickpocket-save-load reads the save pickpocket-save-write made in this run's copy. In the
+    scenario file's order."""
     def home(s) -> str | None:
-        h = s.env.get("NVFOREVER_HOME") if s.kind == GAME else None
-        return None if h is None or h.startswith("{repo}") else h
+        return s.env.get("NVFOREVER_HOME") if s.kind == GAME else None
     names = {s.name for s in chosen}
     last: dict[str, int] = {}
     for i, s in enumerate(scen):
@@ -302,7 +322,7 @@ def resolve(a, suite: Suite, say) -> Env:
     tool = a.fnvtool or (Path(os.environ["NVF_FNVTOOL"]) if os.environ.get("NVF_FNVTOOL") else
                          newest_build(a.repo / "target", TOOL_NAME))
     data = a.data or os.environ.get("NVF_DATA") or os.environ.get("FNVLAB_DATA_DIR")
-    return Env(a.repo, out_dir(a), exe, data, tool, say, suite.masters)
+    return Env(a.repo, out_dir(a), exe, data, tool, say, suite.masters, a.audible)
 
 
 def run_checks(checks, env: Env, say) -> bool:
@@ -342,6 +362,12 @@ def cmd_run(a, suite: Suite, say) -> int:
     env = resolve(a, suite, say)
     opts = window_options(a)
     launches = planned(suite, chosen, a, opts)
+    if a.hands_on:
+        # Inherited by every game launch (`runner.aid_free_environ` keeps it: not a test aid).
+        os.environ["NVF_PLAY_HANDS_ON"] = "1"
+        say("hands on: each game takes the keys, the mouse and controllers while its window has the focus")
+    if a.audible:
+        say("audible: each game plays its sound out loud (not muted)")
     games = [x for x in launches if x.kind == GAME]
     if games:
         if not env.data:

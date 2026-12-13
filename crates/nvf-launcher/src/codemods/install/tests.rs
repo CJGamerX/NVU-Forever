@@ -39,6 +39,18 @@ plugins = ["Required.esp"]
     )
 }
 
+#[test]
+fn settings_discovery_needs_a_package_manifest() {
+    let home = Home::new();
+    let root = home.0.root.join("codemods");
+    assert!(!contains_package_manifest(&root));
+    let package = root.join("test-mod");
+    fs::create_dir_all(&package).unwrap();
+    assert!(!contains_package_manifest(&root));
+    fs::write(package.join("codemod.toml"), fixture_toml("1.0")).unwrap();
+    assert!(contains_package_manifest(&root));
+}
+
 const WASM: &[u8] = b"\0asm\x0d\0\x01\0";
 
 fn zip(write: impl FnOnce(&mut zip::ZipWriter<Cursor<Vec<u8>>>)) -> Vec<u8> {
@@ -762,4 +774,26 @@ fn oversized_component_cannot_replace_the_installed_version() {
     assert_eq!(receipt(&target).unwrap(), Some(old));
     assert_eq!(fs::read(target.join("mod.wasm")).unwrap(), WASM);
     assert_eq!(fs::read_to_string(home.0.config_file()).unwrap(), ini);
+}
+
+#[test]
+fn dropping_home_lock_releases_it_even_with_a_duplicated_handle() {
+    let home = Home::new();
+    let guard = lock(&home.0).unwrap();
+    let busy = lock(&home.0).err().expect("second lock must fail while held");
+    assert!(busy.contains("busy"), "unexpected error: {busy}");
+
+    // Model a concurrently spawned child process transiently inheriting a
+    // duplicated descriptor before execve (O_CLOEXEC).
+    let inherited = guard.0.try_clone().unwrap();
+    drop(guard);
+
+    let reacquired = lock(&home.0);
+    assert!(
+        reacquired.is_ok(),
+        "lock should release on Drop even while a duplicated handle is alive: {:?}",
+        reacquired.err()
+    );
+    drop(reacquired);
+    drop(inherited);
 }

@@ -728,7 +728,7 @@ fn pay(world: &mut fnv_sim::World<'_>, forms: &fnv_sim::forms::FormStore, holder
 /// A payment for the log: "54 caps", "18 caps, 3 x 0x0013A4D7 (change 2 caps)".
 fn payment_text(p: &Payment, forms: &fnv_sim::forms::FormStore) -> String {
     let mut parts = vec![format!("{} caps", p.caps)];
-    parts.extend(p.notes.iter().map(|&(id, n)| format!("{n} x {}", crate::menu::model::display_name(forms, id))));
+    parts.extend(p.notes.iter().map(|&(id, n)| format!("{n} x {}", crate::menu::model::record_name(forms, id))));
     let mut t = parts.join(", ");
     if p.change > 0 {
         t.push_str(&format!(" (change {} caps)", p.change));
@@ -798,7 +798,7 @@ fn open(
     // The opponent's name as shown everywhere (`SimState::ref_name`: SetActorFullName,
     // the template's name).
     let base = sim.world.get(r.opponent).map(|s| s.base).unwrap_or(r.opponent);
-    let opponent_name = sim.ref_name(Some(&rt.game), r.opponent.0).or_else(|| sim.name(base)).or_else(|| sim.name(r.opponent)).unwrap_or(tr("Opponent")).to_string();
+    let opponent_name = sim.ref_name(Some(&rt.game), r.opponent.0).or_else(|| sim.name(base)).or_else(|| sim.name(r.opponent)).as_deref().unwrap_or(tr("Opponent")).to_string();
     let forms = sim.forms;
     let purse = purse_of(&mut sim.world, forms, &[FormId::PLAYER_REF]);
     let funds = purse.worth();

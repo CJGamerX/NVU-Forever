@@ -52,7 +52,8 @@ onto scancodes for D6; the mapping is D6's design, not a parity question.
 
 **IsKeyPressed** `IsKeyPressed scanCode[, ignoreStatus]`: 1 while that key is held. With
 `ignoreStatus` 2 it also counts a key disabled by DisableKey or DisableControl
-(xNVSE 6.4.5) [documented: IsKeyPressed; GetKeyPress notes].
+(xNVSE 6.4.5) [documented: IsKeyPressed; GetKeyPress notes]. NVForever tests bit 2, so
+any value with that bit set (6, for instance) also counts disabled keys [hypothesis].
 
 **IsControlPressed** `IsControlPressed controlCode[, ignoreStatus]`: 1 while the key or
 mouse button bound to that control is held; with 2, even when disabled (the argument
@@ -96,6 +97,10 @@ no DLL or source consulted].
 **TapKey** `TapKey scanCode` (tk): fakes a press of that key **for one frame**
 [documented: TapKey]. **TapControl** `TapControl controlCode` (tc): taps whatever is bound
 to the control, e.g. `TapControl 13` to switch the camera [documented: TapControl].
+A tap of a key or mouse button the player is holding is no press of its own: its frame
+ending leaves the player's hold down until the real release, and a real press during the
+tap's frame outlives the tap the same way [design, #7548; the pages say nothing of the
+overlap]. Whether the original lets go of the hold there is open (to observe).
 
 Open (to observe): whether a disabled key still reaches scripts that do not pass
 `ignoreStatus` (presumably not, given the flag); whether DisableKey/DisableControl last

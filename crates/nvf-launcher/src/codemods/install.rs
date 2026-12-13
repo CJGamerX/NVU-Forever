@@ -198,6 +198,22 @@ pub(super) fn game_install(ini: &str) -> Option<GameInstall> {
         .or_else(|| crate::launch::game_from_ini(ini))
 }
 
+pub(crate) fn has_package_manifests(home: Option<&EngineHome>, ini: &str) -> bool {
+    let data = game_install(ini).and_then(|game| data_codemods(&game.data));
+    let home = home.map(|home| home.root.join("codemods"));
+    [data, home].iter().flatten().any(|root| contains_package_manifest(root))
+}
+
+fn contains_package_manifest(root: &Path) -> bool {
+    fs::read_dir(root).is_ok_and(|entries| {
+        entries.filter_map(Result::ok).any(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && valid_id(&entry.file_name().to_string_lossy())
+                && entry.path().join("codemod.toml").is_file()
+        })
+    })
+}
+
 fn data_codemods(data: &Path) -> Option<PathBuf> {
     fnv_install::child_ci(data, "NVForever")
         .and_then(|folder| fnv_install::child_ci(&folder, "CodeMods"))
@@ -554,7 +570,22 @@ fn disable(home: &EngineHome, id: &str, ini: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn lock(home: &EngineHome) -> Result<File, String> {
+/// RAII guard for the engine-home codemod lock file.
+///
+/// Explicitly calls [`File::unlock`] before closing the handle so an
+/// open-file-description lock (`flock(2)` on Linux, `UnlockFileEx` on Windows)
+/// is released immediately even if a concurrently spawned child process
+/// transiently inherited a duplicate descriptor before `execve` (`O_CLOEXEC`)
+/// [documented: Linux flock(2) / Rust std::fs::File::unlock].
+pub(crate) struct HomeLock(File);
+
+impl Drop for HomeLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock(home: &EngineHome) -> Result<HomeLock, String> {
     guard_write(&home.root, None).map_err(string)?;
     fs::create_dir_all(&home.root).map_err(string)?;
     let state = home.root.join(BROWSER);
@@ -571,7 +602,7 @@ pub(crate) fn lock(home: &EngineHome) -> Result<File, String> {
     lock.try_lock().map_err(|e| {
         format!("NVForever settings or the Code Mods browser are busy. Try again: {e}")
     })?;
-    Ok(lock)
+    Ok(HomeLock(lock))
 }
 
 fn string(error: impl std::fmt::Display) -> String {

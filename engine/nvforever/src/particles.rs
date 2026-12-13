@@ -812,6 +812,19 @@ pub fn game_affine(e: Entity, transforms: &Query<&Transform>, parents: &Query<&C
     m
 }
 
+/// Whether `e` hangs under `root`.
+pub(crate) fn under(e: Entity, parents: &Query<&ChildOf>, root: Entity) -> bool {
+    let mut at = parents.get(e).ok().map(ChildOf::parent);
+    for _ in 0..256 {
+        match at {
+            Some(p) if p == root => return true,
+            Some(p) => at = parents.get(p).ok().map(ChildOf::parent),
+            None => return false,
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn systems_of<'a>(
     p: &'a mut Particles,
@@ -859,7 +872,7 @@ fn systems_of<'a>(
                 .map(|def| {
                     let mesh = models.meshes.add(particle_mesh());
                     let entity = commands
-                        .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(def.material.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root)))
+                        .spawn((Mesh3d(mesh.clone()), MeshMaterial3d(def.material.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, crate::fsr::FsrReactive, ChildOf(root)))
                         .id();
                     if let Some(layer) = layer {
                         commands.entity(entity).insert(layer.clone());
@@ -926,6 +939,17 @@ type ModelEmitterItem = (
 /// render layer, and optional local space root (e.g. a camera overlay holder).
 type EmitSource = (Entity, Key, f32, Option<u32>, Option<Drive>, Option<HashMap<String, Option<f32>>>, (f32, bool), Option<RenderLayers>, Option<Entity>);
 
+/// [`emit`]'s per-frame lists, kept across frames so their memory is reused.
+/// Each is cleared before it is filled; none carries anything between frames.
+#[derive(Default)]
+struct EmitScratch {
+    sources: Vec<EmitSource>,
+    present: HashSet<Entity>,
+    hidden_now: HashSet<Entity>,
+    places: Vec<Affine3A>,
+    order: Vec<usize>,
+}
+
 /// Births: each add-on node in the world emits into the systems of its ADDN, each
 /// model emitter into its file's own.
 #[allow(clippy::too_many_arguments)]
@@ -944,6 +968,8 @@ fn emit(
     transforms: Query<&Transform>,
     parents: Query<&ChildOf>,
     body: Option<Res<crate::player_body::PlayerBody>>,
+    staged_root: Query<Entity, (With<crate::world::StagedRoot>, With<Children>)>,
+    mut scratch: Local<EmitScratch>,
 ) {
     let world_root = root.single().ok();
     // The camera in game space: emitters nearest it are served first.
@@ -955,15 +981,20 @@ fn emit(
     for live in p.systems.values_mut().flatten().flatten() {
         live.served = 0;
     }
-    let mut sources: Vec<EmitSource> = Vec::new();
+    let EmitScratch { sources, present, hidden_now, places, order } = &mut *scratch;
+    sources.clear();
     // Placed model instances whose emitter still exists (hidden or not), and those of
     // them hidden this frame.
-    let mut present: HashSet<Entity> = HashSet::new();
-    let mut hidden_now: HashSet<Entity> = HashSet::new();
+    present.clear();
+    hidden_now.clear();
     // A hidden emitter (a disabled placed fire, `world::spawn_emitters`) keeps its time
     // but makes nothing. Not in its first frame, before its visibility was worked out:
     // a muzzle flash lives one frame [design].
     let hidden = |age: f32, v: Option<&InheritedVisibility>| age > 0.0 && v.is_some_and(|v| !v.get());
+    // [design, #5771] The staged place's emitters (under the other world root, the far side
+    // of a seamless door) give birth to nothing until their place is the current one.
+    let staged_root = staged_root.single().ok();
+    let staged = |e: Entity| staged_root.is_some_and(|s| under(e, &parents, s));
     // [design: effect_shaders::player_addon] A player's hidden part suppresses births
     // immediately, including an emitter's first frame before visibility propagates.
     let part_seen = |part: Option<&crate::effect_shaders::PlayerEffectEmitter>| part.is_none_or(|part| body.as_deref().is_some_and(|b| b.sees_effect(part.0)));
@@ -972,7 +1003,7 @@ fn emit(
             if let Some(r) = em.placed {
                 p.placed_seen.insert(r);
             }
-            if part_seen(part) && !hidden(em.age, v) {
+            if part_seen(part) && !hidden(em.age, v) && !staged(e) {
                 sources.push((e, Key { source: Source::Addon(em.index), instance: None }, em.age, em.placed, None, None, (1.0, false), None, None));
             }
             em.age += dt;
@@ -1018,7 +1049,7 @@ fn emit(
         }
         // A held model whose clips switch nothing on costs nothing.
         let idle = em.driven.as_ref().is_some_and(HashMap::is_empty);
-        if part_seen(part) && !hidden(em.age, v) && !idle {
+        if part_seen(part) && !hidden(em.age, v) && !idle && !(em.space_root.is_none() && staged(e)) {
             sources.push((e, Key { source: Source::Model(em.path.clone()), instance }, em.age, em.placed, drive, em.driven.clone(), (em.size.max(0.0), em.scale_radius_with_holder), em.layer.clone(), em.space_root));
         }
         em.age += dt;
@@ -1026,15 +1057,17 @@ fn emit(
     // A master system serves at most `max_emitters` emitters a frame: the ones nearest the
     // camera [hypothesis, particles.md §7.2], so the fires in view burn when more barrels
     // than that are loaded.
-    let places: Vec<Affine3A> = sources.iter().map(|(e, .., space_root)| {
+    places.clear();
+    places.extend(sources.iter().map(|(e, .., space_root)| {
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");
         game_affine(*e, &transforms, &parents, sr)
-    }).collect();
-    let mut order: Vec<usize> = (0..sources.len()).collect();
+    }));
+    order.clear();
+    order.extend(0..sources.len());
     if let Some(eye) = eye {
         order.sort_by(|&a, &b| places[a].translation.distance_squared(eye).total_cmp(&places[b].translation.distance_squared(eye)));
     }
-    for i in order {
+    for &i in order.iter() {
         let (_, key, age, placed, drive, driven, (size, scale_radius_with_holder), layer, space_root) = &sources[i];
         let (age, placed) = (*age, *placed);
         let sr = space_root.or_else(|| world_root.map(|(r, _)| r)).expect("source root");

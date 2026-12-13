@@ -19,7 +19,7 @@
 //!   interface colour.
 
 use super::{WeaponWheel, DARKEN};
-use crate::hotkeys::{Hotkeys, AMMO_SWAP};
+use crate::hotkeys::Hotkeys;
 use crate::interface::{amber, at, face, plain_font, set_line, Face, Pictures};
 use crate::sim::SimState;
 use crate::PlaySet;
@@ -127,6 +127,8 @@ struct SliceView {
     empty: bool,
     /// Its item is not carried.
     gone: bool,
+    /// The slot is Ammo Swap (`Hotkeys::is_ammo_swap`).
+    swap: bool,
 }
 
 /// What the hub shows.
@@ -189,8 +191,8 @@ fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::C
     let in_hand = combat.and_then(|c| c.player_weapon());
     let mut slices = Vec::new();
     for (i, slot) in hotkeys.0.iter().enumerate() {
-        if i == AMMO_SWAP {
-            slices.push(SliceView { icon: Some(SWAP.into()), ..default() });
+        if hotkeys.is_ammo_swap(i) {
+            slices.push(SliceView { icon: Some(SWAP.into()), swap: true, ..default() });
             continue;
         }
         let Some(slot) = slot else {
@@ -201,11 +203,11 @@ fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::C
         let item = sim.forms.item(id);
         let (carried, _) = crate::hotkeys::carried(&mut sim.world, *slot);
         let weapon = combat.and_then(|c| c.forms.weapons.get(&id));
-        let icon = item
+        let icon = item.as_ref()
             .and_then(|_| crate::hotkeys::icon_override(id, script))
-            .or_else(|| item.and_then(|it| it.icon.clone()).filter(|p| !p.trim().is_empty()))
-            .or_else(|| item.map(|it| crate::pipboy::hotkey_panel::type_icon(it.kind, weapon.and_then(|w| w.skill.as_deref())).to_string()));
-        let n = match (item.map(|i| i.kind), combat, weapon) {
+            .or_else(|| item.as_ref().and_then(|it| it.icon.clone()).filter(|p| !p.trim().is_empty()))
+            .or_else(|| item.as_ref().map(|it| crate::pipboy::hotkey_panel::type_icon(it.kind, weapon.and_then(|w| w.skill.as_deref())).to_string()));
+        let n = match (item.as_ref().map(|i| i.kind), combat, weapon) {
             (Some(ItemKind::Weapon), Some(c), Some(w)) if !c.forms.ammo_choices(w).is_empty() => {
                 let ammo = if in_hand == Some(id) { c.player_ammo() } else { c.preferred_ammo_for(id, keep_chosen, |a| count(sim, Some(a)) > 0) };
                 Some(count(sim, ammo).to_string())
@@ -214,14 +216,14 @@ fn shown(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::C
             (Some(ItemKind::Aid | ItemKind::Book), _, _) => Some(carried.max(0).to_string()),
             _ => None,
         };
-        slices.push(SliceView { icon, count: n, empty: false, gone: carried <= 0 });
+        slices.push(SliceView { icon, count: n, empty: false, gone: carried <= 0, swap: false });
     }
     let hub = hub(hotkeys, sim, combat, keep_chosen, picked);
     Shown { picked, slices, hub, width }
 }
 
 fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Combat>, keep_chosen: bool, picked: usize) -> HubView {
-    if picked == AMMO_SWAP {
+    if hotkeys.is_ammo_swap(picked) {
         let mut h = HubView { kind: "Ammo".into(), name: "Ammo Swap".into(), ..default() };
         let w = combat.and_then(|c| Some((c, c.player_weapon()?)));
         if let Some((c, stats)) = w.and_then(|(c, id)| Some((c, c.forms.weapons.get(&id)?))) {
@@ -237,8 +239,8 @@ fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Com
         return HubView { name: "Empty".into(), note: Some("Pip-Boy: select an item, press 1, 3-8".into()), ..default() };
     };
     let id = FormId(slot.item);
-    let name = crate::menu::model::display_name(sim.forms, id);
-    let Some(item) = sim.forms.item(id).cloned() else { return HubView { name, ..default() } };
+    let name = crate::menu::model::display_name(&sim.world, id);
+    let Some(item) = sim.forms.item(id) else { return HubView { name, ..default() } };
     let (carried, _) = crate::hotkeys::carried(&mut sim.world, slot);
     let mut h = HubView { kind: kind_name(item.kind).into(), name, ..default() };
     let condition = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).and_then(|i| i.condition_in_use(id));
@@ -395,7 +397,7 @@ fn draw(
                     continue;
                 }
                 if let Some(icon) = &v.icon {
-                    let side = if i == AMMO_SWAP { SWAP_ICON } else { ICON };
+                    let side = if v.swap { SWAP_ICON } else { ICON };
                     picture(m, kit, data, &mut images, bc, icon, at(mid.x - side / 2.0, mid.y - side / 2.0 - 6.0, side, side), bright.with_alpha(strength));
                 }
                 if let Some(n) = &v.count {
@@ -586,6 +588,7 @@ fn hub_text(m: &mut ChildSpawnerCommands, kit: &Kit, h: &HubView, c: f32, bright
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::AMMO_SWAP;
 
     #[test]
     fn the_slices_sit_inside_the_square() {

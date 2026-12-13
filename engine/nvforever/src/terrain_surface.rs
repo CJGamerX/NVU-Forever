@@ -205,7 +205,8 @@ pub enum CaptureDraw { Folded(Box<TerrainMaterial>), Single(SurfaceCaptureMateri
 /// without the normal maps, which that colour never reads, so a removed normal map (a
 /// detail dependency, which masks and rebakes the cell) cannot keep the copy from being
 /// prepared and the replacement's receipt from ever arriving. #3322: without the height maps
-/// and parallax for the same reason; the bake keeps the unshifted surface.
+/// and parallax for the same reason; the bake keeps the unshifted surface (#7342: so the
+/// parallax depth's factor goes back to its default too, and #7403's contrast).
 fn bake_copy(material: &mut TerrainMaterial) {
     let e = &mut material.extension;
     e.surface_bake = true;
@@ -217,6 +218,8 @@ fn bake_copy(material: &mut TerrainMaterial) {
     e.alpha_heights = 0;
     e.height_base = None;
     e.base_depth = 0.0;
+    e.parallax_depth = crate::terrain::TerrainParallaxDepth::default();
+    e.parallax_contrast = crate::terrain::TerrainParallaxContrast::default();
     material.base.fog_enabled = false;
     material.base.normal_map_texture = None;
 }
@@ -1403,6 +1406,7 @@ fn assemble_atlas(
         }
         if let Some(filter) = filter { filter.record(device.wgpu_device(), &mut encoder, &destination.texture, &plan.baked, plan.resolution); }
         queue.submit([encoder.finish()]);
+        crate::rtgi_volume::outside_frame_gpu();
         view.complete.store(true, Ordering::Release);
     }
 }
@@ -2256,6 +2260,7 @@ pub(crate) mod tests {
     }
     #[test]
     fn production_render_layer_reservations_are_distinct() {
+        use crate::place_layers::Slot;
         let layers = [
             ("world", 0), ("water", crate::reflection::WATER_LAYER),
             ("shadow", crate::sky::SHADOW_LAYER), ("arms", crate::sky::ARMS_LAYER),
@@ -2274,10 +2279,16 @@ pub(crate) mod tests {
             ("culled", crate::rooms::CULL_LAYER),
             ("volumetric clouds", crate::volumetric_clouds::VOLUME_LAYER),
             ("flat clouds beside the volume", crate::volumetric_clouds::FLAT_CLOUD_LAYER),
+            // A seamless doors place of slot B or C draws on its own place, water and decal
+            // layers (#5771).
+            ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2),
+            ("slot C place", Slot::C.layers().0), ("slot C water", Slot::C.layers().1), ("slot C decal", Slot::C.layers().2),
         ];
         for (i, a) in layers.iter().enumerate() {
             for b in &layers[i + 1..] { assert_ne!(a.1, b.1, "{} and {}", a.0, b.0); }
         }
+        // Slot A is the world's, the water's and the decals' layers as they always were.
+        assert_eq!(Slot::A.layers(), (0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER));
         // RenderLayers::layer literal calls in particles.rs/effect_shaders.rs are test
         // fixtures, not further production reservations. Multi-layer views combine these.
     }

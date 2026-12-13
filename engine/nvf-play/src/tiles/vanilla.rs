@@ -159,12 +159,15 @@ impl TileMenus {
     /// The switches for a run from its list ([`TileMenus::parse`]) with the defaults: the
     /// start menu's Mods page on unless the list names `-StartMenu` (its entry shows only
     /// when a mod added tiles to the start menu, `super::mods`) [design: owner 2026-11-12,
-    /// issue #976]. A missing list selects [`DEFAULT_PIPBOY_MENUS`]; an explicit list,
-    /// including an empty one, replaces those six defaults [design, #2215].
+    /// issue #976]. A list naming both `StartMenu` and `-StartMenu`, in either order, turns
+    /// it off: the opt-out wins, as #976's "on unless the list names `-StartMenu`" reads
+    /// (#7552; owner to confirm, docs/owner-review.md). A missing list selects
+    /// [`DEFAULT_PIPBOY_MENUS`]; an explicit list, including an empty one, replaces those six
+    /// defaults [design, #2215].
     pub fn for_run(list: Option<&str>) -> (TileMenus, Vec<String>) {
         let (mut menus, mut other) = TileMenus::parse(list.unwrap_or(DEFAULT_PIPBOY_MENUS));
         let off = |n: &String| n.eq_ignore_ascii_case(&format!("-{}", super::mods::START_MENU));
-        menus.start |= !other.iter().any(off);
+        menus.start = !other.iter().any(off);
         other.retain(|n| !off(n));
         (menus, other)
     }
@@ -179,15 +182,79 @@ impl TileMenus {
         let text = std::fs::read_to_string(path).ok()?;
         ini_get(&text, SECTION, KEY).map(|list| (list, path.display().to_string()))
     }
+
+    /// Opt-in auto-enable for mod-overridden `HUDMainMenu`, `DialogMenu`, `InventoryMenu`,
+    /// `BarterMenu`, and `ContainerMenu` XMLs when the user did not supply an explicit
+    /// `[UI] TileMenus=` list [design, #6769]. Unmodded vanilla XMLs live inside
+    /// `Fallout - Misc.bsa` (never `"loose"`), so vanilla behavior remains unchanged.
+    pub fn auto_enable_mod_overrides(&mut self, overrides: ModXmlOverrides) -> Vec<&'static str> {
+        let mut enabled = Vec::new();
+        if overrides.hud && !self.hud {
+            self.hud = true;
+            enabled.push(super::draw::HUD_MENU);
+        }
+        if overrides.dialog && !self.dialog {
+            self.dialog = true;
+            enabled.push(super::dialog_menu::DIALOG_MENU);
+        }
+        if overrides.inventory && !self.inventory {
+            self.inventory = true;
+            enabled.push(super::inventory_menu::INVENTORY_MENU);
+        }
+        if overrides.barter && !self.barter {
+            self.barter = true;
+            enabled.push(super::barter_menu::BARTER_MENU);
+        }
+        if overrides.container && !self.container {
+            self.container = true;
+            enabled.push(super::container_menu::CONTAINER_MENU);
+        }
+        enabled
+    }
+
+    /// Detect loose (mod-overridden) XMLs or prefab includes for `HUDMainMenu`,
+    /// `DialogMenu`, `InventoryMenu`, `BarterMenu`, and `ContainerMenu` [design, #6769].
+    /// Returns all `false` on unmodded vanilla.
+    pub fn detect_mod_xml_overrides(vfs: &fnv_vfs::Vfs) -> ModXmlOverrides {
+        let is_loose = |path: &str| vfs.source_of(path) == Some("loose");
+        ModXmlOverrides {
+            hud: is_loose("menus/main/hud_main_menu.xml") || is_loose("menus/prefabs/includes_HUDMainMenu.xml"),
+            dialog: is_loose("menus/dialog/dialog_menu.xml") || is_loose("menus/prefabs/includes_DialogMenu.xml"),
+            inventory: is_loose("menus/main/inventory_menu.xml") || is_loose("menus/prefabs/includes_InventoryMenu.xml"),
+            barter: is_loose("menus/barter_menu.xml") || is_loose("menus/prefabs/includes_BarterMenu.xml"),
+            container: is_loose("menus/container_menu.xml") || is_loose("menus/prefabs/includes_ContainerMenu.xml"),
+        }
+    }
+}
+
+/// Loose mod-overridden menu XMLs detected in the VFS for auto-enabling tiled menus
+/// [design, #6769].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModXmlOverrides {
+    pub hud: bool,
+    pub dialog: bool,
+    pub inventory: bool,
+    pub barter: bool,
+    pub container: bool,
 }
 
 /// Read the switch once at start and tell it.
 pub(crate) fn setup(app: &mut App) {
     let unattended = crate::test_aid::Unattended::from_env().0;
     let list = TileMenus::list_for_run(std::env::var(AID).ok(), &SettingsFile::for_run(unattended));
+    let explicit = list.is_some();
     let (menus, other) = TileMenus::for_run(list.as_ref().map(|(l, _)| l.as_str()));
     app.insert_resource(menus);
-    app.add_systems(Startup, move || {
+    app.add_systems(Startup, move |mut menus: ResMut<TileMenus>, data: Option<Res<nvf_assets::GameData>>| {
+        if !explicit {
+            if let Some(data) = data.as_deref() {
+                let overrides = TileMenus::detect_mod_xml_overrides(&data.vfs);
+                let enabled = menus.auto_enable_mod_overrides(overrides);
+                if !enabled.is_empty() {
+                    info!("tiles: auto-enabled mod-overridden tile menus: {}", enabled.join(", "));
+                }
+            }
+        }
         let (list, from) = list.as_ref().map(|(l, f)| (l.as_str(), f.as_str()))
             .unwrap_or((DEFAULT_PIPBOY_MENUS, "default"));
         info!("tiles: [{SECTION}] {KEY}={list} (from {from}): {}", menus.line());
@@ -664,6 +731,26 @@ mod tests {
     }
 
     #[test]
+    fn the_start_menu_opt_out_wins_over_its_name() {
+        // [design: #976's wording; #7552] Both tokens, in either order and any case, turn the
+        // Mods page off; each alone and the empty list keep their meaning.
+        let on = (TileMenus { start: true, ..TileMenus::default() }, Vec::new());
+        let off = (TileMenus::default(), Vec::new());
+        for list in ["StartMenu,-StartMenu", "-StartMenu,StartMenu", "startmenu, -STARTMENU", " -startMenu , STARTmenu "] {
+            assert_eq!(TileMenus::for_run(Some(list)), off, "{list:?}");
+        }
+        assert_eq!(TileMenus::for_run(Some("StartMenu")), on);
+        assert_eq!(TileMenus::for_run(Some("startmenu")), on);
+        assert_eq!(TileMenus::for_run(Some("-StartMenu")), off);
+        assert_eq!(TileMenus::for_run(Some("-startmenu")), off);
+        assert_eq!(TileMenus::for_run(Some("")), on);
+        // The other switches are kept beside the conflict.
+        let hud = TileMenus { hud: true, ..TileMenus::default() };
+        assert_eq!(TileMenus::for_run(Some("StartMenu,HUDMainMenu,-StartMenu")), (hud, Vec::new()));
+        assert_eq!(off.0.line(), "no menu drawn from tiles");
+    }
+
+    #[test]
     fn the_switch_comes_from_the_aid_else_the_ini() {
         let dir = std::env::temp_dir().join(format!("nvf-tile-menus-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -754,5 +841,33 @@ mod tests {
         c.condition = false;
         write_corners(&mut ui, &c);
         assert_eq!((f(&ui, "ActionPoints/MeterBackground/alpha"), f(&ui, "ActionPoints/justify_right_text:0/alpha"), f(&ui, "CNDArrows/alpha")), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn auto_enable_mod_overrides_leaves_vanilla_unchanged_and_enables_mod_xmls() {
+        let (mut vanilla, _) = TileMenus::for_run(None);
+        let before = vanilla;
+        assert!(vanilla.auto_enable_mod_overrides(ModXmlOverrides::default()).is_empty());
+        assert_eq!(vanilla, before, "unmodded vanilla stays unchanged");
+        assert!(!vanilla.hud);
+        assert!(!vanilla.dialog);
+        assert!(!vanilla.barter);
+        assert!(!vanilla.container);
+        assert!(vanilla.inventory);
+
+        let all = ModXmlOverrides { hud: true, dialog: true, inventory: true, barter: true, container: true };
+        let enabled = vanilla.auto_enable_mod_overrides(all);
+        assert_eq!(enabled, vec!["HUDMainMenu", "DialogMenu", "BarterMenu", "ContainerMenu"]);
+        assert!(vanilla.hud);
+        assert!(vanilla.dialog);
+        assert!(vanilla.inventory);
+        assert!(vanilla.barter);
+        assert!(vanilla.container);
+
+        // When starting from empty/custom defaults where inventory is off, loose inventory XML enables it.
+        let mut custom = TileMenus::default();
+        let enabled_all = custom.auto_enable_mod_overrides(all);
+        assert_eq!(enabled_all, vec!["HUDMainMenu", "DialogMenu", "InventoryMenu", "BarterMenu", "ContainerMenu"]);
+        assert!(custom.hud && custom.dialog && custom.inventory && custom.barter && custom.container);
     }
 }

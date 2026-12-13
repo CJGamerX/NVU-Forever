@@ -168,6 +168,10 @@ fn sequence_info_of(clip: &nvf_assets::anim_play::Clip) -> SequenceInfo {
     }
 }
 
+/// [`tell`]'s per-frame set and list, kept across frames so their memory is reused: the
+/// actors told this frame and the states to hand the game.
+type TellScratch = (HashSet<u32>, Vec<(FormId, AnimState)>);
+
 #[allow(clippy::too_many_arguments)]
 fn tell(
     time: Res<Time>,
@@ -180,16 +184,21 @@ fn tell(
     intent: Option<Res<MoveIntent>>,
     player_idles: Option<Res<PlayerIdles>>,
     body: Option<Res<crate::player_body::PlayerBody>>,
+    pipboy: Option<Res<nvf_play::pipboy::PipBoy>>,
     mut stats: ResMut<AnimStats>,
     mut told: Local<HashSet<u32>>,
     mut throw_began: Local<Option<(f32, bool)>>,
     mut told_info: Local<HashSet<String>>,
+    mut scratch: Local<TellScratch>,
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let dt = time.delta_secs().min(0.1);
     let clock = time.elapsed_secs();
-    let mut now = HashSet::new();
-    let mut updates: Vec<(FormId, AnimState)> = Vec::new();
+    // Scratch kept across frames: `now` is swapped with `told` at the
+    // end, `updates` drained into the game; both start each frame empty.
+    let (now, updates) = &mut *scratch;
+    now.clear();
+    updates.clear();
     let mut new_info: Vec<(String, SequenceInfo)> = Vec::new();
     for (rig, vis, lo, hold, pose, idle, flinch, dying) in &actors {
         if rig.reference == FormId::PLAYER_REF.0 || !vis.get() || dying {
@@ -272,6 +281,12 @@ fn tell(
     // IsPlayerActionActive 4 instead of 2 for a mine (a land mine or mine drop weapon).
     let mine = throwing && combat.as_deref().is_some_and(|c| c.player_weapon_is_mine());
     let first_person = control.as_deref().is_none_or(|c| !c.third_person_view());
+    let device = pipboy.as_deref().filter(|pip| first_person && pip.on_arm() && pip.warming.is_none());
+    let pipboy_sequence = body.as_deref().filter(|body| body.first_person_drawn())
+        .zip(device)
+        .and_then(|(body, pip)| body.pipboy_clip_time().map(|(path, time)| {
+            (strip_meshes(path), time, pip.phase == nvf_play::pipboy::Phase::Up)
+        }));
     let player_clip = body.as_deref().and_then(|b| b.active_clip(first_person)).map(|(path, clip)| {
         let rel = strip_meshes(path);
         let k = rel.to_ascii_lowercase();
@@ -283,7 +298,7 @@ fn tell(
     let st = AnimState { action: weapon_action.or(idle_action).or(landing), moving, group: Some(group(moving, !walk)), iron_sights, throwing, mine, forced_hit: false, at: 0.0, clip: player_clip };
     stats.note(FormId::PLAYER_REF.0, &st);
     updates.push((FormId::PLAYER_REF, st));
-    let gone_list: Vec<u32> = told.difference(&now).copied().collect();
+    let gone_list: Vec<u32> = told.difference(now).copied().collect();
     for &gone in &gone_list {
         stats.forgotten += 1;
         if stats.forgotten <= LOGGED_CHANGES {
@@ -291,10 +306,11 @@ fn tell(
         }
     }
     let apply = |g: &mut fnv_game::game::Game<'_>| {
+        g.publish_pipboy_sequence(pipboy_sequence.as_ref().map(|(path, time, held)| (path.as_str(), *time, *held)));
         for (path, info) in new_info {
             g.set_sequence_info(&path, info);
         }
-        for (actor, st) in updates {
+        for (actor, st) in updates.drain(..) {
             g.set_anim_state(actor, st);
         }
         for gone in gone_list {
@@ -306,7 +322,7 @@ fn tell(
     } else {
         apply(&mut rt.game);
     }
-    *told = now;
+    std::mem::swap(&mut *told, now);
 }
 
 #[cfg(test)]

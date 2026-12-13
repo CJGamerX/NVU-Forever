@@ -31,6 +31,24 @@ cargo build --release -p fnvtool            # the command-line tool: target/rele
 (cd engine && cargo build --release)        # Bevy viewer and game (first build takes a while)
 ```
 
+Optional, for several worktrees or a cold `target/`: [kache](https://github.com/kunobi-ninja/kache)
+caches compiled crates (and, where eligible, executables) in one store that every checkout
+reuses. It is a machine setup, never in the repository's Cargo config, so builds without it
+are unchanged. Keep the store on the same drive as your checkouts, so restores are hard
+links instead of copies, and keep a `target/` per worktree:
+
+```powershell
+kache config set cache.local_store 'D:\kache'      # same drive as your checkouts: C:\kache, D:\kache, ...
+kache config set cache.cache_executables true      # Windows: executables are opt-in
+kache init --yes                                   # sets Cargo's rustc-wrapper, starts the daemon
+kache doctor                                       # "Link layout" should say hardlink
+kache stats --last-build                           # hits after a build; `kache explain` for misses
+```
+
+A crate is reused only when its sources, toolchain, features and profile match. On the
+owner's machine (2026-12-04) a `cargo clippy -p fnv-phys -p fnv-combat` into an empty
+`target/` took 4.8 s from the store instead of 60 s.
+
 The checks, the commands CI runs in its order (`python tools/smoke plan` lists the ones your
 changed files call for; the cargo deny ones need `cargo install cargo-deny`):
 
@@ -38,14 +56,18 @@ changed files call for; the cargo deny ones need `cargo install cargo-deny`):
 cargo test --workspace --release --locked
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 (cd engine && cargo test --release --locked)
+(cd engine && cargo test --release --locked -p nvforever --lib)
+(cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
 (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
 cargo deny check licenses advisories bans sources
 cargo deny --manifest-path engine/Cargo.toml check licenses advisories bans sources
+python -m unittest discover -s tools/codemod_wasm
 python -m unittest discover -s parity-lab/tests
 python -m unittest discover -s tools/capture/tests
 python -m unittest discover -s tools/smoke/tests
 python -m unittest discover -s tools/stress/tests
 python -m unittest discover -s tools/profile/tests
+python -m unittest discover -s tools/codemods/tests
 python -m unittest discover -s tools/release/tests
 ```
 
@@ -60,6 +82,8 @@ python tools/smoke run --exe engine/target/release/nvforever.exe --data "$D" --f
 # --size 3840x2160 runs every game in that window size, --extra-args "--graphics enhanced"
 # adds arguments to every nvforever launch (not fnvtool); plan shows both, the summary and
 # summary.json record them)
+# Every scenario against main's head, compared with the last such run (below: "The run on main").
+python tools/smoke/main_run.py --worktree ../nvf-main-run --state ../nvf-main-run-state --data "$D"
 # Stress tests: long trips, every cell, big fights; crashes, hangs, memory, slow frames
 # (design/stress-tests.md).
 python tools/stress --help
@@ -71,6 +95,40 @@ cd parity-lab && python -m fnvlab run                             # summary in r
 The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)
 and [adr/](adr/).
+
+### The run on main (#7892)
+
+CI has no game data, so no scenario runs there, and a branch's own run takes only the
+scenarios its changed files call for. `tools/smoke/main_run.py` is the run of all of them
+on main as a whole, for a machine with the game installed:
+
+```bash
+python tools/smoke/main_run.py --worktree ../nvf-main-run --state ../nvf-main-run-state --data "$D"
+```
+
+- It owns the `--worktree` checkout (made on the first run): puts it at `origin/main`,
+  builds `nvforever` and `fnvtool` there with `--release --locked` and runs that checkout's
+  `python tools/smoke run --all`, so the programs judged are the commit it names.
+- It compares with the last recorded run (`<state>/runs.jsonl`). A scenario that fails now
+  and did not then is new; new failures run once more with one game on the machine, and one
+  that passes then is listed as flaky instead.
+- `<state>/runs/<commit>/report.md` lists the new failures, main's first-parent commits
+  since the compared run and, for each failure, which of them changed a file the scenario's
+  `paths` name. Exit code 1 when there is a new failure, 2 when the run could not be made.
+- `--area nvse jip …` runs part of the scenarios (recorded apart from the full runs), for a
+  shorter check more often. `--report --issue-repo OWNER/NAME` opens an issue for new
+  failures and, with `--log-issue N`, comments each run's one-line result on that issue;
+  the report names this machine's folders as `<Data>`, `<home>` and so on.
+- The state folder holds game logs: keep it outside the repository.
+
+Once a night on Windows (Task Scheduler; the task runs as the signed-in user, since the
+games need a desktop):
+
+```
+schtasks /Create /TN "NVForever main smoke" /SC DAILY /ST 02:00 /TR "python C:\path\to\NVForever\tools\smoke\main_run.py --worktree C:\path\to\nvf-main-run --state C:\path\to\nvf-main-run-state --data \"C:\path\to\Data\" --report --issue-repo LootJunkieAzza/NVForever"
+```
+
+A stable release is cut only from a commit this run passed on (releasing.md).
 
 ## Running
 
@@ -121,6 +179,29 @@ quicksave/quickload, Esc pause, `` ` `` console, F12 screenshot, saved as
 `nvforever-NNN.png` in the home's `screenshots` folder at the first free number); the full list is in
 [spec-notes/controls.md](spec-notes/controls.md). In the explorer:
 W/A/S/D move, Q/E down/up, Shift faster, right mouse drag look, wheel speed, `[`/`]` hour.
+
+### The script profiler
+
+Where the frames' script time goes on a mod list: set `NVF_SCRIPT_PROFILE` before a
+`--play` run. `1` logs a report every 10 s (`NVF_SCRIPT_PROFILE_SECONDS` sets another
+interval), lines starting `script profile:`; a path also writes the report there as JSON,
+replaced at each report:
+
+```powershell
+$env:NVF_SCRIPT_PROFILE = "$PWD\script-profile.json"
+cargo run --release --bin nvforever -- --data $D --play --load "Save 3"
+python ..\tools\profile\script_profile.py script-profile.json > scripts.md            # the last window
+python ..\tools\profile\script_profile.py --compare before.json after.json            # a change's effect
+```
+
+The report names, in ms a frame: the scripts by their own time (with statements a frame
+and ns a statement, the interpreter's share), the engine functions scripts call by their
+own time (the engine's hotpaths, to optimise in Rust), which script calls them, functions
+slow per call, scripts with a run of 4 ms or more, scripts run over 50 times a frame, and
+the scripts' problems (script errors such as the step budget, skipped calls of functions
+not built, failed calls); the summariser adds every plugin's scripts up. Own time leaves
+out the runs and functions underneath. Off, it costs one test a run and a call
+(`crates/fnv-game/src/script_profile.rs`).
 
 The asset viewer:
 
@@ -227,7 +308,7 @@ tools/capture/  independent readers, in-game capture plugin and jobs, xEdit expo
 tools/smoke/    smoke runner: game-run scenarios as data (scenarios.toml)
 tools/stress/   stress tests: long runs looking for crashes, hangs, leaks, slow frames
 tools/play/     playtest launchers (Play.ps1: the game at named places)
-tools/release/  launchers and notes packed into the release archives
+tools/release/  launchers and notes packed into the release archives (cutting a release: docs/releasing.md)
 docs/
   spec-notes/   clean-room format/behaviour notes (tagged documented/observed/hypothesis)
   design/       per-layer and per-system designs
