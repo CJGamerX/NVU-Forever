@@ -79,7 +79,8 @@ use crate::ui_pointer::PointerState;
 use bevy::ui::{RelativeCursorPosition,UiGlobalTransform};
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use fnv_sim::FormId;
-use model::{Command, MenuModel, Mode, Side};
+pub(crate) use model::Mode;
+use model::{Command, MenuModel, Side};
 use nvf_assets::GameData;
 
 /// The open menu, if any: `Some` while in `PlayState::Menu`, and while a barter menu is
@@ -303,7 +304,8 @@ fn f9_opens_nearest_container(
     let pos = space::to_game(cam.translation());
     match model::nearest_container(&sim.world, sim.refs, here.interior.map(FormId), FormId(here.world), pos) {
         Some((id, dist)) => {
-            let name = sim.base_of(id.0).and_then(|b| sim.name(b)).unwrap_or("?");
+            let name = sim.base_of(id.0).and_then(|b| sim.name(b));
+            let name = name.as_deref().unwrap_or("?");
             info!("F10: nearest container {id} ({name}) at {dist:.0} units");
             out.write(OpenContainer { container: id.0 });
         }
@@ -337,8 +339,13 @@ pub fn no_menu(active: Res<ActiveMenu>) -> bool {
     active.0.is_none()
 }
 
-/// The barter menus scripts asked for (ShowBarterMenu), as [`OpenBarter`].
-fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, mut out: MessageWriter<OpenBarter>) {
+/// The barter menus scripts asked for (ShowBarterMenu), as [`OpenBarter`]. While a
+/// terminal is up the requests wait: the terminal closes for them
+/// (`crate::terminal::leave_for_barter`, #7737) and they open over the world after.
+fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, terminal: Option<Res<crate::terminal::TerminalScreen>>, mut out: MessageWriter<OpenBarter>) {
+    if terminal.is_some_and(|t| t.0.is_some()) {
+        return;
+    }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     for r in std::mem::take(&mut rt.game.barter_requests) {
         info!("menu: a script opens the barter menu with {} (discount {})", r.merchant, r.discount);
@@ -503,13 +510,13 @@ pub(crate) fn open_menus(
                 if let Some(s) = sells {
                     m.set_sells(&mut sim.world, s)?;
                     let held = m.trade.as_ref().map_or(&[][..], |t| &t.withheld[..]);
-                    let list: Vec<String> = held.iter().map(|(i, c)| format!("{} ({c})", model::display_name(sim.world.forms, *i))).collect();
+                    let list: Vec<String> = held.iter().map(|(i, c)| format!("{} ({c})", model::display_name(&sim.world, *i))).collect();
                     info!("barter: {merchant} holds back {} item(s) outside its services: {}", held.len(), if list.is_empty() { "none".into() } else { list.join(", ") });
                 }
                 // Its own items lying loose in its cell, offered too (`model::owned_loose`, #3350).
                 let loose = model::owned_loose(&sim.world, merchant);
                 if !loose.is_empty() {
-                    let names: Vec<String> = loose.iter().filter_map(|r| sim.world.peek(*r).map(|s| s.base).or_else(|| sim.refs.get(*r).map(|p| p.base))).map(|i| model::display_name(sim.world.forms, i)).collect();
+                    let names: Vec<String> = loose.iter().filter_map(|r| sim.world.peek(*r).map(|s| s.base).or_else(|| sim.refs.get(*r).map(|p| p.base))).map(|i| model::display_name(&sim.world, i)).collect();
                     info!("barter: {merchant} also offers {} owned loose item(s) lying in its cell: {}", loose.len(), names.join(", "));
                 }
                 Ok(m)
@@ -1986,6 +1993,21 @@ mod wheel_hold_tests {
         assert_eq!(run_barter_key(true, KeyCode::KeyD), vec![Command::Focus(Side::Container)]);
         assert_eq!(run_barter_key(true, KeyCode::Enter), vec![Command::One]);
         assert_eq!(run_barter_key(true, KeyCode::Space), vec![Command::Accept]);
+        // W/S still move the selection.
+        assert_eq!(run_barter_key(true, KeyCode::KeyW), vec![Command::Up]);
+        assert_eq!(run_barter_key(true, KeyCode::KeyS), vec![Command::Down]);
+        // The controller's X presses the key that accepts, on or off (#6522: on, it pressed
+        // A, which moved the focus left), and the Accept hint names that key.
+        let barter = crate::pad::at_menu(crate::script::MENU_BARTER);
+        for wasd in [false, true] {
+            let x = crate::pad::menu_key_at_with(GamepadButton::West, barter, wasd).unwrap();
+            assert_eq!(run_barter_key(wasd, x), vec![Command::Accept], "wasd {wasd}");
+            let shown = crate::pad::accept_keys(wasd)[0];
+            assert_eq!(run_barter_key(wasd, shown), vec![Command::Accept], "wasd {wasd}");
+            assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(wasd), barter, crate::pad::Labels::Xbox), "[X]");
+        }
+        assert_eq!(crate::pad::accept_hint("A)", barter, false), "A)");
+        assert_eq!(crate::pad::accept_hint("A)", barter, true), "[Space]");
 
         let run_qty_key = |wasd: bool, key: KeyCode| -> Vec<Command> {
             let mut app = App::new();

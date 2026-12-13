@@ -426,6 +426,39 @@ pub(crate) fn sync_sneak_bounding_box(
     }
 }
 
+/// The game setting a jump out of the water multiplies the jump height by
+/// [observed: `fJumpSwimmingMult` reads 2 in FalloutNV.esm, physics.md §6.6].
+pub const SWIM_JUMP_SETTING: &str = "fJumpSwimmingMult";
+
+/// The swim jump multiplier the load order sets, as it is now (a script's or the console's
+/// SetGameSetting included): the running game's settings, else the plugins', else
+/// `fnv_phys`'s default (2, the value FalloutNV.esm sets) [design: #7377 gap 5].
+pub(crate) fn swim_jump_mult(game: Option<&fnv_sim::World>, plugins: Option<&fnv_sim::World>) -> f32 {
+    game.and_then(|w| w.setting_f32(SWIM_JUMP_SETTING))
+        .or_else(|| plugins.and_then(|w| w.setting_f32(SWIM_JUMP_SETTING)))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or_else(|| fnv_phys::CharacterParams::default().swim_jump_mult)
+}
+
+/// Keep the player's and the actors' swim jump ([`fnv_phys::CharacterParams::swim_jump_mult`])
+/// on the load order's `fJumpSwimmingMult` ([`swim_jump_mult`]): it was the built-in 2
+/// whatever a mod or SetGameSetting set (#7377).
+pub(crate) fn sync_swim_jump(
+    sim: Option<Res<SimState>>,
+    script: Option<Res<crate::script::ScriptState>>,
+    mut phys: Option<ResMut<PhysState>>,
+) {
+    let Some(p) = phys.as_deref_mut() else { return };
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.world);
+    let mult = swim_jump_mult(game, sim.as_deref().map(|s| &s.world));
+    if let Some(c) = p.player.as_mut() {
+        c.params.swim_jump_mult = mult;
+    }
+    for body in p.npcs.values_mut() {
+        body.ch.params.swim_jump_mult = mult;
+    }
+}
+
 pub struct PlayerPlugin;
 
 impl Plugin for PlayerPlugin {
@@ -471,7 +504,7 @@ impl Plugin for PlayerPlugin {
             .add_message::<crate::seamless::PlaceSwap>()
             .add_systems(
                 Update,
-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, step, crate::phys::settle_created, sync_sim, log_status)
+                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step, crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
                     .after(crate::phys::PhysSystems),
@@ -566,6 +599,7 @@ impl Plugin for PlayerPlugin {
         );
         // The detached camera's switch and its 360-degree movement rows (`crate::control`).
         crate::control::add_detached_camera(app);
+        crate::control::add_aim_mode(app);
         // The holstered and the aiming camera spots and where they are: each slider greyed
         // while its switch is off (`settings_layout::NEEDS`) [design: owner 2026-12-07 and
         // 2026-12-08, #6536].
@@ -766,13 +800,20 @@ fn grab_cursor(
     mut wanted_before: Local<Option<(bool, bool)>>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     pad_pointer: Option<Res<crate::pad::pointer::PadPointer>>,
-    glance: Option<Res<crate::pipboy::glance::Glance>>,
+    (glance, phase3f, phase3g): (
+        Option<Res<crate::pipboy::glance::Glance>>,
+        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
+        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
+    ),
     #[cfg(target_os = "ios")] mut ios_capture: ResMut<IosMouseCapture>,
 ) {
     let Ok((window, mut cursor)) = windows.single_mut() else { return };
     // The Pip-Boy glance has the pointer free while it is up (its screen is picked with it);
     // the view does not turn with the mouse then, the walk goes on.
     let glanced = glance.is_some_and(|g| g.open());
+    // A modal API 0.3 `ui-menus` panel or the Code Mod DevTools panel unlocks the cursor cleanly.
+    let codemod_modal = phase3f.is_some_and(|b| b.has_modal_open())
+        || phase3g.is_some_and(|b| b.is_devtools_open());
     // A script's HUD cursor (ToggleHUDCursor, `crate::script_switches`): the pointer shows
     // over the world, free.
     let hud_cursor = switches.is_some_and(|s| s.hud_cursor) && *state.get() == PlayState::Playing;
@@ -788,13 +829,13 @@ fn grab_cursor(
     // tool (`crate::live_tool`) has the pointer free over the running game.
     let tool = live_tool.is_some_and(|t| t.holds());
     let playing = !creating && !tool && (matches!(*state.get(), PlayState::Playing | PlayState::Loading) || look.is_some_and(|l| l.0) || free_cam.is_some_and(|f| f.active) || photo.is_some_and(|p| p.active));
-    let film = intro.as_ref().is_some_and(|i| i.is_playing());
+    let film = intro.as_ref().is_some_and(|i| i.holds_game());
     let scene = view.is_some_and(|v| v.0) && *state.get() != PlayState::Menu && !boxed && !creating;
     // The classic VATS style's target screen has the pointer: its parts and arrows are
     // chosen with it [observed: the owner's screenshots of the original's VATS, 2026-11-10].
     let targeting = vats.is_some_and(|v| v.pointer_wanted());
     let sleeping = crate::pad::pointer::asleep(pad_pointer.as_deref());
-    let wanted = !sleeping && (creating || targeting || glanced || ((!playing || boxed) && !film && !scene));
+    let wanted = !sleeping && (creating || targeting || glanced || codemod_modal || ((!playing || boxed) && !film && !scene));
     // Logged when it changes, and when a film starts or ends over a pointer already hidden.
     if *wanted_before != Some((wanted, film)) {
         let why = if sleeping {
@@ -813,7 +854,7 @@ fn grab_cursor(
         info!("pointer: {}{why}", if wanted { "shown" } else { "hidden" });
         *wanted_before = Some((wanted, film));
     }
-    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced;
+    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced && !codemod_modal;
     // Windows cannot lock the cursor in place; confining it still gives raw motion.
     // NativeActivity has no desktop pointer-lock API. Touch supplies look deltas
     // directly; repeatedly requesting a lock makes winit retry/log every frame.
@@ -845,6 +886,13 @@ type MovementContext<'w> = (
     Option<Res<'w, crate::tweaks::TweakSettings>>,
 );
 
+type MoveGateContext<'w> = (
+    Option<Res<'w, ViewDriven>>,
+    Option<Res<'w, crate::codemod_p2b::CameraLayerState>>,
+    Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
+    Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+);
+
 /// The movement controls: Forward, Back, Slide Left and Right; running unless Run is held
 /// while Always Run is on (and the other way round); Auto Move walks forward until
 /// Forward or Back is pressed [hypothesis]; Jump.
@@ -854,7 +902,7 @@ pub fn read_input(
     mut control: ResMut<PlayerControl>,
     mut intent: ResMut<MoveIntent>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
-    driven: Option<Res<ViewDriven>>,
+    (driven, cam_layers, phase3f, phase3g): MoveGateContext<'_>,
     (held_sneak, touch_switch, touch_move, tweaks): MovementContext<'_>,
 ) {
     // All early-return paths publish neutral Jump, including a loading/arm cover.
@@ -863,7 +911,11 @@ pub fn read_input(
         *intent = MoveIntent::default();
         return;
     }
-    if driven.is_some_and(|d| d.0) {
+    if driven.is_some_and(|d| d.0)
+        || cam_layers.as_deref().is_some_and(|c| c.locks_player_movement())
+        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
+        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+    {
         // An animation has the view: the player stays where it plays it.
         control.auto_move = false;
         *intent = MoveIntent::default();
@@ -1050,7 +1102,13 @@ impl Default for ReloadPace {
 /// The step's settings: the tweaks, the console's control of the player, and what the other
 /// co-op players are doing ([`crate::coop_hold`]).
 /// What takes the mouse look away from the player: the free camera, Photo Mode and a live tool.
-type LookHolds<'w> = (Option<Res<'w, crate::free_cam::FreeCam>>, Option<Res<'w, crate::photo_mode::PhotoMode>>, Option<Res<'w, crate::live_tool::LiveTool>>);
+type LookHolds<'w> = (
+    Option<Res<'w, crate::free_cam::FreeCam>>,
+    Option<Res<'w, crate::photo_mode::PhotoMode>>,
+    Option<Res<'w, crate::live_tool::LiveTool>>,
+    Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
+    Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+);
 type StepSettings<'w> = (Option<Res<'w, crate::tweaks::TweakSettings>>, Option<ResMut<'w, PlayerControl>>, Option<Res<'w, crate::coop_hold::CoopHold>>);
 
 /// What slows or speeds the player's steps: crippled legs, a two-handed weapon's run, the
@@ -1196,7 +1254,7 @@ pub(crate) fn mouse_look(
     mut player: ResMut<Player>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     driven: Option<Res<ViewDriven>>,
-    (free_cam, photo, live_tool): LookHolds<'_>,
+    (free_cam, photo, live_tool, phase3f, phase3g): LookHolds<'_>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     assist: Option<Res<crate::aim_assist::AimAssistState>>,
     (talk, switches, mut mouse_guard, gyro, platform, touch_switch, controller_aim, ads): LookContext<'_, '_>,
@@ -1232,9 +1290,20 @@ pub(crate) fn mouse_look(
     // The console's free camera takes the mouse (`crate::free_cam`), and so do photo mode
     // (`crate::photo_mode`) and the weapon wheel while it is open (`crate::weapon_wheel`);
     // a playing kill camera holds it (`crate::kill_cam`). A script's HUD cursor has the
-    // mouse too (ToggleHUDCursor, `crate::script_switches`), and a live tool its panel
-    // (`crate::live_tool`; the right stick does not turn the view either).
-    if driven.is_some_and(|d| d.0) || free_cam.is_some_and(|f| f.on) || photo.is_some_and(|p| p.on) || live_tool.is_some_and(|t| t.holds()) || control.wheel || kill_cam.is_some_and(|k| k.active()) || switches.as_deref().is_some_and(|s| s.hud_cursor) {
+    // mouse too (ToggleHUDCursor, `crate::script_switches`), a live tool its panel
+    // (`crate::live_tool`; the right stick does not turn the view either), an open
+    // modal `ui-menus` panel (`crate::codemod_p3f`), and the Code Mod DevTools
+    // panel (`crate::codemod_p3g`).
+    if driven.is_some_and(|d| d.0)
+        || free_cam.is_some_and(|f| f.on)
+        || photo.is_some_and(|p| p.on)
+        || live_tool.is_some_and(|t| t.holds())
+        || control.wheel
+        || kill_cam.is_some_and(|k| k.active())
+        || switches.as_deref().is_some_and(|s| s.hud_cursor)
+        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
+        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+    {
         return;
     }
     // The right stick's turn this frame, as mouse counts of a thousandth of a radian
@@ -1713,6 +1782,20 @@ fn sync_sneak_heights(p: &mut PhysState, intent: &mut MoveIntent, control: Optio
 
 /// Fixed steps of the character for the frame's time; the camera's feet between the last
 /// two.
+fn move_player_with_tracking(
+    world: &mut fnv_phys::PhysWorld,
+    character: &mut fnv_phys::Character,
+    input: CharacterInput,
+    hooks: Option<&crate::codemod_p2b::Phase2bEventQueue>,
+) -> fnv_phys::CharacterStep {
+    let wants = hooks.is_some_and(|q| {
+        q.wants(crate::codemod_p2b::Phase2bHook::MovementTick)
+            || q.wants(crate::codemod_p2b::Phase2bHook::Footstep)
+    });
+    character.set_track_ground_info(wants);
+    world.move_character(character, input)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step(
     mut stroke_time: Local<f32>,
@@ -1726,7 +1809,7 @@ fn step(
     mut status: ResMut<Status>,
     (limbs, pace, perk_pace, reload_pace, stat_pace, toddler, sprinting): Paces,
     (turbo, mut load, mut rate): Meters,
-    (mut seat, mut landed): (ResMut<crate::furniture::PlayerSeat>, MessageWriter<crate::rumble::Landed>),
+    (mut seat, mut landed, mut p2b_hooks): (ResMut<crate::furniture::PlayerSeat>, MessageWriter<crate::rumble::Landed>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
     (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
     (tweaks, mut control, hold): StepSettings,
@@ -2025,7 +2108,11 @@ fn step(
             let agility = stat_pace.as_deref().map_or(1.0, |p| p.1);
             c.params.jump_height = base.jump_height * t.crippled_leg_jump.powi(legs) * speed * agility;
         }
-        let s = p.world.move_character(c, CharacterInput { velocity: go, jump: intent.jump && i == 0, vertical: vz, view });
+        let s = move_player_with_tracking(
+            &mut p.world, c,
+            CharacterInput { velocity: go, jump: intent.jump && i == 0, vertical: vz, view },
+            p2b_hooks.as_deref(),
+        );
         jump_events.record(FormId::PLAYER_REF, &s);
         if let Some(f) = c.freed.take() {
             info!(
@@ -2033,6 +2120,7 @@ fn step(
                 f.from[0], f.from[1], f.from[2], f.overhang, f.to[0], f.to[1], f.to[2]
             );
         }
+        record_p2b_step(p2b_hooks.as_deref_mut(), FormId::PLAYER_REF, dt, c, &s);
         if inertia.ground() {
             // A landing lands into the inertia, not the game's landing speed profile; a
             // hard one takes speed out of it (Landing weight).
@@ -2072,7 +2160,7 @@ fn step(
             }
         }
         drop(move_span);
-        move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, dt, &mut jump_events);
+        move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, p2b_hooks.as_deref_mut(), dt, &mut jump_events);
         {
             let _span = info_span!("phys::world_step").entered();
             p.world.step();
@@ -2107,12 +2195,14 @@ fn step(
 /// The actors another system walks, by the velocity it gave each: their moves planned at
 /// once on the compute pool (`PhysWorld::plan_move`, which only reads the world), then put
 /// into the world in turn, as each would have been alone.
+#[allow(clippy::too_many_arguments)]
 fn move_npcs(
     world: &mut fnv_phys::PhysWorld,
     npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>,
     walking: Vec<[f32; 2]>,
     mut falls: Option<&mut crate::falls::Falls>,
     fell: &mut MessageWriter<crate::falls::Fell>,
+    mut p2b_hooks: Option<&mut crate::codemod_p2b::Phase2bEventQueue>,
     dt: f32,
     jump_events: &mut jump_event::JumpEvents,
 ) {
@@ -2136,6 +2226,7 @@ fn move_npcs(
     for ((id, b, _), (was_footing, s, push)) in moving.into_iter().zip(plans) {
         world.apply_move(&b.ch, push);
         jump_events.record(FormId(id), &s);
+        record_p2b_step(p2b_hooks.as_deref_mut(), FormId(id), dt, &b.ch, &s);
         let (f, from) = (b.ch.feet, b.prev_feet);
         b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), dt);
         if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s, dt)) {
@@ -2197,8 +2288,33 @@ fn step_npcs_alone(
         all.truncate(placed);
         b.list = all;
     }
-    move_npcs(world, npcs, walking, falls, fell, dt, jump_events);
+    move_npcs(world, npcs, walking, falls, fell, None, dt, jump_events);
     listed
+}
+
+fn record_p2b_step(
+    p2b: Option<&mut crate::codemod_p2b::Phase2bEventQueue>,
+    actor: FormId,
+    dt: f32,
+    c: &fnv_phys::Character,
+    step: &fnv_phys::CharacterStep,
+) {
+    let Some(q) = p2b else { return };
+    if step.jump_started && q.wants(crate::codemod_p2b::Phase2bHook::Jump) {
+        q.push(crate::codemod_p2b::Phase2bEvent::Jump { actor, feet: step.feet });
+    }
+    if q.wants(crate::codemod_p2b::Phase2bHook::MovementTick) {
+        q.push(crate::codemod_p2b::Phase2bEvent::MovementTick {
+            actor,
+            dt,
+            feet: step.feet,
+            velocity: c.get_velocity(),
+            grounded: step.grounded,
+            swimming: step.swimming,
+            sliding: step.sliding,
+            wall_normal: c.ground_info().wall_contact_normal,
+        });
+    }
 }
 
 /// Feet, cell, heading and pitch last written to the simulation.
@@ -2313,6 +2429,59 @@ fn log_status(time: Res<Time>, phys: Res<PhysState>, player: Res<Player>, mut st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The swim jump reads the load order's `fJumpSwimmingMult`, a run-time change before
+    /// the plugins' value, and the built-in 2 without either (#7377 gap 5); the sync puts
+    /// it on the player's character.
+    #[test]
+    fn swim_jump_follows_the_load_order_setting() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_sim::settings::Setting;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+        let empty: &'static FormStore = Box::leak(Box::default());
+        let refs: &'static RefTable = Box::leak(Box::default());
+        let mut store = FormStore::default();
+        store.settings.insert(SWIM_JUMP_SETTING.to_ascii_lowercase(), Setting::Float(3.5));
+        let forms: &'static FormStore = Box::leak(Box::new(store));
+        let none = World::new(empty, refs, SimConfig::default());
+        let plugins = World::new(forms, refs, SimConfig::default());
+        let mut game = World::new(forms, refs, SimConfig::default());
+        assert_eq!(swim_jump_mult(None, Some(&none)), 2.0, "the built-in default");
+        assert_eq!(swim_jump_mult(None, Some(&plugins)), 3.5, "the plugins' value");
+        game.change_setting(SWIM_JUMP_SETTING, Setting::Float(0.5)).unwrap();
+        assert_eq!(swim_jump_mult(Some(&game), Some(&plugins)), 0.5, "a run-time change wins");
+
+        let mut app = App::new();
+        let mut phys = PhysState::default();
+        phys.place_player([0.0; 3], 1.0, 1.0);
+        assert_eq!(phys.player.as_ref().unwrap().params.swim_jump_mult, 2.0);
+        app.insert_resource(phys).insert_resource(crate::sim::SimState { forms, refs, world: plugins });
+        app.world_mut().run_system_once(sync_swim_jump).unwrap();
+        assert_eq!(app.world().resource::<PhysState>().player.as_ref().unwrap().params.swim_jump_mult, 3.5);
+    }
+
+    #[test]
+    fn player_ground_tracking_follows_live_subscriptions_on_move() {
+        use crate::codemod_p2b::{Phase2bEventQueue, Phase2bHook};
+        let mut world = fnv_phys::PhysWorld::new(fnv_phys::PhysParams::default());
+        let mut player = world.add_character(0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 1.0]);
+        let mut hooks = Phase2bEventQueue::default();
+        move_player_with_tracking(&mut world, &mut player, CharacterInput::default(), None);
+        assert!(!player.track_ground_info);
+        hooks.subscribe("observer", Phase2bHook::MovementTick);
+        move_player_with_tracking(&mut world, &mut player, CharacterInput::default(), Some(&hooks));
+        assert!(player.track_ground_info);
+        hooks.retire_owner("observer");
+        move_player_with_tracking(&mut world, &mut player, CharacterInput::default(), Some(&hooks));
+        assert!(!player.track_ground_info);
+        hooks.subscribe("observer", Phase2bHook::Footstep);
+        move_player_with_tracking(&mut world, &mut player, CharacterInput::default(), Some(&hooks));
+        assert!(player.track_ground_info);
+        hooks.unsubscribe("observer", Phase2bHook::Footstep);
+        move_player_with_tracking(&mut world, &mut player, CharacterInput::default(), Some(&hooks));
+        assert!(!player.track_ground_info);
+    }
+
     include!("player/main_input_union_tests.rs");
     use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -2400,7 +2569,7 @@ mod tests {
                 for (i, body) in npcs.values_mut().enumerate() {
                     body.jump = *frame == 75 && i.is_multiple_of(2);
                 }
-                move_npcs(world, npcs, (0..n).map(|i| velocity(i, *frame)).collect(), Some(&mut falls), &mut fell, dt, &mut jump_events);
+                move_npcs(world, npcs, (0..n).map(|i| velocity(i, *frame)).collect(), Some(&mut falls), &mut fell, None, dt, &mut jump_events);
                 world.step();
                 *frame += 1;
             });

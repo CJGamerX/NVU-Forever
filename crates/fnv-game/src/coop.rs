@@ -562,7 +562,8 @@ fn is_default_extra(e: &RefExtra) -> bool {
 
 /// What [`PlayerState`] holds that belongs to one character and not to the shared game:
 /// who the character is and how it has grown. The fields have [`PlayerState`]'s names
-/// and meanings. Left shared (in [`PlayerState`] only): map markers and fast travel,
+/// and meanings. Left shared (in [`PlayerState`] only): map markers and fast travel (the markers a guest
+/// found are carried by the engine's guest save, `nvf-play` `save::carry_found_markers`),
 /// dialogue topics, reputation and crimes, factions the player is an enemy of,
 /// challenges, achievements, casino winnings and bans, the controls scripts disabled,
 /// hardcore, the character-generation flag, Pip-Boy display switches.
@@ -910,11 +911,21 @@ impl Game<'_> {
         counted.saturating_sub(self.coop_deaths_taken_back.get(&base).copied().unwrap_or(0))
     }
 
-    /// Whether a guest's conversation with `actor` would offer anything but Goodbye.
+    /// Whether a guest's conversation with `actor` would offer anything but a way out
+    /// ([`Game::guest_offers`]). Without it the guest gets no Talk on that actor and no
+    /// conversation opens. This does not suppress OnActivate [design, #7757].
     pub fn guest_can_talk(&mut self, actor: FormId) -> bool {
         let Some(greeting) = self.data.greeting else { return false };
-        let goodbye = self.data.goodbye;
-        self.guest_opening(actor, greeting).iter().any(|c| Some(c.topic) != goodbye)
+        let choices = self.guest_opening(actor, greeting);
+        choices.iter().any(|c| self.guest_offers(c))
+    }
+
+    /// Whether `c` gives a guest something to do: not the game's GOODBYE and not a line of
+    /// the speaker's own that only takes leave ([`only_takes_leave`]), which
+    /// [`Game::guest_choices`] keeps as the way out.
+    pub(crate) fn guest_offers(&self, c: &crate::dialogue::Choice) -> bool {
+        let data = self.data;
+        Some(c.topic) != data.goodbye && !data.infos.get(&c.info).is_some_and(|d| only_takes_leave(data, d))
     }
 
     /// What a guest's conversation with `actor` opens on: the choices of the line of
@@ -1072,7 +1083,8 @@ impl Game<'_> {
         if self.would_attack(actor, guest) {
             return Some(self.combat_reason(actor, guest));
         }
-        let out = self.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained || e.teammate);
+        let out = self.has_teammate_flag(actor)
+            || self.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained);
         let radius = self.aggro_radius(actor)?;
         (!out
             && f64::from(distance) <= radius * crate::aggro::AGGRO_ATTACK_SHARE
