@@ -133,6 +133,11 @@ python tools/smoke run --exe <engine target>/release/nvforever.exe --data <Data>
 - **Stop only your own runner, by the PID you started.** Never stop processes by a
   command-line match or with `taskkill /T` on a shell you did not start: on 2026-10-24 one
   such match stopped every session's smoke runner on the machine.
+- **Main as a whole: `python tools/smoke/main_run.py`** (#7892; docs/development.md, "The run on
+  main"). It builds main's head in a checkout of its own, runs every scenario, compares with
+  the last such run and reports the new failures with the commits since. A session does not
+  start it unasked (hours of games); its issues ("Smoke on main: … newly fail at …") are
+  regressions on main and come before new work in the same area.
 - Fix or explain every FAIL. KNOWN marks a check that fails on main for a stated reason;
   it does not fail the run, and a "now passes" line says the mark can go.
 - **After merging anything into a branch: `python tools/smoke verify`** (fails when the
