@@ -16,6 +16,7 @@
 // (rtgi-volume.md "The exterior window"); a room's has 0 there, and its light never reads them.
 
 @if(NVF_RT_BOUNCE_CONTACT) import nvforever::rt_shadows::nvf_overhead_visibility;
+@if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) import nvforever::rt_shadows::nvf_contact_occlusion;
 
 struct NvfRtgiVolume {
     // xyz: the first point that is not of the shell (Bevy's world, game units); w: 1 / spacing.
@@ -206,12 +207,17 @@ fn nvf_rtgi_light(ambient: vec3<f32>, sum: vec3<f32>, occlusion: vec3<f32>, p: v
     }
     let k = nvf_rtgi.fit.y + (1.0 - nvf_rtgi.fit.y) * min(nvf_rtgi.fit.x * read.v, 1.0);
     @if(!NVF_RT_BOUNCE_CONTACT) let bounce = nvf_rtgi.light.y * read.e * occlusion;
-    @if(NVF_RT_BOUNCE_CONTACT) var bounce = nvf_rtgi.light.y * read.e * occlusion;
+    @if(NVF_RT_BOUNCE_CONTACT && !NVF_RT_CONTACT_AO) var bounce = nvf_rtgi.light.y * read.e * occlusion;
     // F8 Off and the removal view ignore the bounce. A zero gain, empty probe read or
     // complete occlusion also leaves no bounce to attenuate.
-    @if(NVF_RT_BOUNCE_CONTACT) if nvf_rtgi.light.z > 0.0 && nvf_rtgi.light.w < 1.5 && any(bounce > vec3(0.0)) {
+    @if(NVF_RT_BOUNCE_CONTACT && !NVF_RT_CONTACT_AO) if nvf_rtgi.light.z > 0.0 && nvf_rtgi.light.w < 1.5 && any(bounce > vec3(0.0)) {
         bounce *= nvf_overhead_visibility(p, g);
     }
+    @if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) var bounce_ao = occlusion;
+    @if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) if nvf_rtgi.light.z > 0.0 && nvf_rtgi.light.w < 1.5 {
+        bounce_ao = nvf_contact_occlusion(occlusion, g);
+    }
+    @if(NVF_RT_BOUNCE_CONTACT && NVF_RT_CONTACT_AO) let bounce = nvf_rtgi.light.y * read.e * bounce_ao;
     nvf_rtgi_taken = vec4(bounce, k);
     nvf_rtgi_lit = true;
     var light = nvf_rtgi_linear(sum - (1.0 - nvf_rtgi.light.x) * k * ambient) + bounce;

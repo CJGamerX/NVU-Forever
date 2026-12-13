@@ -7,8 +7,9 @@
 //! - **Default** is built in and carries Bevy's default grading, the rendering mode's own
 //!   curve, neutral bloom/sharpening multipliers (`1.0` / `0.0`), and zero post effects, so
 //!   vanilla, Enhanced, Physical lighting, and HDR output are unchanged to the bit.
-//! - Additional built-in opt-in presets (`AgX Neutral`, `Mojave Filmic`) sit beside Default
-//!   as opt-in choices on the `tonemap-preset` row and are never active by default.
+//! - Additional built-in opt-in presets (`AgX Neutral`, `Mojave Filmic`, `Mojave Clarity`,
+//!   `Desert Noir`) sit beside Default as opt-in choices on the `tonemap-preset` row and
+//!   are never active by default.
 //! - User presets are shareable TOML files (`format = 1`; 0.9.0's flat tonemapping files
 //!   still load, except one named like a newer built-in) in `<NVForever home>\Tonemapping\` (read at the start;
 //!   [`TonePreset::from_toml`]). Editing the active file on disk reloads it live without a
@@ -35,6 +36,14 @@ pub const AGX_NEUTRAL_NAME: &str = "AgX Neutral";
 /// Built-in opt-in preset: AgX curve with warm golden Mojave highlight roll-off, dusty
 /// desert shadow warmth, and subtle solar halation [design].
 pub const MOJAVE_FILMIC_NAME: &str = "Mojave Filmic";
+/// Built-in opt-in preset: crisp, cooler, lower-haze AgX desert daylight look with light
+/// sharpening and restrained bloom [design, #7524].
+pub const MOJAVE_CLARITY_NAME: &str = "Mojave Clarity";
+/// Built-in opt-in preset: moody desaturated Blender Filmic western look with subtle lens
+/// vignette, fine film grain, and atmospheric depth [design, #7524].
+pub const DESERT_NOIR_NAME: &str = "Desert Noir";
+/// All built-in preset names in settings-list order.
+const BUILTIN_NAMES: [&str; 5] = [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, MOJAVE_CLARITY_NAME, DESERT_NOIR_NAME];
 /// The file format this build reads and writes.
 pub const FORMAT: i64 = 1;
 /// Soft character caps for optional metadata strings [design].
@@ -58,6 +67,9 @@ pub const SHARPENING_RANGE: (f32, f32) = (0.0, 2.0);
 pub const WARMTH_RANGE: (f32, f32) = (-1.0, 1.0);
 pub const VIGNETTE_RANGE: (f32, f32) = (0.0, 1.0);
 pub const FILM_GRAIN_RANGE: (f32, f32) = (0.0, 1.0);
+pub const IMAGESPACE_TINT_RANGE: (f32, f32) = (0.0, 1.0);
+pub const SPLIT_TONE_STRENGTH_RANGE: (f32, f32) = (0.0, 1.0);
+pub const SPLIT_TONE_BALANCE_RANGE: (f32, f32) = (-1.0, 1.0);
 pub const LIGHTING_SCALE_RANGE: (f32, f32) = (0.0, 3.0);
 pub const AO_SCALE_RANGE: (f32, f32) = (0.0, 2.0);
 pub const ADAPT_EV_BIAS_RANGE: (f32, f32) = (-2.0, 2.0);
@@ -253,9 +265,9 @@ impl BloomPreset {
 }
 
 /// Optional post / lens controls (`[post]`) laid on `post.rs` (sharpening) and
-/// `imagespace.rs` (`imagespace.wesl::photo_look`) [design].
-/// All defaults (`sharpening = 1.0, warmth = 0.0, vignette = 0.0, film_grain = 0.0`) are
-/// exact no-ops.
+/// `imagespace.rs` (`imagespace.wesl::photo_look` and base `IMGS` tint) [design].
+/// All defaults (`sharpening = 1.0, warmth = 0.0, vignette = 0.0, film_grain = 0.0,
+/// imagespace_tint = 1.0`) are exact no-ops.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PostPreset {
     /// Multiplier on active CAS sharpening strength (0..=2; 1 = unchanged; skipped under FSR RCAS).
@@ -266,11 +278,14 @@ pub struct PostPreset {
     pub vignette: f32,
     /// Animated fine film grain (0..=1; 0 = off).
     pub film_grain: f32,
+    /// Multiplier on the base `IMGS` image-space colour tint amount before gameplay `IMAD`
+    /// modifiers compose on top (0..=1; 1 = unchanged, 0 = base tint removed) [design, #7524].
+    pub imagespace_tint: f32,
 }
 
 impl Default for PostPreset {
     fn default() -> Self {
-        Self { sharpening: 1.0, warmth: 0.0, vignette: 0.0, film_grain: 0.0 }
+        Self { sharpening: 1.0, warmth: 0.0, vignette: 0.0, film_grain: 0.0, imagespace_tint: 1.0 }
     }
 }
 
@@ -291,6 +306,7 @@ impl PostPreset {
             warmth: parse_clamped_f32(table.get("warmth"), "post.warmth", d.warmth, WARMTH_RANGE)?,
             vignette: parse_clamped_f32(table.get("vignette"), "post.vignette", d.vignette, VIGNETTE_RANGE)?,
             film_grain: parse_clamped_f32(table.get("film_grain"), "post.film_grain", d.film_grain, FILM_GRAIN_RANGE)?,
+            imagespace_tint: parse_clamped_f32(table.get("imagespace_tint"), "post.imagespace_tint", d.imagespace_tint, IMAGESPACE_TINT_RANGE)?,
         })
     }
 
@@ -312,6 +328,113 @@ impl PostPreset {
         if self.film_grain != d.film_grain {
             out.push_str(&format!("film_grain = {:?}\n", self.film_grain));
         }
+        if self.imagespace_tint != d.imagespace_tint {
+            out.push_str(&format!("imagespace_tint = {:?}\n", self.imagespace_tint));
+        }
+    }
+}
+
+/// Optional split-toning controls (`[split_tone]`) laid on `imagespace.rs` /
+/// `imagespace.wesl` [design, #7524]: luminance-preserving shadow and highlight RGB tints
+/// applied after `IMGS` grading and before VATS / `IMAD` fades / letterbox, leaving Pip-Boy
+/// screen pixels untouched. Defaults (`shadows_strength = 0.0, highlights_strength = 0.0`)
+/// are exact no-ops.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplitTonePreset {
+    /// Shadow tint RGB in `0..=1` (also accepts `"#RRGGBB"` hex on read; `[1, 1, 1]` neutral).
+    pub shadows: [f32; 3],
+    /// Shadow tint blend strength (`0..=1`; `0` off).
+    pub shadows_strength: f32,
+    /// Highlight tint RGB in `0..=1` (also accepts `"#RRGGBB"` hex on read; `[1, 1, 1]` neutral).
+    pub highlights: [f32; 3],
+    /// Highlight tint blend strength (`0..=1`; `0` off).
+    pub highlights_strength: f32,
+    /// Pivot balance between shadows and highlights (`-1..=1`; `0` pivots at mid-grey `0.5`,
+    /// negative expands highlights deeper, positive expands shadows higher).
+    pub balance: f32,
+}
+
+impl Default for SplitTonePreset {
+    fn default() -> Self {
+        Self { shadows: [1.0, 1.0, 1.0], shadows_strength: 0.0, highlights: [1.0, 1.0, 1.0], highlights_strength: 0.0, balance: 0.0 }
+    }
+}
+
+impl SplitTonePreset {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Whether either shadow or highlight tint has non-zero strength (drives shader skip).
+    pub fn is_active(self) -> bool {
+        self.shadows_strength > 0.0 || self.highlights_strength > 0.0
+    }
+
+    fn from_toml_table(table: &toml::Table) -> Result<Self, String> {
+        let d = Self::default();
+        Ok(Self {
+            shadows: parse_rgb(table.get("shadows"), "split_tone.shadows", d.shadows)?,
+            shadows_strength: parse_clamped_f32(table.get("shadows_strength"), "split_tone.shadows_strength", d.shadows_strength, SPLIT_TONE_STRENGTH_RANGE)?,
+            highlights: parse_rgb(table.get("highlights"), "split_tone.highlights", d.highlights)?,
+            highlights_strength: parse_clamped_f32(table.get("highlights_strength"), "split_tone.highlights_strength", d.highlights_strength, SPLIT_TONE_STRENGTH_RANGE)?,
+            balance: parse_clamped_f32(table.get("balance"), "split_tone.balance", d.balance, SPLIT_TONE_BALANCE_RANGE)?,
+        })
+    }
+
+    fn append_toml(self, out: &mut String) {
+        if self.is_default() {
+            return;
+        }
+        let d = Self::default();
+        out.push_str("\n[split_tone]\n");
+        if self.shadows != d.shadows {
+            out.push_str(&format!("shadows = [{:?}, {:?}, {:?}]\n", self.shadows[0], self.shadows[1], self.shadows[2]));
+        }
+        if self.shadows_strength != d.shadows_strength {
+            out.push_str(&format!("shadows_strength = {:?}\n", self.shadows_strength));
+        }
+        if self.highlights != d.highlights {
+            out.push_str(&format!("highlights = [{:?}, {:?}, {:?}]\n", self.highlights[0], self.highlights[1], self.highlights[2]));
+        }
+        if self.highlights_strength != d.highlights_strength {
+            out.push_str(&format!("highlights_strength = {:?}\n", self.highlights_strength));
+        }
+        if self.balance != d.balance {
+            out.push_str(&format!("balance = {:?}\n", self.balance));
+        }
+    }
+}
+
+/// Parses an RGB colour from `[r, g, b]` (each clamped to `0..=1`) or a 6-digit hex string
+/// (`"#RRGGBB"` or `"RRGGBB"`).
+fn parse_rgb(value: Option<&toml::Value>, label: &str, default: [f32; 3]) -> Result<[f32; 3], String> {
+    match value {
+        None => Ok(default),
+        Some(toml::Value::Array(arr)) if arr.len() == 3 => {
+            let mut rgb = [0.0f32; 3];
+            for (i, item) in arr.iter().enumerate() {
+                rgb[i] = match item {
+                    toml::Value::Float(f) if f.is_finite() => (*f as f32).clamp(0.0, 1.0),
+                    toml::Value::Integer(n) => (*n as f32).clamp(0.0, 1.0),
+                    _ => return Err(format!("{label}[{i}] is not a number")),
+                };
+            }
+            Ok(rgb)
+        }
+        Some(toml::Value::Array(_)) => Err(format!("{label} must have 3 RGB values")),
+        Some(toml::Value::String(s)) => {
+            let hex = s.trim();
+            let hex = hex.strip_prefix('#').unwrap_or(hex);
+            if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("{label} hex colour must be 6 hex digits (#RRGGBB)"));
+            }
+            let ch = |range: std::ops::Range<usize>| u8::from_str_radix(&hex[range], 16).map(|v| f32::from(v) / 255.0);
+            match (ch(0..2), ch(2..4), ch(4..6)) {
+                (Ok(r), Ok(g), Ok(b)) => Ok([r, g, b]),
+                _ => Err(format!("{label} is not a valid hex colour")),
+            }
+        }
+        Some(_) => Err(format!("{label} must be [r, g, b] or \"#RRGGBB\"")),
     }
 }
 
@@ -641,6 +764,7 @@ const MOJAVE_FILMIC_BLOOM: BloomPreset = BloomPreset { intensity: 1.08, threshol
 pub struct SceneVisualValues {
     pub bloom: BloomPreset,
     pub post: PostPreset,
+    pub split_tone: SplitTonePreset,
     pub lighting: LightingPreset,
     pub adaptation: AdaptationPreset,
     pub atmosphere: AtmospherePreset,
@@ -662,7 +786,8 @@ const KNOWN_TABLES: &[(&str, &[&str])] = &[
     ("grade.midtones", SECTION_KEYS),
     ("grade.highlights", SECTION_KEYS),
     ("bloom", &["intensity", "threshold", "halation"]),
-    ("post", &["sharpening", "warmth", "vignette", "film_grain"]),
+    ("post", &["sharpening", "warmth", "vignette", "film_grain", "imagespace_tint"]),
+    ("split_tone", &["shadows", "shadows_strength", "highlights", "highlights_strength", "balance"]),
     ("lighting", LIGHTING_KEYS),
     ("lighting.exterior", LIGHTING_KEYS),
     ("lighting.exterior.day", LIGHTING_KEYS),
@@ -740,8 +865,10 @@ pub struct TonePreset {
     pub highlights_grade: SectionGrading,
     /// Optional bloom and halation scaling (`[bloom]`).
     pub bloom: BloomPreset,
-    /// Optional sharpening, warmth, vignette, and film grain (`[post]`).
+    /// Optional sharpening, warmth, vignette, film grain, and base `IMGS` tint strength (`[post]`).
     pub post: PostPreset,
+    /// Optional luminance-preserving shadow/highlight split-toning (`[split_tone]`).
+    pub split_tone: SplitTonePreset,
     /// Optional time-of-day and interior/exterior lighting multipliers (`[lighting]`).
     pub lighting: LightingPreset,
     /// Optional eye-adaptation EV bias and speed multiplier (`[adaptation]`).
@@ -772,6 +899,7 @@ impl TonePreset {
             highlights_grade: SectionGrading::default(),
             bloom: BloomPreset::default(),
             post: PostPreset::default(),
+            split_tone: SplitTonePreset::default(),
             lighting: LightingPreset::default(),
             adaptation: AdaptationPreset::default(),
             atmosphere: AtmospherePreset::default(),
@@ -780,13 +908,13 @@ impl TonePreset {
     }
 
     /// Built-in opt-in preset: Bevy's AgX curve with neutral grading, for AgX's highlight
-    /// roll-off on the sun and bright light under Physical lighting [design]. The sky's
-    /// display-value colours keep Tony McMapface's inverse under it (lights.rs `ToneCurve`),
-    /// so they shift with the curve (docs/design/tonemapping-presets.md).
+    /// roll-off on the sun and bright light under Physical lighting [design]. Display-value
+    /// sky layers use AgX's matching inverse curve (`lights.rs::active_tone_curve`,
+    /// `tone_input.wesl`) so weather colours stay faithful [design, #7524].
     pub fn agx_neutral_preset() -> Self {
         Self {
             name: AGX_NEUTRAL_NAME.into(),
-            description: Some("AgX curve with neutral grading: softer highlight roll-off. Sky colours shift with the curve.".into()),
+            description: Some("AgX curve with neutral grading: softer highlight roll-off.".into()),
             curve: PresetCurve::AgX,
             ..Self::default_preset()
         }
@@ -817,15 +945,74 @@ impl TonePreset {
         }
     }
 
+    /// Built-in opt-in preset: crisp, cooler, lower-haze AgX desert daylight look with light
+    /// sharpening and restrained bloom [design, #7524].
+    pub fn mojave_clarity_preset() -> Self {
+        Self {
+            name: MOJAVE_CLARITY_NAME.into(),
+            description: Some("Crisp, cooler AgX desert look with lighter haze, restrained bloom, and subtle sharpening.".into()),
+            curve: PresetCurve::AgX,
+            exposure: 0.0,
+            contrast: 1.0,
+            highlights: 0.04,
+            temperature: -0.045,
+            tint: 0.004,
+            post_saturation: 1.04,
+            shadows: SectionGrading { saturation: 0.98, gamma: 0.98, gain: 1.0, lift: 0.002 },
+            midtones: SectionGrading { saturation: 1.04, gamma: 1.0, gain: 1.0, lift: 0.0 },
+            highlights_grade: SectionGrading { saturation: 0.98, gamma: 1.0, gain: 1.0, lift: 0.0 },
+            bloom: BloomPreset { intensity: 0.85, threshold: 0.05, halation: 0.0 },
+            post: PostPreset { sharpening: 1.25, warmth: -0.10, vignette: 0.0, film_grain: 0.0, imagespace_tint: 1.0 },
+            atmosphere: AtmospherePreset { fog_density: 0.85, haze: 0.80, sky_saturation: 1.08, shafts: 1.0 },
+            ..Self::default_preset()
+        }
+    }
+
+    /// Built-in opt-in preset: moody desaturated Blender Filmic western look with subtle lens
+    /// vignette, fine film grain, richer night/interior contrast, and dramatic light shafts
+    /// [design, #7524]. Keeps linear contrast at 1.0 so dark linear shadows are not crushed.
+    pub fn desert_noir_preset() -> Self {
+        Self {
+            name: DESERT_NOIR_NAME.into(),
+            description: Some("Moody desaturated Blender Filmic look with subtle vignette, fine film grain, and richer nights.".into()),
+            curve: PresetCurve::BlenderFilmic,
+            exposure: -0.06,
+            contrast: 1.0,
+            highlights: 0.12,
+            temperature: -0.015,
+            tint: 0.008,
+            post_saturation: 0.82,
+            shadows: SectionGrading { saturation: 0.85, gamma: 1.06, gain: 0.96, lift: -0.004 },
+            midtones: SectionGrading { saturation: 0.92, gamma: 1.02, gain: 1.0, lift: 0.0 },
+            highlights_grade: SectionGrading { saturation: 0.90, gamma: 1.0, gain: 1.04, lift: 0.0 },
+            bloom: BloomPreset { intensity: 1.15, threshold: 0.05, halation: 0.22 },
+            post: PostPreset { sharpening: 1.0, warmth: -0.06, vignette: 0.18, film_grain: 0.08, imagespace_tint: 1.0 },
+            lighting: LightingPreset {
+                day: LightingSlot { sun: 1.05, sky: 0.95, ambient: 0.95, ao: 1.15 },
+                sunset: LightingSlot { sun: 1.12, sky: 0.95, ambient: 0.90, ao: 1.15 },
+                night: LightingSlot { sun: 0.95, sky: 0.85, ambient: 0.82, ao: 1.15 },
+                interior: LightingSlot { sun: 1.0, sky: 1.0, ambient: 0.90, ao: 1.15 },
+            },
+            atmosphere: AtmospherePreset { fog_density: 1.05, haze: 1.10, sky_saturation: 0.90, shafts: 1.25 },
+            ..Self::default_preset()
+        }
+    }
+
     /// All built-in presets in settings-list order: `Default` first, then opt-in looks.
-    pub fn builtins() -> [Self; 3] {
-        [Self::default_preset(), Self::agx_neutral_preset(), Self::mojave_filmic_preset()]
+    pub fn builtins() -> [Self; 5] {
+        [
+            Self::default_preset(),
+            Self::agx_neutral_preset(),
+            Self::mojave_filmic_preset(),
+            Self::mojave_clarity_preset(),
+            Self::desert_noir_preset(),
+        ]
     }
 
     /// The built-in presets, built once, for lookups that run every frame
     /// ([`TonePresets::effective_for_scene_ref`]) [design].
-    fn builtins_static() -> &'static [Self; 3] {
-        static BUILTINS: std::sync::LazyLock<[TonePreset; 3]> = std::sync::LazyLock::new(TonePreset::builtins);
+    fn builtins_static() -> &'static [Self; 5] {
+        static BUILTINS: std::sync::LazyLock<[TonePreset; 5]> = std::sync::LazyLock::new(TonePreset::builtins);
         &BUILTINS
     }
 
@@ -836,7 +1023,7 @@ impl TonePreset {
 
     /// Whether `name` belongs to a built-in preset (case-insensitive).
     pub fn is_builtin_name(name: &str) -> bool {
-        [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME].iter().any(|b| b.eq_ignore_ascii_case(name))
+        BUILTIN_NAMES.iter().any(|b| b.eq_ignore_ascii_case(name))
     }
 
     /// The grading the preset lays on the world camera. Default's is Bevy's default.
@@ -895,8 +1082,8 @@ impl TonePreset {
         if name.eq_ignore_ascii_case(DEFAULT_NAME) {
             return Err(format!("the name {DEFAULT_NAME} is the built-in preset's"));
         }
-        if let Some(builtin) = [AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME].into_iter().find(|b| b.eq_ignore_ascii_case(&name)) {
-            // These two became built-ins after 0.9.0, which took files of these names: a file
+        if let Some(builtin) = BUILTIN_NAMES[1..].iter().copied().find(|b| b.eq_ignore_ascii_case(&name)) {
+            // Opt-in built-ins added after 0.9.0, which took files of these names: a file
             // that was the saved pick now resolves to the built-in, so the line says so.
             return Err(format!("the name {name} is now a built-in preset's; the built-in {builtin} is used for that name, not this file"));
         }
@@ -943,6 +1130,11 @@ impl TonePreset {
             Some(toml::Value::Table(t)) => PostPreset::from_toml_table(t)?,
             Some(_) => return Err("post is not a table".into()),
         };
+        let split_tone = match table.get("split_tone") {
+            None => SplitTonePreset::default(),
+            Some(toml::Value::Table(t)) => SplitTonePreset::from_toml_table(t)?,
+            Some(_) => return Err("split_tone is not a table".into()),
+        };
         let lighting = match table.get("lighting") {
             None => LightingPreset::default(),
             Some(toml::Value::Table(t)) => LightingPreset::from_toml_table(t)?,
@@ -979,6 +1171,7 @@ impl TonePreset {
             highlights_grade: section("highlights")?,
             bloom,
             post,
+            split_tone,
             lighting,
             adaptation,
             atmosphere,
@@ -1030,6 +1223,7 @@ impl TonePreset {
         self.highlights_grade.append_toml(&mut out, "grade.highlights");
         self.bloom.append_toml(&mut out);
         self.post.append_toml(&mut out);
+        self.split_tone.append_toml(&mut out);
         self.lighting.append_toml(&mut out);
         self.adaptation.append_toml(&mut out);
         self.atmosphere.append_toml(&mut out);
@@ -1055,9 +1249,21 @@ impl TonePreset {
             parts.push(format!("bloom x{:.2} halation {:.2}", self.bloom.intensity, self.bloom.halation));
         }
         if !self.post.is_default() {
-            parts.push(format!(
+            let mut s = format!(
                 "post sharp x{:.2} warmth {:+.2} vig {:.2} grain {:.2}",
                 self.post.sharpening, self.post.warmth, self.post.vignette, self.post.film_grain
+            );
+            if self.post.imagespace_tint != 1.0 {
+                s.push_str(&format!(" imgs-tint {:.2}", self.post.imagespace_tint));
+            }
+            parts.push(s);
+        }
+        if self.split_tone.is_active() {
+            parts.push(format!(
+                "split-tone sh {:.0}% hi {:.0}% bal {:+.2}",
+                self.split_tone.shadows_strength * 100.0,
+                self.split_tone.highlights_strength * 100.0,
+                self.split_tone.balance
             ));
         }
         if !self.lighting.is_default() {
@@ -1277,7 +1483,7 @@ impl TonePresets {
     /// preset that leaves them alone (`Default`, `AgX Neutral`).
     pub fn effective_values(&self, in_studio: bool) -> SceneVisualValues {
         let p = self.effective_for_scene_ref(in_studio);
-        SceneVisualValues { bloom: p.bloom, post: p.post, lighting: p.lighting, adaptation: p.adaptation, atmosphere: p.atmosphere }
+        SceneVisualValues { bloom: p.bloom, post: p.post, split_tone: p.split_tone, lighting: p.lighting, adaptation: p.adaptation, atmosphere: p.atmosphere }
     }
 
     /// The active file preset's `[lut]` when it names a `.cube` at a strength above 0, ignoring
@@ -1473,7 +1679,8 @@ impl Plugin for TonePresetsPlugin {
 
 /// The smoke tests' preset (test aid `NVF_PLAY_TEST_TONE_PRESET=1` writes `"Smoke Dusk"`,
 /// `=2` writes `"Smoke Stage 2"` with `[lighting]`/`[adaptation]`/`[atmosphere]`, `=3` writes
-/// `"Smoke Stage 3"` with a `[lut]` and its `smoke-warm.cube`, only under an explicit
+/// `"Smoke Stage 3"` with a `[lut]` and its `smoke-warm.cube`, `=4` writes `"Smoke Stage 4"`
+/// with `[post] imagespace_tint` and `[split_tone]`, only under an explicit
 /// `NVFOREVER_HOME`, as the ground pack's aid: never into a player's home).
 pub const TEST_PRESET_NAME: &str = "Smoke Dusk";
 
@@ -1483,7 +1690,7 @@ const TEST_LUT_FILE: &str = "smoke-warm.cube";
 fn seed_test_preset(dir: &Path) {
     let mode = std::env::var("NVF_PLAY_TEST_TONE_PRESET").ok();
     let mode = mode.as_deref().map(str::trim);
-    if !matches!(mode, Some("1" | "2" | "3")) {
+    if !matches!(mode, Some("1" | "2" | "3" | "4")) {
         return;
     }
     if !explicit_home(std::env::var_os("NVFOREVER_HOME")) {
@@ -1511,7 +1718,18 @@ LUT_3D_SIZE 2
             return;
         }
     }
-    let (preset, filename) = if mode == Some("3") {
+    let (preset, filename) = if mode == Some("4") {
+        (
+            TonePreset {
+                name: "Smoke Stage 4".into(),
+                curve: PresetCurve::AgX,
+                post: PostPreset { imagespace_tint: 0.2, ..PostPreset::default() },
+                split_tone: SplitTonePreset { shadows: [0.15, 0.38, 0.85], shadows_strength: 0.45, highlights: [1.0, 0.80, 0.45], highlights_strength: 0.35, balance: 0.0 },
+                ..TonePreset::default_preset()
+            },
+            "smoke-stage4.toml",
+        )
+    } else if mode == Some("3") {
         (
             TonePreset {
                 name: "Smoke Stage 3".into(),
@@ -1529,7 +1747,7 @@ LUT_3D_SIZE 2
                 name: "Smoke Stage 2".into(),
                 curve: PresetCurve::AgX,
                 bloom: BloomPreset { intensity: 1.15, threshold: 0.0, halation: 0.2 },
-                post: PostPreset { sharpening: 0.9, warmth: 0.08, vignette: 0.1, film_grain: 0.02 },
+                post: PostPreset { sharpening: 0.9, warmth: 0.08, vignette: 0.1, film_grain: 0.02, imagespace_tint: 1.0 },
                 lighting: LightingPreset {
                     day: LightingSlot { sun: 1.15, sky: 1.1, ambient: 0.95, ao: 1.1 },
                     sunset: LightingSlot { sun: 1.25, sky: 1.05, ambient: 0.9, ao: 1.0 },
@@ -1701,6 +1919,7 @@ mod tests {
         assert_eq!(d.effective_tonemapping(false), Tonemapping::TonyMcMapface);
         assert!(d.bloom.is_default());
         assert!(d.post.is_default());
+        assert!(d.split_tone.is_default());
         assert_eq!(TonePresets::default().active, DEFAULT_NAME);
         assert!(!TonePresets::default().bypassed);
     }
@@ -1760,7 +1979,8 @@ mod tests {
             midtones: SectionGrading::default(),
             highlights_grade: SectionGrading { saturation: 0.9, gamma: 1.05, gain: 0.95, lift: 0.0 },
             bloom: BloomPreset { intensity: 1.35, threshold: -0.1, halation: 0.25 },
-            post: PostPreset { sharpening: 0.8, warmth: 0.15, vignette: 0.12, film_grain: 0.04 },
+            post: PostPreset { sharpening: 0.8, warmth: 0.15, vignette: 0.12, film_grain: 0.04, imagespace_tint: 0.5 },
+            split_tone: SplitTonePreset { shadows: [0.15, 0.35, 0.75], shadows_strength: 0.3, highlights: [1.0, 0.82, 0.55], highlights_strength: 0.25, balance: -0.15 },
             lighting: LightingPreset {
                 day: LightingSlot { sun: 1.15, sky: 1.05, ambient: 0.95, ao: 1.1 },
                 sunset: LightingSlot { sun: 1.25, sky: 1.1, ambient: 0.9, ao: 1.0 },
@@ -1798,7 +2018,7 @@ mod tests {
         );
         assert_eq!((wild.shadows.saturation, wild.shadows.gamma, wild.shadows.gain, wild.shadows.lift), (0.0, 2.0, 0.25, 0.25));
         assert_eq!(wild.bloom, BloomPreset { intensity: 3.0, threshold: -0.5, halation: 0.7 });
-        assert_eq!(wild.post, PostPreset { sharpening: 2.0, warmth: -1.0, vignette: 1.0, film_grain: 0.0 });
+        assert_eq!(wild.post, PostPreset { sharpening: 2.0, warmth: -1.0, vignette: 1.0, film_grain: 0.0, imagespace_tint: 1.0 });
     }
 
     #[test]
@@ -1809,6 +2029,8 @@ mod tests {
         assert!(TonePreset::from_toml("format = 1\nname = \"default\"\n", "a").unwrap_err().contains("built-in"));
         assert!(TonePreset::from_toml("format = 1\nname = \"AgX Neutral\"\n", "a").unwrap_err().contains("built-in"));
         assert!(TonePreset::from_toml("format = 1\nname = \"mojave filmic\"\n", "a").unwrap_err().contains("built-in"));
+        assert!(TonePreset::from_toml("format = 1\nname = \"Mojave Clarity\"\n", "a").unwrap_err().contains("built-in"));
+        assert!(TonePreset::from_toml("format = 1\nname = \"desert noir\"\n", "a").unwrap_err().contains("built-in"));
         // A file named like a built-in added after 0.9.0: the line says the built-in is used.
         let why = TonePreset::from_toml("format = 1\n", "agx neutral").unwrap_err();
         assert!(why.contains("now a built-in") && why.contains("the built-in AgX Neutral is used"), "{why}");
@@ -1847,7 +2069,7 @@ mod tests {
             presets: vec![TonePreset { name: "Dusk".into(), exposure: 1.0, ..TonePreset::default_preset() }],
             ..Default::default()
         };
-        assert_eq!(s.names(), [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, "Dusk"]);
+        assert_eq!(s.names(), [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, MOJAVE_CLARITY_NAME, DESERT_NOIR_NAME, "Dusk"]);
         assert_eq!(s.toggle_bypass(), None, "Default has nothing to bypass");
         assert!(s.pick("mojave filmic"));
         assert_eq!(s.active, MOJAVE_FILMIC_NAME);
@@ -2089,13 +2311,14 @@ mod tests {
         )
         .unwrap();
         s.presets.push(custom);
-        for name in [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, "Custom Stage 2"] {
+        for name in [DEFAULT_NAME, AGX_NEUTRAL_NAME, MOJAVE_FILMIC_NAME, MOJAVE_CLARITY_NAME, DESERT_NOIR_NAME, "Custom Stage 2"] {
             assert!(s.pick(name));
             for in_studio in [false, true] {
                 let full = s.effective_for_scene(in_studio);
                 let fast = s.effective_values(in_studio);
                 assert_eq!(fast.bloom, full.bloom, "{name} studio={in_studio}");
                 assert_eq!(fast.post, full.post, "{name} studio={in_studio}");
+                assert_eq!(fast.split_tone, full.split_tone, "{name} studio={in_studio}");
                 assert_eq!(fast.lighting, full.lighting, "{name} studio={in_studio}");
                 assert_eq!(fast.adaptation, full.adaptation, "{name} studio={in_studio}");
                 assert_eq!(fast.atmosphere, full.atmosphere, "{name} studio={in_studio}");
@@ -2314,5 +2537,97 @@ mod tests {
         assert!(s.selected_lut().is_none() && s.effective_lut(false).is_none());
         assert!(s.pick(DEFAULT_NAME));
         assert!(s.selected_lut().is_none());
+    }
+
+    #[test]
+    fn split_tone_and_imagespace_tint_round_trip_and_validate() {
+        let p = TonePreset::from_toml(
+            "format = 1\nname = \"Mojave Split\"\n[post]\nimagespace_tint = 0.25\n[split_tone]\nshadows = \"#3366cc\"\nshadows_strength = 0.4\nhighlights = [1.0, 0.8, 0.4]\nhighlights_strength = 0.35\nbalance = -0.2\n",
+            "split",
+        )
+        .unwrap();
+        assert!((p.post.imagespace_tint - 0.25).abs() < 1e-6);
+        assert!(p.split_tone.is_active());
+        assert!((p.split_tone.shadows[0] - 0x33 as f32 / 255.0).abs() < 1e-6);
+        assert!((p.split_tone.shadows[1] - 0x66 as f32 / 255.0).abs() < 1e-6);
+        assert!((p.split_tone.shadows[2] - 0xcc as f32 / 255.0).abs() < 1e-6);
+        assert_eq!(p.split_tone.highlights, [1.0, 0.8, 0.4]);
+        assert_eq!((p.split_tone.shadows_strength, p.split_tone.highlights_strength, p.split_tone.balance), (0.4, 0.35, -0.2));
+        let written = p.to_toml();
+        let (round, unknown) = TonePreset::from_toml_checked(&written, "split").unwrap();
+        assert!(unknown.is_empty(), "{unknown:?}");
+        assert_eq!(round, p);
+        assert!(p.log_summary(true).contains("imgs-tint 0.25"));
+        assert!(p.log_summary(true).contains("split-tone sh 40% hi 35% bal -0.20"));
+
+        // Colour set with zero strength stays inactive on the GPU but still round-trips cleanly.
+        let dormant = TonePreset::from_toml("format = 1\nname = \"Dormant\"\n[split_tone]\nshadows = [0.2, 0.4, 0.8]\n", "d").unwrap();
+        assert!(!dormant.split_tone.is_active());
+        assert!(!dormant.split_tone.is_default());
+        assert_eq!(TonePreset::from_toml(&dormant.to_toml(), "d").unwrap(), dormant);
+
+        // Out-of-range values clamp cleanly.
+        let clamped = TonePreset::from_toml(
+            "format = 1\nname = \"Clamp\"\n[post]\nimagespace_tint = -2\n[split_tone]\nshadows = [-1, 0.5, 5]\nshadows_strength = 4\nhighlights_strength = -1\nbalance = 9\n",
+            "c",
+        )
+        .unwrap();
+        assert_eq!(clamped.post.imagespace_tint, 0.0);
+        assert_eq!(clamped.split_tone.shadows, [0.0, 0.5, 1.0]);
+        assert_eq!((clamped.split_tone.shadows_strength, clamped.split_tone.highlights_strength, clamped.split_tone.balance), (1.0, 0.0, 1.0));
+
+        // Malformed split_tone values are rejected with clear errors.
+        assert!(TonePreset::from_toml("format = 1\nsplit_tone = 1\n", "b").unwrap_err().contains("split_tone"));
+        assert!(TonePreset::from_toml("format = 1\n[split_tone]\nshadows = [0.1, 0.2]\n", "b").unwrap_err().contains("3 RGB"));
+        assert!(TonePreset::from_toml("format = 1\n[split_tone]\nshadows = \"#123\"\n", "b").unwrap_err().contains("hex"));
+        assert!(TonePreset::from_toml("format = 1\n[split_tone]\nhighlights = \"#zzzzzz\"\n", "b").unwrap_err().contains("hex"));
+        assert!(TonePreset::from_toml("format = 1\n[split_tone]\nshadows = [0.1, \"x\", 0.2]\n", "b").unwrap_err().contains("shadows[1]"));
+        assert!(TonePreset::from_toml("format = 1\n[post]\nimagespace_tint = \"off\"\n", "b").unwrap_err().contains("imagespace_tint"));
+
+        // Effective values return neutral defaults in the character creator studio and on bypass.
+        let mut s = TonePresets::default();
+        s.presets.push(p);
+        assert!(s.pick("Mojave Split"));
+        assert!((s.effective_values(false).post.imagespace_tint - 0.25).abs() < 1e-6);
+        assert!(s.effective_values(false).split_tone.is_active());
+        assert_eq!(s.effective_values(true).post.imagespace_tint, 1.0);
+        assert!(!s.effective_values(true).split_tone.is_active());
+        assert!(s.toggle_bypass().is_some());
+        assert_eq!(s.effective_values(false).post.imagespace_tint, 1.0);
+        assert!(!s.effective_values(false).split_tone.is_active());
+    }
+
+    #[test]
+    fn curated_builtins_are_opt_in_distinct_and_round_trip_when_duplicated() {
+        let builtins = TonePreset::builtins();
+        assert_eq!(builtins.len(), BUILTIN_NAMES.len());
+        assert_eq!(builtins[0], TonePreset::default_preset());
+        assert_eq!(TonePresets::default().active, DEFAULT_NAME);
+
+        // Every built-in is recognized case-insensitively, keeps linear contrast at 1.0 so
+        // linear shadows are not crushed, and round-trips losslessly when duplicated under a
+        // user name.
+        for (i, preset) in builtins.iter().enumerate() {
+            assert_eq!(preset.name, BUILTIN_NAMES[i]);
+            assert!(TonePreset::is_builtin_name(&preset.name));
+            assert!(TonePreset::is_builtin_name(&preset.name.to_ascii_uppercase()));
+            assert_eq!(preset.contrast, 1.0, "{} keeps linear contrast at 1.0", preset.name);
+
+            let mut dup = preset.clone();
+            dup.name = format!("{} Copy", preset.name);
+            let toml = dup.to_toml();
+            let (parsed, unknown) = TonePreset::from_toml_checked(&toml, "copy").unwrap();
+            assert!(unknown.is_empty(), "{} had unknown keys {unknown:?}", preset.name);
+            assert_eq!(parsed, dup, "{} round-trips through TOML", preset.name);
+        }
+
+        // Mojave Clarity and Desert Noir provide distinct curves and looks.
+        let clarity = TonePreset::mojave_clarity_preset();
+        let noir = TonePreset::desert_noir_preset();
+        assert_eq!(clarity.curve, PresetCurve::AgX);
+        assert_eq!(noir.curve, PresetCurve::BlenderFilmic);
+        assert!(clarity.post.sharpening > 1.0 && clarity.atmosphere.haze < 1.0);
+        assert!(noir.post_saturation < 1.0 && noir.post.vignette > 0.0 && noir.post.film_grain > 0.0);
+        assert_ne!(clarity.grading(), noir.grading());
     }
 }

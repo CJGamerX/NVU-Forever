@@ -245,7 +245,10 @@ fn start_loop(commands: &mut Commands, amb: &mut Ambient, sfx: &mut Sfx, setting
     let entity = match &pan {
         Some(pan) => {
             // A placed loop sounds in the room it is heard in (crate::reverb).
-            let reverb = crate::reverb::for_sound(sfx.room_reverb, settings, &s);
+            let reverb = crate::reverb::scale_room_send(
+                crate::reverb::for_sound(sfx.room_reverb, settings, &s),
+                sfx.room_reverb_wet_scale,
+            );
             sfx.reverbed += reverb.is_some() as u32;
             sfx.reverb_send_sum += reverb.map_or(0.0, |r| r.send);
             commands.spawn((AudioPlayer::<Panned<LayeredMusic>>(assets.1.add(Panned { inner: music, pan: pan.clone(), reverb, voice_filter: false, intercom_eq: false })), playback, AmbientSound)).id()
@@ -345,9 +348,17 @@ fn play(
         if let Some(ear) = SecondListener::ear(second.as_deref()) {
             let mut theirs = Vec::new();
             grid.near(ear.eye, |c, r| distance(c, ear.eye) >= r, &mut theirs);
+            let started = crate::audio_probe::on().then(std::time::Instant::now);
+            let n = theirs.len() as u64;
             amb.near.extend(theirs);
             amb.near.sort_unstable();
             amb.near.dedup();
+            if let Some(t) = started {
+                use crate::audio_probe::{add, K};
+                add(K::SplitNs, t.elapsed().as_nanos() as u64);
+                add(K::SplitMerges, 1);
+                add(K::SplitTheirs, n);
+            }
         }
     }
     let PlayScratch { heard, sent, sent_sorted, sounding } = &mut *scratch;
@@ -449,13 +460,28 @@ fn play(
             }
         }
     }
+    let started = crate::audio_probe::on().then(std::time::Instant::now);
+    let (held_before, mut compares) = (amb.loops.len() as u64, 0u64);
     amb.loops.retain(|r, p| {
         let keep = sounding.contains(r);
+        if started.is_some() {
+            compares += sounding.iter().position(|s| s == r).map_or(sounding.len(), |i| i + 1) as u64;
+        }
         if !keep {
             stop_sound(&mut commands, p.entity, StopReason::Ambient);
         }
         keep
     });
+    if let Some(t) = started {
+        use crate::audio_probe::{add, K};
+        // The time includes the counting walk above (a second search per loop).
+        add(K::AmbNs, t.elapsed().as_nanos() as u64);
+        add(K::AmbPasses, 1);
+        add(K::AmbLoops, held_before);
+        add(K::AmbSounding, sounding.len() as u64);
+        add(K::AmbCompares, compares);
+        add(K::AmbStops, held_before - amb.loops.len() as u64);
+    }
 
     // The background loop of the cell.
     let wanted = settings.play.then(|| cell_at(&d, &loc, eye)).flatten().and_then(|c| {
