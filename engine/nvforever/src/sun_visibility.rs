@@ -2139,7 +2139,13 @@ pub(crate) mod tests {
                 end += 1;
             }
             let attribute = (!left.is_empty()).then(|| format!("@if({})", left.join(" && ")));
-            if keep {
+            if keep && attribute.is_none() && first == i && after.trim() == "{" && lines[end].trim() == "}" {
+                // A block whose condition comes out true is flattened, as WESL does: its
+                // braces go, and what it holds is resolved in its place.
+                if end > i + 1 {
+                    out.push(resolve_known(&lines[i + 1..end].join("\n"), known));
+                }
+            } else if keep {
                 if first == i {
                     out.push(match &attribute {
                         Some(a) => format!("{indent}{a} {after}"),

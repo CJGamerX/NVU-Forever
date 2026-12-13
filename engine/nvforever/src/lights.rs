@@ -2129,7 +2129,7 @@ mod tests {
             }
         }
         // Physical lighting keeps both blocks for every surface (the sky's light).
-        assert_eq!(hook_text::physical().matches("@if(ENVIRONMENT_MAP) {").count(), 2);
+        assert_eq!(hook_text::physical().matches("\n@if(ENVIRONMENT_MAP) {").count(), 2);
     }
 
     /// Issue #3121: on `FIRST_PERSON_DEPTH` shapes only, the player's flashlight (the light
