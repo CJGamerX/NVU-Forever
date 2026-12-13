@@ -511,6 +511,7 @@ mod shared_table_tests {
         ("fps-counter-ram", "Display"),
         ("fps-counter-loaded", "Display"),
         ("fps-counter-upscaling", "Display"),
+        ("fps-counter-version", "Display"),
         ("display-sync", "Display"),
         ("frame-cap", "Display"),
         ("physics-rate", "Display"),

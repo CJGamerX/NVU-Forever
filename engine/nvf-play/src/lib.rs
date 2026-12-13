@@ -174,6 +174,7 @@ pub mod full_screen_key;
 pub mod pause;
 pub mod vector_font;
 pub mod graphics_resume;
+pub mod perf_probe;
 pub mod phys;
 pub mod phys_load;
 pub mod phys_rate;

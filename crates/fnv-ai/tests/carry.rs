@@ -2434,6 +2434,106 @@ fn a_follower_keeps_step_with_a_walking_target() {
     assert!(gaps.iter().all(|g| *g < 256.0 + 64.0 + 80.0), "{gaps:?}");
 }
 
+/// A follower whose target steps off the navmesh, farther from it than a way can end
+/// (`fnv_nav::path::SNAP_RADIUS`), keeps its package and stands, looking for a way again
+/// only every few seconds (2, then 4, then 8), not at every update; once the target is
+/// back on the navmesh it follows again (#7047). Before, one failed way set the package
+/// aside for a game hour.
+#[test]
+fn a_follower_keeps_its_package_while_its_target_is_off_the_navmesh() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player) = (FormId(R_COMPANION), FormId::PLAYER_REF);
+    // Both in cell C, the companion 200 units from the player: within its 256.
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    // The player steps 1,000 units past the edge of cell C's navmesh (x 11,000).
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(7.0);
+    let ev = s.events(R_COMPANION);
+    // Tried at once, 2 s later and 4 s after that: 3 of the 14 updates.
+    let tries = ev.iter().filter(|e| matches!(e, AiEvent::FollowNoWay { target, .. } if *target == player)).count();
+    assert!((1..=4).contains(&tries), "{tries} tries: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)), "{ev:?}");
+    assert!(s.game.extra[&mate].package_blocked.is_empty(), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    // Back on the navmesh: within the next wait it follows again and catches up.
+    s.game.world.get(player).unwrap().pos = [10500.0, 10900.0, 0.0];
+    s.run(25.0);
+    let ev = s.events(R_COMPANION);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Follow { target, .. } if *target == player)), "{ev:?}");
+    assert!(dist(s.feet(R_COMPANION), [10500.0, 10900.0, 0.0]) <= 256.0 + 64.0 + 1.0, "{:?}", s.feet(R_COMPANION));
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
+}
+
+/// A follower whose target never comes back within reach does not stand and search for
+/// good: after `FOLLOW_NO_WAY_GIVE_UP` seconds of failures in a row the package is set
+/// aside as any other way not found (review of #7182).
+#[test]
+fn a_follower_whose_target_stays_out_of_reach_gives_up_after_the_cap() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player, package) = (FormId(R_COMPANION), FormId::PLAYER_REF, FormId(P_WITH_PLAYER));
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    // The player steps off cell C's navmesh and stays there.
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    let set_aside = |s: &Sim<'_>| s.game.extra.get(&mate).is_some_and(|e| e.package_blocked.contains_key(&package));
+    // Short of the cap: it keeps the package and waits.
+    s.run(fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP - 20.0);
+    let ev = s.events(R_COMPANION);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(!set_aside(&s), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.game.extra[&mate].current_package, Some(package));
+    // Past the cap (and its last wait, 16 s): given up, the package set aside.
+    s.run(40.0);
+    let ev = s.events(R_COMPANION);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Unreachable { package: p, .. } if *p == package)), "{ev:?}");
+    assert!(set_aside(&s), "{ev:?}");
+}
+
+/// A way found again before the cap starts the count over: a follower whose target goes
+/// out of reach twice, each time for less than `FOLLOW_NO_WAY_GIVE_UP` but together for
+/// more, keeps its package (review of #7182).
+#[test]
+fn a_way_found_before_the_cap_starts_the_follower_count_over() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player, package) = (FormId(R_COMPANION), FormId::PLAYER_REF, FormId(P_WITH_PLAYER));
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    let short = fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP * 0.75;
+    let follows = |s: &Sim<'_>| s.events(R_COMPANION).iter().filter(|e| matches!(e, AiEvent::Follow { target, .. } if *target == player)).count();
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(short);
+    let before = follows(&s);
+    // Back on the navmesh: it follows again within its wait.
+    s.game.world.get(player).unwrap().pos = [10500.0, 10900.0, 0.0];
+    s.run(25.0);
+    assert!(follows(&s) > before, "{:?}", s.events(R_COMPANION));
+    // Off again for as long: 1.5 times the cap in all, but not in a row.
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(short);
+    let ev = s.events(R_COMPANION);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(s.game.extra[&mate].package_blocked.is_empty(), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.game.extra[&mate].current_package, Some(package));
+}
+
 /// Two actors following one target walk after it in a line: the one nearer the target
 /// at first after the target, the other after it, nearer than the package's distance
 /// (`Ai::ahead_in_column`, `COLUMN_GAP`; the owner's playtest of 2026-10-24).
@@ -3749,7 +3849,7 @@ fn a_fleeing_actor_runs_away_and_stays_at_its_spot() {
     s.game.awareness.tactics.settings = Some(GroupSettings { flee_normal: 400.0, ..GroupSettings::default() });
     fighting(&mut s, R_SB_NOTHING, threat);
     let now = s.game.time;
-    s.game.awareness.tactics.flights.insert(FormId(R_SB_NOTHING), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, forced: false });
+    s.game.awareness.tactics.flights.insert(FormId(R_SB_NOTHING), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, cornered: None, forced: false });
     let before = dist(s.feet(R_SB_NOTHING), threat);
     s.run(4.0);
     let ev = s.events(R_SB_NOTHING);
@@ -3774,7 +3874,7 @@ fn a_fleeing_actor_takes_a_door_near_it() {
     let threat = [0.0, 0.0, 0.0];
     fighting(&mut s, R_TRAVEL, threat);
     let now = s.game.time;
-    s.game.awareness.tactics.flights.insert(FormId(R_TRAVEL), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, forced: false });
+    s.game.awareness.tactics.flights.insert(FormId(R_TRAVEL), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, cornered: None, forced: false });
     s.run(1.0);
     let ev = s.events(R_TRAVEL);
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Flee { how: FleeBy::Door { door }, .. } if door.0 == DOOR_A)), "{ev:?}");
@@ -6332,7 +6432,7 @@ fn sandbox_interrupt_post_flee_and_search_do_not_complete_the_old_choice() {
                 s.game.awareness.tactics.posts.insert(actor, Post { at: [10200.0, 10600.0, 0.0], kind: PostKind::Flank, run: true });
             } else {
                 s.game.awareness.tactics.settings = Some(GroupSettings { flee_normal: 300.0, ..GroupSettings::default() });
-                s.game.awareness.tactics.flights.insert(actor, Flight { from: FormId::PLAYER_REF, from_at: threat, since: s.game.time, spot: None, arrived: None, forced: false });
+                s.game.awareness.tactics.flights.insert(actor, Flight { from: FormId::PLAYER_REF, from_at: threat, since: s.game.time, spot: None, arrived: None, cornered: None, forced: false });
             }
         }
         let before = doings(&s, R_SB_OBJECTS).len();
