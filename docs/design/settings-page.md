@@ -166,7 +166,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Gameplay | Saving | `autosave-travel`, `autosave-fast-travel`, `autosave-wait`, `autosave-sleep`, `autosave-scripts` |
 | Gameplay | Combat | `localized-dt-dr` (#3843) |
 | Gameplay | Menus | `quantity-select-short-keys` (#3799) |
-| Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `lip-sync` |
+| Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `dialogue-free-camera`, `lip-sync` |
 | Gameplay | Camera | `detached-camera`, `detached-camera-sneak`, `detached-camera-weapon-out`, `detached-camera-idles`, `detached-camera-lean`, `detached-camera-turn`, `detached-camera-face-turn`, `holstered-camera`, `holstered-camera-x`, `holstered-camera-z`, `aim-shoulder-camera`, `aim-shoulder-camera-x`, `aim-shoulder-camera-z`, `aim-shoulder-camera-distance`, `vanity-camera-key`, `vanity-camera-swing-x`, `vanity-camera-swing-y`, `vanity-camera-distance`, `true-iron-sights`, `first-person-body`, `weapon-lower`, `gore-shake`, `field-of-view`, `viewmodel-field-of-view` |
 | Gameplay | World | `grass-fire` (#2662), `sound-cover` (#2688) |
 | Display | Screen | `resolution`, `borderless`, `monitor`, `display-sync`, `frame-cap`, `physics-rate`, `ui-scale`, `menu-scale` |

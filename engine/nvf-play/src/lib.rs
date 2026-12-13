@@ -76,6 +76,7 @@ pub mod cursor;
 pub mod crime;
 pub mod dialogue;
 pub mod dialogue_look;
+pub mod dialogue_orbit;
 pub mod dialogue_zoom;
 pub mod dialogue_menu;
 pub mod dialogue_device;
@@ -612,6 +613,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(collision_view::CollisionViewPlugin)
             .add_plugins(free_cam::FreeCamPlugin)
             .add_plugins(script_camera::ScriptCameraPlugin)
+            .add_plugins(dialogue_orbit::DialogueOrbitPlugin)
             .add_plugins(photo_mode::PhotoModePlugin)
             // Which live in-game tool (nvforever's visual preset editor) has the screen.
             .init_resource::<live_tool::LiveTool>()

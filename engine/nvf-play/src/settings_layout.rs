@@ -413,6 +413,7 @@ mod shared_table_tests {
         ("dialogue-look", "Gameplay"),
         ("dialogue-recentre", "Gameplay"),
         ("dialogue-zoom", "Gameplay"),
+        ("dialogue-free-camera", "Gameplay"),
         ("dynamic-crosshair", "Gameplay"),
         ("crosshair-style", "Gameplay"),
         ("crosshair-size", "Gameplay"),

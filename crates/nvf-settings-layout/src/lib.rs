@@ -185,7 +185,7 @@ pub const SECTIONS: &[Section] = &[
     // The vanity camera on a key after the holstered camera spot, its three sliders right
     // after it [owner 2026-12-07, #6536].
     section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "aim-down-sights", "first-person-body", "weapon-lower", "gore-shake", "field-of-view", "viewmodel-field-of-view"]),
-    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync"]),
+    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync"]),
     section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
     section("Gameplay", Some("Combat"), &["localized-dt-dr"]),
     section("Gameplay", Some("Menus"), &["quantity-select-short-keys"]),
@@ -1158,6 +1158,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("pipboy-native-res", "upscaler", "Needs an upscaler."),
     ("subsurface-scattering", "physical-pbr", "Needs Physical Lighting."),
     ("dialogue-recentre", "dialogue-look", "Needs Turn to Each Other."),
+    ("dialogue-free-camera", "dialogue-zoom", "Needs Close In on the Speaker."),
     // What only a co-op game uses greys with the Co-op switch off (#4875); a name tag's
     // distances say Co-op first, then the name tags' own switch.
     ("name-tags", "coop", "Needs Co-op."),

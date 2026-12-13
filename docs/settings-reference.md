@@ -459,6 +459,22 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Command-line switches: `--no-dialogue-zoom`
 - Registered in `engine/nvf-play/src/dialogue_look.rs`
 
+### `dialogue-free-camera`: Free camera in conversations
+
+- On the page: On: in the close-up, hold the right mouse button and move the mouse (or use
+  the right stick) to circle the speaker; the wheel, held so, zooms out. Off: the close-up
+  stays put.
+- In full: On: while "Close In on the Speaker" holds the view in a conversation, the mouse
+  moved with the right button held (or the right stick) circles the camera round the
+  speaker, and the wheel with the right button held (or Page Up / Page Down, a
+  controller's bumpers) pulls it back, up to 300 units, the view widening back to your
+  field of view as it goes; the middle button or R3 puts it back on the close-up. Choosing
+  a line and scrolling the choices work as before. When the conversation ends the camera
+  comes back onto the close-up, which then eases out as usual. Off (the default): the
+  close-up stays fixed, as in the original. Needs "Close In on the Speaker".
+- Command-line switches: `--dialogue-free-camera`
+- Registered in `engine/nvf-play/src/dialogue_orbit.rs`
+
 ### `dialogue-look`: Turn to Each Other
 
 - On the page: On: in a conversation the actor faces the player and the view turns to the
