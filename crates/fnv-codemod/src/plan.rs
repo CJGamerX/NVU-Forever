@@ -148,6 +148,10 @@ pub struct PinnedPackage {
 }
 
 impl PinnedPackage {
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+
     pub fn reopen(&self) -> Result<Package> {
         let folder = self.requested.canonicalize()?;
         ensure!(folder == self.folder, "code-mod folder was retargeted after discovery");
@@ -207,6 +211,22 @@ impl Package {
             return Ok(Vec::new());
         }
         crate::ui_files::read(&self.anchor()?)
+    }
+
+    /// Read a package-confined asset under `assets/...` bounded to `max_bytes`.
+    pub fn read_asset(&self, relative: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        ensure!(
+            relative.starts_with("assets/") && !relative.contains([':', '\\']),
+            "asset path {relative:?} must be a relative path under assets/"
+        );
+        let anchor = self.anchor()?;
+        let (file, meta) = anchor.open_relative_file(Path::new(relative))?;
+        Ok(crate::read_bounded_handle(file, meta, max_bytes)?)
+    }
+
+    /// Canonical root directory of this package (for confined sub-asset resolution).
+    pub fn folder(&self) -> &Path {
+        &self.folder
     }
 
     pub fn bytes(&self) -> Result<Vec<u8>> {
@@ -461,19 +481,31 @@ pub fn resolve(
     }
     while !pending.is_empty() {
         let invalid = pending.iter().find_map(|&id| {
-            discovery.packages[id]
-                .manifest
-                .load
-                .requires
+            let manifest = &discovery.packages[id].manifest;
+            if let Some(hit) = manifest.load.requires.iter().find_map(|r| {
+                let reason = match discovery.packages.get(&r.id) {
+                    None => "missing",
+                    Some(p) if !r.version.matches(&p.manifest.version) => "incompatible",
+                    _ if plan.disabled.contains_key(&r.id) => "disabled",
+                    _ => return None,
+                };
+                Some((id, format!("{reason} requirement {} {}", r.id, r.version)))
+            }) {
+                return Some(hit);
+            }
+            manifest
+                .dependencies
                 .iter()
-                .find_map(|r| {
-                    let reason = match discovery.packages.get(&r.id) {
+                .filter(|(_, spec)| !spec.is_optional())
+                .find_map(|(dep_id, spec)| {
+                    let req = spec.version();
+                    let reason = match discovery.packages.get(dep_id) {
                         None => "missing",
-                        Some(p) if !r.version.matches(&p.manifest.version) => "incompatible",
-                        _ if plan.disabled.contains_key(&r.id) => "disabled",
+                        Some(p) if !req.matches(&p.manifest.version) => "incompatible",
+                        _ if plan.disabled.contains_key(dep_id) => "disabled",
                         _ => return None,
                     };
-                    Some((id, format!("{reason} requirement {} {}", r.id, r.version)))
+                    Some((id, format!("{reason} dependency {dep_id} {req}")))
                 })
         });
         if let Some((id, reason)) = invalid {
@@ -483,11 +515,32 @@ pub fn resolve(
         }
 
         let dependencies = |id: &str| {
-            let load = &discovery.packages[id].manifest.load;
-            load.requires
+            let manifest = &discovery.packages[id].manifest;
+            let load = &manifest.load;
+            let required_and_after = load
+                .requires
                 .iter()
                 .map(|r| r.id.as_str())
                 .chain(load.after.iter().map(String::as_str))
+                .chain(
+                    manifest
+                        .dependencies
+                        .iter()
+                        .filter(|(_, spec)| !spec.is_optional())
+                        .map(|(dep_id, _)| dep_id.as_str()),
+                );
+            let satisfied_optional = manifest
+                .dependencies
+                .iter()
+                .filter(|(dep_id, spec)| {
+                    spec.is_optional()
+                        && discovery
+                            .packages
+                            .get(dep_id.as_str())
+                            .is_some_and(|p| spec.version().matches(&p.manifest.version))
+                })
+                .map(|(dep_id, _)| dep_id.as_str());
+            required_and_after.chain(satisfied_optional)
         };
         let ready = pending
             .iter()

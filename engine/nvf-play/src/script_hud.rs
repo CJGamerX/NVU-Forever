@@ -259,7 +259,7 @@ pub fn box_buttons(b: &BoxMessage) -> Vec<String> {
 /// default action (Search on a corpse, else Talk) or, on a target without one, Cancel (our
 /// own word) [design: fnv_game::activate_choices].
 pub fn activate_panel(g: &fnv_game::Game, sim: &SimState, m: &fnv_game::activate_choices::ActivateMenu) -> PanelView {
-    let name = sim.ref_name(Some(g), m.target.0).map(str::to_string).unwrap_or_else(|| g.data.name(m.target));
+    let name = sim.ref_name(Some(g), m.target.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(m.target));
     let last = if m.no_default {
         "Cancel"
     } else if g.is_dead(m.target) {
@@ -337,7 +337,7 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
         let Some(texts) = hud.lines.get(&s.info.0) else { continue };
         let i = crate::voice::speech_response(g, sim, s);
         let Some(text) = texts.get(i).or_else(|| texts.last()) else { continue };
-        let who = sim.ref_name(Some(g), s.speaker.0).map(str::to_string).unwrap_or_else(|| g.data.name(s.speaker));
+        let who = sim.ref_name(Some(g), s.speaker.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(s.speaker));
         let text = crate::dialogue::shown_text(&g.expand_codes(text));
         if text.is_empty() {
             continue;

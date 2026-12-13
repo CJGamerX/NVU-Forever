@@ -368,6 +368,8 @@ jobs:
         run: python -m unittest discover -s tools/stress/tests -v
       - name: Profile-campaign self-tests
         run: python -m unittest discover -s tools/profile/tests -v
+      - name: Codemod-tool self-tests
+        run: python -m unittest discover -s tools/codemods/tests -v
       - name: Workflow permissions and action pins
         if: needs.changes.outputs.code == 'true'
         run: python -m unittest discover -s tools/release/tests -v

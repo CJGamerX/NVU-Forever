@@ -7,8 +7,8 @@
 //! - **Marking** (§6, §7): the clock runs at [`MARK_SCALE`] (eased in over the swipe,
 //!   [`time_scale_at`]); left click (Use) marks the actor under the crosshair, on the body
 //!   part the crosshair's ray strikes; each mark reserves the shot's AP
-//!   (`fnv_combat::vats::MarkQueue`: no more marks than the AP left and the rounds loaded
-//!   allow). A tap of right click (Block, let go within [`UNMARK_TAP`] real seconds)
+//!   (`fnv_combat::vats::MarkQueue`: no more marks than the AP left and the rounds loaded,
+//!   or loaded by a reload from the spare rounds, allow). A tap of right click (Block, let go within [`UNMARK_TAP`] real seconds)
 //!   takes the last mark back, or with none ends the mode; held, it aims down the sights
 //!   (§11.5); V again ends it; E (Activate) fires.
 //! - **Firing** (§9): the clock runs at [`FIRE_SCALE`] (half speed); every
@@ -16,7 +16,9 @@
 //!   order: the view snaps to it, the hit is rolled on the mark's chance (§17) and
 //!   `crate::combat` fires one shot straight at it, or wide of it on a miss
 //!   ([`VatsMode::take_shot`]: no spread, no recoil, no jam, whatever the weapon's
-//!   cooldown), and its AP is spent. [`AFTER_LAST`] after the last shot the mode is off
+//!   cooldown), and its AP is spent. A gun's magazine short of the next shot reloads
+//!   from the spare rounds while the queue waits, or ends the queue with none to load
+//!   ([`VatsMode::magazine_holds`], #6480). [`AFTER_LAST`] after the last shot the mode is off
 //!   and the clock is back at 1. In first person the player's own aim stays (a scope
 //!   stays up); in third person a gun with sights is raised for a mark farther than 20 m
 //!   and fired from the hip nearer, as the NPCs do (`crate::combat::aims_down_sights`).
@@ -63,7 +65,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use fnv_combat::rng::SplitMix;
 use fnv_combat::vats::{
-    final_chance, miss_point, raw_chance, restored_damage, rolled_hit, throw_miss_point, AttackStyle, HitInputs, HitTuning, MarkQueue, MeleeAction, MeleeLimits, MeleeRun, Refusal, SpecialAttack, Volley, VolleyEvent, HELD_WEAPON_TO_HIT,
+    final_chance, magazine_step, miss_point, raw_chance, restored_damage, rolled_hit, throw_miss_point, AttackStyle, HitInputs, HitTuning, MagazineStep, MarkQueue, MeleeAction, MeleeLimits, MeleeRun, Refusal, SpecialAttack, Volley, VolleyEvent, HELD_WEAPON_TO_HIT,
     SIZE_HELD_WEAPON, SIZE_TORSO, WHOLE_TO_HIT,
 };
 use fnv_game::vats::{pick_helper, Helper, HitPerks};
@@ -213,6 +215,10 @@ pub const BLAST_PATIENCE: f64 = 12.0;
 /// for that, this many real seconds at most [design: longer than any throw's clip at
 /// [`FIRE_SCALE`]].
 pub const THROW_PATIENCE: f64 = 6.0;
+/// A reload the queue asked for (§9.1, #6480) that has not begun this many real seconds
+/// later ends the sequence [design: longer than a weapon's recovery after a shot at
+/// [`FIRE_SCALE`]]; a reload under way is waited for however long it takes.
+pub const RELOAD_PATIENCE: f64 = 5.0;
 
 /// A helper fires this long (game seconds) after appearing, and leaves this long after
 /// appearing (§18.2) [design].
@@ -402,6 +408,8 @@ pub struct VatsStats {
     /// Helpers that came, and the AP Grim Reaper's Sprint gave back (§18).
     pub helpers: u32,
     pub ap_rewarded: f32,
+    /// Reloads the queue asked for between its shots (§9.1, #6480).
+    pub reloads: u32,
 }
 
 #[derive(Resource, Default)]
@@ -434,6 +442,11 @@ pub struct VatsMode {
     /// A throw handed to `crate::combat` that has not left the hand yet (its clip winds
     /// up to the `Hit` key): since when (`now`). The firing waits for it.
     throw_held: Option<f64>,
+    /// The queue's reload (§9.1, #6480): asked of `crate::combat` this frame
+    /// ([`VatsMode::take_reload`]), and the real second (`now`) it was first asked or last
+    /// seen under way, for [`RELOAD_PATIENCE`]; `None` while the magazine covers the shots.
+    reload_ask: bool,
+    reload_since: Option<f64>,
     /// The explosions of `crate::combat::VatsBlast` seen, the real second (`now`) until
     /// which the last one holds the mode, since when an explosive on its way does, and
     /// how many were on their way the frame before.
@@ -904,7 +917,13 @@ impl VatsMode {
     /// Combat still consumes the actual rounds when firing; playback uses that count.
     pub fn displayed_ammo(&self, ammo: Option<(u32, u32)>) -> Option<(u32, u32)> {
         let reserved = if self.style == VatsStyle::Classic && self.phase == Phase::Marking { self.queue.rounds_needed() } else { 0 };
-        ammo.map(|(loaded, spare)| (loaded.saturating_sub(reserved), spare))
+        // With spare rounds the queue may go past the magazine (a reload between the
+        // marks, #6480): what the magazine does not cover comes off the spare rounds.
+        ammo.map(|(loaded, spare)| {
+            let from_loaded = reserved.min(loaded);
+            let from_spare = if self.queue.spare > 0 { reserved - from_loaded } else { 0 };
+            (loaded - from_loaded, spare.saturating_sub(from_spare))
+        })
     }
 
     /// The damage in sight on the enemy bar's actor ([`VatsMode::bar_target`]): what the
@@ -1119,6 +1138,57 @@ impl VatsMode {
             }
         }
         self.blast_until.is_some_and(|until| self.now < until)
+    }
+
+    /// `crate::combat`: whether the queue asks for a reload this frame (#6480). The
+    /// player's own Reload is held while the mode is on (§11.5).
+    pub fn take_reload(&mut self) -> bool {
+        std::mem::take(&mut self.reload_ask)
+    }
+
+    /// The magazine before the queue's next shot (§9.1, #6480; `fnv_combat::vats::
+    /// magazine_step`): `Ok(false)` it fires, `Ok(true)` the queue waits for a reload
+    /// (asked of `crate::combat` until it begins), `Err` the queue ends: no rounds to
+    /// load, or a reload that did not begin within [`RELOAD_PATIENCE`]. `magazine` is
+    /// `Combat::player_magazine` (loaded, spare, rounds a shot), `None` for a weapon
+    /// without a magazine (melee, thrown): those never wait.
+    fn magazine_holds(&mut self, magazine: Option<(u32, u32, u32)>, reloading: bool) -> Result<bool, &'static str> {
+        self.reload_ask = false;
+        let Some((loaded, spare, per_shot)) = magazine else {
+            self.reload_since = None;
+            return Ok(false);
+        };
+        match magazine_step(loaded, spare, per_shot, reloading) {
+            MagazineStep::Fire => {
+                if self.reload_since.take().is_some() {
+                    info!("vats mode: reloaded, {loaded} rounds loaded; the queue goes on");
+                }
+                Ok(false)
+            }
+            MagazineStep::Reloading => {
+                self.reload_since = Some(self.now);
+                Ok(true)
+            }
+            MagazineStep::Reload => match self.reload_since {
+                Some(since) if self.now - since > RELOAD_PATIENCE => {
+                    self.reload_since = None;
+                    Err("the weapon did not reload")
+                }
+                since => {
+                    if since.is_none() {
+                        info!("vats mode: {loaded} rounds loaded, {per_shot} a shot; reloading from {spare} spare");
+                        self.stats.reloads += 1;
+                        self.reload_since = Some(self.now);
+                    }
+                    self.reload_ask = true;
+                    Ok(true)
+                }
+            },
+            MagazineStep::Empty => {
+                self.reload_since = None;
+                Err("out of ammo")
+            }
+        }
     }
 
     /// Whether the firing waits for a throw still in the hand, no longer than
@@ -1849,6 +1919,16 @@ fn update(
             v.classic.restore = None;
         }
     }
+    // A gun's magazine short of the queue's next shot: the queue reloads and waits, or
+    // ends with nothing to load (§9.1, #6480). Not before the firing, nor once every shot
+    // has left.
+    let shots_left = v.phase == Phase::Firing && matches!(&v.run, Some(Run::Volley(vo)) if !vo.all_fired());
+    let gun = v.weapon.as_ref().is_some_and(|w| matches!(w.style, AttackStyle::Single | AttackStyle::Burst { .. }));
+    let magazine = if shots_left && gun { combat.player_magazine(&sim) } else { None };
+    let (reload_wait, reload_stop) = match v.magazine_holds(magazine, combat.player_reloading()) {
+        Ok(wait) => (wait, None),
+        Err(why) => (false, Some(why)),
+    };
     // What ends the mode whatever it is doing (§9.3, §11.6, §11.8).
     let stop = if !playing {
         Some("a menu opened")
@@ -1869,7 +1949,7 @@ fn update(
         // (The last throw spends the last one carried: then the weapon goes, §16.3.)
         Some("the weapon left the hand")
     } else {
-        None
+        reload_stop
     };
     match (v.phase, stop) {
         (Phase::Off, _) => {
@@ -2069,7 +2149,7 @@ fn update(
             // An attack whose target has died, been destroyed, or gone is not played ([`AFTER_KILL`]).
             drop_dead_marks(v, script.as_deref(), &sim, mines.as_deref(), &parts);
             // A throw is in the hand until its clip's `Hit` key: the next waits for it.
-            let held = v.throw_holds();
+            let held = v.throw_holds() || reload_wait;
             // An explosive the marks sent holds the mode's end, not the next mark.
             let blast = v.blast_holds(combat.vats_blast) && matches!(&v.run, Some(Run::Volley(vo)) if vo.all_fired());
             // Keep VATS mode active until a VATS-triggered kill camera finishes: do not
@@ -2253,7 +2333,10 @@ fn validate_enter(
     let queue = match w.style {
         AttackStyle::Burst { shots, .. } => MarkQueue::bursts(w.cost, w.rounds_per_shot, shots, w.rounds),
         _ => MarkQueue::new(w.cost, w.rounds_per_shot, w.rounds),
-    };
+    }
+    // A gun's spare rounds: the marks may go past the magazine, a reload between them
+    // (§7.2, #6480).
+    .with_spare(w.spare, w.clip_size);
     // Classic VATS permits entering at 0 AP to inspect targets and limb conditions while
     // still enforcing loaded rounds; queueing checks AP per attack. Dead Eye keeps its
     // AP-on-entry refusal.
@@ -2311,6 +2394,7 @@ fn try_enter(v: &mut VatsMode, combat: &Combat, mut script: Option<&mut ScriptSt
     let most = v.queue.most_costing(ready.ap_now, ready.min_cost);
     // A single shot's line is as it was; the other kinds name themselves (§16).
     match (w.style, w.style.label()) {
+        (_, None) if w.spare > 0 => info!("vats mode: on ({}, {:.0} AP a shot, {} rounds loaded, {} spare, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.rounds, w.spare),
         (_, None) => info!("vats mode: on ({}, {:.0} AP a shot, {} rounds loaded, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.rounds),
         (AttackStyle::Melee, Some(kind)) => info!("vats mode: on ({}, {kind}, {:.0} AP a mark, reach {:.0}, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.melee_reach),
         (AttackStyle::Thrown, Some(kind)) => info!("vats mode: on ({}, {kind}, {:.0} AP a mark, {} carried, {ap_text} AP; at most {most} marks)", w.edid, w.cost, w.rounds),
@@ -2356,6 +2440,7 @@ fn end(v: &mut VatsMode, why: &str, sounds: &mut Sounds) {
     v.kill_end = None;
     v.kill_cam_held = false;
     v.throw_held = None;
+    (v.reload_ask, v.reload_since) = (false, None);
     v.shooting = None;
     v.swing_now = false;
     v.striking = None;
@@ -3422,6 +3507,7 @@ fn object_name(sim: &SimState, script: Option<&ScriptState>, object: u32) -> Str
     sim.ref_shown_name(game, object)
         .filter(|s| !s.is_empty())
         .or_else(|| sim.base_of(object).and_then(|b| sim.name(b)).filter(|s| !s.is_empty()))
+        .as_deref()
         .unwrap_or("?")
         .to_string()
 }
@@ -5531,6 +5617,75 @@ mod tests {
         v.phase = Phase::Firing;
         v.started = 3;
         assert_eq!(v.drawn(), vec![([7.0, 1.0, 0.0], 73.0), ([7.0, 2.0, 0.0], 30.0)], "the fired marks go");
+    }
+
+    /// A firing .357 queue of 4 marks with 2 rounds loaded (#6480).
+    fn firing_past_the_magazine(spare: u32) -> VatsMode {
+        let mut v = VatsMode { phase: Phase::Firing, queue: MarkQueue::new(26.0, 1, 2).with_spare(spare, 6), style: VatsStyle::DeadEye, ..Default::default() };
+        for _ in 0..4.min(2 + spare) {
+            v.queue.push(FormId(7), None, 1000.0).unwrap();
+        }
+        v
+    }
+
+    #[test]
+    fn an_empty_magazine_mid_queue_reloads_and_the_queue_goes_on() {
+        let mut v = firing_past_the_magazine(10);
+        assert_eq!(v.queue.len(), 4, "the marks go past the 2 loaded");
+        // Two shots leave from the magazine.
+        assert_eq!(v.magazine_holds(Some((2, 10, 1)), false), Ok(false));
+        assert!(!v.take_reload());
+        assert_eq!(v.magazine_holds(Some((1, 10, 1)), false), Ok(false));
+        // Empty with 10 spare: the queue waits and asks combat for a reload each frame
+        // until it begins.
+        v.now = 1.0;
+        assert_eq!(v.magazine_holds(Some((0, 10, 1)), false), Ok(true));
+        assert!(v.take_reload() && !v.take_reload(), "asked once a frame");
+        v.now = 1.1;
+        assert_eq!(v.magazine_holds(Some((0, 10, 1)), false), Ok(true));
+        assert!(v.take_reload());
+        assert_eq!(v.stats.reloads, 1, "one reload, however many frames it is asked");
+        // Under way: waited for, however long (no patience while it runs).
+        v.now = 20.0;
+        assert_eq!(v.magazine_holds(Some((0, 10, 1)), true), Ok(true));
+        assert!(!v.take_reload(), "not asked again while it runs");
+        // Done: 6 loaded, the queue goes on.
+        assert_eq!(v.magazine_holds(Some((6, 4, 1)), false), Ok(false));
+        assert_eq!(v.reload_since, None);
+    }
+
+    #[test]
+    fn an_empty_magazine_mid_queue_without_spare_ammo_ends_the_queue() {
+        let mut v = firing_past_the_magazine(0);
+        assert_eq!(v.queue.len(), 2, "no spare rounds: the marks stop at the 2 loaded");
+        assert_eq!(v.queue.push(FormId(7), None, 1000.0), Err(Refusal::Rounds));
+        assert_eq!(v.magazine_holds(Some((2, 0, 1)), false), Ok(false));
+        // Should the magazine still run dry (shots taken outside the queue's count), the
+        // queue ends instead of waiting for a reload that cannot come.
+        assert_eq!(v.magazine_holds(Some((0, 0, 1)), false), Err("out of ammo"));
+        assert!(!v.take_reload());
+        assert_eq!(v.stats.reloads, 0);
+    }
+
+    #[test]
+    fn a_reload_that_never_begins_ends_the_queue_and_weapons_without_a_magazine_never_wait() {
+        let mut v = firing_past_the_magazine(10);
+        v.now = 1.0;
+        assert_eq!(v.magazine_holds(Some((0, 10, 1)), false), Ok(true));
+        v.now = 1.0 + RELOAD_PATIENCE - 0.1;
+        assert_eq!(v.magazine_holds(Some((0, 10, 1)), false), Ok(true));
+        v.now = 1.0 + RELOAD_PATIENCE + 0.1;
+        assert_eq!(v.magazine_holds(Some((0, 10, 1)), false), Err("the weapon did not reload"));
+        // Melee and thrown weapons have no magazine.
+        assert_eq!(v.magazine_holds(None, false), Ok(false));
+        assert!(!v.take_reload());
+    }
+
+    #[test]
+    fn the_rounds_past_the_magazine_come_off_the_spare_count_shown() {
+        let mut v = firing_past_the_magazine(10);
+        (v.phase, v.style) = (Phase::Marking, VatsStyle::Classic);
+        assert_eq!(v.displayed_ammo(Some((2, 10))), Some((0, 8)));
     }
 
     #[test]

@@ -510,10 +510,19 @@ pub fn get_container(_g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Strin
     })
 }
 
-/// `SetMinimalUse flag` on a door, kept for the engine.
+/// A number no other Minimal Use state of this process had ([`Game::minimal_use_serial`]).
+pub fn next_minimal_use_serial() -> u64 {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `SetMinimalUse flag` on a door: kept for the engine, and for NPC paths, which leave a
+/// Minimal Use door out while another way leads there (`fnv_nav::NavGraph::minimal_use_doors`,
+/// synced by `fnv_ai::Ai::apply_minimal_use`).
 pub fn set_minimal_use(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     g.extra.entry(r).or_default().minimal_use = Some(a.num_or(0, 1.0) != 0.0);
+    g.minimal_use_serial = next_minimal_use_serial();
     none()
 }
 

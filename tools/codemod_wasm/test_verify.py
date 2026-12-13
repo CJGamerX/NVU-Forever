@@ -66,6 +66,15 @@ class Controls(unittest.TestCase):
         self.assertTrue(verify.compare(b'wasm', b'wasm')['identical'])
         self.assertFalse(verify.compare(b'wasm', b'wasM')['identical'])
 
+    def test_cut2_fixtures_and_cape_are_explicitly_mapped(self):
+        for suffix in ('p2a', 'p2b', 'p2b1', 'p2c', 'p2c1', 'p2d'):
+            self.assertEqual(verify.ARTIFACTS[suffix + '_fixture.wasm'],
+                             'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-' + suffix + '/' + suffix + '_fixture.wasm')
+        self.assertEqual(verify.ARTIFACTS['cape-test-component.wasm'], 'examples/codemods/cape/test-component.wasm')
+        build = (HERE/'build.sh').read_text(encoding='utf-8')
+        self.assertIn('for suffix in p2a p2b p2b1 p2c p2c1 p2d; do', build)
+        self.assertIn('CARGO_PROFILE_RELEASE_STRIP=symbols cargo build', build)
+
     def test_notice_mapping_rejects_missing_terms_and_bad_source(self):
         lock = '[[package]]\nname="foldhash"\nversion="0.2.0"\nchecksum="' + verify.FOLDHASH_ARCHIVE_SHA + '"\n'
         result = verify.check_notice(b'no terms', lock, b'not the license', b'not the exception')

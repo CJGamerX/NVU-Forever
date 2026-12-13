@@ -35,7 +35,7 @@ pub mod draw;
 
 use crate::bindings::{ControlInput, InputDevice};
 use crate::control::PlayerControl;
-use crate::hotkeys::{self, Hotkeys, Slot, Used, AMMO_SWAP, CONTROLS, SLOTS};
+use crate::hotkeys::{self, Hotkeys, Slot, Used, CONTROLS, SLOTS};
 use crate::pause::AidTime;
 use crate::sim::SimState;
 use crate::ui_sounds::{UiEvent, UiMenu, UiSound};
@@ -380,7 +380,7 @@ fn run_aid(time: AidTime, mut aid: ResMut<WheelAid>, mut hotkeys: ResMut<Hotkeys
                 };
                 let kind = sim.forms.item(id).map(|i| i.kind);
                 let (mods, condition) = sim.world.inventory_mut(FormId::PLAYER_REF).ok().and_then(|inv| inv.groups().find(|g| g.0 == id).map(|g| (g.1.mods, g.1.condition))).unwrap_or((0, None));
-                let name = sim.name(id).unwrap_or("?").to_string();
+                let name = sim.name(id).as_deref().unwrap_or("?").to_string();
                 let slot = Slot { item: id.0, mods, condition };
                 match hotkeys.assign(n, slot, kind) {
                     Ok(_) => info!("hotkeys: slot {} holds {name} ({id}){}", n + 1, slot.condition_note()),
@@ -619,7 +619,7 @@ fn read(
         let in_hand = sim.world.equipment(FormId::PLAYER_REF).unwrap_or_default().into_iter().find(|&e| sim.forms.item(e).is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Weapon));
         let from = in_hand.and_then(|w| hotkeys.0.iter().position(|s| s.is_some_and(|s| FormId(s.item) == w))).unwrap_or(0);
         let step = if notches > 0.0 { 1 } else { hotkeys::SLOTS - 1 };
-        let next = (1..hotkeys::SLOTS).map(|k| (from + step * k) % hotkeys::SLOTS).find(|&n| n != hotkeys::AMMO_SWAP && hotkeys::takes_hand(&mut sim.world, hotkeys.0[n]));
+        let next = (1..hotkeys::SLOTS).map(|k| (from + step * k) % hotkeys::SLOTS).find(|&n| !hotkeys.is_ammo_swap(n) && hotkeys::takes_hand(&mut sim.world, hotkeys.0[n]));
         if let Some(n) = next {
             let line = match slot_unmet(&hotkeys, n, &mut sim, script.as_deref_mut()) {
                 Some(why) => why,
@@ -662,13 +662,13 @@ fn sound_of(slot: Option<Slot>, outcome: &Used) -> Option<UiEvent> {
 #[allow(clippy::too_many_arguments)]
 fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerControl, used: &mut MessageWriter<ItemUsed>, sounds: &mut MessageWriter<UiSound>, wait: &mut SwapWait, mut script: Option<&mut crate::script::ScriptState>, put_away: bool, animation_away: bool, toggle_in_hand: bool, quiet: bool) -> String {
     // `quiet`: the player's No Hotkey Sounds tweak [design: docs/design/tweaks.md].
-    if n == AMMO_SWAP {
+    if hotkeys.is_ammo_swap(n) {
         control.ammo_swap = true;
         info!("hotkeys: slot 2: Ammo Swap");
         return "Ammo Swap".into();
     }
     let slot = hotkeys.0[n];
-    let name = slot.map_or_else(String::new, |s| crate::menu::model::display_name(sim.forms, FormId(s.item)));
+    let name = slot.map_or_else(String::new, |s| crate::menu::model::display_name(&sim.world, FormId(s.item)));
     if !put_away {
         if let Some(s) = slot {
             let item = FormId(s.item);
@@ -782,6 +782,7 @@ mod swap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotkeys::AMMO_SWAP;
 
     #[test]
     fn a_hotkey_held_through_a_menu_waits_for_its_release() {

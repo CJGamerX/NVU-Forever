@@ -367,6 +367,17 @@ the bullet and note the ruling in the spec it links to.
   The strength (10.5 dB, 1 kHz) is a first guess to tune by ear
   ([audio §14.8](spec-notes/audio.md)).
 
+- **Companions leave alone a coward a script set on you (#6091).** [design] When a
+  script starts a Cowardly actor's fight with you and you did nothing to it (the Silver
+  Rush intro's customer, made to run out that way), Boone, ED-E and the others no longer
+  shoot it, and it is not set on them either, so its friends (the Van Graffs) are not
+  drawn into a fight with your companions. A brave actor a script sets on you (General
+  Oliver) is still fought, and one you hit is fair game. Choices: (a) keep it; (b)
+  companions fight anyone a script sets on you, as before. Powder Gangers stay hostile
+  after a console reputation change: their enmity is the game's own one-shot script
+  (Vilified), not ours. Observer check 6091-companions-scripted-fights-and-console-reputation
+  asks the original ([followers §3](design/followers.md)).
+
 - **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take
   through the Quick Loot box is said as a script's AddItem says it: "Stimpak added" for
   each stack, or "N items added (M in all)" for four stacks or more in one take. Two
@@ -609,8 +620,9 @@ the bullet and note the ruling in the spec it links to.
     icon setting `sCriticalStrikeIcon`. Show a message or the icon?
     ([combat-rules §4](spec-notes/combat-rules.md))
 33. **3D scopes (test version built, off by default).** The gun stays on screen and the
-    zoomed world shows in its scope's lens: "3D scopes (test)" on the settings page, or
-    `--scope-3d`. It works for 17 scope models (sniper, hunting, varmint/Ratslayer, 9mm,
+    zoomed world shows in its scope's lens: `--scope-3d` on the command line
+    (its settings-page row was removed at the owner's request, #7806). It works for 17 scope models
+    (sniper, hunting, varmint/Ratslayer, 9mm,
     laser, trail carbine); other scoped guns keep the original overlay. It costs about
     1.7 ms a frame while aiming (5.7 → 7.4 ms in Goodsprings). Keep it, make it the default, and should the view around
     the lens zoom a little (now 0.2 of the way) or not at all? ([scope-3d-lens](design/scope-3d-lens.md))
@@ -993,6 +1005,14 @@ the bullet and note the ruling in the spec it links to.
   smoke `trudy-after-sunny-declined`/`-night` show the chain works. Ruling otherwise: enable
   them on the player's first entry into the saloon after leaving Doc Mitchell. Observer check
   7257-trudy-before-sunny asks the original ([dialogue §5.1](spec-notes/dialogue.md)).
+
+- **`[UI] TileMenus=StartMenu,-StartMenu` turns the start menu's Mods page off (#7552).**
+  [design] A list naming both the Mods page and its opt-out, in either order and any case,
+  used to keep the page on (the name set it, the opt-out only cleared a default). It now
+  turns it off: the opt-out wins, as #976's "on unless the list names `-StartMenu`" reads.
+  Each name alone and the empty list are unchanged. If you rule that the name should win,
+  or the last of the two, only `TileMenus::for_run` changes
+  ([ui-tile-tree.md](design/ui-tile-tree.md) §6).
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 

@@ -438,20 +438,34 @@ impl PreparedScene {
         self.bvh.any(r, 0.0, far, |m| self.solid(m))
     }
 
+    /// Whether a shadow ray from a hit at `p`, leaving on the side of `n` from `p + n lift(p)` along `d`, is free up to
+    /// `far` in units of `d`. It is not stopped within half the lift of its start (#7336): where the hit was rounded
+    /// onto an edge or a corner, a neighbouring surface's plane passes through the start, and the sign of its distance
+    /// there, about 0, is a rounding's that another tracer (the GPU kernel's triangle test) may take the other way. The
+    /// surface left is a whole lift off, or more along a ray that goes back through it, and still stops it. The rule
+    /// of both kinds of shadow ray, [`PreparedScene::sees`] and [`PreparedScene::sees_towards`] (kernel.wgsl
+    /// `past_half_lift`).
+    fn free_from_lift(&self, p: V3, n: V3, d: impl FnOnce(V3) -> V3, far: impl FnOnce(f32) -> f32) -> bool {
+        let l = lift(p);
+        let from = p + n * l;
+        let d = d(from);
+        let length = d.length().max(1e-6);
+        !self.bvh.any(&Ray::new(from, d), 0.5 * l / length, far(length), |m| self.solid(m))
+    }
+
     /// Whether the open segment from a hit (leaving on the side of `n`) to `to` is free; both
-    /// ends are drawn in by [`lift`].
+    /// ends are drawn in by [`lift`]. Nor is it stopped within half the lift of its start
+    /// ([`PreparedScene::free_from_lift`]).
     pub fn sees(&self, p: V3, n: V3, to: V3) -> bool {
-        let from = p + n * lift(p);
-        let d = to - from;
-        !self.blocked(&Ray::new(from, d), 1.0 - lift(to) / d.length().max(1e-6))
+        self.free_from_lift(p, n, |from| to - from, |length| 1.0 - lift(to) / length)
     }
 
     /// Whether nothing is in the way from a hit (leaving on the side of `n`) towards a source at no distance along
     /// `to_source`: a directional's shadow ray (the exterior window's sun, [design] #3009), drawn out by [`lift`] at
-    /// the hit as [`PreparedScene::sees`] is, to no end. Any surface stops it, either side, as a lamp's.
+    /// the hit as [`PreparedScene::sees`] is, to no end. Any surface stops it, either side, as a lamp's, but none within
+    /// half the lift of its start ([`PreparedScene::free_from_lift`]).
     pub fn sees_towards(&self, p: V3, n: V3, to_source: V3) -> bool {
-        let from = p + n * lift(p);
-        !self.blocked(&Ray::new(from, to_source), f32::INFINITY)
+        self.free_from_lift(p, n, |_| to_source, |_| f32::INFINITY)
     }
 
     /// Whether nothing is on the segment, its ends included: both are drawn out by [`lift`]. Two equal ends
@@ -590,6 +604,96 @@ pub mod tests {
         assert!(!w.sees(V3::new(0.2, 0.1, 0.0), UP, V3::new(-0.3, 0.2, 3.2)));
         let at = |z: f32| V3::new(0.2, 0.1, z);
         assert!(w.open(at(0.5), at(2.5)) && !w.open(at(0.5), at(3.0)) && !w.open(at(0.0), at(2.5)) && w.open(at(0.0), at(0.0)));
+    }
+
+    /// The segment as it was before half the lift of its start was left out (#7336): from 0.
+    fn seen_from_0(w: &PreparedScene, p: V3, n: V3, to: V3) -> bool {
+        let from = p + n * lift(p);
+        let d = to - from;
+        !w.blocked(&Ray::new(from, d), 1.0 - lift(to) / d.length().max(1e-6))
+    }
+
+    /// A hit rounded onto the edge of a ceiling and a wall far from the origin, a step of f32 (1/256 at 60,100) past
+    /// the wall's plane, as the GPU's triangle test may take it: the start, 0.2404 below the ceiling, is that step
+    /// beyond the wall, which crosses the segment to the lamp 0.0062 from it (t 6.51e-5 of a length of 94.9). From 0
+    /// that wall stops it; half the lift of the start (0.1202, t 1.27e-3) leaves it out. Nothing else is in the way.
+    /// On the wall's plane itself (x = 60,100) the wall is met at 0 but for the triangle test's roundings, a few
+    /// millionths at most of t here; from 0 their sign decides, which is what another tracer may take the other way, so
+    /// only the answer within half the lift is held: free, whatever that sign.
+    #[test]
+    fn a_neighbour_through_or_a_step_past_the_start_does_not_stop_it() {
+        let rectangle = |corners: [[f32; 3]; 4]| (Mesh { positions: corners.to_vec(), indices: vec![0, 1, 2, 0, 2, 3], ..Mesh::default() }, SAME, Material::default());
+        let ceiling = rectangle([[59900.0, 2090.0, -40120.0], [60200.0, 2090.0, -40120.0], [60200.0, 2090.0, -39880.0], [59900.0, 2090.0, -39880.0]]);
+        let wall = rectangle([[60100.0, 1910.0, -40120.0], [60100.0, 1910.0, -39880.0], [60100.0, 2090.0, -39880.0], [60100.0, 2090.0, -40120.0]]);
+        let w = prepared(scene(vec![ceiling, wall], Vec::new()), 1);
+        let (p, n, lamp) = (V3::new(60100.0 + 1.0 / 256.0, 2090.0, -40011.79), V3::new(0.0, -1.0, 0.0), V3::new(60040.0, 2020.0, -40035.0));
+        assert!(p[0] > 60100.0 && lift(p) > 0.24 && lift(p) < 0.2405);
+        assert!(!seen_from_0(&w, p, n, lamp) && w.sees(p, n, lamp));
+        // A step inside the wall it is free either way.
+        let inside = V3::new(60100.0 - 1.0 / 256.0, 2090.0, -40011.79);
+        assert!(seen_from_0(&w, inside, n, lamp) && w.sees(inside, n, lamp));
+        let on = V3::new(60100.0, 2090.0, -40011.79);
+        assert!(w.sees(on, n, lamp));
+    }
+
+    /// A directional's shadow ray as it was before half the lift of its start was left out (#7336): from 0.
+    fn towards_from_0(w: &PreparedScene, p: V3, n: V3, to_source: V3) -> bool {
+        !w.blocked(&Ray::new(p + n * lift(p), to_source), f32::INFINITY)
+    }
+
+    /// The same edge of a ceiling and a wall as above, with a directional's shadow ray instead of a lamp's segment
+    /// (`sees_towards`, the window's sun). Of the hit a step of f32 (1/256 at 60,100) past the wall's plane the start
+    /// is (60,100.0039, 2,089.7596, -40,011.79), lift(p) = 4e-6 x 60,100.0039 = 0.2404. Towards (-0.6, -0.8, 0), about
+    /// 1 long, the ray crosses the wall's plane after 0.00390625 / 0.6 = 0.00651 at y = 2,089.7596 - 0.8 x 0.00651 =
+    /// 2,089.7544, inside the wall (y 1,910..2,090, z -40,120..-39,880): from 0 that stops it; half the lift, 0.1202 /
+    /// 1 = 0.1202, leaves it out, and the ray goes on down and away from both, to no end. A step inside the wall it
+    /// never crosses the plane, and on it the answer is free whatever the triangle test's sign. Up and away, towards
+    /// (0.6, 0.8, 0), the ceiling the hit is on is met after 0.2404 / 0.8 = 0.3005 (at x = 60,100.0039 + 0.6 x 0.3005
+    /// = 60,100.18, on it), beyond 0.1202, and still stops it.
+    #[test]
+    fn a_neighbour_through_or_a_step_past_the_start_does_not_stop_a_suns_ray() {
+        let rectangle = |corners: [[f32; 3]; 4]| (Mesh { positions: corners.to_vec(), indices: vec![0, 1, 2, 0, 2, 3], ..Mesh::default() }, SAME, Material::default());
+        let ceiling = rectangle([[59900.0, 2090.0, -40120.0], [60200.0, 2090.0, -40120.0], [60200.0, 2090.0, -39880.0], [59900.0, 2090.0, -39880.0]]);
+        let wall = rectangle([[60100.0, 1910.0, -40120.0], [60100.0, 1910.0, -39880.0], [60100.0, 2090.0, -39880.0], [60100.0, 2090.0, -40120.0]]);
+        let w = prepared(scene(vec![ceiling, wall], Vec::new()), 1);
+        let (p, n, sun) = (V3::new(60100.0 + 1.0 / 256.0, 2090.0, -40011.79), V3::new(0.0, -1.0, 0.0), V3::new(-0.6, -0.8, 0.0));
+        assert!(p[0] > 60100.0 && lift(p) > 0.24 && lift(p) < 0.2405 && (sun.length() - 1.0).abs() < 1e-6);
+        assert!(!towards_from_0(&w, p, n, sun) && w.sees_towards(p, n, sun));
+        let inside = V3::new(60100.0 - 1.0 / 256.0, 2090.0, -40011.79);
+        assert!(towards_from_0(&w, inside, n, sun) && w.sees_towards(inside, n, sun));
+        assert!(w.sees_towards(V3::new(60100.0, 2090.0, -40011.79), n, sun));
+        let up = V3::new(0.6, 0.8, 0.0);
+        assert!(!towards_from_0(&w, p, n, up) && !w.sees_towards(p, n, up));
+    }
+
+    /// A lamp a lift and a quarter from the start: of a start and a lamp lift of 0.01 the segment is 0.0125 long, its
+    /// end 1 - 0.01 / 0.0125 = 0.2 of it and half the lift of its start 0.005 / 0.0125 = 0.4, so the window (0.4, 0.2)
+    /// is empty though the end is above 0 (so of any lamp with lift(to) < length <= lift(to) + lift(p) / 2). Nothing is
+    /// traced and it is free: with a sheet 0.002 above the start too (t 0.16), which from 0 stopped it.
+    #[test]
+    fn a_window_emptied_by_half_the_lift_is_free() {
+        let (p, lamp) = (V3::new(0.2, 0.1, 0.0), V3::new(0.2, 0.1, 0.0225));
+        let length = (lamp - (p + UP * lift(p))).length();
+        let (skip, end) = (0.5 * lift(p) / length, 1.0 - lift(lamp) / length);
+        assert!(end > 1e-20 && skip >= end, "{skip} {end}");
+        let floor = (0.0, Material::default());
+        let [free, sheet] = [vec![floor], vec![floor, (0.012, Material::default())]].map(|q| world(&q, Vec::new()));
+        assert!(free.sees(p, UP, lamp) && seen_from_0(&free, p, UP, lamp));
+        assert!(sheet.sees(p, UP, lamp) && !seen_from_0(&sheet, p, UP, lamp));
+    }
+
+    /// Of a start 0.01 above a floor, half the lift is 0.005: a sheet 0.004 above the start does not stop the segment, one
+    /// 0.006 above it does, as it did before; nothing in the way is free as before. The surface left stops a segment
+    /// that goes straight back through it: it is a whole lift from the start, twice half of it.
+    #[test]
+    fn half_the_lift_of_the_start_is_left_out() {
+        let (p, lamp) = (V3::new(0.2, 0.1, 0.0), V3::new(0.2, 0.1, 5.0));
+        let floor = (0.0, Material::default());
+        let [free, within, beyond] = [vec![floor], vec![floor, (0.014, Material::default())], vec![floor, (0.016, Material::default())]].map(|q| world(&q, Vec::new()));
+        assert!(free.sees(p, UP, lamp) && seen_from_0(&free, p, UP, lamp));
+        assert!(within.sees(p, UP, lamp) && !seen_from_0(&within, p, UP, lamp));
+        assert!(!beyond.sees(p, UP, lamp) && !seen_from_0(&beyond, p, UP, lamp));
+        assert!(!free.sees(p, -UP, lamp) && !seen_from_0(&free, p, -UP, lamp));
     }
 
     #[test]

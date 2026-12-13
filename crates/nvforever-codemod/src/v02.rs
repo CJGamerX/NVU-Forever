@@ -43,8 +43,56 @@ pub mod bindings {
     });
 }
 
-pub use bindings::nvforever::api0_2_0::{mod_scope, modifier_types};
+pub use bindings::nvforever::api0_2_0::{
+    ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
+    hud_overlay, input_camera, mod_scope, modifier_types, physics_movement, quests_world,
+    rpg_economy, spatial_query, status_effects, vehicles, vfx_render, weather_sky,
+};
 pub use modifier_types::{BlendMode, HandleKind, LayerSpec, OwnedHandle};
+pub use weather_sky::{PrecipitationKind, PrecipitationSpec, Rgb, WeatherLayerPatch, WeatherState};
+pub use vfx_render::{
+    BeamAnchor, BeamSpec, DecalSpec, LightKind, LightSpec, MeshInstanceSpec, ParticleEmitterSpec,
+    PostProcessPatch, VfxAnchor,
+};
+pub use audio_3d::{MusicLayerSpec, SoundSource};
+pub use physics_movement::{FalloffMode, GroundState, LedgeHit, SweepHit, SwingMode};
+pub use input_camera::{AxisKind, CameraLayerPatch};
+pub use spatial_query::RayHit;
+pub use events_v02::{
+    CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
+    EffectEndReason, EffectTickInfo, EventKindV02, EventV02, FootstepInfo, HackInfo,
+    InputActionInfo, JumpInfo, LockpickInfo, MovementTickInfo, ProjectileHitInfo,
+    RadialSelectInfo, ReloadInfo, TerminalChoiceInfo, VehicleAiArrivedInfo, VehicleImpactInfo,
+    VehicleJointBrokenInfo, WeaponFireInfo, WeatherTickInfo,
+};
+pub use hud_overlay::{
+    HudBarSpec, HudIconSpec, HudRectSpec, HudTextSpec, RadialEntry, RadialMenuSpec, Rgba,
+    ScreenPoint, TextAlign,
+};
+pub use combat_pipeline::{
+    DamageDecision, DamageKind, PreDamageEvent, ProjectileSpec, ProjectileVisual,
+};
+pub use content::{
+    AmmoDef, ArmorDef, ConsumableDef, FactionDef, FactionDisposition, FactionRelation,
+    FormLayerPatch, MiscDef, NpcDef, NpcFactionRank, NpcItem, PerkDef, RuntimeFormResult,
+    SpawnRefSpec, SpawnedRefResult, WeaponDef, WorldObjectDef, WorldObjectKind,
+};
+pub use ai_patrols::{EncounterSpawnerSpec, MoveSpeed};
+pub use dialogue_audio::{
+    ActivatorTarget, DialogueCheck, DialogueChoice, DialogueChoiceEvent, DialogueResponse,
+    DialogueTarget,
+};
+pub use quests_world::{MapMarkerSpec, ObjectiveState, ObjectiveTarget, QuestSpec};
+pub use rpg_economy::{
+    CraftingStation, NoteSpec, RecipeItem, RecipeSpec, TerminalEntry, TerminalSpec, VendorItem,
+    VendorSpec,
+};
+pub use status_effects::{EffectAvMod, EffectCategory, StatusEffectSpec};
+pub use vehicles::{
+    AiDriveSpec, DriveKind, Quat, SeatRole, SeatSpec, VehicleControls, VehicleJointKind,
+    VehicleJointSpec, VehicleJointTarget, VehicleSpec, VehicleState, VehicleTuning, WheelSpec,
+    WheelState,
+};
 
 use crate::{types, CallCtx, Event, HookInput, HookOutput, Value};
 
@@ -74,7 +122,7 @@ impl BlendMode {
 
 impl HandleKind {
     /// Every owned-resource kind, in WIT declaration order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 29] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -93,6 +141,17 @@ impl HandleKind {
         Self::EncounterSpawner,
         Self::DialogueTree,
         Self::Vehicle,
+        Self::HudElement,
+        Self::Projectile,
+        Self::ActivatorPrompt,
+        Self::Quest,
+        Self::MapMarker,
+        Self::Recipe,
+        Self::Vendor,
+        Self::Note,
+        Self::Terminal,
+        Self::StatusEffect,
+        Self::VehicleJoint,
     ];
 
     /// The WIT spelling, also used by the Lua script host.
@@ -116,6 +175,17 @@ impl HandleKind {
             Self::EncounterSpawner => "encounter-spawner",
             Self::DialogueTree => "dialogue-tree",
             Self::Vehicle => "vehicle",
+            Self::HudElement => "hud-element",
+            Self::Projectile => "projectile",
+            Self::ActivatorPrompt => "activator-prompt",
+            Self::Quest => "quest",
+            Self::MapMarker => "map-marker",
+            Self::Recipe => "recipe",
+            Self::Vendor => "vendor",
+            Self::Note => "note",
+            Self::Terminal => "terminal",
+            Self::StatusEffect => "status-effect",
+            Self::VehicleJoint => "vehicle-joint",
         }
     }
 
@@ -157,6 +227,219 @@ impl OwnedHandle {
     }
 }
 
+impl Rgb {
+    pub const fn new(r: f32, g: f32, b: f32) -> Self {
+        Self { r, g, b }
+    }
+}
+
+impl PrecipitationKind {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Rain,
+        Self::Snow,
+        Self::Ash,
+        Self::Sandstorm,
+        Self::RadStorm,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Rain => "rain",
+            Self::Snow => "snow",
+            Self::Ash => "ash",
+            Self::Sandstorm => "sandstorm",
+            Self::RadStorm => "rad-storm",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+impl LightKind {
+    pub const ALL: [Self; 2] = [Self::Point, Self::Spot];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Point => "point",
+            Self::Spot => "spot",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+#[allow(clippy::derivable_impls, reason = "struct generated by wit_bindgen")]
+impl Default for WeatherLayerPatch {
+    fn default() -> Self {
+        Self {
+            sky_zenith: None,
+            sky_horizon: None,
+            sky_lower: None,
+            sun_color: None,
+            sun_direction: None,
+            ambient_color: None,
+            ambient_intensity: None,
+            directional_color: None,
+            directional_intensity: None,
+            rtgi_tint: None,
+            rtgi_bounce_multiplier: None,
+            fog_start: None,
+            fog_end: None,
+            fog_density: None,
+            fog_color: None,
+            cloud_speed: None,
+            cloud_coverage: None,
+            cloud_opacity: None,
+            cloud_tint: None,
+            wind_vector: None,
+            wind_turbulence: None,
+            precipitation: None,
+        }
+    }
+}
+
+#[allow(clippy::derivable_impls, reason = "struct generated by wit_bindgen")]
+impl Default for PostProcessPatch {
+    fn default() -> Self {
+        Self {
+            vignette_intensity: None,
+            chromatic_aberration: None,
+            radial_blur_intensity: None,
+            grade_tint: None,
+            saturation: None,
+            contrast: None,
+            night_vision_intensity: None,
+        }
+    }
+}
+
+#[allow(clippy::derivable_impls, reason = "struct generated by wit_bindgen")]
+impl Default for CameraLayerPatch {
+    fn default() -> Self {
+        Self {
+            local_offset: None,
+            world_target: None,
+            override_pos: None,
+            look_at: None,
+            lock_player_movement: None,
+            fov_offset: None,
+            fov_multiplier: None,
+            roll_deg: None,
+            trauma_shake: None,
+            orbit_distance: None,
+            pitch_min_deg: None,
+            pitch_max_deg: None,
+        }
+    }
+}
+
+impl SwingMode {
+    pub const ALL: [Self; 2] = [Self::Spring, Self::Pendulum];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Spring => "spring",
+            Self::Pendulum => "pendulum",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+}
+
+impl FalloffMode {
+    pub const ALL: [Self; 2] = [Self::Linear, Self::Quadratic];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Quadratic => "quadratic",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|m| m.name() == name)
+    }
+}
+
+impl AxisKind {
+    pub const ALL: [Self; 4] = [Self::MoveX, Self::MoveY, Self::LookX, Self::LookY];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::MoveX => "move-x",
+            Self::MoveY => "move-y",
+            Self::LookX => "look-x",
+            Self::LookY => "look-y",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
+impl EventKindV02 {
+    pub const ALL: [Self; 20] = [
+        Self::WeaponFire,
+        Self::ProjectileHit,
+        Self::Jump,
+        Self::Reload,
+        Self::Footstep,
+        Self::Craft,
+        Self::Lockpick,
+        Self::Hack,
+        Self::CrosshairTarget,
+        Self::WeatherTick,
+        Self::MovementTick,
+        Self::InputAction,
+        Self::RadialSelect,
+        Self::CustomActivate,
+        Self::TerminalChoice,
+        Self::EffectTick,
+        Self::EffectEnd,
+        Self::VehicleImpact,
+        Self::VehicleAiArrived,
+        Self::VehicleJointBroken,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::WeaponFire => "weapon-fire",
+            Self::ProjectileHit => "projectile-hit",
+            Self::Jump => "jump",
+            Self::Reload => "reload",
+            Self::Footstep => "footstep",
+            Self::Craft => "craft",
+            Self::Lockpick => "lockpick",
+            Self::Hack => "hack",
+            Self::CrosshairTarget => "crosshair-target",
+            Self::WeatherTick => "weather-tick",
+            Self::MovementTick => "movement-tick",
+            Self::InputAction => "input-action",
+            Self::RadialSelect => "radial-select",
+            Self::CustomActivate => "custom-activate",
+            Self::TerminalChoice => "terminal-choice",
+            Self::EffectTick => "effect-tick",
+            Self::EffectEnd => "effect-end",
+            Self::VehicleImpact => "vehicle-impact",
+            Self::VehicleAiArrived => "vehicle-ai-arrived",
+            Self::VehicleJointBroken => "vehicle-joint-broken",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.name() == name)
+    }
+}
+
 /// Remove every layer named `name` that this mod owns in the calling tier.
 /// Returns whether anything changed.
 pub fn clear_layer(name: &str) -> Result<bool, types::Error> {
@@ -176,6 +459,17 @@ pub trait CodeModV02 {
 
     fn on_event(_event: Event) {}
 
+    fn on_event_v02(_event: EventV02) {}
+
+    fn on_pre_damage(_event: PreDamageEvent) -> DamageDecision {
+        DamageDecision {
+            scale: 1.0,
+            flat_delta: 0.0,
+            cancel: false,
+            reflect_to_attacker: 0.0,
+        }
+    }
+
     fn call_function(_id: u32, _args: &[Value], _ctx: &CallCtx) -> Result<Value, String> {
         Ok(Value::None)
     }
@@ -188,6 +482,17 @@ pub trait CodeModV02 {
     fn on_visual_tick(_dt: f32) {}
 
     fn on_config_changed(_key: &str) {}
+
+    fn on_dialogue_choice(_event: DialogueChoiceEvent) -> DialogueResponse {
+        DialogueResponse {
+            next_node_id: String::new(),
+            text: String::new(),
+            choices: Vec::new(),
+            close: true,
+            audio_asset: None,
+            duration_secs: 0.0,
+        }
+    }
 
     fn on_shutdown() {}
 }
@@ -205,6 +510,19 @@ macro_rules! export_codemod_v02 {
             }
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v02::CodeModV02>::on_event(event);
+            }
+            fn on_event_v02(event: $crate::v02::EventV02) {
+                <$guest as $crate::v02::CodeModV02>::on_event_v02(event);
+            }
+            fn on_pre_damage(
+                event: $crate::v02::PreDamageEvent,
+            ) -> $crate::v02::DamageDecision {
+                <$guest as $crate::v02::CodeModV02>::on_pre_damage(event)
+            }
+            fn on_dialogue_choice(
+                event: $crate::v02::DialogueChoiceEvent,
+            ) -> $crate::v02::DialogueResponse {
+                <$guest as $crate::v02::CodeModV02>::on_dialogue_choice(event)
             }
             fn call_function(
                 id: u32,
@@ -240,7 +558,14 @@ mod tests {
 
     #[test]
     fn names_round_trip_in_wit_order() {
-        assert_eq!(HandleKind::ALL.len(), 18);
+        assert_eq!(HandleKind::ALL.map(HandleKind::name), [
+            "light", "beam", "rope", "particle-emitter", "decal", "mesh-instance",
+            "sound", "input-binding", "tether", "runtime-form", "world-reference",
+            "leveled-list-injection", "animation", "attached-prop", "ai-order",
+            "encounter-spawner", "dialogue-tree", "vehicle", "hud-element", "projectile",
+            "activator-prompt", "quest", "map-marker", "recipe", "vendor", "note",
+            "terminal", "status-effect", "vehicle-joint",
+        ]);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
         }
