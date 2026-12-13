@@ -1660,9 +1660,13 @@ fn pace(two_handed_drawn: bool, penalty: f32) -> f32 {
 }
 
 /// The embedded gun (WEAP Embedded Weapon, a projectile) among `me`'s items whose NNAM
-/// node is in its skeleton (`names`): the one it shoots with.
-fn embedded_gun(c: &Combat, world: &fnv_sim::World, me: FormId, names: &[Option<String>]) -> Option<FormId> {
-    let usable = |id: &FormId| c.forms.weapons.get(id).is_some_and(|ws| ws.embedded && is_gun(c, ws, *id) && ws.embedded_node.as_deref().is_some_and(|n| embedded_node_index(names, n).is_some()));
+/// node is in its skeleton (`names`) and which its weapon list lets it fight with
+/// (`Game::may_fight_with`, #6656): the one it shoots with.
+fn embedded_gun(c: &Combat, g: &fnv_game::Game, me: FormId, names: &[Option<String>]) -> Option<FormId> {
+    let usable = |id: &FormId| {
+        c.forms.weapons.get(id).is_some_and(|ws| ws.embedded && is_gun(c, ws, *id) && ws.embedded_node.as_deref().is_some_and(|n| embedded_node_index(names, n).is_some())) && g.may_fight_with(me, *id)
+    };
+    let world = &g.world;
     let equipped = world.equipment(me).unwrap_or_default();
     let carried: Vec<FormId> = world.peek(me).and_then(|s| s.inventory.as_ref()).map(|inv| inv.iter().map(|(id, _)| id).collect()).unwrap_or_default();
     equipped.into_iter().chain(carried).find(usable)
@@ -2028,7 +2032,7 @@ pub(crate) fn fight(
             let ranged_only = style.is_some_and(|s| s.weapon_restrictions == 2);
             // A creature with nothing in its hands fights with an embedded gun whose node its
             // skeleton has (WEAP NNAM; module notes).
-            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).and_then(|rig| embedded_gun(c, &g.world, me, &rig.skel.names)));
+            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names)));
             let arm = arm_of(c, g, held, me, scale, melee_only, rigs.get(&id).map(|r| r.skeleton.as_str()));
             // Its strength, and its target's, for the threat ratios.
             let (health, full) = g.health_now_and_full(me);
