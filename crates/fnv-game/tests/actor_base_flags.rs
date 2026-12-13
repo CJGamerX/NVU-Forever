@@ -25,6 +25,10 @@ const CREA_FLYER: u32 = 0x806;
 const CREA_FLYER_LVLC: u32 = 0x807;
 const CREA_MODEL_CHILD: u32 = 0x808;
 const CREA_BASE_CHILD: u32 = 0x809;
+const CREA_MUTANT: u32 = 0x80A;
+const CREA_TRAITS_CHILD: u32 = 0x80B;
+const CREA_STATS_CHILD: u32 = 0x80C;
+const CREA_MUTANT_LVLC: u32 = 0x80D;
 
 const NPC_REF: FormId = FormId(0x300);
 const CREA_REF: FormId = FormId(0x301);
@@ -33,11 +37,16 @@ const CREA_LEVELED_REF: FormId = FormId(0x303);
 const FLYER_LEVELED_REF: FormId = FormId(0x304);
 const MODEL_CHILD_REF: FormId = FormId(0x305);
 const BASE_CHILD_REF: FormId = FormId(0x306);
+const TRAITS_CHILD_REF: FormId = FormId(0x307);
+const STATS_CHILD_REF: FormId = FormId(0x308);
+const MUTANT_LEVELED_REF: FormId = FormId(0x309);
 
 /// ACBS "Flies" (bit 5) and "Immobile" (bit 23) as authored in the record.
 const FLIES: u32 = 1 << 5;
 const IMMOBILE: u32 = 1 << 23;
 
+const TMPL_TRAITS: u16 = 1;
+const TMPL_STATS: u16 = 1 << 1;
 const TMPL_MODEL: u16 = 1 << 6;
 const TMPL_BASE: u16 = 1 << 7;
 
@@ -100,6 +109,20 @@ fn crea(fid: u32, edid: &str, flags: u32, level_raw: u16, template: Option<(u32,
     record(b"CREA", 0, fid, &subs)
 }
 
+/// A creature with a CREA DATA (type, then the stats; schema `gameplay.json`).
+fn crea_typed(fid: u32, edid: &str, kind: u8, template: Option<(u32, u16)>) -> Vec<u8> {
+    let mut data = vec![kind, 50, 0, 0];
+    data.extend(10i16.to_le_bytes()); // health
+    data.extend([0, 0]); // unused
+    data.extend(5i16.to_le_bytes()); // damage
+    data.extend([5u8; 7]); // attributes
+    let mut subs = vec![sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), acbs_full(0, 5, 1, 20, template.map_or(0, |(_, tf)| tf)), aidt(0, 0, 0), sub(b"DATA", data)];
+    if let Some((t, _)) = template {
+        subs.push(sub(b"TPLT", t.to_le_bytes().to_vec()));
+    }
+    record(b"CREA", 0, fid, &subs)
+}
+
 fn placed(sig: &[u8; 4], fid: FormId, base: u32, x: f32) -> Vec<u8> {
     let data = [x, 0.0, 0.0, 0.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
     record(sig, 0, fid.0, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", data)])
@@ -116,6 +139,10 @@ fn plugin_bytes() -> Vec<u8> {
         crea(CREA_FLYER, "TestCreaFlyer", FLIES | IMMOBILE, 5, None),
         crea(CREA_MODEL_CHILD, "TestCreaModelChild", 0, 5, Some((CREA_FLYER, TMPL_MODEL))),
         crea(CREA_BASE_CHILD, "TestCreaBaseChild", 0, 5, Some((CREA_FLYER, TMPL_BASE))),
+        // Super Mutant (4) template; children of type Animal (0) taking Traits or the rest.
+        crea_typed(CREA_MUTANT, "TestCreaMutant", 4, None),
+        crea_typed(CREA_TRAITS_CHILD, "TestCreaTraitsChild", 0, Some((CREA_MUTANT, TMPL_TRAITS))),
+        crea_typed(CREA_STATS_CHILD, "TestCreaStatsChild", 0, Some((CREA_MUTANT, TMPL_STATS | TMPL_BASE | TMPL_MODEL))),
     ]
     .concat();
     let lvlo = [1i16.to_le_bytes().to_vec(), vec![0; 2], CREA_LEVELED_MEMBER.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat();
@@ -123,6 +150,8 @@ fn plugin_bytes() -> Vec<u8> {
     let flyer_lvlo = [1i16.to_le_bytes().to_vec(), vec![0; 2], CREA_FLYER.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat();
     let flyer_lvlc = record(b"LVLC", 0, CREA_FLYER_LVLC, &[sub(b"EDID", z("TestCreaFlyerLvlc")), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", flyer_lvlo)]);
 
+    let mutant_lvlo = [1i16.to_le_bytes().to_vec(), vec![0; 2], CREA_TRAITS_CHILD.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat();
+    let mutant_lvlc = record(b"LVLC", 0, CREA_MUTANT_LVLC, &[sub(b"EDID", z("TestCreaMutantLvlc")), sub(b"LVLD", vec![0]), sub(b"LVLF", vec![0]), sub(b"LVLO", mutant_lvlo)]);
     let refs = [
         placed(b"ACHR", NPC_REF, NPC_BASE, 100.0),
         placed(b"ACRE", CREA_REF, CREA_BASE, 200.0),
@@ -131,6 +160,9 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACRE", FLYER_LEVELED_REF, CREA_FLYER_LVLC, 500.0),
         placed(b"ACRE", MODEL_CHILD_REF, CREA_MODEL_CHILD, 600.0),
         placed(b"ACRE", BASE_CHILD_REF, CREA_BASE_CHILD, 700.0),
+        placed(b"ACRE", TRAITS_CHILD_REF, CREA_TRAITS_CHILD, 800.0),
+        placed(b"ACRE", STATS_CHILD_REF, CREA_STATS_CHILD, 900.0),
+        placed(b"ACRE", MUTANT_LEVELED_REF, CREA_MUTANT_LVLC, 1000.0),
     ]
     .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestFlagsCell"))]);
@@ -140,7 +172,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"CLAS", &classes),
         top(b"NPC_", &npcs),
         top(b"CREA", &creas),
-        top(b"LVLC", &[lvlc, flyer_lvlc].concat()),
+        top(b"LVLC", &[lvlc, flyer_lvlc, mutant_lvlc].concat()),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ]
     .concat()
@@ -414,4 +446,23 @@ fn a_templated_creature_takes_flies_with_its_model_and_immobile_with_its_base_da
     q(&mut g, "SetActorBaseFlagsLow 0 TestCreaFlyer");
     assert!(!g.flies(MODEL_CHILD_REF));
     assert!(!g.flies(FLYER_LEVELED_REF));
+}
+
+/// Every reader of a creature's type takes it from the "Use Traits" source, a leveled
+/// list's pick included: GetIsCreatureType, GetCreatureType (a reference or a base form),
+/// `Game::creature_type` and re-arming (#7380).
+#[test]
+fn creature_type_follows_the_traits_template_everywhere() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (r, want) in [(TRAITS_CHILD_REF, 4), (MUTANT_LEVELED_REF, 4), (STATS_CHILD_REF, 0)] {
+        assert_eq!(g.creature_type(r), Some(want), "{r:?}");
+        assert_eq!(q_on(&mut g, r, "SetFunctionValue (GetIsCreatureType 4)"), XVal::Num(f64::from(u8::from(want == 4))), "{r:?}");
+        assert_eq!(q_on(&mut g, r, "SetFunctionValue (GetCreatureType)"), XVal::Num(want as f64), "{r:?}");
+        assert_eq!(g.rearms(r), want == 4, "{r:?} re-arms as a super mutant");
+    }
+    assert_eq!(q(&mut g, "SetFunctionValue (GetCreatureType TestCreaTraitsChild)"), XVal::Num(4.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetCreatureType TestCreaStatsChild)"), XVal::Num(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetCreatureType TestNpcBase)"), XVal::Num(-1.0));
+    assert_eq!(g.creature_type(NPC_REF), None);
 }
