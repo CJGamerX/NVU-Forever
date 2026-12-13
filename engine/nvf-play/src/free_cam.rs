@@ -150,6 +150,7 @@ fn take_requests(
     mut cams: Query<(&Transform, &mut Projection), With<PlayerCamera>>,
     mut default_vfov: Local<Option<f32>>,
     talk: Option<Res<crate::dialogue_zoom::DialogueZoom>>,
+    kill_cam: Option<Res<crate::kill_cam::KillCam>>,
 ) {
     let Some(mut st) = script else { return };
     let Some(rt) = st.rt.as_mut() else { return };
@@ -205,7 +206,8 @@ fn take_requests(
             // INI FOV writes update live camera FOV immediately]; when only a first-person
             // value is requested (`world == None`), fall back to the Settings slider before
             // the startup default [design].
-            let base = *default_vfov.get_or_insert(talk.as_deref().map_or(p.fov, |t| t.underlying(p.fov)));
+            let under = kill_cam.as_deref().map_or(p.fov, |k| k.underlying(p.fov));
+            let base = *default_vfov.get_or_insert(talk.as_deref().map_or(under, |t| t.underlying(under)));
             let fallback = asked.settings_fov.0.map(vertical_fov).unwrap_or(base);
             p.fov = world.map_or(fallback, vertical_fov);
             first.0 = first_deg;

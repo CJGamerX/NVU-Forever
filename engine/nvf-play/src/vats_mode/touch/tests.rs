@@ -76,7 +76,7 @@ fn scene_with_style(mode: Mode, style: VatsStyle) -> (App, Entity, Frame) {
     app.world_mut().insert_resource(VatsMode { phase: Phase::Marking, style, entered_at: Some(0.0),
         queue: MarkQueue::new(20.0, 1, 2), weapon: Some(InHand { id: GUN, reach: 1000.0, style: AttackStyle::Single,
             melee_reach: 0.0, sight_fov: 0.0, skill: 60.0, hit: HitTuning::default(), special: None }),
-        classic: if style==VatsStyle::Classic {ClassicState { selected: Some(A), targets: [A, B].map(|actor| Candidate { actor, bearing: 0.0, off: 0.0 }).to_vec(), scanned_at: f64::MAX, ..default() }}else{default()}, ..default() });
+        classic: if style==VatsStyle::Classic {ClassicState { selected: Some(ClassicTarget::Actor(A)), targets: [A, B].map(|actor| Candidate { target: ClassicTarget::Actor(actor), bearing: 0.0, off: 0.0 }).to_vec(), scanned_at: f64::MAX, ..default() }}else{default()}, ..default() });
     assert!(pick(app.world_mut(), mode.name()));
     let f = Frame { window, camera, logical: Vec2::new(1000.0, 700.0), physical: UVec2::new(1000, 700), density: 1.0, admitted: true, fresh: false, neutral: true };
     prepare(&mut app, f, true);
@@ -402,7 +402,7 @@ include!("deadeye_tests.rs");
 
 #[test]
 fn itr_playback_leaves_once_when_read_keys_interrupts_firing() {
-    let (mut app, pad, _) = scene(Mode::Tap);
+    let (mut app, pad, _) = scene_with_style(Mode::Tap, VatsStyle::DeadEye);
     {
         let mut script = app.world_mut().resource_mut::<ScriptState>();
         let game = &mut script.rt.as_mut().unwrap().game;

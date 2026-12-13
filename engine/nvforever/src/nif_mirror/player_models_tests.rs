@@ -286,6 +286,28 @@ fn held_and_queued_transforms_expire_on_direct_player_model_replacement() {
 }
 
 #[test]
+fn a_held_turn_or_place_marks_its_node_while_the_hold_lives() {
+    let (mut app, _files, third, first) = naming_fixture();
+    let (third_bone, first_bone) = (third.1.nodes[1], first.1.nodes[1]);
+    let marked = |app: &App, e: Entity| app.world().get::<ScriptHeldNode>(e).is_some();
+    // A turn held on the third-person model's bone; only a scale on the first-person one's.
+    call(&mut app, "setnifblockrotation", &[XVal::Str("SharedBone".into()), XVal::Num(10.0), XVal::Num(20.0), XVal::Num(30.0), XVal::Num(0.0), XVal::Num(1.0)]);
+    call(&mut app, "setnifblockscale", &[XVal::Str("SharedBone".into()), XVal::Num(2.0), XVal::Num(2.0)]);
+    app.update();
+    assert!(marked(&app, third_bone));
+    assert!(!marked(&app, first_bone), "a scale is neither a turn nor a place");
+    call(&mut app, "setnifblocktranslation", &[XVal::Str("SharedBone".into()), XVal::Num(7.0), XVal::Num(8.0), XVal::Num(9.0), XVal::Num(2.0)]);
+    app.update();
+    assert!(marked(&app, first_bone));
+    // Taken out of its model, the node's hold ends, and its mark with it.
+    let elsewhere = app.world_mut().spawn(Transform::IDENTITY).id();
+    app.world_mut().entity_mut(third_bone).insert(ChildOf(elsewhere));
+    app.update();
+    assert!(!marked(&app, third_bone));
+    assert!(marked(&app, first_bone));
+}
+
+#[test]
 fn disappearance_and_reappearance_never_transfer_first_rig_holds_or_fall_back() {
     let (mut app, _files, third, first) = naming_fixture();
     call(&mut app, "setnifblockscale", &[XVal::Str("SharedBone".into()), XVal::Num(2.0), XVal::Num(2.0)]);
@@ -541,6 +563,27 @@ fn cold_structural_writes_are_consumed_once_on_already_drawn_nodes() {
         assert_eq!(app.world().get::<Name>(later).unwrap().as_str(), "OwnedChild");
         assert!(app.world().get::<Children>(later).is_none(), "{operation} must not replay on a later namesake");
     }
+}
+
+/// AttachLight's node on a bone of the player's real rigs (under no reference: the rigs hang
+/// from the world's root) is marked as the player's, for the bounce light's capture; on a placed
+/// object of the room it is not.
+#[test]
+fn attached_lights_on_the_player_are_marked_as_an_actors() {
+    let (mut app, _files, third, _first) = naming_fixture();
+    let light = |r: FormId, target: &str| SceneEdit::Light { r, target: target.into(), name: "PtLight".into(), light: FormId(0x1234), offset: [0.0; 3] };
+    let edit = SceneEdit::ForModel { view: ModelView::ThirdPerson, edit: Box::new(light(FormId::PLAYER_REF, "SharedBone")) };
+    app.world_mut().resource_mut::<TestGame>().0.scene.push_edit(edit);
+    let shelf = FormId(0x936);
+    let root = app.world_mut().spawn((Name::new("OwnedRoot"), Transform::IDENTITY, RefVisual(shelf.0))).id();
+    let child = app.world_mut().spawn((Name::new("OwnedChild"), Transform::IDENTITY, ChildOf(root))).id();
+    app.world_mut().resource_mut::<TestGame>().0.scene.push_edit(light(shelf, "OwnedChild"));
+    app.update();
+    let lit = |app: &App, under: Entity| app.world().get::<Children>(under).into_iter().flatten().copied().find(|e| app.world().get::<Name>(*e).is_some_and(|n| n.as_str() == "PtLight"));
+    let on_player = lit(&app, third.1.nodes[1]).expect("the light's node is on the player's bone");
+    assert!(app.world().get::<OnActor>(on_player).is_some());
+    let on_shelf = lit(&app, child).expect("the light's node is on the shelf");
+    assert!(app.world().get::<OnActor>(on_shelf).is_none());
 }
 
 #[test]

@@ -202,10 +202,14 @@ fn is_lens_veil(name: &str, mode: AlphaMode) -> bool {
 /// Active off-screen scope overlay image handles extracted to the render world for
 /// [`scope_composite_pass`] [design, #3225].
 #[derive(Resource, Default, Clone, PartialEq, Eq)]
-struct ScopeCompositeTargets {
+pub(crate) struct ScopeCompositeTargets {
     over: Option<AssetId<Image>>,
     multiply: Option<AssetId<Image>>,
     add: Option<AssetId<Image>>,
+    /// True when the active 2D scope NIF carries zero drawable shapes (e.g. an empty
+    /// placeholder NIF used by scripted 3D PiP scopes to suppress vanilla's 2D mask),
+    /// so `player_body` keeps the 1st-person weapon rig visible instead of hiding it [design].
+    pub(crate) empty_model: bool,
 }
 
 impl ExtractResource<RenderApp> for ScopeCompositeTargets {
@@ -783,27 +787,22 @@ fn spawn_scope_overlay(
         over: Some(over_image.id()),
         multiply: mul_image.as_ref().map(Handle::id),
         add: add_image.as_ref().map(Handle::id),
+        empty_model: false,
     };
     let images = [Some(over_image), mul_image, add_image].into_iter().flatten().collect();
     Overlay { entities, targets, counts, half_width, images, cameras, shapes }
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn show(
-    mut commands: Commands,
-    scope: Res<Scope>,
-    mut models: ModelCtx,
-    mut plain: ResMut<Assets<StandardMaterial>>,
-    mut composite: ResMut<ScopeCompositeTargets>,
-    window: Query<&Window, With<PrimaryWindow>>,
-    (mounts, main_cam): (Query<(Entity, &LensMount)>, Query<Entity, With<PlayerCamera>>),
-    mut check: ResMut<PictureCheck>,
-    mut drawn: Local<Drawn>,
+fn apply_keep(
+    commands: &mut Commands,
+    drawn: &mut Drawn,
+    composite: &mut ScopeCompositeTargets,
+    check: &mut PictureCheck,
+    want: Option<&str>,
+    lens: bool,
+    size: UVec2,
 ) {
-    let size = window.single().map(|w| UVec2::new(w.physical_width().max(1), w.physical_height().max(1))).unwrap_or(UVec2::new(1280, 720));
-    let want = scope.model.as_deref().filter(|_| scope.on).map(model_path);
-    let lens = scope.lens_3d;
-    match keep(drawn.model.as_deref(), drawn.lens, drawn.size, drawn.hidden, want.as_deref(), lens, size) {
+    match keep(drawn.model.as_deref(), drawn.lens, drawn.size, drawn.hidden, want, lens, size) {
         Keep::Leave => {}
         k @ (Keep::Hide | Keep::Show) => {
             drawn.hidden = k == Keep::Hide;
@@ -826,6 +825,41 @@ fn show(
             check.ready.store(0, Relaxed);
         }
     }
+}
+
+fn mark_empty_scope(
+    drawn: &mut Drawn,
+    composite: &mut ScopeCompositeTargets,
+    path: String,
+    size: UVec2,
+) {
+    let targets = ScopeCompositeTargets { empty_model: true, ..default() };
+    *composite = targets.clone();
+    drawn.entities.clear();
+    drawn.images.clear();
+    drawn.targets = targets;
+    drawn.model = Some(path);
+    drawn.lens = false;
+    drawn.size = size;
+    info!("scope view: {} has 0 shapes; suppressing 2D overlay and keeping 1st-person rig visible", drawn.model.as_deref().unwrap_or(""));
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn show(
+    mut commands: Commands,
+    scope: Res<Scope>,
+    mut models: ModelCtx,
+    mut plain: ResMut<Assets<StandardMaterial>>,
+    mut composite: ResMut<ScopeCompositeTargets>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    (mounts, main_cam): (Query<(Entity, &LensMount)>, Query<Entity, With<PlayerCamera>>),
+    mut check: ResMut<PictureCheck>,
+    mut drawn: Local<Drawn>,
+) {
+    let size = window.single().map(|w| UVec2::new(w.physical_width().max(1), w.physical_height().max(1))).unwrap_or(UVec2::new(1280, 720));
+    let want = scope.model.as_deref().filter(|_| scope.on).map(model_path);
+    let lens = scope.lens_3d;
+    apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, want.as_deref(), lens, size);
     let Some(path) = want else { return };
     if drawn.model.is_some() {
         return;
@@ -844,6 +878,10 @@ fn show(
         drawn.model = Some(path);
         drawn.lens = true;
         *composite = ScopeCompositeTargets::default();
+        return;
+    }
+    if model.shapes.is_empty() {
+        mark_empty_scope(&mut drawn, &mut composite, path, size);
         return;
     }
     let Overlay { entities, targets, counts, half_width, images, cameras, shapes } = spawn_scope_overlay(
@@ -1511,5 +1549,40 @@ mod tests {
         // Scope exit (`targets.over == None`) drops all cached handles immediately.
         cache.clear();
         assert!(cache.scope.is_none() && cache.slots.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn empty_scope_overlay_sets_empty_model_and_resets_restores_across_hide_show_remake() {
+        let mut world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut drawn = Drawn::default();
+        let mut composite = ScopeCompositeTargets::default();
+        let mut check = PictureCheck::default();
+        let size = UVec2::new(1280, 720);
+
+        mark_empty_scope(&mut drawn, &mut composite, "meshes/scope/empty.nif".into(), size);
+        assert!(composite.empty_model);
+        assert!(composite.over.is_none() && composite.multiply.is_none() && composite.add.is_none());
+
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, None, false, size);
+        }
+        queue.apply(&mut world);
+        assert!(drawn.hidden && !composite.empty_model, "Keep::Hide clears active empty_model");
+
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/empty.nif"), false, size);
+        }
+        queue.apply(&mut world);
+        assert!(!drawn.hidden && composite.empty_model, "Keep::Show restores empty_model");
+
+        {
+            let mut commands = Commands::new(&mut queue, &world);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/other.nif"), false, size);
+        }
+        queue.apply(&mut world);
+        assert!(drawn.model.is_none() && !drawn.targets.empty_model && !composite.empty_model, "Keep::Remake resets empty_model");
     }
 }

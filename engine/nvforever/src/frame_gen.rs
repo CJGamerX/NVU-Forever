@@ -175,7 +175,7 @@ pub struct DlssgRequest {
 pub fn dlss_unavailable_reason(world: &World) -> Option<&'static str> {
     if let Some(why) = crate::dlss::frame_generation_unavailable(|| crate::settings::dlss_download_offered(world)) {
         Some(why)
-    } else if crate::upscaler::effective(world).sgsr2().is_some() {
+    } else if crate::upscaler::effective(world).sgsr2().is_some() || crate::upscaler::effective(world).bilinear().is_some() {
         Some("Needs FSR 3.1 or DLSS")
     } else if !crate::upscaler::temporal_active(world) {
         Some("Needs an upscaler")
@@ -957,6 +957,12 @@ fn hand_to_presenter(
     let out_of_band = latency.0.and_then(|presenting| crate::nv_low_latency::OutOfBandPresents::of(&presenting, latency.1.as_deref()));
     // Those of windows without a stand-in this frame are dropped with it.
     let mut generated_frames = std::mem::take(&mut *pending.0.lock().unwrap());
+    // NVForever (2026-12-03): not while frame generation is off. A deferred window is then
+    // the deferred present's (deferred_present.rs), whose stand-ins are not ours to hand
+    // over; frames left from before the switch are not shown.
+    if !request.on() {
+        return;
+    }
     for (entity, main, deferred, surface) in &windows {
         // Only a stand-in drawn this frame: a window `prepare_windows` passed over (no camera
         // draws to it, or Bevy still held an image) has last frame's, already handed over.

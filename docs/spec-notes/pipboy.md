@@ -193,6 +193,25 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   left of a 1280 × 960 image. So the screen shows the canvas to about 964 across and 731
   down. NVForever draws the menus into such an image (interface lengths are its pixels)
   and puts it on the screen as it is.
+- **Stock screen bounds** [observed: read-only extraction of the first-person
+  `pipboyarm.nif` and `pipboyarmfemale.nif` from a staged `Fallout - Meshes.bsa`,
+  decoded with `fnvtool nif decode`]. Taking the minimum and maximum of each axis
+  over the 56 screen UVs in each model gave the same corners for both arms,
+  approximately (−0.010453255, 0.001969397) and (0.75292575, 0.7624793).
+- **Wider screen layout** [observed: [2026-12-11 original-game comparison in
+  #7026](https://github.com/LootJunkieAzza/NVForever/pull/7026#issuecomment-7642534976)].
+  Fallout New Vegas 1.4.0.525 with `FalloutNV.esm` alone, xNVSE 6.4.9 and JIP LN
+  57.30 for menu automation. The run started in Doc Mitchell's house and captured
+  Items and Stats in Goodsprings at noon, at 1280 × 720. The as-installed Vanilla
+  Style Pip-Boy 3000 v1.0 male arm retained stock bounds. With its 56 screen UV
+  pairs normalized to [0, 1] on each axis in a synthetic control, the original
+  menu left more unused glass on the right and bottom.
+- **Screen mapping and selection** [design] NVForever uses a zero origin and 0.8
+  extent for every screen mesh and selects one eligible visible screen for
+  the menu material, mouse, touch, map projection and aim aid. Input uses the
+  selected screen's posed geometry and the inverse of the canvas mapping.
+  Clearing the claim allows the flat display even on a stock rig with all
+  screens hidden. The aid uses double precision for UV triangle arithmetic.
 - **Colour** [observed: private job pipboy_special_device_base]: a filled bar in the
   original at noon in Goodsprings, level view, is about (177, 133, 47), dimmer than the
   playtest shots below, about (206, 163, 57) indoors and (201, 161, 54) at dusk. Whether the
@@ -674,7 +693,9 @@ is the top left 85 × 92 of `head.dds`) [observed].
     `stats/mod.rs::use_hints`; #1899] On RAD, keyboard A and controller A/Cross both
     belong to RadAway while its hint is shown: use one carried item through the inventory's
     `ItemUsed` path and stay on Status > RAD. With none carried the hint is dim and
-    the press uses nothing and still stays on RAD. Rad-X remains unimplemented.
+    the press uses nothing and still stays on RAD. Rad-X is not used from RAD: its hint
+    stays dim and X does nothing [design]; whether the original uses it there is observer
+    check 7748-rad-x-from-the-stats-rad-page [hypothesis].
     A press that opened the page or changed its tab or frame is spent: the view's
     keys do not act on that frame, so A stepping from S.P.E.C.I.A.L. back to a Status
     left on RAD uses no RadAway [design: `stats/mod.rs::prepare`]. A box over the
@@ -1117,7 +1138,7 @@ page and its arrow stayed at 0]; `user2` 1000, the maximum;
 | `stats_player_name/string` | "<name> - <`sStatsLVLAbbrev`> <level>": the hand-built page's "Level" is off the original's screen, so the setting's word | `Snapshot` |
 | hint `button_text/string` | a count in parentheses when some are carried, the item's name from its record | `model::hint_text`, `Hints` |
 | hint `_PCButtonText` | the key: `sPCMenuHintS`, `E`, `A`, `X`, with a controller the button's | `pad::game_hint` |
-| hint `target` | `Hints::lit` [owner 2026-10-27]: the file's alpha follows it, and a dim hint lets the pointer through, so behind the switch it cannot be clicked to be told why not; `brightness` is no signal [observed: the runs] | the hand-built rule of when; the original lights RadAway and Rad-X too, which are not used from here |
+| hint `target` | `Hints::lit` [owner 2026-10-27]: the file's alpha follows it, and a dim hint lets the pointer through, so behind the switch it cannot be clicked to be told why not; `brightness` is no signal [observed: the runs] | the hand-built rule of when; the original lights RadAway and Rad-X too; Rad-X is not used from here, whether the original uses it is observer check 7748-rad-x-from-the-stats-rad-page [hypothesis] |
 | hint `visible` | CND's two on CND, RAD's two on RAD, none else [observed: the runs] | `StatusShown` |
 | `stats_rad_resist_level/string`, `stats_player_rads/string` | "<n>%"; the rads, empty at 0 [observed: the runs] | `Snapshot` |
 | `stats_rads_mid/string`, `stats_rads_max/string` | 500 and 1000 [observed: the runs' shot] | `stats::RAD_MAX` |
@@ -1951,6 +1972,21 @@ takes as the picture the rows' texture coordinates are of [design: the file has 
 | The active quest's targets here, the custom marker in this space | `LocalMapQuestMarkerTemplate` rows by reference (the file's template keeps them inside the window), the custom marker's picture at depth 5 | No dotted line [observed: the original's Local Map has none, §5.3]. |
 | The player's arrow | `MM_LocalMapCursor`: `_x`/`_y`, `rotateangle` the negated heading and picture angle (`-data::arrow_turn`), `visible` 1 (the file's 0) | Turned about its middle by the file's axis traits. |
 | The highlight box | as on the World Map, its name a door's place name or a marker's | No reputation line. |
+
+**Stock headline/tab overlap verdict** [documented: installed `Fallout - Misc.bsa`,
+sha256 `61a2fdcff07eda5a19ceea6bb9cf661b250d36a231818e33d3d23be94f9299c2`,
+`map_menu.xml` extracted with `fnvtool`; re-verified 2026-12-09]: the tiles are
+`MM_MainRect` (y 50, height 650), `MM_HeadlineRect` (height 50, no own vertical
+offset, spanning 50–100), `MM_LocalMap_ClipWindow` (y 50 relative to the main
+rect, height 500, spanning 100–600) and `MM_Tabline` (y 650). The headline
+shares only a boundary with the map and the tabs start 50 units below it:
+**no overlap at either edge**. [design, #7019] On the Local Map only,
+`order_local_map` draws the visible headline subtree over the map when it
+crosses the window’s top edge, and the visible tab subtree when it crosses
+the bottom edge. The final piece indices determine draw order. Terrain,
+markers and the player arrow retain their relative order and existing clips,
+so they can remain visible through gaps in the bars. Unrelated pieces keep
+their slots. The stock layout and World Map keep their existing order.
 
 **The World Map's input** [design]: the tiles take the tabs and the hints (T8, as on the other
 tabs); the map's drag, the wheel's zoom, the controller's sticks, the highlight box and picking

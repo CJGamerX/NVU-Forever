@@ -116,6 +116,32 @@ fn base_weapon_attach_model_without_pipe_replays_into_equipped_player_weapon_and
         g.scene.set_tree_for(FormId::PLAYER_REF, ModelView::ThirdPerson, tree("Weapon"));
         g.scene.use_separate_player_models();
 
+        g.scene.set_model_nodes(
+            "opt/lens.nif",
+            vec![
+                fnv_game::nif_blocks::SceneNode {
+                    name: "LensRoot".into(),
+                    parent: None,
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                },
+                fnv_game::nif_blocks::SceneNode {
+                    name: "NewIS".into(),
+                    parent: Some(0),
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                },
+            ],
+        );
+
         g.world.add_item(FormId::PLAYER_REF, RIFLE, 1).unwrap();
         // Bare model path (no `|`) attaches to the weapon's root node ("Weapon" on PlayerREF).
         query(g, "AttachModel OwnedRifle 1 \"opt\\lens.nif\"");
@@ -124,9 +150,12 @@ fn base_weapon_attach_model_without_pipe_replays_into_equipped_player_weapon_and
             !pre.iter().any(|c| c.reference == FormId::PLAYER_REF),
             "not equipped yet, must not replay onto PlayerREF: {pre:?}"
         );
+        assert_eq!(has(g, "PlayerREF", "LensRoot"), XVal::Num(0.0), "not equipped yet");
 
         g.world.equip(FormId::PLAYER_REF, RIFLE).unwrap();
         g.tick();
+        assert_eq!(has(g, "PlayerREF", "LensRoot"), XVal::Num(1.0));
+        assert_eq!(has(g, "PlayerREF", "NewIS"), XVal::Num(1.0));
         let attach = g.scene.take_attachment_changes();
         for view in [ModelView::FirstPerson, ModelView::ThirdPerson] {
             assert!(
@@ -162,6 +191,31 @@ fn swapping_between_weapons_sharing_attach_model_emits_detach_then_reattach() {
         g.scene.set_tree_for(FormId::PLAYER_REF, ModelView::FirstPerson, tree("Weapon"));
         g.scene.set_tree_for(FormId::PLAYER_REF, ModelView::ThirdPerson, tree("Weapon"));
         g.scene.use_separate_player_models();
+        g.scene.set_model_nodes(
+            "opt/lens.nif",
+            vec![
+                fnv_game::nif_blocks::SceneNode {
+                    name: "LensRoot".into(),
+                    parent: None,
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                },
+                fnv_game::nif_blocks::SceneNode {
+                    name: "NewIS".into(),
+                    parent: Some(0),
+                    translation: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                    flags: 0,
+                    material: None,
+                    info: None,
+                },
+            ],
+        );
 
         g.world.add_item(FormId::PLAYER_REF, RIFLE, 1).unwrap();
         g.world.add_item(FormId::PLAYER_REF, RIFLE2, 1).unwrap();
@@ -172,6 +226,11 @@ fn swapping_between_weapons_sharing_attach_model_emits_detach_then_reattach() {
         g.world.equip(FormId::PLAYER_REF, RIFLE).unwrap();
         g.tick();
         let _ = g.scene.take_attachment_changes();
+        // Mutate the attached node name on RIFLE in both rigs (as scripted optics do on ADS).
+        query(g, "PlayerREF.RenameNifBlock \"NewIS\" \"##SightingNode\" 1");
+        query(g, "PlayerREF.RenameNifBlock \"NewIS\" \"##SightingNode\" 2");
+        assert_eq!(has(g, "PlayerREF", "NewIS"), XVal::Num(0.0));
+        assert_eq!(query(g, "SetFunctionValue (PlayerREF.GetNifBlockScale \"NewIS\" 2)"), XVal::Num(0.0));
 
         // Swapping directly to RIFLE2 (which shares the same AttachModel NIF) must detach
         // the previous weapon's instance (mode 2) and attach a fresh one (mode 3).
@@ -191,10 +250,25 @@ fn swapping_between_weapons_sharing_attach_model_emits_detach_then_reattach() {
                 .collect();
             assert_eq!(modes, vec![2, 3], "expected detach (2) then re-attach (3) for {view:?} on weapon swap");
         }
+        assert_eq!(
+            has(g, "PlayerREF", "NewIS"),
+            XVal::Num(1.0),
+            "fresh attached model must restore NewIS after swapping weapons"
+        );
+        assert_eq!(
+            query(g, "SetFunctionValue (PlayerREF.GetNifBlockScale \"NewIS\" 2)"),
+            XVal::Num(1.0),
+            "fresh attached model must restore NewIS in FirstPerson after swapping weapons"
+        );
 
         // Steady frame on RIFLE2 emits no duplicate attachment changes.
         g.tick();
         assert!(g.scene.take_attachment_changes().is_empty());
+
+        // Direct AttachModel detach (mode 2 / 0) removes attached nodes immediately in the same frame.
+        query(g, "PlayerREF.AttachModel PlayerREF 2 \"Weapon|opt\\lens.nif\"");
+        assert_eq!(has(g, "PlayerREF", "LensRoot"), XVal::Num(0.0));
+        assert_eq!(query(g, "SetFunctionValue (PlayerREF.GetNifBlockScale \"LensRoot\" 2)"), XVal::Num(0.0));
     });
 }
 

@@ -42,7 +42,7 @@
 //! mods listed later still win; in a new list they follow the masters in the masters'
 //! order [design].
 
-use crate::{child_ci, guard_write, EngineHome, GameInstall, InstallError, ADDON_MASTERS};
+use crate::{child_ci, guard_write, write_whole, EngineHome, GameInstall, InstallError, ADDON_MASTERS};
 use std::path::{Path, PathBuf};
 
 /// The list's file in the home.
@@ -288,6 +288,31 @@ fn mod_order_rows(mods: &Path) -> Vec<crate::mod_order::ModLine> {
     mods.parent().and_then(|p| std::fs::read_to_string(p.join("mod-order.txt")).ok()).map(|t| crate::mod_order::read_mod_order(&t)).unwrap_or_default()
 }
 
+/// A folder at the top of the launcher's mods folder that is never a mod [design]:
+/// - a hidden one, and an installer's or archive's leftovers (`fomod`, `meta`, `optional`, `docs`,
+///   `source`, `__macosx`);
+/// - one named like a folder inside `Data` (`meshes`, `sound`, `nvse` and the rest the VFS reads
+///   there as loose files, not as a mod: `fnv-vfs` `is_asset_dir`), because that is where the
+///   game writes the files it makes, at their `Data` path. Not `data` itself: the game never
+///   writes `mods/Data`, and a Data-rooted archive unpacked straight into the mods folder makes
+///   one, which is a mod (`mod_content_root` reads it);
+/// - `config` and `gameroot`, the two other folders the game writes there (the Data\Config INIs,
+///   and files that sit beside the game program: `fnv_game::mod_files`);
+/// - an MO2 separator's folder (`<name>_separator`), which is a line of the list, not a mod.
+///
+/// None of them becomes a mod row or a `--mod-layer`.
+pub fn not_a_mod_folder(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.starts_with('.')
+        || n.ends_with("_separator")
+        || matches!(
+            n.as_str(),
+            "fomod" | "meta" | "optional" | "docs" | "source" | "__macosx"
+                | "meshes" | "textures" | "sound" | "music" | "video" | "menus" | "interface" | "scripts" | "facegen" | "shaders" | "lodsettings" | "trees" | "materials" | "distantlod" | "lsdata" | "nvse"
+                | "config" | "gameroot"
+        )
+}
+
 /// Where a mod's loose files sit: a `Data` folder inside it when it has one, otherwise the mod folder.
 pub fn mod_content_root(mod_dir: &Path) -> PathBuf {
     let data = mod_dir.join("Data");
@@ -312,7 +337,7 @@ pub fn mod_content_layers(mods: &Path) -> Vec<PathBuf> {
         .filter_map(|e| {
             let path = e.path();
             let name = e.file_name().to_str()?.to_string();
-            if !path.is_dir() || name.starts_with('.') || skip_plugin_dir(&name) {
+            if !path.is_dir() || skip_plugin_dir(&name) || not_a_mod_folder(&name) {
                 return None;
             }
             Some((name, path))
@@ -686,7 +711,7 @@ pub fn turn_on(home: &EngineHome, name: &str) -> Result<bool, InstallError> {
     }
     guard_write(&path, None)?;
     std::fs::create_dir_all(&home.root).map_err(|e| InstallError::Io(home.root.clone(), e))?;
-    std::fs::write(&path, list.to_text()).map_err(|e| InstallError::Io(path.clone(), e))?;
+    write_whole(&path, list.to_text().as_bytes())?;
     Ok(true)
 }
 
@@ -816,6 +841,24 @@ mod tests {
         let s = sync(&home, &game).unwrap();
         assert_eq!(s.added, names(&["Later.esp"]));
         assert!(std::fs::read_to_string(home.plugins_file()).unwrap().ends_with("*Mod.esp\nLater.esp\n"));
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    /// A write that cannot finish leaves the old list whole (the temp file's name is
+    /// taken by a folder, so it cannot be made and nothing is renamed, #7911).
+    #[test]
+    fn turn_on_failed_write_keeps_the_old_list() {
+        let t = std::env::temp_dir().join(format!("nvf-plugins-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let home = EngineHome::new(t.join("home"));
+        std::fs::create_dir_all(&home.root).unwrap();
+        let before = "*FalloutNV.esm\n*Mine.esp\n";
+        std::fs::write(home.plugins_file(), before).unwrap();
+        let mut tmp = home.plugins_file().into_os_string();
+        tmp.push(".tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(matches!(turn_on(&home, "New.esp"), Err(InstallError::Io(..))));
+        assert_eq!(std::fs::read_to_string(home.plugins_file()).unwrap(), before);
         std::fs::remove_dir_all(&t).ok();
     }
 
@@ -1081,5 +1124,33 @@ mod layer_tests {
         std::fs::write(t.join("mod-order.txt"), "+Zed\r\n-Aaa\r\n").unwrap();
         assert_eq!(names(mod_content_layers(&mods)), ["Zed", "Mid"]);
         std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn folders_the_game_writes_and_separators_are_never_layers() {
+        let t = std::env::temp_dir().join(format!("nvf-not-mods-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let mods = t.join("mods");
+        for name in ["Real Mod", "Config", "GameRoot", "NVSE", "Sound", "Armour_separator"] {
+            std::fs::create_dir_all(mods.join(name)).unwrap();
+        }
+        let names = |paths: Vec<std::path::PathBuf>| paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // Not named in the file: only the real mod is a layer.
+        assert_eq!(names(mod_content_layers(&mods)), ["Real Mod"]);
+        // Named and on in the file: still not a layer.
+        std::fs::write(t.join("mod-order.txt"), "+Config\r\n+GameRoot\r\n+Real Mod\r\n").unwrap();
+        assert_eq!(names(mod_content_layers(&mods)), ["Real Mod"]);
+        std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn the_not_a_mod_names() {
+        use super::not_a_mod_folder;
+        for name in ["Config", "GameRoot", "gameroot", "NVSE", "Meshes", "fomod", ".git", "Weapons_separator"] {
+            assert!(not_a_mod_folder(name), "{name}");
+        }
+        for name in ["Real Mod", "Configurable Stuff", "NVSE Plugins Pack", "Separator Mod", "Data"] {
+            assert!(!not_a_mod_folder(name), "{name}");
+        }
     }
 }

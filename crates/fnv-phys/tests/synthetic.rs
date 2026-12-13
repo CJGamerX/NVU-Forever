@@ -605,6 +605,75 @@ fn character_walks_out_over_a_threshold_lip() {
     }
 }
 
+/// The doorway of Ranger Station Charlie's mobile home (`MobileHomeASNV`, issue #6053,
+/// physics.md §6.9.4), laid out as `fnvtool phys cell --ray` found it there: a floor 50
+/// above the ground ending at x = 100, door jambs either side, the door header's lip 149.2
+/// above the floor ending at x = 98, and beyond a 3.3-unit gap a plank whose upper end lies
+/// 19.7 above the floor and slopes down outwards at 17 degrees.
+fn trailer_doorway() -> PhysWorld {
+    let mut w = ground();
+    let floor = 50.0;
+    w.add_ref(&at(1, [-100.0, 0.0, floor / 2.0]), &[object(boxed([200.0, 200.0, floor / 2.0]), Motion::Static)]);
+    for (id, y) in [(3, 55.0), (4, -55.0)] {
+        w.add_ref(&at(id, [100.0, y, floor + 100.0]), &[object(boxed([20.0, 10.0, 100.0]), Motion::Static)]);
+    }
+    w.add_ref(&at(5, [79.0, 0.0, floor + 149.2 + 30.0]), &[object(boxed([19.0, 200.0, 30.0]), Motion::Static)]);
+    let (s, c) = 17f32.to_radians().sin_cos();
+    let rot = [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c];
+    let half = [100.0, 40.0, 3.0];
+    let top_west = [-c * half[0] + s * half[2], s * half[0] + c * half[2]];
+    let pos = [103.3 - top_west[0], 0.0, floor + 19.7 - top_west[1]];
+    w.add_ref(&RefPose { form_id: 6, position: pos, rotation: rot, scale: 1.0 }, &[object(boxed(half), Motion::Static)]);
+    w
+}
+
+#[test]
+fn character_walks_out_onto_a_plank_under_a_door_header() {
+    // Issue #6053: the cone bottom climbing the plank's upper end lifted the head into the
+    // header's lip before it was past it; the step-up had less than `MIN_STEP_UP` of
+    // headroom and the player slid along the plank's edge into the door jamb. The original's
+    // player walks out here sneaking, walking and running (physics.md §6.9.4).
+    for speed in [49.5f32, 86.8, 344.0] {
+        for y in [-10.0f32, 0.0, 10.0] {
+            let mut w = trailer_doorway();
+            let mut c = w.add_character(1, CharacterParams::default(), [30.0, y, 51.0]);
+            settle(&mut w, &mut c, 30);
+            let steps = walk(&mut w, &mut c, [speed, 0.0], 600);
+            let peak = steps.iter().map(|s| s.feet[2]).fold(f32::MIN, f32::max);
+            assert!(c.feet[0] > 200.0, "speed {speed}, y {y}: {:?}, peak {peak}", c.feet);
+            assert!(peak < 50.0 + 19.7 + 2.0, "speed {speed}, y {y}: peak {peak}");
+            // The whole character fits where it ended.
+            assert!(w.queries().character_overlap(&c, c.feet).is_empty(), "speed {speed}, y {y}");
+        }
+    }
+}
+
+#[test]
+fn character_walks_in_off_a_plank_under_a_door_header() {
+    // Issue #6053, the other way: on the plank's upper end the head met the lip before the
+    // feet were off the end. The original's player walks in here (physics.md §6.9.4).
+    for speed in [86.8f32, 344.0] {
+        let mut w = trailer_doorway();
+        let mut c = w.add_character(1, CharacterParams::default(), [340.0, 0.0, 1.0]);
+        settle(&mut w, &mut c, 30);
+        // To about x = 30, well inside the floor.
+        walk(&mut w, &mut c, [-speed, 0.0], (310.0 / speed * 60.0) as usize);
+        assert!(c.feet[0] < 60.0 && c.feet[0] > 0.0 && (c.feet[2] - 50.0).abs() < 2.0, "speed {speed}: {:?}", c.feet);
+    }
+}
+
+#[test]
+fn a_lintel_over_level_floor_still_stops_the_head() {
+    // The head's give (issue #6053) is for stepping up or down under a header: on level
+    // floor a lintel 126 high, 3 under the head, stops the character as before.
+    let mut w = ground();
+    w.add_ref(&at(1, [130.0, 0.0, 126.0 + 25.0]), &[object(boxed([50.0, 200.0, 25.0]), Motion::Static)]);
+    let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 1.0]);
+    settle(&mut w, &mut c, 30);
+    walk(&mut w, &mut c, [200.0, 0.0], 120);
+    assert!(c.feet[0] < 80.0, "{:?}", c.feet);
+}
+
 #[test]
 fn thin_walls_are_stepped_over_up_to_the_step_height() {
     // [design, #2494, #2511] The crest rule climbs an edge with no top up to
@@ -2522,92 +2591,17 @@ fn loose_items_float_or_sink_by_material() {
 // several segments can share a part id [design: engine/nvforever/src/limbs.rs:334]. Now all
 // three break ties by owner, segment and hit geometry (`first_hit`, physics.md §5.1).
 //
-// Every scenario runs twice: `hitvol_diff_*` compares to the bit (owner, part, normal,
-// point, distance, hit order); `hitvol_ties_*` compares what a tie cannot change (a ray's
-// distance and point, the set of `ray_all` hits, a sweep's fraction, overlaps, aim points,
-// body states, the character), and every answer it lets through that differs to the bit
-// must be an exact tie shown in both worlds (`tied`). The comments above six `hitvol_diff_*`
-// keep the divergences observed before #1459, when they were `#[ignore]`d.
+// Every scenario (`hitvol_diff_*`) compares to the bit: owner, part, normal, point, distance,
+// hit order, aim points, body states, the character. The comments above six of them keep the
+// divergences observed before #1459, when they were `#[ignore]`d and a relaxed run of each
+// (`hitvol_ties_*`, removed in #7295 once the bit-exact runs passed) accepted exact ties.
 
-/// One query answer: what was asked, the answer as printed, every float in it to the bit,
-/// the part of it no exact tie can change (`loose`), and what shows that a difference
-/// outside `loose` is an exact tie (`tie`, [`tied`]).
+/// One query answer: what was asked, the answer as printed, every float in it to the bit.
 #[derive(Debug)]
 struct Ans {
     q: String,
     shown: String,
     bits: Vec<u32>,
-    loose: String,
-    tie: Tie,
-}
-
-/// The evidence [`tied`] reads, asked of the answer's own world.
-#[derive(Debug, Default)]
-enum Tie {
-    /// An answer with no tie in it (loose and exact are the same).
-    #[default]
-    None,
-    /// A first-hit ray, and every hit of the same ray (`ray_all`).
-    Ray(Option<RayHit>, Vec<RayHit>),
-    /// `ray_all`'s hits.
-    RayAll(Vec<RayHit>),
-    /// A sweep, and the owners the swept shape touches (within [`TIE_TOUCH`]) where it
-    /// stopped.
-    Sweep(Option<SweepHit>, Vec<Owner>),
-}
-
-/// How far (game units) a sweep's shape is grown to find what it touches at its stop.
-const TIE_TOUCH: f32 = 0.05;
-
-/// `s` grown by `by` on every side (the probe shapes: spheres, capsules and boxes).
-fn grown(s: &Shape, by: f32) -> Shape {
-    match s {
-        Shape::Sphere { radius } => Shape::Sphere { radius: radius + by },
-        Shape::Capsule { a, b, radius } => Shape::Capsule { a: *a, b: *b, radius: radius + by },
-        Shape::Box { half_extents } => Shape::Box { half_extents: half_extents.map(|h| h + by) },
-        other => panic!("no probe shape: {other:?}"),
-    }
-}
-
-/// Whether a difference between the attached world's answer `x` and the standalone one's
-/// `y` that `loose` lets through is an exact tie, shown in both worlds:
-/// - `ray`: each world's winner is among the other world's `ray_all` hits, with the same
-///   owner, distance and normal to the bit;
-/// - `ray_all`: the hits come in the same order of distances, so only hits at one
-///   distance changed places;
-/// - `sweep`: each world's winner is touched by the swept shape where the other world's
-///   sweep stopped (the same fraction, by `loose`).
-fn tied(x: &Ans, y: &Ans) -> Result<(), String> {
-    let same = |a: &RayHit, b: &RayHit| a.owner == b.owner && a.distance.to_bits() == b.distance.to_bits() && a.normal.map(f32::to_bits) == b.normal.map(f32::to_bits);
-    match (&x.tie, &y.tie) {
-        (Tie::Ray(Some(hx), all_x), Tie::Ray(Some(hy), all_y)) => {
-            if !all_x.iter().any(|h| same(h, hy)) {
-                return Err(format!("the standalone winner is no attached hit at its distance: {hy:?}"));
-            }
-            if !all_y.iter().any(|h| same(h, hx)) {
-                return Err(format!("the attached winner is no standalone hit at its distance: {hx:?}"));
-            }
-            Ok(())
-        }
-        (Tie::RayAll(ax), Tie::RayAll(ay)) => {
-            let d = |hs: &[RayHit]| hs.iter().map(|h| h.distance.to_bits()).collect::<Vec<_>>();
-            if d(ax) == d(ay) {
-                Ok(())
-            } else {
-                Err("hits changed places across distances".into())
-            }
-        }
-        (Tie::Sweep(Some(hx), touch_x), Tie::Sweep(Some(hy), touch_y)) => {
-            if !touch_x.contains(&hy.owner) {
-                return Err(format!("the standalone winner {:?} is not touched at the attached stop {touch_x:?}", hy.owner));
-            }
-            if !touch_y.contains(&hx.owner) {
-                return Err(format!("the attached winner {:?} is not touched at the standalone stop {touch_y:?}", hx.owner));
-            }
-            Ok(())
-        }
-        _ => Err("differs where no tie can be".into()),
-    }
 }
 
 fn ray_bits(h: &RayHit, out: &mut Vec<u32>) {
@@ -2621,35 +2615,21 @@ fn ray_shown(h: &RayHit) -> String {
     format!("{:?} d={:?} n={:?} p={:?}", h.owner, h.distance, h.normal, h.point)
 }
 
-/// A first-hit ray, with `all`, the same ray's `ray_all` (for [`tied`]).
-fn ans_ray(q: String, h: Option<RayHit>, all: Vec<RayHit>) -> Ans {
+fn ans_ray(q: String, h: Option<RayHit>) -> Ans {
     let mut bits = Vec::new();
     if let Some(h) = &h {
         ray_bits(h, &mut bits);
     }
-    // Equal distances give the same point; owner and normal follow the tie's winner.
-    let loose = format!("{:x?}", h.map(|h| (h.distance.to_bits(), h.point.map(f32::to_bits))));
-    Ans { q, shown: h.as_ref().map_or("miss".into(), ray_shown), bits, loose, tie: Tie::Ray(h, all) }
+    Ans { q, shown: h.as_ref().map_or("miss".into(), ray_shown), bits }
 }
 
 fn ans_ray_all(q: String, hs: Vec<RayHit>) -> Ans {
     let mut bits = Vec::new();
     hs.iter().for_each(|h| ray_bits(h, &mut bits));
-    // The same hits in any order.
-    let mut each: Vec<String> = hs
-        .iter()
-        .map(|h| {
-            let mut b = Vec::new();
-            ray_bits(h, &mut b);
-            format!("{:?} {b:x?}", h.owner)
-        })
-        .collect();
-    each.sort();
-    Ans { q, shown: format!("[{}]", hs.iter().map(ray_shown).collect::<Vec<_>>().join("; ")), bits, loose: each.join("; "), tie: Tie::RayAll(hs) }
+    Ans { q, shown: format!("[{}]", hs.iter().map(ray_shown).collect::<Vec<_>>().join("; ")), bits }
 }
 
-/// A sweep, with `touch`, what its shape touches where it stopped (for [`tied`]).
-fn ans_sweep(q: String, h: Option<SweepHit>, touch: Vec<Owner>) -> Ans {
+fn ans_sweep(q: String, h: Option<SweepHit>) -> Ans {
     let mut bits = Vec::new();
     let shown = match &h {
         Some(h) => {
@@ -2660,15 +2640,11 @@ fn ans_sweep(q: String, h: Option<SweepHit>, touch: Vec<Owner>) -> Ans {
         }
         None => "miss".into(),
     };
-    // The witness point and normal belong to the tie's winner; the fraction does not.
-    let loose = format!("{:x?}", h.map(|h| h.fraction.to_bits()));
-    Ans { q, shown, bits, loose, tie: Tie::Sweep(h, touch) }
+    Ans { q, shown, bits }
 }
 
-/// An answer with no tie in it: loose and exact are the same.
 fn ans_plain(q: String, shown: String, bits: Vec<u32>) -> Ans {
-    let loose = format!("{shown} {bits:x?}");
-    Ans { q, shown, bits, loose, tie: Tie::None }
+    Ans { q, shown, bits }
 }
 
 fn ans_points(q: String, ps: &[[f32; 3]]) -> Ans {
@@ -2721,18 +2697,12 @@ fn ask(w: &mut PhysWorld, p: &Probe) -> Vec<Ans> {
     let f = Filter::default();
     let q = w.queries();
     for (i, &(o, d)) in p.rays.iter().enumerate() {
-        let all = q.ray_all(o, d, 1000.0, &f);
-        out.push(ans_ray(format!("ray {i} {o:?}->{d:?}"), q.ray(o, d, 1000.0, &f), all.clone()));
-        out.push(ans_ray_all(format!("ray_all {i} {o:?}->{d:?}"), all));
+        out.push(ans_ray(format!("ray {i} {o:?}->{d:?}"), q.ray(o, d, 1000.0, &f)));
+        out.push(ans_ray_all(format!("ray_all {i} {o:?}->{d:?}"), q.ray_all(o, d, 1000.0, &f)));
     }
     for (i, (s, from, m, filter)) in p.sweeps.iter().enumerate() {
         let hit = q.sweep(s, from, *m, filter).unwrap();
-        // What the shape touches where it stopped: a tie's other candidate is there too.
-        let touch = hit.map_or(Vec::new(), |h| {
-            let at = Iso { translation: std::array::from_fn(|k| from.translation[k] + m[k] * h.fraction), rotation: from.rotation };
-            q.overlap(&grown(s, TIE_TOUCH), &at, filter).unwrap()
-        });
-        out.push(ans_sweep(format!("sweep {i} from {:?} by {m:?} no_actors={}", from.translation, filter.no_actors), hit, touch));
+        out.push(ans_sweep(format!("sweep {i} from {:?} by {m:?} no_actors={}", from.translation, filter.no_actors), hit));
     }
     for (i, (s, at)) in p.overlaps.iter().enumerate() {
         let o = q.overlap(s, at, &f).unwrap();
@@ -2741,14 +2711,10 @@ fn ask(w: &mut PhysWorld, p: &Probe) -> Vec<Ans> {
     out
 }
 
-/// Whether two answers differ: to the bit, or (`exact` false) where no tie reaches.
-fn differ(x: &Ans, y: &Ans, exact: bool) -> bool {
+/// Whether two answers differ, to the bit.
+fn differ(x: &Ans, y: &Ans) -> bool {
     assert_eq!(x.q, y.q);
-    if exact {
-        (&x.shown, &x.bits) != (&y.shown, &y.bits)
-    } else {
-        x.loose != y.loose
-    }
+    (&x.shown, &x.bits) != (&y.shown, &y.bits)
 }
 
 /// The kind of a question (its first word), for the summary.
@@ -2764,50 +2730,22 @@ fn summary(diffs: &[(String, String)], asked: usize) -> String {
     format!("{} of {asked} answers differ, by kind {kinds:?}:\n{}", diffs.len(), diffs.iter().take(40).map(|d| d.1.clone()).collect::<Vec<_>>().join("\n"))
 }
 
-#[test]
-fn hitvol_tie_check_rejects_what_is_no_tie() {
-    let hit = |form_id: u32, part: u8, distance: f32, normal: [f32; 3]| RayHit { owner: Owner::Actor { form_id, layer: 8, part }, distance, point: [distance, 0.0, 0.0], normal, material: None, shell: 0.0 };
-    let ray = |h: RayHit, all: Vec<RayHit>| ans_ray("ray".into(), Some(h), all);
-    let (a, b) = (hit(0x10, 0, 5.0, [-1.0, 0.0, 0.0]), hit(0x11, 0, 5.0, [-1.0, 0.0, 0.0]));
-    // Both candidates in both worlds at one distance: a tie.
-    assert!(tied(&ray(a, vec![a, b]), &ray(b, vec![b, a])).is_ok());
-    // The other world's winner is not a hit here, or not at that distance: no tie.
-    assert!(tied(&ray(a, vec![a]), &ray(b, vec![b, a])).is_err());
-    assert!(tied(&ray(a, vec![a, hit(0x11, 0, 5.5, [-1.0, 0.0, 0.0])]), &ray(b, vec![b, a])).is_err());
-    // Same owner, other normal, and only one such hit: no tie.
-    let c = hit(0x10, 0, 5.0, [0.0, 1.0, 0.0]);
-    assert!(tied(&ray(a, vec![a]), &ray(c, vec![c])).is_err());
-    // `ray_all`: places swapped at one distance is a tie, across distances is not.
-    let far = hit(0x12, 0, 9.0, [-1.0, 0.0, 0.0]);
-    assert!(tied(&ans_ray_all("ray_all".into(), vec![a, b, far]), &ans_ray_all("ray_all".into(), vec![b, a, far])).is_ok());
-    assert!(tied(&ans_ray_all("ray_all".into(), vec![a, far]), &ans_ray_all("ray_all".into(), vec![far, a])).is_err());
-    // A sweep whose other winner is not touched where it stopped: no tie.
-    let sw = |owner: Owner, touch: Vec<Owner>| ans_sweep("sweep".into(), Some(SweepHit { owner, fraction: 0.5, point: [0.0; 3], normal: [1.0, 0.0, 0.0] }), touch);
-    assert!(tied(&sw(a.owner, vec![a.owner, b.owner]), &sw(b.owner, vec![a.owner, b.owner])).is_ok());
-    assert!(tied(&sw(a.owner, vec![a.owner]), &sw(b.owner, vec![a.owner, b.owner])).is_err());
-    // An answer with no tie in it never passes as one.
-    assert!(tied(&ans_plain("aim".into(), "x".into(), vec![1]), &ans_plain("aim".into(), "y".into(), vec![2])).is_err());
-}
-
 /// An attached-capsule world and a standalone-capsule one built alike, and the
 /// differences between their answers so far.
 struct Pair {
     a: PhysWorld,
     s: PhysWorld,
-    exact: bool,
     diffs: Vec<(String, String)>,
     asked: usize,
-    /// Relaxed: answers that differed to the bit, each shown to be an exact tie ([`tied`]).
-    ties: usize,
 }
 
 impl Pair {
-    fn new(make: impl Fn() -> PhysWorld, exact: bool) -> Pair {
+    fn new(make: impl Fn() -> PhysWorld) -> Pair {
         let mut a = make();
         a.set_standalone_hit_volumes(false);
         let mut s = make();
         s.set_standalone_hit_volumes(true);
-        Pair { a, s, exact, diffs: Vec::new(), asked: 0, ties: 0 }
+        Pair { a, s, diffs: Vec::new(), asked: 0 }
     }
 
     fn act(&mut self, f: impl Fn(&mut PhysWorld)) {
@@ -2819,17 +2757,8 @@ impl Pair {
         assert_eq!(a.len(), s.len());
         for (x, y) in a.iter().zip(&s) {
             self.asked += 1;
-            let why = if differ(x, y, self.exact) {
-                Some("differs".to_string())
-            } else if !self.exact && differ(x, y, true) {
-                // Relaxed: a difference `loose` lets through must be an exact tie.
-                self.ties += 1;
-                tied(x, y).err().map(|e| format!("not an exact tie: {e}"))
-            } else {
-                None
-            };
-            if let Some(why) = why {
-                self.diffs.push((kind(&x.q).to_string(), format!("{ctx}: {} ({why})\n    attached:   {}\n    standalone: {}", x.q, x.shown, y.shown)));
+            if differ(x, y) {
+                self.diffs.push((kind(&x.q).to_string(), format!("{ctx}: {}\n    attached:   {}\n    standalone: {}", x.q, x.shown, y.shown)));
             }
         }
     }
@@ -2850,7 +2779,7 @@ impl Pair {
     fn finish(self) {
         assert!(self.asked > 0);
         assert!(self.diffs.is_empty(), "{}", summary(&self.diffs, self.asked));
-        println!("{} answers, all equal{}", self.asked, if self.exact { " to the bit".to_string() } else { format!(" modulo {} exact ties, each shown", self.ties) });
+        println!("{} answers, all equal to the bit", self.asked);
     }
 }
 
@@ -2913,8 +2842,8 @@ fn tie_probe(dx: f32, actors: &[u32]) -> Probe {
 
 /// Scenario 1: Overlapping parts of one actor (a ray starting inside two capsules) and equidistant
 /// ones (same part id, and different part ids).
-fn one_actor_ties(exact: bool) {
-    let mut p = Pair::new(ground, exact);
+fn one_actor_ties() {
+    let mut p = Pair::new(ground);
     p.act(|w| w.set_actor_parts(0x10, person([200.0, 0.0, 0.0], false), &tie_parts(0.0)));
     p.check("written", &tie_probe(0.0, &[0x10]));
     // The ties are exact in the geometry itself, so a divergence can only be their order.
@@ -2939,18 +2868,14 @@ fn one_actor_ties(exact: bool) {
 // part 0 (witness z 85.9849) vs part 7 (85.729836). On the two part-2 segments (d 20.460611)
 // the attached world gives normal y +0.3 first, the standalone one -0.3, in `ray` and in
 // `ray_all`'s order; on the part 3 / part 4 pair (d 20.460594) attached part 4, standalone
-// part 3. Distances, points, hit sets and fractions agree (`hitvol_ties_*` passes).
+// part 3. Distances, points, hit sets and fractions agree.
 // Tie: an exact-TOI tie (coincident or mirrored capsules); kept `#[ignore]`d until #1459, whose
 // canonical tie-break (owner, segment, hit geometry; physics.md §5.1) makes both worlds agree.
 #[test]
 fn hitvol_diff_overlapping_and_equidistant_parts_of_one_actor() {
-    one_actor_ties(true);
+    one_actor_ties();
 }
 
-#[test]
-fn hitvol_ties_overlapping_and_equidistant_parts_of_one_actor() {
-    one_actor_ties(false);
-}
 
 /// The canonical tie-break (#1459, physics.md §5.1): coincident actors written in either
 /// order answer the same, the lower form id, then the lower part, then the earlier segment.
@@ -2997,8 +2922,8 @@ fn first_hit_ties_break_by_owner_then_segment_whatever_the_order() {
 }
 
 /// Scenario 2: Two actors whose capsules coincide exactly.
-fn two_actors_coincide(exact: bool) {
-    let mut p = Pair::new(ground, exact);
+fn two_actors_coincide() {
+    let mut p = Pair::new(ground);
     p.act(|w| {
         w.set_actor_parts(0x10, person([200.0, 0.0, 0.0], false), &tie_parts(0.0));
         w.set_actor_parts(0x11, person([200.0, 0.0, 0.0], false), &tie_parts(0.0));
@@ -3028,18 +2953,14 @@ fn two_actors_coincide(exact: bool) {
 // attached 0x11 normal y +0.3, standalone 0x10 normal y -0.3; `ray_all` lists 0x10's two
 // part-2 hits (same owner, same distance) in opposite orders. On the part 3 / 4 pair
 // (d 20.460594): attached 0x11 part 4, standalone 0x10 part 3. The sweep from inside part 0/7
-// picks a different capsule. Overlaps agree; `hitvol_ties_*` passes.
+// picks a different capsule. Overlaps agree.
 // Tie: an exact-TOI tie (coincident or mirrored capsules); kept `#[ignore]`d until #1459, whose
 // canonical tie-break (owner, segment, hit geometry; physics.md §5.1) makes both worlds agree.
 #[test]
 fn hitvol_diff_two_actors_coincide() {
-    two_actors_coincide(true);
+    two_actors_coincide();
 }
 
-#[test]
-fn hitvol_ties_two_actors_coincide() {
-    two_actors_coincide(false);
-}
 
 /// `ground()` with six dynamic boxes falling near the actors.
 fn ground_with_boxes() -> PhysWorld {
@@ -3057,8 +2978,8 @@ fn box_states(w: &PhysWorld) -> Vec<BodyState> {
 
 /// Scenario 3: A pending pose flushed straight into `step` (no query between the write and the
 /// step), and two or three writes to one actor before one step.
-fn pending_into_step(exact: bool) {
-    let mut p = Pair::new(ground_with_boxes, exact);
+fn pending_into_step() {
+    let mut p = Pair::new(ground_with_boxes);
     p.act(|w| {
         w.set_actor_parts(0x10, person([200.0, 0.0, 0.0], false), &tie_parts(0.0));
         w.step();
@@ -3102,17 +3023,13 @@ fn pending_into_step(exact: bool) {
 // canonical tie-break (owner, segment, hit geometry; physics.md §5.1) makes both worlds agree.
 #[test]
 fn hitvol_diff_pending_pose_flushed_straight_into_step() {
-    pending_into_step(true);
+    pending_into_step();
 }
 
-#[test]
-fn hitvol_ties_pending_pose_flushed_straight_into_step() {
-    pending_into_step(false);
-}
 
 /// Scenario 4: A snapshot taken while poses are pending, restored and queried.
-fn snapshot_pending(exact: bool) {
-    let mut p = Pair::new(ground_with_boxes, exact);
+fn snapshot_pending() {
+    let mut p = Pair::new(ground_with_boxes);
     p.act(|w| w.set_actor_parts(0x10, person([200.0, 0.0, 0.0], false), &tie_parts(0.0)));
     p.check("written", &tie_probe(0.0, &[0x10]));
     // Pending (no refresh yet) when the copies are taken.
@@ -3149,24 +3066,19 @@ fn snapshot_pending(exact: bool) {
 // the restored copies and after their step. Restored, the ray from (213.5, 0, 85) along +x:
 // attached 0x10 part 7, standalone 0x10 part 0 (d 0); from (0, 0, 60) along +x: attached
 // 0x11 part 0, standalone 0x10 part 0 (d 198.5); the controller-capsule sweep from
-// (113.5, 0, 0.5): attached 0x11, standalone 0x10 (f 0.22333331). Boxes and digest agree;
-// `hitvol_ties_*` passes.
+// (113.5, 0, 0.5): attached 0x11, standalone 0x10 (f 0.22333331). Boxes and digest agree.
 // Tie: an exact-TOI tie (coincident or mirrored capsules); kept `#[ignore]`d until #1459, whose
 // canonical tie-break (owner, segment, hit geometry; physics.md §5.1) makes both worlds agree.
 #[test]
 fn hitvol_diff_snapshot_taken_with_poses_pending() {
-    snapshot_pending(true);
+    snapshot_pending();
 }
 
-#[test]
-fn hitvol_ties_snapshot_taken_with_poses_pending() {
-    snapshot_pending(false);
-}
 
 /// Scenario 5: An actor removed and added again (handles freed and reused) with the same poses, and
 /// part-count changes.
-fn removed_readded(exact: bool) {
-    let mut p = Pair::new(ground, exact);
+fn removed_readded() {
+    let mut p = Pair::new(ground);
     p.act(|w| {
         w.set_actor_parts(0x10, person([200.0, 0.0, 0.0], false), &tie_parts(0.0));
         w.set_actor_parts(0x11, person([200.0, 0.0, 0.0], false), &tie_parts(0.0));
@@ -3207,13 +3119,9 @@ fn removed_readded(exact: bool) {
 
 #[test]
 fn hitvol_diff_removed_and_readded_actor_and_part_count_change() {
-    removed_readded(true);
+    removed_readded();
 }
 
-#[test]
-fn hitvol_ties_removed_and_readded_actor_and_part_count_change() {
-    removed_readded(false);
-}
 
 /// A seeded generator (64-bit LCG, Knuth's MMIX constants) for the crowd's poses.
 struct Lcg(u64);
@@ -3299,8 +3207,8 @@ fn crowd_probe() -> Probe {
 /// written each frame before any query), with falling boxes and a walking character; every
 /// third frame the writes go straight into the step. With `twins`, the last two actors copy
 /// the first two exactly (coincident actors in a full tree).
-fn crowd(twins: bool, exact: bool) {
-    let mut p = Pair::new(ground_with_boxes, exact);
+fn crowd(twins: bool) {
+    let mut p = Pair::new(ground_with_boxes);
     let params = CharacterParams::default();
     let mut ca = p.a.add_character(9, params, [30.0, -100.0, 0.0]);
     let mut cs = p.s.add_character(9, params, [30.0, -100.0, 0.0]);
@@ -3342,13 +3250,9 @@ fn crowd(twins: bool, exact: bool) {
 
 #[test]
 fn hitvol_diff_crowd_of_twenty_over_fifty_frames() {
-    crowd(false, true);
+    crowd(false);
 }
 
-#[test]
-fn hitvol_ties_crowd_of_twenty_over_fifty_frames() {
-    crowd(false, false);
-}
 
 // Observed 2026-11-03 (before #1459): 205 of 7350 answers differ (ray 173, sweep 32), all first hits and winners
 // that pick the other twin at the same distance (e.g. frame 1, ray from (0, -150, 30) along
@@ -3358,13 +3262,9 @@ fn hitvol_ties_crowd_of_twenty_over_fifty_frames() {
 // canonical tie-break (owner, segment, hit geometry; physics.md §5.1) makes both worlds agree.
 #[test]
 fn hitvol_diff_crowd_with_coincident_twins() {
-    crowd(true, true);
+    crowd(true);
 }
 
-#[test]
-fn hitvol_ties_crowd_with_coincident_twins() {
-    crowd(true, false);
-}
 
 /// Scenario 7: A's skip: the same pose written twice leaves the world alone. The public API can force
 /// that write: -0.0 for 0.0 in a segment end defeats the bit comparison
@@ -3373,7 +3273,7 @@ fn hitvol_ties_crowd_with_coincident_twins() {
 /// unchanged [design: crates/fnv-phys/src/actors.rs:251-253]. Four worlds: attached and
 /// standalone, each skipped and forced; all must answer as the attached skipped one. A forced
 /// write is what every write did before the skip existed.
-fn skipped_vs_forced(exact: bool) {
+fn skipped_vs_forced() {
     let pose = |w: &mut PhysWorld, parts: &[PartCapsule]| {
         w.set_actor_parts(0x10, person([200.0, 0.0, 0.0], false), parts);
         w.set_actor_parts(0x11, person([200.0, 0.0, 0.0], false), &tie_parts(0.0));
@@ -3398,7 +3298,7 @@ fn skipped_vs_forced(exact: bool) {
         .collect();
     let probe = tie_probe(0.0, &[0x10, 0x11]);
     let mut diffs = Vec::new();
-    let (mut asked, mut ties) = (0, 0);
+    let mut asked = 0;
     for frame in 0..5 {
         for (i, w) in worlds.iter_mut().enumerate() {
             // Frames 1 and 3: the skipped worlds write the same pose again, the forced ones
@@ -3422,17 +3322,8 @@ fn skipped_vs_forced(exact: bool) {
         for (i, other) in answers.iter().enumerate().skip(1) {
             for (x, y) in answers[0].iter().zip(other) {
                 asked += 1;
-                let why = if differ(x, y, exact) {
-                    Some("differs".to_string())
-                } else if !exact && differ(x, y, true) {
-                    // Relaxed: a difference `loose` lets through must be an exact tie.
-                    ties += 1;
-                    tied(x, y).err().map(|e| format!("not an exact tie: {e}"))
-                } else {
-                    None
-                };
-                if let Some(why) = why {
-                    diffs.push((format!("{} {}", names[i], kind(&x.q)), format!("frame {frame}: {} ({why})\n    attached skipped: {}\n    {}: {}", x.q, x.shown, names[i], y.shown)));
+                if differ(x, y) {
+                    diffs.push((format!("{} {}", names[i], kind(&x.q)), format!("frame {frame}: {}\n    attached skipped: {}\n    {}: {}", x.q, x.shown, names[i], y.shown)));
                 }
             }
         }
@@ -3442,7 +3333,7 @@ fn skipped_vs_forced(exact: bool) {
     let written: Vec<u64> = worlds.iter().map(|w| w.refresh_stats().hitvol_written).collect();
     assert_eq!((written[0], written[1], written[2], written[3]), (12, 12, 36, 36), "{written:?}");
     assert!(diffs.is_empty(), "{}", summary(&diffs, asked));
-    println!("{asked} answers, all equal{}", if exact { " to the bit".to_string() } else { format!(" modulo {ties} exact ties, each shown") });
+    println!("{asked} answers, all equal to the bit");
 }
 
 // Observed 2026-11-03 (before #1459): 61 of 585 answers differ (ray 46, sweep 15), all of them "attached
@@ -3457,13 +3348,9 @@ fn skipped_vs_forced(exact: bool) {
 // canonical tie-break (owner, segment, hit geometry; physics.md §5.1) makes both worlds agree.
 #[test]
 fn hitvol_diff_skipped_write_answers_as_a_forced_one() {
-    skipped_vs_forced(true);
+    skipped_vs_forced();
 }
 
-#[test]
-fn hitvol_ties_skipped_write_answers_as_a_forced_one() {
-    skipped_vs_forced(false);
-}
 
 /// An actor's character standing at the origin of [`ground`], for where it can be put.
 fn spot_character(w: &mut PhysWorld) -> Character {

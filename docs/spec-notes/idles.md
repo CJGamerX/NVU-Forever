@@ -256,7 +256,7 @@ below 30).
   `LooseNVDocChairExitLeft` names an existing file; no record of `FalloutNV.esm` refers to
   either by FormID, and neither name occurs in any script.
 - Built: the furniture idles' conditions can ask the game for a quest's stage
-  (`fnv_actor::furniture::UseIdles::pick_in`, `GetStage` only), so Doc Mitchell gets up by
+  (`fnv_actor::furniture::UseIdles::pick_in`: `GetStage`, and of the actor `GetInFaction` and `GetCurrentAIProcedure`, furniture.md §3), so Doc Mitchell gets up by
   his own clip. Before, a condition on anything but the furniture's user failed and he got
   up by the plain exit.
 - Open [hypothesis needed]: *when* he gets up. In ours his package is chosen again by the
@@ -322,7 +322,10 @@ words, with where ours stands:
 - **No Attacking**: no attacking while the idle plays. Built 2026-10-25 for fighters
   (`IdleDef::no_attacking`, DATA flags bit 0; `npc_combat.rs`): while an idle with the
   flag plays, the fighter starts no shot or blow, and the idle is not cut short by one
-  (§14.2). 67 IDLEs set it [observed: the ten masters]: the people's `MTHit*` hit
+  (§14.2). Built 2026-12-12 for the player too (#7378; `Game::idle_blocks_attack`,
+  `nvf_play::combat::player_idle_holds_attacks`): while the player plays such an idle the
+  trigger counts as released, so no shot, blow or throw starts until it ends, as during a
+  flinch [design: how]. 67 IDLEs set it [observed: the ten masters]: the people's `MTHit*` hit
   reactions (played by `deaths.rs` as staggers, which hold attacks already), the
   first-person `1stPHit*` ones, and creatures' combat idles: the gecko's hiss (not its
   hops), the giant rat's growl and alarm cry, the cazador's dodges, wing hits and high
@@ -335,8 +338,14 @@ words, with where ours stands:
   one to play.
 - **Must Return a File**: when the idle picked has no file, the flag decides: set, it
   is skipped as if its conditions had failed and its next sibling is tried; not set,
-  nothing is played. Ours (`fnv_actor::furniture::UseIdles`, the only tree walk built)
-  always goes on to the next sibling, as if the flag were set on every idle.
+  nothing is played. The flag is checked while DATA byte 0 bit 0x80 is clear [documented:
+  xEdit wbIdleAnam; animation.md §1.1: 98 of 1,742 records set the bit]. Built
+  2026-12-12 (#7378): `IdleDef::no_file_stops` / `Idle::must_return_file`, and every
+  tree walk (`fnv_game::idles` `first_leaf` and `talk_leaf`, the roots included;
+  `fnv_actor::furniture::UseIdles`) stops with nothing when an empty pick's flag is not
+  set. A leaf the caller keeps out by its own filter (the fidget kinds, the standing
+  look's Idle section, the switched-off pose) is not a failed condition: the node above
+  it is then not the pick, and the walk goes on to its next sibling [design].
 - **When the idle manager is asked**: `PickIdle`; getting up after a knock-down or
   unconsciousness; yielding in combat; constantly while sleeping or eating; by the
   speaker and by the listener each time a new line of a conversation is said; and at
@@ -794,7 +803,10 @@ menu (`MenuMode 1009 == 1`). Below it, in order (conditions abridged):
 - **Furniture** [from the data]: a seated actor goes into `FurnitureIdles` first, so it
   gets the chair's talk and listen clips, laid over its sitting clip as the speaker
   idles already are (§7). An actor whose furniture branch gives a leaf outside the
-  dialogue groups gets no gesture.
+  dialogue groups gets no gesture. A fidget on furniture would hold them off as
+  "another idle" (it loops): it fades out when its actor is drawn into the conversation,
+  and one still waiting for its clip is dropped (furniture.md §8.3) [design, #7413;
+  whether the original cuts it at once or lets it play out is not known].
 - **Lip sync and head tracking** [design]: lip sync moves the face's vertices, not
   bones, so it plays on top of whatever the head does. Head tracking (dialogue-play.md
   §8.1) turns the head bone after the frame's animation and aims only the clip's slow
