@@ -124,8 +124,11 @@ No value of b, g, pay, least, thin, pull or the offset is in this code: all come
 
 ## The look (#7082)
 
-[design, decided from stills on 13 Dec 2026; #7082 asks three questions] The rows keep their
-"(experimental)" mark until question 3 and the frame times are settled.
+[design, decided from stills on 13 Dec 2026; #7082 asks three questions] None of the three rows
+(Ray-traced bounce light, Bounce light outdoors, Bounce light look) carries an "(experimental)"
+mark in its label today (rt_settings.rs, docs/settings-reference.md); of the RT rows only
+Ray-traced lamp shadows does. #7082 asks for the mark to go or for the reason it stays; the look is
+not settled while question 3 and the frame times on a discrete and an integrated GPU are open.
 
 1. **The contrast curve and its amount: today's values, indoors and outdoors.** In a room, k's
    ramp as fitted (`least + (1 - least) min(pay v, 1)`, the knee 1: `pay` as the even fit makes
@@ -141,7 +144,8 @@ No value of b, g, pay, least, thin, pull or the offset is in this code: all come
    0.025. The bounce (g) and the rest of the fit are as fitted, and the fit is not run again, so
    the room's mean is not kept. The exterior window's constants (b 1) are left alone. The entry's
    line keeps the fit's own b (`fit b .. g ..`); F8's k view shows k, which b is not in. Under
-   Physical lighting nothing changes (the physical hook reads no b).
+   Physical lighting nothing changes: a Physical room's uniform is the fitted one, bit for bit
+   (rtgi_volume.rs `factors`; the physical hook reads no b anyway).
 3. **A light split among spread lamps: open.** The source sums the lamps in sight before the 2.2
    power ("Look development aids" below); nothing is decided or changed.
 
@@ -160,21 +164,24 @@ meters the picture and reads none of the fit; nothing downstream assumes the mea
 
 [design, for #7082, which settles the look in pictures] Three developer aids (builds with the
 developer aids only, `rt_settings.rs`). Unset, the knee and the bounce scale leave the light as it
-is to the bit and the kept scale is the decided 0.5 ("The look"). Display lighting only: the
-physical hook reads none of the display fit.
+is to the bit and the kept scale is the decided 0.5 ("The look"). Display lighting only: under
+Physical lighting none of the three is applied or said (the physical hook reads none of the display
+fit), and a Physical room's uniform stays as fitted. Each is read once a run.
 
 - `NVF_PLAY_DEBUG_RTGI_FIT_KNEE` (1/16..16): a factor on the fitted `pay` (nvf_rtgi
   `FitConfig::knee`), so the shape of k's ramp: above 1 a dimmer bounce around a surface already
   takes the whole share, below 1 only a strong one does. The mean is kept as with any fit
   (g fitted again). On the look's fit where a look sets one, else on the default (Faithful) fit;
-  the entry says it once (`rtgi entry: test aid NVF_PLAY_DEBUG_RTGI_FIT_KNEE: the fit's pay x ...`).
+  the entry says it once a run, at the first display room (`rtgi entry: test aid
+  NVF_PLAY_DEBUG_RTGI_FIT_KNEE: the fit's pay x ...`).
 - `NVF_PLAY_DEBUG_RTGI_BOUNCE_SCALE` (0..4) and `NVF_PLAY_DEBUG_RTGI_KEPT_SCALE` (0..1): after
   the fit, factors on a room's g and on its b (the share of the flat ambient that stays where k
   is 1) as the uniform takes them (`rtgi_volume.rs` `scaled`): the bounce steps back while the
   ambient it was fitted against stays, or the other way round. The room's mean is not kept. The
   exterior window's constants are left alone. The kept scale, where set, replaces the default 0.5
-  (1 gives the light as fitted, the look before the decision). Said once (`rtgi: test aids after
-  the fit: ...`).
+  (1 gives the light as fitted, the look before the decision). A bounce scaled to 0 counts as no
+  bounce for the contact rays' gate (`RtgiRequest::shows_bounce`), so they are not traced for it.
+  Said once (`rtgi: test aids after the fit: ...`).
 
 With the look's own aids (`NVF_PLAY_DEBUG_RTGI_FIT_SHARE`, `_LEAST`, `_PULL`, read only where a look
 sets a fit: the Softer or Pronounced row, or `NVF_PLAY_DEBUG_RTGI_LOOK=pronounced`, whose cap is

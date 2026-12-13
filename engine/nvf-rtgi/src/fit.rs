@@ -776,6 +776,28 @@ mod tests {
         let (even, pay) = (root(0.25, 1.0, |b| mean(b, 5.5, 0.0, 1.0) - plain), f64::from(f.pay));
         let g = root(0.0, 10.0, |g| mean(0.25, g, pay, 0.25) - plain);
         assert!(!f.capped && f.b == 0.25 && near(f.pay, worth(even, 5.5)) && near(f.g, g) && even > 0.26 && g < 5.5, "{f:?}, not {g} {even}");
+        // The knee (#7082) where the field varies: the floor's k is not saturated at a knee of 1 (pay / 256 < 0.5
+        // above), so at 2 it is another, more of the ambient is taken there and more bounce pays for it; at 1/2 the
+        // other way. The pay is the even fit's times the knee, g is fitted to it by hand, and the room's mean display
+        // value is the stock one still.
+        let one = of(10.0);
+        let even_g = root(0.0, 10.0, |g| mean(0.25, g, 0.0, 1.0) - plain);
+        let k = |pay: f64, v: f64| 0.25 + 0.75 * (pay * v).min(1.0);
+        for knee in [2.0f32, 0.5] {
+            let c = FitConfig { groups: 2, rays: 4, cap: 10.0, knee, ..config() };
+            let f = constants(fit(&world, &state(V3([0.4; 3]), Vec::new()), &v, &seeds, &c, NEVER).unwrap());
+            let pay = worth(0.25, even_g) * f64::from(knee);
+            let g = root(0.0, 10.0, |g| mean(0.25, g, pay, 0.25) - plain);
+            assert!(!f.capped && f.b == 0.25 && near(f.pay, pay) && near(f.g, g), "knee {knee}: {f:?}, not {g} {pay}");
+            let (floor_k, floor_one) = (k(pay, fields[1]), k(f64::from(one.pay), fields[1]));
+            if knee > 1.0 {
+                assert!(floor_k > floor_one && floor_k < 1.0 && f.g > one.g, "knee {knee}: k {floor_k} against {floor_one}, {f:?} {one:?}");
+            } else {
+                assert!(floor_k < floor_one && f.g < one.g, "knee {knee}: k {floor_k} against {floor_one}, {f:?} {one:?}");
+            }
+            let fitted = mean(f64::from(f.b), f64::from(f.g), f64::from(f.pay), f64::from(f.least));
+            assert!((fitted / plain - 1.0).abs() < 1e-4, "knee {knee}: the mean {fitted}, not the stock {plain}");
+        }
     }
 
     /// The picture stays as bright: over the same surfaces the mean is that without bounce, which a little more

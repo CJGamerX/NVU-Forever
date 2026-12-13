@@ -214,34 +214,56 @@ fn the_room_scales_leave_the_fit_at_one() {
     assert_eq!(s, Fit { g: fit.g * 0.5, b: 0.0, ..fit });
 }
 
-/// The kept ambient's default (#7082 question 2, rt_settings.rs `KEPT_SCALE`) [design]: a room's b at
-/// half after the fit and the rest of its uniform as fitted; the aid at 1 the light as fitted, to the
-/// bit; the empty texture (the stock light) and the exterior window as they were.
+/// A uniform's bits, field for field.
+fn bits(u: &RtgiVolumeUniform) -> Vec<u32> {
+    [u.origin, u.dimensions, u.atlas, u.fit, u.light, u.sky, u.physical].iter().flat_map(|v| v.to_array()).chain([u.direction]).map(f32::to_bits).collect()
+}
+
+/// The kept ambient's default (#7082 question 2, rt_settings.rs `KEPT_SCALE`) [design], through the
+/// scales the aids' variables make (rt_settings.rs `room_scales_with`): unset, a display room's b at
+/// half after the fit and the rest of its uniform as fitted; the kept aid at 1, the fitted light bit
+/// for bit. A Physical room's uniform is main's bit for bit and reads no aid; the empty texture and
+/// the exterior window are as they were. The bounce shown for the contact rays goes by the scaled g.
 #[test]
 fn a_room_keeps_half_its_ambient() {
     use super::made::{made_sky, sky_low};
-    use crate::rt_settings::{BOUNCE_SCALE_AID, KEPT_SCALE, KEPT_SCALE_AID};
-    assert_eq!(KEPT_SCALE, 0.5, "decided from stills, 13 Dec 2026 (#7082)");
+    use crate::rt_settings::{room_scales_with, BOUNCE_SCALE_AID, KEPT_SCALE, KEPT_SCALE_AID};
+    use nvf_rtgi::Source::{Display, Physical};
+    let unset = || room_scales_with(|_: &str| None);
+    let kept_at_one = || room_scales_with(|n: &str| (n == KEPT_SCALE_AID).then(|| "1.0".to_string()));
+    let no_bounce = || room_scales_with(|n: &str| (n == BOUNCE_SCALE_AID).then(|| "0".to_string()));
+    assert_eq!((unset(), kept_at_one(), no_bounce()), ((1.0, 0.5), (1.0, 1.0), (0.0, KEPT_SCALE)));
     let here = Place { cell: 0x0010_4C1A, travels: 0, game: Some(7) };
     let volume = Arc::new(made::made([0; 3]));
-    let fitted = RtgiVolumeUniform::new(&volume, made::FIT, 1.0);
-    let room = RtgiRequest::fitted(here, 2, volume, made::FIT, 1.0, Arc::new(()));
-    // The run's scales with neither aid set: the bounce as fitted, b at half.
-    if crate::dev_aids::var(KEPT_SCALE_AID).is_none() && crate::dev_aids::var(BOUNCE_SCALE_AID).is_none() {
-        assert_eq!(crate::rt_settings::room_scales(), (1.0, KEPT_SCALE));
-        assert_eq!(room.uniform(), room.uniform_with((1.0, KEPT_SCALE)));
-    }
+    // What main's `uniform` made of a room: its fit as fitted.
+    let fitted = RtgiVolumeUniform::new(&volume, made::FIT, 1.0).viewed(0.0);
+    let room = RtgiRequest::fitted(here, 2, volume.clone(), made::FIT, 1.0, Arc::new(()));
     let mut half = fitted;
     half.light.x = made::FIT.b * 0.5;
-    assert_eq!(room.uniform_with((1.0, KEPT_SCALE)), half, "b halved, g, the share, the fit's row and the volume's as fitted");
-    assert_eq!(room.uniform_with((1.0, 1.0)), fitted, "the aid at 1: the light as fitted, the look before the decision");
+    assert_eq!(bits(&room.uniform_of(Display, unset)), bits(&half), "b halved; g, the share, the fit's row and the volume's as fitted");
+    assert_eq!(bits(&room.uniform_of(Display, kept_at_one)), bits(&fitted), "the aid at 1: the light as fitted, the look before the decision");
+    // The run's own (no Physical lighting in the tests), where neither aid is set in the environment.
+    if crate::dev_aids::var(KEPT_SCALE_AID).is_none() && crate::dev_aids::var(BOUNCE_SCALE_AID).is_none() {
+        assert_eq!(crate::rt_settings::room_scales(), (1.0, KEPT_SCALE));
+        assert_eq!(bits(&room.uniform()), bits(&half));
+    }
+    // Under Physical lighting the room's uniform is main's, whatever the aids say: none is read.
+    let physical_fit = Fit::from(&nvf_rtgi::PHYSICAL_FITTED);
+    let physical = RtgiRequest::fitted(here, 3, volume.clone(), physical_fit, 1.0, Arc::new(()));
+    let main = RtgiVolumeUniform::new(&volume, physical_fit, 1.0).viewed(0.0);
+    assert_eq!(bits(&physical.uniform_of(Physical, || panic!("no aid is read for a Physical room"))), bits(&main));
+    // The bounce shown (the contact rays' gate): by the g the uniform takes.
+    assert!(room.shows_bounce_of(Some(here), Display, unset) && room.shows_bounce_of(Some(here), Display, kept_at_one));
+    assert!(!room.shows_bounce_of(Some(here), Display, no_bounce), "a bounce scaled to 0 shows none");
+    assert!(physical.shows_bounce_of(Some(here), Physical, no_bounce), "under Physical lighting as on main");
+    assert!(!room.shows_bounce_of(None, Display, unset));
     // The stock light's uniform is no room's: nothing to scale.
     let empty = RtgiRequest::empty(here, 1);
-    assert_eq!((empty.uniform(), empty.uniform_with((1.0, KEPT_SCALE))), (RtgiVolumeUniform::empty(), RtgiVolumeUniform::empty()));
+    assert_eq!(bits(&empty.uniform_of(Display, || panic!("no room"))), bits(&RtgiVolumeUniform::empty()));
     // Outdoors the window's constants are left alone, whatever the scales.
     let out = Place { cell: 0x000D_A726, travels: 2, game: Some(7) };
     let window = RtgiRequest::window(out, 1, Arc::new(made_sky(sky_low(Vec3::new(-68_000.0, 4_800.0, 8_700.0)))), 0.6, 1.0).expect("the made window");
-    assert_eq!(window.uniform_with((1.0, KEPT_SCALE)), window.uniform_with((1.0, 1.0)));
+    assert_eq!(bits(&window.uniform_of(Display, || panic!("no room"))), bits(&window.uniform_of(Physical, || panic!("no room"))));
     assert_eq!(window.uniform().light, Vec4::new(1.0, 1.0, 1.0, 0.0), "the window's b 1 and g 1");
 }
 

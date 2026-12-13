@@ -26,7 +26,13 @@ pub fn var(name: &str) -> Option<String> {
 
 /// A finite tuning value within the aid's range. Invalid inputs keep its default.
 pub(crate) fn bounded(name: &str, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
-    let Some(text) = var(name) else { return default };
+    bounded_text(name, var(name).as_deref(), default, range)
+}
+
+/// [`bounded`] of the aid's text as given (none: unset), for a caller that reads its variables
+/// through a function of its own (the tests give theirs).
+pub(crate) fn bounded_text(name: &str, text: Option<&str>, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
+    let Some(text) = text else { return default };
     if let Some(value) = text.trim().parse::<f32>().ok().filter(|n| range.contains(n)) {
         return value;
     }
