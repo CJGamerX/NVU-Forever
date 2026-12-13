@@ -245,6 +245,7 @@ pub const SECTIONS: &[Section] = &[
             "fps-counter-ram",
             "fps-counter-loaded",
             "fps-counter-upscaling",
+            "fps-counter-version",
             "fps-counter-low",
         ],
     ),
