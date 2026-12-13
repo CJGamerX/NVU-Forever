@@ -286,10 +286,12 @@ def cmd_migrate(a, say) -> int:
         say(f"migrate: no {old}; nothing to move")
         return 0
     have: dict[str, dict] = {}
+    where: dict[str, Path] = {}
     numbers = []
     for number, name, path in scenario_files(folder):
         found = tomllib.loads(path.read_text(encoding="utf-8")).get("scenario", [{}])
         have[name] = found[0] if found else {}
+        where[name] = path
         numbers.append(number)
     suite = tomllib.loads((folder.parent / "suite.toml").read_text(encoding="utf-8"))
     rev = a.base or migrate.default_base(a.repo)
@@ -309,6 +311,9 @@ def cmd_migrate(a, say) -> int:
             f"from {migrate.OLD_FILE}, and run `python tools/smoke migrate` again")
         return 1
     n = migrate.next_number(numbers)
+    for b in p.update:
+        where[b.name].write_text(b.text, encoding="utf-8", newline="\n")
+        say(f"migrate: updated {where[b.name].name} (changed on this branch, not on main since)")
     for b in p.add:
         path = folder / migrate.file_name(n, b.name)
         path.write_text(b.text, encoding="utf-8", newline="\n")
@@ -317,7 +322,8 @@ def cmd_migrate(a, say) -> int:
     for x in p.notes:
         say(f"migrate: by hand: {x}: in the old file's tables but not in suite.toml; add it there if this branch added it")
     old.unlink()
-    say(f"migrate: {len(p.add)} scenarios added, {len(p.skipped)} already there or main's; {old.name} deleted "
+    say(f"migrate: {len(p.add)} scenarios added, {len(p.update)} updated, {len(p.skipped)} already there or main's; "
+        f"{old.name} deleted "
         "(`git add -A tools/smoke` records both)")
     return 0
 

@@ -13,9 +13,10 @@ the old file stops every smoke command until this moves its scenarios into the f
   `default_base`): skipped, the branch did not change it; one main has removed since: skipped;
 - one the branch added: a new file, numbered after every file there (`next_number`), in
   the old file's order;
-- one the branch changed (it differs from the folder's and from the old file at the fork):
-  nothing is written and the scenario is named, to carry the change into its file by hand
-  (then delete its block from the old file and run this again);
+- one the branch changed (it differs from the old file at the fork) that main has not changed
+  since (the folder's equals the fork's): the branch's block replaces its file's text;
+- one both changed: nothing is written and the scenario is named, to carry the branch's change
+  into its file by hand (then delete its block from the old file and run this again);
 - the masters, untimed, timed and check tables: values the branch added that
   tools/smoke/suite.toml lacks are listed, to add there by hand.
 
@@ -129,6 +130,7 @@ def next_number(numbers) -> int:
 @dataclass
 class Plan:
     add: list[Block] = field(default_factory=list)
+    update: list[Block] = field(default_factory=list)  # changed on this branch only: into its file
     skipped: list[str] = field(default_factory=list)  # one line each: name and why
     clashes: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # top-level values to carry by hand
@@ -153,8 +155,11 @@ def plan_moves(old: str, folder: dict[str, dict], suite: dict, base: str | None)
                 p.skipped.append(f"{b.name}: already in the folder")
             elif was == b.values:
                 p.skipped.append(f"{b.name}: as main had it; changed on main since (the folder's kept)")
+            elif was is not None and was == here:
+                p.update.append(b)  # main left it as it was at the fork; the change is the branch's
             else:
-                p.clashes.append(f"{b.name}: the old file's differs from the folder's")
+                p.clashes.append(f"{b.name}: changed on this branch and on main since" if theirs is not None
+                                 else f"{b.name}: the old file's differs from the folder's (no base to tell whose)")
         elif was is not None:
             if was == b.values:
                 p.skipped.append(f"{b.name}: removed on main since")
