@@ -422,7 +422,7 @@ impl<'a> Game<'a> {
         self.start_schedule_duration(actor);
         if self.runs_packages() {
             self.package_doors(actor, package, flags::LOCK_DOORS_AT_START, flags::UNLOCK_DOORS_AT_START);
-            self.package_doors(actor, package, flags::LOCK_DOORS_AT_LOCATION, flags::UNLOCK_DOORS_AT_LOCATION);
+            self.package_location_doors(actor, package);
             self.run_package_event(actor, package, 0);
         }
     }
