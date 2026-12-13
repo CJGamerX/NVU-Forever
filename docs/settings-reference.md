@@ -1049,13 +1049,13 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   `engine/nvf-play/src/vector_font.rs`
 ### `settings-view`: Settings view
 
-- On the page: Simple: one list beside the pause menu. Advanced: the rows in columns over the
-  whole screen, the pause menu slimmed. The rail's View line or F2 switches.
+- On the page: Simple: one list beside the pause menu. Advanced: the rows in columns, the tabs
+  in a row across the top. The View button or F2 switches.
 - In full: which view the settings page opens in; both list every row and every tab. Simple
   (the default) is the single list beside the pause column, as the page was before #7674.
-  Advanced lays the rows in columns (as many as the view's width allows, up to three), slims
-  the pause column to its entries' names above Defaults and Back, and draws the page a little
-  smaller to fit them. The page keeps the view it was left in for the rest of the run
+  Advanced lays the rows in columns (as many as the view's width allows, up to three) beside
+  the pause column, which keeps its place, puts the rail (View, Search, Changed, the tabs) in
+  a row of framed buttons across the top, and draws the page a little smaller to fit them. The page keeps the view it was left in for the rest of the run
   (owner 2026-12-13). The launcher shows every row as one list whatever this says.
 - Registered in `engine/nvf-play/src/pause.rs`
 

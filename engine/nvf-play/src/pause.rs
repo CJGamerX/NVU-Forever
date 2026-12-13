@@ -1338,7 +1338,7 @@ const WHEEL_PIXELS: f32 = 20.0;
 const LEFT_MARGIN: f32 = 60.0;
 const OPTIONS_MAX: f32 = 1300.0;
 /// While the Settings View row has its views (#7674) the page is drawn this much smaller, so
-/// two columns of rows fit a 16:9 view beside the rail with the pause column folded away.
+/// two columns of rows fit a 16:9 view beside the pause column, the rail in a row over them.
 const COLUMNS_SCALE: f32 = 0.8;
 /// A column of rows is at least this wide (room for a label beside a list's box) and at most
 /// as wide as a row of the single list, the columns this far apart (#7674).
@@ -1348,7 +1348,7 @@ const COLUMN_GAP: f32 = 40.0;
 /// The most columns in the Advanced view (#7674).
 const ADVANCED_COLUMNS: usize = 3;
 /// The Settings View row's note (#7674).
-const SETTINGS_VIEW_NOTE: &str = "Simple: one list beside the pause menu. Advanced: the rows in columns over the whole screen, the pause menu slimmed. The rail's View line or F2 switches.";
+const SETTINGS_VIEW_NOTE: &str = "Simple: one list beside the pause menu. Advanced: the rows in columns, the tabs in a row across the top. The View button or F2 switches.";
 /// The row the in-row places below were laid out in: the list's width before #2377. Each
 /// place is kept as its distance from the row's right end ([`RowX`]), so a row of this width
 /// is drawn as before and a wider row gives its extra room to the label [design: #2377].
@@ -1829,8 +1829,7 @@ impl PauseView {
         }
     }
 
-    /// The Advanced view is shown (#7674): the rows in columns, the pause column slimmed
-    /// while the page is open.
+    /// The Advanced view is shown (#7674): the rows in columns, the rail in a row over them.
     fn advanced(&self) -> bool {
         self.advanced_view
     }
@@ -1847,6 +1846,13 @@ impl PauseView {
         } else {
             1
         }
+    }
+
+    /// The settings window's last first line over a list of `len` lines: in columns a
+    /// column's start, so the last column may be part-filled and every line reachable (#7958).
+    fn window_last(&self, len: usize) -> usize {
+        let (lines, cols) = (self.lines(), self.columns());
+        if cols > 1 { column_last(len, lines, lines / cols) } else { len.saturating_sub(lines) }
     }
 
     /// The settings page's scale from the menu's (`base`): smaller in Advanced's columns.
@@ -1983,9 +1989,9 @@ struct Drawn {
     /// (`crate::tiles::mods::pause_overlay_active`): hide the native Pause right
     /// column, report link, and version while the overlay is open [design].
     pause_overlay: bool,
-    /// The settings page's Advanced view (#7674): the pause column slimmed, the rows in
-    /// [`Drawn::cols`] columns.
-    folded: bool,
+    /// The settings page's Advanced view (#7674): the rows in [`Drawn::cols`] columns, the
+    /// rail in a row over them, the pause column in its place.
+    advanced: bool,
     cols: usize,
     /// The load page's thumbnail: the row it is of and whether there is one.
     thumb: Option<(usize, bool)>,
@@ -2538,7 +2544,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
         return;
     }
     let f = &look.faces;
-    let _units = matches!(d.page, Page::Settings { .. }).then(|| settings_units(d.scale(), d.folded));
+    let _units = matches!(d.page, Page::Settings { .. }).then(|| settings_units(d.scale(), d.advanced));
     // The settings list's place, clear of the categories.
     let (lb, _) = list_box(d, f);
     commands.spawn((PauseRoot, full(), GlobalZIndex(110))).with_children(|root| {
@@ -2596,8 +2602,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
             }
             let on_column = d.page == Page::Main && d.confirm.is_none();
             let lit = d.page_entry();
-            // With the views the settings page folds the column away: Back goes to it (#7674).
-            if !d.pause_overlay && !d.folded {
+            if !d.pause_overlay {
                 for (i, (label, ok)) in d.column.iter().enumerate() {
                     let shade = if (on_column && *ok) || (!on_column && i == lit) { Shade::Bright } else { Shade::Dim };
                     right_entry(root, &f.title, tr_str(label), from_right(RIGHT, top + i as f32 * ITEM, COLUMN - 5.0, ITEM), COLUMN - 5.0, shade, on_column && i == d.main_selected, PauseButton::Column(i), glyphs);
@@ -2649,7 +2654,6 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
                 }
                 Page::Settings { selected } => {
                     settings_page(root, d, look, settings, selected, lb, glyphs);
-                    slim_column(root, f, d, glyphs);
                 }
                 Page::Save { selected } => save_page(root, d, look, list, selected, glyphs),
                 Page::Load { selected } => load_page(root, d, look, list, selected, glyphs),
@@ -2667,7 +2671,7 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
             // game) and the version under it, right-aligned with the entries [design: owner
             // 2026-11-15, the menu overhaul; before it the bottom left]. A mod's own page
             // keeps the view to itself.
-            if d.page != Page::Mods && !d.pause_overlay && !d.folded {
+            if d.page != Page::Mods && !d.pause_overlay {
                 let below = top + (d.column.len() + 1) as f32 * ITEM;
                 if let Some(hovered) = d.report {
                     report_entry(root, f, hovered, glyphs, below);
@@ -2698,10 +2702,11 @@ const SCREEN_TINT_MAX: f32 = 8.0;
 
 /// The settings list's place on page `d` and its columns (#7674).
 fn list_box(d: &Drawn, f: &Faces) -> (ListBox, usize) {
-    if d.folded {
-        // The rail is the row over the rows (#7674): the room at the right is the slim
-        // column's and Defaults' and Back's.
-        ListBox::columns(d.view_w as f32, slim_width(f, d), ADVANCED_COLUMNS)
+    if d.advanced {
+        // The rail is the row over the rows (#7674): the room at the right is the pause
+        // column's, in its place as in Simple [design: owner 2026-12-13, "move the main pause
+        // menu options back to their original place in advanced mode"].
+        ListBox::columns(d.view_w as f32, PAUSE_COLUMN_W, ADVANCED_COLUMNS)
     } else {
         (ListBox::of(d.view_w as f32, rail_width(f, &d.rail, d.device.1)), 1)
     }
@@ -2745,7 +2750,7 @@ struct KeepLine;
 /// links under the note.
 fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: &[Setting], selected: Option<RowId>, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
     let f = &look.faces;
-    if d.folded {
+    if d.advanced {
         rail_row(root, f, d, lb, glyphs);
     } else {
         rail_column(root, f, d, glyphs);
@@ -2765,7 +2770,9 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     }
     // The search's line over the rows, their whole width [design: #1953].
     if let Some((query, typing)) = &d.search {
-        search_line(root, f, query, *typing, left, lb.width - 10.0, SEARCH_TOP);
+        // In Advanced the rail's row has the search's place: the line goes over it.
+        let at = if d.advanced { RAIL_ROW_TOP - ITEM - 8.0 } else { SEARCH_TOP };
+        search_line(root, f, query, *typing, left, lb.width - 10.0, at);
     }
     let first = if cols > 1 { d.scroll.min(entries.len()) } else { d.scroll.min(entries.len().saturating_sub(lines)) };
     let drawn = crate::settings_view::drawn_slots(entries, first, lines);
@@ -3199,74 +3206,78 @@ fn list_row(r: &mut ChildSpawnerCommands, look: &PauseLook, parts: &RowParts, i:
 /// Defaults' (and Back's) line at the bottom right.
 const DEFAULTS_WIDTH: f32 = 200.0;
 
-/// One entry of the slim column and the room over it (#7674).
-const SLIM_STEP: f32 = 34.0;
-const SLIM_GAP: f32 = 24.0;
+/// The pause column's width at the view's right, from [`RIGHT`] (its entries' and the version's).
+const PAUSE_COLUMN_W: f32 = COLUMN - 5.0;
 
-/// The height the slim column takes over Defaults (0 without it).
-fn slim_height(d: &Drawn) -> f32 {
-    if d.folded && !d.pause_overlay {
-        d.column.len() as f32 * SLIM_STEP + SLIM_GAP
-    } else {
-        0.0
-    }
-}
-
-/// The pause column kept, slim, while the settings page folds it away (#7674): its entries
-/// in the small face over Defaults and Back, Settings lit; a click does what one on the
-/// column does from a page (Save and Load open theirs, the others go back to the column on
-/// that entry), so Save, Load and Quit stay in sight [design: owner 2026-12-13, "can we
-/// try the slim columns"].
-fn slim_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
-    if slim_height(d) == 0.0 {
-        return;
-    }
-    let lit = d.page_entry();
-    let top = back_top() - ITEM - slim_height(d);
-    for (i, (label, _)) in d.column.iter().enumerate() {
-        let shade = if i == lit { Shade::Bright } else { Shade::Dim };
-        let w = SUB_WIDTH.max(f.small.font.width(tr_str(label)) + 20.0);
-        right_entry(root, &f.small, tr_str(label), from_right(RIGHT, top + i as f32 * SLIM_STEP, w, SLIM_STEP), w, shade, false, PauseButton::Column(i), glyphs);
-    }
-}
-
-/// The width the slim column and Defaults and Back take at the view's right (#7674).
-fn slim_width(f: &Faces, d: &Drawn) -> f32 {
-    d.column.iter().map(|(label, _)| f.small.font.width(tr_str(label)) + 20.0).fold(DEFAULTS_WIDTH, f32::max)
-}
-
-/// The rail's row over the rows' search line (#7674).
-const RAIL_ROW_TOP: f32 = 8.0;
+/// The rail's row just over the rows and their scroll bar, where Simple's search line is
+/// [design: owner 2026-12-13, "bring the top buttons so they are in line just above the
+/// scroll bar"].
+const RAIL_ROW_TOP: f32 = SEARCH_TOP;
 /// The room between the rail row's lines.
 const RAIL_ROW_GAP: f32 = 16.0;
 
 /// The rail of the Advanced view (#7674): the View line, Search, Changed and the tabs in a
-/// row across the top, from the list's left edge, in the title face, or the small one where
-/// the title face's would run past the list; lit, dim and boxed as [`rail_column`]'s lines
+/// row just over the rows, from their left edge to the scroll bar's right, in the title face, or the small one
+/// where the title face's would run past the list; framed buttons ([`row_button`])
 /// [design: owner 2026-12-13, "move the side options ... into a button row across the top"].
 fn rail_row(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
     let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).collect();
     let widths = |face: &Face| -> Vec<f32> { lines.iter().map(|r| crate::pad::hint_width(face, rail_label(*r, d.device.1), glyphs) + 2.0 * ENTRY_BOX_PAD).collect() };
-    let room = lb.band().1;
+    // From the list's left edge to the scroll bar's right one [design: owner 2026-12-13, a
+    // box drawn over the screenshot from the rows' left to the bar's right, just over them].
+    let room = lb.width + BAR_GAP + BAR_W;
     let total = |w: &[f32]| w.iter().sum::<f32>() + RAIL_ROW_GAP * w.len().saturating_sub(1) as f32;
     let (face, w) = {
         let title = widths(&f.title);
         if total(&title) <= room { (&f.title, title) } else { (&f.small, widths(&f.small)) }
     };
-    let mut x = lb.band().0;
-    for (item, w) in lines.iter().zip(w) {
+    // The buttons widened alike to fill that span.
+    let spare = ((room - total(&w)) / w.len().max(1) as f32).max(0.0);
+    let mut x = lb.left;
+    for (item, w) in lines.iter().zip(w.into_iter().map(|w| w + spare)) {
         let hovered = d.rail_hover == Some(*item);
-        let shade = if RailItem::of(d.scope) == *item || hovered { Shade::Bright } else { Shade::Dim };
-        let look = if d.focus == SettingsFocus::Rail(*item) {
-            BoxLook::Filled
-        } else if hovered {
-            BoxLook::Outline
-        } else {
-            BoxLook::None
-        };
-        right_entry_look(root, face, rail_label(*item, d.device.1), from_middle(x, RAIL_ROW_TOP, w, ITEM), w, shade, look, PauseButton::Rail(*item), glyphs);
+        let state = RowButton { shown: RailItem::of(d.scope) == *item, hovered, focused: d.focus == SettingsFocus::Rail(*item) };
+        row_button(root, face, rail_label(*item, d.device.1), from_middle(x, RAIL_ROW_TOP, w, ITEM), w, state, PauseButton::Rail(*item), glyphs);
         x += w + RAIL_ROW_GAP;
     }
+}
+
+/// How a button of [`rail_row`] stands: the tab the page lists, under the pointer, or
+/// holding the keys.
+#[derive(Clone, Copy)]
+struct RowButton {
+    shown: bool,
+    hovered: bool,
+    focused: bool,
+}
+
+/// A button of the top row: every one framed on a dark backing so the row reads apart from
+/// the screen behind it, the frame brighter on the tab the page lists and under the pointer,
+/// filled on the button the keys are on [design: owner 2026-12-13, "top level buttons are
+/// too blended into the background ... maybe even a button border"].
+#[allow(clippy::too_many_arguments)]
+fn row_button(p: &mut ChildSpawnerCommands, face: &Face, label: &str, node: Node, width: f32, state: RowButton, b: PauseButton, glyphs: &crate::pad::PadGlyphs) {
+    let w = crate::pad::hint_width(face, label, glyphs);
+    let (bright_line, focus_fill) = highlight_colors();
+    let lit = state.shown || state.hovered || state.focused;
+    let line = if lit { bright_line } else { bright_line.with_alpha(0.55) };
+    let fill = if state.focused { focus_fill } else { Color::BLACK.with_alpha(0.55) };
+    let text = if lit { color(Shade::Bright) } else { color(Shade::Bright).with_alpha(0.8) };
+    p.spawn((node, Pickable::IGNORE)).with_children(|t| {
+        t.spawn((Button, b, at(0.0, 0.0, width, ITEM))).with_children(|bt| {
+            bt.spawn((Node { position_type: PositionType::Absolute, left: u(0.0), right: u(0.0), top: u(0.0), bottom: u(0.0), ..default() }, BackgroundColor(fill), Pickable::IGNORE));
+            bt.spawn((crate::menu_shapes::filling(), Pickable::IGNORE)).with_children(|c| crate::menu_shapes::framed(c, line, Color::NONE, if state.shown { 2.0 * LINE } else { LINE }));
+            // Centred by the letters' drawn edges, not the room the font keeps round them, which
+            // set the words a few units right of the middle [design: owner 2026-12-13, "the button
+            // bar text is not centered properly in the buttons"]. A pad glyph in the words: by width.
+            let line = face.font.lines(label, None).into_iter().next().unwrap_or_default();
+            let x = match face.font.ink(&line).filter(|_| !crate::pad::hint_has_glyph(label)) {
+                Some((l, r)) => (width - (r - l)) / 2.0 - l,
+                None => (width - w) / 2.0,
+            };
+            crate::pad::set_hint(bt, face, label, x, crate::start_menu::entry_base(face), text, glyphs);
+        });
+    });
 }
 
 /// The rail left of the column, from the rows' top: Search, Changed and the tabs, what the
@@ -3275,7 +3286,7 @@ fn rail_row(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, lb: ListBox, 
 fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
     let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).collect();
     let count = lines.len().max(1) as f32;
-    let avail_bottom = back_top() - ITEM - 10.0 - slim_height(d);
+    let avail_bottom = back_top() - ITEM - 10.0;
     let (rail_top, rail_step) = if OPTIONS_TOP + count * ITEM <= avail_bottom {
         (OPTIONS_TOP, ITEM)
     } else {
@@ -3297,7 +3308,7 @@ fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &c
         } else {
             BoxLook::None
         };
-        let right = if d.folded { RIGHT } else { SUB_RIGHT };
+        let right = if d.advanced { RIGHT } else { SUB_RIGHT };
         right_entry_look(root, &f.title, name, from_right(right, rail_top + i as f32 * rail_step, w, ITEM), w, shade, look, PauseButton::Rail(*item), glyphs);
     }
 }
@@ -3386,7 +3397,7 @@ impl ListBox {
     }
 
     /// The list of the page with the views (#7674): the rail at the view's right edge (the
-    /// pause column folded away), as many columns as fit, up to `most`, each at most
+    /// pause column beside them), as many columns as fit, up to `most`, each at most
     /// [`COLUMN_MAX`] wide; with the columns.
     fn columns(view_w: f32, tabs_w: f32, most: usize) -> (ListBox, usize) {
         let right = RIGHT + tabs_w + TABS_GAP;
@@ -4670,7 +4681,7 @@ fn log_layout(list: &[Setting], layout: &ResolvedLayout) {
 /// `inspect`: what the settings page lists and shows (module notes).
 fn log_inspect(list: &[Setting], view: &PauseView, selected: Option<RowId>, entries: &[ViewEntry], rail: &[RailItem], controller: bool) {
     let lines = view.lines();
-    let first = view.scroll.min(entries.len().saturating_sub(lines));
+    let first = view.scroll.min(view.window_last(entries.len()));
     let drawn = crate::settings_view::drawn_slots(entries, first, lines);
     let focus = match view.focus {
         SettingsFocus::Rows => "rows".to_string(),
@@ -5289,7 +5300,7 @@ fn choose(
     // takes a press.
     let load_first = view.scroll.min(menu.list.saves.len().saturating_sub(LOAD_WINDOW.shown));
     let save_first = view.scroll.min((1 + menu.list.saves.len()).saturating_sub(LOAD_WINDOW.shown));
-    let drawn = sv::drawn_slots(&rows, view.scroll.min(rows.len().saturating_sub(lines)), lines);
+    let drawn = sv::drawn_slots(&rows, view.scroll.min(view.window_last(rows.len())), lines);
     let on_settings = matches!(*page, Page::Settings { .. });
     let on_save = matches!(*page, Page::Save { .. });
     let load_selection_before = if let Page::Load { selected } = *page { Some(selected) } else { None };
@@ -6259,7 +6270,7 @@ fn choose(
         if cols > 1 {
             by *= per as i64;
         }
-        let last = if cols > 1 { n.saturating_sub(w.shown).div_ceil(per) * per } else { n.saturating_sub(w.shown) };
+        let last = if cols > 1 { column_last(n, w.shown, per) } else { n.saturating_sub(w.shown) };
         let mut first = view.scroll.min(last);
         let mut scrolled = by != 0;
         if let Some(next) = touch_action.first {
@@ -6291,7 +6302,13 @@ fn choose(
                 view.followed = *selected;
             }
             Page::Settings { selected } => {
-                first = sv::window_first(&rows, first, *selected, view.followed, w.shown);
+                let kept = sv::window_first(&rows, first, *selected, view.followed, w.shown);
+                // In columns the last window may run past the list's end (its last column
+                // part-filled): `window_first` would pull it back to a full window and the
+                // part-filled column out of reach (#7958). Kept while the choice is in it.
+                let past_end = cols > 1 && first > kept && kept == n.saturating_sub(w.shown);
+                let at = selected.and_then(|id| sv::slot_of(&rows, id));
+                first = if past_end && at.is_none_or(|k| sv::drawn_slots(&rows, first, w.shown).contains(&k)) { first } else { kept };
                 view.followed = *selected;
             }
             Page::Save { selected } | Page::Load { selected } if scrolled => *selected = (*selected).clamp(first, (first + w.shown).min(n) - 1),
@@ -6545,10 +6562,11 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
     view.set_lines(settings_scale);
     let lines = view.lines();
     let at = sel.and_then(|id| sv::slot_of(&entries, id));
-    let first = view.scroll.min(entries.len().saturating_sub(lines));
+    // In columns the window may end past the list (its last column part-filled, #7958).
+    let cols = view.columns();
+    let first = view.scroll.min(view.window_last(entries.len()));
     view.scroll = if at.is_some_and(|k| !sv::drawn_slots(&entries, first, lines).contains(&k)) { sv::follow(&entries, first, at, lines) } else { first };
     // In columns the window moves a column at a time, so a row keeps its column (#7674).
-    let cols = view.columns();
     if cols > 1 {
         view.scroll = settle_columns(view.scroll, view.settled, at, lines / cols, lines, entries.len());
     }
@@ -6590,7 +6608,15 @@ fn settle_columns(first: usize, before: usize, at: Option<usize>, per: usize, li
             first = ((k / per + 1) * per).saturating_sub(lines);
         }
     }
-    first.min(len.saturating_sub(lines).div_ceil(per) * per)
+    first.min(column_last(len, lines, per))
+}
+
+/// The last first line of a window of `lines` lines in columns of `per` over a list of `len`:
+/// a column's start, so the window's last column may be part-filled and every line reachable
+/// (#7958).
+fn column_last(len: usize, lines: usize, per: usize) -> usize {
+    let per = per.max(1);
+    len.saturating_sub(lines).div_ceil(per) * per
 }
 
 /// What the page shows now.
@@ -6752,7 +6778,7 @@ fn drawn_now(world: &mut World) -> Drawn {
                 .map(|e| (e.label_with(console_label), true))
                 .collect()
         }),
-        folded: matches!(page, Page::Settings { .. }) && view.advanced(),
+        advanced: matches!(page, Page::Settings { .. }) && view.advanced(),
         cols: if matches!(page, Page::Settings { .. }) { view.columns() } else { 1 },
         thumb,
         load_codemod_warnings,
@@ -6992,7 +7018,7 @@ fn draw(world: &mut World) {
         let mut view = world.resource_mut::<PauseView>();
         log_list_box(&mut view, lb, now.view_w);
         // The columns that fit, for the next frame's window (#7674).
-        if now.folded && cols != view.cols {
+        if now.advanced && cols != view.cols {
             info!("pause menu: settings list in {cols} column(s)");
             view.cols = cols;
             view.lines = 0;
@@ -7502,12 +7528,26 @@ mod tests {
         assert_eq!(settle_columns(0, 0, None, 10, 20, 5), 0, "a short list stays at its start");
     }
 
-    /// #7674: drawn at [`COLUMNS_SCALE`] with the pause column folded, a 16:9 view holds two
+    /// #7958: a list that ends part-way down a column: the window scrolls on to show that last
+    /// column (past the list's end), never stops a whole window from the end with its lines
+    /// out of reach, and stays there with the choice in it.
+    #[test]
+    fn columns_reach_a_part_filled_last_column() {
+        // 45 lines in two columns of ten: the last window starts at 30, lines 31-45 shown.
+        assert_eq!(column_last(45, 20, 10), 30);
+        assert_eq!(column_last(50, 20, 10), 30);
+        assert_eq!(column_last(15, 20, 10), 0);
+        assert_eq!(settle_columns(25, 20, None, 10, 20, 45), 30, "down to the end: on to the last column");
+        assert_eq!(settle_columns(30, 30, Some(44), 10, 20, 45), 30, "kept there with the choice in it");
+        assert_eq!(settle_columns(25, 30, Some(44), 10, 20, 45), 30, "a window pulled back to a full one goes on again");
+    }
+
+    /// #7674: drawn at [`COLUMNS_SCALE`] beside the pause column, a 16:9 view holds two
     /// columns of rows, a 21:9 view three, each wide enough for a label beside a list's box.
     #[test]
     fn the_views_columns_fit_the_view() {
         for (view_w, advanced) in [(VIEW_W, 2), (2293.0, 3)] {
-            for tabs_w in [SUB_WIDTH, 260.0] {
+            for tabs_w in [SUB_WIDTH, PAUSE_COLUMN_W] {
                 let view_w = view_w / COLUMNS_SCALE;
                 let (lb, cols) = ListBox::columns(view_w, tabs_w, ADVANCED_COLUMNS);
                 assert!(lb.column(1, cols).width >= COLUMN_MIN && lb.column(1, cols).width <= COLUMN_MAX, "{lb:?}");
@@ -7869,7 +7909,7 @@ mod tests {
         assert_eq!(rows_drawn, [RowId::Setting(0), RowId::Setting(1)], "Simple lists every row");
         app.world_mut().resource_mut::<PauseView>().advanced_view = true;
         let (report, version, rail, rows_drawn) = drawn(&mut app);
-        assert!(!report && !version, "Advanced folds them away with the column");
+        assert!(report && version, "Advanced keeps the column in its place, Report a Bug and the version");
         assert_eq!(rail.first(), Some(&RailItem::View(false)), "{rail:?}");
         assert!(rail.contains(&RailItem::Tab("Debug")), "{rail:?}");
         assert_eq!(rows_drawn, [RowId::Setting(0), RowId::Setting(1)], "Advanced lists every row");

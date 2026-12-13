@@ -120,7 +120,7 @@ impl Input<'_, '_> {
         let first = view.dropdown.map_or(view.scroll, |o| o.first);
         let last = match modal {
             Modal::Choices(row) => drawn.list(row).map_or(0, |(n, _)| n.len().saturating_sub(DROP_ROWS)),
-            Modal::Page => rows.len().saturating_sub(view.lines()),
+            Modal::Page => view.window_last(rows.len()),
             _ => 0,
         };
         let unit_scale = crate::interface::menu_scale() * settings_scale;

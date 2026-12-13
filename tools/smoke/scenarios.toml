@@ -18438,7 +18438,7 @@ forbid = [{ re = 'NVF_PLAY_TEST_(SETTINGS|PAUSE_MENU): ("|no switch|\S+ is a (li
 
 [[scenario]]
 name = "settings-views"
-source = "#7674 and the owner's word 2026-12-13: the settings page's Simple view is the single list beside the pause column, every tab on its rail under the View line; F2 switches to Advanced, where the rows stand in two columns at 16:9 with the pause column slimmed"
+source = "#7674 and the owner's word 2026-12-13: the settings page's Simple view is the single list beside the pause column, every tab on its rail under the View line; F2 switches to Advanced, where the rows stand in two columns at 16:9 beside the pause column, the rail in a row across the top"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "crates/nvf-settings-layout/src/lib.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:page,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "13:inspect,14:view,15:inspect,16:wheel-down,16.5:inspect" }
