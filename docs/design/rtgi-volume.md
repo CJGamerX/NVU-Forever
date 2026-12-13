@@ -94,6 +94,25 @@ Y is the luminance (0.2126, 0.7152, 0.0722). The occlusion is in A and once on t
 linear light. The clip to 1 per channel comes after, as before. Emissive light, the highlights, the
 reflections and the fog are as before.
 
+[design] Indoors, Softer and Pronounced keep material occlusion on the probe bounce.
+The default `NVF_PLAY_DEBUG_RTGI_CONTACT_AO=darker` blends per-channel screen-space
+visibility G toward min(G, C), where C comes from the short upward contact rays. Both
+estimates use the same diffuse colour and multibounce setting. The blend weight is
+matched bilinear coverage times the receiver's side weight. Skipped or mismatched taps
+supply zero coverage. A traced miss supplies C = 1. The debug value `replace` blends
+toward C with the same weight. `stack` multiplies G by the original raw contact factor.
+With screen-space occlusion off, contact alone applies. Flat ambient and the exterior
+window retain their existing occlusion.
+
+[documented: `ssao.rs` LIGHTING_STRENGTH = 0.92, `ssao_lighting.rs` EXPONENT = 1,
+`rt_shadows/render.rs` contact_word] In the fully closed limit raw GTAO is 0.08.
+The multibounce fit gives 0.080 on a black channel and 0.250 on a white one. With
+full contact coverage, strength and blockage the darker default retains these values.
+For white, the stack factors had been 0.092 (Pronounced) and 0.120 (Softer).
+The largest possible bounce increases over stack are 2.71× and 2.09× respectively;
+the bound follows from darker retaining at most G and the packed contact minimum
+being 94/255 or 122/255. See [the lamp shadow settings](rt-shadows.md#the-settings-rows-2026-11-28).
+
 - **Share** is for a fade: at 0 the light is `was`, at 1 it is the new one, both exactly.
 - **No support is not the stock light.** Where the read finds no point that counts, k is `least`, and
   a part of the ambient goes though nothing comes in its place. With b = least = 0.25 a fragment

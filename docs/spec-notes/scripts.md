@@ -1211,7 +1211,8 @@ example]; 24 armor, 25 books, 29 ingredients, 30 lights, 31 misc, 41 ammo, 46 ke
 community; the masters pass 24, 26, 31, 40, 41, 47 together, observed].
 
 **Actors and factions.** IsChild reads the race's Child flag; GetIsCreatureType the
-CREA DATA type [documented]. Essential = the base flag (ACBS, or SetEssential) or the
+CREA DATA type [documented], of the actor's "Use Traits" source (`Game::creature_type`,
+which GetCreatureType, the kill challenges and re-arming read too; #7380). Essential = the base flag (ACBS, or SetEssential) or the
 reference flag (SetActorRefEssential), which cannot clear the base's [documented].
 KillActor records its killer for IsKiller. Faction reactions are FACT XNAM with
 SetEnemy/SetAlly overrides (flag 0 enemy / ally, 1 neutral / friend) [documented].
@@ -1505,8 +1506,8 @@ once per unit), `unhandled`, `call_failed`, `script_error`, `skipped`,
 `undeclared_variable`, and from round 4 `menu_opened`, `menu_closed`, `line_started`,
 `line_ended`, `no_line`, and from the dialogue work `dialogue_started`, `response_said`,
 `choices_offered`, `choice_made`, `topic_added`, `dialogue_ended`, and `assault_alarm`
-for SendAssaultAlarm with a faction: its victim and the members alive, absent and dead,
-#2926); `final` (frames,
+for SendAssaultAlarm with a faction: its victim, how many members turned (`turned`,
+#7055) and the members alive, absent and dead, #2926); `final` (frames,
 the running conversation `dialogue`, every touched quest with stages, objectives and
 named variables, the player state, reported references, unhandled and stubbed call
 counts).

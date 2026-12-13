@@ -187,7 +187,7 @@ fn foreach_over_list_and_break() {
          let fVals := fVals + aEl[\"value\"]\n\
          loop\n\
          foreach aEl <- aL\n\
-         if aEl[\"value\"] == 20\n\
+         if eval (aEl[\"value\"] == 20)\n\
          break\n\
          endif\n\
          let fUntil := fUntil + aEl[\"value\"]\n\
