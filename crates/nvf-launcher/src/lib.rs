@@ -5,6 +5,8 @@ mod app;
 pub mod bench;
 pub mod catalog;
 #[cfg(feature = "desktop")]
+mod channel;
+#[cfg(feature = "desktop")]
 mod codemods;
 pub mod display;
 #[cfg(feature = "desktop")]
@@ -44,3 +46,5 @@ mod update;
 
 #[cfg(feature = "desktop")]
 pub use app::App;
+#[cfg(feature = "desktop")]
+pub use app::hand_over_to_wanted_channel;
