@@ -78,7 +78,7 @@ fn the_shared_entry_lends_the_ray_caster_and_the_spatial_queries_with_the_world(
     assert!(ray && spatial);
     assert!(!fnv_game::ray::has_caster() && !crate::codemod_p2b::live_phase2b_queries_lent(), "both are taken back");
     // Without a physics world only the world is lent, as before.
-    assert_eq!(with_script_world(rt, &mut sim, None, |_| fnv_game::ray::has_caster()), false);
+    assert!(!with_script_world(rt, &mut sim, None, |_| fnv_game::ray::has_caster()));
 }
 
 #[test]
