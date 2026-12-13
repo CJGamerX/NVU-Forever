@@ -296,8 +296,10 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   or Must Reach Location package be replaced and runs the end script. It is reported for
   every type that goes somewhere, not only Travel [hypothesis]. A patrol reports it at
   its last point; a patrol that loops, or is repeatable, never does: a looping chain
-  goes round, a repeatable chain that ends starts over at its first point [hypothesis:
-  the documentation says "loop or go back and forth"]. A repeatable patrol starts at the
+  goes round, a repeatable chain that ends is walked back to its first point and out
+  again, point by point [documented: "loop or go back and forth"; hypothesis: that the
+  chain's shape picks which; #7376, before which it went from its last point straight to
+  its first]. A save keeps the direction (`Progress::patrol_back`). A repeatable patrol starts at the
   nearest point, another at the first [documented].
 - **Movement** is `fnv_nav::Walker` (on the navmesh surface, no physics), and the
   actor's cell and position in the game are kept up to date as it walks, so scripts and

@@ -362,7 +362,8 @@ location, in cell (radius ignored), near reference; the radius is editable.
   [documented: #2715 issue comment, supplied record findings]. That he stays cowering
   throughout the original's staged fight is unmeasured [hypothesis; observer check 208].
 - **Patrol**: walk the chain of linked references; repeatable patrols loop (or go back
-  and forth) and start at the nearest point; non-repeatable ones start at the first point
+  and forth: a chain that comes back to a point loops, one that ends is walked back and
+  forth, #7376 [hypothesis: which shape gives which]) and start at the nearest point; non-repeatable ones start at the first point
   and are done at the last; data on the points (Idle Markers, XMarkerHeading: idle time,
   topic, result script, facing). In New Vegas a patrolling actor never re-evaluates its
   package list. A point that is furniture is used for its idle time; a non-repeatable
@@ -745,6 +746,11 @@ ambush location, then will drop out of combat and perform the normal package beh
   always; a base form or faction: its members) or, with no target, an actor it
   would attack (`Game::would_attack`) [hypothesis]. Without a location 2, within 1,024 of
   where it waits [our choice; every master Ambush has one].
+- It is not sprung on an actor its factions count as an Ally or a Friend, even one the
+  package names, unless either is Frenzied, as StartCombat (`Game::spring_ambush`,
+  #7376) [documented: GECK wiki Ambush Package, "Note that this will not force an actor
+  to attack a friend/ally"; hypothesis: that the faction relation is the test, and that
+  the ambusher then lies on in wait]. A Neutral target is still attacked.
 - In the original an ambusher on QJDeathclawAmbushPackage did not spring on the player
   hidden inside its ambush location, nor on the player detected outside it; it sprang
   when the player was both detected and inside [observed: npc-behaviour-compare.md

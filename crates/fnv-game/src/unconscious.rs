@@ -186,6 +186,10 @@ pub struct KnockOut {
     /// until then.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub facing_up: Option<bool>,
+    /// Whether its left side faces up, as the engine saw the body come to rest
+    /// (IsLeftUp, the quadrupeds' check); `None` until then.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub left_up: Option<bool>,
     /// A fight near it has held it down past its time (told once).
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub held: bool,
@@ -280,8 +284,9 @@ impl Game<'_> {
         }
         let now = self.time;
         let facing_up = old.filter(|k| k.lying()).and_then(|k| k.facing_up);
+        let left_up = old.filter(|k| k.lying()).and_then(|k| k.left_up);
         let e = self.extra.entry(r).or_default();
-        e.knocked_out = Some(KnockOut { cause, at: now, facing_up, held: false, rising: None, pushed, shove });
+        e.knocked_out = Some(KnockOut { cause, at: now, facing_up, left_up, held: false, rising: None, pushed, shove });
         // Off the furniture it was on: GetSitting and its kin read 0 from now, and the seat
         // is free (#7043). The player's own use is the engine's, and the player is not
         // knocked down on furniture (`can_knock_down`).
@@ -431,6 +436,14 @@ impl Game<'_> {
     pub fn set_knocked_side(&mut self, r: FormId, up: bool) {
         if let Some(k) = self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()) {
             k.facing_up = Some(up);
+        }
+    }
+
+    /// The engine saw the knocked-out body come to rest with its left side up (`up`) or
+    /// its right side (IsLeftUp).
+    pub fn set_knocked_left_up(&mut self, r: FormId, up: bool) {
+        if let Some(k) = self.extra.get_mut(&r).and_then(|e| e.knocked_out.as_mut()) {
+            k.left_up = Some(up);
         }
     }
 

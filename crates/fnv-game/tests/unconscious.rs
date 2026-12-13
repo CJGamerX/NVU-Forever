@@ -35,6 +35,7 @@ const KILL_ACTOR: u16 = 0x108B;
 const RESURRECT_ACTOR: u16 = 0x108C;
 const GET_UNCONSCIOUS: u16 = 0x10F2;
 const IS_FACING_UP: u16 = 0x106A;
+const IS_LEFT_UP: u16 = 0x111D;
 const GET_KNOCKED_STATE: u16 = 0x106B;
 const HEALTH: i32 = 16;
 const FATIGUE: i32 = 22;
@@ -154,6 +155,15 @@ fn an_essential_actor_beaten_to_zero_is_knocked_out_not_killed_and_gets_up() {
     // The engine saw it come to rest face down: IsFacingUp reads it.
     g.set_knocked_side(HERO_REF, false);
     assert_eq!(ask(&mut g, HERO_REF, IS_FACING_UP, &[]), 0.0);
+    // IsLeftUp reads its own side, not the front (#7380): unseen yet, 1; then each apart.
+    assert_eq!(ask(&mut g, HERO_REF, IS_LEFT_UP, &[]), 1.0);
+    g.set_knocked_left_up(HERO_REF, false);
+    assert_eq!((ask(&mut g, HERO_REF, IS_FACING_UP, &[]), ask(&mut g, HERO_REF, IS_LEFT_UP, &[])), (0.0, 0.0));
+    g.set_knocked_side(HERO_REF, true);
+    assert_eq!((ask(&mut g, HERO_REF, IS_FACING_UP, &[]), ask(&mut g, HERO_REF, IS_LEFT_UP, &[])), (1.0, 0.0));
+    g.set_knocked_left_up(HERO_REF, true);
+    g.set_knocked_side(HERO_REF, false);
+    assert_eq!((ask(&mut g, HERO_REF, IS_FACING_UP, &[]), ask(&mut g, HERO_REF, IS_LEFT_UP, &[])), (0.0, 1.0));
     // Up after its time, with half its health.
     wait(&mut g, ESSENTIAL_DOWN - 1.0);
     assert!(g.knockout(HERO_REF).is_some());
@@ -168,6 +178,7 @@ fn an_essential_actor_beaten_to_zero_is_knocked_out_not_killed_and_gets_up() {
     assert!((health - max * ESSENTIAL_UP_HEALTH).abs() < 1e-6, "{health} of {max}");
     assert_eq!(ask(&mut g, HERO_REF, GET_KNOCKED_STATE, &[]), 0.0);
     assert_eq!(ask(&mut g, HERO_REF, IS_FACING_UP, &[]), 1.0);
+    assert_eq!(ask(&mut g, HERO_REF, IS_LEFT_UP, &[]), 1.0);
 }
 
 #[test]
