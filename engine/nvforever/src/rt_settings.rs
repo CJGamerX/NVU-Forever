@@ -2,7 +2,7 @@
 //! behind developer aids alone, an engineering choice of NVForever's, not the original game's.
 //! Four rows under Graphics > Lighting and Effects, **off in every preset** (the maintainer's
 //! defaults do not change), each read once at the start like Physical lighting
-//! (`settings::physical_pbr_after_ini`): the command line's (`--graphics-only`), then the INI's
+//! (`settings::physical_pbr_asked`): the command line's (`--graphics-only`), then the INI's
 //! stored row ([`decide`]).
 //!
 //! - **Ray-traced bounce light** (`rt-bounce-light`): the bounce light solved under each interior's
