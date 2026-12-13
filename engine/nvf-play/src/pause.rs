@@ -258,7 +258,7 @@ use crate::menu_shapes::{Dir, Kind};
 use crate::settings::{add_choice_list, add_setting, Setting, Settings};
 use crate::settings_layout::{ResolvedLayout, CONTROLS_TAB};
 use crate::settings_view::{ControlRow, Folding, Found, RailItem, RowId, SettingsFocus, SettingsLayout, SettingsScope, ViewEntry, Visibility, NO_ROW_SOUND, SEARCH};
-use fnv_util::words::{tr, tr_str};
+use fnv_util::words::{tr, tr_str, trf};
 
 mod fos_import;
 use crate::start_menu::{color, highlight_colors, text as sm_text, Faces, Shade, BASE, COLUMN, ITEM, LINE, RIGHT, SUB_RIGHT, SUB_WIDTH};
@@ -953,6 +953,37 @@ struct PauseStatus {
 
 #[derive(Component)]
 struct PauseStatusText;
+
+/// The main page's line while Continue/Esc waits for graphics pipelines to be ready
+/// (`crate::graphics_resume`, #6638): its words and the bar's fill in hundredths.
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct ResumeLine {
+    text: String,
+    fill: u8,
+}
+
+/// The bar under [`ResumeLine`]'s words: its width and height in page units.
+const RESUME_BAR: (f32, f32) = (300.0, 3.0);
+
+/// The words and fill a resume wait's progress shows [design: #6638; NVForever's own
+/// words, `lang/*.toml`].
+fn resume_line(p: crate::graphics_resume::Progress) -> ResumeLine {
+    use crate::graphics_resume::Stage;
+    let text = match p.stage {
+        Stage::Compiling { done, total } => trf("Preparing graphics: {done} of {total} ready", &[("done", &done), ("total", &total)]),
+        // Already resuming: a press now needs no answer of its own.
+        Stage::Settling => return ResumeLine { text: tr("Graphics ready, resuming").to_string(), fill: 100 },
+        Stage::Waiting { elapsed, cap } => trf("Preparing graphics: {secs} of {cap} s", &[("secs", &(elapsed.floor() as u32)), ("cap", &(cap.round() as u32))]),
+    };
+    let text = if p.nudged { trf("{line}, resuming when done", &[("line", &text)]) } else { text };
+    ResumeLine { text, fill: (p.fill.clamp(0.0, 1.0) * 100.0).round() as u8 }
+}
+
+/// [`resume_line`] of the wait running now, if one is.
+fn resume_line_now(world: &World) -> Option<ResumeLine> {
+    let now = world.get_resource::<Time<Real>>()?.elapsed_secs_f64();
+    world.get_resource::<crate::graphics_resume::GraphicsResume>()?.progress(now).map(resume_line)
+}
 
 /// What the Save button and the load page use.
 #[derive(SystemParam)]
@@ -1872,6 +1903,8 @@ struct Drawn {
     /// The words a row's note gives now in place of its own (`crate::settings::set_note_now`).
     notes: Vec<Option<String>>,
     status: String,
+    /// The status line and bar while Continue waits for graphics pipelines (#6638).
+    resume: Option<ResumeLine>,
     /// The column's labels and whether each can be taken.
     column: Vec<(std::borrow::Cow<'static, str>, bool)>,
     /// Under the main menu (its entries make the column; no pause screen).
@@ -2469,11 +2502,27 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
                             root.spawn((Button, PauseButton::Confirm(i), boxed(from_middle(at, top + i as f32 * ITEM, width, ITEM), i == sel)))
                             .with_children(|t| sm_text(t, &f.title, tr(c), ENTRY_BOX_PAD, crate::start_menu::entry_base(&f.title), color(Shade::Bright)));
                         }
-                    } else if !d.status.is_empty() {
-                        root.spawn((PauseStatusText, from_right(RIGHT, top + (d.column.len() + 3) as f32 * ITEM + 10.0, 700.0, ITEM))).with_children(|t| {
-                            let w = f.small.font.width(&d.status);
-                            sm_text(t, &f.small, &d.status, 700.0 - w - 10.0, 30.0, color(Shade::Bright));
-                        });
+                    } else {
+                        let mut row = d.column.len() + 3;
+                        if !d.status.is_empty() {
+                            root.spawn((PauseStatusText, from_right(RIGHT, top + row as f32 * ITEM + 10.0, 700.0, ITEM))).with_children(|t| {
+                                let w = f.small.font.width(&d.status);
+                                sm_text(t, &f.small, &d.status, 700.0 - w - 10.0, 30.0, color(Shade::Bright));
+                            });
+                            row += 1;
+                        }
+                        // Under the save's line, if there is one: what Continue waits for.
+                        if let Some(line) = &d.resume {
+                            let line_top = top + row as f32 * ITEM + 10.0;
+                            root.spawn((PauseStatusText, from_right(RIGHT, line_top, 700.0, ITEM))).with_children(|t| {
+                                let w = f.small.font.width(&line.text);
+                                sm_text(t, &f.small, &line.text, 700.0 - w - 10.0, 30.0, color(Shade::Bright));
+                            });
+                            let (bar_w, bar_h) = RESUME_BAR;
+                            root.spawn((from_right(RIGHT + 10.0, line_top + ITEM - 2.0, bar_w, bar_h), BackgroundColor(color(Shade::Dim).with_alpha(0.35)), Pickable::IGNORE)).with_children(|b| {
+                                b.spawn((Node { width: Val::Percent(f32::from(line.fill)), height: Val::Percent(100.0), ..default() }, BackgroundColor(color(Shade::Bright)), Pickable::IGNORE));
+                            });
+                        }
                     }
                 }
                 Page::Settings { selected } => settings_page(root, d, look, settings, selected, lb, glyphs),
@@ -5381,8 +5430,14 @@ fn choose(
                     }
                     None => warn!("pause menu: photo mode is not in this build"),
                 },
-                // Continue while a resume is already pending does nothing, as no choice does.
-                Some(Entry::Continue) | None => {}
+                // Continue while a resume is already pending: the status line says the game
+                // resumes once the graphics are ready (`request_resume`), with the menu's
+                // refusal sound, rather than nothing happening (#6638).
+                Some(Entry::Continue) => {
+                    sounds.write(UiSound { menu: UiMenu::Pause, event: UiEvent::Refused });
+                    commands.queue(request_resume);
+                }
+                None => {}
             }
         }
         Page::Settings { selected } => {
@@ -6284,6 +6339,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         disabled,
         notes,
         status: world.resource::<PauseStatus>().line.clone(),
+        resume: if page == Page::Main && view.confirm.is_none() { resume_line_now(world) } else { None },
         under_main: main.is_some(),
         mod_window: page == Page::Mods && world.get_resource::<crate::tiles::mods::ModsPage>().is_some_and(|m| m.mcm_open),
         pause_overlay: page == Page::Main
@@ -6590,8 +6646,13 @@ pub(crate) fn resume_game(world: &mut World) {
 }
 
 /// Both Continue/Esc and the timed aid request the same release [design: this file].
+/// A request while a wait runs keeps that wait and its cap; the status line acknowledges it.
 fn request_resume(world: &mut World) {
     let now = world.resource::<Time<Real>>().elapsed_secs_f64();
+    if world.resource_mut::<crate::graphics_resume::GraphicsResume>().nudge(now) {
+        info!("pause menu: resume asked again, still waiting for graphics");
+        return;
+    }
     if world.resource_mut::<crate::graphics_resume::GraphicsResume>().request(now) {
         release_resume(world);
     }
@@ -6913,6 +6974,71 @@ mod tests {
             app.update();
             assert!(matches!(app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)), "{key:?}: released by the new cap");
         }
+    }
+
+    #[test]
+    fn the_resume_line_says_how_far_the_wait_is() {
+        use crate::graphics_resume::{Progress, Stage};
+        let line = |stage, fill, nudged| resume_line(Progress { stage, fill, nudged });
+        assert_eq!(line(Stage::Compiling { done: 12, total: 48 }, 0.25, false), ResumeLine { text: "Preparing graphics: 12 of 48 ready".into(), fill: 25 });
+        assert_eq!(line(Stage::Compiling { done: 12, total: 48 }, 0.3, true).text, "Preparing graphics: 12 of 48 ready, resuming when done");
+        let cap = crate::loading::PIPELINE_CAP_SECS;
+        assert_eq!(line(Stage::Waiting { elapsed: 3.7, cap }, 0.246, false), ResumeLine { text: format!("Preparing graphics: 3 of {} s", cap as u32), fill: 25 });
+        assert_eq!(line(Stage::Settling, 1.0, true), ResumeLine { text: "Graphics ready, resuming".into(), fill: 100 });
+    }
+
+    #[test]
+    fn the_resume_line_shows_while_continue_waits_and_answers_another_press() {
+        use crate::graphics_resume::GraphicsResume;
+        use crate::ui_sounds::{UiEvent, UiSound};
+        let refused = |app: &mut App| app.world().resource::<Messages<UiSound>>().iter_current_update_messages().filter(|s| matches!(s.event, UiEvent::Refused)).count();
+        // Unchanged: released on the same frame, never a line.
+        let mut app = resume_app();
+        press_only(&mut app, KeyCode::Escape);
+        app.update();
+        assert_eq!(resume_line_now(app.world()), None);
+        assert!(matches!(app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+
+        let mut app = resume_app();
+        app.world_mut().resource_mut::<GraphicsResume>().sample(1, 0, 30);
+        app.world_mut().resource_mut::<GraphicsResume>().changed();
+        app.world_mut().resource_mut::<GraphicsResume>().sample(2, 8, 38);
+        assert_eq!(resume_line_now(app.world()), None, "no line before Continue");
+        press_only(&mut app, KeyCode::Escape);
+        app.update();
+        assert_eq!(resume_line_now(app.world()), Some(ResumeLine { text: "Preparing graphics: 0 of 8 ready".into(), fill: 0 }));
+        assert_eq!(refused(&mut app), 0, "the first press is Continue's own");
+        app.world_mut().resource_mut::<GraphicsResume>().sample(3, 2, 38);
+        press_only(&mut app, KeyCode::Escape);
+        app.update();
+        assert!(app.world().resource::<GraphicsResume>().pending(), "a second Esc keeps the wait");
+        assert_eq!(refused(&mut app), 1, "and is answered");
+        assert_eq!(resume_line_now(app.world()), Some(ResumeLine { text: "Preparing graphics: 6 of 8 ready, resuming when done".into(), fill: 75 }));
+        // The acknowledgement goes after a while; the line stays while the wait runs.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(crate::graphics_resume::NUDGE_SECS));
+        app.update();
+        assert_eq!(resume_line_now(app.world()).map(|l| l.text), Some("Preparing graphics: 6 of 8 ready".to_string()));
+        // Ready: settling, then released and the line gone.
+        app.world_mut().resource_mut::<GraphicsResume>().sample(4, 0, 38);
+        app.update();
+        assert_eq!(resume_line_now(app.world()), Some(ResumeLine { text: "Graphics ready, resuming".into(), fill: 100 }));
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(0.3));
+        app.world_mut().resource_mut::<GraphicsResume>().sample(7, 0, 38);
+        app.update();
+        assert!(matches!(app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+        assert_eq!(resume_line_now(app.world()), None);
+
+        // Another choice cancels the wait: the line goes with it.
+        let mut app = resume_app();
+        app.world_mut().resource_mut::<GraphicsResume>().changed();
+        app.world_mut().resource_mut::<GraphicsResume>().sample(1, 2, 2);
+        press_only(&mut app, KeyCode::Enter);
+        app.update();
+        assert!(resume_line_now(app.world()).is_some());
+        press_only(&mut app, KeyCode::KeyS);
+        app.update();
+        assert_eq!(resume_line_now(app.world()), None);
     }
 
     #[test]

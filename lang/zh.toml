@@ -2848,3 +2848,8 @@ name = "简体中文"
 "Code mod selection applies on the next game load or new game." = "模组选择会在下次读档或开始新游戏时生效。"
 "Code mod setting saved." = "代码模组设置已保存。"
 "Could not save the code mod change. Check the setting's type and bounds." = "无法保存更改。请检查设置的类型和取值范围。"
+# The pause menu while Continue waits for graphics pipelines (#6638).
+"Preparing graphics: {done} of {total} ready" = "正在准备图形：{done} / {total} 已就绪"
+"Preparing graphics: {secs} of {cap} s" = "正在准备图形：{secs} / {cap} 秒"
+"Graphics ready, resuming" = "图形已就绪，正在继续"
+"{line}, resuming when done" = "{line}，完成后继续"

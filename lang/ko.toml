@@ -3197,3 +3197,8 @@ name = "한국어"
 "Preview Hour" = "미리보기 시간"
 "Previewing {time} (resets on close)" = "{time} 미리보기 중 (닫으면 복원)"
 "Reset Time" = "시간 복원"
+# The pause menu while Continue waits for graphics pipelines (#6638).
+"Preparing graphics: {done} of {total} ready" = "그래픽 준비 중: {total}개 중 {done}개 완료"
+"Preparing graphics: {secs} of {cap} s" = "그래픽 준비 중: {cap}초 중 {secs}초"
+"Graphics ready, resuming" = "그래픽 준비 완료, 재개합니다"
+"{line}, resuming when done" = "{line}, 완료되면 재개합니다"

@@ -1614,3 +1614,8 @@ name = "Italiano"
 "Code mod selection applies on the next game load or new game." = "La selezione si applica al prossimo caricamento o all’avvio di una nuova partita."
 "Code mod setting saved." = "Impostazione della mod salvata."
 "Could not save the code mod change. Check the setting's type and bounds." = "Impossibile salvare la modifica. Controlla il tipo e i limiti dell’impostazione."
+# The pause menu while Continue waits for graphics pipelines (#6638).
+"Preparing graphics: {done} of {total} ready" = "Preparazione grafica: {done} di {total} pronti"
+"Preparing graphics: {secs} of {cap} s" = "Preparazione grafica: {secs} di {cap} s"
+"Graphics ready, resuming" = "Grafica pronta, si riprende"
+"{line}, resuming when done" = "{line}, si riprende al termine"
