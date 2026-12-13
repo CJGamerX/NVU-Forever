@@ -384,6 +384,16 @@ fn arch_edge_terms(uv: vec2<f32>) -> ArchEdge {
     return e;
 }
 
+// The overcast and storm deck's share of the clouds' extinction at its weight `w_deck`:
+// cloud_archetype_march.wesl `arch_deck_gain`, the same function (the deck fades out over
+// ARCH_DECK_CUT..ARCH_DECK_FULL instead of going at the cut) [design, #5492].
+const ARCH_DECK_CUT: f32 = 0.005;
+const ARCH_DECK_FULL: f32 = 0.02;
+
+fn arch_deck_gain(w_deck: f32) -> f32 {
+    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
+}
+
 fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
     if h_norm <= 0.0 || h_norm >= 1.0 {
         return 0.0;
@@ -478,17 +488,17 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
     }
 
     var sigma_deck = 0.0;
-    if w_deck > 0.005 {
+    if w_deck > ARCH_DECK_CUT {
         let cov_gain = mix(0.76, 1.18, smoothstep(0.08, 0.90, vc_arch.map_xform.w));
         let w_storm = clamp(w.w / w_deck, 0.0, 1.0);
         let lean_uv = vec2<f32>(1.0, 0.55) * (2400.0 * h_norm * inv_span);
         let d_uv = uv + lean_uv;
         var m = vec3<f32>(0.0);
-        if w.z > 0.005 {
+        if w.z > 0.0 {
             let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, d_uv, 2, 1.0).rgb;
             m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
         }
-        if w.w > 0.005 {
+        if w.w > 0.0 {
             let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, d_uv, 3, 1.0).rgb;
             m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
         }
@@ -539,7 +549,7 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
         }
     }
 
-    return (1.0 - w_deck) * sigma_cells + w_deck * sigma_deck;
+    return (1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck;
 }
 
 fn march_sun_slice(uv0: vec2<f32>, h0: f32, steps: u32) -> f32 {

@@ -343,11 +343,11 @@ fn arch_density_deck(
     let uv = (pos.xz + lean + bulge * (2200.0 * smoothstep(0.0, 0.25, h_norm))) * vc_arch.map_xform.z + vc_arch.map_xform.xy;
     let cov_gain = mix(0.76, 1.18, smoothstep(0.08, 0.90, vc_arch.map_xform.w));
     var m = vec3<f32>(0.0);
-    if w.z > 0.005 {
+    if w.z > 0.0 {
         let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv, 2, map_mip).rgb;
         m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
     }
-    if w.w > 0.005 {
+    if w.w > 0.0 {
         let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv, 3, map_mip).rgb;
         m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
     }
@@ -1100,6 +1100,20 @@ fn arch_deck_share() -> f32 {
     return clamp(vc_arch.weights.z + vc_arch.weights.w, 0.0, 1.0);
 }
 
+// The overcast and storm deck's share of the clouds' extinction at its weight `w_deck`
+// (`arch_deck_share`): the weight, eased to 0 over ARCH_DECK_CUT..ARCH_DECK_FULL, under which the
+// deck is not traced. The deck is optically thick, so a share of its extinction at the cut (0.005)
+// was still a pale veil over the whole sky, and it went in one frame when a fade took the weight
+// under the cut (about 80 % into a stretched fade from rain to clear) [design, #5492]. The weight
+// itself from ARCH_DECK_FULL up: a steady deck is as before. cloud_shadow_field.wesl and
+// cloud_ibl.wesl have the same function; cloud_archetypes.rs `deck_gain` mirrors it.
+const ARCH_DECK_CUT: f32 = 0.005;
+const ARCH_DECK_FULL: f32 = 0.02;
+
+fn arch_deck_gain(w_deck: f32) -> f32 {
+    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
+}
+
 // Returns vec3(extinction_density, local_h_norm, ambient_height_lift): the cell path and the
 // deck path mixed by the deck's share of the weights; the height and the lift are those of
 // whichever path gave the density.
@@ -1116,7 +1130,7 @@ fn arch_sample_density(
     var cells = vec3<f32>(0.0, 0.0, 1.0);
     if w_deck < 0.995 {
         cells = arch_density_cells(pos, cam_xz, dist, detailed, noise_base, noise_sampler, noise_erosion);
-        if w_deck <= 0.005 {
+        if w_deck <= ARCH_DECK_CUT {
             return cells;
         }
     }
@@ -1127,7 +1141,7 @@ fn arch_sample_density(
     let above_mix = arch_above(pos, cam_xz);
     let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above_mix), smoothstep(0.20, 0.55, w_deck));
     let part_cells = (1.0 - w_deck) * cells.x * cell_base_blend;
-    let part_deck = w_deck * deck.x;
+    let part_deck = arch_deck_gain(w_deck) * deck.x;
     let total = part_cells + part_deck;
     if total <= 1e-9 {
         return vec3<f32>(0.0, mix(cells.y, deck.y, w_deck), mix(cells.z, deck.z, w_deck));

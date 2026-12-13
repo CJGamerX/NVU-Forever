@@ -395,6 +395,16 @@ fn ibl_above(pos: vec3<f32>, cam_xz: vec2<f32>) -> f32 {
     return pos.y - vc_arch.domain.x + drop;
 }
 
+// The overcast and storm deck's share of the clouds' extinction at its weight `w_deck`:
+// cloud_archetype_march.wesl `arch_deck_gain`, the same function (the deck fades out over
+// ARCH_DECK_CUT..ARCH_DECK_FULL instead of going at the cut) [design, #5492].
+const ARCH_DECK_CUT: f32 = 0.005;
+const ARCH_DECK_FULL: f32 = 0.02;
+
+fn arch_deck_gain(w_deck: f32) -> f32 {
+    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
+}
+
 // Fast macro cloud density + height fraction matching `cloud_shadow_field.wesl::shadow_macro_sigma`
 // (2D archetype maps + height LUT only — exact at 32x32 cubemap angular resolution).
 fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
@@ -475,16 +485,16 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
     }
 
     var sigma_deck = 0.0;
-    if w_deck > 0.005 {
+    if w_deck > ARCH_DECK_CUT {
         let lean_uv = vec2<f32>(1.0, 0.55) * (2400.0 * h_norm * inv_span);
         let uv_d = base_uv + lean_uv;
         let cov_gain = mix(0.76, 1.18, smoothstep(0.08, 0.90, vc_arch.map_xform.w));
         var m = vec3<f32>(0.0);
-        if w.z > 0.005 {
+        if w.z > 0.0 {
             let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_d, 2, 2.0).rgb;
             m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
         }
-        if w.w > 0.005 {
+        if w.w > 0.0 {
             let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_d, 3, 2.0).rgb;
             m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
         }
@@ -524,7 +534,7 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
         }
     }
 
-    return vec2<f32>(mix(sigma_cells, sigma_deck, w_deck), h_norm);
+    return vec2<f32>((1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck, h_norm);
 }
 
 // cloud_archetype_march.wesl `arch_edge_terms`'s `dens` and `carve` alone, by the same expressions:

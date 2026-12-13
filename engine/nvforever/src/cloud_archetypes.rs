@@ -6383,6 +6383,116 @@ mod tests {
         );
     }
 
+    /// #5492: the overcast and storm deck's share of the clouds' extinction (the shaders'
+    /// `arch_deck_gain`) fades to 0 at the weight under which the march, the shadow field and the
+    /// IBL skip the deck. Before, the share was the weight itself down to that cut, 0.005 of an
+    /// optically thick deck: a pale veil over the whole sky that went in one frame late in a fade
+    /// from rain to clear (run 5, 13 Dec 2026). From 0.02 up it is the weight, as before, so a
+    /// steady deck is unchanged. Driven through this branch's clearing path
+    /// ([`CloudAtmosphereState::step`], a 30 s fade from rainy to pleasant at 60 frames a second and
+    /// the clear sky after it), the share moves by next to nothing per frame where the weight
+    /// passes the cut while the old share stepped by the cut; the three shaders hold the same
+    /// function and read the deck's maps at any weight above 0 (a cut per layer let the deck's
+    /// normalised cover drop to nothing while the deck's weight was still above the cut).
+    #[test]
+    fn the_deck_fades_out_at_its_cut() {
+        const CUT: f32 = 0.005;
+        const FULL: f32 = 0.02;
+        let gain = |w: f32| w * smoothstep(CUT, FULL, w);
+        let old = |w: f32| if w > CUT { w } else { 0.0 };
+        assert_eq!(gain(0.0), 0.0);
+        assert_eq!(gain(CUT), 0.0);
+        for i in 0..=1000 {
+            let w = i as f32 / 1000.0;
+            assert!(gain(w) <= w + 1e-7);
+            if w >= FULL {
+                assert_eq!(gain(w), w, "a steady deck as before: {w}");
+            }
+        }
+        // Continuous and monotone in the weight across the cut (the old share steps by the cut).
+        let (mut last, mut last_old, mut old_step) = (0.0f32, 0.0f32, 0.0f32);
+        for i in 0..=4000 {
+            let w = i as f32 * 1e-5;
+            let (g, o) = (gain(w), old(w));
+            assert!(g >= last && g - last < 1e-4, "at {w}: {last} -> {g}");
+            old_step = old_step.max(o - last_old);
+            (last, last_old) = (g, o);
+        }
+        assert!(old_step >= CUT - 1e-4, "the old share stepped: {old_step}");
+        // This branch's clearing path: rain (rainy, 0.88) to clear (pleasant, 0.29) over a 30 s fade,
+        // the weights eased by `step`, then the clear sky until the deck is gone. Where the deck's
+        // weight is in the eased band (under 0.02) the new share moves under 0.001 a frame; the old
+        // one stepped by more than the cut where the weight passed it.
+        let dt = 1.0f32 / 60.0;
+        let rain = AtmosphereInput {
+            real_secs: 0.0,
+            dt_secs: dt,
+            frozen_phase: None,
+            game_hours: 15.0,
+            interior: false,
+            weather_id: 10,
+            prev_id: None,
+            fade: 1.0,
+            cur_classification: 4,
+            prev_classification: None,
+            target_amount: 0.88,
+        };
+        let mut s = CloudAtmosphereState::default();
+        s.step(rain);
+        let deck = |s: &CloudAtmosphereState| s.weights[2] + s.weights[3];
+        assert!(deck(&s) > 0.5, "starts under the deck: {:?}", s.weights);
+        let (mut crossed, mut max_new, mut max_old) = (None, 0.0f32, 0.0f32);
+        let mut prev = deck(&s);
+        for frame in 1..=(240 * 60) {
+            let t = frame as f32 * dt;
+            let fade = (t / 30.0).min(1.0);
+            s.step(AtmosphereInput {
+                real_secs: f64::from(t),
+                weather_id: 20,
+                prev_id: if fade < 1.0 { Some(10) } else { None },
+                fade,
+                cur_classification: 1,
+                prev_classification: if fade < 1.0 { Some(4) } else { None },
+                target_amount: 0.88 + (0.29 - 0.88) * fade,
+                ..rain
+            });
+            let now = deck(&s);
+            if prev > CUT && now <= CUT {
+                crossed = Some(t);
+            }
+            if prev.min(now) < FULL {
+                max_new = max_new.max((gain(prev) - gain(now)).abs());
+            }
+            max_old = max_old.max((old(prev) - old(now)).abs());
+            prev = now;
+        }
+        let at = crossed.expect("the deck weight passes the cut as the sky clears");
+        assert!(at > 1.0, "not at the start: {at}");
+        assert!(max_old > CUT, "the old share stepped there: {max_old}");
+        assert!(max_new < 1e-3, "the share glides: {max_new}");
+        // The three shaders: the same function and cut, the deck's share through it, and the deck's
+        // layers read at any weight above 0.
+        let clean = |src: &'static str| src.replace('\r', "");
+        let fn_text = "const ARCH_DECK_CUT: f32 = 0.005;\nconst ARCH_DECK_FULL: f32 = 0.02;\n\nfn arch_deck_gain(w_deck: f32) -> f32 {\n    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);\n}\n";
+        let (march, field, ibl) =
+            (clean(include_str!("cloud_archetype_march.wesl")), clean(include_str!("cloud_shadow_field.wesl")), clean(include_str!("cloud_ibl.wesl")));
+        for (name, src, share, cut, layers) in [
+            ("march", &march, "let part_deck = arch_deck_gain(w_deck) * deck.x;", "if w_deck <= ARCH_DECK_CUT {", "uv, 2, map_mip"),
+            ("field", &field, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck;", "if w_deck > ARCH_DECK_CUT {", "d_uv, 2, 1.0"),
+            ("ibl", &ibl, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck, h_norm);", "if w_deck > ARCH_DECK_CUT {", "uv_d, 2, 2.0"),
+        ] {
+            assert!(src.contains(fn_text) && src.contains(share) && src.contains(cut), "{name}");
+            let at = src.find(layers).unwrap_or_else(|| panic!("{name}: {layers}"));
+            let before = &src[..at];
+            assert!(before.trim_end().ends_with("let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler,"), "{name}");
+            let gate = &before[before.rfind("if w.z").unwrap_or_else(|| panic!("{name}: the overcast gate"))..];
+            assert!(gate.starts_with("if w.z > 0.0 {"), "{name}: {gate}");
+            let storm = &src[at..];
+            let gate = &storm[storm.find("if w.w").unwrap_or_else(|| panic!("{name}: the storm gate"))..];
+            assert!(gate.starts_with("if w.w > 0.0 {"), "{name}: {gate}");
+        }
+    }
+
     #[test]
     fn mod_wthr_contract_handles_cloudless_sparse_stylized_and_storm_inputs() {
         // 1. Cloudless / Clarity-style mod weather (amount == 0.0): valid weights.
