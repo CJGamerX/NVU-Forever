@@ -1378,13 +1378,20 @@ impl Rig {
                 Some((model.transform_point3(crate::scope_lens::eye_point(&e)), model.transform_vector3(Vec3::X), false))
             }
             (None, Some(path)) => {
-                let model = self.weapon_node_at(Transform::IDENTITY, &path[..path.len() - 1])?;
+                // Derive the barrel axis from the weapon root (`&[]`), not from the
+                // immediate parent of `##SightingNode` (`&path[..path.len() - 1]`).
+                // When `##SightingNode` is a direct child of the NIF root `path` has
+                // length 1 so `&path[..0]` was `&[]`, but when nested under animated
+                // helper nodes (e.g. `##SIGHTANIM -> ##ISControl -> ##SightingNode`),
+                // rotating a parent helper in an `AimIS` clip tilted the barrel axis
+                // off the weapon root (`+X`, matching `weapon_aim_at`), while `sight`
+                // still evaluates the full path so helper translations move the eye point.
+                let model = self.weapon_node_at(Transform::IDENTITY, &[])?;
                 let live_sight = entity.and_then(|node| {
                     let weapon_node = self.weapon_node?;
                     let weapon_root = *self.animator.nodes.get(weapon_node)?;
                     let local = live_weapon_node_local(weapon_root, node, live.0, live.1, live.2, true)?;
-                    let base = self.animator.model_space(self.weapon_parent?) * affine(self.animator.locals[weapon_node]);
-                    Some(base * local)
+                    Some(model * local)
                 });
                 let sight = live_sight.or_else(|| self.weapon_node_at(Transform::IDENTITY, path))?;
                 Some((sight.translation.into(), model.transform_vector3(Vec3::X), true))
@@ -8438,6 +8445,126 @@ mod tests {
         assert!(should_suppress_first_person(Some(&on_2d), None));
         assert!(!should_suppress_first_person(Some(&on_3d), None));
         assert!(!should_suppress_first_person(Some(&on_2d), Some(&empty)));
+    }
+
+    #[test]
+    fn sight_point_uses_weapon_root_barrel_axis_when_sighting_node_has_rotated_parent() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let parent_bone = world.spawn((Name::new("WeaponParent"), Transform::IDENTITY)).id();
+        let weapon_root = world.spawn((Name::new("Weapon"), Transform::IDENTITY, ChildOf(parent_bone))).id();
+        let helper_group = world.spawn((Name::new("##AnimGroup"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let helper_control = world
+            .spawn((
+                Name::new("##SightControl"),
+                Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)).with_rotation(Quat::from_rotation_z(0.25)),
+                ChildOf(helper_group),
+            ))
+            .id();
+        let sighting = world
+            .spawn((
+                Name::new("##SightingNode"),
+                Transform::from_translation(Vec3::new(-12.0, 8.0, 0.0)),
+                ChildOf(helper_control),
+            ))
+            .id();
+        let third_root = world.spawn(Transform::IDENTITY).id();
+
+        let weapon_rot = Quat::from_rotation_y(0.15);
+        let skel_locals = vec![Transform::IDENTITY, Transform::from_rotation(weapon_rot)];
+        let mk_rig = |root: Entity, nodes: Vec<Entity>, parents: Vec<Option<usize>>, locals: Vec<Transform>| {
+            (
+                root,
+                crate::limbs::ActorRig {
+                    reference: FormId::PLAYER_REF.0,
+                    base: FormId::PLAYER_BASE.0,
+                    body: FormId::PLAYER_BASE.0,
+                    skeleton: String::new(),
+                    skel: Arc::new(PreparedSkeleton { parents, locals, ..Default::default() }),
+                    nodes,
+                    base_scale: 1.0,
+                },
+            )
+        };
+        let mut pb = PlayerBody::synthetic_script_models(
+            mk_rig(third_root, vec![third_root], vec![None], vec![Transform::IDENTITY]),
+            Some(mk_rig(parent_bone, vec![parent_bone, weapon_root], vec![None, Some(0)], skel_locals)),
+        );
+        let expected_barrel;
+        let expected_animated_sight;
+        {
+            let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+            rig.weapon_parent = Some(0);
+            rig.weapon_node = Some(1);
+            // Skeleton locals [0, 1] followed by 3 extra nodes: helper_group (0), helper_control (1), sighting (2).
+            let helper_anim = Transform::from_translation(Vec3::new(0.2, 0.5, -0.1)).with_rotation(Quat::from_rotation_z(0.25));
+            let sight_bind = Transform::from_translation(Vec3::new(-12.0, 8.0, 0.0));
+            rig.animator.locals = vec![
+                Transform::IDENTITY,
+                Transform::from_rotation(weapon_rot),
+                Transform::IDENTITY,
+                helper_anim,
+                sight_bind,
+            ];
+            rig.sighting = Some(vec![
+                (Some(0), Transform::IDENTITY),
+                (Some(1), Transform::IDENTITY),
+                (Some(2), sight_bind),
+            ]);
+            rig.sighting_entity = Some(sighting);
+            expected_barrel = weapon_rot * Vec3::X;
+            expected_animated_sight = (affine(Transform::from_rotation(weapon_rot)) * affine(helper_anim) * affine(sight_bind)).translation;
+        }
+        world.insert_resource(pb);
+
+        // 1. Static/animated path (no script edit markers): barrel must match weapon root +X,
+        //    not the rotated intermediate helper node, while sight includes helper animation.
+        let pt_anim = world
+            .run_system_once(
+                |pb: Res<PlayerBody>, parents: Query<&ChildOf>, transforms: Query<&mut Transform>, edited: ScriptEditedQuery| {
+                    let rig = pb.body.as_ref().unwrap().first.as_ref().unwrap();
+                    rig.sight_point((&parents, &transforms, &edited))
+                },
+            )
+            .unwrap();
+        let (pos_anim, barrel_anim, iron_anim) = pt_anim.expect("nested sighting path resolves");
+        assert!(iron_anim);
+        assert!(
+            (barrel_anim - expected_barrel).length() < 1e-5,
+            "barrel axis must come from weapon root (+X={expected_barrel:?}), got {barrel_anim:?}"
+        );
+        assert!(
+            (pos_anim - Vec3::from(expected_animated_sight)).length() < 1e-5,
+            "sight position must reflect animated intermediate parent ({expected_animated_sight:?}), got {pos_anim:?}"
+        );
+
+        // 2. Script-edited live walk on the same nested path: barrel still comes from weapon root,
+        //    while sight reflects live ECS transforms along the parent chain.
+        world.entity_mut(helper_control).insert((
+            crate::nif_mirror::ScriptTransformedNode,
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.25)).with_rotation(Quat::from_rotation_z(-0.4)),
+        ));
+        let pt_live = world
+            .run_system_once(
+                |pb: Res<PlayerBody>, parents: Query<&ChildOf>, transforms: Query<&mut Transform>, edited: ScriptEditedQuery| {
+                    let rig = pb.body.as_ref().unwrap().first.as_ref().unwrap();
+                    rig.sight_point((&parents, &transforms, &edited))
+                },
+            )
+            .unwrap();
+        let live_ctrl = Transform::from_translation(Vec3::new(0.0, 1.0, 0.25)).with_rotation(Quat::from_rotation_z(-0.4));
+        let sight_bind = Transform::from_translation(Vec3::new(-12.0, 8.0, 0.0));
+        let expected_live_sight: Vec3 = (affine(Transform::from_rotation(weapon_rot)) * affine(live_ctrl) * affine(sight_bind)).translation.into();
+        let (pos_live, barrel_live, iron_live) = pt_live.expect("script-edited nested sighting path resolves");
+        assert!(iron_live);
+        assert!(
+            (barrel_live - expected_barrel).length() < 1e-5,
+            "live-walk barrel axis must still come from weapon root (+X={expected_barrel:?}), got {barrel_live:?}"
+        );
+        assert!(
+            (pos_live - expected_live_sight).length() < 1e-5,
+            "live sight position must reflect ScriptTransformedNode parent ({expected_live_sight:?}), got {pos_live:?}"
+        );
     }
 }
 
