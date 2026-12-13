@@ -249,7 +249,7 @@ tools/capture/  independent readers, in-game capture plugin and jobs, xEdit expo
 tools/smoke/    smoke runner: game-run scenarios as data (scenarios.toml)
 tools/stress/   stress tests: long runs looking for crashes, hangs, leaks, slow frames
 tools/play/     playtest launchers (Play.ps1: the game at named places)
-tools/release/  launchers and notes packed into the release archives
+tools/release/  launchers and notes packed into the release archives (cutting a release: docs/releasing.md)
 docs/
   spec-notes/   clean-room format/behaviour notes (tagged documented/observed/hypothesis)
   design/       per-layer and per-system designs

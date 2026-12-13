@@ -34,6 +34,7 @@
 //! lines are applied again with the other rows at `PostStartup`; both read them by the rows'
 //! own rules, so they agree. [`follow_request`] then keeps the status.
 
+pub(crate) mod pipboy_native;
 pub(crate) mod prep;
 pub(crate) mod scale;
 pub(crate) mod sgsr2;

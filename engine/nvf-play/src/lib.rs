@@ -103,6 +103,7 @@ pub mod flashlight;
 pub mod free_cam;
 pub mod script_camera;
 pub mod camera_path;
+pub mod photo_folder;
 pub mod photo_lights;
 pub mod photo_path;
 pub mod photo_path_tab;

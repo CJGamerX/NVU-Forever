@@ -222,19 +222,6 @@ pub fn register(app: &mut App) {
                 slider: None,
             },
         );
-        add_setting(
-            app,
-            Setting {
-                key: "scope-3d",
-                group: GROUP_MENUS,
-                label: "3D scopes (test)",
-                note: "On: a scoped gun stays on screen and shows the zoomed view in its lens. Off: the full-screen scope picture, as in the original.",
-                switches: "--scope-3d",
-                get: |w| w.resource::<nvf_play::aim_zoom::Scope3d>().on,
-                set: |w, on| w.resource_mut::<nvf_play::aim_zoom::Scope3d>().on = on,
-                slider: None,
-            },
-        );
     }
     register_picture_rows(app);
     register_display(app);
@@ -1150,6 +1137,7 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     (FRAMES_KEY, "every benchmark draws without generated frames"),
     ("language", "the game's interface, which a benchmark does not draw"),
     ("menu-font", "the game's interface, which a benchmark does not draw"),
+    ("settings-view", "the pause menu's settings page, which a benchmark does not draw"),
     ("sneak-gauges", "the game's interface, which a benchmark does not draw"),
     ("caravan-tips", "the game's interface, which a benchmark does not draw"),
     ("dynamic-crosshair", "the game's interface, which a benchmark does not draw"),
@@ -1744,6 +1732,21 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         },
     );
     nvf_play::settings::set_disabled_status(app, "latency-reduction", |w| (!crate::anti_lag::available(w)).then_some("Not on this GPU"));
+    // Sharp Pip-Boy screen (#6619, upscaler/pipboy_native.rs), off by default [design: the
+    // issue asks for an option]; greyed with no upscaler (nvf-settings-layout `NEEDS`).
+    add_setting(
+        app,
+        Setting {
+            key: crate::upscaler::pipboy_native::KEY,
+            group: GROUP_GRAPHICS,
+            label: "Sharp Pip-Boy screen",
+            note: PIPBOY_NATIVE_RES_NOTE,
+            switches: "",
+            get: |w| w.get_resource::<crate::upscaler::pipboy_native::PipBoyNativeRes>().is_some_and(|row| row.on),
+            set: |w, on| w.get_resource_or_init::<crate::upscaler::pipboy_native::PipBoyNativeRes>().on = on,
+            slider: None,
+        },
+    );
     // Deferred present (deferred_present.rs, Neon plan item 5), off by default [design: the
     // owner, 2026-12-06: an experimental row, so the frame of input delay is the player's
     // choice]; greyed while frame generation or latency reduction owns the present
@@ -3060,6 +3063,9 @@ pub(crate) const FRAME_GENERATION_NOTE: &str = "Frames made between the real one
 /// the command line's choice over the INI.
 pub(crate) const FRAME_GENERATION_SWITCHES: &str = "--frame-generation";
 
+/// The Sharp Pip-Boy screen row's note (`upscaler/pipboy_native.rs`, #6619).
+pub(crate) const PIPBOY_NATIVE_RES_NOTE: &str = "On: while the Pip-Boy is up, the world is drawn at display resolution so the screen's text stays sharp. Costs frame rate in the Pip-Boy only. Not in the original.";
+
 /// The Deferred present row (`deferred_present.rs`), off by default [design: the owner,
 /// 2026-12-06: an experimental row, so the frame of input delay is the player's choice]: a
 /// thread of its own hands the finished frame to the window. Desktop only (the Android loading
@@ -4299,6 +4305,25 @@ dlss-model=Preset K
             let s = settings.list()[settings.index(row).unwrap()];
             assert!(nvf_play::settings::note_switches(s.switches).contains(&"--graphics-only"), "{name} sets {row}, whose switches ({:?}) do not name --graphics-only", s.switches);
         }
+    }
+
+    /// The Sharp Pip-Boy screen row (#6619): off at the start, a switch of its resource, its
+    /// note within the page's limit.
+    #[test]
+    fn sharp_pipboy_screen_is_off_by_default_and_switches_its_resource() {
+        use crate::upscaler::pipboy_native::{PipBoyNativeRes, KEY};
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.switches), (GROUP_GRAPHICS, "Sharp Pip-Boy screen", ""));
+        assert!(PIPBOY_NATIVE_RES_NOTE.chars().count() <= 200);
+        assert!(!(s.get)(app.world()), "off at the start");
+        (s.set)(app.world_mut(), true);
+        assert!(app.world().resource::<PipBoyNativeRes>().on);
+        assert!((s.get)(app.world()));
+        (s.set)(app.world_mut(), false);
+        assert!(!(s.get)(app.world()));
     }
 
     /// The Deferred present row: off at the start [design: the owner, 2026-12-06: an
