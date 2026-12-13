@@ -1064,6 +1064,12 @@ impl Session {
         true
     }
 
+    /// Going without a goodbye when dropped ([`Transport::part_quietly`]): nothing that ends
+    /// the lobby is said, to the peers or to the matchmaking service.
+    pub fn part_quietly(&mut self) {
+        self.transport.part_quietly();
+    }
+
     /// The network's side of the lobby closed: its guests are told (kicked, without a
     /// ban) and let go, the transport dropped (the service is told, [`crate::stack::Stack`]);
     /// the loopback guests stay. False when none was open.
@@ -2537,7 +2543,11 @@ impl Drop for Link {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        if !self.quiet {
+        if self.quiet {
+            // The transport's goodbye too: a host's matchmaking `bye` would end the lobby
+            // its new run is about to take back (#7517).
+            self.with(|s| s.part_quietly());
+        } else {
             self.with(|s| s.bye());
         }
     }
