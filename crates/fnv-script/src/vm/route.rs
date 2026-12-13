@@ -169,6 +169,11 @@ fn routes() -> &'static Routes {
     })
 }
 
+/// `SetOn<event>EventHandler`, as jip_function's guard arm reads it.
+fn is_jip_event_registration(lname: &str) -> bool {
+    lname.starts_with("seton") && lname.ends_with("eventhandler") && lname.len() > 17
+}
+
 /// The stages that can take the function `lname` (lower case); a clear bit means that
 /// stage answers "not mine" for it.
 pub(super) fn route(lname: &str) -> Stage {
@@ -176,6 +181,11 @@ pub(super) fn route(lname: &str) -> Stage {
     // jip_function's fallback, `jip_store_function`, takes the auxiliary-variable and
     // RefMap functions by prefix.
     if lname.starts_with("auxiliaryvariable") || lname.starts_with("refmaparray") {
+        r |= JIP;
+    }
+    // jip_function's guard arm for JIP's own event registrations (task J6):
+    // `SetOn…EventHandler`, any event name between.
+    if is_jip_event_registration(lname) {
         r |= JIP;
     }
     // The own match's `n if n.starts_with("ar_") || n == "typeof"` arm.
@@ -275,7 +285,7 @@ mod tests {
                 if !took {
                     // An unlisted name the stage does not take: only the dynamic rules may
                     // still route it there.
-                    let dynamic = matches!(stage, Probed::Jip) && (n.starts_with("auxiliaryvariable") || n.starts_with("refmaparray"));
+                    let dynamic = matches!(stage, Probed::Jip) && (n.starts_with("auxiliaryvariable") || n.starts_with("refmaparray") || is_jip_event_registration(n));
                     assert!(dynamic || route(n) & bit == 0, "{n:?} is routed to {stage:?}, which does not take it");
                 }
             }
@@ -340,6 +350,8 @@ mod tests {
         assert_eq!(route("ar_cat"), JIP | OWN);
         assert_eq!(route("refmaparraygetall"), JIP);
         assert_eq!(route("validateregex"), JIP);
+        assert_eq!(route("setonkeydowneventhandler"), JIP);
+        assert_eq!(route("setonactorvaluechangeeventhandler"), JIP);
         assert_eq!(route("qtoeulerex"), QUAT);
     }
 }
