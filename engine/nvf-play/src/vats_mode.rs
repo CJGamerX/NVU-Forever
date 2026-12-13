@@ -1808,7 +1808,7 @@ fn update(
     locks: Res<ControlLocks>,
     mut hud: ResMut<HudMessage>,
     mut sounds: Sounds,
-    mut touch: touch::Consumer,
+    (mut touch, place): (touch::Consumer, crate::script::ScriptPlace),
 ) {
     let ClassicIn { style, slowdown, kill_cam, cameras } = settings;
     let frustum = cameras.single().ok().and_then(|(c, t)| EntryFrustum::from_camera(c, t));
@@ -2139,7 +2139,7 @@ fn update(
         kill_reward(v, before, script.as_deref_mut(), &mut sim);
     }
     tell_scripts(v, script.as_deref_mut(), &player, combat.rules.vats_classic.player_damage_mult);
-    tell_itr_playback(v, was_firing, exit, script.as_deref_mut(), &mut sim);
+    tell_itr_playback(v, was_firing, exit, script.as_deref_mut(), &mut sim, place.reach(&mut phys));
 }
 
 /// Spent AP comes back outside the mode (§7.2), faster with the Action Point Regen perks
@@ -4505,7 +4505,14 @@ fn kill_reward(v: &mut VatsMode, before: f64, script: Option<&mut ScriptState>, 
     }
 }
 
-fn tell_itr_playback(v: &VatsMode, was_firing: bool, exit: Option<FiringExit>, script: Option<&mut ScriptState>, sim: &mut SimState) {
+fn tell_itr_playback(
+    v: &VatsMode,
+    was_firing: bool,
+    exit: Option<FiringExit>,
+    script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+) {
     let firing = v.phase == Phase::Firing;
     let edge = match exit {
         Some(_) => fnv_game::vats::itr_playback_event(true, false),
@@ -4519,7 +4526,7 @@ fn tell_itr_playback(v: &VatsMode, was_firing: bool, exit: Option<FiringExit>, s
     } else {
         fnv_script::vm::XVal::Ref(v.queue.marks().first().map_or(0, |mark| mark.target.0))
     };
-    with_world(rt, sim, |rt| rt.game.dispatch_event(event, vec![arg], None));
+    crate::script::with_script_world(rt, sim, reach, |rt| rt.game.dispatch_event(event, vec![arg], None));
 }
 
 #[cfg(test)]

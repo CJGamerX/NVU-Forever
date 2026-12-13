@@ -848,7 +848,7 @@ fn update(
     mut models: ModelCtx,
     setting: Option<Res<KillCamSetting>>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, place): (Option<Res<crate::tweaks::TweakSettings>>, crate::script::ScriptPlace),
 ) {
     let setting = setting.map_or_else(KillCamSetting::default, |s| *s);
     // The player's tweak: a right click ends the camera [design: docs/design/tweaks.md;
@@ -1375,7 +1375,7 @@ fn update(
         None => cam.linger.is_some_and(Linger::is_cinematic),
     };
     if let Some(sim) = sim.as_deref_mut() {
-        tell_itr_killcam(rt, sim, itr_before, itr_playing_target(cam));
+        tell_itr_killcam(rt, sim, place.reach(&mut phys), itr_before, itr_playing_target(cam));
     }
 }
 
@@ -1410,13 +1410,19 @@ fn itr_playing_target(cam: &KillCam) -> Option<FormId> {
     cam.show.as_ref().filter(|show| show.kind == Kind::Kill && show.playing.is_some()).map(|show| show.target)
 }
 
-fn tell_itr_killcam(rt: &mut crate::script::Runtime, sim: &mut crate::sim::SimState, before: Option<FormId>, after: Option<FormId>) {
+fn tell_itr_killcam(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+    before: Option<FormId>,
+    after: Option<FormId>,
+) {
     let Some((key, event)) = camera_paths::itr_killcam_event(before, after) else { return };
     if !rt.game.handled(key) {
         return;
     }
     let args = after.map_or_else(Vec::new, |target| vec![fnv_script::vm::XVal::Ref(target.0)]);
-    crate::script::with_world(rt, sim, |rt| rt.game.dispatch_event(event, args, None));
+    crate::script::with_script_world(rt, sim, reach, |rt| rt.game.dispatch_event(event, args, None));
 }
 
 #[cfg(test)]
