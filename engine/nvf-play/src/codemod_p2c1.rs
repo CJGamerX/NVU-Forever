@@ -1098,6 +1098,7 @@ pub struct CodemodPhase2c1Plugin;
 
 impl Plugin for CodemodPhase2c1Plugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModWorld.configure(app);
         app.init_resource::<Phase2c1Bridge>()
             .add_systems(
                 Update,

@@ -1880,6 +1880,7 @@ pub struct CodemodPhase2bPlugin;
 
 impl Plugin for CodemodPhase2bPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModHooks.configure(app);
         app.insert_resource(DynamicInputRegistry::new())
             .init_resource::<ControlConsumeState>()
             .init_resource::<CameraLayerState>()

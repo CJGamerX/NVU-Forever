@@ -165,6 +165,10 @@ fn the_play_schedule_builds_and_orders_what_scripts_combat_and_moves_share() {
     let mut systems = 0;
     for label in labels {
         world.schedule_scope(label, |world, schedule| {
+            // A set placed twice in the same hierarchy is an error here, not a warning the
+            // game logs at its start.
+            let settings = schedule.get_build_settings();
+            schedule.set_build_settings(bevy::ecs::schedule::ScheduleBuildSettings { hierarchy_detection: bevy::ecs::schedule::LogLevel::Error, ..settings });
             if let Err(e) = schedule.initialize(world) {
                 errors.push(format!("{label:?}: {}", e.to_string(schedule.graph(), world)));
                 return;

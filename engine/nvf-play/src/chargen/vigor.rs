@@ -76,6 +76,7 @@ pub struct VigorPlugin;
 
 impl Plugin for VigorPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Chargen.configure(app);
         let aid = match std::env::var("NVF_PLAY_TEST_VIGOR").map(|v| model::parse_aid(&v)) {
             Ok(Ok(a)) => a,
             Ok(Err(e)) => {

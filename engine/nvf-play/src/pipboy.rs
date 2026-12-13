@@ -642,6 +642,7 @@ pub(crate) fn clear_keys_taken(mut taken: ResMut<KeysTaken>) {
 
 impl Plugin for PipBoyPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::PipBoy.configure(app);
         gesture::install(app);
         app.add_plugins(touch_scroll::TouchPointerPlugin);
         touch_presentation::install(app);

@@ -1347,6 +1347,7 @@ pub struct CodemodPhase2dPlugin;
 
 impl Plugin for CodemodPhase2dPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModVehicles.configure(app);
         app.add_systems(
             Update,
             (

@@ -4995,6 +4995,7 @@ pub struct VatsModePlugin;
 
 impl Plugin for VatsModePlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::Vats.configure(app);
         classic::register(app);
         touch::install(app);
         app.init_resource::<VatsMode>()

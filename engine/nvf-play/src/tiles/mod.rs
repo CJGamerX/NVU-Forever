@@ -1119,6 +1119,8 @@ pub struct TilesPlugin;
 
 impl Plugin for TilesPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
+        crate::ScriptStep::Tutorial.configure(app);
         // Writes run after physics, before activation's scripts and PlaySet::Scripts;
         // evaluation runs after PlaySet::Scripts, before the menus draw [design: ui-tile-tree.md §4.1].
         // The mod tiles draw with the menus, after evaluation [design: §4.1 step 4].

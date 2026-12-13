@@ -260,6 +260,7 @@ pub struct CoopSocialPlugin;
 
 impl Plugin for CoopSocialPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::SocialHold.configure(app);
         app.init_resource::<Social>()
             .init_resource::<Tables>()
             .init_resource::<SocialMates>()

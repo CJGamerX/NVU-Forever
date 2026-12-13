@@ -791,6 +791,7 @@ pub struct DialoguePlugin;
 
 impl Plugin for DialoguePlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
         let talks = match std::env::var("NVF_PLAY_TEST_TALK") {
             Ok(v) => match parse_talks(&v) {
                 Ok(t) => {

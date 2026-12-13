@@ -567,6 +567,7 @@ pub struct SprintPlugin;
 
 impl Plugin for SprintPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::Sprint.configure(app);
         app.init_resource::<Sprint>()
             .init_resource::<StanceMotion>()
             .insert_resource(SprintTuning::from_env())

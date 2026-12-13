@@ -1666,6 +1666,7 @@ pub struct KillCamPlugin;
 
 impl Plugin for KillCamPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::KillCamHold.configure(app);
         app.init_resource::<KillCam>()
             .init_resource::<KillCamSetting>()
             .add_systems(

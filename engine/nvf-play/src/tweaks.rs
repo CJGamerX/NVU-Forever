@@ -1275,6 +1275,7 @@ pub struct TweaksPlugin;
 
 impl Plugin for TweaksPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::Costs.configure(app);
         crate::save::add_save_hook(app, ITEM_PLACES_SAVE_HOOK);
         crate::save::add_save_hook(app, HIDE_HUD_SAVE_HOOK);
         app.init_resource::<TweakSettings>()

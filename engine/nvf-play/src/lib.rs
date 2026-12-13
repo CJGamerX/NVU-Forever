@@ -347,6 +347,15 @@ pub enum ScriptStep {
     After,
 }
 
+impl ScriptStep {
+    /// Puts this step in [`PlaySet::Scripts`]: done by each plugin that adds a system to
+    /// it, so the system stays in the set in apps built without `script::ScriptPlugin`
+    /// (tests), which chains the steps.
+    pub(crate) fn configure(self, app: &mut App) {
+        app.configure_sets(Update, self.in_set(PlaySet::Scripts));
+    }
+}
+
 /// Order of the play systems within `Update`.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PlaySet {

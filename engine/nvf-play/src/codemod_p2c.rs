@@ -2388,6 +2388,7 @@ pub struct Phase2cPlugin;
 
 impl Plugin for Phase2cPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::CodeModForms.configure(app);
         app.init_resource::<Phase2cBridge>()
             .add_systems(
                 Update,

@@ -148,6 +148,7 @@ fn set_enabled(world: &mut World, enabled: bool) {
 }
 
 pub(crate) fn install(app: &mut App) {
+    crate::ScriptStep::Dialogue.configure(app);
     crate::dialogue_split::install(app);
     crate::dialogue_device::install(app);
     crate::touch_ui_options::install(app);
