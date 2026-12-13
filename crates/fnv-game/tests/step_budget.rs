@@ -120,8 +120,11 @@ fn a_game_restarted_run_finishes_a_loop_past_the_budget_and_the_next_run_does_no
     assert!(query(&mut g, &plain).is_err(), "a plain run stops on the budget");
     assert_eq!(global(&mut g, "TestCount"), 0.0);
     query(&mut g, &format!("int i\nif GetGameRestarted\n{lp}\nendif")).unwrap();
-    assert_eq!(global(&mut g, "TestCount"), 1.0, "the setup run reached its last line");
+    // The very next outermost run, with nothing between: a query reads its options before
+    // it opens, so a raised budget must end with the run that raised it.
     assert!(query(&mut g, &plain).is_err(), "the next outermost run has the configured budget again");
+    assert_eq!(global(&mut g, "TestCount"), 1.0, "the setup run reached its last line; the next run did not");
+    assert!(query(&mut g, &plain).is_err(), "and so does a later one");
     assert_eq!(global(&mut g, "TestCount"), 1.0);
 }
 
