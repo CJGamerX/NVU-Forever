@@ -105,7 +105,7 @@ report-test-support = []
 test-fixtures = []
 default = ["intro-video"]
 # [design, #2652] Synthetic runtime fixtures for downstream engine tests.
-test-support = []
+test-support = ["fnv-codemod/test-support"]
 # The intro film before a new game (src/intro.rs); its Bink decoder is GPL-3.0-or-later,
 # as NVForever is (owner decision 2026-10-15).
 intro-video = ["dep:infinitier_bik_decoder"]

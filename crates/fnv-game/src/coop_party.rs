@@ -47,12 +47,30 @@
 //!   distance a talk may stretch to), nobody else is in a conversation with it, the choice
 //!   picked is one the guest was offered and is still sayable for that guest's items.
 //!
+//! - **Companions** ([`Game::party_pick`], #7801): a companion's own hire or fire line
+//!   (`crate::coop_companions`: its result script calls SetPlayerTeammate) is the guest's.
+//!   The guest's game sends it over the companions' wire as it does without Party mode
+//!   ([`Game::choose`]), and the host, if a pick of one comes all the same, runs it as that
+//!   wire does ([`Game::coop_companion_line`]): with the guest as the leader, by its own
+//!   party limits. Before this a Party-mode hire ran on the host as the host's own [observed:
+//!   in the code, `party_choose` sent every pick to the host, ahead of `choose`'s companion
+//!   check]: the companion was the host's (no leader in the roster, the host's party
+//!   limits, following the host), the hiring guest's game never learnt of it (it marks a
+//!   companion a teammate only from the host's party message, `Game::coop_view_set_led`), so
+//!   there its compass and crosshair judged her as a stranger by its own world's factions
+//!   ([`Game::would_attack`] against its player). That this is what made Veronica "hate the
+//!   players" in the report is a [hypothesis]; on the host, the hostility rule already reads
+//!   another player's actor as the player, whom a teammate never attacks (`awareness.rs`,
+//!   `Game::hostility_as`) [observed: in the code], so the report's first hypothesis (the
+//!   stand-ins judged as strangers on the host) does not hold there.
+//!
 //! Party mode does not depend on Quest sync: the host's world moves whoever acts; what a guest's
 //! own save keeps of it follows that guest's Quest sync as before.
 //!
 //! Nothing here runs for a game alone or with the setting off ([`PartyState::remote`] is
 //! false, the host never answers): single player is unchanged.
 
+use crate::coop_companions::CharacterId;
 use crate::dialogue::{ended, Choice, Conversation};
 use crate::game::Game;
 use crate::trace::EventKind;
@@ -677,6 +695,10 @@ impl Game<'_> {
             },
         };
         let actor = talk.conv.actor;
+        // A companion's own hire or fire line is the guest's, not the host's (module notes).
+        if let Some(r) = self.party_companion_pick(guest, at, talk.speaker, info) {
+            return r;
+        }
         let before = talk.conv.lines;
         let mut lines = Vec::new();
         let (picked, conv, items_after) = self.party_swap(guest, items, Some(talk.conv), |g| {
@@ -699,6 +721,43 @@ impl Game<'_> {
                 Reply { lines, then, items: items_after }
             }
             Err(why) => Reply::refused(why),
+        }
+    }
+
+    /// The character guest `guest` plays, by its actor in this world `at`: the leader whose
+    /// stand-in that actor is (`Game::coop_party`'s stand-ins, which the engine sets each
+    /// frame for the guests in the session).
+    fn party_leader(&self, at: Option<FormId>) -> Option<CharacterId> {
+        let at = at?;
+        self.coop_party.stand_ins.iter().find(|(_, s)| **s == at).map(|(c, _)| *c)
+    }
+
+    /// Guest `guest` picked `info` of `speaker`, a companion's own hire or fire line
+    /// ([`Game::coop_companion_lines`]): `None` for any other line. The host runs it as the
+    /// companions' wire does ([`Game::coop_companion_line`]), with the guest as the
+    /// companion's leader and that guest's own party limits, so the companion joins the
+    /// guest's party (module notes, "Companions"). The talk is over when it ran, as a hire
+    /// line ends the talk without Party mode; refused, the talk stays and the line is left
+    /// out. A guest whose character the host does not know is refused: the line is never
+    /// run as the host's.
+    fn party_companion_pick(&mut self, guest: u8, at: Option<FormId>, speaker: FormId, info: FormId) -> Option<Reply> {
+        self.coop_companion_lines().lines.get(&info)?;
+        let name = self.data.name(speaker);
+        let Some(leader) = self.party_leader(at) else {
+            tracing::info!("party mode: guest {guest} picked {name}'s companion line {info}, but no character is known for its actor {at:?}: refused");
+            return Some(Reply::refused(Refusal::NotAvailable));
+        };
+        match self.coop_companion_line(leader, speaker, info) {
+            Ok(joined) => {
+                self.party.talks.remove(&guest);
+                let what = if joined { "joins" } else { "leaves" };
+                tracing::info!("party mode: guest {guest} picked {name}'s companion line {info}: {name} {what} its party");
+                Some(Reply { lines: Vec::new(), then: Then::Ended, items: Vec::new() })
+            }
+            Err(why) => {
+                tracing::info!("party mode: guest {guest} picked {name}'s companion line {info}: refused ({why})");
+                Some(Reply::refused(Refusal::NotAvailable))
+            }
         }
     }
 
@@ -889,6 +948,15 @@ impl Game<'_> {
         let choice = c.choices.get(index).cloned().ok_or_else(|| format!("no choice {index} ({} offered)", c.choices.len()))?;
         let all = c.choices.clone();
         self.emit(EventKind::ChoiceMade { actor, index, topic: choice.topic, info: choice.info });
+        // A companion's hire or fire line the host offered this guest goes over the
+        // companions' wire, as without Party mode (`Game::choose`), and the talk ends: the
+        // host runs it with this guest as the leader (module notes, "Companions").
+        if self.coop_view.offers.get(&actor).is_some_and(|v| v.contains(&choice.info)) {
+            self.coop_view.out.push(crate::coop_companions::Request::Line { actor, info: choice.info });
+            self.party.next_ask = self.party.clock + MIN_GAP;
+            self.end_dialogue_as(ended::GOODBYE);
+            return Ok(choice.info);
+        }
         if !choice.goodbye && self.guest_lines().contains(&choice.info) {
             if let Some(t) = self.party.guest.as_mut() {
                 t.local = Some(all);

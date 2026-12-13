@@ -22,7 +22,7 @@ A row whose module is not part of a run (lip sync without lip data, the draw dis
 quality presets without the install's preset files) is not on the page then. Some rows are
 hidden while they cannot apply: the upscaler's own rows (Upscaling mode shows only with an
 upscaler on, DLSS model only with DLSS, FSR library only with FSR, Anti-aliasing only with
-the upscaler off) and Generated frames (only with DLSS frame generation). Others stay on the
+the upscaler off or Bilinear) and Generated frames (only with DLSS frame generation). Others stay on the
 page greyed out while the row they need is off, their value kept and the reason in the note
 (`crates/nvf-settings-layout/src/lib.rs`, `NEEDS`; Shadow distance needs Sun shadows, for
 one).
@@ -847,8 +847,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `upscaler`: Upscaler
 
-- On the page: SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution.
-  DLSS needs an NVIDIA RTX card and its files in the dlss folder.
+- On the page: SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution;
+  Bilinear only stretches it, for weak GPUs. DLSS needs an RTX card and the dlss folder.
 - In full: Reconstruct the world at display resolution with SGSR 2, FSR 3.1 or NVIDIA DLSS.
   Off is the default. Upscaling replaces MSAA, FXAA, SMAA and TAA. Menus draw at display
   resolution. SGSR 2 uses built-in WGSL compute shaders. FSR and DLSS require Vulkan.
@@ -860,8 +860,13 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   Frame generation works with FSR 3.1 and DLSS according to its own requirements. MetalFX, listed
   last, has Apple's MetalFX Temporal scaler rebuild the picture at FSR's render sizes; it needs
   macOS and the Metal renderer and is held out of reach with that reason elsewhere. Sharpening then
-  runs as the separate pass it is without an upscaler.
-- Command-line switches: `--upscaler` (`off`, `fsr`, `dlss`, `sgsr2`, `metalfx`), `--upscaler-quality`, `--fsr`
+  runs as the separate pass it is without an upscaler. Bilinear, for GPUs too weak for the
+  others (integrated graphics), draws the world at the Upscaling mode's size and stretches it
+  to the window with a plain bilinear filter: no motion vectors, jitter or temporal pass, so it
+  runs on every GPU and costs almost nothing itself, but the picture is softer than the
+  others make it. Native AA draws at full size, nothing to stretch. Multisampling and TAA
+  step aside under it; FXAA, SMAA and Sharpening stay. Off is still the default.
+- Command-line switches: `--upscaler` (`off`, `fsr`, `dlss`, `sgsr2`, `bilinear`, `metalfx`), `--upscaler-quality`, `--fsr`
 - More: docs/dlss.md, docs/design/fsr-upscaling.md, docs/design/dlss-upscaling.md, docs/design/sgsr2-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -874,7 +879,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   the sharpest upscaled look, for 1440p and 4K. Balanced: more speed with little visible
   loss. Performance: the highest frame rate, for 4K or heavy scenes. Ultra Performance: for
   very high resolutions only. Takes effect at once. With Upscaler Off there is nothing to
-  set.
+  set. With Bilinear the steps are FSR's sizes, stretched rather than rebuilt, and Native AA
+  draws at full size.
 - Command-line switches: `--upscaler-quality`, `--upscaler`, `--fsr`
 - More: docs/design/fsr-upscaling.md, docs/design/dlss-upscaling.md, docs/design/sgsr2-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
@@ -907,7 +913,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 ### `anti-aliasing`: Anti-aliasing
 
 - On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or
-  FXAA, SMAA or TAA afterwards. Shown while no upscaler is chosen.
+  FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
   edges of plants too), or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
   (sharper, a little dearer) or TAA (over the frames; plants too, soft while moving;
@@ -916,7 +922,9 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   ms (Goodsprings and Novac at noon); FXAA, SMAA and TAA cost less than 4x. Where the
   processor sets the pace (the Strip at night) the choice costs next to nothing. While an
   upscaler is active it handles anti-aliasing. The row is hidden while an upscaler is
-  selected. Your saved choice comes back when Upscaler is Off.
+  selected, except Bilinear, which only stretches the picture: under it FXAA and SMAA still
+  apply, while multisampling and TAA step aside. Your saved choice comes back when Upscaler
+  is Off.
 - Shown as a list since the menu overhaul; an older slider number in the INI still loads as
   the nearest choice.
 - Command-line switches: `--msaa`, `--graphics-only`
