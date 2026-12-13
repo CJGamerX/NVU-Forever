@@ -366,7 +366,7 @@ pub(crate) fn run(args: &Args, selection: &str, line: &[String]) -> Result<(), S
     let revision = revision();
     let mut report = report::Report {
         schema_version: report::SCHEMA_VERSION,
-        engine_version: env!("CARGO_PKG_VERSION").to_owned(),
+        engine_version: nvf_build::describe().to_owned(),
         engine_revision: revision.as_ref().ok().cloned(),
         revision_unavailable: revision.err().map(str::to_owned),
         builtin,

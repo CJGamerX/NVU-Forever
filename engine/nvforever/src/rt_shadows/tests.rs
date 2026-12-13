@@ -589,6 +589,9 @@ mod hard {
         use wgpu::naga;
         for multisampled in [true, false] {
             let source = half_shader_text(multisampled).unwrap();
+            // The direct kernel's lamp block once a slot (no loop: pass.wgsl) and the contact's one query.
+            assert_eq!(source.matches("rayQueryInitialize(").count(), super::super::choose::K + 1);
+            assert_eq!(source.matches("textureLoad(").count(), 1);
             let module = naga::front::wgsl::parse_str(&source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&source)));
             naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::default() | naga::valid::Capabilities::RAY_QUERY)
                 .validate(&module)

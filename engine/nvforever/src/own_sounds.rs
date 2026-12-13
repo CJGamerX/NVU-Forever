@@ -426,7 +426,7 @@ mod tests {
         let eye_z = app.world().resource::<Player>().eye()[2];
         for x in [-300.0f32, -100.0, 200.0] {
             app.world_mut().resource_mut::<ShotVisuals>().flying = vec![
-                ShotVisual { id: 1, projectile: proj_sup, owner: FormId(0x100), pos: [x, 100.0, eye_z], dir: [1.0, 0.0, 0.0], beam: None, travelled: x + 300.0, strength: 1.0 },
+                ShotVisual { id: 1, projectile: proj_sup, owner: FormId(0x100), pos: [x, 100.0, eye_z], dir: [1.0, 0.0, 0.0], beam: None, travelled: x + 300.0, strength: 1.0, shot: None },
             ];
             app.update();
         }
@@ -451,8 +451,8 @@ mod tests {
         let eye_z = app.world().resource::<Player>().eye()[2];
         for x in [-300.0f32, -100.0, 200.0] {
             app.world_mut().resource_mut::<ShotVisuals>().flying = vec![
-                ShotVisual { id: 1, projectile: proj_sup, owner: FormId(0x100), pos: [x, 100.0, eye_z], dir: [1.0, 0.0, 0.0], beam: None, travelled: x + 300.0, strength: 1.0 },
-                ShotVisual { id: 2, projectile: proj_loop, owner: FormId(0x100), pos: [x, 100.0, eye_z], dir: [1.0, 0.0, 0.0], beam: None, travelled: x + 300.0, strength: 1.0 },
+                ShotVisual { id: 1, projectile: proj_sup, owner: FormId(0x100), pos: [x, 100.0, eye_z], dir: [1.0, 0.0, 0.0], beam: None, travelled: x + 300.0, strength: 1.0, shot: None },
+                ShotVisual { id: 2, projectile: proj_loop, owner: FormId(0x100), pos: [x, 100.0, eye_z], dir: [1.0, 0.0, 0.0], beam: None, travelled: x + 300.0, strength: 1.0, shot: None },
             ];
             app.update();
         }

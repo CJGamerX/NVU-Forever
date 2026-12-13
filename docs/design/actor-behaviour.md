@@ -296,8 +296,10 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   or Must Reach Location package be replaced and runs the end script. It is reported for
   every type that goes somewhere, not only Travel [hypothesis]. A patrol reports it at
   its last point; a patrol that loops, or is repeatable, never does: a looping chain
-  goes round, a repeatable chain that ends starts over at its first point [hypothesis:
-  the documentation says "loop or go back and forth"]. A repeatable patrol starts at the
+  goes round, a repeatable chain that ends is walked back to its first point and out
+  again, point by point [documented: "loop or go back and forth"; hypothesis: that the
+  chain's shape picks which; #7376, before which it went from its last point straight to
+  its first]. A save keeps the direction (`Progress::patrol_back`). A repeatable patrol starts at the
   nearest point, another at the first [documented].
 - **Movement** is `fnv_nav::Walker` (on the navmesh surface, no physics), and the
   actor's cell and position in the game are kept up to date as it walks, so scripts and
@@ -455,7 +457,11 @@ actor that has arrived uses furniture when its package gives it some:
   reported GetSitting 3 in 7,395 samples; under EasyPeteHideInSaloonPackage in all 968];
 - a Sleep package: the nearest bed of the cell within the location's radius, anywhere
   in the cell for "in cell" [documented: Sleep Package; not seen in a capture: the
-  sleepers there were in unloaded cells and reported GetSleeping 0];
+  sleepers there were in unloaded cells and reported GetSleeping 0]. With a radius the
+  bed is on the actor's floor (within 200 units up or down); "in cell" takes every floor,
+  the nearest in three dimensions, so a bed on the actor's floor wins over one about as
+  far across a floor up [design, #7367; the same for a sandbox's objects and wander spots
+  of "in cell", `goal::on_reachable_floor`];
 - an Eat package: the nearest seat within 256 units [documented: "sitting down if
   furniture is available"; the distance is our choice].
 It is told to sit once it is drawn (`SitOn`); when its package changes, or ResetAI takes it
@@ -542,7 +548,10 @@ packages.md §2). Wander packages are treated as sandboxes with their own flags
    to zero when the kind was just chosen and grows back by half each time another is;
    the object just used is not chosen again at once [documented]. Low energy (AIDT
    energy level) leans towards sitting, high towards idle markers and wandering
-   [documented idea]. Within a kind nearer objects are likelier [ours]. A seat lasts about
+   [documented idea]. The energy is read when the sandbox starts as GetAV Energy reads
+   it: "Use AI Data" templates followed, spawned actors' bases, SetAV/ModAV included;
+   50 when neither the AI data nor a script gives one (`Game::energy_level`, #7378)
+   [design]. Within a kind nearer objects are likelier [ours]. A seat lasts about
    45 to 165 seconds by energy (give or take a quarter), a marker its idle timer times its idles (15 to 90 s), a
    wander 4 to 12 seconds at the spot [ours].
 4. Nothing open: stand, look again in 10 seconds.

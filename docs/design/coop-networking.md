@@ -526,7 +526,10 @@ The follow-ups §16 listed, ported onto main's seam and Co-op screens [design]:
   puts its lobby in the new run's environment (`NVF_COOP_HOST`, `NVF_COOP_CODE`,
   `NVF_COOP_SECRET`, the host's choices; the secret and the password never go to a file)
   and lets its link go without a goodbye (`connect::hand_over`, at the handoff's cover,
-  `crate::handoff::Handoff::leaving`). The new run hosts on the same port with the same key,
+  `crate::handoff::Handoff::leaving`): not to its guests, and not to the matchmaking
+  service either, whose `bye` would end the lobby at once (`host_left`) for the new run and
+  for a guest that had rejoined the old run a moment before (`Transport::part_quietly`; the
+  service sees the socket close and keeps the lobby for its grace; #7517). The new run hosts on the same port with the same key,
   and takes its online code back from the service with the secret (`Stack::go_online_again`,
   `Online::host_again`); an address code is kept as it was. The guests' sessions start again
   by themselves: the host started again answers their data with the unknown-session hint
