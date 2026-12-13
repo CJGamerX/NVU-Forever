@@ -234,12 +234,18 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   is removed at the next evaluation; it is saved with the game.
 - The same package added again while it is still the actor's current one and its goal
   was met (no choice has dropped it yet) begins afresh: the goal is forgotten and the AI
-  takes it up anew, as after ResetAI; added while it still runs, nothing changes
+  takes it up anew, as after ResetAI, and as a newly given package its schedule duration
+  counts again and its start doors and begin script run (#7046); added while it still
+  runs, nothing changes
   [hypothesis: the GECK wiki's "until it is done" read per call; observer check 183].
   The Lucky 38 elevator Victor needs it: his OnActivate adds his Dialogue package on
   every talk and waits for the conversation before showing the floor box, and a second
   talk soon after Stay Here otherwise opened none, for good [observed:
   Lucky38VictorElevatorScript, SCPT 0x0015725D in FalloutNV.esm; issue #2424].
+  The same restart is made where a finished package is otherwise taken up again: chosen
+  again after ResetAI (a package ResetAI finds still running is only taken up afresh by
+  the AI), an errand the AI finished as invalid chosen again, and a re-add a co-op
+  conversation held, once it closes [hypothesis: as a completed re-add, #7046].
 - `EvaluatePackage` drops even a Must Complete / Must Reach Location package and chooses
   again.
 - Flags that shape choosing: **Must Complete** (does not end until its conditions are met:
@@ -1020,7 +1026,8 @@ different thing: `fnv_ai::alert`); ForceFlee]:
   - Must Complete keeps holding it.
 
   A schedule duration still ends one of them on time, with its change script and no end
-  script [design: the original's end of a timed Sandbox is not captured].
+  script [design: the original's end of a timed Sandbox is not captured]; kept because
+  nothing else is valid, it never left, and no change script runs (#7046).
 
 ## 5. The reader and the CLI contract
 

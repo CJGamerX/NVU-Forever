@@ -92,7 +92,10 @@ after being completed" [documented: Category:Packages]), so the next valid packa
 list takes over; any other package may be chosen again at once and starts afresh. A held
 package (Must Complete or Must Reach Location before its goal, Continue If PC Near with
 the player in the cell) does not end by its duration [documented]. With nothing else
-valid the ended package goes on [hypothesis]. Packages with a starting hour end with
+valid the ended package goes on [hypothesis], as one it never left: no end doors, change
+script or OnPackageChange (#7046). Its goal is forgotten and the AI works it again from
+the start (no begin script), so a Travel walks to (or finds itself at) its place and meets
+its goal again, and a Must Complete package does not hold for good [design]. Packages with a starting hour end with
 their window, as before; script packages are left alone [our choice]. The game data is
 built for this [observed]: the Goodsprings geckos' list is VCrGeckoFindFood (Once Per Day,
 2 h), VCrGeckoPatrolRunningLinkedRef (3 h), VCrGeckoFindFood02 (2 h),
@@ -147,7 +150,8 @@ package he then ran, and whether he sat down again, it does not. What NVForever 
 - An actor's package begins again (`Ai::step_actor`: goal, walk, sandbox, errand and
   furniture dropped, then begun) when the package chosen changes, after a restraint is
   lifted or a player-woken sleeper's time up is over, and after ResetAI even when the same
-  package is chosen again.
+  package is chosen again. Only a package whose goal was met before ResetAI also gets its
+  duration, start doors and begin script again (#7046, packages.md §3).
 - ResetAI leaves a request (`RefExtra::ai_reset`, saved with the game) that the actor's
   next update takes, once however many calls came before it; while its AI does not run
   (SetActorsAI 0, dead, unconscious, rooted) the request waits. It also forgets what a
