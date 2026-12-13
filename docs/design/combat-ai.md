@@ -155,7 +155,7 @@ StartCombat is called 938 times in the masters' scripts: quest fights now start 
   (36, 62), run up and stop about 60–70 units off (bodies just apart), about 20 blows,
   4 run/stop lines in all, and the player's step changed by actors about 12 times.
 
-- Smoke scenarios (`tools/smoke/scenarios.toml`): `combat-violet`, `combat-dogs`,
+- Smoke scenarios (`tools/smoke/scenarios/`): `combat-violet`, `combat-dogs`,
   `combat-sights` (§10.6), `provoked-yield` (§10.1–§10.2); the Fiends' `alert-fiend`
   and `cook-cook-camp` forbid or show no Combat ↔ Lost flicker (alert.md §8).
 
@@ -1115,7 +1115,7 @@ Unit tests: `fnv-nav` (`cover_edges_are_the_outline_of_listed_triangles_facing_o
 the search test now looks midway), nvforever (`combat_tactics` flank places, line of fire,
 peek points).
 
-Smoke scenarios (`tools/smoke/scenarios.toml`), observed on this branch 2026-10-12:
+Smoke scenarios (`tools/smoke/scenarios/`), observed on this branch 2026-10-12:
 
 - `battle-ncr-fiends`, `combat-cover`, `allies-alerted` (one run): six NCR troopers put
   1,900 units south of Cook-Cook's camp, the player unseen. The troopers notice the camp
@@ -1537,7 +1537,7 @@ charges … across open ground: no cover on the way`, `… guards … against �
   chance from FalloutNV.esm's default style (80 % and 40 %), no block against a gunman,
   the attack chance's recoil and during-block terms, a block from the front only, the
   guard post and its release, a bound's rules (gain, lane).
-- Smoke scenarios (`tools/smoke/scenarios.toml`): `combat-crouch` (the NCR troopers and
+- Smoke scenarios (`tools/smoke/scenarios/`): `combat-crouch` (the NCR troopers and
   the Fiends of §12.9 crouch to fire, and stand up), `combat-block` (the same two groups
   with `--actor-weapons none`: fists against fists, blocks and recoils), and
   `combat-bound` (melee fighters against gunmen at a distance: bounds or a charge, no

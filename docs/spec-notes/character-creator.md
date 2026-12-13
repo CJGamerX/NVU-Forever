@@ -385,7 +385,7 @@ The rules:
 - Test aid `NVF_PLAY_TEST_CREATOR=<s>:<op>[,…]` (`creator.rs`), the camera's steps
   `orbit:<deg>:<deg>`, `pan:<right>:<up>`, `zoom:<factor>`, `view`; each camera change
   logs "creator: camera …" with the turn, tilt, distance, the point looked at and the
-  pan. Smoke scenarios (`tools/smoke/scenarios.toml`): `character-creator` opens menu
+  pan. Smoke scenarios (`tools/smoke/scenarios/`): `character-creator` opens menu
   1036 in Doc Mitchell's house, changes sex, origin, hair, two sliders, eyes,
   randomises and undoes, turns, zooms and pans the camera on the Face tab, zooms in on
   the whole body (aimed near the face), Done, with screenshots of each view;

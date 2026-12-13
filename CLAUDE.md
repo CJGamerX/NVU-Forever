@@ -98,9 +98,9 @@ With game data available (owner's install, read-only): build `fnvtool`, set
 
 ## Smoke tests: `tools/smoke` (game runs and fnvtool checks as data)
 
-Every smoke test is a scenario in `tools/smoke/scenarios.toml`: the files that call for it,
-the test aids, the arguments and the log lines expected. Run, after building nvforever (and
-fnvtool, for the tool checks):
+Every smoke test is a scenario, a file of its own in `tools/smoke/scenarios/`: the files
+that call for it, the test aids, the arguments and the log lines expected. Run, after
+building nvforever (and fnvtool, for the tool checks):
 
 ```
 python tools/smoke run --exe <engine target>/release/nvforever.exe --data <Data> --fnvtool <root target>/release/fnvtool.exe
@@ -140,14 +140,16 @@ python tools/smoke run --exe <engine target>/release/nvforever.exe --data <Data>
   regressions on main and come before new work in the same area.
 - Fix or explain every FAIL. KNOWN marks a check that fails on main for a stated reason;
   it does not fail the run, and a "now passes" line says the mark can go.
-- **After merging anything into a branch: `python tools/smoke verify`** (fails when the
-  merge fused, doubled or lost scenarios in scenarios.toml; CI's `tools` job runs it on every
-  pull request's merge with its base, since GitHub's merges skip the driver). Never `merge=union` the file;
-  turn on its merge driver once per clone (tools/smoke/merge_driver.py). The script-stubs
-  totals live in `tools/smoke/expected/script-stubs.toml`.
-- **Adding a feature worth a smoke test: add a `[[scenario]]` to the file**, not prose here
-  (expectation syntax: `tools/smoke/smoke/expect.py`). Never loosen an expectation to make
-  a run pass; mark it `known_failing` with the reason instead.
+- **After merging anything into a branch: `python tools/smoke verify`** (fails when a
+  scenario file holds anything but one scenario named as the file is, a name is used twice,
+  or a merge doubled lines in one; CI's `tools` job runs it on every pull request's merge with
+  its base). A branch from before the split (#7965) that still has `tools/smoke/scenarios.toml`
+  after merging main: `python tools/smoke migrate`, then `git add -A tools/smoke`. The
+  script-stubs totals live in `tools/smoke/expected/script-stubs.toml`.
+- **Adding a feature worth a smoke test: add a file to `tools/smoke/scenarios/`**, not prose
+  here (its README.md: the file's name and number; expectation syntax:
+  `tools/smoke/smoke/expect.py`). Never loosen an expectation to make a run pass; mark it
+  `known_failing` with the reason instead.
 
 ## Player reports: never from a session's runs
 
