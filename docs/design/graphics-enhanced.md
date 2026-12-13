@@ -5309,7 +5309,12 @@ reflection cube's specular cube takes the specular slot (physical_ibl.rs
 cube is then not bound on that view, and the view's light keeps the cube's unit intensity
 (`light_unit()`) under every visual preset: Bevy's `EnvironmentMapLight` has one intensity
 for both cubes, so a preset's `sky` and `ambient` reach neither cube on that view
-(physical_ibl.rs `view_ibl_intensity`; docs/design/tonemapping-presets.md). The reflection pairing goes in after the physical light
+(physical_ibl.rs `view_ibl_intensity`; docs/design/tonemapping-presets.md). A view without a
+paired cube (every view without a pack) takes a preset's `sky × ambient` scale only where it
+dims: above 1 it is held at 1, the paired view's unit, so no view is lit brighter by the sky
+without a pack than with one (`UNPAIRED_IBL_SCALE_MAX`) [design; #7711's blow-out appears
+only under a visual preset, and this scale, up to 4, is the one place pack presence changes
+the light on every surface: the likely amplifier, hypothesis]. The reflection pairing goes in after the physical light
 loop and its hooks (lights/reflection_gate.rs `PHYSICAL_PAIR_EDITS`), and only then is the
 cube paired; if its anchor is missing no cube is paired and the sky's light reaches every
 surface as without a pack. With the pairing:

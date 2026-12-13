@@ -1351,15 +1351,28 @@ fn paired_cube(
 /// `attach_one`, which writes the same): the visual preset's `sky`/`ambient` scale is not
 /// applied to it, so the cube's reflections keep their calibration (review of #6124). Bevy's
 /// `EnvironmentMapLight` has one intensity for its diffuse and specular maps, so on that view
-/// the sky's diffuse cube stays unscaled too. Every other view takes the preset's scale
-/// [design].
+/// the sky's diffuse cube stays unscaled too. Every other view takes the preset's scale, but
+/// no more than [`UNPAIRED_IBL_SCALE_MAX`]: a preset may dim the sky's light there, never
+/// raise it past what a paired view holds [design].
 fn view_ibl_intensity(scale: f32, paired: bool) -> (f32, bool) {
-    if paired || scale == 1.0 {
+    let scale = if paired { 1.0 } else { scale.min(UNPAIRED_IBL_SCALE_MAX) };
+    if scale == 1.0 {
         (light_unit(), true)
     } else {
         (light_unit() * scale, false)
     }
 }
+
+/// The most a visual preset's `sky × ambient` scale ([`ibl_preset_scale`], up to 4) raises
+/// the sky's image-based light on a view without a paired reflection cube: 1, the unit a
+/// paired view keeps under every preset ([`view_ibl_intensity`]). Without a material pack
+/// (or without one with `_orm` sets) no cube pairs, and under Physical lighting this light
+/// is the whole fill on every surface, with no pack occlusion map to hold it back: a scale
+/// of 2 to 4 there flattens the sun's shading under a bright fill, the likely amplifier of
+/// the blow-out in #7711's picture taken under a visual preset [hypothesis]. Holding it at
+/// the paired unit means no view is lit brighter by the sky's light without a pack than with
+/// one; a preset's darker fill still applies [design].
+const UNPAIRED_IBL_SCALE_MAX: f32 = 1.0;
 
 fn ibl_preset_scale(slot: crate::tone_presets::LightingSlot, interior: bool) -> f32 {
     if slot.is_default() {
@@ -2094,17 +2107,25 @@ mod tests {
     }
 
     /// Review of #6124: a view whose reflection cube is paired keeps the cube's unit intensity
-    /// under any visual preset; an unpaired view takes the preset's scale. With the default
-    /// preset (scale 1) both are the unit, exactly.
+    /// under any visual preset; an unpaired view takes the preset's scale where it dims, and
+    /// is held at the unit where it would brighten ([`UNPAIRED_IBL_SCALE_MAX`]: no view is lit
+    /// brighter by the sky without a pack than with one). With the default preset (scale 1)
+    /// both are the unit, exactly.
     #[test]
-    fn a_paired_view_keeps_the_unit_intensity_and_an_unpaired_one_takes_the_preset_scale() {
+    fn a_paired_view_keeps_the_unit_intensity_and_an_unpaired_one_takes_a_dimming_preset_scale() {
         let unit = light_unit();
         assert_eq!(view_ibl_intensity(1.0, false), (unit, true));
         assert_eq!(view_ibl_intensity(1.0, true), (unit, true));
         assert_eq!(view_ibl_intensity(1.5, true), (unit, true));
         assert_eq!(view_ibl_intensity(0.0, true), (unit, true));
-        assert_eq!(view_ibl_intensity(1.5, false), (unit * 1.5, false));
+        assert_eq!(view_ibl_intensity(0.6, false), (unit * 0.6, false));
         assert_eq!(view_ibl_intensity(0.0, false), (0.0, false));
+        // A brightening preset (sky × ambient up to 4, `ibl_preset_scale`) without a paired
+        // cube: held at the paired view's unit, exactly.
+        for scale in [1.0001, 1.5, 4.0] {
+            assert_eq!(view_ibl_intensity(scale, false), (unit, true), "{scale}");
+            assert!(view_ibl_intensity(scale, false).0 <= view_ibl_intensity(scale, true).0);
+        }
     }
 
     /// Puts the reflection gate back to Pending when dropped, also when the test fails: the
@@ -2118,7 +2139,8 @@ mod tests {
     }
 
     /// Review of #6124: `update_physical_ibl` and the cube's attach step together, in either
-    /// order within the frame, under a visual preset that scales the IBL by 1.5. The camera
+    /// order within the frame, under a visual preset that scales the IBL by 0.6 (a dimming
+    /// one: a brightening one is held at the unit without a cube too). The camera
     /// with a reflection cube takes the preset-scaled sky light until its cube is
     /// ready, then holds the unit intensity with the cube's specular frame after frame (the
     /// attach step's write is no longer overwritten); a camera without a cube keeps the
@@ -2140,7 +2162,7 @@ mod tests {
 
         let _gate = GateGuard;
         set_gate_state(GateState::Installed);
-        let slot = LightingSlot { sky: 1.2, ambient: 1.25, ..LightingSlot::default() };
+        let slot = LightingSlot { sky: 0.8, ambient: 0.75, ..LightingSlot::default() };
         let preset = TonePreset {
             name: "IBL Scale Test".into(),
             lighting: LightingPreset { day: slot, sunset: slot, night: slot, interior: slot },
@@ -2148,7 +2170,7 @@ mod tests {
         };
         let presets = TonePresets { presets: vec![preset], active: "IBL Scale Test".into(), ..TonePresets::default() };
         let unit = light_unit();
-        let scaled = unit * 1.5;
+        let scaled = unit * 0.6;
 
         for attach_first in [false, true] {
             let mut app = App::new();
