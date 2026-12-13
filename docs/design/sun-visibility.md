@@ -230,7 +230,7 @@ pipeline; the cost, on and off.
 - The producer drops compositions from before a worldspace or weather change and clears
   its output on world travel; the wind's displacement is accumulated, so a direction
   change turns the drift and never moves the pattern (cloud_shadows.rs module notes).
-- Smoke: `cloud-shadows` (tools/smoke/scenarios.toml).
+- Smoke: `cloud-shadows` (tools/smoke/scenarios/).
 - The label says "(experimental)", after the existing parenthesised suffix of "3D scopes
   (test)" (settings.rs; translated in each lang file), and the note says the look is still
   being tuned: the relative rule (§7a) and the calibration (§8) are first values.
