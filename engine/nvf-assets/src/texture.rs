@@ -156,8 +156,59 @@ struct WorkerTexture {
 /// Seconds a worker texture's entry stays after its image went into the store.
 const WORKER_KEEP_SECS: f64 = 30.0;
 
-/// The textures the cache holds, with their formats, as a worker thread sees them.
-pub type TextureSnapshot = HashMap<(String, TextureUsage), CachedTexture>;
+/// The worker entries' copies of each handle, by image.
+fn worker_copies(entries: &HashMap<(String, TextureUsage), WorkerTexture>) -> HashMap<AssetId<Image>, usize> {
+    let mut n = HashMap::new();
+    for w in entries.values() {
+        *n.entry(w.handle.id()).or_insert(0) += 1;
+    }
+    n
+}
+
+/// The textures the cache holds, with their formats, as a worker thread sees them. It
+/// holds no strong handle: a running read-ahead or warm task keeps its snapshot for as
+/// long as it runs, and strong copies there made every cached texture look in use to the
+/// release sweep, the GPU ledger and a travel trim (release.rs, #5439). A worker takes a
+/// strong handle ([`Self::get`]) only while the cache (or a material) still holds the
+/// texture; one let go of since is not in the snapshot any more, and the worker decodes it
+/// again as it would a texture never cached.
+#[derive(Default)]
+pub struct TextureSnapshot(HashMap<(String, TextureUsage), SnapshotTexture>);
+
+/// One texture of a [`TextureSnapshot`]: its handle's weak side, its format and whether it
+/// lacks a specular alpha.
+struct SnapshotTexture {
+    handle: std::sync::Weak<bevy::asset::StrongHandle>,
+    format: TextureFormat,
+    lacks_alpha: bool,
+}
+
+impl TextureSnapshot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The texture under `key` with a strong handle, its format and whether it lacks a
+    /// specular alpha, while something still holds it.
+    pub fn get(&self, key: &(String, TextureUsage)) -> Option<(Handle<Image>, TextureFormat, bool)> {
+        let t = self.0.get(key)?;
+        Some((Handle::Strong(t.handle.upgrade()?), t.format, t.lacks_alpha))
+    }
+
+    /// Whether the texture under `key` is in the snapshot and still held.
+    pub fn contains_key(&self, key: &(String, TextureUsage)) -> bool {
+        self.0.get(key).is_some_and(|t| t.handle.strong_count() > 0)
+    }
+
+    /// The textures in the snapshot (held or not).
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
 
 /// A texture for a worker thread: from the cache's list, from another worker, or read and
 /// decoded here under a handle reserved from `images` (the image store's handle provider).
@@ -198,7 +249,7 @@ fn worker_texture_key(
     bc_supported: bool,
 ) -> Option<(Handle<Image>, TextureFormat, bool)> {
     if let Some(found) = cached.get(&key) {
-        return Some(found.clone());
+        return Some(found);
     }
     let usage = key.1;
     workers.load_once(key, images, |key_path| {
@@ -827,35 +878,76 @@ impl TextureCache {
         s
     }
 
+    /// The handles of the images the cache holds, clamped copies included (remembered
+    /// failures hold none), for the GPU ledger ([`GpuLedger`](crate::release::GpuLedger)).
+    pub fn handles(&self) -> impl Iterator<Item = &Handle<Image>> {
+        self.map.values().chain(self.clamped.values()).flatten().map(|(h, ..)| h)
+    }
+
+    /// The copies of each image's handle the worker list holds ([`WorkerTextures`], kept
+    /// `WORKER_KEEP_SECS` after the image went in): the cache's own beside its map's, so
+    /// neither the sweep nor the GPU ledger takes them for a holder.
+    pub fn worker_copies(&self) -> HashMap<AssetId<Image>, usize> {
+        worker_copies(&self.workers.entries.lock().expect("worker textures"))
+    }
+
     /// Drop the textures nothing has used for `keep.secs` ([`KeepLimits`](crate::release::KeepLimits)):
     /// counted from when the model or part that last held one went unused, where `hints`
     /// says (release.rs [`ImageHints`](crate::release::ImageHints)).
+    /// A travel trim's sweep (`keep` is [`TRIM`](crate::release::TRIM)) drops the worker
+    /// entries whose image went into the store whatever their age, and every sweep counts
+    /// the worker list's copies of a handle as the cache's own ([`Self::worker_copies`]).
     pub fn release(&mut self, idle: &mut crate::release::Unused<(String, TextureUsage, bool)>, hints: &crate::release::ImageHints, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
         let mut ids = HashMap::new();
-        let entries: Vec<_> = [(false, &self.map), (true, &self.clamped)]
+        let handles: Vec<_> = [(false, &self.map), (true, &self.clamped)]
             .into_iter()
             .flat_map(|(clamp, map)| map.iter().filter_map(move |((p, usage), h)| h.as_ref().map(|(h, _, _)| ((p.clone(), *usage, clamp), h))))
-            .map(|(k, h)| {
+            .inspect(|(k, h)| {
                 ids.insert(k.clone(), h.id());
-                (k, held_beyond(h, 1))
             })
             .collect();
         self.ahead.retain(|_, (_, at)| now - *at < AHEAD_KEEP_SECS);
         // A worker may lose the canonical-key race while its distinct handle is
         // still sampled by a material. Keep that handle discoverable only while
-        // an external owner holds it; canonical copies retain their usual grace.
+        // an external owner holds it; canonical copies retain their usual grace
+        // (none at a travel trim: the place left is gone, #5439).
         let canonical: std::collections::HashSet<_> = ids.values().copied().collect();
-        self.workers.entries.lock().expect("worker textures").retain(|_, w| {
-            w.stored_at.is_none_or(|t| now - t < WORKER_KEEP_SECS)
-                || (!canonical.contains(&w.handle.id()) && held_beyond(&w.handle, 1))
-        });
+        let worker_keep = if keep == crate::release::TRIM { 0.0 } else { WORKER_KEEP_SECS };
+        let copies = {
+            let mut workers = self.workers.entries.lock().expect("worker textures");
+            workers.retain(|_, w| {
+                w.stored_at.is_none_or(|t| now - t < worker_keep)
+                    || (!canonical.contains(&w.handle.id()) && held_beyond(&w.handle, 1))
+            });
+            worker_copies(&workers)
+        };
+        let entries: Vec<_> = handles.into_iter().map(|(k, h)| (k, held_beyond(h, 1 + copies.get(&h.id()).copied().unwrap_or(0)))).collect();
         let drop = idle.sweep_timed(now, entries, keep.secs, keep.max, |k| ids.get(k).and_then(|&id| hints.since(id)));
         for ((p, usage, clamp), _) in &drop {
             (if *clamp { &mut self.clamped } else { &mut self.map }).remove(&(p.clone(), *usage));
         }
         self.generation += u64::from(!drop.is_empty());
         drop.len()
+    }
+
+    /// After [`Self::release`] (with the same `idle`): drop the longest unused textures
+    /// while the unused ones hold more than `bound` bytes, none unused for less than
+    /// `min_age` seconds ([`TextureByteBound`](crate::release::TextureByteBound)); the
+    /// number dropped and their bytes. An entry's bytes are its image's
+    /// ([`image_bytes`](crate::release::image_bytes)); one not in `images` counts none.
+    pub fn release_over_bytes(&mut self, idle: &mut crate::release::Unused<(String, TextureUsage, bool)>, images: &Assets<Image>, now: f64, bound: u64, min_age: f64) -> (usize, u64) {
+        let (map, clamped) = (&self.map, &self.clamped);
+        let bytes = |(p, usage, clamp): &(String, TextureUsage, bool)| {
+            let h = (if *clamp { clamped } else { map }).get(&(p.clone(), *usage));
+            h.and_then(|e| e.as_ref()).and_then(|(h, ..)| images.get(h.id())).map_or(0, crate::release::image_bytes)
+        };
+        let drop = idle.over_bytes(now, bound, min_age, bytes);
+        for ((p, usage, clamp), _) in &drop {
+            (if *clamp { &mut self.clamped } else { &mut self.map }).remove(&(p.clone(), *usage));
+        }
+        self.generation += u64::from(!drop.is_empty());
+        (drop.len(), drop.iter().map(|(_, b)| b).sum())
     }
 
     /// Put the images worker threads decoded into the image store and the cache (a texture
@@ -890,15 +982,20 @@ impl TextureCache {
     }
 
     /// The textures held now with their formats, for worker threads (`ModelCtx`
-    /// keeps the copy while it is unchanged and in use).
+    /// keeps the copy while it is unchanged and in use). Weak: the copy holds none of them
+    /// ([`TextureSnapshot`]); the cache's handles are all strong (made by the image store).
     pub fn snapshot(&self, images: &Assets<Image>) -> TextureSnapshot {
-        self.map
-            .iter()
-            .filter_map(|(k, h)| {
-                let (h, _, lacks_alpha) = h.as_ref()?;
-                Some((k.clone(), (h.clone(), images.get(h)?.texture_descriptor.format, *lacks_alpha)))
-            })
-            .collect()
+        TextureSnapshot(
+            self.map
+                .iter()
+                .filter_map(|(k, h)| {
+                    let (h, _, lacks_alpha) = h.as_ref()?;
+                    let Handle::Strong(strong) = h else { return None };
+                    let format = images.get(h)?.texture_descriptor.format;
+                    Some((k.clone(), SnapshotTexture { handle: Arc::downgrade(strong), format, lacks_alpha: *lacks_alpha }))
+                })
+                .collect(),
+        )
     }
 
     /// Changes to the cache so far ([`Self::snapshot`]).
@@ -1598,7 +1695,7 @@ mod tests {
         assert!(handles.iter().all(|h| *h == handles[0]));
         assert_eq!(cache.take_workers(&mut images, 1.0), 1);
         assert!(images.get(&handles[0].0).is_some());
-        assert_eq!(cache.snapshot(&images)[&key], handles[0]);
+        assert_eq!(cache.snapshot(&images).get(&key), Some(handles[0].clone()));
         assert_eq!(cache.take_workers(&mut images, 2.0), 0);
     }
 
@@ -2367,7 +2464,7 @@ pub(crate) mod bc5_tests {
         assert_eq!(normal, (handles[0].0.clone(), true));
         assert_eq!(cache.take_workers(&mut images, 1.0), 0);
         let snapshot = cache.snapshot(&images);
-        assert_eq!(snapshot[&("textures\\signed.dds".into(), TextureUsage::Normal)], handles[0]);
+        assert_eq!(snapshot.get(&("textures\\signed.dds".into(), TextureUsage::Normal)), Some(handles[0].clone()));
         let isolated = WorkerTextures::default();
         assert_eq!(worker_texture("signed.dds", TextureUsage::Normal, &owned.data, &snapshot, &isolated, &provider, true), Some(handles[0].clone()));
         assert!(isolated.entries.lock().unwrap().is_empty(), "snapshot hit must not decode again");
@@ -2564,6 +2661,82 @@ pub(crate) mod bc5_tests {
         assert_eq!(cache.release(&mut idle, &hints, 2.0, keep), 1);
         assert!(cache.is_empty());
         assert!(cache.snapshot(&images).is_empty());
+    }
+
+    /// A snapshot a running worker task keeps holds none of the cache's textures (#5439):
+    /// the ledger sees an unused texture idle and the sweep (a trim's limits here) drops it
+    /// with the snapshot alive; the snapshot then no longer gives it, so a worker decodes it
+    /// again. A texture something else holds stays given.
+    #[test]
+    fn a_live_snapshot_does_not_keep_the_cache_textures_in_use() {
+        use crate::release::{GpuLedger, ImageHints, Unused, TRIM};
+        let owned = OwnedData::new();
+        let mut cache = TextureCache::default();
+        let mut images = Assets::default();
+        let drawn = cache.get("old.dds", true, &owned.data, &mut images, None).unwrap();
+        let left = cache.get("old.dds", false, &owned.data, &mut images, None).unwrap();
+        drop(left);
+        let snapshot = Arc::new(cache.snapshot(&images));
+        let (color, linear) = (("textures\\old.dds".to_string(), TextureUsage::Color), ("textures\\old.dds".to_string(), TextureUsage::Linear));
+        assert_eq!(snapshot.len(), 2);
+        assert!(snapshot.contains_key(&linear));
+        let mut l = GpuLedger::default();
+        l.count_textures(cache.handles(), &cache.worker_copies(), &images);
+        assert!(l.textures_idle > 0, "the snapshot's copy is no holder");
+        assert_eq!(cache.release(&mut Unused::default(), &ImageHints::default(), 1.0, TRIM), 1, "the unused one goes");
+        assert!(snapshot.get(&linear).is_none() && !snapshot.contains_key(&linear));
+        assert_eq!(snapshot.get(&color).map(|(h, ..)| h), Some(drawn));
+    }
+
+    /// The GPU ledger counts every image the cache holds, the clamped copy too, by its
+    /// descriptor, and splits them by whether a material still holds them.
+    #[test]
+    fn the_gpu_ledger_counts_the_cache_and_its_clamped_copies() {
+        use crate::release::{image_bytes, GpuLedger};
+        let owned = OwnedData::new();
+        let mut cache = TextureCache::default();
+        let mut images = Assets::default();
+        let color = cache.get("old.dds", true, &owned.data, &mut images, None).unwrap();
+        let clamped = cache.get_clamped("old.dds", false, &owned.data, &mut images, None).unwrap();
+        let normal = cache.normal("old.dds", &owned.data, &mut images, None).unwrap().0;
+        let bytes = |h: &Handle<Image>| image_bytes(images.get(h).unwrap());
+        let (held, all) = (bytes(&color) + bytes(&clamped), bytes(&color) + bytes(&clamped) + bytes(&normal));
+        assert!(all > 0);
+        drop(normal);
+        let mut l = GpuLedger::default();
+        l.count_textures(cache.handles(), &cache.worker_copies(), &images);
+        assert_eq!((l.texture_count, l.textures_unsized), (3, 0));
+        assert_eq!((l.textures_in_use, l.textures_idle), (held, all - held));
+        drop((color, clamped));
+        l.count_textures(cache.handles(), &cache.worker_copies(), &images);
+        assert_eq!((l.textures_in_use, l.textures_idle), (0, all));
+    }
+
+    /// The worker list's copy of a texture taken into the cache is the cache's own (#5439):
+    /// the ledger counts the texture idle and the sweep sees it unused; the entry stays its
+    /// keep time in a regular sweep and goes at a travel trim's.
+    #[test]
+    fn worker_entries_are_the_cache_own_copies_and_go_at_a_trim() {
+        use crate::release::{GpuLedger, ImageHints, KeepLimits, Unused, TRIM};
+        let owned = OwnedData::new();
+        let mut cache = TextureCache::default();
+        let mut images = Assets::default();
+        let provider = images.get_handle_provider();
+        let warmed = worker_texture("old.dds", TextureUsage::Color, &owned.data, &TextureSnapshot::new(), &cache.workers, &provider, true).unwrap();
+        drop(warmed);
+        assert_eq!(cache.take_workers(&mut images, 1.0), 1);
+        assert_eq!(cache.worker_copies().values().sum::<usize>(), 1);
+        let mut l = GpuLedger::default();
+        l.count_textures(cache.handles(), &cache.worker_copies(), &images);
+        assert!(l.textures_in_use == 0 && l.textures_idle > 0, "the worker copy holds nothing");
+        // A regular sweep without a grace time sees it unused and drops it; the worker entry
+        // waits out its keep time.
+        let (mut idle, hints) = (Unused::default(), ImageHints::default());
+        assert_eq!(cache.release(&mut idle, &hints, 2.0, KeepLimits { secs: 0.0, max: 100 }), 1);
+        assert_eq!(cache.workers.entries_len(), 1);
+        // A trim drops it whatever its age.
+        cache.release(&mut idle, &hints, 3.0, TRIM);
+        assert_eq!(cache.workers.entries_len(), 0);
     }
 }
 
