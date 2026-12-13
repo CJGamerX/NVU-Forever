@@ -1,7 +1,8 @@
 use crate::{
     collect_meshes_for_gpu_building,
     render::{PreprocessBindGroups, PreprocessPipelines},
-    set_mesh_motion_vector_flags, DrawMesh, MeshPipeline, MeshPipelineKey, MeshPipelineSystems,
+    set_mesh_motion_vector_flags, DrawMesh, FirstRenderSubstep, MeshPipeline, MeshPipelineKey,
+    MeshPipelineSystems,
     RenderLightmaps, RenderMeshInstanceFlags, RenderMeshInstances, SetMeshBindGroup,
     SetMeshViewBindGroup, SetMeshViewBindingArrayBindGroup, ViewKeyCache,
 };
@@ -748,7 +749,10 @@ impl SpecializedMeshPipeline for Wireframe3dPipeline {
         key: Self::Key,
         layout: &MeshVertexBufferLayoutRef,
     ) -> Result<RenderPipelineDescriptor, SpecializedMeshPipelineError> {
-        let mut descriptor = self.mesh_pipeline.specialize(key.mesh_key, layout)?;
+        // NVForever surface buffer (engine/vendor/README.md): the wireframe pass attaches the
+        // main target alone, so its pipelines never take the buffer's targets.
+        let mesh_key = key.mesh_key - MeshPipelineKey::NVF_SURFACE_BUFFER;
+        let mut descriptor = self.mesh_pipeline.specialize(mesh_key, layout)?;
 
         if key.xray_mode {
             descriptor.primitive.cull_mode = None;
@@ -1407,9 +1411,12 @@ pub fn check_wireframe_entities_needing_specialization(
     mut entities_needing_specialization: ResMut<WireframeEntitiesNeedingSpecialization>,
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
     mut removed_mesh_3d_wireframe_components: RemovedComponents<Mesh3dWireframe>,
+    first_render_substep: Option<Res<FirstRenderSubstep>>,
 ) {
-    entities_needing_specialization.changed.clear();
-    entities_needing_specialization.removed.clear();
+    if first_render_substep.is_none_or(|step| step.0) {
+        entities_needing_specialization.changed.clear();
+        entities_needing_specialization.removed.clear();
+    }
 
     // Gather all entities that need their specializations regenerated.
     for entity in &needs_specialization {

@@ -117,6 +117,7 @@ impl Plugin for CraftingPlugin {
             aid.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
         app.init_resource::<RecipeMenu>()
+            .init_resource::<ImprovedRecipeMemory>()
             .add_message::<RecipeInput>()
             .insert_resource(RecipeAid(aid))
             .add_systems(Update, (scripts_open, (keys.in_set(NormalInput), draw).chain().run_if(in_state(PlayState::Menu))).chain().in_set(PlaySet::Ui))
@@ -132,6 +133,67 @@ struct RecipeAid(Vec<(f32, String)>);
 /// The recipe menu while it is open.
 #[derive(Resource, Default)]
 pub struct RecipeMenu(pub Option<Open>);
+
+/// Per-category `(filter, selected_recipe)` remembered across `RecipeMenu` re-opens when
+/// `EnableImprovedRecipeMenu` has been activated in the session
+/// [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu;
+/// design, #6766: no third-party DLL or source consulted].
+#[derive(Resource, Default)]
+struct ImprovedRecipeMemory(std::collections::HashMap<FormId, (usize, Option<FormId>)>);
+
+/// Whether accepting a craftable recipe opens the "How many?" prompt: vanilla always asks
+/// when `most >= 1`; with `EnableImprovedRecipeMenu` active, single-craft (`most == 1`)
+/// crafts immediately and only `most > 1` opens the quantity prompt
+/// [documented: https://geckwiki.com/index.php?title=EnableImprovedRecipeMenu;
+/// design, #6766: no third-party DLL or source consulted].
+fn should_prompt_quantity(improved: bool, most: u32) -> bool {
+    if improved { most > 1 } else { most >= 1 }
+}
+
+/// Record the open menu's current `(filter, selected_recipe)` for `open.category`.
+fn remember_improved_selection(
+    rt: &mut crate::script::Runtime,
+    sim: &mut SimState,
+    open: &Open,
+    memory: &mut ImprovedRecipeMemory,
+) {
+    let recipe = open
+        .drawn
+        .as_ref()
+        .and_then(|d| d.rows.get(open.selected.min(d.rows.len().saturating_sub(1))))
+        .map(|r| r.recipe)
+        .or_else(|| {
+            let v = view(rt, sim, open);
+            v.rows.get(open.selected.min(v.rows.len().saturating_sub(1))).map(|r| r.recipe)
+        });
+    memory.0.insert(open.category, (open.filter, recipe));
+}
+
+/// Restore a remembered `(filter, selected_recipe)` for `open.category` when
+/// `EnableImprovedRecipeMenu` is active; returns the freshly computed `View`.
+fn open_view_with_improved_memory(
+    rt: &mut crate::script::Runtime,
+    sim: &mut SimState,
+    open: &mut Open,
+    memory: &ImprovedRecipeMemory,
+) -> View {
+    if rt.game.improved_recipe_menu() {
+        if let Some(&(saved_filter, saved_recipe)) = memory.0.get(&open.category) {
+            let probe = view(rt, sim, open);
+            open.filter = saved_filter.min(probe.filters);
+            let v = view(rt, sim, open);
+            if let Some(id) = saved_recipe {
+                if let Some(pos) = v.rows.iter().position(|r| r.recipe == id) {
+                    open.selected = pos;
+                    open.first = keep_in_view(0, pos, v.rows.len(), ROWS);
+                    return view(rt, sim, open);
+                }
+            }
+            return v;
+        }
+    }
+    view(rt, sim, open)
+}
 
 impl RecipeMenu {
     pub(crate) fn normal_same_session(&self,category:FormId,station:Option<FormId>,filter:usize,
@@ -277,6 +339,8 @@ pub(crate) struct View {
     quantity: Option<(i32, i32)>,
     /// The names the hints use (`crate::pad::labels`).
     labels: crate::pad::Labels,
+    /// The WASD-as-arrow-keys tweak: the Accept hint names Space (`crate::pad::accept_keys`).
+    wasd: bool,
 }
 
 impl View {
@@ -303,9 +367,9 @@ fn label(r: &RecipeDef) -> String {
 
 /// The recipes a category lists for the player now: its own or its subcategory's, their
 /// conditions passing, by name.
-fn listed(rt: &mut crate::script::Runtime, category: FormId) -> Vec<&'static RecipeDef> {
+fn listed(rt: &mut crate::script::Runtime, category: FormId) -> Vec<std::borrow::Cow<'static, RecipeDef>> {
     let data: &'static fnv_game::data::GameData = rt.game.data;
-    let mut out: Vec<&RecipeDef> = data.recipes.values().filter(|r| r.listed_under(category)).collect();
+    let mut out: Vec<std::borrow::Cow<'static, RecipeDef>> = data.recipes_in_category(category);
     // The record's conditions and AddRecipeCondition's (`fnv_game::nvse_jip12`).
     out.retain(|r| rt.game.conditions_pass(&r.conditions, Some(FormId::PLAYER_REF), None, "recipe") && rt.game.recipe_conditions_pass(r.form));
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.form.0.cmp(&b.form.0)));
@@ -349,15 +413,15 @@ pub(crate) fn refresh_open(rt: &mut crate::script::Runtime, sim: &mut SimState, 
         let now_recipe = v.rows.get(open.selected).map(|r| r.recipe);
         let max_make = now_recipe
             .filter(|&id| keep.is_none() || Some(id) == keep)
-            .and_then(|id| rt.game.data.recipes.get(&id))
+            .and_then(|id| rt.game.data.recipe(id))
             .map(|r| {
                 if free_crafting(rt) {
                     u32::MAX
                 } else {
                     crate::script::with_world(rt, sim, |rt| {
-                        if lacks(rt, r).is_empty() {
+                        if lacks(rt, &r).is_empty() {
                             let counts: Vec<(FormId, i64)> = r.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
-                            times_possible(r, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
+                            times_possible(&r, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
                         } else {
                             0
                         }
@@ -391,7 +455,7 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
         let have = |rt: &mut crate::script::Runtime, item: FormId| rt.game.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0) as i64;
         // The recipes that can be made now come first, each part by name (owner's
         // request 2026-10-26).
-        let mut listed: Vec<(&RecipeDef, bool)> = all.into_iter().filter(|r| filter.is_none_or(|f| r.subcategory == Some(f))).map(|r| (r, lacks(rt, r).is_empty())).collect();
+        let mut listed: Vec<(&RecipeDef, bool)> = all.iter().filter(|r| filter.is_none_or(|f| r.subcategory == Some(f))).map(|r| (r.as_ref(), lacks(rt, r).is_empty())).collect();
         listed.sort_by_key(|&(_, ready)| !ready);
         let shown: Vec<&RecipeDef> = listed.iter().map(|l| l.0).collect();
         let ysi_on = rt.game.ysi_active();
@@ -422,17 +486,18 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
             Some(_) => subs[open.filter - 1].0.to_uppercase(),
         };
         let chosen = shown.get(selected).copied();
-        let name = |id: FormId| crate::menu::model::display_name(forms, id);
+        // The world is the game's here (`with_world`): names a script set show (#7305).
+        let name = |rt: &crate::script::Runtime, id: FormId| crate::menu::model::display_name(&rt.game.world, id);
         let made_at = chosen.and_then(|r| r.category).and_then(|c| data.recipe_categories.get(&c)).map_or_else(String::new, |c| c.name.clone());
         let skill = chosen.and_then(|r| r.skill).map(|(av, level)| (skill_name(av).to_string(), fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, av).max(0.0).floor() as u32, level));
         let skill_record = chosen.and_then(|r| r.skill).map(|(av, _)| fnv_game::chargen::skill_name(&rt.game, av));
-        let ingredients: Vec<(FormId, String, u32, u32)> = chosen.map(|r| r.ingredients.iter().map(|&(i, n)| (i, name(i), have(rt, i).max(0) as u32, recipe_count(n))).collect()).unwrap_or_default();
+        let ingredients: Vec<(FormId, String, u32, u32)> = chosen.map(|r| r.ingredients.iter().map(|&(i, n)| (i, name(rt, i), have(rt, i).max(0) as u32, recipe_count(n))).collect()).unwrap_or_default();
         let ingredient_ysi = if ysi_on {
             ingredients.iter().map(|(id, _, _, _)| rt.game.ysi_item_display(*id)).collect()
         } else {
             Vec::new()
         };
-        let item = chosen.and_then(|r| r.outputs.first()).and_then(|o| match forms.get(o.0).map(|b| &b.data) {
+        let item = chosen.and_then(|r| r.outputs.first()).and_then(|o| match forms.get(o.0).as_deref().map(|b| &b.data) {
             Some(fnv_sim::forms::BaseData::Item(it)) => Some((it.weight, it.value, it.icon.clone())),
             _ => None,
         });
@@ -440,7 +505,7 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
         let first = if open.pointer_pick {open.first.min(rows.len().saturating_sub(1))}
             else {keep_in_view(open.first, selected, rows.len(), ROWS)};
         let filtered = known - rows.len();
-        View { title, rows, filters: subs.len(), subcategory, filtered, selected, first, made_at, skill, skill_record, ingredients, ingredient_ysi, weight, value, icon, effects: None, quantity: open.quantity, labels: crate::pad::labels() }
+        View { title, rows, filters: subs.len(), subcategory, filtered, selected, first, made_at, skill, skill_record, ingredients, ingredient_ysi, weight, value, icon, effects: None, quantity: open.quantity, labels: crate::pad::labels(), wasd: rt.game.tweaks.wasd_as_arrow_keys }
     })
 }
 
@@ -453,24 +518,48 @@ fn scripts_open(
     state: Res<State<PlayState>>,
     mut next: ResMut<NextState<PlayState>>,
     mut menu: ResMut<RecipeMenu>,
+    memory: Res<ImprovedRecipeMemory>,
     active: Res<crate::menu::ActiveMenu>,
     mut sounds: MessageWriter<UiSound>,
 ) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    if rt.game.recipe_requests.is_empty() {
+        return;
+    }
+    // If the recipe menu is already open (e.g. an `OnCrafting` handler calling
+    // `ShowRecipeMenu <category>` to redraw/stay open), consume the request
+    // in place so exiting later does not see a stale request and re-open the menu [design].
+    if let Some(open) = menu.0.as_mut() {
+        if *state.get() != PlayState::Menu {
+            return;
+        }
+        let Some(r) = rt.game.recipe_requests.pop() else { return };
+        rt.game.recipe_requests.clear();
+        let v = if r.category == open.category {
+            open.drawn = None;
+            view(rt, &mut sim, open)
+        } else {
+            *open = Open { category: r.category, station: r.station, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
+            view(rt, &mut sim, open)
+        };
+        rt.game.set_recipe_menu(Some((Some(open.category), v.rows.get(v.selected).map(|r| r.recipe))));
+        return;
+    }
     let here = matches!(*state.get(), PlayState::Playing | PlayState::Dialogue);
-    if rt.game.recipe_requests.is_empty() || !here || menu.is_open() || active.0.is_some() {
+    if !here || active.0.is_some() {
         return;
     }
     let Some(r) = rt.game.recipe_requests.pop() else { return };
     rt.game.recipe_requests.clear();
-    let open = Open { category: r.category, station: r.station, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
-    let v = view(rt, &mut sim, &open);
+    let mut open = Open { category: r.category, station: r.station, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
+    let v = open_view_with_improved_memory(rt, &mut sim, &mut open, &memory);
+    rt.game.set_recipe_menu(Some((Some(open.category), v.rows.get(v.selected).map(|r| r.recipe))));
     let name = rt.game.data.recipe_categories.get(&r.category).map_or_else(|| r.category.to_string(), |c| c.name.clone());
     let first: Vec<&str> = v.rows.iter().take(6).map(|r| r.label.as_str()).collect();
     info!(
         "recipe menu: open {name} ({} recipes listed of {} known, {} ready; station {}): {}",
         v.rows.len(),
-        rt.game.data.recipes.len(),
+        rt.game.data.total_recipes_len(),
         v.rows.iter().filter(|r| r.ready).count(),
         open.station.map_or("none".to_string(), |s| s.to_string()),
         first.join(", ")
@@ -508,7 +597,7 @@ fn keys(
     mut moved: MessageReader<bevy::window::CursorMoved>,
     mut asked: MessageReader<RecipeInput>,
     mut commands: Commands,
-    (mut normal,preferences):(crate::menu::normal_services::Commits,crate::maintenance_touch::Requests),
+    (mut normal,preferences,mut p2b_hooks):(crate::menu::normal_services::Commits,crate::maintenance_touch::Requests,Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
 ) {
     let keys = keys.snapshot();
     let asked: Vec<RecipeInput> = asked.read().copied().collect();
@@ -599,8 +688,11 @@ fn keys(
         if keys.any_just_pressed(qty_accept.iter().copied()) || make || act("accept") {
             open.quantity = None;
             let chosen = v.rows.get(open.selected.min(v.rows.len().saturating_sub(1))).map(|r| r.recipe);
-            if let Some(recipe) = chosen.and_then(|f| rt.game.data.recipes.get(&f)) {
-                make_recipe(rt, &mut sim, recipe, to as u32, &mut sounds, corner.as_deref_mut());
+            if let Some(recipe) = chosen.and_then(|f| rt.game.data.recipe(f)) {
+                crate::script::with_world(rt, &mut sim, |rt| {
+                    dispatch_quantity_ok_click(&mut rt.game, open.category, recipe.form, to, most);
+                });
+                make_recipe(rt, &mut sim, &recipe, to as u32, &mut sounds, corner.as_deref_mut(), p2b_hooks.as_deref_mut());
                 follow_made(rt, &mut sim, open, recipe.form);
                 if normal_confirmed {open.pointer_pick=false;}
             }
@@ -703,43 +795,106 @@ fn keys(
     };
     if keys.any_just_pressed(accept_keys.iter().copied()) || clicked == Some(RecipeButton::Accept) || act("accept") {
         let chosen = v.rows.get(open.selected.min(n.saturating_sub(1))).map(|r| r.recipe);
-        let Some(recipe) = chosen.and_then(|f| rt.game.data.recipes.get(&f)) else { return };
+        let Some(recipe) = chosen.and_then(|f| rt.game.data.recipe(f)) else { return };
         // Any can be made: how many? (module notes)
         let most = crate::script::with_world(rt, &mut sim, |rt| {
-            if !lacks(rt, recipe).is_empty() {
+            if !lacks(rt, &recipe).is_empty() {
                 return 0;
             }
             let counts: Vec<(FormId, i64)> = recipe.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
-            times_possible(recipe, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
+            times_possible(&recipe, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
         });
-        if most >= 1 {
+        if should_prompt_quantity(rt.game.improved_recipe_menu(), most) {
             info!("recipe menu: how many? 1 of {most} ({:?})", recipe.name);
             open.quantity = Some((1, most.min(i32::MAX as u32) as i32));
             sounds.write(UiSound { menu: UiMenu::Recipe, event: UiEvent::Opened });
             return;
         }
-        make_recipe(rt, &mut sim, recipe, 1, &mut sounds, corner.as_deref_mut());
+        make_recipe(rt, &mut sim, &recipe, 1, &mut sounds, corner.as_deref_mut(), p2b_hooks.as_deref_mut());
         follow_made(rt, &mut sim, open, recipe.form);
         // What the player has changed: draw it again.
         open.drawn = None;
     }
 }
 
-/// After making `recipe` the ready recipes may have moved (they are listed first): the
-/// choice stays on it, kept in view.
+const QUANTITY_OK_BUTTON_PATH: &str = "QuantityMenu/NOGLOW_BRANCH/QM_MainRect/QM_OKButton";
+
+/// Sync `GetRecipeMenuCategory`/`GetRecipeMenuSelection` and `QuantityMenu`'s
+/// `QM_AmountMeter` traits (`user0`/`user2` -> `_Value`), then dispatch the vanilla
+/// `OnMenuClick` hook on `QuantityMenu/NOGLOW_BRANCH/QM_MainRect/QM_OKButton` when
+/// `RecipeMenu`'s "How many?" prompt commits (mouse click, keyboard `Enter`/`A`, touch,
+/// or test aid) [design].
+fn dispatch_quantity_ok_click(
+    game: &mut fnv_game::Game<'_>,
+    category: FormId,
+    recipe: FormId,
+    amount: i32,
+    most: i32,
+) -> usize {
+    game.set_recipe_menu(Some((Some(category), Some(recipe))));
+    if game.ui_tree.menu(crate::tiles::menus::QUANTITY_MENU).is_none() && game.ui_files.is_some() {
+        game.ui_prompt = Some(fnv_game::game::menus::QUANTITY);
+        fnv_game::ui_loading::sync(game, false, false);
+    }
+    if game.ui_tree.menu(crate::tiles::menus::QUANTITY_MENU).is_some() {
+        crate::tiles::menus::write_quantity(
+            &mut game.ui_tree,
+            crate::tiles::menus::Amount { amount, most },
+        );
+        game.ui_tree.update();
+    }
+    let tile_id = game
+        .ui_tree
+        .find_tile(QUANTITY_OK_BUTTON_PATH)
+        .map_or(-1.0, |t| fnv_game::ui_input::tile_id(&game.ui_tree, t));
+    game.jip_menu_click(
+        crate::tiles::menus::QUANTITY_MENU,
+        QUANTITY_OK_BUTTON_PATH,
+        f64::from(fnv_game::game::menus::QUANTITY),
+        tile_id,
+        "QM_OKButton",
+    )
+}
+
+/// After making `recipe` the ready recipes may have moved (they are listed first). While
+/// the recipe can still be made the choice stays on it, kept in view. When that was the
+/// last of it, the recipe has dropped among those that cannot be made: the choice keeps
+/// its place in the list instead, so the next ready recipe is under it and the list does
+/// not jump to the bottom (#6523; our own rule [design], the original's is not observed).
 fn follow_made(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &mut Open, recipe: FormId) {
     let v = view(rt, sim, open);
-    if let Some(i) = v.rows.iter().position(|r| r.recipe == recipe) {
+    let rows: Vec<(FormId, bool)> = v.rows.iter().map(|r| (r.recipe, r.ready)).collect();
+    if let Some(i) = choice_after_made(&rows, open.selected, recipe) {
         open.selected = i;
         open.pointer_pick = false;
-        open.first = keep_in_view(open.first, i, v.rows.len(), ROWS);
+        open.first = keep_in_view(open.first, i, rows.len(), ROWS);
     }
+}
+
+/// The row chosen after `recipe` was made, in the rebuilt list (`rows`: recipe and whether
+/// it can be made, the ready ones first): the recipe's own row while it is ready, else
+/// the place the choice had, held among the ready rows when there are any. `None` when
+/// the list is empty.
+fn choice_after_made(rows: &[(FormId, bool)], selected: usize, recipe: FormId) -> Option<usize> {
+    if let Some(i) = rows.iter().position(|&(id, ready)| id == recipe && ready) {
+        return Some(i);
+    }
+    let ready = rows.iter().filter(|r| r.1).count();
+    let last = if ready > 0 { ready } else { rows.len() }.checked_sub(1)?;
+    Some(selected.min(last))
 }
 
 /// Make `recipe` `times` times: the ingredients go, the outputs come, an "added" line
 /// each in the corner (module notes).
-fn make_recipe(rt: &mut crate::script::Runtime, sim: &mut SimState, recipe: &RecipeDef, times: u32, sounds: &mut MessageWriter<UiSound>, corner: Option<&mut crate::corner_messages::CornerMessages>) {
-    let forms = sim.forms;
+fn make_recipe(
+    rt: &mut crate::script::Runtime,
+    sim: &mut SimState,
+    recipe: &RecipeDef,
+    times: u32,
+    sounds: &mut MessageWriter<UiSound>,
+    corner: Option<&mut crate::corner_messages::CornerMessages>,
+    p2b_hooks: Option<&mut crate::codemod_p2b::Phase2bEventQueue>,
+) {
     let made = crate::script::with_world(rt, sim, |rt| {
         let skill = recipe.skill.map_or(0.0, |(av, _)| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, av));
         let counts: Vec<(FormId, i64)> = recipe.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
@@ -796,7 +951,14 @@ fn make_recipe(rt: &mut crate::script::Runtime, sim: &mut SimState, recipe: &Rec
                     rt.game.item_crafted(i, i64::from(k));
                 }
             });
-            let what = added.iter().map(|(i, k)| format!("{k} x {}", crate::menu::model::display_name(forms, *i))).collect::<Vec<_>>().join(", ");
+            if let Some(q) = p2b_hooks.filter(|q| q.wants(crate::codemod_p2b::Phase2bHook::Craft)) {
+                q.push(crate::codemod_p2b::Phase2bEvent::Craft {
+                    recipe: recipe.form,
+                    outputs: added.clone(),
+                    times,
+                });
+            }
+            let what = added.iter().map(|(i, k)| format!("{k} x {}", crate::menu::model::display_name(&sim.world, *i))).collect::<Vec<_>>().join(", ");
             if times > 1 {
                 info!("recipe menu: made {times} x {:?} ({what})", recipe.name);
             } else {
@@ -806,7 +968,7 @@ fn make_recipe(rt: &mut crate::script::Runtime, sim: &mut SimState, recipe: &Rec
             // ToggleCraftingMessages 0 keeps them off (`fnv_game::nvse_jip6`).
             if let Some(c) = corner.filter(|_| rt.game.crafting_messages_shown()) {
                 for (i, k) in added {
-                    let name = crate::menu::model::display_name(forms, i);
+                    let name = crate::menu::model::display_name(&sim.world, i);
                     c.push(if k > 1 { trf("{name} ({count}) added", &[("name", &name), ("count", &k)]) } else { trf("{name} added", &[("name", &name)]) }.into());
                 }
             }
@@ -1012,7 +1174,7 @@ fn spawn(commands: &mut Commands, look: &RecipeLook, presentation:(&View,crate::
             // Accept and Exit [observed: "Accept  A)", "Exit  X)"].
             let ready = v.rows.get(v.selected).is_some_and(|r| r.ready);
             let hint_at = crate::pad::at_menu(fnv_game::crafting::RECIPE_MENU);
-            let accept = format!("Accept  {}", crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels));
+            let accept = format!("Accept  {}", crate::pad::hint_as(crate::pad::accept_keys(v.wasd), hint_at, v.labels));
             let exit = format!("Exit  {}", crate::pad::hint_as(&[KeyCode::KeyX, KeyCode::Escape], hint_at, v.labels));
             for (k, (label, b, on)) in [(accept.as_str(), RecipeButton::Accept, ready), (exit.as_str(), RecipeButton::Exit, true)].into_iter().enumerate() {
                 let w = crate::pad::hint_width(&look.row, label, glyphs)*look.row.scale;
@@ -1032,10 +1194,19 @@ fn spawn(commands: &mut Commands, look: &RecipeLook, presentation:(&View,crate::
 }
 
 /// The recipe menu closed: the scripts' getters give nothing again.
-fn forget_closed(menu: Res<RecipeMenu>, script: Option<ResMut<ScriptState>>, mut was_open: Local<bool>) {
+fn forget_closed(
+    menu: Res<RecipeMenu>,
+    mut memory: ResMut<ImprovedRecipeMemory>,
+    script: Option<ResMut<ScriptState>>,
+    mut was_open: Local<bool>,
+) {
     let open = menu.0.is_some();
+    let rt = script.and_then(|s| s.into_inner().rt.as_mut());
+    if rt.as_ref().is_none_or(|rt| !rt.game.improved_recipe_menu()) && !memory.0.is_empty() {
+        memory.0.clear();
+    }
     if *was_open && !open {
-        if let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) {
+        if let Some(rt) = rt {
             rt.game.set_recipe_menu(None);
         }
     }
@@ -1053,7 +1224,7 @@ fn spawn_prompt(root: &mut ChildSpawnerCommands, (amount, most): (i32, i32), wor
 /// [`view`] with the selected output's effects (`forms`: where they are read from).
 pub(crate) fn view_with_effects(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &Open, forms: Option<&mut EffectForms>) -> View {
     let mut v = view(rt, sim, open);
-    let output = v.rows.get(v.selected).and_then(|r| rt.game.data.recipes.get(&r.recipe)).and_then(|r| r.outputs.first()).map(|o| o.0);
+    let output = v.rows.get(v.selected).and_then(|r| rt.game.data.recipe(r.recipe)).and_then(|r| r.outputs.first().copied()).map(|o| o.0);
     v.effects = output.zip(forms).and_then(|(o, f)| effects_of(sim, f, o));
     v
 }
@@ -1183,14 +1354,24 @@ fn effects_of(sim: &SimState, forms: &mut crate::pipboy::stats::read::Forms, ite
     Some(changes_text(&changes))
 }
 
-fn close(mut commands: Commands, mut menu: ResMut<RecipeMenu>, roots: Query<Entity, With<RecipeRoot>>, script: Option<ResMut<ScriptState>>) {
-    if menu.0.take().is_none() {
+fn close(
+    mut commands: Commands,
+    mut menu: ResMut<RecipeMenu>,
+    mut memory: ResMut<ImprovedRecipeMemory>,
+    roots: Query<Entity, With<RecipeRoot>>,
+    script: Option<ResMut<ScriptState>>,
+    mut sim: ResMut<SimState>,
+) {
+    let Some(open) = menu.0.take() else {
         return;
-    }
+    };
     for e in &roots {
         commands.entity(e).despawn();
     }
     if let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) {
+        if rt.game.improved_recipe_menu() {
+            remember_improved_selection(rt, &mut sim, &open, &mut memory);
+        }
         if rt.game.menu == Some(RECIPE_MENU) {
             rt.game.close_menu();
         }
@@ -1237,6 +1418,7 @@ pub fn report_progress_fixture(step: usize) -> RecipeMenu {
         effects: None,
         quantity: o.quantity,
         labels: Default::default(),
+        wasd: false,
     });
     o.pointer_pick = step >= 7;
     RecipeMenu(Some(o))
@@ -1385,7 +1567,7 @@ mod tests {
         let recipe_for_sys = recipe.clone();
         app.add_systems(Update, move |mut script: ResMut<ScriptState>, mut sim: ResMut<SimState>, mut sounds: MessageWriter<UiSound>| {
             let rt = script.rt.as_mut().unwrap();
-            make_recipe(rt, &mut sim, &recipe_for_sys, 2, &mut sounds, None);
+            make_recipe(rt, &mut sim, &recipe_for_sys, 2, &mut sounds, None, None);
         });
         app.update();
 
@@ -1504,5 +1686,520 @@ mod tests {
         let after = view(rt, &mut sim, &open);
         assert_eq!(after.rows.iter().map(|r| (r.recipe, r.ready)).collect::<Vec<_>>(), vec![(FormId(RCPE_A), true), (FormId(RCPE_B), true)]);
         assert_eq!(after.rows[after.selected].recipe, FormId(RCPE_B));
+    }
+
+    #[test]
+    fn making_the_last_of_a_recipe_keeps_the_choice_among_the_ready_ones() {
+        let (a, b, c, d) = (FormId(1), FormId(2), FormId(3), FormId(4));
+        // Still ready: the choice follows the recipe to where it sorts now.
+        assert_eq!(choice_after_made(&[(a, true), (b, true), (c, false)], 0, b), Some(1));
+        // The last of `a` was made, it dropped below the ready ones: the choice keeps its
+        // place, the next ready recipe is under it.
+        assert_eq!(choice_after_made(&[(b, true), (c, true), (a, false), (d, false)], 0, a), Some(0));
+        // It was the last ready row: the choice steps to the ready row above.
+        assert_eq!(choice_after_made(&[(a, true), (b, true), (c, false), (d, false)], 2, c), Some(1));
+        // Nothing can be made any more: the place holds, within the list.
+        assert_eq!(choice_after_made(&[(a, false), (b, false)], 0, b), Some(0));
+        assert_eq!(choice_after_made(&[(a, false), (b, false)], 5, b), Some(1));
+        // The recipe is no longer listed (a filter): the place holds too.
+        assert_eq!(choice_after_made(&[(a, true), (b, true)], 1, d), Some(1));
+        assert_eq!(choice_after_made(&[], 0, a), None);
+    }
+
+    #[test]
+    fn scripts_open_consumes_same_category_reopen_while_open_and_syncs_recipe_menu() {
+        fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(6 + data.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+        fn rec(sig: &[u8; 4], id: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+            let body: Vec<u8> = subs.iter().flat_map(|s| s.iter().copied()).collect();
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            out.extend_from_slice(&body);
+            out
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(b"GRUP");
+            out.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&[0u8; 12]);
+            out.extend_from_slice(body);
+            out
+        }
+
+        const CAT: u32 = 0x920;
+        const OUT: u32 = 0x921;
+        const RCPE_A: u32 = 0x922;
+        let data_plain = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", &[0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(b"MISC", &rec(b"MISC", OUT, &[sub(b"EDID", b"OutItem\0"), sub(b"FULL", b"Out\0"), sub(b"DATA", &[1, 0, 0, 0, 0, 0, 0, 0])])),
+            top(b"RCCT", &rec(b"RCCT", CAT, &[sub(b"EDID", b"CampfireCat\0"), sub(b"FULL", b"Campfire\0")])),
+            top(b"RCPE", &rec(b"RCPE", RCPE_A, &[sub(b"EDID", b"AlphaR\0"), sub(b"FULL", b"Alpha Roast\0"), sub(b"DATA", &data_plain), sub(b"RCOD", &OUT.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())])),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "RedrawTest.esm".into()).unwrap();
+        let script = ScriptState::over_plugins(&[plugin]);
+        let rt = script.rt.as_ref().unwrap();
+        let sim = SimState { forms: rt.game.world.forms, refs: rt.game.world.placed, world: fnv_sim::World::new(rt.game.world.forms, rt.game.world.placed, fnv_sim::SimConfig::default()) };
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .insert_resource(script)
+            .insert_resource(sim)
+            .init_resource::<RecipeMenu>()
+            .init_resource::<ImprovedRecipeMemory>()
+            .init_resource::<crate::menu::ActiveMenu>()
+            .add_message::<UiSound>()
+            .add_systems(Update, scripts_open);
+
+        // Initial open queues a recipe request; scripts_open opens it and syncs recipe_menu.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.recipe_requests.push(fnv_game::crafting::RecipeRequest { station: None, category: FormId(CAT) });
+        app.update();
+        assert!(app.world().resource::<RecipeMenu>().is_open());
+        assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.other.jip12.recipe_menu, Some((Some(FormId(CAT)), Some(FormId(RCPE_A)))));
+
+        // While already open in PlayState::Menu, a same-category ShowRecipeMenu request
+        // (e.g. from OnCrafting) is consumed in place without leaving a stale request.
+        app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Menu);
+        app.update();
+        assert_eq!(*app.world().resource::<State<PlayState>>().get(), PlayState::Menu);
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.recipe_requests.push(fnv_game::crafting::RecipeRequest { station: Some(FormId::PLAYER_REF), category: FormId(CAT) });
+        app.update();
+        assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.recipe_requests.is_empty(), "same-category re-open request must be consumed while menu is open");
+        assert!(app.world().resource::<RecipeMenu>().is_open());
+        assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.other.jip12.recipe_menu, Some((Some(FormId(CAT)), Some(FormId(RCPE_A)))));
+    }
+
+    #[test]
+    fn recipe_quantity_enter_fires_qm_ok_button_click_with_meter_value_and_recipe_getters() {
+        fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(6 + data.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+        fn rec(sig: &[u8; 4], id: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+            let body: Vec<u8> = subs.iter().flat_map(|s| s.iter().copied()).collect();
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            out.extend_from_slice(&body);
+            out
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(b"GRUP");
+            out.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&[0u8; 12]);
+            out.extend_from_slice(body);
+            out
+        }
+
+        const CAT: u32 = 0x930;
+        const ING: u32 = 0x931;
+        const OUT: u32 = 0x932;
+        const RCPE_A: u32 = 0x933;
+        let data_plain = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", &[0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(
+                b"MISC",
+                &[
+                    rec(b"MISC", ING, &[sub(b"EDID", b"IngItem\0"), sub(b"FULL", b"Ing\0"), sub(b"DATA", &[1, 0, 0, 0, 0, 0, 0, 0])]),
+                    rec(b"MISC", OUT, &[sub(b"EDID", b"OutItem\0"), sub(b"FULL", b"Out\0"), sub(b"DATA", &[1, 0, 0, 0, 0, 0, 0, 0])]),
+                ]
+                .concat(),
+            ),
+            top(b"RCCT", &rec(b"RCCT", CAT, &[sub(b"EDID", b"CampfireCat\0"), sub(b"FULL", b"Campfire\0")])),
+            top(
+                b"RCPE",
+                &rec(
+                    b"RCPE",
+                    RCPE_A,
+                    &[
+                        sub(b"EDID", b"AlphaR\0"),
+                        sub(b"FULL", b"Alpha Roast\0"),
+                        sub(b"DATA", &data_plain),
+                        sub(b"RCIL", &ING.to_le_bytes()),
+                        sub(b"RCQY", &1u32.to_le_bytes()),
+                        sub(b"RCOD", &OUT.to_le_bytes()),
+                        sub(b"RCQY", &1u32.to_le_bytes()),
+                    ],
+                ),
+            ),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "QtyClickTest.esm".into()).unwrap();
+        let mut script = ScriptState::over_plugins(&[plugin]);
+        let mut sim = {
+            let rt = script.rt.as_ref().unwrap();
+            SimState { forms: rt.game.world.forms, refs: rt.game.world.placed, world: fnv_sim::World::new(rt.game.world.forms, rt.game.world.placed, fnv_sim::SimConfig::default()) }
+        };
+        // Player has 2 ingredients -> times_possible == 2.
+        sim.world.add_item(FormId::PLAYER_REF, FormId(ING), 2).unwrap();
+
+        {
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let src = fnv_ui::MemSource::default().with(
+                r"menus\quantity_menu.xml",
+                r#"<menu name="QuantityMenu"><class>&QuantityMenu;</class><rect name="NOGLOW_BRANCH"><image name="QM_Background"/><rect name="QM_MainRect"><rect name="QM_AmountMeter"><user0>1</user0><user2>0</user2><user3>1</user3><user4>10</user4><_Value><copy src="me()" trait="user2"/><div src="me()" trait="user0"/></_Value></rect><hotrect name="QM_OKButton"><id>12</id></hotrect></rect></rect></menu>"#,
+            );
+            game.ui_tree.load_menu(&src, r"menus\quantity_menu.xml").unwrap();
+            game.ui_tree.update();
+            // Register a generic OnMenuOpen 1077 -> OnMenuClick on mixed-case/slash
+            // QM_Mainrect\QM_OKButton -> OnMenuClose 1077 unregister hook pattern.
+            game.run_query(
+                r#"Begin Function { }
+SetOnMenuOpenEventHandler (begin function {int iMenuID}
+    DispatchEventAlt "*CraftHook_Menu" 1
+end) 1 1077
+SetOnMenuCloseEventHandler (begin function {int iMenuID}
+    DispatchEventAlt "*CraftHook_Menu" 0
+end) 1 1077
+SetEventHandlerAlt "*CraftHook_Menu" (begin function {int reg}
+    SetOnMenuClickEventHandler (begin function {int iMenuID, int iElementID, string_var sEN}
+        float fVal = GetUIFloatAlt "QuantityMenu/NOGLOW_BRANCH/QM_Mainrect\QM_AmountMeter\_Value"
+        if fVal != 0.0
+            ref rRec = GetRecipeMenuSelection
+            Player.AuxVarSetRef "*CraftHook_Itm" rRec
+            ref rCat = GetRecipeMenuCategory
+            Player.AuxVarSetRef "*CraftHook_Cat" rCat
+            Player.AuxVarSetFlt "*CraftHook_Val" fVal
+            Player.AuxVarSetFlt "*CraftHook_Menu" iMenuID
+            Player.AuxVarSetFlt "*CraftHook_Elem" iElementID
+            Player.AuxVarSetStr "*CraftHook_Name" sEN
+            Player.AuxVarSetFlt "*CraftHook_Count" ((Player.AuxVarGetFlt "*CraftHook_Count") + 1)
+        endif
+    end) reg "QuantityMenu/NOGLOW_BRANCH/QM_Mainrect\QM_OKButton"
+end)
+Player.ShowRecipeMenu CampfireCat
+End
+"#,
+                Default::default(),
+            )
+            .unwrap();
+        }
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .insert_resource(script)
+            .insert_resource(sim)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<RecipeMenu>()
+            .init_resource::<ImprovedRecipeMemory>()
+            .init_resource::<RecipeAid>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<crate::menu::ActiveMenu>()
+            .add_message::<UiSound>()
+            .add_message::<bevy::window::CursorMoved>()
+            .add_message::<RecipeInput>()
+            .add_systems(Update, (scripts_open, keys.run_if(in_state(PlayState::Menu))).chain())
+            .add_systems(OnExit(PlayState::Menu), close);
+
+        // Frame 1: scripts_open consumes ShowRecipeMenu and enters PlayState::Menu.
+        app.update();
+        assert!(app.world().resource::<RecipeMenu>().is_open());
+
+        // Frame 2: Enter on RecipeMenu opens the "How many?" prompt (1 of 2).
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), Some((1, 2)));
+
+        // Frame 3: Cancel with Escape must NOT fire QM_OKButton OnMenuClick.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), None);
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*CraftHook_Count\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Num(0.0),
+                "cancelling QuantityMenu must not fire QM_OKButton OnMenuClick"
+            );
+        }
+
+        // Frame 4: Re-open QuantityMenu with Enter (1 of 2).
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), Some((1, 2)));
+
+        // Frame 5: Confirm QuantityMenu with Enter -> crafts 1 of 2 and fires QM_OKButton OnMenuClick!
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), None);
+        assert_eq!(app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, FormId(OUT)).unwrap_or(0), 1);
+        assert_eq!(app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, FormId(ING)).unwrap_or(0), 1);
+
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*CraftHook_Count\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Num(1.0),
+                "keyboard Enter on QuantityMenu must fire QM_OKButton OnMenuClick"
+            );
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*CraftHook_Val\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Num(0.5),
+                "QM_AmountMeter/_Value must reflect amount/most (1/2 = 0.5) before OnMenuClick runs"
+            );
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetRef \"*CraftHook_Itm\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Ref(RCPE_A),
+                "GetRecipeMenuSelection must return the crafted RCPE inside OnMenuClick"
+            );
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetRef \"*CraftHook_Cat\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Ref(CAT),
+                "GetRecipeMenuCategory must return the bench RCCT inside OnMenuClick"
+            );
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*CraftHook_Menu\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Num(f64::from(fnv_game::game::menus::QUANTITY)),
+                "OnMenuClick iMenuID must be QuantityMenu (1016)"
+            );
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetFlt \"*CraftHook_Elem\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Num(12.0),
+                "OnMenuClick iElementID must match QM_OKButton's <id>"
+            );
+            assert_eq!(
+                game.run_query("Begin Function {}\nSetFunctionValue (Player.AuxVarGetStr \"*CraftHook_Name\")\nEnd\n", Default::default()).unwrap(),
+                fnv_script::vm::XVal::Str("qm_okbutton".into()),
+                "OnMenuClick sEN must be lowercase tile name"
+            );
+        }
+
+        // Frame 6: Exit RecipeMenu with Escape -> OnMenuClose 1077 unregisters the click handler.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        app.update(); // run OnExit(PlayState::Menu)
+        assert!(!app.world().resource::<RecipeMenu>().is_open());
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            let ran = game.jip_menu_click(
+                crate::tiles::menus::QUANTITY_MENU,
+                QUANTITY_OK_BUTTON_PATH,
+                f64::from(fnv_game::game::menus::QUANTITY),
+                12.0,
+                "QM_OKButton",
+            );
+            assert_eq!(ran, 0, "OnMenuClose 1077 must unregister the QM_OKButton click handler");
+        }
+    }
+
+    #[test]
+    fn improved_recipe_menu_quantity_prompt_and_selection_memory() {
+        // 1. Quantity prompt rule: vanilla asks for most >= 1; improved skips when most == 1.
+        assert!(!should_prompt_quantity(false, 0));
+        assert!(should_prompt_quantity(false, 1));
+        assert!(should_prompt_quantity(false, 3));
+        assert!(!should_prompt_quantity(true, 0));
+        assert!(!should_prompt_quantity(true, 1));
+        assert!(should_prompt_quantity(true, 2));
+
+        // 2. Per-category selection & filter memory across re-opens (vanilla off vs improved on).
+        fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(6 + data.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            out.extend_from_slice(data);
+            out
+        }
+        fn rec(sig: &[u8; 4], id: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+            let body = subs.concat();
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&[0u8; 8]);
+            out.extend_from_slice(&body);
+            out
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(24 + body.len());
+            out.extend_from_slice(b"GRUP");
+            out.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            out.extend_from_slice(sig);
+            out.extend_from_slice(&[0u8; 12]);
+            out.extend_from_slice(body);
+            out
+        }
+
+        const CAT: u32 = 0x900;
+        const SUB_FOOD: u32 = 0x901;
+        const OUT: u32 = 0x902;
+        const RCPE_A: u32 = 0x910;
+        const RCPE_B: u32 = 0x911;
+        let data_plain = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        let data_sub = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), SUB_FOOD.to_le_bytes()].concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", &[0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(b"MISC", &rec(b"MISC", OUT, &[sub(b"EDID", b"OutItem\0"), sub(b"FULL", b"Out\0"), sub(b"DATA", &[1, 0, 0, 0, 0, 0, 0, 0])])),
+            top(
+                b"RCCT",
+                &[
+                    rec(b"RCCT", CAT, &[sub(b"EDID", b"CampfireCat\0"), sub(b"FULL", b"Campfire\0")]),
+                    rec(b"RCCT", SUB_FOOD, &[sub(b"EDID", b"FoodSub\0"), sub(b"FULL", b"Food\0")]),
+                ]
+                .concat(),
+            ),
+            top(
+                b"RCPE",
+                &[
+                    rec(b"RCPE", RCPE_A, &[sub(b"EDID", b"AlphaR\0"), sub(b"FULL", b"Alpha Roast\0"), sub(b"DATA", &data_plain), sub(b"RCOD", &OUT.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())]),
+                    rec(b"RCPE", RCPE_B, &[sub(b"EDID", b"BetaR\0"), sub(b"FULL", b"Beta Stew\0"), sub(b"DATA", &data_sub), sub(b"RCOD", &OUT.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())]),
+                ]
+                .concat(),
+            ),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "IrmTest.esm".into()).unwrap();
+        let mut script = ScriptState::over_plugins(&[plugin]);
+        let rt = script.rt.as_mut().unwrap();
+        let mut sim = SimState { forms: rt.game.world.forms, refs: rt.game.world.placed, world: fnv_sim::World::new(rt.game.world.forms, rt.game.world.placed, fnv_sim::SimConfig::default()) };
+        let mut memory = ImprovedRecipeMemory::default();
+
+        // Remember selecting row 1 (Beta Stew) under filter 0, even with open.drawn == None.
+        let closed = Open { category: FormId(CAT), station: None, filter: 0, selected: 1, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
+        remember_improved_selection(rt, &mut sim, &closed, &mut memory);
+
+        // Vanilla default (improved_recipe_menu == false): re-open stays at row 0.
+        assert!(!rt.game.improved_recipe_menu());
+        let mut reopen_vanilla = Open { category: FormId(CAT), station: None, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
+        let v_vanilla = open_view_with_improved_memory(rt, &mut sim, &mut reopen_vanilla, &memory);
+        assert_eq!(reopen_vanilla.selected, 0);
+        assert_eq!(v_vanilla.rows[v_vanilla.selected].recipe, FormId(RCPE_A));
+
+        // With EnableImprovedRecipeMenu enabled: re-open restores Beta Stew at row 1.
+        rt.game.other.unlisted2.improved_recipe_menu = true;
+        let mut reopen_irm = Open { category: FormId(CAT), station: None, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
+        let v_irm = open_view_with_improved_memory(rt, &mut sim, &mut reopen_irm, &memory);
+        assert_eq!(reopen_irm.selected, 1);
+        assert_eq!(v_irm.rows[v_irm.selected].recipe, FormId(RCPE_B));
+
+        // Subcategory filter memory: remember filter=1 (Food) + Beta Stew, restore on re-open.
+        let closed_filtered = Open { category: FormId(CAT), station: None, filter: 1, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
+        remember_improved_selection(rt, &mut sim, &closed_filtered, &mut memory);
+        let mut reopen_filtered = Open { category: FormId(CAT), station: None, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 };
+        let v_filtered = open_view_with_improved_memory(rt, &mut sim, &mut reopen_filtered, &memory);
+        assert_eq!(reopen_filtered.filter, 1);
+        assert_eq!(reopen_filtered.selected, 0);
+        assert_eq!(v_filtered.rows.len(), 1);
+        assert_eq!(v_filtered.rows[0].recipe, FormId(RCPE_B));
+    }
+
+    /// #6522: with WASD as arrow keys the controller's X (which presses the key
+    /// `crate::pad::menu_key_at_with` names) and Space accept, while W/S still step the rows
+    /// and A/D the filter; the Accept hint names Space, a controller's X.
+    #[test]
+    fn wasd_as_arrow_keys_accepts_from_x_and_space_and_still_navigates() {
+        fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            [&sig[..], &(data.len() as u16).to_le_bytes(), data].concat()
+        }
+        fn rec(sig: &[u8; 4], id: u32, subs: &[Vec<u8>]) -> Vec<u8> {
+            let body = subs.concat();
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &0u32.to_le_bytes(), &id.to_le_bytes(), &[0u8; 8], &body].concat()
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), sig, &[0u8; 12], body].concat()
+        }
+        const CAT: u32 = 0x900;
+        const SUB_FOOD: u32 = 0x901;
+        const OUT: u32 = 0x902;
+        let data_plain = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), 0u32.to_le_bytes()].concat();
+        let data_sub = [(-1i32).to_le_bytes(), 0u32.to_le_bytes(), CAT.to_le_bytes(), SUB_FOOD.to_le_bytes()].concat();
+        let bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", &[0, 0, 0x80, 0x3F, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            top(b"NPC_", &rec(b"NPC_", 0x7, &[sub(b"EDID", b"Player\0")])),
+            top(b"MISC", &rec(b"MISC", OUT, &[sub(b"EDID", b"OutItem\0"), sub(b"FULL", b"Out\0"), sub(b"DATA", &[1, 0, 0, 0, 0, 0, 0, 0])])),
+            top(b"RCCT", &[
+                rec(b"RCCT", CAT, &[sub(b"EDID", b"CampfireCat\0"), sub(b"FULL", b"Campfire\0")]),
+                rec(b"RCCT", SUB_FOOD, &[sub(b"EDID", b"FoodSub\0"), sub(b"FULL", b"Food\0")]),
+            ].concat()),
+            top(b"RCPE", &[
+                rec(b"RCPE", 0x910, &[sub(b"EDID", b"AlphaR\0"), sub(b"FULL", b"Alpha Roast\0"), sub(b"DATA", &data_plain), sub(b"RCOD", &OUT.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())]),
+                rec(b"RCPE", 0x911, &[sub(b"EDID", b"BetaR\0"), sub(b"FULL", b"Beta Stew\0"), sub(b"DATA", &data_sub), sub(b"RCOD", &OUT.to_le_bytes()), sub(b"RCQY", &1u32.to_le_bytes())]),
+            ].concat()),
+        ].concat();
+        let recipe_at = crate::pad::at_menu(fnv_game::crafting::RECIPE_MENU);
+        let pad_x = |wasd: bool| crate::pad::menu_key_at_with(GamepadButton::West, recipe_at, wasd).unwrap();
+        assert_eq!(pad_x(true), KeyCode::Space);
+        assert_eq!(pad_x(false), KeyCode::KeyA);
+        // One frame of `keys` with `key` down on a freshly opened menu: (quantity prompt, selected, filter).
+        let run = |wasd: bool, key: KeyCode| {
+            let plugin = fnv_esm::Plugin::parse(&bytes, "WasdTest.esm".into()).unwrap();
+            let mut script = ScriptState::over_plugins(&[plugin]);
+            let rt = script.rt.as_mut().unwrap();
+            rt.game.tweaks.wasd_as_arrow_keys = wasd;
+            let sim = SimState { forms: rt.game.world.forms, refs: rt.game.world.placed, world: fnv_sim::World::new(rt.game.world.forms, rt.game.world.placed, fnv_sim::SimConfig::default()) };
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins)
+                .add_plugins(bevy::state::app::StatesPlugin)
+                .insert_state(PlayState::Menu)
+                .insert_resource(script)
+                .insert_resource(sim)
+                .init_resource::<ButtonInput<KeyCode>>()
+                .insert_resource(RecipeMenu(Some(Open { category: FormId(CAT), station: None, filter: 0, selected: 0, first: 0, drawn: None, quantity: None, pointer_pick: false, navigated: 0 })))
+                .init_resource::<ImprovedRecipeMemory>()
+                .init_resource::<RecipeAid>()
+                .init_resource::<crate::pause::PlayClock>()
+                .init_resource::<crate::menu::ActiveMenu>()
+                .add_message::<UiSound>()
+                .add_message::<bevy::window::CursorMoved>()
+                .add_message::<RecipeInput>()
+                .add_systems(Update, keys);
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.update();
+            let open = app.world().resource::<RecipeMenu>().0.as_ref().unwrap();
+            (open.quantity.is_some(), open.selected, open.filter)
+        };
+        // On: X (Space) and Space accept (the "How many?" prompt, one can be made); A and D
+        // step the filter, S the rows, and none of them accepts.
+        assert_eq!(run(true, pad_x(true)), (true, 0, 0));
+        assert_eq!(run(true, KeyCode::Space), (true, 0, 0));
+        assert_eq!(run(true, KeyCode::Enter), (true, 0, 0));
+        assert_eq!(run(true, KeyCode::KeyS), (false, 1, 0));
+        assert_eq!(run(true, KeyCode::KeyD), (false, 0, 1));
+        assert!(!run(true, KeyCode::KeyA).0);
+        assert_ne!(run(true, KeyCode::KeyA).2, 0, "A steps the filter left");
+        // Off: X is A, which accepts; Space does not.
+        assert_eq!(run(false, pad_x(false)), (true, 0, 0));
+        assert!(!run(false, KeyCode::Space).0);
+        assert_eq!(run(false, KeyCode::KeyD), (false, 0, 0));
+        // The hint names the key that accepts: Space on the keyboard, X on a controller.
+        assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(true), recipe_at, crate::pad::Labels::Keys), "[Space]");
+        assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(true), recipe_at, crate::pad::Labels::Xbox), crate::pad::hint_as(&[KeyCode::KeyA], recipe_at, crate::pad::Labels::Xbox));
+        assert_eq!(crate::pad::hint_as(crate::pad::accept_keys(false), recipe_at, crate::pad::Labels::Keys), "[A]");
     }
 }

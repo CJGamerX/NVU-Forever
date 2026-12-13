@@ -23,7 +23,7 @@ const PBR_LIGHTING: &str = "embedded://bevy_pbr/render/pbr_lighting.wesl";
 /// The embedded asset path under which bevy_pbr registers `bevy_pbr::pbr_functions`.
 const PBR_FUNCTIONS: &str = "embedded://bevy_pbr/render/pbr_functions.wesl";
 
-mod display_shader;
+pub(crate) mod display_shader;
 #[cfg(test)]
 pub(crate) use self::display_shader::{
     lighting_patched, flashlight_display_scale, flashlight_specular_scale, BEVY_ATTENUATION,
@@ -85,33 +85,64 @@ pub fn display_clip() -> bool {
 
 /// The main view's tonemapper curve, which everything that writes display values into the
 /// HDR picture (the sky, the volumetric clouds) maps them for (nvf_assets tone_input.wesl
-/// `to_tonemap_input`). One place to ask. A visual preset's curve override (tone_presets.rs:
-/// AgX or Blender Filmic on the camera's `Tonemapping`, under linear-light tonemapping only)
-/// does not change it: there is no code for those curves, so those inputs keep Tony
-/// McMapface's inverse and the sky's colours shift with the override's curve
-/// (docs/design/tonemapping-presets.md). An inverse for another curve would add a code here
-/// and in tone_input.wesl.
+/// `to_tonemap_input`). One place to ask. When linear-light tonemapping is active and a
+/// visual preset overrides the camera's `Tonemapping` to `AgX` or `BlenderFilmic`
+/// (`tone_presets.rs`), [`active_tone_curve`] reports that curve so `tone_input.wesl` uses
+/// its matching inverse and weather sky colours stay faithful [design, #7524].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToneCurve {
     /// Display values clipped ([`GAME_CLIP`], [`GAME_HDR`]): the value is the input.
     Clipped,
     /// Bevy's Tony McMapface: Physical lighting ([`physical_tony`]) and `NVF_TONEMAP=tony`.
     TonyMcMapface,
+    /// Bevy's AgX 3D LUT (visual preset override under linear-light tonemapping) [design, #7524].
+    AgX,
+    /// Bevy's Blender Filmic 3D LUT (visual preset override under linear-light tonemapping) [design, #7524].
+    BlenderFilmic,
 }
 
 impl ToneCurve {
-    /// The code the shaders take (tone_input.wesl `TONE_CLIPPED`).
+    /// The code the shaders take (tone_input.wesl `TONE_TONY` / `TONE_CLIPPED` /
+    /// `TONE_AGX` / `TONE_BLENDER_FILMIC`).
     pub fn code(self) -> f32 {
         match self {
-            ToneCurve::Clipped => 1.0,
             ToneCurve::TonyMcMapface => 0.0,
+            ToneCurve::Clipped => 1.0,
+            ToneCurve::AgX => 2.0,
+            ToneCurve::BlenderFilmic => 3.0,
+        }
+    }
+
+    /// Resolve the curve for `display_clip`, `linear_tonemap`, and a visual preset `curve`
+    /// override. Matches `PresetCurve::effective_bevy`: when `linear_tonemap` is false (e.g.
+    /// startup frames before `patch_clip` installs `GAME_CLIP` / `GAME_HDR`), the camera still
+    /// runs `Tonemapping::TonyMcMapface` rather than a preset's `AgX` / `BlenderFilmic` LUT.
+    pub fn from_preset(display_clip: bool, linear_tonemap: bool, curve: crate::tone_presets::PresetCurve) -> Self {
+        if display_clip {
+            return ToneCurve::Clipped;
+        }
+        if !linear_tonemap {
+            return ToneCurve::TonyMcMapface;
+        }
+        match curve {
+            crate::tone_presets::PresetCurve::Default | crate::tone_presets::PresetCurve::TonyMcMapface => ToneCurve::TonyMcMapface,
+            crate::tone_presets::PresetCurve::AgX => ToneCurve::AgX,
+            crate::tone_presets::PresetCurve::BlenderFilmic => ToneCurve::BlenderFilmic,
         }
     }
 }
 
-/// The main view's curve this frame.
+/// The main view's mode curve this frame (without visual preset curve overrides).
 pub fn tone_curve() -> ToneCurve {
     if display_clip() { ToneCurve::Clipped } else { ToneCurve::TonyMcMapface }
+}
+
+/// The main view's active curve this frame, accounting for a visual preset's `curve` override
+/// under linear-light tonemapping (falls back to [`tone_curve`] when absent, `Default`,
+/// bypassed, in display-value mode, or inside the character creator studio) [design, #7524].
+pub fn active_tone_curve(presets: Option<&crate::tone_presets::TonePresets>, in_studio: bool) -> ToneCurve {
+    let curve = presets.map_or(crate::tone_presets::PresetCurve::Default, |t| t.effective_for_scene_ref(in_studio).curve);
+    ToneCurve::from_preset(display_clip(), linear_tonemap_active(), curve)
 }
 
 /// Whether the main world view keeps Bevy's Tony McMapface curve under Physical lighting:
@@ -143,7 +174,25 @@ impl Plugin for LightsPlugin {
             .insert_resource(FunctionsShader { handle: functions, patched: false })
             .insert_resource(TonemapShader { handle: tonemapping, patched: false, hdr: false })
             .add_systems(PreUpdate, patch_clip)
-            .add_systems(Update, (patch_attenuation, patch_display_sum, sync_script_lights, dropped_lights, animate_lights.run_if(nvf_play::photo_mode::view_live), bind_model_lights, animate_model_lights.run_if(nvf_play::photo_mode::view_live)).chain().after(nvf_play::PlaySet::Scripts));
+            // Run after `PlaySet::Sync` (`nvf_play::dropped::sync_drawn`) so dynamic
+            // script-spawned `DroppedLight` entities get their `PointLight`/`SpotLight`
+            // (and any session edits via `sync_script_lights`) on the same frame before
+            // rendering, including scripts that spawn or alternate `PlaceAtMe` LIGH
+            // references every frame.
+            .add_systems(
+                Update,
+                (
+                    patch_attenuation,
+                    patch_display_sum,
+                    dropped_lights,
+                    sync_script_lights,
+                    animate_lights.run_if(nvf_play::photo_mode::view_live),
+                    bind_model_lights,
+                    animate_model_lights.run_if(nvf_play::photo_mode::view_live),
+                )
+                    .chain()
+                    .after(nvf_play::PlaySet::Sync),
+            );
     }
 }
 
@@ -285,19 +334,24 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     let Some(shader) = shaders.get(&state.handle) else { return };
     state.patched = true;
     let physical = nvf_assets::authored::physical_pbr();
-    // The reflection gate goes in with the display-value sum, and under Physical lighting when
-    // this run's world camera gets the reflection cube (main.rs fixes `reflection_cube::enabled`
-    // under Physical lighting only where the mount has authored sets): then the cube keeps the
-    // view's environment map, authored materials alone read its reflection, and every surface
-    // takes the light loop's flat ambient (reflection_gate.rs `PHYSICAL_GATE_EDITS`).
-    // Otherwise the sky's image-based light reaches every surface (physical_ibl.rs;
-    // graphics-enhanced.md §3.25).
-    let gating = !physical || nvf_assets::reflection_cube::enabled();
+    // Display-value lighting gates the environment map behind `NVF_PBR_REFLECT` so only authored
+    // materials read the reflection cube. Under Physical lighting (#5367), `PhysicalIblPlugin`
+    // always puts the sky's diffuse light on `EnvironmentMapLight.diffuse_map`, and in a run
+    // whose world camera gets the reflection cube (main.rs fixes `reflection_cube::enabled`
+    // under Physical lighting only where the mount has authored sets) it pairs the cube's
+    // specular onto `specular_map`. Then the pairing goes in (reflection_gate.rs
+    // `PHYSICAL_PAIR_EDITS`): every surface keeps the sky's diffuse light, authored materials
+    // alone read the cube's specular, and every other surface takes the sky's linear diffuse
+    // cube along its reflection. Without the cube the sky's light reaches every surface as it
+    // is (graphics-enhanced.md §3.25).
+    let gate_shader = !physical;
+    let pairing = physical && nvf_assets::reflection_cube::enabled();
+    let report_gate = !physical || pairing;
     let bevy::shader::Source::Wesl(source) = &shader.source else {
         error!("{PBR_FUNCTIONS}: not WESL; surfaces keep Bevy's linear lighting sum");
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-        if gating {
+        if report_gate {
             reflection_gate_failed();
         }
         return;
@@ -307,7 +361,7 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         error!("{PBR_FUNCTIONS}: apply_pbr_lighting not as expected (Bevy changed?); surfaces keep Bevy's linear lighting sum");
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-        if gating {
+        if report_gate {
             reflection_gate_failed();
         }
         return;
@@ -334,25 +388,8 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
             (patched, false)
         }
     };
-    // The bounce light's hook goes in after the ambient occlusion's, whose names it uses; it
-    // too acts only under its shader def (rtgi_volume.rs).
-    // Under physical PBR it waits for a linear variant of its line (its display sum is not
-    // in the physical loop).
-    let (patched, rtgi_hooked) = match (!physical).then(|| crate::rtgi_volume::hook_patched(&patched)).flatten() {
-        Some(hooked) => (hooked, true),
-        None if physical => {
-            info!("RTGI volume: not under physical PBR yet (its hook is written for the display-value sum)");
-            crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-            (patched, false)
-        }
-        None => {
-            error!("{PBR_FUNCTIONS}: the RTGI volume hook's anchors not found (Bevy or an earlier patch changed?); no view gets a bounce light volume");
-            crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-            (patched, false)
-        }
-    };
     // Subsurface scattering (part 6 of #3828's split, sss.rs): skin, eyes, hair and outfits,
-    // after the bounce light's hook; it acts only under its shader defs.
+    // before the bounce light's hook; it acts only under its shader defs.
     let patched = if nvf_assets::authored::sss_enabled() {
         match crate::sss::hook_patched(&patched, physical) {
             Some(hooked) => {
@@ -367,12 +404,55 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     } else {
         patched
     };
-    // The reflection gate last (lights/reflection_gate.rs): the view's environment map light
-    // reaches only fragments that opt in. Made whether or not reflections are on in this run;
-    // without the opt-in def its text compiles to what Bevy's did without a cube. Under
-    // physical PBR (the Physical lighting row), PhysicalIblPlugin provides full-scene IBL directly.
-    let (patched, gated) = if !gating {
+    // The bounce light's hook goes in after the ambient occlusion's, whose names it uses; it
+    // too acts only under its shader def (rtgi_volume.rs).
+    // Under physical PBR its own hook goes into the lines that add the room's ambient diffuse
+    // light (rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`: the sky's diffuse cube and the flat
+    // ambient where there is no cube), which need no occlusion names. Under Physical lighting
+    // no reflection gate goes in (#5367): the sky's diffuse light stays on every surface, and the
+    // pairing below edits only the specular line, which the hook does not touch. Nothing goes in
+    // between them there (the RT lamp shadows' hook is not made under physical PBR, below).
+    let hooked = if physical { crate::rtgi_volume::physical_hook_patched(&patched) } else { crate::rtgi_volume::hook_patched(&patched) };
+    let (patched, rtgi_hooked) = match hooked {
+        Some(hooked) => (hooked, true),
+        None => {
+            let which = if physical { "physical " } else { "" };
+            error!("{PBR_FUNCTIONS}: the {which}RTGI volume hook's anchors not found (Bevy or an earlier patch changed?); no view gets a bounce light volume");
+            crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
+            (patched, false)
+        }
+    };
+    // The RT lamp shadows' hook (rt_shadows/hook.rs) after the bounce light's, only in a run with
+    // their aid's hard arm: nothing of it otherwise. It acts only under its shader def.
+    // Under physical PBR it is not made: its anchors are in the display-value lamp loop.
+    let rt_hard = crate::rt_shadows::arm() == crate::rt_shadows::Arm::Hard;
+    if rt_hard && physical {
+        info!("RT lamp shadows: not under physical PBR yet (their hook edits the display-value lamp loop)");
+        crate::rt_shadows::set_shadows_hook_state(crate::rt_shadows::ShadowsHookState::Failed);
+    }
+    let (patched, rt_hooked) = if rt_hard && !physical {
+        match crate::rt_shadows::hook::hook_patched(&patched) {
+            Some(hooked) => (hooked, true),
+            None => {
+                error!("{PBR_FUNCTIONS}: the RT lamp shadows hook's anchors not found (Bevy or an earlier patch changed?); no view gets RT shadows");
+                crate::rt_shadows::set_shadows_hook_state(crate::rt_shadows::ShadowsHookState::Failed);
+                (patched, false)
+            }
+        }
+    } else {
         (patched, false)
+    };
+    // The reflection gate last (lights/reflection_gate.rs): in display-value mode, the view's
+    // environment map light reaches only fragments that opt in. Under physical PBR (#5367),
+    // the diffuse light stays ungated and the pairing keeps the cube's specular to the
+    // fragments that opt in; without a cube in the run nothing is edited.
+    let (patched, gated) = if pairing {
+        match reflection_gate::physical_pair_patched(&patched) {
+            Some(paired) => (paired, true),
+            None => (patched, false),
+        }
+    } else if !gate_shader {
+        (patched, true)
     } else {
         match reflection_gate::gate_patched(&patched) {
             Some(gated) => (gated, true),
@@ -386,7 +466,10 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         error!("{PBR_FUNCTIONS}: the patched shader could not be stored ({e:?}); surfaces keep Bevy's lighting sum");
         crate::ssao_lighting::set_hook_state(crate::ssao_lighting::HookState::Failed);
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Failed);
-        if gating {
+        if rt_hooked {
+            crate::rt_shadows::set_shadows_hook_state(crate::rt_shadows::ShadowsHookState::Failed);
+        }
+        if report_gate {
             reflection_gate_failed();
         }
         return;
@@ -402,12 +485,25 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     }
     if rtgi_hooked {
         crate::rtgi_volume::set_hook_state(crate::rtgi_volume::HookState::Installed);
-        info!("lights: RTGI volume hook installed");
+        if physical {
+            info!("lights: physical RTGI volume hook installed without the reflection gate (the sky's diffuse cube and the flat ambient take the volume's bounce; the reflection pairing, where made, edits only the specular)");
+        } else {
+            info!("lights: RTGI volume hook installed");
+        }
     }
-    if gating {
+    // Only now that the patched shader is stored (rt_shadows.rs: the hard arm's views wait for it).
+    if rt_hooked {
+        crate::rt_shadows::set_shadows_hook_state(crate::rt_shadows::ShadowsHookState::Installed);
+        info!("lights: RT lamp shadows hook installed");
+    }
+    if report_gate {
         if gated {
             nvf_assets::reflection_cube::set_gate_state(nvf_assets::reflection_cube::GateState::Installed);
-            info!("lights: reflection gate installed (the environment map light reaches opted-in fragments only)");
+            if gate_shader {
+                info!("lights: reflection gate installed (the environment map light reaches opted-in fragments only)");
+            } else {
+                info!("lights: physical PBR reflection pairing installed (the sky's diffuse light on every surface; the cube's specular on opted-in fragments only, the sky's diffuse cube along the reflection on the rest)");
+            }
         } else {
             reflection_gate_failed();
         }
@@ -457,6 +553,15 @@ impl LightMotion {
             LightMotion::FlickerSlow => FLICKER_LOW + (1.0 - FLICKER_LOW) * noise(t * 3.0 + seed * 97.0),
             LightMotion::Pulse => 0.75 + 0.25 * (std::f32::consts::TAU * (t / 1.5 + seed)).sin(),
             LightMotion::PulseSlow => 0.75 + 0.25 * (std::f32::consts::TAU * (t / 4.0 + seed)).sin(),
+        }
+    }
+
+    /// The middle of [`Self::factor`]'s range, where the bounce light's capture holds a moving
+    /// light (rtgi_collect/capture.rs) [design].
+    pub fn mean(self) -> f32 {
+        match self {
+            LightMotion::Flicker | LightMotion::FlickerSlow => (FLICKER_LOW + 1.0) / 2.0,
+            LightMotion::Pulse | LightMotion::PulseSlow => 0.75,
         }
     }
 }
@@ -942,6 +1047,31 @@ mod tests {
     }
 
     #[test]
+    fn tone_curve_from_preset_maps_linear_overrides_and_keeps_display_clip() {
+        use crate::tone_presets::PresetCurve;
+        assert_eq!(ToneCurve::TonyMcMapface.code(), 0.0);
+        assert_eq!(ToneCurve::Clipped.code(), 1.0);
+        assert_eq!(ToneCurve::AgX.code(), 2.0);
+        assert_eq!(ToneCurve::BlenderFilmic.code(), 3.0);
+
+        // Display-value clip stays clipped regardless of preset curve override.
+        for curve in [PresetCurve::Default, PresetCurve::TonyMcMapface, PresetCurve::AgX, PresetCurve::BlenderFilmic] {
+            assert_eq!(ToneCurve::from_preset(true, false, curve), ToneCurve::Clipped);
+            assert_eq!(ToneCurve::from_preset(true, true, curve), ToneCurve::Clipped);
+        }
+        // Before patch_clip installs in display mode (display_clip=false, linear_tonemap=false),
+        // camera keeps TonyMcMapface regardless of preset override.
+        for curve in [PresetCurve::Default, PresetCurve::TonyMcMapface, PresetCurve::AgX, PresetCurve::BlenderFilmic] {
+            assert_eq!(ToneCurve::from_preset(false, false, curve), ToneCurve::TonyMcMapface);
+        }
+        // Under linear-light tonemapping, curve overrides resolve to their matching ToneCurve.
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::Default), ToneCurve::TonyMcMapface);
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::TonyMcMapface), ToneCurve::TonyMcMapface);
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::AgX), ToneCurve::AgX);
+        assert_eq!(ToneCurve::from_preset(false, true, PresetCurve::BlenderFilmic), ToneCurve::BlenderFilmic);
+    }
+
+    #[test]
     fn foreign_point_light_does_not_rebind_models_and_cold_modeled_light_still_binds() {
         let mut app = App::new();
         app.add_systems(Update, bind_model_lights);
@@ -1033,6 +1163,49 @@ mod tests {
         assert!(display_patched(&unix_lines(&source.replace('\n', "\r\n"))).is_some());
     }
 
+    /// The bounce light's physical source (nvf_rtgi light.rs, nvf-rtgi-live kernel.wgsl `lamp_physical`;
+    /// docs/design/rtgi-solver.md "The physical source") mirrors the physical light loop's constants, held
+    /// against the loop's own text as it is patched: the windowed inverse square's scale and core, the factor
+    /// on a clustered lamp's decoded colour, the sRGB decode of the lamp colours with its HDR-preserving scale
+    /// at k = exposure / pi, and the directional's colour taken as it is. A change on one side alone fails.
+    #[test]
+    fn the_rtgi_physical_source_mirrors_the_physical_loop() {
+        let attenuation = format!(
+            "let u = distanceSquare * inverseRangeSquared;
+    let w = saturate(1.0 - u * u);
+    return (w * w) * ({} / (u + {}));",
+            nvf_rtgi::PHYSICAL_SCALE,
+            nvf_rtgi::PHYSICAL_CORE
+        );
+        assert_eq!(PHYSICAL_ATTENUATION, attenuation);
+        let lighting_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_lighting.wesl")).expect("vendored pbr_lighting.wesl");
+        let physical = lighting_patched(&lighting_src, true).expect("physical lighting_patched succeeds");
+        let gain = format!("    return color_times_NdotL * (nvf_light_colour((*light).color_inverse_square_range.rgb) * {:.2}) *
+        rangeAttenuation * texture_sample;", nvf_rtgi::PHYSICAL_LAMP_GAIN);
+        assert_eq!(physical.matches(&gain).count(), 1, "{gain}");
+        let decode = format!(
+            "return select(pow((x + {}) / {}, vec3({})), x / {}, x <= vec3({}));",
+            nvf_rtgi::SRGB_OFFSET,
+            nvf_rtgi::SRGB_SCALE,
+            nvf_rtgi::SRGB_POWER,
+            nvf_rtgi::SRGB_LINEAR,
+            nvf_rtgi::SRGB_KNEE
+        );
+        assert_eq!(physical.matches(&decode).count(), 1, "{decode}");
+        assert!(physical.contains("let x = max(c, vec3(0.0));
+    let m = max(max(x.r, max(x.g, x.b)), 1.0);
+    return nvf_display_to_linear(x / m) * m;"));
+        assert!(physical.contains("let k = view_bindings::view.exposure / PI;
+    return nvf_srgb_to_linear_hdr(c * k) / k;"));
+        // The directional's colour is used as it is (sky.rs gives it linear light under Physical lighting).
+        assert!(physical.contains("color *= (*light).color.rgb * texture_sample;"));
+        // The lamp's colour as the solver's capture reads it (rtgi_collect/capture.rs: intensity x exposure /
+        // (4 pi^2)) is the display value the loop decodes (Bevy's colour x intensity / 4 pi, times k).
+        let unit = crate::sky::light_unit();
+        let display = lumens(0.7, unit) * bevy::camera::Exposure::default().exposure() / (4.0 * PI * PI);
+        assert!((display - 0.7).abs() < 1e-5, "{display}");
+    }
+
     #[test]
     fn physical_pbr_patches_vendored_shaders_and_preserves_sun_hooks() {
         let lighting_src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_lighting.wesl")).expect("vendored pbr_lighting.wesl");
@@ -1077,59 +1250,93 @@ mod tests {
         // The ambient occlusion's physical hook (#4287) after the sun's; not the display one.
         assert!(crate::ssao_lighting::hook_patched(&sun_patched).is_none(), "the display-value hook finds no display sum");
         let ao = crate::ssao_lighting::physical_hook_patched(&sun_patched).expect("the physical ambient occlusion hook applies");
-        for name in ["nvf_physical_occlusion(", "if (i == 0u && nvf_display) { shadow *= nvf_sun_contact; }", "nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness)", "nvf_ao_shadowed"] {
+        for name in ["nvf_physical_occlusion(", "DIRECTIONAL_LIGHT_FLAGS_NVF_PRIMARY_KEY_BIT", "shadow *= nvf_sun_contact;", "nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness)", "nvf_ao_shadowed"] {
             assert!(ao.contains(name), "{name}");
         }
+        assert!(!ao.contains("if (i == 0u && nvf_display)"), "#6217: contact shadow uses explicit primary key flag, never index 0");
         // Linear light: the lamps, the sky's light and the fallback ambient take the plain
         // multi-bounce fit, never the display-value sum's decoded one (#5169).
         assert_eq!(ao.matches("nvf_ao_multibounce_linear(").count(), 3, "the lamps, nvf_ibl_diff_ao, nvf_ambient_lin");
         assert!(!ao.contains("nvf_ao_multibounce_display"), "no display-value fit under Physical lighting");
-        // Authored reflections under physical lighting: the reflection gate goes in after them.
-        assert!(reflection_gate::gate_patched(&ao).is_some(), "the reflection gate applies after the physical hooks");
+        // #6215: ALCS lamps can return a negative shadow weight (SHADOW_STRENGTH = 1.1);
+        // Physical linear light clamps every point/spot contribution to >= 0.
+        assert!(!physical_functions.contains("direct_light += light_contrib * shadow; // nvf_physical_"));
+        assert!(!physical_functions.contains("direct_light += nvf_fp_contrib * shadow; // nvf_physical_"));
+        assert!(!ao.contains("direct_light += light_contrib * shadow * select("));
+        assert_eq!(ao.matches("direct_light += light_contrib * max(shadow, 0.0)").count(), 4, "point+spot non-AO and AO paths");
+        assert_eq!(ao.matches("direct_light += nvf_fp_contrib * max(shadow, 0.0)").count(), 2, "first-person point+spot paths");
+        // Under physical lighting (#5367) the display-value gate never applies; the pairing
+        // does, after the physical hooks.
+        assert!(reflection_gate::gate_patched(&ao).is_none(), "display-mode reflection gate does not rewrite physical hooks");
+        assert!(reflection_gate::physical_pair_patched(&ao).is_some(), "the reflection pairing applies after the physical hooks");
     }
 
-    /// Physical lighting with the reflection cube (#5131): the gate after the physical light
-    /// loop, with and without the subsurface scattering hook between them, leaves the ambient
-    /// paths under no environment-map condition, so a NIF fragment with the opt-in takes the
-    /// flat ambient (Bevy's ambient call and the display weights' flat diffuse) as terrain
-    /// does; the cube's reflection stays behind the opt-in, and an opted-in fragment that reads
-    /// it drops the ambient call's highlight. Braces stay balanced and the gate goes in once.
+    /// Physical lighting with the reflection cube on the world camera (#5367): the pairing
+    /// after the physical light loop and its hooks (the sun's, the ambient occlusion's, with
+    /// and without the subsurface scattering hook, lights.rs's order) leaves the sky's diffuse
+    /// light on every fragment, reads the cube's specular only in an opted-in fragment with a
+    /// weight above 0, and gives every other fragment the sky's diffuse cube along its
+    /// reflection. The display-value gate never applies to the physical loop.
     #[test]
-    fn physical_gate_gives_every_fragment_the_flat_ambient() {
-        use reflection_gate::{gate_patched, ungated_blocks, PHYSICAL_GATE_EDITS};
+    fn physical_pairing_keeps_the_cube_to_authored_fragments() {
+        use reflection_gate::{gate_patched, physical_pair_patched, ungated_blocks, PHYSICAL_PAIR_EDITS};
         let functions_src = unix_lines(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_functions.wesl")).expect("vendored pbr_functions.wesl"));
         let physical = crate::sun_visibility::hook_patched(&physical_patched(&functions_src).expect("physical_patched succeeds")).expect("sun hook");
-        let with_sss = crate::sss::hook_patched(&physical, true).expect("the physical sss hook applies");
-        for input in [physical, with_sss] {
-            let gated = gate_patched(&input).expect("the gate applies after the physical light loop");
-            assert!(ungated_blocks(&gated).is_empty());
-            assert!(crate::sun_visibility::tests::balanced(&gated));
-            let body = &gated[gated.find("fn nvf_apply_pbr_lighting(").expect("the physical light loop")..];
+        let ao = crate::ssao_lighting::physical_hook_patched(&physical).expect("the physical ambient occlusion hook applies");
+        let with_sss = crate::sss::hook_patched(&ao, true).expect("the physical sss hook applies");
+        for input in [physical, ao, with_sss] {
+            assert!(crate::sun_visibility::tests::balanced(&input));
+            assert!(!ungated_blocks(&input).is_empty(), "physical loop retains full ENVIRONMENT_MAP IBL");
+            assert!(gate_patched(&input).is_none(), "display-mode reflection gate does not rewrite physical loop");
+            let paired = physical_pair_patched(&input).expect("the pairing's anchor matches");
+            assert!(crate::sun_visibility::tests::balanced(&paired));
+            let body = &paired[paired.find("fn nvf_apply_pbr_lighting(").expect("the physical light loop")..];
             let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
-            // Only the two environment blocks and the cube reader's highlight test are gated.
-            assert_eq!(body.matches("@if(ENVIRONMENT_MAP && NVF_PBR_REFLECT) {").count(), 2, "the reflection and the transmitted light");
-            assert_eq!(body.matches("@if(ENVIRONMENT_MAP && NVF_PBR_REFLECT)\n    if specular_occlusion > 0.0 { nvf_ambient_f0 = vec3(0.0); }").count(), 1);
-            assert!(!body.contains("@if(ENVIRONMENT_MAP)") && !body.contains("@if(!ENVIRONMENT_MAP"), "no ambient path depends on the environment map");
-            assert!(!body.contains("view_cubemap_index"), "no fallback keyed on the cube's index");
-            // The ambient call, once, unconditional, with the cube reader's F0.
-            let ambient = "    if (enable_ambient) {\n        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, select(diffuse_color, vec3(0.0), nvf_display), nvf_ambient_f0, perceptual_roughness, diffuse_occlusion) * select(vec3(1.0), nvf_ambient_ratio(), nvf_display);\n    }";
-            assert_eq!(body.matches(ambient).count(), 1);
-            assert_eq!(body.matches("indirect_light += ambient::ambient_light(").count(), 1, "the ambient light is added once");
-            // The flat diffuse ambient in the display weights' block, once, in a plain block.
-            assert_eq!(body.matches("// nvf_physical_fallback_ambient").count(), 1);
-            let flat = body.find("// nvf_physical_fallback_ambient").unwrap();
-            let opened = body[..flat].rfind("        {\n").expect("the flat ambient's block");
-            assert!(body[..opened].ends_with("(the reflection cube, black diffuse light).\n"), "{}", &body[opened.saturating_sub(200)..flat]);
+            // The sky's diffuse light: once, before the pairing and outside it. With the
+            // subsurface scattering hook the line stays under `@if(!NVF_SKIN_SSS)` beside the
+            // skin's and the outfit's lines (sss/hook.rs `ENV_DIFFUSE_SKIN_TEXT`), so it is not
+            // followed by the specular block there.
+            let diffuse = "    indirect_light += environment_light.diffuse * nvf_ibl_diff_ao;\n";
+            assert_eq!(body.matches(diffuse).count(), 1, "the sky's diffuse light, once");
+            assert!(body.find(diffuse) < body.find("        var nvf_reads_cube = false;\n"), "the diffuse light before the pairing");
+            // The cube's specular: once, behind the reader test, which only the opt-in sets.
+            assert_eq!(body.matches("+= environment_light.specular").count(), 1, "the cube's specular is added once");
+            assert_eq!(body.matches("        if nvf_reads_cube {\n            indirect_light += environment_light.specular * nvf_ibl_spec_ao;\n").count(), 1);
+            assert_eq!(body.matches("        var nvf_reads_cube = false;\n        @if(NVF_PBR_REFLECT)\n        nvf_reads_cube = specular_occlusion > 0.0;\n").count(), 1);
+            // Every other fragment: the sky's diffuse cube along the reflection, once.
+            assert_eq!(body.matches("// nvf_physical_sky_specular").count(), 1);
+            assert_eq!(body.matches("nvf_sky_layer.N = R;").count(), 1);
+            assert_eq!(body.matches("environment_map::compute_radiances(").count(), 1);
             // Applied twice it refuses: never doubled.
-            assert!(gate_patched(&gated).is_none());
-            // Undo: each replacement back to its anchor gives the input.
-            let mut undone = gated.clone();
-            for (anchor, text) in PHYSICAL_GATE_EDITS {
-                let at = undone.find(text).expect("each replacement present");
+            assert!(physical_pair_patched(&paired).is_none());
+            // Undo: the replacement back to its anchor gives the input.
+            let mut undone = paired.clone();
+            for (anchor, text) in PHYSICAL_PAIR_EDITS {
+                let at = undone.find(text).expect("the replacement present");
                 undone.replace_range(at..at + text.len(), anchor);
             }
             assert_eq!(undone, input);
         }
+    }
+
+    /// Under physical PBR the bounce light's hook is the ungated one (no reflection gate goes in
+    /// there since #5367) and the reflection pairing still goes in after it: the pairing edits
+    /// only the specular line, which the hook leaves alone. The text before it is the game's: the
+    /// physical light loop, the sun's hook and the ambient occlusion's.
+    #[test]
+    fn the_physical_hook_and_the_pairing_go_in_together() {
+        use crate::rtgi_volume::hook::{PHYSICAL_DIFFUSE_LINE_HOOKED, PHYSICAL_FLAT_LINE_HOOKED};
+        let functions_src = unix_lines(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_functions.wesl")).expect("vendored pbr_functions.wesl"));
+        let sun = crate::sun_visibility::hook_patched(&physical_patched(&functions_src).expect("physical_patched")).expect("the sun's hook");
+        let pre = crate::ssao_lighting::physical_hook_patched(&sun).expect("the ambient occlusion's physical hook");
+        let hooked = crate::rtgi_volume::physical_hook_patched(&pre).expect("the physical hook");
+        assert!(hooked.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && hooked.contains(PHYSICAL_FLAT_LINE_HOOKED), "the cube's line and the flat ambient hooked");
+        let paired = reflection_gate::physical_pair_patched(&hooked).expect("the pairing after the hook");
+        assert_eq!(Some(paired.clone()), crate::rtgi_volume::physical_hook_patched(&reflection_gate::physical_pair_patched(&pre).expect("the pairing alone")), "the same text in either order");
+        assert!(paired.contains(PHYSICAL_DIFFUSE_LINE_HOOKED) && paired.contains(PHYSICAL_FLAT_LINE_HOOKED), "the pairing leaves the hook's lines");
+        assert!(reflection_gate::gate_patched(&hooked).is_none(), "the display-value gate does not fit the physical loop");
+        assert_eq!(crate::rtgi_volume::physical_hook_patched("fn x() {}
+"), None, "a text the hook does not fit");
     }
 
     /// CPU white-furnace check for EON (`Fd_OrenNayar` without dielectric coupling):
@@ -1756,6 +1963,134 @@ mod tests {
             }
             assert_eq!(app.world().resource::<crate::sky::SkyState>().hour, hour);
             assert_eq!(instances(&mut app), 2);
+        }
+
+        #[test]
+        fn dynamic_ping_pong_lights_emit_point_light_same_frame_and_track_moves_and_despawn() {
+            #[derive(Resource, Default)]
+            struct ScriptFrame {
+                step: u32,
+                cell: Option<Entity>,
+                active: Option<Entity>,
+            }
+
+            const LIGHT_A: u32 = 0xFF00_002C;
+            const LIGHT_B: u32 = 0xFF00_002D;
+
+            fn mock_sync_drawn(mut commands: Commands, mut state: ResMut<ScriptFrame>, mut transforms: Query<&mut Transform>) {
+                let cell = state.cell.expect("cell spawned");
+                match state.step {
+                    0 => {
+                        let root = commands
+                            .spawn((
+                                nvf_play::dropped::DroppedRoot(LIGHT_A),
+                                nvf_play::dropped::DroppedLight { reference: LIGHT_A, base: POINT },
+                                Transform::from_xyz(100.0, 200.0, 300.0),
+                                Visibility::default(),
+                                ChildOf(cell),
+                            ))
+                            .id();
+                        state.active = Some(root);
+                    }
+                    1 => {
+                        if let Some(old) = state.active.take() {
+                            commands.entity(old).try_despawn();
+                        }
+                        let root = commands
+                            .spawn((
+                                nvf_play::dropped::DroppedRoot(LIGHT_B),
+                                nvf_play::dropped::DroppedLight { reference: LIGHT_B, base: POINT },
+                                Transform::from_xyz(150.0, 250.0, 350.0),
+                                Visibility::default(),
+                                ChildOf(cell),
+                            ))
+                            .id();
+                        state.active = Some(root);
+                    }
+                    2 => {
+                        if let Some(root) = state.active {
+                            if let Ok(mut t) = transforms.get_mut(root) {
+                                t.translation = Vec3::new(200.0, 300.0, 400.0);
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(old) = state.active.take() {
+                            commands.entity(old).try_despawn();
+                        }
+                    }
+                }
+                state.step += 1;
+            }
+
+            let (mut app, _files) = light_app();
+            app.add_plugins(bevy::transform::TransformPlugin)
+                .init_resource::<Time>()
+                .init_resource::<ScriptFrame>()
+                .configure_sets(Update, (nvf_play::PlaySet::Scripts, nvf_play::PlaySet::Ui, nvf_play::PlaySet::Sync).chain())
+                .add_systems(Update, mock_sync_drawn.in_set(nvf_play::PlaySet::Sync))
+                .add_systems(Update, (dropped_lights, sync_script_lights, animate_lights).chain().after(nvf_play::PlaySet::Sync));
+
+            let cell_entity = cell(&mut app);
+            app.world_mut().resource_mut::<ScriptFrame>().cell = Some(cell_entity);
+
+            let live_lights = |app: &mut App| -> Vec<(u32, PointLight, Vec3)> {
+                let mut q = app.world_mut().query::<(&RefVisual, &PointLight, &GlobalTransform)>();
+                q.iter(app.world()).map(|(v, p, gt)| (v.0, *p, gt.translation())).collect()
+            };
+
+            let expected_color = display_color(RECORD_COLOUR[..3].try_into().map(|b: [u8; 3]| b.map(|v| v as f32 / 255.0)).unwrap());
+            let expected_intensity = lumens(1.0, crate::sky::light_unit());
+
+            // Frame 1: model-less LIGH A spawned in PlaySet::Sync -> PointLight live same frame.
+            app.update();
+            let f1 = live_lights(&mut app);
+            assert_eq!(f1.len(), 1, "frame 1 should have 1 live PointLight");
+            assert_eq!(f1[0].0, LIGHT_A);
+            assert_eq!(f1[0].1.color, expected_color);
+            assert_eq!(f1[0].1.range, 300.0);
+            assert_eq!(f1[0].1.intensity, expected_intensity);
+            assert_eq!(f1[0].2, Vec3::new(100.0, 200.0, 300.0));
+
+            // Frame 2: ping-pong despawns A and spawns B in PlaySet::Sync -> B lit same frame, A gone.
+            app.update();
+            let f2 = live_lights(&mut app);
+            assert_eq!(f2.len(), 1, "frame 2 ping-pong must keep 1 live PointLight");
+            assert_eq!(f2[0].0, LIGHT_B);
+            assert_eq!(f2[0].2, Vec3::new(150.0, 250.0, 350.0));
+
+            // Frame 3: MoveTo / SetPos updates root Transform -> child PointLight moves live.
+            app.update();
+            let f3 = live_lights(&mut app);
+            assert_eq!(f3.len(), 1);
+            assert_eq!(f3[0].0, LIGHT_B);
+            assert_eq!(f3[0].2, Vec3::new(200.0, 300.0, 400.0));
+
+            // Frame 4: Disable / MarkForDelete despawns root -> PointLight removed cleanly.
+            app.update();
+            assert!(live_lights(&mut app).is_empty(), "disabled/removed dynamic light must despawn its PointLight");
+        }
+
+        #[test]
+        fn dynamic_off_by_default_light_emits_no_point_light() {
+            let (mut app, _files) = light_app();
+            app.init_resource::<Time>()
+                .configure_sets(Update, (nvf_play::PlaySet::Scripts, nvf_play::PlaySet::Sync).chain())
+                .add_systems(Update, (dropped_lights, sync_script_lights).chain().after(nvf_play::PlaySet::Sync));
+
+            let cell_entity = cell(&mut app);
+            app.world_mut().spawn((
+                nvf_play::dropped::DroppedRoot(0xFF00_0050),
+                nvf_play::dropped::DroppedLight { reference: 0xFF00_0050, base: OFF },
+                Transform::default(),
+                Visibility::default(),
+                ChildOf(cell_entity),
+            ));
+
+            app.update();
+            let mut points = app.world_mut().query::<&PointLight>();
+            assert_eq!(points.iter(app.world()).count(), 0, "OFF_BY_DEFAULT dynamic LIGH must not emit a PointLight");
+            assert_eq!(instances(&mut app), 1, "dormant SessionLight is still registered for script flag toggles");
         }
     }
 

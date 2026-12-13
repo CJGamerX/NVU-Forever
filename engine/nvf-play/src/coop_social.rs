@@ -592,6 +592,29 @@ fn is_stand_in_target(t: &crate::activate::Targeted, mates: &SocialMates) -> boo
     !matches!(t.action, crate::activate::outcome::Action::Revive { .. }) && mates.mates.iter().any(|m| m.reference == t.form_id)
 }
 
+/// What may be up over the game when the prompt is looked for ([`MenuUp`]).
+type MenusUp<'w> = (Option<Res<'w, State<PlayState>>>, Option<Res<'w, crate::menu::ActiveMenu>>, Option<Res<'w, crate::weapon_wheel::WeaponWheel>>);
+
+/// The menus that take Activate for themselves, as [`target`] sees them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct MenuUp {
+    /// The play state, where there is one (`None`: playing).
+    state: Option<PlayState>,
+    /// A menu is open (`crate::menu::ActiveMenu`): the Pip-Boy, a container, a barter over
+    /// a conversation, the Pip-Boy glance that leaves the game playing.
+    menu_open: bool,
+    /// The weapon wheel holds the input (docs/design/weapon-wheel.md §5).
+    weapon_wheel: bool,
+}
+
+impl MenuUp {
+    /// Activate goes to the menu: a conversation, any other menu, loading, or the weapon
+    /// wheel; only plain play leaves it to the other player's prompt [design, #6010].
+    fn takes_activate(self) -> bool {
+        self.state.is_some_and(|s| s != PlayState::Playing) || self.menu_open || self.weapon_wheel
+    }
+}
+
 /// The Interact prompt on another player in reach, and E on it opens the wheel.
 #[allow(clippy::too_many_arguments)]
 fn target(
@@ -604,8 +627,24 @@ fn target(
     mut found: ResMut<crate::activate::Target>,
     (mut social, combat): TargetState,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
+    (state, menu, weapon_wheel): MenusUp,
 ) {
     let Some(player) = player else { return };
+    // A menu that takes Activate is up (a conversation's lines above all): the press is
+    // the menu's, so no Talk prompt and no wheel on the other player standing in front
+    // [observed: a player's report, #6010, NVForever co-op: choosing a line with the
+    // other player between the camera and the actor flashed the wheel open].
+    let menu_up = MenuUp {
+        state: state.map(|s| *s.get()),
+        menu_open: menu.is_some_and(|m| m.0.is_some()),
+        weapon_wheel: weapon_wheel.is_some_and(|w| w.holds_input()),
+    };
+    if menu_up.takes_activate() {
+        if found.0.as_ref().is_some_and(|t| is_stand_in_target(t, &mates)) {
+            found.0 = None;
+        }
+        return;
+    }
     // VATS has Activate for itself (Accept plays the queued attacks), as for the world's
     // activation (`crate::activate`): no Talk prompt and no wheel on the other player
     // then [observed: buckallobill, in game, NVForever co-op: the host's Accept also
@@ -975,7 +1014,7 @@ fn trade_heard(s: &mut Social, m: Msg, sim: &SimState, now: f32, out: &mut Vec<(
 }
 
 fn item_name(sim: &SimState, item: u32) -> String {
-    sim.name(FormId(item)).map_or_else(|| FormId(item).to_string(), str::to_string)
+    sim.name(FormId(item)).map_or_else(|| FormId(item).to_string(), std::borrow::Cow::into_owned)
 }
 
 /// The trade's inventory moves (what the messages decided), its stock sent again when it
@@ -1097,7 +1136,7 @@ fn trade_screen(
         } else {
             let mine = my_stock(&sim);
             if let Some(m) = active.bypass_change_detection().0.as_mut() {
-                if barter::fill(m, &t.book, &t.name, &mine, sim.forms, t.event.as_ref(), now) {
+                if barter::fill(m, &t.book, &t.name, &mine, &sim.world, t.event.as_ref(), now) {
                     active.set_changed();
                 }
             }
@@ -1135,6 +1174,65 @@ mod tests {
     }
 
     use super::*;
+
+    /// A co-op game with the other player (id 1) standing 100 units ahead of this one,
+    /// under the crosshair, in `state` (#6010).
+    fn wheel_app(state: PlayState) -> App {
+        let player = Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let (eye, dir) = (player.eye(), player.look_dir());
+        let feet = [eye[0] + dir[0] * 100.0, eye[1] + dir[1] * 100.0, 0.0];
+        let mate = crate::coop_mates::Mate { id: 1, name: "B".into(), reference: 77, here: true, feet, ..Default::default() };
+        let mut app = App::new();
+        app.insert_resource(State::new(state))
+            .insert_resource(Time::<Real>::default())
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::bindings::Bindings>()
+            .init_resource::<crate::control::PlayerControl>()
+            .init_resource::<crate::activate::Target>()
+            .init_resource::<crate::menu::ActiveMenu>()
+            .init_resource::<Social>()
+            .insert_resource(SocialMates { me: Some(0), interior: false, mates: vec![mate] })
+            .insert_resource(player)
+            .add_systems(Update, target);
+        app
+    }
+
+    /// Activate pressed this frame, then one frame run.
+    fn press_activate(app: &mut App) {
+        // E: Activate's key by default.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        app.update();
+    }
+
+    #[test]
+    fn activate_on_the_other_player_opens_the_wheel_with_no_menu_up() {
+        let mut app = wheel_app(PlayState::Playing);
+        press_activate(&mut app);
+        let social = app.world().resource::<Social>();
+        assert!(social.wheel.as_ref().is_some_and(|w| w.with == 1), "the wheel opens on the other player");
+        assert!(app.world().resource::<crate::activate::Target>().0.as_ref().is_some_and(|t| t.action == crate::activate::outcome::Action::Player));
+    }
+
+    #[test]
+    fn activate_in_a_conversation_never_opens_the_wheel_on_the_other_player() {
+        let mut app = wheel_app(PlayState::Dialogue);
+        press_activate(&mut app);
+        assert!(app.world().resource::<Social>().wheel.is_none(), "the press is the conversation's");
+        assert!(app.world().resource::<crate::activate::Target>().0.is_none(), "no prompt on the other player");
+    }
+
+    #[test]
+    fn menus_that_take_activate_keep_it_from_the_wheel() {
+        let up = |state, menu_open, weapon_wheel| MenuUp { state: Some(state), menu_open, weapon_wheel }.takes_activate();
+        assert!(!up(PlayState::Playing, false, false), "plain play");
+        assert!(!MenuUp::default().takes_activate(), "no play state at all");
+        for state in [PlayState::Dialogue, PlayState::Menu, PlayState::Loading] {
+            assert!(up(state, false, false), "{state:?}");
+        }
+        assert!(up(PlayState::Playing, true, false), "a menu open while playing (the Pip-Boy glance)");
+        assert!(up(PlayState::Playing, false, true), "the weapon wheel");
+    }
 
     #[test]
     fn the_footer_names_the_device_in_use() {

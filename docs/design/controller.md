@@ -230,7 +230,12 @@ read as milliradians a second at full push [hypothesis], pushed a little turning
 (the push squared) [design]. The left stick moves the way it is pushed; under 0.6 of a
 full push the player walks while Always Run is on [design]. A stick pushed past half way
 counts as its direction's button (for Auto Move's stop and getting up from a seat).
-`Invert Y` serves both mouse and stick.
+`Invert Y` serves both mouse and stick. Under a share of a full push the game's actions take
+a stick as centred (`pad::action_dead_zone`): 0.24 for the left stick [observed: the
+original's `GetDeadZoneLS` default, docs/spec-notes/ext-input.md §3; owner decision
+2026-12-07, #6536], 0.12 for the right [design: the owner asked for the left only; the
+original's `GetDeadZoneRS` is 0.27]. The Tweaks tab's Controller Dead Zones, when on, and
+Android's Controller stick dead zone row (one value for both) take their place.
 
 The buttons are kept in `[Controller]` by the controls' INI names (`Activate=A`,
 `Forward=Left Stick Up`, `Hotkey5=None`) with `Look Speed Horizontal` and `Look Speed
@@ -345,7 +350,8 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   | Repair services | X Repair All |
   | Level up, traits | Y Reset, X Continue, B Back |
   | Tag skills | Y Reset, X Done |
-  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), no repeat while held (`pad::menu_stick`) [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
+  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), held up / down repeats as a held arrow key, left / right does not (`pad::menu_stick`, `key_repeat`) [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
+  | List menus [design, #6521] | the left stick is the D-pad too, pressing what the D-pad presses there (the container's and barter menu's left / right their category): the Pip-Boy's STATS, ITEMS and DATA pages but the Local and World Maps (where it moves the highlight box), barter, container, crafting, repair, repair services, item mod, level up, sleep/wait, message, a conversation's topics, the pause menu, the "How many?" box; not the tutorial, the lockpick, VATS or the companion wheel, which read the stick themselves (`pad::menu_stick`). A step a push past half way; held up / down repeats as a held arrow key, left / right does not (`key_repeat`) |
   | Lockpicking | X Force Lock |
   | Blackjack | A Hit, Y Double/Deal, RT Split/Raise, LT Switch/Lower, X Surrender/Max Bet, B Stay/Exit |
   | Roulette | A Place, Y Remove, X Finish, LT Lower, RT Raise, B Exit |
@@ -385,9 +391,9 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   existing glyph renderer. The tile page shows its optional `IM_HotkeyButton` with the
   same pad hint and keeps the file's label. Held-digit/click/Enter assignment with the
   keyboard is unchanged. Smokes: `pipboy-hotkey-assign-pad`, `tiles-items-hotkey-pad`.
-- On the Pip-Boy DATA page's maps the right stick moves the cursor (the highlight box),
-  pushed past an edge it pans the map, and the left stick's up and down zooms in and out
-  smoothly while held [observed: the original; the speeds are design], built in
+- On the Pip-Boy DATA page's maps the left stick moves the cursor (the highlight box),
+  pushed past an edge it pans the map, and the right stick's up and down zooms in and out
+  smoothly while held [observed: a player's report of the original, #6675; the opposite was built first, from a claim with no source recorded, and no capture of the original with a controller settles it yet]; the speeds are design. Built in
   `pipboy/data.rs` (`stick_cursor`, `scroll_map`, `stick_zoom`). On the World Map, A (the
   confirm button) on a highlighted marker asks to fast travel there, as a click does
   [observed: the original], also in `pipboy/data.rs`.

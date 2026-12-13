@@ -162,12 +162,22 @@ fn random_rotation_matrix(scale: vec2<f32>, temporal: bool) -> mat2x2<f32> {
 /// Calculates the distance between spiral samples for the given texel size and
 /// penumbra size. This is used for the Jimenez '14 (i.e. temporal) variant of
 /// shadow sampling.
-fn calculate_uv_offset_scale_jimenez_fourteen(texel_size: f32, blur_size: f32) -> vec2<f32> {
+fn calculate_uv_offset_scale_jimenez_fourteen(texel_size: f32, blur_size: f32, is_spot: bool) -> vec2<f32> {
     let shadow_map_size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
 
+    // NVForever (#6216): world views use game units (70 units/m); convert directional
+    // cascade texel_size back to metres for Bevy's metre-calibrated fudge factor, clamped
+    // to Bevy's calibrated lower bound (0.00390625 m -> ~3.84 texels) so fine cascades
+    // (`ArmsShade`, zoomed C0) do not blow up, while leaving spot lights and non-world
+    // views unchanged.
+    // NVForever (#7061): the caller says whether it samples a spot light (`is_spot`); the
+    // light's kind is no longer guessed from `texel_size`, which on 4096 maps matched
+    // `SPOT_SHADOW_TEXEL_SIZE` (55/4096) for a cascade 55 units across.
+    let is_world_directional = view_bindings::lights.ambient_color.a < 0.0 && !is_spot;
+    let texel_m = select(texel_size, max(texel_size / 70.0, 0.00390625), is_world_directional);
     // Empirically chosen fudge factor to make PCF look better across different CSM cascades
-    let f = map(0.00390625, 0.022949219, 0.015, 0.035, texel_size);
-    return f * blur_size / (texel_size * shadow_map_size);
+    let f = map(0.00390625, 0.022949219, 0.015, 0.035, texel_m);
+    return f * blur_size / (texel_m * shadow_map_size);
 }
 
 fn sample_shadow_map_jimenez_fourteen(
@@ -178,9 +188,10 @@ fn sample_shadow_map_jimenez_fourteen(
     texel_size: f32,
     blur_size: f32,
     temporal: bool,
+    is_spot: bool,
 ) -> f32 {
     let rotation_matrix = random_rotation_matrix(frag_coord_xy, temporal);
-    let uv_offset_scale = calculate_uv_offset_scale_jimenez_fourteen(texel_size, blur_size);
+    let uv_offset_scale = calculate_uv_offset_scale_jimenez_fourteen(texel_size, blur_size, is_spot);
 
     // https://www.iryoku.com/next-generation-post-processing-in-call-of-duty-advanced-warfare (slides 120-135)
     let sample_offset0 = (rotation_matrix * utils::SPIRAL_OFFSET_0_) * uv_offset_scale;
@@ -249,18 +260,21 @@ fn search_for_blockers_in_shadow_map(
     return sum.x / sum.y;
 }
 
+// NVForever (#7061): `is_spot` is true for a spot light's map and false for a directional
+// cascade; the Temporal filter scales its radius by it.
 fn sample_shadow_map(
     light_local: vec2<f32>,
     depth: f32,
     array_index: i32,
     frag_coord_xy: vec2<f32>,
     texel_size: f32,
+    is_spot: bool,
 ) -> f32 {
     @if(SHADOW_FILTER_METHOD_GAUSSIAN)
     return sample_shadow_map_castano_thirteen(light_local, depth, array_index);
     @elif(SHADOW_FILTER_METHOD_TEMPORAL)
     return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, 1.0, true);
+        light_local, depth, array_index, frag_coord_xy, texel_size, 1.0, true, is_spot);
     @elif(SHADOW_FILTER_METHOD_HARDWARE_2X2)
     return sample_shadow_map_hardware(light_local, depth, array_index);
     @else
@@ -289,6 +303,7 @@ fn sample_shadow_map_pcss(
     frag_coord_xy: vec2<f32>,
     texel_size: f32,
     light_size: f32,
+    is_spot: bool,
 ) -> f32 {
     // Determine the average Z value of the closest blocker.
     let z_blocker = search_for_blockers_in_shadow_map(
@@ -304,10 +319,101 @@ fn sample_shadow_map_pcss(
     // provide better blurs.
     @if(SHADOW_FILTER_METHOD_TEMPORAL)
     return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, true);
+        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, true, is_spot);
     @else   // SHADOW_FILTER_METHOD_TEMPORAL
     return sample_shadow_map_jimenez_fourteen(
-        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, false);
+        light_local, depth, array_index, frag_coord_xy, texel_size, blur_size, false, is_spot);
+}
+
+// Point-sampled directional shadow depth lookup for blocker search (no bilinear silhouette
+// bleed across depth discontinuities).
+fn nvf_load_directional_depth(
+    uv: vec2<f32>,
+    map_size: vec2<f32>,
+    array_index: i32,
+) -> f32 {
+    let max_coord = vec2<i32>(map_size) - vec2<i32>(1);
+    let coord = clamp(vec2<i32>(floor(uv * map_size)), vec2<i32>(0), max_coord);
+    @if(NO_ARRAY_TEXTURES_SUPPORT)
+    return textureLoad(view_bindings::directional_shadow_textures, coord, 0);
+    @else
+    return textureLoad(view_bindings::directional_shadow_textures, coord, array_index, 0);
+}
+
+// NVForever Physical lighting directional PCSS (sky.rs `physical_sun_pcss_size`, Cascades 0 & 1):
+// orthographic world-unit blocker search (tap 0 at the fragment plus 8 rotated Vogel taps,
+// point-sampled via `textureLoad`, with uphill receiver-plane depth adjustment `dz_dtexel`; the
+// plain filter where it finds no blocker) followed by an IGN-rotated Vogel-disk
+// variable-penumbra PCF.
+// The 1+8 search taps, the search radius (2.5 texels plus a blocker 180 units away), the
+// penumbra limits (0.75 to 9.5 texels on cascade 0, 6 on cascade 1, held to the search
+// radius), and the 16 filter taps (12 under temporal jitter or the temporal filter) are
+// engineering choices [design; docs/design/graphics-enhanced.md §3.25].
+fn nvf_sample_directional_pcss(
+    light_local: vec2<f32>,
+    depth: f32,
+    array_index: i32,
+    frag_coord_xy: vec2<f32>,
+    texel_size: f32,
+    z_per_unit: f32,
+    dz_dtexel: vec2<f32>,
+    light_size: f32,
+    cascade_index: u32,
+) -> f32 {
+    @if(PCSS_SAMPLERS_AVAILABLE) {
+    let shadow_map_size = vec2<f32>(textureDimensions(view_bindings::directional_shadow_textures));
+    let inv_map = 1.0 / shadow_map_size;
+    let max_penumbra = select(6.0, 9.5, cascade_index == 0u);
+    let search_texels = clamp(2.5 + 180.0 * light_size / max(texel_size, 0.25), 2.5, max_penumbra);
+
+    @if(TEMPORAL_JITTER || SHADOW_FILTER_METHOD_TEMPORAL)
+    let temporal = true;
+    @else
+    let temporal = false;
+
+    let frame_seed = select(1u, view_bindings::globals.frame_count, temporal);
+    let base_angle = interleaved_gradient_noise(frag_coord_xy, frame_seed) * 6.2831853;
+
+    var blocker_dz_sum = 0.0;
+    var blocker_count = 0.0;
+    for (var i = 0u; i <= 8u; i += 1u) {
+        var off_texels = vec2<f32>(0.0);
+        if (i > 0u) {
+            let r = sqrt((f32(i) - 0.5) / 8.0);
+            let theta = f32(i) * NVF_GOLDEN_ANGLE + base_angle;
+            off_texels = vec2<f32>(cos(theta), sin(theta)) * (r * search_texels);
+        }
+        let sampled_z = nvf_load_directional_depth(light_local + off_texels * inv_map, shadow_map_size, array_index);
+        let tap_depth = clamp(depth + max(dot(dz_dtexel, off_texels), 0.0), 0.0, 1.0);
+        if (sampled_z > tap_depth) {
+            blocker_dz_sum += sampled_z - tap_depth;
+            blocker_count += 1.0;
+        }
+    }
+    // No blocker among the search taps: the camera's plain filter at the fragment, as Bevy's
+    // own PCSS still filters there; a thin caster (a wire, a fence rail, grass) between the
+    // taps keeps its shadow instead of the fragment being lit at once.
+    if (blocker_count <= 0.0) {
+        return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size, false);
+    }
+
+    let blocker_dist = (blocker_dz_sum / blocker_count) / max(z_per_unit, 1e-7);
+    let penumbra_texels = clamp((blocker_dist * light_size) / max(texel_size, 1e-4), 0.75, search_texels);
+
+    let n_taps = select(16u, 12u, temporal);
+    let inv_n = 1.0 / f32(n_taps);
+    var shadow = 0.0;
+    for (var i = 0u; i < n_taps; i += 1u) {
+        let r = sqrt((f32(i) + 0.5) * inv_n);
+        let theta = f32(i) * NVF_GOLDEN_ANGLE + base_angle;
+        let off_texels = vec2<f32>(cos(theta), sin(theta)) * (r * penumbra_texels);
+        let tap_depth = clamp(depth + max(dot(dz_dtexel, off_texels), 0.0), 0.0, 1.0);
+        shadow += sample_shadow_map_hardware(light_local + off_texels * inv_map, tap_depth, array_index);
+    }
+    return shadow * inv_n;
+    } @else {
+    return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size, false);
+    }
 }
 
 // NVForever held light shadow maps (light.rs `HoldLightShadowMaps`): the cube of the

@@ -131,7 +131,7 @@ The summary's fields:
 | Field | What | Why |
 |---|---|---|
 | `install_id`, `session_id` | random UUIDs | group sessions of one install; nothing else |
-| `build` | version, git commit, profile (release/dev), dirty flag | which build has the bug |
+| `build` | version, git commit, profile (release/dev), dirty flag; a nightly also `channel: "nightly"` and `build_id` (`20261210.1`), a stable build neither (docs/design/nightly-channel.md §8) | which build has the bug |
 | `start_utc`, `duration_s` | wall clock, rounded to the minute | |
 | `end` | `clean` / `panic` / `native` (no clean exit, no crash report) / `killed_by_user` (?) / `unknown` | crash rate per build; `native` is the run-log check `crash.rs` already does |
 | `system` | OS name and build, CPU model and core count, RAM (GiB, rounded), GPU name, vendor, driver version, VRAM, graphics API/backend | hardware-specific bugs (e.g. #1425) |
@@ -149,6 +149,13 @@ The summary's fields:
 
 Not in it: save names, character name, screenshots, typed console text (console
 *commands* are recorded by name and arguments' form IDs, not free text).
+
+[design: `engine/nvforever/src/main.rs`, `tools/ios/README.md`] On iPad, reports stay off:
+the app always sets `NVFOREVER_DATA` (its `Documents/Game/Data`), which counts as a
+scripted run (§1). Should they ever run there, the iOS summary leaves out the `system`
+fields read through sysinfo (OS name and build, CPU model, core count, RAM): iOS builds do
+not link it, since its Apple CPU reader calls macOS-only symbols [observed: building
+`aarch64-apple-ios`, 2026-11-20] (`reports/mod.rs` `base_summary`).
 
 ### 3.2 Crash report (automatic when opted in)
 
@@ -204,14 +211,20 @@ collection is still attempted when writing the text fails.
   frames:
 
   ```
-  20261112-183005 ERROR nvforever::crash: native crash, signal SIGSEGV (11), fault address 0x10; at 0x7f2c1a0b2e40 /usr/lib/libc.so.6+0x2a2e0
+  20261112-183005 ERROR nvforever::crash: native crash, signal SIGSEGV (11), fault address 0x10; at 0x7f2c1a0b2e40 /usr/lib/libc.so.6+0x2a2e0; thread 48213
+  20261112-183005 ERROR nvforever::crash:   thread 48213: Render thread
   20261112-183005 ERROR nvforever::crash:   frame 1: 0x7f2c1a0b2e40 /usr/lib/libc.so.6+0x2a2e0
   ```
 
   The line is written with `write(2)` from a fixed buffer (no allocation, no lock: the
   log plugin itself may be what crashed); the module and offset come from
   `/proc/self/maps`, the frames from libgcc's `_Unwind_Backtrace` (addresses only; the
-  release's line tables symbolise them later, §5.4). The handler is armed from
+  release's line tables symbolise them later, §5.4). Each offset counts from the module's load base (its
+  file's mapping at offset 0), so for a position-independent module (the game's binary
+  and every shared library) it goes to `llvm-symbolizer --obj=<module>` as it is (#5282);
+  crash lines from builds before #5282 counted from the mapping holding the address instead. The signal line ends with the crashing thread's id; the line after it names the
+  thread (`/proc/self/task/<tid>/comm`, `(main)` for the main thread), read once the signal
+  line is written. The handler is armed from
   `.init_array`, before Rust's std installs its own SIGSEGV handler (std's per-thread
   alternate stacks are too small for the unwinder); the alternate stack this module
   installs is the main thread's, so a stack overflow there leaves the line, while one on
@@ -237,7 +250,8 @@ tells them apart is the process's exit code, which only another process can read
   exit code 0xC00000FD (stack overflow)`. Codes named: `0xC00000FD` stack overflow,
   `0xC0000409` fail-fast, `0xC0000005` access violation, `0xC0000374` heap corruption,
   `0xC0000017` no memory, `0xC000013A` console closed, 1 an error exit or ended from
-  outside, 101 a panic in the main thread. Windows only; `NVF_EXIT_WATCH=0` turns it off.
+  outside, 101 a panic in the main thread, 1067 process aborted (Windows'
+  ERROR_PROCESS_ABORTED), `0xFFFFFFFF` exit code -1 (#5829). Windows only; `NVF_EXIT_WATCH=0` turns it off.
 - The line is part of the run log, so it is in the log sent with the crash, and the next
   start repeats it (`run log: the previous run's process ended with exit code …`).
 - Something outside that ends the game writes `run log: ended from outside: <key> (<words>)`
@@ -317,7 +331,9 @@ no install ID. Sending follows §8: never from a developer or test run without
 `NVF_REPORTS_ENDPOINT`, the project's server only from an official build. The screenshot
 is PNG, at most 1280 wide and halved until under 1.5 MiB; the save is written for the
 report under `<home>\reports\form\` and deleted once sent. Bevy's font draws the form
-[our choice: the player's text may be in any script].
+[our choice: the player's text may be in any script]. Both fields have a caret (#6975):
+arrows, Home/End (Ctrl: the whole field) and Delete move and edit at it, drawn as a lit
+block over the character it stands before.
 
 ### 3.4 Benchmark result (by hand, reports on)
 
@@ -485,13 +501,13 @@ per unchanged lock. The detectors are registered only while reports are enabled.
 | player stuck | movement input held for 5 s with < 16 units moved, not in a menu |
 | controls locked (`controls_locked`) | [design, #2403] unchanged dialogue, menu or scripted control groups for 60 real seconds, with at least 5 key/mouse/controller button press edges in the trailing 60 seconds |
 | path failure | pathfinding fails 3 times in a row for one actor |
-| script loop | one script runs > 5 ms in a frame, or the same script errors 100 times |
+| script loop | one script runs > 5 ms in a frame, or the same script errors 100 times. The event (`script_loop`) says the `script` (its unit: `Plugin.esm\|SCPT 0x…`, or for an extender handler the handler and the function it runs, such as `JIP main-loop callback (Mod.esp\|SCPT 0x…)`), the first `error`, the `last_error` when it differs (each cut to 200 characters, what the store keeps of a trimmed event) and the `function` the error's text names, if it names one (`anomaly.rs` `named_function`) [design, #6809]. The > 5 ms rule is not built |
 | hitch | a frame > 250 ms outside a load; frames with the game away (window unfocused, covered or minimised, app suspended, the second after each, or a frame of 30 s or more: the machine slept) count neither as hitches nor in the places' frame times [design, #3043] |
 | slow load | a load longer than 20 s. For the initial new game or save load, time before the window opens counts toward the limit. Those reports include `before_window` (startup phase timings in milliseconds) and `total_ms` (the combined pre-window and loading-screen time in milliseconds). Reports also describe each wait's end, the longest frame, the files read and the time in the reads (docs/design/loading-screen.md §1 step 7, #2407) |
 | memory | RAM or VRAM within 10 % of the budget, once a game is loaded (not at the start, when the RAM in use is other programs') |
 | missing asset | the first failure of each path. For a model or an actor file that a plugin's record names, the event says the `plugin` (the winning record's; a mod's over the game's own when both name it). A file the base game's or an add-on's own record names and no archive has is not reported: it is the data's own dangling name (`meshes\creatures\ghoul\mmm_ghoulvariant_v1.nif`, in FalloutNV.esm creatures' model lists, 11 of 49 installs of build 0.8.0) [observed, #3045; `reports/asset_sources.rs`]. A file of the game's that is there and does not read is still reported. Textures and particles have no record of their own and are reported as before |
 | save trouble | a save that fails to write, or a load that falls back (#1360) |
-| audio | the device lost or a voice file missing for a spoken line (a line with no words, such as `...`, has none by design) |
+| audio | the device lost or a voice file missing for a spoken line (a line with no words, only an ellipsis, has none by design, and a response no voice folder holds a file of was never recorded: intro-slide responses marked not to be recorded, the intercom's bracketed descriptions, Snuffles' written sound, INFO 0x00140E1F [observed, #6810; spec-notes/voice.md §3.2]). The event names the `line`: the speaker (reference and the base it speaks with), the INFO, its quest's and topic's Editor IDs, the response number, the voice type and the path tried (`nvf_play::voice::MissingLine`, #6810). A mod line whose voice archive the player never installed looks the same as a line never recorded, so it is not reported either; the log still says "has no recording in any voice" [design, #6810] |
 | soft lock | the player is held and nothing moves on to let them go: scripts hold the movement controls (or the player is restrained) for 30 s with no story event; a conversation with no line and no choice for 5 s; one response said for 120 s; a menu set under a conversation that never opens (`fnv_game::softlock`, #2365) |
 
 [design, #2403 / file refs: `reports/controls.rs`, `reports/anomaly.rs`]

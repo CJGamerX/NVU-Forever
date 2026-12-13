@@ -76,7 +76,12 @@
 //! - **Evaluate** ([`dlss_pass`], DLSS's own pass, where `fsr::fsr_pass` sits for FSR: after the
 //!   ambient occlusion, before bloom, the bright pass and the other full-resolution effects): the
 //!   common corrected depth, one DLSS evaluate (`evaluate.rs` says the order), the scene's alpha
-//!   restored where a shape marks it, the depth expanded. No FSR state is made for it. Any
+//!   restored where a shape marks it, the depth expanded. No FSR state is made for it.
+//!   `eWarnOutOfVRAM` is not a failure: Streamline gives it only after an evaluate that
+//!   returned `eOk`, when its VRAM budget reads 0 bytes left [documented:
+//!   `source/plugins/sl.common/commonInterface.cpp`, `slEvaluateFeatureInternal`], so DLSS's
+//!   output is kept and the warning counted (#6612: taken as a failure, it turned DLSS off for
+//!   the session near a full GPU). Any other
 //!   failure: the common spatial fallback draws that frame and the history is invalidated;
 //!   [`FAILED_FRAMES`] frames running without DLSS's output and DLSS is unavailable for the
 //!   session ([`session_state`]): the status then draws the camera natively. FSR's frame
@@ -943,7 +948,7 @@ fn release_now(main: DlssMainState, dlss_view: bool) -> bool {
 pub(crate) fn configure(views: Query<(&ExtractedView, &PreparedUpscale)>, sizes: Res<OptimalSizes>, main: Res<DlssMainState>) {
     let dlss_view = views.iter().find_map(|(view, prepared)| match prepared.camera.settings {
         UpscaleSettings::Dlss(quality) => Some((view, quality)),
-        UpscaleSettings::Fsr(_) | UpscaleSettings::Sgsr2(_) => None,
+        UpscaleSettings::Fsr(_) | UpscaleSettings::Sgsr2(_) | UpscaleSettings::Scale(_) => None,
     });
     if release_now(*main, dlss_view.is_some()) {
         release();

@@ -359,17 +359,60 @@ const ALLOC_FAIL_LINES: u32 = 4;
 /// Allocations that failed in this run.
 static ALLOC_FAILS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// The system allocator, which says in the run log when it has no memory to give (#2755).
+/// The allocator behind [`SaysWhenEmpty`]: the system's (`std::alloc::System`), unless the
+/// build turns on the opt-in feature `mimalloc` (desktop only, #5244). The maintainer kept
+/// the system allocator as the default (2026-12-06, #5286): mimalloc was faster but held
+/// about 1 GB more committed memory for the whole run.
+#[cfg(not(all(feature = "mimalloc", not(target_os = "android"))))]
+static BACKING_ALLOCATOR: std::alloc::System = std::alloc::System;
+
+#[cfg(all(feature = "mimalloc", not(target_os = "android")))]
+static BACKING_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// With the feature `mimalloc`: mimalloc gives freed memory back to the system at once
+/// instead of after its default delay (purge delay 0; mimalloc v3's default is 1000 ms, v2's
+/// 10 ms, per the `mi_option_purge_delay` line of `c_src/mimalloc/v3/src/options.c` in
+/// `libmimalloc-sys` 0.1.49). Call it first thing in `run`, before other threads start
+/// (mimalloc's option setter is not thread safe).
+///
+/// Why, measured in NVForever (#5286, 2026-12-02; Windows 11, Goodsprings at noon,
+/// 1920 × 1080, not the original game): with the delay at 0 the steady working set was about
+/// 0.3 GB lower (3.48 GB against 3.73–3.78 GB), and the frame time kept mimalloc's gain
+/// (10.46 ms against 10.67 ms at the default delay, 11.05 ms with the system allocator).
+/// Committed memory did not drop (steady private bytes 5.61 GB against 5.50–5.60 GB).
+/// The same as the environment variable `MIMALLOC_PURGE_DELAY=0` of those runs. mimalloc
+/// reads that variable when the process loads, before `run`; the value set here replaces it.
+#[cfg(all(feature = "mimalloc", not(target_os = "android")))]
+pub fn tune_allocator() {
+    // `mi_option_purge_delay` in `mi_option_e` of `c_src/mimalloc/v3/include/mimalloc.h`
+    // (the 16th entry, so 15; v2's header has it at the same place). `libmimalloc-sys`
+    // exposes `mi_option_set` only under its `extended` feature and this option as no
+    // constant at all, so the one function is declared here; the library is linked anyway.
+    const MI_OPTION_PURGE_DELAY: std::ffi::c_int = 15;
+    extern "C" {
+        fn mi_option_set(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // SAFETY: a plain setter of mimalloc's (`void mi_option_set(mi_option_t, long)`), called
+    // before any other thread of ours runs.
+    unsafe { mi_option_set(MI_OPTION_PURGE_DELAY, 0) };
+}
+
+/// Without the feature `mimalloc`: nothing to tune.
+#[cfg(not(all(feature = "mimalloc", not(target_os = "android"))))]
+pub fn tune_allocator() {}
+
+/// Global allocator wrapper that logs to the run log when an allocation fails (#2755), backed
+/// by [`BACKING_ALLOCATOR`] (the system's, or mimalloc under the feature `mimalloc`, #5244).
 /// Rust aborts when an allocation fails and its caller cannot go on: on Windows that is a
 /// fail-fast, which no exception filter sees (native_crash.rs), so the run log just stopped.
 /// Rust's own "memory allocation of N bytes failed" goes to the console only.
 pub struct SaysWhenEmpty;
 
-// SAFETY: every call goes to the system allocator unchanged; a null answer is only noted.
+// SAFETY: every call goes to `BACKING_ALLOCATOR` unchanged; a null answer is only noted.
 unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.alloc(layout) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.alloc(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
         }
@@ -377,13 +420,13 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        // SAFETY: the caller's contract is System's.
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        unsafe { BACKING_ALLOCATOR.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.alloc_zeroed(layout) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.alloc_zeroed(layout) };
         if p.is_null() {
             alloc_failed(layout.size());
         }
@@ -391,8 +434,8 @@ unsafe impl std::alloc::GlobalAlloc for SaysWhenEmpty {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: std::alloc::Layout, new_size: usize) -> *mut u8 {
-        // SAFETY: the caller's contract is System's.
-        let p = unsafe { std::alloc::System.realloc(ptr, layout, new_size) };
+        // SAFETY: the caller's contract is `BACKING_ALLOCATOR`'s.
+        let p = unsafe { BACKING_ALLOCATOR.realloc(ptr, layout, new_size) };
         if p.is_null() {
             alloc_failed(new_size);
         }
@@ -832,7 +875,7 @@ pub fn run_log_path() -> Option<&'static Path> {
 fn report_text(thread: &str, message: &str, location: &str, place: &str, command: &str, run_log: Option<&Path>, backtrace: &str) -> String {
     format!(
         "NVForever {} crashed (panic)\ntime (UTC): {}\nthread: {thread}\nmessage: {message}\nat: {location}\nwhere: {}\ncommand line: {command}\nrun log: {}\n\nbacktrace:\n{backtrace}\n",
-        env!("CARGO_PKG_VERSION"),
+        nvf_build::describe(),
         stamp(now_secs()),
         if place.is_empty() { "not known yet (before the first frame)" } else { place },
         run_log.map_or_else(|| "none".to_string(), |p| p.display().to_string()),
@@ -926,6 +969,26 @@ fn set_hook() {
         // frame cannot be finished, and the threads still drawing would only panic too).
         if lost.is_some() && !LOST_ENDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
             tell_player_at_start(DEVICE_LOST_TEXT, false);
+            // On Linux the process ends without the C runtime's exit path (#5282): `exit` runs
+            // the libraries' destructors with every other thread still going, and NVIDIA's
+            // driver tore its state down under the `gpu poll` thread's poll [observed: smoke
+            // `device-lost-report`, RTX 4060, driver 615.78.08, 2026-12-01: the poll thread
+            // polled the lost device for 2 s without fault, then SIGSEGV at fault address
+            // 0xa0 in `libnvidia-glcore`, `get_fence_value`, in the second the panic arrived
+            // here]: the #1825 fault on this route, which `main`'s `gpu_poll::stop` never
+            // reaches. The logs are flushed above and the console is unbuffered; the kernel
+            // frees the rest. Elsewhere `exit` stays: Windows ends the other threads before
+            // any DLL detaches (gpu_poll.rs), and `libc` is a Linux-only dependency. A real
+            // loss reaches here by the same gate (wgpu's loss callback logs Bevy's line before
+            // any panic); the smoke scenario covers the test aid's route, which logs it itself.
+            // A loss with no panic first takes `render_error` below instead (#2934): it sends
+            // `AppExit`, so `main` returns and stops the poll thread (`gpu_poll::stop`) first.
+            #[cfg(target_os = "linux")]
+            // SAFETY: libc's `_exit` ends the process at once with status 1; nothing after it runs.
+            unsafe {
+                libc::_exit(1)
+            }
+            #[cfg(not(target_os = "linux"))]
             std::process::exit(1);
         }
     }));
@@ -1054,6 +1117,41 @@ pub fn report_exit(mut exit: MessageReader<AppExit>) {
         info!("{CLEAN_EXIT}");
         crate::events_log::flush();
     }
+}
+
+/// Ends the process without the C runtime's exit path on Linux (#1825): the NVIDIA driver's
+/// own exit handlers fault at shutdown (SIGSEGV in `libnvidia-glcore`, after every summary
+/// has been written), and on a handoff that is the old run's window left up, with its audio
+/// stream, while the player sees two windows and the sound stops (#3065) [hypothesis: the
+/// fault is in the driver's `atexit`/teardown, which `_exit(2)` skips; the module, fault
+/// address and frame offsets in #3065's and #1825's logs are the same]. Nothing is lost by
+/// skipping it: the kernel frees the process's memory, fds and GPU objects at once, and the
+/// summaries are on disk before this runs. `_exit` also skips the C runtime's flush of
+/// stdout and stderr: this crate writes no stdout, and its console lines and run log lines
+/// are queued (`log_queue.rs`) rather than written on the logging thread, so they are drained
+/// here by hand ([`flush_logs`], the events log through [`crate::events_log::flush`]) before
+/// the process ends. Every other target keeps the normal exit:
+/// Windows, where its driver, Streamline (dlss) and the exit watcher all tear down there,
+/// and Android and macOS, where `libc` is not a dependency.
+pub fn exit_now(exit: AppExit) -> ! {
+    let code = match exit {
+        AppExit::Success => 0,
+        AppExit::Error(n) => i32::from(n.get()),
+    };
+    // The summaries have been written; the events log's count is already in the run log
+    // when an `AppExit` went by (crash::report_exit), so this flush only closes it.
+    let _ = crate::events_log::flush();
+    // The run log and the console are queued `Lines` (log_queue.rs); their writer threads end
+    // with the process, so drain them here: `_exit` runs no destructor.
+    flush_logs();
+    // `libc` is a Linux-only dependency (`engine/nvforever/Cargo.toml`), so this branch is
+    // gated on Linux, not on `unix`: Android and macOS are unix too and would fail to build.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(code)
 }
 
 #[cfg(test)]

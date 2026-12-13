@@ -85,6 +85,14 @@ impl<'a> Game<'a> {
         data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id))
     }
 
+    /// The creature whose own Is Ghost and Invulnerable flags `r` (placed with `base`)
+    /// has, its leveled lists read at its level with its pick seed
+    /// ([`crate::data::GameData::own_flags_source_at_with`]).
+    pub fn own_flags_source(&self, base: FormId, r: FormId) -> Option<(FormId, &'a ActorDef)> {
+        let data: &'a crate::data::GameData = self.data;
+        data.own_flags_source_at_with(base, self.pick_seed(r), self.leveled_at(r), &|id| self.actor_list_override(id))
+    }
+
     /// The actor base whose name `r` (placed with `base`) is shown by, at its level.
     pub fn display_base(&self, base: FormId, r: FormId) -> FormId {
         self.template_source(base, r, |d| d.template_base).map_or(base, |(id, _)| id)
@@ -103,6 +111,14 @@ impl<'a> Game<'a> {
                 no_left_arm: crea && self.acbs_flag(id, d, acbs::NO_LEFT_ARM, |d| d.no_left_arm),
             }
         })
+    }
+
+    /// Whether actor `r` has ACBS Not Pushable (bit 27) as it runs now (its template chain
+    /// at its level, a SetActorBaseFlags change included): nothing pushes it aside, neither
+    /// the player nor other actors [documented: GECK wiki, Animation Tab: "Not Pushable:
+    /// Cannot be pushed by the player, NPCs or other forces"; actor-fields.md §1].
+    pub fn not_pushable(&self, r: FormId) -> bool {
+        crate::functions::base_of(self, r).is_some_and(|base| self.runtime_minor_flags(base, self.pick_seed(r), self.leveled_at(r)).not_pushable)
     }
 
     /// The base form whose voice type `r` (placed with `base`) speaks with: the "Traits"
