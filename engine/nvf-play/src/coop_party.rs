@@ -21,7 +21,7 @@ use crate::lobby_settings::LobbySettings;
 use crate::script::ScriptState;
 use crate::PlaySet;
 use bevy::prelude::*;
-use fnv_game::coop_party::{Refusal, Reply, Request, Then};
+use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then};
 use fnv_game::dialogue::{Challenge, Choice};
 use fnv_sim::FormId;
 use fnv_util::words::tr;
@@ -304,6 +304,10 @@ struct Held {
     items: HashMap<u8, Snapshot>,
     /// A guest: the next request's sequence.
     seq: u32,
+    /// A guest: the open or pick it waits for the host's answer to, by sequence; an answer to
+    /// any other is late (the guest gave it up or asked again since) and only its item changes
+    /// are taken.
+    pending: Option<u32>,
 }
 
 pub struct CoopPartyPlugin;
@@ -320,6 +324,7 @@ fn talks(
     mut tables: Option<ResMut<Tables>>,
     lobby: Option<Res<LobbySettings>>,
     mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
+    time: Res<Time<Real>>,
     phys: Option<Res<crate::phys::PhysState>>,
     mut held: Local<Held>,
 ) {
@@ -328,6 +333,7 @@ fn talks(
     let Some(tables) = tables.as_deref_mut().filter(|t| t.on) else {
         g.party = Default::default();
         held.items.clear();
+        held.pending = None;
         return;
     };
     if tables.host {
@@ -341,6 +347,7 @@ fn talks(
         }
         host_talks(g, tables, party_on(lobby.as_deref()), &mut held);
     } else {
+        g.party.clock = time.elapsed_secs_f64();
         guest_talks(g, tables, party_on(lobby.as_deref()), &mut held, &mut corner);
     }
 }
@@ -424,11 +431,35 @@ fn guest_talks(
         if from != 0 || u8::try_from(table).ok() != tables.me {
             continue;
         }
-        if let Some(Msg::Reply { reply, .. }) = Msg::decode(&blob) {
-            g.party_reply(reply);
+        if let Some(Msg::Reply { seq, reply }) = Msg::decode(&blob) {
+            if held.pending == Some(seq) {
+                held.pending = None;
+                g.party_reply(reply);
+            } else {
+                info!("party mode: the host's answer to request {seq} came after this game stopped waiting for it ({}): only its item changes are taken", outcome(&reply));
+                g.party_reply_late(&reply);
+            }
         }
     }
     g.party_tick();
+    if let Some(notice) = g.party.notice.take() {
+        if matches!(notice, Notice::NoAnswer) {
+            held.pending = None;
+        }
+        let line = match notice {
+            Notice::NoAnswer => tr("The host did not answer."),
+            Notice::PickRefused(Refusal::Busy) => tr("The host is busy. Try again in a moment."),
+            Notice::PickRefused(Refusal::OutOfReach) => tr("Too far away to talk."),
+            Notice::PickRefused(Refusal::Off) => tr("Party mode is off."),
+            Notice::PickRefused(Refusal::NoPlace) => tr("The host cannot find you yet."),
+            Notice::PickRefused(Refusal::NoTalk) => tr("The conversation is over."),
+            Notice::PickRefused(Refusal::NothingToSay | Refusal::NotAvailable) => tr("Nothing to say."),
+        };
+        info!("party mode: the host did not run the request: {notice:?}");
+        if let Some(c) = corner.as_mut() {
+            c.push(line.to_string().into());
+        }
+    }
     if let Some(why) = g.party.refused.take() {
         let line = match why {
             Refusal::Busy => tr("Someone else is talking to them."),
@@ -455,11 +486,14 @@ fn guest_talks(
                 tables.send(0, game::PARTY, m.encode());
             }
         }
+        let leave = matches!(req, Request::Leave);
         let m = match req {
             Request::Open { actor } => Msg::Open { seq, actor: actor.0 },
             Request::Pick { index, info } => Msg::Pick { seq, index: index.min(255) as u8, info: info.0 },
             Request::Leave => Msg::Leave { seq },
         };
+        // The answer waited for; a Leave has none, and drops what was waited for.
+        held.pending = (!leave).then_some(seq);
         tables.send(0, game::PARTY, m.encode());
     }
 }

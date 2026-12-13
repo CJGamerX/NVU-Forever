@@ -341,9 +341,11 @@ pub(super) fn host_rules(open: Open) -> Actions {
     );
     // The shared blackjack table's asks (`super::tables`).
     super::tables::register(&mut a);
-    // [design: a request is a few messages (its items, then the ask); a talk's picks come a
-    // few seconds apart.]
-    a.register(game::PARTY, Rate { burst: 16.0, per_sec: 8.0 }, Box::new(Party));
+    // [design: a request is a few messages (its character, its items, then the ask), a guest
+    // asks at most one each `fnv_game::coop_party::MIN_GAP` (0.35 s), and a big inventory is
+    // up to eight items messages: room for that pace with every message, so no ask is dropped
+    // and left unanswered (a guest then waited out its talk, playtest 2026-12-11).]
+    a.register(game::PARTY, Rate { burst: 40.0, per_sec: 24.0 }, Box::new(Party));
     // The co-op matches' asks (`super::matches`).
     super::matches::register(&mut a);
     a
