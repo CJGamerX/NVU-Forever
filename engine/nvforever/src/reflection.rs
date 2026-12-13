@@ -688,8 +688,11 @@ fn update_reflection(
     mut probe: ResMut<WaterProbe>,
     mut pixels: ResMut<WaterPixels>,
     mut gate: ResMut<ReflectionGate>,
-    submerged: Option<Res<crate::underwater::CameraSubmerged>>,
-    viewers: Query<(&Camera, Option<&RenderLayers>), (Without<ReflectionCamera>, Without<crate::fly::FlyCam>)>,
+    // The other cameras (a 3D scope's lens, a picture in picture): whether one draws water.
+    (submerged, viewers): (
+        Option<Res<crate::underwater::CameraSubmerged>>,
+        Query<(&Camera, Option<&RenderLayers>), (Without<ReflectionCamera>, Without<crate::fly::FlyCam>)>,
+    ),
 ) {
     let Ok((mut camera, mut t, mut gt, mut proj, mut fog)) = refl.single_mut() else { return };
     let main = main.single().ok().filter(|(camera, ..)| camera.is_active);
@@ -1207,7 +1210,7 @@ mod tests {
         // #5071: a hill top 10,000 units ahead of a camera 200 units above a lake at 0,
         // looking 3° down, its reflection seen in the water through the 3D scope's lens.
         let (eye, pitch, h) = (Vec3::new(0.0, 200.0, 0.0), -3.0, 0.0);
-        let hill = Vec3::new(40.0, 300.0, -10000.0);
+        let hill = Vec3::new(200.0, 300.0, -10000.0);
         let main = view(eye, pitch);
         let lens = lens_view(eye, pitch);
         let drawn_at = uv(mirror_view(eye, pitch, h), hill);
