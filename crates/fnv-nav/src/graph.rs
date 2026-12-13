@@ -258,6 +258,9 @@ pub struct NavGraph {
     /// Existing-triangle `(tri, edge)` links patched to `EdgeKind::Portal` by each
     /// runtime navmesh region (`form_id`), restored to `Boundary` on removal [design].
     pub(crate) runtime_portals: HashMap<u32, Vec<(u32, usize)>>,
+    /// The walkable areas joined by every drop and door, built on first use and dropped
+    /// whenever the areas are labelled again ([`crate::reach`], #3273).
+    pub(crate) drop_door_links_cache: std::sync::OnceLock<crate::reach::DropDoorLinks>,
     pub stats: BuildStats,
 }
 
@@ -601,6 +604,7 @@ impl NavGraph {
     /// triangles) and index the doors leaving and entering each. Run again after enabling or disabling
     /// navmeshes or joining doors.
     pub fn compute_areas(&mut self) {
+        self.drop_door_links_cache.take();
         self.area = vec![NONE; self.tris.len()];
         self.area_space.clear();
         self.free_areas.clear();
@@ -673,6 +677,7 @@ impl NavGraph {
         if dirty_spaces.is_empty() {
             return;
         }
+        self.drop_door_links_cache.take();
         if self.area.len() != self.tris.len()
             || dirty_spaces.iter().any(|space| self.cross_space_edges.contains(&Some(*space)))
         {

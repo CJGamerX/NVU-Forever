@@ -57,14 +57,16 @@ const LAYOUT_BIT: MeshPipelineViewLayoutKey = MeshPipelineViewLayoutKey::NVF_RTG
 /// The bit values, and that the packed fields still hold what is put in them, with the bit and
 /// without.
 #[test]
-fn the_bit_is_the_last_flag_and_the_packed_fields_hold() {
+fn the_bit_keeps_its_place_and_the_packed_fields_hold() {
     assert_eq!((BIT.bits(), LAYOUT_BIT.bits()), (1 << 30, 1 << 20));
     // The skin's colour (sss/screen.rs) takes bit 31, the physical aerial LUT bit 32 and the RT
-    // effects bit 34 (the slot table, #6214; 33 is held for #5963), the last flag.
+    // effects bit 34 (the slot table, #6214; 33 is held for #5963). Which flag is last (the
+    // surface buffer's, 35, since #6151) is pinned by nvf-shader-tests `slot_table` and
+    // nvforever surface_buffer.rs; here every flag up to it lies below the fields.
     assert_eq!(MeshPipelineKey::NVF_SKIN_ALBEDO.bits(), BIT.bits() << 1);
     assert_eq!(MeshPipelineKey::NVF_AERIAL_LUT.bits(), BIT.bits() << 2);
     assert_eq!(MeshPipelineKey::NVF_RT_EFFECTS.bits(), BIT.bits() << 4);
-    assert_eq!(MeshPipelineKey::LAST_FLAG, MeshPipelineKey::NVF_RT_EFFECTS);
+    assert!(MeshPipelineKey::NVF_RT_EFFECTS.bits() <= MeshPipelineKey::LAST_FLAG.bits());
     assert_eq!(((MeshPipelineKey::LAST_FLAG.bits() << 1) - 1) & MeshPipelineKey::ALL_RESERVED_BITS.bits(), 0, "flags below the fields");
     assert_eq!((BIT | MeshPipelineKey::ALL_RESERVED_BITS).bits() & BaseMeshPipelineKey::all().bits(), 0, "the mesh's own bits");
     assert_eq!(MeshPipelineKey::all().bits() & BaseMeshPipelineKey::all().bits(), MeshPipelineKey::MORPH_TARGETS.bits());
