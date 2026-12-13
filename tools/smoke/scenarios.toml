@@ -3543,8 +3543,7 @@ source = "owner 2026-11-15 (\"simplify the Advanced Movement menu\"; engine/nvf-
 note = "With Sprint (#3000) the tab is 24 lines and Sprint's row: 25; with Light campfires (#4885) 26; with Poker tables and Pip-Boy glance after Sprint (the owner's word, 2026-11-27) 28; with Third-person body motion's eight rows after Camera Motion (owner 2026-12-07, #6536, #6510) 36. The window is 11 lines, but `settings_view::drawn_slots` leaves off its last lines while they are an empty line or a heading whose rows would only start in the next window (#2377: a heading is drawn with its first row): line 11 is the Pip-Boy glance row, so lines 1-11 are drawn, ending at it"
 areas = ["player-body", "settings"]
 paths = ["engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/player.rs", "engine/nvforever/src/settings.rs"]
-# The single list (Settings View: Off in its home, #7674), whose window, rows and tabs this checks.
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:tab:NVF Features", NVF_PLAY_TEST_PAUSE_MENU = "12:inspect", NVF_PLAY_TEST_SHOTS = "13:advanced_movement_menu.png" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:tab:NVF Features", NVF_PLAY_TEST_PAUSE_MENU = "12:inspect", NVF_PLAY_TEST_SHOTS = "13:advanced_movement_menu.png" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 16
 expect = [
@@ -18274,8 +18273,7 @@ source = "#1953: the mouse wheel moves the window of a tab with headings (Gamepl
 note = "Gameplay's first lines: [Game], difficulty, difficulty-player-damage, difficulty-npc-damage, difficulty-kill-xp (the Custom level's rows), hardcore, reload-slows, UsePipBoy, sound-cover (#2688), npc-weapon-mods, sneak-bounding-box, an empty line, [V.A.T.S.] (the menu overhaul, owner 2026-11-15); the window is eleven lines (#2377, the heading links under the note)"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs"]
-# The single list (Settings View: Off in its home, #7674), whose window this checks line by line.
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:wheel-down,12.3:wheel-down,12.6:wheel-down,13.5:inspect,14:wheel-up,15:inspect" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:wheel-down,12.3:wheel-down,12.6:wheel-down,13.5:inspect,14:wheel-up,15:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 20
 order = [[
@@ -18354,8 +18352,7 @@ source = "#1953, the fork owner's request 2026-11-09: a rail line under the poin
 note = "point:<target> puts the pointer on the middle of what is drawn; inspect logs the line hovered"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/ui_pointer.rs", "engine/nvf-play/src/settings_view.rs"]
-# The single list (Settings View: Off in its home, #7674), whose window, rows and tabs this checks.
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:17", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:point:tab:Debug,13:inspect,14:point:heading-down,15:inspect" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:17", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:point:tab:Debug,13:inspect,14:point:heading-down,15:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 19
 expect = [
@@ -18381,8 +18378,7 @@ source = "#1953 and the menu overhaul (owner 2026-11-15): the settings page's ei
 note = "the placements checked are of rows registered in every --play run; `0 not in the table` says every row this run registers has its place"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/tweaks.rs"]
-# The single list (Settings View: Off in its home, #7674), whose window this checks line by line.
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:page,12:layout,13:tab:Tweaks", NVF_PLAY_TEST_PAUSE_MENU = "14:inspect" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:page,12:layout,13:tab:Tweaks", NVF_PLAY_TEST_PAUSE_MENU = "14:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 18
 expect = [
@@ -18420,7 +18416,7 @@ expect = [
   "settings layout: terrain-wireframe -> Debug",
   { text = "pause menu: tab Tweaks; selected category", label = "the Tweaks tab opens on its Category row" },
   { re = 'pause menu: inspect: Tweaks, keys on the rows, selected category, lines 1-\d+ of \d+', label = "its group's categories under it" },
-  { re = 'pause menu: inspect: words Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "the rail's words" },
+  { re = 'pause menu: inspect: words Advanced View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "the rail's words (the Simple view's: its View line first, #7674)" },
   { text = "pause menu: settings window of 11 lines", count = 1, label = "the window's lines worked out from the layout, once (#2377)" },
   { re = 'pause menu: settings list (\d+) wide from \d+ in a view \d+ wide, band \d+-\d+', label = "the list's width from the view, logged (#2377)" },
   "pause menu: inspect: window 11 lines, 11 drawn",
@@ -18442,16 +18438,16 @@ forbid = [{ re = 'NVF_PLAY_TEST_(SETTINGS|PAUSE_MENU): ("|no switch|\S+ is a (li
 
 [[scenario]]
 name = "settings-views"
-source = "#7674: the settings page's Simple and Advanced views; Simple lists the rows of nvf_settings_layout::SIMPLE and leaves off the rail the tabs with none, F2 switches to Advanced, the rows stand in two columns at 16:9 with the pause column folded away"
+source = "#7674 and the owner's word 2026-12-13: the settings page's Simple view is the single list beside the pause column, every tab on its rail under the View line; F2 switches to Advanced, where the rows stand in two columns at 16:9 with the pause column slimmed"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "crates/nvf-settings-layout/src/lib.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:page,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "13:inspect,14:view,15:inspect,16:wheel-down,16.5:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 20
 expect = [
-  { text = "pause menu: settings list in 2 column(s)", label = "two columns at 16:9" },
+  { text = "pause menu: settings list in 2 column(s)", count = 1, label = "two columns at 16:9, in Advanced only" },
   { re = 'pause menu: settings window of \d+ lines in 2 columns', label = "the window counts a column's lines" },
-  { re = 'pause menu: inspect: words Advanced View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Game ', label = "Simple: no Tweaks or Debug tab, the View line first, naming Advanced" },
+  { re = 'pause menu: inspect: words Advanced View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "Simple: every tab, the View line first, naming Advanced" },
   { text = "pause menu: Advanced view", count = 1, label = "F2 switches" },
   { re = 'pause menu: inspect: words Simple View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "Advanced: every tab, the View line naming Simple" },
   { re = 'pause menu: rows 16-45 of \d+ shown', label = "a notch of the wheel moves the window a column (15 lines in two columns at 1280x720)" },
@@ -18550,8 +18546,7 @@ name = "settings-headings"
 source = "#1953: headings inside a tab, chosen by Up/Down (the menu overhaul, owner 2026-11-15), jumped between with Page Up/Page Down (the aid's heading-down/heading-up press them); Tab the next tab (tab-down)"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs"]
-# The single list (Settings View: Off in its home, #7674), whose window, rows and tabs this checks.
-env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:heading-down,13:heading-down,14:heading-up,15:tab-down,16:heading-down,17:inspect,17.5:up,18:inspect" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:heading-down,13:heading-down,14:heading-up,15:tab-down,16:heading-down,17:inspect,17.5:up,18:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 21
 order = [[
@@ -18605,8 +18600,7 @@ source = "#1953: with a controller the settings page's LB/RB go from heading to 
 note = "pad:<button> presses the key the button presses on the pause menu (no controller is needed); the Changed list lists the Input Device row (Controller is not the game's default), so A on it gives the keys to its rows and Y brings them back to the rail; a home of its own keeps the Controller choice away from the other scenarios (as controller-menu-hints)"
 areas = ["settings", "controller"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/pad.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/bindings.rs", "engine/nvf-play/src/settings.rs"]
-# In the Advanced view (F2, #7674): every tab on the rail, the View line over Search.
-env = { NVFOREVER_HOME = "settings-controller-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:25", NVF_PLAY_TEST_SETTINGS = "11:device:Controller,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12.5:view,13:pad:RB,14:pad:LB,15:pad:RT,16:pad:Y,17:inspect,18:pad:D-Pad Up,19:pad:D-Pad Up,20:pad:A,21:pad:Y,22:pad:LT,23:pad:D-Pad Down,23.5:pad:A" }
+env = { NVFOREVER_HOME = "settings-controller-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:25", NVF_PLAY_TEST_SETTINGS = "11:device:Controller,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "13:pad:RB,14:pad:LB,15:pad:RT,16:pad:Y,17:inspect,18:pad:D-Pad Up,19:pad:D-Pad Up,20:pad:A,21:pad:Y,22:pad:LT,23:pad:D-Pad Down,23.5:pad:A" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 27
 order = [[
@@ -18731,8 +18725,7 @@ source = "#1953 points 2 and 6: a click on \"Next heading\" over the rows jumps 
 note = "point:<target> puts the pointer on the middle of what is drawn for it (as laid out the frame before), press and release the left button; both go through the pointer's real handling"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/ui_pointer.rs", "engine/nvf-play/src/settings.rs"]
-# In the Advanced view (F2, #7674): Gameplay's V.A.T.S. rows listed; the home clean, so Changed is empty.
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "11.5:view,12:point:heading-down,12.2:press,12.4:release,13:inspect,14:point:changed,14.2:press,14.4:release,15:inspect" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:point:heading-down,12.2:press,12.4:release,13:inspect,14:point:changed,14.2:press,14.4:release,15:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 21
 order = [[
@@ -18764,7 +18757,7 @@ order = [[
   "language: xx",
   "settings: language Smoke Language",
   { text = 'pause menu: search "menu-pause": 1 result(s); keys menu-pause', label = "the English key is found under another language" },
-  { text = "pause menu: inspect: words [xx] Advanced View | [xx] Search | [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] NVF Features | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail (the Simple view's, #7674: its View line, no Tweaks or Debug tab), the search's line and where the row lives, translated" },
+  { text = "pause menu: inspect: words [xx] Advanced View | [xx] Search | [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] NVF Features | [xx] Tweaks | [xx] Debug | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail (the Simple view's View line first, #7674), the search's line and where the row lives, translated" },
   'pause menu: search "zzzz": 0 result(s); keys',
   { re = 'pause menu: inspect: words .*\| \[xx\] Search: zzzz \| \[xx\] No results\.$', label = "nothing found, in the language" },
   "pause menu: search closed",
