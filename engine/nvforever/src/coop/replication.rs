@@ -1542,14 +1542,25 @@ const HELD_SECONDS: f32 = 30.0;
 /// owner or magazine, or the worn one stays). What came out is returned; if the inventory
 /// no longer has them (used, dropped again) less or nothing is.
 fn hold_pickup(sim: &mut nvf_play::sim::SimState, base: FormId, extra: &fnv_sim::inventory::Extra, count: i32, now: f32) -> Option<Held> {
+    if count <= 0 {
+        return None;
+    }
     let want = fnv_sim::inventory::Extra { equipped: false, ..*extra };
     let units = fnv_sim::inventory::Pick::row(Some(want.condition_or_whole()), want.mods);
     let inv = sim.world.inventory_mut(FormId::PLAYER_REF).ok()?;
-    // Every unit of the row comes out, the exact ones are kept out (up to `count`), the
-    // rest go back as they were.
+    // Take only unequipped groups in the row (`Inventory::take_at` takes unequipped
+    // before equipped), so an equipped unit of the same row is never removed, re-added,
+    // or re-synced.
+    let unequipped = inv
+        .groups()
+        .filter(|&(k, e, _)| k == base && !e.equipped && e.picked(units))
+        .fold(0i32, |acc, (_, _, n)| acc.saturating_add(n));
+    if unequipped <= 0 {
+        return None;
+    }
     let mut need = count;
     let mut got = 0;
-    for (e, n) in inv.take_at(base, i32::MAX, units) {
+    for (e, n) in inv.take_at(base, unequipped, units) {
         let mine = if e == want { n.min(need) } else { 0 };
         need -= mine;
         got += mine;
@@ -1626,19 +1637,25 @@ fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: 
         }
         Loose::Refused { reference, base, count, data } => {
             r.loose += 1;
-            if let Some(held) = r.held.remove(&reference) {
-                // Held out of the inventory: nothing to give back, and nothing doubled.
-                let _ = settle_pickup(sim, held, false);
-                info!("replication: another player took {reference:#010X} first: this player does not get it");
-            } else {
-                // Not held (its units went back after the 30 s, or its own drop taken back
-                // before the host made it): exactly the units the refusal names come out,
-                // none if there are none.
-                let back = give_back(sim, FormId(base), count, &data);
-                info!("replication: another player took {} {reference:#010X} first: {back} of {count} given back", sim.name(FormId(base)).as_deref().unwrap_or("?"));
-            }
+            guest_refused(r, sim, reference, base, count, &data);
         }
         Loose::Dropped { .. } | Loose::Took { .. } => {}
+    }
+}
+
+/// Apply the host's `Loose::Refused` answer on the guest: discard held units if the pickup
+/// is still held, otherwise remove the refused units from the inventory (`give_back`).
+fn guest_refused(r: &mut Repl, sim: &mut nvf_play::sim::SimState, reference: u32, base: u32, count: i32, data: &ItemData) {
+    if let Some(held) = r.held.remove(&reference) {
+        // Held out of the inventory: nothing to give back, and nothing doubled.
+        let _ = settle_pickup(sim, held, false);
+        info!("replication: another player took {reference:#010X} first: this player does not get it");
+    } else {
+        // Not held (its units went back after the 30 s, or its own drop taken back
+        // before the host made it): exactly the units the refusal names come out,
+        // none if there are none.
+        let back = give_back(sim, FormId(base), count, data);
+        info!("replication: another player took {} {reference:#010X} first: {back} of {count} given back", sim.name(FormId(base)).as_deref().unwrap_or("?"));
     }
 }
 
@@ -2352,17 +2369,25 @@ mod tests {
     fn a_dropped_weapon_in_hand_keeps_its_loaded_rounds_to_the_other_player() {
         let e = Extra { equipped: true, ..worn_gun() };
         let (mut host, mut a) = (carrying(&[]), carrying(&[(e, 1)]));
-        assert!(nvf_play::combat::stash_magazine(&mut a.world, FormId(GUN), 10), "on the equipped unit");
+        assert_eq!(nvf_play::combat::stash_magazine(&mut a.world, FormId(GUN), 10), Some(e.magazine), "on the equipped unit");
         let at = fnv_sim::inventory::Pick::row(Some(e.condition_or_whole()), e.mods);
         let made = a.world.player_drop_item_at(FormId(GUN), 1, at).expect("dropped")[0];
         assert_eq!(a.world.peek(made).and_then(|s| s.extra.magazine), Some(10), "the dropped item has the rounds");
         let on_host = guest_drop_to_host(&a, &mut host, made);
         assert_eq!(host.world.peek(on_host).and_then(|s| s.extra.magazine), Some(10), "and so does the host's copy");
-        // Not dropped: the stash comes off the unit still in hand.
-        let (mut b, _) = (carrying(&[(e, 1)]), ());
-        assert!(nvf_play::combat::stash_magazine(&mut b.world, FormId(GUN), 10));
-        nvf_play::combat::unstash_magazine(&mut b.world, FormId(GUN));
+        // Not dropped: the stash comes off the unit still in hand (None stays None).
+        let plain_eq = Extra { equipped: true, magazine: None, ..worn_gun() };
+        let mut b = carrying(&[(plain_eq, 1)]);
+        let prev = nvf_play::combat::stash_magazine(&mut b.world, FormId(GUN), 10).expect("equipped");
+        assert_eq!(prev, None);
+        nvf_play::combat::unstash_magazine(&mut b.world, FormId(GUN), prev);
         assert_eq!(b.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().equipped_magazine(FormId(GUN)), None);
+        // A pre-existing saved magazine on the equipped unit is restored rather than cleared.
+        let mut c = carrying(&[(e, 1)]);
+        let prev = nvf_play::combat::stash_magazine(&mut c.world, FormId(GUN), 10).expect("equipped");
+        assert_eq!(prev, Some(7));
+        nvf_play::combat::unstash_magazine(&mut c.world, FormId(GUN), prev);
+        assert_eq!(c.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().equipped_magazine(FormId(GUN)), Some(7));
     }
 
     /// The link goes with a pickup held: its units go back in the inventory.
@@ -2711,18 +2736,47 @@ mod tests {
     #[test]
     fn what_is_held_is_the_picked_up_unit_and_no_other_of_the_row() {
         // The guest carries a sound gun it wears, a sound owned one and a sound plain one;
-        // it picks up a sound owned one: exactly such a unit is held.
+        // it picks up a sound owned one: exactly such a unit is held, and the equipped
+        // group stays between the plain stack (always first) and the owned one.
         let owned = Extra { owner: Some(FormId(0x13BA3)), ..Default::default() };
         let worn = Extra { equipped: true, ..Default::default() };
         let mut g = carrying(&[(worn, 1), (Extra::default(), 1), (owned, 2)]);
+        let plain = Extra::default();
+        assert_eq!(gun_groups(&g), vec![(plain, 1), (worn, 1), (owned, 2)]);
         let held = hold_pickup(&mut g, FormId(GUN), &owned, 1, 5.0).expect("held");
         assert_eq!((held.extra, held.count, held.at), (owned, 1, 5.0));
         let left = gun_groups(&g);
-        assert!(left.contains(&(worn, 1)) && left.contains(&(Extra::default(), 1)) && left.contains(&(owned, 1)), "{left:?}");
+        assert_eq!(left, vec![(plain, 1), (worn, 1), (owned, 1)], "only the owned count changes");
+        assert!(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().is_equipped(FormId(GUN)));
+        // Only an equipped unit in that row: nothing is held and the equipped unit stays untouched.
+        let mut only_worn = carrying(&[(worn, 1)]);
+        assert_eq!(hold_pickup(&mut only_worn, FormId(GUN), &Extra::default(), 1, 0.0), None);
+        assert_eq!(gun_groups(&only_worn), vec![(worn, 1)]);
+        assert!(only_worn.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().is_equipped(FormId(GUN)));
         // More asked than the inventory has: what there is.
         let mut g = carrying(&[(owned, 1)]);
         assert_eq!(hold_pickup(&mut g, FormId(GUN), &owned, 3, 0.0).map(|h| h.count), Some(1));
         assert_eq!(hold_pickup(&mut g, FormId(GUN), &owned, 3, 0.0), None, "nothing left to hold");
+    }
+
+    #[test]
+    fn unknown_pickup_refusal_drops_held_units_and_leaves_inventory_alone() {
+        let e = damaged(0.41);
+        let (mut host, mut guest) = (carrying(&[]), carrying(&[(e, 1)]));
+        let mut hc = checks::HostChecks::default();
+        let unknown = 0xFF00_7777;
+        assert_eq!(answer(&mut host, &mut hc, FormId(unknown), Ok(())), Take::Unknown);
+        // Host answers `Take::Unknown` with `Loose::Refused { reference, base: 0, count: 0, data: default }`.
+        // When the guest holds units for that reference, the refusal discards the held pickup
+        // (so the guest does not keep an item the host did not recognize) while preserving its own items.
+        let mut r = Repl::default();
+        r.held.insert(unknown, Held { base: FormId(GUN), extra: e, count: 1, at: 1.0 });
+        guest_refused(&mut r, &mut guest, unknown, 0, 0, &ItemData::default());
+        assert!(r.held.is_empty(), "held entry cleared on unknown refusal");
+        assert_eq!(gun_groups(&guest), vec![(e, 1)], "guest's own carried unit stays untouched");
+        // When nothing is held for that reference, the zero-count refusal is a harmless no-op.
+        guest_refused(&mut r, &mut guest, unknown, 0, 0, &ItemData::default());
+        assert_eq!(gun_groups(&guest), vec![(e, 1)], "no-op when not held");
     }
 
     /// A host's object moving (#5002, the tumbleweeds) is followed, not corrected: a new

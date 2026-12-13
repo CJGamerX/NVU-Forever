@@ -2014,9 +2014,9 @@ impl Combat {
     /// Write the rounds in the weapon in hand onto its equipped unit in the player's
     /// inventory, so what takes that unit out (a drop) carries them
     /// ([`stash_magazine`], undone by [`unstash_magazine`] once the command is done).
-    pub fn stash_loaded(&self, world: &mut fnv_sim::World) -> Option<FormId> {
+    pub fn stash_loaded(&self, world: &mut fnv_sim::World) -> Option<(FormId, Option<u32>)> {
         let (weapon, rounds) = self.magazine_for_save()?;
-        stash_magazine(world, FormId(weapon), rounds).then_some(FormId(weapon))
+        stash_magazine(world, FormId(weapon), rounds).map(|prev| (FormId(weapon), prev))
     }
 
     /// The type of round in the magazine of the weapon in hand, for a save (#1574).
@@ -3447,16 +3447,21 @@ fn shot_switches(script: Option<&ScriptState>) -> (Option<bool>, bool) {
 
 /// Put `rounds` on the player's equipped unit of `weapon` as its saved magazine, so a drop
 /// of that unit keeps them (the loaded rounds live in the combat cycle, not the inventory,
-/// while the weapon is in hand; a drop of it lost them, a pair run found).
-pub fn stash_magazine(world: &mut fnv_sim::World, weapon: FormId, rounds: u32) -> bool {
-    world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| inv.map_equipped(weapon, |e| fnv_sim::inventory::Extra { magazine: Some(rounds), ..e }))
+/// while the weapon is in hand; a drop of it lost them, a pair run found). Returns the
+/// equipped unit's previous saved magazine (`Some(prev)`) when `weapon` is equipped, or
+/// `None` when none is equipped.
+pub fn stash_magazine(world: &mut fnv_sim::World, weapon: FormId, rounds: u32) -> Option<Option<u32>> {
+    let inv = world.inventory_mut(FormId::PLAYER_REF).ok()?;
+    let prev = inv.equipped_magazine(weapon);
+    inv.map_equipped(weapon, |e| fnv_sim::inventory::Extra { magazine: Some(rounds), ..e }).then_some(prev)
 }
 
-/// Take the saved magazine off what [`stash_magazine`] marked and is still equipped (the
-/// cycle has the rounds; a stale count must not come back on the next equip).
-pub fn unstash_magazine(world: &mut fnv_sim::World, weapon: FormId) {
+/// Restore the saved magazine on what [`stash_magazine`] marked and is still equipped (the
+/// cycle has the rounds; a stashed count must not linger on the next equip, while any
+/// pre-existing value is preserved).
+pub fn unstash_magazine(world: &mut fnv_sim::World, weapon: FormId, previous: Option<u32>) {
     if let Ok(inv) = world.inventory_mut(FormId::PLAYER_REF) {
-        inv.map_equipped(weapon, |e| fnv_sim::inventory::Extra { magazine: None, ..e });
+        inv.map_equipped(weapon, |e| fnv_sim::inventory::Extra { magazine: previous, ..e });
     }
 }
 

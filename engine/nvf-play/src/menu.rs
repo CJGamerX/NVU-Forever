@@ -1556,8 +1556,8 @@ fn apply_input(
             let dropping = drop_takes_rounds(cmd, quantity_before.map(|q| q.cmd), coop.as_deref().is_some_and(|c| c.players.len() > 1));
             let stashed = combat.as_deref().filter(|_| dropping).and_then(|c| c.stash_loaded(&mut sim.world));
             let a = m.apply(&mut sim.world, cmd);
-            if let Some(w) = stashed {
-                crate::combat::unstash_magazine(&mut sim.world, w);
+            if let Some((w, prev)) = stashed {
+                crate::combat::unstash_magazine(&mut sim.world, w, prev);
             }
             let refreshed_rows = a.changed
                 || m.folder != folder_before
