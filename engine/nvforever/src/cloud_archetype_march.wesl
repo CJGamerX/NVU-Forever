@@ -371,7 +371,8 @@ fn arch_density_deck(
         // 14,250 units of ground: low over the horizon, where many repeats stand side by side, the
         // same tufts showed again and again. A slow field (the curl map over ARCH_SCUD_WARP units,
         // incommensurate with that repeat) moves the lookup by up to ARCH_SCUD_WARP_AMP of the
-        // volume (about 5,000 units of ground), more than a tuft is wide, so neighbours a repeat
+        // volume (about 5,000 units of ground as set; read at level 4 the field's finer octaves
+        // average out, so about half that at most [hypothesis]), more than a tuft is wide, so neighbours a repeat
         // apart differ; the noise and its cut are the same, so the band holds as much scud as before.
         let scud_warp = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pos.xz + adv_s.xz) * (1.0 / ARCH_SCUD_WARP) + vec2<f32>(0.61, 0.29), 4.0).rg * 2.0 - 1.0;
         let q_s = (pos + adv_s) * vec3<f32>(2.3, 3.0, 2.3) * ARCH_INV_SHAPE + vec3<f32>(0.21, 0.47, 0.83)
@@ -406,7 +407,8 @@ fn arch_density_deck(
     // the horizon, where many repeats stand side by side, the deck's lower edge showed the same
     // scalloped lumps at an even spacing. A slow field (the curl map over ARCH_DECK_WARP units, no
     // whole multiple of either repeat or of the maps' 280,000) moves both lookups by up to
-    // ARCH_DECK_WARP_AMP units across the ground, more than a lump is wide, so neighbours a repeat
+    // ARCH_DECK_WARP_AMP units across the ground as set (read at level 4 the field's finer octaves
+    // average out, so about half that at most [hypothesis]), more than a lump is wide, so neighbours a repeat
     // apart differ; the noise and its cuts are the same, so the deck's look and darkness are kept.
     let deck_warp = (textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pos.xz + adv0.xz) * (1.0 / ARCH_DECK_WARP) + vec2<f32>(0.23, 0.71), 4.0).rg * 2.0 - 1.0) * ARCH_DECK_WARP_AMP;
     let adv = adv0 + vec3<f32>(deck_warp.x, 0.0, deck_warp.y);
@@ -1497,9 +1499,11 @@ fn arch_eval_cirrus(
 // LAB high (lab19.y its amount, 0 off and no read; lab19.z its scale; lab19.w its wispiness;
 // lab20.xy its own drift in world units; lab21.x the day's form; lab15 the day's deal) [design]:
 // thin high cloud well above the slab, 16,000 units over its top (under the cirrus veil's 20,000),
-// drawn by the march's own pass: one shell hit and 1 read on clear sky (+1 on the evening turn),
-// 5 reads in a pure cirrocumulus patch, 7 in a pure cirrus fibre patch, up to 10 in a mixed patch
-// where cells dissolve downwind into fibres (+1 on the evening turn), no self-shadow and nothing
+// drawn by the march's own pass: one shell hit and 1 read on clear sky (+1 on the evening turn);
+// in a pure cirrocumulus patch 3 curl-map and 2 detail reads, in a pure fibre patch 5 and 2, in a
+// mixed patch where cells dissolve downwind into fibres 6 and 4; with `highwisp` strictly between
+// 0 and 1 (as shipped) the upwind patch read adds 1 in the pure patches too; on the evening turn
+// +1 per patch read (+2 in a mixed patch); no self-shadow and nothing
 // on the ground. No periodic carrier (no sin/cos/fract stripes): the macro patch envelope blends
 // `vc_curl_map` A and B feathered by mid-scale fBm (unwarped), and the interior is built from
 // layered non-harmonic noise octaves with only gentle wind-aligned shear and broad undulation:

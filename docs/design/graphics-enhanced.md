@@ -5159,7 +5159,7 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     | `shapewarp` | 6000 | the slow bulge field moves the shape lookup by up to 6,000 world units |
     | `shapemix`, `shapescale` | 0.6, 0.45 | a second, coarser lookup of the shape volume (0.45 of the frequency) mixed in where the regime is high: one more read of the shape volume per density sample |
     | `varsoft`, `vardens`, `varcarve`, `varwarp`, `varmix` | 0.6, 1, 1, 0.8, 0.8 | each cloud's own values (value noise on a 13-cell lattice across the maps' 280,000-unit repeat, about 21,500 units a cell, integer hashes, no texture) move its edge softness, thin its density (a cloud's density is never under 0.6 of the shipped density, or the global density where that is lower), and set its carve swing, bulge move and coarse-lookup share |
-    | `dayvar`, `daylayout` | 1, 1 | the game day deals the per-cloud values afresh (turning to the next day's between 21:00 and midnight) and moves the look keys' centres by a slow swing of the day within the user's limits; the maps' lookup moves on about 78,000 units a day, continuously, so each day has its own layout |
+    | `dayvar`, `daylayout` | 1, 1 | the game day deals the per-cloud values afresh (turning to the next day's between 21:00 and midnight) and moves the look keys' centres by a slow swing of the day within set limits [design: tuned by eye from stills, 13 Dec 2026]; the maps' lookup moves on about 78,000 units a day, continuously, so each day has its own layout |
     | `thinfade`, `thinstart` | 0.6, 0.5 | thin columns let the sky through: a column keeps 0.4 of its extinction at a cloud's outline, all of it from half a coverage window above the threshold; the shadow field, the cloud IBL and the ground shadows take it |
     | `varsize`, `tufts`, `varflat`, `fragments` | 0.7, 0.35, 0.6, 0.5 | each cloud's footprint grows or shrinks by up to 0.35 of the window; about a third of the sky's clouds, by a slow 70,000-unit field, shrink to small tufts while the rest merge (the cover about kept); clouds are flattened toward wide, low forms; small detached pieces stand in a ring outside the outlines (one more map read there) |
     | `varheight` | 1 | the clouds' base is raised by a smooth 70,000-unit field, up to 0.14 of the slab, less under a deck; no cloud is cut (at most 551 units of base change across 5,000 units of ground) |
@@ -5173,13 +5173,19 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     every save [design]; the cloud image-based light (cloud_ibl.wesl) has neither the high layer nor the
     cirrus veil's fade under it, so the sky light under a high-layer day is a little off [design]. Cost,
     read from the shaders, not measured [hypothesis: affordable on the reference machines, not
-    profiled]: the high layer, once per sky pixel that meets it, up to 12 texture reads (7 of the curl
-    map, 4 of the detail volume, 1 more of each on mixed forms; 2 more during the evening turn); per
+    profiled]: the high layer, once per sky pixel that meets it: 1 read of the curl map on clear sky; in
+    a patch of pure cells 3 of the curl map and 2 of the detail volume, of pure fibres 5 and 2, mixed
+    6 and 4; with `highwisp` strictly between 0 and 1 (as shipped) one more curl read for the upwind
+    patch in the pure patches too; on the evening turn one more per patch read (2 in a mixed patch);
+    per
     density sample of the fair and broken clouds, up to 24 integer hashes for the per-cloud and per-day
     values (4 each for the edge, body, shapemix and form sets, the tufts' field and the raise; twice
     that between 21:00 and midnight), one more shape-volume read where `shapemix` has a share and one
     more map read in the fragments' ring; each lit sample takes two more density samples (its light
-    taps). Empty air ahead of the form's hashes returns early where no shift can reach a cloud. The CPU ground shadow
+    taps). Under the overcast and storm deck each deck density sample reads the curl map once more
+    for its domain warp (below), the light taps too, so a lit step takes 3 more curl reads, 6 in the
+    scud's band (its own warp); the light taps must see the same deck as the one drawn, so they
+    keep the warp. Empty air ahead of the form's hashes returns early where no shift can reach a cloud. The CPU ground shadow
     map (512x512, composed on the main thread) is composed again only when its key moves: the raise's
     shift along the light in half texels at the most raise, the per-cloud thinning in 1/64, the
     evening turn in sixteenths, so a raised cloud's shadow lags the sun by under half a texel (about
@@ -5200,8 +5206,15 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
 
     The deck's billows and base undulation (the shape volume read at 0.82 of its frequency, a
     39,960-unit repeat) and its detail carving (19,980) are read through a slow domain warp, the curl
-    map over 230,000 units moving both lookups by up to 6,000 units, so the deck's lower edge near the
-    horizon shows no evenly spaced lumps [design]; the noise and its cuts are unchanged.
+    map over 230,000 units moving both lookups, so the deck's lower edge near the horizon shows no
+    evenly spaced lumps [design]; the noise and its cuts are unchanged. The warp is set to reach 6,000
+    units (the scud's 0.35 of the volume, about 5,000 units), but it reads the curl map at level 4,
+    where its two finer octaves are averaged out: the real displacement is about half of that at
+    most and about a fifth to a quarter typically, some 1,200 to 1,500 units for the deck and 1,000
+    to 1,250 for the scud [hypothesis: from the bake, `bake_curl_map`: three curl octaves of equal
+    strength over 64, 32 and 16 texels, the 16-texel box of level 4 keeping about 0.9, 0.6 and 0 of
+    them; not measured]. The cloud image-based light keeps its own top fade on the cells instead of
+    the march's top closing for enlarged clouds.
     The underside light's strength is one rule by the sky's storm weight (the fourth archetype weight,
     which `archetype_weights_rain` derives from the weather record's cloud amount and rainy bit, eased
     over a weather change as the weights are), never by a weather's name: `underlight` times

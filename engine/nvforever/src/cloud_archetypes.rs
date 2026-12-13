@@ -1939,6 +1939,18 @@ pub fn ground_raise_shift(light: Vec3, domain_h: f32) -> Vec2 {
     Vec2::new(light.x, light.z) / up * (domain_h / ARCHETYPE_WORLD_SPAN)
 }
 
+/// The ground map's [`GroundLab::raise_shift`] for the weights `weights` and the sun's direction
+/// `sun_dir`: [`ground_raise_shift`] toward the clouds' light over the slab the weights give, and
+/// none without `varheight` (`l19.x` 0) or without fair and broken weight (under a full deck there
+/// is nothing to raise, so the map's key does not follow the sun there).
+pub fn ground_raise_shift_for(l19: Vec4, weights: [f32; 4], sun_dir: Vec3) -> Vec2 {
+    if l19.x > 0.0 && weights[0] + weights[1] > 1e-4 {
+        ground_raise_shift(cloud_light_dir(sun_dir), slab_height(weights[0]))
+    } else {
+        Vec2::ZERO
+    }
+}
+
 /// The share of a column's extinction the LAB `thinfade` leaves at the map's height over the
 /// threshold `d_cap` (`lab16`): cloud_archetype_march.wesl `arch_thin_keep`. 1 with `thinfade` 0.
 pub fn thin_keep(l16: Vec4, d_cap: f32) -> f32 {
@@ -4036,6 +4048,35 @@ mod tests {
         assert!((9.0..=13.0).contains(&expect(20.0)) && (1.0..=3.5).contains(&expect(60.0)));
         // One step is at most half a texel of the shadow's move at the most raise.
         assert!((RAISE_SPAN / RAISE_KEY_STEPS - 0.5 / ARCHETYPE_SIZE as f32).abs() < 1e-9);
+        // Every azimuth and the low sun (11.5 to 15 degrees up, where the shift is largest and the
+        // light's rise is held at a sine of 0.2): a minute of sun turns the key no more often than
+        // the shift's path crosses half-texel steps on each axis (plus one a step for rounding), and
+        // under a full deck (no fair or broken weight) never, whatever the sun does.
+        let on = Vec4::new(1.0, 0.0, 0.0, 0.0);
+        let fair = [1.0f32, 0.0, 0.0, 0.0];
+        for az in (0..360).step_by(30) {
+            let a = (az as f64).to_radians();
+            for e0 in [11.5f64, 13.0, 15.0, 20.0, 40.0, 60.0] {
+                let sun = |e: f64| Vec3::new((e.cos() * a.cos()) as f32, e.sin() as f32, (e.cos() * a.sin()) as f32);
+                let lab = |e: f64, w: [f32; 4]| GroundLab { l19: on, raise_shift: ground_raise_shift_for(on, w, sun(e)), ..GroundLab::default() };
+                let (mut n, mut path) = (0usize, 0.0f32);
+                let e = |i: usize| e0.to_radians() + omega * i as f64 * 0.25;
+                let mut last = lab(e(0), fair);
+                for i in 1..=240 {
+                    let next = lab(e(i), fair);
+                    n += usize::from(next.key() != last.key());
+                    let d = (next.raise_shift - last.raise_shift).abs();
+                    path += (d.x + d.y) * RAISE_KEY_STEPS;
+                    last = next;
+                }
+                assert!(n as f32 <= path + 2.0, "azimuth {az}, {e0} degrees: {n} turns for {path} half-texel steps");
+                let deck = |e: f64| lab(e, [0.0, 0.0, 0.4, 0.6]);
+                assert_eq!(deck(e(0)).raise_shift, Vec2::ZERO, "no shift under a full deck");
+                assert!((1..=240).all(|i| deck(e(i)).key() == deck(e(0)).key()), "the key holds under a full deck");
+            }
+        }
+        // Without varheight no shift either.
+        assert_eq!(ground_raise_shift_for(Vec4::ZERO, fair, Vec3::new(0.5, 0.3, 0.2).normalize()), Vec2::ZERO);
     }
 
     /// A build without the developer aids draws the shipped look whatever `NVF_CLOUD_LAB` says:
@@ -4368,20 +4409,106 @@ mod tests {
         }
     }
 
-    /// The per-cloud block (hash, lattice, edge terms) is the same text in the march and the shadow
-    /// field, so a cloud and its shadow take the same values.
+    /// The per-cloud block (hash, lattice, form, fragments, raise, edge terms) is the same text in
+    /// the march and the shadow field, so a cloud and its shadow take the same values; the cloud IBL
+    /// shares all of it but the edge terms (finer than its table's faces: it reads the body terms
+    /// alone, `ibl_body_terms`, by the same expressions), and the march and the shadow field close
+    /// an enlarged cloud's top and fade the vapour by the same lines.
     #[test]
     fn per_cloud_terms_are_shared() {
-        let block = |src: &'static str| -> String {
-            let src = src.replace('\r', "");
+        let clean = |src: &'static str| src.replace('\r', "");
+        let (march, field, ibl) =
+            (clean(include_str!("cloud_archetype_march.wesl")), clean(include_str!("cloud_shadow_field.wesl")), clean(include_str!("cloud_ibl.wesl")));
+        let block = |src: &str| -> String {
             let start = src.find("fn arch_hash3(").expect("arch_hash3");
             let end = start + src[start..].find("    return e;\n}\n").expect("end of arch_edge_terms");
             src[start..end].to_string()
         };
-        let march = block(include_str!("cloud_archetype_march.wesl"));
-        assert_eq!(march, block(include_str!("cloud_shadow_field.wesl")));
-        assert_eq!(march, block(include_str!("cloud_ibl.wesl")));
-        assert!(march.contains("if all(vc_arch.lab12 == vec4<f32>(0.0)) {"), "the ranges at 0 skip the hash");
+        let shared = |src: &str| -> String {
+            let start = src.find("fn arch_hash3(").expect("arch_hash3");
+            let raise = src.find("fn arch_cloud_raise(").expect("arch_cloud_raise");
+            let end = raise + src[raise..].find("\n}\n").expect("its end");
+            src[start..end].to_string()
+        };
+        assert_eq!(block(&march), block(&field));
+        assert_eq!(shared(&march), shared(&ibl));
+        assert!(!ibl.contains("fn arch_edge_terms("), "the cloud IBL reads the body terms alone");
+        let body = |src: &str, name: &str| -> String {
+            let start = src.find(name).expect(name);
+            let s = &src[start..];
+            s[s.find("    if any(vc_arch.lab14 != vec4<f32>(0.0)) {").expect("the body block")..].lines().take(4).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(body(&march, "fn arch_edge_terms("), body(&ibl, "fn ibl_body_terms("), "the same body expressions");
+        assert!(block(&march).contains("if all(vc_arch.lab12 == vec4<f32>(0.0)) {"), "the ranges at 0 skip the hash");
+        for line in ["- max(-form.x, 0.0) * lut.r, 1.0);", "let vapour = edge.vapour * smoothstep(0.0, ARCH_VAPOUR_FADE, d_prof);", "const ARCH_VAPOUR_FADE: f32 = 0.1;"] {
+            assert!(march.contains(line) && field.contains(line), "march and shadow field in step: {line}");
+        }
+    }
+
+    /// The edge keys through the CPU mirror of the march's arithmetic (`cell_extinction_share`,
+    /// `cloud_edge_terms`): `varsoft` moves each cloud's feather by up to 70 % and its toe by up to
+    /// 50 %; the vapour reaches past the shape noise's cut and fades out at the profile's contour
+    /// (`d_prof` 0) instead of stopping there; the feather leaves the core alone and changes the
+    /// margin; a longer toe eases the thinnest density in more slowly. And the deck fog reaches both
+    /// of the medium's entry points; the high layer's fibres are never moved across their own
+    /// strands and its cells keep their round 1.10 / 1.05 stretch under a 600 by 150 warp.
+    #[test]
+    fn edge_keys_vapour_fade_and_shader_invariants() {
+        let e = EdgeLab { feather: 0.5, vapour: 0.3, toe: 0.28, varsoft: 1.0, ..EdgeLab::OFF };
+        let [l9, _, _, l12] = e.uniform();
+        assert_eq!(cloud_edge_terms(l9, l12, [0.0; 3]), [0.5, 0.3, 0.28]);
+        let [f_hi, v_hi, t_hi] = cloud_edge_terms(l9, l12, [1.0, 0.0, 0.0]);
+        let [f_lo, v_lo, t_lo] = cloud_edge_terms(l9, l12, [-1.0, 0.0, 0.0]);
+        assert!((f_hi - 0.85).abs() < 1e-6 && (f_lo - 0.15).abs() < 1e-6, "{f_hi} {f_lo}");
+        assert!((t_hi - 0.42).abs() < 1e-6 && (t_lo - 0.14).abs() < 1e-6, "{t_hi} {t_lo}");
+        assert_eq!((v_hi, v_lo), (0.3, 0.3), "the vapour is the same for every cloud");
+        let share = |d: f32, n_s: f32, e: &EdgeLab| {
+            cell_extinction_share(d, 1.0, n_s, 0.85, [0.3, 0.3, 0.4, 0.4], 0.1, 0.5, 0.45, 4.8, 1.6, 0.70, e, 1.0, [0.0; 3], [0.0; 3])
+        };
+        // The vapour without the detail's erosion (which would take the thinnest of it).
+        let bare = |d: f32, n_s: f32, e: &EdgeLab| {
+            cell_extinction_share(d, 1.0, n_s, 0.85, [0.0; 4], 0.1, 0.5, 0.45, 4.8, 1.6, 0.70, e, 1.0, [0.0; 3], [0.0; 3])
+        };
+        let vap = EdgeLab { vapour: 0.3, ..EdgeLab::OFF };
+        // Past the cut (0.85 x 0.5 = 0.425) and more than a tenth of the profile in: vapour where
+        // there was none.
+        assert_eq!(bare(0.40, 0.5, &EdgeLab::OFF), 0.0);
+        assert!(bare(0.40, 0.5, &vap) > 0.0);
+        // Near the contour with the cut close to it (0.85 x 0.03): the vapour fades to nothing.
+        assert!(bare(0.12, 0.03, &vap) > 0.0);
+        assert!(bare(1e-4, 0.03, &vap) == 0.0 && bare(0.0, 0.03, &vap) == 0.0, "no step at d_prof 0");
+        let mut last = 0.0;
+        for i in 1..=40 {
+            let s = bare(i as f32 * 0.0025, 0.03, &vap);
+            assert!(s >= last - 1e-6, "rising from the contour: {s} after {last}");
+            last = s;
+        }
+        // The feather: the core as it was, the margin changed.
+        let feather = EdgeLab { feather: 0.5, ..EdgeLab::OFF };
+        assert!((share(1.0, 0.3, &feather) - share(1.0, 0.3, &EdgeLab::OFF)).abs() < 1e-6);
+        assert!((0..60).any(|i| { let d = 0.3 + 0.01 * i as f32; share(d, 0.3, &feather) != share(d, 0.3, &EdgeLab::OFF) }));
+        // The toe: a longer one eases the thinnest density in more slowly.
+        let toe = EdgeLab { toe: 0.28, ..EdgeLab::OFF };
+        assert!((0..60).any(|i| { let d = 0.3 + 0.005 * i as f32; let (a, b) = (share(d, 0.3, &toe), share(d, 0.3, &EdgeLab::OFF)); b > 0.0 && a < b }));
+        // The deck fog at both of the medium's entry points, for the archetype clouds only.
+        let trace = include_str!("medium_trace.wesl");
+        assert_eq!(trace.matches("select(0.0, nvf_archetype_deck_fog(), used_arch)").count(), 2);
+        // The high layer: no across-strand displacement of the fibres (their across coordinates are
+        // the raw ones, turned), and the cells' round stretch and warp at the cell end.
+        let march = include_str!("cloud_archetype_march.wesl");
+        for line in [
+            "across_raw / s_f1 + 0.41);",
+            "let across_f2 = -along_raw * 0.1132 + across_raw * 0.9936;",
+            "let across_f3 = along_raw * 0.0958 + across_raw * 0.9954;",
+            "const ARCH_HIGH_CELL_ROUND_COARSE: f32 = 1.10;",
+            "const ARCH_HIGH_CELL_ROUND_FINE: f32 = 1.05;",
+            "const ARCH_HIGH_CELL_SHEAR_ALONG: f32 = 600.0;",
+            "const ARCH_HIGH_CELL_SHEAR_ACROSS: f32 = 150.0;",
+            "/ (ARCH_HIGH_CELL_ROUND_COARSE * s_c1);",
+            "/ (ARCH_HIGH_CELL_ROUND_FINE * s_c2);",
+        ] {
+            assert!(march.contains(line), "high layer: {line}");
+        }
     }
 
     /// Per-cloud body terms: `vardens` thins clouds by their own value and never under 0.6 of the
@@ -4502,47 +4629,62 @@ mod tests {
     }
 
     /// varsize and varflat: how fast a cloud's threshold shift and its top factor change across
-    /// 5,000 units of ground at the shipped values (0.7, 0.6), against the bound the per-cloud
-    /// lattice allows (its values turn over the middle 0.4 of a 21,500-unit cell, a value's swing
-    /// at most 2): the shift changes by at most `2 x 0.35 x varsize` times the smoothstep's rise over
-    /// the run along each axis, the top factor by at most `0.55 varflat` (the square root is
-    /// steepest at the bottom of its range). Measured with a replica of this lattice [hypothesis:
-    /// not this test's own output]: about 0.35 of the window for varsize (the bound 0.57), above the
-    /// 0.3125 that tufts are held to, and 0.22 for varflat (the bound 0.33): varsize can tilt a
-    /// cloud's outline more steeply than tufts may, a known limit, not changed here.
+    /// ground at the shipped values (0.7, 0.6), swept densely (250-unit steps) over several of the
+    /// per-cloud lattice's cells and days. The lattice's value turns over the middle 0.4 of a
+    /// 21,500-unit cell by a smoothstep, a value's swing at most 2, so along an axis: over 250 units
+    /// the shift moves at most `2 x 0.35 varsize x 1.5 x 250 / (0.4 cell)` (the smoothstep's
+    /// steepest slope: no step anywhere), over 5,000 units at most `2 x 0.35 varsize x rise` with
+    /// `rise` the smoothstep's largest gain over the run (0.772); the top factor at most `0.55
+    /// varflat x sqrt(rise)` (the root is concave). Those bounds are provable; they are 0.77 and
+    /// 0.88 of the terms' whole ranges (0.49 and 0.33), because the turn (8,615 units) is not much
+    /// longer than the run. Measured: varsize about 0.33 along an axis and 0.35 on the diagonal,
+    /// above the 0.3125 that tufts are held to; varflat about 0.20 [hypothesis: a replica of this
+    /// lattice, not this test's output]. A known limit, not changed here; the empirical caps below
+    /// hold the measured values under 0.8 of the ranges.
     #[test]
     fn varsize_and_varflat_gradients_are_bounded() {
         let form = EdgeLab::SHIPPED.uniform_form();
         let (size, flat) = (form.x, form.z);
+        let (size_range, flat_range) = (2.0 * 0.35 * size, 0.55 * flat);
+        let cell_units = ARCHETYPE_WORLD_SPAN / CLOUD_CELLS;
         let rise = |cells: f32| smoothstep(0.3, 0.7, 0.5 + 0.5 * cells) - smoothstep(0.3, 0.7, 0.5 - 0.5 * cells);
-        let run_cells = 5_000.0 * CLOUD_CELLS / ARCHETYPE_WORLD_SPAN;
-        let size_bound = 2.0 * 0.35 * size * rise(run_cells).max(2.0 * rise(run_cells * std::f32::consts::FRAC_1_SQRT_2));
-        let flat_bound = 0.55 * flat;
-        let step = 1_000.0 / ARCHETYPE_WORLD_SPAN;
-        let (mut steep_size, mut steep_flat) = (0.0f32, 0.0f32);
+        let run_cells = 5_000.0 / cell_units;
+        let size_axis = size_range * rise(run_cells);
+        let flat_axis = flat_range * rise(run_cells).sqrt();
+        let size_step = size_range * 1.5 * 250.0 / (0.4 * cell_units);
+        assert!(size_axis < 0.8 * size_range && flat_axis < 0.9 * flat_range, "{size_axis} {flat_axis}");
+        let step = 250.0 / ARCHETYPE_WORLD_SPAN;
+        let (mut axis_s, mut axis_f, mut diag_s, mut diag_f, mut step_s) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32);
         for l15 in [Vec4::ZERO, Vec4::new(3.0, 5.0, 0.0, 0.0), Vec4::new(7.0, 9.0, 0.4, 0.0)] {
-            let at = |u: f32, v: f32| {
-                let cf = cloud_vars(Vec2::new(u, v), l15, 3);
-                let only_size = cloud_form(Vec4::new(size, 0.0, 0.0, 0.0), cf, 0.0)[0];
-                let only_flat = cloud_form(Vec4::new(0.0, 0.0, flat, 0.0), cf, 0.0)[1];
-                (only_size, only_flat)
+            let at = |i: i32, j: i32| {
+                let cf = cloud_vars(Vec2::new(i as f32 * step, j as f32 * step), l15, 3);
+                (cloud_form(Vec4::new(size, 0.0, 0.0, 0.0), cf, 0.0)[0], cloud_form(Vec4::new(0.0, 0.0, flat, 0.0), cf, 0.0)[1])
             };
-            for i in 0..280 {
-                for j in (0..280).step_by(7) {
-                    let (u, v) = (i as f32 * step, j as f32 * step);
-                    let (s0, f0) = at(u, v);
-                    for (du, dv) in [(5.0, 0.0), (0.0, 5.0), (3.5355, 3.5355)] {
-                        let (s1, f1) = at(u + du * step, v + dv * step);
-                        steep_size = steep_size.max((s1 - s0).abs());
-                        steep_flat = steep_flat.max((f1 - f0).abs());
+            // Three cells' worth of rows and columns (about 260 steps each way), every fifth row.
+            for j in (0..260).step_by(5) {
+                for i in 0..260 {
+                    let (s0, f0) = at(i, j);
+                    let (s1, _) = at(i + 1, j);
+                    step_s = step_s.max((s1 - s0).abs());
+                    for (di, dj, diag) in [(20, 0, false), (0, 20, false), (14, 14, true)] {
+                        let (s2, f2) = at(i + di, j + dj);
+                        let (ds, df) = ((s2 - s0).abs(), (f2 - f0).abs());
+                        if diag {
+                            (diag_s, diag_f) = (diag_s.max(ds), diag_f.max(df));
+                        } else {
+                            (axis_s, axis_f) = (axis_s.max(ds), axis_f.max(df));
+                        }
                     }
                 }
             }
         }
-        eprintln!("varsize: {steep_size} of the window per 5,000 units (bound {size_bound}); varflat: {steep_flat} (bound {flat_bound})");
-        assert!(steep_size <= size_bound + 1e-4, "varsize {steep_size} over {size_bound}");
-        assert!(steep_flat <= flat_bound + 1e-4, "varflat {steep_flat} over {flat_bound}");
-        assert!(size_bound > tuft_gradient_bound(5_000.0), "varsize is allowed more tilt than tufts");
+        eprintln!("varsize per 5,000 units: axis {axis_s}, diagonal {diag_s} (bound {size_axis}, range {size_range}); varflat: axis {axis_f}, diagonal {diag_f} (bound {flat_axis}, range {flat_range}); varsize per 250 units {step_s} (bound {size_step})");
+        assert!(step_s <= size_step + 1e-5, "varsize steps: {step_s} over {size_step}");
+        assert!(axis_s <= size_axis + 1e-4, "varsize {axis_s} over {size_axis}");
+        assert!(axis_f <= flat_axis + 1e-4, "varflat {axis_f} over {flat_axis}");
+        assert!(diag_s < 0.8 * size_range && diag_f < 0.8 * flat_range, "measured caps: {diag_s} {diag_f}");
+        assert!(axis_s > 0.5 * size_axis && axis_f > 0.3 * flat_axis, "the sweep reaches the turns: {axis_s} {axis_f}");
+        assert!(size_axis > tuft_gradient_bound(5_000.0), "varsize is allowed more tilt than tufts");
     }
 
     /// tufts: which clouds shrink comes from the slow field, so the shift (and with it where a

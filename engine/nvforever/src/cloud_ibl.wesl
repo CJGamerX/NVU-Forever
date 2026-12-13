@@ -334,51 +334,6 @@ fn arch_cloud_raise(uv: vec2<f32>) -> f32 {
     return clamp(vc_arch.lab19.x, 0.0, 1.0) * ARCH_RAISE_SPAN * (1.0 - 0.6 * deck) * (0.5 + 0.5 * clamp(v, -1.0, 1.0));
 }
 
-// One cloud's edge terms: the LAB centre values (lab9) moved within the range (lab12.x, varsoft;
-// its other three components unused, 0) by the cloud's own values. The range at 0 skips the hash and gives each
-// term its centre value as the march read it before the per-cloud ranges existed. The body terms likewise (lab14; all 0:
-// density multiplier 1, warp factor 1, the coarse shape lookup's share `shapemix`, no lattice):
-// `dens` the cloud's density multiplier (vardens), `carve` its own value for the carve's swing
-// (varcarve), `warp` its shapewarp factor (varwarp), `mix_share` its shapemix (varmix).
-struct ArchEdge {
-    feather: f32,
-    vapour: f32,
-    toe: f32,
-    dens: f32,
-    carve: f32,
-    warp: f32,
-    mix_share: f32,
-}
-
-fn arch_edge_terms(uv: vec2<f32>) -> ArchEdge {
-    var e: ArchEdge;
-    e.dens = 1.0;
-    e.carve = 0.0;
-    e.warp = 1.0;
-    e.mix_share = vc_arch.lab11.x;
-    if any(vc_arch.lab14 != vec4<f32>(0.0)) {
-        let cw = arch_cloud_vars_salted(uv, 1u);
-        e.dens = 1.0 - vc_arch.lab14.x * (0.5 + 0.5 * cw.x);
-        e.carve = cw.y;
-        e.warp = max(1.0 + vc_arch.lab14.z * cw.z, 0.0);
-        if vc_arch.lab14.w > 0.0 {
-            let cm = arch_cloud_vars_salted(uv, 2u);
-            e.mix_share = clamp(vc_arch.lab11.x * (1.0 + vc_arch.lab14.w * cm.x), 0.0, 1.0);
-        }
-    }
-    e.vapour = max(vc_arch.lab9.y, 0.0);
-    if all(vc_arch.lab12 == vec4<f32>(0.0)) {
-        e.feather = vc_arch.lab9.x;
-        e.toe = max(vc_arch.lab9.z, 0.02);
-        return e;
-    }
-    let cv = arch_cloud_vars(uv);
-    // varsoft (x): edge softness.
-    e.feather = clamp(vc_arch.lab9.x * (1.0 + 0.7 * vc_arch.lab12.x * cv.x), 0.0, 1.0);
-    e.toe = max(vc_arch.lab9.z * (1.0 + 0.5 * vc_arch.lab12.x * cv.x), 0.02);
-    return e;
-}
-
 // Matches `physical_ibl.rs::sample_cube_dir` + `cube_to_world`.
 fn ibl_face_world_dir(u: f32, v: f32, face: u32) -> vec3<f32> {
     let sc = 2.0 * u - 1.0;
@@ -572,8 +527,9 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(mix(sigma_cells, sigma_deck, w_deck), h_norm);
 }
 
-// `arch_edge_terms`'s `dens` and `carve` alone, by the same expressions: the two terms the table
-// uses, without the per-cloud edge lattice and the shapemix lattice it would read for nothing.
+// cloud_archetype_march.wesl `arch_edge_terms`'s `dens` and `carve` alone, by the same expressions:
+// the two terms the table uses (the edge terms are finer than its faces), without the per-cloud
+// edge lattice and the shapemix lattice.
 struct IblBody {
     dens: f32,
     carve: f32,
