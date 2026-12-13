@@ -354,6 +354,26 @@ passes and copies it once: three resolves and a copy where one resolve to the tr
 texture and one to the main texture are read. Without multisampling, with a resolution
 override, or when the transparent phase is empty, upstream's path runs unchanged.
 
+Transmission copy region (#6506), in `src/transmission/node.rs`, marked `NVForever
+transmission copy region`: when the copy into the transmission texture runs (no one-resolve
+pass, above) and the view has a `MainPassResolutionOverride` (FSR, SGSR 2, DLSS, render
+scale), `main_transmissive_pass_3d` copies only the main-pass viewport, the camera
+viewport's origin with the override's size, cut to the target
+(`transmission_copy_region`), to the same place in the transmission texture (both are the
+target's size). Upstream copies the whole target, where at 50% render scale three quarters
+of the copied texels lie outside what the passes drew. The game's readers
+(`transmission_uv` in nif_material.wesl and water.wesl) clamp to that rectangle,
+so they never sample the texels outside it, which keep what an earlier copy left
+[documented: those files]. Bevy's own `transmission.wesl`
+(StandardMaterial) maps through `view.viewport`, not the main-pass viewport, so under an
+override it already read texels the main passes did not draw, upstream as here
+[hypothesis: no game material uses StandardMaterial transmission]. Without the override
+the copy is upstream's. The prepass depth copy stays whole: wgpu refuses a partial copy of
+`Depth32Float` (#6506). Six GPU-free unit tests (`transmission::node::tests`); the crate is
+not a workspace member, so they run from a copy of it outside the workspace with `wgpu` as
+a dev-dependency (the upstream `gpu_preprocess` tests name it): `cargo test --release --lib
+transmission`. The GPU-time gain is not measured yet (#6506).
+
 [documented: `bevy_pbr/src/material.rs`, `decal/forward.rs`, `transmission/`]
 A forward decal can opt into the scene color used for refraction. The transmission
 phase draws these decals over the opaque receivers before its first texture copy.

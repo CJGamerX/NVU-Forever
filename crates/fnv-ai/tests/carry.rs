@@ -1880,6 +1880,38 @@ fn always_run_packages_run() {
     assert!(dist(s.feet(R_RUN), START) > 3.0 * dist(s.feet(R_RADIUS), START));
 }
 
+/// A person running its package outside combat with a two-handed weapon drawn runs at
+/// 1 − fMove2HBigPenalty of its run, as a fighter does (#7377); a one-handed weapon, the
+/// weapon holstered, or a fight (the combat AI's pace) leave its run alone.
+#[test]
+fn a_run_with_a_two_handed_weapon_drawn_pays_the_two_handed_penalty() {
+    let f = with_arms(fixture());
+    let run = |weapon: Option<u32>, f: &Fixture| {
+        let mut s = sim(f, &[R_RUN]);
+        if let Some(w) = weapon {
+            draw(&mut s, R_RUN, w);
+        }
+        s.run(1.0);
+        assert!(matches!(s.events(R_RUN)[1], AiEvent::Trip { running: true, .. }));
+        (walk_speed(&s, R_RUN), fnv_ai::carry::drawn_run_share(&s.game, FormId(R_RUN)))
+    };
+    // The test's run is 400; the flamer is Rifle - Automatic (2 Hand).
+    let (speed, share) = run(Some(FLAMER), &f);
+    assert!((speed - 360.0).abs() < 1e-3, "{speed}");
+    assert!((share - 0.9).abs() < 1e-6);
+    assert_eq!(run(Some(PISTOL), &f).0, 400.0, "one-handed");
+    assert_eq!(run(None, &f).0, 400.0, "nothing drawn");
+    // Holstered: no penalty.
+    let mut s = sim(&f, &[R_RUN]);
+    draw(&mut s, R_RUN, FLAMER);
+    s.game.hud.forced_out.remove(&FormId(R_RUN));
+    assert_eq!(fnv_ai::carry::drawn_run_share(&s.game, FormId(R_RUN)), 1.0);
+    // The load order's fMove2HBigPenalty.
+    let mut g = with_arms(fixture());
+    g.forms.settings.insert("fmove2hbigpenalty".into(), fnv_sim::settings::Setting::Float(0.25));
+    assert!((run(Some(FLAMER), &g).0 - 300.0).abs() < 1e-3);
+}
+
 /// Speeds of `walk` and `run`, calm and alert alike, as the engine gives people
 /// (`creature_pace.rs`).
 fn speeds(walk: f32, run: f32) -> fnv_ai::ActorSpeeds {
@@ -2231,6 +2263,50 @@ fn a_repeatable_patrol_starts_at_the_nearest_point_and_goes_round() {
     assert!(!s.game.extra[&actor].package_goal_met);
 }
 
+/// A repeatable patrol whose chain ends (L1 -> L2 -> L3, no link back) goes back and
+/// forth along it, point by point, rather than from its last point straight to its first
+/// ("loop or go back and forth", GECK wiki Patrol Package; #7376).
+#[test]
+fn a_repeatable_patrol_whose_chain_ends_goes_back_and_forth() {
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(L3)).unwrap().linked = None;
+    let mut s = sim(&f, &[R_LOOP]);
+    s.run(60.0);
+    let points: Vec<u32> = s.events(R_LOOP).iter().filter_map(|e| match e {
+        AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+        _ => None,
+    }).collect();
+    // The sentry stands next to L3, the chain's end: there first, then back along it.
+    assert!(points.len() >= 7, "{points:x?}");
+    assert_eq!(&points[..7], &[L3, L2, L1, L2, L3, L2, L1]);
+    let actor = FormId(R_LOOP);
+    assert!(!s.game.extra[&actor].package_goal_met);
+    // A save on the way back keeps the direction: loaded, it goes on back, not out.
+    let arrived = points.len();
+    let back = |s: &Sim| s.ai.progress().iter().find(|p| p.actor == actor).is_some_and(|p| p.patrol_back && p.patrol_point == Some(1));
+    for _ in 0..240 {
+        if back(&s) {
+            break;
+        }
+        s.run(0.5);
+    }
+    assert!(back(&s), "{:?}", s.ai.progress());
+    let json = serde_json::to_string(&s.ai.progress()).unwrap();
+    let before = s.events(R_LOOP).iter().filter(|e| matches!(e, AiEvent::Arrived { patrol_point: Some(_), .. })).count();
+    assert!(before >= arrived);
+    let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
+    ai.add(&s.game, actor).unwrap();
+    ai.restore(serde_json::from_str(&json).unwrap());
+    s.ai = ai;
+    s.run(30.0);
+    let after: Vec<u32> = s.events(R_LOOP).iter().filter_map(|e| match e {
+        AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+        _ => None,
+    }).collect();
+    assert!(after.len() >= 2, "{after:x?}");
+    assert_eq!(&after[..2], &[L2, L1]);
+}
+
 #[test]
 fn packages_that_are_not_carried_out_leave_the_actor_where_it_is() {
     let f = fixture();
@@ -2545,6 +2621,55 @@ fn a_patrol_waits_out_a_points_idle_time() {
     assert_eq!(s.game.world.placed.get(FormId(M2)).and_then(|p| p.patrol_topic), Some(FormId(PATROL_TOPIC)));
     let said = |k: &fnv_game::trace::EventKind| matches!(k, fnv_game::trace::EventKind::NoLine { speaker, topic } if speaker.0 == R_PATROL && topic.0 == PATROL_TOPIC);
     assert!(s.game.events.iter().any(|e| said(&e.kind)), "says M2's topic");
+}
+
+/// Taken off its patrol point during the point's idle time (a random conversation walks
+/// it to its partner and turns it to face him; a push), a patroller goes back to the point
+/// for the rest of the wait and faces the point's heading again, without arriving afresh
+/// (the point's script and topic ran on the first arrival). Before, it stood where it was
+/// left, turned round, for the whole wait: the NCR veteran ranger at the Legate's camp
+/// (LegateCampRangerOliverGuard02REF, 10,000 s at his point; #6519).
+#[test]
+fn a_patroller_taken_off_its_point_mid_wait_goes_back_and_faces_the_point() {
+    use std::f32::consts::PI;
+    let mut f = fixture();
+    let heading = 1.2;
+    {
+        let m2 = f.refs.refs.get_mut(&FormId(M2)).unwrap();
+        m2.patrol_idle = Some(600.0);
+        m2.rot[2] = heading;
+    }
+    let mut s = sim(&f, &[R_PATROL]);
+    let actor = FormId(R_PATROL);
+    let waits = |s: &Sim| s.events(R_PATROL).iter().filter(|e| matches!(e, AiEvent::PatrolWait { patrol_point, .. } if patrol_point.0 == M2)).count();
+    for _ in 0..120 {
+        if waits(&s) > 0 {
+            break;
+        }
+        s.run(0.5);
+    }
+    assert_eq!(waits(&s), 1, "waits at M2");
+    s.run(1.0);
+    // Moved 60 units off the point and turned the other way, as after the walk to a
+    // conversation partner.
+    assert!(s.ai.stands(&s.game, actor));
+    assert!(s.ai.push(&mut s.game, &s.nav, actor, [-60.0, 0.0]) > 59.0);
+    let away = heading + PI;
+    s.ai.agents.get_mut(&actor).unwrap().walker.heading = away;
+    let feet = s.feet(R_PATROL);
+    s.game.set_actor_place(actor, Some(FormId(CELL_A)), feet, away).unwrap();
+    s.run(20.0);
+    let events = s.events(R_PATROL);
+    assert!(events.iter().any(|e| matches!(e, AiEvent::PushedBack { .. })), "goes back: {events:?}");
+    assert!(dist(s.feet(R_PATROL), [350.0, 350.0, 0.0]) <= 10.0, "at M2: {:?}", s.feet(R_PATROL));
+    let turned = s.ai.agents[&actor].walker.heading;
+    let off = (turned - heading).rem_euclid(2.0 * PI);
+    assert!(off.min(2.0 * PI - off) < 0.05, "faces M2's heading {heading}, not {turned}");
+    assert!((s.game.world.peek(actor).unwrap().rot[2] - turned).abs() < 1e-4, "the game has the heading");
+    // Still the same wait: not begun again, and not on to M3 yet.
+    assert_eq!(waits(&s), 1, "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, AiEvent::Trip { patrol_point: Some(p), .. } if p.0 == M3)), "{events:?}");
+    assert_eq!(s.ai.agents[&actor].activity, Activity::There);
 }
 
 /// A patroller restrained on arriving at a point (its result script's `setrestrained 1`
@@ -5633,6 +5758,38 @@ fn a_melee_only_fighter_holding_a_gun_takes_up_its_knife_by_the_style_rule() {
     let ev = s.events(R_SB_NOTHING);
     assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)), "{ev:?}");
     assert!(!ev.iter().any(|e| matches!(e, AiEvent::Rearmed { .. })), "re-arming did not take it: {ev:?}");
+}
+
+/// A super mutant creature (Lily, a CREA) holding a gun under a Melee Only style takes up
+/// its knife at once by the style rule, as an NPC does; another creature is left to its
+/// own attacks (#7379).
+#[test]
+fn a_super_mutant_creature_swaps_weapons_by_its_combat_style() {
+    const MELEE_ONLY: u32 = 0xC51;
+    for (kind, swaps) in [(fnv_game::rearm::SUPER_MUTANT, true), (0, false)] {
+        let mut f = with_arms(fixture());
+        f.data.combat_styles.insert(FormId(MELEE_ONLY), fnv_game::data::CombatStyleDef { weapon_restrictions: 1, ..Default::default() });
+        f.data.actors.get_mut(&FormId(N_HOUND)).unwrap().creature_type = Some(kind);
+        let mut s = sim(&f, &[R_HOUND]);
+        s.run(1.0);
+        let me = FormId(R_HOUND);
+        assert_eq!(s.game.rearms(me), swaps);
+        for (item, n) in [(KNIFE, 1), (PISTOL, 1), (ROUNDS, 5)] {
+            s.game.world.add_item(me, FormId(item), n).unwrap();
+        }
+        s.game.world.outfit(me).unwrap();
+        s.game.world.equip(me, FormId(PISTOL)).unwrap();
+        s.game.extra.entry(me).or_default().combat_style = Some(FormId(MELEE_ONLY));
+        let swapped = s.game.arm_restricted_by_style(me);
+        let held = s.game.held_weapon(me).map(|w| w.0);
+        if swaps {
+            assert_eq!(swapped, Some(FormId(KNIFE)), "creature type {kind}");
+            assert_eq!(held, Some(FormId(KNIFE)));
+        } else {
+            assert_eq!(swapped, None, "creature type {kind}");
+            assert_eq!(held, Some(FormId(PISTOL)));
+        }
+    }
 }
 
 #[test]

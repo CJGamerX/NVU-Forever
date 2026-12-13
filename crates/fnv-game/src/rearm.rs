@@ -214,7 +214,8 @@ impl Rearms {
 
 impl Game<'_> {
     fn base_sig(&self, r: FormId) -> Option<[u8; 4]> {
-        crate::functions::base_of(self, r).and_then(|b| self.data.sig(b))
+        // The actor a leveled list (LVLN, LVLC) gave it, not the list's own record (#7380).
+        self.traits_source(r).map(|(_, d)| d.sig).or_else(|| crate::functions::base_of(self, r).and_then(|b| self.data.sig(b)))
     }
 
     /// Whether `actor` takes up weapons by these rules (module notes).
@@ -222,12 +223,11 @@ impl Game<'_> {
         if actor == FormId::PLAYER_REF || self.extra.get(&actor).is_some_and(|e| e.dead) {
             return false;
         }
-        match self.base_sig(actor) {
-            Some(s) if &s == b"NPC_" => true,
-            Some(s) if &s == b"CREA" => {
-                let Some(base) = crate::functions::base_of(self, actor) else { return false };
-                self.template_source(base, actor, |d| d.template_base).is_some_and(|(_, d)| d.creature_type == Some(SUPER_MUTANT))
-            }
+        // The actor its leveled list gave it, when placed through one (LVLN, LVLC); a
+        // creature's type as everyone reads it, the Traits source's (#7380).
+        match self.traits_source(actor) {
+            Some((_, d)) if &d.sig == b"NPC_" => true,
+            Some((_, d)) if &d.sig == b"CREA" => d.creature_type == Some(SUPER_MUTANT),
             _ => false,
         }
     }
