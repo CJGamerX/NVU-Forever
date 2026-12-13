@@ -891,6 +891,23 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - More: docs/design/graphics-enhanced.md
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `pipboy-native-res`: Sharp Pip-Boy screen
+
+- On the page: On: while the Pip-Boy is up, the world is drawn at display resolution so the
+  screen's text stays sharp. Costs frame rate in the Pip-Boy only. Not in the original.
+- In full: While the full Pip-Boy is raised or up on the arm, the world is drawn at display
+  resolution instead of the upscaler's lower one: SGSR 2, FSR 3.1, MetalFX and DLSS run at
+  their Native AA mode (DLAA for DLSS), and the macOS render scale stands aside. The menus'
+  image is not what blurs (it is the same size at any render scale); the text softens because
+  the world, with the screen in it, is drawn smaller and stretched back. The game stands still
+  behind the full Pip-Boy, so the cost lands there only. The live glance and the screen menu
+  are left alone (the screen menu is drawn at display resolution already). The upscaler starts
+  its history again when the Pip-Boy goes up and down. Greyed with Upscaler Off. Off by
+  default. Not in the original.
+- Command-line switches: none
+- More: issue #6619, `engine/nvforever/src/upscaler/pipboy_native.rs`
+- Registered in `engine/nvforever/src/settings.rs`
+
 ## Display › Frame Generation and Latency
 
 ### `frame-generation`: Frame generation

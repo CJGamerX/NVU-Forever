@@ -542,6 +542,7 @@ mod shared_table_tests {
         ("eye-adaptation", "Graphics"),
         ("neon-glow", "Graphics"),
         ("sharpen", "Graphics"),
+        ("pipboy-native-res", "Graphics"),
         ("anisotropic", "Graphics"),
         ("authored-materials", "Graphics"),
         ("authored-reflections", "Graphics"),
