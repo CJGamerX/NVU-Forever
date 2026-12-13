@@ -171,6 +171,15 @@ pub fn get_offers_services_now(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Val
     Ok(Value::Num(if g.offers_services_now(r) { 1.0 } else { 0.0 }))
 }
 
+/// `actor.IsContinuingPackagePCNear`: 1 while the actor wants another package but its
+/// Continue If PC Near package holds it because the player is in its cell
+/// ([`Game::continuing_package_pc_near`]) [documented: GECK wiki
+/// IsContinuingPackagePCNear].
+pub fn is_continuing_package_pc_near(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    Ok(Value::Num(if g.continuing_package_pc_near(r) { 1.0 } else { 0.0 }))
+}
+
 /// `actor.GetCurrentAIProcedure`: what the actor is doing within its package, by the
 /// codes of the GECK wiki's table [documented: GECK wiki GetCurrentAIProcedure: 0
 /// TRAVEL, 2 ACQUIRE, 3 WAIT, 4 DIALOGUE, 7 WANDER, 8 SLEEP, 10 EAT, 11 FOLLOW, 12

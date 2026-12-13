@@ -313,6 +313,7 @@ fn extract_collision_trimesh_from_asset(
 pub(crate) fn sync_runtime_navmesh_regions(
     p3b: Option<Res<Phase3bBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     nav: Option<ResMut<NavState>>,
     world: Option<Res<WorldData>>,
     location: Option<Res<Location>>,
@@ -357,7 +358,7 @@ pub(crate) fn sync_runtime_navmesh_regions(
                 if let (Some(cid), Some(p2a)) = (cell_form_id, p2a.as_deref()) {
                     if let Some(cell) = p3b.interior_cell_by_form(cid) {
                         if let Some(ref shell) = cell.spec.shell_asset {
-                            if let Ok(asset) = load_mod_gltf(p2a, &owner_mod, shell, None) {
+                            if let Ok(asset) = load_mod_gltf(p2a, asset_budget.as_deref(), &owner_mod, shell, None) {
                                 extract_walkable_tris_from_asset(
                                     &asset,
                                     spec.bounds_min,
@@ -392,6 +393,7 @@ fn sync_world_builder_visuals(
     mut commands: Commands,
     p3b: Option<Res<Phase3bBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     location: Option<Res<Location>>,
     mut phys: Option<ResMut<PhysState>>,
     mut state: ResMut<WorldBuilderVisuals>,
@@ -433,7 +435,7 @@ fn sync_world_builder_visuals(
         if let Some(cell) = p3b.interior_cell_by_form(int_id) {
             current_cell_key = Some((cell.owner.mod_id.to_string(), cell.spec.cell_key.clone()));
             let root = if let Some(ref shell) = cell.spec.shell_asset {
-                match load_mod_gltf(&p2a, &cell.owner.mod_id, shell, None) {
+                match load_mod_gltf(&p2a, asset_budget.as_deref(), &cell.owner.mod_id, shell, None) {
                     Ok(asset) => {
                         if let Some(ref mut phys) = phys {
                             let (verts, indices) = extract_collision_trimesh_from_asset(&asset);
@@ -544,7 +546,7 @@ fn sync_world_builder_visuals(
         let Some(ref visual) = portal.spec.visual_asset else {
             continue;
         };
-        match load_mod_gltf(&p2a, &portal.owner.mod_id, visual, None) {
+        match load_mod_gltf(&p2a, asset_budget.as_deref(), &portal.owner.mod_id, visual, None) {
             Ok(asset) => {
                 let pos = nvf_play::space::to_bevy(portal.spec.src_pos);
                 let root = spawn_parsed_gltf(

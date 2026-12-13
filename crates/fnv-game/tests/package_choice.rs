@@ -499,6 +499,31 @@ fn continue_if_pc_near_keeps_the_package_while_the_player_is_in_the_cell() {
     assert_eq!(g.update_package(shop), Some(id(P_DEFAULT)));
 }
 
+/// IsContinuingPackagePCNear reads 1 only while the actor wants another package and
+/// Continue If PC Near holds it with the player in its cell: not while its package is
+/// still the one it would choose, and not once the player has left (#7376).
+#[test]
+fn is_continuing_package_pc_near_reads_the_held_wish() {
+    assert!(fnv_game::functions::lookup(0x1096).is_some(), "IsContinuingPackagePCNear (0x1096, condition 150) is registered");
+    let f = fixture();
+    let mut g = game(&f, None);
+    let shop = id(REF_F);
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    // In its hours, with the player in the shop: held, but nothing else is wanted.
+    assert_eq!(g.package_held(shop), Some("continue if PC near"));
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    assert!(!g.continuing_package_pc_near(shop));
+    // Closing time: the choice wants the default package and the player holds the shop open.
+    set(&mut g, G_HOUR, 21.0);
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    assert!(g.continuing_package_pc_near(shop));
+    // The player leaves the cell: no longer held, at once.
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL_FAR));
+    assert!(!g.continuing_package_pc_near(shop));
+    assert_eq!(g.update_package(shop), Some(id(P_DEFAULT)));
+    assert!(!g.extra[&shop].continuing_pc_near);
+}
+
 #[test]
 fn day_of_week_schedules_follow_the_calendar() {
     let f = fixture();

@@ -1211,7 +1211,8 @@ example]; 24 armor, 25 books, 29 ingredients, 30 lights, 31 misc, 41 ammo, 46 ke
 community; the masters pass 24, 26, 31, 40, 41, 47 together, observed].
 
 **Actors and factions.** IsChild reads the race's Child flag; GetIsCreatureType the
-CREA DATA type [documented]. Essential = the base flag (ACBS, or SetEssential) or the
+CREA DATA type [documented], of the actor's "Use Traits" source (`Game::creature_type`,
+which GetCreatureType, the kill challenges and re-arming read too; #7380). Essential = the base flag (ACBS, or SetEssential) or the
 reference flag (SetActorRefEssential), which cannot clear the base's [documented].
 KillActor records its killer for IsKiller. Faction reactions are FACT XNAM with
 SetEnemy/SetAlly overrides (flag 0 enemy / ally, 1 neutral / friend) [documented].

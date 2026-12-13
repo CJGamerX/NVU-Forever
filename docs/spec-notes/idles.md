@@ -322,7 +322,10 @@ words, with where ours stands:
 - **No Attacking**: no attacking while the idle plays. Built 2026-10-25 for fighters
   (`IdleDef::no_attacking`, DATA flags bit 0; `npc_combat.rs`): while an idle with the
   flag plays, the fighter starts no shot or blow, and the idle is not cut short by one
-  (§14.2). 67 IDLEs set it [observed: the ten masters]: the people's `MTHit*` hit
+  (§14.2). Built 2026-12-12 for the player too (#7378; `Game::idle_blocks_attack`,
+  `nvf_play::combat::player_idle_holds_attacks`): while the player plays such an idle the
+  trigger counts as released, so no shot, blow or throw starts until it ends, as during a
+  flinch [design: how]. 67 IDLEs set it [observed: the ten masters]: the people's `MTHit*` hit
   reactions (played by `deaths.rs` as staggers, which hold attacks already), the
   first-person `1stPHit*` ones, and creatures' combat idles: the gecko's hiss (not its
   hops), the giant rat's growl and alarm cry, the cazador's dodges, wing hits and high
@@ -335,8 +338,14 @@ words, with where ours stands:
   one to play.
 - **Must Return a File**: when the idle picked has no file, the flag decides: set, it
   is skipped as if its conditions had failed and its next sibling is tried; not set,
-  nothing is played. Ours (`fnv_actor::furniture::UseIdles`, the only tree walk built)
-  always goes on to the next sibling, as if the flag were set on every idle.
+  nothing is played. The flag is checked while DATA byte 0 bit 0x80 is clear [documented:
+  xEdit wbIdleAnam; animation.md §1.1: 98 of 1,742 records set the bit]. Built
+  2026-12-12 (#7378): `IdleDef::no_file_stops` / `Idle::must_return_file`, and every
+  tree walk (`fnv_game::idles` `first_leaf` and `talk_leaf`, the roots included;
+  `fnv_actor::furniture::UseIdles`) stops with nothing when an empty pick's flag is not
+  set. A leaf the caller keeps out by its own filter (the fidget kinds, the standing
+  look's Idle section, the switched-off pose) is not a failed condition: the node above
+  it is then not the pick, and the walk goes on to its next sibling [design].
 - **When the idle manager is asked**: `PickIdle`; getting up after a knock-down or
   unconsciousness; yielding in combat; constantly while sleeping or eating; by the
   speaker and by the listener each time a new line of a conversation is said; and at

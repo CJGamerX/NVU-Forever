@@ -236,6 +236,8 @@ The stand-in has no word filter, so it never answers `offensive_text`.
 - When the host socket closes, the lobby and its guests wait 120 s for a new `host` with the
   same secret. Then every socket gets `closed` `expired` and the code is free.
 - `bye` from the host ends the lobby at once: `closed` `host_left`.
+  A host's game that restarts for a load sends no `bye`: its socket closes and its new run
+  sends `host` with the secret within the grace (#7517).
 - A guest's socket closing is a `left` to the host.
 - `full` counts the host: players = 1 + guests. A declined guest does not count.
 
