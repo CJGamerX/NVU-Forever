@@ -5339,7 +5339,16 @@ engineering choice tuned by eye on this machine (`[design]`) unless the row says
 
 **Physical PBR lighting** (`physical-pbr`, Graphics > Lighting and Effects; read once at
 the start, so a change applies at the next start; in a build with the developer aids,
-`NVF_PHYSICAL_PBR=1` / `0` overrides the row, settings.rs `physical_pbr_after_ini`).
+`NVF_PHYSICAL_PBR=1` / `0` overrides the row, settings.rs `physical_pbr_asked`).
+The row's stored choice is held off while the load order has no material pack (no file
+under `textures\pbr\`) [design, #7711]: on the original's textures alone the sky went white
+and the ground a flat sepia [observed, #7711, a player's run]. The start logs
+`physical PBR: off (no material pack under textures\pbr\)`, Subsurface scattering stays off
+with it, and the game's page greys the row ("Needs a material pack (textures\pbr\).") with
+its stored value kept, so a pack installed later brings it back. An explicit ask keeps it
+on and says so in the same line: `--graphics-only physical-pbr` (the smoke scenarios run it
+on the game's own data) and the developer aid. The launcher cannot see the mount (archives,
+mod layers), so it keeps the row live and the start's rule applies.
 The display-value lighting sum (world.md §8) is replaced by linear lighting:
 
 - *Diffuse*: the energy-preserving Oren-Nayar model (EON) [documented: Portsmouth, Kutz
