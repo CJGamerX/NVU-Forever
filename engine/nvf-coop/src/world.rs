@@ -29,6 +29,10 @@
 //!   [`BLAST_REACH`] of the guest's feet by its last accepted state, and, when the host
 //!   knows its forms, an explosion record. The rate is the
 //!   guard's (a burst of 24, 12 a second).
+//! - **Trap** ([`check_trap`]): a guest's skills and the mine it threw (`Trap::Lay`: the
+//!   pose finite and within [`DROP_REACH`] of the guest's feet) are the only mine items a
+//!   guest sends; `Trap::Returned` and `Trap::Fuse` are the host's only. A guest's disarm
+//!   is a `Loose::Took` on a live mine.
 //! - **Effects**: a guest's effects item holds the syncing screen's ask
 //!   (`Effect::Sync { done: false }`) alone; any other effect is the host's only. The
 //!   ask's rate is the guard's (one per 5 seconds).
@@ -48,7 +52,7 @@ use std::time::Duration;
 
 use crate::guard::{Ctx, Kind, LastState, Reason, Rule, Subject, Verdict};
 use crate::net::{HitView, Msg};
-use crate::repl::{self, kind, Blast, Carry, Effect, Loose};
+use crate::repl::{self, kind, Blast, Carry, Effect, Loose, Trap};
 
 /// The most damage one hit may deal [design: well above any vanilla weapon's critical
 /// hit with every bonus on it].
@@ -89,6 +93,7 @@ pub mod why {
     pub const DROP_ITEM: &str = "drop not an item";
     pub const BLAST_REACH: &str = "blast out of reach";
     pub const BLAST_FORM: &str = "blast not an explosion";
+    pub const TRAP_REACH: &str = "mine out of reach";
     pub const EFFECTS_ONE: &str = "effects item not one ask";
     pub const DIGEST_REFS: &str = "digest too long";
     pub const REVIVE_BY: &str = "revive by another";
@@ -102,6 +107,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
+    add(Kind::Item(kind::TRAP), Box::new(TrapRule));
     add(Kind::Item(kind::EFFECTS), Box::new(EffectsRule));
     add(Kind::Item(kind::DIGEST), Box::new(DigestRule));
     add(Kind::Item(kind::CHANGES), Box::new(HostOnlyItem));
@@ -201,6 +207,24 @@ pub fn check_blast(ctx: &Ctx, b: &Blast) -> Verdict {
     Verdict::Accept
 }
 
+/// A guest's mine messages (module notes).
+pub fn check_trap(ctx: &Ctx, t: &Trap) -> Verdict {
+    match *t {
+        Trap::Skills { .. } => Verdict::Accept,
+        Trap::Lay { proj, pos, heading, .. } => {
+            if proj == 0 || !finite(&pos) || !heading.is_finite() {
+                return Verdict::Drop(Reason::Bounds);
+            }
+            let Some(last) = ctx.last else { return rule(why::NO_STATE) };
+            if distance(pos, last.feet) > DROP_REACH {
+                return rule(why::TRAP_REACH);
+            }
+            Verdict::Accept
+        }
+        Trap::Returned { .. } | Trap::Fuse { .. } => Verdict::Drop(Reason::HostOnly),
+    }
+}
+
 /// A guest's effects (module notes).
 pub fn check_effects(effects: &[Effect]) -> Verdict {
     match effects {
@@ -263,6 +287,18 @@ impl Rule for BlastRule {
     fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
         match item(subject, repl::unpack_blast) {
             Ok(b) => check_blast(ctx, &b),
+            Err(v) => v,
+        }
+    }
+}
+
+/// [`check_trap`] on [`kind::TRAP`] items.
+pub struct TrapRule;
+
+impl Rule for TrapRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        match item(subject, repl::unpack_trap) {
+            Ok(t) => check_trap(ctx, &t),
             Err(v) => v,
         }
     }
@@ -448,6 +484,24 @@ mod tests {
             assert_eq!(check_carry(&c, &Carry { rot: [0.0, bad, 0.0], ..carry([0.0; 3]) }), Verdict::Drop(Reason::Bounds));
         }
         assert_eq!(check_carry(&ctx(Kind::Item(kind::CARRY), None, now, None), &carry([0.0; 3])), refused(why::NO_STATE));
+    }
+
+    #[test]
+    fn a_guests_mine_messages_are_its_own_and_the_hosts_answers_are_not_a_guests() {
+        let now = Instant::now();
+        let c = ctx(Kind::Item(kind::TRAP), Some(last(0, now)), now, None);
+        let lay = |pos: [f32; 3]| Trap::Lay { proj: 0x43FA, cell: 0x33, pos, heading: 0.5 };
+        assert_eq!(check_trap(&c, &lay([100.0, 0.0, 100.0])), Verdict::Accept);
+        assert_eq!(check_trap(&c, &lay([DROP_REACH - 1.0, 0.0, 100.0])), Verdict::Accept);
+        assert_eq!(check_trap(&c, &lay([DROP_REACH + 50.0, 0.0, 100.0])), refused(why::TRAP_REACH), "thrown from far off");
+        assert_eq!(check_trap(&c, &lay([f32::NAN, 0.0, 0.0])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_trap(&c, &Trap::Lay { proj: 1, cell: 0, pos: [0.0; 3], heading: f32::INFINITY }), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_trap(&c, &Trap::Lay { proj: 0, cell: 0, pos: [0.0; 3], heading: 0.0 }), Verdict::Drop(Reason::Bounds), "no projectile");
+        assert_eq!(check_trap(&ctx(Kind::Item(kind::TRAP), None, now, None), &lay([0.0; 3])), refused(why::NO_STATE));
+        assert_eq!(check_trap(&c, &Trap::Skills { explosives: 255, light_step: true }), Verdict::Accept, "clamped by the host's game side");
+        // Only the host gives a mine back or counts a fuse down.
+        assert_eq!(check_trap(&c, &Trap::Returned { item: 2 }), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_trap(&c, &Trap::Fuse { reference: 1, millis: 1000 }), Verdict::Drop(Reason::HostOnly));
     }
 
     fn dropped(count: i32, pos: [f32; 3]) -> Loose {
@@ -656,5 +710,46 @@ mod tests {
         assert!(stats.dropped.contains(&(Kind::Item(kind::CARRY), Reason::Rule(why::CARRY_REACH), 1)), "{stats:?}");
         assert!(stats.dropped.contains(&(Kind::Item(kind::EFFECTS), Reason::Rate, 1)), "{stats:?}");
         assert_eq!(host.bad_messages(1), 1);
+    }
+
+    #[test]
+    fn a_guests_lay_the_guard_drops_comes_back_for_the_game_to_give_the_mine_again() {
+        use crate::net::{Event, Session};
+        use crate::seam::memory::pair;
+        use crate::seam::SharedSecret;
+        let (h, g) = pair(SocketAddr::from(([10, 0, 0, 1], 1)), SocketAddr::from(([10, 0, 0, 2], 2)));
+        let secret = || SharedSecret::new(0x5EC2_E7AB_CDEF_0123).unwrap();
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        add_world_rules(&mut |k, r| host.add_rule(k, r));
+        let mut a = Session::join_on(Box::new(g), Box::new(secret()), &[SocketAddr::from(([10, 0, 0, 1], 1))], 0, "A", 1);
+        a.set_state(PlayerState::at(Place::Exterior(0xDA726), [0.0, 0.0, 100.0], 0.0));
+        let mut clock = Instant::now();
+        let mut seen: Vec<Event> = Vec::new();
+        let mut tick = |host: &mut Session, a: &mut Session, seen: &mut Vec<Event>| {
+            clock += Duration::from_millis(10);
+            host.tick(clock);
+            a.tick(clock);
+            seen.extend(host.take_events());
+            a.take_events();
+        };
+        for _ in 0..50 {
+            tick(&mut host, &mut a, &mut seen);
+        }
+        assert!(host.send_reliable(Some(1), vec![kind::CHANGES]));
+        for _ in 0..20 {
+            tick(&mut host, &mut a, &mut seen);
+        }
+        let lay = |proj: u32, x: f32| repl::pack_trap(&Trap::Lay { proj, cell: 0, pos: [x, 0.0, 100.0], heading: 0.0 });
+        let (near, far) = (lay(0x4300, 10.0), lay(0x4301, 10_000.0));
+        for item in [near.clone(), far] {
+            assert!(a.send_reliable(None, item));
+        }
+        seen.clear();
+        for _ in 0..50 {
+            tick(&mut host, &mut a, &mut seen);
+        }
+        let items: Vec<Vec<u8>> = seen.iter().filter_map(|e| if let Event::Reliable { id: 1, item } = e { Some(item.clone()) } else { None }).collect();
+        let back = repl::pack_trap(&Trap::Returned { item: 0x4301 });
+        assert_eq!(items, vec![near, back], "the lay in reach goes on; the one from too far off is told as dropped");
     }
 }

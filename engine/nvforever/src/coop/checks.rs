@@ -54,6 +54,10 @@ pub const ACTIVATE_REACH: f32 = 300.0;
 pub const REVIVE_REACH: f32 = 400.0;
 /// How far a guest may pick up a player's dropped item from (units) [design].
 pub const TAKE_REACH: f32 = 300.0;
+/// The most mines a guest may have lying armed in the host's world at once; another thrown
+/// is refused until one is disarmed or goes off [design: a handful of mines is a play
+/// style, a field of hundreds is a flood].
+pub const MINES_KEPT: usize = 32;
 /// The most items a guest's drops may keep lying in the host's world; the oldest goes
 /// when another comes [design].
 pub const DROPS_KEPT: usize = 256;
@@ -89,6 +93,10 @@ pub mod why {
     pub const TAKE_TARGET: &str = "take of no player's dropped item";
     pub const TAKE_REACH: &str = "take out of reach";
     pub const DISARM_REACH: &str = "disarm out of reach";
+    pub const LAY_SPACE: &str = "mine thrown in another space";
+    pub const LAY_FORM: &str = "mine that is no mine projectile";
+    pub const LAY_MANY: &str = "more mines thrown than a guest may have lying";
+    pub const LAY_STAND_IN: &str = "mine thrown by a guest with no actor here";
     pub const CARRY_TARGET: &str = "carry of nothing loaded";
     pub const CARRY_KIND: &str = "carry of a thing that cannot be carried";
     pub const CARRY_STEP: &str = "carry moved too far at once";
@@ -107,6 +115,8 @@ pub enum ThingKind {
     Activator,
     /// Something a player can carry (`HostForms::item`'s records).
     Item,
+    /// A placed or thrown mine (a projectile record that is a reference): a guest may shoot it.
+    Mine,
     /// A static, a light, a sound, a marker: nothing a player acts on.
     Other,
 }
@@ -316,6 +326,27 @@ pub fn disarmed(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
     Ok(())
 }
 
+/// A guest's thrown mine (`Trap::Lay`): in the space its last state put it in
+/// (`guest_space`, as [`dropped`] takes it), thrown as a mine projectile (`is_mine`: the
+/// host's combat data says so; `None` when the host has none), by a guest that has an
+/// actor in the host's world (`has_stand_in`), with fewer than [`MINES_KEPT`] of its
+/// mines already `lying` about.
+pub fn lay(guest_space: Option<u32>, space: u32, is_mine: Option<bool>, has_stand_in: bool, lying: usize) -> Verdict {
+    if !has_stand_in {
+        return Err(why::LAY_STAND_IN);
+    }
+    if is_mine == Some(false) {
+        return Err(why::LAY_FORM);
+    }
+    if lying >= MINES_KEPT {
+        return Err(why::LAY_MANY);
+    }
+    match guest_space {
+        Some(c) if c != space => Err(why::LAY_SPACE),
+        _ => Ok(()),
+    }
+}
+
 /// A guest's carry (`Carry`): a loaded loose object (never an actor, door, furniture or
 /// activator, nor a static the physics does not move) in the guest's space, moved no
 /// further than [`CARRY_STEP_MAX`] since its last carry message (`last`).
@@ -443,6 +474,7 @@ impl SimWorld<'_> {
             b"DOOR" => ThingKind::Door,
             b"CONT" => ThingKind::Container,
             b"TERM" => ThingKind::Terminal,
+            b"PROJ" => ThingKind::Mine,
             b"FURN" => ThingKind::Furniture,
             b"ACTI" | b"TACT" => ThingKind::Activator,
             s if super::ITEM_SIGS.contains(s) => ThingKind::Item,
@@ -551,6 +583,17 @@ mod tests {
 
     fn shot(target: u32, weapon: u32, dealt: f32) -> HitView {
         HitView { target, dealt, weapon, location: 0, critical: false, limb: None }
+    }
+
+    #[test]
+    fn a_thrown_mine_must_be_a_mine_in_the_guests_space_by_a_guest_with_an_actor_and_room() {
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, 0), Ok(()));
+        assert_eq!(lay(None, SPACE, None, true, 0), Ok(()), "nothing known of the guest or the forms: the guard's reach stands");
+        assert_eq!(lay(Some(0x1234), SPACE, Some(true), true, 0), Err(why::LAY_SPACE));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(false), true, 0), Err(why::LAY_FORM));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), false, 0), Err(why::LAY_STAND_IN));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, MINES_KEPT - 1), Ok(()), "the last one it may have");
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, MINES_KEPT), Err(why::LAY_MANY));
     }
 
     #[test]

@@ -1814,6 +1814,8 @@ fn placed_mines_disarm_into_their_weapon() {
     assert_eq!(w.activate(p, id(MINE_REF)).unwrap().outcome, Outcome::Disabled);
     let (mine, loose) = (w.peek(id(MINE_REF)).unwrap().clone(), w.peek(left).unwrap().clone());
     assert_eq!((loose.base, loose.pos, loose.cell), (id(MINE), mine.pos, mine.cell));
+    // Like a dropped item, so that in co-op it is the one copy every player sees and takes.
+    assert!(loose.player_drop);
     assert!(matches!(w.activate(p, left).unwrap().outcome, Outcome::PickedUp { count: 1, .. }));
     assert_eq!(w.item_count(p, id(MINE)).unwrap(), 1);
 }

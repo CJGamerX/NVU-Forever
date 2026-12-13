@@ -31,6 +31,8 @@ pub mod kind {
     pub const LOOSE: u8 = 0x12;
     /// Both ways: an explosion that went off in the sender's world ([`super::Blast`]).
     pub const BLAST: u8 = 0x13;
+    /// Both ways: mines and traps ([`super::Trap`]).
+    pub const TRAP: u8 = 0x14;
 }
 
 /// The components of a reference.
@@ -519,6 +521,88 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
     r.0.is_empty().then_some(b)
 }
 
+/// Mines and traps. The host's world holds the one set of them and runs them (who sets
+/// one off, its fuse, its blast); a guest's game only draws them. A guest disarms a mine
+/// as it takes a loose item (`Loose::Took` on a live mine).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Trap {
+    /// Guest to host: what the guest's own character brings to a mine: its Explosives, and
+    /// whether its perks keep mines from going off for it (Light Step). The host's stand-in
+    /// for the guest has neither, so the host keeps the guest's word (clamped) for the fuse
+    /// a mine burns at and whether the stand-in sets one off. Sent again whenever one changes.
+    Skills { explosives: u8, light_step: bool },
+    /// Guest to host: a mine the guest threw has come to rest at `pos` in cell `cell`
+    /// (0: none), turned `heading` (radians). The host makes it, owned by the guest's
+    /// stand-in, and it reaches every player as any made reference does.
+    Lay { proj: u32, cell: u32, pos: [f32; 3], heading: f32 },
+    /// Host to guest: a thrown mine ([`Trap::Lay`]) was refused or could not be made: `item`
+    /// is the mine's own item, the guest's again.
+    Returned { item: u32 },
+    /// Host to guest: the mine `reference` was set off and burns for `millis` ms, so the
+    /// guest's copy blinks and ticks as the host's does.
+    Fuse { reference: u32, millis: u16 },
+}
+
+pub fn pack_trap(t: &Trap) -> Vec<u8> {
+    let mut b = vec![kind::TRAP];
+    let mut u = |v: u32| b.extend_from_slice(&v.to_le_bytes());
+    match *t {
+        Trap::Skills { explosives, light_step } => {
+            u(0);
+            u(u32::from(explosives) | u32::from(light_step) << 8);
+        }
+        Trap::Lay { proj, cell, pos, heading } => {
+            u(1);
+            u(proj);
+            u(cell);
+            for v in pos.iter().chain(std::iter::once(&heading)) {
+                u(v.to_bits());
+            }
+        }
+        Trap::Returned { item } => {
+            u(2);
+            u(item);
+        }
+        Trap::Fuse { reference, millis } => {
+            u(3);
+            u(reference);
+            u(u32::from(millis));
+        }
+    }
+    b
+}
+
+/// A [`kind::TRAP`] item (None: it does not parse, a float is not finite, or a value is
+/// out of its range).
+pub fn unpack_trap(item: &[u8]) -> Option<Trap> {
+    let (&k, rest) = item.split_first()?;
+    if k != kind::TRAP {
+        return None;
+    }
+    let mut r = Reader(rest);
+    let t = match r.u32()? {
+        0 => {
+            let w = r.u32()?;
+            if w >> 8 > 1 {
+                return None;
+            }
+            Trap::Skills { explosives: w as u8, light_step: w >> 8 == 1 }
+        }
+        1 => {
+            let (proj, cell) = (r.u32()?, r.u32()?);
+            let pos = r.finite3()?;
+            Trap::Lay { proj, cell, pos, heading: r.finite()? }
+        }
+        2 => Trap::Returned { item: r.u32()? },
+        3 => {
+            let (reference, millis) = (r.u32()?, r.u32()?);
+            Trap::Fuse { reference, millis: u16::try_from(millis).ok()? }
+        }
+        _ => return None,
+    };
+    r.0.is_empty().then_some(t)
+}
+
 /// A visible side effect of a host script, played by each guest; and, the other way,
 /// the syncing screen's ask ([`Effect::Sync`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -901,12 +985,39 @@ mod tests {
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }
         assert!(all.iter().enumerate().all(|(i, a)| all[i + 1..].iter().all(|b| a != b)));
         assert!(all[..2].iter().all(|k| *k <= 0x0F) && all[2..].iter().all(|k| (0x10..=0x2F).contains(k)));
+    }
+
+    #[test]
+    fn every_trap_message_round_trips_and_refuses_what_is_not_one() {
+        let all = [
+            Trap::Skills { explosives: 100, light_step: true },
+            Trap::Skills { explosives: 0, light_step: false },
+            Trap::Lay { proj: 0x0000_43FA, cell: 0x0010_4C00, pos: [-12000.5, 300.0, 64.25], heading: 1.5 },
+            Trap::Returned { item: 0x433C },
+            Trap::Fuse { reference: 0x0017_2DDA, millis: 2030 },
+        ];
+        for t in all {
+            assert_eq!(unpack_trap(&pack_trap(&t)), Some(t));
+            let mut long = pack_trap(&t);
+            long.push(0);
+            assert_eq!(unpack_trap(&long), None, "trailing bytes: {t:?}");
+            assert_eq!(unpack_trap(&pack_trap(&t)[..pack_trap(&t).len() - 1]), None, "short: {t:?}");
+        }
+        for bad in [f32::NAN, f32::INFINITY] {
+            assert_eq!(unpack_trap(&pack_trap(&Trap::Lay { proj: 1, cell: 0, pos: [0.0, bad, 0.0], heading: 0.0 })), None, "position not finite");
+            assert_eq!(unpack_trap(&pack_trap(&Trap::Lay { proj: 1, cell: 0, pos: [0.0; 3], heading: bad })), None, "heading not finite");
+        }
+        assert_eq!(unpack_trap(&[kind::LOOSE, 2, 0, 0, 0, 1, 0, 0, 0]), None, "another kind");
+        assert_eq!(unpack_trap(&[kind::TRAP, 9, 0, 0, 0]), None, "a tag there is not");
+        assert_eq!(unpack_trap(&[kind::TRAP, 0, 0, 0, 0, 0, 2, 0, 0]), None, "a flag that is neither 0 nor 1");
+        assert_eq!(unpack_trap(&[kind::TRAP, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]), None, "a fuse past 65 seconds");
+        assert_eq!(unpack_trap(&[kind::TRAP]), None, "empty");
     }
 
     #[test]
