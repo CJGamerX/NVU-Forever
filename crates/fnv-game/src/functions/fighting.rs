@@ -7,7 +7,7 @@ use super::{none, yes, Args, Ctx};
 use crate::awareness::State;
 use crate::game::Game;
 use fnv_script::vm::Value;
-use fnv_sim::forms::{ArmorClass, ItemKind};
+use fnv_sim::forms::ArmorClass;
 use fnv_sim::FormId;
 use std::collections::BTreeSet;
 
@@ -254,13 +254,8 @@ pub fn get_killing_blow_limb(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value
 /// world's equipped flags; the condition of the armour is not counted [hypothesis].
 pub fn get_armor_rating(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    let equipped = g.world.get(r).ok().and_then(|s| s.inventory.as_ref()).map(|i| i.equipped()).unwrap_or_default();
-    let dr: f32 = equipped
-        .into_iter()
-        .filter(|&i| g.world.resolve_item(i).is_some_and(|it| it.kind == ItemKind::Armor))
-        .filter_map(|i| g.world.effective_armor_dr(i))
-        .sum();
-    Ok(Value::Num(dr.floor() as f64))
+    // The sum is `Game::armour_rating`, shared with the combat AI's threat ratios.
+    Ok(Value::Num(g.armour_rating(r).floor()))
 }
 
 /// `actor.GetArmorRatingUpperBody` returns 0, 1, or 2 for no torso armour, light,

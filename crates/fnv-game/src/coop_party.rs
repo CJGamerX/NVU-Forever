@@ -73,8 +73,19 @@ pub const WALKED_AWAY: f32 = 600.0;
 /// [design: more than any greeting and its answer chain say].
 pub const MAX_STEPS: usize = 32;
 /// Seconds a guest waits for the host's answer before it gives the talk up [design: past a
-/// slow link's round trip several times over].
+/// slow link's round trip several times over]. Counted on [`PartyState::clock`], which runs
+/// while the world is paused.
 pub const WAIT: f64 = 8.0;
+/// Seconds a guest waits for the host's answer to a Goodbye before it closes the talk itself
+/// [design: the host's farewell line is said when it comes back within a round trip or two;
+/// past that the player's Goodbye wins and the host is told the talk is over].
+pub const GOODBYE_WAIT: f64 = 1.0;
+/// Seconds between two requests of a guest at least; a click or an E sooner is not taken
+/// [design: one request is a few messages (its character, its items, the ask), and the host's
+/// guard takes `nvforever` `coop::social` PARTY's rate of them; pacing requests keeps normal
+/// inventories and short rapid-click bursts within that budget so asks are not dropped
+/// unanswered].
+pub const MIN_GAP: f64 = 0.35;
 
 /// Why the host does not run a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +173,20 @@ pub struct GuestTalk {
     /// The choices a pick took off the screen while the host answers: put back when the host
     /// refuses the pick.
     held: Option<Vec<Choice>>,
+    /// The line the pending pick asked for, and whether it was a Goodbye (the talk closes on
+    /// any answer, a refusal or [`GOODBYE_WAIT`]).
+    picked: Option<(FormId, bool)>,
+}
+
+/// What a guest's game says on screen about a request the host did not run as asked
+/// (`nvf_play::coop_party`). An opening the host refused is [`PartyState::refused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Notice {
+    /// The host refused a pick: the talk goes on (busy, the line not sayable) or is over
+    /// (out of reach, no talk, party mode off, no place).
+    PickRefused(Refusal),
+    /// The host did not answer within [`WAIT`]: the talk is given up.
+    NoAnswer,
 }
 
 /// What a guest says of its character for the lines' conditions: the values the dialogue
@@ -214,6 +239,11 @@ pub struct PartyState {
     /// of it (set by the engine); the reach checks use it before the guest's actor, whose place
     /// the AI may have moved.
     pub spots: BTreeMap<u8, (FormId, [f32; 3])>,
+    /// The host: where the engine draws each actor now (its feet), set by the engine
+    /// (`nvf_play::coop_party`) while a guest's request waits; the reach checks take it before
+    /// the actor's place in the world's state, which can lag behind an actor a script walks.
+    /// The guests are shown the drawn place, so the check measures what the guest sees.
+    pub drawn: BTreeMap<FormId, [f32; 3]>,
     /// The host: while a guest acts, its values that stand for the player's (`functions::actor`).
     pub stats: Option<BTreeMap<u16, f64>>,
     /// The host: each guest's conversation.
@@ -226,6 +256,14 @@ pub struct PartyState {
     pub out: Vec<Request>,
     /// A guest: the host refused the opening (the engine says so on screen).
     pub refused: Option<Refusal>,
+    /// A guest: what else the engine says on screen about a request ([`Notice`]).
+    pub notice: Option<Notice>,
+    /// A guest: real seconds, set by the engine each frame; the waits ([`WAIT`],
+    /// [`GOODBYE_WAIT`], [`MIN_GAP`]) count on it, so a world paused for every player's menu
+    /// does not hold a request forever.
+    pub clock: f64,
+    /// A guest: no request goes out before this [`PartyState::clock`] ([`MIN_GAP`]).
+    next_ask: f64,
     /// A guest: the conversation is being closed by the host's answer: no Leave goes back.
     closing: bool,
     /// The lines the host leaves out of a guest's choices ([`Game::party_host_only`]), found
@@ -548,12 +586,13 @@ impl Game<'_> {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
         };
-        let to = self.space_pos(place);
+        let to = self.space_pos(place).map(|(space, at)| (space, self.party.drawn.get(&place).copied().unwrap_or(at)));
         if within(Some(from), to, reach) {
             return Ok(());
         }
         let told = if self.party.spots.contains_key(&guest) { "its pose" } else { "its actor" };
-        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?}: out of reach ({reach})");
+        let drawn = if self.party.drawn.contains_key(&place) { "drawn" } else { "in the world's state" };
+        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({drawn}): out of reach ({reach})");
         Err(Refusal::OutOfReach)
     }
 
@@ -675,12 +714,31 @@ impl Game<'_> {
     /// goes out and nothing opens until the answer. Called from the conversation's start in
     /// a guest with party mode on.
     pub(crate) fn party_ask_open(&mut self, actor: FormId) -> Result<(FormId, Option<u32>), String> {
+        // A talk record with no conversation on screen is left over: it would hold every
+        // later request back.
+        if self.dialogue.is_none() && self.party.guest.take().is_some() {
+            tracing::info!("party mode: a talk with no conversation open was dropped");
+        }
         if self.party.opening.is_some() || self.party.guest.is_some() {
             return Err("a conversation is waiting for the host".into());
         }
-        self.party.opening = Some((actor, self.time));
+        if self.party.clock < self.party.next_ask {
+            return Err("asked again too soon: the last request was a moment ago".into());
+        }
+        let now = self.party.clock;
+        self.party.opening = Some((actor, now));
+        self.party.next_ask = now + MIN_GAP;
         self.party.out.push(Request::Open { actor });
         Ok((FormId(0), None))
+    }
+
+    /// The host's answer to a request this game no longer waits for (it gave up, or asked
+    /// again since): only its item changes are taken, which the host's world has made already;
+    /// its lines and choices are for a talk that is gone.
+    pub fn party_reply_late(&mut self, reply: &Reply) {
+        if !reply.items.is_empty() {
+            self.party_apply_items(&reply.items);
+        }
     }
 
     /// The host answered. A guest that waited to open takes the conversation up; one in a
@@ -695,21 +753,39 @@ impl Game<'_> {
                 return;
             }
             // A pick the host would not run: the choices stay as they were, so the ones the
-            // pick took off the screen are put back.
-            let held = self.party.guest.as_mut().and_then(|talk| {
-                talk.waiting = None;
-                talk.held.take()
-            });
+            // pick took off the screen are put back; a line the host cannot say now is left
+            // out, so it is not asked for again and again.
+            let Some(talk) = self.party.guest.as_mut() else {
+                return;
+            };
+            talk.waiting = None;
+            let (held, picked) = (talk.held.take(), talk.picked.take());
+            // The player's Goodbye closes the talk whatever the host said; the host is told.
+            if picked.is_some_and(|(_, goodbye)| goodbye) {
+                self.party.closing = false;
+                self.end_dialogue_as(ended::GOODBYE);
+                return;
+            }
+            self.party.notice = Some(Notice::PickRefused(why));
+            let unsayable = matches!(why, Refusal::NotAvailable | Refusal::NothingToSay);
             if let Some(c) = self.dialogue.as_mut() {
                 c.ending = false;
-                if let Some(held) = held.filter(|_| c.choices.is_empty()) {
+                if let Some(mut held) = held.filter(|_| c.choices.is_empty()) {
+                    if let Some((info, _)) = picked.filter(|_| unsayable) {
+                        held.retain(|ch| ch.info != info);
+                    }
                     c.choices = held;
                 }
             }
+            let nothing_left = self.dialogue.as_ref().is_some_and(|c| c.choices.is_empty());
             if matches!(why, Refusal::NoTalk | Refusal::OutOfReach | Refusal::Off | Refusal::NoPlace) {
                 self.party.closing = true;
                 self.end_dialogue_as(ended::LEFT);
                 self.party.closing = false;
+            } else if nothing_left {
+                // No choice is left to make: over, the host told.
+                self.party.closing = false;
+                self.end_dialogue_as(ended::NO_CHOICES);
             } else {
                 self.dialogue_transition();
             }
@@ -728,6 +804,7 @@ impl Game<'_> {
         let Some(talk) = self.party.guest.as_mut() else { return };
         talk.waiting = None;
         talk.held = None;
+        talk.picked = None;
         talk.local = None;
         talk.queue = reply.lines.into_iter().collect();
         talk.then = Some(reply.then);
@@ -799,8 +876,14 @@ impl Game<'_> {
     /// any other is asked of the host.
     pub(crate) fn party_choose(&mut self, index: usize) -> Result<FormId, String> {
         let c = self.dialogue.as_ref().ok_or("no conversation is running")?;
-        if c.line.is_some() || c.ending || self.party.guest.as_ref().is_some_and(|t| t.waiting.is_some()) {
+        if self.party.guest.as_ref().is_some_and(|t| t.waiting.is_some()) {
+            return Err("the host has not answered the last pick yet".into());
+        }
+        if c.line.is_some() || c.ending {
             return Err("the actor is still speaking".into());
+        }
+        if self.party.clock < self.party.next_ask {
+            return Err("picked again too soon: the last request was a moment ago".into());
         }
         let actor = c.actor;
         let choice = c.choices.get(index).cloned().ok_or_else(|| format!("no choice {index} ({} offered)", c.choices.len()))?;
@@ -813,9 +896,11 @@ impl Game<'_> {
             self.speak(actor, choice.topic, choice.info);
             return Ok(choice.info);
         }
-        let now = self.time;
+        let now = self.party.clock;
+        self.party.next_ask = now + MIN_GAP;
         if let Some(t) = self.party.guest.as_mut() {
             t.waiting = Some(now);
+            t.picked = Some((choice.info, choice.goodbye));
         }
         if let Some(c) = self.dialogue.as_mut() {
             let held = std::mem::take(&mut c.choices);
@@ -828,13 +913,23 @@ impl Game<'_> {
         Ok(choice.info)
     }
 
-    /// The host did not answer in [`WAIT`] seconds: the talk is given up. Called each frame.
+    /// The host did not answer in [`WAIT`] seconds: the talk is given up and the player told;
+    /// a Goodbye it did not answer in [`GOODBYE_WAIT`] closes the talk. Called each frame,
+    /// after the engine set [`PartyState::clock`].
     pub fn party_tick(&mut self) {
-        let now = self.time;
+        let now = self.party.clock;
         if self.party.opening.is_some_and(|(_, at)| (now - at).abs() > WAIT) {
             self.party.opening = None;
+            self.party.notice = Some(Notice::NoAnswer);
         }
-        if self.party.guest.as_ref().is_some_and(|t| t.waiting.is_some_and(|at| (now - at).abs() > WAIT)) {
+        let Some(t) = self.party.guest.as_ref() else { return };
+        let Some(at) = t.waiting else { return };
+        let goodbye = t.picked.is_some_and(|(_, g)| g);
+        if goodbye && (now - at).abs() > GOODBYE_WAIT {
+            self.party.closing = false;
+            self.end_dialogue_as(ended::GOODBYE);
+        } else if (now - at).abs() > WAIT {
+            self.party.notice = Some(Notice::NoAnswer);
             self.party.closing = false;
             self.end_dialogue_as(ended::LEFT);
         }

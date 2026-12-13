@@ -679,14 +679,27 @@ pub fn session_now(fsr_supported: bool, sgsr2_supported: bool, metalfx: Option<U
     }
 }
 
+/// Of two requests lowered from the same row (the thermal policy's and the governor's, which
+/// keep its upscaler and only lower its mode), the one of lower quality: the later mode in
+/// [`UpscaleQuality::ALL`]; `a` when they are level.
+pub(crate) fn lower_of(a: UpscalerChoice, b: UpscalerChoice) -> UpscalerChoice {
+    let rank = |c: UpscalerChoice| c.quality().and_then(|q| UpscaleQuality::ALL.iter().position(|&each| each == q));
+    if rank(b) > rank(a) { b } else { a }
+}
+
 /// Keeps [`UpscalerStatus`] with the request (`Graphics::upscaler`) and the session's facts,
 /// before `graphics::apply` puts the effective choice on the camera. Made on the first frame
-/// (after the INI is applied at `PostStartup`).
+/// (after the INI is applied at `PostStartup`). The request is the row's, lowered in force by
+/// the Android thermal policy and by the adaptive quality governor
+/// (`quality_governor::Overrides::upscale`), each from the row's own value, the lower of the
+/// two winning ([`lower_of`]; they do not stack); neither changes the row.
 #[allow(clippy::too_many_arguments)]
-pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Graphics>, fsr: Option<Res<crate::fsr::FsrSupport>>, port: Option<Res<crate::fsr::FsrPortSupport>>, sgsr2: Option<Res<sgsr2::Support>>, metalfx: Option<Res<crate::fsr::MetalFxSupport>>, status: Option<ResMut<UpscalerStatus>>, thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>) {
+pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Graphics>, fsr: Option<Res<crate::fsr::FsrSupport>>, port: Option<Res<crate::fsr::FsrPortSupport>>, sgsr2: Option<Res<sgsr2::Support>>, metalfx: Option<Res<crate::fsr::MetalFxSupport>>, status: Option<ResMut<UpscalerStatus>>, thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>, governed: Option<Res<crate::quality_governor::QualityOverrides>>) {
     let pipeline = fsr.as_deref().is_some_and(|s| s.0);
     let session = session_now(pipeline && port.as_deref().is_none_or(|p| p.0), sgsr2.is_some_and(|s| s.0), crate::fsr::metalfx_unavailable(pipeline, metalfx.as_deref()));
-    let requested = thermal.as_deref().map_or(graphics.upscaler, |t| t.render_request(graphics.upscaler, fsr.as_deref().is_some_and(|s| s.0)));
+    let by_thermal = thermal.as_deref().map_or(graphics.upscaler, |t| t.render_request(graphics.upscaler, fsr.as_deref().is_some_and(|s| s.0)));
+    let by_governor = governed.as_deref().map_or(graphics.upscaler, |g| g.0.upscale(graphics.upscaler));
+    let requested = lower_of(by_thermal, by_governor);
     match status {
         None => {
             let mut made = UpscalerStatus::new(session);
@@ -784,6 +797,25 @@ mod tests {
 
     fn ok(effective: UpscalerChoice) -> Resolution {
         Resolution { effective, restart_pending: false, reason: None }
+    }
+
+    /// The thermal policy and the adaptive quality governor each lower the row's own mode and
+    /// the lower of the two wins: they do not stack (settings-reference.md, Adaptive quality).
+    #[test]
+    fn thermal_and_governor_lowerings_do_not_stack() {
+        use crate::mobile_performance::{policy::Level, ThermalRuntime};
+        use crate::quality_governor::Overrides;
+        let warm = ThermalRuntime::at_level(Level::Warm);
+        let step = Overrides { shadows: true, cloud_steps: 1, upscale_steps: 1 };
+        let in_force = |row: UpscalerChoice| lower_of(warm.render_request(row, true), step.upscale(row));
+        // Thermal Warm takes FSR to Balanced at most; one governor step takes Quality to Balanced.
+        assert_eq!(in_force(UpscalerChoice::Fsr(Quality)), UpscalerChoice::Fsr(Balanced), "not Performance");
+        // Native AA: Warm gives Balanced, the step Quality; the lower, Balanced, wins.
+        assert_eq!(in_force(UpscalerChoice::Fsr(NativeAa)), UpscalerChoice::Fsr(Balanced), "not Performance");
+        // Thermal leaves DLSS alone: the governor's step alone.
+        assert_eq!(in_force(UpscalerChoice::Dlss(Quality)), UpscalerChoice::Dlss(Balanced));
+        assert_eq!(in_force(UpscalerChoice::Off), UpscalerChoice::Off);
+        assert_eq!(lower_of(UpscalerChoice::Fsr(Performance), UpscalerChoice::Fsr(Quality)), UpscalerChoice::Fsr(Performance));
     }
 
     /// MetalFX draws where FSR's preparation can (macOS only), else natively with its reason;

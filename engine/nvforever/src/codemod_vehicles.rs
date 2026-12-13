@@ -63,6 +63,7 @@ fn apply_part_override(base: Transform, ov: PartTransform) -> Transform {
 pub fn drive_vehicles(
     bridge2d: Option<Res<Phase2dBridge>>,
     bridge2a: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut state: ResMut<CodemodVehiclesRenderState>,
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -103,7 +104,7 @@ pub fn drive_vehicles(
                 && bridge2a.is_some()
             {
                 let b2a = bridge2a.as_deref().unwrap();
-                match crate::codemod_gltf::load_mod_gltf(b2a, &item.mod_id, &item.asset, None) {
+                match crate::codemod_gltf::load_mod_gltf(b2a, asset_budget.as_deref(), &item.mod_id, &item.asset, None) {
                     Ok(parsed) => crate::codemod_gltf::spawn_parsed_gltf_named(
                         &mut commands,
                         &mut meshes,

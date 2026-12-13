@@ -92,7 +92,10 @@ after being completed" [documented: Category:Packages]), so the next valid packa
 list takes over; any other package may be chosen again at once and starts afresh. A held
 package (Must Complete or Must Reach Location before its goal, Continue If PC Near with
 the player in the cell) does not end by its duration [documented]. With nothing else
-valid the ended package goes on [hypothesis]. Packages with a starting hour end with
+valid the ended package goes on [hypothesis], as one it never left: no end doors, change
+script or OnPackageChange (#7046). Its goal is forgotten and the AI works it again from
+the start (no begin script), so a Travel walks to (or finds itself at) its place and meets
+its goal again, and a Must Complete package does not hold for good [design]. Packages with a starting hour end with
 their window, as before; script packages are left alone [our choice]. The game data is
 built for this [observed]: the Goodsprings geckos' list is VCrGeckoFindFood (Once Per Day,
 2 h), VCrGeckoPatrolRunningLinkedRef (3 h), VCrGeckoFindFood02 (2 h),
@@ -147,7 +150,8 @@ package he then ran, and whether he sat down again, it does not. What NVForever 
 - An actor's package begins again (`Ai::step_actor`: goal, walk, sandbox, errand and
   furniture dropped, then begun) when the package chosen changes, after a restraint is
   lifted or a player-woken sleeper's time up is over, and after ResetAI even when the same
-  package is chosen again.
+  package is chosen again. Only a package whose goal was met before ResetAI also gets its
+  duration, start doors and begin script again (#7046, packages.md §3).
 - ResetAI leaves a request (`RefExtra::ai_reset`, saved with the game) that the actor's
   next update takes, once however many calls came before it; while its AI does not run
   (SetActorsAI 0, dead, unconscious, rooted) the request waits. It also forgets what a
@@ -224,7 +228,16 @@ plan for a second, or slower than 20 units/s), else 64 units inside it; so do th
 a column (below). Before #2122 every follower used that rule, and a run of main
 (bdd4cb8ba) had GoodspringsSettler01Ref on DefaultFollowPlayerFar stop at 404 of 512
 [observed: issue #2122]. A target that is gone or dead
-is not followed. The goal counts as met at once (`package_goal_met`), so the periodic
+is not followed. With no way after the target (it stands on a separate navmesh island,
+more than 512 units off the navmesh, or behind a locked door) the follower stands and
+keeps the package, trying again after 2 seconds, doubled at each failure in a row up to
+16 (`Ai::follow_no_way`, the waits of `alert::NO_WAY_RETRY_SECONDS`); before #7047 one
+failed way set the package aside for a game hour (§5.2) [hypothesis, as §5.2's]. After
+three minutes of failures in a row (`carry::FOLLOW_NO_WAY_GIVE_UP`; a way found starts
+the count again) it gives up and the package is set aside as before, so a target that
+stays out of reach (a rooftop, another island) does not hold the actor for good while
+its next package waits [design: review of #7182]. A
+creature that cannot open doors, the way needing one, still has it set aside. The goal counts as met at once (`package_goal_met`), so the periodic
 choice may replace the package as it may any other. The target being attacked and the
 Wait/StopWaiting functions (used by no script of the masters) are not built. The
 player's companions (teammates) are docs/design/followers.md: brought along on a change
@@ -291,13 +304,20 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   the key, or a location that names nothing): the package is set aside for one game
   hour (`Game::block_package`, `PackageCheck::Unreachable`) and the actor chooses again:
   the next valid package of its list [hypothesis: the game's behaviour is not
-  documented].
+  documented]. Not a Follow or Accompany package's walk after its moving target: that
+  one is tried again within seconds (§5.1, #7047). So is a Dialogue package's walk up
+  to an actor (it waits where it stands meanwhile) and a Find package's walk after one
+  [design: the same rule on the sibling walks]; a target that is not an actor keeps the
+  set-aside. All three give up and set the package aside after three minutes of
+  failures in a row (§5.1, `FOLLOW_NO_WAY_GIVE_UP`).
 - **Arrival** is reported to the game (`package_goal_met`), which lets a Must Complete
   or Must Reach Location package be replaced and runs the end script. It is reported for
   every type that goes somewhere, not only Travel [hypothesis]. A patrol reports it at
   its last point; a patrol that loops, or is repeatable, never does: a looping chain
-  goes round, a repeatable chain that ends starts over at its first point [hypothesis:
-  the documentation says "loop or go back and forth"]. A repeatable patrol starts at the
+  goes round, a repeatable chain that ends is walked back to its first point and out
+  again, point by point [documented: "loop or go back and forth"; hypothesis: that the
+  chain's shape picks which; #7376, before which it went from its last point straight to
+  its first]. A save keeps the direction (`Progress::patrol_back`). A repeatable patrol starts at the
   nearest point, another at the first [documented].
 - **Movement** is `fnv_nav::Walker` (on the navmesh surface, no physics), and the
   actor's cell and position in the game are kept up to date as it walks, so scripts and
@@ -455,7 +475,11 @@ actor that has arrived uses furniture when its package gives it some:
   reported GetSitting 3 in 7,395 samples; under EasyPeteHideInSaloonPackage in all 968];
 - a Sleep package: the nearest bed of the cell within the location's radius, anywhere
   in the cell for "in cell" [documented: Sleep Package; not seen in a capture: the
-  sleepers there were in unloaded cells and reported GetSleeping 0];
+  sleepers there were in unloaded cells and reported GetSleeping 0]. With a radius the
+  bed is on the actor's floor (within 200 units up or down); "in cell" takes every floor,
+  the nearest in three dimensions, so a bed on the actor's floor wins over one about as
+  far across a floor up [design, #7367; the same for a sandbox's objects and wander spots
+  of "in cell", `goal::on_reachable_floor`];
 - an Eat package: the nearest seat within 256 units [documented: "sitting down if
   furniture is available"; the distance is our choice].
 It is told to sit once it is drawn (`SitOn`); when its package changes, or ResetAI takes it
@@ -542,7 +566,10 @@ packages.md §2). Wander packages are treated as sandboxes with their own flags
    to zero when the kind was just chosen and grows back by half each time another is;
    the object just used is not chosen again at once [documented]. Low energy (AIDT
    energy level) leans towards sitting, high towards idle markers and wandering
-   [documented idea]. Within a kind nearer objects are likelier [ours]. A seat lasts about
+   [documented idea]. The energy is read when the sandbox starts as GetAV Energy reads
+   it: "Use AI Data" templates followed, spawned actors' bases, SetAV/ModAV included;
+   50 when neither the AI data nor a script gives one (`Game::energy_level`, #7378)
+   [design]. Within a kind nearer objects are likelier [ours]. A seat lasts about
    45 to 165 seconds by energy (give or take a quarter), a marker its idle timer times its idles (15 to 90 s), a
    wander 4 to 12 seconds at the spot [ours].
 4. Nothing open: stand, look again in 10 seconds.
