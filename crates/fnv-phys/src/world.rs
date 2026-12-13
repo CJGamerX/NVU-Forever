@@ -621,6 +621,8 @@ impl PhysWorld {
         self.insert_terrain(PreparedTerrain::build(self.k, grid, heights));
     }
 
+    /// [hypothesis] In the original game, `fLandFriction:Landscape` controls ground friction
+    /// only on LAND terrain and changes take effect live.
     /// [design] Scale Rapier's original LAND material relative to the
     /// observed Landscape default. Only registered exterior meshes change.
     pub fn set_land_friction(&mut self, value: f32) {

@@ -4,6 +4,9 @@
 
 [documented: GECK wiki GetNumericINISetting / SetNumericINISetting]
 
+[hypothesis] In the original game, `fLandFriction:Landscape` controls ground friction
+only on LAND terrain and changes take effect live. See observer check 7845-land-friction.
+
 [design] Seed this key alone from the default INI beside Data, with
 2.5 as the fallback. Profile INIs and tweaks take precedence, followed
 by the script VM's session edits. No game files are written.

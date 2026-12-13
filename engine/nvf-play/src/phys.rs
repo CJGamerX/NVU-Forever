@@ -3094,6 +3094,8 @@ pub fn paced_step(full: f32, speed: f32) -> f32 {
     }
 }
 
+/// [hypothesis] In the original game, `fLandFriction:Landscape` controls ground friction
+/// only on LAND terrain and changes take effect live.
 pub(crate) fn land_friction(game: &mut fnv_game::Game<'_>) -> f32 {
     game.ini_number("flandfriction:landscape").unwrap_or(2.5) as f32
 }
