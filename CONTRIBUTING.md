@@ -169,6 +169,13 @@ people building the same thing:
    until it is moved out, and once it is, it is squash-merged so the copy is not in
    `main`'s history (#6538).
 
+   **When CI fails on something your change does not touch** (a lost runner, a test of
+   another system), don't push an empty commit to run it again: that starts a whole new
+   run and hides the failure. Re-run only the failed jobs: **Re-run failed jobs** on the
+   run's page, or `gh run rerun <run id> --failed` (this needs write access; without it,
+   ask in the pull request). Then open an issue (or comment on an open one) naming the
+   test and linking the run, so the flaky test gets fixed instead of retried (#7906).
+
 ### What a good pull request looks like
 
 - **One topic per pull request.** A fix and an unrelated clean-up go in separate pull
