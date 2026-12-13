@@ -109,6 +109,10 @@ pub struct DialogueOrbit {
     /// Where the camera was last put, game space: a move on the way back takes it from
     /// there, not from the close-up.
     last: [f32; 3],
+    /// Unblended widen override preserved across a mid-return re-engage, easing toward
+    /// `smooth(shown_out)` while `widen()` stays multiplied by [`Self::blend`] so an
+    /// immediate re-release still decays continuously to 0.
+    widen_base: Option<f32>,
     /// The camera may be moved this frame (the option is on and the close-up holds): the
     /// dialogue screen leaves the wheel and the pointer's hover to it while the right
     /// button is held ([`Self::grabs`]).
@@ -117,14 +121,26 @@ pub struct DialogueOrbit {
 
 impl DialogueOrbit {
     /// Leave the close-up: the camera, at `camera` (game space), starts circling `face`
-    /// from where it is, so nothing moves until the player moves it.
+    /// from where it is, so nothing moves until the player moves it. When re-engaged
+    /// mid-return ([`Self::active`]), keeps the original close-up distance (never ratcheting
+    /// it outward), resumes zoom from `camera`'s current distance, and preserves the current
+    /// [`Self::widen`] to ease smoothly into the resumed zoom.
     pub fn engage(&mut self, face: [f32; 3], camera: [f32; 3]) {
         let d = [camera[0] - face[0], camera[1] - face[1], camera[2] - face[2]];
         let flat = d[0].hypot(d[1]);
-        self.close = flat.hypot(d[2]).max(1.0);
+        let dist = flat.hypot(d[2]).max(1.0);
+        let (close, out, widen_base) = if self.active() && self.close > 0.0 {
+            let prev_widen = self.widen();
+            let close = self.close.min(dist);
+            let out = ((dist - close) / OUT_DISTANCE).clamp(0.0, 1.0);
+            (close, out, Some(prev_widen))
+        } else {
+            (dist, 0.0, None)
+        };
+        self.close = close;
         self.yaw = d[0].atan2(d[1]).rem_euclid(std::f32::consts::TAU);
         self.pitch = d[2].atan2(flat).clamp(MIN_PITCH, MAX_PITCH);
-        (self.out, self.shown_out, self.face) = (0.0, 0.0, face);
+        (self.out, self.shown_out, self.face, self.widen_base) = (out, out, face, widen_base);
         (self.engaged, self.weight) = (true, 1.0);
     }
 
@@ -160,12 +176,25 @@ impl DialogueOrbit {
                 *a += (b - *a) * k;
             }
         }
-        self.shown_out += (self.out - self.shown_out) * (1.0 - (-dt / OUT_FOLLOW_SECONDS).exp());
-        if self.engaged || self.weight <= 0.0 {
-            return false;
+        let k = 1.0 - (-dt / OUT_FOLLOW_SECONDS).exp();
+        self.shown_out += (self.out - self.shown_out) * k;
+        let done = if self.engaged || self.weight <= 0.0 {
+            false
+        } else {
+            self.weight = (self.weight - dt / RETURN_SECONDS).max(0.0);
+            self.weight == 0.0
+        };
+        if let Some(w) = self.widen_base {
+            if done || self.weight <= 0.0 {
+                self.widen_base = None;
+            } else {
+                let target = smooth(self.shown_out);
+                let eased = w + (target - w) * k;
+                let next = if self.engaged { eased } else { eased.min(w) };
+                self.widen_base = if (target - next).abs() < 1e-4 { None } else { Some(next) };
+            }
         }
-        self.weight = (self.weight - dt / RETURN_SECONDS).max(0.0);
-        self.weight == 0.0
+        done
     }
 
     /// Whether the camera is off the close-up, or on its way back.
@@ -186,7 +215,7 @@ impl DialogueOrbit {
     /// The share of the close-up's narrowing given back: with the distance pulled back,
     /// and back to none on the way back onto the close-up.
     pub fn widen(&self) -> f32 {
-        smooth(self.shown_out) * self.blend()
+        self.widen_base.unwrap_or_else(|| smooth(self.shown_out)) * self.blend()
     }
 
     /// The distance from the face, game units.
@@ -389,6 +418,10 @@ mod tests {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-2)
     }
 
+    fn dist_to(a: [f32; 3], b: [f32; 3]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| (x - y).powi(2)).sum::<f32>().sqrt()
+    }
+
     #[test]
     fn the_camera_starts_where_the_close_up_left_it() {
         let o = engaged();
@@ -483,6 +516,223 @@ mod tests {
         assert!(!o.active());
         o.engage(FACE, [0.0, 200.0, 150.0]);
         assert!(o.engaged() && near(o.spot(), [0.0, 200.0, 150.0]));
+    }
+
+    #[test]
+    fn reengaging_mid_return_preserves_close_distance_and_resumes_smoothly() {
+        let close_up = Transform::from_translation(space::to_bevy([100.0, 110.0, 140.0]));
+        let mut o = engaged();
+        let original_close = o.distance();
+
+        o.zoom(1.0);
+        o.step(10.0, true, Some(FACE));
+        assert!((o.distance() - (original_close + OUT_DISTANCE)).abs() < 1e-3);
+
+        o.release();
+        o.step(RETURN_SECONDS * 0.5, true, Some(FACE));
+        assert!(o.active() && !o.engaged());
+
+        let widen_before = o.widen();
+        let placed = o.place(close_up, o.distance());
+        o.last = space::to_game(placed.translation);
+        let blended_dist = dist_to(FACE, o.last);
+
+        o.engage(FACE, o.last);
+        assert!((o.distance() - blended_dist).abs() < 1e-2, "expected no distance jump: {} vs {blended_dist}", o.distance());
+        assert!((o.close - original_close).abs() < 1e-3, "close ratcheted from {original_close} to {}", o.close);
+        assert!((o.widen() - widen_before).abs() < 1e-5, "widen jumped from {widen_before} to {}", o.widen());
+
+        o.zoom(-1.0);
+        o.step(10.0, true, Some(FACE));
+        assert!((o.distance() - original_close).abs() < 1e-3, "could not zoom back in to {original_close}: {}", o.distance());
+
+        o.zoom(1.0);
+        o.step(10.0, true, Some(FACE));
+        assert!((o.distance() - (original_close + OUT_DISTANCE)).abs() < 1e-3, "zoom out exceeded cap: {}", o.distance());
+    }
+
+    #[test]
+    fn repeated_release_and_mid_return_reengage_does_not_ratchet_outward() {
+        let close_up = Transform::from_translation(space::to_bevy([100.0, 110.0, 140.0]));
+        let mut o = engaged();
+        let original_close = o.close;
+
+        o.zoom(1.0);
+        o.step(10.0, true, Some(FACE));
+
+        for _ in 0..4 {
+            o.release();
+            o.step(RETURN_SECONDS * 0.4, true, Some(FACE));
+            let placed = o.place(close_up, o.distance());
+            o.last = space::to_game(placed.translation);
+
+            o.engage(FACE, o.last);
+            o.zoom(1.0);
+            o.step(10.0, true, Some(FACE));
+
+            assert!((o.close - original_close).abs() < 1e-3, "close ratcheted to {}", o.close);
+            assert!((o.distance() - (original_close + OUT_DISTANCE)).abs() < 1e-3, "max distance ratcheted to {}", o.distance());
+        }
+    }
+
+    #[test]
+    fn full_return_then_fresh_engage_updates_close_distance() {
+        let mut o = engaged();
+        o.zoom(1.0);
+        o.step(10.0, true, Some(FACE));
+
+        o.release();
+        o.step(RETURN_SECONDS, true, Some(FACE));
+        assert!(!o.active());
+
+        o.engage(FACE, [100.0, 20.0, 150.0]);
+        assert!((o.close - 180.0).abs() < 1e-3);
+        assert!((o.distance() - 180.0).abs() < 1e-3);
+        assert_eq!(o.widen(), 0.0);
+    }
+
+    #[test]
+    fn reengaging_mid_return_closer_than_original_close_does_not_jump_outward() {
+        let close_up = Transform::from_translation(space::to_bevy([100.0, 110.0, 140.0]));
+        let mut o = engaged();
+        let original_close = o.close;
+
+        o.release();
+        o.step(RETURN_SECONDS * 0.5, true, Some(FACE));
+        assert!(o.active() && !o.engaged());
+
+        let placed = o.place(close_up, 20.0);
+        o.last = space::to_game(placed.translation);
+        let obstacle_dist = dist_to(FACE, o.last);
+        assert!(obstacle_dist < original_close);
+
+        o.engage(FACE, o.last);
+        assert!((o.distance() - obstacle_dist).abs() < 1e-2, "jumped outward from {obstacle_dist} to {}", o.distance());
+        assert_eq!(o.out, 0.0);
+        assert_eq!(o.shown_out, 0.0);
+        assert!((o.close - obstacle_dist).abs() < 1e-2);
+    }
+
+    #[test]
+    fn reengaging_off_midpoint_and_partial_zoom_keeps_widen_continuous() {
+        let close_up = Transform::from_translation(space::to_bevy([100.0, 110.0, 140.0]));
+        for (zoom_level, return_share) in [(1.0_f32, 0.75_f32), (1.0, 0.25), (0.6, 0.75), (0.6, 0.25)] {
+            let mut o = engaged();
+            let original_close = o.close;
+            o.zoom(zoom_level);
+            o.step(10.0, true, Some(FACE));
+
+            o.release();
+            o.step(RETURN_SECONDS * return_share, true, Some(FACE));
+            assert!(o.active() && !o.engaged());
+
+            let widen_before = o.widen();
+            let placed = o.place(close_up, o.distance());
+            o.last = space::to_game(placed.translation);
+
+            o.engage(FACE, o.last);
+            assert!(
+                (o.widen() - widen_before).abs() < 1e-5,
+                "widen snapped on re-engage (zoom={zoom_level}, share={return_share}): {widen_before} -> {}",
+                o.widen()
+            );
+            assert!((o.close - original_close).abs() < 1e-3);
+
+            let target = smooth(o.shown_out) * o.blend();
+            o.step(1.0 / 60.0, true, Some(FACE));
+            let after_one_frame = o.widen();
+            let delta = after_one_frame - widen_before;
+            let gap = target - widen_before;
+            assert!(
+                delta.abs() > 1e-5 && delta.abs() < gap.abs() - 1e-5 && delta * gap > 0.0,
+                "expected strict partial progress toward target: before={widen_before}, next={after_one_frame}, target={target}"
+            );
+
+            o.step(10.0, true, Some(FACE));
+            let settled_target = smooth(o.shown_out) * o.blend();
+            assert!((o.widen() - settled_target).abs() < 1e-4, "widen did not converge: {} vs {settled_target}", o.widen());
+        }
+    }
+
+    #[test]
+    fn reengaging_rotated_and_obstructed_mid_return_keeps_widen_continuous() {
+        let close_up = Transform::from_translation(space::to_bevy([100.0, 110.0, 140.0]));
+        let mut o = engaged();
+        let original_close = o.close;
+
+        o.turn(std::f32::consts::FRAC_PI_2, 0.3);
+        o.zoom(0.8);
+        o.step(10.0, true, Some(FACE));
+
+        o.release();
+        o.step(RETURN_SECONDS * 0.75, true, Some(FACE));
+        assert!(o.active() && !o.engaged());
+
+        let widen_before = o.widen();
+        let placed = o.place(close_up, 80.0);
+        o.last = space::to_game(placed.translation);
+        let blended_dist = dist_to(FACE, o.last);
+
+        o.engage(FACE, o.last);
+        assert!((o.widen() - widen_before).abs() < 1e-5, "widen snapped: {widen_before} -> {}", o.widen());
+        assert!((o.distance() - blended_dist).abs() < 1e-2);
+        assert!(o.close <= original_close + 1e-3);
+
+        let target = smooth(o.shown_out) * o.blend();
+        o.step(1.0 / 60.0, true, Some(FACE));
+        let delta = o.widen() - widen_before;
+        let gap = target - widen_before;
+        assert!(
+            delta.abs() > 1e-5 && delta.abs() < gap.abs() - 1e-5 && delta * gap > 0.0,
+            "expected strict partial progress toward target: before={widen_before}, next={}, target={target}",
+            o.widen()
+        );
+
+        o.step(10.0, true, Some(FACE));
+        let settled_target = smooth(o.shown_out) * o.blend();
+        assert!((o.widen() - settled_target).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reengaging_mid_return_then_immediately_releasing_decays_widen_smoothly_to_zero() {
+        let close_up = Transform::from_translation(space::to_bevy([100.0, 110.0, 140.0]));
+        let mut o = engaged();
+
+        o.zoom(1.0);
+        o.step(10.0, true, Some(FACE));
+        o.release();
+        o.step(RETURN_SECONDS * 0.25, true, Some(FACE));
+        assert!(o.active() && !o.engaged());
+
+        let widen_before = o.widen();
+        let placed = o.place(close_up, o.distance());
+        o.last = space::to_game(placed.translation);
+
+        o.engage(FACE, o.last);
+        assert!((o.widen() - widen_before).abs() < 1e-5);
+        o.release();
+
+        let mut prev = o.widen();
+        let mut max_step = 0.0_f32;
+        let mut final_step = None;
+        for _ in 0..40 {
+            let done = o.step(1.0 / 60.0, true, Some(FACE));
+            let cur = o.widen();
+            assert!(cur <= prev + 1e-6, "widen increased during release: {prev} -> {cur}");
+            let step = prev - cur;
+            max_step = max_step.max(step);
+            prev = cur;
+            if done {
+                final_step = Some(step);
+                break;
+            }
+        }
+        let final_step = final_step.expect("should finish return within 40 frames");
+        assert!(max_step < 0.06, "frame-to-frame widen step too large: {max_step}");
+        assert!(final_step < 0.01, "final step jumped to 0: {final_step}");
+        assert!(!o.active());
+        assert_eq!(o.widen(), 0.0);
+        assert_eq!(o.widen_base, None);
     }
 
     #[test]
