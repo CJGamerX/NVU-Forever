@@ -5367,15 +5367,20 @@ engineering choice tuned by eye on this machine (`[design]`) unless the row says
 **Physical PBR lighting** (`physical-pbr`, Graphics > Lighting and Effects; read once at
 the start, so a change applies at the next start; in a build with the developer aids,
 `NVF_PHYSICAL_PBR=1` / `0` overrides the row, settings.rs `physical_pbr_asked`).
-The row's stored choice is held off while the load order has no material pack (no file
-under `textures\pbr\`) [design, #7711]: on the original's textures alone the sky went white
-and the ground a flat sepia [observed, #7711, a player's run]. The start logs
-`physical PBR: off (no material pack under textures\pbr\)`, Subsurface scattering stays off
-with it, and the game's page greys the row ("Needs a material pack (textures\pbr\).") with
-its stored value kept, so a pack installed later brings it back. An explicit ask keeps it
-on and says so in the same line: `--graphics-only physical-pbr` (the smoke scenarios run it
-on the game's own data) and the developer aid. The launcher cannot see the mount (archives,
-mod layers), so it keeps the row live and the start's rule applies.
+It runs with or without a material pack [design]. A pack adds ORM, normal and height maps
+to the surfaces it covers and never their base colour, so without one every surface is the
+game's own texture with metallic 0 and the roughness and reflectance derived from its NIF
+(nvf-assets nif_spawn.rs: rough on most surfaces, `physical_unauthored_roughness`), and the physical
+sky, the volumetric clouds and their ground shadows, the air and the exposure draw as they do
+with one. The start line says which: `physical PBR: on (material pack under textures\pbr\)`
+or `physical PBR: on (no material pack: the game's own textures)` (any file under
+`textures\pbr\`, loose or in an archive, nvf-assets `GameData::has_material_pack`). #7711
+held the row's stored choice off without a pack and greyed it on the game's page, after a
+player's run where the sky went white and the ground a flat sepia [observed, #7711, a
+player's run]; that rule is undone, because the effects above draw only under Physical
+lighting and most players have no pack, and because the blow-out shows in the picture the
+player took under their own visual preset, not in the one taken with the preset bypassed
+[observed, #7711, the issue's two pictures].
 The display-value lighting sum (world.md §8) is replaced by linear lighting:
 
 - *Diffuse*: the energy-preserving Oren-Nayar model (EON) [documented: Portsmouth, Kutz

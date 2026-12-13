@@ -2448,11 +2448,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     nvf_assets::authored::set_enabled(authored);
     // Physical PBR lighting (graphics-enhanced.md §3.25): the run's state by the same rule,
     // fixed before the first shader hook and material; the page's row changes the next start's.
-    // The row's stored choice is held off while the mount has no material pack (#7711,
-    // settings.rs `physical_pbr_start`), and the game's page greys the row for it.
-    let material_pack = game.has_material_pack();
-    app.insert_resource(settings::MaterialPack(material_pack));
-    let (physical_pbr, physical_words) = settings::physical_pbr_start(settings::physical_pbr_asked(graphics.physical_pbr, start_given.as_ref()), || material_pack);
+    // With or without a material pack (settings.rs `physical_pbr_start`); the start line says
+    // which, the pack looked for only when the run asks for Physical lighting.
+    let (physical_pbr, physical_words) = settings::physical_pbr_start(settings::physical_pbr_asked(graphics.physical_pbr, start_given.as_ref()), || game.has_material_pack());
     nvf_assets::authored::set_physical_pbr(physical_pbr);
     let sss = settings::sss_after_ini(graphics.subsurface_scattering, start_given.as_ref());
     nvf_assets::authored::set_sss_enabled(sss);
