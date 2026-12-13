@@ -427,7 +427,10 @@ the bullet and note the ruling in the spec it links to.
   In battle-50, 34 corpses were held still moving at their time limit: 26 shot corpses
   at the 1 s `MAX_AWAKE_SHOVED` (your item 51), 8 fresh ones (7 at the 3 s
   `MAX_AWAKE_CROWDED`, an engineering choice kept as a cost guard when `MAX_AWAKE` went
-  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Longer limits
+  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Since
+  2026-12-13 actors' joints hold their stored friction (the cause: a round head rolling on
+  the ground under viscous damping alone), and in battle-50 88 % of fresh corpses come to
+  rest by themselves (68 % before), 12.5 % are held at their limit (32 %). Longer limits
   would let more settle, at the solver cost they guard against. Keep both, or raise the
   crowded one? ([ragdoll §4](spec-notes/ragdoll.md), "Corpses in a crowd")
 - [design, #2659] **Selected-part mesh boundary:** mixed-mesh triangles are selected at
