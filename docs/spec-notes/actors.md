@@ -1874,7 +1874,9 @@ stopped and started, as Victor's walk had before #258). Code:
     looked at again every second so that changes of armour count (`person pace:` log
     lines, the count in the `creature pace summary`). The
     two-handed run penalty was built before (`npc_combat::pace`, item 61) for every
-    two-handed weapon drawn in combat; whether rifles count as "big" is not measured
+    two-handed weapon drawn in combat; outside combat a person's package run pays it too
+    (`fnv_ai::carry::drawn_run_share`, #7377) [documented: GECK wiki Movement Settings,
+    "apply to all actors unless otherwise noted"]; whether rifles count as "big" is not measured
     (the paladins walked holstered with Gauss rifles at about the heavy armour's pace).
   - **The walk with a pistol drawn** (issue #2124; `fnv_ai::carry::drawn_walk_share`)
     [design, the fit chosen: docs/owner-review.md]: a person, not a creature, in light

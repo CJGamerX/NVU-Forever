@@ -201,19 +201,53 @@ pub fn drawn_walk_share(game: &Game, actor: FormId) -> f32 {
     if game.awareness.state(actor).in_combat() || !game.weapon_is_out(actor) {
         return 1.0;
     }
-    // The weapon it holds by the rules (none: its fists); only an actor the simulation
-    // holds no equipment for falls back on the one the animating side last drew for it,
-    // which is not cleared when the weapon is taken off (`Game::set_held_weapon`).
-    let weapon = match game.world.equipment(actor) {
-        Some(items) => items.into_iter().find(|i| game.world.forms.item(*i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon)),
-        None => game.extra.get(&actor).and_then(|e| e.held_weapon),
-    };
-    let stance = weapon.and_then(|w| game.data.weapon_anim_types.get(&w).copied());
+    let stance = held_stance(game, actor);
     let light = || fnv_game::combat::worn_armor_class(&game.world, actor) == fnv_sim::forms::ArmorClass::Light;
     if !stance.is_some_and(|t| DRAWN_WALK_ANIM_TYPES.contains(&t)) || crate::alert::creature(game, actor) || !light() {
         return 1.0;
     }
     1.0 / game.world.forms.setting_f32("fMoveNoWeaponMult").filter(|m| *m > 0.0).unwrap_or(NO_WEAPON_MULT)
+}
+
+/// The WEAP DNAM animation type of the weapon `actor` holds by the rules (none: its
+/// fists); only an actor the simulation holds no equipment for falls back on the one the
+/// animating side last drew for it, which is not cleared when the weapon is taken off
+/// (`Game::set_held_weapon`).
+fn held_stance(game: &Game, actor: FormId) -> Option<i64> {
+    let weapon = match game.world.equipment(actor) {
+        Some(items) => items.into_iter().find(|i| game.world.forms.item(*i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon)),
+        None => game.extra.get(&actor).and_then(|e| e.held_weapon),
+    };
+    weapon.and_then(|w| game.data.weapon_anim_types.get(&w).copied())
+}
+
+/// The two-handed weapon stances, by WEAP DNAM animation type: Melee (2 Hand) 2, the
+/// rifles 5-7, Handle (2 Hand) 8 and Launcher (2 Hand) 9 [documented: xEdit
+/// wbWeaponAnimTypeEnum, schemas/fnv/objects.json], the "(2 Hand)" types
+/// `fnv_combat::WeaponStats::two_handed` reads.
+pub const TWO_HANDED_ANIM_TYPES: [i64; 6] = [2, 5, 6, 7, 8, 9];
+
+/// fMove2HBigPenalty when the load order does not set it [observed: 0.1 in FalloutNV.esm,
+/// as `fnv_combat::tuning` reads it].
+const MOVE_2H_PENALTY: f32 = 0.1;
+
+/// The share of its run a person keeps running outside combat with a two-handed weapon
+/// drawn: 1 − fMove2HBigPenalty (0.9), as a fighter's (the engine's `npc_combat::pace`,
+/// which sets `Awarenesses::pace` in combat) and the player's always [documented: GECK
+/// wiki Movement Settings, the settings "apply to all actors unless otherwise noted";
+/// observed: two fiends with a baseball bat or pool cue drawn ran 309.2 and 309.9, the
+/// people's 344 × 0.9, actors.md §8.10]. 1 in combat (the combat AI's pace holds there),
+/// holstered, with another weapon, and for a creature [design: as the combat AI leaves out
+/// a creature's body weapon; every two-handed stance pays the one setting, the owner's
+/// playtest list 5 item 61] (#7377).
+pub fn drawn_run_share(game: &Game, actor: FormId) -> f32 {
+    if game.awareness.state(actor).in_combat() || !game.weapon_is_out(actor) || crate::alert::creature(game, actor) {
+        return 1.0;
+    }
+    if !held_stance(game, actor).is_some_and(|t| TWO_HANDED_ANIM_TYPES.contains(&t)) {
+        return 1.0;
+    }
+    (1.0 - game.world.setting_f32("fMove2HBigPenalty").unwrap_or(MOVE_2H_PENALTY)).clamp(0.1, 1.0)
 }
 
 impl Default for AiConfig {
@@ -3335,12 +3369,13 @@ impl Ai {
 
     /// The pace of a package's walk: the walking or running speed, the walk times
     /// [`drawn_walk_share`] (a person walking with a pistol drawn outside combat, #2124),
+    /// the run times [`drawn_run_share`] (a two-handed weapon drawn, #7377),
     /// times fMoveSneakMult (0.57 in FalloutNV.esm [observed]) while the actor sneaks
     /// (`Game::sneaks`: SetForceSneak, the package's Always Sneak) [hypothesis: the
     /// setting's name; the player's sneaking pace uses it too].
     pub(crate) fn pace(&self, game: &Game, actor: FormId, running: bool) -> f32 {
         let own = self.calm_speeds(actor);
-        let speed = if running { own.run } else { own.walk * drawn_walk_share(game, actor) };
+        let speed = if running { own.run * drawn_run_share(game, actor) } else { own.walk * drawn_walk_share(game, actor) };
         speed * sneak_share(game, actor)
     }
 

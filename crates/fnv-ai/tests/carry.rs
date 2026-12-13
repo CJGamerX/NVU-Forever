@@ -1880,6 +1880,38 @@ fn always_run_packages_run() {
     assert!(dist(s.feet(R_RUN), START) > 3.0 * dist(s.feet(R_RADIUS), START));
 }
 
+/// A person running its package outside combat with a two-handed weapon drawn runs at
+/// 1 − fMove2HBigPenalty of its run, as a fighter does (#7377); a one-handed weapon, the
+/// weapon holstered, or a fight (the combat AI's pace) leave its run alone.
+#[test]
+fn a_run_with_a_two_handed_weapon_drawn_pays_the_two_handed_penalty() {
+    let f = with_arms(fixture());
+    let run = |weapon: Option<u32>, f: &Fixture| {
+        let mut s = sim(f, &[R_RUN]);
+        if let Some(w) = weapon {
+            draw(&mut s, R_RUN, w);
+        }
+        s.run(1.0);
+        assert!(matches!(s.events(R_RUN)[1], AiEvent::Trip { running: true, .. }));
+        (walk_speed(&s, R_RUN), fnv_ai::carry::drawn_run_share(&s.game, FormId(R_RUN)))
+    };
+    // The test's run is 400; the flamer is Rifle - Automatic (2 Hand).
+    let (speed, share) = run(Some(FLAMER), &f);
+    assert!((speed - 360.0).abs() < 1e-3, "{speed}");
+    assert!((share - 0.9).abs() < 1e-6);
+    assert_eq!(run(Some(PISTOL), &f).0, 400.0, "one-handed");
+    assert_eq!(run(None, &f).0, 400.0, "nothing drawn");
+    // Holstered: no penalty.
+    let mut s = sim(&f, &[R_RUN]);
+    draw(&mut s, R_RUN, FLAMER);
+    s.game.hud.forced_out.remove(&FormId(R_RUN));
+    assert_eq!(fnv_ai::carry::drawn_run_share(&s.game, FormId(R_RUN)), 1.0);
+    // The load order's fMove2HBigPenalty.
+    let mut g = with_arms(fixture());
+    g.forms.settings.insert("fmove2hbigpenalty".into(), fnv_sim::settings::Setting::Float(0.25));
+    assert!((run(Some(FLAMER), &g).0 - 300.0).abs() < 1e-3);
+}
+
 /// Speeds of `walk` and `run`, calm and alert alike, as the engine gives people
 /// (`creature_pace.rs`).
 fn speeds(walk: f32, run: f32) -> fnv_ai::ActorSpeeds {
