@@ -161,6 +161,8 @@ mod bullet_snap_tests;
 mod showoff_combat_tests;
 #[cfg(test)]
 mod destruction_blast_tests;
+#[cfg(test)]
+mod idle_no_attacking_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
@@ -2429,7 +2431,7 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
-                (track_limbs, (perk_speed, stat_speed), player_flinch, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
+                (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
             )
             // The fights, shots in flight and their results are the world's: they go on behind
             // this player's menu while another co-op player is in play (`crate::coop_hold`), and
@@ -2875,6 +2877,18 @@ fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut p
         info!("combat: the player flinches for {:.1} s ({why}): view thrown off by {yaw:.1}°, {pitch:.1}°{}", c.tuning.flinch_time, if broke { ", the swing broken off" } else { "" });
     }
     if now < c.flinch_until {
+        control.trigger = false;
+    }
+}
+
+/// While the player plays an idle flagged "No Attacking" (`Game::idle_blocks_attack`: the
+/// first-person `1stPHit*` reactions among the 67 records that set it, idles.md §9), no
+/// attack starts: the trigger counts as released, as during a flinch [documented: GECK
+/// wiki Idle Animations, "No Attacking: When checked this will prevent attacking while the
+/// idle animation is being played"; #7378]. Ranged, melee and thrown attacks all start
+/// from the trigger; a held trigger fires again only once pressed again after the idle.
+fn player_idle_holds_attacks(script: Option<Res<ScriptState>>, mut control: ResMut<PlayerControl>) {
+    if control.trigger && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.idle_blocks_attack(FormId::PLAYER_REF)) {
         control.trigger = false;
     }
 }

@@ -194,7 +194,7 @@ use crate::attack_anims::{AttackTimes, Move, PlayAttack, Power, PowerClip, Swing
 use crate::combat_stance::{self as stance, Temperament};
 use crate::combat_tactics::{self as tactics, Battle, Phase, Tactic};
 use crate::nav::NavState;
-use fnv_game::combat_group::{Post, PostKind, Strength};
+use fnv_game::combat_group::{Post, PostKind};
 use fnv_nav::Space;
 use nvf_play::Location;
 use crate::idles::ActorIdle;
@@ -2016,7 +2016,9 @@ pub(crate) fn fight(
             let (health, full) = g.health_now_and_full(me);
             // How spent it is, for its dodges and power attacks (§17.1, §17.3).
             let fatigue = g.fatigue_share(me);
-            g.awareness.tactics.strengths.insert(me, Strength { health, dps: dps(c, &arm) as f64 });
+            // Its health counts its armour (`Game::combat_strength`, #5542).
+            let mine = g.combat_strength(me, dps(c, &arm) as f64);
+            g.awareness.tactics.strengths.insert(me, mine);
             // What its target fights with: close combat or a gun (§14).
             let tarm = if target == FormId::PLAYER_REF { player_arm(c) } else { f.fighters.get(&target.0).map(|x| x.arm.clone()).unwrap_or_else(|| arm_of(c, g, weapons.get(&target.0).copied(), target, 1.0, false, rigs.get(&target.0).map(|r| r.skeleton.as_str()))) };
             let target_close = !matches!(tarm, Arm::Gun(_));
@@ -2025,8 +2027,8 @@ pub(crate) fn fight(
             // well as a placed ACHR (#5541).
             let person = g.is_human_npc(me);
             if !f.fighters.contains_key(&target.0) || target == FormId::PLAYER_REF {
-                let (th, _) = g.health_now_and_full(target);
-                g.awareness.tactics.strengths.insert(target, Strength { health: th, dps: dps(c, &tarm) as f64 });
+                let theirs = g.combat_strength(target, dps(c, &tarm) as f64);
+                g.awareness.tactics.strengths.insert(target, theirs);
             }
             battle.side_of(g, id);
             battle.side_of(g, target.0);
@@ -2198,26 +2200,28 @@ pub(crate) fn fight(
                 Some(fl) => {
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
-                        let hurt = health < at_spot - 0.5;
                         let cornered = sees_now && away <= gs.flee_boost_radius;
                         let waited = g.time - arrived >= gs.flee_wait;
-                        if hurt || cornered || waited {
-                            if hurt || cornered {
-                                g.boost_confidence(me);
+                        // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
+                        // checks again; only hurt or cornered raise its confidence first
+                        // (`fnv_game::combat_group::spot_check`).
+                        if let Some(why) = fnv_game::combat_group::spot_check(health, at_spot, cornered, waited) {
+                            if why.boosts() {
                                 battle.boosts += 1;
                             }
                             fighter.tactic.fled_health = Some(health);
-                            let check = g.flee_check(me, fighter.confidence_mod);
-                            let why = if hurt { "hurt at its flee spot" } else if cornered { "cornered" } else { "waited at its flee spot" };
+                            let check = g.recheck_at_flee_spot(me, why, fighter.confidence_mod);
+                            let why_text = why.why();
                             if !check.flees {
-                                g.end_flight(me);
                                 battle.back_to_fight += 1;
-                                info!("npc combat: {me_name} turns to fight {target_name} again ({why}; confidence rating now {})", check.rating);
-                            } else if hurt || cornered {
+                                info!("npc combat: {me_name} turns to fight {target_name} again ({why_text}; confidence rating now {})", check.rating);
+                            } else if why.flees_on() {
                                 g.start_flight(me, target, tfeet);
-                                info!("npc combat: {me_name} flees on from {target_name} ({why})");
-                            } else if let Some(fl) = g.awareness.tactics.flights.get_mut(&me) {
-                                fl.arrived = Some(g.time);
+                                info!("npc combat: {me_name} flees on from {target_name} ({why_text})");
+                            } else if why == fnv_game::combat_group::SpotCheck::Waited {
+                                if let Some(fl) = g.awareness.tactics.flights.get_mut(&me) {
+                                    fl.arrived = Some(g.time);
+                                }
                             }
                         }
                     }

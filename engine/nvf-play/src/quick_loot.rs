@@ -879,7 +879,6 @@ pub(crate) fn follow(
     if s.rows().is_empty() {
         return;
     }
-    let forms = sim.world.forms;
     s.model.focus = Side::Container;
     let a = s.model.apply(&mut sim.world, cmd);
     if !a.taken.is_empty() || !a.picked.is_empty() {
@@ -911,7 +910,7 @@ pub(crate) fn follow(
             c.push(format!("{} items added ({total} in all)", a.taken.len()).into());
         } else {
             for (item, n) in &a.taken {
-                let name = crate::menu::model::display_name(forms, *item);
+                let name = crate::menu::model::display_name(&sim.world, *item);
                 c.push(if *n > 1 { format!("{name} ({n}) added") } else { format!("{name} added") }.into());
             }
         }

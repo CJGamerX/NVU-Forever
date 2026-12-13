@@ -486,11 +486,12 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
             Some(_) => subs[open.filter - 1].0.to_uppercase(),
         };
         let chosen = shown.get(selected).copied();
-        let name = |id: FormId| crate::menu::model::display_name(forms, id);
+        // The world is the game's here (`with_world`): names a script set show (#7305).
+        let name = |rt: &crate::script::Runtime, id: FormId| crate::menu::model::display_name(&rt.game.world, id);
         let made_at = chosen.and_then(|r| r.category).and_then(|c| data.recipe_categories.get(&c)).map_or_else(String::new, |c| c.name.clone());
         let skill = chosen.and_then(|r| r.skill).map(|(av, level)| (skill_name(av).to_string(), fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, av).max(0.0).floor() as u32, level));
         let skill_record = chosen.and_then(|r| r.skill).map(|(av, _)| fnv_game::chargen::skill_name(&rt.game, av));
-        let ingredients: Vec<(FormId, String, u32, u32)> = chosen.map(|r| r.ingredients.iter().map(|&(i, n)| (i, name(i), have(rt, i).max(0) as u32, recipe_count(n))).collect()).unwrap_or_default();
+        let ingredients: Vec<(FormId, String, u32, u32)> = chosen.map(|r| r.ingredients.iter().map(|&(i, n)| (i, name(rt, i), have(rt, i).max(0) as u32, recipe_count(n))).collect()).unwrap_or_default();
         let ingredient_ysi = if ysi_on {
             ingredients.iter().map(|(id, _, _, _)| rt.game.ysi_item_display(*id)).collect()
         } else {
@@ -894,7 +895,6 @@ fn make_recipe(
     corner: Option<&mut crate::corner_messages::CornerMessages>,
     p2b_hooks: Option<&mut crate::codemod_p2b::Phase2bEventQueue>,
 ) {
-    let forms = sim.forms;
     let made = crate::script::with_world(rt, sim, |rt| {
         let skill = recipe.skill.map_or(0.0, |(av, _)| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, av));
         let counts: Vec<(FormId, i64)> = recipe.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
@@ -958,7 +958,7 @@ fn make_recipe(
                     times,
                 });
             }
-            let what = added.iter().map(|(i, k)| format!("{k} x {}", crate::menu::model::display_name(forms, *i))).collect::<Vec<_>>().join(", ");
+            let what = added.iter().map(|(i, k)| format!("{k} x {}", crate::menu::model::display_name(&sim.world, *i))).collect::<Vec<_>>().join(", ");
             if times > 1 {
                 info!("recipe menu: made {times} x {:?} ({what})", recipe.name);
             } else {
@@ -968,7 +968,7 @@ fn make_recipe(
             // ToggleCraftingMessages 0 keeps them off (`fnv_game::nvse_jip6`).
             if let Some(c) = corner.filter(|_| rt.game.crafting_messages_shown()) {
                 for (i, k) in added {
-                    let name = crate::menu::model::display_name(forms, i);
+                    let name = crate::menu::model::display_name(&sim.world, i);
                     c.push(if k > 1 { trf("{name} ({count}) added", &[("name", &name), ("count", &k)]) } else { trf("{name} added", &[("name", &name)]) }.into());
                 }
             }

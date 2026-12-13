@@ -66,7 +66,13 @@ fn keys(
     (buttons, meter): (Query<AmountButton, Changed<PointerState>>, Query<AmountPress, With<crate::menu::AmountMeter>>),
 ) {
     let keys = keys.snapshot();
-    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    // No runtime, no script's menu: the Pilot batch's reload (`ScriptState::queue_pilot_reload`)
+    // drops the runtime that asked, so its question goes with it, as when the runtime closes it
+    // below (#7555). A failed restore never brings it back, and a restored one asks anew.
+    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else {
+        st.open = None;
+        return;
+    };
     let asked = rt.game.quantity_ask().filter(|_| rt.game.menu == Some(menus::QUANTITY)).map(|a| (a.initial, a.max));
     let Some((initial, most)) = asked else {
         st.open = None;
@@ -147,4 +153,66 @@ fn draw(
     let q = Quantity { cmd: Command::One, side: Side::Player, row: 0, max: most, amount, label: None };
     let screen = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() };
     commands.spawn((QuantityRoot, screen, GlobalZIndex(crate::tiles::draw::QUANTITY_Z))).with_children(|s| crate::menu::look::spawn_quantity(s, &q, &words, kit, data.as_deref(), &mut images, bc, &glyphs, None));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::script::PendingGame;
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<crate::pad::PadGlyphs>()
+            .insert_resource(ScriptState::over_no_plugins())
+            .insert_resource(SimState::over_placed([]))
+            .add_plugins(ScriptQuantityPlugin);
+        app
+    }
+
+    fn press(app: &mut App, key: KeyCode) {
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(key);
+        keys.clear();
+    }
+
+    fn drawn(app: &mut App) -> usize {
+        app.world_mut().query_filtered::<(), With<QuantityRoot>>().iter(app.world()).count()
+    }
+
+    /// #7555 (GAP-0151): the one lifecycle event that takes the runtime away under an open
+    /// quantity menu is the Pilot batch's reload. The menu is opened by a script and moved by
+    /// the player's keys, then the real reload runs: the next frame neither keeps the question
+    /// nor draws it, and Enter answers nothing.
+    #[test]
+    fn a_pilot_reload_under_an_open_quantity_menu_takes_the_question_with_the_runtime() {
+        let mut app = app();
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            game.run_source("ShowQuantityMenu (Begin Function {int i}\nPlayerREF.AuxVarSetFlt \"*q\" i\nEnd) 20 5", Default::default()).unwrap();
+            assert_eq!(game.menu, Some(menus::QUANTITY));
+        }
+        app.update();
+        assert_eq!(app.world().resource::<ScriptQuantity>().progress(), Some((5, 20)));
+        assert_eq!(drawn(&mut app), 1);
+        press(&mut app, KeyCode::ArrowRight);
+        assert_eq!(app.world().resource::<ScriptQuantity>().progress(), Some((6, 20)));
+
+        // The batch's next chain: the runtime goes until the start save is restored.
+        let mut script = app.world_mut().resource_mut::<ScriptState>();
+        let snap = Box::new(script.rt.as_ref().unwrap().game.snapshot());
+        script.queue_pilot_reload(PendingGame(snap, "start.nvfsave".into(), Default::default())).unwrap();
+        assert!(script.rt.is_none());
+        app.update();
+        assert_eq!(app.world().resource::<ScriptQuantity>().progress(), None);
+        assert_eq!(drawn(&mut app), 0, "no quantity menu drawn without the runtime that asked");
+        press(&mut app, KeyCode::Enter);
+        press(&mut app, KeyCode::ArrowRight);
+        assert_eq!(app.world().resource::<ScriptQuantity>().progress(), None);
+        assert_eq!(drawn(&mut app), 0);
+    }
 }

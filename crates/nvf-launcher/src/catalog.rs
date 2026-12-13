@@ -144,7 +144,9 @@ impl Catalog {
         let Some(menu) = parsed else {
             return Catalog::built_in();
         };
-        Catalog::from_menu_tabs(&menu, env!("CARGO_PKG_VERSION"), tabs, stamp).unwrap_or_else(|| Catalog::built_in().with_game_words(&menu))
+        // The whole build, as the game writes it: a nightly's menu is that nightly's alone
+        // (docs/design/nightly-channel.md §3).
+        Catalog::from_menu_tabs(&menu, nvf_build::describe(), tabs, stamp).unwrap_or_else(|| Catalog::built_in().with_game_words(&menu))
     }
 
     /// The game's menu `m`, when it is version `version`'s and of this launcher's table
