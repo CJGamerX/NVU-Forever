@@ -5142,10 +5142,21 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     under Physical lighting when it has a front; under the archetype march it has none, so the air
     then takes no cloud shadow either, rather than the lean model's. medium_air_local.rs binds the
     same published image as the grid (`AirState::cloud_view`), so it follows the same choice.
+  - *Look keys* [design, for tuning by eye] (cloud_archetypes.rs `EdgeLab`, the uniform's `lab9` to
+    `lab21`): the edges, per-cloud and per-day variety, thin fade, forms, raised bases and a high layer
+    of the fair and broken skies, and the overcast and storm deck's relief, shade, storm, lid, fog and
+    underside light. Each has an off value (`EdgeLab::OFF`) at which its code is skipped or its term is
+    the one it replaced; all are off, so the clouds draw as described above (tests
+    `edge_lab_at_off_values_changes_nothing`, `per_cloud_terms_are_shared`). Not kept: rain shafts
+    under the deck, a pale band low on the sky under a high-cover deck and a glow of the deck around a
+    lightning strike.
   - *Developer aid*: `NVF_CLOUD_LAB="key=value,..."` sets the look's values without a rebuild (`dens`,
-    `light`, `shadow`, `phase`, the lobes and gains; cloud_archetypes.rs `CloudLab`). It is read only through
-    `dev_aids::var`, so like the aids above it exists in tests, debug builds and a build with the
-    `dev-aids` feature; a release build never reads it and draws with the values given here.
+    `light`, `shadow`, `phase`, the lobes and gains, and every look key;
+    cloud_archetypes.rs `CloudLab`, `EdgeLab`). Unset keys keep the shipped values. It is read only
+    through `dev_aids::var`, so like the aids above it exists in tests, debug builds and a build with the
+    `dev-aids` feature; a release build never reads it and draws with the values given here (test
+    `shipped_build_ignores_the_cloud_lab_variable`). `NVF_PLAY_DEBUG_CLOUD_DAY=<n>` (the same gate) puts
+    the day keys on day `n`, counting on from there, for stills.
   - Log: `cloud archetypes: cloud amount <a>, weights fair .. broken .. overcast .. storm .., threshold t ..
     (map share above it ..), window ..` when the clouds first draw and whenever the amount moves by more
     than 0.05; `volumetric clouds: drawn by ...` when the march that draws changes (above). GPU spans

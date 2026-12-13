@@ -83,6 +83,38 @@ struct CloudArchetypeUniform {
     // LAB: x vigour tower exponent (tower), y shape-volume vertical stretch (yshape),
     // z phase mode (0 dual HG, 1 Draine + soft g1), w far horizon haze assist (farhaze).
     lab8: vec4<f32>,
+    // LAB edges (cloud_archetypes.rs `EdgeLab`; each 0 is off, the toe 0.10 the shipped one): x the
+    // feather (feather), y the vapour (vapour), z the toe (toe), w the margin's wisp shift (edgewisp).
+    lab9: vec4<f32>,
+    // LAB: x the margin's extra detail erosion (edgeero), y the margin's curl warp floor (edgewarp),
+    // z the carve's swing with the regime (carvevar), w the bulge's move of the shape lookup (shapewarp).
+    lab10: vec4<f32>,
+    // LAB: x the coarser shape lookup's share (shapemix; 0 no read), y its scale (shapescale); zw 0.
+    lab11: vec4<f32>,
+    // LAB per-cloud ranges (0 every cloud alike): x varsoft, y varwisp, z varscale, w varero.
+    lab12: vec4<f32>,
+    // LAB per-cloud: xy the detail's spreads (G - R, A - B means), z the lattice's cells (varcell).
+    lab13: vec4<f32>,
+    // LAB per-cloud body (0 every cloud alike, no second lattice): x the depth of the thinning
+    // (vardens), y the carve's own share (varcarve), z varwarp, w varmix.
+    lab14: vec4<f32>,
+    // LAB day deal (dayvar; all 0 off): x the day's deal, y the next day's, z the turn toward it.
+    lab15: vec4<f32>,
+    // LAB thickness (0 off): x the thin parts' fade (thinfade), y where it ends (thinstart); zw 0.
+    lab16: vec4<f32>,
+    // LAB form (0 off): x varsize, y tufts, z varflat, w fragments.
+    lab17: vec4<f32>,
+    // LAB deck (0 off): x relief, y deckshade, z storm, w lidcap.
+    lab18: vec4<f32>,
+    // LAB: x varheight (0 off); the high layer: y its amount (0 off), z its scale, w its wispiness.
+    lab19: vec4<f32>,
+    // LAB high layer (all 0 off): xy its drift (world units), z high (the cirrus veil's fade);
+    // w deckfog (0 off; read by medium_trace.wesl through `nvf_archetype_deck_fog`).
+    lab20: vec4<f32>,
+    // LAB: x the high layer's form centre for the day (0 cirrocumulus cells .. 0.5 mixed cells
+    // dissolving downwind into fibres .. 1 cirrus fibres; 0 with the layer off); y underlight
+    // (0 off: `arch_under_light`); zw unused (0).
+    lab21: vec4<f32>,
 }
 
 struct ArchCloudSample {
@@ -127,6 +159,13 @@ fn arch_sky_grade(rgb: vec3<f32>, sky_preset: vec2<f32>) -> vec3<f32> {
 
 fn nvf_archetype_horizon_colour(sky_preset: vec2<f32>) -> vec3<f32> {
     return arch_sky_grade(vc_arch.sky_horizon.rgb, sky_preset);
+}
+
+// LAB deckfog (lab20.w; 0 off): how far the clouds' aerial perspective (medium_trace.wesl
+// `medium_apply_aerial`) is read at the low air's stretch of the ray instead of the clouds' whole
+// distance, 0..1.
+fn nvf_archetype_deck_fog() -> f32 {
+    return clamp(vc_arch.lab20.w, 0.0, 1.0);
 }
 
 // Bent spherical shell height above the cloud base (`y_above`), matching NVForever's horizon bend.
@@ -236,6 +275,21 @@ fn arch_sample_shape(world_xz: vec2<f32>, mip: f32) -> vec3<f32> {
     return acc;
 }
 
+// LAB storm (lab18.z; 0 off) [design]: the deck path's result with the scud `scud` added to the
+// deck's own extinction `sigma`, the height `h` and the ambient lift `amb` moved toward the scud's
+// by its share of the extinction: the floor of the profile (0, where the storm's floor darkening
+// is whole) and ARCH_SCUD_AMB, so the torn pieces under the deck, lit only by what comes through
+// it, read darker than the underside behind them. With no scud exactly (sigma, h, amb).
+const ARCH_SCUD_AMB: f32 = 0.15;
+
+fn arch_scud_out(sigma: f32, scud: f32, h: f32, amb: f32) -> vec3<f32> {
+    if scud <= 0.0 {
+        return vec3<f32>(sigma, h, amb);
+    }
+    let share = scud / (sigma + scud);
+    return vec3<f32>(sigma + scud, h * (1.0 - share), mix(amb, ARCH_SCUD_AMB, share));
+}
+
 // Thin-medium overcast and storm deck density (`weights.z` overcast + `weights.w` storm),
 // carved with the same 128^3 shape + 64^3 detail + 256^2 curl volumes and exponential
 // optical-depth ramp as the cell path so storm/overcast ceilings share coherent 3D billow relief,
@@ -278,15 +332,40 @@ fn arch_density_deck(
         let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv, 3, map_mip).rgb;
         m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
     }
-    let cov = clamp(m.x, 0.0, 1.0);
+    var cov = clamp(m.x, 0.0, 1.0);
+    // LAB relief and lidcap (lab18.xw; both 0: as before, no hash): the profile read `deck.x`
+    // higher (the base and the top come down by it), the top and the cover scaled, by the relief
+    // field at the deck's own coordinates (the lean, not the bulge: the shadow field's).
+    var above_d = above;
+    var h_d = h_norm;
+    var top_k = 1.0;
+    if vc_arch.lab18.x > 0.0 || vc_arch.lab18.w > 0.0 {
+        let deck = arch_deck_terms(arch_deck_relief((pos.xz + lean) * vc_arch.map_xform.z + vc_arch.map_xform.xy));
+        above_d = above + deck.x;
+        h_d = clamp(above_d / domain_h, 0.0, 1.0);
+        top_k = deck.y;
+        cov = cov * deck.z;
+    }
     if cov <= 0.02 {
         return vec3<f32>(0.0, h_norm, 1.0);
     }
-    let local_top = max(mix(0.24, 1.0, m.y), 0.16);
-    if h_norm >= local_top {
-        return vec3<f32>(0.0, 1.0, 1.0);
+    // LAB storm (lab18.z; 0 off, no read): torn low pieces (scud) in the slab's lowest 2,700 units
+    // under thick storm deck: the shape volume read finer (2.3 times across, 3 times up) and
+    // drifting faster, its low values (what is removed least) cut into pieces [design].
+    var scud = 0.0;
+    let scud_band = arch_scud_band(above, cov, w_storm);
+    if scud_band > 0.0 {
+        let foot_s = max(dist * ARCH_FOOT_PER_UNIT, 1.0);
+        let adv_s = vec3<f32>(vc_arch.wind.x * 1.6, -vc_arch.sun_color.w * 30.0, vc_arch.wind.y * 1.6);
+        let q_s = (pos + adv_s) * vec3<f32>(2.3, 3.0, 2.3) * ARCH_INV_SHAPE + vec3<f32>(0.21, 0.47, 0.83);
+        let n_sc = textureSampleLevel(vc_shape_volume, noise_sampler, q_s, clamp(log2(foot_s * 2.3 / ARCH_SHAPE_TEXEL), 0.0, 5.0)).r;
+        scud = vc_arch.ground_bounce.w * 0.8 * scud_band * (1.0 - smoothstep(0.26, 0.40, n_sc));
     }
-    let h_local = clamp(h_norm / local_top, 0.0, 1.0);
+    let local_top = max(mix(0.24, 1.0, m.y) * top_k, 0.16);
+    if h_d >= local_top {
+        return arch_scud_out(0.0, scud, 1.0, 1.0);
+    }
+    let h_local = clamp(h_d / local_top, 0.0, 1.0);
 
     // Rows 0..3 of the height LUT: R profile, G softness, B curl weight, A ambient lift.
     let lut_v = (0.5 + clamp(m.z, 0.0, 1.0) * 3.0) / 8.0;
@@ -294,7 +373,7 @@ fn arch_density_deck(
     let amb_h = lut.a;
     let d_prof = clamp(cov * lut.r * 1.12, 0.0, 1.0);
     if d_prof <= 0.015 {
-        return vec3<f32>(0.0, h_local, amb_h);
+        return arch_scud_out(0.0, scud, h_local, amb_h);
     }
 
     // Broad undulating storm/overcast billows from the 128^3 shape volume.
@@ -311,7 +390,7 @@ fn arch_density_deck(
     let c_s = mix(0.48, 0.54, w_storm) * clamp(0.65 + 0.35 * ov_k, 0.5, 1.4) * n_s;
     let s1 = clamp((d_prof - c_s) / max(1.0 - 0.65 * c_s, 0.25), 0.0, 1.0);
     if s1 <= 0.0 {
-        return vec3<f32>(0.0, h_local, amb_h);
+        return arch_scud_out(0.0, scud, h_local, amb_h);
     }
 
     // Turbulent 64^3 billow & wisp underside carving (footprint-matched mip, zero 32^3 erosion).
@@ -343,8 +422,8 @@ fn arch_density_deck(
     let deck_stops = max(vc_arch.carve.w * 0.86, 3.2);
     let base_undulate = mix(1400.0, 2400.0, w_storm) * n_s;
     let sigma = vc_arch.ground_bounce.w * 1.15 * exp2(-deck_stops * (1.0 - s3))
-        * smoothstep(0.0, 0.08, s3) * smoothstep(base_undulate, base_undulate + 1500.0, above);
-    return vec3<f32>(sigma, h_local, amb_h);
+        * smoothstep(0.0, 0.08, s3) * smoothstep(base_undulate, base_undulate + 1500.0, above_d);
+    return arch_scud_out(sigma, scud, h_local, amb_h);
 }
 
 // The fair and broken layers' percentile P, vigour V, and spatial regime R at world XZ, as
@@ -388,6 +467,9 @@ const ARCH_WISP_AMP: f32 = 1700.0;
 // free path is about 530 units (cloud_archetypes.rs: 1 / 0.00190 on the fair layer, 1 / 0.00178
 // = 560 on the broken one).
 const ARCH_EDGE: f32 = 0.45;
+// The ramp of small detached pieces (thin bodies, `d_cap` low) when `edgetop`/`edgebot` are on, and
+// the soft end the LAB feather relaxes every ramp's outer part toward [design: tuned by eye].
+const ARCH_EDGE_THIN: f32 = 0.85;
 // The detail carve's gain [design: tuned by eye, lab t4, w1]: with it the detail tears thin density
 // into tufts; in the body the rescale leaves most of the density.
 const ARCH_DETAIL_GAIN: f32 = 1.6;
@@ -400,6 +482,324 @@ const ARCH_DETAIL_BILLOW_MIX: f32 = 0.40;
 const ARCH_LIP: f32 = 780.0;
 // The shortest ramp from a cloud's edge to its core, in units of the profile D [design].
 const ARCH_RAMP_FLOOR: f32 = 0.15;
+
+// LAB per-cloud values [design]: value noise on a lattice of `lab13.z` cells across the archetype
+// maps' repeat (13: about 21,500 units, a cloud's size), read in the maps' own drifting coordinates
+// (`uv`, the lean included, the bulge left out), so a cloud carries its values as it drifts. The
+// weights stay flat over the middle 60 % around each lattice point and blend between 0.3 and 0.7
+// of a cell, so a cloud mostly holds one value and one over a border blends, with no seam; the
+// lattice wraps with the maps. An integer hash only, no texture. Three independent values, -1..1.
+fn arch_hash3(x: u32, y: u32) -> vec3<f32> {
+    var h = (x * 0x8da6b343u) ^ (y * 0xd8163841u) ^ 0x2c1b3c6du;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return vec3<f32>(vec3<u32>(h & 1023u, (h >> 11u) & 1023u, (h >> 21u) & 1023u)) * (2.0 / 1023.0) - 1.0;
+}
+
+// LAB: one deal of the lattice's values. Deal 0 with salt 0 is `arch_hash3` itself (the values
+// before the day keys); a salt gives each cloud a further independent set (1 its body, 2 its
+// shape), a deal each day its own (lab15, cloud_archetypes.rs `day_deal_terms`).
+fn arch_hash3_deal(x: u32, y: u32, deal: u32, salt: u32) -> vec3<f32> {
+    return arch_hash3(x ^ (deal * 0x9e3779b9u) ^ (salt * 0x632be5abu), y + deal * 0x85ebca6bu + salt * 0x27d4eb2fu);
+}
+
+// `ramp`: where between two lattice points (in cells) the value turns from one to the other.
+fn arch_lattice(uv: vec2<f32>, deal: u32, salt: u32, ramp: vec2<f32>) -> vec3<f32> {
+    let n = max(round(vc_arch.lab13.z), 2.0);
+    let q = fract(uv) * n;
+    let cell = min(floor(q), vec2<f32>(n - 1.0));
+    let f = smoothstep(vec2<f32>(ramp.x), vec2<f32>(ramp.y), q - cell);
+    let ni = u32(n);
+    let c0 = vec2<u32>(cell);
+    let c1 = (c0 + vec2<u32>(1u)) % vec2<u32>(ni);
+    let v0 = mix(arch_hash3_deal(c0.x, c0.y, deal, salt), arch_hash3_deal(c1.x, c0.y, deal, salt), f.x);
+    let v1 = mix(arch_hash3_deal(c0.x, c1.y, deal, salt), arch_hash3_deal(c1.x, c1.y, deal, salt), f.x);
+    return mix(v0, v1, f.y);
+}
+
+// A cloud's set `salt` of values on the day: the day's deal, turned toward the next day's between
+// 21:00 and midnight (lab15.z; the lattice read twice only then).
+fn arch_cloud_vars_ramp(uv: vec2<f32>, salt: u32, ramp: vec2<f32>) -> vec3<f32> {
+    var v = arch_lattice(uv, u32(vc_arch.lab15.x), salt, ramp);
+    if vc_arch.lab15.z > 0.0 {
+        v = mix(v, arch_lattice(uv, u32(vc_arch.lab15.y), salt, ramp), vc_arch.lab15.z);
+    }
+    return v;
+}
+
+// The values flat within 0.3 of a cell of each lattice point, turning between.
+fn arch_cloud_vars_salted(uv: vec2<f32>, salt: u32) -> vec3<f32> {
+    return arch_cloud_vars_ramp(uv, salt, vec2<f32>(0.3, 0.7));
+}
+
+fn arch_cloud_vars(uv: vec2<f32>) -> vec3<f32> {
+    return arch_cloud_vars_salted(uv, 0u);
+}
+
+// LAB thinfade (lab16.x; 0 off) [design]: the share of a column's extinction it keeps by its
+// coarse thickness, the map's height over the threshold `d_cap` (0 at a cloud's outline, rising
+// smoothly toward its middle; the column's top and its reach across the sky grow with it): from
+// `1 - thinfade` at the outline to all of it at `thinstart` (lab16.y) and beyond. Thin outlying
+// pieces, small clouds and the low outer ring of big ones let the sky through; the cores of big
+// clouds keep their density and their shading. Smooth in space (the map is), so no edge noise.
+fn arch_thin_keep(d_cap: f32) -> f32 {
+    return 1.0 - vc_arch.lab16.x * (1.0 - smoothstep(0.0, max(vc_arch.lab16.y, 0.05), d_cap));
+}
+
+// LAB varsize, tufts, varflat (lab17.xyz; all 0: no shift, factor 1, no lattice) [design]: x a
+// shift of the cloud's threshold in units of the coverage window (positive: smaller) and y a factor
+// on its column's top. varsize: from the cloud's third set of values (salt 3), up to 0.35 of the
+// window either way. tufts: about that share of the sky's clouds shrinks toward its peaks by
+// 0.55 (1 - tufts) of the window, the rest grow by 0.55 tufts (the sky's cover about kept), so one
+// sky holds small tufts and long merged banks; at 1 every cloud is a tuft and nothing moves. Which
+// clouds are tufts comes from the smooth field (`arch_raise_field`, channel y: 70,000-unit cells),
+// not from a cloud's own values: the step from tuft to full cloud runs ARCH_TUFT_W either side of
+// `arch_tuft_mid(tufts)` in the field's 0..1 value, so the shift changes by at most 0.3125 of the
+// window across 5,000 units of ground anywhere (cloud_archetypes.rs `tuft_gradient_bound`): a whole
+// cloud shrinks together, one at a region's border is a little smaller on one side, never cut.
+// Until 2026-12-13 it was the cloud's own value with a step 0.24 wide, crossed within about 1,400
+// units of ground, which cut a cloud's extent with a near-vertical face. `arch_tuft_mid` is the
+// field's value with about `tufts` of the sky below it (fitted, within 0.07 for tufts 0.1..0.9),
+// -ARCH_TUFT_W at 0 and 1 + ARCH_TUFT_W at 1, so no cloud moves at either end. varflat: from the
+// cloud's own values, the top times 1 - 0.55 varflat sqrt(u), most clouds low and wide, the base
+// where it was (the height profile is the same function of the height over the top).
+const ARCH_TUFT_W: f32 = 0.2;
+
+fn arch_tuft_mid(tufts: f32) -> f32 {
+    let d = tufts - 0.5;
+    return 0.5 + d * (0.5 + 3.6 * d * d);
+}
+
+fn arch_cloud_form(uv: vec2<f32>) -> vec2<f32> {
+    if all(vc_arch.lab17.xyz == vec3<f32>(0.0)) {
+        return vec2<f32>(0.0, 1.0);
+    }
+    let cf = arch_cloud_vars_salted(uv, 3u);
+    let tufts = clamp(vc_arch.lab17.y, 0.0, 1.0);
+    var tuft_shift = 0.0;
+    if tufts > 0.0 {
+        let mid = arch_tuft_mid(tufts);
+        let tuft_u = 0.5 + 0.5 * clamp(arch_raise_field(uv).y, -1.0, 1.0);
+        tuft_shift = 0.55 * (1.0 - smoothstep(mid - ARCH_TUFT_W, mid + ARCH_TUFT_W, tuft_u) - tufts);
+    }
+    let shift = clamp(vc_arch.lab17.x, 0.0, 1.0) * 0.35 * cf.x + tuft_shift;
+    let flat_k = 1.0 - 0.55 * clamp(vc_arch.lab17.z, 0.0, 1.0) * sqrt(max(0.5 + 0.5 * cf.z, 0.0));
+    return vec2<f32>(shift, flat_k);
+}
+
+// LAB fragments (lab17.w; 0 off, no read) [design]: small detached pieces near larger clouds. In a
+// ring just outside a cloud's outline (its height over the threshold `d_cap` between -0.5 and
+// -0.06 of the window, none at the outline itself so the pieces stand apart) a finer octave of the
+// same percentile map cuts small pieces: the map at 3.16 times the frequency, turned by an integer
+// matrix (so it repeats and drifts with the maps), its top `0.45 fragments` share. Returns the
+// piece's height over the threshold (at most 0.5: small, low and thin) where it beats `d_cap`.
+// One more read of the maps (per layer in play), in the ring only.
+fn arch_frag_cap(uv: vec2<f32>, d_cap: f32, mip: f32) -> f32 {
+    if vc_arch.lab17.w <= 0.0 || d_cap > 0.0 || d_cap <= -0.5 {
+        return d_cap;
+    }
+    let ring = smoothstep(-0.5, -0.32, d_cap) * (1.0 - smoothstep(-0.16, -0.06, d_cap));
+    if ring <= 0.0 {
+        return d_cap;
+    }
+    let uv2 = vec2<f32>(3.0 * uv.x + uv.y, 3.0 * uv.y - uv.x) + vec2<f32>(0.373, 0.619);
+    let w = vc_arch.weights;
+    var pf = 0.0;
+    var wf = 0.0;
+    if w.x > 0.005 {
+        pf += w.x * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv2, 0, mip).r;
+        wf += w.x;
+    }
+    if w.y > 0.005 {
+        pf += w.y * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv2, 1, mip).r;
+        wf += w.y;
+    }
+    if wf <= 0.0 {
+        return d_cap;
+    }
+    let thr_f = 1.0 - 0.45 * clamp(vc_arch.lab17.w, 0.0, 1.0);
+    let f = (pf / wf - thr_f) / max(1.0 - thr_f, 0.05);
+    return max(d_cap, 0.5 * ring * f);
+}
+
+// LAB deck relief and lid (lab18.x relief, lab18.w lidcap; both 0: no hash) [design]: smooth
+// value noise in -1..1 on the unit torus, on a lattice of `n` cells (whole numbers) a side, the
+// lattice hash's first value (`salt`, deal 0) at the corners (smooth, unlike the per-cloud
+// lattice's plateaus).
+fn arch_value2(uv: vec2<f32>, n: vec2<f32>, salt: u32) -> f32 {
+    let q = fract(uv) * n;
+    let c = min(floor(q), n - vec2<f32>(1.0));
+    let f = q - c;
+    let s = f * f * (vec2<f32>(3.0) - 2.0 * f);
+    let ni = vec2<u32>(n);
+    let c0 = vec2<u32>(c);
+    let c1 = (c0 + vec2<u32>(1u)) % ni;
+    let a = arch_hash3_deal(c0.x, c0.y, 0u, salt).x;
+    let b = arch_hash3_deal(c1.x, c0.y, 0u, salt).x;
+    let d = arch_hash3_deal(c0.x, c1.y, 0u, salt).x;
+    let e = arch_hash3_deal(c1.x, c1.y, 0u, salt).x;
+    return mix(mix(a, b, s.x), mix(d, e, s.x), s.y);
+}
+
+// The overcast and storm deck's relief field at map coordinates `uv` (the deck's own lean, no
+// bulge, so it moves with the deck), about -1..1: two octaves of `arch_value2` whose lattices of 6
+// by 15 and 14 by 33 cells are laid on coordinates turned by integer matrices (so the field wraps
+// with the maps): rolls about 47,000 by 19,000 and 20,000 by 8,500 units, a few kilometres.
+fn arch_deck_relief(uv: vec2<f32>) -> f32 {
+    if vc_arch.lab18.x <= 0.0 && vc_arch.lab18.w <= 0.0 {
+        return 0.0;
+    }
+    let r = vec2<f32>(uv.x + uv.y, uv.y);
+    let r2 = vec2<f32>(uv.x - uv.y, uv.x + 2.0 * uv.y) + vec2<f32>(0.31, 0.17);
+    return 0.65 * arch_value2(r, vec2<f32>(6.0, 15.0), 5u) + 0.35 * arch_value2(r2, vec2<f32>(14.0, 33.0), 6u);
+}
+
+// LAB deck terms at the relief `rel` (lab18; relief and lidcap 0: 0, 1, 1) [design]: x how far the
+// deck's profile is read higher (world units: its base and top come down by it), y its local
+// top's factor, z its cover's factor. relief: thick parts (rel over 0) come down by up to 2,600
+// units, reach up to 40 % higher and hold up to 25 % more cover; thin parts the reverse, their
+// cover down by up to half (a thick deck's cover is mostly held at 1, so only thinning shows:
+// thinner, lighter places between the rolls). lidcap: above cloud amount 0.85 the thinnest few
+// percent (rel under about -0.55) keep 1 - 0.4 lidcap of their cover: brighter patches, not gaps.
+fn arch_deck_terms(rel: f32) -> vec3<f32> {
+    let k = vc_arch.lab18.x * rel;
+    var cov_k = 1.0 + select(0.50, 0.25, k > 0.0) * k;
+    if vc_arch.lab18.w > 0.0 {
+        let lid = vc_arch.lab18.w * smoothstep(0.85, 0.95, vc_arch.map_xform.w) * (1.0 - smoothstep(-0.65, -0.45, rel));
+        cov_k = cov_k * (1.0 - 0.4 * lid);
+    }
+    return vec3<f32>(2600.0 * k, 1.0 + 0.40 * k, cov_k);
+}
+
+// LAB storm (lab18.z; 0 off) [design]: the share of the slab's lowest 2,700 units that the storm's
+// torn low pieces (scud) may fill at the height `above`, under storm deck (its share `w_storm`) of
+// cover `cov`: under thick deck only, from 150 to 2,700 units over the floor.
+fn arch_scud_band(above: f32, cov: f32, w_storm: f32) -> f32 {
+    if vc_arch.lab18.z <= 0.0 || w_storm <= 0.0 {
+        return 0.0;
+    }
+    return vc_arch.lab18.z * w_storm * smoothstep(0.5, 0.9, cov) * smoothstep(150.0, 700.0, above) * (1.0 - smoothstep(1900.0, 2700.0, above));
+}
+
+// LAB varheight (lab19.x; 0 off, nothing read) [design]: the fair and broken clouds' base raised
+// by a smooth field over the sky, up to ARCH_RAISE_SPAN of the slab at 1 (3,640 units on the fair
+// slab of 26,000), less as the overcast and storm deck takes the sky (times 1 - 0.6 its weight).
+// The field (`arch_raise_field`) is value noise on a coarse lattice of ARCH_RAISE_CELLS cells a side
+// across the maps' repeat (70,000 units), salt 4 channel x (channel y is the tufts', z unused), the
+// turn a smoothstep over the whole cell, linear in the value: the base changes by at most 1.5 sqrt 2 x span x slab per cell, 551 units across
+// 5,000 units of ground on the fair slab (cloud_archetypes.rs `raise_gradient_bound`), a gently
+// tilted base at worst, never a cliff. Until 2026-12-13 it was one value per cloud (the per-cloud
+// lattice with a turn in a tenth of a cell) up to 0.40 of the slab, which cut a cloud lying across
+// a border with a vertical step of up to 10,400 units. The cloud keeps its own height above its
+// raised base unless that would pass the slab's top; then it is squeezed into the slab above its
+// base (the callers' `top_c`), so no tower is clipped. Returns the raise as a share of the slab.
+// `uv` the column's own map position, without the lean, so a column has one raise at every height.
+// The same text in the march, the shadow field and the cloud IBL; cloud_archetypes.rs
+// `raise_field` and `cloud_raise` on the CPU.
+const ARCH_RAISE_CELLS: f32 = 4.0;
+const ARCH_RAISE_SPAN: f32 = 0.14;
+
+fn arch_raise_lattice(uv: vec2<f32>, deal: u32) -> vec3<f32> {
+    let n = ARCH_RAISE_CELLS;
+    let q = fract(uv) * n;
+    let cell = min(floor(q), vec2<f32>(n - 1.0));
+    let f = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), q - cell);
+    let ni = u32(n);
+    let c0 = vec2<u32>(cell);
+    let c1 = (c0 + vec2<u32>(1u)) % vec2<u32>(ni);
+    let v0 = mix(arch_hash3_deal(c0.x, c0.y, deal, 4u), arch_hash3_deal(c1.x, c0.y, deal, 4u), f.x);
+    let v1 = mix(arch_hash3_deal(c0.x, c1.y, deal, 4u), arch_hash3_deal(c1.x, c1.y, deal, 4u), f.x);
+    return mix(v0, v1, f.y);
+}
+
+// The day's field, turned toward the next day's between 21:00 and midnight (lab15.z), -1..1 in each
+// channel: x the varheight raise, y the tufts (other bits of the same hash, so independent of x).
+fn arch_raise_field(uv: vec2<f32>) -> vec3<f32> {
+    var v = arch_raise_lattice(uv, u32(vc_arch.lab15.x));
+    if vc_arch.lab15.z > 0.0 {
+        v = mix(v, arch_raise_lattice(uv, u32(vc_arch.lab15.y)), vc_arch.lab15.z);
+    }
+    return v;
+}
+
+fn arch_cloud_raise(uv: vec2<f32>) -> f32 {
+    if vc_arch.lab19.x <= 0.0 {
+        return 0.0;
+    }
+    let v = arch_raise_field(uv).x;
+    let deck = clamp(vc_arch.weights.z + vc_arch.weights.w, 0.0, 1.0);
+    return clamp(vc_arch.lab19.x, 0.0, 1.0) * ARCH_RAISE_SPAN * (1.0 - 0.6 * deck) * (0.5 + 0.5 * clamp(v, -1.0, 1.0));
+}
+
+// One cloud's edge terms: the LAB centre values (lab9, lab10) moved within the ranges (lab12) by
+// the cloud's own values. Every range at 0 skips the hash and gives each term its centre value as
+// the march read it before the per-cloud ranges existed. The body terms likewise (lab14; all 0:
+// density multiplier 1, warp factor 1, the coarse shape lookup's share `shapemix`, no lattice):
+// `dens` the cloud's density multiplier (vardens), `carve` its own value for the carve's swing
+// (varcarve), `warp` its shapewarp factor (varwarp), `mix_share` its shapemix (varmix).
+struct ArchEdge {
+    feather: f32,
+    vapour: f32,
+    toe: f32,
+    wisp: f32,
+    ero: f32,
+    wmix: f32,
+    bmix: f32,
+    mean_w: f32,
+    mean_b: f32,
+    dens: f32,
+    carve: f32,
+    warp: f32,
+    mix_share: f32,
+}
+
+fn arch_edge_terms(uv: vec2<f32>) -> ArchEdge {
+    var e: ArchEdge;
+    e.dens = 1.0;
+    e.carve = 0.0;
+    e.warp = 1.0;
+    e.mix_share = vc_arch.lab11.x;
+    if any(vc_arch.lab14 != vec4<f32>(0.0)) {
+        let cw = arch_cloud_vars_salted(uv, 1u);
+        e.dens = 1.0 - vc_arch.lab14.x * (0.5 + 0.5 * cw.x);
+        e.carve = cw.y;
+        e.warp = max(1.0 + vc_arch.lab14.z * cw.z, 0.0);
+        if vc_arch.lab14.w > 0.0 {
+            let cm = arch_cloud_vars_salted(uv, 2u);
+            e.mix_share = clamp(vc_arch.lab11.x * (1.0 + vc_arch.lab14.w * cm.x), 0.0, 1.0);
+        }
+    }
+    if all(vc_arch.lab12 == vec4<f32>(0.0)) {
+        e.feather = vc_arch.lab9.x;
+        e.vapour = max(vc_arch.lab9.y, 0.0);
+        e.toe = max(vc_arch.lab9.z, 0.02);
+        e.wisp = vc_arch.lab9.w;
+        e.ero = vc_arch.lab10.x;
+        e.wmix = ARCH_DETAIL_WISP_MIX;
+        e.bmix = ARCH_DETAIL_BILLOW_MIX;
+        e.mean_w = vc_arch.carve.y;
+        e.mean_b = vc_arch.carve.z;
+        return e;
+    }
+    let cv = arch_cloud_vars(uv);
+    // varsoft (x): edge softness.
+    e.feather = clamp(vc_arch.lab9.x * (1.0 + 0.7 * vc_arch.lab12.x * cv.x), 0.0, 1.0);
+    e.toe = max(vc_arch.lab9.z * (1.0 + 0.5 * vc_arch.lab12.x * cv.x), 0.02);
+    // varwisp and varscale (y): fine frayed rims or broad smooth lobes.
+    e.wisp = vc_arch.lab9.w * max(1.0 + vc_arch.lab12.y * cv.y, 0.0);
+    let s = vc_arch.lab12.z * cv.y;
+    e.wmix = clamp(ARCH_DETAIL_WISP_MIX + 0.45 * s, 0.0, 1.0);
+    e.bmix = clamp(ARCH_DETAIL_BILLOW_MIX + 0.45 * s, 0.0, 1.0);
+    e.mean_w = vc_arch.carve.y + vc_arch.lab13.x * (e.wmix - ARCH_DETAIL_WISP_MIX);
+    e.mean_b = vc_arch.carve.z + vc_arch.lab13.y * (e.bmix - ARCH_DETAIL_BILLOW_MIX);
+    // varero (z): erosion and vapour, the vapour held to 0.2 (or its centre if higher).
+    let ero_k = max(1.0 + vc_arch.lab12.w * cv.z, 0.0);
+    e.ero = vc_arch.lab10.x * ero_k;
+    let vapour_c = max(vc_arch.lab9.y, 0.0);
+    e.vapour = min(vapour_c * ero_k, max(vapour_c, 0.2));
+    return e;
+}
 
 // The fair and broken layers [design]. Returns vec3(extinction, local height 0..1, ambient lift).
 //  1. The map's percentile P against the threshold the weather's cloud amount sets.
@@ -441,13 +841,30 @@ fn arch_density_cells(
     // extrusion with upright walls. A slow curl field that turns with height moves the lookup
     // sideways: bulges, overhangs and undercut flanks.
     let bulge = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pos.xz * 0.6 + pos.y * vec2<f32>(0.9, -0.7) + vc_arch.wind.xy) * (1.0 / 49152.0), 2.0 + map_mip).rg * 2.0 - 1.0;
-    let pv = arch_sample_cells(pos.xz + lean + bulge * (3200.0 * vc_arch.lab1.w * smoothstep(0.0, 0.25, h_norm)), map_mip);
+    let map_xz = pos.xz + lean + bulge * (3200.0 * vc_arch.lab1.w * smoothstep(0.0, 0.25, h_norm));
+    let pv = arch_sample_cells(map_xz, map_mip);
     let p_b = clamp(0.5 + (pv.x - 0.5) * vc_arch.shape.x, 0.0, 1.0);
     let thr = vc_arch.shape.y;
     let inv_w = 1.0 / max(vc_arch.shape.z, 0.01);
-    let d_cap = (p_b - thr) * inv_w;
+    // LAB varsize/tufts/varflat: this cloud's threshold shift and top factor (0 and 1 without);
+    // LAB fragments: small pieces in the ring outside the outline (`d_cap` itself without).
+    let cloud_uv = (pos.xz + lean) * vc_arch.map_xform.z + vc_arch.map_xform.xy;
+    let form = arch_cloud_form(cloud_uv);
+    let d_cap = arch_frag_cap(map_xz * vc_arch.map_xform.z + vc_arch.map_xform.xy, (p_b - thr) * inv_w - form.x, map_mip + 1.0);
     if d_cap <= 0.0 {
         return vec3<f32>(0.0, h_norm, 1.0);
+    }
+    // LAB varheight (lab19.x; 0: the slab's own heights, no lattice): this cloud's height over its
+    // raised base as a share of the slab (`h_c`) and in world units (`above_c`).
+    var h_c = h_norm;
+    var above_c = above;
+    let raise = arch_cloud_raise(pos.xz * vc_arch.map_xform.z + vc_arch.map_xform.xy);
+    if raise > 0.0 {
+        above_c = above - raise * domain_h;
+        if above_c <= 0.0 {
+            return vec3<f32>(0.0, h_norm, 1.0);
+        }
+        h_c = above_c / domain_h;
     }
 
     // 2. The contour stack (modulated by the independent spatial regime channel B so a single
@@ -456,8 +873,10 @@ fn arch_density_cells(
     let tower_exp = max(vc_arch.lab8.x, 0.25);
     let vig = pow(clamp(pv.y, 0.0, 1.0), tower_exp);
     let regime = clamp(pv.z, 0.0, 1.0);
-    let top = clamp(mix(vc_arch.shape2.x, vc_arch.shape2.y, vig) * mix(0.84, 1.18, regime), 0.06, 1.0);
-    let h_local = h_norm / top;
+    let top = clamp(mix(vc_arch.shape2.x, vc_arch.shape2.y, vig) * mix(0.84, 1.18, regime) * form.y, 0.06, 1.0);
+    // LAB varheight: a raised cloud keeps its height unless it would pass the slab's top.
+    let top_c = select(top, min(top, 1.0 - raise), raise > 0.0);
+    let h_local = h_c / top_c;
     if h_local >= 1.0 {
         return vec3<f32>(0.0, 1.0, 1.0);
     }
@@ -465,7 +884,7 @@ fn arch_density_cells(
     // Rows 4..7 of the height LUT: R the raise, G the softness z, B the wisp share, A the ambient lift.
     let lut = textureSampleLevel(vc_height_lut, vc_clamp_sampler, vec2<f32>(h_local, (4.5 + row * 3.0) / 8.0), 0.0);
     let amb_h = lut.a;
-    let lip = clamp(1.0 - above / ARCH_LIP, 0.0, 1.0);
+    let lip = clamp(1.0 - above_c / ARCH_LIP, 0.0, 1.0);
     // Held just over one: a profile far above the softness pinned the body at full density
     // whatever the shape noise read, and the crowns came out as smooth pillows.
     let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip), 1.0);
@@ -478,25 +897,60 @@ fn arch_density_cells(
     let z_soft = max(0.35 + 1.4 * lut.g, 1.0);
     let wisp = lut.b;
 
+    // This cloud's edge terms (LAB; the centre values while every per-cloud range is 0).
+    let edge = arch_edge_terms(cloud_uv);
+
     // 3. The shape noise.
     let adv = vec3<f32>(vc_arch.wind.x + lean.x, -vc_arch.sun_color.w * 18.0, vc_arch.wind.y + lean.y);
     let foot = max(dist * ARCH_FOOT_PER_UNIT, 1.0);
     let shape_mip = clamp(log2(foot / ARCH_SHAPE_TEXEL), 0.0, 5.0);
     let y_stretch = max(vc_arch.lab8.y, 0.35);
-    let n_s = textureSampleLevel(vc_shape_volume, noise_sampler, (pos + adv) * vec3<f32>(1.0, y_stretch, 1.0) * ARCH_INV_SHAPE, shape_mip).r;
-    let c_s = vc_arch.carve.x * n_s;
-    let s1 = clamp((d_prof - c_s) / max(z_soft - c_s, ARCH_RAMP_FLOOR), 0.0, 1.0);
-    if s1 <= 0.0 {
+    var shape_pos = pos + adv;
+    // LAB shapewarp (lab10.w, world units; 0 off): the slow bulge field moves the shape lookup too,
+    // so the heaps' cells shear and merge instead of repeating at one size. No extra read. LAB
+    // varwarp: each cloud its own share of it (`edge.warp`, 1 without).
+    if vc_arch.lab10.w > 0.0 {
+        shape_pos += vec3<f32>(bulge.x, 0.0, bulge.y) * (vc_arch.lab10.w * edge.warp);
+    }
+    let shape_q = shape_pos * vec3<f32>(1.0, y_stretch, 1.0);
+    var n_s = textureSampleLevel(vc_shape_volume, noise_sampler, shape_q * ARCH_INV_SHAPE, shape_mip).r;
+    // LAB shapemix (lab11.x; 0 off and no read): a second lookup of the shape volume at shapescale
+    // (lab11.y) of its frequency, turned and offset, mixed in where the regime is high, so the sky
+    // holds heaps of two sizes. One more read per density sample (the light's taps too) when on.
+    if vc_arch.lab11.x > 0.0 {
+        let k = clamp(vc_arch.lab11.y, 0.2, 0.9);
+        let q2 = vec3<f32>(0.8 * shape_q.x - 0.6 * shape_q.z, shape_q.y, 0.6 * shape_q.x + 0.8 * shape_q.z) * (ARCH_INV_SHAPE * k)
+            + vec3<f32>(0.37, 0.11, 0.73);
+        let mip2 = clamp(log2(foot * k / ARCH_SHAPE_TEXEL), 0.0, 5.0);
+        let n_big = textureSampleLevel(vc_shape_volume, noise_sampler, q2, mip2).r;
+        // LAB varmix: each cloud its own share (`edge.mix_share`, shapemix without).
+        n_s = mix(n_s, n_big, clamp(edge.mix_share, 0.0, 1.0) * smoothstep(0.25, 0.75, regime));
+    }
+    // LAB carvevar (lab10.z; 0 off): the carve swings with the regime, so some stretches of sky
+    // hold big merged heaps (less carve) and others small broken ones (more carve). LAB varcarve
+    // (lab14.y; 0 the regime alone): that share of the swing follows the cloud's own value.
+    let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * regime - 1.0, edge.carve, vc_arch.lab14.y), 0.2);
+    let c_s = vc_arch.carve.x * carve_k * n_s;
+    let raw1 = (d_prof - c_s) / max(z_soft - c_s, ARCH_RAMP_FLOOR);
+    // LAB vapour (lab9.y; 0 off): thin vapour reaches past the noise's cut by this share of the ramp
+    // (step 5), instead of the cut being where the density starts.
+    let vapour = edge.vapour;
+    if raw1 <= -vapour {
         return vec3<f32>(0.0, h_local, amb_h);
     }
+    let s1 = clamp(raw1, 0.0, 1.0);
+    // The margin: 1 at the shape noise's cut, 0 from half the ramp in (the LAB edge terms' weight).
+    let margin = 1.0 - smoothstep(0.0, 0.5, s1);
 
     // 4. The detail noise: the core is untouched by it, so the core skips it (and the curl map).
-    var s2 = s1;
+    // `s2raw` is the result before the clamp: under 0 outside the cut, where the LAB vapour reaches.
+    var s2raw = min(raw1, 1.0);
     var n_d_billow = vc_arch.carve.z;
     {
-        // Dense and high: billows. Thin and low: wisps.
-        let f_bil = clamp(0.5 + 0.8 * s1 - 1.2 * wisp, 0.0, 1.0);
-        var n_d = mix(vc_arch.carve.y, vc_arch.carve.z, f_bil);
+        // Dense and high: billows. Thin and low: wisps. LAB edgewisp (lab9.w; 0 off): the margin
+        // leans toward the wisps' filaments.
+        let f_bil = clamp(0.5 + 0.8 * s1 - 1.2 * wisp - edge.wisp * margin, 0.0, 1.0);
+        var n_d = mix(edge.mean_w, edge.mean_b, f_bil);
         let detail_mip = log2(foot / ARCH_DETAIL_TEXEL) + vc_arch.wind.z;
         if detailed && detail_mip < 4.5 {
             var pd = pos + adv;
@@ -507,17 +961,21 @@ fn arch_density_cells(
             let curl_mip = clamp(log2(foot / ARCH_CURL_TEXEL) + 0.5, 0.0, 6.0);
             let c_xz = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pd.xz + pos.y * vec2<f32>(0.55, 0.45)) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
             let c_xy = textureSampleLevel(vc_curl_map, vc_repeat_sampler, vec2<f32>(pd.x + pd.z * 0.5, pd.y) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
-            let body_keep = mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp));
+            // LAB edgewarp (lab10.y; 0 off): a floor on that warp at the margin, so firm crowns
+            // fray into sheared strands at their edge while their body stays sculpted.
+            let body_keep = max(mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp)), vc_arch.lab10.y * margin);
             pd += vec3<f32>(c_xz.x + 0.5 * c_xy.x, 0.25 * c_xy.y, c_xz.y) * (ARCH_WISP_AMP * vc_arch.lab2.z * body_keep);
             let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, max(detail_mip, 0.0));
-            let live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);
+            let live = mix(mix(e.r, e.g, edge.wmix), mix(e.b, e.a, edge.bmix), f_bil);
             n_d = mix(live, n_d, smoothstep(3.0, 4.5, detail_mip));
         }
         n_d_billow = n_d;
-        let c_d = mix(0.60, 0.80, wisp) * n_d * (ARCH_DETAIL_GAIN * vc_arch.lab1.x);
+        // LAB edgeero (lab10.x; 0 off): the detail erodes the margin harder than the body.
+        let c_d = mix(0.60, 0.80, wisp) * n_d * (ARCH_DETAIL_GAIN * vc_arch.lab1.x) * (1.0 + edge.ero * margin);
         // The billows crease full-density crowns too (the divisor no longer cancels the carve there).
-        s2 = clamp((s1 - c_d) / max(1.0 - vc_arch.lab5.z * c_d, 0.25), 0.0, 1.0);
+        s2raw = (s2raw - c_d) / max(1.0 - vc_arch.lab5.z * c_d, 0.25);
     }
+    let s2 = clamp(s2raw, 0.0, 1.0);
 
     // 5. Extinction: each step of s the same factor; the last of it eased to zero; the base fades in.
     // LAB: edgetop/edgebot (> 0) ramp smoothly from soft frayed bases to crisp convective crowns
@@ -528,17 +986,27 @@ fn arch_density_cells(
         let regime_soft = smoothstep(0.55, 0.95, regime) * 0.14;
         let edge_h = mix(vc_arch.lab7.w, vc_arch.lab7.z, smoothstep(0.06, 0.55, h_local)) + regime_soft;
         let body_firm = smoothstep(0.10, 0.55, d_cap);
-        z_edge = clamp(mix(max(vc_arch.lab7.w, 0.85), edge_h, body_firm), 0.10, 1.0);
+        z_edge = clamp(mix(max(vc_arch.lab7.w, ARCH_EDGE_THIN), edge_h, body_firm), 0.10, 1.0);
     }
-    let s3 = clamp(s2 / max(z_edge, 0.05), 0.0, 1.0);
+    // LAB feather (lab9.x; 0 off): where the density is under the feather, the ramp relaxes toward
+    // the thin pieces' soft one, so a firm crown keeps its firm core and gains a wide, faint margin.
+    if edge.feather > 0.0 {
+        z_edge = mix(max(z_edge, ARCH_EDGE_THIN), z_edge, smoothstep(0.0, edge.feather, s2));
+    }
+    // With the LAB vapour the ramp starts `vapour` of itself outside the cut (0: the shipped s2 / z).
+    let z_c = max(z_edge, 0.05);
+    let s3 = clamp((s2raw + vapour * z_c) / (z_c * (1.0 + vapour)), 0.0, 1.0);
     // Preserve 3D internal cauliflower density variation inside dense cloud bodies (where s3
     // would otherwise clamp flat to 1.0) while leaving thin outer wisps (s3 < 0.25) untouched,
     // and vary the base ramp with the 128^3 shape field for real hanging underside lobes.
     let core_w = smoothstep(0.25, 0.90, s3);
     let core_mod = mix(1.0, clamp(1.50 - 0.56 * n_s - 0.54 * n_d_billow, 0.34, 1.42), core_w);
     let base_ramp = mix(420.0, 2200.0, n_s);
+    // LAB toe (lab9.z, shipped 0.10; per cloud in `edge`): the share of the ramp over which the
+    // thinnest density eases in. LAB vardens: the cloud's own density multiplier (`edge.dens`, 1
+    // without). LAB thinfade: thin columns keep only part of it (`arch_thin_keep`, 1 without).
     let sigma = vc_arch.ground_bounce.w * exp2(-vc_arch.carve.w * (1.0 - s3)) * core_mod
-        * smoothstep(0.0, 0.10, s3) * smoothstep(0.0, base_ramp, above);
+        * smoothstep(0.0, edge.toe, s3) * smoothstep(0.0, base_ramp, above_c) * edge.dens * arch_thin_keep(d_cap);
     return vec3<f32>(sigma, h_local, amb_h);
 }
 
@@ -581,6 +1049,52 @@ fn arch_sample_density(
         return vec3<f32>(0.0, mix(cells.y, deck.y, w_deck), mix(cells.z, deck.z, w_deck));
     }
     return vec3<f32>(total, (part_cells * cells.yz + part_deck * deck.yz) / total);
+}
+
+// LAB deckshade (lab18.y; 0 off: 1, nothing read) [design]: the deck's light factor at map
+// coordinates `uv` from the column above the point against its neighbourhood. A thick deck's
+// underside is lit by the diffuse light coming through it, which falls with the column's depth
+// and never runs out (the light model's own terms saturate there: every exp(-tau) is ~0, so the
+// shipped deck reads one value whatever its thickness). `here` the column's optical depth (the
+// shadow field's A), `around` the mean of four columns ARCH_SHADE_REACH away; `rel` the column's
+// excess over them, and the light times 1 - rel held to 0.4..1.6 at deckshade 1: a column 40 %
+// thicker than around it reads at 0.6, one 40 % thinner at 1.4. Relative, so the mean light stays
+// about as before whatever the deck's own thickness. Four more reads of the field. cloud_ibl.wesl
+// has the same function.
+const ARCH_SHADE_REACH: f32 = 18000.0;
+
+fn arch_deck_shade(uv: vec2<f32>) -> f32 {
+    let r = ARCH_SHADE_REACH * vc_arch.map_xform.z;
+    let here = textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv, 0.0).a;
+    let around = 0.25 * (textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(r, 0.4 * r), 0.0).a
+        + textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(-0.4 * r, r), 0.0).a
+        + textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(-r, -0.4 * r), 0.0).a
+        + textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(0.4 * r, -r), 0.0).a);
+    let rel = (here - around) / max(around, 2.0);
+    return mix(1.0, clamp(1.0 - rel, 0.4, 1.6), clamp(vc_arch.lab18.y, 0.0, 1.0));
+}
+
+// LAB underlight (lab21.y; 0 off, not called) [design]: the overcast and storm deck's underside
+// light of its own. Under a thick deck every term of the light model saturates (each exp(-tau)
+// toward the sun is ~0, the sky light is cut by the column above to its floor several times
+// over), so the underside reads one near-black value however thick or thin the deck is above
+// it [observed in sweep-7 exp "r2-nofog" and "c6-nofog"]. What lights a thick layer's underside
+// is the diffuse light coming through it, which falls with the optical depth of the column
+// above as 1 / (1 + 3/4 (1 - g) tau) and never runs out [hypothesis: the two-stream form for a
+// thick layer that scatters without absorbing, g about 0.85 for cloud droplets; constants not
+// checked against a source]. Its light at the top is stood for by the sky's colour
+// (`sky_top`: the weather's own colour for its overcast as seen from below), relative to a column
+// of ARCH_UNDER_REF, held to 0.3..1.6 (dark grey under the thickest parts, pale where thin),
+// plus a tenth of the horizon's colour reaching in from the sides, the same everywhere, so the
+// lowest pieces, with the most cloud above them, read mostly by it and darker than the base
+// behind them. `tau_above` the column's depth above the point (the shadow field's A, less with
+// the height in the slab). Times `underlight` (0..2, 1 as designed).
+const ARCH_UNDER_K: f32 = 0.11;
+const ARCH_UNDER_REF: f32 = 20.0;
+
+fn arch_under_light(tau_above: f32, sky_top: vec3<f32>) -> vec3<f32> {
+    let t_rel = (1.0 + ARCH_UNDER_K * ARCH_UNDER_REF) / (1.0 + ARCH_UNDER_K * max(tau_above, 0.0));
+    return clamp(vc_arch.lab21.y, 0.0, 2.0) * (sky_top * clamp(t_rel, 0.30, 1.6) + arch_sky_horizon * 0.10);
 }
 
 // 6-step exponentially-spaced sun shadow march (tight near taps catch individual 3D Worley
@@ -841,6 +1355,31 @@ fn arch_eval_light(
             + vc_arch.ground_bounce.rgb * (0.06 * (1.0 - amb_h) * ov_occ);
         let ov_lit = vc_arch.sun_color.rgb * (0.31 * ov_two * vc_arch.lab1.z) + ov_amb * (0.64 * vc_arch.lab1.y) + veil * 0.75;
         cells_out = mix(cells_out, ov_lit, overcast_w);
+        // LAB underlight (lab21.y; 0 off) [design]: `arch_under_light`, the deck's share of the
+        // light the larger of it and the model's own (sunlit breaks and thin parts keep theirs),
+        // before deckshade and storm darken the deck's share below. `tau_up` less its local taps:
+        // the column above the point only.
+        if vc_arch.lab21.y > 0.0 {
+            let under = arch_under_light(tau_up - tau_local_ao, sky_top);
+            cells_out = mix(cells_out, max(cells_out, under), arch_deck_share());
+        }
+        // LAB deckshade (lab18.y; 0 off) [design]: `arch_deck_shade`. LAB storm (lab18.z): the
+        // storm share's light up to 30 % darker, its floor (the lowest 30 % of its profile, and the
+        // scud: `arch_scud_out`) up to 40 % more, so a rain deck reads darker than an overcast
+        // one in the same light. Both on the whole
+        // light of the deck's share of the sky: the storm deck takes only 0.35 of `ov_lit`
+        // (`overcast_w`), the rest from the cells' model, so a factor on `ov_lit` alone reached a
+        // third of it. cloud_ibl.wesl takes the same.
+        if vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0 {
+            let w_storm_l = clamp(vc_arch.weights.w / max(vc_arch.weights.z + vc_arch.weights.w, 1e-5), 0.0, 1.0);
+            let floor_k = 1.0 - 0.40 * vc_arch.lab18.z * w_storm_l * (1.0 - smoothstep(0.0, 0.30, h_local));
+            let storm_k = 1.0 - 0.30 * vc_arch.lab18.z * w_storm_l;
+            var shade = 1.0;
+            if vc_arch.lab18.y > 0.0 {
+                shade = arch_deck_shade(pos.xz * vc_arch.map_xform.z + vc_arch.map_xform.xy);
+            }
+            cells_out = cells_out * mix(1.0, shade * floor_k * storm_k, arch_deck_share());
+        }
         if vc_arch.lab0.x > 9.5 {
             // LAB debug views: 10 second octave sun, 11 sky_ao, 12 sigma share, 13 macro shadow field.
             var dbg = exp(-b2 * tau_sun);
@@ -919,6 +1458,347 @@ fn arch_eval_cirrus(
     return vec4<f32>(col * alpha, alpha);
 }
 
+// LAB high (lab19.y its amount, 0 off and no read; lab19.z its scale; lab19.w its wispiness;
+// lab20.xy its own drift in world units; lab21.x the day's form; lab15 the day's deal) [design]:
+// thin high cloud well above the slab, 16,000 units over its top (under the cirrus veil's 20,000),
+// drawn by the march's own pass: one shell hit and 1 read on clear sky (+1 on the evening turn),
+// 5 reads in a pure cirrocumulus patch, 7 in a pure cirrus fibre patch, up to 10 in a mixed patch
+// where cells dissolve downwind into fibres (+1 on the evening turn), no self-shadow and nothing
+// on the ground. No periodic carrier (no sin/cos/fract stripes): the macro patch envelope blends
+// `vc_curl_map` A and B feathered by mid-scale fBm (unwarped), and the interior is built from
+// layered non-harmonic noise octaves with only gentle wind-aligned shear and broad undulation:
+// - Cirrocumulus cells (`form` -> 0): two slightly fanned, offset reads of `vc_detail_volume` B and A
+//   (3D Worley billows at 4+8 and 12 cells/repeat across non-harmonic repeats `ARCH_HIGH_CELL_COARSE`
+//   and `ARCH_HIGH_CELL_FINE`, stretched 1.50x and 1.35x along the wind), modulated across each
+//   patch by `vc_curl_map` A (cell size) and B (loose clustering and uneven gaps) with a smooth
+//   threshold-free remap, varying veil-to-dapple contrast, and fine-cell erosion at the margins so
+//   patches fray into isolated soft tufts.
+// - Cirrus fibres (`form` -> 1): three anisotropic wind-aligned scales stretched 7.5x, 11x and
+//   8.5x along the upper wind with slight fanning (0 deg, +6.5 deg, -5.5 deg) from
+//   `vc_detail_volume` B/A (Worley spindles) and `vc_curl_map` A/B (smooth brushed fBm), plus an
+//   upwind mid-scale read so strands start with a denser generating head and thin downwind.
+// - Mixed days (`highwisp` around 0.5): an upwind macro read shifts `form` toward fibres on the
+//   downwind half of each patch so cells dissolve into streaming fibres downwind.
+// Fine octaves fade smoothly with projected footprint `foot_h` toward the horizon. Opacity stays
+// capped at ARCH_HIGH_ALPHA_MAX (0.35), lit front-on with a forward lobe, warm low-sun tint,
+// no dark base, and floored above the sky behind the ray.
+const ARCH_HIGH_ALT: f32 = 16000.0;
+// Non-harmonic repeats (world units at highscale 1) for cirrocumulus cells and anisotropic cirrus
+// fibres, along-wind cell stretch ratios, gentle wind-shear warp amplitudes, and peak opacity cap
+// [design].
+const ARCH_HIGH_CELL_COARSE: f32 = 28000.0;
+const ARCH_HIGH_CELL_FINE: f32 = 15400.0;
+const ARCH_HIGH_CELL_STRETCH_COARSE: f32 = 1.50;
+const ARCH_HIGH_CELL_STRETCH_FINE: f32 = 1.35;
+const ARCH_HIGH_FIBRE_MAIN: f32 = 15000.0;
+const ARCH_HIGH_FIBRE_LONG: f32 = 24500.0;
+const ARCH_HIGH_FIBRE_SHEET: f32 = 34000.0;
+const ARCH_HIGH_SHEAR_ALONG: f32 = 1500.0;
+const ARCH_HIGH_SHEAR_ACROSS: f32 = 350.0;
+const ARCH_HIGH_CELL_NUDGE_ALONG: f32 = 150.0;
+const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;
+
+// The high layer's shell hit along the ray, or -1 (looking down, or beyond 420,000 units).
+fn arch_high_hit(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
+    if dir.y <= 0.012 {
+        return -1.0;
+    }
+    let roots = arch_shell_roots(origin, dir, vc_arch.domain.y + ARCH_HIGH_ALT);
+    if roots.x < 0.5 || roots.z <= 0.0 {
+        return -1.0;
+    }
+    let t = select(roots.y, roots.z, roots.y <= 0.0);
+    if t <= 0.0 || t > 420000.0 {
+        return -1.0;
+    }
+    return t;
+}
+
+// The day's place on the field of patches for a deal (0: none): a step of the R2 sequence.
+fn arch_high_day(deal: f32) -> vec2<f32> {
+    return fract(vec2<f32>(deal * 0.7548777, deal * 0.5698403));
+}
+
+// Map the day's form centre, uncorrelated sky variation (`pc.b - pc.a`), downwind patch gradient
+// (`downwind` in -1..1, positive on the downwind half so cells dissolve into fibres downwind),
+// and `highwisp` (0 pure cirrocumulus cells, 0.5 the day's own, 1 pure cirrus fibres) into [0, 1]
+// [design].
+fn arch_high_form(day_form: f32, wisp: f32, sky_var: f32, downwind: f32) -> f32 {
+    let base = clamp(day_form + 0.25 * sky_var + 0.28 * downwind, 0.0, 1.0);
+    return select(
+        mix(base, 1.0, (wisp - 0.5) * 2.0),
+        mix(0.0, base, wisp * 2.0),
+        wisp < 0.5,
+    );
+}
+
+// Smooth threshold-free cirrocumulus density in [0, 1] from layered non-harmonic cellular billows
+// (`cell_big`, `cell_mid`, `cell_med2`, `cell_fine`), modulated across the patch by larger fBm for
+// varying cell size (`size_noise`), loose band grouping / uneven gaps (`cluster_noise`), and
+// veil-to-dapple contrast (`contrast_noise`), with fine-scale margin erosion into soft isolated
+// tufts and footprint-aware horizon softening [design].
+fn arch_high_cell_density(
+    env: f32,
+    cell_big: f32,
+    cell_mid: f32,
+    cell_med2: f32,
+    cell_fine: f32,
+    size_noise: f32,
+    cluster_noise: f32,
+    contrast_noise: f32,
+    foot_h: f32,
+    scale: f32,
+) -> f32 {
+    let keep_fine = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
+    let keep_coarse = 1.0 - smoothstep(900.0 * scale, 2600.0 * scale, foot_h);
+    let c_big = mix(0.5, cell_big, keep_coarse);
+    let c_med2 = mix(0.5, cell_med2, keep_coarse);
+    let c_mid = mix(0.5, cell_mid, keep_fine);
+    let c_fine = mix(0.5, cell_fine, keep_fine);
+
+    let size_mod = smoothstep(0.18, 0.82, size_noise);
+    let group_mix = 0.35 + 0.35 * smoothstep(0.20, 0.80, cluster_noise);
+    let coarse_c = mix(c_med2, c_big, group_mix);
+    let fine_c = mix(c_fine, c_mid, group_mix);
+    let raw_cell = mix(coarse_c, fine_c, 0.22 + 0.56 * size_mod);
+
+    let fill_shift = (cluster_noise - 0.5) * 0.14;
+    let c_soft = smoothstep(0.16, 0.84, raw_cell + fill_shift);
+    let margin = 1.0 - smoothstep(0.14, 0.72, env);
+    let c_puff = mix(c_soft, c_soft * c_soft, 0.30 + 0.55 * margin);
+
+    let fine_erode_raw = smoothstep(0.16, 0.80, 0.55 * c_fine + 0.45 * c_mid);
+    let margin_erode = mix(1.0, fine_erode_raw, margin * 0.82 * keep_fine);
+    let tufts = c_puff * margin_erode;
+
+    let tex_contrast = mix(0.28, 0.94, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_coarse);
+    let veil_base = env * env * mix(0.52, 0.12, tex_contrast);
+    let clump_gain = mix(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_noise);
+    return clamp(veil_base + env * clump_gain * tufts, 0.0, 1.0);
+}
+
+// Anisotropic cirrus fibre density in [0, 1] from three fanned non-harmonic wind-stretched noise
+// scales (`s1_b`/`s1_a` primary 7.5x spindles, `s2_b`/`s2_a` longer 11x fanned spindles,
+// `s3_a`/`s3_b` 8.5x brushed fBm sheets) plus upwind-correlated head/tail modulation (`head_noise`
+// here vs `tail_noise` upwind) so strands start denser at their head and thin downwind, with
+// varying veil-to-strand contrast and footprint-aware horizon softening [design].
+fn arch_high_fibre_density(
+    env: f32,
+    s1_b: f32,
+    s1_a: f32,
+    s2_b: f32,
+    s2_a: f32,
+    s3_a: f32,
+    s3_b: f32,
+    head_noise: f32,
+    tail_noise: f32,
+    var_noise: f32,
+    contrast_noise: f32,
+    foot_h: f32,
+    scale: f32,
+) -> f32 {
+    let keep_f_fine = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
+    let keep_f_mid = 1.0 - smoothstep(750.0 * scale, 2300.0 * scale, foot_h);
+    let s1_broad = smoothstep(0.18, 0.86, mix(0.5, s1_b, keep_f_mid));
+    let s1_fine = smoothstep(0.24, 0.88, mix(0.5, s1_a, keep_f_fine));
+    let s2_broad = smoothstep(0.20, 0.86, mix(0.5, s2_b, keep_f_mid));
+    let s2_fine = smoothstep(0.22, 0.88, mix(0.5, s2_a, keep_f_fine));
+    let s3_sheet = smoothstep(0.16, 0.84, mix(0.5, s3_a, keep_f_mid));
+    let s3_brush = smoothstep(0.20, 0.86, mix(0.5, s3_b, keep_f_mid));
+
+    let head = smoothstep(0.32, 0.84, head_noise);
+    let tail = smoothstep(0.26, 0.82, tail_noise);
+    let head_body = (0.55 * s1_broad + 0.45 * s3_brush) * (0.35 + 0.65 * s1_broad)
+                  * (0.30 + 0.70 * head) * (0.55 + 0.45 * s3_sheet);
+    let tail_strands = (0.48 * s2_broad * (0.35 + 0.65 * s3_brush)
+                      + 0.32 * s2_fine * s2_fine
+                      + 0.28 * s1_fine * s1_fine)
+                     * (0.28 + 0.72 * max(tail, 0.55 * head));
+
+    let fib_contrast = mix(0.32, 0.94, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_f_mid);
+    let veil_f = env * env * (0.08 + 0.28 * (1.0 - fib_contrast) + 0.14 * s3_sheet);
+    let strand_d = (0.58 * head_body + 0.68 * tail_strands) * mix(0.55, 1.15, fib_contrast);
+    return clamp(veil_f + env * strand_d * (0.65 + 0.50 * var_noise), 0.0, 1.0);
+}
+
+// The high layer at its hit `t` along `dir`: premultiplied colour and alpha.
+fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_sampler: sampler) -> vec4<f32> {
+    let amount = clamp(vc_arch.lab19.y, 0.0, 1.0);
+    let scale = clamp(vc_arch.lab19.z, 0.25, 4.0);
+    let wisp = clamp(vc_arch.lab19.w, 0.0, 1.0);
+    let cover = min(0.75 * amount, 0.42);
+    if cover <= 0.002 {
+        return vec4<f32>(0.0);
+    }
+    let hit = origin + dir * t;
+    let p = hit.xz + vc_arch.lab20.xy;
+    // 1. Macro sheet & patch field [design]: blend the curl map's A (broad sheet) and B (clumps)
+    // around 0.5 (combined spread ~0.121), cut so ~`g_share` of the sky lies above `g_cut`,
+    // shifted per day by `lab15` and blended over the evening turn.
+    let patch_uv = p / (150000.0 * scale);
+    var pc = textureSampleLevel(vc_curl_map, vc_repeat_sampler, patch_uv + arch_high_day(vc_arch.lab15.x), 0.5);
+    if vc_arch.lab15.z > 0.0 {
+        let next = textureSampleLevel(vc_curl_map, vc_repeat_sampler, patch_uv + arch_high_day(vc_arch.lab15.y), 0.5);
+        pc = mix(pc, next, vc_arch.lab15.z);
+    }
+    let macro_field = 0.55 * pc.a + 0.45 * pc.b;
+    let g_share = clamp(2.1 * cover, 0.02, 0.88);
+    let g_cut = 0.5 + 0.073 * log((1.0 - g_share) / g_share);
+    // Lossless early-out before the mid-scale read (edge perturbation is bounded to +-0.045).
+    if macro_field <= g_cut - 0.16 {
+        return vec4<f32>(0.0);
+    }
+    // Projected horizontal footprint on the shell so fine octaves melt cleanly toward the horizon.
+    let foot = max(t * ARCH_FOOT_PER_UNIT, 1.0);
+    let foot_h = foot * mix(1.0, 1.0 / max(dir.y, 0.14), 0.65);
+    // 2. Mid-scale modulation (no day-deal offset so midnight stays continuous).
+    let mip_w = clamp(log2(foot_h * 256.0 / (38000.0 * scale)), 0.5, 4.5);
+    let warp_uv = p / (38000.0 * scale) + vec2<f32>(0.31, 0.67);
+    let wm = textureSampleLevel(vc_curl_map, vc_repeat_sampler, warp_uv, mip_w);
+    // Wide soft envelope (~2.65 sigma) feathered by mid-scale noise: no hard patch outline.
+    let edge_n = (wm.b - 0.5) * 0.09;
+    let env_lin = clamp((macro_field + edge_n - (g_cut - 0.11)) / 0.32, 0.0, 1.0);
+    if env_lin <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    let env = env_lin * env_lin * (3.0 - 2.0 * env_lin);
+    let haze = env_lin * env_lin * 0.45;
+    // Upper wind frame aligned with the high layer's sky motion (+70, -45).
+    let wind_dir = vec2<f32>(0.8412, -0.5408);
+    let wind_perp = vec2<f32>(0.5408, 0.8412);
+    // On mixed settings, read macro patch density upwind so cells dissolve into fibres downwind.
+    var downwind = 0.0;
+    if wisp > 0.001 && wisp < 0.999 {
+        let up_uv = patch_uv - wind_dir * (14000.0 / 150000.0);
+        var pc_up = textureSampleLevel(vc_curl_map, vc_repeat_sampler, up_uv + arch_high_day(vc_arch.lab15.x), 0.5);
+        if vc_arch.lab15.z > 0.0 {
+            let next_up = textureSampleLevel(vc_curl_map, vc_repeat_sampler, up_uv + arch_high_day(vc_arch.lab15.y), 0.5);
+            pc_up = mix(pc_up, next_up, vc_arch.lab15.z);
+        }
+        let macro_up = 0.55 * pc_up.a + 0.45 * pc_up.b;
+        downwind = clamp((macro_up - macro_field) / 0.10, -1.0, 1.0);
+    }
+    // Form weights: 0 cirrocumulus cells .. 1 anisotropic cirrus fibres.
+    let form = arch_high_form(vc_arch.lab21.x, wisp, pc.b - pc.a, downwind);
+    let w_fib = smoothstep(0.08, 0.92, form);
+    let w_cell = 1.0 - w_fib;
+    // Broad wind-aligned shear (A varies slowly across the wind, nearly constant along it) plus a
+    // subtle broad cross-wind undulation (B), using smooth Perlin fBm rather than a rotational curl.
+    let along_raw = dot(p, wind_dir);
+    let across_raw = dot(p, wind_perp);
+    let shear_uv = vec2<f32>(along_raw / (220000.0 * scale), across_raw / (100000.0 * scale)) + vec2<f32>(0.17, 0.43);
+    let mip_sh = clamp(log2(foot_h * 256.0 / (100000.0 * scale)), 2.0, 5.0);
+    let sh = textureSampleLevel(vc_curl_map, vc_repeat_sampler, shear_uv, mip_sh);
+    let along_m = along_raw + (sh.a * 2.0 - 1.0) * (ARCH_HIGH_SHEAR_ALONG * scale);
+    let across_m = across_raw + (sh.b * 2.0 - 1.0) * (ARCH_HIGH_SHEAR_ACROSS * scale);
+    let contrast_noise = 0.55 * wm.a + 0.45 * pc.b;
+    var shape = 0.0;
+    // 3. Cirrocumulus cells: two slightly fanned, offset, non-harmonic 3D Worley reads (B & A),
+    // stretched gently along the wind so clumps read as elongated and wind-aligned.
+    if w_cell > 0.001 {
+        let along_c = along_m + dot(wm.rg * 2.0 - 1.0, wind_dir) * (ARCH_HIGH_CELL_NUDGE_ALONG * scale);
+        let across_c = across_m;
+        let s_c1 = ARCH_HIGH_CELL_COARSE * scale;
+        let mip_c1 = clamp(log2(foot_h * 64.0 / s_c1), 0.0, 4.5);
+        // Coarse clumps stretched 1.50x along the wind, fanned +4 deg.
+        let u_c1 = (along_c * 0.9976 + across_c * 0.0698) / (ARCH_HIGH_CELL_STRETCH_COARSE * s_c1);
+        let v_c1 = (-along_c * 0.0698 + across_c * 0.9976) / s_c1;
+        let q_c1 = vec3<f32>(u_c1 + 0.13, 0.19 + 0.12 * pc.b, v_c1 + 0.37);
+        let e_c1 = textureSampleLevel(vc_detail_volume, noise_sampler, q_c1, mip_c1);
+        // Non-harmonic finer octave stretched 1.35x along the wind, counter-fanned -6 deg.
+        let s_c2 = ARCH_HIGH_CELL_FINE * scale;
+        let mip_c2 = clamp(log2(foot_h * 64.0 / s_c2), 0.0, 4.5);
+        let u_c2 = (along_c * 0.9945 - across_c * 0.1045) / (ARCH_HIGH_CELL_STRETCH_FINE * s_c2);
+        let v_c2 = (along_c * 0.1045 + across_c * 0.9945) / s_c2;
+        let q_c2 = vec3<f32>(u_c2 + 0.59, 0.64 - 0.10 * pc.a, v_c2 + 0.83);
+        let e_c2 = textureSampleLevel(vc_detail_volume, noise_sampler, q_c2, mip_c2);
+        let cell_d = arch_high_cell_density(
+            env,
+            1.0 - e_c1.b,
+            1.0 - e_c1.a,
+            1.0 - e_c2.b,
+            1.0 - e_c2.a,
+            wm.a,
+            wm.b,
+            contrast_noise,
+            foot_h,
+            scale,
+        );
+        shape += w_cell * cell_d;
+    }
+    // 4. Anisotropic cirrus fibres: three fanned, non-harmonic wind-stretched noise scales plus
+    // an upwind mid-scale head read for denser generating heads tapering downwind.
+    if w_fib > 0.001 {
+        let along_f = along_m;
+        let across_f = across_m;
+        let warp_up_uv = warp_uv - wind_dir * (6500.0 / 38000.0);
+        let wm_up = textureSampleLevel(vc_curl_map, vc_repeat_sampler, warp_up_uv, mip_w);
+        // Primary 7.5x stretched Worley spindles (0 deg).
+        let s_f1 = ARCH_HIGH_FIBRE_MAIN * scale;
+        let mip_f1 = clamp(log2(foot_h * 64.0 / s_f1), 0.0, 4.5);
+        let q_f1 = vec3<f32>(along_f / (7.5 * s_f1) + 0.17, 0.29 + 0.12 * pc.b, across_f / s_f1 + 0.41);
+        let e_f1 = textureSampleLevel(vc_detail_volume, noise_sampler, q_f1, mip_f1);
+        // Longer 11x stretched Worley spindles fanned +6.5 deg at a non-harmonic scale.
+        let s_f2 = ARCH_HIGH_FIBRE_LONG * scale;
+        let mip_f2 = clamp(log2(foot_h * 64.0 / s_f2), 0.0, 4.5);
+        let along_f2 = along_f * 0.9936 + across_f * 0.1132;
+        let across_f2 = -along_f * 0.1132 + across_f * 0.9936;
+        let q_f2 = vec3<f32>(along_f2 / (11.0 * s_f2) + 0.53, 0.71 - 0.10 * pc.a, across_f2 / s_f2 + 0.19);
+        let e_f2 = textureSampleLevel(vc_detail_volume, noise_sampler, q_f2, mip_f2);
+        // Smooth 8.5x wind-brushed Perlin fBm sheets fanned -5.5 deg from `vc_curl_map` A/B.
+        let s_f3 = ARCH_HIGH_FIBRE_SHEET * scale;
+        let mip_f3 = clamp(log2(foot_h * 256.0 / s_f3), 0.0, 5.0);
+        let along_f3 = along_f * 0.9954 - across_f * 0.0958;
+        let across_f3 = along_f * 0.0958 + across_f * 0.9954;
+        let uv_f3 = vec2<f32>(along_f3 / (8.5 * s_f3) + 0.37, across_f3 / s_f3 + 0.61);
+        let e_f3 = textureSampleLevel(vc_curl_map, vc_repeat_sampler, uv_f3, mip_f3);
+        let fib_d = arch_high_fibre_density(
+            env,
+            1.0 - e_f1.b,
+            1.0 - e_f1.a,
+            1.0 - e_f2.b,
+            1.0 - e_f2.a,
+            e_f3.a,
+            e_f3.b,
+            wm.b,
+            wm_up.b,
+            wm.a,
+            contrast_noise,
+            foot_h,
+            scale,
+        );
+        shape += w_fib * fib_d;
+    }
+    let fade_in = smoothstep(0.0, 0.05, amount);
+    let horizon_fade = smoothstep(420000.0, 160000.0, t) * smoothstep(0.012, 0.08, dir.y);
+    let alpha = min((0.34 * shape + 0.03 * haze) * fade_in * horizon_fade, ARCH_HIGH_ALPHA_MAX);
+    if alpha <= 1e-5 {
+        return vec4<f32>(0.0);
+    }
+    // Lit front-on by the sun with a strong forward lobe, warm colour when the sun is low,
+    // no dark base, and floored above the sky behind the ray.
+    let c_pos = max(cos_t, 0.0);
+    let c2 = c_pos * c_pos;
+    let c3 = c2 * c_pos;
+    let c6 = c3 * c3;
+    let broad_fwd = c2 * sqrt(c_pos);
+    let fwd_lobe = min(arch_hg(cos_t, 0.72), 4.2);
+    let night_c = 1.0 - smoothstep(0.02, 0.25, vc_arch.light_dir.w);
+    let low_sun = (1.0 - smoothstep(0.04, 0.38, vc_arch.light_dir.y)) * (1.0 - night_c);
+    let ph_day = min(0.28 + 0.52 * fwd_lobe + (0.40 + 0.45 * low_sun) * broad_fwd, 3.4);
+    let moon_ph = 0.20 + 4.0 * c3 + 7.5 * c6 * c6;
+    let sun_tint = mix(vec3<f32>(1.0), vec3<f32>(1.14, 0.96, 0.78), low_sun * 0.65);
+    let sky_behind = mix(arch_sky_horizon, arch_sky_upper, smoothstep(0.0, 0.55, dir.y));
+    var col = vc_arch.sun_color.rgb * sun_tint * (0.50 * mix(ph_day, moon_ph, night_c))
+            + sky_behind * 0.48;
+    col = max(col, sky_behind * 1.04);
+    let flash_peak = max(vc_arch.flash.r, max(vc_arch.flash.g, vc_arch.flash.b));
+    if flash_peak > 1e-4 {
+        col += vc_arch.flash.rgb * 0.12;
+    }
+    return vec4<f32>(col * alpha, alpha);
+}
+
 fn nvf_trace_archetype_clouds(
     origin: vec3<f32>,
     dir: vec3<f32>,
@@ -980,6 +1860,7 @@ fn nvf_trace_archetype_clouds(
         // path; 0.34 showed no difference in stills, lab c2), 0.34 for the deck path as before.
         let fine_dt = base_dt * mix(vc_arch.lab5.x, 0.34, arch_deck_share());
         let skip_dt = base_dt * 1.15;
+        let near_skip = select(2200.0, 1800.0, vc_arch.lab17.x > 0.0 || vc_arch.lab17.y > 0.0 || vc_arch.lab17.w > 0.0 || vc_arch.lab18.z > 0.0);
         var t = t_start + fine_dt * dither;
         var empty_streak: u32 = 0u;
         var in_cloud = false;
@@ -992,7 +1873,9 @@ fn nvf_trace_archetype_clouds(
             let skipping = empty_streak >= 2u;
             // Steps lengthen with distance so grazing rays reach the horizon inside the step budget.
             let far_stretch = 1.0 + max(t - 120000.0, 0.0) / 260000.0;
-            let skip_len = min(skip_dt * far_stretch, mix(2200.0, 9000.0, smoothstep(300000.0, 420000.0, t)));
+            // LAB varsize, tufts, fragments (lab17.xyw) and the storm's scud (lab18.z): small pieces near;
+            // the near skip shortens to 1800.
+            let skip_len = min(skip_dt * far_stretch, mix(near_skip, 9000.0, smoothstep(300000.0, 420000.0, t)));
             let dt = min(select(select(base_dt, fine_dt, in_cloud) * far_stretch, skip_len, skipping), t_end - t);
             let pos = origin + dir * t;
             let samp = arch_sample_density(pos, origin.xz, t, true, noise_base, noise_sampler, noise_erosion);
@@ -1035,9 +1918,28 @@ fn nvf_trace_archetype_clouds(
         }
     }
 
+    // LAB high (lab19.y; 0 off, nothing read): the thin high layer behind the slab's clouds.
+    if vc_arch.lab19.y > 0.0 && trans > 0.02 {
+        let t_high = arch_high_hit(origin, dir);
+        if t_high > 0.0 {
+            let high = arch_eval_high(origin, dir, t_high, cos_t, noise_sampler);
+            if high.a > 1e-5 {
+                accum += trans * high.rgb;
+                let h_w = trans * high.a;
+                hit_w_sum += h_w;
+                hit_d_sum += h_w * min(t_high, max_dist);
+                trans *= (1.0 - high.a);
+            }
+        }
+    }
+
     // Layer the analytical 8 km high-altitude cirrus veil behind the lower cumulus deck.
     if trans > 0.02 {
-        let cirrus = arch_eval_cirrus(origin, dir, cos_t);
+        var cirrus = arch_eval_cirrus(origin, dir, cos_t);
+        // LAB high (lab20.z; 0: the veil as shipped): the high layer takes the veil's place.
+        if vc_arch.lab20.z > 0.0 {
+            cirrus = cirrus * (1.0 - clamp(vc_arch.lab20.z, 0.0, 1.0));
+        }
         if cirrus.a > 1e-5 {
             accum += trans * cirrus.rgb;
             let c_w = trans * cirrus.a;

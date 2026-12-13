@@ -1506,6 +1506,19 @@ impl SkyState {
         self.day_clock.map(|d| d.world)
     }
 
+    /// The clock the clouds' day keys follow (cloud_archetypes.rs `sky_cloud_day`), in days: once
+    /// the calendar is noted ([`Self::note_calendar`]), [`Self::clock_hours`] over 24, the date's
+    /// [`calendar_day_count`] plus the hour over 24, so a date is given the same number in any
+    /// session and save; otherwise the whole part of `days_passed` plus the sky's hour over 24,
+    /// which the time-lapse clock (`update_sky`) turns at midnight itself [design]. Continuous
+    /// where [`Self::clock_hours`] is (an hour a script wrote outside 0..24 included).
+    pub(crate) fn cloud_day_clock(&self) -> f64 {
+        match self.day_clock {
+            Some(_) => self.clock_hours() / 24.0,
+            None => f64::from(self.days_passed).floor() + f64::from(self.hour) / 24.0,
+        }
+    }
+
     /// Temporarily preview `hour` outdoors without rolling weather, advancing `days_passed`,
     /// or mutating the game simulation clock (`sky_follows_game` skips syncing while active)
     /// [design, #7524]. Returns `false` indoors or on non-finite input.

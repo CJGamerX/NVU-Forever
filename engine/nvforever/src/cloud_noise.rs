@@ -552,6 +552,13 @@ impl CloudVolumes {
         let m = self.detail.means;
         [m[0] + (m[1] - m[0]) * DETAIL_WISP_MIX, m[2] + (m[3] - m[2]) * DETAIL_BILLOW_MIX]
     }
+
+    /// How far [`Self::detail_means`] move per unit of their mix: G minus R and A minus B, for a
+    /// mix moved away from [`DETAIL_WISP_MIX`] and [`DETAIL_BILLOW_MIX`] (the clouds' LAB `varscale`).
+    pub fn detail_spreads(&self) -> [f32; 2] {
+        let m = self.detail.means;
+        [m[1] - m[0], m[3] - m[2]]
+    }
 }
 
 /// Bake the shape and detail volumes at the given sides on `workers` threads (the bytes are the

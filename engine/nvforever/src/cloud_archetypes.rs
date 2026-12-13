@@ -93,6 +93,9 @@ pub struct CloudArchetypeAssets {
     pub detail: Option<Handle<Image>>,
     /// The detail's measured means as the shader mixes it: wisp, billow (`CloudVolumes::detail_means`).
     pub detail_means: [f32; 2],
+    /// How far those means move per unit of the channel mix: G minus R, A minus B
+    /// (`CloudVolumes::detail_spreads`), for the LAB `varscale`.
+    pub detail_spreads: [f32; 2],
 }
 
 /// Generic WTHR-metric crossfade weights across the 4 archetypes `[fair, broken, overcast, storm]`.
@@ -131,6 +134,34 @@ pub fn archetype_weights(amount: f32, classification: u8) -> [f32; 4] {
 
     let sum = (w[0] + w[1] + w[2] + w[3]).max(1e-6);
     [w[0] / sum, w[1] / sum, w[2] / sum, w[3] / sum]
+}
+
+/// LAB `rainstorm` (0..1): [`archetype_weights`] with the storm taking over sooner when the
+/// weather's rainy bit is set [design]: the storm's share moves `rainstorm` of the way from
+/// today's toward at least `0.7 + 0.3 smoothstep(0.25, 0.6, amount)` (0.7 at any amount, all of
+/// it from 0.6), the other three shares scaled down together so the four still sum to one. 0, or
+/// a weather without the rainy bit: [`archetype_weights`] exactly.
+pub fn archetype_weights_rain(amount: f32, classification: u8, rainstorm: f32) -> [f32; 4] {
+    let w = archetype_weights(amount, classification);
+    let k = rainstorm.clamp(0.0, 1.0);
+    if k <= 0.0 || (classification & 4) == 0 {
+        return w;
+    }
+    let a = amount.clamp(0.0, 1.0);
+    let want = 0.7 + 0.3 * smoothstep(0.25, 0.6, a);
+    let storm = w[3] + (w[3].max(want) - w[3]) * k;
+    let rest = 1.0 - w[3];
+    if rest <= 1e-6 {
+        return w;
+    }
+    let scale = (1.0 - storm) / rest;
+    [w[0] * scale, w[1] * scale, w[2] * scale, storm]
+}
+
+/// The weights the clouds are drawn with: [`archetype_weights_rain`] with the cloud lab's
+/// `rainstorm` ([`archetype_weights`] without the lab).
+pub(crate) fn lab_archetype_weights(amount: f32, classification: u8) -> [f32; 4] {
+    archetype_weights_rain(amount, classification, cloud_lab().edges.rainstorm)
 }
 
 // ---- Deterministic Periodic 2D Noise & Torus Primitives ----
@@ -829,15 +860,15 @@ fn build_gpu_images(images: &mut Assets<Image>, baked: &BakedCloudArchetypes) ->
     });
     let curl_map = images.add(curl_img);
 
-    CloudArchetypeAssets { archetype_array, height_lut, curl_map, shape: None, detail: None, detail_means: [0.5; 2] }
+    CloudArchetypeAssets { archetype_array, height_lut, curl_map, shape: None, detail: None, detail_means: [0.5; 2], detail_spreads: [0.0; 2] }
 }
 
 const MARCH_SHADER_HANDLE: Handle<Shader> = uuid_handle!("e4a7c812-3f91-4b6e-9d2a-5c18f0e23a64");
 const SHADOW_SHADER_HANDLE: Handle<Shader> = uuid_handle!("b7c3e904-2d18-4f5a-8e31-9a40d6f2c1b8");
 
 /// Uniform uploaded to `@group(2) @binding(0)` of `medium_trace.wesl` (via
-/// `cloud_archetype_march.wesl`) under Physical lighting. Layout: 368 bytes (23 × vec4: 14
-/// the look's, 9 the lab's).
+/// `cloud_archetype_march.wesl`) under Physical lighting. Layout: 576 bytes (36 × vec4: 14
+/// the look's, 22 the lab's).
 #[derive(Clone, Copy, Debug, Default, ShaderType)]
 pub struct CloudArchetypeUniform {
     pub weights: Vec4,
@@ -887,6 +918,39 @@ pub struct CloudArchetypeUniform {
     /// LAB: x vigour tower exponent (`tower`), y shape-volume vertical stretch (`yshape`),
     /// z phase mode (`phase`: 0 dual HG, 1 Draine + soft g1), w far horizon haze assist (`farhaze`).
     pub lab8: Vec4,
+    /// LAB edges ([`EdgeLab`]): x `feather`, y `veil`, z `toe`, w `edgewisp`.
+    pub lab9: Vec4,
+    /// LAB edges and variety: x `edgeero`, y `edgewarp`, z `carvevar`, w `shapewarp`.
+    pub lab10: Vec4,
+    /// LAB variety: x `shapemix`, y `shapescale`; zw unused (0).
+    pub lab11: Vec4,
+    /// LAB per-cloud ranges ([`EdgeLab`]): x `varsoft`, y `varwisp`, z `varscale`, w `varero`.
+    pub lab12: Vec4,
+    /// LAB per-cloud: xy the detail's channel spreads ([`CloudArchetypeAssets::detail_spreads`]),
+    /// z the per-cloud lattice's cells across the maps (`varcell`); w unused (0).
+    pub lab13: Vec4,
+    /// LAB per-cloud body ([`EdgeLab::uniform_cloud`]): x the depth of the thinning (`vardens`),
+    /// y `varcarve`, z `varwarp`, w `varmix`.
+    pub lab14: Vec4,
+    /// LAB day deal ([`day_deal_terms`]): x the day's deal, y the next day's, z the turn toward it.
+    pub lab15: Vec4,
+    /// LAB thickness ([`EdgeLab::uniform_thin`]): x `thinfade`, y `thinstart`; zw 0.
+    pub lab16: Vec4,
+    /// LAB form ([`EdgeLab::uniform_form`]): x `varsize`, y `tufts`, z `varflat`, w `fragments`.
+    pub lab17: Vec4,
+    /// LAB deck ([`EdgeLab::uniform_deck`]): x `relief`, y `deckshade`, z `storm`, w `lidcap`.
+    pub lab18: Vec4,
+    /// LAB: x `varheight` ([`EdgeLab::uniform_height`]); the high layer ([`high_layer_terms`]):
+    /// y its amount (0 off), z its scale, w its wispiness.
+    pub lab19: Vec4,
+    /// LAB high layer: xy its own drift in world units ([`high_drift`]), z the shipped cirrus
+    /// veil's fade (`high`, less while the layer's amount is small: [`high_layer_terms`]), xyz all
+    /// 0 with the layer off; w `deckfog` ([`EdgeLab::uniform_deck_fog`], read by medium_trace.wesl).
+    pub lab20: Vec4,
+    /// LAB: x the high layer's form centre for the day ([`high_day_terms`]: 0 cirrocumulus cells
+    /// .. 0.5 mixed cells dissolving downwind into fibres .. 1 cirrus fibres; 0 with the layer
+    /// off); y `underlight` ([`EdgeLab::uniform_under_light`]); zw unused (0).
+    pub lab21: Vec4,
 }
 
 /// LAB: look experiments without a rebuild. `NVF_CLOUD_LAB="dens=0.8,stops=2,light=1"`;
@@ -894,12 +958,21 @@ pub struct CloudArchetypeUniform {
 /// `reach`, `upreach`, `wispamp`, `zen`, `ring`, `ground` and `veil` multiply what is built
 /// in; `thr` is added to the map's threshold; the rest replace a value (`edge` and `aofloor`
 /// only when set: `edge` under 0 is the height LUT's softness, `light` 0 the slab model).
+/// The edge and variety keys of [`EdgeLab`] (`feather`, `vapour`, `toe`, `edgewisp`, `edgeero`,
+/// `edgewarp`, `carvevar`, `shapewarp`, `shapemix`, `shapescale`, and the per-cloud ranges
+/// `varsoft`, `varwisp`, `varscale`, `varero`, `varcell`, `vardens`, `varcarve`, `varwarp`,
+/// `varmix`, the day keys `dayvar`, `daylayout`, `thinfade`, `thinstart`, `varsize`, `tufts`,
+/// `varflat`, `fragments`, and the deck's `relief`, `deckshade`, `storm`, `rainstorm` and
+/// `lidcap`, `varheight`, the high layer's `high`, `highscale` and `highwisp`, `deckfog`,
+/// `underlight`) replace a value; at their off values
+/// ([`EdgeLab::OFF`]) the clouds are drawn as without them, at the shipped ones
+/// ([`EdgeLab::SHIPPED`], the defaults) with the look that ships.
 ///
 /// A developer aid, gated by `crate::dev_aids`: the variable is read only through
 /// `dev_aids::var`, which looks at the environment only in tests, debug builds and a build with
 /// the `dev-aids` feature. A release build never reads `NVF_CLOUD_LAB`, so [`cloud_lab`] keeps
 /// the defaults below and the clouds draw with the shipped values.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CloudLab {
     pub dens: f32,
     pub stops: Option<f32>,
@@ -928,12 +1001,1193 @@ pub struct CloudLab {
     pub overcast: f32,
     /// LAB: synthetic lightning flash strength (`0.0` = disabled; uses live `SkyState::flash` only).
     pub flash: f32,
+    /// LAB: the edge and variety experiments (`lab9`..`lab11`).
+    pub edges: EdgeLab,
 }
 
-pub fn cloud_lab() -> &'static CloudLab {
-    static LAB: std::sync::OnceLock<CloudLab> = std::sync::OnceLock::new();
-    LAB.get_or_init(|| {
-        let mut lab = CloudLab {
+/// LAB: the clouds' edge and variety experiments [design, for tuning by eye]. Every value at
+/// [`EdgeLab::OFF`] leaves the march, the shadow field and the sky light as they were before
+/// these existed (`edge_lab_at_off_values_changes_nothing`). The shader's terms are in
+/// `arch_density_cells` (cloud_archetype_march.wesl) and mirrored in cloud_shadow_field.wesl
+/// (`carvevar` in cloud_ibl.wesl as well); [`cell_extinction_share`] is their CPU mirror.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeLab {
+    /// `feather`: under this density (after the detail carve) the edge ramp relaxes toward the
+    /// thin pieces' soft ramp (0.85), so firm crowns keep their core and gain a wide faint margin.
+    /// 0 off.
+    pub feather: f32,
+    /// `vapour`: thin vapour reaches past the noise's cut by this share of the ramp, instead of
+    /// the cut being where the density starts. 0 off. (The key is not `veil`: that one is the
+    /// low-sun veil's gain.)
+    pub vapour: f32,
+    /// `toe`: the share of the ramp over which the thinnest density eases in. 0.10 off (the
+    /// shader's toe before the edge keys).
+    pub toe: f32,
+    /// `edgewisp`: at the margin the detail mix leans from billows toward the wisps' filaments
+    /// by this much. 0 off.
+    pub edgewisp: f32,
+    /// `edgeero`: at the margin the detail erodes `1 + edgeero` times as hard. 0 off.
+    pub edgeero: f32,
+    /// `edgewarp`: a floor on the detail lookup's curl warp at the margin (the body's warp is
+    /// `bodywarp`, 0.06 on firm crowns). 0 off.
+    pub edgewarp: f32,
+    /// `carvevar`: the shape noise's carve is `1 + carvevar (2 regime - 1)` times the shipped
+    /// one, so stretches of sky differ in heap size. 0 off.
+    pub carvevar: f32,
+    /// `shapewarp`: world units the slow bulge field moves the shape lookup. 0 off.
+    pub shapewarp: f32,
+    /// `shapemix`: the share of a second, coarser shape lookup where the regime is high (one more
+    /// read of the shape volume per density sample while on). 0 off.
+    pub shapemix: f32,
+    /// `shapescale`: that lookup's frequency against the first. 0.43 (only read with `shapemix`).
+    pub shapescale: f32,
+    /// `varsoft`, 0..1: how far each cloud's edge softness strays from the centre: `feather` times
+    /// `1 ± 0.7 varsoft`, `toe` times `1 ± 0.5 varsoft` (per-cloud value x). 0 every cloud alike.
+    pub varsoft: f32,
+    /// `varwisp`, 0..1: each cloud's `edgewisp` times `1 ± varwisp` (value y). 0 every cloud alike.
+    pub varwisp: f32,
+    /// `varscale`, 0..1: each cloud's tuft size, by the detail's channel mix: the wisp mix 0.45 and
+    /// the billow mix 0.40 move by `± 0.45 varscale` toward the fine channels (G, A) or the broad
+    /// ones (R, B), with the same value y as `varwisp` (fine frayed rims or broad smooth lobes).
+    pub varscale: f32,
+    /// `varero`, 0..1: each cloud's `edgeero` and `vapour` times `1 ± varero` (value z), the vapour
+    /// held to 0.2 or its centre if that is higher. 0 every cloud alike.
+    pub varero: f32,
+    /// `varcell`: the per-cloud lattice's cells across the maps' 280,000-unit repeat. 13 (about
+    /// 21,500 units, a cloud's size).
+    pub varcell: f32,
+    /// `vardens`, 0..1: each cloud's density is the global `dens` times `1 - vardens (1 - floor) u`,
+    /// `u` the cloud's own value in 0..1 (a second lattice value), the floor `0.6 / dens` (at most
+    /// 1), so no cloud goes under 0.6 of the shipped density (the user's limit: under it the body
+    /// flattens). 0 every cloud at `dens`.
+    pub vardens: f32,
+    /// `varcarve`, 0..1: the share of `carvevar`'s swing that follows the cloud's own value instead
+    /// of the regime: `1 + carvevar mix(2 regime - 1, own, varcarve)`. Only seen with `carvevar`
+    /// set. 0 the regime alone.
+    pub varcarve: f32,
+    /// `varwarp`, 0..1: each cloud's `shapewarp` times `1 ± varwarp`. Only seen with `shapewarp` set.
+    pub varwarp: f32,
+    /// `varmix`, 0..1: each cloud's `shapemix` times `1 ± varmix` (held to 0..1). Only seen with
+    /// `shapemix` set (with it at 0 there is no read to mix).
+    pub varmix: f32,
+    /// `dayvar`, 0..1: the game day deals the per-cloud values afresh (any value above 0; the deal
+    /// turns from one day's to the next's between 21:00 and midnight, the lattice's hash read twice
+    /// then), and moves the centres of the look keys that are set (`dens`, `carvevar`, `shapewarp`,
+    /// `shapemix`, `shapescale`, `feather`, `vapour`, a `toe` other than 0.10) within their ranges
+    /// by a slow, smooth function of the day and hour ([`EdgeLab::on_day`]), scaled by `dayvar`.
+    /// The same day and hour always give the same values. 0 off.
+    pub dayvar: f32,
+    /// `daylayout`, 0..1: the maps' lookup (and the noise with it) moves on with the game day and
+    /// hour, `daylayout` times about 78,000 units a day, and the noise alone about 13,500 more, so
+    /// each day has its own layout and its heaps change slowly through the day, continuously (no
+    /// step at midnight; [`day_layout`]). 0 off.
+    pub daylayout: f32,
+    /// `thinfade`, 0..1: thin columns let the sky through. A column keeps `1 - thinfade` of its
+    /// extinction at a cloud's outline, rising smoothly to all of it where the map's height over
+    /// the threshold (`d_cap`, the coarse thickness: 0 at the outline, toward 1 to 1.6 in the
+    /// middle of the biggest clouds [hypothesis: from the fair layer's window 0.30 and threshold])
+    /// reaches `thinstart`. Small clouds, outlying pieces and the low outer ring of big clouds turn
+    /// see-through; big clouds' cores keep their density and shading. Smooth in space (no edge
+    /// noise); the shadow field, the cloud IBL and the ground shadows take it too. 0 off.
+    pub thinfade: f32,
+    /// `thinstart`: where the thin fade ends, in units of the coverage window above the threshold
+    /// (`d_cap`). 0.5 (only read with `thinfade`).
+    pub thinstart: f32,
+    /// `varsize`, 0..1: each cloud's footprint grows or shrinks by its own value: its threshold
+    /// moves by up to `0.35 varsize` of the coverage window either way (a bigger cloud also reaches
+    /// higher, as the height profile follows the map). 0 every cloud as the map has it.
+    pub varsize: f32,
+    /// `tufts`, 0..1: about this share of the sky's clouds shrinks to its peaks (its threshold up
+    /// `0.55 (1 - tufts)` of the window: small tufts), the rest grow by `0.55 tufts` of the window
+    /// (merged banks), the sky's cover about kept over the days. Which clouds are tufts comes from
+    /// a slow field over the sky ([`tuft_field`], 70,000-unit cells), so a whole cloud shrinks
+    /// together and the shift changes by at most 0.3125 of the window across 5,000 units
+    /// ([`tuft_gradient_bound`]): never a cut. Until 2026-12-13 it was each cloud's own value with
+    /// a narrow step, which cut clouds with a near-vertical face. The threshold runs off the
+    /// field's ends at 0 and 1, so the share grows from none; at 1 every cloud is a tuft and
+    /// nothing moves (the useful range is about 0.2 to 0.6). 0 off.
+    pub tufts: f32,
+    /// `varflat`, 0..1: each cloud's column top times `1 - 0.55 varflat sqrt(u)` (its own `u` in
+    /// 0..1, so most clouds are flattened, few not), the base level unchanged: wide, low clouds.
+    /// 0 off.
+    pub varflat: f32,
+    /// `fragments`, 0..1: small detached pieces in a ring just outside clouds' outlines, cut from
+    /// a finer octave of the same map (its top `0.45 fragments` share), at most half a window over
+    /// the threshold (small, low, thin; with `thinfade` see-through). One more map read in the
+    /// ring. 0 off.
+    pub fragments: f32,
+    /// `relief`, 0..1: the overcast and storm deck's underside rolls, from a smooth field a few
+    /// kilometres across that moves with the deck ([`deck_relief`]): where it is high the deck's
+    /// profile comes down by up to 2,600 units, reaches up to 40 % higher and holds up to 25 % more
+    /// cover (thick, dark parts), where it is low the reverse with its cover down by up to half
+    /// (thin, lighter parts). The shadow field, the cloud IBL and the ground shadows take it. With
+    /// `deckshade` the thick parts read dark. 0 off.
+    pub relief: f32,
+    /// `deckshade`, 0..1: the deck's light follows the cloud above the point against its
+    /// neighbourhood: the column's optical depth (the shadow field's A) over the mean of four
+    /// columns 18,000 units around, `rel = here / around - 1`, and the light times
+    /// `clamp(1 - rel, 0.4, 1.6)` at 1, so a column 40 % thicker than around it reads at 0.6 and one
+    /// 40 % thinner at 1.4: dark rolls and lighter thin places, the mean light about as before
+    /// whatever the deck's own thickness (cloud_archetype_march.wesl `arch_deck_shade`). On the whole
+    /// light of the deck's share of the sky. The cloud IBL takes it. 0 off.
+    pub deckshade: f32,
+    /// `storm`, 0..1: the storm share of the sky (its weight) brings the cloud slab down by up to
+    /// [`STORM_DROP`] units (the ground shadows' plane with it), darkens the storm deck's light by up
+    /// to 30 % and its floor by up to 40 % more (on the whole light of the deck's share), and hangs
+    /// torn low pieces (scud) in the slab's lowest 2,700 units under thick storm deck (one more read
+    /// of the shape volume there), lit as the floor with little ambient lift so they read darker
+    /// than the underside behind them. 0 off.
+    pub storm: f32,
+    /// `rainstorm`, 0..1: with the weather's rainy bit, how much sooner the storm archetype takes
+    /// over ([`archetype_weights_rain`]): 1 is a storm weight of at least 0.7 at any amount and all
+    /// of it from amount 0.6. 0 today's weights.
+    pub rainstorm: f32,
+    /// `lidcap`, 0..1: above cloud amount 0.85 (fully from 0.95) the deck's thinnest few percent,
+    /// by the relief field, keep `1 - 0.4 lidcap` of their cover: brighter patches, not blue
+    /// gaps, so the lid never goes to one flat value. 0 off.
+    pub lidcap: f32,
+    /// `varheight`, 0..1: the fair and broken clouds' base raised by a smooth field over the sky
+    /// ([`raise_field`]: value noise on a 70,000-unit lattice, the same in the three shaders and
+    /// the ground map), up to [`RAISE_SPAN`] (0.14) of the slab at 1 (3,640 units on the fair slab
+    /// of 26,000), so clouds in different parts of the sky sit at different heights while no cloud
+    /// is cut: the base changes by at most 551 units across 5,000 units of ground anywhere
+    /// ([`raise_gradient_bound`]), a gently tilted base at worst. Less as the overcast and storm
+    /// deck takes the sky (times `1 - 0.6` its weight); the whole cloud moves up with its base and
+    /// keeps its height unless that would pass the slab's top, where it is squeezed into the slab
+    /// above its base, so no tower is clipped ([`cloud_raise`]). Until 2026-12-13 it was one value
+    /// per cloud (the per-cloud lattice, a turn in a tenth of a cell) up to 0.40 of the slab, which
+    /// cut a cloud lying across a cell's border with a vertical step of up to 10,400 units. 0 every
+    /// cloud on the slab's floor.
+    pub varheight: f32,
+    /// `high`, 0..1: thin high cloud well above the slab, drawn by the march's own pass [design]:
+    /// layered non-harmonic noise (no periodic carrier) forming soft cirrocumulus cells of varying
+    /// size and density that fray into isolated tufts at the margins, or anisotropic wind-stretched
+    /// cirrus fibres with denser generating heads tapering downwind, or both together with cells
+    /// dissolving into fibres on the downwind side of each patch; low opacity (capped at 0.35),
+    /// lit front-on with a warm low-sun forward lobe, no dark base, never darker than the sky
+    /// behind it, no ground shadow (cloud_archetype_march.wesl `arch_eval_high`). Its amount is
+    /// `high` times the weather's own number ([`high_layer_terms`]: its upper cloud layer's mean
+    /// alpha, or its cloud amount where that is more) times the day's cover ([`high_day_terms`]:
+    /// with the day keys none on about 35 % of the days, a patch or two on 45 %, a broad sheet on
+    /// 20 %; without them a patch-or-two day); its form (cirrocumulus cells to cirrus fibres) from
+    /// the day too. The shipped cirrus veil fades by `high` as the new layer comes in (it takes the
+    /// veil's place; on a day with none the veil is as shipped). 0 off (no read).
+    pub high: f32,
+    /// `highscale`, 0.25..4: the high layer's size (its patches, cells and fibres), 1 as
+    /// designed. Read only with `high`.
+    pub highscale: f32,
+    /// `highwisp`, 0..1: moves the high layer's form from the day's toward cirrocumulus cells (0)
+    /// or anisotropic cirrus fibres along the upper wind (1). 0.5 the day's own. Read only with
+    /// `high`.
+    pub highwisp: f32,
+    /// `deckfog`, 0..1: how much less of the weather's distance fog the clouds take. The weather's
+    /// fog stands for the low air: at 1 a cloud takes the fog of only the stretch of its ray that
+    /// lies in a layer a twentieth of the fog's range deep (that depth over the ray's rise, read on
+    /// the weather's own fog curve), not of its whole distance, as the sky dome takes no distance
+    /// fog and meets the fog colour only at its horizon (medium_trace.wesl `medium_apply_aerial`,
+    /// `DECK_FOG_DEPTH`). Under a fog of 1,000..55,000 at power 0.55 the deck keeps about 0.7 of its
+    /// contrast from 22 to 35 degrees up (it took all of the fog there, or 0.9, at its own
+    /// distance), near the horizon it still fades into the fog as far land does; with long fog
+    /// little changes. Land, the cloud IBL and the reflections keep their fog. 0 off.
+    pub deckfog: f32,
+    /// `underlight`, 0..2: the overcast and storm deck's underside gets a light of its own, the
+    /// diffuse light that comes through the deck: the sky's colour (the weather's own colour of its
+    /// overcast) times the share a thick layer lets through by the cloud above the point (the
+    /// shadow field's column, `1 / (1 + 0.11 tau)` against a column of 20, held to 0.3..1.6: dark
+    /// grey under the thickest parts, never black, pale where the deck is thin), plus a tenth of the
+    /// horizon's colour from the sides. The deck's share of the sky takes the larger of it and its
+    /// own light (sunlit breaks keep theirs); `deckshade` and `storm` then darken it as before.
+    /// 1 as designed; the cloud IBL and the ground keep their light (cloud_archetype_march.wesl
+    /// `arch_under_light`). 0 off.
+    pub underlight: f32,
+}
+
+impl EdgeLab {
+    /// Every key off: the march, the shadow field and the sky light as they were before these keys
+    /// existed (the clouds of upstream main before the look below shipped), the base the tests
+    /// hold each key's switch to (`edge_lab_at_off_values_changes_nothing`).
+    pub const OFF: EdgeLab = EdgeLab {
+        feather: 0.0,
+        vapour: 0.0,
+        toe: 0.10,
+        edgewisp: 0.0,
+        edgeero: 0.0,
+        edgewarp: 0.0,
+        carvevar: 0.0,
+        shapewarp: 0.0,
+        shapemix: 0.0,
+        shapescale: 0.43,
+        varsoft: 0.0,
+        varwisp: 0.0,
+        varscale: 0.0,
+        varero: 0.0,
+        varcell: 13.0,
+        vardens: 0.0,
+        varcarve: 0.0,
+        varwarp: 0.0,
+        varmix: 0.0,
+        dayvar: 0.0,
+        daylayout: 0.0,
+        thinfade: 0.0,
+        thinstart: 0.5,
+        varsize: 0.0,
+        tufts: 0.0,
+        varflat: 0.0,
+        fragments: 0.0,
+        relief: 0.0,
+        deckshade: 0.0,
+        storm: 0.0,
+        rainstorm: 0.0,
+        lidcap: 0.0,
+        varheight: 0.0,
+        high: 0.0,
+        highscale: 1.0,
+        highwisp: 0.5,
+        deckfog: 0.0,
+        underlight: 0.0,
+    };
+
+    /// The values the clouds are drawn with without the lab: every key off for now, the clouds
+    /// as before.
+    pub const SHIPPED: EdgeLab = EdgeLab::OFF;
+
+    /// `lab9` to `lab12` of the uniform, each value held to the range it was meant for.
+    pub fn uniform(&self) -> [Vec4; 4] {
+        [
+            Vec4::new(
+                self.feather.clamp(0.0, 1.0),
+                self.vapour.clamp(0.0, 1.5),
+                self.toe.clamp(0.02, 0.6),
+                self.edgewisp.clamp(0.0, 1.5),
+            ),
+            Vec4::new(
+                self.edgeero.clamp(0.0, 3.0),
+                self.edgewarp.clamp(0.0, 1.5),
+                self.carvevar.clamp(-0.8, 0.8),
+                self.shapewarp.clamp(0.0, 16_000.0),
+            ),
+            Vec4::new(self.shapemix.clamp(0.0, 1.0), self.shapescale.clamp(0.2, 0.9), 0.0, 0.0),
+            Vec4::new(
+                self.varsoft.clamp(0.0, 1.0),
+                self.varwisp.clamp(0.0, 1.0),
+                self.varscale.clamp(0.0, 1.0),
+                self.varero.clamp(0.0, 1.0),
+            ),
+        ]
+    }
+
+    /// `lab13` of the uniform: the detail's channel spreads and the per-cloud lattice's cells.
+    pub fn uniform_cells(&self, detail_spreads: [f32; 2]) -> Vec4 {
+        Vec4::new(detail_spreads[0], detail_spreads[1], self.varcell.clamp(2.0, 64.0).round(), 0.0)
+    }
+
+    /// `lab14` of the uniform, for the global density `dens` (the lab's, after [`EdgeLab::on_day`]):
+    /// x the depth of the per-cloud thinning, `vardens (1 - floor)` with the floor `0.6 / dens` held
+    /// to 1 (so `dens` times a cloud's multiplier is never under 0.6), y `varcarve`, z `varwarp`,
+    /// w `varmix`. All 0 at the off values: the shaders then skip the second lattice.
+    pub fn uniform_cloud(&self, dens: f32) -> Vec4 {
+        let floor = if dens > 0.0 { (0.6 / dens).min(1.0) } else { 1.0 };
+        Vec4::new(
+            self.vardens.clamp(0.0, 1.0) * (1.0 - floor),
+            self.varcarve.clamp(0.0, 1.0),
+            self.varwarp.clamp(0.0, 1.0),
+            self.varmix.clamp(0.0, 1.0),
+        )
+    }
+
+    /// `lab16` of the uniform: x `thinfade`, y `thinstart`; zw 0. x 0 at the off values (every
+    /// column keeps all its extinction).
+    pub fn uniform_thin(&self) -> Vec4 {
+        Vec4::new(self.thinfade.clamp(0.0, 1.0), self.thinstart.clamp(0.05, 2.0), 0.0, 0.0)
+    }
+
+    /// `lab17` of the uniform: x `varsize`, y `tufts`, z `varflat`, w `fragments`, each held to
+    /// 0..1. All 0 at the off values (no shift, no flattening, no fragment read).
+    pub fn uniform_form(&self) -> Vec4 {
+        Vec4::new(
+            self.varsize.clamp(0.0, 1.0),
+            self.tufts.clamp(0.0, 1.0),
+            self.varflat.clamp(0.0, 1.0),
+            self.fragments.clamp(0.0, 1.0),
+        )
+    }
+
+    /// `lab18` of the uniform: x `relief`, y `deckshade`, z `storm`, w `lidcap`, each held to 0..1.
+    /// All 0 at the off values (the deck as it was, no relief hash, no scud read).
+    pub fn uniform_deck(&self) -> Vec4 {
+        Vec4::new(
+            self.relief.clamp(0.0, 1.0),
+            self.deckshade.clamp(0.0, 1.0),
+            self.storm.clamp(0.0, 1.0),
+            self.lidcap.clamp(0.0, 1.0),
+        )
+    }
+
+    /// `lab19` of the uniform: x `varheight` held to 0..1; yzw 0. 0 at the off values (no raise,
+    /// no lattice read).
+    pub fn uniform_height(&self) -> Vec4 {
+        Vec4::new(self.varheight.clamp(0.0, 1.0), 0.0, 0.0, 0.0)
+    }
+
+    /// `lab20.w` of the uniform: `deckfog` held to 0..1. 0 at the off value (the clouds' aerial
+    /// perspective read at their own distance, as before).
+    pub fn uniform_deck_fog(&self) -> f32 {
+        self.deckfog.clamp(0.0, 1.0)
+    }
+
+    /// `lab21.y` of the uniform: `underlight` held to 0..2. 0 at the off value (the deck's
+    /// light as the light model gives it, nothing added).
+    pub fn uniform_under_light(&self) -> f32 {
+        self.underlight.clamp(0.0, 2.0)
+    }
+
+    /// This lab on the game day `t` ([`cloud_day_clock`]) and the global density `dens` moved with
+    /// it: with `dayvar` 0, both as they are. Otherwise each key that is set (away from its
+    /// off value) moves about its centre by `dayvar` times a slow swing of the day ([`day_swing`],
+    /// one phase per key), held to the user's limits: `dens` ±0.15 within 0.6..1 (or the centre if
+    /// outside), `carvevar` ±0.2, `shapewarp` ±35 %, `shapemix` ±0.2 (0.05..1), `shapescale` ±0.08,
+    /// `feather` ±0.15 (0.05..0.6), `vapour` ±0.1 (0..0.4), `toe` ±0.06 (0.10..0.35); a key's own
+    /// value above its upper limit raises that limit to it.
+    pub fn on_day(&self, dens: f32, t: f64) -> (EdgeLab, f32) {
+        let v = self.dayvar.clamp(0.0, 1.0);
+        if v <= 0.0 {
+            return (*self, dens);
+        }
+        let sw = |k: u32| v * day_swing(t, k);
+        let mut e = *self;
+        let dens_out = (dens + 0.15 * sw(0)).clamp(dens.min(0.6), dens.max(1.0));
+        if e.carvevar != 0.0 {
+            e.carvevar = (e.carvevar + 0.2 * sw(1)).clamp(-0.8, 0.8);
+        }
+        if e.shapewarp > 0.0 {
+            e.shapewarp *= 1.0 + 0.35 * sw(2);
+        }
+        if e.shapemix > 0.0 {
+            e.shapemix = (e.shapemix + 0.2 * sw(3)).clamp(0.05, 1.0);
+            e.shapescale = (e.shapescale + 0.08 * sw(4)).clamp(0.2, 0.9);
+        }
+        if e.feather > 0.0 {
+            e.feather = (e.feather + 0.15 * sw(5)).clamp(0.05, self.feather.max(0.6));
+        }
+        if e.vapour > 0.0 {
+            e.vapour = (e.vapour + 0.1 * sw(6)).clamp(0.0, self.vapour.max(0.4));
+        }
+        if e.toe != EdgeLab::OFF.toe {
+            e.toe = (e.toe + 0.06 * sw(7)).clamp(0.10, self.toe.max(0.35));
+        }
+        (e, dens_out)
+    }
+}
+
+/// The game clock the day keys follow, in days: the whole day count `day` (from the sky's
+/// [`crate::sky::SkyState::cloud_day_clock`], which turns exactly when the hour wraps past
+/// midnight) plus the hour over 24, so it runs on continuously through midnight and turns its
+/// whole number there. A forced day (`NVF_PLAY_DEBUG_CLOUD_DAY`) takes the place of the clock source's first day count
+/// `first_day` and counts on from it, so it turns at midnight too. While the clouds' scroll clock
+/// is held (`frozen`, `NVF_PLAY_DEBUG_CLOUD_PHASE`, the still sweeps) the hour is held at noon, so
+/// a sweep over the hours keeps one sky for its day.
+pub fn cloud_day_clock(day: f64, hour: f32, frozen: bool, forced_day: Option<f64>, first_day: f64) -> f64 {
+    let day = match forced_day {
+        Some(f) => f + (day - first_day),
+        None => day,
+    }
+    .floor();
+    let hour = if frozen { 12.0 } else { f64::from(hour).clamp(0.0, 24.0) };
+    day + hour / 24.0
+}
+
+/// `NVF_PLAY_DEBUG_CLOUD_DAY=<n>`: the day number the cloud day keys use in place of the game's
+/// (a developer aid for stills; `None` in a build without the aids, or a value that is not a
+/// finite number at or above 0). Read once.
+pub fn forced_cloud_day() -> Option<f64> {
+    static DAY: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *DAY.get_or_init(|| {
+        let day = crate::dev_aids::var("NVF_PLAY_DEBUG_CLOUD_DAY")
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .filter(|d| d.is_finite() && *d >= 0.0);
+        if let Some(d) = day {
+            info!("clouds: day keys on day {d} (NVF_PLAY_DEBUG_CLOUD_DAY)");
+        }
+        day
+    })
+}
+
+/// [`cloud_day_clock`] for the sky as it stands (the scroll clock's hold and the forced day
+/// included): what the cloud uniform and the ground shadows' override both use.
+pub(crate) fn sky_cloud_day(sky: &crate::sky::SkyState) -> f64 {
+    let (day, hour) = split_cloud_day(sky.cloud_day_clock());
+    let forced = forced_cloud_day();
+    // The first day of the clock's source, which a forced day takes the place of (the developer
+    // aid only).
+    static FIRST: std::sync::Mutex<Option<(Option<u64>, f64)>> = std::sync::Mutex::new(None);
+    let first = match forced {
+        Some(_) => forced_day_first(&mut FIRST.lock().unwrap_or_else(|e| e.into_inner()), sky.clock_source(), day),
+        None => day,
+    };
+    cloud_day_clock(day, hour, crate::cloud_shadows::frozen_phase().is_some(), forced, first)
+}
+
+/// The day a forced cloud day (`NVF_PLAY_DEBUG_CLOUD_DAY`) counts on from: the first `day` seen
+/// from the clock's source `source` (`SkyState::clock_source`), taken again when the source
+/// changes. So the masters' date of a load's first frames, or the sky's own clock before the
+/// first calendar note, does not stay the base once the save's calendar (a new world) is noted:
+/// the forced day is the given one from the moment the game's own clock arrives.
+fn forced_day_first(state: &mut Option<(Option<u64>, f64)>, source: Option<u64>, day: f64) -> f64 {
+    match *state {
+        Some((s, first)) if s == source => first,
+        _ => {
+            *state = Some((source, day));
+            day
+        }
+    }
+}
+
+/// The sky's day-key clock `t` (days) as its whole day and its hour (0..24): a clock that is no
+/// number reads as day 0 at noon.
+pub(crate) fn split_cloud_day(t: f64) -> (f64, f32) {
+    if !t.is_finite() {
+        return (0.0, 12.0);
+    }
+    let day = t.floor();
+    (day, ((t - day) * 24.0) as f32)
+}
+
+/// A slow, smooth swing in -1..1 of the day clock `t` for key `k`: two sines of 3.7 and 9.3 days,
+/// each key at its own phase (golden-angle steps), so the keys do not move together and the
+/// pattern does not repeat within a month [design].
+pub fn day_swing(t: f64, k: u32) -> f32 {
+    let ph = f64::from(k) * 2.399_963;
+    let a = (std::f64::consts::TAU * t / 3.7 + ph).sin();
+    let b = (std::f64::consts::TAU * t / 9.3 + 1.7 * ph + 0.9).sin();
+    (0.6 * a + 0.4 * b) as f32
+}
+
+/// The deal of per-cloud values for day `day` (a whole number): a hash of the day in 1..65535
+/// (odd, so never the deal 0 of the lab without the day keys), exact in `f32` for the uniform.
+pub fn day_deal(day: f64) -> f32 {
+    let d = (day as i64).rem_euclid(1 << 30) as u64;
+    let mut z = d.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z ^= z >> 29;
+    ((z & 0xFFFF) as u32 | 1) as f32
+}
+
+/// `lab15` of the uniform: x the deal of day `t`'s values, y the next day's, z how far the values
+/// have turned toward the next day's (0 until 21:00, 1 at midnight, smooth), w unused. All 0 with
+/// `dayvar` 0 (the deal 0: the values the per-cloud lattice gave before the day keys existed).
+pub fn day_deal_terms(t: f64, dayvar: f32) -> Vec4 {
+    if dayvar <= 0.0 {
+        return Vec4::ZERO;
+    }
+    let day = t.floor();
+    let turn = smoothstep(21.0 / 24.0, 1.0, (t - day) as f32);
+    Vec4::new(day_deal(day), day_deal(day + 1.0), turn, 0.0)
+}
+
+/// LAB `daylayout`: how far the day clock `t` moves the maps' lookup (in map units, unwrapped) and
+/// the noise's (in world units, unwrapped): `daylayout` times (0.2361, 0.1459) of the maps' span a
+/// day (golden-ratio powers, so the days fall at ever new places on the repeating maps), the noise
+/// riding along with the maps (no sliding of the heaps through the clouds) plus 13,500 units a day
+/// of its own across them (the heaps change slowly through the day). Continuous in `t`. Zero with
+/// `daylayout` 0.
+pub fn day_layout(t: f64, daylayout: f32) -> ([f64; 2], [f64; 2]) {
+    let k = f64::from(daylayout.clamp(0.0, 1.0)) * t;
+    if k == 0.0 {
+        return ([0.0; 2], [0.0; 2]);
+    }
+    let uv = [k * 0.236_068, k * 0.145_898];
+    let span = f64::from(ARCHETYPE_WORLD_SPAN);
+    let world = [uv[0] * span + k * 13_500.0 * 0.38, uv[1] * span - k * 13_500.0 * 0.925];
+    (uv, world)
+}
+
+/// One cloud's edge terms from the centre values (`lab9`, `lab10`), the ranges (`lab12`) and the
+/// cloud's own values `cv` (about -1..1, `arch_cloud_vars`): feather, vapour, toe, edgewisp, edgeero,
+/// the wisp mix and the billow mix. The CPU mirror of the shader's per-cloud block; with every
+/// range at 0 each is exactly its centre value.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn cloud_edge_terms(l9: Vec4, l10: Vec4, l12: Vec4, cv: [f32; 3]) -> [f32; 7] {
+    let feather = (l9.x * (1.0 + 0.7 * l12.x * cv[0])).clamp(0.0, 1.0);
+    let toe = (l9.z * (1.0 + 0.5 * l12.x * cv[0])).max(0.02);
+    let edgewisp = l9.w * (1.0 + l12.y * cv[1]).max(0.0);
+    let s = l12.z * cv[1];
+    let wmix = (0.45 + 0.45 * s).clamp(0.0, 1.0);
+    let bmix = (0.40 + 0.45 * s).clamp(0.0, 1.0);
+    let ero_k = (1.0 + l12.w * cv[2]).max(0.0);
+    let vapour_c = l9.y.max(0.0);
+    let vapour = (vapour_c * ero_k).min(vapour_c.max(0.2));
+    [feather, vapour, toe, edgewisp, l10.x * ero_k, wmix, bmix]
+}
+
+/// The per-cloud lattice's hash (cloud_archetype_march.wesl `arch_hash3`): three values in -1..1.
+pub fn lattice_hash3(x: u32, y: u32) -> [f32; 3] {
+    let mut h = x.wrapping_mul(0x8da6_b343) ^ y.wrapping_mul(0xd816_3841) ^ 0x2c1b_3c6d;
+    h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
+    h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
+    h ^= h >> 16;
+    [h & 1023, (h >> 11) & 1023, (h >> 21) & 1023].map(|v| v as f32 * (2.0 / 1023.0) - 1.0)
+}
+
+/// `arch_hash3_deal`: deal 0 with salt 0 is [`lattice_hash3`].
+fn lattice_hash3_deal(x: u32, y: u32, deal: u32, salt: u32) -> [f32; 3] {
+    lattice_hash3(
+        x ^ deal.wrapping_mul(0x9e37_79b9) ^ salt.wrapping_mul(0x632b_e5ab),
+        y.wrapping_add(deal.wrapping_mul(0x85eb_ca6b)).wrapping_add(salt.wrapping_mul(0x27d4_eb2f)),
+    )
+}
+
+/// A cloud's set `salt` of values at map coordinates `uv` on a lattice of `cells` cells, on the
+/// day of `l15` ([`day_deal_terms`]): `arch_cloud_vars_salted`, the CPU mirror for the ground
+/// shadows and the tests. Flat within 0.3 of a cell of each lattice point, turning between.
+pub fn cloud_vars(uv: Vec2, cells: f32, l15: Vec4, salt: u32) -> [f32; 3] {
+    cloud_vars_ramp(uv, cells, l15, salt, [0.3, 0.7])
+}
+
+/// LAB `varheight`: the raise field [`cloud_raise`] takes (`arch_raise_field`), -1..1 at map
+/// coordinates `uv` (the column's own position, no lean) on the day of `l15`: smooth value noise on
+/// a coarse lattice of [`RAISE_CELLS`] cells a side (70,000 units), the turn a smoothstep over the
+/// whole cell, so the value never changes faster than 1.5 times its step per cell along an axis
+/// ([`raise_gradient_bound`]); salt 4, the day's deal turned toward the next day's as the
+/// per-cloud values are. Not the per-cloud lattice: a value per cloud (or any turn narrower than a
+/// cloud) cuts a cloud lying across a border with a vertical step [observed in the owner's stills
+/// with varheight 1, 2026-12-13: straight vertical seams and slab-like faces].
+pub fn raise_field(uv: Vec2, l15: Vec4) -> f32 {
+    smooth_field(uv, l15, 0)
+}
+
+/// LAB `tufts`: the field [`cloud_form`] takes for which clouds are tufts (`arch_raise_field`'s
+/// channel y), -1..1: [`raise_field`]'s lattice and turn, the other bits of the same hash, so
+/// independent of the raise and changing just as slowly ([`tuft_gradient_bound`]). Not the
+/// per-cloud values: their narrow step cut a cloud's extent with a near-vertical face [observed in
+/// the sweep-9 stills of 2026-12-13: a dark vertical-sided stalk under a wide cap with tufts 0.35,
+/// a full rounded cumulus with tufts 0].
+pub fn tuft_field(uv: Vec2, l15: Vec4) -> f32 {
+    smooth_field(uv, l15, 1)
+}
+
+/// `arch_raise_field`'s channel `ch` (0 the raise, 1 the tufts) at `uv` on the day of `l15`.
+fn smooth_field(uv: Vec2, l15: Vec4, ch: usize) -> f32 {
+    let n = RAISE_CELLS;
+    let q = (uv - uv.floor()) * n;
+    let cell = q.floor().min(Vec2::splat(n - 1.0));
+    let f = Vec2::new(smoothstep(0.0, 1.0, q.x - cell.x), smoothstep(0.0, 1.0, q.y - cell.y));
+    let ni = n as u32;
+    let (x0, y0) = (cell.x as u32, cell.y as u32);
+    let (x1, y1) = ((x0 + 1) % ni, (y0 + 1) % ni);
+    let lattice = |deal: u32| {
+        let h = |x: u32, y: u32| lattice_hash3_deal(x, y, deal, 4)[ch];
+        let v0 = h(x0, y0) + (h(x1, y0) - h(x0, y0)) * f.x;
+        let v1 = h(x0, y1) + (h(x1, y1) - h(x0, y1)) * f.x;
+        v0 + (v1 - v0) * f.y
+    };
+    let v = lattice(l15.x as u32);
+    if l15.z > 0.0 {
+        v + (lattice(l15.y as u32) - v) * l15.z
+    } else {
+        v
+    }
+}
+
+/// [`raise_field`]'s lattice: cells a side across the maps' repeat (70,000 units each) [design].
+pub const RAISE_CELLS: f32 = 4.0;
+/// The raise at `varheight` 1 and value 1, as a share of the slab (3,640 units on the fair slab of
+/// 26,000) [design]: small enough that the base never tilts steeply ([`raise_gradient_bound`]).
+/// It was 0.40 on a per-cloud lattice until 2026-12-13.
+pub const RAISE_SPAN: f32 = 0.14;
+
+/// The largest change of the raise, in world units, across `run` units of ground at `varheight`
+/// 1 for a slab of `domain_h`, anywhere: the field's value moves by at most 2 (-1..1) per cell
+/// along an axis, times the smoothstep's steepest 1.5, times the square root of 2 for a diagonal,
+/// so the raise (half the value's range times the span) by at most `1.5 sqrt 2 x span x domain_h`
+/// per cell. For the fair slab of 26,000 units: 551 units across 5,000 (390 along an axis of the
+/// lattice).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn raise_gradient_bound(domain_h: f32, run: f32) -> f32 {
+    1.5 * std::f32::consts::SQRT_2 * RAISE_SPAN * domain_h * run * RAISE_CELLS / ARCHETYPE_WORLD_SPAN
+}
+
+/// LAB `tufts`: half the width of the step from tuft to full cloud in [`tuft_field`]'s 0..1 value
+/// (`ARCH_TUFT_W`) [design]: wide enough that the shift never changes faster than
+/// [`tuft_gradient_bound`].
+pub const TUFT_W: f32 = 0.2;
+
+/// LAB `tufts`: the field's 0..1 value with about `tufts` of the sky below it (`arch_tuft_mid`): a
+/// cubic fitted to the field's spread [design: within 0.07 of `tufts` for 0.1..0.9, counted over
+/// 60 days], `-TUFT_W` at 0 and `1 + TUFT_W` at 1 so no cloud moves at either end, rising
+/// throughout.
+pub fn tuft_mid(tufts: f32) -> f32 {
+    let d = tufts - 0.5;
+    0.5 + d * (0.5 + 3.6 * d * d)
+}
+
+/// The largest change of the tufts' threshold shift, in units of the coverage window, across `run`
+/// units of ground at any `tufts`, anywhere: the field's 0..1 value moves by at most `1.5 sqrt 2`
+/// per cell (as [`raise_gradient_bound`]), the step by at most `1.5 / (2 TUFT_W)` per unit of it,
+/// times the shift's 0.55. 0.3125 of the window across 5,000 units (0.221 along an axis of the
+/// lattice); the per-cloud step it replaced moved 0.55 of the window within about 1,400 units.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn tuft_gradient_bound(run: f32) -> f32 {
+    0.55 * 1.5 / (2.0 * TUFT_W) * 1.5 * std::f32::consts::SQRT_2 * run * RAISE_CELLS / ARCHETYPE_WORLD_SPAN
+}
+
+/// `arch_cloud_vars_ramp`: [`cloud_vars`] with the turn between two lattice points at `ramp` (in
+/// cells).
+fn cloud_vars_ramp(uv: Vec2, cells: f32, l15: Vec4, salt: u32, ramp: [f32; 2]) -> [f32; 3] {
+    let n = cells.round().max(2.0);
+    let q = (uv - uv.floor()) * n;
+    let cell = q.floor().min(Vec2::splat(n - 1.0));
+    let f = Vec2::new(smoothstep(ramp[0], ramp[1], q.x - cell.x), smoothstep(ramp[0], ramp[1], q.y - cell.y));
+    let ni = n as u32;
+    let (x0, y0) = (cell.x as u32, cell.y as u32);
+    let (x1, y1) = ((x0 + 1) % ni, (y0 + 1) % ni);
+    let mix3 = |a: [f32; 3], b: [f32; 3], s: f32| [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, a[2] + (b[2] - a[2]) * s];
+    let lattice = |deal: u32| {
+        let v0 = mix3(lattice_hash3_deal(x0, y0, deal, salt), lattice_hash3_deal(x1, y0, deal, salt), f.x);
+        let v1 = mix3(lattice_hash3_deal(x0, y1, deal, salt), lattice_hash3_deal(x1, y1, deal, salt), f.x);
+        mix3(v0, v1, f.y)
+    };
+    let v = lattice(l15.x as u32);
+    if l15.z > 0.0 {
+        mix3(v, lattice(l15.y as u32), l15.z)
+    } else {
+        v
+    }
+}
+
+/// The cloud lab's terms the ground shadow map takes ([`CloudArchetypeCpuMaps::compose_shadow_map_lab`]):
+/// the lattice's cells (`lab13.z`), `lab14` (the per-cloud density), `lab15` (the day's deal),
+/// `lab16` (the thin fade), `lab17` (the clouds' form and the fragments), `lab18` (the deck's
+/// relief, storm scud and lid), `lab19` (the clouds' raise) with `raise_shift`, the move in map
+/// units of a cloud raised by the whole slab, along the light ([`ground_raise_shift`]). The default
+/// is every term off.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroundLab {
+    pub cells: f32,
+    pub l14: Vec4,
+    pub l15: Vec4,
+    pub l16: Vec4,
+    pub l17: Vec4,
+    pub l18: Vec4,
+    pub l19: Vec4,
+    pub raise_shift: Vec2,
+}
+
+/// [`GroundLab::key`]: what the ground shadow map is recomposed for.
+pub type GroundKey = [i32; 11];
+
+impl GroundLab {
+    /// Whether any term changes the fair and broken layers' part of the map.
+    pub fn on(&self) -> bool {
+        self.l14.x != 0.0 || self.l16.x != 0.0 || self.l17 != Vec4::ZERO || self.l19.x != 0.0
+    }
+
+    /// Whether any term changes the overcast and storm layers' part (`relief`, `storm`, `lidcap`;
+    /// `deckshade` is light only).
+    pub fn deck_on(&self) -> bool {
+        self.l18.x != 0.0 || self.l18.z != 0.0 || self.l18.w != 0.0
+    }
+
+    /// What the map is recomposed for when it changes: the terms in steps fine enough not to be
+    /// seen (the day's turn in sixteenths).
+    pub fn key(&self) -> GroundKey {
+        if !self.on() && !self.deck_on() {
+            return [0; 11];
+        }
+        let q = |v: f32| (v * 64.0).round() as i32;
+        [
+            (self.l14.x * 256.0).round() as i32,
+            (self.l16.x * 256.0).round() as i32 + 1024 * q(self.l16.y),
+            self.l15.x as i32,
+            self.l15.y as i32,
+            (self.l15.z * 16.0).round() as i32,
+            q(self.l17.x) + 128 * q(self.l17.y),
+            q(self.l17.z) + 128 * q(self.l17.w),
+            q(self.l18.x) + 128 * q(self.l18.z),
+            q(self.l18.w) + 128 * q(self.l19.x),
+            // The raise's move along the light, in quarter-texel steps of the map at the most raise.
+            if self.l19.x > 0.0 { (self.raise_shift.x * 512.0).round() as i32 } else { 0 },
+            if self.l19.x > 0.0 { (self.raise_shift.y * 512.0).round() as i32 } else { 0 },
+        ]
+    }
+}
+
+/// Smooth value noise in -1..1 on the unit torus, on a lattice of `n` cells (whole numbers) a
+/// side, the lattice hash's first value (`salt`, deal 0) at the corners: cloud_archetype_march.wesl
+/// `arch_value2`.
+fn value2(uv: Vec2, n: Vec2, salt: u32) -> f32 {
+    let q = (uv - uv.floor()) * n;
+    let c = q.floor().min(n - Vec2::ONE);
+    let f = q - c;
+    let s = f * f * (Vec2::splat(3.0) - 2.0 * f);
+    let (nx, ny) = (n.x as u32, n.y as u32);
+    let (x0, y0) = (c.x as u32, c.y as u32);
+    let (x1, y1) = ((x0 + 1) % nx, (y0 + 1) % ny);
+    let h = |x: u32, y: u32| lattice_hash3_deal(x, y, 0, salt)[0];
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    lerp(lerp(h(x0, y0), h(x1, y0), s.x), lerp(h(x0, y1), h(x1, y1), s.x), s.y)
+}
+
+/// LAB `relief` and `lidcap`: the deck's relief field at map coordinates `uv`, about -1..1
+/// (cloud_archetype_march.wesl `arch_deck_relief`); 0 with both off.
+pub fn deck_relief(l18: Vec4, uv: Vec2) -> f32 {
+    if l18.x <= 0.0 && l18.w <= 0.0 {
+        return 0.0;
+    }
+    let r = Vec2::new(uv.x + uv.y, uv.y);
+    let r2 = Vec2::new(uv.x - uv.y, uv.x + 2.0 * uv.y) + Vec2::new(0.31, 0.17);
+    0.65 * value2(r, Vec2::new(6.0, 15.0), 5) + 0.35 * value2(r2, Vec2::new(14.0, 33.0), 6)
+}
+
+/// LAB deck terms at the relief `rel` and the cloud amount `amount` (cloud_archetype_march.wesl
+/// `arch_deck_terms`): how far the deck's profile is read higher (world units), its top's factor,
+/// its cover's factor. 0, 1 and 1 with `relief` and `lidcap` at 0.
+pub fn deck_terms(l18: Vec4, amount: f32, rel: f32) -> [f32; 3] {
+    let k = l18.x * rel;
+    let mut cov_k = 1.0 + if k > 0.0 { 0.25 } else { 0.50 } * k;
+    if l18.w > 0.0 {
+        let lid = l18.w * smoothstep(0.85, 0.95, amount) * (1.0 - smoothstep(-0.65, -0.45, rel));
+        cov_k *= 1.0 - 0.4 * lid;
+    }
+    [2600.0 * k, 1.0 + 0.40 * k, cov_k]
+}
+
+/// One cloud's threshold shift and top factor from `lab17`, its third set of values `cf` (x for
+/// varsize, z for varflat) and the tufts' field `tv` ([`tuft_field`] at the same point):
+/// cloud_archetype_march.wesl `arch_cloud_form` (0 and 1 with `lab17.xyz` at 0).
+pub fn cloud_form(l17: Vec4, cf: [f32; 3], tv: f32) -> [f32; 2] {
+    if l17.truncate() == Vec3::ZERO {
+        return [0.0, 1.0];
+    }
+    let tufts = l17.y.clamp(0.0, 1.0);
+    // A wide step at a threshold that runs off the field's ends at 0 and 1, so the share starts
+    // from none and the shift is never steep (tuft_gradient_bound).
+    let tuft_shift = if tufts > 0.0 {
+        let mid = tuft_mid(tufts);
+        let tuft_u = 0.5 + 0.5 * tv.clamp(-1.0, 1.0);
+        0.55 * (1.0 - smoothstep(mid - TUFT_W, mid + TUFT_W, tuft_u) - tufts)
+    } else {
+        0.0
+    };
+    let shift = l17.x.clamp(0.0, 1.0) * 0.35 * cf[0] + tuft_shift;
+    let flat_k = 1.0 - 0.55 * l17.z.clamp(0.0, 1.0) * (0.5 + 0.5 * cf[2]).max(0.0).sqrt();
+    [shift, flat_k]
+}
+
+/// The fragments' height over the threshold at a point whose own is `d_cap`, the finer octave's
+/// percentile there `pf`: cloud_archetype_march.wesl `arch_frag_cap` after its read (`d_cap` with
+/// `lab17.w` at 0 or outside the ring).
+pub fn frag_cap(l17: Vec4, d_cap: f32, pf: f32) -> f32 {
+    if l17.w <= 0.0 || d_cap > 0.0 || d_cap <= -0.5 {
+        return d_cap;
+    }
+    let ring = smoothstep(-0.5, -0.32, d_cap) * (1.0 - smoothstep(-0.16, -0.06, d_cap));
+    if ring <= 0.0 {
+        return d_cap;
+    }
+    let thr_f = 1.0 - 0.45 * l17.w.clamp(0.0, 1.0);
+    let f = (pf - thr_f) / (1.0 - thr_f).max(0.05);
+    d_cap.max(0.5 * ring * f)
+}
+
+/// [`GroundLab`] from the cloud lab on the game day `t` ([`sky_cloud_day`]), as the cloud uniform
+/// sets the same terms.
+pub(crate) fn ground_lab(t: f64) -> GroundLab {
+    let lab = cloud_lab();
+    let (e, dens) = lab.edges.on_day(lab.dens, t);
+    GroundLab {
+        cells: e.uniform_cells([0.0; 2]).z,
+        l14: e.uniform_cloud(dens),
+        l15: day_deal_terms(t, e.dayvar),
+        l16: e.uniform_thin(),
+        l17: e.uniform_form(),
+        l18: e.uniform_deck(),
+        l19: e.uniform_height(),
+        raise_shift: Vec2::ZERO,
+    }
+}
+
+/// LAB `varheight`: the clouds' raise as a share of the slab from `lab19`, the weights and the raise
+/// field's value `v` ([`raise_field`]; cloud_archetype_march.wesl `arch_cloud_raise`): 0 to
+/// [`RAISE_SPAN`] at 1, linear in the field (no push toward the ends, which would steepen it), less
+/// under the deck; 0 with it off.
+pub fn cloud_raise(l19: Vec4, weights: [f32; 4], v: f32) -> f32 {
+    if l19.x <= 0.0 {
+        return 0.0;
+    }
+    let deck = (weights[2] + weights[3]).clamp(0.0, 1.0);
+    l19.x.clamp(0.0, 1.0) * RAISE_SPAN * (1.0 - 0.6 * deck) * (0.5 + 0.5 * v.clamp(-1.0, 1.0))
+}
+
+/// LAB `high`: the weather's upper cloud layer's own mean alpha from the covers composed for the
+/// live weathers (`weathers`, in the live order, and their shares of the sky `live`,
+/// cloud_shadows.rs `CloudCoverOutput::contributors`). The upper layer is WTHR cloud layer 0 (DNAM),
+/// which the renderer puts on `clouds.nif`'s first shape, `CloudDome`, the dome overhead; layers 1
+/// to 3 go on the horizon and lower shapes (docs/spec-notes/world.md, sky). A weather's cover gives
+/// that layer's visible share `s` among its own layers and its mean cover `m`; the layers in front of
+/// it let `1 - m + s` through if they lie independently of it [hypothesis], so its own mean alpha is
+/// `s / (1 - m + s)`. Weighted by the live shares of the covers composed; `None` with none composed
+/// (the atmosphere state then holds its value, and eases the jump when a cover lands:
+/// `CloudAtmosphereState::ease_upper`).
+pub fn upper_layer_presence(weathers: &[Option<crate::cloud_shadows::WeatherCover>; 2], live: [(Option<u32>, f32); 2]) -> Option<f32> {
+    let (mut sum, mut total) = (0.0f32, 0.0f32);
+    for (c, (_, w)) in weathers.iter().zip(live) {
+        let Some(c) = c else { continue };
+        let w = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
+        let s = if c.shares[0].is_finite() { c.shares[0].clamp(0.0, 1.0) } else { 0.0 };
+        let m = if c.mean.is_finite() { c.mean.clamp(0.0, 1.0) } else { 0.0 };
+        sum += w * (s / (1.0 - m + s).max(0.05)).clamp(0.0, 1.0);
+        total += w;
+    }
+    (total > 1e-6).then(|| sum / total)
+}
+
+/// The high layer's own drift, world units per second of the cloud clock [design: slow, and across
+/// the low clouds' fixed drift (180, 110), so the two layers are seen to move apart].
+const HIGH_DRIFT_PER_SEC: [f64; 2] = [-70.0, 45.0];
+
+/// LAB `high`: the high layer's drift at cloud clock `cloud_secs`, in world units, wrapped at
+/// [`WIND_WRAP`] as the low clouds' noise drift is.
+pub fn high_drift(cloud_secs: f64) -> Vec2 {
+    Vec2::new(
+        (cloud_secs * HIGH_DRIFT_PER_SEC[0]).rem_euclid(WIND_WRAP) as f32,
+        (cloud_secs * HIGH_DRIFT_PER_SEC[1]).rem_euclid(WIND_WRAP) as f32,
+    )
+}
+
+/// LAB `high` with `dayvar`: the day's terms for the high layer from the day's deal (`lab15`,
+/// [`day_deal_terms`]), turning to the next day's between 21:00 and midnight as the low clouds'
+/// values do: `[cover, form]`. `cover`, the factor on the layer's amount, from the deal's first
+/// value `u` (uniform over the deals) [design: the shares a guess at a desert sky's]: 35 % of the
+/// days none (`u` under 0.35, factor 0), 45 % a patch or two (0.3 rising to 0.7), 20 % a broad sheet
+/// (1.3 rising to 1.6). `form`, 0..1, from a second value: 0 cirrocumulus cells (soft irregular
+/// clumps and dapples), 0.5 mixed cells dissolving downwind into fibres, 1 anisotropic cirrus
+/// fibres along the wind (the shader shifts it over the sky and downwind across each patch, and
+/// maps `highwisp` through [`high_layer_form`]). Without the day keys (deal 0) a patch-or-two day
+/// of mixed cells and fibres: `[0.5, 0.35]`.
+pub fn high_day_terms(l15: Vec4) -> [f32; 2] {
+    if l15 == Vec4::ZERO {
+        return [0.5, 0.35];
+    }
+    let terms = |deal: f32| {
+        let d = f64::from(deal);
+        let u = (d * 0.618_034 + 0.137).fract() as f32;
+        let cover = if u < 0.35 {
+            0.0
+        } else if u < 0.80 {
+            0.3 + 0.4 * (u - 0.35) / 0.45
+        } else {
+            1.3 + 0.3 * (u - 0.80) / 0.20
+        };
+        [cover, (d * 0.754_877_7 + 0.31).fract() as f32]
+    };
+    let (a, b) = (terms(l15.x), terms(l15.y));
+    let k = l15.z.clamp(0.0, 1.0);
+    [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k]
+}
+
+/// `lab19.yzw` and `lab20` of the uniform for the high layer: its amount `high` times the
+/// weather's own number (its upper layer's mean alpha `upper`, [`upper_layer_presence`], or its
+/// cloud amount `amount` where that is more: most Mojave weathers leave layer 0 empty) times the
+/// day's cover ([`high_day_terms`]; none on about a third of the days with the day keys), its scale
+/// and wispiness, its drift and the cirrus veil's fade: `high` times the
+/// weather's number with the day's factor over [`HIGH_VEIL_RAMP`] (held to 1), so the veil gives way
+/// as the layer comes in and comes back as it goes, with no step when the layer's amount reaches 0.
+/// All 0 with `high` 0 or the layer's amount 0 (the shaders then read nothing for it, and the veil
+/// is as shipped).
+pub fn high_layer_terms(e: &EdgeLab, upper: f32, amount: f32, l15: Vec4, cloud_secs: f64) -> (Vec3, Vec4) {
+    let high = e.high.clamp(0.0, 1.0);
+    let base = upper.clamp(0.0, 1.0).max(amount.clamp(0.0, 1.0));
+    let own = (base * high_day_terms(l15)[0]).clamp(0.0, 1.0);
+    let a = (high * own).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return (Vec3::ZERO, Vec4::ZERO);
+    }
+    let d = high_drift(cloud_secs);
+    let veil_fade = high * (own / HIGH_VEIL_RAMP).min(1.0);
+    (
+        Vec3::new(a, e.highscale.clamp(0.25, 4.0), e.highwisp.clamp(0.0, 1.0)),
+        Vec4::new(d.x, d.y, veil_fade, 0.0),
+    )
+}
+
+/// LAB `high`: the weather's number (with the day's factor) at which the high layer has taken the
+/// cirrus veil's place by the whole of `high`; below it the veil fades in proportion [design].
+const HIGH_VEIL_RAMP: f32 = 0.15;
+
+/// Non-harmonic repeats (world units at `highscale` 1) of the high cloud layer's cirrocumulus
+/// cells and anisotropic cirrus fibres, mirroring `ARCH_HIGH_CELL_COARSE`, `ARCH_HIGH_CELL_FINE`,
+/// `ARCH_HIGH_FIBRE_MAIN`, `ARCH_HIGH_FIBRE_LONG` and `ARCH_HIGH_FIBRE_SHEET` in
+/// `cloud_archetype_march.wesl` [design].
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_CELL_COARSE: f32 = 28_000.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_CELL_FINE: f32 = 15_400.0;
+/// Along-wind elongation ratios of the cirrocumulus cell octaves, mirroring
+/// `ARCH_HIGH_CELL_STRETCH_COARSE` and `ARCH_HIGH_CELL_STRETCH_FINE` in
+/// `cloud_archetype_march.wesl` [design].
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_CELL_STRETCH_COARSE: f32 = 1.50;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_CELL_STRETCH_FINE: f32 = 1.35;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_FIBRE_MAIN: f32 = 15_000.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_FIBRE_LONG: f32 = 24_500.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_FIBRE_SHEET: f32 = 34_000.0;
+/// Gentle wind-aligned shear and broad cross-wind undulation amplitudes (world units at
+/// `highscale` 1), mirroring `ARCH_HIGH_SHEAR_ALONG`, `ARCH_HIGH_SHEAR_ACROSS`, and
+/// `ARCH_HIGH_CELL_NUDGE_ALONG` in `cloud_archetype_march.wesl` [design].
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_SHEAR_ALONG: f32 = 1_500.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_SHEAR_ACROSS: f32 = 350.0;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_CELL_NUDGE_ALONG: f32 = 150.0;
+
+/// Peak opacity cap of the high cloud layer, mirroring `ARCH_HIGH_ALPHA_MAX` in
+/// `cloud_archetype_march.wesl` [design].
+#[cfg_attr(not(test), allow(dead_code))]
+pub const HIGH_ALPHA_MAX: f32 = 0.35;
+
+/// CPU mirror of the high layer's wind-frame coordinate displacement in `arch_eval_high`
+/// (`cloud_archetype_march.wesl`) [design]: returns `(macro_disp, cell_disp)` in `(along, across)`
+/// wind coordinates for smooth shear samples `sh_a`, `sh_b` (`0..=1`), along-wind cell shear
+/// `cell_shear` (`-1..=1`), and `scale` (`0.25..=4.0`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn high_wind_displacement(sh_a: f32, sh_b: f32, cell_shear: f32, scale: f32) -> (Vec2, Vec2) {
+    let s = scale.clamp(0.25, 4.0);
+    let macro_disp = Vec2::new(
+        (sh_a * 2.0 - 1.0) * (HIGH_SHEAR_ALONG * s),
+        (sh_b * 2.0 - 1.0) * (HIGH_SHEAR_ACROSS * s),
+    );
+    let cell_disp = Vec2::new(
+        macro_disp.x + cell_shear * (HIGH_CELL_NUDGE_ALONG * s),
+        macro_disp.y,
+    );
+    (macro_disp, cell_disp)
+}
+
+/// CPU mirror of `arch_high_form` in `cloud_archetype_march.wesl` [design]: maps the day's form
+/// centre `day_form` (0..1), uncorrelated sky-wide variation `sky_var` (`pc.b - pc.a`), downwind
+/// patch gradient `downwind` (`-1..=1`, positive on the downwind half of a patch), and `highwisp`
+/// (0 pure cirrocumulus cells, 0.5 the day's own form, 1 pure cirrus fibres) into `0..=1`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn high_layer_form(day_form: f32, wisp: f32, sky_var: f32, downwind: f32) -> f32 {
+    let base = (day_form + 0.25 * sky_var + 0.28 * downwind).clamp(0.0, 1.0);
+    let w = wisp.clamp(0.0, 1.0);
+    if w < 0.5 {
+        base * (w * 2.0)
+    } else {
+        base + (1.0 - base) * ((w - 0.5) * 2.0)
+    }
+}
+
+/// CPU mirror of `arch_high_cell_density` and opacity mapping in `arch_eval_high`
+/// (`cloud_archetype_march.wesl`) [design]: returns the cirrocumulus opacity (before horizon and
+/// low-amount fades) for linear patch envelope `env_lin` (`0..=1`), layered non-harmonic cellular
+/// billows (`cell_big`, `cell_mid`, `cell_med2`, `cell_fine` in `0..=1`), larger-scale size,
+/// clustering and contrast noises (`size_noise`, `cluster_noise`, `contrast_noise` in `0..=1`),
+/// projected horizontal footprint `foot_h` (world units), and `scale` (`0.25..=4.0`).
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn high_cell_veil_alpha(
+    env_lin: f32,
+    cell_big: f32,
+    cell_mid: f32,
+    cell_med2: f32,
+    cell_fine: f32,
+    size_noise: f32,
+    cluster_noise: f32,
+    contrast_noise: f32,
+    foot_h: f32,
+    scale: f32,
+) -> f32 {
+    let e = env_lin.clamp(0.0, 1.0);
+    if e <= 0.0 {
+        return 0.0;
+    }
+    let env = e * e * (3.0 - 2.0 * e);
+    let haze = e * e * 0.45;
+    let s = scale.clamp(0.25, 4.0);
+    let keep_fine = 1.0 - smoothstep(320.0 * s, 1050.0 * s, foot_h);
+    let keep_coarse = 1.0 - smoothstep(900.0 * s, 2600.0 * s, foot_h);
+    let c_big = 0.5 + (cell_big - 0.5) * keep_coarse;
+    let c_med2 = 0.5 + (cell_med2 - 0.5) * keep_coarse;
+    let c_mid = 0.5 + (cell_mid - 0.5) * keep_fine;
+    let c_fine = 0.5 + (cell_fine - 0.5) * keep_fine;
+
+    let size_mod = smoothstep(0.18, 0.82, size_noise);
+    let group_mix = 0.35 + 0.35 * smoothstep(0.20, 0.80, cluster_noise);
+    let coarse_c = c_med2 + (c_big - c_med2) * group_mix;
+    let fine_c = c_fine + (c_mid - c_fine) * group_mix;
+    let raw_cell = coarse_c + (fine_c - coarse_c) * (0.22 + 0.56 * size_mod);
+
+    let fill_shift = (cluster_noise - 0.5) * 0.14;
+    let c_soft = smoothstep(0.16, 0.84, raw_cell + fill_shift);
+    let margin = 1.0 - smoothstep(0.14, 0.72, env);
+    let puff_k = 0.30 + 0.55 * margin;
+    let c_puff = c_soft + (c_soft * c_soft - c_soft) * puff_k;
+
+    let fine_erode_raw = smoothstep(0.16, 0.80, 0.55 * c_fine + 0.45 * c_mid);
+    let margin_erode = 1.0 + (fine_erode_raw - 1.0) * (margin * 0.82 * keep_fine);
+    let tufts = c_puff * margin_erode;
+
+    let tex_contrast = (0.28 + (0.94 - 0.28) * smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_coarse);
+    let veil_base = env * env * (0.52 + (0.12 - 0.52) * tex_contrast);
+    let clump_gain = (0.45 + (0.96 - 0.45) * tex_contrast) * (0.68 + 0.52 * cluster_noise);
+    let cell_d = (veil_base + env * clump_gain * tufts).clamp(0.0, 1.0);
+    (0.34 * cell_d + 0.03 * haze).min(HIGH_ALPHA_MAX)
+}
+
+/// CPU mirror of `arch_high_fibre_density` and opacity mapping in `arch_eval_high`
+/// (`cloud_archetype_march.wesl`) [design]: returns the anisotropic cirrus fibre opacity (before
+/// horizon and low-amount fades) for linear patch envelope `env_lin` (`0..=1`), three wind-stretched
+/// noise pairs (`s1_b`, `s1_a`, `s2_b`, `s2_a`, `s3_a`, `s3_b` in `0..=1`), local generating-head
+/// and upwind tail-feed noises (`head_noise`, `tail_noise`), patch variation and contrast noises
+/// (`var_noise`, `contrast_noise`), projected horizontal footprint `foot_h`, and `scale`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn high_fibre_alpha(
+    env_lin: f32,
+    s1_b: f32,
+    s1_a: f32,
+    s2_b: f32,
+    s2_a: f32,
+    s3_a: f32,
+    s3_b: f32,
+    head_noise: f32,
+    tail_noise: f32,
+    var_noise: f32,
+    contrast_noise: f32,
+    foot_h: f32,
+    scale: f32,
+) -> f32 {
+    let e = env_lin.clamp(0.0, 1.0);
+    if e <= 0.0 {
+        return 0.0;
+    }
+    let env = e * e * (3.0 - 2.0 * e);
+    let haze = e * e * 0.45;
+    let s = scale.clamp(0.25, 4.0);
+    let keep_f_fine = 1.0 - smoothstep(320.0 * s, 1050.0 * s, foot_h);
+    let keep_f_mid = 1.0 - smoothstep(750.0 * s, 2300.0 * s, foot_h);
+    let s1_broad = smoothstep(0.18, 0.86, 0.5 + (s1_b - 0.5) * keep_f_mid);
+    let s1_fine = smoothstep(0.24, 0.88, 0.5 + (s1_a - 0.5) * keep_f_fine);
+    let s2_broad = smoothstep(0.20, 0.86, 0.5 + (s2_b - 0.5) * keep_f_mid);
+    let s2_fine = smoothstep(0.22, 0.88, 0.5 + (s2_a - 0.5) * keep_f_fine);
+    let s3_sheet = smoothstep(0.16, 0.84, 0.5 + (s3_a - 0.5) * keep_f_mid);
+    let s3_brush = smoothstep(0.20, 0.86, 0.5 + (s3_b - 0.5) * keep_f_mid);
+
+    let head = smoothstep(0.32, 0.84, head_noise);
+    let tail = smoothstep(0.26, 0.82, tail_noise);
+    let head_body = (0.55 * s1_broad + 0.45 * s3_brush)
+        * (0.35 + 0.65 * s1_broad)
+        * (0.30 + 0.70 * head)
+        * (0.55 + 0.45 * s3_sheet);
+    let tail_strands = (0.48 * s2_broad * (0.35 + 0.65 * s3_brush)
+        + 0.32 * s2_fine * s2_fine
+        + 0.28 * s1_fine * s1_fine)
+        * (0.28 + 0.72 * tail.max(0.55 * head));
+
+    let fib_contrast = (0.32 + (0.94 - 0.32) * smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_f_mid);
+    let veil_f = env * env * (0.08 + 0.28 * (1.0 - fib_contrast) + 0.14 * s3_sheet);
+    let strand_d = (0.58 * head_body + 0.68 * tail_strands) * (0.55 + (1.15 - 0.55) * fib_contrast);
+    let fib_d = (veil_f + env * strand_d * (0.65 + 0.50 * var_noise)).clamp(0.0, 1.0);
+    (0.34 * fib_d + 0.03 * haze).min(HIGH_ALPHA_MAX)
+}
+
+/// [`GroundLab::raise_shift`]: where a cloud raised by the whole slab (`domain_h` world units)
+/// casts its shadow on the ground map, relative to the slab's floor, in map units, for the light
+/// toward `light` (Bevy axes, the sun's or the moon's): its horizontal part over its height (held
+/// to a sine of 0.2 at least, where the cloud shadows fade out anyway: sun_visibility.wesl) times
+/// the slab, over the maps' span. The ground's shader projects the map from the floor along the
+/// light (`nvf_cloud_weather`), so the cloud above a point of the map at that height is this far
+/// along it.
+pub fn ground_raise_shift(light: Vec3, domain_h: f32) -> Vec2 {
+    let up = light.y.max(0.2);
+    Vec2::new(light.x, light.z) / up * (domain_h / ARCHETYPE_WORLD_SPAN)
+}
+
+/// The share of a column's extinction the LAB `thinfade` leaves at the map's height over the
+/// threshold `d_cap` (`lab16`): cloud_archetype_march.wesl `arch_thin_keep`. 1 with `thinfade` 0.
+pub fn thin_keep(l16: Vec4, d_cap: f32) -> f32 {
+    1.0 - l16.x * (1.0 - smoothstep(0.0, l16.y.max(0.05), d_cap))
+}
+
+/// One cloud's body terms from `lab10`, `lab11`, `lab14` and the cloud's second set of values `cw`
+/// (about -1..1, `arch_cloud_vars_salted(uv, 1u)`; `cmix` the third set's x): the density
+/// multiplier, the carve's swing value (to mix with the regime's by `lab14.y`), the shape warp's
+/// factor and the coarse shape lookup's share. The CPU mirror of the shader's block; with `lab14`
+/// at 0 they are 1, the cloud's value (unused), 1 and `shapemix`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn cloud_body_terms(l11: Vec4, l14: Vec4, cw: [f32; 3], cmix: f32) -> [f32; 4] {
+    let dens = 1.0 - l14.x * (0.5 + 0.5 * cw[0]);
+    let warp = (1.0 + l14.z * cw[2]).max(0.0);
+    let mix_share = (l11.x * (1.0 + l14.w * cmix)).clamp(0.0, 1.0);
+    [dens, cw[1], warp, mix_share]
+}
+
+/// The share of the core's extinction at one point of a fair or broken cell, from the profile on
+/// (steps 3 to 5 of `arch_density_cells`, before `core_mod` and the base's fade), for given noise
+/// values: `n_s` the shape noise, `detail` the detail's four channels, `regime` the map's B,
+/// `z_edge` the ramp before the feather, `gain` the detail gain (`ARCH_DETAIL_GAIN x detail`),
+/// `rescale` `lab5.z`, `cv` the cloud's own values, `cw` its second set (density, carve, warp),
+/// `dens` the global density the floor of `vardens` is set for. The result includes the cloud's
+/// density multiplier (`vardens`). The CPU mirror of the shader's arithmetic, for the tests.
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn cell_extinction_share(
+    d_prof: f32,
+    z_soft: f32,
+    n_s: f32,
+    carve: f32,
+    detail: [f32; 4],
+    wisp: f32,
+    regime: f32,
+    z_edge: f32,
+    stops: f32,
+    gain: f32,
+    rescale: f32,
+    e: &EdgeLab,
+    dens: f32,
+    cv: [f32; 3],
+    cw: [f32; 3],
+) -> f32 {
+    let [l9, l10, l11, l12] = e.uniform();
+    let l14 = e.uniform_cloud(dens);
+    let [feather, veil, toe, edgewisp, edgeero, wmix, bmix] = cloud_edge_terms(l9, l10, l12, cv);
+    let [dens_k, carve_own, _, _] = cloud_body_terms(l11, l14, cw, 0.0);
+    let swing = (2.0 * regime - 1.0) + (carve_own - (2.0 * regime - 1.0)) * l14.y;
+    let carve_k = (1.0 + l10.z * swing).max(0.2);
+    let c_s = carve * carve_k * n_s;
+    let raw1 = (d_prof - c_s) / (z_soft - c_s).max(0.15);
+    if raw1 <= -veil {
+        return 0.0;
+    }
+    let s1 = raw1.clamp(0.0, 1.0);
+    let margin = 1.0 - smoothstep(0.0, 0.5, s1);
+    let f_bil = (0.5 + 0.8 * s1 - 1.2 * wisp - edgewisp * margin).clamp(0.0, 1.0);
+    let n_wisp = detail[0] + (detail[1] - detail[0]) * wmix;
+    let n_billow = detail[2] + (detail[3] - detail[2]) * bmix;
+    let n_d = n_wisp + (n_billow - n_wisp) * f_bil;
+    let c_d = (0.60 + 0.20 * wisp) * n_d * gain * (1.0 + edgeero * margin);
+    let s2raw = (raw1.min(1.0) - c_d) / (1.0 - rescale * c_d).max(0.25);
+    let s2 = s2raw.clamp(0.0, 1.0);
+    let mut z = z_edge;
+    if feather > 0.0 {
+        let soft = z.max(0.85);
+        z = soft + (z - soft) * smoothstep(0.0, feather, s2);
+    }
+    let z_c = z.max(0.05);
+    let s3 = ((s2raw + veil * z_c) / (z_c * (1.0 + veil))).clamp(0.0, 1.0);
+    (-stops * (1.0 - s3)).exp2() * smoothstep(0.0, toe, s3) * dens_k
+}
+
+impl CloudLab {
+    /// The values the clouds are drawn with when no lab is set (a release build always).
+    pub fn shipped() -> CloudLab {
+        CloudLab {
             dens: 1.0,
             stops: None,
             window: None,
@@ -954,67 +2208,124 @@ pub fn cloud_lab() -> &'static CloudLab {
             night: 1.0,
             overcast: 1.0,
             flash: 0.0,
-        };
-        // Developer aid: `dev_aids::var` is `None` without a look in a release build (see above).
-        if let Some(text) = crate::dev_aids::var("NVF_CLOUD_LAB") {
-            for part in text.split(',') {
-                let Some((key, value)) = part.split_once('=') else { continue };
-                let Ok(v) = value.trim().parse::<f32>() else { continue };
-                match key.trim() {
-                    "dens" => lab.dens = v,
-                    "stops" => lab.stops = Some(v),
-                    "window" => lab.window = Some(v),
-                    "carve" => lab.carve = Some(v),
-                    "light" => lab.lab0[0] = v,
-                    "edge" => lab.lab0[1] = v,
-                    "reach" => lab.lab0[2] = v,
-                    "att" => lab.lab0[3] = v,
-                    "detail" => lab.lab1[0] = v,
-                    "amb" => lab.lab1[1] = v,
-                    "sun" => lab.lab1[2] = v,
-                    "bend" => lab.lab1[3] = v,
-                    "back" => lab.lab2[0] = v,
-                    "upreach" => lab.lab2[1] = v,
-                    "wispamp" => lab.lab2[2] = v,
-                    "aofloor" => lab.lab2[3] = v,
-                    "thr" => lab.thr = v,
-                    "g0" => lab.lab3[0] = v,
-                    "g1" => lab.lab3[1] = v,
-                    "w1" => lab.lab3[2] = v,
-                    "cap" => lab.lab3[3] = v,
-                    "zen" => lab.lab4[0] = v,
-                    "ring" => lab.lab4[1] = v,
-                    "ground" => lab.lab4[2] = v,
-                    "veil" => lab.lab4[3] = v,
-                    "step" => lab.lab5[0] = v,
-                    "ambk" => lab.lab5[1] = v,
-                    "rescale" => lab.lab5[2] = v,
-                    "cirgain" => lab.lab5[3] = v,
-                    "cirmip" => lab.lab6[0] = v,
-                    "cirbend" => lab.lab6[1] = v,
-                    "shadow" => lab.lab6[2] = v,
-                    "billow" => lab.lab6[3] = v,
-                    "att2" => lab.lab7[0] = v,
-                    "w2" => lab.lab7[1] = v,
-                    "edgetop" => lab.lab7[2] = v,
-                    "edgebot" => lab.lab7[3] = v,
-                    "tower" => lab.lab8[0] = v,
-                    "yshape" => lab.lab8[1] = v,
-                    "phase" => lab.lab8[2] = v,
-                    "farhaze" => lab.lab8[3] = v,
-                    "bodywarp" => lab.bodywarp = v,
-                    "detmip" => lab.detmip = v,
-                    "sunset" => lab.sunset = v,
-                    "night" => lab.night = v,
-                    "overcast" => lab.overcast = v,
-                    "flash" => lab.flash = v.clamp(0.0, 4.0),
-                    _ => {}
-                }
-            }
-            info!("cloud archetypes: LAB {lab:?}");
+            edges: EdgeLab::SHIPPED,
         }
-        lab
-    })
+    }
+
+    /// Set the values `text` names (`key=value,...`); unknown keys and values that do not parse
+    /// are skipped.
+    pub fn apply(&mut self, text: &str) {
+        let lab = self;
+        for part in text.split(',') {
+            let Some((key, value)) = part.split_once('=') else { continue };
+            let Ok(v) = value.trim().parse::<f32>() else { continue };
+            match key.trim() {
+                "dens" => lab.dens = v,
+                "stops" => lab.stops = Some(v),
+                "window" => lab.window = Some(v),
+                "carve" => lab.carve = Some(v),
+                "light" => lab.lab0[0] = v,
+                "edge" => lab.lab0[1] = v,
+                "reach" => lab.lab0[2] = v,
+                "att" => lab.lab0[3] = v,
+                "detail" => lab.lab1[0] = v,
+                "amb" => lab.lab1[1] = v,
+                "sun" => lab.lab1[2] = v,
+                "bend" => lab.lab1[3] = v,
+                "back" => lab.lab2[0] = v,
+                "upreach" => lab.lab2[1] = v,
+                "wispamp" => lab.lab2[2] = v,
+                "aofloor" => lab.lab2[3] = v,
+                "thr" => lab.thr = v,
+                "g0" => lab.lab3[0] = v,
+                "g1" => lab.lab3[1] = v,
+                "w1" => lab.lab3[2] = v,
+                "cap" => lab.lab3[3] = v,
+                "zen" => lab.lab4[0] = v,
+                "ring" => lab.lab4[1] = v,
+                "ground" => lab.lab4[2] = v,
+                "veil" => lab.lab4[3] = v,
+                "step" => lab.lab5[0] = v,
+                "ambk" => lab.lab5[1] = v,
+                "rescale" => lab.lab5[2] = v,
+                "cirgain" => lab.lab5[3] = v,
+                "cirmip" => lab.lab6[0] = v,
+                "cirbend" => lab.lab6[1] = v,
+                "shadow" => lab.lab6[2] = v,
+                "billow" => lab.lab6[3] = v,
+                "att2" => lab.lab7[0] = v,
+                "w2" => lab.lab7[1] = v,
+                "edgetop" => lab.lab7[2] = v,
+                "edgebot" => lab.lab7[3] = v,
+                "tower" => lab.lab8[0] = v,
+                "yshape" => lab.lab8[1] = v,
+                "phase" => lab.lab8[2] = v,
+                "farhaze" => lab.lab8[3] = v,
+                "bodywarp" => lab.bodywarp = v,
+                "detmip" => lab.detmip = v,
+                "sunset" => lab.sunset = v,
+                "night" => lab.night = v,
+                "overcast" => lab.overcast = v,
+                "flash" => lab.flash = v.clamp(0.0, 4.0),
+                "feather" => lab.edges.feather = v,
+                "vapour" => lab.edges.vapour = v,
+                "toe" => lab.edges.toe = v,
+                "edgewisp" => lab.edges.edgewisp = v,
+                "edgeero" => lab.edges.edgeero = v,
+                "edgewarp" => lab.edges.edgewarp = v,
+                "carvevar" => lab.edges.carvevar = v,
+                "shapewarp" => lab.edges.shapewarp = v,
+                "shapemix" => lab.edges.shapemix = v,
+                "shapescale" => lab.edges.shapescale = v,
+                "varsoft" => lab.edges.varsoft = v,
+                "varwisp" => lab.edges.varwisp = v,
+                "varscale" => lab.edges.varscale = v,
+                "varero" => lab.edges.varero = v,
+                "varcell" => lab.edges.varcell = v,
+                "vardens" => lab.edges.vardens = v,
+                "varcarve" => lab.edges.varcarve = v,
+                "varwarp" => lab.edges.varwarp = v,
+                "varmix" => lab.edges.varmix = v,
+                "dayvar" => lab.edges.dayvar = v,
+                "daylayout" => lab.edges.daylayout = v,
+                "thinfade" => lab.edges.thinfade = v,
+                "thinstart" => lab.edges.thinstart = v,
+                "varsize" => lab.edges.varsize = v,
+                "tufts" => lab.edges.tufts = v,
+                "varflat" => lab.edges.varflat = v,
+                "fragments" => lab.edges.fragments = v,
+                "relief" => lab.edges.relief = v,
+                "deckshade" => lab.edges.deckshade = v,
+                "storm" => lab.edges.storm = v,
+                "rainstorm" => lab.edges.rainstorm = v,
+                "lidcap" => lab.edges.lidcap = v,
+                "varheight" => lab.edges.varheight = v,
+                "high" => lab.edges.high = v,
+                "highscale" => lab.edges.highscale = v,
+                "highwisp" => lab.edges.highwisp = v,
+                "deckfog" => lab.edges.deckfog = v,
+                "underlight" => lab.edges.underlight = v,
+                _ => {}
+            }
+        }
+    }
+}
+
+pub fn cloud_lab() -> &'static CloudLab {
+    static LAB: std::sync::OnceLock<CloudLab> = std::sync::OnceLock::new();
+    // Developer aid: `dev_aids::var` is `None` without a look in a release build (see above).
+    LAB.get_or_init(|| cloud_lab_from(crate::dev_aids::var("NVF_CLOUD_LAB").as_deref()))
+}
+
+/// [`CloudLab::shipped`] with the lab's text `text` applied (`NVF_CLOUD_LAB`, `None` in a build
+/// without the developer aids): the shipped values exactly when there is none.
+fn cloud_lab_from(text: Option<&str>) -> CloudLab {
+    let mut lab = CloudLab::shipped();
+    if let Some(text) = text {
+        lab.apply(text);
+        info!("cloud archetypes: LAB {lab:?}");
+    }
+    lab
 }
 
 /// What turns the fair and broken layers' percentile maps into clouds for one weather: computed
@@ -1332,7 +2643,15 @@ impl CloudArchetypeCpuMaps {
     /// weather and carves luminous sky-break corridors in overcast/storm decks. The fair and
     /// broken layers are cut at the threshold the clouds are drawn with ([`shape_params`]), so
     /// the shadows lie under the clouds.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn compose_shadow_map(&self, weights: [f32; 4], mean_cover: f32) -> Vec<u8> {
+        self.compose_shadow_map_lab(weights, mean_cover, &GroundLab::default())
+    }
+
+    /// [`Self::compose_shadow_map`] with the cloud lab's terms that change a cloud's whole column
+    /// ([`GroundLab`]: the per-cloud density, the thin fade), so the ground shadows thin where the
+    /// clouds do. With them off ([`GroundLab::default`]) the map is the one without the lab.
+    pub fn compose_shadow_map_lab(&self, weights: [f32; 4], mean_cover: f32, lab: &GroundLab) -> Vec<u8> {
         let n = (ARCHETYPE_SIZE * ARCHETYPE_SIZE) as usize;
         let cover_gain = (0.86 + 0.36 * mean_cover.clamp(0.0, 1.0)).clamp(0.86, 1.24);
         let overcast = (weights[2] + 0.85 * weights[3]).clamp(0.0, 1.0);
@@ -1355,16 +2674,95 @@ impl CloudArchetypeCpuMaps {
                     }
                 }
                 let inv = 1.0 / (255.0 * cells_w);
-                let cov = shape.cover(p * inv);
-                let cov = cov * smoothstep(0.10, 0.26, cov);
-                opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv));
+                if !lab.on() {
+                    let cov = shape.cover(p * inv);
+                    let cov = cov * smoothstep(0.10, 0.26, cov);
+                    opt += cells_w * cov * (0.35 + 0.65 * shape.top_at(v * inv));
+                } else {
+                    let side = ARCHETYPE_SIZE as usize;
+                    let (tx, ty) = (i % side, i / side);
+                    let uv = Vec2::new(tx as f32 + 0.5, ty as f32 + 0.5) / side as f32;
+                    // LAB varheight: a raised cloud casts from higher up, so the cloud whose shadow
+                    // falls on this point of the floor's map lies further along the light (one
+                    // step: the raise read here, then the cloud's own read there).
+                    let (uv, p, v, raise) = if lab.l19.x > 0.0 {
+                        let r0 = cloud_raise(lab.l19, weights, raise_field(uv, lab.l15));
+                        let uv_s = uv + lab.raise_shift * r0;
+                        let uv_s = uv_s - uv_s.floor();
+                        let j = ((uv_s.y * side as f32) as usize).min(side - 1) * side + ((uv_s.x * side as f32) as usize).min(side - 1);
+                        let (mut ps, mut vs) = (0.0f32, 0.0f32);
+                        for (k, &w) in weights[..2].iter().enumerate() {
+                            if w > 1e-4 {
+                                let [r, g] = self.rg[k][j];
+                                ps += w * f32::from(r);
+                                vs += w * f32::from(g);
+                            }
+                        }
+                        (uv_s, ps, vs, cloud_raise(lab.l19, weights, raise_field(uv_s, lab.l15)))
+                    } else {
+                        (uv, p, v, 0.0)
+                    };
+                    // The cloud's form (varsize, tufts, varflat) and the fragments, as the march.
+                    let [shift, flat_k] = if lab.l17.truncate() != Vec3::ZERO {
+                        let tv = if lab.l17.y > 0.0 { tuft_field(uv, lab.l15) } else { 0.0 };
+                        cloud_form(lab.l17, cloud_vars(uv, lab.cells, lab.l15, 3), tv)
+                    } else {
+                        [0.0, 1.0]
+                    };
+                    let mut d_cap = (p * inv - shape.t) / shape.window.max(0.01) - shift;
+                    if lab.l17.w > 0.0 && d_cap <= 0.0 && d_cap > -0.5 {
+                        let uv2 = Vec2::new(3.0 * uv.x + uv.y, 3.0 * uv.y - uv.x) + Vec2::new(0.373, 0.619);
+                        let uv2 = uv2 - uv2.floor();
+                        let j = ((uv2.y * side as f32) as usize).min(side - 1) * side + ((uv2.x * side as f32) as usize).min(side - 1);
+                        let mut pf = 0.0f32;
+                        for (k, &w) in weights[..2].iter().enumerate() {
+                            if w > 1e-4 {
+                                pf += w * f32::from(self.rg[k][j][0]);
+                            }
+                        }
+                        d_cap = frag_cap(lab.l17, d_cap, pf * inv);
+                    }
+                    let cov = d_cap.clamp(0.0, 1.0);
+                    let cov = cov * smoothstep(0.10, 0.26, cov);
+                    // A raised cloud keeps its height unless it would pass the slab's top (the
+                    // shaders' `top_c`).
+                    let top = shape.top_at(v * inv) * flat_k;
+                    let top = if raise > 0.0 { top.min(1.0 - raise) } else { top };
+                    let mut cell_opt = cells_w * cov * (0.35 + 0.65 * top);
+                    if cell_opt > 0.0 {
+                        cell_opt *= thin_keep(lab.l16, d_cap);
+                        if lab.l14.x != 0.0 {
+                            let cw = cloud_vars(uv, lab.cells, lab.l15, 1);
+                            cell_opt *= 1.0 - lab.l14.x * (0.5 + 0.5 * cw[0]);
+                        }
+                    }
+                    opt += cell_opt;
+                }
             }
+            // LAB relief and lidcap: the deck's cover and top factors here (1 and 1 without).
+            let deck_k = if lab.deck_on() && weights[2] + weights[3] > 1e-4 {
+                let side = ARCHETYPE_SIZE as usize;
+                let uv = Vec2::new((i % side) as f32 + 0.5, (i / side) as f32 + 0.5) / side as f32;
+                let [_, top_k, cov_k] = deck_terms(lab.l18, mean_cover, deck_relief(lab.l18, uv));
+                [top_k, cov_k]
+            } else {
+                [1.0, 1.0]
+            };
             // Overcast and storm: the baked optical thickness `cov * (0.35 + 0.65 * height)`.
             for (k, &w) in weights.iter().enumerate().skip(2) {
                 if w > 1e-4 {
                     let [r, g] = self.rg[k][i];
-                    let cov = f32::from(r) * (1.0 / 255.0);
-                    let h = f32::from(g) * (1.0 / 255.0);
+                    let mut cov = f32::from(r) * (1.0 / 255.0);
+                    let mut h = f32::from(g) * (1.0 / 255.0);
+                    if lab.deck_on() {
+                        cov = (cov * deck_k[1]).clamp(0.0, 1.0);
+                        h = (h * deck_k[0]).clamp(0.0, 1.0);
+                        // LAB storm: the scud under thick storm deck (its mean share, as the shadow field).
+                        if k == 3 && lab.l18.z > 0.0 {
+                            let march_cov = (cov * (0.76 + 0.42 * smoothstep(0.08, 0.90, mean_cover))).min(1.0);
+                            opt += w * lab.l18.z * smoothstep(0.5, 0.9, march_cov) * 0.25;
+                        }
+                    }
                     let thickness = (cov * (0.35 + 0.65 * h)).clamp(0.0, 1.0);
                     opt += w * (((thickness * 255.0 + 0.5) as u8) as f32 * (1.0 / 255.0)) * cover_gain;
                 }
@@ -1436,6 +2834,7 @@ fn ensure_cloud_archetypes(
             detail: v.detail.image(),
             shape_mean: v.shape.means[0],
             detail_means: v.detail_means(),
+            detail_spreads: v.detail_spreads(),
             workers: v.workers,
             millis: v.millis,
         }
@@ -1455,6 +2854,7 @@ struct BakedCloudBundle {
     detail: Image,
     shape_mean: f32,
     detail_means: [f32; 2],
+    detail_spreads: [f32; 2],
     workers: usize,
     millis: f32,
 }
@@ -1509,6 +2909,7 @@ fn adopt_cloud_volumes(
     assets.shape = Some(images.add(done.shape));
     assets.detail = Some(images.add(done.detail));
     assets.detail_means = done.detail_means;
+    assets.detail_spreads = done.detail_spreads;
     commands.insert_resource(cpu_maps);
     commands.insert_resource(assets);
 }
@@ -1527,20 +2928,34 @@ const FIXED_DRIFT_V_PER_SEC: f64 = 110.0;
 /// `cloud_shadows::cloud_seconds` so live wind drifts smoothly and `NVF_PLAY_DEBUG_CLOUD_PHASE`
 /// shifts both clouds and shadows identically across the valley. Both coordinates are in
 /// `[0, 1)` (the maps repeat).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn archetype_drift_uv(drift: [f64; 2], cloud_secs: f64) -> Vec2 {
+    archetype_drift_uv_at(drift, cloud_secs, [0.0; 2])
+}
+
+/// [`archetype_drift_uv`] with the LAB `daylayout` move `day_uv` (map units, [`day_layout`]) added
+/// before the wrap; `[0, 0]` is [`archetype_drift_uv`] exactly.
+pub fn archetype_drift_uv_at(drift: [f64; 2], cloud_secs: f64, day_uv: [f64; 2]) -> Vec2 {
     let inv_span = f64::from(1.0 / ARCHETYPE_WORLD_SPAN);
     let base_u = drift[0] * 60_000.0 + cloud_secs * FIXED_DRIFT_U_PER_SEC;
     let base_v = drift[1] * 60_000.0 + cloud_secs * FIXED_DRIFT_V_PER_SEC;
-    Vec2::new(wrap_unit(base_u * inv_span), wrap_unit(base_v * inv_span))
+    Vec2::new(wrap_unit(base_u * inv_span + day_uv[0]), wrap_unit(base_v * inv_span + day_uv[1]))
 }
 
 /// The same drift as [`archetype_drift_uv`] in world units, for the 3D noise and the curl map:
 /// their periods do not divide the archetype maps' span, so a drift wrapped to the span would
 /// make them jump each time the maps come round (every span / speed seconds). Wrapped at
 /// [`WIND_WRAP`] instead, far beyond it, where `f32` still holds half a unit [design].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn archetype_wind(drift: [f64; 2], cloud_secs: f64) -> Vec2 {
-    let u = drift[0] * 60_000.0 + cloud_secs * FIXED_DRIFT_U_PER_SEC;
-    let v = drift[1] * 60_000.0 + cloud_secs * FIXED_DRIFT_V_PER_SEC;
+    archetype_wind_at(drift, cloud_secs, [0.0; 2])
+}
+
+/// [`archetype_wind`] with the LAB `daylayout` move `day_world` (world units, [`day_layout`])
+/// added before the wrap; `[0, 0]` is [`archetype_wind`] exactly.
+pub fn archetype_wind_at(drift: [f64; 2], cloud_secs: f64, day_world: [f64; 2]) -> Vec2 {
+    let u = drift[0] * 60_000.0 + cloud_secs * FIXED_DRIFT_U_PER_SEC + day_world[0];
+    let v = drift[1] * 60_000.0 + cloud_secs * FIXED_DRIFT_V_PER_SEC + day_world[1];
     Vec2::new(u.rem_euclid(WIND_WRAP) as f32, v.rem_euclid(WIND_WRAP) as f32)
 }
 
@@ -1559,6 +2974,23 @@ fn wrap_unit(x: f64) -> f32 {
     }
 }
 
+/// The light the clouds are lit by, toward it (Bevy axes), from the unit direction toward the sun:
+/// the sun's down to a sine of -0.085 (held at -0.06), then the moon's (opposite the sun, held at
+/// 0.05 at least).
+pub fn cloud_light_dir(sun_dir: Vec3) -> Vec3 {
+    if sun_dir.y >= -0.085 {
+        Vec3::new(sun_dir.x, sun_dir.y.max(-0.06), sun_dir.z).normalize()
+    } else {
+        // Point directly at the moon disc (-sun_dir), clamping only right at/below the horizon.
+        Vec3::new(-sun_dir.x, (-sun_dir.y).max(0.05), -sun_dir.z).normalize()
+    }
+}
+
+/// The cloud slab's height (world units) for the fair weight: 28,000 less 2,000 at all fair.
+pub fn slab_height(fair_share: f32) -> f32 {
+    28_000.0 - 2_000.0 * fair_share.clamp(0.0, 1.0)
+}
+
 /// Fair-weather altitude lift (Bevy y units) so scattered desert cumulus float crisply above
 /// distant mountain silhouettes while overcast/storm decks keep the base plane height.
 pub const FAIR_ALTITUDE_LIFT: f32 = 3_500.0;
@@ -1569,6 +3001,25 @@ pub const FAIR_ALTITUDE_LIFT: f32 = 3_500.0;
 /// shadows sit on the same plane for the same weights.
 pub fn fair_altitude_lift(fair_weight: f32) -> f32 {
     FAIR_ALTITUDE_LIFT * fair_weight.clamp(0.0, 1.0)
+}
+
+/// LAB `storm`: how far the cloud slab comes down at the full storm weight and `storm` 1 [design:
+/// a lower, heavier storm base; the slab's floor is the only base the deck has, so the whole
+/// slab moves, the ground shadows' plane with it].
+pub const STORM_DROP: f32 = 2_500.0;
+
+/// The lift over the base cloud plane for the weights `w` and the lab's `storm`:
+/// [`fair_altitude_lift`] less [`STORM_DROP`] times `storm` times the storm weight. The cloud
+/// uniform's plane height and the shadow override's both take it (through
+/// [`CloudAtmosphereState::total_lift`] or their fallbacks). [`fair_altitude_lift`] exactly with
+/// `storm` at 0.
+pub fn cloud_lift(w: [f32; 4], storm: f32) -> f32 {
+    let drop = STORM_DROP * storm.clamp(0.0, 1.0) * w[3].clamp(0.0, 1.0);
+    if drop > 0.0 {
+        fair_altitude_lift(w[0]) - drop
+    } else {
+        fair_altitude_lift(w[0])
+    }
 }
 
 /// Physical solar spectral transmittance evaluated at cloud altitude: matches ground-level
@@ -1622,6 +3073,9 @@ pub(crate) struct CloudAtmosphereState {
     pub amount: f32,
     pub total_lift: f32,
     pub cloud_secs: f64,
+    /// LAB `high`: the weathers' upper layer presence ([`upper_layer_presence`]), eased as the
+    /// amount is ([`Self::ease_upper`]); `None` until a cover has been composed.
+    pub upper: Option<f32>,
     jump_offset_secs: f64,
     last_game_hours: Option<f64>,
     /// [`crate::sky::SkyState::clock_source`] of `last_game_hours` ([`Self::follow_clock_source`]).
@@ -1629,6 +3083,8 @@ pub(crate) struct CloudAtmosphereState {
     last_weather_id: Option<u32>,
     last_prev_id: Option<u32>,
     was_interior: bool,
+    /// The last [`Self::step`] snapped to its targets.
+    snapped: bool,
 }
 
 impl Default for CloudAtmosphereState {
@@ -1639,12 +3095,14 @@ impl Default for CloudAtmosphereState {
             amount: 0.30,
             total_lift: FAIR_ALTITUDE_LIFT,
             cloud_secs: 0.0,
+            upper: None,
             jump_offset_secs: 0.0,
             last_game_hours: None,
             clock_source: None,
             last_weather_id: None,
             last_prev_id: None,
             was_interior: false,
+            snapped: false,
         }
     }
 }
@@ -1684,9 +3142,9 @@ impl CloudAtmosphereState {
             return;
         }
         let amount_target = inp.target_amount.clamp(0.0, 1.0);
-        let w_cur = archetype_weights(amount_target, inp.cur_classification);
+        let w_cur = lab_archetype_weights(amount_target, inp.cur_classification);
         let weights_target = if let Some(prev_cls) = inp.prev_classification.filter(|_| inp.fade < 1.0) {
-            let w_prev = archetype_weights(amount_target, prev_cls);
+            let w_prev = lab_archetype_weights(amount_target, prev_cls);
             let f = smoothstep(0.0, 1.0, inp.fade.clamp(0.0, 1.0));
             let mut w = [
                 w_prev[0] + (w_cur[0] - w_prev[0]) * f,
@@ -1768,7 +3226,7 @@ impl CloudAtmosphereState {
             .clamp(0.0, 1.0);
         }
 
-        let lift_target = fair_altitude_lift(self.weights[0]);
+        let lift_target = cloud_lift(self.weights, cloud_lab().edges.storm);
         if snap {
             self.total_lift = lift_target;
         } else if dt > 0.0 {
@@ -1783,8 +3241,22 @@ impl CloudAtmosphereState {
 
         self.initialized = true;
         self.was_interior = false;
+        self.snapped = snap;
         self.last_weather_id = Some(inp.weather_id);
         self.last_prev_id = inp.prev_id;
+    }
+
+    /// LAB `high`: ease [`Self::upper`] toward `target` (`None`: no cover composed, it holds) over
+    /// `dt_secs` as the amount eases, snapping when the last [`Self::step`] snapped or none is held
+    /// yet. An incoming weather's cover is composed some frames into its fade, and the presence of
+    /// the covers known jumps by its share then; eased, the high layer does not [design].
+    pub(crate) fn ease_upper(&mut self, target: Option<f32>, dt_secs: f32) {
+        let Some(target) = target.filter(|t| t.is_finite()).map(|t| t.clamp(0.0, 1.0)) else { return };
+        let dt = dt_secs.clamp(0.0, 0.25);
+        self.upper = Some(match self.upper {
+            Some(u) if !self.snapped => slew_toward(u, target, dt, WEATHER_SLEW_TAU_SECS, WEATHER_SLEW_MAX_RATE).clamp(0.0, 1.0),
+            _ => target,
+        });
     }
 }
 
@@ -1818,6 +3290,10 @@ fn advance_cloud_atmosphere(
         prev_classification: sky.prev.as_ref().map(|p| p.classification),
         target_amount,
     });
+    if sky.interior.is_none() {
+        let upper = cover.as_deref().and_then(|p| p.0.as_ref()).and_then(|c| upper_layer_presence(&c.weathers, c.contributors(&sky)));
+        state.ease_upper(upper, time.delta_secs());
+    }
 }
 
 /// Exponential decay radius (game units) of a localized in-cloud lightning strike
@@ -1920,9 +3396,9 @@ fn update_cloud_archetype_uniform(
         (Vec4::from_array(s.weights), s.amount, s.cloud_secs, s.total_lift)
     } else {
         let mc = c.mean_cover.clamp(0.0, 1.0);
-        let w_cur = archetype_weights(mc, sky.weather.classification);
+        let w_cur = lab_archetype_weights(mc, sky.weather.classification);
         let w = if let Some(prev) = sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
-            let w_prev = archetype_weights(mc, prev.classification);
+            let w_prev = lab_archetype_weights(mc, prev.classification);
             let f = smoothstep(0.0, 1.0, sky.fade.clamp(0.0, 1.0));
             Vec4::new(
                 w_prev[0] + (w_cur[0] - w_prev[0]) * f,
@@ -1934,7 +3410,7 @@ fn update_cloud_archetype_uniform(
             Vec4::from_array(w_cur)
         };
         let cs = crate::cloud_shadows::cloud_seconds(&time);
-        (w, mc, cs, fair_altitude_lift(w.x))
+        (w, mc, cs, cloud_lift(w.to_array(), cloud_lab().edges.storm))
     };
 
     let clearness = sky.physical_sky_clearness();
@@ -1943,12 +3419,7 @@ fn update_cloud_archetype_uniform(
     // ground horizon (geometric horizon dip + atmospheric refraction), giving luminous peach-gold
     // dusk cloud rims instead of dark charcoal silhouettes.
     let twilight_vis = smoothstep(-0.095, 0.14, sun_dir.y);
-    let light_dir = if sun_dir.y >= -0.085 {
-        Vec3::new(sun_dir.x, sun_dir.y.max(-0.06), sun_dir.z).normalize()
-    } else {
-        // Point directly at the moon disc (-sun_dir), clamping only right at/below the horizon.
-        Vec3::new(-sun_dir.x, (-sun_dir.y).max(0.05), -sun_dir.z).normalize()
-    };
+    let light_dir = cloud_light_dir(sun_dir);
 
     let daylight = sky.physical_cloud_light();
     let sky_scale = sky.sky_scale();
@@ -2005,9 +3476,15 @@ fn update_cloud_archetype_uniform(
     let mojave_albedo = Vec3::new(0.36, 0.27, 0.19);
     let ground_bounce = mojave_albedo * (sun_rgb * sun_dir.y.max(0.08) * 0.95 + sky_horizon * 0.58);
 
+    // LAB day keys: the game day moves the look keys' centres and the layout (all as they were
+    // with `dayvar` and `daylayout` at 0).
+    let day_t = sky_cloud_day(&sky);
+    let (day_edges, day_dens) = cloud_lab().edges.on_day(cloud_lab().dens, day_t);
+    let (day_uv, day_world) = day_layout(day_t, cloud_lab().edges.daylayout);
+
     // Continuous shared drift (1:1 with `cloud_shadows.rs`).
     let inv_span = 1.0 / ARCHETYPE_WORLD_SPAN;
-    let drift_uv = archetype_drift_uv(c.drift, cloud_secs);
+    let drift_uv = archetype_drift_uv_at(c.drift, cloud_secs, day_uv);
 
     let fair_share = weights.x.clamp(0.0, 1.0);
     let plane_height = c.plane_height + lift;
@@ -2018,7 +3495,7 @@ fn update_cloud_archetype_uniform(
     let horizon_bend = 420_000.0f32;
     let horizon = 620_000.0f32;
     let shell_radius = (horizon_bend * horizon_bend) / (2.0 * above_ground);
-    let domain_h = 28_000.0 - 2_000.0 * fair_share;
+    let domain_h = slab_height(fair_share);
     // The core's extinction, per unit. Fair and broken cells [design: tuned by eye, lab t1, b5]:
     // mean free path ~525 units at the peak core, falling smoothly across 4.8 stops to ~14,700 u
     // in gossamer outer wisps for true varying translucency without losing thick dark bellies.
@@ -2046,6 +3523,7 @@ fn update_cloud_archetype_uniform(
     let mut lab8 = cloud_lab().lab8;
     lab8[0] = lab8[0].clamp(0.55, 2.6);
     lab8[1] = lab8[1].clamp(0.45, 1.6);
+    let edges = day_edges.uniform();
     // One line when the clouds first draw and whenever the amount has moved by more than 0.05:
     // what the weather asks for and where the map is cut for it.
     if logged_amount.is_none_or(|last| (last - amount).abs() > 0.05) {
@@ -2091,6 +3569,23 @@ fn update_cloud_archetype_uniform(
         lab_flash > 1e-4,
     );
 
+    // LAB high: the high layer's terms from the weather's own covers (0 with `high` off), eased in
+    // the atmosphere state so a cover composed mid-fade does not pop it.
+    let upper = atmo
+        .as_deref()
+        .filter(|s| s.initialized)
+        .and_then(|s| s.upper)
+        .or_else(|| upper_layer_presence(&c.weathers, c.contributors(&sky)))
+        .unwrap_or(0.0);
+    let lab15 = day_deal_terms(day_t, day_edges.dayvar);
+    let (high_terms, high_l20) = high_layer_terms(&day_edges, upper, amount, lab15, cloud_secs);
+    let lab19 = day_edges.uniform_height() + Vec4::new(0.0, high_terms.x, high_terms.y, high_terms.z);
+    // LAB deckfog in lab20.w (0 at the off value).
+    let lab20 = high_l20 + Vec4::new(0.0, 0.0, 0.0, day_edges.uniform_deck_fog());
+    // LAB high: the day's form (0 with the layer off); LAB underlight in y (0 at the off value).
+    let high_form = if high_terms.x > 0.0 { high_day_terms(lab15)[1] } else { 0.0 };
+    let lab21 = Vec4::new(high_form, day_edges.uniform_under_light(), 0.0, 0.0);
+
     out.active = true;
     out.archetype_array = Some(assets.archetype_array.clone());
     out.height_lut = Some(assets.height_lut.clone());
@@ -2105,10 +3600,10 @@ fn update_cloud_archetype_uniform(
         sun_color: sun_rgb.extend(boil_clock),
         sky_upper: sky_upper.extend(1.0),
         sky_horizon: sky_horizon.extend(cirrus_strength),
-        ground_bounce: ground_bounce.extend(density_mult * cloud_lab().dens),
+        ground_bounce: ground_bounce.extend(density_mult * day_dens),
         flash: flash_rgb.extend(cloud_lab().overcast),
         flash_pos,
-        wind: archetype_wind(c.drift, cloud_secs).extend(cloud_lab().detmip).extend(cloud_lab().sunset),
+        wind: archetype_wind_at(c.drift, cloud_secs, day_world).extend(cloud_lab().detmip).extend(cloud_lab().sunset),
         shape: Vec4::new(
             1.0,
             (shape.t + cloud_lab().thr).clamp(0.02, 0.98),
@@ -2131,6 +3626,19 @@ fn update_cloud_archetype_uniform(
         lab6: Vec4::from_array(cloud_lab().lab6),
         lab7: Vec4::from_array(lab7),
         lab8: Vec4::from_array(lab8),
+        lab9: edges[0],
+        lab10: edges[1],
+        lab11: edges[2],
+        lab12: edges[3],
+        lab13: day_edges.uniform_cells(assets.detail_spreads),
+        lab14: day_edges.uniform_cloud(day_dens),
+        lab15,
+        lab16: day_edges.uniform_thin(),
+        lab17: day_edges.uniform_form(),
+        lab18: day_edges.uniform_deck(),
+        lab19,
+        lab20,
+        lab21,
     };
 }
 
@@ -2583,10 +4091,10 @@ mod tests {
     }
 
     #[test]
-    fn march_shader_is_valid_wgsl_and_uniform_is_23_vec4() {
+    fn march_shader_is_valid_wgsl_and_uniform_is_36_vec4() {
         use bevy::render::render_resource::ShaderSize;
         use wgpu::naga;
-        assert_eq!(CloudArchetypeUniform::SHADER_SIZE.get(), 23 * 16);
+        assert_eq!(CloudArchetypeUniform::SHADER_SIZE.get(), 36 * 16);
         for (name, source) in [
             ("cloud_archetype_march.wesl", include_str!("cloud_archetype_march.wesl")),
             ("cloud_shadow_field.wesl", include_str!("cloud_shadow_field.wesl")),
@@ -2600,6 +4108,1125 @@ mod tests {
             .validate(&module)
             .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         }
+    }
+
+    /// A build without the developer aids draws the shipped look whatever `NVF_CLOUD_LAB` says:
+    /// the variable is read through `dev_aids::var` alone (`None` without a look in such a build),
+    /// and with no text the lab is the shipped one exactly; with text the keys apply.
+    #[test]
+    fn shipped_build_ignores_the_cloud_lab_variable() {
+        assert_eq!(cloud_lab_from(None), CloudLab::shipped());
+        let src = include_str!("cloud_archetypes.rs");
+        assert!(src.contains(&["crate::dev_aids::var(\"NVF_CLOUD", "_LAB\")"].concat()));
+        assert!(!src.contains(&["env::var(\"NVF_CLOUD", "_LAB"].concat()));
+        assert!(include_str!("dev_aids.rs").contains("if ON { std::env::var(name).ok() } else { None }"));
+        assert_eq!(cloud_lab_from(Some("toe=0.1,storm=1")).edges, EdgeLab { toe: 0.1, storm: 1.0, ..EdgeLab::SHIPPED });
+    }
+
+    /// The lab's values with no `NVF_CLOUD_LAB`: the shipped look, value for value; and the edge
+    /// and variety terms at their off values ([`EdgeLab::OFF`]) give the values that change nothing.
+    #[test]
+    fn cloud_lab_without_a_lab_is_the_shipped_look() {
+        assert_eq!(CloudLab::shipped().edges, EdgeLab::SHIPPED);
+        let lab = CloudLab { edges: EdgeLab::OFF, ..CloudLab::shipped() };
+        assert_eq!((lab.dens, lab.stops, lab.window, lab.carve, lab.thr), (1.0, None, None, None, 0.0));
+        assert_eq!((lab.bodywarp, lab.detmip, lab.sunset, lab.night, lab.overcast, lab.flash), (0.06, -1.0, 1.0, 1.0, 1.0, 0.0));
+        assert_eq!(lab.lab0, [2.0, 0.0, 1.0, 0.24]);
+        assert_eq!(lab.lab1, [1.0, 0.80, 1.25, 0.30]);
+        assert_eq!(lab.lab2, [0.55, 1.0, 0.45, -1.0]);
+        assert_eq!(lab.lab3, [0.80, 0.22, 0.45, 12.0]);
+        assert_eq!(lab.lab4, [1.0, 0.90, 2.0, 1.0]);
+        assert_eq!(lab.lab5, [0.6, 0.0, 0.70, 1.0]);
+        assert_eq!(lab.lab6, [0.0, 1.0, 1.0, 2.4]);
+        assert_eq!(lab.lab7, [0.08, 0.06, 0.24, 0.72]);
+        assert_eq!(lab.lab8, [1.4, 0.85, 1.0, 0.25]);
+        // The composed uniform slots: every term off, the toe the shader's old 0.10, every
+        // per-cloud range 0 (the shaders then skip the hash and read the centre values).
+        assert_eq!(
+            lab.edges.uniform(),
+            [Vec4::new(0.0, 0.0, 0.10, 0.0), Vec4::ZERO, Vec4::new(0.0, 0.43, 0.0, 0.0), Vec4::ZERO]
+        );
+        assert_eq!(lab.edges.uniform_cells([0.03, -0.02]), Vec4::new(0.03, -0.02, 13.0, 0.0));
+        assert_eq!(lab.edges.uniform_cloud(lab.dens), Vec4::ZERO);
+        assert_eq!(day_deal_terms(12.5, lab.edges.dayvar), Vec4::ZERO);
+        assert_eq!(lab.edges.uniform_thin().x, 0.0);
+        assert_eq!(lab.edges.uniform_form(), Vec4::ZERO);
+        assert_eq!(lab.edges.uniform_deck(), Vec4::ZERO);
+    }
+
+    #[test]
+    fn cloud_lab_reads_the_edge_keys_and_keeps_the_old_ones() {
+        let mut lab = CloudLab::shipped();
+        lab.apply("feather=0.3, vapour=0.5,toe=0.2,edgewisp=0.6,edgeero=0.8,edgewarp=0.5,carvevar=-0.4,shapewarp=6000,shapemix=0.7,shapescale=0.5,veil=1.5,bogus=3,edgetop=x");
+        lab.apply("varsoft=0.4,varwisp=0.5,varscale=0.6,varero=0.7,varcell=9");
+        let e = lab.edges;
+        assert_eq!((e.feather, e.vapour, e.toe, e.edgewisp, e.edgeero), (0.3, 0.5, 0.2, 0.6, 0.8));
+        assert_eq!((e.edgewarp, e.carvevar, e.shapewarp, e.shapemix, e.shapescale), (0.5, -0.4, 6000.0, 0.7, 0.5));
+        assert_eq!((e.varsoft, e.varwisp, e.varscale, e.varero, e.varcell), (0.4, 0.5, 0.6, 0.7, 9.0));
+        // `veil` is still the low-sun veil's gain; a value that does not parse changes nothing.
+        assert_eq!(lab.lab4[3], 1.5);
+        assert_eq!(lab.lab7[2], 0.24);
+        // Out-of-range values are held to their ranges in the uniform.
+        let mut wild = CloudLab::shipped();
+        wild.apply("toe=0,vapour=9,carvevar=-5,shapescale=3,varsoft=4,varero=-1,varcell=500");
+        let [l9, l10, l11, l12] = wild.edges.uniform();
+        assert_eq!((l9.z, l9.y, l10.z, l11.y, l12.x, l12.w), (0.02, 1.5, -0.8, 0.9, 1.0, 0.0));
+        assert_eq!(wild.edges.uniform_cells([0.0; 2]).z, 64.0);
+        // deckfog: read, held to 0..1 in the uniform.
+        let mut fog = CloudLab::shipped();
+        fog.apply("deckfog=0.6");
+        assert_eq!(fog.edges.uniform_deck_fog(), 0.6);
+        fog.apply("deckfog=3");
+        assert_eq!(fog.edges.uniform_deck_fog(), 1.0);
+        // deckfog at 1 under a fog of 1,000..55,000 at power 0.55, a deck 26,000 units up
+        // (medium_trace.wesl `medium_apply_aerial`, `DECK_FOG_DEPTH` 0.05, the weather's curve as
+        // physical_aerial_lut.wesl reads it): the deck takes under 0.35 of the fog from 22 to 35
+        // degrees up, land at the deck's distance 0.85 or more, the deck near the horizon most.
+        assert!(include_str!("medium_trace.wesl").contains("const DECK_FOG_DEPTH: f32 = 0.05;"));
+        let (near, far, power, deck) = (1_000.0f32, 55_000.0f32, 0.55f32, 26_000.0f32);
+        let curve = |d: f32| ((d - near) / (far - near)).clamp(0.0, 1.0).powf(power);
+        let deck_share = |deg: f32| {
+            let y = deg.to_radians().sin();
+            curve((0.05 * (far - near) / y.max(0.02)).min(deck / y))
+        };
+        for deg in [22.0f32, 35.0] {
+            let land = curve(deck / deg.to_radians().sin());
+            assert!(deck_share(deg) < 0.35 && land >= 0.85, "{deg}: {} {land}", deck_share(deg));
+        }
+        assert!(deck_share(5.0) > 0.65 && deck_share(1.0) > 0.99);
+        // underlight: read, held to 0..2 in the uniform.
+        let mut under = CloudLab::shipped();
+        assert_eq!(under.edges.uniform_under_light(), 0.0);
+        under.apply("underlight=1.5");
+        assert_eq!(under.edges.uniform_under_light(), 1.5);
+        under.apply("underlight=9");
+        assert_eq!(under.edges.uniform_under_light(), 2.0);
+    }
+
+    /// The arithmetic of steps 3 to 5 of `arch_density_cells` as it was before the edge lab, for
+    /// [`cell_extinction_share`] at [`EdgeLab::OFF`] to be held to.
+    #[allow(clippy::too_many_arguments)]
+    fn share_before_the_edge_lab(
+        d_prof: f32,
+        z_soft: f32,
+        n_s: f32,
+        carve: f32,
+        detail: [f32; 4],
+        wisp: f32,
+        z_edge: f32,
+        stops: f32,
+        gain: f32,
+        rescale: f32,
+    ) -> f32 {
+        let n_wisp = detail[0] + (detail[1] - detail[0]) * 0.45;
+        let n_billow = detail[2] + (detail[3] - detail[2]) * 0.40;
+        let c_s = carve * n_s;
+        let s1 = ((d_prof - c_s) / (z_soft - c_s).max(0.15)).clamp(0.0, 1.0);
+        if s1 <= 0.0 {
+            return 0.0;
+        }
+        let f_bil = (0.5 + 0.8 * s1 - 1.2 * wisp).clamp(0.0, 1.0);
+        let n_d = n_wisp + (n_billow - n_wisp) * f_bil;
+        let c_d = (0.60 + 0.20 * wisp) * n_d * gain;
+        let s2 = ((s1 - c_d) / (1.0 - rescale * c_d).max(0.25)).clamp(0.0, 1.0);
+        let s3 = (s2 / z_edge.max(0.05)).clamp(0.0, 1.0);
+        (-stops * (1.0 - s3)).exp2() * smoothstep(0.0, 0.10, s3)
+    }
+
+    #[test]
+    fn edge_lab_at_off_values_changes_nothing() {
+        let mut checked = 0u32;
+        for d in 0..=12 {
+            let d_prof = -0.2 + 0.1 * d as f32;
+            for &z_soft in &[1.0f32, 1.4] {
+                for n in 0..=6 {
+                    let n_s = n as f32 / 6.0;
+                    for &carve in &[0.75f32, 0.85] {
+                        for detail in [[0.1f32, 0.3, 0.2, 0.6], [0.45, 0.5, 0.55, 0.4], [0.9, 0.7, 0.95, 0.3]] {
+                            // Any cloud's own values: with every range at 0 they change nothing.
+                            for cv in [[0.0f32; 3], [0.8, -0.6, 0.3], [-1.0, 1.0, -1.0]] {
+                                for &wisp in &[0.0f32, 0.4, 1.0] {
+                                    for &z_edge in &[0.24f32, 0.45, 0.72, 0.85] {
+                                        for &regime in &[0.0f32, 0.5, 1.0] {
+                                            // Any global density: `vardens` at 0 makes no floor.
+                                            for &dens in &[1.0f32, 0.7] {
+                                                let (stops, gain, rescale) = (4.8, 1.6, 0.70);
+                                                let now = cell_extinction_share(
+                                                    d_prof, z_soft, n_s, carve, detail, wisp, regime, z_edge, stops, gain, rescale,
+                                                    &EdgeLab::OFF, dens, cv, [cv[2], cv[0], cv[1]],
+                                                );
+                                                let before = share_before_the_edge_lab(
+                                                    d_prof, z_soft, n_s, carve, detail, wisp, z_edge, stops, gain, rescale,
+                                                );
+                                                assert!(now == before, "d {d_prof} n_s {n_s} wisp {wisp} z {z_edge}: {now} != {before}");
+                                                checked += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 60_000);
+        // The per-cloud body terms and the day keys at their off values: nothing moves.
+        let s = EdgeLab::OFF;
+        assert_eq!(s.uniform_cloud(1.0), Vec4::ZERO);
+        assert_eq!(s.uniform_cloud(0.7), Vec4::ZERO);
+        assert_eq!(s.uniform_thin(), Vec4::new(0.0, 0.5, 0.0, 0.0));
+        assert!((0..=30).all(|i| thin_keep(s.uniform_thin(), -0.5 + 0.1 * i as f32) == 1.0));
+        assert_eq!(s.uniform_form(), Vec4::ZERO);
+        for cf in [[0.0f32; 3], [1.0, -1.0, 0.5], [-0.7, 0.2, -1.0]] {
+            assert_eq!(cloud_form(s.uniform_form(), cf, cf[1]), [0.0, 1.0]);
+        }
+        assert!((0..=30).all(|i| { let d = -0.6 + 0.04 * i as f32; frag_cap(s.uniform_form(), d, 0.99) == d }));
+        let s_form = |src: &str, line: &str| assert!(src.contains(line), "{line}");
+        let march_src = include_str!("cloud_archetype_march.wesl");
+        s_form(march_src, "let d_cap = arch_frag_cap(map_xz * vc_arch.map_xform.z + vc_arch.map_xform.xy, (p_b - thr) * inv_w - form.x, map_mip + 1.0);");
+        s_form(march_src, "mix(0.84, 1.18, regime) * form.y, 0.06, 1.0);");
+        s_form(march_src, "if all(vc_arch.lab17.xyz == vec3<f32>(0.0)) {");
+        s_form(march_src, "if vc_arch.lab17.w <= 0.0 || d_cap > 0.0 || d_cap <= -0.5 {");
+        s_form(march_src, "let near_skip = select(2200.0, 1800.0, vc_arch.lab17.x > 0.0 || vc_arch.lab17.y > 0.0 || vc_arch.lab17.w > 0.0 || vc_arch.lab18.z > 0.0);");
+        s_form(include_str!("cloud_shadow_field.wesl"), "let d_cap0 = (p_b - thr) * inv_w - form.x;");
+        s_form(include_str!("cloud_shadow_field.wesl"), "let d_cap = arch_frag_cap(uv + lean_uv, d_cap0, 1.0);");
+        s_form(include_str!("cloud_shadow_field.wesl"), "let frag_k = select(1.0, 0.35, d_cap0 <= 0.0);");
+        s_form(include_str!("cloud_ibl.wesl"), "let d_cap = (p_b - thr) * inv_w - form.x;");
+        assert_eq!(cloud_body_terms(Vec4::new(0.6, 0.45, 0.0, 0.0), Vec4::ZERO, [0.9, -0.4, -1.0], 1.0), [1.0, -0.4, 1.0, 0.6]);
+        for t in [0.0f64, 1.5, 7.9, 365.25, 10_000.75] {
+            for dens in [1.0f32, 0.6, 0.8] {
+                assert_eq!(s.on_day(dens, t), (s, dens), "day {t}");
+            }
+            assert_eq!(day_deal_terms(t, s.dayvar), Vec4::ZERO);
+            assert_eq!(day_layout(t, s.daylayout), ([0.0; 2], [0.0; 2]));
+            for (drift, secs) in [([0.0, 0.0], 0.0), ([0.25, -0.7], 123.4), ([3.1, 2.2], 98_765.4)] {
+                assert_eq!(archetype_drift_uv_at(drift, secs, [0.0; 2]), archetype_drift_uv(drift, secs));
+                assert_eq!(archetype_wind_at(drift, secs, [0.0; 2]), archetype_wind(drift, secs));
+            }
+        }
+        // The shaders hold the same forms: the optional reads and moves only behind their switches,
+        // and the shadow field cuts the same ramp as the march.
+        let march = include_str!("cloud_archetype_march.wesl");
+        let field = include_str!("cloud_shadow_field.wesl");
+        let ibl = include_str!("cloud_ibl.wesl");
+        for gate in [
+            "if vc_arch.lab10.w > 0.0 {",
+            "if vc_arch.lab11.x > 0.0 {",
+            "if edge.feather > 0.0 {",
+            "if any(vc_arch.lab14 != vec4<f32>(0.0)) {",
+            "if vc_arch.lab15.z > 0.0 {",
+        ] {
+            assert!(march.contains(gate), "march: {gate}");
+        }
+        // Deal 0 and salt 0 are the hash the lattice used before (the day keys off).
+        assert!(march.contains("return arch_hash3(x ^ (deal * 0x9e3779b9u) ^ (salt * 0x632be5abu), y + deal * 0x85ebca6bu + salt * 0x27d4eb2fu);"));
+        assert!(march.contains("return arch_cloud_vars_salted(uv, 0u);"));
+        // The deck keys at their off values: no relief, no lid, no scud, today's weights and lift.
+        assert_eq!(s.uniform_deck(), Vec4::ZERO);
+        for uv in [Vec2::ZERO, Vec2::new(0.3, 0.71), Vec2::new(0.99, 0.5)] {
+            assert_eq!(deck_relief(s.uniform_deck(), uv), 0.0);
+        }
+        for rel in [-1.0f32, 0.0, 0.6] {
+            assert_eq!(deck_terms(s.uniform_deck(), 0.95, rel), [0.0, 1.0, 1.0]);
+        }
+        for class in [0u8, 1, 2, 4, 6] {
+            for i in 0..=20 {
+                let a = i as f32 / 20.0;
+                assert_eq!(archetype_weights_rain(a, class, s.rainstorm), archetype_weights(a, class));
+            }
+        }
+        for w in [[1.0f32, 0.0, 0.0, 0.0], [0.1, 0.2, 0.3, 0.4], [0.0, 0.0, 0.5, 0.5]] {
+            assert_eq!(cloud_lift(w, s.storm), fair_altitude_lift(w[0]));
+        }
+        for (name, src) in [("march", march), ("field", field), ("ibl", ibl)] {
+            assert!(src.contains("if vc_arch.lab18.x > 0.0 || vc_arch.lab18.w > 0.0 {"), "{name}: the relief behind its switch");
+            assert!(src.contains("if vc_arch.lab18.z <= 0.0 || w_storm <= 0.0 {"), "{name}: the scud behind its switch");
+        }
+        for (name, src) in [("march", march), ("ibl", ibl)] {
+            assert!(src.contains("if vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0 {"), "{name}: the deck's shade behind its switch");
+        }
+        assert!(march.contains("return arch_scud_out(sigma, scud, h_local, amb_h);"));
+        assert!(march.contains("    if scud <= 0.0 {\n        return vec3<f32>(sigma, h, amb);\n    }") || march.contains("    if scud <= 0.0 {\r\n        return vec3<f32>(sigma, h, amb);\r\n    }"), "no scud: the deck's own result");
+        // varheight at 0: no raise, the slab's own heights.
+        assert_eq!(s.uniform_height(), Vec4::ZERO);
+        for v in [1.0f32, -1.0, 0.3] {
+            assert_eq!(cloud_raise(s.uniform_height(), [0.5, 0.5, 0.0, 0.0], v), 0.0);
+        }
+        for (name, src) in [("march", march), ("field", field), ("ibl", ibl)] {
+            assert!(src.contains("if vc_arch.lab19.x <= 0.0 {"), "{name}: the raise behind its switch");
+        }
+        assert!(march.contains("let h_local = h_c / top_c;") && field.contains("let h_local = h_c / top_c;") && ibl.contains("let h_in = h_c / top_c;"));
+        for src in [march, field, ibl] {
+            assert!(src.contains("let top_c = select(top, min(top, 1.0 - raise), raise > 0.0);"));
+        }
+        // The high layer at 0: no terms, the cirrus veil as shipped, nothing read.
+        for (upper, amount) in [(0.0f32, 0.3f32), (0.8, 0.1), (1.0, 1.0)] {
+            assert_eq!(high_layer_terms(&s, upper, amount, Vec4::new(3.0, 5.0, 0.5, 0.0), 123.4), (Vec3::ZERO, Vec4::ZERO));
+        }
+        assert!(march.contains("if vc_arch.lab19.y > 0.0 && trans > 0.02 {"));
+        assert!(march.contains("if vc_arch.lab20.z > 0.0 {"));
+        // deckfog at 0: the clouds' aerial perspective at their own distance, behind its switch.
+        assert_eq!(s.uniform_deck_fog(), 0.0);
+        let trace = include_str!("medium_trace.wesl");
+        assert!(trace.contains("if deck_fog > 0.0 && dir.y > 0.0 {") && trace.contains("var d_air = s.hit_distance;"));
+        assert_eq!(trace.matches("select(0.0, nvf_archetype_deck_fog(), used_arch)").count(), 2, "both entries, archetype clouds only");
+        // underlight at 0: the deck's light as the model gives it, behind its switch.
+        assert_eq!(s.uniform_under_light(), 0.0);
+        assert!(march.contains("if vc_arch.lab21.y > 0.0 {"));
+        // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
+        // march, the uniform's lab21.zw unused and no lab22.
+        for gone in ["arch_rain_shafts", "arch_horizon_light", "arch_flash_glow", "lab21.z", "lab21.w", "lab22"] {
+            for (name, src) in [("march", march), ("field", field), ("ibl", ibl)] {
+                assert!(!src.contains(gone), "{name}: {gone}");
+            }
+        }
+        // The density's last factors: the cloud's own density (vardens) and the thin fade (thinfade),
+        // both 1 at the off values.
+        assert!(march.contains("smoothstep(0.0, base_ramp, above_c) * edge.dens * arch_thin_keep(d_cap);"));
+        assert!(field.contains("smoothstep(0.0, 600.0, above_c) * edge.dens * arch_thin_keep(d_cap);"));
+        assert!(ibl.contains("* base_fade * top_fade * edge.dens * arch_thin_keep(d_cap);"));
+        assert!(ibl.contains("let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * clamp(pv.z, 0.0, 1.0) - 1.0, edge.carve, vc_arch.lab14.y), 0.2);"));
+        for form in [
+            "let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * regime - 1.0, edge.carve, vc_arch.lab14.y), 0.2);",
+            "let s3 = clamp((s2raw + vapour * z_c) / (z_c * (1.0 + vapour)), 0.0, 1.0);",
+            "smoothstep(0.0, edge.toe, s3)",
+            "- edge.wisp * margin, 0.0, 1.0);",
+            "* (1.0 + edge.ero * margin)",
+            "mix(edge.mean_w, edge.mean_b, f_bil);",
+            "let vapour = edge.vapour;",
+            "z_edge = mix(max(z_edge, ARCH_EDGE_THIN), z_edge, smoothstep(0.0, edge.feather, s2));",
+        ] {
+            assert!(march.contains(form) && field.contains(form), "march and shadow field: {form}");
+        }
+    }
+
+    /// What the edge terms are for: a firm crown's margin grows wider and fainter while its core
+    /// keeps the core's extinction.
+    #[test]
+    fn edge_lab_widens_the_margin_and_keeps_the_core() {
+        let soft = EdgeLab { feather: 0.35, vapour: 0.5, toe: 0.25, ..EdgeLab::OFF };
+        let share = |d_prof: f32, e: &EdgeLab| {
+            cell_extinction_share(d_prof, 1.0, 0.3, 0.85, [0.3, 0.3, 0.4, 0.4], 0.1, 0.5, 0.24, 4.8, 1.6, 0.70, e, 1.0, [0.0; 3], [0.0; 3])
+        };
+        // The core: the same.
+        assert_eq!(share(1.0, &soft), share(1.0, &EdgeLab::OFF));
+        // Where the shipped ramp is still empty, thin vapour; just inside its cut, fainter than before.
+        // The shape noise's cut (raw1 = 0): the profile at the carve.
+        let cut = 0.85 * 0.3;
+        assert_eq!(share(cut - 0.05, &EdgeLab::OFF), 0.0);
+        let mut first_shipped = None;
+        let mut first_soft = None;
+        for i in 0..400 {
+            let d = cut - 0.3 + i as f32 * 0.004;
+            if first_shipped.is_none() && share(d, &EdgeLab::OFF) > 0.0 {
+                first_shipped = Some(d);
+            }
+            if first_soft.is_none() && share(d, &soft) > 0.0 {
+                first_soft = Some(d);
+            }
+        }
+        let (a, b) = (first_shipped.unwrap(), first_soft.unwrap());
+        assert!(b < a, "the soft margin starts further out: {b} vs {a}");
+        // Where the shipped ramp has reached half the core's stops, the soft one is thinner.
+        let mut d = a;
+        while share(d, &EdgeLab::OFF) < 2f32.powf(-2.4) {
+            d += 0.001;
+        }
+        assert!(share(d, &soft) < share(d, &EdgeLab::OFF), "fainter inside the old margin");
+    }
+
+    /// The per-cloud block (hash, lattice, edge terms) is the same text in the march and the shadow
+    /// field, so a cloud and its shadow take the same values.
+    #[test]
+    fn per_cloud_terms_are_shared() {
+        let block = |src: &'static str| -> String {
+            let src = src.replace('\r', "");
+            let start = src.find("fn arch_hash3(").expect("arch_hash3");
+            let end = start + src[start..].find("    return e;\n}\n").expect("end of arch_edge_terms");
+            src[start..end].to_string()
+        };
+        let march = block(include_str!("cloud_archetype_march.wesl"));
+        assert_eq!(march, block(include_str!("cloud_shadow_field.wesl")));
+        assert_eq!(march, block(include_str!("cloud_ibl.wesl")));
+        assert!(march.contains("if all(vc_arch.lab12 == vec4<f32>(0.0)) {"), "the ranges at 0 skip the hash");
+    }
+
+    /// Per-cloud ranges: at 0 a cloud's own values change nothing; above 0 two clouds differ, and
+    /// each term stays in its range around the centre (e6 of the sweep).
+    #[test]
+    fn per_cloud_ranges_vary_clouds_about_the_centre() {
+        let e6 = EdgeLab { feather: 0.35, vapour: 0.12, toe: 0.22, edgewisp: 0.5, edgeero: 0.3, ..EdgeLab::OFF };
+        let share = |e: &EdgeLab, cv: [f32; 3], d: f32| {
+            cell_extinction_share(d, 1.0, 0.3, 0.85, [0.2, 0.5, 0.3, 0.6], 0.2, 0.5, 0.24, 4.8, 1.6, 0.70, e, 1.0, cv, [0.0; 3])
+        };
+        let varied = EdgeLab { varsoft: 1.0, varwisp: 1.0, varscale: 1.0, varero: 1.0, ..e6 };
+        let mut differ = false;
+        for i in 0..60 {
+            let d = 0.2 + 0.01 * i as f32;
+            assert_eq!(share(&e6, [0.9, -0.7, 0.5], d), share(&e6, [0.0; 3], d));
+            differ |= share(&varied, [1.0, 1.0, 1.0], d) != share(&varied, [-1.0, -1.0, -1.0], d);
+        }
+        assert!(differ, "two clouds at the ends of the ranges differ");
+        let [l9, l10, _, l12] = varied.uniform();
+        for cv in [[1.0f32; 3], [-1.0; 3]] {
+            let [feather, vapour, toe, wisp, ero, wmix, bmix] = cloud_edge_terms(l9, l10, l12, cv);
+            assert!((0.105 - 1e-6..=0.595 + 1e-6).contains(&feather), "{feather}");
+            assert!((0.0..=0.2).contains(&vapour) && (0.11 - 1e-6..=0.33 + 1e-6).contains(&toe), "{vapour} {toe}");
+            assert!((0.0..=1.0).contains(&wisp) && (0.0..=0.6 + 1e-6).contains(&ero), "{wisp} {ero}");
+            assert!((0.0..=0.9 + 1e-6).contains(&wmix) && (0.0..=0.85 + 1e-6).contains(&bmix), "{wmix} {bmix}");
+        }
+    }
+
+    /// Per-cloud body terms: `vardens` thins clouds by their own value and never under 0.6 of the
+    /// shipped density; `varcarve`, `varwarp` and `varmix` stay in their ranges.
+    #[test]
+    fn per_cloud_body_terms_hold_the_density_floor() {
+        let liked = EdgeLab { carvevar: -0.45, shapewarp: 6000.0, shapemix: 0.6, shapescale: 0.45, ..EdgeLab::OFF };
+        let varied = EdgeLab { vardens: 1.0, varcarve: 1.0, varwarp: 1.0, varmix: 1.0, ..liked };
+        for dens in [1.0f32, 0.8, 0.6, 0.5] {
+            let l14 = varied.uniform_cloud(dens);
+            let [_, _, l11, _] = varied.uniform();
+            for u in [-1.0f32, -0.3, 0.0, 0.5, 1.0] {
+                let [k, carve, warp, mix_share] = cloud_body_terms(l11, l14, [u, u, u], u);
+                assert!(dens * k >= dens.min(0.6) - 1e-6, "dens {dens} u {u}: {k}");
+                assert!(k <= 1.0 && carve == u && (0.0..=2.0).contains(&warp) && (0.0..=1.0).contains(&mix_share));
+            }
+            // At dens 1 the thinnest cloud is at the floor, the densest at the centre.
+            if dens == 1.0 {
+                assert!((cloud_body_terms(l11, l14, [1.0; 3], 0.0)[0] - 0.6).abs() < 1e-6);
+                assert_eq!(cloud_body_terms(l11, l14, [-1.0; 3], 0.0)[0], 1.0);
+            }
+        }
+        // Two clouds of the same profile differ by their density alone where every other range is 0.
+        let thin = EdgeLab { vardens: 1.0, ..liked };
+        let share = |cw: [f32; 3]| {
+            cell_extinction_share(0.9, 1.0, 0.3, 0.85, [0.3, 0.3, 0.4, 0.4], 0.1, 0.5, 0.24, 4.8, 1.6, 0.70, &thin, 1.0, [0.0; 3], cw)
+        };
+        assert!((share([1.0, 0.0, 0.0]) / share([-1.0, 0.0, 0.0]) - 0.6).abs() < 1e-5);
+    }
+
+    /// The thin fade: off at the off values; on, thin columns keep less, thick ones all, and the
+    /// march, the shadow field and the IBL apply it to the same column (the shared block). The
+    /// ground map thins under it and is the old map with the lab off.
+    #[test]
+    fn thin_fade_thins_thin_columns_and_keeps_the_core() {
+        let off = EdgeLab::OFF.uniform_thin();
+        for i in -10..=40 {
+            assert_eq!(thin_keep(off, i as f32 * 0.05), 1.0);
+        }
+        let on = EdgeLab { thinfade: 0.7, thinstart: 0.5, ..EdgeLab::OFF }.uniform_thin();
+        assert!((thin_keep(on, 0.0) - 0.3).abs() < 1e-6);
+        assert_eq!(thin_keep(on, 0.5), 1.0);
+        assert_eq!(thin_keep(on, 1.4), 1.0);
+        let mut last = 0.0;
+        for i in 0..=20 {
+            let k = thin_keep(on, i as f32 * 0.025);
+            assert!(k >= last && (0.3 - 1e-6..=1.0).contains(&k));
+            last = k;
+        }
+        for (name, src) in [
+            ("march", include_str!("cloud_archetype_march.wesl")),
+            ("field", include_str!("cloud_shadow_field.wesl")),
+            ("ibl", include_str!("cloud_ibl.wesl")),
+        ] {
+            assert!(src.contains("edge.dens * arch_thin_keep(d_cap);"), "{name}");
+            assert!(src.contains("return 1.0 - vc_arch.lab16.x * (1.0 - smoothstep(0.0, max(vc_arch.lab16.y, 0.05), d_cap));"), "{name}");
+        }
+        // The lattice's CPU mirror: deal 0, salt 0 is the hash at the cell's own corner.
+        for (x, y) in [(0u32, 0u32), (3, 7), (12, 12)] {
+            let uv = (Vec2::new(x as f32, y as f32) + 0.1) / 13.0;
+            assert_eq!(cloud_vars(uv, 13.0, Vec4::ZERO, 0), lattice_hash3(x, y));
+        }
+        assert_eq!(GroundLab::default().key(), [0; 11]);
+        // The ground map: the same with the lab off, lighter under the thin fade, never darker.
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let w = [1.0, 0.0, 0.0, 0.0];
+        let plain = cpu.compose_shadow_map(w, 0.35);
+        assert_eq!(cpu.compose_shadow_map_lab(w, 0.35, &GroundLab::default()), plain);
+        let thin = GroundLab { cells: 13.0, l16: on, ..GroundLab::default() };
+        let faded = cpu.compose_shadow_map_lab(w, 0.35, &thin);
+        assert!(faded.iter().zip(&plain).all(|(f, p)| f >= p));
+        assert!(faded.iter().zip(&plain).any(|(f, p)| f > p));
+    }
+
+    /// The clouds' form: sizes spread both ways, tufts shrink a share while the rest grow (the cover
+    /// about kept), flattening only lowers tops, fragments only outside the outline and apart from it.
+    #[test]
+    fn cloud_form_spreads_sizes_and_cuts_fragments_outside() {
+        let form = EdgeLab { varsize: 1.0, tufts: 0.4, varflat: 1.0, fragments: 0.6, ..EdgeLab::OFF }.uniform_form();
+        let (mut sum, mut n, mut small) = (0.0f32, 0, 0);
+        for i in 0..=40 {
+            for j in 0..=40 {
+                let cf = [-1.0 + 0.05 * i as f32, -1.0 + 0.05 * j as f32, -1.0 + 0.05 * ((i + j) % 41) as f32];
+                let [shift, flat_k] = cloud_form(form, cf, cf[1]);
+                assert!((-0.35 - 0.23 - 1e-5..=0.35 + 0.34 + 1e-5).contains(&shift), "{shift}");
+                assert!((0.45 - 1e-6..=1.0).contains(&flat_k), "{flat_k}");
+                sum += shift;
+                n += 1;
+                small += usize::from(shift > 0.25);
+            }
+        }
+        assert!((sum / n as f32).abs() < 0.06, "the cover about kept: {}", sum / n as f32);
+        assert!(small > 0 && small < n / 2, "some small tufts: {small} of {n}");
+        // Tufts just above 0: the step's threshold sits just under the field's lowest value, so no
+        // cloud moves by more than 0.05 at any field value; at 1 nothing moves; the flattening's
+        // root never reads under 0.
+        let tufts_at = |t: f32| EdgeLab { tufts: t, ..EdgeLab::OFF }.uniform_form();
+        let moved = |t: f32| (0..=40).filter(|j| cloud_form(tufts_at(t), [0.0; 3], -1.0 + 0.05 * *j as f32)[0].abs() > 0.05).count();
+        assert_eq!(moved(0.001), 0);
+        assert_eq!(moved(1.0), 0);
+        assert_eq!(moved(0.0), 0);
+        let flat = EdgeLab { varflat: 1.0, ..EdgeLab::OFF }.uniform_form();
+        assert!(cloud_form(flat, [0.0, 0.0, -1.0 - 1e-6], 0.0)[1].is_finite());
+        // Fragments: none inside a cloud, none at its outline, none far away; in the ring where the
+        // finer octave is high, a piece at most half a window over the threshold.
+        assert_eq!(frag_cap(form, 0.3, 1.0), 0.3);
+        assert_eq!(frag_cap(form, -0.03, 1.0), -0.03);
+        assert_eq!(frag_cap(form, -0.7, 1.0), -0.7);
+        let piece = frag_cap(form, -0.25, 0.95);
+        assert!(piece > 0.0 && piece <= 0.5, "{piece}");
+        assert!(frag_cap(form, -0.25, 0.5) <= 0.0, "a low octave makes no piece");
+        // The ground map takes them too.
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let w = [1.0, 0.0, 0.0, 0.0];
+        let plain = cpu.compose_shadow_map(w, 0.35);
+        let lab = GroundLab { cells: 13.0, l17: form, ..GroundLab::default() };
+        assert_ne!(cpu.compose_shadow_map_lab(w, 0.35, &lab), plain);
+    }
+
+    /// tufts: which clouds shrink comes from the slow field, so the shift (and with it where a
+    /// cloud's profile ends) changes by at most `tuft_gradient_bound` across 5,000 units anywhere on
+    /// the map: no cloud is cut (the stalk under a cap in the sweep-9 stills of 2026-12-13); the sky
+    /// still holds tufts and full clouds, about `tufts` of it tufts, the cover about kept over the
+    /// days; the three shaders hold the same lines and no longer read a cloud's own value for it.
+    #[test]
+    fn tufts_never_cut_a_cloud() {
+        let bound = tuft_gradient_bound(5_000.0);
+        assert!(bound > 0.31 && bound < 0.32, "{bound}");
+        assert_eq!(TUFT_W, 0.2);
+        assert!((tuft_mid(0.0) + TUFT_W).abs() < 1e-6 && (tuft_mid(1.0) - 1.0 - TUFT_W).abs() < 1e-6);
+        assert!((0..100).all(|i| tuft_mid(0.01 * (i + 1) as f32) > tuft_mid(0.01 * i as f32)), "the threshold rises with tufts");
+        // Only the tufts: varsize and varflat at 0, so the shift is the tufts' alone.
+        let half = EdgeLab { tufts: 0.5, ..EdgeLab::OFF }.uniform_form();
+        let step = 1_000.0 / ARCHETYPE_WORLD_SPAN;
+        let mut steepest = 0.0f32;
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for l15 in [Vec4::ZERO, Vec4::new(3.0, 5.0, 0.0, 0.0), Vec4::new(3.0, 5.0, 0.4, 0.0)] {
+            let at = |u: f32, v: f32| cloud_form(half, [0.0; 3], tuft_field(Vec2::new(u, v), l15))[0];
+            for i in 0..280 {
+                for j in (0..280).step_by(7) {
+                    let (u, v) = (i as f32 * step, j as f32 * step);
+                    let r = at(u, v);
+                    lo = lo.min(r);
+                    hi = hi.max(r);
+                    for (du, dv) in [(5.0, 0.0), (0.0, 5.0), (3.5355, 3.5355)] {
+                        steepest = steepest.max((at(u + du * step, v + dv * step) - r).abs());
+                    }
+                }
+            }
+        }
+        assert!(steepest <= bound + 1e-4, "steepest {steepest} over the bound {bound}");
+        assert!(hi > 0.2 && lo < -0.2, "tufts and full clouds in the sky: {lo}..{hi}");
+        // Over 30 days: about `tufts` of the sky tufts, the mean shift (the cover) about 0.
+        for t in [0.2f32, 0.35, 0.5, 0.65, 0.8] {
+            let form = EdgeLab { tufts: t, ..EdgeLab::OFF }.uniform_form();
+            let (mut shift, mut share, mut n) = (0.0f32, 0.0f32, 0.0f32);
+            for day in 0..30u32 {
+                let l15 = Vec4::new(day as f32, 0.0, 0.0, 0.0);
+                for i in 0..64 {
+                    for j in 0..64 {
+                        let tv = tuft_field(Vec2::new(i as f32, j as f32) / 64.0, l15);
+                        let s = cloud_form(form, [0.0; 3], tv)[0];
+                        shift += s;
+                        share += s / 0.55 + t;
+                        n += 1.0;
+                    }
+                }
+            }
+            assert!((shift / n).abs() < 0.05, "tufts {t}: the cover about kept, mean shift {}", shift / n);
+            assert!((share / n - t).abs() < 0.08, "tufts {t}: share {}", share / n);
+        }
+        // The field is not the raise's: the same lattice, other bits of the hash.
+        assert!((0..16).any(|i| (tuft_field(Vec2::splat(i as f32 / 16.0), Vec4::ZERO) - raise_field(Vec2::splat(i as f32 / 16.0), Vec4::ZERO)).abs() > 0.1));
+        for (name, src) in [
+            ("march", include_str!("cloud_archetype_march.wesl")),
+            ("field", include_str!("cloud_shadow_field.wesl")),
+            ("ibl", include_str!("cloud_ibl.wesl")),
+        ] {
+            assert!(src.contains("const ARCH_TUFT_W: f32 = 0.2;"), "{name}");
+            assert!(src.contains("    return 0.5 + d * (0.5 + 3.6 * d * d);"), "{name}");
+            assert!(src.contains("let tuft_u = 0.5 + 0.5 * clamp(arch_raise_field(uv).y, -1.0, 1.0);"), "{name}");
+            assert!(src.contains("tuft_shift = 0.55 * (1.0 - smoothstep(mid - ARCH_TUFT_W, mid + ARCH_TUFT_W, tuft_u) - tufts);"), "{name}");
+            assert!(src.contains("let v = arch_raise_field(uv).x;"), "{name}");
+            assert!(!src.contains("tuft_w") && !src.contains("cf.y"), "{name}: not a cloud's own value");
+        }
+    }
+
+    /// The day keys: deterministic, continuous through the day and over midnight, the keys held to
+    /// the user's limits, and the stills' hold keeps one sky for a day.
+    #[test]
+    fn day_keys_are_deterministic_continuous_and_bounded() {
+        let liked = EdgeLab {
+            carvevar: -0.45,
+            shapewarp: 6000.0,
+            shapemix: 0.6,
+            shapescale: 0.45,
+            feather: 0.5,
+            vapour: 0.3,
+            toe: 0.28,
+            dayvar: 1.0,
+            daylayout: 1.0,
+            ..EdgeLab::OFF
+        };
+        // The clock: the day plus the hour; held at noon under the scroll clock's hold; a forced day.
+        assert_eq!(cloud_day_clock(5.0, 6.0, false, None, 5.0), 5.25);
+        assert_eq!(cloud_day_clock(5.0, 6.0, true, None, 5.0), 5.5);
+        assert_eq!(cloud_day_clock(5.0, 18.0, true, Some(9.0), 5.0), 9.5);
+        assert_eq!(cloud_day_clock(7.0, 18.0, true, Some(9.0), 5.0), 11.5, "the forced day counts on");
+        let mut days_differ = false;
+        let mut prev: Option<(EdgeLab, f32)> = None;
+        for i in 0..2000 {
+            let t = 1.0 + i as f64 * 0.01;
+            let (e, dens) = liked.on_day(1.0, t);
+            assert_eq!(liked.on_day(1.0, t), (e, dens), "the same day and hour, the same values");
+            assert!((0.6..=1.0).contains(&dens), "{dens}");
+            assert!((-0.8..=0.8).contains(&e.carvevar) && (3900.0..=8100.0).contains(&e.shapewarp));
+            assert!((0.05..=1.0).contains(&e.shapemix) && (0.2..=0.9).contains(&e.shapescale));
+            assert!((0.05..=0.6).contains(&e.feather) && (0.0..=0.4).contains(&e.vapour) && (0.10..=0.35).contains(&e.toe));
+            // A quarter of an hour moves the keys by little (no jumps, midnight included).
+            if let Some((p, pd)) = prev {
+                assert!((dens - pd).abs() < 0.01 && (e.carvevar - p.carvevar).abs() < 0.01, "t {t}");
+                assert!((e.feather - p.feather).abs() < 0.01 && (e.shapewarp - p.shapewarp).abs() < 30.0, "t {t}");
+                days_differ |= (e.carvevar - liked.carvevar).abs() > 0.1;
+            }
+            prev = Some((e, dens));
+        }
+        assert!(days_differ, "the days move the keys");
+        // Keys left at their off values stay there.
+        let off = EdgeLab { dayvar: 1.0, ..EdgeLab::OFF };
+        let (e, _) = off.on_day(1.0, 3.3);
+        assert_eq!(e, off);
+        // The deal: the day's until 21:00, then turning to the next day's, which is the deal of the
+        // next morning (continuous over midnight); each day its own, never deal 0.
+        let noon = day_deal_terms(4.5, 1.0);
+        assert_eq!(noon.z, 0.0);
+        let late = day_deal_terms(4.0 + 23.99 / 24.0, 1.0);
+        assert!(late.z > 0.99 && late.x == noon.x && late.y == noon.y);
+        let morning = day_deal_terms(5.0, 1.0);
+        assert_eq!((morning.x, morning.z), (noon.y, 0.0));
+        assert!((1..40).all(|d| day_deal(d as f64) != day_deal(d as f64 + 1.0) && day_deal(d as f64) >= 1.0));
+        assert!((1..40).all(|d| day_deal(d as f64) < 65_536.0 && day_deal(d as f64).fract() == 0.0));
+        // The layout: continuous over midnight, and day after day somewhere new on the maps.
+        let (a, wa) = day_layout(4.0 - 1e-6, 1.0);
+        let (b, wb) = day_layout(4.0 + 1e-6, 1.0);
+        assert!((a[0] - b[0]).abs() < 1e-5 && (wa[1] - wb[1]).abs() < 1.0);
+        let at = |d: f64| {
+            let (uv, _) = day_layout(d, 1.0);
+            archetype_drift_uv_at([0.0; 2], 0.0, uv)
+        };
+        for d in 1..8 {
+            let gap = (at(d as f64) - at(d as f64 + 1.0)).abs();
+            let gap = gap.min(Vec2::ONE - gap);
+            assert!(gap.max_element() > 0.1, "day {d}: {gap}");
+        }
+    }
+
+    /// The day keys' clock in a played game (`SkyState::cloud_day_clock`, read by `sky_cloud_day`):
+    /// continuous in time, its whole number turning exactly when the hour wraps past midnight (not
+    /// at the hour GameDaysPassed turns, noon in a new game), also over a long wait, after a load,
+    /// when a script sets the hour, and with a forced day and the clock running.
+    #[test]
+    fn cloud_day_clock_turns_at_midnight_in_a_played_game() {
+        use crate::sky::SkyState;
+        use fnv_sim::clock::{Calendar, FineClock};
+        let t_of = |sky: &SkyState, forced: Option<f64>, first: f64| {
+            let (day, hour) = split_cloud_day(sky.cloud_day_clock());
+            cloud_day_clock(day, hour, false, forced, first)
+        };
+        // A new game's clock (the masters' globals): GameDaysPassed 5.0 at 12:00 on 18 October.
+        let start = Calendar { year: 2281.0, month: 9.0, day: 18.0, hour: 12.0, days_passed: 5.0 };
+        let mut sky = SkyState::default();
+        (sky.days_passed, sky.hour) = (5.0, 12.0);
+        let mut fine = FineClock::default();
+        let mut c = start;
+        note_played_clock(&mut sky, &c);
+        let mut t = t_of(&sky, None, 0.0);
+        assert!((t.fract() - 0.5).abs() < 1e-6, "{t}");
+        let (mut midnights, mut turns) = (0, 0);
+        for _ in 0..2500 {
+            let next = fine.advance(c, 0.02);
+            note_played_clock(&mut sky, &next);
+            let t2 = t_of(&sky, None, 0.0);
+            assert!((t2 - t - 0.02 / 24.0).abs() < 1e-5, "continuous at {} h: {t} -> {t2}", next.hour);
+            midnights += usize::from(next.hour < c.hour);
+            turns += usize::from(t2.floor() != t.floor());
+            if t2.floor() != t.floor() {
+                assert!(next.hour < c.hour, "the day turns at midnight only, not at {} h", next.hour);
+            }
+            assert!((t2.fract() * 24.0 - f64::from(next.hour)).abs() < 1e-3, "the hour is the fraction");
+            (c, t) = (next, t2);
+        }
+        assert!(midnights == 2 && turns == 2, "{midnights} {turns}");
+        // A wait or a sleep of 50 hours in one step: 50 hours on, two midnights turned.
+        let next = fine.advance(c, 50.0);
+        note_played_clock(&mut sky, &next);
+        let t2 = t_of(&sky, None, 0.0);
+        assert!((t2 - t - 50.0 / 24.0).abs() < 1e-5, "{t} -> {t2}");
+        (c, t) = (next, t2);
+        // A script sets the hour (the date stays): the clock moves by the hours set, the day stays.
+        let set = Calendar { hour: (c.hour + 3.0).rem_euclid(24.0).min(23.5), ..c };
+        note_played_clock(&mut sky, &set);
+        let t2 = t_of(&sky, None, 0.0);
+        assert_eq!(t2.floor(), t.floor());
+        assert!((t2 - t - f64::from(set.hour - c.hour) / 24.0).abs() < 1e-5);
+        // A loaded game (a fresh sky) at 23:30, GameDaysPassed's fraction unrelated to the hour:
+        // the fraction is the hour, and the day turns at the next midnight, over the month's end.
+        let loaded = Calendar { year: 2281.0, month: 9.0, day: 31.0, hour: 23.5, days_passed: 17.8 };
+        let mut sky = SkyState::default();
+        (sky.days_passed, sky.hour) = (17.0, 23.5);
+        let mut fine = FineClock::default();
+        note_played_clock(&mut sky, &loaded);
+        let t = t_of(&sky, None, 0.0);
+        assert!((t.fract() - 23.5 / 24.0).abs() < 1e-5, "{t}");
+        let after = fine.advance(loaded, 1.0);
+        assert_eq!((after.month, after.day), (10.0, 1.0), "over the end of the month");
+        note_played_clock(&mut sky, &after);
+        let t2 = t_of(&sky, None, 0.0);
+        assert!((t2 - t - 1.0 / 24.0).abs() < 1e-5 && t2.floor() == t.floor() + 1.0, "{t} -> {t2}");
+        // A forced day with the clock running: it counts on from the first day and turns at midnight.
+        let mut sky = SkyState::default();
+        (sky.days_passed, sky.hour) = (5.0, 23.0);
+        let mut fine = FineClock::default();
+        let mut c = Calendar { hour: 23.0, ..start };
+        note_played_clock(&mut sky, &c);
+        let first = split_cloud_day(sky.cloud_day_clock()).0;
+        let mut t = t_of(&sky, Some(9.0), first);
+        assert!((t - (9.0 + 23.0 / 24.0)).abs() < 1e-5, "{t}");
+        for _ in 0..100 {
+            c = fine.advance(c, 0.02);
+            note_played_clock(&mut sky, &c);
+            let t2 = t_of(&sky, Some(9.0), first);
+            assert!((t2 - t - 0.02 / 24.0).abs() < 1e-5, "forced day continuous: {t} -> {t2}");
+            t = t2;
+        }
+        assert_eq!(t.floor(), 10.0);
+        // A clock that is no number reads as noon of day 0.
+        assert_eq!(split_cloud_day(f64::NAN), (0.0, 12.0));
+        // The forced day's base follows the clock's source: the sky's own clock before the first
+        // note, the masters' date of a load's first frames, then the save's calendar in a new world;
+        // within one source it holds while the days run on.
+        let mut base = None;
+        assert_eq!(forced_day_first(&mut base, None, 5.0), 5.0);
+        assert_eq!(forced_day_first(&mut base, Some(1), 832_100.0), 832_100.0);
+        assert_eq!(forced_day_first(&mut base, Some(1), 832_101.0), 832_100.0);
+        assert_eq!(forced_day_first(&mut base, Some(2), 832_160.0), 832_160.0);
+        assert_eq!(cloud_day_clock(832_161.0, 6.0, false, Some(9.0), forced_day_first(&mut base, Some(2), 832_161.0)), 10.25);
+    }
+
+    /// The day keys' number for a date does not hang on the hour a run first noted it, nor on a
+    /// sky rebuilt in the other half of the day (a script's climate, a worldspace door):
+    /// GameDaysPassed turns at noon in a new game, the date at midnight. The day-key clock reads
+    /// the calendar's own day count (`SkyState::clock_hours` over 24).
+    #[test]
+    fn cloud_day_of_a_date_holds_over_sky_rebuilds_and_start_hours() {
+        use crate::sky::SkyState;
+        use fnv_sim::clock::{Calendar, FineClock};
+        let start = Calendar { year: 2281.0, month: 9.0, day: 18.0, hour: 12.0, days_passed: 5.0 };
+        let fresh = |c: &Calendar| {
+            let mut sky = SkyState::default();
+            (sky.days_passed, sky.hour) = (c.days_passed.floor(), c.hour);
+            sky
+        };
+        let day_of = |sky: &SkyState| split_cloud_day(sky.cloud_day_clock()).0;
+        // The same game on 20 October at 09:00 and at 15:00 (GameDaysPassed turned at noon between).
+        let at_9 = FineClock::default().advance(start, 24.0 + 21.0);
+        let at_15 = FineClock::default().advance(start, 2.0 * 24.0 + 3.0);
+        assert_eq!((at_9.day, at_9.hour, at_15.day, at_15.hour), (20.0, 9.0, 20.0, 15.0));
+        assert_ne!(at_9.days_passed.floor(), at_15.days_passed.floor(), "the two halves of the day");
+        let (mut a, mut b) = (fresh(&at_9), fresh(&at_15));
+        note_played_clock(&mut a, &at_9);
+        note_played_clock(&mut b, &at_15);
+        assert_eq!(day_of(&a), day_of(&b), "two runs number the date the same");
+        // Anchored after noon, rebuilt before the next noon (and the reverse): no step, carried or not.
+        for (first, later) in [(at_15, FineClock::default().advance(at_15, 18.0)), (at_9, FineClock::default().advance(at_9, 6.0))] {
+            let mut sky = fresh(&first);
+            note_played_clock(&mut sky, &first);
+            note_played_clock(&mut sky, &later);
+            let t = sky.cloud_day_clock();
+            let mut carried = fresh(&later);
+            crate::worldspace::carry_climate_sky(&sky, &mut carried, |_| None);
+            assert_eq!(carried.cloud_day_clock(), t, "carried as it stood");
+            note_played_clock(&mut carried, &later);
+            assert_eq!(carried.cloud_day_clock(), t, "the next note moves nothing");
+            let mut unrelated = fresh(&later);
+            note_played_clock(&mut unrelated, &later);
+            assert_eq!(unrelated.cloud_day_clock(), t, "a fresh sky noting the same calendar reads the same day");
+        }
+    }
+
+    /// The deck keys: the rainy weathers' storm takes over sooner (the weights still sum to one),
+    /// the relief field moves the deck about a smooth, repeating field, the lid keeps a few
+    /// percent of thinner places at high cover only, the storm brings the slab down, and the
+    /// ground shadows follow the relief and the lid.
+    #[test]
+    fn deck_keys_give_the_lid_an_underside() {
+        // rainstorm: at 1, storm at least 0.7 at any amount and all of it from 0.6; the rainy bit only.
+        for class in [4u8, 6, 5] {
+            for i in 0..=20 {
+                let a = i as f32 / 20.0;
+                let w = archetype_weights_rain(a, class, 1.0);
+                let sum: f32 = w.iter().sum();
+                assert!((sum - 1.0).abs() < 1e-5 && w.iter().all(|&x| (0.0..=1.0 + 1e-6).contains(&x)), "{a} {w:?}");
+                assert!(w[3] >= 0.7 - 1e-6, "{a}: {w:?}");
+                if a >= 0.6 {
+                    assert!(w[3] > 1.0 - 1e-5, "{a}: {w:?}");
+                }
+                let half = archetype_weights_rain(a, class, 0.5)[3];
+                let today = archetype_weights(a, class)[3];
+                assert!(half >= today - 1e-6 && half <= w[3] + 1e-6);
+            }
+        }
+        assert_eq!(archetype_weights_rain(0.88, 2, 1.0), archetype_weights(0.88, 2), "no rainy bit, no change");
+        // The relief field: smooth, about -1..1, repeating with the maps, centred.
+        let on = EdgeLab { relief: 1.0, lidcap: 1.0, ..EdgeLab::OFF }.uniform_deck();
+        let (mut sum, mut lo, mut hi, n) = (0.0f32, 1.0f32, -1.0f32, 128);
+        for y in 0..n {
+            for x in 0..n {
+                let uv = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / n as f32;
+                let r = deck_relief(on, uv);
+                assert!((-1.0..=1.0).contains(&r));
+                assert!((r - deck_relief(on, uv + Vec2::new(1.0, -2.0))).abs() < 1e-4, "it repeats with the maps");
+                let step = (r - deck_relief(on, uv + Vec2::splat(0.5 / 512.0))).abs();
+                assert!(step < 0.2, "smooth: {step}");
+                sum += r;
+                lo = lo.min(r);
+                hi = hi.max(r);
+            }
+        }
+        let mean = sum / (n * n) as f32;
+        assert!(mean.abs() < 0.15 && lo < -0.3 && hi > 0.3, "{mean} {lo} {hi}");
+        // Thick parts lower, higher topped and denser; thin parts the reverse.
+        let [d_hi, top_hi, cov_hi] = deck_terms(on, 0.5, 0.8);
+        let [d_lo, top_lo, cov_lo] = deck_terms(on, 0.5, -0.8);
+        assert!(d_hi > 1000.0 && top_hi > 1.2 && cov_hi > 1.15 && d_lo < -1000.0 && top_lo < 0.8 && cov_lo < 0.85);
+        // At 1 the thin parts thin out further than the thick ones thicken (a thick deck's cover is
+        // held at 1): cover 0.6 at -0.8, 1.2 at 0.8.
+        assert!((cov_lo - 0.6).abs() < 1e-6 && (cov_hi - 1.2).abs() < 1e-6 && (d_hi - 2080.0).abs() < 1e-3, "{cov_lo} {cov_hi} {d_hi}");
+        // The deck's shade: the same function in the march and the cloud IBL, on the whole light of
+        // the deck's share in the march.
+        let shade_fn = |src: &'static str| -> String {
+            let src = src.replace('\r', "");
+            let start = src.find("fn arch_deck_shade(").expect("arch_deck_shade");
+            src[start..start + src[start..].find("\n}\n").expect("its end")].to_string()
+        };
+        let march_src = include_str!("cloud_archetype_march.wesl");
+        assert_eq!(shade_fn(march_src), shade_fn(include_str!("cloud_ibl.wesl")));
+        assert!(march_src.contains("cells_out = cells_out * mix(1.0, shade * floor_k * storm_k, arch_deck_share());"));
+        // The lid: at high cover a few percent of the deck keep less cover; none at middling cover.
+        let lid = EdgeLab { lidcap: 1.0, ..EdgeLab::OFF }.uniform_deck();
+        let share = |amount: f32| {
+            let mut thin = 0;
+            for y in 0..n {
+                for x in 0..n {
+                    let uv = Vec2::new(x as f32 + 0.5, y as f32 + 0.5) / n as f32;
+                    let [shift, top, cov] = deck_terms(lid, amount, deck_relief(lid, uv));
+                    assert!(shift == 0.0 && top == 1.0 && (0.6 - 1e-6..=1.0).contains(&cov));
+                    thin += usize::from(cov < 0.9);
+                }
+            }
+            thin as f32 / (n * n) as f32
+        };
+        assert_eq!(share(0.6), 0.0);
+        let s95 = share(0.95);
+        assert!((0.005..=0.15).contains(&s95), "a few percent: {s95}");
+        // The storm brings the slab down by its weight.
+        assert_eq!(cloud_lift([0.0, 0.0, 0.0, 1.0], 1.0), -STORM_DROP);
+        assert!((cloud_lift([0.0, 0.0, 0.5, 0.5], 0.4) + 0.2 * STORM_DROP).abs() < 1e-2);
+        // The ground shadows: the relief and the lid change the deck's map; the deck's shade alone
+        // (light only) leaves it as it was.
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let w = [0.0, 0.0, 0.5, 0.5];
+        let plain = cpu.compose_shadow_map(w, 0.9);
+        let shade = GroundLab { cells: 13.0, l18: EdgeLab { deckshade: 1.0, ..EdgeLab::OFF }.uniform_deck(), ..GroundLab::default() };
+        assert_eq!(cpu.compose_shadow_map_lab(w, 0.9, &shade), plain);
+        let relief = GroundLab { cells: 13.0, l18: on, ..GroundLab::default() };
+        assert_ne!(cpu.compose_shadow_map_lab(w, 0.9, &relief), plain);
+        assert_ne!(relief.key(), shade.key());
+    }
+
+    /// varheight: the clouds raised by a smooth field within RAISE_SPAN of the slab (less under the
+    /// deck), never so steep that a cloud is cut (the owner's blocky clouds of 2026-12-13), still
+    /// different across the sky; its top never leaving the slab; the ground map moves the raised
+    /// clouds' shadows along the light and is the old map with the key off.
+    #[test]
+    fn varheight_raises_clouds_within_the_slab() {
+        let on = EdgeLab { varheight: 1.0, ..EdgeLab::OFF }.uniform_height();
+        let fair = [1.0, 0.0, 0.0, 0.0];
+        for i in 0..=20 {
+            let r = cloud_raise(on, fair, -1.0 + 0.1 * i as f32);
+            assert!((0.0..=RAISE_SPAN + 1e-6).contains(&r), "{r}");
+            // The cloud's top in the slab: its raise plus its own top, squeezed to the slab, at most 1.
+            for top in [0.18f32, 0.6, 1.0] {
+                assert!(r + top.min(1.0 - r) <= 1.0 + 1e-6);
+            }
+        }
+        assert_eq!(cloud_raise(on, fair, -1.0), 0.0);
+        assert!((cloud_raise(on, fair, 1.0) - RAISE_SPAN).abs() < 1e-6);
+        assert!((cloud_raise(on, fair, 0.0) - 0.5 * RAISE_SPAN).abs() < 1e-6, "the middle value halfway");
+        let under_deck = cloud_raise(on, [0.0, 0.5, 0.5, 0.0], 1.0);
+        assert!((under_deck - RAISE_SPAN * 0.7).abs() < 1e-6, "less under the deck: {under_deck}");
+        // No cliff: on the fair slab the raise changes by at most the bound across 5,000 units, the
+        // bound a few hundred units, sampled over the whole map (three days, one mid-turn) in 1,000
+        // unit steps both ways and on the diagonal; and still different across the sky.
+        let slab = slab_height(1.0);
+        let bound = raise_gradient_bound(slab, 5_000.0);
+        assert!(bound < 600.0 && bound > 500.0, "{bound}");
+        let step = 1_000.0 / ARCHETYPE_WORLD_SPAN;
+        let mut steepest = 0.0f32;
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for l15 in [Vec4::ZERO, Vec4::new(3.0, 5.0, 0.0, 0.0), Vec4::new(3.0, 5.0, 0.4, 0.0)] {
+            let at = |u: f32, v: f32| cloud_raise(on, fair, raise_field(Vec2::new(u, v), l15)) * slab;
+            for i in 0..280 {
+                for j in (0..280).step_by(7) {
+                    let (u, v) = (i as f32 * step, j as f32 * step);
+                    let r = at(u, v);
+                    lo = lo.min(r);
+                    hi = hi.max(r);
+                    for (du, dv) in [(5.0, 0.0), (0.0, 5.0), (3.5355, 3.5355)] {
+                        steepest = steepest.max((at(u + du * step, v + dv * step) - r).abs());
+                    }
+                }
+            }
+        }
+        assert!(steepest <= bound + 1.0, "steepest {steepest} over the bound {bound}");
+        assert!(hi - lo > 0.4 * RAISE_SPAN * slab, "the sky's clouds at different heights: {lo}..{hi}");
+        // The field wraps with the maps (no seam where they repeat).
+        for v in [0.0f32, 0.37, 0.81] {
+            assert!((raise_field(Vec2::new(0.0, v), Vec4::ZERO) - raise_field(Vec2::new(1.0 - 1e-6, v), Vec4::ZERO)).abs() < 1e-3);
+        }
+        // The shaders read it at the column's own map position (no lean), in the march, the shadow
+        // field and the cloud IBL, with the same field and span.
+        for (name, src, call) in [
+            ("march", include_str!("cloud_archetype_march.wesl"), "arch_cloud_raise(pos.xz * vc_arch.map_xform.z + vc_arch.map_xform.xy)"),
+            ("field", include_str!("cloud_shadow_field.wesl"), "raise = arch_cloud_raise(uv);"),
+            ("ibl", include_str!("cloud_ibl.wesl"), "raise = arch_cloud_raise(base_uv);"),
+        ] {
+            assert!(src.contains(call), "{name}");
+            assert!(src.contains("const ARCH_RAISE_CELLS: f32 = 4.0;") && src.contains("const ARCH_RAISE_SPAN: f32 = 0.14;"), "{name}");
+            assert!(src.contains("let f = smoothstep(vec2<f32>(0.0), vec2<f32>(1.0), q - cell);"), "{name}");
+            assert!(src.contains("* ARCH_RAISE_SPAN * (1.0 - 0.6 * deck) * (0.5 + 0.5 * clamp(v, -1.0, 1.0));"), "{name}");
+            assert!(!src.contains("arch_cloud_vars_ramp(uv, 4u"), "{name}: not the per-cloud lattice");
+        }
+        assert_eq!((RAISE_CELLS, RAISE_SPAN), (4.0, 0.14));
+        let cells = 13.0;
+        // The light's move: along the light's horizontal part, longer as it gets low.
+        let high = ground_raise_shift(Vec3::new(0.3, 0.9, 0.1).normalize(), 26_000.0);
+        let low = ground_raise_shift(Vec3::new(0.9, 0.3, 0.1).normalize(), 26_000.0);
+        assert!(high.x > 0.0 && low.x > high.x && low.length() < 26_000.0 / 0.2 / ARCHETYPE_WORLD_SPAN + 1e-6);
+        // The ground map: the same with the key off, changed with it on.
+        let cpu = CloudArchetypeCpuMaps::from_baked(&bake_all());
+        let plain = cpu.compose_shadow_map(fair, 0.35);
+        let off = GroundLab { cells, raise_shift: high, ..GroundLab::default() };
+        assert_eq!(cpu.compose_shadow_map_lab(fair, 0.35, &off), plain);
+        let raised = GroundLab { cells, l19: on, raise_shift: high, ..GroundLab::default() };
+        assert_ne!(cpu.compose_shadow_map_lab(fair, 0.35, &raised), plain);
+        let moved = GroundLab { raise_shift: low, ..raised };
+        assert_ne!(raised.key(), moved.key(), "a lower light recomposes the map");
+    }
+
+    /// The high layer: its amount from the weather's upper layer (layer 0's own alpha from the
+    /// composed covers) or its cloud amount, times the day's factor; its own drift; the cirrus
+    /// veil fading by `high`; nothing in the shadow field or on the ground.
+    #[test]
+    fn high_layer_takes_the_weathers_upper_layer() {
+        use crate::cloud_shadows::WeatherCover;
+        let cover = |id: u32, mean: f32, s0: f32| Some(WeatherCover { id, mean, shares: [s0, 0.0, 0.0, mean - s0] });
+        // Layer 0 alone: its share is its own alpha.
+        let presence = |w: &[Option<WeatherCover>; 2], live: [(Option<u32>, f32); 2]| upper_layer_presence(w, live).unwrap();
+        assert!((presence(&[cover(1, 0.3, 0.3), None], [(Some(1), 1.0), (None, 0.0)]) - 0.3).abs() < 1e-6);
+        // Behind a lower layer: its share over what the lower layer lets through.
+        let p = presence(&[cover(1, 0.5, 0.2), None], [(Some(1), 1.0), (None, 0.0)]);
+        assert!((p - 0.2 / 0.7).abs() < 1e-6, "{p}");
+        // A fade: the two weathers by their shares; none composed, none.
+        let p = presence(&[cover(1, 0.4, 0.4), cover(2, 0.2, 0.0)], [(Some(1), 0.25), (Some(2), 0.75)]);
+        assert!((p - 0.1).abs() < 1e-6, "{p}");
+        assert_eq!(upper_layer_presence(&[None, None], [(Some(1), 1.0), (None, 0.0)]), None);
+        // An incoming weather's cover landing mid-fade: the eased presence moves on without a step,
+        // and a snap (a time jump) takes the new value at once.
+        let mut atmo = CloudAtmosphereState { snapped: false, ..Default::default() };
+        let before = upper_layer_presence(&[cover(1, 0.4, 0.4), None], [(Some(1), 0.7), (Some(2), 0.3)]);
+        assert!((before.unwrap() - 0.4).abs() < 1e-6);
+        atmo.ease_upper(before, 1.0 / 60.0);
+        atmo.ease_upper(None, 1.0 / 60.0);
+        assert_eq!(atmo.upper, before, "no cover composed: it holds");
+        let landed = upper_layer_presence(&[cover(1, 0.4, 0.4), cover(2, 0.2, 0.0)], [(Some(1), 0.7), (Some(2), 0.3)]);
+        assert!((landed.unwrap() - 0.28).abs() < 1e-6);
+        atmo.ease_upper(landed, 1.0 / 60.0);
+        let eased = atmo.upper.unwrap();
+        let held = before.unwrap();
+        assert!(eased < held && held - eased < 0.01, "a small move toward 0.28, not the step: {eased}");
+        atmo.snapped = true;
+        atmo.ease_upper(landed, 1.0 / 60.0);
+        assert!((atmo.upper.unwrap() - 0.28).abs() < 1e-6);
+        // The terms: high times the larger of the upper layer and the amount times the day's cover
+        // (0.5 without the day keys); the veil's fade.
+        let e = EdgeLab { high: 1.0, highscale: 9.0, highwisp: 0.3, ..EdgeLab::OFF };
+        let (t, l20) = high_layer_terms(&e, 0.6, 0.29, Vec4::ZERO, 10.0);
+        assert!((t.x - 0.3).abs() < 1e-6 && t.y == 4.0 && t.z == 0.3 && l20.z == 1.0, "{t} {l20}");
+        let (t, _) = high_layer_terms(&e, 0.0, 0.29, Vec4::ZERO, 10.0);
+        assert!((t.x - 0.145).abs() < 1e-6, "most Mojave weathers leave layer 0 empty: {t}");
+        let half = EdgeLab { high: 0.5, ..e };
+        assert!((high_layer_terms(&half, 0.6, 0.29, Vec4::ZERO, 10.0).0.x - 0.15).abs() < 1e-6);
+        // The veil's fade is continuous in the layer's amount: the whole of `high` from the ramp up,
+        // less below it, and 0 (the veil as shipped) where the layer's amount reaches 0.
+        assert_eq!(high_layer_terms(&half, 0.6, 0.29, Vec4::ZERO, 10.0).1.z, 0.5);
+        let mut last = 0.0;
+        for i in 0..=40 {
+            let x = 0.3 * i as f32 / 40.0;
+            let fade = high_layer_terms(&half, x, 0.0, Vec4::ZERO, 10.0).1.z;
+            assert!(fade >= last && fade - last <= 0.5 * 0.0075 / HIGH_VEIL_RAMP + 1e-6, "{x}: {last} -> {fade}");
+            last = fade;
+        }
+        assert_eq!(high_layer_terms(&half, 0.0, 0.0, Vec4::ZERO, 10.0).1.z, 0.0);
+        assert!(high_layer_terms(&half, 1e-6, 0.0, Vec4::ZERO, 10.0).1.z < 1e-4);
+        // The day's terms: a patch-or-two day without the day keys; with them about a third of the
+        // days none, under half a patch or two, a fifth a broad sheet; the form within 0..1; both
+        // continuous over midnight.
+        assert_eq!(high_day_terms(Vec4::ZERO), [0.5, 0.35]);
+        let (mut none, mut patch, mut sheet) = (0u32, 0u32, 0u32);
+        for d in 1..=2000 {
+            let day = f64::from(d);
+            let [cover, form] = high_day_terms(day_deal_terms(day + 0.5, 1.0));
+            assert!((0.0..1.0).contains(&form), "{form}");
+            match cover {
+                c if c == 0.0 => none += 1,
+                c if (0.3..=0.7).contains(&c) => patch += 1,
+                c if (1.3..=1.6).contains(&c) => sheet += 1,
+                c => panic!("day {d}: {c}"),
+            }
+            let before = high_day_terms(day_deal_terms(day + 1.0 - 1e-7, 1.0));
+            let after = high_day_terms(day_deal_terms(day + 1.0, 1.0));
+            assert!((before[0] - after[0]).abs() < 1e-3 && (before[1] - after[1]).abs() < 1e-3, "day {d}: {before:?} {after:?}");
+        }
+        let share = |n: u32| n as f32 / 2000.0;
+        assert!((share(none) - 0.35).abs() < 0.08 && (share(patch) - 0.45).abs() < 0.08 && (share(sheet) - 0.20).abs() < 0.08, "{none} {patch} {sheet}");
+        // Its own drift: slow, across the low clouds', wrapped far away.
+        let a = high_drift(100.0);
+        let b = high_drift(101.0);
+        assert!((b - a).length() < 100.0 && (b - a).dot(Vec2::new(180.0, 110.0)) < 0.0);
+        assert!(high_drift(1.0e9).max_element() < WIND_WRAP as f32);
+        // Nothing of it in the shadow field, the cloud IBL or the ground map.
+        for src in [include_str!("cloud_shadow_field.wesl"), include_str!("cloud_ibl.wesl")] {
+            assert!(!src.contains("lab19.y") && !src.contains("lab20.") && !src.contains("lab21."));
+        }
+    }
+
+    /// The layered-noise high layer's form mapping, cirrocumulus cells and anisotropic cirrus
+    /// fibres: `highwisp` reaches pure cells at 0 and pure fibres at 1 while preserving the day's
+    /// form at 0.5 and shifting downwind halves toward fibres; cell patches vary from smooth veil
+    /// to dappled clumps and fray into isolated tufts at margins; fibre strands start thicker at
+    /// their generating head and thin downwind; both stay capped at `HIGH_ALPHA_MAX` and flatten
+    /// smoothly toward the horizon; and the shader has no periodic `sin`/`cos` carrier [design].
+    #[test]
+    fn high_layer_layered_noise_and_form_behave_smoothly() {
+        for day_form in [0.0f32, 0.35, 0.72, 1.0] {
+            for sky_var in [-0.4f32, 0.0, 0.4] {
+                for downwind in [-0.8f32, 0.0, 0.8] {
+                    assert_eq!(high_layer_form(day_form, 0.0, sky_var, downwind), 0.0);
+                    assert_eq!(high_layer_form(day_form, 1.0, sky_var, downwind), 1.0);
+                }
+            }
+            assert!((high_layer_form(day_form, 0.5, 0.0, 0.0) - day_form).abs() < 1e-6);
+        }
+        assert!((high_layer_form(0.4, 0.4999, 0.0, 0.0) - high_layer_form(0.4, 0.5001, 0.0, 0.0)).abs() < 1e-3);
+        assert!(high_layer_form(0.5, 0.2, 0.0, 0.0) < high_layer_form(0.5, 0.5, 0.0, 0.0));
+        assert!(high_layer_form(0.5, 0.5, 0.0, 0.0) < high_layer_form(0.5, 0.8, 0.0, 0.0));
+        // On a mixed day (`highwisp = 0.5`), the downwind side of a patch shifts toward fibres.
+        assert!(high_layer_form(0.4, 0.5, 0.0, -0.8) < high_layer_form(0.4, 0.5, 0.0, 0.0));
+        assert!(high_layer_form(0.4, 0.5, 0.0, 0.0) < high_layer_form(0.4, 0.5, 0.0, 0.8));
+
+        // Cirrocumulus core (textured): dappled clumps with soft translucent sky gaps.
+        let core_clump = high_cell_veil_alpha(0.70, 0.78, 0.78, 0.78, 0.78, 0.50, 0.50, 0.80, 350.0, 1.0);
+        let core_gap = high_cell_veil_alpha(0.70, 0.22, 0.22, 0.22, 0.22, 0.50, 0.50, 0.80, 350.0, 1.0);
+        assert!(
+            core_gap > 0.02 && core_gap < 0.07 && core_clump > 0.20 && core_clump < 0.30 && core_clump > 4.0 * core_gap,
+            "core_gap={core_gap} core_clump={core_clump}"
+        );
+        // Cirrocumulus core (low contrast): softer, nearly smooth translucent veil.
+        let veil_clump = high_cell_veil_alpha(0.70, 0.78, 0.78, 0.78, 0.78, 0.50, 0.50, 0.15, 350.0, 1.0);
+        let veil_gap = high_cell_veil_alpha(0.70, 0.22, 0.22, 0.22, 0.22, 0.50, 0.50, 0.15, 350.0, 1.0);
+        assert!(veil_gap > core_gap && (veil_clump / veil_gap) < (core_clump / core_gap), "veil {veil_gap}..{veil_clump}");
+        // Margin erosion: frays into soft isolated tufts with clear gaps between them.
+        let margin_tuft = high_cell_veil_alpha(0.30, 0.80, 0.80, 0.80, 0.80, 0.50, 0.50, 0.70, 350.0, 1.0);
+        let margin_gap = high_cell_veil_alpha(0.30, 0.25, 0.25, 0.25, 0.25, 0.50, 0.50, 0.70, 350.0, 1.0);
+        assert!(
+            margin_tuft > 0.04 && margin_gap < 0.01 && margin_tuft > 8.0 * margin_gap,
+            "margin_gap={margin_gap} margin_tuft={margin_tuft}"
+        );
+        // Outer margin dissolves smoothly to zero; brightest core stays capped at HIGH_ALPHA_MAX.
+        assert_eq!(high_cell_veil_alpha(0.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 1.0, 350.0, 1.0), 0.0);
+        assert!(high_cell_veil_alpha(0.05, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 1.0, 350.0, 1.0) < 0.005);
+        let cell_peak = high_cell_veil_alpha(1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 1.0, 1.0, 300.0, 1.0);
+        assert!(cell_peak <= HIGH_ALPHA_MAX + 1e-6 && cell_peak > 0.30, "{cell_peak}");
+        // Distant footprint flattens cellular detail into a smooth veil.
+        let far_clump = high_cell_veil_alpha(0.75, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.6, 3000.0, 1.0);
+        let far_gap = high_cell_veil_alpha(0.75, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.6, 3000.0, 1.0);
+        assert!((far_clump - far_gap).abs() < 1e-6 && far_clump > 0.05, "{far_clump} vs {far_gap}");
+
+        // Cirrus fibres: denser generating head, thinning downwind tail, clear gap between strands.
+        let fib_head = high_fibre_alpha(0.70, 0.85, 0.80, 0.80, 0.75, 0.75, 0.80, 0.90, 0.45, 0.55, 0.80, 350.0, 1.0);
+        let fib_tail = high_fibre_alpha(0.70, 0.40, 0.80, 0.75, 0.85, 0.60, 0.55, 0.15, 0.85, 0.55, 0.80, 350.0, 1.0);
+        let fib_gap = high_fibre_alpha(0.70, 0.20, 0.20, 0.20, 0.20, 0.20, 0.20, 0.15, 0.15, 0.55, 0.80, 350.0, 1.0);
+        assert!(
+            fib_head > fib_tail && fib_tail > 3.0 * fib_gap && fib_gap < 0.05 && fib_head <= HIGH_ALPHA_MAX + 1e-6,
+            "fib_gap={fib_gap} fib_tail={fib_tail} fib_head={fib_head}"
+        );
+        assert_eq!(high_fibre_alpha(0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 350.0, 1.0), 0.0);
+        let far_fib_hi = high_fibre_alpha(0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.5, 0.6, 3000.0, 1.0);
+        let far_fib_lo = high_fibre_alpha(0.75, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 0.6, 3000.0, 1.0);
+        assert!((far_fib_hi - far_fib_lo).abs() < 1e-6 && far_fib_hi > 0.04, "{far_fib_hi} vs {far_fib_lo}");
+
+        // Wind-frame shear warp: neutral at midpoint, predominantly along-wind shear (not curl),
+        // cell nudge strictly along-wind, and cell octaves stretched 1.3..=1.6x along the wind.
+        let (m0, c0) = high_wind_displacement(0.5, 0.5, 0.0, 1.0);
+        assert_eq!(m0, Vec2::ZERO);
+        assert_eq!(c0, Vec2::ZERO);
+        let (m1, c1) = high_wind_displacement(1.0, 1.0, 1.0, 1.0);
+        assert!((m1.x - HIGH_SHEAR_ALONG).abs() < 1e-4 && (m1.y - HIGH_SHEAR_ACROSS).abs() < 1e-4);
+        assert!(m1.x >= 4.0 * m1.y, "macro warp must be predominantly along-wind shear: {m1:?}");
+        assert!((c1.x - m1.x - HIGH_CELL_NUDGE_ALONG).abs() < 1e-4 && (c1.y - m1.y).abs() < 1e-6);
+        let (m2, c2) = high_wind_displacement(1.0, 0.0, -0.5, 2.0);
+        assert!((m2.x - 2.0 * HIGH_SHEAR_ALONG).abs() < 1e-4 && (m2.y + 2.0 * HIGH_SHEAR_ACROSS).abs() < 1e-4);
+        assert!((c2.x - m2.x + HIGH_CELL_NUDGE_ALONG).abs() < 1e-4 && (c2.y - m2.y).abs() < 1e-6);
+        assert!((1.3..=1.6).contains(&HIGH_CELL_STRETCH_COARSE));
+        assert!((1.3..=1.6).contains(&HIGH_CELL_STRETCH_FINE));
+
+        // Shader mirror constants, helpers, and non-harmonic ratios stay aligned; no rotational
+        // macro curl (`pc.rg`) and no periodic sin/cos carrier.
+        let march = include_str!("cloud_archetype_march.wesl");
+        assert!(march.contains("const ARCH_HIGH_CELL_COARSE: f32 = 28000.0;"));
+        assert!(march.contains("const ARCH_HIGH_CELL_FINE: f32 = 15400.0;"));
+        assert!(march.contains("const ARCH_HIGH_CELL_STRETCH_COARSE: f32 = 1.50;"));
+        assert!(march.contains("const ARCH_HIGH_CELL_STRETCH_FINE: f32 = 1.35;"));
+        assert!(march.contains("const ARCH_HIGH_FIBRE_MAIN: f32 = 15000.0;"));
+        assert!(march.contains("const ARCH_HIGH_FIBRE_LONG: f32 = 24500.0;"));
+        assert!(march.contains("const ARCH_HIGH_FIBRE_SHEET: f32 = 34000.0;"));
+        assert!(march.contains("const ARCH_HIGH_SHEAR_ALONG: f32 = 1500.0;"));
+        assert!(march.contains("const ARCH_HIGH_SHEAR_ACROSS: f32 = 350.0;"));
+        assert!(march.contains("const ARCH_HIGH_CELL_NUDGE_ALONG: f32 = 150.0;"));
+        assert!(march.contains("const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;"));
+        assert!(march.contains("fn arch_high_form("));
+        assert!(march.contains("fn arch_high_cell_density("));
+        assert!(march.contains("fn arch_high_fibre_density("));
+        assert!((HIGH_CELL_COARSE / HIGH_CELL_FINE - 2.0).abs() > 0.1);
+        assert!((HIGH_FIBRE_LONG / HIGH_FIBRE_MAIN - 2.0).abs() > 0.1);
+        assert!((HIGH_FIBRE_SHEET / HIGH_FIBRE_LONG - 2.0).abs() > 0.1);
+        let high_start = march.find("fn arch_high_cell_density(").expect("high cell helper");
+        let high_end = march.find("fn nvf_trace_archetype_clouds(").expect("trace entry");
+        let high_src = &march[high_start..high_end];
+        assert!(!high_src.contains("pc.rg"), "high layer must not warp coordinates with macro curl RG");
+        assert!(!high_src.contains("sin(") && !high_src.contains("cos("), "high layer must not use a periodic sin/cos carrier");
     }
 
     #[test]
