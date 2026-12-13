@@ -1453,6 +1453,7 @@ dependencies = [
  "hex",
  "hmac",
  "naga",
+ "postcard",
  "proptest",
  "rand 0.10.4",
  "rand_chacha",
