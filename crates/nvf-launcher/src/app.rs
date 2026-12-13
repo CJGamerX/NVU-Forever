@@ -10497,7 +10497,7 @@ mod tests {
         // Issue #6632: a number typed where the words show numbers is the word showing the
         // nearest, held to the ends; a percentage slider takes "75" or "75%".
         let grid: Vec<String> = ["Off", "5 x 5", "7 x 7", "9 x 9"].map(String::from).to_vec();
-        assert_eq!((word_part(&grid, "6"), word_part(&grid, "20"), word_part(&grid, "off")), (Some(1.0 / 3.0), Some(1.0), Some(0.0)));
+        assert_eq!((word_part(&grid, "6"), word_part(&grid, "20"), word_part(&grid, "off")), (Some(f64::from(1.0f32 / 3.0)), Some(1.0), Some(0.0)));
         assert_eq!((menu::typed_percent("75"), menu::typed_percent(" 75 % "), menu::typed_percent("lots")), (Some(0.75), Some(0.75), None));
     }
 
