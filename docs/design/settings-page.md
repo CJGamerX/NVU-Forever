@@ -27,7 +27,7 @@ one is broken. Read §1–§4 for how the page works.
    row there is (`KNOWN`), so a new row fails them until it is placed.
 2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
    [design, #7445] When Code Mod packages are discovered, Code Mods appears after Debug.
-   It lists player-wide asset limits before the package rows.
+   It lists player-wide asset and shader limits before the package rows.
    Its package-driven rows use `config.toml` and `codemods.ini` (§5 and §8.9 of
    [code-mods.md](code-mods.md)), outside the game-wide settings registry and export.
    Display holds the screen, the frame rate, upscaling, anti-aliasing, frame generation and
@@ -69,7 +69,12 @@ one is broken. Read §1–§4 for how the page works.
    On/Off. Under a category, leave out what the heading already says ("Mirrored reflections"
    under Water). The note: what the row does in one or two sentences, at most 200
    characters (§10).
-8. **Categories** are open by default and stay as the player leaves them (`[UI]
+8. **The Simple view** (#7674): a new row is in the Advanced view only. Add its key to
+   `nvf_settings_layout::SIMPLE` when most players would look for it (a main switch, a
+   volume, a key); a feature's detail rows stay out. The launcher lists every row either
+   way. The Settings View row (Display › Interface) decides whether the page has the two
+   views and columns (Simple and Advanced, Advanced first) or the single list (Off).
+9. **Categories** are open by default and stay as the player leaves them (`[UI]
    SettingsCategories`); the Tweaks tab's are closed by default and it shows one group at a
    time by its Category row.
 
@@ -161,7 +166,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Gameplay | Saving | `autosave-travel`, `autosave-fast-travel`, `autosave-wait`, `autosave-sleep`, `autosave-scripts` |
 | Gameplay | Combat | `localized-dt-dr` (#3843) |
 | Gameplay | Menus | `quantity-select-short-keys` (#3799) |
-| Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `lip-sync` |
+| Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `dialogue-free-camera`, `lip-sync` |
 | Gameplay | Camera | `detached-camera`, `detached-camera-sneak`, `detached-camera-weapon-out`, `detached-camera-idles`, `detached-camera-lean`, `detached-camera-turn`, `detached-camera-face-turn`, `holstered-camera`, `holstered-camera-x`, `holstered-camera-z`, `aim-shoulder-camera`, `aim-shoulder-camera-x`, `aim-shoulder-camera-z`, `aim-shoulder-camera-distance`, `vanity-camera-key`, `vanity-camera-swing-x`, `vanity-camera-swing-y`, `vanity-camera-distance`, `true-iron-sights`, `first-person-body`, `weapon-lower`, `gore-shake`, `field-of-view`, `viewmodel-field-of-view` |
 | Gameplay | World | `grass-fire` (#2662), `sound-cover` (#2688) |
 | Display | Screen | `resolution`, `borderless`, `monitor`, `display-sync`, `frame-cap`, `physics-rate`, `ui-scale`, `menu-scale` |
@@ -177,7 +182,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Graphics | Distance | `distant-lod`, `full-detail` (#2701; a list Off, 7 x 7, 9 x 9, after `distant-lod` in Detail and Distance; 7 x 7 in `enhanced`), `distant-objects` (#3014; a list, after `full-detail`), `grass`, `authored-materials` (#2981), `authored-reflections` (#2981 reflections; right after `authored-materials`, greyed while it is off; a list Off, Sky and room, Scene since #6035, Sky and room in both looks: graphics-enhanced.md §8.9), `object-distance`, `actor-distance`, `item-distance`, `shadow-distance`, `grass-distance`, `tree-distance` (#3016), `distant-lights` (#3013; the last row of Detail and Distance) |
 | Graphics | World | `head-tracking`, `foot-ik`, `npc-diagonal-movement` (#6536, owner 2026-12-08: off by default; under World and Animation with the other actors' animation rows), `sky-clock` |
 | Tweaks | (none) | none named yet |
-| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149), `scope-3d` |
+| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149) |
 
 The Smooth terrain row is a list, Off, 2 x 2, 4 x 4 (the default) and 4 x 4 near, and
 applies at the next start. Its recipe is detail, bound 8, thresholds 2:6: smooth height
@@ -192,7 +197,8 @@ matching `KNOWN` in `engine/nvf-play/src/settings_layout.rs` and the per-row ent
 `docs/settings-reference.md` (checked without building the engine by
 `tools/smoke/tests/test_settings_count.py`, and against `SECTIONS` by
 `settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). The default-off
-`menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
+`child-world-door-handoff` switch follows `sneak-bounding-box` in Gameplay › Game (#4286).
+The default-off `menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
 Beyond the #1953
 table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#1966's `enhanced` is gone),
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #5092's `fps-counter-version` (after it, not greyed: the text overlay follows it too), #2317's

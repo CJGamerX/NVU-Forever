@@ -1042,8 +1042,51 @@ in `crates/fnv-ai/tests/carry.rs` ("process levels") and `cell_buffer.rs`.
   and the package is set aside (§5.2); Holmes's own package also needs the player in
   WastelandNV.
 
-Not done: actors of cells never loaded are not handed to the AI at all, as before (an
-actor a script moves with MoveTo is: `take_moved`, §5.2).
+- **Persistent actors behind child-worldspace doors (#3052)**
+  [design, #3052]:
+  - Behind a setting, off by default [design, maintainer decision 2026-12-13 on #4286]:
+    the Gameplay › Game row `child-world-door-handoff` ("Actors behind
+    world doors", `docs/settings-reference.md`). Off, nothing below happens: no persistent
+    actor of a child worldspace is handed to the AI because a door leads there, and the
+    buffer ignores such doors, as before #4286. The row stays off until the original is
+    observed to hand such actors to its Low process level at those doors. Everything
+    below, the evidence included, describes the row on.
+  - Load doors from loaded cells into a child worldspace (one with a parent worldspace,
+    such as Oasis behind `WastelandDoorToOasis`, Freeside, or the Strip) hand over that
+    child worldspace's persistent actors to the AI (`Core::take_cells`), and the child
+    worldspace counts as buffered at Mid-Low while a door into it is in a currently
+    loaded cell (exterior or interior, `CellBuffer::note_doors`). The corresponding
+    original-game crossing and generalized handover rule are [hypothesis]. The
+    [Birch observer check](../handoff/observer-checks/3052-birch-oasis-gate.md)
+    [observed] on 2026-11-30 that Birch was on his greeting package in Low process
+    while the player was indoors, with gate-area coordinates and no reported cell.
+    He was in the loaded exterior cell at High process when the player reached the gate.
+    The probe measured player-to-marker distance. Birch's exact marker arrival is open.
+    Root worldspaces (`parent == None`, such as `WastelandNV` or
+    `Wasteland`) are excluded in both places so exit doors from child worldspaces never
+    dump the entire wasteland's persistent cell into AI or pin the whole wasteland
+    buffered against `EXTERIOR_CELLS`.
+  - The [Freeside check](../handoff/observer-checks/3052-freeside-north-schedule.md)
+    records a package and position change at level 3 while the player stayed outside.
+    The same resident moved during a distant run. Door proximity as the trigger and
+    the choice of processing tier in the original remain [hypothesis].
+  - Newly admitted offscreen child residents enter low processing before their first
+    update. The first interval is spread over 18 seconds by reference ID [design].
+    Far actors subsequently use the ordinary 120-second interval. The flag belongs
+    to the agent and clears on update or promotion to High. Arrival placement still
+    precedes the frame's script navmesh switches. The [TTW Strip gate retest](https://github.com/LootJunkieAzza/NVForever/pull/4286#issuecomment-7654763786)
+    on 2026-12-12 compared `06957e2724ce` with `c16df47c0bf` in two release pairs
+    per workload with 255 plugins. With 230 more offscreen residents, stationary
+    p95 of one-second mean frame times rose from 17.98 to 18.28 ms (+1.68%).
+    During a camera pan, per-frame p95 rose from 5.22 to 5.51 ms (+5.48%).
+    The comparison does not isolate the effect of staggering.
+  - A package targeting an already loaded area adds no new admission path here.
+    The existing check for an active package leading into a newly loaded cell
+    (#5452), ordinary source loading and script moves (§5.2) still apply.
+    The [Nellis check](../handoff/observer-checks/3052-nellis-school-schedule.md)
+    recorded no teacher arrival in two runs without a school visit or in the
+    prior-visit control. Only player visits were tracked. Internal loading and
+    the original rule for Shorty's never-loaded interior remain [hypothesis].
 
 ### 5.10 Escort, Find, Use Item At, Ambush, Flee Not Combat (2026-10-17)
 

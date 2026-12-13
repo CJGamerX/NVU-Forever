@@ -1472,11 +1472,30 @@ fn a_spectator_runs_from_a_fight_that_comes_too_close() {
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::FleeArrived { .. })), "{:?}", s.events());
     let fled = s.agent(R_IDLE).walker.feet;
     assert!(dist(fled, close) > before + 200.0, "{fled:?} from {close:?}");
+    // Watching from its spot, a script reads procedure 9 OBSERVE_COMBAT and IsInCombat 0
+    // (#7376; npc-behaviour-compare.md, `hv_knights`, `geckos`).
+    assert_eq!(s.game.extra[&FormId(R_IDLE)].ai_phase, Some(fnv_game::ai::AiPhase::ObservingCombat));
+    let package_before = script_reads(&mut s, "IdlerRef", "GetCurrentAIPackage");
+    assert_eq!(script_reads(&mut s, "IdlerRef", "GetCurrentAIProcedure"), 9.0);
+    assert_eq!(script_reads(&mut s, "IdlerRef", "IsInCombat"), 0.0);
     // The fight over: back to its package.
     s.game.awareness.actors.remove(&foe);
     s.run_social(1.0);
     assert!(s.events().iter().any(|e| matches!(e, AiEvent::SearchOver { why } if why.contains("fight"))), "{:?}", s.events());
     assert!(s.agent(R_IDLE).search.is_none());
+    assert_ne!(s.game.extra[&FormId(R_IDLE)].ai_phase, Some(fnv_game::ai::AiPhase::ObservingCombat));
+    assert_ne!(script_reads(&mut s, "IdlerRef", "GetCurrentAIProcedure"), 9.0);
+    // Its package reads the same throughout (9 SPECTATOR is not settled: observer check
+    // 7376-observe-combat-onlookers).
+    assert_eq!(script_reads(&mut s, "IdlerRef", "GetCurrentAIPackage"), package_before);
+}
+
+/// What a script reads of `editor_id` with the function `f` (no arguments).
+fn script_reads(s: &mut Sim, editor_id: &str, f: &str) -> f64 {
+    match s.game.run_query(&format!("Begin Function {{ }}\nSetFunctionValue ({editor_id}.{f})\nEnd\n"), Default::default()) {
+        Ok(fnv_script::vm::XVal::Num(x)) => x,
+        other => panic!("{editor_id}.{f}: {other:?}"),
+    }
 }
 
 /// Who does not run from a fight (review of #1216): nobody while its foe only searches

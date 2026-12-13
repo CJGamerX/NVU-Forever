@@ -3543,7 +3543,8 @@ source = "owner 2026-11-15 (\"simplify the Advanced Movement menu\"; engine/nvf-
 note = "With Sprint (#3000) the tab is 24 lines and Sprint's row: 25; with Light campfires (#4885) 26; with Poker tables and Pip-Boy glance after Sprint (the owner's word, 2026-11-27) 28; with Third-person body motion's eight rows after Camera Motion (owner 2026-12-07, #6536, #6510) 36. The window is 11 lines, but `settings_view::drawn_slots` leaves off its last lines while they are an empty line or a heading whose rows would only start in the next window (#2377: a heading is drawn with its first row): line 11 is the Pip-Boy glance row, so lines 1-11 are drawn, ending at it"
 areas = ["player-body", "settings"]
 paths = ["engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/pause.rs", "engine/nvf-play/src/player.rs", "engine/nvforever/src/settings.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:tab:NVF Features", NVF_PLAY_TEST_PAUSE_MENU = "12:inspect", NVF_PLAY_TEST_SHOTS = "13:advanced_movement_menu.png" }
+# The single list (Settings View: Off in its home, #7674), whose window, rows and tabs this checks.
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:tab:NVF Features", NVF_PLAY_TEST_PAUSE_MENU = "12:inspect", NVF_PLAY_TEST_SHOTS = "13:advanced_movement_menu.png" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 16
 expect = [
@@ -6107,6 +6108,20 @@ expect = [
   { re = 'sleep: hour', count = 3 },
   { re = 'on screen: .* \[message 00062747\]$', label = "the Well Rested message (AbilityWellRestedStartMsg)" },
   { re = 'wait summary.*\b1 sleeps told to a bed.s script' },
+]
+
+[[scenario]]
+name = "sleep-bed-first-person-body"
+source = "issue #6956: in first person with the body drawn (--first-person-body), the body's arms are hidden on a bed (getting on, lying, getting off), so the sleep clip's hand by the face no longer hangs in front of the view"
+note = "sleep-novac's aids with --first-person-body and the issue's shots. Novac's bed is a double, not a bunk: the eye's pull clear of a bunk's upper rails while getting on and off (`player view: getting on or off a bed, the eye pulled`) needs a BedFrame01Bunk ref in MojaveOutpostBarracks01, not named here. Shots: lying.png and woke.png show no hand or arm in front of the view; geton.png and gettingup.png no arms either"
+areas = ["wait"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvforever/src/furniture.rs"]
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_NEAR = "000CEB03", NVF_PLAY_TEST_ACTIVATE = "16,34", NVF_PLAY_TEST_WAIT = "24:hours=3,25:accept", NVF_PLAY_TEST_SHOTS = "17:geton.png,19:geton2.png,22:lying.png,31:woke.png,35:gettingup.png,38:up.png" }
+args = ["--cell", "NovacPlayersRoom", "--play", "--hour", "22", "--first-person-body"]
+run_seconds = 40
+expect = [
+  "wait menu: open as sleep",
+  { text = "player body: the camera sees Seen { body: true, head: false, arms: false, weapon: true } of the body", label = "on the bed in first person: the body without its head or arms" },
 ]
 
 [[scenario]]
@@ -9065,6 +9080,27 @@ order = [[
 ]]
 
 [[scenario]]
+name = "dialogue-free-camera"
+source = "#6623, docs/design/dialogue-play.md §8.9: with the option on, the close-up's camera can be pulled back and circled, put back on the close-up by the middle button, and comes back onto it when the conversation ends"
+note = "Written without game data (no run yet; the times follow dialogue-zoom's). Chet in the general store: the talk aid starts the conversation at 11 s and says goodbye after his greeting and 12 s of choices. Page Down held at 15 s pulls the camera back (shot free_camera_out.png), the middle button at 17 s puts it back; the right button held from 19 s with a wheel notch takes it again, and the conversation's end brings it back"
+areas = ["dialogue", "camera"]
+paths = ["engine/nvf-play/src/dialogue_orbit.rs", "engine/nvf-play/src/dialogue_zoom.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_TALK = "11:GSChetRef=", NVF_PLAY_TEST_TALK_DELAY = "12", NVF_PLAY_TEST_KEYS = "15:pagedown:1,17:mouse-middle,19:mouse-right:1.5,19.5:wheel-down", NVF_PLAY_TEST_SHOTS = "16.2:free_camera_out.png" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--size", "1280x720", "--fov", "75", "--dialogue-free-camera"]
+run_seconds = 45
+order = [[
+  { text = "dialogue orbit: the camera may be moved in conversations (--dialogue-free-camera)", label = "the option is on" },
+  { re = 'dialogue zoom: in on \S+ \(its head as drawn\)', label = "the close-up comes first" },
+  { re = 'dialogue orbit: the camera leaves the close-up, \d+ units from the face', label = "Page Down pulls the camera off the close-up" },
+  { text = "dialogue orbit: back onto the close-up (asked)", label = "the middle button puts it back" },
+  { text = "dialogue orbit: the camera is back on the close-up", label = "and it eases back" },
+  { re = 'dialogue orbit: the camera leaves the close-up', label = "the right button and the wheel take it again" },
+  { re = 'dialogue: conversation with GSChetRef ended', label = "the conversation ends" },
+  { text = "dialogue orbit: the camera is back on the close-up", label = "the camera comes back onto the close-up" },
+  { re = 'dialogue zoom: out from \d+ units: the view is back at vertical (?P<n>[\d.]+)°', range = [59.8, 59.8], label = "the field of view is given back exactly" },
+]]
+
+[[scenario]]
 name = "dialogue-dof-beard-chomps"
 source = "#6598 (player report, 0.9.2): in dialogue with Chomps Lewis the depth of field blurred his beard with the background. The blur now reads the main passes' depth, where the blended beard and brows wrote their own, not the depth prepass's copy, which holds only opaque and alpha-tested shapes (docs/spec-notes/image-modifiers.md §8.5)"
 note = "Chomps Lewis (QJChompsLewis, ACHR 0x000E5A68) in Sloan at noon at 1280x720: the player is put in front of him at 5 s and talks to him at 7 s. Shot chomps_dof.png at full zoom: the beard past the jaw's outline as sharp as the face, the background behind him blurred"
@@ -10116,6 +10152,43 @@ order = [[
 ]]
 
 [[scenario]]
+name = "corpse-stays-down-after-travel"
+source = "#2753: player report ed1c6222 (build 0.9.2): three Van Graff thugs killed in the Silver Rush were logged 'fell through, back above the ground' the moment the player stepped out into Freeside (their x and y lie under Freeside's land, z 1000, 290 units over them) and lay at z 1024, under the ceiling, when the player came back in"
+note = "VFSVanGraffThug05REF is killed in FreesideSilverRush and left to rest; the player goes out through the Silver Rush door (0x00111510 outside) and back to the body. Its ragdoll is set aside while the player is outside, not lifted, and the body is still on the floor (z under 800) after the return"
+areas = ["ragdoll", "physics"]
+paths = ["engine/nvforever/src/ragdoll.rs"]
+env = { NVFOREVER_HOME = "corpse-travel-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "6:player.moveto 001183B0;6.5:close;8:001183B0.kill;8.5:close;22:player.moveto 00111510;22.5:close;40:player.moveto 001183B0;40.5:close;55:001183B0.getpos z;55.5:close" }
+args = ["--cell", "FreesideSilverRush", "--play", "--no-voice", "--no-messages"]
+run_seconds = 65
+expect = [
+  { re = 'ragdoll: actor 001183B0 at rest at \(\S+, \S+, [67]\d\d\)', label = "the body comes to rest on the Silver Rush floor" },
+  { text = "ragdoll: actor 001183B0 set aside: the player left the place it lies in", label = "set aside when the player steps out into Freeside" },
+  { re = 'GetPos on VFSVanGraffThug05REF >> [67]\d\d\.', label = "on the floor still after the player comes back" },
+]
+forbid = [
+  { text = "ragdoll: actor 001183B0 fell through", label = "an interior corpse measured against Freeside's land" },
+]
+
+[[scenario]]
+name = "honest-hearts-intro-ambush"
+source = "#3062: the quest pilot's Honest Hearts runs (2026-11): the White Leg's Always Hit tomahawks landed on the ground beside NVDLC02GuardCMREF, the arrival box (SCPT 0x01010006, state 5) waited on his death forever and NVDLC02MQ01 never reached 10; White Leg C fired no shot at Ricky. #4148 aims and resolves Always Hit throws"
+note = "NVDLC02MQ00 100 (the end of the intro: the caravan made mortal and put at its arrival markers, QUST 0x01008891 stage 100), then the arrival box brought to the ambush and set to state 4, as Jed's patrol marker does. On main 2026-12-12 every caravan member dies to the White Leg the box enables for it, each White Leg to the caravan's answer, and the box goes on to Jed"
+areas = ["ai", "combat", "quests"]
+paths = ["engine/nvforever/src/use_weapon.rs", "engine/nvf-play/src/thrown.rs"]
+env = { NVFOREVER_HOME = "hh-ambush-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:setstage NVDLC02MQ00 100;5.5:close", NVF_PLAY_TEST_SCRIPT = "14.5:moveto:NVDLC02ZionArrivalBox:player:0:0:0,16:var:NVDLC02ZionArrivalBox:iState:4" }
+args = ["--world", "NVDLC02ZionCanyon", "--pos=-14410,-41470,7700", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "HonestHearts.esm"]
+run_seconds = 75
+order = [[
+  { text = "thrown: NVDLC02WeapTomahawk thrown by 0x010093BC struck 0x0100F1A7", label = "the first White Leg's tomahawk strikes the guard" },
+  { text = "combat: 0x0100F1A7 died", label = "the guard dies to it" },
+  { text = "script: NVDLC02MQ01 stage 10 set", label = "Arrival at Zion goes on to 10" },
+  { re = 'NVDLC02WhiteLegsTribalMQ01CREF 0x01009661 uses WeapNV9mmSubmachineGun on NVDLC02RickyREF', label = "White Leg C turns on Ricky" },
+  { text = "combat: 0x0100F1A5 died", label = "Ricky dies to his shots" },
+  { text = "combat: 0x01009E7C died", label = "the ambush goes on to Jed" },
+  { text = "script: NVDLC02WhiteLegsTribalMQ01DREF enabled", label = "the box enables the White Legs left for the player" },
+]]
+
+[[scenario]]
 name = "vault34-north-gate-password"
 source = "#7536 player report: Vault 34's North Gate terminal (0x0012FC74, Very Hard) refused after a password was taken from the flooded area. The doorway trigger v34AssignKeycards (0x0013312D, a 256 x 24 x 224 box at -2288,-2864,6432; script V34Keycards 0x001330F8, OnTriggerEnter Player, once) gives V34F2Keycard (Utility Terminal Password, the terminal's PNAM) to v34Floater02REF and V34F3Keycard to v34Floater01REF [documented: FalloutNV.esm, fnvtool]"
 note = "The player is put just north of the doorway and walks south through it (GOTO, LOOK 180, MOVE), as a player heading for the flooded rooms does; then takes everything from v34Floater02REF (RemoveAllItems to the player, a stand-in for the loot menu: a note reaching the player's inventory files with the notes either way) and opens the terminal. Science 15, so only the note opens it. Teleporting past the doorway skips the trigger, as in the original's data"
@@ -10315,6 +10388,63 @@ order = [[
   { text = "script: menu 1001 (message BisonElevatorMessage) answered (button 1)", label = "Repair Elevator is picked" },
   { re = 'script: travel to Some\(880559\) / None at', label = "the upper door takes the player down to BisonSteve01 at once" },
   { re = 'script: travel to Some\(880552\) / None at', label = "and the lower door, not destroyed again by its trigger's OnLoad, takes the player back up to BisonSteve02" },
+]]
+forbid = [{ re = 'activate 0x000D702[EF] .*destroyed or prevented' }]
+
+[[scenario]]
+name = "bison-steve-elevator-repair-lower"
+source = "#6249: bison-steve-elevator-repair from the other floor. The repair at BSLowerButton (000E3EB0) in the lobby, the player riding up at once: the upper floor's trigger UpperDestroyTrigger (000D7B4B) is still in its Disable 1 hold when BisonSteve02 loads for the first time, and its OnLoad must not destroy the repaired upper door (Game::set_loaded, doors.md section 7). Two saves for bison-steve-elevator-after-load and bison-steve-elevator-load-in-hold: one inside the hold, before the upper floor ever loaded (the hold saved as a disable, Game::restore), one after both rides"
+note = "the player starts in the lobby (BisonSteve01 000D6FAF, the upper floor BisonSteve02 000D6FA8 never loaded); Repair 50 by the console at 3 s; at BSLowerButton at 5 s, activates it at 6 s and picks Repair Elevator (button 1 of BisonElevatorMessage 000E3EB9) at 8 s; the console saves bison-in-hold at 8.2 s (inside the 2 s hold); at the door BisonLowerElevator (000D702E) at 8.4 s, rides up at 8.6 s (inside the hold); BisonUpperElevator (000D702F) rides back down at 20 s; the console saves bison-after at 26 s [observed: fnvtool esm decode, script decompile, #6249]"
+areas = ["scripts", "doors", "save"]
+paths = ["crates/fnv-game/src/game.rs", "crates/fnv-game/src/functions/refs.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/activate.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "bison-elevator-home", NVF_PLAY_TEST_SCRIPT_MENUS = "5", NVF_PLAY_TEST_CONSOLE = "3:player.setav repair 50;3.3:close;8.2:save bison-in-hold;8.3:close;26:save bison-after;26.3:close", NVF_PLAY_TEST_SCRIPT = "5:moveto:player:BSLowerButton,6:activate:BSLowerButton,8:button:1,8.4:moveto:player:BisonLowerElevator,8.6:activate:BisonLowerElevator,20:activate:BisonUpperElevator" }
+args = ["--cell", "BisonSteve01", "--play", "--no-voice"]
+run_seconds = 32
+expect = [
+  { re = 'save: wrote .*bison-in-hold\.nvfsave \(manual', label = "the save inside the hold is written" },
+  { re = 'save: wrote .*bison-after\.nvfsave \(manual', label = "the save after both rides is written" },
+]
+order = [[
+  { re = 'script: message BisonElevatorMessage .*buttons', label = "the lower button shows the broken elevator box" },
+  { text = "script: menu 1001 (message BisonElevatorMessage) answered (button 1)", label = "Repair Elevator is picked" },
+  { re = 'script: travel to Some\(880552\) / None at', label = "the lower door takes the player up to BisonSteve02 at once" },
+  { re = 'script: travel to Some\(880559\) / None at', label = "and the upper door, not destroyed again by its trigger's OnLoad, takes the player back down to BisonSteve01" },
+]]
+forbid = [{ re = 'activate 0x000D702[EF] .*destroyed or prevented' }]
+
+[[scenario]]
+name = "bison-steve-elevator-after-load"
+source = "#6249: the repaired Bison Steve elevator still works after a save and load: bison-steve-elevator-repair-lower's save made after both rides is loaded, and both doors ride (neither trigger's OnLoad destroys its door again: both triggers saved disabled, doors.md section 7)"
+note = "--load bison-after (NVFOREVER_HOME bison-elevator-home), the player in the lobby BisonSteve01 000D6FAF; BisonLowerElevator (000D702E) activated at 4 s rides up, BisonUpperElevator (000D702F) at 14 s rides back down"
+areas = ["scripts", "doors", "save"]
+paths = ["crates/fnv-game/src/game.rs", "crates/fnv-game/src/functions/refs.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/activate.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "bison-elevator-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "4:activate:BisonLowerElevator,14:activate:BisonUpperElevator" }
+args = ["--play", "--load", "bison-after", "--no-voice"]
+run_seconds = 22
+expect = [
+  { re = 'load: restored .*bison-after\.nvfsave: \d+ changed references', label = "the save made after both rides is restored" },
+]
+order = [[
+  { re = 'script: travel to Some\(880552\) / None at', label = "the lower door takes the player up after the load" },
+  { re = 'script: travel to Some\(880559\) / None at', label = "and the upper door takes the player back down" },
+]]
+forbid = [{ re = 'activate 0x000D702[EF] .*destroyed or prevented' }]
+
+[[scenario]]
+name = "bison-steve-elevator-load-in-hold"
+source = "#6249: a save made inside the repair's Disable 1 hold, before the upper floor ever loaded: on load the held triggers are disabled at once (Game::restore, #1985), so the upper floor's first load leaves the repaired upper door alone and both doors ride"
+note = "--load bison-in-hold (NVFOREVER_HOME bison-elevator-home, written by bison-steve-elevator-repair-lower 0.2 s after the repair), the player in the lobby BisonSteve01 000D6FAF; BisonLowerElevator (000D702E) activated at 4 s rides up, loading BisonSteve02 000D6FA8 for the first time in this game; BisonUpperElevator (000D702F) at 14 s rides back down"
+areas = ["scripts", "doors", "save"]
+paths = ["crates/fnv-game/src/game.rs", "crates/fnv-game/src/functions/refs.rs", "engine/nvf-play/src/script.rs", "engine/nvf-play/src/activate.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "bison-elevator-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "4:activate:BisonLowerElevator,14:activate:BisonUpperElevator" }
+args = ["--play", "--load", "bison-in-hold", "--no-voice"]
+run_seconds = 22
+expect = [
+  { re = 'load: restored .*bison-in-hold\.nvfsave: \d+ changed references', label = "the save made inside the hold is restored" },
+]
+order = [[
+  { re = 'script: travel to Some\(880552\) / None at', label = "the lower door takes the player up after the load" },
+  { re = 'script: travel to Some\(880559\) / None at', label = "and the upper door, not destroyed by its trigger's first OnLoad, takes the player back down" },
 ]]
 forbid = [{ re = 'activate 0x000D702[EF] .*destroyed or prevented' }]
 
@@ -14799,6 +14929,23 @@ expect = [
 ]
 
 [[scenario]]
+name = "photo-mode-folder"
+source = "[design] Photo Mode's Save tab: a chosen photo folder is kept in NVForever's settings, a path that is not a full path is refused, and a photo whose chosen folder is missing goes to the default folder with a notice (docs/design/photo-mode.md \"The photo folder\", #6639)"
+areas = ["ui"]
+paths = ["engine/nvf-play/src/photo_folder.rs", "engine/nvf-play/src/photo_mode.rs", "crates/fnv-install/src/lib.rs"]
+env = { NVFOREVER_HOME = "photo-folder-home", NVF_PLAY_TEST_PHOTO = "10:open,10.5:tab=5,11:folder=set=Shots,12:folder=set={repo}/target/smoke-missing-photo-folder-6639,13:shot,16:folder=default,17:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
+run_seconds = 20
+expect = [
+  "photo folder: refused: Not a full path: Shots",
+  { re = 'photo folder: photos go to .*smoke-missing-photo-folder-6639', label = "an absolute folder is chosen and kept" },
+  { re = 'photo folder: .*smoke-missing-photo-folder-6639 cannot be used \(.*missing\); this photo goes to .*Photos', label = "the missing folder falls back to the default" },
+  { re = 'photo mode: photo saved: .*Photos.*\.png', label = "the photo is written to the default folder" },
+  { re = 'photo folder: photos go to the default', label = "Default Folder goes back to the default" },
+  "photo mode: closed, the view is back on the player",
+]
+
+[[scenario]]
 name = "photo-mode-path"
 source = "#6182 stage 2: Photo Mode's Path tab adds keys at the camera; a path played once, twice, gives the same camera pose at the same seconds and leaves the camera at its last key; the lock, a mouse bump and a flight half a second into the first replay leave it on the path; a loop goes round and stops on request (docs/design/photo-mode.md \"Camera paths\"). The replay clock is the aid's fixed 0.1 s a frame, so the run holds at any frame rate (about 5 fps on the smoke machine)"
 areas = ["ui"]
@@ -16929,6 +17076,30 @@ expect = [
 ]
 
 [[scenario]]
+name = "trailer-plank-walk-out"
+source = "issue #6053 (docs/spec-notes/physics.md §6.9.4): at Ranger Station Charlie the plank in the mobile home's doorway (MobileHomeASNV 0x000BB9A2, plank 0x000CD1B0, under the door header) stopped the player; the original walks out through the middle of the doorway every time, rising onto the plank to z 6864-6870 (observer batch o37)"
+areas = ["physics", "controls"]
+paths = ["crates/fnv-phys/src/character.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/player.rs", "engine/nvforever/src/player_body.rs"]
+env = { NVF_PLAY_TEST_MOVE = "10:1:0:walk,16:0:0" }
+args = ["--play", "--pos=4176,-49106,6850", "--heading", "135", "--hour", "12", "--no-actors", "--no-voice", "--no-messages"]
+run_seconds = 19
+expect = [
+  { re = 'physics: the player stepped up [1-9]\d* times, feet at \(4[3-9]\d\d, -49[2-9]\d\d, 6[78]\d\d\)', label = "over the plank and out of the mobile home (the plank ends about 150 out, at x 4282, y -49212)" },
+]
+
+[[scenario]]
+name = "trailer-plank-sneak-out"
+source = "issue #6053 (docs/spec-notes/physics.md §6.9.4): the same doorway sneaking, the slowest pace, where the head stays under the door header's lip for several steps while the feet climb the plank's upper end; the original's player sneaks out (observer batch o37)"
+areas = ["physics", "controls"]
+paths = ["crates/fnv-phys/src/character.rs", "engine/nvf-play/src/phys.rs", "engine/nvf-play/src/player.rs", "engine/nvforever/src/player_body.rs"]
+env = { NVF_PLAY_TEST_CONTROL = "9:sneak", NVF_PLAY_TEST_MOVE = "10:1:0:walk,16:0:0" }
+args = ["--play", "--pos=4176,-49106,6850", "--heading", "135", "--hour", "12", "--no-actors", "--no-voice", "--no-messages"]
+run_seconds = 19
+expect = [
+  { re = 'physics: the player stepped up [1-9]\d* times, feet at \(4[2-9]\d\d, -49[2-9]\d\d, 6[78]\d\d\)', label = "over the plank and out of the mobile home sneaking (the plank ends about 150 out, at x 4282, y -49212)" },
+]
+
+[[scenario]]
 name = "road-run-smooth"
 source = "owner 2026-11-07, issue #1805 (docs/spec-notes/physics.md §6.11): running east down the Goodsprings main street over the broken side of the road piece 0x00104FB5 (WastelandRoadStraightLongB), the body and camera followed every ripple of the road models' collision; the drawn height must be much smoother than the feet"
 areas = ["physics", "controls"]
@@ -18050,7 +18221,8 @@ source = "#1953: the mouse wheel moves the window of a tab with headings (Gamepl
 note = "Gameplay's first lines: [Game], difficulty, difficulty-player-damage, difficulty-npc-damage, difficulty-kill-xp (the Custom level's rows), hardcore, reload-slows, UsePipBoy, sound-cover (#2688), npc-weapon-mods, sneak-bounding-box, an empty line, [V.A.T.S.] (the menu overhaul, owner 2026-11-15); the window is eleven lines (#2377, the heading links under the note)"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:wheel-down,12.3:wheel-down,12.6:wheel-down,13.5:inspect,14:wheel-up,15:inspect" }
+# The single list (Settings View: Off in its home, #7674), whose window this checks line by line.
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:wheel-down,12.3:wheel-down,12.6:wheel-down,13.5:inspect,14:wheel-up,15:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 20
 order = [[
@@ -18129,7 +18301,8 @@ source = "#1953, the fork owner's request 2026-11-09: a rail line under the poin
 note = "point:<target> puts the pointer on the middle of what is drawn; inspect logs the line hovered"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/ui_pointer.rs", "engine/nvf-play/src/settings_view.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:17", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:point:tab:Debug,13:inspect,14:point:heading-down,15:inspect" }
+# The single list (Settings View: Off in its home, #7674), whose window, rows and tabs this checks.
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:17", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:point:tab:Debug,13:inspect,14:point:heading-down,15:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 19
 expect = [
@@ -18155,7 +18328,8 @@ source = "#1953 and the menu overhaul (owner 2026-11-15): the settings page's ei
 note = "the placements checked are of rows registered in every --play run; `0 not in the table` says every row this run registers has its place"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/tweaks.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:page,12:layout,13:tab:Tweaks", NVF_PLAY_TEST_PAUSE_MENU = "14:inspect" }
+# The single list (Settings View: Off in its home, #7674), whose window this checks line by line.
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:page,12:layout,13:tab:Tweaks", NVF_PLAY_TEST_PAUSE_MENU = "14:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 18
 expect = [
@@ -18190,7 +18364,7 @@ expect = [
   "settings layout: grass -> Graphics > Detail and Distance",
   "settings layout: sky-clock -> Graphics > World and Animation",
   "settings layout: god-mode -> Debug",
-  "settings layout: scope-3d -> Debug",
+  "settings layout: terrain-wireframe -> Debug",
   { text = "pause menu: tab Tweaks; selected category", label = "the Tweaks tab opens on its Category row" },
   { re = 'pause menu: inspect: Tweaks, keys on the rows, selected category, lines 1-\d+ of \d+', label = "its group's categories under it" },
   { re = 'pause menu: inspect: words Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "the rail's words" },
@@ -18211,6 +18385,25 @@ order = [[
   "settings layout: god-mode -> Debug",
   "pause menu: tab Tweaks; selected category",
 ]]
+forbid = [{ re = 'NVF_PLAY_TEST_(SETTINGS|PAUSE_MENU): ("|no switch|\S+ is a (list|slider):)', label = "every aid step is understood" }]
+
+[[scenario]]
+name = "settings-views"
+source = "#7674: the settings page's Simple and Advanced views; Simple lists the rows of nvf_settings_layout::SIMPLE and leaves off the rail the tabs with none, F2 switches to Advanced, the rows stand in two columns at 16:9 with the pause column folded away"
+areas = ["settings"]
+paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "crates/nvf-settings-layout/src/lib.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:18", NVF_PLAY_TEST_SETTINGS = "11:page,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "13:inspect,14:view,15:inspect,16:wheel-down,16.5:inspect" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 20
+expect = [
+  { text = "pause menu: settings list in 2 column(s)", label = "two columns at 16:9" },
+  { re = 'pause menu: settings window of \d+ lines in 2 columns', label = "the window counts a column's lines" },
+  { re = 'pause menu: inspect: words Advanced View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Game ', label = "Simple: no Tweaks or Debug tab, the View line first, naming Advanced" },
+  { text = "pause menu: Advanced view", count = 1, label = "F2 switches" },
+  { re = 'pause menu: inspect: words Simple View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "Advanced: every tab, the View line naming Simple" },
+  { re = 'pause menu: rows 16-45 of \d+ shown', label = "a notch of the wheel moves the window a column (15 lines in two columns at 1280x720)" },
+]
+order = [["pause menu: inspect: words Advanced View | Search", "pause menu: Advanced view", "pause menu: inspect: words Simple View | Search"]]
 forbid = [{ re = 'NVF_PLAY_TEST_(SETTINGS|PAUSE_MENU): ("|no switch|\S+ is a (list|slider):)', label = "every aid step is understood" }]
 
 [[scenario]]
@@ -18304,7 +18497,8 @@ name = "settings-headings"
 source = "#1953: headings inside a tab, chosen by Up/Down (the menu overhaul, owner 2026-11-15), jumped between with Page Up/Page Down (the aid's heading-down/heading-up press them); Tab the next tab (tab-down)"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/settings_view.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:heading-down,13:heading-down,14:heading-up,15:tab-down,16:heading-down,17:inspect,17.5:up,18:inspect" }
+# The single list (Settings View: Off in its home, #7674), whose window, rows and tabs this checks.
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/settings-single-list-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:heading-down,13:heading-down,14:heading-up,15:tab-down,16:heading-down,17:inspect,17.5:up,18:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 21
 order = [[
@@ -18358,7 +18552,8 @@ source = "#1953: with a controller the settings page's LB/RB go from heading to 
 note = "pad:<button> presses the key the button presses on the pause menu (no controller is needed); the Changed list lists the Input Device row (Controller is not the game's default), so A on it gives the keys to its rows and Y brings them back to the rail; a home of its own keeps the Controller choice away from the other scenarios (as controller-menu-hints)"
 areas = ["settings", "controller"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/pad.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/bindings.rs", "engine/nvf-play/src/settings.rs"]
-env = { NVFOREVER_HOME = "settings-controller-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:25", NVF_PLAY_TEST_SETTINGS = "11:device:Controller,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "13:pad:RB,14:pad:LB,15:pad:RT,16:pad:Y,17:inspect,18:pad:D-Pad Up,19:pad:D-Pad Up,20:pad:A,21:pad:Y,22:pad:LT,23:pad:D-Pad Down,23.5:pad:A" }
+# In the Advanced view (F2, #7674): every tab on the rail, the View line over Search.
+env = { NVFOREVER_HOME = "settings-controller-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:25", NVF_PLAY_TEST_SETTINGS = "11:device:Controller,12:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12.5:view,13:pad:RB,14:pad:LB,15:pad:RT,16:pad:Y,17:inspect,18:pad:D-Pad Up,19:pad:D-Pad Up,20:pad:A,21:pad:Y,22:pad:LT,23:pad:D-Pad Down,23.5:pad:A" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 27
 order = [[
@@ -18483,7 +18678,8 @@ source = "#1953 points 2 and 6: a click on \"Next heading\" over the rows jumps 
 note = "point:<target> puts the pointer on the middle of what is drawn for it (as laid out the frame before), press and release the left button; both go through the pointer's real handling"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/ui_pointer.rs", "engine/nvf-play/src/settings.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "12:point:heading-down,12.2:press,12.4:release,13:inspect,14:point:changed,14.2:press,14.4:release,15:inspect" }
+# In the Advanced view (F2, #7674): Gameplay's V.A.T.S. rows listed; the home clean, so Changed is empty.
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:19", NVF_PLAY_TEST_SETTINGS = "11:tab:Gameplay", NVF_PLAY_TEST_PAUSE_MENU = "11.5:view,12:point:heading-down,12.2:press,12.4:release,13:inspect,14:point:changed,14.2:press,14.4:release,15:inspect" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 21
 order = [[
@@ -18515,7 +18711,7 @@ order = [[
   "language: xx",
   "settings: language Smoke Language",
   { text = 'pause menu: search "menu-pause": 1 result(s); keys menu-pause', label = "the English key is found under another language" },
-  { text = "pause menu: inspect: words [xx] Search | [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] NVF Features | [xx] Tweaks | [xx] Debug | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail, the search's line and where the row lives, translated" },
+  { text = "pause menu: inspect: words [xx] Advanced View | [xx] Search | [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] NVF Features | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail (the Simple view's, #7674: its View line, no Tweaks or Debug tab), the search's line and where the row lives, translated" },
   'pause menu: search "zzzz": 0 result(s); keys',
   { re = 'pause menu: inspect: words .*\| \[xx\] Search: zzzz \| \[xx\] No results\.$', label = "nothing found, in the language" },
   "pause menu: search closed",
@@ -21314,6 +21510,30 @@ order = [[
   { re = 'vats mode: mark refused: No more rounds loaded\.', label = "the second mark is refused for the rounds" },
   { re = 'vats mode: off \(1 shots fired, 26 AP spent; all shots fired\)', label = "the one mark is fired" },
 ]]
+
+[[scenario]]
+name = "vats-mode-reload-mid-queue"
+source = "#6480: a player's report that VATS does not reload when the magazine runs empty with AP left; the queue now reloads from the spare rounds and goes on (docs/design/vats-mode.md §7.2, §9.1)"
+note = "vats-mode-ammo-limit's setup (a .357 with one round loaded, no god mode, 5000 health), and the console gives 4 more rounds at 6.2 s, after the reload: 1 loaded, 4 spare. The AP covers three 26 AP shots, so three marks; E fires the first, the magazine is empty, the queue reloads (the 4 spare fill the 6-round cylinder) and fires the other two. Written 2026-12-13 by a cloud session without game data: not yet run"
+areas = ["combat", "vats"]
+paths = ["engine/nvf-play/src/vats_mode.rs", "crates/fnv-combat/src/vats.rs", "engine/nvf-play/src/combat.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "6:player.setav health 5000;6.2:player.additem 0008ED02 4;6.5:close", NVF_PLAY_TEST_EQUIP = "0008F216", NVF_PLAY_TEST_GIVE = "0008ED02:1", NVF_PLAY_TEST_CONTROL = "3:weapon,4.5:reload,10.3:aimvats,10.36:aimvats,10.42:aimvats", NVF_PLAY_TEST_KEYS = "10:v,10.32:mouse-left,10.38:mouse-left,10.44:mouse-left,10.5:e", NVF_PLAY_TEST_VATS_STYLE = "dead-eye" }
+args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "000F573F,0013E5BB"]
+run_seconds = 30
+order = [[
+  { re = 'vats mode: on \(WeapNV357Revolver, 26 AP a shot, 1 rounds loaded, 4 spare', label = "one round loaded, four spare" },
+  { re = 'vats mode: marked .* mark 3;', label = "the marks go past the round loaded" },
+  "vats mode: firing 3 marked shots",
+  { re = 'vats mode: shot 1 of 3 at ', label = "the first shot, from the magazine" },
+  { re = 'vats mode: 0 rounds loaded, 1 a shot; reloading from 4 spare', label = "the empty magazine reloads mid-queue" },
+  { re = 'vats mode: reloaded, 4 rounds loaded; the queue goes on', label = "the reload loads the spare rounds" },
+  { re = 'vats mode: shot 3 of 3 at ', label = "the queue goes on to its last shot" },
+  { re = 'vats mode: off \(3 shots fired, 78 AP spent; all shots fired\)', label = "all three marks are fired" },
+]]
+forbid = [
+  { text = "vats mode: mark refused: No more rounds loaded", label = "the spare rounds count for the marks" },
+  { text = "the weapon did not reload", label = "the reload began" },
+]
 
 [[scenario]]
 name = "vats-mode-object"
@@ -33482,6 +33702,37 @@ order = [[
 ]]
 
 [[scenario]]
+name = "nellis-artillery-save-inside"
+source = "issue #7353 (player report R-87JFUV6L, 0.9.2): after a load the Boomers' artillery still shelled the player at the Nellis gate with Volare! running. Who is inside a trigger was not kept with a save, so a player saved inside the artillery's field was entered into it again on load: NellisArtilleryScript counted the player twice (CurrentActor1 and CurrentActor2), one OnTriggerLeave took only one out, and once Volare! runs the script no longer counts the player in or out, so the barrage kept on for good. The first half of a round trip: nellis-artillery-load-inside loads this save"
+note = "nellis-artillery-fires' start: inside NellisArtilleryActivatorREF (0x000FF806) under fire, Volare! not started, god mode; QuickSave (F5) at 12 s. NVFOREVER_HOME keeps the run off the real quicksave"
+areas = ["scripts", "save"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "nellis-save-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_KEYS = "12:f5" }
+args = ["--world", "WastelandNV", "--pos=28955,121500,6000", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+order = [[
+  { text = "script: player entered trigger NellisArtilleryActivatorREF", label = "the player is in the artillery's trigger (save)" },
+  { re = 'save: wrote .*quicksave\.nvfsave', label = "then the quicksave is written inside it" },
+]]
+
+[[scenario]]
+name = "nellis-artillery-load-inside"
+source = "issue #7353: the second half of nellis-artillery-save-inside's round trip. The save keeps the player inside the artillery's field, so the load enters the player into it no second time; stepping out counts the player out, and once Volare! runs no shell falls at the gate. Before the fix the load's second OnTriggerEnter left the player counted once after leaving and the shells followed the player to the gate"
+note = "--load the quicksave nellis-artillery-save-inside wrote (NVFOREVER_HOME nellis-save-home), god mode; the script aid moves the player 900 units south of BoomerFrontGateGuard1REF (where the report's player stood, outside every artillery trigger) at 2 s, and the console sets VMS15 stage 20 (Volare!, Pearl's line) at 4 s; 35 s at the gate. A shell already falling as the player steps out may still land"
+areas = ["scripts", "save"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "nellis-save-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "2:moveto:player:BoomerFrontGateGuard1REF:0:-900:0", NVF_PLAY_TEST_CONSOLE = "4:setstage 000FF5DF 20;4.3:getquestrunning 000FF5DF;4.6:close" }
+args = ["--play", "--load", "quicksave", "--no-voice", "--no-messages"]
+run_seconds = 38
+expect = [
+  { re = 'script: [1-9]\d* actor\(s\) inside triggers put back from the save', label = "who was inside a trigger comes back with the save" },
+  { text = "script: player entered trigger NellisArtilleryActivatorREF", max = 0, label = "the load does not enter the player into the field a second time" },
+  { text = "script: player left trigger NellisArtilleryActivatorREF", min = 1, label = "stepping out counts the player out" },
+  { re = 'console: GetQuestRunning >> 1\.00', label = "Volare! runs" },
+  { re = 'combat: explosion NellisArtilleryExplosion at', max = 3, label = "the barrage stops: no shells follow the player to the gate (before the fix one every 2 s for 30 s, again after 15 s)" },
+]
+
+[[scenario]]
 name = "child-flees-never-fights"
 source = "issue #2438 (owner decision 2026-11-13): children never fight, they always run away. A Legion child (FortChildCM 0x0011E506, a race with the Child flag) placed by the console at the player in Goodsprings and made Frenzied (SetAV Aggression 3; before #6084 StartCombat, which now makes a child fight): it turns hostile, flees at once though unhurt and never swings, shoots, rushes or throws (fnv_game Game::never_fights; engine/nvforever/src/npc_combat.rs)"
 note = "god mode; the child is the first reference the console places (0xFF000000); 25 s of the fight"
@@ -38873,6 +39124,32 @@ order = [[
 ]]
 
 [[scenario]]
+name = "persistent-actor-handover"
+source = "issue #3052, docs/design/actor-behaviour.md §5.9, child-worldspace door handover"
+note = "With the Actors behind world doors row (child-world-door-handoff, off by default) switched on from the start (NVF_PLAY_TEST_START_SETTINGS). Stay in FreesideWorld outside FreesideGateToStripREF (00116425). The gate leads to TheStripWorldNew. Its persistent VStreetBot02REF (0014B5DA) must join before the player enters the Strip."
+areas = ["ai", "residents", "process-levels"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/cell_buffer.rs", "crates/fnv-ai/src/process.rs", "engine/nvf-play/src/door_handoff.rs"]
+env = { NVFOREVER_HOME = "persistent-actor-handover-home", RUST_LOG = "info,nvforever::residents=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_START_SETTINGS = "child-world-door-handoff" }
+args = ["--play", "--world", "FreesideWorld", "--pos=-6850,-10120,1040", "--heading", "220", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all", "--size", "1280x720"]
+run_seconds = 32
+expect = [
+  { re = 'persistent behind a door into TheStripWorldNew: .*VStreetBot02REF', label = "a persistent Strip resident joins while the player is outside" },
+]
+
+[[scenario]]
+name = "persistent-actor-handover-off"
+source = "issue #3052, maintainer decision 2026-12-13 on #4286, docs/design/actor-behaviour.md §5.9: the child-world-door-handoff row off (its default)"
+note = "The same spot as persistent-actor-handover with the Actors behind world doors row left off, so no persistent Strip resident joins while the player is outside the gate."
+areas = ["ai", "residents", "process-levels"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/cell_buffer.rs", "engine/nvf-play/src/door_handoff.rs"]
+env = { NVFOREVER_HOME = "persistent-actor-handover-off-home", RUST_LOG = "info,nvforever::residents=debug", NVF_PLAY_TEST_GOD = "1" }
+args = ["--play", "--world", "FreesideWorld", "--pos=-6850,-10120,1040", "--heading", "220", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all", "--size", "1280x720"]
+run_seconds = 32
+forbid = [
+  { re = 'persistent behind a door into TheStripWorldNew' },
+]
+
+[[scenario]]
 name = "freeside-fort-residents-door"
 source = "issue #2434 (engine/nvforever/src/residents.rs newly_loaded): the Old Mormon Fort (FreesideFortWorld) lies on the grid squares of Freeside's north side (FreesideNorthWorld) it is entered from; its residents join on the first entry, are drawn and see the player. With the squares remembered by grid alone (before #2239) none joined: 0 drawn, no Follower detected"
 note = "the player beside the fort's door (0x00133966) in FreesideNorthWorld at noon; the aid activates the door at 8 s"
@@ -40353,6 +40630,35 @@ order = [[
 ]]
 expect = [
   { re = 'use weapon: NVDLC04EDEREF .* has fired its 1 shots at (NVDLC04Silo01MainframeREF|Hopeville Silo Mainframe Controls)', label = "the finite mainframe use ends" },
+]
+
+[[scenario]]
+name = "ede-commissary-silo01"
+source = "issue #3031 (player report R-MRXMNF6P, build 0.8.0): at Hopeville Silo (NVDLC04Silo01) ED-E, put beside the Commissary Terminal by the console, only looked about and took no wheel command nor the terminal's button 1, the one that sends ED-E to unlock it (the message NVDLC04EDECommissaryLockedMSG; NVDLC04EDECommissarySCRIPT on button 1 adds NVDLC04EDEMoveToPlayerCommissary01: near the marker 0x0100DE8C, Use Weapon NVDLC04WeapEDEUnlockZapper on the terminal 0x0100AB4D; its OnHit NVDLC04EDEREF block completes NVDLC04MQ01a objective 25) [observed: fnvtool esm decode]. The report's log: ED-E went Normal -> Alert 'saw an ally fight 0017B04A ... 90687 units away' each time its search ended, a coyote the player had fought in the Mojave before Lonesome Road. Fixed by #3456 (teammates take up only the player's fights within their reach) and #4175 (unreachable alerts are given up); from the report's save, main zaps the terminal and Wait/Follow give ED-E its WAIT and DEFAULT packages"
+note = "The report's setup rebuilt from the data: ED-E hired in Goodsprings (enabled, moved to the player, its hire line INFO 0x04004D09 at 5 s) while a coyote (CrCoyote; the report's 0x0017B04A is a VSpawnTier1CoyoteSmall50, whose OblivionSpawnTestScript kills it on load when placed; health forced to 9999 at the console so it outlives the fight) fights the player 600 units off from 6 s; the player is moved to the silo's commissary at 12 s (ED-E comes along as a teammate) with the commissary's access trigger 0x0400AB53 disabled, so the terminal's button is the way in, as in the report. ED-E is put where the report's console put it, (435, 3482, 14255), at 16 s; the terminal is activated at 18 s and its button 1 given at 19 s; the wheel's Wait at 31 s and Follow at 39 s. Needs LonesomeRoad.esm (the ten masters), as the other add-on scenarios need theirs"
+areas = ["followers", "use-weapon", "alert", "lonesome-road"]
+paths = ["crates/fnv-ai/src/alert.rs", "crates/fnv-ai/src/carry.rs", "crates/fnv-game/src/awareness.rs", "crates/fnv-game/src/followers.rs", "crates/fnv-game/src/provocation.rs", "engine/nvforever/src/use_weapon.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "off", NVF_PLAY_TEST_SCRIPT = "3:start:NVDLC04MQ01a,3:stage:NVDLC04MQ01a:30,4:enable:NVDLC04EDEREF,4:moveto:NVDLC04EDEREF:player:0:150:0,5:info:0x04004D09:NVDLC04EDEREF,6:call:player:PlaceAtMe:CrCoyote:1,6.4:moveto:0xFF000000:player:0:600:0,6.6:call:0xFF000000:StartCombat:player,11:call:0x0400AB53:Disable,12:moveto:player:0x0400DE8C:-80:0:0,16:moveto:NVDLC04EDEREF:0x0400AB4D:-71:56:-100,18:activate:0x0400AB4D,19:button:1", NVF_PLAY_TEST_CONSOLE = "6.2:FF000000.forceav health 9999;6.3:close", NVF_PLAY_TEST_WHEEL = "30:open:NVDLC04EDEREF,31:stay_follow,33:close,38:open,39:stay_follow,41:close" }
+args = ["--cell", "Goodsprings", "--play", "--hour", "12", "--no-voice", "--npc-packages", "all"]
+run_seconds = 50
+order = [[
+  { re = 'npc combat: NVDLC04EDEREF \S+ fights 0xFF000000', label = "the setup: ED-E takes up the coyote's fight in Goodsprings" },
+  { re = 'ai \[.*\] NVDLC04EDEREF: put at \S+ \S+ \S+ in NVDLC04Silo01 with the player \(teammate\)', label = "the setup: ED-E comes to the silo with the player, the fight left behind" },
+  { re = 'script: message NVDLC04EDECommissaryLockedMSG', label = "the terminal is still locked: its message box asks for ED-E" },
+  { re = 'ai \[.*\] NVDLC04EDEREF: package NVDLC04EDEMoveToPlayerCommissary01', label = "button 1 gives ED-E its commissary package" },
+  { re = 'use weapon: NVDLC04EDEREF .* uses NVDLC04WeapEDEUnlockZapper on 0x0400AB4D', label = "ED-E reaches its marker and zaps the terminal" },
+  { text = 'script: NVDLC04MQ01a objective 25 completed true', label = "the terminal's OnHit block unlocks it" },
+  { re = 'companion wheel: stay_follow \(Wait Here\): NVDLC04EDEREF says \S+ \(FollowersWait\)', label = "Wait on the wheel" },
+  { re = 'ai \[.*\] NVDLC04EDEREF: package NVDLC04EDEFollowPlayerWAIT', label = "ED-E waits" },
+  { re = 'companion wheel: stay_follow \(Follow\): NVDLC04EDEREF says \S+ \(FollowersLetsGo\)', label = "Follow on the wheel" },
+  { re = 'ai \[.*\] NVDLC04EDEREF: package NVDLC04EDEFollowPlayerDEFAULT', label = "ED-E follows again" },
+]]
+expect = [
+  { re = 'script: NVDLC04EDEREF moved to Some\(0x04002ADF\) \[43\d\.', label = "ED-E is put where the report's console put it" },
+]
+forbid = [
+  { re = 'alert: NVDLC04EDE \S+ Normal → Alert: saw an ally fight \S+, value [\d.]+, \d{5,} units away', label = "ED-E in the silo takes up a fight left in the Mojave (the report's loop)" },
+  { re = 'companion wheel: \S+ \(.*\): failed', label = "a wheel command failed" },
 ]
 
 [[scenario]]
@@ -45736,7 +46042,7 @@ name = "nipton-captives-death-stops-vnipton"
 source = "issue #7356 (player report R-YP57BE9P): Vulpes Inculta force-greets in Nipton but has no GREETING line, as VNipton (Booted, 0x00131E7C, Start Game Enabled) is not running. Its stage 35 runs `StopQuest VNipton`, and only the OnDeath blocks of the two Powder Ganger captives at the Legion camp east of Nipton set it (vNiptonSurvivorCaptive02REF 0x001349B9, SCPT 0x001547BA; vNiptonSurvivorCaptive01REF 0x00164755, SCPT 0x00164753); every Vulpes GREETING line at that point is VNipton's [documented: FalloutNV.esm; GECK wiki StopQuest: a stopped quest's dialogue is disabled]. The player's previous reports show both captives killed before Nipton (docs/spec-notes/nipton-vulpes-greeting.md §3)"
 note = "Base game only, god mode, at the Legion camp (cell 1,-18) at 12:00. VNipton runs at 5 s; the hit aid kills both captives at 6 and 7 s; at 10 s VNipton is stopped at stage 35. At 14 s the player is put in Nipton's south-road trigger, at 40 s at the greeting marker 0x0016B095: Vulpes comes to talk and has no line, as in the report. Whether the original does the same is observer check 7356"
 areas = ["quests", "dialogue-packages"]
-paths = ["docs/spec-notes/nipton-vulpes-greeting.md", "docs/handoff/observer-checks/7356-nipton-captives-stop-vnipton.md"]
+paths = ["docs/spec-notes/nipton-vulpes-greeting.md"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "6:kill:0x001349B9,7:kill:0x00164755,14:walk:0x0016B0AC,40:walk:0x0016B095", NVF_PLAY_TEST_CONSOLE = "5:GetQuestRunning VNipton;5.5:close;10:GetQuestRunning VNipton;10.3:GetStage VNipton;10.6:close" }
 args = ["--play", "--plugins", "FalloutNV.esm", "--world", "WastelandNV", "--pos=6000,-72600,9400", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 70

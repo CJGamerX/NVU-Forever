@@ -37,7 +37,9 @@
 //!   ([`crate::pad::LiveKeys`]): W, A, S and D walk and are not rows and tabs, the arrows are.
 //!   Q and E (Controls: Glance: Previous Page and Next Page, free to share a key with a game
 //!   control) change the page, round; Left and Right change the page's tabs; F1, F2 and F3
-//!   show the pages. Pointer, wheel,
+//!   show the pages. In third person, where the screen is drawn small with no device beside it,
+//!   a row of STATS, ITEMS and DATA buttons over the screen shows a page with a left click
+//!   ([`PageButton`], #6622); it lies off the screen, so the click never reaches the page. Pointer, wheel,
 //!   drag and click are the pages' own. The glance key again, or Esc, puts it down; Tab makes
 //!   it the full Pip-Boy (the game pauses, the arm comes on up).
 //! - **Putting itself down.** Fast travel from the DATA page's map goes through the page's
@@ -419,6 +421,147 @@ fn step_page(page: Page, by: i32) -> Page {
     Page::ALL[(at + by).rem_euclid(Page::ALL.len() as i32) as usize]
 }
 
+// ---- The page buttons over the third-person glance's small screen (#6622) -----------------
+
+/// One of the page buttons drawn in a row over the live Pip-Boy's small screen in third person
+/// (`super::flat_screen`, [`super::glance_flat`]): there is no device in view whose STATS, ITEMS and
+/// DATA buttons the mouse could click, so the row stands in for them [design, #6622: the full
+/// Pip-Boy's page buttons sit on the device beside its screen; here the row sits over the screen,
+/// clear of the HUD under it].
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageButton(pub Page);
+
+/// The row's height, as a share of the small screen's height [design].
+pub const BUTTON_ROW_H: f32 = 0.09;
+/// The room between the row's foot and the screen's top, a share of the screen's height [design].
+pub const BUTTON_ROW_GAP: f32 = 0.015;
+/// The room between two buttons, a share of the screen's width [design].
+pub const BUTTON_GAP: f32 = 0.015;
+
+/// Where each page's button lies, as shares of the small screen's size from its top left (x
+/// across its width, y down its height; the row is over the screen, so its y are below 0): the
+/// three pages in the device's order, equal, across the screen's width.
+pub fn button_boxes() -> [(Page, Rect); 3] {
+    let w = (1.0 - BUTTON_GAP * (Page::ALL.len() as f32 - 1.0)) / Page::ALL.len() as f32;
+    let (top, foot) = (-(BUTTON_ROW_GAP + BUTTON_ROW_H), -BUTTON_ROW_GAP);
+    let mut i = 0.0;
+    Page::ALL.map(|p| {
+        let x = i * (w + BUTTON_GAP);
+        i += 1.0;
+        (p, Rect::new(x, top, x + w, foot))
+    })
+}
+
+/// The page whose button is under `cursor`, the small screen's top left at `screen_min` and its size
+/// `screen_size` (all in the same pixels). Never one for a point on the screen itself, so a click on a
+/// button is never also a click on the page, and the screen's clicks are the page's alone.
+pub fn button_at(cursor: Vec2, screen_min: Vec2, screen_size: Vec2) -> Option<Page> {
+    if !(cursor.is_finite() && screen_size.is_finite() && screen_size.min_element() > 0.0) {
+        return None;
+    }
+    let share = (cursor - screen_min) / screen_size;
+    if share.y >= 0.0 {
+        return None;
+    }
+    button_boxes().into_iter().find(|(_, r)| share.x >= r.min.x && share.x < r.max.x && share.y >= r.min.y && share.y < r.max.y).map(|(p, _)| p)
+}
+
+/// The share of the screen's height the buttons' names stand: the row's, less room above and below.
+const BUTTON_TEXT: f32 = BUTTON_ROW_H * 0.62;
+
+/// Draw the row of page buttons as children of the small screen's image node, `screen_h` its height in
+/// hundredths of the window's height. Their looks follow the page shown and the pointer
+/// ([`page_buttons`]).
+pub(super) fn spawn_page_buttons(s: &mut ChildSpawnerCommands, screen_h: f32) {
+    for (p, r) in button_boxes() {
+        let pct = |v: f32| Val::Percent(100.0 * v);
+        s.spawn((
+            PageButton(p),
+            Node {
+                position_type: PositionType::Absolute,
+                left: pct(r.min.x),
+                top: pct(r.min.y),
+                width: pct(r.width()),
+                height: pct(r.height()),
+                border: UiRect::all(Val::Px(2.0)),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            BackgroundColor(Color::BLACK.with_alpha(0.6)),
+            BorderColor::all(button_look(false, false).0),
+            Pickable::IGNORE,
+            Name::new(format!("Pip-Boy glance page button {}", p.title())),
+        ))
+        .with_children(|b| {
+            b.spawn((Text::new(p.title()), TextFont { font_size: bevy::text::FontSize::Vh(screen_h * BUTTON_TEXT), ..default() }, TextColor(button_look(false, false).2), Pickable::IGNORE));
+        });
+    }
+}
+
+/// A button's border, fill and text colours: the page shown boxed and filled as the screen menu's
+/// header shows it (`super::frame`), one under the pointer boxed brightly, the others dimmed.
+fn button_look(shown: bool, hovered: bool) -> (Color, Color, Color) {
+    use super::frame::{DIMMED, FILL, LINE, TEXT};
+    use crate::interface::pipboy_amber as amber;
+    let back = Color::BLACK.with_alpha(0.6);
+    match (shown, hovered) {
+        (true, _) => (amber(LINE), amber(FILL.0 * 0.5).with_alpha(0.75), amber(TEXT)),
+        (false, true) => (amber(LINE), back, amber(TEXT)),
+        (false, false) => (amber(DIMMED), back, amber(DIMMED)),
+    }
+}
+
+type ButtonNodes<'w, 's> = Query<'w, 's, (&'static PageButton, &'static mut BackgroundColor, &'static mut BorderColor, &'static Children)>;
+
+/// The page buttons over the third-person glance's small screen: a left click on one shows its page
+/// (as the device's buttons and the glance's Previous and Next Page controls do, through
+/// [`PipBoyInput::Page`]); the page shown and the button under the pointer light up. The screen's
+/// clicks are not touched: a button lies off the screen ([`button_at`]), where the screen's pointer
+/// (`super::flat_pointer`) is none and no click reaches the page. The game's own mouse controls
+/// are held while the glance is up ([`ControlHold`]), so the click is not an attack either.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn page_buttons(
+    pip: Res<PipBoy>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    pad_pointer: Option<Res<crate::pad::pointer::PadPointer>>,
+    screens: Query<(&ComputedNode, &UiGlobalTransform), With<super::FlatScreen>>,
+    mut buttons: ButtonNodes,
+    mut texts: Query<&mut TextColor>,
+    (prompt, active, taken): (Res<crate::menu::PromptKeys>, Res<ActiveMenu>, Res<super::KeysTaken>),
+    mut out: MessageWriter<PipBoyInput>,
+) {
+    if buttons.is_empty() {
+        return;
+    }
+    let screen = screens.iter().next().map(|(n, at)| (at.translation - n.size() / 2.0, n.size()));
+    let cursor = windows.single().ok().filter(|_| !crate::pad::pointer::asleep(pad_pointer.as_deref())).and_then(|w| w.physical_cursor_position());
+    let ready = pip.live && pip.phase == Phase::Up && super::glance_flat(&pip);
+    let under = match (cursor, screen) {
+        (Some(c), Some((min, size))) if ready => button_at(c, min, size),
+        _ => None,
+    };
+    for (button, mut fill, mut border, children) in &mut buttons {
+        let (line, back, ink) = button_look(button.0 == pip.page, under == Some(button.0));
+        fill.set_if_neq(BackgroundColor(back));
+        border.set_if_neq(BorderColor::all(line));
+        for c in children {
+            if let Ok(mut t) = texts.get_mut(*c) {
+                t.set_if_neq(TextColor(ink));
+            }
+        }
+    }
+    // "How many?" and the pages' text fields hold the page as they hold the keys.
+    if prompt.held(&active) || taken.taken() {
+        return;
+    }
+    if let Some(p) = under.filter(|_| mouse.as_ref().is_some_and(|m| m.just_pressed(MouseButton::Left))) {
+        info!("pipboy glance: page button {}", p.title());
+        out.write(PipBoyInput::Page(p));
+    }
+}
+
 /// The glance's phase and clip, as the Pip-Boy's while it is the live one, else down: what the
 /// body (nvforever `player_body.rs`, `pipboy_check.rs`) and the crosshair read.
 pub(super) fn mirror(pip: Res<PipBoy>, mut glance: ResMut<Glance>) {
@@ -456,6 +599,90 @@ pub(super) fn hold_controls(pip: Res<PipBoy>, bindings: Res<crate::bindings::Bin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The page buttons (#6622): the three pages in the device's order, side by side across the small
+    /// screen's width, all over the screen and none on it.
+    #[test]
+    fn the_page_buttons_stand_in_a_row_over_the_screen() {
+        let boxes = button_boxes();
+        assert_eq!(boxes.map(|(p, _)| p), Page::ALL);
+        for (i, (_, r)) in boxes.iter().enumerate() {
+            assert!(r.min.x >= 0.0 && r.max.x <= 1.0 + 1e-6, "within the screen's width: {r:?}");
+            assert!(r.max.y < 0.0 && r.min.y < r.max.y, "over the screen: {r:?}");
+            assert!(r.width() > 0.3, "wide enough for its name: {r:?}");
+            if let Some((_, next)) = boxes.get(i + 1) {
+                assert!(r.max.x < next.min.x, "apart from the next: {r:?} {next:?}");
+            }
+        }
+        assert!((boxes[0].1.min.x).abs() < 1e-6 && (boxes[2].1.max.x - 1.0).abs() < 1e-5, "the row as wide as the screen");
+    }
+
+    /// A point on a button finds its page; a point on the screen, between the buttons or off the row finds
+    /// none, so the screen's clicks stay the page's.
+    #[test]
+    fn a_point_finds_the_page_button_under_it_and_never_one_on_the_screen() {
+        let (min, size) = (Vec2::new(100.0, 450.0), Vec2::new(400.0, 300.0));
+        let at = |share: Vec2| min + share * size;
+        for (p, r) in button_boxes() {
+            assert_eq!(button_at(at(r.center()), min, size), Some(p), "{p:?}'s middle");
+            assert_eq!(button_at(at(r.min + Vec2::splat(1e-3)), min, size), Some(p), "{p:?}'s top left corner");
+            assert_eq!(button_at(at(r.max), min, size), None, "{p:?}'s far corner is outside");
+        }
+        let row = button_boxes()[0].1.center().y;
+        assert_eq!(button_at(at(Vec2::new(0.5, 0.5)), min, size), None, "the screen's middle");
+        assert_eq!(button_at(at(Vec2::new(0.1, 0.0)), min, size), None, "the screen's top edge");
+        assert_eq!(button_at(at(Vec2::new(0.1, -BUTTON_ROW_GAP / 2.0)), min, size), None, "between the row and the screen");
+        let gap = (button_boxes()[0].1.max.x + button_boxes()[1].1.min.x) / 2.0;
+        assert_eq!(button_at(at(Vec2::new(gap, row)), min, size), None, "between two buttons");
+        assert_eq!(button_at(at(Vec2::new(-0.01, row)), min, size), None, "left of the row");
+        assert_eq!(button_at(at(Vec2::new(1.01, row)), min, size), None, "right of the row");
+        assert_eq!(button_at(at(Vec2::new(0.5, -0.5)), min, size), None, "far over the row");
+        assert_eq!(button_at(at(Vec2::new(0.5, row)), min, Vec2::ZERO), None, "no screen laid out");
+        assert_eq!(button_at(Vec2::NAN, min, size), None);
+    }
+
+    /// The glance in third person, its small screen laid out at `min` (physical pixels) and `size`, the
+    /// buttons drawn, the cursor at `cursor` and the left button pressed if `press`: the page shown after
+    /// the frame and the page buttons' log of inputs.
+    fn click_buttons(live: bool, cursor: Vec2, press: bool, prompt: bool) -> (Page, Vec<PipBoyInput>) {
+        use crate::menu::PromptKeys;
+        let (min, size) = (Vec2::new(100.0, 450.0), Vec2::new(400.0, 300.0));
+        let mut app = App::new();
+        app.add_message::<PipBoyInput>().init_resource::<ActiveMenu>().init_resource::<super::super::KeysTaken>().insert_resource(PromptKeys(prompt));
+        app.insert_resource(PipBoy { live, phase: Phase::Up, page: Page::Items, ..default() });
+        let mut mouse = ButtonInput::<MouseButton>::default();
+        if press {
+            mouse.press(MouseButton::Left);
+        }
+        app.insert_resource(mouse);
+        let mut window = Window::default();
+        window.set_physical_cursor_position(Some(cursor.as_dvec2()));
+        app.world_mut().spawn((window, bevy::window::PrimaryWindow));
+        app.world_mut().spawn((super::super::FlatScreen, ComputedNode { size, ..default() }, UiGlobalTransform::from_xy(min.x + size.x / 2.0, min.y + size.y / 2.0)));
+        app.add_systems(Startup, |mut commands: Commands| {
+            commands.spawn(Node::default()).with_children(|s| spawn_page_buttons(s, 40.0));
+        });
+        app.add_systems(Update, (page_buttons, super::super::apply_input).chain());
+        app.update();
+        let sent = app.world().resource::<Messages<PipBoyInput>>().iter_current_update_messages().copied().collect();
+        (app.world().resource::<PipBoy>().page, sent)
+    }
+
+    /// A left click on a page button shows its page (and nothing else: the page under it gets no
+    /// click, the button lying off the screen); a click on the screen, a cursor over a button with no
+    /// click, the full Pip-Boy and the "How many?" prompt change nothing.
+    #[test]
+    fn a_click_on_a_page_button_shows_its_page() {
+        let (min, size) = (Vec2::new(100.0, 450.0), Vec2::new(400.0, 300.0));
+        let on = |p: Page| min + button_boxes().into_iter().find(|(q, _)| *q == p).unwrap().1.center() * size;
+        assert_eq!(click_buttons(true, on(Page::Data), true, false), (Page::Data, vec![PipBoyInput::Page(Page::Data)]));
+        assert_eq!(click_buttons(true, on(Page::Stats), true, false), (Page::Stats, vec![PipBoyInput::Page(Page::Stats)]));
+        assert_eq!(click_buttons(true, on(Page::Items), true, false).0, Page::Items, "the page shown already");
+        assert_eq!(click_buttons(true, min + size / 2.0, true, false), (Page::Items, vec![]), "a click on the screen is the page's");
+        assert_eq!(click_buttons(true, on(Page::Data), false, false), (Page::Items, vec![]), "only pointed at");
+        assert_eq!(click_buttons(false, on(Page::Data), true, false), (Page::Items, vec![]), "not the glance");
+        assert_eq!(click_buttons(true, on(Page::Data), true, true), (Page::Items, vec![]), "the prompt has the input");
+    }
 
     /// The arm coming up at 60 fps over half a second, its pose turned by the rise's ease of the turn
     /// (`player_body`), the screen 35 degrees off the eye at the start: the turn rises to its final value
