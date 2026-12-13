@@ -2727,6 +2727,10 @@ pub struct Game<'a> {
     /// not a leveled-list function ([`Game::settle_actor_sources`]) [design: a mod that
     /// edits every list in one loop took 25 s with a walk per edit].
     pub(crate) actor_sources_stale: bool,
+    /// The placed references the plugins mark persistent, by base form, for GetFormRefs
+    /// ([`Game::persistent_placed_of_base`]); built on first use, with the address of the
+    /// placed table it was built from.
+    pub(crate) persistent_by_base: Option<(usize, std::collections::HashMap<FormId, Vec<FormId>>)>,
     /// Tests: how many times every placed actor's inventory source was worked out again.
     #[cfg(test)]
     pub(crate) actor_source_walks: u32,
@@ -3924,6 +3928,7 @@ impl<'a> Game<'a> {
             held_deaths: Vec::new(),
             dying: Vec::new(),
             actor_sources_stale: false,
+            persistent_by_base: None,
             #[cfg(test)]
             actor_source_walks: 0,
             hits_running: Vec::new(),
