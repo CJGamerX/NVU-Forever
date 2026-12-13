@@ -505,8 +505,10 @@ pub struct Snapshot {
 /// bit 2 "Match PC Below Minimum Level") and zone assignment overrides
 /// (`SetRefEncounterZone`, `SetCellEncounterZone`, `SetWorldspaceEncounterZone`).
 /// Carried across same-run loads in [`WorldSession`], not saved in [`Snapshot`].
+/// Public so a cache of levels can tell whether any override changed
+/// ([`World::zone_overrides`]); its fields stay private to the crate.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ZoneSession {
+pub struct ZoneSession {
     pub(crate) min_levels: BTreeMap<FormId, i8>,
     pub(crate) match_levels: BTreeMap<FormId, bool>,
     pub(crate) ref_zones: BTreeMap<FormId, Option<FormId>>,
@@ -2356,6 +2358,13 @@ impl<'a> World<'a> {
     /// [design, #7365].
     pub fn settings_generation(&self) -> u64 {
         self.settings_generation
+    }
+
+    /// The session's encounter-zone overrides (`SetZoneMinLevel`, `SetZoneFlag`,
+    /// `SetRef/Cell/WorldspaceEncounterZone`): a cache of zones or levels built from them
+    /// stays good while a copy of these compares equal [design, #2866].
+    pub fn zone_overrides(&self) -> &ZoneSession {
+        &self.zone_session
     }
 
     /// Carried weight against capacity. Capacity = fAVDCarryWeightsBase +

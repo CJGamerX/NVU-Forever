@@ -302,6 +302,25 @@ impl WeightRules {
             self.unit(w, kind)
         }
     }
+
+    /// Whether an item of `kind` weighs anything at all to the carrier, `hardcore` saying
+    /// whether Hardcore mode is on: ammunition weighs nothing outside it, or as the
+    /// player's Hardcore Tweaks say ([`WeightRules::ammo_weight`]) [observed in game: see
+    /// [`Inventory::totals`]].
+    pub fn counts_weight(&self, kind: ItemKind, hardcore: bool) -> bool {
+        kind != ItemKind::Ammo || self.ammo_weight.unwrap_or(hardcore)
+    }
+
+    /// The weight one unit of authored weight `w` (its mods applied) adds to the carrier's
+    /// total: [`WeightRules::counts_weight`], then [`WeightRules::effective_unit`]. The rule
+    /// [`Inventory::totals_with`] counts by, and the one item figures show (#7396).
+    pub fn counted_unit(&self, w: f32, kind: ItemKind, worn: bool, power_armor: bool, hardcore: bool) -> f32 {
+        if self.counts_weight(kind, hardcore) {
+            self.effective_unit(w, kind, worn, power_armor)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// Total weight and value, with the items whose weight or value is not known yet.
@@ -703,7 +722,6 @@ impl Inventory {
         I: std::ops::Deref<Target = crate::forms::Item>,
         F: Fn(FormId) -> Option<(I, Option<f32>, bool)>,
     {
-        let hardcore = rules.ammo_weight.unwrap_or(hardcore);
         let mut t = Totals::default();
         for (id, s) in &self.items {
             let (id, n) = (*id, s.total());
@@ -711,7 +729,7 @@ impl Inventory {
                 Some((i, weight_ov, power_armor)) => {
                     let eff_weight = weight_ov.or(i.weight);
                     match eff_weight {
-                        _ if i.kind == ItemKind::Ammo && !hardcore => {}
+                        _ if !rules.counts_weight(i.kind, hardcore) => {}
                         // The records have no weight field; in game they weigh nothing,
                         // like caps [observed by the owner, inventory screen, 2026-10-08].
                         None if matches!(
@@ -725,7 +743,7 @@ impl Inventory {
                             };
                             for &(e, c) in &s.groups {
                                 let unit = (base_w - mod_delta(e.mods)).max(0.0);
-                                t.weight += rules.effective_unit(unit, i.kind, e.equipped, power_armor) as f64 * c as f64;
+                                t.weight += rules.counted_unit(unit, i.kind, e.equipped, power_armor, hardcore) as f64 * c as f64;
                             }
                         }
                         None => t.unknown_weight.push(id),
