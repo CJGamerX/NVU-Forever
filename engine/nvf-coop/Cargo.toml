@@ -44,5 +44,8 @@ ureq = { version = "3", default-features = false, features = ["native-tls-no-def
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "native-tls"] }
 
 [dev-dependencies]
+# The matchmaking service on loopback (the stand-in behind HTTP and WebSocket), for the
+# tests of what a host's game tells it on leaving (stack.rs, #7517). This repository's crate.
+nvf-signal-server = { path = "../../crates/nvf-signal-server" }
 # Arbitrary and mutated bytes against every decoder (src/fuzz.rs, #4948). MIT/Apache.
 proptest = "1"
