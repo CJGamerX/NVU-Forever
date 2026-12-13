@@ -4050,15 +4050,21 @@ impl Core {
                     b.standing.insert(r.actor.0, [agent.walker.feet[0], agent.walker.feet[1]]);
                 }
             }
-            // The furniture it is to use, once it stands there.
-            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0)).map(|f| f.0);
+            // The furniture it is to use, once it stands there. None while it is dead or
+            // knocked out, also before the AI has let go of it (an update it skipped): a
+            // body that fell is not seated (#7043). SetUnconscious alone keeps it (a
+            // sleeper in bed, `RefExtra::fallen`).
+            let extra = game.extra.get(&r.actor);
+            let fallen = extra.is_some_and(|e| e.fallen());
+            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !fallen).map(|f| f.0);
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
                 r.restart = true;
             }
             // `held` dates from before this frame's `social`: a talk begun since counts too.
-            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !game.extra.get(&r.actor).is_some_and(|e| e.dead || e.out_cold());
-            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none();
+            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !extra.is_some_and(|e| e.dead || e.out_cold());
+            // No idle marker's idles for one dead or out cold (#7043).
+            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none() && !extra.is_some_and(|e| e.dead || e.out_cold());
             r.stand = still.then(|| match agent.sandbox.as_ref().map(|s| s.doing) {
                 Some(Doing::AtIdleMarker(m)) => game.world.placed.get(m).map(|p| p.base),
                 _ => None,

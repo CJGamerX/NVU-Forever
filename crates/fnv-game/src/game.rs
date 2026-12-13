@@ -8576,8 +8576,12 @@ impl<'a> Game<'a> {
             self.enable_event_active.remove(&r);
         }
         let still_enabled = self.world.get(r).is_ok_and(|s| s.enabled());
-        if self.world.set_enabled(r, false).is_ok() && still_enabled {
-            self.script_looks.disabled_after_fade.push(r);
+        if self.world.set_enabled(r, false).is_ok() {
+            // As a plain Disable: what scripts had it do is over (#7043).
+            crate::functions::refs::drop_orders(self, r);
+            if still_enabled {
+                self.script_looks.disabled_after_fade.push(r);
+            }
         }
     }
 
