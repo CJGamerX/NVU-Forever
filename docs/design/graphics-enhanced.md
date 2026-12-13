@@ -6524,8 +6524,9 @@ encodes and decodes). Every value 0 means "no data".
   `surface-reflections-self-test` (4x), `surface-reflections-self-test-taa`,
   `surface-reflections-self-test-panel`, `surface-reflections-reach` and
   `surface-reflections-view` (no anti-aliasing: the filter's line and the developer view).
-- **Limits left after S3's fourth fix round** [design]: nothing of it has been seen running yet;
-  the filter is 3 x 3, so noise coarser than that (blocks of hits and misses, a level's change
+- **Limits left after S3's fix rounds** [design; seen running at one view only: an outdoor
+  workbench with an authored pack, where the speckle of the earlier rounds is gone with no
+  anti-aliasing, 4x multisampling and TAA]: the filter is 3 x 3, so noise coarser than that (blocks of hits and misses, a level's change
   across a wide area) stays on a view without temporal anti-aliasing; the strata are fixed, so a
   faint fixed 3 x 3 pattern can remain where the filter's weights leave a pixel alone (a lone
   traced pixel, an edge); the guard reads the samples' average on a multisampled view; a face
