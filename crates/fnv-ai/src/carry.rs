@@ -7,7 +7,7 @@
 //! the package has it wait, goes up to its target when the target is where the package
 //! says, and starts the conversation with the player (`Game::force_greet`: a greeting
 //! with the Goodbye flag is a conversation too) or says its line (`Game::say`);
-//! docs/design/actor-behaviour.md Â§5.6.
+//! docs/design/actor-behaviour.md §5.6.
 //!
 //! Movement here is `fnv_nav::Walker` (on the navmesh surface, no physics): the engine
 //! moves actors near the player with collision instead and uses this for the rest.
@@ -17,7 +17,7 @@
 //!
 //! An actor that stands ([`Ai::stands`]) can be pushed aside by one that walks into it
 //! ([`Ai::push`]: over the navmesh, as far as it has room); left alone again it goes
-//! back to where its package has it (docs/design/actor-behaviour.md Â§5.7).
+//! back to where its package has it (docs/design/actor-behaviour.md §5.7).
 
 use crate::alert::Search;
 use crate::goal::{self, Goal, Route, Talk};
@@ -66,7 +66,7 @@ const HOME_REACH: f32 = 4096.0;
 /// allow swimming (`Ai::path_params`), against 1 on land [our choice].
 pub const NO_SWIM_WATER_COST: f32 = 50.0;
 
-/// Fallback safe drop height [design, #2532; documented: physics.md Â§6.10 and
+/// Fallback safe drop height [design, #2532; documented: physics.md §6.10 and
 /// engine/nvf-play/src/falls.rs use 600 when fJumpFallHeightMin is absent].
 const SAFE_DROP_HEIGHT: f32 = 600.0;
 
@@ -155,17 +155,17 @@ fn zones_near(zones: &[fnv_game::radiation::RadZone], space: FormId, at: [f32; 3
 
 /// A person's walk, game units per second: the root motion of the people's walk clip
 /// (`mtforward.kf`, 85.26 male, 85.06 female) [observed: the AI observer in the original
-/// game, 2026-10-16 to 10-24 (docs/spec-notes/actors.md Â§8.10): NPCs in light armour
-/// walking holstered held a median 85.5 (the medians of 40 actors, 76â€“86, most 85â€“86); the
-/// player walked 86.8 (physics.md Â§6.3), which NPCs used before; `fMoveBaseSpeed` (77) is
+/// game, 2026-10-16 to 10-24 (docs/spec-notes/actors.md §8.10): NPCs in light armour
+/// walking holstered held a median 85.5 (the medians of 40 actors, 76–86, most 85–86); the
+/// player walked 86.8 (physics.md §6.3), which NPCs used before; `fMoveBaseSpeed` (77) is
 /// not it: the Novac caravan merchant's 77 was a walk with its weapon drawn].
 pub const NPC_WALK: f32 = 85.3;
 
-/// A person's run, game units per second: the player's observed run (physics.md Â§6.3)
-/// [observed: light-armoured NPCs ran 337â€“344 (VESGSGeckoman), and the slower runs fit it
-/// with their penalties: fiends with a two-handed bat drawn 309.6 (344 Ã— 0.9), a
-/// medium-armoured initiate 316 (Ã— 0.925), Cook-Cook in metal armour with the
-/// Incinerator 255 (Ã— (1 âˆ’ 0.15 âˆ’ 0.1) = 258)].
+/// A person's run, game units per second: the player's observed run (physics.md §6.3)
+/// [observed: light-armoured NPCs ran 337–344 (VESGSGeckoman), and the slower runs fit it
+/// with their penalties: fiends with a two-handed bat drawn 309.6 (344 × 0.9), a
+/// medium-armoured initiate 316 (× 0.925), Cook-Cook in metal armour with the
+/// Incinerator 255 (× (1 − 0.15 − 0.1) = 258)].
 pub const NPC_RUN: f32 = 344.0;
 
 /// fMoveSneakMult when the load order does not set it [observed: FalloutNV.esm].
@@ -179,7 +179,7 @@ const NO_WEAPON_MULT: f32 = 1.1;
 /// The weapons, by WEAP DNAM animation type, a person walks with drawn at the drawn walk
 /// ([`drawn_walk_share`]): Pistol - Ballistic (1 Hand) 3 and Pistol - Energy (1 Hand) 4
 /// [documented: xEdit wbWeaponAnimTypeEnum, schemas/fnv/objects.json]. [observed: walks
-/// with a 10mm pistol drawn only, actors.md Â§8.10, People; the energy pistols share its
+/// with a 10mm pistol drawn only, actors.md §8.10, People; the energy pistols share its
 /// stance's clips, not measured.] [design, #2124: every other stance keeps the holstered
 /// walk until it is measured; docs/owner-review.md.]
 pub const DRAWN_WALK_ANIM_TYPES: [i64; 2] = [3, 4];
@@ -190,7 +190,7 @@ pub const DRAWN_WALK_ANIM_TYPES: [i64; 2] = [3, 4];
 /// weapon of [`DRAWN_WALK_ANIM_TYPES`] out (`Game::weapon_is_out`) and not in combat; 1
 /// for everyone else. [observed: walking with a 10mm pistol drawn, in leather or a
 /// mercenary outfit, the Novac merchant held 78.0 and two mercenaries 77.5 and 78.3,
-/// against the holstered people's 85 (docs/spec-notes/actors.md Â§8.10, People).]
+/// against the holstered people's 85 (docs/spec-notes/actors.md §8.10, People).]
 /// [documented: fMoveNoWeaponMult multiplies the speed of an actor whose weapon is
 /// holstered, GECK wiki Movement Settings.] [design, #2124: our holstered walk
 /// ([`NPC_WALK`]) is fitted to the holstered people, so the drawn walk divides it by the
@@ -232,7 +232,7 @@ pub struct Speeds {
 /// An actor's own speeds ([`Ai::speeds`]): calm (its packages, conversations) and alert
 /// (searching, combat, fleeing). Creatures move at their own clips' pace and some have
 /// a separate alert stance (a cazador scurries along the ground while calm and flies
-/// when alert [observed: owner's playtest and the AI observer, actors.md Â§8.10]).
+/// when alert [observed: owner's playtest and the AI observer, actors.md §8.10]).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct ActorSpeeds {
     pub calm: Speeds,
@@ -287,10 +287,10 @@ pub enum AiEvent {
     /// No way to the package's location: the package is set aside.
     Unreachable { package: FormId, why: String },
     /// Out of sight, with no door joining where it is and where its package sends it: it
-    /// is put there (docs/spec-notes/packages.md Â§11).
+    /// is put there (docs/spec-notes/packages.md §11).
     PutThere { package: FormId, from: Place, to: Place },
     /// The way there needs a load door and the creature cannot open doors (Can't Open
-    /// Doors, packages.md Â§7.1): it stays, and the package is set aside as for no way.
+    /// Doors, packages.md §7.1): it stays, and the package is set aside as for no way.
     DoorsClosedToIt { package: FormId },
     /// Its feet at `at` do not fit its goal's height and no new path helped: its walk ends
     /// as if they did (`fnv_nav::Walker::off_path`).
@@ -355,7 +355,7 @@ pub enum AiEvent {
     Hello { line: FormId, away: f32 },
     /// It said an IdleChatter line, `away` units from the player (`crate::social`).
     IdleChatter { line: FormId, away: f32 },
-    /// It commented on what the player did (a PLAYERâ€¦ topic), `away` units from the
+    /// It commented on what the player did (a PLAYER… topic), `away` units from the
     /// player (`crate::social`).
     PlayerAction { topic: &'static str, line: FormId, away: f32 },
     /// It commented on the fight of `fighter`, `away` units from it (`crate::social`).
@@ -436,11 +436,11 @@ pub enum AiEvent {
     Cornered { from: FormId, hides: bool },
     /// In Combat its chase found `target` out of its reach on two tries in a row (`why`):
     /// it no longer closes in, and the combat AI has it hide (`crate::alert`,
-    /// docs/design/combat-ai.md Â§24).
+    /// docs/design/combat-ai.md §24).
     /// `end`: where its way ended (none without a way); `at`: where it aimed (the target's place, led).
     OutOfReach { target: FormId, why: crate::alert::ReachWhy, away: f32, end: Option<[f32; 3]>, at: [f32; 3] },
     /// A way to `target` that ends within the distance it attacks from is there again: it
-    /// closes in (`crate::alert`, Â§24).
+    /// closes in (`crate::alert`, §24).
     Reachable { target: FormId, away: f32 },
     /// It stops searching or holding (`why`).
     SearchOver { why: &'static str },
@@ -531,7 +531,7 @@ pub const FOLLOW_SLACK: f32 = 64.0;
 /// comes in well inside the distance once its target stands ([`follow_stop_at`])
 /// [design, #2122: in the original Boone (distance 330) came to 177 units once the player
 /// stopped, docs/spec-notes/npc-behaviour-compare.md, and the Novac pack brahmin (about
-/// 450) closed to about 300 when its merchant stopped, docs/spec-notes/actors.md Â§8.10,
+/// 450) closed to about 300 when its merchant stopped, docs/spec-notes/actors.md §8.10,
 /// both about 150 inside [observed]; the original's own rule is not known, and a share
 /// fits the two less well (0.54 and 0.67)].
 pub const FOLLOW_STOP_INSET: f32 = 150.0;
@@ -576,8 +576,8 @@ pub const COLUMN_GAP: f32 = 128.0;
 /// that [our choice: owner's playtest of 2026-10-24, "a speed boost to
 /// allow them to catch up ... faster than their max speed"; observed since: in the
 /// original, creatures given DefaultFollowPlayerFar 2,700 units from the player ran at
-/// 1.50â€“1.51 times their own run (AI observer, campaign `creature_flee`, 2026-10-25,
-/// docs/spec-notes/actors.md Â§8.10); the span over which it grows is our choice].
+/// 1.50–1.51 times their own run (AI observer, campaign `creature_flee`, 2026-10-25,
+/// docs/spec-notes/actors.md §8.10); the span over which it grows is our choice].
 pub const CATCH_UP_BOOST: f32 = 0.5;
 /// See [`CATCH_UP_BOOST`]; game units.
 pub const CATCH_UP_SPAN: f32 = 1024.0;
@@ -1027,7 +1027,7 @@ fn gait_speeds(s: &ActorSpeeds) -> [f32; 4] {
 
 /// The gait of a walk going at `speed` with the speeds `old`, and its share of that gait's
 /// speed: the walk or run, calm or alert, nearest to `speed` by ratio (a sneaking run,
-/// Ã— 0.57, or a follower's catch-up stays a run or a walk). `None` when it cannot be told:
+/// × 0.57, or a follower's catch-up stays a run or a walk). `None` when it cannot be told:
 /// `speed` or every speed of `old` is 0 [design, issue #2118].
 fn gait_of(speed: f32, old: &ActorSpeeds) -> Option<(usize, f32)> {
     if !(speed.is_finite() && speed > 0.0) {
@@ -1140,7 +1140,7 @@ impl Ai {
     /// locks) when one changed since the last call, or a new world came in. The graph
     /// starts from the doors' authored XLOC, so without this a door a quest unlocked
     /// stays shut to every path search [observed: gap found 2026-10-23,
-    /// docs/handoff/project-audit-2026-10-23.md Â§4.1 item 3].
+    /// docs/handoff/project-audit-2026-10-23.md §4.1 item 3].
     ///
     /// A door unlocked: the packages set aside as out of reach may be chosen again
     /// (`Game::unblock_packages`) and their actors take up their package afresh. A door
@@ -1929,7 +1929,7 @@ impl Ai {
     }
 
     /// Game time that passed while a menu held the game (an hour of a wait or a sleep,
-    /// docs/spec-notes/wait-menu.md Â§7): the actors take up the packages they have now
+    /// docs/spec-notes/wait-menu.md §7): the actors take up the packages they have now
     /// and walk for `seconds`, `step` seconds at a time, on the navmesh, doors that open
     /// in place passed as if open; it ends early when nobody is on its way. Meanwhile
     /// nobody starts talking (a Dialogue package waits for the game to go on), a
@@ -2019,7 +2019,7 @@ impl Ai {
     /// Tell the game what `actor` does within its package (`fnv_game::ai::AiPhase`), for
     /// GetCurrentAIProcedure: nothing for an actor out of the high process (the original
     /// reads its package's main procedure there, 45 for a Sandbox; docs/spec-notes/packages.md
-    /// Â§4, procedure codes), its sandbox's doing in a sandbox, fleeing while a Flee Not
+    /// §4, procedure codes), its sandbox's doing in a sandbox, fleeing while a Flee Not
     /// Combat package has a threat, else on its way or there.
     pub(crate) fn publish_phase(&self, game: &mut Game, actor: FormId) {
         let Some(a) = self.agents.get(&actor) else { return };
@@ -2052,7 +2052,7 @@ impl Ai {
         // marker it used or had kept are free for others, and a sandbox chooses afresh
         // once it is up again, as after combat ([`Ai::interrupt_sandbox`]). Not for
         // SetUnconscious alone: the scheduled sleepers (SCPT 0x00159A99) set it lying in
-        // bed and stay there (docs/spec-notes/unconscious.md Â§5.1, Â§5.2 rule 6)
+        // bed and stay there (docs/spec-notes/unconscious.md §5.1, §5.2 rule 6)
         // [hypothesis, from those scripts]. Before, a dead or disabled sitter kept its
         // seat from every other actor for good (#7043).
         self.let_go_if_fallen(game, actor);
@@ -2156,7 +2156,7 @@ impl Ai {
         // what a loaded save kept of its progress forgotten, and begun again. The request
         // waits while the AI does not run (off, dead, out cold, rooted: returned above). A
         // plain evaluation choosing the same package changes nothing [design,
-        // actor-behaviour.md Â§5; the original's seated RingoRef read GET_UP one loop after
+        // actor-behaviour.md §5; the original's seated RingoRef read GET_UP one loop after
         // ResetAI, then TRAVEL, observed: owner-decision-captures.md od_06].
         let reset = game.take_ai_reset(actor);
         if reset {
@@ -2363,7 +2363,7 @@ impl Ai {
     /// Tops' presidential suite (VTopsBennyPresidentialTalk: wait location the bar
     /// stool 0x001110C4, no trigger location, so case 3) greeting the player from his
     /// stool, never getting up; hypothesis: that every seated waiter does so,
-    /// docs/spec-notes/packages.md Â§3].
+    /// docs/spec-notes/packages.md §3].
     ///
     /// The wait location's radius is not wandered in; the target is not made to stand
     /// still or to walk to the trigger location ("Do Not Control Target Movement" off).
@@ -2894,7 +2894,7 @@ impl Ai {
     /// player, or anywhere when the game has no loaded cells (a headless run without a
     /// player). Sandboxing goes on only there [observed: sandboxing actors in unloaded
     /// cells stood on one spot for hours (GSChetRef, RingoRef, DocMitchellREF in the
-    /// owner's captures), while package changes still reached them; packages.md Â§4].
+    /// owner's captures), while package changes still reached them; packages.md §4].
     fn awake(&self, game: &Game, actor: FormId) -> bool {
         if game.loaded_cells.is_empty() {
             return true;
@@ -2986,7 +2986,7 @@ impl Ai {
             // At an xMarkerHeading it stands the way the marker faces [documented: GECK
             // wiki, NPC population, level-design.md: the heading version "shows which way
             // an actor standing there will face"]. Mr. Brotch's teaching spot in the
-            // G.O.A.T. (CG03MrBrotchTeachMarker, 22Â°) faces the desks; before, he kept the
+            // G.O.A.T. (CG03MrBrotchTeachMarker, 22°) faces the desks; before, he kept the
             // heading he walked in with and taught the wall.
             self.agents.get_mut(&actor).expect("listed").face_to = Some(heading);
             self.log(game, actor, AiEvent::ArrivalFacing { heading });
@@ -3033,7 +3033,7 @@ impl Ai {
         } else if !params.ledges {
             // [hypothesis, #2532] An authored drop no higher than the damage threshold
             // is safe without Allow Falls; use the planned takeoff and landing. The
-            // threshold/fallback follows nvf-play falls.rs (physics.md Â§6.10).
+            // threshold/fallback follows nvf-play falls.rs (physics.md §6.10).
             params.safe_drop_max = Some(game.world.forms.setting_f32("fJumpFallHeightMin").unwrap_or(SAFE_DROP_HEIGHT).max(0.0));
         }
         // Avoid Radiation: the radiation markers near it cost a way through them more
@@ -3067,7 +3067,7 @@ impl Ai {
         params.open_doors.extend(game.world.changed().filter(|(_, s)| s.open).map(|(id, _)| id.0));
         // A creature flagged "Can't Open Doors" [documented: GECK wiki
         // GetActorBaseFlagsHigh, Creature column] uses no teleport door [hypothesis: what
-        // not opening doors means for a path; docs/spec-notes/packages.md Â§7.1].
+        // not opening doors means for a path; docs/spec-notes/packages.md §7.1].
         if game.cant_open_doors(actor) {
             params.opens_doors = false;
         }
@@ -3468,7 +3468,7 @@ impl Ai {
         }
     }
 
-    /// No way from `from` to `to` for a package's walk ([`Ai::plan`]); packages.md Â§11:
+    /// No way from `from` to `to` for a package's walk ([`Ai::plan`]); packages.md §11:
     /// - the way needs a load door and the creature cannot open doors: it stays
     ///   ([`AiEvent::DoorsClosedToIt`]);
     /// - out of sight (out of the high process: no body is drawn for it), going to its
@@ -3714,7 +3714,7 @@ impl Ai {
         }
         // A script's melee use in place closes in on its target within its reach, as a
         // fighter does (`crate::alert`): it stops within the first distance and sets off
-        // again beyond the second (docs/design/use-weapon.md Â§3.1).
+        // again beyond the second (docs/design/use-weapon.md §3.1).
         let melee = game.active_weapon_use(actor).filter(|w| w.in_place && w.source == Source::Script).and_then(|w| w.reach.map(|r| (w.target, r)));
         if let Some((target, [stop, resume])) = melee {
             let a = &self.agents[&actor];
@@ -3784,7 +3784,7 @@ impl Ai {
 
     /// An actor whose AI is off (SetActorsAI 0, ToggleActorsAI): one that was walking
     /// keeps walking straight on along its heading at its speed, its package, path and
-    /// heading left as they were [observed: owner-decision-captures.md Â§7, od_05], moved by
+    /// heading left as they were [observed: owner-decision-captures.md §7, od_05], moved by
     /// the caller's character movement ([`Mover::coast`]); where there is none it stands
     /// [hypothesis]. When the AI comes back on, its walk steers from where it got to back
     /// to its path's next point (`fnv_nav::Follower::steer`) [observed: the settler turned
@@ -3855,7 +3855,7 @@ impl Ai {
             // script's StartConversation walk-up end where they lead, not at the
             // package's place (a starter inside its sandbox's radius had "arrived" in the
             // walk's first frame and talked from where it stood,
-            // docs/spec-notes/npc-behaviour-compare.md Â§8; a Goodsprings settler called
+            // docs/spec-notes/npc-behaviour-compare.md §8; a Goodsprings settler called
             // from 1,000 units the same, #4935).
             _ if own_walk || a.search.is_some() || a.chat.is_some() || a.walk_up.is_some() => false,
             (Some(Goal::Near { place, radius, .. }), _) => *radius > self.cfg.arrive && self.within(feet, *place, *radius),
@@ -3946,7 +3946,7 @@ impl Ai {
                 // DanceMarker03 references carrying 800 s of patrol idle time (XPRD);
                 // owner's playtest list 7 item 30: they did not use their markers;
                 // hypothesis: the original uses the furniture at the point, as the
-                // dance idles conditioned on it (furniture.md Â§3) say].
+                // dance idles conditioned on it (furniture.md §3) say].
                 self.use_patrol_furniture(game, actor, point);
                 return;
             }
@@ -4054,7 +4054,7 @@ const X_MARKER_HEADING: FormId = FormId(0x0000_0034);
 /// where it arrived), for a radius below [`GUARD_WANDER_MIN_RADIUS`] (likewise) and for a
 /// Guard that remains near the reference it guards, whose place is that reference's and
 /// whose area may be the target's distance ([`goal::resolve`]) [design, #2027: that one
-/// is left as it was; packages.md Â§7.7].
+/// is left as it was; packages.md §7.7].
 pub fn guard_wander_radius(def: &fnv_game::package::PackageDef) -> Option<f32> {
     if def.ty != PackageType::Guard || def.remain_near_reference() {
         return None;
@@ -4073,7 +4073,7 @@ pub fn guard_wander_radius(def: &fnv_game::package::PackageDef) -> Option<f32> {
 pub const GUARD_WANDER_MIN_RADIUS: f32 = 16.0;
 
 /// Arrival's standing heading [documented: GECK wiki, Bethsoft Tutorial NPC population,
-/// linked xMarkerHeading destinations; docs/spec-notes/packages.md Â§3].
+/// linked xMarkerHeading destinations; docs/spec-notes/packages.md §3].
 fn marker_heading(game: &Game, actor: FormId, def: &fnv_game::package::PackageDef, goal: Option<&Goal>) -> Option<f32> {
     // At a small editor location, Travel and standing Guard restore the placed
     // heading [hypothesis, #2526, observer check 213]. Sandbox/wander choose their own;
