@@ -532,16 +532,23 @@ const ARCH_RAMP_FLOOR: f32 = 0.15;
 // a tenth, narrower than the vapour's own reach of about 0.2 of D at the shipped 0.3].
 const ARCH_VAPOUR_FADE: f32 = 0.1;
 // LAB fringe (pad13.y; 0 off) [design]: in the outer edge band (`raw1` below `ARCH_FRINGE_HI`,
-// full at or below `ARCH_FRINGE_LO`) replace the wisp channels' |perlin| zero-crossing sheets with
-// the detail volume's unwarped Worley billow channels re-centred on the wisp mean (`carve.y`,
-// scaled around the mean by `ARCH_FRINGE_CONTRAST` to match the wisp spread and keep the band's
-// translucent width without shifting the far-mip mean), and damp the curl displacement toward
-// `ARCH_FRINGE_CURL_KEEP` so edge puffs read cottony and frayed rather than curled hooks.
+// full at or below `ARCH_FRINGE_LO`) replace the mip-0 wisp channels' thin |perlin| sheets with a
+// coarser-mip (`+ ARCH_FRINGE_MIP`) mix of the detail volume's wisp and billow channels
+// (`ARCH_FRINGE_BILLOW` billow share), each centred on its own mean (`carve.y`, `carve.z`) and
+// re-centred on `carve.y` at contrast `ARCH_FRINGE_CONTRAST`. Sampling coarser merges the 12-cell
+// Worley spheres (A) that beaded into detached popcorn and blurs away the fine zero-crossing
+// sheets (G) that curled into hooks, while keeping irregular 4-cell Perlin + merged billow breakup
+// with softer effective variance (so detached outliers fade out through the vapour/toe falloff
+// instead of clamping to 0 as firm balls) and preserving the far-mip mean. Curl is kept at
+// `ARCH_FRINGE_CURL_KEEP` to shear the coarse clumps into torn shreds without hooking. Adds one
+// extra detail-volume read inside the band only (`fringe_w > 0`); zero extra reads and exact old
+// float ops when `fringe == 0`.
 const ARCH_FRINGE_LO: f32 = 0.0;
 const ARCH_FRINGE_HI: f32 = 0.28;
-const ARCH_FRINGE_BILLOW: f32 = 1.0;
-const ARCH_FRINGE_CONTRAST: f32 = 1.15;
-const ARCH_FRINGE_CURL_KEEP: f32 = 0.20;
+const ARCH_FRINGE_MIP: f32 = 1.5;
+const ARCH_FRINGE_BILLOW: f32 = 0.50;
+const ARCH_FRINGE_CONTRAST: f32 = 1.35;
+const ARCH_FRINGE_CURL_KEEP: f32 = 0.45;
 
 // LAB per-cloud values [design]: value noise on a lattice of ARCH_CLOUD_CELLS cells across the
 // archetype maps' repeat (13: about 21,500 units, a cloud's size), read in the maps' own drifting coordinates
@@ -1027,13 +1034,18 @@ fn arch_density_cells(
                 }
             }
             pd += vec3<f32>(c_xz.x + 0.5 * c_xy.x, 0.25 * c_xy.y, c_xz.y) * (ARCH_WISP_AMP * vc_arch.lab2.z * body_keep);
-            let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, max(detail_mip, 0.0));
+            let detail_lod: f32 = max(detail_mip, 0.0);
+            let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);
             var live: f32 = 0.0;
             if fringe_w > 0.0 {
                 let w_raw: f32 = mix(e.r, e.g, ARCH_DETAIL_WISP_MIX);
                 let b_raw: f32 = mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX);
-                let b_fringe: f32 = clamp(vc_arch.carve.y + (b_raw - vc_arch.carve.z) * ARCH_FRINGE_CONTRAST, 0.0, 1.0);
-                let w_use: f32 = mix(w_raw, b_fringe, fringe_w * ARCH_FRINGE_BILLOW);
+                let e_c: vec4<f32> = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod + ARCH_FRINGE_MIP);
+                let w_c: f32 = mix(e_c.r, e_c.g, ARCH_DETAIL_WISP_MIX);
+                let b_c: f32 = mix(e_c.b, e_c.a, ARCH_DETAIL_BILLOW_MIX);
+                let delta_c: f32 = mix(w_c - vc_arch.carve.y, b_c - vc_arch.carve.z, ARCH_FRINGE_BILLOW);
+                let w_fringe: f32 = clamp(vc_arch.carve.y + delta_c * ARCH_FRINGE_CONTRAST, 0.0, 1.0);
+                let w_use: f32 = mix(w_raw, w_fringe, fringe_w);
                 live = mix(w_use, b_raw, f_bil);
             } else {
                 live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);

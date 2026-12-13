@@ -1185,11 +1185,12 @@ pub struct EdgeLab {
     /// `arch_under_light`). 0 off.
     pub underlight: f32,
     /// `fringe`, 0..1: in the outer edge band of fair and broken clouds (`raw1` below 0.28, full at
-    /// or below 0), replaces the wisp channels' `|perlin|` zero-crossing sheets with the detail
-    /// volume's unwarped Worley billow channels re-centred on the wisp mean (`carve.y`, scaled
-    /// around the mean by 1.15 so the translucent fringe keeps its width and far-mip mean), and
-    /// damps the curl displacement toward 0.20, so edges read soft, cottony and frayed without
-    /// C-shaped hooks or crescents (cloud_archetype_march.wesl `arch_density_cells`). 0 off.
+    /// or below 0), replaces the mip-0 wisp channels' thin `|perlin|` zero-crossing sheets with a
+    /// coarser-mip (`+1.5`) 50/50 mix of the detail volume's wisp and billow channels centred on
+    /// their own means and re-centred on `carve.y` at contrast 1.35 (preserving the far-mip mean
+    /// while averaging out both fine sheets and 12-cell Worley beads), and damps curl toward 0.45
+    /// so edges read torn, uneven and translucent without hooks or popcorn beads
+    /// (cloud_archetype_march.wesl `arch_density_cells`). 0 off.
     pub fringe: f32,
     /// `overhaze`, 0..1: overhead aerial-haze relief for high clouds (medium_trace.wesl
     /// `medium_apply_aerial`, `OVER_HAZE_LO`..`OVER_HAZE_HI`). Reuses `deckfog`'s low-air path
@@ -4639,8 +4640,10 @@ mod tests {
 
     /// fringe: off at 0 (bit-for-bit identical to the old path, matching OFF's uniform packing),
     /// active in the outer edge band (`raw1` below 0.28, full at or below 0), untouched in the
-    /// cloud body (`raw1 >= 0.28`), mean-preserving at far mips (`b_raw == mean_b`), and clamping
-    /// to 0..1 in `pad13.y`.
+    /// cloud body (`raw1 >= 0.28`), blends coarser-mip (`+1.5`) wisp and billow channels (50/50,
+    /// contrast 1.35, curl kept at 0.45) so neither mip-0 wisp sheets nor mip-0 Worley beads enter
+    /// the outer fringe, preserves the far-mip mean (`e == e_c == at_means`), and clamps to 0..1
+    /// in `pad13.y`.
     #[test]
     fn fringe_replaces_outer_wisps_without_moving_body_or_mean() {
         let mut lab = CloudLab::shipped();
@@ -4661,24 +4664,29 @@ mod tests {
         for line in [
             "const ARCH_FRINGE_LO: f32 = 0.0;",
             "const ARCH_FRINGE_HI: f32 = 0.28;",
-            "const ARCH_FRINGE_BILLOW: f32 = 1.0;",
-            "const ARCH_FRINGE_CONTRAST: f32 = 1.15;",
-            "const ARCH_FRINGE_CURL_KEEP: f32 = 0.20;",
+            "const ARCH_FRINGE_MIP: f32 = 1.5;",
+            "const ARCH_FRINGE_BILLOW: f32 = 0.50;",
+            "const ARCH_FRINGE_CONTRAST: f32 = 1.35;",
+            "const ARCH_FRINGE_CURL_KEEP: f32 = 0.45;",
             "let fringe: f32 = clamp(vc_arch.pad13.y, 0.0, 1.0);",
+            "let e_c: vec4<f32> = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod + ARCH_FRINGE_MIP);",
             "live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);",
         ] {
             assert!(march.contains(line), "{line}");
         }
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-        let eval = |fringe: f32, raw1: f32, f_bil: f32, e: [f32; 4], means: [f32; 2]| -> (f32, f32) {
+        let eval = |fringe: f32, raw1: f32, f_bil: f32, e: [f32; 4], e_c: [f32; 4], means: [f32; 2]| -> (f32, f32) {
             let fr = fringe.clamp(0.0, 1.0);
             let fw = if fr > 0.0 { fr * (1.0 - smoothstep(0.0, 0.28, raw1)) } else { 0.0 };
-            let curl_k = if fw > 0.0 { lerp(1.0, 0.20, fw) } else { 1.0 };
+            let curl_k = if fw > 0.0 { lerp(1.0, 0.45, fw) } else { 1.0 };
             let live = if fw > 0.0 {
                 let w_raw = lerp(e[0], e[1], 0.45);
                 let b_raw = lerp(e[2], e[3], 0.40);
-                let b_fringe = (means[0] + (b_raw - means[1]) * 1.15).clamp(0.0, 1.0);
-                let w_use = lerp(w_raw, b_fringe, fw);
+                let w_c = lerp(e_c[0], e_c[1], 0.45);
+                let b_c = lerp(e_c[2], e_c[3], 0.40);
+                let delta_c = lerp(w_c - means[0], b_c - means[1], 0.50);
+                let w_fringe = (means[0] + delta_c * 1.35).clamp(0.0, 1.0);
+                let w_use = lerp(w_raw, w_fringe, fw);
                 lerp(w_use, b_raw, f_bil)
             } else {
                 lerp(lerp(e[0], e[1], 0.45), lerp(e[2], e[3], 0.40), f_bil)
@@ -4686,40 +4694,51 @@ mod tests {
             (live, curl_k)
         };
         let means = [0.30f32, 0.52];
-        let sample_a = [0.02f32, 0.05, 0.44, 0.48];
-        let sample_b = [0.85f32, 0.90, 0.44, 0.48];
+        let sample_a = [0.02f32, 0.05, 0.14, 0.08];
+        let sample_b = [0.85f32, 0.90, 0.84, 0.92];
+        let coarse_a = [0.22f32, 0.28, 0.44, 0.48];
+        let coarse_w_shift = [0.38f32, 0.34, 0.44, 0.48];
+        let coarse_b_shift = [0.22f32, 0.28, 0.62, 0.58];
         // Off (fringe=0): untouched everywhere.
         for raw1 in [-0.25f32, -0.10, 0.0, 0.14, 0.28, 0.60] {
-            let (l0, c0) = eval(0.0, raw1, 0.0, sample_a, means);
+            let (l0, c0) = eval(0.0, raw1, 0.0, sample_a, coarse_a, means);
             let old = lerp(sample_a[0], sample_a[1], 0.45);
             assert_eq!((l0.to_bits(), c0), (old.to_bits(), 1.0), "raw1 {raw1}");
         }
         // Cloud body (raw1 >= 0.28): untouched even at fringe=1.
         for raw1 in [0.28f32, 0.40, 0.80] {
             for f_bil in [0.0f32, 0.4, 1.0] {
-                assert_eq!(eval(1.0, raw1, f_bil, sample_a, means), eval(0.0, raw1, f_bil, sample_a, means));
+                assert_eq!(
+                    eval(1.0, raw1, f_bil, sample_a, coarse_a, means),
+                    eval(0.0, raw1, f_bil, sample_a, coarse_a, means)
+                );
             }
         }
-        // Outer vapour band (raw1 <= 0) at fringe=1: wisp channels drop out completely and curl damps to 0.20.
+        // Outer vapour band (raw1 <= 0) at fringe=1: fine mip-0 sheets and fine Worley spikes drop
+        // out completely in favour of the coarse-mip blend, curl damps to 0.45, and both coarse
+        // wisp and coarse billow contribute (neither pure billow nor pure wisp).
         for raw1 in [-0.25f32, -0.10, 0.0] {
-            let (la, ca) = eval(1.0, raw1, 0.0, sample_a, means);
-            let (lb, cb) = eval(1.0, raw1, 0.0, sample_b, means);
-            assert!((la - lb).abs() < 1e-6, "wisp channels ignored at raw1 {raw1}: {la} vs {lb}");
-            assert!((ca - 0.20).abs() < 1e-6 && (cb - 0.20).abs() < 1e-6);
+            let (la, ca) = eval(1.0, raw1, 0.0, sample_a, coarse_a, means);
+            let (lb, cb) = eval(1.0, raw1, 0.0, sample_b, coarse_a, means);
+            assert!((la - lb).abs() < 1e-6, "mip-0 detail ignored at raw1 {raw1}: {la} vs {lb}");
+            assert!((ca - 0.45).abs() < 1e-6 && (cb - 0.45).abs() < 1e-6);
+            let (lw, _) = eval(1.0, raw1, 0.0, sample_a, coarse_w_shift, means);
+            let (lbi, _) = eval(1.0, raw1, 0.0, sample_a, coarse_b_shift, means);
+            assert!(lw > la + 0.01 && lbi > la + 0.01, "both coarse fields move fringe: {la} -> {lw}, {lbi}");
         }
         // Far-mip limit (horizon view: detail averages to its means): exact mean preservation.
         let at_means = [means[0], means[0], means[1], means[1]];
         for raw1 in [-0.20f32, 0.0, 0.14, 0.40] {
             for f_bil in [0.0f32, 0.35, 1.0] {
-                let (l1, _) = eval(1.0, raw1, f_bil, at_means, means);
-                let (l0, _) = eval(0.0, raw1, f_bil, at_means, means);
+                let (l1, _) = eval(1.0, raw1, f_bil, at_means, at_means, means);
+                let (l0, _) = eval(0.0, raw1, f_bil, at_means, at_means, means);
                 assert!((l1 - l0).abs() < 1e-6, "mean preserved at raw1 {raw1} f_bil {f_bil}: {l1} vs {l0}");
             }
         }
         // Intermediate fringe=0.5 blends smoothly between 0 and 1.
-        let (l0, c0) = eval(0.0, -0.10, 0.0, sample_a, means);
-        let (l5, c5) = eval(0.5, -0.10, 0.0, sample_a, means);
-        let (l1, c1) = eval(1.0, -0.10, 0.0, sample_a, means);
+        let (l0, c0) = eval(0.0, -0.10, 0.0, sample_a, coarse_a, means);
+        let (l5, c5) = eval(0.5, -0.10, 0.0, sample_a, coarse_a, means);
+        let (l1, c1) = eval(1.0, -0.10, 0.0, sample_a, coarse_a, means);
         assert!((l5 - 0.5 * (l0 + l1)).abs() < 1e-6 && (c5 - 0.5 * (c0 + c1)).abs() < 1e-6);
     }
 
