@@ -1780,8 +1780,9 @@ pub struct PauseView {
     keep_selected: usize,
     /// The load page asks whether to delete the save at this row.
     delete_ask: Option<usize>,
-    /// The load page asks whether to load the save at this row, which a newer nightly made,
-    /// and says why (`fnv_save::SaveHeader::nightly_warning`, docs/design/nightly-channel.md §6).
+    /// The load page asks whether to load the save at this row, which a newer build or save
+    /// format made, and says why (`fnv_save::SaveHeader::load_warning`; a nightly's,
+    /// docs/design/nightly-channel.md §6; a newer release's or format's, #7912).
     load_ask: Option<(usize, String)>,
     /// The save page asks whether to overwrite the manual save at this index in
     /// `LoadList::saves`, and whether Yes (true) or No (false, default) is focused.
@@ -6173,8 +6174,9 @@ fn choose(
                 ) {
                     return;
                 }
-                // A save a newer nightly made asks first (docs/design/nightly-channel.md §6).
-                if let Some(warning) = header.nightly_warning(nvf_build::this()) {
+                // A save a newer build or save format made asks first (a nightly's,
+                // docs/design/nightly-channel.md §6; a newer release's or format's, #7912).
+                if let Some(warning) = header.load_warning(nvf_build::this()) {
                     info!("pause menu: load {}? {warning}", stem(path));
                     view.load_ask = Some((i, warning));
                     menu.list.import.status = None;
