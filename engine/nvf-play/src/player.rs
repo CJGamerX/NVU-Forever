@@ -365,7 +365,7 @@ pub fn look_turn(before: (f32, f32), after: (f32, f32)) -> [f32; 2] {
 
 /// Tell the scripts the frame's look turn ([`LookTurn`]), after [`mouse_look`] set it.
 /// It is taken, so a frame the look does not run on (a menu) tells no turn.
-fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate::script::ScriptState>>) {
+fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate::script::ScriptState>>, mut told: Local<u32>) {
     let turn = turned.0;
     if turn != [0.0; 2] {
         turned.0 = [0.0; 2];
@@ -373,6 +373,11 @@ fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate:
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     if rt.game.senses.camera_movement != turn {
         rt.game.senses.camera_movement = turn;
+        // The first few turns only, so a player's own mouse does not fill the log.
+        if turn != [0.0; 2] && *told < 4 {
+            *told += 1;
+            info!("scripts: look turn {} told (GetCameraMovement): z {:.4} x {:.4} rad", *told, turn[0], turn[1]);
+        }
     }
 }
 
@@ -501,7 +506,7 @@ impl Plugin for PlayerPlugin {
             .add_systems(Startup, (init_player, crate::control::init_settings))
             .add_systems(Update, (grab_cursor, read_input, crate::control::read_controls, mouse_look).chain().in_set(PlaySet::Input))
             .init_resource::<LookTurn>()
-            .add_systems(Update, tell_look_turn.after(mouse_look))
+            .add_systems(Update, tell_look_turn.after(mouse_look).after(PlaySet::Input))
             .add_plugins(crate::vanity::VanityPlugin)
             .init_resource::<RunPace>()
             .init_resource::<PerkSpeed>()
