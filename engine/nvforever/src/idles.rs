@@ -1167,6 +1167,18 @@ pub fn drive(
         .map(|(_, v, ..)| v.0)
         .collect();
     drop_stale_gesture_waits(&mut st.waiting, &stale_gestures);
+    // The NPCs whose fidget on furniture ends now (`furniture_fidget_ends`): the one
+    // playing, and one still waiting for its clip (#7413).
+    let furniture_off: HashSet<u32> = actors
+        .iter()
+        .map(|(_, v, ..)| v.0)
+        .filter(|a| {
+            let own_idles = seated_idlers.contains(a) && game.package_idles(FormId(*a)).is_some();
+            let talking = talk_parts.iter().any(|p| p.actor.0 == *a);
+            furniture_fidget_ends(on_furniture(game, *a), own_idles, talking)
+        })
+        .collect();
+    drop_furniture_fidget_waits(&mut st.waiting, &furniture_off);
     for (_, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
         idle.0.check_owner(|s| owner_now(game, v.0, s));
@@ -1200,19 +1212,9 @@ pub fn drive(
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::CalmIdle && (moving || game.draws_weapon(FormId(v.0)) || game.is_dead(FormId(v.0)))) {
             c.play.stop();
         }
-        // A fidget on furniture ends when its actor starts getting off: it fades out over
-        // the start of the getting-off clip, which starts where the body sits
-        // (furniture.md §4) [design].
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && !on_furniture(game, v.0)) {
-            c.play.stop();
-        }
-        // So does one under a seated Find or Use Item At package with idles of its own:
-        // they take its place (a fidget that loops for ever would hold them off; Susie
-        // Mack and Christine Kendall in the G.O.A.T. sat down before their package began).
-        let own_idles = seated_idlers.contains(&v.0) && game.package_idles(FormId(v.0)).is_some();
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && own_idles) {
-            c.play.stop();
-        }
+        // A fidget on furniture ends as `furniture_fidget_ends` says: getting off, a
+        // seated package's own idles, or a conversation (furniture.md §8.3).
+        end_furniture_fidget(&mut idle.0, furniture_off.contains(&v.0));
         // A cower goes on while its actor runs and ends when it no longer flees
         // (idles.md §13.2).
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.source == IdleSource::Cower && !fleeing(game, v.0)) {
@@ -1577,7 +1579,7 @@ pub fn drive(
         // Another idle (the response's own, a script's) plays, or was asked for this
         // frame: it comes first. A gesture goes on until the part changes.
         // A standing look gives way to the gestures (House's talking face).
-        let other = playing.is_some_and(|p| !matches!(p.source, IdleSource::Gesture | IdleSource::Standing)) || asked_now.contains(&actor);
+        let other = gesture_held_by(playing.map(|p| p.source), asked_now.contains(&actor));
         let gesture_on = playing.is_some_and(|p| p.source == IdleSource::Gesture);
         // Walking, turning on the spot to face the other fast enough for the turn
         // clips (they step the feet; the walker's heading noise is far below it), or
@@ -1968,6 +1970,42 @@ fn in_furniture_transition(game: &Game, actor: u32) -> bool {
 /// [design, #3407].
 fn gesture_ends(moving: bool, talking: bool, gesture_seated: bool, now_seated: bool) -> bool {
     moving || !talking || gesture_seated != now_seated
+}
+
+/// Whether an idle other than a gesture holds a talking gesture back: one playing (the
+/// response's own, a script's; a standing look gives way), or one asked for or waiting
+/// for its clip (`asked`) (idles.md §12.2).
+fn gesture_held_by(playing: Option<IdleSource>, asked: bool) -> bool {
+    playing.is_some_and(|p| !matches!(p, IdleSource::Gesture | IdleSource::Standing)) || asked
+}
+
+/// Whether an NPC's fidget on furniture ends: its actor is no longer seated (it starts
+/// getting off: the fidget fades out over the start of the getting-off clip, which
+/// starts where the body sits, furniture.md §4), a seated Find or Use Item At package
+/// with idles of its own takes its place (a fidget that loops for ever would hold them
+/// off; Susie Mack and Christine Kendall in the G.O.A.T. sat down before their package
+/// began), or it is drawn into a conversation, so the furniture branch's talk and
+/// listen clips take over (furniture.md §8.3, idles.md §12.2) [design, #7413].
+fn furniture_fidget_ends(seated: bool, own_idles: bool, talking: bool) -> bool {
+    !seated || own_idles || talking
+}
+
+/// The fidget on furniture playing on `slot` fades out when `ends`; nothing else is
+/// touched. Returns whether one was stopped.
+fn end_furniture_fidget<C>(slot: &mut IdleSlot<C>, ends: bool) -> bool {
+    match slot.cur.as_mut().filter(|c| ends && c.source == IdleSource::FurnitureFidget && !c.play.ended()) {
+        Some(c) => {
+            c.play.stop();
+            true
+        }
+        None => false,
+    }
+}
+
+/// Fidgets on furniture still waiting for their clip, of the actors in `off`, are
+/// dropped, so one asked just before a conversation does not start in it (#7413).
+fn drop_furniture_fidget_waits(waiting: &mut Vec<(IdleRequest, std::time::Instant)>, off: &HashSet<u32>) {
+    waiting.retain(|(r, _)| !(r.source == IdleSource::FurnitureFidget && off.contains(&r.actor.0)));
 }
 
 /// Whether a dialogue response's own Speaker/Listener idle ends because it started while
@@ -2949,6 +2987,46 @@ mod tests {
         assert!(slot.playing().is_none(), "stopped gesture immediately yields busy status");
         slot.advance(0.30);
         assert!(slot.is_empty(), "seated gesture fades out well before a 1.53 s exit clip ends");
+    }
+
+    #[test]
+    fn a_conversation_ends_a_seated_fidget_so_a_talk_gesture_is_picked() {
+        // Easy Pete fidgeting on his porch chair (#7413): with no conversation the fidget
+        // goes on and holds the gestures off, as before.
+        let mut slot: IdleSlot<u8> = IdleSlot::default();
+        assert!(slot.start(9, IdleSource::FurnitureFidget, None, 9, play(16.0, 0.67, Some(1))));
+        slot.advance(1.0);
+        assert!(!furniture_fidget_ends(true, false, false));
+        assert!(!end_furniture_fidget(&mut slot, furniture_fidget_ends(true, false, false)));
+        assert_eq!(slot.playing().map(|p| p.source), Some(IdleSource::FurnitureFidget));
+        assert!(gesture_held_by(slot.playing().map(|p| p.source), false), "a fidget playing holds a gesture off");
+        // The player talks to him: the fidget fades out at once and the same frame's
+        // gesture is no longer held off, so the chair's talk clip is picked.
+        assert!(furniture_fidget_ends(true, false, true));
+        assert!(end_furniture_fidget(&mut slot, furniture_fidget_ends(true, false, true)));
+        assert!(slot.playing().is_none());
+        assert!(!gesture_held_by(slot.playing().map(|p| p.source), false));
+        assert!(slot.start(42, IdleSource::Gesture, None, 42, play(6.97, 0.25, Some(1))));
+        assert_eq!(slot.playing().map(|p| (p.idle, p.source)), Some((42, IdleSource::Gesture)));
+        assert!(!gesture_held_by(slot.playing().map(|p| p.source), false), "a gesture goes on until the part changes");
+        assert!(!end_furniture_fidget(&mut slot, true), "a gesture is not a fidget");
+        // The rules that ended it before still do.
+        assert!(furniture_fidget_ends(false, false, false), "getting off");
+        assert!(furniture_fidget_ends(true, true, false), "a seated package's own idles");
+        // Other idles are left alone (the response's own Speaker idle still comes first).
+        let mut t: IdleSlot<u8> = IdleSlot::default();
+        t.start(3, IdleSource::Speaker, None, 3, play(3.0, 0.0, Some(1)));
+        assert!(!end_furniture_fidget(&mut t, true));
+        assert!(gesture_held_by(t.playing().map(|p| p.source), false));
+        // A fidget asked the frame before, still waiting for its clip, is dropped for
+        // the talking actor only; its script idle and another actor's fidget stay.
+        let now = std::time::Instant::now();
+        let req = |actor: u32, idle: u32, source: IdleSource| (IdleRequest { actor: FormId(actor), idle: FormId(idle), source, pov: None }, now);
+        let mut waiting = vec![req(7, 5, IdleSource::FurnitureFidget), req(7, 6, IdleSource::Script), req(8, 5, IdleSource::FurnitureFidget)];
+        assert!(gesture_held_by(None, waiting.iter().any(|(r, _)| r.actor.0 == 7)));
+        drop_furniture_fidget_waits(&mut waiting, &HashSet::from([7]));
+        let left: Vec<(u32, IdleSource)> = waiting.iter().map(|(r, _)| (r.actor.0, r.source)).collect();
+        assert_eq!(left, [(7, IdleSource::Script), (8, IdleSource::FurnitureFidget)]);
     }
 
     #[test]

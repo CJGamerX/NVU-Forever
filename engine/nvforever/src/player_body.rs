@@ -2670,8 +2670,8 @@ fn report(mut exit: MessageReader<AppExit>, body: Res<PlayerBody>) {
         }
         if p.accel_frames > 0 {
             info!(
-                "detached camera lean summary: {} frames, most lean ahead {:.1} degrees, back {:.1} degrees, to the side {:.1} degrees",
-                p.accel_frames, p.accel_ahead_deg, p.accel_back_deg, p.accel_side_deg
+                "detached camera lean summary: {} frames, most lean ahead {:.1} degrees, back {:.1} degrees, to the side {:.1} degrees, in all {:.1} degrees",
+                p.accel_frames, p.accel_ahead_deg, p.accel_back_deg, p.accel_side_deg, p.total_lean_deg
             );
         }
     }
@@ -5856,7 +5856,7 @@ fn drive_body(
         female: body.female,
         // No limp with the weapon drawn: its own walk plays (`locomotion::Locomotion::
         // posture_set`, owner 2026-11-30; most weapon limps hold no leg tracks).
-        limping: limbs.as_deref().is_some_and(|l| l.limping()) && m.hands.phase != WeaponPhase::Drawn,
+        limping: limbs.as_deref().is_some_and(|l| l.limp_animation()) && m.hands.phase != WeaponPhase::Drawn,
         toddler: is_toddler,
         prefix,
         grip: m.grip,

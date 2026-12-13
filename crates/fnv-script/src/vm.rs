@@ -29,7 +29,7 @@ pub fn plugin_version(name: &str) -> Option<f64> {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Value {
-    Num(f64),
+    Num(#[serde(with = "crate::float_json")] f64),
     Ref(u32),
 }
 
@@ -1243,7 +1243,7 @@ fn classic_extender_arg(arg: &Arg) -> Option<XExpr> {
 /// the [`ExtStore`]), or an array by id (B3).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum XVal {
-    Num(f64),
+    Num(#[serde(with = "crate::float_json")] f64),
     Ref(u32),
     Str(String),
     Array(u32),
@@ -1377,7 +1377,7 @@ fn clip(mut s: String) -> String {
 /// An array's key: a number (lists, maps) or a string (string maps) [documented: Ar Map].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum XKey {
-    Num(f64),
+    Num(#[serde(with = "crate::float_json")] f64),
     Str(String),
 }
 

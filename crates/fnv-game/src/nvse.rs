@@ -798,7 +798,7 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
                 Some(XVal::Str(t)) => t.clone(),
                 _ => String::new(),
             };
-            g.name_overrides.insert(f, text);
+            g.set_name_override(f, text);
             return Some(Ok(XVal::Num(0.0)));
         }
     }
@@ -1247,9 +1247,43 @@ fn attack_animation_index(code: i64) -> f64 {
 /// GetName's name of a form (module notes at its arm): the base's full name, as set
 /// names change it; "<no name>" for a static without one; empty otherwise.
 pub(crate) fn shown_name(g: &Game, f: FormId) -> String {
-    let named = |x: FormId| g.name_overrides.get(&x).or_else(|| g.forms.saved_names.get(&x)).or_else(|| g.data.full_names.get(&g.unclone(x))).cloned();
+    let named = |x: FormId| g.renamed(x).map(str::to_string).or_else(|| g.data.full_names.get(&g.unclone(x)).cloned());
     let b = crate::functions::base_of(g, f).filter(|&b| b != f).unwrap_or(f);
     named(b).or_else(|| (g.data.sig(b) == Some(*b"STAT")).then(|| "<no name>".to_string())).unwrap_or_default()
+}
+
+impl Game<'_> {
+    /// The name a script gave `form` (SetName, SetNameEx, SetFullNameAlt, LNSetName: the
+    /// session's) or a save baked in, which GetName reads before the record's FULL
+    /// ([`shown_name`]). `None`: the record's name stands.
+    pub fn renamed(&self, form: FormId) -> Option<&str> {
+        self.name_overrides.get(&form).or_else(|| self.forms.saved_names.get(&form)).map(String::as_str)
+    }
+
+    /// Sets the session's name of `form` (SetName and its family).
+    pub(crate) fn set_name_override(&mut self, form: FormId, name: String) {
+        self.name_overrides.insert(form, name);
+        self.names_changed();
+    }
+
+    /// Notes a change to the set names (`name_overrides` or `forms.saved_names`) for
+    /// [`Game::sync_world_names`].
+    pub(crate) fn names_changed(&mut self) {
+        self.names_stamp += 1;
+    }
+
+    /// Gives the world a copy of [`Game::renamed`]'s names when it does not hold the
+    /// latest (`fnv_sim::World::renamed`): the menus read names from the world (#7305).
+    /// Each frame runs it; a caller that builds a menu right after a script renamed
+    /// something may run it first.
+    pub fn sync_world_names(&mut self) {
+        if self.world.renamed_stamp() == self.names_stamp {
+            return;
+        }
+        let mut names = self.forms.saved_names.clone();
+        names.extend(self.name_overrides.iter().map(|(&f, n)| (f, n.clone())));
+        self.world.set_renamed(self.names_stamp, std::sync::Arc::new(names));
+    }
 }
 
 #[cfg(test)]
