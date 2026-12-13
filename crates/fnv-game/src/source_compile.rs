@@ -119,6 +119,11 @@ pub fn declares_extender_vars(src: &str) -> bool {
 /// A unit's new bytes, program, undecodable pieces, references and variables.
 type Done = (Vec<u8>, Program, usize, Vec<fnv_script::unit::RefSlot>, Vec<fnv_script::VarDecl>);
 
+/// A unit whose source did not compile: the first error, and its retained bytes read
+/// again with the extender's own forms (`fnv_script::decode_ext`), program and undecodable
+/// pieces (#6254).
+type Failed = (SourceError, Program, usize);
+
 /// The first error of a unit whose source did not compile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceError {
@@ -159,7 +164,7 @@ fn warned(c: &fnv_script::compile::Compiled, kind: &str) -> Vec<String> {
 /// enumeration names it warned of as unknown.
 struct Made {
     at: usize,
-    result: Result<Done, SourceError>,
+    result: Result<Done, Failed>,
     unknown_functions: Vec<String>,
     unknown_enums: Vec<String>,
 }
@@ -240,7 +245,14 @@ pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &Functi
             let first = c.errors().next().map(|e| SourceError { line: e.line, kind: e.kind, detail: e.detail.clone() });
             let (unknown_functions, unknown_enums) = (warned(&c, "unknown_function"), warned(&c, "unknown_enum_name"));
             let result = match first {
-                Some(e) => Err(e),
+                // The unit keeps its bytes. The build read them with the vanilla decoder
+                // (it has source), which leaves the extender's statements and opcodes
+                // unread; they are the extender's bytes, so read them as route 1 does
+                // [design: `decode_ext` reads every vanilla form the same way, #6254].
+                Some(e) => {
+                    let d = fnv_script::decode_ext(&u.bytes, table);
+                    Err((e, d.program, d.report.raw_total()))
+                }
                 None => {
                     let d = decode(&c.bytes, table);
                     Ok((c.bytes, d.program, d.report.raw_total(), c.refs, c.variables))
@@ -254,7 +266,7 @@ pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &Functi
 }
 
 /// Put [`compile_picked`]'s results in, in place. Units whose source does not compile keep
-/// their bytes (noted in `issues`). Returns what became of each unit, in list order.
+/// their bytes (noted in `issues`), read with the extender's forms too. Returns what became of each unit, in list order.
 pub(crate) fn apply(units: &mut [Compiled], recompiled: Recompiled, issues: &mut Issues) -> Vec<SourceUnit> {
     let mut out = Vec::with_capacity(recompiled.0.len());
     for Made { at, result: r, unknown_functions, unknown_enums } in recompiled.0 {
@@ -274,8 +286,11 @@ pub(crate) fn apply(units: &mut [Compiled], recompiled: Recompiled, issues: &mut
                 c.raw = raw;
                 None
             }
-            Err(e) => {
+            // The bytes stay as they are; only their reading changes.
+            Err((e, program, raw)) => {
                 issues.note("script_source_does_not_compile", || format!("{key}: line {}: {} {}", e.line, e.kind, e.detail));
+                c.program = program;
+                c.raw = raw;
                 Some(e)
             }
         };

@@ -134,6 +134,7 @@ mod showoff_on_add;
 mod showoff_quest_imod_events;
 mod softlock;
 mod spawn_placeholders;
+mod source_fallback_ext;
 mod source_metadata;
 mod spell_alch_mgef_overrides;
 mod step_budget;
