@@ -10797,12 +10797,14 @@ env = { NVF_PLAY_TEST_DEVICE_LOST = "10" }
 args = ["--cell", "Goodsprings"]
 run_seconds = 30
 exit = 1
-# The run ends at the first panic after the loss: its last lines are that panic's.
-ends = "panicked at"
+# Since #5336 the loss stops the game through Bevy's error handler: no panic follows it, and
+# the run ends at the loss's crash report.
+ends = "render: crash report written to"
 expect = [
   "test aid: destroying the graphics device (NVF_PLAY_TEST_DEVICE_LOST)",
-  { re = 'render: the graphics device was lost \(Destroyed by the test aid NVF_PLAY_TEST_DEVICE_LOST\); the panic below is its consequence and the game stops', label = "the loss named before the panic that followed it" },
-  { re = 'panic on thread .* crash report written to .*crash-\d{8}-\d{6}-\d+\.txt', label = "one crash report, written by the first panic after the loss" },
+  { re = 'render: DeviceLost GPU error, the game stops', count = 1, label = "the game stops at the loss, once" },
+  { re = 'render: crash report written to .*crash-\d{8}-\d{6}-\d+\.txt', count = 1, label = "one crash report, written for the loss" },
+  { text = "panicked at", max = 0, label = "no panic follows the loss" },
   { text = "run log: the game exited normally", max = 0, label = "the run stops at the loss" },
 ]
 
