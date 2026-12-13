@@ -185,6 +185,9 @@ const OVERLAY_ROWS: crate::perf_overlay::Rows = crate::perf_overlay::Rows {
     ram: false,
     loaded: false,
     upscale: false,
+    // The result carries its build (`build` in the report): the measured picture stays the
+    // two rows (#5092).
+    version: false,
     low: crate::perf_overlay::Low::OnePercent,
 };
 

@@ -49,6 +49,15 @@
 //!   value over the INI's, because the player set it in game; rows at their defaults
 //!   take the INI's [design: #3280 review, maintainer decision 2026-11-24]. The INI has no
 //!   type, so that is the rows' alone, and shadows follow the Shadows row.
+//! - While it is on, the Pip-Boy on the player's third-person body glows: its model's
+//!   `PipboyLightEffect` shape ([`PipBoyLightGlow`], `fnv_actor::mesh::is_light_effect_shape`)
+//!   is drawn, hidden while the light is off (#6620) [owner statement 2026-10-10: the shape
+//!   is the Pip-Boy light's glow, drawn only while that light is on]. It shows with either
+//!   type, as the original has one Pip-Boy light only [design]. Kept as the model colours
+//!   it (green), not the Pip-Boy colour [hypothesis: whether the original tints it with the
+//!   Pip-Boy colour is not captured]. The first-person arms draw no such shape: their
+//!   Pip-Boy (`pipboyarm.nif`) keeps its own lit screen and button glows
+//!   (`pipboy_arm.rs`), on or off. Other actors leave the shape out (`actors.rs`).
 //! - Its shadow depth bias is [`SPOT_DEPTH_BIAS`] / [`POINT_DEPTH_BIAS`] (Bevy's default
 //!   times 70, game units) for every flashlight, at default rows too: before the rows the
 //!   spot used Bevy's 0.02, a visible change for every player that removes the shadow
@@ -72,6 +81,26 @@ use crate::sky::SkyState;
 /// Marks the flashlight's light entity.
 #[derive(Component)]
 pub struct PlayerFlashlight;
+
+/// Marks the Pip-Boy light's glow shape on the player's third-person body (module docs;
+/// `player_body.rs` puts it on, hidden): drawn while [`Flashlight::on`]
+/// ([`show_pipboy_glow`]).
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct PipBoyLightGlow;
+
+/// What the Pip-Boy light's glow shape is set to with the light `on` or off.
+pub(crate) fn glow_visibility(on: bool) -> Visibility {
+    if on { Visibility::Inherited } else { Visibility::Hidden }
+}
+
+/// Show the Pip-Boy light's glow shapes ([`PipBoyLightGlow`]) while the light is on
+/// (after [`sync`], which can switch it off on an empty battery).
+fn show_pipboy_glow(flashlight: Option<Res<Flashlight>>, mut glows: Query<&mut Visibility, With<PipBoyLightGlow>>) {
+    let want = glow_visibility(flashlight.is_some_and(|f| f.on));
+    for mut visible in &mut glows {
+        visible.set_if_neq(want);
+    }
+}
 
 /// Marks another co-op player's flashlight (`coop.rs`), by their player id, and the look it
 /// was made with: a change makes it again.
@@ -287,7 +316,7 @@ impl Plugin for FlashlightPlugin {
         app.init_resource::<FlashlightLook>()
             .init_resource::<FlashlightRuntime>()
             .add_systems(Startup, crate::flashlight_ini::load_from_vfs)
-            .add_systems(Update, sync.after(nvf_play::PlaySet::Physics));
+            .add_systems(Update, (sync, show_pipboy_glow).chain().after(nvf_play::PlaySet::Physics));
     }
 }
 
@@ -1142,6 +1171,47 @@ mod tests {
         step_app(&mut app, 0.1);
         let (_, restarted) = current_spot(&mut app).expect("restarted warmup");
         assert!(restarted.intensity < mid.intensity);
+    }
+
+    fn glow(app: &App, e: Entity) -> Visibility {
+        *app.world().entity(e).get::<Visibility>().expect("glow visibility")
+    }
+
+    /// #6620: the Pip-Boy light's glow shape on the third-person body is drawn while the
+    /// light is on, of either type, and hidden again when it is switched off.
+    #[test]
+    fn the_pipboy_glow_shows_while_the_light_is_on() {
+        assert_eq!(glow_visibility(true), Visibility::Inherited);
+        assert_eq!(glow_visibility(false), Visibility::Hidden);
+        let mut app = test_app(None);
+        let e = app.world_mut().spawn((PipBoyLightGlow, Visibility::Hidden)).id();
+        let other = app.world_mut().spawn(Visibility::Hidden).id();
+        step_app(&mut app, 0.016);
+        assert_eq!(glow(&app, e), Visibility::Inherited, "on: the Pip-Boy glows");
+        assert_eq!(glow(&app, other), Visibility::Hidden, "nothing else is shown");
+        app.world_mut().resource_mut::<Flashlight>().on = false;
+        step_app(&mut app, 0.016);
+        assert_eq!(glow(&app, e), Visibility::Hidden, "off: no glow");
+        app.insert_resource(FlashlightLook { kind: LightKind::Point, ..default() });
+        app.world_mut().resource_mut::<Flashlight>().on = true;
+        step_app(&mut app, 0.016);
+        assert_eq!(glow(&app, e), Visibility::Inherited, "a point light glows the same");
+    }
+
+    /// An empty battery switches the light off in `sync`; the glow goes with it the same
+    /// frame.
+    #[test]
+    fn the_pipboy_glow_goes_out_with_an_empty_battery() {
+        let cfg = BetterFlashlightConfig::parse(
+            b"[Main]\nRenderEffects = 1\n[Flashlight]\nEnabled = 1\nWarmupTime = 0\nFlicker = 0\n[Battery]\nEnabled = 1\nDrainRate = 25\nRechargeRate = 10\nRechargeThreshold = 15\n",
+        );
+        let mut app = test_app(Some(cfg));
+        let e = app.world_mut().spawn((PipBoyLightGlow, Visibility::Hidden)).id();
+        step_app(&mut app, 1.0);
+        assert_eq!(glow(&app, e), Visibility::Inherited);
+        step_app(&mut app, 4.0);
+        assert!(!app.world().resource::<Flashlight>().on, "drained");
+        assert_eq!(glow(&app, e), Visibility::Hidden);
     }
 
     #[test]
