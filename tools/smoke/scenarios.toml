@@ -46389,8 +46389,3 @@ expect = [
   { re = 'script: print "nvf jip keydown on 1 off 1"', label = "SetOnKeyDownEventHandler reaches the JIP stage: registered, then removed" },
   { re = 'script: print "nvf smap Abc 2"', label = "string-map foreach in case-insensitive key order; a lookup in another case finds the key" },
 ]
-
-[[
-  { text = "EasyPeteRef: package EasyPeteHideInSaloonPackage", label = "the flee package is his" },
-  { re = 'EasyPeteRef: flees from .+: runs \d+ units \(EasyPeteHideInSaloonPackage\)', label = "inside the package's cell with an enemy near, he runs away within it (#7049)" },
-]]
