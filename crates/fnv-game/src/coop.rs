@@ -913,7 +913,8 @@ impl Game<'_> {
 
     /// Whether a guest's conversation with `actor` would offer anything but a way out
     /// ([`Game::guest_offers`]). Without it the guest gets no Talk on that actor and no
-    /// conversation opens: no conversation of Goodbye alone [owner decision 2026-12-11].
+    /// conversation opens: no conversation of Goodbye alone
+    /// [owner decision 2026-12-11, https://github.com/LootJunkieAzza/NVForever/pull/7512#issuecomment-7658251462].
     pub fn guest_can_talk(&mut self, actor: FormId) -> bool {
         let Some(greeting) = self.data.greeting else { return false };
         let choices = self.guest_opening(actor, greeting);

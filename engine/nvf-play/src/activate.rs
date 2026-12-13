@@ -1328,7 +1328,7 @@ pub(crate) fn activate(
         // service, game or chips, `fnv_game::Game::guest_can_talk`): E does nothing, no
         // conversation and no message. Their OnActivate is not run either: it would only
         // start the conversation the guest has no part in, or move the host's story
-        // [owner decision 2026-12-11: no option to speak with them, no empty conversations].
+        // [owner decision 2026-12-11, https://github.com/LootJunkieAzza/NVForever/pull/7512#issuecomment-7658251462].
         if t.action == Action::Name && guest_cannot_talk(script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &rt.game), &sim, t.form_id) {
             info!("activate 0x{:08X} {}: a co-op guest has nothing to trade or use with them: nothing to do", t.form_id, t.name);
             return;
@@ -1732,5 +1732,65 @@ pub fn sync_visuals(
     }
     if restored_unloaded > 0 {
         info!("references restored from save: {restored_unloaded} not drawn (0 render entities updated)");
+    }
+}
+
+#[cfg(test)]
+mod guest_talk_tests {
+    use super::*;
+    use crate::script::ScriptState;
+    use fnv_esm::raw::{write_subrecords, Subrecord};
+    use fnv_sim::{SimConfig, World};
+
+    const GUEST_CELL: u32 = 0x200;
+    const GUEST_NPC_BASE: u32 = 0x171;
+    const GUEST_NPC_REF: u32 = 0x30C;
+    const GUEST_CREA_BASE: u32 = 0x172;
+    const GUEST_CREA_REF: u32 = 0x30D;
+
+    fn sub(sig: &[u8; 4], data: impl Into<Vec<u8>>) -> Subrecord {
+        Subrecord { sig: *sig, data: data.into(), extended: false }
+    }
+
+    fn record(sig: &[u8; 4], id: u32, flags: u32, subs: &[Subrecord]) -> Vec<u8> {
+        let body = write_subrecords(subs);
+        [&sig[..], &(body.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+    }
+
+    fn grup(label: [u8; 4], gtype: i32, body: &[u8]) -> Vec<u8> {
+        [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &gtype.to_le_bytes(), &[0; 8], body].concat()
+    }
+
+    #[test]
+    fn guest_cannot_talk_respects_party_mode_and_actor_kind() {
+        let hedr = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x2000u32.to_le_bytes()].concat();
+        let mut bytes = record(b"TES4", 0, 1, &[sub(b"HEDR", hedr)]);
+        bytes.extend(grup(*b"NPC_", 0, &record(b"NPC_", GUEST_NPC_BASE, 0, &[sub(b"EDID", *b"TestGuestNpc\0"), sub(b"FULL", *b"Townsperson\0"), sub(b"ACBS", [0u8; 24])])));
+        bytes.extend(grup(*b"CREA", 0, &record(b"CREA", GUEST_CREA_BASE, 0, &[sub(b"EDID", *b"TestGuestCrea\0"), sub(b"FULL", *b"Critter\0"), sub(b"ACBS", [0u8; 24])])));
+        let cell_rec = record(b"CELL", GUEST_CELL, 0, &[sub(b"EDID", *b"GuestNpcCell\0"), sub(b"DATA", [1u8])]);
+        let achr = record(b"ACHR", GUEST_NPC_REF, 0x0400, &[sub(b"NAME", GUEST_NPC_BASE.to_le_bytes()), sub(b"DATA", [0u8; 24])]);
+        let acre = record(b"ACRE", GUEST_CREA_REF, 0x0400, &[sub(b"NAME", GUEST_CREA_BASE.to_le_bytes()), sub(b"DATA", [0u8; 24])]);
+        let cell_children = grup(GUEST_CELL.to_le_bytes(), 6, &grup(GUEST_CELL.to_le_bytes(), 8, &[achr, acre].concat()));
+        bytes.extend(grup(*b"CELL", 0, &grup(0u32.to_le_bytes(), 2, &grup(0u32.to_le_bytes(), 3, &[cell_rec, cell_children].concat()))));
+
+        let mut script = ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "GuestGuardTest.esm".into()).unwrap()]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let sim = SimState { forms: g.world.forms, refs: g.world.placed, world: World::new(g.world.forms, g.world.placed, SimConfig::default()) };
+
+        g.coop_guest = true;
+        g.party.remote = false;
+        assert!(guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "non-party guest on living NPC");
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_CREA_REF), "creatures are excluded");
+
+        g.party.remote = true;
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "party mode guest can talk");
+
+        g.party.remote = false;
+        g.coop_guest = false;
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "host or single-player is excluded");
+
+        g.coop_guest = true;
+        g.extra.entry(FormId(GUEST_NPC_REF)).or_default().dead = true;
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "dead NPCs are excluded");
     }
 }
