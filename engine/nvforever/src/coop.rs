@@ -3617,7 +3617,7 @@ fn follow_npcs(
             if !lying {
                 let at = g.time;
                 let e = g.extra.entry(id).or_default();
-                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, held: false, rising: None, pushed: false, shove: None });
+                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
                 e.unconscious = true;
                 knocked.insert(r);
                 info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
@@ -4394,7 +4394,7 @@ fn downed_body(
             let at = g.time;
             let e = g.extra.entry(r).or_default();
             if lying {
-                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, held: false, rising: None, pushed: false, shove: None });
+                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
                 e.unconscious = true;
                 info!("co-op: {} lies knocked down: its body falls here too", label(id, &p.name));
             } else {

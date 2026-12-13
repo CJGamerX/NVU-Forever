@@ -78,6 +78,13 @@ pub const UNARMED: u16 = 45;
 pub const INVENTORY_WEIGHT: u16 = 46;
 pub const UNARMED_DAMAGE: u16 = 56;
 pub const ASSISTANCE: u16 = 57;
+/// Ignore Crippled Limbs: while it is above 0, crippled legs neither slow the actor nor
+/// change its movement animations, and crippled arms or a crippled head add no gun spread
+/// [documented: GECK wiki Stats List, "If this is non-zero, movement animations and
+/// speed are unaffected by having crippled legs, and gun spread is unaffected by having
+/// crippled arms or a crippled head"; xEdit ActorValue, 72 IgnoreCrippledLimbs]. The
+/// limbs stay crippled (`Game::is_crippled`, IsLimbCrippled, sleep healing).
+pub const IGNORE_CRIPPLED_LIMBS: u16 = 72;
 
 /// The S.P.E.C.I.A.L. codes, Strength to Luck.
 pub const SPECIALS: std::ops::RangeInclusive<u16> = STRENGTH..=LUCK;
@@ -277,10 +284,13 @@ impl<'a> Game<'a> {
     }
 
     /// A creature's type (CREA DATA type code: 0 Animal … 5 Feral Ghoul … 7 Giant),
-    /// from the definition supplying its stats, as GetIsCreatureType reads it; `None`
-    /// for NPCs.
+    /// from the definition supplying its traits, its leveled list's pick included: the
+    /// Creature Type is on the creatures' Traits tab, which "Use Traits" supplies
+    /// [documented: GECK wiki Traits Tab - Creatures; Category:Creatures, Template Data,
+    /// "Each checkbox corresponds to a tab"; issue #7380]. GetIsCreatureType,
+    /// GetCreatureType, the kill challenges and re-arming all read it. `None` for NPCs.
     pub fn creature_type(&self, r: FormId) -> Option<i64> {
-        self.stats_def(r).and_then(|d| d.creature_type)
+        self.traits_def(r).and_then(|d| d.creature_type)
     }
 
     /// A creature's CREA `TNAM` "Turning Speed" ("How quickly the creature rotates", on

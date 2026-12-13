@@ -678,6 +678,9 @@ pub struct Agent {
     pub(crate) goal: Option<Goal>,
     /// Index of the patrol point being walked to.
     pub(crate) route_at: usize,
+    /// A repeatable patrol whose chain ends walks it back towards its first point
+    /// ([`Ai::patrol_on`]).
+    pub(crate) route_back: bool,
     pub(crate) trip_started: f64,
     pub(crate) trip_from: f32,
     /// The door that opens in place the actor is standing at, waiting for it to open.
@@ -1564,7 +1567,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -3198,8 +3201,9 @@ impl Ai {
                 }
             }
             Goal::Route(route) => {
-                let start = self.patrol_start(game, actor, package, route, feet);
-                self.agents.get_mut(&actor).expect("listed").route_at = start;
+                let (start, back) = self.patrol_start(game, actor, package, route, feet);
+                let a = self.agents.get_mut(&actor).expect("listed");
+                (a.route_at, a.route_back) = (start, back);
                 let (point, place) = route.points[start];
                 self.plan(game, nav, actor, package, place, Some(point));
             }
@@ -3232,14 +3236,14 @@ impl Ai {
     /// The point a patrol taken up begins at: a repeatable patrol starts at the nearest
     /// point, another at the first [documented: GECK wiki, Patrol Package]; after a load,
     /// where the save had it ([`crate::progress`]).
-    fn patrol_start(&mut self, game: &mut Game, actor: FormId, package: FormId, route: &Route, feet: Place) -> usize {
+    fn patrol_start(&mut self, game: &mut Game, actor: FormId, package: FormId, route: &Route, feet: Place) -> (usize, bool) {
         match self.restored_patrol(actor, package, route.points.len()) {
-            Some(i) => {
+            Some((i, back)) => {
                 self.log(game, actor, AiEvent::Resumed { package, patrol_point: Some(route.points[i].0), sandbox: false });
-                i
+                (i, back)
             }
-            None if route.repeatable => nearest_point(route, feet),
-            None => 0,
+            None if route.repeatable => (nearest_point(route, feet), false),
+            None => (0, false),
         }
     }
 
@@ -3278,8 +3282,9 @@ impl Ai {
         // A patrol taken up while restrained starts, once released, where `begin` would
         // have started it (the release plans the walk to `route_at`).
         if let Goal::Route(route) = &goal {
-            let start = self.patrol_start(game, actor, package, route, feet);
-            self.agents.get_mut(&actor).expect("listed").route_at = start;
+            let (start, back) = self.patrol_start(game, actor, package, route, feet);
+            let a = self.agents.get_mut(&actor).expect("listed");
+            (a.route_at, a.route_back) = (start, back);
         }
         self.agents.get_mut(&actor).expect("listed").goal = Some(goal);
         if near {
@@ -3924,18 +3929,30 @@ impl Ai {
     }
 
     /// From the patrol point just reached (and waited at) to the next: along the chain;
-    /// where the chain loops, round again; a repeatable patrol whose chain ends starts
-    /// over at its first point [hypothesis: the documentation says "loop or go back and
-    /// forth"]; else the patrol is done.
+    /// where the chain loops, round again; a repeatable patrol whose chain ends walks it
+    /// back to its first point and out again, point by point [documented: repeatable
+    /// patrols "loop or go back and forth", GECK wiki Patrol Package; hypothesis: that a
+    /// chain that comes back to a point is the loop and one that ends goes back and forth;
+    /// before #7376 such a patrol walked from its last point straight to its first];
+    /// else the patrol is done.
     pub(crate) fn patrol_on(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         let a = &self.agents[&actor];
         let (Some(package), Some(Goal::Route(route))) = (a.package, a.goal.clone()) else { return };
         let at = a.route_at;
         let on_point = a.using.is_some() && a.using == route.points.get(at).map(|p| p.0);
-        let next = if at + 1 < route.points.len() {
-            Some(at + 1)
+        let len = route.points.len();
+        let (next, back) = if route.loops_to.is_none() && route.repeatable && len > 1 {
+            // Back and forth: turn at either end.
+            match (a.route_back, at) {
+                (true, 0) => (Some(1), false),
+                (true, _) => (Some(at - 1), true),
+                (false, _) if at + 1 < len => (Some(at + 1), false),
+                (false, _) => (Some(at.saturating_sub(1)), true),
+            }
+        } else if at + 1 < len {
+            (Some(at + 1), false)
         } else {
-            route.loops_to.or(route.repeatable.then_some(0)).filter(|_| route.points.len() > 1)
+            (route.loops_to.filter(|_| len > 1), false)
         };
         match next {
             Some(n) => {
@@ -3943,7 +3960,8 @@ impl Ai {
                 if on_point {
                     self.set_using(game, actor, None);
                 }
-                self.agents.get_mut(&actor).expect("listed").route_at = n;
+                let a = self.agents.get_mut(&actor).expect("listed");
+                (a.route_at, a.route_back) = (n, back);
                 let (point, place) = route.points[n];
                 self.plan(game, nav, actor, package, place, Some(point));
             }

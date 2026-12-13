@@ -6,8 +6,9 @@ waiting for the next release or building from source. A switch in the launcher m
 changes: not the release workflow, not `Cargo.toml`'s version, not `tools/release/notes/`,
 and not what a stable launcher shows or offers.
 
-Status: agreed, 2026-12-10. Phase 1 (identity) in #7281; phase 2 (publishing:
-`.github/workflows/nightly.yml`, `tools/release/nightly.py`) built 2026-12-12. The owner's decisions are marked
+Status: agreed, 2026-12-10. Phase 1 (identity, #7281) and phase 2 (publishing:
+`.github/workflows/nightly.yml`, `tools/release/nightly.py`) are on `main` (2026-12-12);
+phase 3 (the launcher switch, §5-§7) is in #7714. The owner's decisions are marked
 [design: owner 2026-12-10, #7279] and listed in §12.
 
 ## 1. Goals and limits

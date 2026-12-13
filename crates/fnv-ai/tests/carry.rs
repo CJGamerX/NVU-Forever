@@ -2231,6 +2231,50 @@ fn a_repeatable_patrol_starts_at_the_nearest_point_and_goes_round() {
     assert!(!s.game.extra[&actor].package_goal_met);
 }
 
+/// A repeatable patrol whose chain ends (L1 -> L2 -> L3, no link back) goes back and
+/// forth along it, point by point, rather than from its last point straight to its first
+/// ("loop or go back and forth", GECK wiki Patrol Package; #7376).
+#[test]
+fn a_repeatable_patrol_whose_chain_ends_goes_back_and_forth() {
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(L3)).unwrap().linked = None;
+    let mut s = sim(&f, &[R_LOOP]);
+    s.run(60.0);
+    let points: Vec<u32> = s.events(R_LOOP).iter().filter_map(|e| match e {
+        AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+        _ => None,
+    }).collect();
+    // The sentry stands next to L3, the chain's end: there first, then back along it.
+    assert!(points.len() >= 7, "{points:x?}");
+    assert_eq!(&points[..7], &[L3, L2, L1, L2, L3, L2, L1]);
+    let actor = FormId(R_LOOP);
+    assert!(!s.game.extra[&actor].package_goal_met);
+    // A save on the way back keeps the direction: loaded, it goes on back, not out.
+    let arrived = points.len();
+    let back = |s: &Sim| s.ai.progress().iter().find(|p| p.actor == actor).is_some_and(|p| p.patrol_back && p.patrol_point == Some(1));
+    for _ in 0..240 {
+        if back(&s) {
+            break;
+        }
+        s.run(0.5);
+    }
+    assert!(back(&s), "{:?}", s.ai.progress());
+    let json = serde_json::to_string(&s.ai.progress()).unwrap();
+    let before = s.events(R_LOOP).iter().filter(|e| matches!(e, AiEvent::Arrived { patrol_point: Some(_), .. })).count();
+    assert!(before >= arrived);
+    let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
+    ai.add(&s.game, actor).unwrap();
+    ai.restore(serde_json::from_str(&json).unwrap());
+    s.ai = ai;
+    s.run(30.0);
+    let after: Vec<u32> = s.events(R_LOOP).iter().filter_map(|e| match e {
+        AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+        _ => None,
+    }).collect();
+    assert!(after.len() >= 2, "{after:x?}");
+    assert_eq!(&after[..2], &[L2, L1]);
+}
+
 #[test]
 fn packages_that_are_not_carried_out_leave_the_actor_where_it_is() {
     let f = fixture();
@@ -5633,6 +5677,38 @@ fn a_melee_only_fighter_holding_a_gun_takes_up_its_knife_by_the_style_rule() {
     let ev = s.events(R_SB_NOTHING);
     assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)), "{ev:?}");
     assert!(!ev.iter().any(|e| matches!(e, AiEvent::Rearmed { .. })), "re-arming did not take it: {ev:?}");
+}
+
+/// A super mutant creature (Lily, a CREA) holding a gun under a Melee Only style takes up
+/// its knife at once by the style rule, as an NPC does; another creature is left to its
+/// own attacks (#7379).
+#[test]
+fn a_super_mutant_creature_swaps_weapons_by_its_combat_style() {
+    const MELEE_ONLY: u32 = 0xC51;
+    for (kind, swaps) in [(fnv_game::rearm::SUPER_MUTANT, true), (0, false)] {
+        let mut f = with_arms(fixture());
+        f.data.combat_styles.insert(FormId(MELEE_ONLY), fnv_game::data::CombatStyleDef { weapon_restrictions: 1, ..Default::default() });
+        f.data.actors.get_mut(&FormId(N_HOUND)).unwrap().creature_type = Some(kind);
+        let mut s = sim(&f, &[R_HOUND]);
+        s.run(1.0);
+        let me = FormId(R_HOUND);
+        assert_eq!(s.game.rearms(me), swaps);
+        for (item, n) in [(KNIFE, 1), (PISTOL, 1), (ROUNDS, 5)] {
+            s.game.world.add_item(me, FormId(item), n).unwrap();
+        }
+        s.game.world.outfit(me).unwrap();
+        s.game.world.equip(me, FormId(PISTOL)).unwrap();
+        s.game.extra.entry(me).or_default().combat_style = Some(FormId(MELEE_ONLY));
+        let swapped = s.game.arm_restricted_by_style(me);
+        let held = s.game.held_weapon(me).map(|w| w.0);
+        if swaps {
+            assert_eq!(swapped, Some(FormId(KNIFE)), "creature type {kind}");
+            assert_eq!(held, Some(FormId(KNIFE)));
+        } else {
+            assert_eq!(swapped, None, "creature type {kind}");
+            assert_eq!(held, Some(FormId(PISTOL)));
+        }
+    }
 }
 
 #[test]
