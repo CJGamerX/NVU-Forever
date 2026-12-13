@@ -153,6 +153,8 @@ impl Game<'_> {
         let reset = regenerate && how == Raise::Reset && r != FormId::PLAYER_REF;
         // The abilities its pick gave it, read before the pick is rolled again (#7044).
         let old_abilities = if regenerate { self.given_pick_abilities(r) } else { Vec::new() };
+        // Back up while dying: its OnDeath never comes [hypothesis] (#7372).
+        self.dying.retain(|d| d.0 != r);
         let e = self.extra.entry(r).or_default();
         e.dead = false;
         e.unconscious = false;
@@ -177,6 +179,8 @@ impl Game<'_> {
         }
         if regenerate {
             e.rolls += 1;
+            // A new pick may bring other movement flags (#7419).
+            self.actor_flags_gen += 1;
         }
         let rolls = e.rolls;
         if was_culled {

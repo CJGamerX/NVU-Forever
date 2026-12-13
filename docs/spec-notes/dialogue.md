@@ -1148,7 +1148,13 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   or its package changed) [stand-in]. While they walk, wait and talk, neither does what
   its package has it do (no sandbox choice, no patrol), and the engine keeps whoever
   waits or talks where it stands; afterwards each goes back to its package's place, a
-  sandboxing actor going on from where it is, as after a push [hypothesis]. Both
+  sandboxing actor going on from where it is, as after a push [hypothesis]. A patroller
+  taken from a point during the point's idle time goes back to that point for the rest
+  of the wait (not arriving afresh: no second run of the point's script or topic) and
+  faces the point's heading again; one that stayed on its point turns back to it (#6519,
+  the NCR veteran ranger at the Legate's camp, 10,000 s at his point, who stood turned to
+  his partner after greeting him) [observed: the report's log; hypothesis: the original's
+  return]. Both
   actors rest a time drawn the same way when a conversation ends before either starts
   another [hypothesis: without it, in the engine in Vault 3 the same two Fiends started a
   second conversation the moment the first ended].
@@ -1418,6 +1424,8 @@ conversations and the end at VCG01 200.
 ## Wave 6D-9 Live Observations (2026-11-25)
 
 - **Live `SayTo` state, `GetTalkedToPC` / `GetTalkedToPCParam`, and ShowOff `SayTo_Get*`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_13_say_sayto_talking_emotion_and_talkedtopc`: `PROBE|w6d9_13_say_sayto_talking_emotion_and_talkedtopc|tpc(0,0,d=0,0)|t1(tk=0->1,tpc=0,e=0)|st1(1,1,0,0)|dg(0,0,0)|t2(tk=0,e=0,tpc=0,top=1,inf=1)`]: confirms `SayTo` sets `IsTalking == 1`, populates `SayTo_GetTopic` and `SayTo_GetTopicInfo` (`st1(1,1,0,0)`), leaves `GetTalkedToPC == 0` (`tpc=0`), and leaves `GetDialogueSpeaker`/`Target`/`Subject` null outside DialogueMenu (`dg(0,0,0)`).
+- **GetDialogueSubject between actors** [hypothesis, #7074]: the speaker of the line being said, since who started a conversation between actors is not kept past its first line, whose speaker it is (`nvse_actor.rs` `dialogue_roles`). Open: a capture of Subject during an NPC-to-NPC conversation.
+- **GetDialogueSpeaker while the player chooses** [hypothesis, #7074]: the player's partner throughout, the player saying no line of its own (`nvse_actor.rs` `dialogue_roles`). Open: the values while the topic list is shown are not captured.
 - **`GetActorVoiceType`, `GetLastHitCritical`, and `GetDisposition` baseline** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_23_disposition_mod_clamps_voice_and_lasthitcrit`: `PROBE|w6d9_23_disposition_mod_clamps_voice_and_lasthitcrit|disp(35,50=35,+80=35,-200=35)|vt(c1=1,c0=0,d1=1)|lhc(p=0,n=0)`; observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9p3_23_moddisposition_clamps_doc`: `PROBE|w6d9p3_23_moddisposition_clamps_doc|doc(35,50=35,+80=35,-200=35,rest=35)`]: confirms `GetActorVoiceType` returns `VTYP` for `GSChet` and `DocMitchell`, `GetLastHitCritical` starts at `0`, and `GetDisposition` reads `35` on both NPCs during initial chargen frame.
 
 ### Crocker's embassy force-greet in the NCR walkthroughs

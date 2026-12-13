@@ -57,14 +57,16 @@ const LAYOUT_BIT: MeshPipelineViewLayoutKey = MeshPipelineViewLayoutKey::NVF_RTG
 /// The bit values, and that the packed fields still hold what is put in them, with the bit and
 /// without.
 #[test]
-fn the_bit_is_the_last_flag_and_the_packed_fields_hold() {
+fn the_bit_keeps_its_place_and_the_packed_fields_hold() {
     assert_eq!((BIT.bits(), LAYOUT_BIT.bits()), (1 << 30, 1 << 20));
     // The skin's colour (sss/screen.rs) takes bit 31, the physical aerial LUT bit 32 and the RT
-    // effects bit 34 (the slot table, #6214; 33 is held for #5963), the last flag.
+    // effects bit 34 (the slot table, #6214; 33 is held for #5963). Which flag is last (the
+    // surface buffer's, 35, since #6151) is pinned by nvf-shader-tests `slot_table` and
+    // nvforever surface_buffer.rs; here every flag up to it lies below the fields.
     assert_eq!(MeshPipelineKey::NVF_SKIN_ALBEDO.bits(), BIT.bits() << 1);
     assert_eq!(MeshPipelineKey::NVF_AERIAL_LUT.bits(), BIT.bits() << 2);
     assert_eq!(MeshPipelineKey::NVF_RT_EFFECTS.bits(), BIT.bits() << 4);
-    assert_eq!(MeshPipelineKey::LAST_FLAG, MeshPipelineKey::NVF_RT_EFFECTS);
+    assert!(MeshPipelineKey::NVF_RT_EFFECTS.bits() <= MeshPipelineKey::LAST_FLAG.bits());
     assert_eq!(((MeshPipelineKey::LAST_FLAG.bits() << 1) - 1) & MeshPipelineKey::ALL_RESERVED_BITS.bits(), 0, "flags below the fields");
     assert_eq!((BIT | MeshPipelineKey::ALL_RESERVED_BITS).bits() & BaseMeshPipelineKey::all().bits(), 0, "the mesh's own bits");
     assert_eq!(MeshPipelineKey::all().bits() & BaseMeshPipelineKey::all().bits(), MeshPipelineKey::MORPH_TARGETS.bits());
@@ -204,6 +206,69 @@ fn the_light_is_the_approved_one() {
     }
 }
 
+/// The look's aids after the fit (#7082, rt_settings.rs `room_scales`): at 1 and 1 a room's constants to
+/// the bit; else g and b scaled and the rest as fitted.
+#[test]
+fn the_room_scales_leave_the_fit_at_one() {
+    let fit = Fit { b: 0.3, g: 2.7, pay: 11.0, least: 0.25, pull: 0.7, direction: 0.1 };
+    assert_eq!(scaled(fit, (1.0, 1.0)), fit);
+    let s = scaled(fit, (0.5, 0.0));
+    assert_eq!(s, Fit { g: fit.g * 0.5, b: 0.0, ..fit });
+}
+
+/// A uniform's bits, field for field.
+fn bits(u: &RtgiVolumeUniform) -> Vec<u32> {
+    [u.origin, u.dimensions, u.atlas, u.fit, u.light, u.sky, u.physical].iter().flat_map(|v| v.to_array()).chain([u.direction]).map(f32::to_bits).collect()
+}
+
+/// The kept ambient's default (#7082 question 2, rt_settings.rs `KEPT_SCALE`) [design], through the
+/// scales the aids' variables make (rt_settings.rs `room_scales_with`): unset, a display room's b at
+/// half after the fit and the rest of its uniform as fitted; the kept aid at 1, the fitted light bit
+/// for bit. A Physical room's uniform is main's bit for bit and reads no aid; the empty texture and
+/// the exterior window are as they were. The bounce shown for the contact rays goes by the scaled g.
+#[test]
+fn a_room_keeps_half_its_ambient() {
+    use super::made::{made_sky, sky_low};
+    use crate::rt_settings::{room_scales_with, BOUNCE_SCALE_AID, KEPT_SCALE, KEPT_SCALE_AID};
+    use nvf_rtgi::Source::{Display, Physical};
+    let unset = || room_scales_with(|_: &str| None);
+    let kept_at_one = || room_scales_with(|n: &str| (n == KEPT_SCALE_AID).then(|| "1.0".to_string()));
+    let no_bounce = || room_scales_with(|n: &str| (n == BOUNCE_SCALE_AID).then(|| "0".to_string()));
+    assert_eq!((unset(), kept_at_one(), no_bounce()), ((1.0, 0.5), (1.0, 1.0), (0.0, KEPT_SCALE)));
+    let here = Place { cell: 0x0010_4C1A, travels: 0, game: Some(7) };
+    let volume = Arc::new(made::made([0; 3]));
+    // What main's `uniform` made of a room: its fit as fitted.
+    let fitted = RtgiVolumeUniform::new(&volume, made::FIT, 1.0).viewed(0.0);
+    let room = RtgiRequest::fitted(here, 2, volume.clone(), made::FIT, 1.0, Arc::new(()));
+    let mut half = fitted;
+    half.light.x = made::FIT.b * 0.5;
+    assert_eq!(bits(&room.uniform_of(Display, unset)), bits(&half), "b halved; g, the share, the fit's row and the volume's as fitted");
+    assert_eq!(bits(&room.uniform_of(Display, kept_at_one)), bits(&fitted), "the aid at 1: the light as fitted, the look before the decision");
+    // The run's own (no Physical lighting in the tests), where neither aid is set in the environment.
+    if crate::dev_aids::var(KEPT_SCALE_AID).is_none() && crate::dev_aids::var(BOUNCE_SCALE_AID).is_none() {
+        assert_eq!(crate::rt_settings::room_scales(), (1.0, KEPT_SCALE));
+        assert_eq!(bits(&room.uniform()), bits(&half));
+    }
+    // Under Physical lighting the room's uniform is main's, whatever the aids say: none is read.
+    let physical_fit = Fit::from(&nvf_rtgi::PHYSICAL_FITTED);
+    let physical = RtgiRequest::fitted(here, 3, volume.clone(), physical_fit, 1.0, Arc::new(()));
+    let main = RtgiVolumeUniform::new(&volume, physical_fit, 1.0).viewed(0.0);
+    assert_eq!(bits(&physical.uniform_of(Physical, || panic!("no aid is read for a Physical room"))), bits(&main));
+    // The bounce shown (the contact rays' gate): by the g the uniform takes.
+    assert!(room.shows_bounce_of(Some(here), Display, unset) && room.shows_bounce_of(Some(here), Display, kept_at_one));
+    assert!(!room.shows_bounce_of(Some(here), Display, no_bounce), "a bounce scaled to 0 shows none");
+    assert!(physical.shows_bounce_of(Some(here), Physical, no_bounce), "under Physical lighting as on main");
+    assert!(!room.shows_bounce_of(None, Display, unset));
+    // The stock light's uniform is no room's: nothing to scale.
+    let empty = RtgiRequest::empty(here, 1);
+    assert_eq!(bits(&empty.uniform_of(Display, || panic!("no room"))), bits(&RtgiVolumeUniform::empty()));
+    // Outdoors the window's constants are left alone, whatever the scales.
+    let out = Place { cell: 0x000D_A726, travels: 2, game: Some(7) };
+    let window = RtgiRequest::window(out, 1, Arc::new(made_sky(sky_low(Vec3::new(-68_000.0, 4_800.0, 8_700.0)))), 0.6, 1.0).expect("the made window");
+    assert_eq!(bits(&window.uniform_of(Display, || panic!("no room"))), bits(&window.uniform_of(Physical, || panic!("no room"))));
+    assert_eq!(window.uniform().light, Vec4::new(1.0, 1.0, 1.0, 0.0), "the window's b 1 and g 1");
+}
+
 /// The light under Physical lighting as designed (docs/design/rtgi-volume.md "Under Physical
 /// lighting"), statement by statement: the cube's light as the stock, the volume's support up to
 /// the thin support times the share, the bounce with the gain alone, the cube's light exactly at
@@ -233,6 +298,24 @@ fn the_physical_light_is_the_designed_one() {
     let read = block_after(&wesl, "fn nvf_rtgi_read(");
     assert!(read.find("nvf_rtgi_support = 0.0;").unwrap() < read.find("if !(all(q > vec3(-1.0))").unwrap(), "no support outside the shell");
     assert_eq!(read.matches("nvf_rtgi_support = c0.a;").count(), 1);
+}
+
+/// Under Physical lighting the exterior window's volume is left alone (rtgi-volume.md "Under Physical
+/// lighting"): where the bound volume is the window's (`sky.x` 1) the physical hook gives the cube's light
+/// exactly, before anything of the volume is read; a room's (`sky.x` 0) goes on to the read. The window's
+/// uniform says so, a room's does not.
+#[test]
+fn the_physical_light_leaves_the_window_alone() {
+    let source = unix_lines(include_str!("../rtgi_volume.wesl"));
+    let wesl = resolve_known(&source, &[("NVF_RT_BOUNCE_CONTACT", false)]);
+    let body = block_after(&wesl, "fn nvf_rtgi_physical(");
+    let guard = body.find("if nvf_rtgi.sky.x > 0.5 {
+        return stock;
+    }").expect("the window's guard");
+    assert!(body.find("let stock = cube * occlusion;").unwrap() < guard && guard < body.find("let read = nvf_rtgi_at(p, n, to_view);").unwrap());
+    assert!(body.find("nvf_rtgi_taken").unwrap() > guard, "nothing of F8's views is taken for the window");
+    assert_eq!(RtgiVolumeUniform::empty().sky.x, 0.0);
+    assert_eq!(RtgiVolumeUniform::empty().sky(0.6, 1.0).sky.x, 1.0);
 }
 
 // ---------------------------------------------------------------------------------------
@@ -692,7 +775,7 @@ fn with_the_def_the_nif_fragment_reads_the_volume() {
         let uniform = module.global_variables.iter().find(|(_, g)| g.binding.as_ref().is_some_and(|b| (b.group, b.binding) == OURS[0])).expect("the uniform").1;
         let naga::TypeInner::Struct { members, span } = &module.types[uniform.ty].inner else { panic!("a struct") };
         assert_eq!(u64::from(*span), RtgiVolumeUniform::min_size().get());
-        assert_eq!(members.iter().map(|m| (m.name.as_deref().unwrap_or(""), m.offset)).collect::<Vec<_>>(), [("origin", 0), ("dimensions", 16), ("atlas", 32), ("fit", 48), ("light", 64), ("direction", 80), ("physical", 96)]);
+        assert_eq!(members.iter().map(|m| (m.name.as_deref().unwrap_or(""), m.offset)).collect::<Vec<_>>(), [("origin", 0), ("dimensions", 16), ("atlas", 32), ("fit", 48), ("light", 64), ("direction", 80), ("sky", 96), ("physical", 112)]);
     };
     let coverage: [&[&'static str]; 4] = [&[], &["MAY_DISCARD"], &["MAY_DISCARD", "SOFT_EDGES", "DEPTH_PREPASS"], &["MAY_DISCARD", "PREPASS_COVERAGE", "COVERAGE_SAMPLES_4", "DEPTH_PREPASS"]];
     for i in 0..8 {

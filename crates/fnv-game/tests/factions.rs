@@ -1506,6 +1506,74 @@ fn a_cowardly_ally_stays_out_of_fights() {
     assert!(!g.always_flees(coward));
 }
 
+/// One update of a fleeing actor at its flee spot with its foe in sight within the boost
+/// radius, as the engine's combat AI runs it (nvforever `npc_combat`), and then cornered
+/// again where it stands (`fnv_ai` `flee_from`, no way out): whether it was boosted.
+fn cornered_update(g: &mut Game, actor: FormId, hurt: bool) -> bool {
+    let boosted = g.cornered_anew(actor, true, hurt);
+    if boosted {
+        g.boost_confidence(actor);
+        if g.flee_check(actor, 0.0).flees {
+            g.start_flight(actor, FormId::PLAYER_REF, [0.0; 3]);
+        } else {
+            g.end_flight(actor);
+        }
+    }
+    let now = g.time;
+    // A new flight (not arrived) runs `flee_from`, which finds no way and stands it there.
+    if let Some(f) = g.awareness.tactics.flights.get_mut(&actor).filter(|f| f.arrived.is_none()) {
+        f.arrived = Some(now);
+    }
+    boosted
+}
+
+#[test]
+fn a_cornered_coward_is_boosted_once_until_the_wait_or_a_hit() {
+    // #7053: cornered with nowhere to go, a coward was boosted on every update and turned
+    // to fight within four. Cornering is an event: once per fCombatFleeWaitTime, a fresh
+    // hit, or the foe leaving the boost radius and coming back.
+    use fnv_game::combat_group::Strength;
+    let f = fixture();
+    let mut g = game(&f);
+    let coward = FormId(COWARD_REF);
+    // Far outmatched: it would flee at every rating short of Foolhardy.
+    fighting(&mut g, COWARD_REF, PLAYER);
+    g.awareness.tactics.strengths.insert(coward, Strength { health: 10.0, dps: 1.0 });
+    g.awareness.tactics.strengths.insert(FormId::PLAYER_REF, Strength { health: 1000.0, dps: 100.0 });
+    assert!(g.always_flees(coward));
+    g.start_flight(coward, FormId::PLAYER_REF, [0.0; 3]);
+    assert!(!g.cornered_anew(coward, true, false), "running to its spot it is not cornered");
+    let now = g.time;
+    g.awareness.tactics.flights.get_mut(&coward).expect("fleeing").arrived = Some(now);
+    let boosts = |g: &Game| g.awareness.tactics.boosts.get(&coward).copied().unwrap_or(0);
+    let fired: Vec<bool> = (0..6)
+        .map(|_| {
+            g.time += 0.5;
+            cornered_update(&mut g, coward, false)
+        })
+        .collect();
+    assert_eq!(fired, [true, false, false, false, false, false]);
+    assert_eq!(boosts(&g), 1, "one boost for one cornering, not one per update");
+    assert!(g.awareness.tactics.flights.contains_key(&coward), "still fleeing");
+    // A fresh hit boosts at once, and only once.
+    g.time += 0.5;
+    assert!(cornered_update(&mut g, coward, true));
+    g.time += 0.5;
+    assert!(!cornered_update(&mut g, coward, false));
+    assert_eq!(boosts(&g), 2);
+    // After the flee wait, cornered still: once more.
+    let wait = g.group_settings().flee_wait;
+    g.time += wait;
+    assert!(cornered_update(&mut g, coward, false));
+    assert_eq!(boosts(&g), 3);
+    assert!(g.awareness.tactics.flights.contains_key(&coward), "Brave, outmatched: still fleeing");
+    // The foe leaves the radius and comes back: a new cornering.
+    g.time += 0.5;
+    assert!(!g.cornered_anew(coward, false, false));
+    g.time += 0.5;
+    assert!(g.cornered_anew(coward, true, false));
+}
+
 #[test]
 fn a_frenzied_coward_still_flees_its_check() {
     // #7033 [observed]: Frenzied (Aggression 3) and Cowardly (Confidence 0), hurt, the
@@ -3183,3 +3251,45 @@ fn start_combat_from_another_space_does_nothing() {
 }
 
 mod silver_rush_tests;
+
+#[test]
+fn healed_at_its_flee_spot_it_checks_again_without_a_boost() {
+    // #5542 [documented: GECK wiki Confidence, Flee Behavior, "In this case, Confidence is
+    // NOT modified"]: a fleeing actor that heals at its flee spot checks again whether to
+    // flee, its confidence as it was; healed enough, it fights again.
+    use fnv_game::combat_group::{spot_check, SpotCheck, Strength};
+    let f = fixture();
+    let mut g = game(&f);
+    let (helper, player) = (FormId(HELPER_REF), FormId::PLAYER_REF);
+    fighting(&mut g, HELPER_REF, PLAYER);
+    // Wounded to 10 against the player's 100 at even DPS: ratio 0.1, below Average's 0.1875.
+    g.awareness.tactics.strengths.insert(helper, Strength { health: 10.0, dps: 10.0 });
+    g.awareness.tactics.strengths.insert(player, Strength { health: 100.0, dps: 10.0 });
+    let first = g.flee_check(helper, 0.0);
+    assert!(first.flees, "{first:?}");
+    g.start_flight(helper, player, [0.0; 3]);
+    let now = g.time;
+    g.awareness.tactics.flights.get_mut(&helper).unwrap().arrived = Some(now);
+    // Unchanged and the wait not over: no check.
+    assert_eq!(spot_check(10.0, 10.0, false, false), None);
+    // A little healing (15, ratio 0.15): it checks, still flees, and stays hidden there.
+    g.awareness.tactics.strengths.insert(helper, Strength { health: 15.0, dps: 10.0 });
+    let why = spot_check(15.0, 10.0, false, false).unwrap();
+    assert_eq!(why, SpotCheck::Healed);
+    assert!(!why.flees_on());
+    let check = g.recheck_at_flee_spot(helper, why, 0.0);
+    assert!(check.flees && check.rating == first.rating, "{check:?}");
+    assert!(g.awareness.tactics.flights.contains_key(&helper));
+    // A stimpak's worth more (60, ratio 0.6): it fights again, confidence not raised.
+    g.awareness.tactics.strengths.insert(helper, Strength { health: 60.0, dps: 10.0 });
+    let why = spot_check(60.0, 15.0, false, false).unwrap();
+    assert_eq!(why, SpotCheck::Healed);
+    let check = g.recheck_at_flee_spot(helper, why, 0.0);
+    assert!(!check.flees && check.rating == first.rating, "{check:?}");
+    assert!(!g.awareness.tactics.boosts.contains_key(&helper), "healing raises no confidence");
+    assert!(!g.awareness.tactics.flights.contains_key(&helper), "it fights again");
+    // Hurt there instead, the same check raises it a level first.
+    g.start_flight(helper, player, [0.0; 3]);
+    let hurt = g.recheck_at_flee_spot(helper, spot_check(5.0, 60.0, false, false).unwrap(), 0.0);
+    assert_eq!(hurt.rating, first.rating + 1);
+}
