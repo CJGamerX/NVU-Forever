@@ -172,6 +172,7 @@ struct WarmState {
 struct WarmUp<'w, 's> {
     pip: ResMut<'w, PipBoy>,
     loading: ResMut<'w, nvf_play::loading::Loading>,
+    streamer: Option<Res<'w, crate::world::Streamer>>,
     gate: Res<'w, crate::pipeline_gate::PipelineGate>,
     render: Res<'w, crate::pipboy_ready::PipBoyReady>,
     body: Res<'w, PlayerBody>,
@@ -182,9 +183,22 @@ struct WarmUp<'w, 's> {
     state: Local<'s, WarmState>,
 }
 
+/// Gate covered Pip-Boy 3D warm-up behind world settle on Android so its second 3D camera
+/// does not stack on top of the initial multi-cell world upload and prewarm burst [#7981].
+fn covered_warm_ready(
+    starting: bool,
+    world_held: bool,
+    start_done: bool,
+    has_root: bool,
+    is_android: bool,
+    world_settled: bool,
+) -> bool {
+    starting && !world_held && !start_done && has_root && (!is_android || world_settled)
+}
+
 /// [design: this file, player_body.rs] Only the renderer borrows the rig: no menu or POV change.
 fn warm_up(params: WarmUp) {
-    let WarmUp { mut pip, mut loading, gate, render, body, screen, cams, use_pipboy, sim, mut state } = params;
+    let WarmUp { mut pip, mut loading, streamer, gate, render, body, screen, cams, use_pipboy, sim, mut state } = params;
     if pip.phase != Phase::Raising {
         state.raise_released = false;
     }
@@ -255,7 +269,15 @@ fn warm_up(params: WarmUp) {
         loading.pipboy_warming = pip.warming.is_some() || state.teardown;
         return;
     }
-    let covered = loading.starting() && !loading.world_held() && !state.start_done && root.is_some();
+    let world_settled = streamer.as_deref().is_none_or(|s| s.settled);
+    let covered = covered_warm_ready(
+        loading.starting(),
+        loading.world_held(),
+        state.start_done,
+        root.is_some(),
+        cfg!(target_os = "android"),
+        world_settled,
+    );
     // [design: #1803] Teardown removes the hidden rig from retained phases. Verify
     // the first real submission too, even when its pipelines were warmed at start.
     let cold = !state.raise_released && root.is_some() && pip.phase == Phase::Raising && pip.frame == Frame::Device && (!pip.warmed || !state.first_open_done);
@@ -2019,5 +2041,15 @@ pub(crate) mod tests {
         assert_eq!(*app.world().get::<Visibility>(items_mesh).unwrap(), Visibility::Inherited);
         assert!(app.world().get::<nvf_assets::NifHidden>(data_node).is_some());
         assert!(app.world().get::<nvf_assets::NifHidden>(hidden_sibling).is_some());
+    }
+
+    #[test]
+    fn android_staggers_covered_pipboy_warmup_until_world_settles() {
+        assert!(covered_warm_ready(true, false, false, true, false, false), "desktop warms immediately after picture hold");
+        assert!(!covered_warm_ready(true, false, false, true, true, false), "android waits for initial cell streaming to settle");
+        assert!(covered_warm_ready(true, false, false, true, true, true), "android warms once cells have settled");
+        assert!(!covered_warm_ready(true, true, false, true, true, true));
+        assert!(!covered_warm_ready(true, false, true, true, true, true));
+        assert!(!covered_warm_ready(false, false, false, true, true, true));
     }
 }

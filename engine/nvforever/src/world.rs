@@ -1718,10 +1718,27 @@ fn cell_plan(
 const TAKE_IN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Bytes of meshes and textures sent to the GPU a frame while playing (Bevy's
-/// `RenderAssetBytesPerFrame`; behind a loading screen, no limit) [engineering choice: a
-/// cell's new textures and meshes reach the GPU over a few frames instead of one; Bevy
-/// sends whole assets and stops after the first one over the limit].
+/// `RenderAssetBytesPerFrame`; behind a loading screen, no limit on desktop) [engineering
+/// choice: a cell's new textures and meshes reach the GPU over a few frames instead of
+/// one; Bevy sends whole assets and stops after the first one over the limit].
 const UPLOAD_BYTES_PER_FRAME: usize = 24 << 20;
+
+/// GPU asset upload cap behind a loading screen on Android so initial exterior bursts do
+/// not trip mobile Vulkan's ~2 s TDR watchdog [design, #7981].
+const ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME: usize = 32 << 20;
+
+/// Select the per-frame GPU asset upload cap: bounded during normal play, unbounded behind
+/// a loading screen on desktop, and capped at [`ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME`]
+/// behind a loading screen on Android so mobile drivers do not stall.
+pub(crate) fn upload_bytes_limit(free: bool, is_android: bool, active_limit: usize) -> Option<usize> {
+    if !free {
+        Some(active_limit)
+    } else if is_android {
+        Some(ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME)
+    } else {
+        None
+    }
+}
 
 /// The upload limit while playing: [`UPLOAD_BYTES_PER_FRAME`], or the test aid
 /// `NVF_PLAY_TEST_UPLOAD_BYTES=<bytes>` (a small limit makes every model wait for its
@@ -1770,7 +1787,7 @@ pub fn take_cell_work(
     if !free {
         pace.spent(started.elapsed());
     }
-    let limit = (!free).then(upload_bytes_per_frame);
+    let limit = upload_bytes_limit(free, cfg!(target_os = "android"), upload_bytes_per_frame());
     if let Some(mut b) = bytes.filter(|b| b.max_bytes != limit) {
         b.max_bytes = limit;
     }
@@ -1959,6 +1976,7 @@ pub fn loading_gate(
     streamer: Res<Streamer>,
     mut loading: ResMut<nvf_play::loading::Loading>,
     gate: Res<crate::pipeline_gate::PipelineGate>,
+    prewarm_pending: Option<Res<crate::pipeline_prewarm::PrewarmPending>>,
     mut wait: ResMut<nvf_play::seamless::RenderWait>,
     mut last_busy: Local<Option<u32>>,
 ) {
@@ -1971,7 +1989,7 @@ pub fn loading_gate(
     if *wait != now {
         *wait = now;
     }
-    let busy = !streamer.settled;
+    let busy = !streamer.settled || prewarm_pending.is_some_and(|p| p.0);
     if loading.render_busy != busy {
         loading.render_busy = busy;
     }
@@ -4698,5 +4716,13 @@ mod late_mesh_tests {
         let late = app.world().resource::<LateMeshes>();
         assert!(late.waiting.iter().any(|&(waiting, _)| waiting == entity));
         assert_eq!(late.marked, 1);
+    }
+
+    #[test]
+    fn android_loading_screen_bounds_gpu_upload_bytes_while_desktop_stays_unbounded() {
+        assert_eq!(upload_bytes_limit(true, false, 24 << 20), None);
+        assert_eq!(upload_bytes_limit(true, true, 24 << 20), Some(ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME));
+        assert_eq!(upload_bytes_limit(false, false, 16 << 20), Some(16 << 20));
+        assert_eq!(upload_bytes_limit(false, true, 16 << 20), Some(16 << 20));
     }
 }
