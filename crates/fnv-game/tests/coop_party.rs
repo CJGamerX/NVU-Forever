@@ -44,6 +44,8 @@ const I_REPAIR: u32 = 0xA06;
 const I_TRADE: u32 = 0xA07;
 const I_ASK: u32 = 0xA08;
 const I_YES: u32 = 0xA09;
+const T_FAREWELL: u32 = 0x939;
+const I_FAREWELL: u32 = 0xA0A;
 
 const ADD_ITEM: u16 = 0x1002;
 const REMOVE_ITEM: u16 = 0x1052;
@@ -124,10 +126,12 @@ struct Opts {
     hello_needs_key: bool,
     /// An intercom (a talking activator) beside the clerk.
     intercom: bool,
+    /// A top-level farewell of the clerk's own: flagged Goodbye, no script, no choices.
+    farewell: bool,
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, farewell } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -154,6 +158,7 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         Vec::new()
     };
     let top_level = 2u8;
+    let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
     let dial = [
         topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", if hello_needs_key { vec![carries(KEY)] } else { vec![] }, unit(0, &[], &[], &[]))),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]))),
@@ -163,6 +168,7 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         topic(T_REPAIR, "TestRepair", topic_type::TOPIC, top_level, info(I_REPAIR, 0, "I can repair that", vec![], repair)),
         trade_topic,
         ask,
+        farewell,
     ]
     .concat();
     let placed = record(b"ACHR", 0, CLERK_REF, &[sub(b"EDID", z("ClerkREF")), sub(b"NAME", u32b(CLERK)), sub(b"DATA", vec![0; 24])]);
@@ -435,6 +441,51 @@ fn the_guests_game_says_the_hosts_lines_asks_for_its_picks_and_takes_the_items()
     guest.party.out.clear();
     guest.end_dialogue();
     assert_eq!(guest.party.out, vec![Request::Leave]);
+}
+
+#[test]
+fn without_party_mode_a_guest_gets_no_talk_where_only_a_way_out_is_left() {
+    // A clerk with nothing for a guest: no Talk, and no conversation opens.
+    let f = fixture();
+    let mut guest = game(&f, true);
+    assert!(!guest.guest_can_talk(clerk()));
+    assert!(guest.start_dialogue(clerk(), None).is_err());
+    assert!(guest.dialogue.is_none());
+    // A farewell alone must not open a guest conversation [design, #7757].
+    let f = fixture_opts(Opts { farewell: true, ..Opts::default() });
+    let mut guest = game(&f, true);
+    assert!(!guest.guest_can_talk(clerk()));
+    assert!(guest.start_dialogue(clerk(), None).is_err());
+    assert!(guest.dialogue.is_none() && guest.party.out.is_empty());
+    // The host's own conversation is not changed.
+    let mut host = game(&f, false);
+    assert!(host.start_dialogue(clerk(), None).is_ok() && host.dialogue.is_some());
+}
+
+#[test]
+fn without_party_mode_a_vendor_keeps_talk_and_its_trade_beside_its_own_farewell() {
+    let f = fixture_opts(Opts { trade: true, farewell: true, ..Opts::default() });
+    let mut guest = game(&f, true);
+    assert!(guest.guest_can_talk(clerk()));
+    assert!(guest.start_dialogue(clerk(), None).is_ok());
+    let offered: Vec<FormId> = guest.dialogue.as_ref().unwrap().choices.iter().map(|c| c.info).collect();
+    assert!(offered.contains(&FormId(I_TRADE)) && offered.contains(&FormId(I_FAREWELL)), "{offered:?}");
+    assert!(!offered.contains(&FormId(I_CHAT)) && !offered.contains(&FormId(I_DELIVER)), "{offered:?}");
+}
+
+#[test]
+fn with_party_mode_on_a_guest_is_offered_the_hosts_talk_with_nothing_of_its_own() {
+    // Party mode: the host's world runs the talk, quest topics included, so a clerk with
+    // nothing for a default guest still talks to a party guest.
+    let f = fixture_opts(Opts { farewell: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let offered = choices(&open(&mut host, guest, &[]));
+    assert!(offered.contains(&FormId(I_CHAT)), "{offered:?}");
+    // On the guest's side E asks the host, as ever.
+    let mut party_guest = game(&f, true);
+    party_guest.party.remote = true;
+    assert_eq!(party_guest.start_dialogue(clerk(), None), Ok(FormId(0)));
+    assert_eq!(party_guest.party.out, vec![Request::Open { actor: clerk() }]);
 }
 
 #[test]
