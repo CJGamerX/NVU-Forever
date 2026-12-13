@@ -5856,7 +5856,7 @@ fn drive_body(
         female: body.female,
         // No limp with the weapon drawn: its own walk plays (`locomotion::Locomotion::
         // posture_set`, owner 2026-11-30; most weapon limps hold no leg tracks).
-        limping: limbs.as_deref().is_some_and(|l| l.limping()) && m.hands.phase != WeaponPhase::Drawn,
+        limping: limbs.as_deref().is_some_and(|l| l.limp_animation()) && m.hands.phase != WeaponPhase::Drawn,
         toddler: is_toddler,
         prefix,
         grip: m.grip,
