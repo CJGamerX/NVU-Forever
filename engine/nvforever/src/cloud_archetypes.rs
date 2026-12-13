@@ -1904,14 +1904,24 @@ pub fn upper_layer_presence(weathers: &[Option<crate::cloud_shadows::WeatherCove
 /// the low clouds' fixed drift (180, 110), so the two layers are seen to move apart].
 const HIGH_DRIFT_PER_SEC: [f64; 2] = [-70.0, 45.0];
 
-/// LAB `high`: the high layer's drift at cloud clock `cloud_secs`, in world units, wrapped at
-/// [`WIND_WRAP`] as the low clouds' noise drift is.
+/// LAB `high`: the high layer's drift at cloud clock `cloud_secs`, in world units: from half of
+/// [`HIGH_DRIFT_WRAP`] on each axis, wrapped at it. The high layer reads its noise along turned axes
+/// (the upper wind's and a few degrees either side), so no length is a whole number of every
+/// period it reads and a wrap moves its pattern: a known limit [design]. Starting at half the wrap
+/// keeps the first one away from the clock's start (the x rate is negative, so a drift from 0
+/// wrapped at once): at 70 and 45 units a second the first wrap comes after about 60,000 and
+/// 93,000 seconds of the cloud clock (some 17 and 26 hours of play at real time, less after many
+/// long waits, each game hour 120 seconds). 2^23 holds the shader's sums to a unit.
 pub fn high_drift(cloud_secs: f64) -> Vec2 {
+    let half = HIGH_DRIFT_WRAP * 0.5;
     Vec2::new(
-        (cloud_secs * HIGH_DRIFT_PER_SEC[0]).rem_euclid(WIND_WRAP) as f32,
-        (cloud_secs * HIGH_DRIFT_PER_SEC[1]).rem_euclid(WIND_WRAP) as f32,
+        (half + cloud_secs * HIGH_DRIFT_PER_SEC[0]).rem_euclid(HIGH_DRIFT_WRAP) as f32,
+        (half + cloud_secs * HIGH_DRIFT_PER_SEC[1]).rem_euclid(HIGH_DRIFT_WRAP) as f32,
     )
 }
+
+/// Where [`high_drift`] wraps: 2^23 world units.
+pub const HIGH_DRIFT_WRAP: f64 = 8_388_608.0;
 
 /// LAB `high` with `dayvar`: the day's terms for the high layer from the day's deal (`lab15`,
 /// [`day_deal_terms`]), turning to the next day's between 21:00 and midnight as the low clouds'
@@ -5289,11 +5299,19 @@ mod tests {
         }
         let share = |n: u32| n as f32 / 2000.0;
         assert!((share(none) - 0.35).abs() < 0.08 && (share(patch) - 0.45).abs() < 0.08 && (share(sheet) - 0.20).abs() < 0.08, "{none} {patch} {sheet}");
-        // Its own drift: slow, across the low clouds', wrapped far away.
+        // Its own drift: slow, across the low clouds', wrapped far away: continuous from the clock's
+        // start (no wrap just after 0, as there was with the drift starting at 0) through the
+        // first 59,900 seconds (the x wrap comes at 2^22 / 70, about 59,918), and held to the wrap.
         let a = high_drift(100.0);
         let b = high_drift(101.0);
         assert!((b - a).length() < 100.0 && (b - a).dot(Vec2::new(180.0, 110.0)) < 0.0);
-        assert!(high_drift(1.0e9).max_element() < WIND_WRAP as f32);
+        let mut prev = high_drift(0.0);
+        for i in 1..=5_990 {
+            let d = high_drift(f64::from(i) * 10.0);
+            assert!((d - prev).length() < 1_000.0, "a wrap at {} s", i * 10);
+            prev = d;
+        }
+        assert!(high_drift(1.0e9).max_element() < HIGH_DRIFT_WRAP as f32);
         // Nothing of it in the shadow field, the cloud IBL or the ground map.
         for src in [include_str!("cloud_shadow_field.wesl"), include_str!("cloud_ibl.wesl")] {
             assert!(!src.contains("lab19.y") && !src.contains("lab20.") && !src.contains("lab21."));

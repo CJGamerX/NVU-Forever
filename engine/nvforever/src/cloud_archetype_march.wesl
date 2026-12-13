@@ -163,9 +163,11 @@ fn nvf_archetype_horizon_colour(sky_preset: vec2<f32>) -> vec3<f32> {
 
 // LAB deckfog (lab20.w; 0 off): how far the clouds' aerial perspective (medium_trace.wesl
 // `medium_apply_aerial`) is read at the low air's stretch of the ray instead of the clouds' whole
-// distance, 0..1.
+// distance, 0..1, times the deck's share of the sky: a fair sky takes its fog as with deckfog 0, a
+// full overcast or storm deck the key's whole value [design: the fair skies were tuned with it at 0,
+// the rain and overcast deck at 1].
 fn nvf_archetype_deck_fog() -> f32 {
-    return clamp(vc_arch.lab20.w, 0.0, 1.0);
+    return clamp(vc_arch.lab20.w, 0.0, 1.0) * arch_deck_share();
 }
 
 // Bent spherical shell height above the cloud base (`y_above`), matching NVForever's horizon bend.

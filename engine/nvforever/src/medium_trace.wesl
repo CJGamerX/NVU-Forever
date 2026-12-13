@@ -189,7 +189,10 @@ fn medium_apply_aerial(s: MediumSample, uv: vec2<f32>, view: u32, is_mirror: boo
         let fog_far = max(nvf_aerial.weather_range.x, fog_near + 1.0);
         let low_air = max(DECK_FOG_DEPTH * (fog_far - fog_near), 1.0);
         let d_low = min(s.hit_distance, low_air / max(dir.y, 0.02));
-        d_air = mix(s.hit_distance, d_low, deck_fog);
+        // Faded in over the lowest 0.02 of dir.y (about 1.1 degrees), where the stretch stops
+        // shrinking (the max above): no step in the aerial distance at the horizon line seen from
+        // high ground; a ray higher than that takes the whole weight, as before.
+        d_air = mix(s.hit_distance, d_low, deck_fog * smoothstep(0.0, 0.02, dir.y));
     }
     let w = sqrt(clamp(d_air / d_max, 0.0, 1.0));
     let lut = textureSampleLevel(nvf_aerial_lut, nvf_aerial_sampler, vec3<f32>(clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)), w), 0.0);
