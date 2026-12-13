@@ -598,6 +598,8 @@ pub fn delete_reference(g: &mut Game, ctx: &ConsoleCtx, _a: &[String]) -> Result
     let what = label(g, r);
     g.extra.entry(r).or_default().marked_for_delete = true;
     g.world.set_deleted(r, true).map_err(|e| e.to_string())?;
+    // What scripts had it do ends with it, as on MarkForDelete (#7043).
+    super::refs::drop_orders(g, r);
     Ok(vec![format!("{what} deleted")])
 }
 

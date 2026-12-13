@@ -1347,6 +1347,21 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
   frame or two, showing the upscaler without sizes until then.
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `fps-counter-version`: Counter: version
+
+- On the page: The NVForever version and whether it is an official release or a local or
+  fork build: last in the frame rate counter, first in the text overlay.
+- In full: The build's version (with a nightly's build id) and who made it, on by default:
+  official release or official nightly (the project's own release or nightly workflow made
+  it), fork build (another repository's copy of those workflows, named in the text overlay),
+  or local build (built anywhere else, so it may hold changes of its own). The counter's last
+  row reads `NVF 0.9.2 official release`; the text overlay's first line `NVForever 0.9.2
+  (official release)`, with the commit when the build knows it. It is the check the player
+  reports and the benchmark results read (`nvf_build::provenance`, #5092). Not greyed while
+  the counter is off: the text overlay follows it too. A benchmark's own overlay leaves it
+  out. Self-reported by the build, so a label, never proof a build is genuine.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `fps-counter-low`: Counter: last figure
 
 - On the page: The frame rate row's last figure, over 10 seconds: 1% low (the mean of the
@@ -2156,6 +2171,21 @@ graphics preset leaves the switch off. Enhanced turns it on.
   next frames. Off: it is hidden and none grows on new cells.
 - Command-line switches: `--no-grass`
 - Registered in `engine/nvforever/src/settings.rs`
+
+### `texture-size`: Texture size
+
+- On the page: Half or Quarter: world textures load smaller and use less video memory. Menus
+  keep full size. Takes effect at the next start.
+- In full: [design, #3780] A list: Full (the default), Half, Quarter. Half and Quarter leave
+  the largest one or two mip levels of each world texture out as it loads, never below 64
+  texels on the longer side nor fewer than 3 levels; a block-compressed texture keeps a
+  largest level whose sides are multiples of 4. Interface pictures (those in an `interface`
+  folder: the main menu, the base game's loading screens, the credits), fonts and cube maps
+  keep every level; distant (LOD) textures read from files are cut like the others. Read once
+  at the start, so a change applies at the next start. No quality preset sets it. Kept in the INI as `Full`, `Half` or `Quarter`. The test aid
+  `NVF_TEXTURE_SIZE` (a choice's name, or 0, 1, 2) overrides the saved row for a run. The
+  original's `iTexMipMapSkip` is not read.
+- Registered in `engine/nvforever/src/texture_size.rs`
 
 ### `anisotropic`: Anisotropic filtering 16x
 
