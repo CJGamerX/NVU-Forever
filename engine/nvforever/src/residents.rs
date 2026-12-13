@@ -3882,6 +3882,7 @@ impl Core {
                         | AiEvent::Resumed { .. }
                         | AiEvent::Approach { .. }
                         | AiEvent::Follow { .. }
+                        | AiEvent::FollowNoWay { .. }
                         | AiEvent::Talk { .. }
                         | AiEvent::NoTalk { .. }
                         | AiEvent::TalkUnseen { .. }
@@ -4205,6 +4206,7 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             doors.len()
         ),
         AiEvent::CaughtUp { target, away, stop_at, .. } => format!("has caught up with {}: {away:.0} units away, stops within {stop_at:.0}", n(target)),
+        AiEvent::FollowNoWay { package, target, why, retry } => format!("finds no way after {} ({}): {why}; stands, tries again in {retry:.0}s", n(target), n(package)),
         AiEvent::NoTalk { package, why } => format!("does not talk ({}): {why}", n(package)),
         AiEvent::AwaitsTrigger { package, away } => format!("waits for the player to step into its trigger location ({}): {away:.0} units away; the player is not walked", n(package)),
         AiEvent::TalkUnseen { package, target, away } => format!("waits to talk to {} ({}): {away:.0} units away, with something solid between", n(target), n(package)),

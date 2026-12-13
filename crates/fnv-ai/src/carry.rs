@@ -19,7 +19,7 @@
 //! ([`Ai::push`]: over the navmesh, as far as it has room); left alone again it goes
 //! back to where its package has it (docs/design/actor-behaviour.md §5.7).
 
-use crate::alert::Search;
+use crate::alert::{Search, NO_WAY_RETRY_MAX, NO_WAY_RETRY_SECONDS};
 use crate::goal::{self, Goal, Route, Talk};
 use crate::sandbox::{Doing, Sandbox};
 use fnv_game::ai::AiPhase;
@@ -368,6 +368,10 @@ pub enum AiEvent {
     /// It has caught up with the one it follows and stands, `away` units from it, having
     /// been to stop within `stop_at` ([`follow_stop_at`]).
     CaughtUp { package: FormId, target: FormId, away: f32, stop_at: f32 },
+    /// A Follow or Accompany package found no way after `target` (`why`): it stands,
+    /// keeps the package and tries again in `retry` seconds ([`Ai::follow_no_way`], #7047).
+    /// Also a Dialogue package's walk up to an actor, and a Find package's after one.
+    FollowNoWay { package: FormId, target: FormId, why: String, retry: f64 },
     /// It was to talk and did not (it has no line to say).
     NoTalk { package: FormId, why: String },
     /// It is near enough to force-greet `target`, `away` units off, but something solid
@@ -615,6 +619,14 @@ pub const COLUMN_GAP: f32 = 128.0;
 pub const CATCH_UP_BOOST: f32 = 0.5;
 /// See [`CATCH_UP_BOOST`]; game units.
 pub const CATCH_UP_SPAN: f32 = 1024.0;
+/// A walk after someone that has found no way after it for this many seconds in a row
+/// gives up: the package is set aside as for any other way not found
+/// ([`Ai::follow_no_way`], [`Ai::set_aside`]) [design: review of #7182; a target that
+/// stays out of reach (a rooftop, another navmesh island, behind a locked door) must not
+/// hold the actor standing and searching for good while its next package waits; three
+/// minutes is about a dozen tries at the waits of `alert::NO_WAY_RETRY_SECONDS`, long
+/// enough for a player who stepped off the navmesh or through a door to come back].
+pub const FOLLOW_NO_WAY_GIVE_UP: f64 = 180.0;
 
 /// How much faster than its own pace a follower `gap` units beyond its distance goes
 /// ([`CATCH_UP_BOOST`]): 1 within [`FOLLOW_RUN_BEHIND`].
@@ -743,6 +755,9 @@ pub struct Agent {
     /// how long it waited this time: until then it holds its ground without a new search
     /// (#3785).
     pub(crate) no_way_to: Option<(FormId, f64, f64)>,
+    /// The one a walk after someone found no way after, and when the first of its
+    /// failures in a row was (`Game::time`; [`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
+    pub(crate) no_way_since: Option<(FormId, f64)>,
     /// A target its chase found out of its reach on its last tries in a row, and how many
     /// (`Ai::close_in`; `fnv_game::combat_group::OutOfReach` at
     /// [`crate::alert::REACH_TRIES`]).
@@ -1601,7 +1616,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -2459,7 +2474,8 @@ impl Ai {
                     }
                 } else if near && on_the_spot {
                     self.talk_start(game, actor, package, &talk, away);
-                } else if triggered && !stays {
+                } else if triggered && !stays && !self.no_way_pending(game, actor, talk.target) {
+                    // Not while it waits to try again after a way not found (#7047).
                     self.approach(game, nav, actor, package, &talk, target, true);
                 }
             }
@@ -2504,7 +2520,7 @@ impl Ai {
             return;
         }
         match phase {
-            Talking::Waiting if talk.trigger.holds(game, feet, target) => self.approach(game, nav, actor, package, &talk, target, true),
+            Talking::Waiting if talk.trigger.holds(game, feet, target) && !self.no_way_pending(game, actor, talk.target) => self.approach(game, nav, actor, package, &talk, target, true),
             Talking::Approaching { to, .. } if !travelling => {
                 let moved = to.space != target.space || goal::dist(to.pos, target.pos) > REPLAN_DISTANCE;
                 if moved {
@@ -2525,9 +2541,9 @@ impl Ai {
     /// walks; on its way after a target that moves it keeps step with it
     /// ([`keep_step_speed`]) near its distance, so it stops only once the target stops or
     /// slows [our choice]. A target that is gone or dead is not followed: the actor stands.
-    /// Without a way to the target the package is set aside like any other that cannot
-    /// be reached. Several actors following one target walk after it in a line, each
-    /// after the one ahead of it ([`Ai::ahead_in_column`]).
+    /// Without a way to the target it stands and tries again shortly, the package kept
+    /// ([`Ai::follow_no_way`], #7047). Several actors following one target walk after it
+    /// in a line, each after the one ahead of it ([`Ai::ahead_in_column`]).
     fn follow_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         let a = &self.agents[&actor];
         let (Some(package), Some(Goal::Follow(mut f))) = (a.package, a.goal.clone()) else { return };
@@ -2597,7 +2613,9 @@ impl Ai {
             }
             return;
         }
-        if self.agents[&actor].activity == Activity::There && away > keep + FOLLOW_SLACK {
+        // No way after it a moment ago: it stands until the retry is due (#7047).
+        let retry_later = self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == f.target && game.time < until);
+        if self.agents[&actor].activity == Activity::There && away > keep + FOLLOW_SLACK && !retry_later {
             self.follow_plan(game, nav, actor, package, f, target, away, lead_away, None, true);
         }
     }
@@ -2671,6 +2689,10 @@ impl Ai {
                 }
                 a.activity = Activity::Travelling;
                 a.following = Some((target, game.time + REPLAN_SECONDS, target_pace));
+                // A way found again: the next failure waits the shortest time.
+                if a.no_way_to.is_some_and(|(t, _, _)| t == f.target) {
+                    (a.no_way_to, a.no_way_since) = (None, None);
+                }
                 if first {
                     let away = away.is_finite().then_some(away);
                     self.log(game, actor, AiEvent::Follow { package, target: f.target, away, length, doors, running });
@@ -2679,19 +2701,83 @@ impl Ai {
             Err(e) => {
                 a.following = None;
                 let from = Place { space: a.walker.space, pos: a.walker.feet };
-                self.no_way_after(game, nav, actor, package, from, target, e);
+                self.follow_no_way(game, nav, actor, package, f.target, from, target, e);
             }
         }
     }
 
+    /// No way after `after`, the one a Follow or Accompany package walks after (#7047):
+    /// the target moves, so the way may be there again soon (it steps back from a separate
+    /// navmesh island, from more than `fnv_nav::path::SNAP_RADIUS` off the navmesh, or
+    /// from behind a closed door). The actor stands, keeps the package, and tries again
+    /// after [`crate::alert::NO_WAY_RETRY_SECONDS`], doubled at each failure in a row up
+    /// to [`crate::alert::NO_WAY_RETRY_MAX`] (`Agent::no_way_to`, as `Ai::close_in` does),
+    /// so a way that cannot be found is not searched for at every update (#4788). After
+    /// [`FOLLOW_NO_WAY_GIVE_UP`] seconds of failures in a row (`Agent::no_way_since`; a way
+    /// found starts the count again) it gives up and the package is set aside
+    /// ([`AiEvent::Unreachable`]) [design: review of #7182]. Other
+    /// packages without a way are set aside for `AiConfig::retry_hours` ([`Ai::set_aside`])
+    /// [hypothesis, as `Game::block_package`'s: the original's handling is not documented].
+    /// A creature that cannot open doors, the way needing one, has the package set aside
+    /// as before ([`AiEvent::DoorsClosedToIt`]). A Dialogue package's walk up to an actor
+    /// ([`Ai::approach`]) and a Find package's after one ([`Ai::no_way`]) go after a
+    /// target that moves too, and take the same short waits [design: the rule of #7047
+    /// on the sibling walks; a target that does not move keeps the set-aside].
+    #[allow(clippy::too_many_arguments)]
+    fn follow_no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, after: FormId, from: Place, to: Place, e: PathError) {
+        let params = self.path_params(game, actor);
+        if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
+            self.log(game, actor, AiEvent::DoorsClosedToIt { package });
+            return self.set_aside(game, actor, package);
+        }
+        let now = game.time;
+        // The same reasons an unreachable report gives, the door that closes the way among
+        // them (#6806: the reported line names it).
+        let (why, _) = why_unreachable(game, nav, from, to, &params, &e);
+        let a = self.agents.get_mut(&actor).expect("listed");
+        // The first failure of this run of them; a way found in between started it again.
+        let since = match (a.no_way_to, a.no_way_since) {
+            (Some((t, _, _)), Some((s, at))) if t == after && s == after => at,
+            _ => now,
+        };
+        if now - since >= FOLLOW_NO_WAY_GIVE_UP {
+            (a.no_way_to, a.no_way_since) = (None, None);
+            return self.unreachable_why(game, nav, actor, package, from, to, &params, &e);
+        }
+        a.no_way_since = Some((after, since));
+        let retry = match a.no_way_to {
+            Some((t, _, wait)) if t == after => (wait * 2.0).min(NO_WAY_RETRY_MAX),
+            _ => NO_WAY_RETRY_SECONDS,
+        };
+        a.no_way_to = Some((after, now + retry, retry));
+        (a.walker.follower, a.activity) = (None, Activity::There);
+        self.log(game, actor, AiEvent::FollowNoWay { package, target: after, why, retry });
+    }
+
+    /// Whether `r` is an actor (the player, one handed to the AI, a placed NPC or
+    /// creature): a target that moves, whose way that is not there now may be soon
+    /// ([`Ai::follow_no_way`], #7047).
+    pub(crate) fn moves(&self, game: &Game, r: FormId) -> bool {
+        r == FormId::PLAYER_REF || self.agents.contains_key(&r) || game.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
+    }
+
+    /// Whether `actor` found no way after `after` a moment ago and is not to look for
+    /// one again yet ([`Ai::follow_no_way`], #7047).
+    pub(crate) fn no_way_pending(&self, game: &Game, actor: FormId, after: FormId) -> bool {
+        self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == after && game.time < until)
+    }
+
     /// Plan the way to the one `actor` is to talk to; without one the package is set
-    /// aside like any other that cannot be reached.
+    /// aside like any other that cannot be reached, unless the one it goes up to is an
+    /// actor: then it waits where it stands and tries again shortly, the package kept
+    /// ([`Ai::follow_no_way`], #7047).
     #[allow(clippy::too_many_arguments)]
     fn approach(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, target: Place, first: bool) {
         let running = game.package_def(&package).is_some_and(|d| d.has(flags::ALWAYS_RUN));
         let params = self.path_params(game, actor);
         let speed = self.pace(game, actor, running);
         let own = Ai::walk_pace_of(game, actor, running, speed);
+        let moving = self.moves(game, talk.target);
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, own);
         let from = Place { space: a.walker.space, pos: a.walker.feet };
@@ -2710,10 +2796,20 @@ impl Ai {
                 }
                 a.activity = Activity::Travelling;
                 a.talk = Some(Talking::Approaching { to: target, replan: game.time + REPLAN_SECONDS });
+                // A way found again: the next failure waits the shortest time.
+                if a.no_way_to.is_some_and(|(t, _, _)| t == talk.target) {
+                    (a.no_way_to, a.no_way_since) = (None, None);
+                }
                 if first {
                     let away = (from.space == target.space).then(|| goal::dist(from.pos, target.pos));
                     self.log(game, actor, AiEvent::Approach { package, target: talk.target, away, length, doors, running });
                 }
+            }
+            // An actor it goes up to has stepped out of reach (#7047): it waits where it
+            // stands (as for a target gone, `Ai::talk_step`) and tries again shortly.
+            Err(e) if moving => {
+                a.talk = Some(Talking::Waiting);
+                self.follow_no_way(game, nav, actor, package, talk.target, from, target, e);
             }
             Err(e) => {
                 a.talk = None;
@@ -3469,8 +3565,14 @@ impl Ai {
     ///   such actors only by scripts or not at all, Gomez in the NCR safehouse's side
     ///   room, Malcolm Holmes back to his holding cell; observer check 145];
     /// - otherwise the package is set aside ([`Ai::unreachable`]).
+    ///
+    /// A Find package's walk after an actor ([`Ai::find_chases`]) is not set aside: the
+    /// actor moves, so it waits and tries again shortly ([`Ai::follow_no_way`], #7047).
     #[allow(clippy::too_many_arguments)]
     fn no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, patrol_point: Option<FormId>, e: PathError, params: &PathParams) {
+        if let Some(after) = self.find_chases(game, actor) {
+            return self.follow_no_way(game, nav, actor, package, after, from, to, e);
+        }
         if !matches!(e, PathError::Unreachable { .. }) {
             let (why, _) = why_unreachable(game, nav, from, to, params, &e);
             return self.unreachable(game, actor, package, why);
@@ -3492,7 +3594,8 @@ impl Ai {
         self.unreachable_why(game, nav, actor, package, from, to, params, &e)
     }
 
-    /// [`Ai::no_way`] for a walk after someone (a Follow, the way up to whom it talks to):
+    /// [`Ai::no_way`] for a walk after someone (the way up to whom it talks to, when that
+    /// is not an actor; a Follow's, and the way up to an actor, is [`Ai::follow_no_way`]):
     /// only the creature that cannot open doors is told apart.
     #[allow(clippy::too_many_arguments)]
     fn no_way_after(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, e: PathError) {
