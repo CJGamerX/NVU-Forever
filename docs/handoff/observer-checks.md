@@ -1377,6 +1377,11 @@ The numbers above stay put so links to them hold; each item here gives its own p
     the original. If that comparison supports radius scaling, re-check the Ultra-Luxe
     fountain (`0x0016566E`) and tyre smoke (`fxtiresmoke.nif`) before and after testing
     the candidate rule.
+    Since #5841 (2026-12-13) NVForever does scale the radius by the placed reference's
+    scale (particles.md §7.7 "Update (#5841)"); the comparison now checks that rule,
+    including TTW's Riverboat Landing smoke (Fallout3.esm `0x0A000E13`, references
+    `0x0E010F85` at 0.11 and `0x0E010F86`/`0x0E010F87` at 0.03; Fallout 3's own
+    Point Lookout is the original to compare with).
 
 ## Added 2026-11-05 (leveled rolls and locks, issue #1567)
 

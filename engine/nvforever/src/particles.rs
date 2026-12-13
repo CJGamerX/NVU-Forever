@@ -198,9 +198,12 @@ pub struct ModelEmitter {
     /// one. A system not named does not emit.
     pub driven: Option<HashMap<String, Option<f32>>>,
     /// A factor on the size of the particles it gives birth to from now on (1: as the
-    /// file says). Placed reference scale leaves the size alone (particles.md §7.7).
+    /// file says), on top of the holder's scale where `scale_radius_with_holder`.
     pub size: f32,
-    /// Grass-fire flame holders contribute their scale to the radius factor [design].
+    /// The holder's scale sizes the particles it gives birth to: a placed reference's
+    /// (the Riverboat Landing smoke at 0.03 and 0.11, #5841, #3673) [hypothesis,
+    /// particles.md §7.7] and a grass-fire flame's growth [design]. Off for held, thrown
+    /// and attached models.
     pub(crate) scale_radius_with_holder: bool,
     /// Owned by a script-attached model (`AttachModel` / camera overlay): kept isolated
     /// from the host reference's placed particle systems (`instance_refs`) [design].
@@ -219,7 +222,7 @@ impl ModelEmitter {
 
     /// The model of placed reference `r` (a dust cloud, a sconce's flame, a smoke column).
     pub fn placed(path: impl Into<String>, r: u32) -> ModelEmitter {
-        ModelEmitter { path: path.into(), age: 0.0, placed: Some(r), clock: None, driven: None, size: 1.0, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
+        ModelEmitter { path: path.into(), age: 0.0, placed: Some(r), clock: None, driven: None, size: 1.0, scale_radius_with_holder: true, attached: false, layer: None, space_root: None }
     }
 
     /// The model of placed reference `r` whose drawn rig starts its Idle `start` seconds
@@ -228,7 +231,7 @@ impl ModelEmitter {
     /// the rest, and the mover of those that are not driven (particles.md §6.8), in step
     /// with the rig and its sounds.
     pub fn placed_from(path: impl Into<String>, r: u32, start: f32) -> ModelEmitter {
-        ModelEmitter { path: path.into(), age: start.max(0.0), placed: Some(r), clock: None, driven: None, size: 1.0, scale_radius_with_holder: false, attached: false, layer: None, space_root: None }
+        ModelEmitter { path: path.into(), age: start.max(0.0), placed: Some(r), clock: None, driven: None, size: 1.0, scale_radius_with_holder: true, attached: false, layer: None, space_root: None }
     }
 
     /// The model of a weapon in an actor's hand: its systems stay off until the actor's
@@ -1080,8 +1083,12 @@ fn emit(
                 live.sort_at = Some(node.translation.into());
             }
         }
-        let size = *size * if *scale_radius_with_holder { frame_scale(&node) } else { 1.0 };
+        let holder = if *scale_radius_with_holder { frame_scale(&node) } else { 1.0 };
+        let size = *size * holder;
         let mut counts = vec![0u64; systems.len()];
+        // Each system's first particle born this frame: its name, the file's radius and
+        // the radius it is born with (for the log of a scaled placed reference).
+        let mut first_sizes: Vec<String> = Vec::new();
         let mut born = 0;
         if let Some((name, ..)) = drive.as_ref().filter(|d| d.began).and_then(|d| d.playing.as_ref()) {
             let by = systems.iter().filter(|l| l.def.sequence(name).is_some()).count();
@@ -1189,8 +1196,8 @@ fn emit(
                     sequence: sequence.map(|s| s.index),
                     age: 0.0,
                     life: (vals.life + vals.life_variation * spread(&mut rng) * 0.5).max(0.02),
-                    // The system node sizes the drops. Placed reference scale affects
-                    // the spray but leaves that radius alone (particles.md §3, §7.7).
+                    // The system node sizes the drops, and a placed reference's scale
+                    // with it (`size`, particles.md §7.7).
                     radius: (vals.radius + vals.radius_variation * spread(&mut rng)).max(0.0) * d.system_scale * size,
                     angle: rot.angle + rot.angle_variation * spread(&mut rng),
                     spin,
@@ -1201,6 +1208,10 @@ fn emit(
                 });
                 born += 1;
                 counts[k] += 1;
+                if counts[k] == 1 {
+                    let q = live.particles.last().expect("just born");
+                    first_sizes.push(format!("{} radius {:.1} born {:.1}, {:.1} at {:.2} of its size", d.name, vals.radius, q.radius, q.radius * d.scale(0.0, q.life), d.scale(0.0, q.life)));
+                }
             }
         }
         p.rng = rng;
@@ -1212,7 +1223,10 @@ fn emit(
                 }
             }
             if let Some(r) = placed {
-                p.placed_emitted.insert(r);
+                // A scaled placed reference sizes its particles by its scale (#5841).
+                if p.placed_emitted.insert(r) && *scale_radius_with_holder && (holder - 1.0).abs() > 1e-3 {
+                    info!("particles: {r:08X} {} at scale {holder:.3} sizes its particles by it: {}", key.source.label(), first_sizes.join("; "));
+                }
             }
         }
     }
@@ -1608,7 +1622,7 @@ mod tests {
     }
 
     #[test]
-    fn placed_scale_leaves_radius_alone_and_grass_fire_radius_stays_linear() {
+    fn placed_scale_sizes_radius_and_grass_fire_radius_stays_linear() {
         let emit_radius = |holder_scale: f32, emitter_size: f32, grass_fire: bool| {
             let mut s = Scene::emitting(None, Quat::IDENTITY);
             let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
@@ -1616,8 +1630,8 @@ mod tests {
             {
                 let mut em = s.world.get_mut::<ModelEmitter>(emitter).unwrap();
                 em.size = emitter_size;
-                em.scale_radius_with_holder = grass_fire;
                 if grass_fire {
+                    em.scale_radius_with_holder = true;
                     em.placed = None;
                 }
             }
@@ -1637,10 +1651,11 @@ mod tests {
             s.live().particles[0].radius
         };
 
-        // System node scale and the explicit emitter size still apply to placed references.
+        // The system node's scale, the emitter's size and a placed reference's scale all
+        // size the particles (#5841).
         let unscaled = emit_radius(1.0, 0.5, false);
         assert_eq!(unscaled, 3.0);
-        assert_eq!(emit_radius(0.1, 0.5, false), unscaled);
+        assert!((emit_radius(0.1, 0.5, false) - 0.3).abs() < 1e-5);
 
         let flame_size = 1.2;
         let start = crate::grass_fire_fx::START_SIZE;
@@ -1649,6 +1664,36 @@ mod tests {
             let (holder, em_size) = crate::grass_fire_fx::flame_scales(flame_size, 1.0, share);
             assert!((emit_radius(holder, em_size, true) - 6.0 * flame_size * share).abs() < 1e-5);
         }
+    }
+
+    /// `testsmokepillermesh01.nif`'s pSmokePuffs (radius 2,447.5, grows from 0.08 over
+    /// 20 s, no fade, life 21 s) at Riverboat Landing's references, scales 0.11 and 0.03
+    /// [observed: `fnvtool nif decode`, `fnvtool world refs`; #5841, #3673].
+    #[test]
+    fn riverboat_landing_smoke_takes_its_reference_scale() {
+        let born = |holder_scale: f32| {
+            let mut s = Scene::emitting(None, Quat::IDENTITY);
+            let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+            *s.world.get_mut::<Transform>(emitter).unwrap() = Transform::from_translation(AHEAD).with_scale(Vec3::splat(holder_scale));
+            {
+                let mut p = s.world.resource_mut::<Particles>();
+                let live = p.systems.values_mut().flat_map(|v| v.iter_mut()).flatten().next().unwrap();
+                live.def.emitter.radius = 2447.5;
+                live.def.emitter.radius_variation = 0.0;
+                live.def.system_scale = 1.0;
+                (live.def.grow_time, live.def.fade_time, live.def.base_scale) = (20.0, 0.0, 0.08);
+            }
+            s.frame(0.05);
+            let live = s.live();
+            let (def, q) = (&live.def, &live.particles[0]);
+            // Its size at birth, half way through its growth and at the end of its life.
+            [0.0, 10.0, 21.0].map(|age| q.radius * def.scale(age, 21.0))
+        };
+        let near = |a: f32, b: f32| (a - b).abs() < 0.05;
+        let [birth, half, last] = born(0.11);
+        assert!(near(birth, 2447.5 * 0.11 * 0.08) && near(half, 2447.5 * 0.11 * 0.54) && near(last, 2447.5 * 0.11), "{birth} {half} {last}");
+        let [birth, _, last] = born(0.03);
+        assert!(near(birth, 5.874) && near(last, 73.425), "{birth} {last}");
     }
 
     fn test_particle(pos: Vec3, trail: Vec<Vec3>) -> Particle {

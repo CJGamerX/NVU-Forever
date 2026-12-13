@@ -734,9 +734,18 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
         if "NVFOREVER_HOME" in aids:
             aids["NVFOREVER_HOME"] = fresh_home(aids["NVFOREVER_HOME"], env)
         with serving(launch_serve(launch)) as served:
-            # `{repo}` in an argument: the repository (a fixture's path).
-            args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
-            cmd = [str(env.exe), "--data", str(env.data), *args]
+            # `{repo}` in an argument: the repository (a fixture's path); `{env:NAME}`: the
+            # variable's value (a scenario's own data folder, `--data {env:NVF_TTW_DATA}`).
+            args = []
+            for a in launch.args:
+                expanded = expand_game_value(a)
+                if expanded is None:
+                    return None, f"argument: needs {a}", 0.0
+                args.append(expanded.replace("{repo}", str(env.repo)))
+            # The run's data folder, unless the scenario names its own: every game run
+            # still passes one, which keeps player reports off.
+            own_data = any(a == "--data" or a.startswith("--data=") for a in args)
+            cmd = [str(env.exe), *([] if own_data else ["--data", str(env.data)]), *args]
             if not ends_by_itself(args):
                 cmd.extend(["--run-seconds", fmt(launch.run_seconds)])
             # Environment values stay scalar: filenames, XML and script source are not
