@@ -193,6 +193,17 @@ End commit messages with the session's attribution lines and sign them off
 (`git commit -s`, the Developer Certificate of Origin; CONTRIBUTING.md). Keep commits focused; write
 what changed and what was verified.
 
+## While main is red, only the fix is merged
+
+Main has no merge queue and cannot require up-to-date branches (#7891), so two pull
+requests that each passed can break main together. **Before merging anything:
+`python tools/release/main_red.py status`** (exit code 1 and the commits since the last
+green run when main's `ci` is red). While it is red, or while an issue titled "CI: main is
+red …" is open (`.github/workflows/main-red.yml` opens and closes it), merge only the pull
+request that fixes it; find the cause among the commits the issue lists before anything
+else. A check that failed for a reason outside the code (a lost runner) is run again with
+`gh run rerun --failed`, never with an empty commit.
+
 ## Pull requests from other people
 
 The repo accepts pull requests from anyone (owner decision 2026-10-28; CONTRIBUTING.md).
