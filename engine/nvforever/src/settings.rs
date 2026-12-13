@@ -2019,6 +2019,12 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // off (graphics.rs `apply`), so the game's page greys the row by both. The launcher keeps
     // the shared NEEDS rule on the glow alone: its rules cannot say "or", and Physical
     // lighting takes effect only at the next start, which is what the launcher shows.
+    // #7711: Physical lighting is held off while the mount has no material pack (main.rs,
+    // `physical_pbr_start`), so the game's page greys its row then, the stored choice kept
+    // (a missing file, which the launcher's shared rules cannot see: settings-page.md §0.6),
+    // and Subsurface scattering, which needs it, with the same words.
+    nvf_play::settings::set_disabled_status(app, "physical-pbr", |w| physical_pbr_status(material_pack(w)));
+    nvf_play::settings::set_needs_in_game(app, "subsurface-scattering", |w| sss_status(w.get_resource::<Graphics>().is_some_and(|g| g.physical_pbr), material_pack(w)));
     nvf_play::settings::set_needs_in_game(app, "eye-adaptation", |w| eye_status(w.get_resource::<Graphics>().is_some_and(|g| g.glow), nvf_assets::authored::physical_pbr()));
     nvf_play::settings::set_needs_in_game(app, "terrain-parallax", |w| {
         let g = w.get_resource::<Graphics>();
@@ -2232,24 +2238,99 @@ pub(crate) fn authored_after_ini(command_line: bool, given: Option<&nvf_play::se
 /// The Physical lighting row's note (graphics-enhanced.md §3.25).
 const PHYSICAL_PBR_NOTE: &str = "On: light, sky, fog and exposure follow physical rules instead of the original's display values. Takes effect at the next start. Not in the original.";
 
-/// The run's Physical PBR lighting state, decided before the first shader hook and material
-/// by [`authored_after_ini`]'s rule: the command line's (`--graphics-only physical-pbr`),
-/// then the INI's stored row. In a build with the developer aids (dev_aids.rs),
-/// `NVF_PHYSICAL_PBR=1` or `0` overrides both, for comparing.
-pub(crate) fn physical_pbr_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
-    if let Some(v) = crate::dev_aids::var("NVF_PHYSICAL_PBR") {
-        return v.trim() == "1";
+/// The NEEDS words of the Physical lighting row while the load order has no material pack
+/// (#7711; our own words): the row is greyed with them, its stored choice kept.
+pub(crate) const PHYSICAL_PBR_NEEDS: &str = "Needs a material pack (textures\\pbr\\).";
+
+/// Whether this run's mount has a material pack: any file under `textures\pbr\`
+/// (nvf_assets `GameData::has_material_pack`), found once at the start and inserted by
+/// main.rs. Missing (a run that mounts nothing, the tests): taken as present, so nothing is
+/// greyed for it ([`material_pack`]).
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MaterialPack(pub bool);
+
+/// Whether this run's mount has a material pack ([`MaterialPack`]; true without one).
+pub(crate) fn material_pack(world: &World) -> bool {
+    world.get_resource::<MaterialPack>().is_none_or(|p| p.0)
+}
+
+/// The Physical lighting row's availability in the game (#7711): greyed while the mount has
+/// no material pack (`pack`), whatever the row holds; its stored value is kept, so a pack
+/// installed later brings the choice back without the page [design].
+pub(crate) fn physical_pbr_status(pack: bool) -> Option<&'static str> {
+    (!pack).then_some(PHYSICAL_PBR_NEEDS)
+}
+
+/// The Subsurface scattering row's availability in the game: the shared rule (greyed while
+/// Physical lighting's row is off, nvf-settings-layout `NEEDS`), and greyed with the
+/// pack's words while the mount has none, as Physical lighting then stays off (#7711).
+pub(crate) fn sss_status(physical_row: bool, pack: bool) -> Option<&'static str> {
+    if !physical_row {
+        return Some(SSS_NEEDS);
     }
-    let Some(given) = given else { return command_line };
+    physical_pbr_status(pack)
+}
+
+/// The NEEDS words of the Subsurface scattering row (nvf_settings_layout `NEEDS`).
+pub(crate) const SSS_NEEDS: &str = "Needs Physical Lighting.";
+
+/// Where a run's asked-for Physical lighting came from ([`physical_pbr_asked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysicalAsk {
+    /// The developer aid `NVF_PHYSICAL_PBR=1` or `0`: taken as it is, for comparing.
+    Forced(bool),
+    /// The INI's stored row (the settings page's choice), on or off.
+    Stored(bool),
+    /// The command line's state (`--graphics-only physical-pbr`, or no INI read).
+    CommandLine(bool),
+}
+
+/// The run's asked-for Physical PBR lighting, before the material pack is weighed
+/// ([`physical_pbr_start`]): by [`authored_after_ini`]'s rule, the command line's
+/// (`--graphics-only physical-pbr`), then the INI's stored row. In a build with the developer
+/// aids (dev_aids.rs), `NVF_PHYSICAL_PBR=1` or `0` overrides both, for comparing.
+pub(crate) fn physical_pbr_asked(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> PhysicalAsk {
+    if let Some(v) = crate::dev_aids::var("NVF_PHYSICAL_PBR") {
+        return PhysicalAsk::Forced(v.trim() == "1");
+    }
+    let Some(given) = given else { return PhysicalAsk::CommandLine(command_line) };
     let stored = stored_at_start("physical-pbr").and_then(|v| nvf_play::settings::parse_switch(&v));
-    nvf_play::settings::switch_after_ini(command_line, stored, given, "--graphics-only")
+    physical_ask_of(command_line, stored, given)
+}
+
+/// [`physical_pbr_asked`]'s choice between the command line and the INI's `stored` row, by
+/// `switch_after_ini`'s precedence: the stored state unless the command line keeps its own
+/// (a test run that named `--graphics-only`).
+fn physical_ask_of(command_line: bool, stored: Option<bool>, given: &nvf_play::settings::GivenSwitches) -> PhysicalAsk {
+    match stored {
+        Some(v) if given.keeping("--graphics-only").is_none() => PhysicalAsk::Stored(v),
+        _ => PhysicalAsk::CommandLine(command_line),
+    }
+}
+
+/// The run's Physical PBR lighting state and its log words (#7711): the asked-for state
+/// ([`physical_pbr_asked`]), but the settings page's stored choice is held off while the
+/// mount has no material pack (`pack`, asked only then), as the light it is tuned for
+/// comes from a pack's maps and the original's textures blow out under it [observed, #7711:
+/// the sky white, the ground a flat sepia]. An explicit ask keeps it on: the developer aid,
+/// and `--graphics-only physical-pbr` (the smoke scenarios run it on the game's own data),
+/// with the log saying there is no pack.
+pub(crate) fn physical_pbr_start(ask: PhysicalAsk, pack: impl FnOnce() -> bool) -> (bool, &'static str) {
+    match ask {
+        PhysicalAsk::Stored(false) | PhysicalAsk::CommandLine(false) => (false, "off"),
+        PhysicalAsk::Forced(false) => (false, "off (NVF_PHYSICAL_PBR=0)"),
+        _ if pack() => (true, "on"),
+        PhysicalAsk::Stored(true) => (false, "off (no material pack under textures\\pbr\\)"),
+        PhysicalAsk::CommandLine(true) => (true, "on (asked on the command line; no material pack under textures\\pbr\\)"),
+        PhysicalAsk::Forced(true) => (true, "on (NVF_PHYSICAL_PBR=1; no material pack under textures\\pbr\\)"),
+    }
 }
 
 /// The Subsurface scattering row's note (graphics-enhanced.md §3.26).
 const SSS_NOTE: &str = "On: skin lets light through; eyes look wet, hair and outfits sheen. Needs Physical lighting and a restart. Not in the original.";
 
 /// The run's Subsurface scattering state, decided before the first shader hook and material
-/// by [`physical_pbr_after_ini`]'s rule (`NVF_SSS=1`/`0` overrides in a build with the
+/// by [`physical_pbr_asked`]'s rule (`NVF_SSS=1`/`0` overrides in a build with the
 /// developer aids). nvf_assets `authored::sss_enabled` is off without Physical PBR.
 pub(crate) fn sss_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
     if let Some(v) = crate::dev_aids::var("NVF_SSS") {
@@ -4444,6 +4525,76 @@ dlss-model=Preset K
         assert_eq!(status(&app), eye_status(false, nvf_assets::authored::physical_pbr()), "by this run's Physical lighting");
         let note = app.world().resource::<nvf_play::settings::Settings>().list()[i].note;
         assert!(note.contains("Physical lighting") && note.len() < 158, "{note}");
+    }
+
+    /// #7711: the start rule of Physical lighting: the stored row's on is held off without a
+    /// material pack, an explicit ask (the command line, the developer aid) keeps it on and
+    /// says so, and the pack is asked only when the row is asked on.
+    #[test]
+    fn physical_lighting_starts_off_without_a_material_pack_unless_asked_explicitly() {
+        use PhysicalAsk::*;
+        let no_pack = "off (no material pack under textures\\pbr\\)";
+        assert_eq!(physical_pbr_start(Stored(true), || true), (true, "on"), "a pack: unchanged");
+        assert_eq!(physical_pbr_start(Stored(true), || false), (false, no_pack), "the page's choice without a pack: off");
+        assert_eq!(physical_pbr_start(CommandLine(true), || true), (true, "on"));
+        assert_eq!(physical_pbr_start(CommandLine(true), || false), (true, "on (asked on the command line; no material pack under textures\\pbr\\)"));
+        assert_eq!(physical_pbr_start(Forced(true), || false), (true, "on (NVF_PHYSICAL_PBR=1; no material pack under textures\\pbr\\)"), "the developer aid forces it on");
+        assert_eq!(physical_pbr_start(Forced(true), || true), (true, "on"));
+        assert_eq!(physical_pbr_start(Forced(false), || true), (false, "off (NVF_PHYSICAL_PBR=0)"), "the developer aid forces it off");
+        for ask in [Stored(false), CommandLine(false), Forced(false)] {
+            assert!(!physical_pbr_start(ask, || panic!("the pack is asked only for an on")).0, "{ask:?}");
+        }
+        // Every start line still holds the words the smoke scenarios look for.
+        assert!(physical_pbr_start(CommandLine(true), || false).1.starts_with("on"));
+    }
+
+    /// #7711: where the asked-for state comes from: the INI's stored row over the command
+    /// line, unless a test run named `--graphics-only` (it keeps the command line's), as
+    /// `switch_after_ini` decides for the other start-time rows.
+    #[test]
+    fn physical_lightings_ask_is_the_stored_row_unless_the_command_line_keeps_its_own() {
+        let given = |given: &[&str], win| GivenSwitches { given: given.iter().map(|g| g.to_string()).collect(), win };
+        assert_eq!(physical_ask_of(false, Some(true), &given(&[], false)), PhysicalAsk::Stored(true));
+        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics-only"], false)), PhysicalAsk::Stored(false), "a player's run: the INI wins");
+        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics-only"], true)), PhysicalAsk::CommandLine(true), "a test run keeps the command line");
+        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics"], true)), PhysicalAsk::Stored(false), "another switch keeps nothing of this row");
+        assert_eq!(physical_ask_of(true, None, &given(&[], false)), PhysicalAsk::CommandLine(true), "nothing stored");
+    }
+
+    /// #7711: the game's page greys Physical lighting while the mount has no material pack,
+    /// with words of the NEEDS kind within the note budget, and Subsurface scattering with
+    /// it; the stored choice is kept (not changed by the page, written back as it was).
+    #[test]
+    fn the_physical_lighting_row_is_greyed_without_a_material_pack_and_keeps_its_choice() {
+        assert_eq!(physical_pbr_status(true), None);
+        assert_eq!(physical_pbr_status(false), Some(PHYSICAL_PBR_NEEDS));
+        assert!(PHYSICAL_PBR_NEEDS.starts_with("Needs ") && nvf_play::settings::note_over_budget(PHYSICAL_PBR_NEEDS).is_none());
+        assert_eq!((sss_status(false, true), sss_status(false, false)), (Some(SSS_NEEDS), Some(SSS_NEEDS)));
+        assert_eq!((sss_status(true, true), sss_status(true, false)), (None, Some(PHYSICAL_PBR_NEEDS)));
+        assert_eq!(nvf_play::settings_layout::needs("subsurface-scattering").first().map(|r| (r.parent, r.why)), Some(("physical-pbr", SSS_NEEDS)), "the shared rule's words");
+
+        let dir = std::env::temp_dir().join(format!("nvf-physical-no-pack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let mut app = ini_app(&path, "[Settings]\nphysical-pbr=1\n", UpscalerChoice::Off, GivenSwitches::default());
+        assert!(app.world().resource::<Graphics>().physical_pbr, "the INI's choice read");
+        let (physical, sss, glow) = (row(&app, "physical-pbr"), row(&app, "subsurface-scattering"), row(&app, "glow"));
+        let status = |app: &App, i: usize| app.world().resource::<Settings>().disabled_status(app.world(), i);
+        assert_eq!((status(&app, physical), status(&app, sss)), (None, None), "no answer from the mount: taken as a pack");
+        app.insert_resource(MaterialPack(true));
+        assert_eq!((status(&app, physical), status(&app, sss)), (None, None), "a pack");
+        app.insert_resource(MaterialPack(false));
+        assert_eq!((status(&app, physical), status(&app, sss)), (Some(PHYSICAL_PBR_NEEDS), Some(PHYSICAL_PBR_NEEDS)));
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), physical), None, "greyed: not changed");
+        assert!(app.world().resource::<Graphics>().physical_pbr);
+        // Another row's change writes every row: the stored choice goes back as it was.
+        assert!(nvf_play::settings::flip(app.world_mut(), glow).is_some());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stored = text.lines().find_map(|l| l.strip_prefix("physical-pbr=")).and_then(nvf_play::settings::parse_switch);
+        assert_eq!(stored, Some(true), "the INI keeps the choice for a start with a pack: {text}");
+        app.world_mut().resource_mut::<Graphics>().physical_pbr = false;
+        assert_eq!(status(&app, sss), Some(SSS_NEEDS), "the row off: the shared rule's words");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #2661: the mesh terrain blend's row stands among the Graphics switches, off in a
