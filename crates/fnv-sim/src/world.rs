@@ -505,8 +505,10 @@ pub struct Snapshot {
 /// bit 2 "Match PC Below Minimum Level") and zone assignment overrides
 /// (`SetRefEncounterZone`, `SetCellEncounterZone`, `SetWorldspaceEncounterZone`).
 /// Carried across same-run loads in [`WorldSession`], not saved in [`Snapshot`].
+/// Public so a cache of levels can tell whether any override changed
+/// ([`World::zone_overrides`]); its fields stay private to the crate.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(crate) struct ZoneSession {
+pub struct ZoneSession {
     pub(crate) min_levels: BTreeMap<FormId, i8>,
     pub(crate) match_levels: BTreeMap<FormId, bool>,
     pub(crate) ref_zones: BTreeMap<FormId, Option<FormId>>,
@@ -1370,6 +1372,8 @@ impl<'a> World<'a> {
             }
         }
         // A weapon held in the hands before one thrown or laid, then the highest damage.
+        // One that can hurt nothing (the binoculars, `Item::can_hurt`) is never taken: an
+        // actor carrying only such leaves its hands empty and fights unarmed (#7803).
         // A 0%-condition broken weapon is skipped as broken armour is (#7054): outfitting
         // sets it equipped without `World::equip`'s broken check, and a review would pick
         // it, have `equip` refuse it and try nothing else [design: the owner's rule,
@@ -1378,7 +1382,7 @@ impl<'a> World<'a> {
         // so a stack with a sound unit stays a choice and one with no condition is whole.
         let mut weapon: Option<((bool, f32), FormId)> = None;
         for &i in &carried {
-            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs) else { continue };
+            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs && it.can_hurt()) else { continue };
             if inv.condition_in_use(i).is_none_or(|c| c <= 0.0) {
                 continue;
             }
@@ -2356,6 +2360,13 @@ impl<'a> World<'a> {
     /// [design, #7365].
     pub fn settings_generation(&self) -> u64 {
         self.settings_generation
+    }
+
+    /// The session's encounter-zone overrides (`SetZoneMinLevel`, `SetZoneFlag`,
+    /// `SetRef/Cell/WorldspaceEncounterZone`): a cache of zones or levels built from them
+    /// stays good while a copy of these compares equal [design, #2866].
+    pub fn zone_overrides(&self) -> &ZoneSession {
+        &self.zone_session
     }
 
     /// Carried weight against capacity. Capacity = fAVDCarryWeightsBase +

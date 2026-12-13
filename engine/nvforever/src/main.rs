@@ -39,6 +39,7 @@ mod android_render_admission;
 mod mobile_performance;
 mod quality_governor;
 mod gpu_occlusion;
+mod texture_size;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
 #[cfg(target_os = "ios")]
 mod ios_input;
@@ -309,6 +310,8 @@ mod ssao;
 mod ssao_lighting;
 mod sss;
 mod ssgi;
+// The thin surface buffer (#6151), slice S1: plumbing behind a developer aid.
+mod surface_buffer;
 mod taa;
 mod fg_presenter;
 mod ffx_api;
@@ -327,6 +330,8 @@ mod place_layers;
 mod occlusion;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod room_beam_census;
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+mod env_light_log;
 mod rooms;
 mod terrain;
 mod terrain_surface;
@@ -728,8 +733,9 @@ struct Args {
     /// --upscaler, both must say the same. Off when neither is given.
     #[arg(long, value_enum)]
     fsr: Option<graphics::FsrMode>,
-    /// The temporal upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2) or dlss (NVIDIA DLSS through Streamline, with
-    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), at
+    /// The upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2), dlss (NVIDIA DLSS through Streamline, with
+    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), bilinear (the
+    /// scene drawn smaller and stretched, any GPU; upscaler/scale.rs) or metalfx, at
     /// --upscaler-quality. Saved Graphics settings take precedence in normal play, as for other
     /// switches. Streamline is loaded when the start chooses DLSS or the files are in the dlss
     /// folder; then every switch takes effect at once.
@@ -1278,6 +1284,12 @@ struct Args {
     /// what is behind them (docs/design/dialogue-play.md §8.8).
     #[arg(long)]
     no_dialogue_zoom: bool,
+    /// With --play: in a conversation's close-up the player may circle the speaker and pull
+    /// back (the right mouse button with the mouse and the wheel, the right stick, Page Up /
+    /// Page Down); the camera comes back onto the close-up when it ends. Off by default
+    /// (#6623, docs/design/dialogue-play.md §8.9).
+    #[arg(long)]
+    dialogue_free_camera: bool,
 }
 
 impl Args {
@@ -2444,6 +2456,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     nvf_assets::authored::set_physical_pbr(physical_pbr);
     let sss = settings::sss_after_ini(graphics.subsurface_scattering, start_given.as_ref());
     nvf_assets::authored::set_sss_enabled(sss);
+    // The Texture size row (#3780), before any texture is loaded: read once at the start.
+    let mip_skip = texture_size::wanted(start_given.is_some());
+    nvf_assets::texture::set_mip_skip(mip_skip);
+    app.add_systems(Startup, move || info!("texture size: {}", texture_size::describe(mip_skip)));
     // The screen-space skin pass's developer aid (`NVF_SSSS=0`, only in a build with the aids).
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
@@ -2513,6 +2529,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Startup, move || info!("scene cube: off ({why})"));
     }
     scene_cube::install(&mut app, scene_mode, &scene_source);
+    // The developer aid NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1 (env_light_log.rs, #6467): one line per
+    // change of the world camera's environment sources, each source's light up, toward the
+    // horizon and down in one unit; only in a build with the aids, and nothing is added without it.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    env_light_log::install(&mut app, scene_mode.is_some());
     let start_upscaler = {
         let ini = start_given.as_ref().and_then(|_| settings::settings_text_at_start()).map(|text| settings::UpscalerIni::read(&text));
         settings::upscaler_after_ini(graphics.upscaler, ini.as_ref(), start_given.as_ref())
@@ -2644,6 +2665,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(ssao_lighting::SsaoLightingPlugin)
     // Subsurface scattering (the row, part 6 of #3828's split): skin, eyes, hair, outfits.
     .add_plugins(sss::SssPlugin)
+    // The thin surface buffer (#6151): one start line unless its developer aid asks for it.
+    .add_plugins(surface_buffer::SurfaceBufferPlugin)
     // The bounce light volume: its shader for the lighting (imported only under its def), its bindings (only on request).
     .add_plugins(rtgi_volume::RtgiVolumePlugin)
     // Shadows of placed lights, the ALC shadows row (off by default).
@@ -2922,6 +2945,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.insert_resource(if args.menu_pause == "original" { nvf_play::pause::MenuPause::Original } else { nvf_play::pause::MenuPause::Living });
     app.insert_resource(args.dialogue_look_settings());
     app.insert_resource(nvf_play::dialogue_zoom::ZoomSettings { enabled: !args.no_dialogue_zoom });
+    app.insert_resource(nvf_play::dialogue_orbit::OrbitSettings { enabled: args.dialogue_free_camera });
     if let Some(hz) = args.physics_hz {
         app.insert_resource(nvf_play::phys_rate::ForcedRate(hz));
     }
@@ -2967,7 +2991,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .add_plugins(backend_note::BackendNotePlugin)
             // Meshes drawn unculled under the loading screen (pipeline_prewarm.rs).
             .add_plugins(pipeline_prewarm::PipelinePrewarmPlugin)
-            .add_systems(Update, world::loading_gate.after(world::stream))
+            .add_systems(Update, world::loading_gate.after(world::draw_waiting_actors))
             .configure_sets(Update, nvf_play::PlaySet::Physics.before(world::stream));
         // Animation groups scripts play on objects (object_anims.rs).
         app.add_plugins(object_anims::ObjectAnimsPlugin);
@@ -3250,7 +3274,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if let Some(r) = residents {
             app.insert_resource(r)
                 .add_systems(Startup, residents::log_startup)
-                .add_systems(Update, residents::drive.after(world::stream).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
+                .add_systems(Update, residents::drive.after(cell_buffer::remember).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
                 .add_systems(Update, residents::melee_knockback::arrange.after(residents::drive).run_if(resource_exists::<nvf_play::MeleeKnockbackAid>))
                 .add_systems(Last, residents::report.after(bevy::window::ExitSystems));
             // Patrols and sandboxes go on after a load where the save had them.
@@ -3875,6 +3899,7 @@ fn overlay(
     mut buf: Local<String>,
     play_state: Option<Res<State<nvf_play::PlayState>>>,
     args: Res<Args>,
+    counter: Option<Res<perf_overlay::FpsCounter>>,
 ) {
     if args.no_overlay {
         return;
@@ -3884,6 +3909,7 @@ fn overlay(
     let c = fnv_world::cell_of(g.x, g.y);
     let s = &streamer.stats;
     buf.clear();
+    buf.push_str(overlay_build_line(counter.is_none_or(|c| c.rows.version)));
     let _ = std::fmt::Write::write_fmt(
         &mut *buf,
         format_args!(
@@ -3899,6 +3925,19 @@ fn overlay(
     if t.0 != *buf {
         t.0.clear();
         t.0.push_str(&buf);
+    }
+}
+
+/// The text overlay's first line: the build's tag (`NVForever 0.9.2 (local build)`,
+/// `nvf_build::tag`, the version and provenance the frame rate counter's version row shows)
+/// while the settings page's Counter: version row is on, nothing while it is off [design:
+/// #5092].
+fn overlay_build_line(shown: bool) -> &'static str {
+    static LINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if shown {
+        LINE.get_or_init(|| format!("{}\n", nvf_build::tag()))
+    } else {
+        ""
     }
 }
 
@@ -4047,6 +4086,12 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
         }
     } else if let Ok(c) = sim.world.calendar() {
         sky.follow_game_clock(c.hour, c.days_passed);
+    }
+    // The clouds' time jumps read the date, which turns at midnight (#7797): noted on the
+    // frames the sky follows or sets the game clock (not while the time-lapse, a still sky or
+    // an hour preview holds the sky), the hand-set first frame of a run included.
+    if let Ok(c) = sim.world.calendar() {
+        sky.note_calendar(&c, sim.world.instance_id());
     }
     *shown = Some(sky.hour);
 }
@@ -4220,6 +4265,14 @@ mod tests {
     fn parse(a: &[&str]) -> Args {
         let line: Vec<String> = std::iter::once("nvforever").chain(a.iter().copied()).map(String::from).collect();
         Args::try_parse_from(with_default_mode(line)).unwrap()
+    }
+
+    /// #5092: the text overlay starts with the build's tag while the version row is on.
+    #[test]
+    fn the_text_overlay_names_the_build_while_the_version_row_is_on() {
+        assert_eq!(super::overlay_build_line(true), format!("{}\n", nvf_build::tag()));
+        assert!(super::overlay_build_line(true).starts_with(&format!("NVForever {} (", nvf_build::describe())));
+        assert_eq!(super::overlay_build_line(false), "");
     }
 
     /// #5135: `--graphics-only`'s help names every key it takes (graphics.rs `KEYS`).

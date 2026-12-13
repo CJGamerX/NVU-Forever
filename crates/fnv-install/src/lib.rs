@@ -399,6 +399,15 @@ pub(crate) fn original_overlaps(home: &Path) -> Vec<Violation> {
         .collect()
 }
 
+/// The folders NVForever never writes into, as far as this process knows them: the game
+/// install it remembered ([`remember_game`]) and the original game's user and load-order
+/// folders ([`original_user_dir`], [`original_load_order_dir`]). A folder the player picks
+/// for NVForever's own output (Photo Mode's photos, #6639) is refused inside any of them;
+/// [`guard_write`] holds the same line for every single file.
+pub fn protected_folders() -> Vec<PathBuf> {
+    GAME_IN_USE.get().map(|g| g.root.clone()).into_iter().chain(original_dirs()).collect()
+}
+
 /// The game install this process reads, set once at start-up ([`remember_game`]).
 pub(crate) static GAME_IN_USE: std::sync::OnceLock<GameInstall> = std::sync::OnceLock::new();
 
@@ -777,6 +786,8 @@ mod tests {
         assert!(matches!(guard_write(&inside, None), Err(InstallError::WriteDenied { .. })));
         assert!(matches!(guard_write(&root.join("game").join("shot.png"), None), Err(InstallError::WriteDenied { .. })));
         assert!(guard_write(&root.join("elsewhere").join("trace.jsonl"), None).is_ok());
+        // The same install is among the folders a chosen output folder may not be in.
+        assert!(protected_folders().iter().any(|p| is_within(&root.join("game"), p)));
     }
 
     /// The original's load-order folder is guarded as its user folder is, and a home

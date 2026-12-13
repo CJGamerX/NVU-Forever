@@ -1017,6 +1017,23 @@ fn describe(game: &Game, idle: FormId, play: &IdlePlay) -> String {
     format!("{} ({:.2} s{range}{loops}, fades {:.2} / {:.2} s)", game.data.name(idle), k.length, k.blend_in, k.blend_out)
 }
 
+/// Dead, knocked out (a knockdown too) or set unconscious: no fidget or standing look
+/// starts on it, as no collection's idle does (#7043). A creature's idle tree can hold its
+/// knock-down clip under its calm idles (ED-E's `EDECloneKnockDownFaceUp`): picked for a
+/// knocked-down ED-E on a co-op guest, it was played every 2 s, 32 times in a minute
+/// [observed: report R-QDRWBUFL's log, #6094].
+fn out_cold(game: &Game, actor: u32) -> bool {
+    game.is_dead(FormId(actor)) || game.extra.get(&FormId(actor)).is_some_and(|e| e.dead || e.out_cold())
+}
+
+/// Whether an idle stops when its actor is shown dead or knocked out (#7043): all but
+/// those a script asked for (PlayIdle, PickIdle), which may be the very clip it falls by
+/// [hypothesis: a script that plays an idle and then kills its actor wants the idle seen].
+/// The fall itself (`Dying`, the ragdoll) is no idle and is not touched.
+fn stops_when_fallen(source: IdleSource) -> bool {
+    !matches!(source, IdleSource::Script | IdleSource::Picked)
+}
+
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
@@ -1068,7 +1085,8 @@ pub fn drive(
     held: Query<&HeldWeapon>,
     mut holds: ResMut<IdleHolds>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
-    mut scratch: Local<DriveScratch>,
+    // One parameter for two: a system takes at most 16.
+    (fallen, mut scratch): (Query<(), crate::furniture::Fallen>, Local<DriveScratch>),
 ) {
     let dt = time.delta_secs().min(0.1);
     let st = &mut *st;
@@ -1179,9 +1197,15 @@ pub fn drive(
         })
         .collect();
     drop_furniture_fidget_waits(&mut st.waiting, &furniture_off);
-    for (_, v, _, idle, lo, _) in &mut actors {
+    for (e, v, _, idle, lo, _) in &mut actors {
         let Some(mut idle) = idle else { continue };
         idle.0.check_owner(|s| owner_now(game, v.0, s));
+        // Shown dead, or knocked out until it has got up: what it was playing stops, but
+        // for an idle a script asked for (`stops_when_fallen`). Before, a corpse went on
+        // with its marker's or package's idle (#7043).
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| fallen.contains(e) && stops_when_fallen(c.source)) {
+            c.play.stop();
+        }
         for &(_, package) in package_stops.iter().filter(|(a, _)| a.0 == v.0) {
             idle.0.stop_package(package);
         }
@@ -1317,6 +1341,11 @@ pub fn drive(
     let mut live: Vec<u32> = Vec::new();
     let mut ask: Vec<(u32, FormId, IdleSource)> = Vec::new();
     for (actor, marker) in candidates {
+        // Nobody dead or out cold plays its collection's idles (#7043); residents' standing
+        // already leaves them out, a seated Find or Use Item At actor and the player not.
+        if game.extra.get(&FormId(actor)).is_some_and(|e| e.dead || e.out_cold()) {
+            continue;
+        }
         // A script's SetIdleMarkerAnimation(s) first (`fnv_game::nvse_jg4::idle_marker`),
         // copied out so the game can be changed below; the record's is borrowed.
         let edited = |m: FormId| game.other.idle_markers.get(&m).map(|c| Cow::Owned(c.clone()));
@@ -1434,7 +1463,8 @@ pub fn drive(
     let mut still: Vec<(u32, String, FidgetKind)> = actors
         .iter()
         // An actor in a conversation has its talking gestures instead (idles.md §12).
-        .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
+        // Nobody out cold fidgets ([`out_cold`]).
+        .filter(|(_, v, ..)| !live.contains(&v.0) && !out_cold(game, v.0) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter_map(|(_, v, rig, _, lo, hold)| {
             let folder = skeleton_folder(&rig.skeleton)?;
             let still = lo.is_some_and(|l| l.velocity == [0.0; 2]);
@@ -1516,7 +1546,7 @@ pub fn drive(
     // look is asked again now and then: a changed state changes it, none ends it.
     let calm: Vec<(u32, String, Option<u32>)> = actors
         .iter()
-        .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
+        .filter(|(_, v, ..)| !live.contains(&v.0) && !out_cold(game, v.0) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
         .filter(|(_, v, ..)| !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter(|(_, _, _, _, lo, _)| lo.is_none_or(|l| l.velocity == [0.0; 2]))
         .filter_map(|(_, v, rig, slot, ..)| {
@@ -2193,6 +2223,18 @@ pub fn report(mut exit: MessageReader<AppExit>, st: Res<Idles>) {
 mod tests {
     use super::*;
 
+    /// A corpse's or a knocked-out actor's idles stop, but those a script asked for
+    /// (#7043).
+    #[test]
+    fn a_fallen_actors_idles_stop_but_those_a_script_asked_for() {
+        for source in [IdleSource::PackageIdles, IdleSource::MarkerIdles, IdleSource::Fidget, IdleSource::FurnitureFidget, IdleSource::Gesture, IdleSource::Standing, IdleSource::PackageBegin] {
+            assert!(stops_when_fallen(source), "{source:?}");
+        }
+        for source in [IdleSource::Script, IdleSource::Picked] {
+            assert!(!stops_when_fallen(source), "{source:?}");
+        }
+    }
+
     #[test]
     fn a_creature_plays_only_its_own_folders_clips() {
         let screen = r"meshes\creatures\NVPenthoueMainComputer\Skeleton.nif";
@@ -2224,6 +2266,33 @@ mod tests {
         assert_eq!(clip_path(&game,idle).as_deref(),Some("meshes\\owned\\stop.kf"));
         fnv_game::nvse::call(&mut game,&Default::default(),"setidleanimpath",None,&[XVal::Ref(idle.0),XVal::Str("Owned/Loop.kf".into())]).unwrap().unwrap();
         assert_eq!(clip_path(&game,idle).as_deref(),Some("meshes\\owned\\loop.kf"));
+    }
+
+    /// #6094: a creature knocked down (on a co-op guest, as the host's is) starts no calm
+    /// fidget or standing look as it lies: ED-E's calm idles held its knock-down clip,
+    /// played every 2 s for as long as it lay. Up again, it may.
+    #[test]
+    fn nobody_out_cold_fidgets() {
+        let empty = crate::outfits::tests::empty_world_data();
+        let forms = crate::outfits::tests::actor_forms(vec![]);
+        let refs = fnv_sim::RefTable::default();
+        let functions = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let table = fnv_script::FunctionTable::load(&functions).unwrap();
+        let json = serde_json::from_str(&std::fs::read_to_string(functions).unwrap()).unwrap();
+        let data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, &refs);
+        let mut game = Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        const EDE: u32 = 0x0400_4D16;
+        assert!(!out_cold(&game, EDE), "standing: it may fidget");
+        let e = game.extra.entry(FormId(EDE)).or_default();
+        e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 0.0, facing_up: Some(true), left_up: None, held: false, rising: None, pushed: false, shove: None });
+        e.unconscious = true;
+        assert!(out_cold(&game, EDE), "knocked down");
+        let e = game.extra.entry(FormId(EDE)).or_default();
+        e.knocked_out = None;
+        e.unconscious = false;
+        assert!(!out_cold(&game, EDE), "up again");
+        game.extra.entry(FormId(EDE)).or_default().dead = true;
+        assert!(out_cold(&game, EDE), "dead");
     }
 
     #[test]

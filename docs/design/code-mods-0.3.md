@@ -10,7 +10,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
   - `schemas/codemod/wit-v03/world.wit` (`nvforever:api@0.3.0`) includes `nvforever:api/code-mod-host-v02@0.2.0` / `code-mod-v02@0.2.0` and adds `0.3` interfaces cleanly. Its SDK mirror `crates/nvforever-codemod/wit-v03/world.wit` stays byte-identical.
 - **Strict API Gating (Defense in Depth):**
   - Compiled `.wasm` components targeting `api = "0.1"` or `api = "0.2"` link against their dedicated linkers (`linker` / `linker_v02`) and cannot import `0.3` interfaces.
-  - The bundled Luau script host (`luau_host.wasm`) targets `code-mod-v03` and exposes `0.2` modules only when `api >= "0.2"` and `0.3` modules (`events_v03` / `world_builder` / `render_fx` / `mod_interop` / `anim_ik`) strictly when `api == "0.3"`.
+  - The bundled Luau script host (`luau_host.wasm`) targets `code-mod-v03` and exposes `0.2` modules only when `api >= "0.2"` and `0.3` modules (`events_v03` / `world_builder` / `render_fx` / `mod_interop` / `anim_ik` / `ui_menus` / `world_sim`) for API 0.3 and 0.3.1.
   - Every `0.3` host function re-checks `self.api >= ApiVersion::V03`, manifest capability approval, gameplay tier, and `!in_hook && !in_shutdown`.
 
 ## 2. Reserved multiplayer sync
@@ -48,21 +48,27 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 
 ### Capability & Handle Isolation
 - **Permission tokens [design]:** `render.rtt` for RTT cameras and bindings;
-  `render.material` for material overrides (both require `api = "0.3"`).
-- **Reserved token:** `render.shader` is refused at load, per the owner decision
-  of 2026-12-11. Shader imports are refused even if RTT/material permissions are granted.
+  `render.material` for material overrides (both require at least `api = "0.3"`).
+- [design, #7469] `render.shader` requires `api = "0.3.1"` and explicit consent.
+  Neither camera nor material access implies it. The WIT ABI stays at 0.3.0.
 - **Owned handle kinds (`OwnedHandleRegistry`, `CleanupDomain::Render`):**
   - `HandleKind::RenderCamera` (`<= 4`/mod, `<= 6` global)
   - `HandleKind::HudRtt` (`<= 4`/mod; registered with a dependency on its parent `RenderCamera` so `destroy-render-camera` cascades HUD cleanup automatically)
   - Cross-subkind and cross-owner handle misuse is rejected deterministically; engine-side failures reclaim handles via `report_finished_handle` -> `drain_finished_handles()`.
 
 ### WIT `0.3.0` Surface (`render-fx`)
-- **Mod WGSL is unavailable.** The legacy post-shader WIT members return `denied`
-  and raw components importing them fail preflight. No mod source is passed to
-  `Shader::from_wgsl`. RTT and material grants do not enable shaders.
-- A separate, issue-first shader PR needs re-emitted WGSL from validated Naga IR,
-  focused validator review and hostile-input fuzz/property tests. Relaxing limits
-  requires a new maintainer decision each time (owner decision 2026-12-11).
+- [design, #7469] Register a fragment function `mod_post(uv: vec2f, scene: vec4f, u: ModPostUniforms) -> vec4f`.
+  See `examples/codemods/depth-visor` for the Luau API, depth and view-ray helpers.
+  Registration checks both depth variants and returns an error before reserving a key or handle
+  if either fails. Only Naga writer output reaches the main camera. Update up to 32 finite
+  parameters or disable the pass by handle; remove it to release the slot (four globally).
+- [design] Use literal integer loops like `for (var i=0u; i<16u; i++)`. Calls and loops
+  multiply cost; each depth helper counts as two texture operations. Settings → Code Mods →
+  Shader budget controls new admissions (defaults: 64 trips, 64 texture operations, 1024
+  statements, 2048 expressions). Structural limits and permissions do not scale.
+  Bounded loops and adjustable ranges require owner approval. Under the
+  [2026-12-11 owner decision in #7284](https://github.com/LootJunkieAzza/NVForever/pull/7284#issuecomment-7629697594),
+  any change to shader admission limits requires a new owner decision.
 - **Secondary Render-to-Texture (RTT) Cameras:**
   - `create-render-camera(spec)` (`camera-key`, `pos`, `rot`, `fov-deg` `15..=120`, `width`/`height` `64..=512`, `update-hz` `1..=60`), `update-render-camera(...)`, `bind-render-camera-to-hud(cam, rect)`, `bind-render-camera-to-mesh(cam, mesh-handle, part-name)`, `destroy-render-camera(handle)`.
   - Spawns a real Bevy `Camera3d` targeting an `Rgba8UnormSrgb` `Image` (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`), throttled at `update-hz`, wired live to both 2D PiP HUD frames (`CodemodHudRttRoot`) and `.glb`/`procedural:*` mesh materials (restoring original materials on unbind/destroy/retire).
@@ -135,7 +141,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 ### WIT `0.3.0` Surface (`ui-menus` & `events-v03::ui-menu`)
 - **Panel & Widget Lifecycle:** `create-panel`, `set-panel-visible`, `upsert-widget`, `remove-widget`, `set-widget-value`, `destroy-panel`.
 - **Retained Widget Set:** `label`, `tabs` (automatically filtering child widgets carrying `parent-tab: Some(i)`), `button`, `slider`, `toggle`, `text-input` (keyboard editing with `max-len` clamp), `scroll-list` (mouse wheel & keyboard scrollable), `inventory-grid` (mouse click-drag-drop and gamepad pick/move/drop), and `preview-3d` (sandboxed `.glb`/`.gltf` turntable viewport).
-- **Events (`events-v03::ui-menu`):** delivers `clicked`, `tab-changed`, `slider-changed`, `toggle-changed`, `text-changed`, `text-submitted`, `list-selected`, `grid-dropped`, and `panel-closed` strictly to the owning `mod_id` (gated by `events` + `ui.menus` + `api == "0.3"` + `events_v03_mask`).
+- **Events (`events-v03::ui-menu`):** delivers `clicked`, `tab-changed`, `slider-changed`, `toggle-changed`, `text-changed`, `text-submitted`, `list-selected`, `grid-dropped`, and `panel-closed` strictly to the owning `mod_id` (gated by `events` + `ui.menus` + API 0.3 or 0.3.1 + `events_v03_mask`).
 
 ### Engine Renderer, Modal Input Capture & Isolated 3D Previews (`codemod_ui_menus.rs`)
 - **Pure Bevy UI Flex/Grid Renderer:** renders responsive `FlexColumn`, `FlexRow`, and `Grid` panels on `GlobalZIndex(260)` with mouse, keyboard (`Tab`/`Arrow`/`Enter`/`Space`/`Escape`), and gamepad (`D-Pad`/`South`/`East`/`LB`/`RB`) navigation and focus outlines.
@@ -159,7 +165,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 - **WIT surface:** `register-sim-agent`, `update-sim-agent`, `get-sim-agent`, `list-sim-agents`, `unregister-sim-agent` (`caravan | squad | creature | vehicle | economy-node`; `virtual-offscreen | materialized-online`).
 - **Deterministic Off-Screen Stepping:** advances agents along waypoint routes (`<= 32` finite `vec3`s, `speed` `0..=2000`, `dt.min(0.25)` clamped) even in unloaded exterior cells miles from the player, emitting `events-v03::sim-agent-tick` on `tick-interval-secs` (`0.1..=60.0`) under per-mod (`<= 16`/frame) and global (`<= 64`/frame) event budgets.
 - **Streaming Hysteresis:** requires `stream-out-radius >= stream-in-radius + 128.0`. Entering `stream-in-radius` in the matching worldspace transitions `virtual-offscreen -> materialized-online`, spawns a grounded in-world visual entity, and emits `events-v03::sim-agent-materialized`; leaving `stream-out-radius` (or entering an interior) cleanly despawns the visual entity, preserves exact position/waypoint/payload state, and emits `events-v03::sim-agent-dematerialized`.
-- **Events (`events-v03`):** `sim-agent-tick`, `sim-agent-materialized`, `sim-agent-dematerialized` are routed strictly to the owning `mod_id` when `api == "0.3"` + `events` + `world.sim` + `events_v03_mask` bit set.
+- **Events (`events-v03`):** `sim-agent-tick`, `sim-agent-materialized`, `sim-agent-dematerialized` are routed strictly to the owning `mod_id` when API 0.3 or 0.3.1 + `events` + `world.sim` + `events_v03_mask` bit set.
 
 ### Spatial Acoustic Reverb & Occlusion Zones (`reverb.rs` + `sound_cover.rs`)
 - **WIT surface:** `set-reverb-zone`, `clear-reverb-zone`, `clear-all-reverb-zones`, `get-active-reverb-zone` (`box | sphere`; 13 I3DL2 presets mapped directly onto `nvf_play::reverb::PRESETS`).

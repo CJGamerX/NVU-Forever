@@ -9,7 +9,8 @@ breaks them can't be merged, however good it is.
 
 - **Report bugs and differences from the original** with the
   [issue forms](https://github.com/LootJunkieAzza/NVForever/issues/new/choose). Never
-  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine.
+  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine. Say which build you ran (Stable or Nightly, and the version line from the pause
+  menu or launcher).
   Report security problems privately instead: see [SECURITY.md](SECURITY.md).
 - **Fix something or build something.** [docs/status.md](docs/status.md) says what is
   built and what is partly built, and the open issues say what is left. Every pull
@@ -174,8 +175,12 @@ people building the same thing:
   requests, and so do two unrelated behaviours of the same extender or system. A pull
   request that bundles several is asked to split.
 - **Tests.** A new behaviour comes with a test. A user-visible feature that needs the
-  game to check comes with a `[[scenario]]` in `tools/smoke/scenarios.toml`. Never loosen
+  game to check comes with a `[[scenario]]` in a file of its own in `tools/smoke/scenarios/`
+  (its [README](tools/smoke/scenarios/README.md) says how to name it). Never loosen
   an expectation to make a run pass. Mark it `known_failing` with the reason instead.
+- **A branch from before the smoke scenarios were split** (#7965) that still adds to
+  `tools/smoke/scenarios.toml`: after merging main, `python tools/smoke migrate` moves its
+  scenarios into `tools/smoke/scenarios/` and deletes the old file; then `git add -A tools/smoke`.
 - **Follow the surrounding code**: naming, comment density and idiom. Code must pass
   clippy with no warnings.
 - **Dependencies.** A new crate needs an entry in

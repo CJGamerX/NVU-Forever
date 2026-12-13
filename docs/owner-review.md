@@ -427,7 +427,10 @@ the bullet and note the ruling in the spec it links to.
   In battle-50, 34 corpses were held still moving at their time limit: 26 shot corpses
   at the 1 s `MAX_AWAKE_SHOVED` (your item 51), 8 fresh ones (7 at the 3 s
   `MAX_AWAKE_CROWDED`, an engineering choice kept as a cost guard when `MAX_AWAKE` went
-  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Longer limits
+  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Since
+  2026-12-13 actors' joints hold their stored friction (the cause: a round head rolling on
+  the ground under viscous damping alone), and in battle-50 88 % of fresh corpses come to
+  rest by themselves (68 % before), 12.5 % are held at their limit (32 %). Longer limits
   would let more settle, at the solver cost they guard against. Keep both, or raise the
   crowded one? ([ragdoll §4](spec-notes/ragdoll.md), "Corpses in a crowd")
 - [design, #2659] **Selected-part mesh boundary:** mixed-mesh triangles are selected at
@@ -620,8 +623,9 @@ the bullet and note the ruling in the spec it links to.
     icon setting `sCriticalStrikeIcon`. Show a message or the icon?
     ([combat-rules §4](spec-notes/combat-rules.md))
 33. **3D scopes (test version built, off by default).** The gun stays on screen and the
-    zoomed world shows in its scope's lens: "3D scopes (test)" on the settings page, or
-    `--scope-3d`. It works for 17 scope models (sniper, hunting, varmint/Ratslayer, 9mm,
+    zoomed world shows in its scope's lens: `--scope-3d` on the command line
+    (its settings-page row was removed at the owner's request, #7806). It works for 17 scope models
+    (sniper, hunting, varmint/Ratslayer, 9mm,
     laser, trail carbine); other scoped guns keep the original overlay. It costs about
     1.7 ms a frame while aiming (5.7 → 7.4 ms in Goodsprings). Keep it, make it the default, and should the view around
     the lens zoom a little (now 0.2 of the way) or not at all? ([scope-3d-lens](design/scope-3d-lens.md))
@@ -650,11 +654,6 @@ the bullet and note the ruling in the spec it links to.
    killed in one spot: if corpses lying inside each other look wrong, the size limit can
    come down or the rule go. [ragdoll.md](spec-notes/ragdoll.md), "Corpse against corpse".
 
-40. **Hotkeyed weapons come in holstered (your ruling, #1106).** A weapon picked by a
-   number key or the weapon wheel is equipped holstered; a weapon in hand is put away
-   first, and Ready Item draws the new one. The original may draw it. Kept here only so
-   it is on record as a difference; if you want a drawn weapon to stay drawn on a swap,
-   it is one function (`holster_for_new_weapon`). [weapon-wheel.md §4](design/weapon-wheel.md)
 42. **Cheaper moon shadows (#1369, #1371): a look by eye.** By night the moon's shadows
    reach 3,000 units in one cascade at 2048² (by day: the settings' cascades and reach,
    2048² since #1367), and while the light is under a tenth of its strength at the
@@ -1004,6 +1003,14 @@ the bullet and note the ruling in the spec it links to.
   smoke `trudy-after-sunny-declined`/`-night` show the chain works. Ruling otherwise: enable
   them on the player's first entry into the saloon after leaving Doc Mitchell. Observer check
   7257-trudy-before-sunny asks the original ([dialogue §5.1](spec-notes/dialogue.md)).
+
+- **`[UI] TileMenus=StartMenu,-StartMenu` turns the start menu's Mods page off (#7552).**
+  [design] A list naming both the Mods page and its opt-out, in either order and any case,
+  used to keep the page on (the name set it, the opt-out only cleared a default). It now
+  turns it off: the opt-out wins, as #976's "on unless the list names `-StartMenu`" reads.
+  Each name alone and the empty list are unchanged. If you rule that the name should win,
+  or the last of the two, only `TileMenus::for_run` changes
+  ([ui-tile-tree.md](design/ui-tile-tree.md) §6).
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 

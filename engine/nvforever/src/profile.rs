@@ -389,6 +389,12 @@ impl Plugin for ProfilePlugin {
         );
         // The particle builds count into it when it is there (`profile particles:`).
         app.insert_resource(ParticleCull { every, ..default() }).add_systems(Last, report_particles);
+        // #7560: the ambient audio counters.
+        nvf_play::audio_probe::enable();
+        app.insert_resource(AudioWindow { every, ..default() }).add_systems(Last, report_audio);
+        // #7557: the streaming and planning counters of nvf_play::perf_probe.
+        nvf_play::perf_probe::enable();
+        app.insert_resource(StreamingWindow { every, ..default() }).add_systems(Last, report_streaming);
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render.add_systems(bevy::render::Render, pipeline_counts.in_set(bevy::render::RenderSystems::Render));
             render.add_systems(bevy::render::Render, (move |mut last: Local<Option<Instant>>, shadow: Res<ViewBinnedRenderPhases<bevy::pbr::Shadow>>, opaque: Res<ViewBinnedRenderPhases<Opaque3d>>, mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>, prepass: Res<ViewBinnedRenderPhases<Opaque3dPrepass>>, mask_prepass: Res<ViewBinnedRenderPhases<AlphaMask3dPrepass>>, transparent: Res<bevy::render::render_phase::ViewSortedRenderPhases<bevy::core_pipeline::core_3d::Transparent3d>>| {
@@ -560,6 +566,87 @@ fn report_particles(time: Res<Time<Real>>, mut c: ResMut<ParticleCull>) {
     }
     info!("{}", particles_line(c.frames, c.published, c.culled));
     *c = ParticleCull { every: c.every, ..default() };
+}
+
+/// The window of `profile streaming:` (#7557).
+#[derive(Resource, Default)]
+struct StreamingWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile streaming:` every `NVF_PLAY_TEST_PROFILE` real seconds: per frame, the
+/// terrain planner (plans, empty plans, ms, quadrants looked at, jobs), the physics model
+/// cache (lookups, keys made, new slots, lock µs), ground queries (queries, triangles
+/// tested, triangles in the height window, hits), physics cell plans (plans, non-empty),
+/// the draw-distance pass (passes, full passes, meshes, inserts) and the terrain wireframe
+/// (syncs, shown cells, cells outlined again).
+fn report_streaming(time: Res<Time<Real>>, mut w: ResMut<StreamingWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = nvf_play::perf_probe::take();
+    let per = |n: u64| n as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile streaming: {} frames; per frame: terrain {:.2} plans ({:.2} empty), {:.4} ms, {:.1} quadrants, {:.2} jobs; model cache {:.2} lookups, {:.2} keys, {:.3} new, {:.2} us locked; ground {:.2} queries, {:.1} triangles, {:.1} in window, {:.2} hits; physics plans {:.2} ({:.3} non-empty); draw distance {:.3} passes ({:.3} full), {:.1} meshes, {:.2} inserts; wireframe {:.2} syncs, {:.1} cells, {:.2} redrawn",
+        w.frames,
+        per(c[0]),
+        per(c[1]),
+        per(c[2]) / 1e6,
+        per(c[3]),
+        per(c[4]),
+        per(c[5]),
+        per(c[6]),
+        per(c[7]),
+        per(c[8]) / 1e3,
+        per(c[9]),
+        per(c[10]),
+        per(c[11]),
+        per(c[12]),
+        per(c[13]),
+        per(c[14]),
+        per(c[15]),
+        per(c[16]),
+        per(c[17]),
+        per(c[18]),
+        per(c[19]),
+        per(c[20]),
+        per(c[21])
+    );
+    *w = StreamingWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile audio:` (#7560).
+#[derive(Resource, Default)]
+struct AudioWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile audio:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters
+/// of `nvf_play::audio_probe::K`, in its order; the queue's most is the window's largest).
+fn report_audio(time: Res<Time<Real>>, mut w: ResMut<AudioWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = nvf_play::audio_probe::take();
+    let p = |i: usize| c[i] as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile audio: {} frames; per frame: ambient {:.3} passes, {:.2} loops, {:.2} sounding, {:.2} compares, {:.5} ms, {:.4} stops; grid {:.3} queries, {:.2} buckets, {:.2} out, sort {:.5} ms; split {:.3} merges, {:.2} theirs, {:.5} ms; cover {:.3} scans, {:.2} notes, {:.3} expired, {:.5} ms, {:.3} noted; queue {:.3} drains, {:.3} requests, {:.4} full, most {}",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4) / 1e6, p(5),
+        p(6), p(7), p(8), p(9) / 1e6,
+        p(10), p(11), p(12) / 1e6,
+        p(13), p(14), p(15), p(16) / 1e6, p(21),
+        p(17), p(18), p(19), c[20]
+    );
+    *w = AudioWindow { every: w.every, ..default() };
 }
 
 /// The changed (modified) meshes and game materials of a window, by the source holding
