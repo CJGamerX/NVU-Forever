@@ -1409,6 +1409,9 @@ fn forget_missing_mod_models(data: Res<GameData>, world: Option<ResMut<actors::A
 
 fn report_archives(data: Res<GameData>, world: Res<WorldData>) {
     info!("archives: {}", data.vfs.archives().collect::<Vec<_>>().join(", "));
+    // How many files each base archive lists, so a log shows a rewritten one (#7951).
+    let counts: Vec<String> = fnv_vfs::archive_list().iter().filter_map(|n| Some(format!("{n} {}", data.vfs.archive_file_count(n)?))).collect();
+    info!("base archive files: {}", counts.join(", "));
     // Read before the log was up: said now. A broken mod's files are skipped, not fatal.
     for (name, why) in data.vfs.skipped() {
         warn!("skipped {name}: cannot be read: {why}");
@@ -1995,6 +1998,15 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
+    // What a mod manager (Vortex) left in Data that changes what loads, in plain words
+    // (#7951): a base archive replaced by a mod's copy, a linked one, plugins Vortex
+    // deployed that NVForever's own load order has off. Read only.
+    if !stock_benchmark {
+        let setup = fnv_vfs::data_setup::DataSetup::inspect(args.data(), &fnv_vfs::archive_list(), &args.plugins);
+        for (warning, line) in setup.report() {
+            eprintln!("vfs: {}{line}", if warning { "warning: " } else { "" });
+        }
+    }
     // A damaged archive stops the start (owner 2026-10-25): the player is told which one
     // and why, and no save or world loads with its assets missing. A file inside a
     // readable archive that fails later is only that file's error.

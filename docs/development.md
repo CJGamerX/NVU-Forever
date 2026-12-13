@@ -74,7 +74,7 @@ python -m unittest discover -s tools/release/tests
 With the game installed, two more checks run against your own data:
 
 ```bash
-# Smoke tests: short game runs described as data in tools/smoke/scenarios.toml; picks the
+# Smoke tests: short game runs described as data in tools/smoke/scenarios/; picks the
 # scenarios your branch's changed files call for and prints one line per scenario.
 python tools/smoke plan
 python tools/smoke run --exe engine/target/release/nvforever.exe --data "$D" --fnvtool target/release/fnvtool.exe
@@ -305,7 +305,7 @@ schemas/nif/    NIF block layouts as data (fnv.nif.schema/1)
 schemas/script/ script function catalogue as data
 parity-lab/     oracle-vs-candidate differential testing (Python stdlib)
 tools/capture/  independent readers, in-game capture plugin and jobs, xEdit export
-tools/smoke/    smoke runner: game-run scenarios as data (scenarios.toml)
+tools/smoke/    smoke runner: game-run scenarios as data (scenarios/, one file each)
 tools/stress/   stress tests: long runs looking for crashes, hangs, leaks, slow frames
 tools/play/     playtest launchers (Play.ps1: the game at named places)
 tools/release/  launchers and notes packed into the release archives (cutting a release: docs/releasing.md)

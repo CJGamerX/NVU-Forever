@@ -237,7 +237,7 @@ The other fields describe work during the interval, including unrelated work:
 - `ini_write_attempts`: writes of the settings file actually made, including failed
   ones; a held change (a preset and the rows it sets) writes once (`StoreHold`, below).
 
-[design, #2248: tools/smoke/scenarios.toml] `quality-main-menu-measure` opens
+[design, #2248: tools/smoke/scenarios/] `quality-main-menu-measure` opens
 Settings from the main menu, takes all four made-up preset fixtures, and then
 edits each of the nine mapped rows alone, eight seconds apart. Stage 1 required
 the thirteen summary lines, with no frame-time limits or zero-load expectations;

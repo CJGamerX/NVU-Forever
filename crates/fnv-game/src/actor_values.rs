@@ -561,10 +561,10 @@ impl<'a> Game<'a> {
                 };
                 setting(self, "fAVDHealRateBase", 0.0) + bonus
             }
-            // [documented: GECK wiki Weapon Damage Formula.] Not rounded: whether the
-            // original rounds it down is observer check 4363-melee-damage-rounding.
+            // [documented: GECK wiki Weapon Damage Formula], rounded down [observed:
+            // o43a, 2026-12-13, #4363: Strength 1 to 10 read 0, 1, 1, 2, 2, 3, 3, 4, 4, 5].
             MELEE_DAMAGE => {
-                setting(self, "fAVDMeleeDamageStrengthMult", 0.5) * (setting(self, "fAVDMeleeDamageStrengthOffset", 0.0) + self.formula_input(r, STRENGTH))
+                (setting(self, "fAVDMeleeDamageStrengthMult", 0.5) * (setting(self, "fAVDMeleeDamageStrengthOffset", 0.0) + self.formula_input(r, STRENGTH))).floor()
             }
             UNARMED_DAMAGE => setting(self, "fAVDUnarmedDamageBase", 0.5) + setting(self, "fAVDUnarmedDamageMult", 0.05) * self.formula_input(r, UNARMED),
             // [documented: GECK wiki Stats Tab - NPC, both derive from Endurance;

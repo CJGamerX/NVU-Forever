@@ -900,7 +900,7 @@ there, which could leave the speaker out of the picture.
 - Framing diagnostic [design, #2254]: at the end of a conversation lasting at least 6 seconds,
   `dialogue look: framing after <s> s: <actor> offset <degrees> degrees (locked=<bool>)`
   reports the last frame's larger heading/pitch error from the framing target after follow.
-- Smoke [design: `tools/smoke/scenarios.toml`]: `dialogue-zoom-lock-hold`,
+- Smoke [design: `tools/smoke/scenarios/`]: `dialogue-zoom-lock-hold`,
   `dialogue-zoom-lock-motion` (the look test aid obeys the same lock as the mouse; not
   raw mouse injection), `dialogue-zoom`, `dialogue-zoom-off`, `dialogue-zoom-no-look`,
   `dialogue-zoom-third`, `dialogue-zoom-frozen`, `dialogue-zoom-victor`, `dialogue-zoom-marcus`, `dialogue-zoom-house`, and `talking-activator-intercom` for the
