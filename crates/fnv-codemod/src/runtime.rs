@@ -2244,6 +2244,14 @@ impl Host {
         self.loaded.read().unwrap().contains_key(id)
     }
 
+    /// Lets every visual tick run without its wall-clock limit ([`VISUAL_EPOCHS`]), for a
+    /// test in another crate that checks something other than time: the epoch is the one
+    /// engine's every parallel test advances, so a busy machine stops the tick (#7120, #7906).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_visual_time_limit(&mut self) {
+        self.visual_epochs = u64::MAX / 2;
+    }
+
     pub fn visual_active(&self, id: &str) -> bool {
         self.mods
             .iter()
