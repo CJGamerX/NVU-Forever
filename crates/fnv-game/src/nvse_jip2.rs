@@ -628,7 +628,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // `name [form]`: the base's name [observed: on the base and on its references].
         "lnsetname" => {
             let Some(f) = form(args, 1).or(subject).map(|f| base(g, f)) else { return Some(Ok(zero)) };
-            g.name_overrides.insert(f, text(args, 0));
+            g.set_name_override(f, text(args, 0));
             zero
         }
         "getkiller" => XVal::Ref(subject.and_then(|a| g.extra.get(&a)).and_then(|e| e.killer).map_or(0, |k| k.0)),

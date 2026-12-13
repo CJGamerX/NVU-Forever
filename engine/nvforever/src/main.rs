@@ -37,6 +37,7 @@ mod android_render_diagnostics;
 #[cfg(any(target_os = "android", test))]
 mod android_render_admission;
 mod mobile_performance;
+mod quality_governor;
 mod gpu_occlusion;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
 #[cfg(target_os = "ios")]
@@ -2783,7 +2784,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Update,
         (
             codemod_hud::drive_codemod_hud,
-            codemod_projectiles::drive_codemod_projectiles,
+            (codemod_projectiles::drive_codemod_projectiles, codemod_projectiles::attach_form_models.run_if(resource_exists::<GameData>)).chain(),
             codemod_content::drive_codemod_content,
             codemod_vehicles::drive_vehicles,
         )

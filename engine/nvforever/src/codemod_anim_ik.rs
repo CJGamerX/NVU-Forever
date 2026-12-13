@@ -762,6 +762,7 @@ fn drain_anim_ik_ops(
     mut commands: Commands,
     bridge: Option<Res<Phase3eBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     p2c: Option<Res<Phase2cBridge>>,
     mut runtime: ResMut<AnimIkRuntime>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -781,7 +782,7 @@ fn drain_anim_ik_ops(
                     bridge.report_finished_handle(owner, token);
                     continue;
                 };
-                match load_mod_gltf(b2a, &owner.mod_id, &spec.asset_path, None) {
+                match load_mod_gltf(b2a, asset_budget.as_deref(), &owner.mod_id, &spec.asset_path, None) {
                     Ok(parsed) => {
                         let root_tf = game_transform_to_bevy(spec.pos, spec.rot, spec.scale);
                         let spawned = spawn_parsed_gltf_skinned(

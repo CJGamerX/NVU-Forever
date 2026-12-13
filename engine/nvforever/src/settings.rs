@@ -245,6 +245,9 @@ pub fn register(app: &mut App) {
     }
     // The Quality and Enhanced effects rows over the rows above (#1966).
     crate::quality::register(app, GROUP_GRAPHICS);
+    // Adaptive quality (quality_governor.rs): off by default, not a
+    // benchmark's (`BENCHMARK_ABSENT`).
+    crate::quality_governor::register(app, GROUP_GRAPHICS);
     // Renderer edits are latched by the shared settings setters, including Defaults.
     // Draw-distance streaming has no resume readiness contract yet (#1820) [design].
     register_pipeline_waits(app);
@@ -305,6 +308,9 @@ pub fn register(app: &mut App) {
         );
     }
     register_terrain_wireframe(app);
+    if app.world().contains_resource::<nvf_play::codemods::Launch>() {
+        crate::codemod_gltf::budget::register(app);
+    }
     if app.world().contains_resource::<FlashlightLook>() {
         register_flashlight(app);
     }
@@ -1093,6 +1099,7 @@ pub(crate) fn read_ini_in_benchmark() {
 /// "Stored settings"). Every other row of those two tabs it registers and reads.
 pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("quality", "it reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI"),
+    (crate::quality_governor::KEY, "a benchmark measures fixed settings, which the governor would lower while it measures"),
     ("head-tracking", "actors' animation, not the picture"),
     ("foot-ik", "actors' animation, not the picture"),
     ("npc-diagonal-movement", "actors' animation, not the picture"),

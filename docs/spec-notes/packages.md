@@ -362,7 +362,8 @@ location, in cell (radius ignored), near reference; the radius is editable.
   [documented: #2715 issue comment, supplied record findings]. That he stays cowering
   throughout the original's staged fight is unmeasured [hypothesis; observer check 208].
 - **Patrol**: walk the chain of linked references; repeatable patrols loop (or go back
-  and forth) and start at the nearest point; non-repeatable ones start at the first point
+  and forth: a chain that comes back to a point loops, one that ends is walked back and
+  forth, #7376 [hypothesis: which shape gives which]) and start at the nearest point; non-repeatable ones start at the first point
   and are done at the last; data on the points (Idle Markers, XMarkerHeading: idle time,
   topic, result script, facing). In New Vegas a patrolling actor never re-evaluates its
   package list. A point that is furniture is used for its idle time; a non-repeatable
@@ -646,8 +647,15 @@ normal package behavior"]:
   target's count (at least 1) [hypothesis for every part of this paragraph]:
   - an item (ALCH, AMMO, ARMO, BOOK, INGR, KEYM, MISC, WEAP, NOTE, CHIP, IMOD, CCRD,
     CMNY): it picks it up (the default activation); flora: it harvests it; furniture: it
-    sits (or lies) on it; an actor, a container or anything else: it goes up to it (for a
+    sits (or lies) on it; an activator: it activates it (the default activation, its
+    OnActivate block runs) [documented: "Find: Idles play when 'activating' the target of
+    the find"; #7376]; an actor, a container or anything else: it goes up to it (for a
     specific reference, within the target's distance);
+  - object types "Weapons: Ranged" (21) and "Weapons: Melee" (22) [documented: xEdit
+    wbObjectTypeEnum] are told apart by the weapon's animation type as the combat AI tells
+    them (`style_weapon::reach_of`: hand to hand, one-hand and two-hand melee are melee;
+    the pistols, rifles, automatics and launchers ranged) [design]; grenades, mines and
+    thrown weapons are only "Weapons: Any" (12) [hypothesis] (#7376);
   - the player is looked for only by a package naming them (§10); one looking for NPCs or
     "Actors: Any" (object types 14 / 28), or anything else, passes them over [hypothesis,
     #7076: open. Whether the masters' four NPC and one Actors: Any Find packages mean the
@@ -738,6 +746,11 @@ ambush location, then will drop out of combat and perform the normal package beh
   always; a base form or faction: its members) or, with no target, an actor it
   would attack (`Game::would_attack`) [hypothesis]. Without a location 2, within 1,024 of
   where it waits [our choice; every master Ambush has one].
+- It is not sprung on an actor its factions count as an Ally or a Friend, even one the
+  package names, unless either is Frenzied, as StartCombat (`Game::spring_ambush`,
+  #7376) [documented: GECK wiki Ambush Package, "Note that this will not force an actor
+  to attack a friend/ally"; hypothesis: that the faction relation is the test, and that
+  the ambusher then lies on in wait]. A Neutral target is still attacked.
 - In the original an ambusher on QJDeathclawAmbushPackage did not spring on the player
   hidden inside its ambush location, nor on the player detected outside it; it sprang
   when the player was both detected and inside [observed: npc-behaviour-compare.md
@@ -1136,8 +1149,12 @@ packages, packages in no list, placed actors whose base lists packages).
   §4). One whose goal was met is let go at a later choice: Ringo's travel package read
   DONE for at least 600 game loops and his list package 1,500 loops after it was given,
   with no ResetAI (od_06, owner-decision-captures.md §7), as the Use Item At package
-  above did after 0.12 game hours [observed]. The runtime now drops it at the next
-  choice (`Game::select_package`). Whether one that is not done ever goes without
+  above did after 0.12 game hours [observed]. The runtime drops it at the first choice
+  once it has read DONE for 14.4 s, 0.12 game hours at TimeScale 30 (`ai::FINISHED_SCRIPT_PACKAGE_HOLD`,
+  `Game::select_package`; issue #5175) [observed: both packages have no schedule
+  duration; Ringo's 600 loops are about 10 s, which a drop at the next choice, 0 to 10 s
+  after the goal, could undercut; the Use Item At package's 0.12 h is the one length
+  seen]. Before, it went at the very next choice. Whether one that is not done ever goes without
   ResetAI or RemoveScriptPackage is open: EvaluatePackage kept a sandbox one (od_08).
   One with a schedule duration and no starting hour stays after its goal until the
   duration has run out, counted from when it was given (2026-10-20: the Strip's SS2
@@ -1411,8 +1428,17 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   names that one reference. A living actor so flagged stays a target for Allow Killing and
   Allow Buying, since the flag speaks of picking up [hypothesis for both exceptions]. 67
   REFR and 12 actor references carry it [observed].
-- **DOOR Minimal Use**: the wiki says only that SetMinimalUse sets the flag; no source
-  says what it changes.
+- **DOOR Minimal Use** (built 2026-12-12, #7377): "This keeps NPCs from using the door
+  as a shortcut" [documented: GECK wiki, Door]; SetMinimalUse sets the flag on a
+  reference [documented: GECK wiki, SetMinimalUse]. A load door whose base has FNAM 0x08,
+  or that a script's SetMinimalUse set, is left out of an NPC's door route while another
+  way leads there however longer, and used when none does
+  (`fnv_nav::NavGraph::minimal_use_doors`, `PathParams::through_minimal_use`; synced from
+  the game by `fnv_ai::Ai::apply_minimal_use`) [hypothesis: whether the original weighs
+  such a door with a penalty instead, and how much, is not known]. A walk under way when
+  SetMinimalUse changes goes on [design]. Doors that open in place are not affected
+  [design: not built; they stand inside one walkable area, where no route chooses
+  between doors].
 - **AIDT Responsibility in crime reactions**: the wiki documents Responsibility in the
   disposition formula and in combat's iAvoidHurtingNonTargetsResponsibility, not in
   crime reactions.

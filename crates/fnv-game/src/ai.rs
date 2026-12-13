@@ -29,6 +29,19 @@ use std::collections::BTreeSet;
 /// window].
 pub const SCRIPT_HOUR_JUMP: f32 = 1.0;
 
+/// How long, in seconds of [`Game::time`] (the clock GetSecondsPassed reads), a script
+/// package whose goal was met stays the actor's current package (reading DONE) before a
+/// choice lets it go: 14.4 s, 0.12 game hours at TimeScale 30 [observed: packages.md §4,
+/// GoodspringsSettler04Ref's script-added Use Item At package read DONE for 0.12 game
+/// hours, then his own package came back; od_06_reset_ai, owner-decision-captures.md §7,
+/// RingoRef's finished DefaultStayAtEditorLocation read DONE for at least 600 game loops
+/// (about 10 s at 60 frames a second) and his list package was back 1,500 loops after it
+/// was given, walk included, which 14.4 s fits; neither package has a schedule duration.
+/// design: counted on the running clock rather than the calendar, which only the engine
+/// moves]. Dropping it at the very next choice (0 to 10 s after the goal) could undercut
+/// Ringo's 600 loops (issue #5175).
+pub const FINISHED_SCRIPT_PACKAGE_HOLD: f64 = 14.4;
+
 /// How far apart two hours of the day are on the clock face, 0 to 12: 23:00 and 01:00
 /// are two hours apart, whichever way the clock went.
 pub fn clock_face_hours(from: f32, to: f32) -> f32 {
@@ -239,12 +252,15 @@ impl<'a> Game<'a> {
     ///   alike) has Burke shoot him only once Burke's GetSitting reads 0; issue #2235].
     pub fn select_package(&mut self, actor: FormId) -> Option<FormId> {
         let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
+        let clock = self.time;
         if let Some(e) = self.extra.get_mut(&actor) {
-            // A script package whose goal was met is removed at the next choice
+            // A script package whose goal was met is removed at the first choice once it
+            // has stayed current, done, for `FINISHED_SCRIPT_PACKAGE_HOLD`
             // [documented: GECK wiki AddScriptPackage, "takes precedence over all other
             // packages until it is done"; observed: od_06_reset_ai 2026-10-19, RingoRef's
             // DefaultStayAtEditorLocation read DONE (17) for at least 600 game loops and
-            // his list package by 900 loops later, with no ResetAI], unless it has a
+            // his list package by 900 loops later, with no ResetAI; see the constant for
+            // the hold, issue #5175], unless it has a
             // schedule duration still running ([`Game::start_schedule_duration`]): then
             // it stays until that runs out [observed: the Strip's SS2 scene,
             // npc-behaviour-compare.md §10.1, the 3 h Must Complete travels
@@ -252,7 +268,8 @@ impl<'a> Game<'a> {
             // trooper arrived, 0.7 h for the latter until the next script package;
             // hypothesis: that the duration is what holds them].
             let timed = e.package_ends.is_some_and(|(p, until)| e.package_ends_by_schedule && Some(p) == e.script_package && now < until);
-            if e.script_package.is_some() && e.script_package == e.current_package && e.package_goal_met && !timed {
+            let held = e.package_goal_met_at.is_some_and(|t| clock - t < FINISHED_SCRIPT_PACKAGE_HOLD);
+            if e.script_package.is_some() && e.script_package == e.current_package && e.package_goal_met && !timed && !held {
                 e.script_package = None;
             }
         }
@@ -338,6 +355,7 @@ impl<'a> Game<'a> {
         e.package_goal_met = false;
         e.package_relocated = false;
         e.package_reached = false;
+        e.continuing_pc_near = false;
         if let Some(p) = package.filter(|p| self.package_def(p).is_some_and(|d| d.has(flags::ONCE_PER_DAY))) {
             let now = self.world.calendar().map(|c| c.days_passed).unwrap_or(0.0);
             self.extra.entry(actor).or_default().package_chosen_at.insert(p, now);
@@ -607,8 +625,10 @@ impl<'a> Game<'a> {
             }
             return;
         }
+        let now = self.time;
         let Some(e) = self.extra.get_mut(&actor) else { return };
         e.package_goal_met = true;
+        e.package_goal_met_at = Some(now);
         if self.runs_packages() {
             // The goal met is the place reached: the "at location" doors now, before the
             // end script.
@@ -622,6 +642,10 @@ impl<'a> Game<'a> {
         let Some(e) = self.extra.get_mut(&actor).filter(|e| e.current_package == Some(package)) else { return };
         e.package_invalidated = true;
         self.package_goal_met(actor);
+        // Given up rather than done: no hold ([`FINISHED_SCRIPT_PACKAGE_HOLD`]) [design].
+        if let Some(e) = self.extra.get_mut(&actor) {
+            e.package_goal_met_at = None;
+        }
     }
 
     /// Whether `package`'s type has a done state (`PackageType::has_done_state`); a
@@ -787,8 +811,19 @@ impl<'a> Game<'a> {
                 self.extra.entry(a).or_default().package_ends = None;
                 continue;
             }
-            if self.extra.get(&a).is_some_and(|e| e.package_ends_by_schedule) && self.package_held(a).is_some() {
-                continue;
+            if self.extra.get(&a).is_some_and(|e| e.package_ends_by_schedule) {
+                match self.package_held(a) {
+                    // Its time is up: the actor wants to end it (IsContinuingPackagePCNear).
+                    Some("continue if PC near") => {
+                        // Not a package that runs on past its time until its goal is met.
+                        let p = self.extra.get(&a).and_then(|e| e.current_package);
+                        let runs_on = p.is_none_or(|p| self.package_has_done_state(p)) && self.extra.get(&a).is_some_and(|e| !e.package_goal_met);
+                        self.extra.entry(a).or_default().continuing_pc_near |= !runs_on;
+                        continue;
+                    }
+                    Some(_) => continue,
+                    None => {}
+                }
             }
             // A schedule duration ends the package only once its goal was met; until then
             // it runs on past its time, and ends as soon as the goal is met [observed:
@@ -805,6 +840,9 @@ impl<'a> Game<'a> {
             }
             let e = self.extra.entry(a).or_default();
             e.package_ends = None;
+            // Its time is up: the duration ends it, with no further hold
+            // ([`FINISHED_SCRIPT_PACKAGE_HOLD`] is for one with no duration).
+            e.package_goal_met_at = None;
             if !done_state && e.script_package == p {
                 e.script_package = None;
             }
@@ -893,10 +931,50 @@ impl<'a> Game<'a> {
     /// seconds after a schedule boundary]): choose again unless the current package is
     /// held ([`Game::package_held`]).
     pub fn update_package(&mut self, actor: FormId) -> Option<FormId> {
-        if self.package_held(actor).is_some() {
-            return self.extra.get(&actor).and_then(|e| e.current_package);
+        match self.package_held(actor) {
+            Some("continue if PC near") => {
+                // Whether the choice wanted another package is what
+                // IsContinuingPackagePCNear reads ([`Game::continuing_package_pc_near`]).
+                let wants = self.would_choose_another(actor);
+                if let Some(e) = self.extra.get_mut(&actor) {
+                    e.continuing_pc_near = wants;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if let Some(e) = self.extra.get_mut(&actor) {
+                    e.continuing_pc_near = false;
+                }
+                return self.evaluate_package(actor);
+            }
         }
-        self.evaluate_package(actor)
+        self.extra.get(&actor).and_then(|e| e.current_package)
+    }
+
+    /// Whether the package choice ([`Game::select_package`]) would now give `actor` a
+    /// package other than its current one, without making the choice: the script
+    /// package a finished choice would remove is kept.
+    fn would_choose_another(&mut self, actor: FormId) -> bool {
+        let Some(current) = self.extra.get(&actor).and_then(|e| e.current_package) else { return false };
+        let script = self.extra.get(&actor).and_then(|e| e.script_package);
+        let chosen = self.select_package(actor);
+        if let Some(e) = self.extra.get_mut(&actor) {
+            e.script_package = script;
+        }
+        chosen != Some(current)
+    }
+
+    /// `IsContinuingPackagePCNear`: the actor wants another package but its current
+    /// one, flagged Continue If PC Near, holds it because the player is in its cell
+    /// [documented: GECK wiki IsContinuingPackagePCNear, "the actor wants to switch to
+    /// a new package but can't because the player is in the same cell"]. "Wants" is
+    /// what the last periodic choice or schedule duration end found
+    /// (`RefExtra::continuing_pc_near`), read with the hold as it is now, so the
+    /// player leaving the cell reads 0 at once [hypothesis: whether the original
+    /// latches the wish at its periodic choice or checks it at each call is not known;
+    /// issue #7376].
+    pub fn continuing_package_pc_near(&self, actor: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| e.continuing_pc_near) && self.package_held(actor) == Some("continue if PC near")
     }
 
     /// The actors scripts created at run time (PlaceAtMe of an NPC_, CREA or leveled
