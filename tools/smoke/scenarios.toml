@@ -33702,6 +33702,37 @@ order = [[
 ]]
 
 [[scenario]]
+name = "nellis-artillery-save-inside"
+source = "issue #7353 (player report R-87JFUV6L, 0.9.2): after a load the Boomers' artillery still shelled the player at the Nellis gate with Volare! running. Who is inside a trigger was not kept with a save, so a player saved inside the artillery's field was entered into it again on load: NellisArtilleryScript counted the player twice (CurrentActor1 and CurrentActor2), one OnTriggerLeave took only one out, and once Volare! runs the script no longer counts the player in or out, so the barrage kept on for good. The first half of a round trip: nellis-artillery-load-inside loads this save"
+note = "nellis-artillery-fires' start: inside NellisArtilleryActivatorREF (0x000FF806) under fire, Volare! not started, god mode; QuickSave (F5) at 12 s. NVFOREVER_HOME keeps the run off the real quicksave"
+areas = ["scripts", "save"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "nellis-save-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_KEYS = "12:f5" }
+args = ["--world", "WastelandNV", "--pos=28955,121500,6000", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+order = [[
+  { text = "script: player entered trigger NellisArtilleryActivatorREF", label = "the player is in the artillery's trigger (save)" },
+  { re = 'save: wrote .*quicksave\.nvfsave', label = "then the quicksave is written inside it" },
+]]
+
+[[scenario]]
+name = "nellis-artillery-load-inside"
+source = "issue #7353: the second half of nellis-artillery-save-inside's round trip. The save keeps the player inside the artillery's field, so the load enters the player into it no second time; stepping out counts the player out, and once Volare! runs no shell falls at the gate. Before the fix the load's second OnTriggerEnter left the player counted once after leaving and the shells followed the player to the gate"
+note = "--load the quicksave nellis-artillery-save-inside wrote (NVFOREVER_HOME nellis-save-home), god mode; the script aid moves the player 900 units south of BoomerFrontGateGuard1REF (where the report's player stood, outside every artillery trigger) at 2 s, and the console sets VMS15 stage 20 (Volare!, Pearl's line) at 4 s; 35 s at the gate. A shell already falling as the player steps out may still land"
+areas = ["scripts", "save"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "nellis-save-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "2:moveto:player:BoomerFrontGateGuard1REF:0:-900:0", NVF_PLAY_TEST_CONSOLE = "4:setstage 000FF5DF 20;4.3:getquestrunning 000FF5DF;4.6:close" }
+args = ["--play", "--load", "quicksave", "--no-voice", "--no-messages"]
+run_seconds = 38
+expect = [
+  { re = 'script: [1-9]\d* actor\(s\) inside triggers put back from the save', label = "who was inside a trigger comes back with the save" },
+  { text = "script: player entered trigger NellisArtilleryActivatorREF", max = 0, label = "the load does not enter the player into the field a second time" },
+  { text = "script: player left trigger NellisArtilleryActivatorREF", min = 1, label = "stepping out counts the player out" },
+  { re = 'console: GetQuestRunning >> 1\.00', label = "Volare! runs" },
+  { re = 'combat: explosion NellisArtilleryExplosion at', max = 3, label = "the barrage stops: no shells follow the player to the gate (before the fix one every 2 s for 30 s, again after 15 s)" },
+]
+
+[[scenario]]
 name = "child-flees-never-fights"
 source = "issue #2438 (owner decision 2026-11-13): children never fight, they always run away. A Legion child (FortChildCM 0x0011E506, a race with the Child flag) placed by the console at the player in Goodsprings and made Frenzied (SetAV Aggression 3; before #6084 StartCombat, which now makes a child fight): it turns hostile, flees at once though unhurt and never swings, shoots, rushes or throws (fnv_game Game::never_fights; engine/nvforever/src/npc_combat.rs)"
 note = "god mode; the child is the first reference the console places (0xFF000000); 25 s of the fight"
