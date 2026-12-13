@@ -69,13 +69,19 @@ fn nodes(w: &PhysWorld, id: u32) -> Vec<Iso> {
 /// its side: gravity turns the arm down about the world x axis until the joint stops it.
 /// Returns the joint's angles after `seconds`.
 fn arm_on_block(kind: JointKind, seconds: f32) -> fnv_collide::ragdoll::JointAngles {
+    arm_of_mass_on_block(kind, 1.0, 100.0, seconds)
+}
+
+/// [`arm_on_block`] with an arm of `mass` kg and a joint whose stored `max_friction` is
+/// `max_friction`.
+fn arm_of_mass_on_block(kind: JointKind, mass: f32, max_friction: f32, seconds: f32) -> fnv_collide::ragdoll::JointAngles {
     let mut w = ground();
     let rag = Arc::new(Ragdoll {
         bodies: vec![
-            body("arm", Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 30.0, 0.0], radius: 3.0 }, 1.0, [0.0, 25.0, 39.0]),
+            body("arm", Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 30.0, 0.0], radius: 3.0 }, mass, [0.0, 25.0, 39.0]),
             body("block", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]),
         ],
-        joints: vec![joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind)],
+        joints: vec![RagdollJoint { max_friction, ..joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind) }],
         problems: vec![],
     });
     let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
@@ -154,6 +160,28 @@ fn a_ragdoll_joint_stops_at_its_cone_and_twist_limits() {
     assert!((a.twist + 0.2).abs() < 0.06 && a.cone < 0.1, "{a:?}");
     let a = arm_on_block(twist(-0.6, 0.2), 4.0);
     assert!((a.twist + 0.6).abs() < 0.06, "{a:?}");
+}
+
+/// An actor's joints hold their stored friction (#2083, `fnv_phys::ragdoll::joint_friction`:
+/// `max_friction` 100 is 1 N·m on a person-sized ragdoll). An arm whose weight turns its
+/// joint by less than that comes to a stop out near level; a heavier one falls to its
+/// limit as before; one without stored friction falls under the joint's damping alone.
+/// [observed: the light arm sags about 0.23 rad in its first 0.6 s and then holds; it
+/// sags as much under a friction 10⁵ times larger or a fully stiff motor, so the sag is
+/// the solve, not the friction's size]
+#[test]
+fn joint_friction_holds_a_light_limb_and_lets_a_heavy_one_fall() {
+    assert_eq!(fnv_phys::ragdoll::joint_friction(100.0, 0.1), 1.0);
+    assert_eq!(fnv_phys::ragdoll::joint_friction(f32::NAN, 0.1), 0.0);
+    assert_eq!(fnv_phys::ragdoll::joint_friction(-5.0, 0.1), 0.0);
+    // The arm's centre is 17 units (0.24 m) out: 0.3 kg pulls 0.7 N·m, 1 kg 2.4 N·m.
+    let hinge = JointKind::Hinge { axis_a: X, perp_a: Y, axis_b: X, perp_b: Y, limits: Some([-1.2, 0.2]) };
+    let (light, later) = (arm_of_mass_on_block(hinge, 0.3, 100.0, 2.0), arm_of_mass_on_block(hinge, 0.3, 100.0, 5.0));
+    assert!(light.twist > -0.35 && (later.twist - light.twist).abs() < 0.01, "a light arm stops out near level: {light:?}, then {later:?}");
+    let heavy = arm_of_mass_on_block(hinge, 1.0, 100.0, 2.0);
+    assert!((heavy.twist + 1.2).abs() < 0.06, "a heavy arm falls to its limit: {heavy:?}");
+    let free = arm_of_mass_on_block(hinge, 0.3, 0.0, 2.0);
+    assert!((free.twist + 1.2).abs() < 0.06, "without stored friction a light arm falls too: {free:?}");
 }
 
 /// The cone is a cone: an arm falling in a direction between the joint's plane axis and the
@@ -1208,4 +1236,59 @@ fn a_ragdoll_reports_what_it_touches_by_kind() {
         }
     }
     assert!(held, "the lower figure held at rest is still met, as a ragdoll at rest");
+}
+
+/// How long after it starts a ragdoll's bones all stay under 12 units/s and 0.6 rad/s,
+/// measured as the engine does (net motion over 0.25 s windows, calm for 1.5 s: ragdoll.md
+/// §4 "Rest"); `None` when not within `seconds`.
+fn calm_after(w: &mut PhysWorld, id: u32, hz: f32, seconds: f32) -> Option<f32> {
+    let window = (0.25 * hz).round() as usize;
+    let mut prev = nodes(w, id);
+    let mut calm = 0.0;
+    for i in 1..=(seconds * hz) as usize {
+        w.step();
+        if i % window != 0 {
+            continue;
+        }
+        let now = nodes(w, id);
+        let moving = prev.iter().zip(&now).any(|(a, b)| {
+            let d = (0..3).map(|k| (a.translation[k] - b.translation[k]).powi(2)).sum::<f32>().sqrt();
+            let trace: f32 = a.rotation.iter().zip(&b.rotation).map(|(x, y)| x * y).sum();
+            let turn = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
+            d / 0.25 >= 12.0 || turn / 0.25 >= 0.6
+        });
+        prev = now;
+        calm = if moving { 0.0 } else { calm + 0.25 };
+        if calm >= 1.5 {
+            return Some(i as f32 / hz);
+        }
+    }
+    None
+}
+
+/// A person dropped onto flat ground comes to rest by itself (#2083): its joints hold their
+/// stored friction, so a light end body (the round head, a hand) does not creep on for
+/// seconds after the trunk lies still. Before, with only viscous damping on the joints,
+/// the head rolled on the ground about its own axis until its twist limit and rocked there:
+/// of the shipped human skeleton's 50 headless drops 7 were calm by 3 s (the time limit of
+/// a corpse in a crowd), 24 with the friction [observed, ragdoll.md §4].
+#[test]
+fn a_dropped_person_comes_to_rest_by_itself() {
+    let rag = person();
+    let mut times = Vec::new();
+    for k in 0..16 {
+        let mut w = ground();
+        let (heading, tilt) = (k as f32 * 0.83, 0.1 + 0.03 * k as f32);
+        let (sh, ch) = heading.sin_cos();
+        let (st, ct) = tilt.sin_cos();
+        // Turned about z by the heading, then leant about x by the tilt.
+        let rotation = [ch, -sh * ct, sh * st, sh, ch * ct, -ch * st, 0.0, st, ct];
+        let place = Iso { translation: [100.0, 100.0, 4.0 + (k % 4) as f32 * 5.0], rotation };
+        let poses: Vec<Iso> = rag.bodies.iter().map(|b| place.compose(&b.rest())).collect();
+        w.add_ragdoll(&start(0x10, &rag, &poses));
+        times.push(calm_after(&mut w, 0x10, 60.0, 8.0).unwrap_or(f32::INFINITY));
+    }
+    let by = |t: f32| times.iter().filter(|&&x| x <= t).count();
+    eprintln!("calm by 3 s: {} of 16, by 4 s: {}; {times:?}", by(3.0), by(4.0));
+    assert!(by(3.0) >= 10, "calm by 3 s: {} of 16 ({times:?})", by(3.0));
 }
