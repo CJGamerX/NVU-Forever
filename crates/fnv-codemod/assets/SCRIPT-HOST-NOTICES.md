@@ -27,13 +27,13 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The shipped `luau_host.wasm` was built for `wasm32-wasip2` with Rust
-1.100.1 and WASI SDK 34.0. It contains 2,311,491 bytes (SHA-256
-`a9c211793156545839f8e17cc19d4e23b216ef7e4aae59ba8a8aaf06d9805e98`).
-Two independent Linux builds produced identical bytes. See the upstream run
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/48993907585> and the fork reproduction
-<https://github.com/jojokengly/NVForever/actions/runs/48995193639>.
-The object-section observations below describe the earlier verified build.
+The multiplayer-enabled `luau_host.wasm` was built for `wasm32-wasip2` with Rust
+1.100.1 and WASI SDK 34.0. It contains 2,358,265 bytes (SHA-256
+`babc20a84d058f62b14a15e47fe02d50a4618b70efbf65ac2f106a64c3334773`). The hosted builds at
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/48873567584> and
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/48997567124>
+verified this component. The multiplayer permission and backend checks run
+in the native host. The object-section observations below cover the earlier build.
 
 The [Apache-2.0 text](../../nvforever-codemod/LICENSE-APACHE) and the
 [MIT text](../../nvforever-codemod/LICENSE-MIT) accompany the SDK and are

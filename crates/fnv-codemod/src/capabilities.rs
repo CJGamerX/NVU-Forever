@@ -126,8 +126,8 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
     v03(
         "net.sync",
-        "Reserved: Code Mod multiplayer sync is unavailable",
-        &[],
+        "Sync code-mod messages and state in co-op",
+        &["coop-net"],
     ),
     v03(
         "world.build",
@@ -254,6 +254,7 @@ const V02_GATED: &[&str] = &[
 
 /// Gated interfaces in `nvforever:api@0.3.0`.
 const V03_GATED: &[&str] = &[
+    "coop-net",
     "world-builder",
     "render-fx",
     "mod-interop",
@@ -270,8 +271,6 @@ pub(crate) enum ImportRule {
     Ungated,
     /// Linkable; callable members are checked against [`import_permission`].
     Gated,
-    /// Reserved ABI types may link, but callable imports are refused.
-    TypesOnly,
 }
 
 /// Classify an import by its package line. `line` is `(major, minor)` of a
@@ -302,7 +301,6 @@ pub(crate) fn import_rule(
             "nvforever:api/{interface}@0.3 requires api = \"0.3\" (manifest declares api = \"{}\")",
             api.as_str()
         ),
-        (0, 3) if interface == "coop-net" => Ok(ImportRule::TypesOnly),
         (0, 3) if V03_GATED.contains(&interface) => Ok(ImportRule::Gated),
         (0, 3) => bail!(
             "interface {interface} is unavailable in code-mod API {}",
@@ -411,6 +409,7 @@ mod tests {
         assert_eq!(
             added_v03,
             [
+                "net.sync",
                 "world.build",
                 "render.rtt",
                 "render.material",
@@ -421,7 +420,7 @@ mod tests {
                 "world.sim",
             ]
         );
-        assert_eq!(tokens(ApiVersion::V03).count(), 31);
+        assert_eq!(tokens(ApiVersion::V03).count(), 32);
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -442,8 +441,7 @@ mod tests {
         assert!(error.to_string().contains("requires api = \"0.2\""));
         let v03_err = validate_permission(ApiVersion::V02, "net.sync").unwrap_err();
         assert!(v03_err.to_string().contains("requires api = \"0.3\""));
-        assert!(validate_permission(ApiVersion::V03, "net.sync")
-            .unwrap_err().to_string().contains("reserved"));
+        validate_permission(ApiVersion::V03, "net.sync").unwrap();
         let wb_err = validate_permission(ApiVersion::V02, "world.build").unwrap_err();
         assert!(wb_err.to_string().contains("requires api = \"0.3\""));
         validate_permission(ApiVersion::V03, "world.build").unwrap();
@@ -501,10 +499,6 @@ mod tests {
         assert!(import_rule(ApiVersion::V02, (0, 2), "forms").is_err());
         assert!(import_rule(ApiVersion::V02, (0, 3), "mod-scope").is_err());
         assert!(import_rule(ApiVersion::V02, (0, 3), "coop-net").is_err());
-        assert_eq!(
-            import_rule(ApiVersion::V03, (0, 3), "coop-net").unwrap(),
-            ImportRule::TypesOnly
-        );
         for interface in V03_GATED {
             assert_eq!(
                 import_rule(ApiVersion::V03, (0, 3), interface).unwrap(),

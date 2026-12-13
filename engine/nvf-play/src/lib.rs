@@ -41,6 +41,7 @@ pub mod codemod_p2b1;
 pub mod codemod_p2c;
 pub mod codemod_p2c1;
 pub mod codemod_p2d;
+pub mod codemod_p3a;
 pub mod codemod_p3b;
 pub mod codemod_p3c;
 pub mod codemod_p3e;

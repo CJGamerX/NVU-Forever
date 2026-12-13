@@ -43,8 +43,6 @@ class McpServerTests(unittest.TestCase):
         self.assertEqual(versions, {"0.1", "0.2", "0.3"})
         v03 = next(e for e in res["wit_files"] if e["api_version"] == "0.3")
         iface_names = {i["name"] for i in v03["interfaces"]}
-        coop_net = next(i for i in v03["interfaces"] if i["name"] == "coop-net")
-        self.assertEqual(coop_net["availability"], "reserved")
         self.assertTrue(
             {
                 "coop-net",
@@ -205,19 +203,6 @@ class McpServerTests(unittest.TestCase):
         rejected = mcp_server.tool_validate_mod_manifest({"manifest_toml": text})
         self.assertFalse(rejected["valid"], rejected)
         self.assertTrue(any("render.shader" in e and "reserved" in e for e in rejected["errors"]))
-
-    def test_reserved_network_grants_and_requirements(self) -> None:
-        scaffold = mcp_server.tool_scaffold_codemod(
-            {"id": "reserved-net", "api": "0.3", "lang": "luau"}
-        )
-        manifest = scaffold["files"]["codemod.toml"]
-        for key in ("permissions", "script-permissions"):
-            with self.subTest(key=key):
-                lines = [line for line in manifest.splitlines() if not line.startswith(f"{key} =")]
-                lines.append(f'{key} = ["net.sync"]')
-                result = mcp_server.tool_validate_mod_manifest({"manifest_toml": "\n".join(lines)})
-                self.assertFalse(result["valid"], result)
-                self.assertTrue(any("net.sync" in e and "reserved" in e for e in result["errors"]))
 
     def test_scaffold_codemod_all_languages_and_versions_validate(self) -> None:
         expected_rust_imports = {

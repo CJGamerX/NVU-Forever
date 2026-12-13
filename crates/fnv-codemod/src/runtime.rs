@@ -724,6 +724,19 @@ impl Host {
         Ok(())
     }
 
+    /// Install the API 0.3 Pillar 1 (Phase 3A) engine bridge (`coop-net`).
+    pub fn set_phase3a_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase3a::Phase3aHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 3A host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase3a(adapter);
+        Ok(())
+    }
+
     /// Install the API 0.3 Pillar 2 (Phase 3B) engine bridge (`world-builder`).
     pub fn set_phase3b_host(
         &mut self,
@@ -886,8 +899,9 @@ impl Host {
                 version.pre.is_empty(),
                 "{name} is incompatible with code-mod API {api}"
             );
-            let rule = capabilities::import_rule(import_api, (version.major, version.minor), interface)?;
-            if rule == ImportRule::Ungated {
+            if capabilities::import_rule(import_api, (version.major, version.minor), interface)?
+                == ImportRule::Ungated
+            {
                 continue;
             }
             let (functions, type_only): (Vec<_>, _) = match item.ty {
@@ -919,12 +933,6 @@ impl Host {
                 }
                 _ => (Vec::new(), false),
             };
-            // Local events share reserved WIT types with coop-net. Type-only
-            // imports preserve the ABI without granting access to networking.
-            ensure!(
-                rule != ImportRule::TypesOnly || type_only,
-                "interface {interface} is reserved and unavailable"
-            );
             // The bundled interpreter imports APIs for every script mod, so its
             // shared superset is not per-package declarations. Script packages check
             // declared `script-permissions` against `manifest.permissions` above, and
@@ -1978,7 +1986,11 @@ impl Host {
         if !self.call_stack.is_empty() {
             return;
         }
-        let kind_bit = event.kind().bit();
+        let kind = event.kind();
+        if kind.is_network() && ownership::lock(&self.scope).phase3a().is_none() {
+            return;
+        }
+        let kind_bit = kind.bit();
         let is_interop_topic = matches!(event, crate::phase3a::EventV03::InteropTopic { .. });
         let target_mod_id = event.target_mod_id().map(str::to_owned);
         let wit_event = v03::to_wit_event_v03(&event);
@@ -2001,6 +2013,9 @@ impl Host {
                     | crate::phase3a::EventV03::SimAgentMaterialized(_)
                     | crate::phase3a::EventV03::SimAgentDematerialized(_)
             );
+            if kind.is_network() && !data.permissions.contains("net.sync") {
+                continue;
+            }
             if is_interop_topic && !data.permissions.contains("interop.call") {
                 continue;
             }
@@ -2890,7 +2905,7 @@ mod phase2c1_tests;
 mod phase2d_tests;
 
 #[cfg(test)]
-mod reserved_net_tests;
+mod phase3a_tests;
 #[cfg(test)]
 mod phase3b_tests;
 #[cfg(test)]

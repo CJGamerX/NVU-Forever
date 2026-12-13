@@ -54,6 +54,7 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
         "vehicles.control",
     },
     "0.3": {
+        "net.sync",
         "world.build",
         "render.rtt",
         "render.material",
@@ -65,8 +66,8 @@ CAPABILITIES_BY_API: dict[str, set[str]] = {
     },
 }
 
-# Reserved 0.3 tokens are recognized by validation and excluded from grants.
-RESERVED_CAPABILITIES = {"render.shader", "net.sync"}
+# The 0.3 shader token is known, but cannot be granted.
+RESERVED_CAPABILITIES = {"render.shader"}
 
 # Disallowed game-data & binary extensions (grounded in .github/workflows/game-data-guard.yml).
 FORBIDDEN_EXTENSIONS: set[str] = {
@@ -137,8 +138,6 @@ def _wit_summary(path: pathlib.Path, repo_root: pathlib.Path) -> dict[str, Any]:
             m_iface = re.match(r"^interface\s+([a-z0-9-]+)\s*\{", stripped)
             if m_iface:
                 current_iface = {"name": m_iface.group(1), "functions": []}
-                if current_iface["name"] == "coop-net":
-                    current_iface["availability"] = "reserved"
                 brace_depth = stripped.count("{") - stripped.count("}")
                 if brace_depth <= 0:
                     interfaces.append(current_iface)
