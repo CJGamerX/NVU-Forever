@@ -355,6 +355,7 @@ impl<'a> Game<'a> {
         e.package_goal_met = false;
         e.package_relocated = false;
         e.package_reached = false;
+        e.continuing_pc_near = false;
         if let Some(p) = package.filter(|p| self.package_def(p).is_some_and(|d| d.has(flags::ONCE_PER_DAY))) {
             let now = self.world.calendar().map(|c| c.days_passed).unwrap_or(0.0);
             self.extra.entry(actor).or_default().package_chosen_at.insert(p, now);
@@ -810,8 +811,19 @@ impl<'a> Game<'a> {
                 self.extra.entry(a).or_default().package_ends = None;
                 continue;
             }
-            if self.extra.get(&a).is_some_and(|e| e.package_ends_by_schedule) && self.package_held(a).is_some() {
-                continue;
+            if self.extra.get(&a).is_some_and(|e| e.package_ends_by_schedule) {
+                match self.package_held(a) {
+                    // Its time is up: the actor wants to end it (IsContinuingPackagePCNear).
+                    Some("continue if PC near") => {
+                        // Not a package that runs on past its time until its goal is met.
+                        let p = self.extra.get(&a).and_then(|e| e.current_package);
+                        let runs_on = p.is_none_or(|p| self.package_has_done_state(p)) && self.extra.get(&a).is_some_and(|e| !e.package_goal_met);
+                        self.extra.entry(a).or_default().continuing_pc_near |= !runs_on;
+                        continue;
+                    }
+                    Some(_) => continue,
+                    None => {}
+                }
             }
             // A schedule duration ends the package only once its goal was met; until then
             // it runs on past its time, and ends as soon as the goal is met [observed:
@@ -919,10 +931,50 @@ impl<'a> Game<'a> {
     /// seconds after a schedule boundary]): choose again unless the current package is
     /// held ([`Game::package_held`]).
     pub fn update_package(&mut self, actor: FormId) -> Option<FormId> {
-        if self.package_held(actor).is_some() {
-            return self.extra.get(&actor).and_then(|e| e.current_package);
+        match self.package_held(actor) {
+            Some("continue if PC near") => {
+                // Whether the choice wanted another package is what
+                // IsContinuingPackagePCNear reads ([`Game::continuing_package_pc_near`]).
+                let wants = self.would_choose_another(actor);
+                if let Some(e) = self.extra.get_mut(&actor) {
+                    e.continuing_pc_near = wants;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if let Some(e) = self.extra.get_mut(&actor) {
+                    e.continuing_pc_near = false;
+                }
+                return self.evaluate_package(actor);
+            }
         }
-        self.evaluate_package(actor)
+        self.extra.get(&actor).and_then(|e| e.current_package)
+    }
+
+    /// Whether the package choice ([`Game::select_package`]) would now give `actor` a
+    /// package other than its current one, without making the choice: the script
+    /// package a finished choice would remove is kept.
+    fn would_choose_another(&mut self, actor: FormId) -> bool {
+        let Some(current) = self.extra.get(&actor).and_then(|e| e.current_package) else { return false };
+        let script = self.extra.get(&actor).and_then(|e| e.script_package);
+        let chosen = self.select_package(actor);
+        if let Some(e) = self.extra.get_mut(&actor) {
+            e.script_package = script;
+        }
+        chosen != Some(current)
+    }
+
+    /// `IsContinuingPackagePCNear`: the actor wants another package but its current
+    /// one, flagged Continue If PC Near, holds it because the player is in its cell
+    /// [documented: GECK wiki IsContinuingPackagePCNear, "the actor wants to switch to
+    /// a new package but can't because the player is in the same cell"]. "Wants" is
+    /// what the last periodic choice or schedule duration end found
+    /// (`RefExtra::continuing_pc_near`), read with the hold as it is now, so the
+    /// player leaving the cell reads 0 at once [hypothesis: whether the original
+    /// latches the wish at its periodic choice or checks it at each call is not known;
+    /// issue #7376].
+    pub fn continuing_package_pc_near(&self, actor: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| e.continuing_pc_near) && self.package_held(actor) == Some("continue if PC near")
     }
 
     /// The actors scripts created at run time (PlaceAtMe of an NPC_, CREA or leveled

@@ -1154,13 +1154,14 @@ mod tests {
         let (console, other) = unhandled_unused(&j);
         eprintln!("unhandled console functions: {console:?}
 unhandled other vanilla functions: {other:?}");
-        // #5258, #5444, #6306, and #5605 land as independent registrations. Account for whichever are present.
+        // #5258, #5444, #6306, #5605 and #7376 land as independent registrations. Account for whichever are present.
         let implemented = [
             "GetWindSpeed",
             "GetIsPlayableRace",
             "GetArmorRatingUpperBody",
             "GetWalkSpeed",
             "ChallengeLocked",
+            "IsContinuingPackagePCNear",
         ]
             .into_iter()
             .filter(|name| super::super::lookup_name(name).is_some())
