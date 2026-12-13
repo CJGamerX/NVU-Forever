@@ -609,6 +609,19 @@ true, an empty ability, invalid magic-item refusal and later synchronization of 
 different actor. These are NVForever implementation regressions, not native timing
 or original-mod acceptance claims.
 
+8a. **AddSpell, AddSpellNS and RemoveSpell return values**: AddSpell and AddSpellNS
+   return 1 when they give the actor a SPEL it lacked and 0 when it already has it or
+   the form is an enchantment or ingestible; RemoveSpell returns 1 for a SPEL, a second
+   call too [observed: Fallout: New Vegas `1.4.0.525` (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, isolated clean-room staging copy, read-only `PrintToConsole` probe `w6d12_01_addspell_addspellns_removespell_returns_and_pools` (`tools/capture/nvse/catalogs/wave6d12_magic_effects_explosions_proj.json`); zero DLL, PDB, or third-party source consulted; reported in #4615]:
+
+   ```text
+   PROBE|w6d12_01_addspell_addspellns_removespell_returns_and_pools|add(1,0,is=1)|rem(1,1,is=1)|ns(1,0,is=1,r=1)|hp0(200,200,200)|hp1(200,200,200)|hp2(200,200,200)|bad(m=10,e=10,a=10)
+   ```
+
+   The catalogue lists all three as void; the values are returned anyway, so
+   `set x to AddSpell …` reads them. RemoveSpell of a form that is no SPEL returns 0,
+   and AddSpell called on a base form 0 [hypothesis: not measured].
+
 9. **Live `SetObjectEffect` (`EITM`) overrides**: `SetObjectEffect form [effect]` sets or
    clears (when `effect` is omitted or null `0`) the object effect (`EITM`) of an `ARMO`,
    `WEAP`, or `EXPL` base form [documented: GECK wiki SetObjectEffect], rejecting

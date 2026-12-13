@@ -5117,7 +5117,21 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     without a fade (a forced weather). A jump of at least 0.05 game hours (3 game minutes) in one frame is
     a Wait, Sleep or Fast Travel: the cloud clock moves on by 120 s for each game hour skipped
     (`GAME_HOUR_TO_CLOUD_SECS`, one game hour at the default time scale of 30), so the clouds have moved
-    when the player looks up again. The maps drift with the weather's own drift plus a fixed 180 and 110
+    when the player looks up again. The game clock it watches (`SkyState::clock_hours`, #7797) is the
+    calendar's date as a count of days from year 0 (GameYear, GameMonth, GameDay, which the simulation
+    rolls when the hour wraps) times 24 plus GameHour, so it runs on through noon and midnight and the
+    same moment of a game reads the same in any session; the whole part of GameDaysPassed turns at the
+    hour the game began (noon in a new game), and `days_passed * 24 + hour` stepped a day on there and a
+    day back at midnight, each taken for a 24-hour wait. `sky_follows_game` notes the calendar on the
+    frames it follows or sets the game clock, with the simulation world it read it from; the detector
+    compares no clocks across a change of that world or from before the first note, so a load, whose
+    save's globals arrive in a new world under the loading screen, is no jump [design]. A script writing
+    the date moves the clock by whole days, which counts as a jump. Readers of `days_passed * 24 + hour`
+    (or of `days_passed` with the hour) that remain, with the same noon and midnight steps: the weather
+    fade's whole-day wait (sky.rs `follow_game_clock`, a whole-day wait read every game day where
+    GameDaysPassed turns), the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`, whose
+    count steps 1440 on and back), the hour index of the climate's volatility rolls (`follow_climate`) and
+    the moon phase [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype

@@ -834,6 +834,29 @@ impl ScopeState {
         self.interop.drain_pending_topics()
     }
 
+    pub(super) fn shader_budget(&self) -> crate::phase3c::ShaderBudget {
+        self.phase3c.as_deref().map(|host| host.shader_budget()).unwrap_or_default()
+    }
+
+    pub(super) fn has_effective_post_shader(
+        &self,
+        owner: &OwnerScope,
+        mod_id: &str,
+        shader_key: &str,
+    ) -> bool {
+        let tx = self.open.get(owner);
+        if tx.is_some_and(|t| t.staged_post_shaders.values().any(|k| k == shader_key)) {
+            return true;
+        }
+        if let Some(tok) = self
+            .phase3c
+            .as_deref()
+            .and_then(|h| h.post_shader_token(mod_id, shader_key))
+        {
+            return !tx.is_some_and(|t| t.staged_removed_post_shaders.contains(&tok));
+        }
+        false
+    }
 
     pub(super) fn has_effective_render_camera(
         &self,
