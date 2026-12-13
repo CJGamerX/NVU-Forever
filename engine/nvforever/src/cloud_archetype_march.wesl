@@ -885,7 +885,11 @@ fn arch_density_cells(
     let lip = clamp(1.0 - above_c / ARCH_LIP, 0.0, 1.0);
     // Held just over one: a profile far above the softness pinned the body at full density
     // whatever the shape noise read, and the crowns came out as smooth pillows.
-    let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip), 1.0);
+    // A cloud the form enlarges (`form.x` under 0: varsize, tufts) takes the enlargement at its
+    // base and none at its top (the height table's R reaches 1 there), so its column still closes
+    // at h_local 1 as an unshifted cloud's does, instead of being sliced flat by the top's cut.
+    // Unchanged where the form shrinks a cloud or is off.
+    let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - max(-form.x, 0.0) * lut.r, 1.0);
     if d_prof <= 0.0 {
         return vec3<f32>(0.0, h_local, amb_h);
     }
