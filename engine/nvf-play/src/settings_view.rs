@@ -1408,7 +1408,8 @@ mod tests {
         assert_eq!(RowId::Control(ControlRow::Binding(Control::Jump, InputDevice::Controller)).name(&list), "padbind:Jump");
         assert_eq!(RowId::Heading(heading(&list, &l, "difficulty")).name(&list), "[Gameplay > Game]");
         assert_eq!(key(&list, "god-mode").name(&list), "god-mode");
-        assert_eq!(rail(&l).len(), 2 + TAB_ORDER.len() + 2);
+        // Changed, the tabs, Defaults and Back: no Search line (#6625).
+        assert_eq!(rail(&l).len(), 1 + TAB_ORDER.len() + 2);
         // Every Controls row has its place in the table.
         for c in ControlRow::all() {
             assert!(l.control_placement(&c.table_name()).is_some(), "{} has no place", c.name());

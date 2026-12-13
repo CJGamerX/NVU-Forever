@@ -7722,7 +7722,7 @@ mod tests {
     /// The view's scope, keys and text, and the row chosen.
     fn page_state(app: &App) -> (SettingsScope, SettingsFocus, String, Page) {
         let view = app.world().resource::<PauseView>();
-        (view.scope, view.focus, view.search.query.clone(), app.world().resource::<Page>().clone())
+        (view.scope, view.focus, view.search.query.clone(), *app.world().resource::<Page>())
     }
 
     /// #6625: the box is over every tab; typing in it lists the results as each letter comes,
