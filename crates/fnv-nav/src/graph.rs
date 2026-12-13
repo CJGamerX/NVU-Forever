@@ -214,6 +214,14 @@ pub struct NavGraph {
     /// hangar has two pairs of doors on the same spot, one into each version of the
     /// hangar, and only one pair is enabled at a time (issue #2566).
     pub disabled_doors: std::collections::HashSet<u32>,
+    /// Load doors whose base has DOOR FNAM Minimal Use as placed: "This keeps NPCs from
+    /// using the door as a shortcut" [documented: GECK wiki, Door]. Built from the load
+    /// order ([`NavGraph::build`]).
+    pub minimal_use_authored: std::collections::HashSet<u32>,
+    /// The load doors that are Minimal Use now: [`NavGraph::minimal_use_authored`] with a
+    /// script's SetMinimalUse applied ([`NavGraph::sync_minimal_use`]). A path goes through
+    /// one only when there is no way without ([`crate::path::PathParams::through_minimal_use`]).
+    pub minimal_use_doors: std::collections::HashSet<u32>,
     /// The up component of each triangle's unit normal (1 level, 0 vertical): the cosine
     /// of its slope.
     pub up: Vec<f32>,
@@ -383,7 +391,18 @@ impl NavGraph {
         // Load doors and doors that open in place alike (#2405): one disabled as placed
         // is not there.
         let doors = g.door_refs();
-        g.disabled_doors = doors.into_iter().filter(|&d| !authored_enabled(lo, schema, d)).collect();
+        g.disabled_doors = doors.iter().copied().filter(|&d| !authored_enabled(lo, schema, d)).collect();
+        // Minimal Use, by base (DOOR FNAM 0x08).
+        let mut minimal: HashMap<u32, bool> = HashMap::new();
+        g.minimal_use_authored = doors
+            .into_iter()
+            .filter(|&d| {
+                fnv_world::placed::placement(lo, schema, d).and_then(|p| p.base).is_some_and(|base| {
+                    *minimal.entry(base).or_insert_with(|| fnv_world::placed::door_record(lo, schema, base).is_some_and(|r| r.flags & fnv_world::placed::door_flags::MINIMAL_USE != 0))
+                })
+            })
+            .collect();
+        g.minimal_use_doors = g.minimal_use_authored.clone();
         g.learn_obstacles(lo, schema, ix);
         g
     }
@@ -770,6 +789,23 @@ impl NavGraph {
             Some(l) => self.door_locks.insert(door, l),
             None => self.door_locks.remove(&door),
         };
+    }
+
+    /// Bring the Minimal Use doors in line with the game: the authored ones
+    /// ([`NavGraph::minimal_use_authored`]) with `overrides` (door, Minimal Use: a script's
+    /// SetMinimalUse) applied over them. Returns whether any door changed.
+    pub fn sync_minimal_use(&mut self, overrides: impl IntoIterator<Item = (u32, bool)>) -> bool {
+        let mut now = self.minimal_use_authored.clone();
+        for (d, on) in overrides {
+            if on {
+                now.insert(d);
+            } else {
+                now.remove(&d);
+            }
+        }
+        let changed = now != self.minimal_use_doors;
+        self.minimal_use_doors = now;
+        changed
     }
 
     /// Every door reference the graph knows: the load doors leaving its triangles and
