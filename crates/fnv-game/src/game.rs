@@ -4432,9 +4432,13 @@ impl<'a> Game<'a> {
 
     /// Store into a variable by its declared type: integer variables truncate (see
     /// [`to_int_storage`]), float/ref variables keep the value.
+    ///
+    /// The declared type is borrowed from the game data, not cloned (a `string_var` or
+    /// `array_var` type is a `String`); this runs for every `Set` into an instance's
+    /// variable [observed: 2026-12-12, the script profiler, 244-plugin load order].
     pub fn store(&mut self, key: InstKey, script: Option<FormId>, index: u16, v: Value, unit: &str, letter_int: bool) {
         let data = self.data;
-        let decl = script.and_then(|s| data.script(s)).and_then(|c| c.var_type(index).cloned());
+        let decl = script.and_then(|s| data.script(s)).and_then(|c| c.var_type(index));
         let is_added = script.is_some_and(|s| self.added_var_name(s, index).is_some());
         if script.is_some() && decl.is_none() && !is_added {
             self.emit(EventKind::UndeclaredVariable { owner: key.label(), index, unit: unit.to_string() });
@@ -10789,12 +10793,22 @@ impl Host for Exec<'_, '_> {
     fn shared_steps(&mut self) -> Option<&mut u64> {
         Some(&mut self.game.run_steps)
     }
+    /// The declared type is borrowed, not cloned: the VM asks this on every read and write
+    /// of a variable in an extended expression (`let`, `eval`, `if eval`, foreach), and a
+    /// `string_var`/`array_var` type is a `String`, so each ask copied one [observed:
+    /// 2026-12-12, the script profiler, 244-plugin load order: ~1 µs per statement].
     fn var_kind(&mut self, var: &VarRef) -> fnv_script::vm::VarKind {
         use fnv_script::vm::VarKind;
         let VarSlot::Local { index, .. } = var.var else { return VarKind::Value };
-        let ty = match var.on {
-            None => self.unit.var_type(index).cloned(),
-            Some(r) => self.remote(r).ok().and_then(|(_, s)| self.game.data.script(s)).and_then(|c| c.var_type(index).cloned()),
+        let ty: Option<&VarType> = match var.on {
+            None => self.unit.var_type(index),
+            Some(r) => match self.remote(r) {
+                Ok((_, s)) => {
+                    let data = self.game.data;
+                    data.script(s).and_then(|c| c.var_type(index))
+                }
+                Err(_) => None,
+            },
         };
         match ty {
             Some(VarType::Other(t)) if t == "string_var" => VarKind::String,
@@ -10954,27 +10968,35 @@ impl Host for Exec<'_, '_> {
                 self.game.set_global_by_script(g, v).map_err(|e| e.to_string())?;
                 self.game.emit(EventKind::GlobalSet { global: g, value: v });
             }
+            // The declared type is looked up once (a scan of the unit's variables), and the
+            // unit's key is lent from its shared copy instead of built as a new `String`
+            // per `Set`: `Game::store` only reads it to name an undeclared variable
+            // [observed: 2026-12-12, the script profiler, 244-plugin load order: ~900 ns
+            // per statement in scripts of plain math and variables].
             (None, VarSlot::Local { index, letter }) => match &mut self.locals {
                 Locals::Temp(m) => {
-                    let int = matches!(self.unit.var_type(index), Some(VarType::Int)) || (self.unit.var_type(index).is_none() && short(letter));
+                    let ty = self.unit.var_type(index);
+                    let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     m.insert(index, if int { Value::Num(to_int_storage(value.num()) as f64) } else { value });
                 }
                 Locals::Shared(slot) => {
-                    let int = matches!(self.unit.var_type(index), Some(VarType::Int)) || (self.unit.var_type(index).is_none() && short(letter));
+                    let ty = self.unit.var_type(index);
+                    let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     let stored = if int { Value::Num(to_int_storage(value.num()) as f64) } else { value };
                     if let Some(c) = self.game.lambda_captures.get_mut(*slot).and_then(Option::as_mut) {
                         c.vars.insert(index, stored);
                     }
                 }
                 Locals::Console => {
-                    let int = matches!(self.unit.var_type(index), Some(VarType::Int)) || (self.unit.var_type(index).is_none() && short(letter));
+                    let ty = self.unit.var_type(index);
+                    let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     self.game.console_locals.values.insert(index, if int { Value::Num(to_int_storage(value.num()) as f64) } else { value });
                 }
                 Locals::Instance(k) => {
                     let k = *k;
                     let script = self.game.instances.get(&k).and_then(|i| i.script);
-                    let unit = self.unit.key();
-                    self.game.store(k, script, index, value, &unit, short(letter));
+                    let compiled = self.unit;
+                    self.game.store(k, script, index, value, compiled.shared_key(), short(letter));
                     if self.game.cfg.trace_locals {
                         let value = self.game.var(k, index);
                         let name = self.game.var_name(script, index);
@@ -10984,8 +11006,8 @@ impl Host for Exec<'_, '_> {
             },
             (Some(r), VarSlot::Local { index, letter }) => {
                 let (key, script) = self.remote(r)?;
-                let unit = self.unit.key();
-                self.game.store(key, Some(script), index, value, &unit, short(letter));
+                let compiled = self.unit;
+                self.game.store(key, Some(script), index, value, compiled.shared_key(), short(letter));
                 // A guest's script's own write to a reference's variable is read back by
                 // that script, not the host's.
                 if let (true, InstKey::Ref { reference }, Locals::Instance(InstKey::Ref { reference: me })) = (self.game.coop_guest, key, &self.locals) {
