@@ -1,5 +1,5 @@
 use super::{Data, InstanceIdentity};
-use crate::modifiers::InstanceGeneration;
+use crate::modifiers::{InstanceGeneration, TierKind};
 use crate::{Manifest, Package, Runtime};
 use anyhow::{ensure, Result};
 use fnv_vfs::Vfs;
@@ -18,6 +18,8 @@ pub(super) struct GuestStart<'a> {
     pub scripts: Option<&'a ScriptFiles>,
     pub check_only: bool,
     pub generation: InstanceGeneration,
+    /// Which store this is: gameplay, visual or motion.
+    pub tier: TierKind,
 }
 
 pub(super) enum PackageSource {

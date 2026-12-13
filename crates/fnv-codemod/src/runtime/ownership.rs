@@ -28,6 +28,7 @@ use crate::phase3f::{
     Phase3fAction, Phase3fCommand, Phase3fHost, UiMenuEvent, MAX_GLOBAL_PREVIEW_3D,
     MAX_PREVIEW_3D_PER_PANEL, MAX_WIDGETS_PER_PANEL,
 };
+use crate::phase4a::{Phase4aAction, Phase4aCommand, Phase4aHost};
 use crate::phase3h::{
     ActiveReverbInfo, Phase3hAction, Phase3hCommand, Phase3hHost, SimAgentEvent, SimAgentSnapshot,
     SimAgentState, MAX_GLOBAL_REVERB_ZONES, MAX_REVERB_ZONES_PER_MOD,
@@ -53,6 +54,8 @@ pub enum RetireReason {
     VisualFault,
     /// Gameplay reclaimed the visual store's memory.
     VisualEviction,
+    /// The motion store failed too many calls in a row.
+    MotionFault,
     /// `Host::shutdown`.
     Shutdown,
     /// A save restore started a new session.
@@ -162,6 +165,10 @@ enum ScopeAction {
         owner: OwnerScope,
         command: Phase3hCommand,
     },
+    Phase4a {
+        owner: OwnerScope,
+        command: Phase4aCommand,
+    },
     InteropPublish {
         publisher_mod_id: String,
         topic: String,
@@ -221,6 +228,7 @@ pub struct ScopeState {
     phase3e: Option<Arc<dyn Phase3eHost>>,
     phase3f: Option<Arc<dyn Phase3fHost>>,
     phase3h: Option<Arc<dyn Phase3hHost>>,
+    phase4a: Option<Arc<dyn Phase4aHost>>,
     committed_sim_agent_keys: BTreeMap<OwnerScope, BTreeMap<HandleToken, String>>,
     committed_reverb_layers: BTreeMap<OwnerScope, BTreeSet<String>>,
     interop: InteropRegistry,
@@ -252,6 +260,7 @@ impl ScopeState {
             phase3e: None,
             phase3f: None,
             phase3h: None,
+            phase4a: None,
             committed_sim_agent_keys: BTreeMap::new(),
             committed_reverb_layers: BTreeMap::new(),
             interop: InteropRegistry::default(),
@@ -332,6 +341,14 @@ impl ScopeState {
 
     pub(super) fn set_phase3h(&mut self, host: Arc<dyn Phase3hHost>) {
         self.phase3h = Some(host);
+    }
+
+    pub(super) fn set_phase4a(&mut self, host: Arc<dyn Phase4aHost>) {
+        self.phase4a = Some(host);
+    }
+
+    pub(super) fn phase4a(&self) -> Option<Arc<dyn Phase4aHost>> {
+        self.phase4a.clone()
     }
 
     pub(super) fn drain_phase3h_events(&self) -> Vec<SimAgentEvent> {
@@ -1203,6 +1220,11 @@ impl ScopeState {
                             phase3e.apply_actions(&[Phase3eAction::Command { owner, command }]);
                         }
                     }
+                    ScopeAction::Phase4a { owner, command } => {
+                        if let Some(phase4a) = &self.phase4a {
+                            phase4a.apply_actions(&[Phase4aAction::Command { owner, command }]);
+                        }
+                    }
                     ScopeAction::Phase3f { owner, command } => {
                         if let Some(phase3f) = &self.phase3f {
                             phase3f.apply_actions(&[Phase3fAction::Command { owner, command }]);
@@ -1289,6 +1311,9 @@ impl ScopeState {
                         if let Some(phase3f) = &self.phase3f {
                             phase3f.apply_actions(&[Phase3fAction::Scope(event.clone())]);
                         }
+                        if let Some(phase4a) = &self.phase4a {
+                            phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
+                        }
                         if let Some(phase3h) = &self.phase3h {
                             phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
                         }
@@ -1349,6 +1374,11 @@ impl ScopeState {
         }
         if let Some(phase3f) = &self.phase3f {
             for (owner, token) in phase3f.drain_finished_handles() {
+                released_count += self.handles.release_any(&owner, token).len();
+            }
+        }
+        if let Some(phase4a) = &self.phase4a {
+            for (owner, token) in phase4a.drain_finished_handles() {
                 released_count += self.handles.release_any(&owner, token).len();
             }
         }
@@ -1423,6 +1453,9 @@ impl ScopeState {
                 }
                 if let Some(phase3f) = &self.phase3f {
                     phase3f.apply_actions(&[Phase3fAction::Scope(event.clone())]);
+                }
+                if let Some(phase4a) = &self.phase4a {
+                    phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
                 }
                 if let Some(phase3h) = &self.phase3h {
                     phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
@@ -1674,6 +1707,23 @@ impl ScopeState {
             None => {
                 if let Some(phase3e) = &self.phase3e {
                     phase3e.apply_actions(&[Phase3eAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn record_phase4a_command(&mut self, owner: &OwnerScope, command: Phase4aCommand) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => transaction.actions.push(ScopeAction::Phase4a {
+                owner: owner.clone(),
+                command,
+            }),
+            None => {
+                if let Some(phase4a) = &self.phase4a {
+                    phase4a.apply_actions(&[Phase4aAction::Command {
                         owner: owner.clone(),
                         command,
                     }]);
@@ -2016,6 +2066,9 @@ impl ScopeState {
         }
         self.committed_sim_agent_keys.remove(owner);
         self.committed_reverb_layers.remove(owner);
+        if let Some(phase4a) = &self.phase4a {
+            phase4a.apply_actions(&[Phase4aAction::Scope(event.clone())]);
+        }
         if let Some(phase3h) = &self.phase3h {
             phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
         }
@@ -2175,6 +2228,7 @@ impl super::Host {
         let module = self.mods.iter().find(|m| m.id == id)?;
         match tier {
             TierKind::Gameplay => Some(module.gameplay.as_ref()?.store.data().scope.owner.clone()),
+            TierKind::Motion => Some(module.motion.as_ref()?.store.data().scope.owner.clone()),
             TierKind::Visual => Some(
                 module
                     .visual
@@ -2282,6 +2336,7 @@ impl super::Host {
             }
         }
         *module.visual.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        module.motion = None;
         self.loaded
             .write()
             .unwrap_or_else(PoisonError::into_inner)

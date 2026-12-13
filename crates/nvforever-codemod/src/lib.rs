@@ -9,6 +9,7 @@ pub use hook::*;
 pub mod v02;
 #[cfg(feature = "v03")]
 pub mod v03;
+pub mod v04;
 
 #[doc(hidden)]
 #[allow(

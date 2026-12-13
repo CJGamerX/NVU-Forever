@@ -40,6 +40,7 @@ use bevy::prelude::*;
 use nvf_play::pause::GROUP_MENUS;
 use nvf_play::settings::{add_choice_list, add_setting, choice_index, ChoiceList, Setting, Slider};
 
+mod motion_budget;
 mod shader_budget;
 
 // The groups the rows register with, one short word each; which tab and heading the pause
@@ -300,6 +301,7 @@ pub fn register(app: &mut App) {
     if app.world().contains_resource::<nvf_play::codemods::Launch>() {
         crate::codemod_gltf::budget::register(app);
         shader_budget::register(app);
+        motion_budget::register(app);
     }
     if app.world().contains_resource::<FlashlightLook>() {
         register_flashlight(app);
@@ -553,6 +555,10 @@ fn register_third_motion(app: &mut App) {
             slider: None,
         },
     );
+    // A code mod that poses the player's body leans it itself (`player_body::drive_body`).
+    nvf_play::settings::set_disabled_status(app, "detached-camera-lean", |w| {
+        w.get_resource::<nvf_play::codemod_p4a::PlayerPosedByMod>().is_some_and(|m| m.0).then_some("Off (set by a code mod)")
+    });
 }
 
 /// The group the flashlight's rows register with (Tweaks › Quality of Life › Flashlight,
