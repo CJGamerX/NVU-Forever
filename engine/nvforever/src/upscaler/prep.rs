@@ -223,11 +223,17 @@ pub(crate) fn extract(
     play_state: Extract<Option<Res<State<nvf_play::PlayState>>>>,
     pipboy_screen: Extract<Option<Res<nvf_play::pipboy::PipBoyScreen>>>,
     swaps: Extract<Option<Res<nvf_play::seamless::SwapCount>>>,
+    (pipboy, native_row): (Extract<Option<Res<nvf_play::pipboy::PipBoy>>>, Extract<Option<Res<super::pipboy_native::PipBoyNativeRes>>>),
 ) {
     let mut active = Vec::new();
+    // Sharp Pip-Boy screen (#6619, `pipboy_native.rs`): the view at the window's size while
+    // the Pip-Boy is up on the arm.
+    let native = super::pipboy_native::wanted(native_row.as_ref().is_some_and(|row| row.on), pipboy.as_deref(), pipboy_screen.as_deref());
+    super::pipboy_native::say(native);
     for (entity, camera, projection, transform, fsr, dlss, sgsr2, scale) in &cameras {
         // A temporal upscaler wins over a render scale: it already draws below the window's size.
         let settings = camera_settings(fsr, dlss, sgsr2, support.0).or(scale.map(|s| UpscaleSettings::Scale(s.0)));
+        let settings = settings.and_then(|s| super::pipboy_native::settings(s, native));
         let (Some(settings), Projection::Perspective(projection)) = (settings, projection) else { continue };
         if !camera.is_active || camera.physical_viewport_size().is_none_or(|s| s.x < 32 || s.y < 32) {
             continue;
