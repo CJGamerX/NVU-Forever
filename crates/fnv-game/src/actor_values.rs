@@ -277,10 +277,13 @@ impl<'a> Game<'a> {
     }
 
     /// A creature's type (CREA DATA type code: 0 Animal … 5 Feral Ghoul … 7 Giant),
-    /// from the definition supplying its stats, as GetIsCreatureType reads it; `None`
-    /// for NPCs.
+    /// from the definition supplying its traits, its leveled list's pick included: the
+    /// Creature Type is on the creatures' Traits tab, which "Use Traits" supplies
+    /// [documented: GECK wiki Traits Tab - Creatures; Category:Creatures, Template Data,
+    /// "Each checkbox corresponds to a tab"; issue #7380]. GetIsCreatureType,
+    /// GetCreatureType, the kill challenges and re-arming all read it. `None` for NPCs.
     pub fn creature_type(&self, r: FormId) -> Option<i64> {
-        self.stats_def(r).and_then(|d| d.creature_type)
+        self.traits_def(r).and_then(|d| d.creature_type)
     }
 
     /// A creature's CREA `TNAM` "Turning Speed" ("How quickly the creature rotates", on

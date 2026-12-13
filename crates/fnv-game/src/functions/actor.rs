@@ -1111,8 +1111,8 @@ pub fn is_child(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 pub fn get_is_creature_type(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let t = a.code(0)? as i64;
-    // The type sits in CREA DATA with the stats [hypothesis: it follows the "Stats" flag].
-    yes(g.stats_def(r).and_then(|d| d.creature_type) == Some(t))
+    // The Traits source's type (`Game::creature_type`, #7380).
+    yes(g.creature_type(r) == Some(t))
 }
 
 /// Whether `r` is spared death: knocked out at zero health instead of killed (combat,
