@@ -69,7 +69,8 @@ No NVForever row counts for these, so a preset leaves them unused:
   (16x on, 8x off), and the presets never touch those.
 - `[Display] iMaxDecalsPerFrame`, `fDecalLOD1`, `fDecalLOD2`: the impact decals have no
   settings row (impact-decals.md).
-- `[Display] iTexMipMapSkip`, `iTexMipMapMinimum`: no row sets a texture size.
+- `[Display] iTexMipMapSkip`, `iTexMipMapMinimum`: not read. The Texture size row
+  (`texture-size`, #3780) is NVForever's own, and no preset sets it.
 - `[Display] iActorShadowCountInt`, `iActorShadowCountExt`, `iShadowMapResolution`: no
   row counts actors' shadows; the sun's shadow map size is the Shadow resolution row's
   (`shadow-resolution`, #2843), which no preset sets until the maintainer decides how the

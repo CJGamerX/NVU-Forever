@@ -896,7 +896,13 @@ test checks the name against `functions.json`). Dispatch is by opcode only.
 - **Added with dialogue (3, 2026-10-10, docs/spec-notes/dialogue.md §6)**:
   StartConversation (with the player as target: the conversation starts at once),
   GetTalkedToPC, GetDialogueEmotion. All three were stubs before; they are still named
-  in the stub list below as it stood after round 4.
+  in the stub list below as it stood after round 4. A StartConversation whose speaker
+  must first walk up to the player (the walk-up it still owes, `Game::walk_up_greets`)
+  is dropped for good when the speaker is disabled, dies or is deleted before it gets
+  there: an Enable soon after does not bring it back, and the conversation starts only
+  if a script calls StartConversation again (`functions::refs::drop_orders`, with the
+  script's weapon use and Look) [design, #7043; what the original does with an owed
+  walk-up across a Disable and Enable is not observed].
 - **Furniture (2026-10-10)**: GetSitting, GetSleeping, GetFurnitureMarkerID,
   IsCurrentFurnitureRef and IsCurrentFurnitureObj answer from the use set on the actor
   (`Game::set_furniture_use`, docs/spec-notes/furniture.md §2–3); 0 for an actor on no
@@ -1147,6 +1153,29 @@ archetypes are Layer 6. In the intro walk-through the concussion spell (PlayerCo
 CastImmediateOnSelf) now starts its Concussion effect; its second effect's condition
 (PerceptionCondition ≤ 0) fails, so it does not start.
 
+[observed: `quest_self_cast_timing.steps.json`, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30;
+two runs on 2026-12-11 from a staged vanilla test save in Doc Mitchell's house
+with only FalloutNV.esm and the authored observer fixture active] In quest
+`GameMode`, the effect did not start on the line after the cast. It read
+marker 2 and had started by the next quest tick. The second block's readout
+stayed at its -1 sentinel. In two follow-up runs with the same staged save,
+the second block recorded zero starts and wrote marker 5. The effect started
+once and read marker 5, which the next quest tick also read. The follow-up uses
+the same capture job with [`quest_game_mode_boundary.gek`](../../tools/capture/jobs/v11/quest_game_mode_boundary.gek).
+In quest `MenuMode` with a message box open, the start count stayed at 0
+through 120 capture loops. After dismissal and return to gameplay the count
+was 1 and the effect read the marker 4 written after the cast.
+The capture job is
+[`quest_self_cast_timing.steps.json`](../../tools/capture/jobs/v11/quest_self_cast_timing.steps.json).
+See the [fixture build and replay instructions](../../tools/capture/jobs/v11/quest_self_cast_observer.md)
+and the [recorded results](https://github.com/jojokengly/NVForever/tree/432bda03eaf0c6fd5b683e8e87eda45eff7b0b88).
+
+[design, #5470] NVForever applies direct quest `GameMode` player self-casts
+after the quest finishes its `GameMode` pass. For direct quest `MenuMode` player self-casts made under a
+message box, queue the casts in call order and apply them on the first gameplay
+frame that can accept them. The queue belongs to the running game. Other
+call sites apply the cast during the call.
+
 **Objects.** PlaceAtMe creates references with fnv-sim's `World::place` at the caller's
 cell and position with its angles [documented: catalogue notes; the distance and
 direction arguments do nothing, documented bug]: an inventory item as one reference
@@ -1188,7 +1217,8 @@ example]; 24 armor, 25 books, 29 ingredients, 30 lights, 31 misc, 41 ammo, 46 ke
 community; the masters pass 24, 26, 31, 40, 41, 47 together, observed].
 
 **Actors and factions.** IsChild reads the race's Child flag; GetIsCreatureType the
-CREA DATA type [documented]. Essential = the base flag (ACBS, or SetEssential) or the
+CREA DATA type [documented], of the actor's "Use Traits" source (`Game::creature_type`,
+which GetCreatureType, the kill challenges and re-arming read too; #7380). Essential = the base flag (ACBS, or SetEssential) or the
 reference flag (SetActorRefEssential), which cannot clear the base's [documented].
 KillActor records its killer for IsKiller. Faction reactions are FACT XNAM with
 SetEnemy/SetAlly overrides (flag 0 enemy / ally, 1 neutral / friend) [documented].
@@ -1482,8 +1512,8 @@ once per unit), `unhandled`, `call_failed`, `script_error`, `skipped`,
 `undeclared_variable`, and from round 4 `menu_opened`, `menu_closed`, `line_started`,
 `line_ended`, `no_line`, and from the dialogue work `dialogue_started`, `response_said`,
 `choices_offered`, `choice_made`, `topic_added`, `dialogue_ended`, and `assault_alarm`
-for SendAssaultAlarm with a faction: its victim and the members alive, absent and dead,
-#2926); `final` (frames,
+for SendAssaultAlarm with a faction: its victim, how many members turned (`turned`,
+#7055) and the members alive, absent and dead, #2926); `final` (frames,
 the running conversation `dialogue`, every touched quest with stages, objectives and
 named variables, the player state, reported references, unhandled and stubbed call
 counts).
