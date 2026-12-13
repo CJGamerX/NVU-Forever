@@ -814,6 +814,8 @@ pub(crate) const FPS_COUNTER_NOTE: &str = "On: a panel of performance readings a
 pub(crate) const FPS_COUNTER_SWITCHES: &str = "--fps";
 
 /// The upscaling row's note (#2242), NVForever's own words [design].
+/// The version row's note (#5092).
+pub(crate) const FPS_VERSION_NOTE: &str = "The NVForever version and whether it is an official release or a local or fork build: last in the frame rate counter, first in the text overlay.";
 pub(crate) const FPS_UPSCALING_NOTE: &str = "The upscaler drawing now: its name and mode, and the sizes the world is drawn at and rebuilt to. Off and the window's size while nothing upscales.";
 
 /// The frame split row's note.
@@ -1050,6 +1052,15 @@ fn register_counter_rows(app: &mut App) {
             |w| w.resource::<FpsCounter>().rows.upscale,
             |w, on| w.resource_mut::<FpsCounter>().rows.upscale = on,
         ),
+        // [design, #5092] The build's version and provenance (`nvf_build::provenance`), on
+        // by default: in the counter's last row and the text overlay's first line.
+        row(
+            "fps-counter-version",
+            "Counter: version",
+            FPS_VERSION_NOTE,
+            |w| w.resource::<FpsCounter>().rows.version,
+            |w, on| w.resource_mut::<FpsCounter>().rows.version = on,
+        ),
     ];
     for r in rows {
         add_setting(app, r);
@@ -1161,6 +1172,7 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("fps-counter-ram", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-loaded", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-upscaling", "a benchmark draws its own performance overlay, whatever this row says"),
+    ("fps-counter-version", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-low", "a benchmark draws its own performance overlay, whatever this row says"),
 ];
 

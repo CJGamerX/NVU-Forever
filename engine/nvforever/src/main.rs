@@ -3871,6 +3871,7 @@ fn overlay(
     mut buf: Local<String>,
     play_state: Option<Res<State<nvf_play::PlayState>>>,
     args: Res<Args>,
+    counter: Option<Res<perf_overlay::FpsCounter>>,
 ) {
     if args.no_overlay {
         return;
@@ -3880,6 +3881,7 @@ fn overlay(
     let c = fnv_world::cell_of(g.x, g.y);
     let s = &streamer.stats;
     buf.clear();
+    buf.push_str(overlay_build_line(counter.is_none_or(|c| c.rows.version)));
     let _ = std::fmt::Write::write_fmt(
         &mut *buf,
         format_args!(
@@ -3895,6 +3897,19 @@ fn overlay(
     if t.0 != *buf {
         t.0.clear();
         t.0.push_str(&buf);
+    }
+}
+
+/// The text overlay's first line: the build's tag (`NVForever 0.9.2 (local build)`,
+/// `nvf_build::tag`, the version and provenance the frame rate counter's version row shows)
+/// while the settings page's Counter: version row is on, nothing while it is off [design:
+/// #5092].
+fn overlay_build_line(shown: bool) -> &'static str {
+    static LINE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if shown {
+        LINE.get_or_init(|| format!("{}\n", nvf_build::tag()))
+    } else {
+        ""
     }
 }
 
@@ -4216,6 +4231,14 @@ mod tests {
     fn parse(a: &[&str]) -> Args {
         let line: Vec<String> = std::iter::once("nvforever").chain(a.iter().copied()).map(String::from).collect();
         Args::try_parse_from(with_default_mode(line)).unwrap()
+    }
+
+    /// #5092: the text overlay starts with the build's tag while the version row is on.
+    #[test]
+    fn the_text_overlay_names_the_build_while_the_version_row_is_on() {
+        assert_eq!(super::overlay_build_line(true), format!("{}\n", nvf_build::tag()));
+        assert!(super::overlay_build_line(true).starts_with(&format!("NVForever {} (", nvf_build::describe())));
+        assert_eq!(super::overlay_build_line(false), "");
     }
 
     /// #5135: `--graphics-only`'s help names every key it takes (graphics.rs `KEYS`).

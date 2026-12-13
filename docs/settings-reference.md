@@ -1347,6 +1347,21 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
   frame or two, showing the upscaler without sizes until then.
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `fps-counter-version`: Counter: version
+
+- On the page: The NVForever version and whether it is an official release or a local or
+  fork build: last in the frame rate counter, first in the text overlay.
+- In full: The build's version (with a nightly's build id) and who made it, on by default:
+  official release or official nightly (the project's own release or nightly workflow made
+  it), fork build (another repository's copy of those workflows, named in the text overlay),
+  or local build (built anywhere else, so it may hold changes of its own). The counter's last
+  row reads `NVF 0.9.2 official release`; the text overlay's first line `NVForever 0.9.2
+  (official release)`, with the commit when the build knows it. It is the check the player
+  reports and the benchmark results read (`nvf_build::provenance`, #5092). Not greyed while
+  the counter is off: the text overlay follows it too. A benchmark's own overlay leaves it
+  out. Self-reported by the build, so a label, never proof a build is genuine.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `fps-counter-low`: Counter: last figure
 
 - On the page: The frame rate row's last figure, over 10 seconds: 1% low (the mean of the
