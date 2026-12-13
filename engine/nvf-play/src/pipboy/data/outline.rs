@@ -180,7 +180,15 @@ pub struct Outline {
     pub feet: f32,
     /// Where each ray landed (row by row from the top), as far as the grid is done.
     pub heights: Vec<Option<f32>>,
+    /// Pre-seeded samples carried over from an overlapping outline (`Some(height_opt)` skips
+    /// raycasting; `None` or indices past the end still cast a ray). Cleared once consumed.
+    pub(crate) preseeded: Vec<Option<Option<f32>>>,
     pub image: Option<Handle<Image>>,
+}
+
+/// Whether two outlines' keys share the same cell/worldspace and height band.
+pub(crate) fn same_place_key(a: &OutlineKey, b: &OutlineKey) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2[2] == b.2[2]
 }
 
 impl Outline {
@@ -211,6 +219,7 @@ impl Outline {
             interior: g.key().0.is_some(),
             feet: g.feet(),
             heights: Vec::with_capacity(size[0] * size[1]),
+            preseeded: Vec::new(),
             image: None,
         }
     }
@@ -233,6 +242,7 @@ impl Outline {
             interior: interior.is_some(),
             feet,
             heights: Vec::new(),
+            preseeded: Vec::new(),
             image: None,
         }
     }
@@ -261,6 +271,122 @@ impl Outline {
         self.heights.len() >= self.size[0] * self.size[1]
     }
 
+    /// Whether the world rectangle `[min_x, max_x] x [min_y, max_y]` fits inside this grid's bounds.
+    pub(crate) fn covers_rect(&self, min_x: f32, max_x: f32, min_y: f32, max_y: f32) -> bool {
+        let west = self.origin[0];
+        let east = self.origin[0] + self.size[0] as f32 * self.step;
+        let north = self.origin[1];
+        let south = self.origin[1] - self.size[1] as f32 * self.step;
+        min_x >= west && max_x <= east && min_y >= south && max_y <= north
+    }
+
+    /// Reuse already-cast samples from overlapping same-place outlines of the same step size so
+    /// panning only casts rays for newly exposed strips. Donors are checked in slice order.
+    pub(crate) fn seed_from(&mut self, donors: &[&Outline]) {
+        if !self.step.is_finite() || self.step <= 0.0 {
+            return;
+        }
+        let total = self.size[0].saturating_mul(self.size[1]);
+        if total == 0 || !self.heights.is_empty() {
+            return;
+        }
+        let west = self.origin[0];
+        let east = self.origin[0] + self.size[0] as f32 * self.step;
+        let north = self.origin[1];
+        let south = self.origin[1] - self.size[1] as f32 * self.step;
+        let half_tol = 0.55 * self.step;
+
+        for &donor in donors {
+            if !same_place_key(&donor.key, &self.key) || (donor.step - self.step).abs() > 1e-4 || donor.heights.is_empty() || donor.size[0] == 0 || donor.size[1] == 0 {
+                continue;
+            }
+            let d_west = donor.origin[0];
+            let d_east = donor.origin[0] + donor.size[0] as f32 * donor.step;
+            let d_north = donor.origin[1];
+            let d_south = donor.origin[1] - donor.size[1] as f32 * donor.step;
+            if west >= d_east || east <= d_west || south >= d_north || north <= d_south {
+                continue;
+            }
+            let cols: Vec<Option<usize>> = (0..self.size[0])
+                .map(|x| {
+                    let wx = self.origin[0] + (x as f32 + 0.5) * self.step;
+                    let c = ((wx - donor.origin[0]) / donor.step - 0.5).round() as isize;
+                    (0..donor.size[0] as isize).contains(&c).then_some(c as usize).filter(|&cu| {
+                        let d_wx = donor.origin[0] + (cu as f32 + 0.5) * donor.step;
+                        (d_wx - wx).abs() <= half_tol
+                    })
+                })
+                .collect();
+            let rows: Vec<Option<usize>> = (0..self.size[1])
+                .map(|y| {
+                    let wy = self.origin[1] - (y as f32 + 0.5) * self.step;
+                    let r = ((donor.origin[1] - wy) / donor.step - 0.5).round() as isize;
+                    (0..donor.size[1] as isize).contains(&r).then_some(r as usize).filter(|&ru| {
+                        let d_wy = donor.origin[1] - (ru as f32 + 0.5) * donor.step;
+                        (d_wy - wy).abs() <= half_tol
+                    })
+                })
+                .collect();
+            if !cols.iter().any(Option::is_some) || !rows.iter().any(Option::is_some) {
+                continue;
+            }
+            if self.preseeded.is_empty() {
+                self.preseeded.resize(total, None);
+            }
+            for (y, &dr) in rows.iter().enumerate() {
+                let Some(dr) = dr else { continue };
+                let src_row = dr * donor.size[0];
+                if src_row >= donor.heights.len() {
+                    break;
+                }
+                let dst_row = y * self.size[0];
+                for (x, &dc) in cols.iter().enumerate() {
+                    let Some(dc) = dc else { continue };
+                    let idx = dst_row + x;
+                    if self.preseeded[idx].is_some() {
+                        continue;
+                    }
+                    if let Some(&h) = donor.heights.get(src_row + dc) {
+                        self.preseeded[idx] = Some(h);
+                    }
+                }
+            }
+        }
+    }
+
+    fn flush_preseeded(&mut self) {
+        let total = self.size[0] * self.size[1];
+        while self.heights.len() < total {
+            let i = self.heights.len();
+            let Some(Some(cached)) = self.preseeded.get(i).copied() else { break };
+            self.heights.push(cached);
+        }
+        if !self.preseeded.is_empty() && self.heights.len() >= self.preseeded.len() {
+            self.preseeded.clear();
+            self.preseeded.shrink_to_fit();
+        }
+    }
+
+    /// Reserve up to `ray_budget` uncached sample slots (flushing any pre-seeded runs for free)
+    /// and return `(height_index, ray_origin, reach)` for each slot that still needs a raycast.
+    pub(crate) fn collect_pending(&mut self, ray_budget: usize) -> Vec<(usize, [f32; 3], f32)> {
+        let (start, reach) = if self.interior { (INTERIOR_START, INTERIOR_REACH) } else { (EXTERIOR_START, EXTERIOR_REACH) };
+        let total = self.size[0] * self.size[1];
+        let mut rays = Vec::new();
+        self.flush_preseeded();
+        for _ in 0..ray_budget {
+            let i = self.heights.len();
+            if i >= total {
+                break;
+            }
+            let [x, y] = self.point(i);
+            self.heights.push(None);
+            rays.push((i, [x, y, self.feet + start], reach));
+            self.flush_preseeded();
+        }
+        rays
+    }
+
     /// The game point of sample `i`'s middle.
     fn point(&self, i: usize) -> [f32; 2] {
         let (x, y) = (i % self.size[0], i / self.size[0]);
@@ -268,10 +394,11 @@ impl Outline {
     }
 
     /// Cast up to `budget` more rays; `ray(origin, reach)` gives the height where a ray
-    /// straight down from `origin` lands.
+    /// straight down from `origin` lands. Pre-seeded samples advance without consuming `budget`.
     pub fn advance(&mut self, budget: usize, mut ray: impl FnMut([f32; 3], f32) -> Option<f32>) {
         let (start, reach) = if self.interior { (INTERIOR_START, INTERIOR_REACH) } else { (EXTERIOR_START, EXTERIOR_REACH) };
         let total = self.size[0] * self.size[1];
+        self.flush_preseeded();
         for _ in 0..budget {
             let i = self.heights.len();
             if i >= total {
@@ -279,6 +406,7 @@ impl Outline {
             }
             let [x, y] = self.point(i);
             self.heights.push(ray([x, y, self.feet + start], reach));
+            self.flush_preseeded();
         }
     }
 
@@ -469,5 +597,43 @@ mod tests {
                 assert!((hi_mid[1] - base_mid[1]).abs() < 1e-3);
             }
         }
+    }
+
+    #[test]
+    fn seed_from_pan_carries_over_hits_and_misses_and_casts_only_exposed_strip() {
+        let mut donor = Outline::sized(Some(1), 0, [0.0, 0.0], 0.0, Vec2::new(8.0, 4.0), INTERIOR_SCALE);
+        donor.size = [8, 4];
+        donor.origin = [0.0, 4.0 * INTERIOR_STEP];
+        // Include both hits and explicit `None` misses so we verify `None` misses aren't re-cast.
+        donor.advance(100, |p, _| if p[0] > 4.0 * INTERIOR_STEP { Some(p[0] + p[1]) } else { None });
+        assert!(donor.done());
+
+        // Invalid or non-positive step sizes are ignored defensively without panicking.
+        for bad_step in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            let mut bad = Outline::sized(Some(1), 0, [0.0, 0.0], 0.0, Vec2::new(8.0, 4.0), INTERIOR_SCALE);
+            bad.step = bad_step;
+            bad.seed_from(&[&donor]);
+            assert!(bad.preseeded.is_empty());
+        }
+
+        // Pan east by 2 columns and north by 0.25 step (testing nearest-cell reuse inside bounds).
+        let mut next = Outline::sized(Some(1), 0, [2.0 * INTERIOR_STEP, 0.0], 0.0, Vec2::new(8.0, 4.0), INTERIOR_SCALE);
+        next.size = [8, 4];
+        next.origin = [2.0 * INTERIOR_STEP, 4.25 * INTERIOR_STEP];
+        next.seed_from(&[&donor]);
+
+        let mut cast_count = 0usize;
+        next.advance(usize::MAX, |p, _| {
+            cast_count += 1;
+            Some(p[0] * 10.0)
+        });
+        assert!(next.done());
+        // 6 overlapping columns * 4 rows = 24 reused (both Some and None), only 2 east columns * 4 rows = 8 cast.
+        assert_eq!(cast_count, 8);
+        // Column 0 of `next` came from donor's column 2 (`None` miss).
+        assert_eq!(next.heights[0], None);
+        // Column 7 of `next` (newly exposed) came from `next`'s fresh raycast.
+        assert!(next.heights[7].is_some());
+        assert!(next.preseeded.is_empty());
     }
 }

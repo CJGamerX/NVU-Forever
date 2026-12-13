@@ -756,7 +756,14 @@ playtest list 5 item 59]. The tumbleweeds roll with the weather's wind: [wind](w
   order the thread finishes in; its tests find the world bit-identical (state digest,
   loaded cells, stats) whether the loader finishes cells forwards or backwards, to loading
   every cell on the main thread, and between two runs [observed: tests in
-  `engine/nvf-play/src/phys/tests.rs`] (docs/design/layer4-play.md §6).
+  `engine/nvf-play/src/phys/tests.rs`] (docs/design/layer4-play.md §6). A panic while a
+  cell is prepared (#6655: one inside parry's BVH refit ended a 0.9.2 run, first on the
+  loader thread, then on the main thread preparing the same cell again [observed: crash
+  report]) skips that cell with a warning: it counts as loaded with nothing in it, on
+  either thread, and the loader thread keeps running. A panic building a smoothed
+  terrain mesh falls back to the LAND grid as stored, so the cell keeps its ground
+  [design; tests `a_panic_preparing_a_cell_skips_it_and_the_loader_lives_6655`,
+  `a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655`].
 - **Snapshots**: `PhysWorld::snapshot` copies the whole world (bodies, colliders, contact
   graph, islands, broad phase); stepping the copy and the original with the same inputs
   stays bit-identical, a character included [implementation evidence: test
@@ -928,8 +935,8 @@ decides what the next query refresh costs.
     that skips it. So the tie ordering is history-dependent, as it was before;
     identical histories still give identical answers. The standalone capsules change
     which arbitrary winner a given history picks.
-  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`,
-    `hitvol_ties_*`) run the same script on both representations
+  - Differential tests in `crates/fnv-phys/tests/synthetic.rs` (`hitvol_diff_*`) run the
+    same script on both representations. As first written, before #1459
     [observed: `cargo test -p fnv-phys --test synthetic hitvol`, 2026-11-03]:
     - 16 tests: 8 scenarios run twice, once exact (`hitvol_diff_*`, every compared
       value to the bit) and once relaxed (`hitvol_ties_*`: distances, points of rays,
@@ -956,6 +963,10 @@ decides what the next query refresh costs.
       2026-11-03].
     - Canonical tie-break (time of impact, then owner): not done; issue #1459. Done
       since, see the next item.
+    - Since #1459 all 8 exact tests pass and none is `#[ignore]`d. A passing exact test
+      implies the relaxed one (it only excuses differences the exact one already
+      rejects), so the relaxed runs, `tied` and its own test were removed (#7295): 8
+      tests, one per scenario, every compared value to the bit.
 - **Canonical tie-break** [design, #1459]. First-hit `ray` and `sweep` now return, of all
   candidates, the one with the smallest time of impact and, among exactly equal times
   (the same f32), the smallest by:
@@ -1201,6 +1212,26 @@ How many fixed steps a second play takes [design: the owner's approved plan,
   buoyancy (rates over `dt`), the drawn height's spring (exact over `dt`), the ragdolls'
   and wrecks' calm rules (seconds), the residents' stuck rule (frame seconds). The step
   counts left (`steps_blocked`, `held_steps`, the status line's) are report tallies.
+- **The landing table's entries last 1/60 s at every rate** (#7152, 2026-12-10)
+  [design]: a step takes the entry whose 1/60 s holds the step's start
+  (`air::landing_index`, floor of seconds × 60). The table was read at the nearest entry
+  (rounded), which at 120 Hz took each entry half a step early and cut the slow-down
+  after a landing (the first two entries, 81 units/s) from 33 ms to 25 ms; at 60 Hz the
+  entry is the step count either way, so nothing changes there.
+- **A jump and a start at 60 and 120 Hz** (#7152, a player report that jumps and starting
+  to move felt heavier at 120) [observed: `nvf-play` tests `player::rate_feel_tests`,
+  through the whole player step with Movement Inertia off and on, drawn at 120 and at 60
+  frames a second]: a standing and a running jump peak at 61.6 units and land after
+  0.85 s at both rates; the feet follow the same heights over time to within 0.01 units
+  and the same distance (with Movement Inertia off exactly, since the landing table fix
+  above, 2.6 units apart before it; on, within 1.3 units, its spring); a start from rest
+  reaches run speed alike. The character is off the ground from the
+  jump's first step at 60, 120, 144 and 160 Hz (not counted as walking off an edge, which
+  would land it early and smooth its drawn height as the ground's). The one difference
+  drawn is the interpolation's: the player is drawn between the last two steps, one step
+  behind, 16.7 ms at 60 and 8.3 ms at 120 [design: `PhysState::draw_alpha`]. Nothing in
+  the physics makes 120 heavier; what the player felt is not found [hypothesis: a
+  frame-paced part of the view or the clips].
 - **What changes with the rate** [observed: `fnvtool phys walk` with the
   `parity-lab/inputs/layer4/move_*.walk.json` scripts scaled to the same seconds at each
   rate, and `character_rules_hold_at_every_physics_rate` in
@@ -3195,6 +3226,44 @@ character leaves the head some give over a ledge it is stepping up [hypothesis; 
 measured]. NVForever should let a character through the middle of this doorway in every gait;
 the engine change is #6053.
 
+**Cause in NVForever** [observed: `fnvtool phys walk` with a debug trace of `plan_move`,
+2026-12-13]. Measured more finely with `fnvtool phys cell --ray`, the header is a sawtooth: its
+inner face slopes down outwards to a lip about 6994.7 high, about 63 out from (4176, −49106) along
+heading 135. Beyond the lip the outer eave starts again at 7045. The trailer's floor ends about 2
+further out, and the plank's upper end (6864 + its shell) starts about 3 beyond that.
+The original's feet rise slowly, from about 56 to 79 units out (6846 → 6864), so they are still
+about 6851 under the lip. Ours ride the cone bottom up the plank's end and reach 6863 at 66 units
+out, while the head's flat top is still under the lip.
+The cone then rests on the plank's edge (a contact 58° from level, not walkable), and the
+step-up that would carry it over had 0.9 units of headroom against its `MIN_STEP_UP` of 1.0.
+The character slid along the edge into the door jamb. A character 128 tall gets out, ours at 128.9
+does not. Walking in, the head met the lip from the plank's upper end before the feet were off it.
+
+**Now** (`fnv_phys::character`, `HEAD_GIVE` = 6) [hypothesis: the original's head gets through
+here, by what means is not measured]. A step-up the headroom held back is tried again with the
+head tucked by 6 units. So is a grounded move held back with the head against something above
+when walkable ground a step lower lies 19 ahead. The controller then moves the shorter shape until
+the whole height fits again, with the skin to spare above the head. The body's own collider keeps
+the whole height. A tucked step-up must rise (at least `MIN_STEP_RISE`). A lintel over level floor
+within the give still stops the character (test `a_lintel_over_level_floor_still_stops_the_head`).
+
+**Checked**. With `fnvtool phys walk` at the real doorway, 17 lanes 5 apart across the
+doorway's middle (−40…40 from (4176, −49106) across heading 135) were run at headings 120, 135 and
+150, at run pace (344) for 3.5 s:
+
+| | before | after |
+|---|---|---|
+| lanes out of 51 | 3 | 47 (the 4 left run into the door frame at 62-69 off the middle) |
+| the observer's two spots, running / walking / sneaking | 0 / 0 / 1 of 2 | 2 / 2 / 2 of 2 |
+| the spot 62 off-centre, all gaits | stopped | stopped (as in the original) |
+| in from (4296, −49226), heading 315, running / walking | 0 / 0 | 1 / 1 |
+
+The feet peak at 6863-6865 on the plank. Tests `character_walks_out_onto_a_plank_under_a_door_header`
+and `character_walks_in_off_a_plank_under_a_door_header` (a synthetic doorway laid out from these
+rays; both stall with the give off), smoke `trailer-plank-walk-out`, `trailer-plank-sneak-out`.
+Not matched: the original's slower rise onto the plank itself. Walking in, ours drifts about 20
+sideways where the original walks straight.
+
 ### 6.8.1 Dead actors' characters, small actors' characters (playtest list 7 items 14 and 35, 2026-10-23)
 
 - **Item 14** [observed: owner, "bodies glide along the floor ... like they are still
@@ -3735,3 +3804,9 @@ on by default), `engine/nvf-play/src/collision_view.rs` (drawing, Bevy gizmos).
 [design] A crate-level landing damage calculation applies the actor's fall
 multiplier before `FallDamageInput { actor: u32, base: f64 }`, which returns
 `FallDamageOutput { damage: f64 }` in nonnegative health points.
+
+[design] Live landing damage invokes the hook after the fall rules and both the
+actor and power-armor multipliers, before the engine applies damage.
+`FallDamageInput` carries the landing actor's form ID and the resulting damage
+in health points. The output must be finite and within `0..=f32::MAX` health
+points.

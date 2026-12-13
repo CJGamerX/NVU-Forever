@@ -542,6 +542,11 @@ pub fn remove_all(g: &mut Game, from: FormId, how: &RemoveAll) -> Result<(), Str
 /// silent no-op [hypothesis: matching RemoveItem count 0, #1113]; negative counts still
 /// fail with `BadCount`.
 pub fn add_item_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    // Muted while co-op replays claimed stages, as [`add_item`] is: given live already
+    // (`crate::coop_joint`) [design].
+    if g.coop_replaying && ctx.subject() == Ok(FormId::PLAYER_REF) {
+        return none();
+    }
     story_items(g, ctx, |g| add_item_health_percent_now(g, ctx, a))
 }
 

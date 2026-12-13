@@ -42,6 +42,21 @@ pub trait Source {
     /// A file by its path under `Data`, e.g. `menus\prefabs\meter.xml`; any case, `\`
     /// or `/`.
     fn read(&self, path: &str) -> Option<Vec<u8>>;
+    /// [design] A prepared document before any per-load UIO edits.
+    fn parsed_doc(&self, _path: &str) -> Option<std::sync::Arc<xml::Doc>> {
+        None
+    }
+    /// [design] A document with no per-load UIO edits, ready for the loader to mutate.
+    fn read_doc(&self, path: &str) -> Option<xml::Doc> {
+        Some(match self.parsed_doc(path) {
+            Some(prepared) => (*prepared).clone(),
+            None => xml::parse(&xml::decode(&self.read(path)?)),
+        })
+    }
+    /// [design] Whether UIO prefab rules may add includes to this document.
+    fn allows_uio_prefab_edits(&self, _path: &str) -> bool {
+        true
+    }
     /// [design] Whether the winning file is loose; sources without provenance return false.
     fn is_loose(&self, _path: &str) -> bool {
         false
@@ -771,6 +786,10 @@ pub struct Ui {
     /// What the game's own code last wrote to a tile's trait, for the writes it makes only
     /// when its value changes, so a script's value in between lasts (`Ui::write_changed`).
     code_written: HashMap<(TileId, String), Value>,
+    /// Traits seeded at menu build time before the first [`Ui::write_changed`] runs: maps
+    /// `(tile, trait)` to the write serial of the seed so a startup script override written
+    /// before the first frame is preserved when `write_changed` runs for the first time [design].
+    code_seeded: HashMap<(TileId, String), TraitWriteSerial>,
     /// Expressions [`Ui::update`] worked out (not skipped), for the tests.
     #[cfg(test)]
     pub(crate) evaluations: usize,
@@ -812,6 +831,22 @@ impl Ui {
         self.instance_id
     }
 
+    /// Seed an engine-owned trait on `tile` when absent in XML so scripts running before the
+    /// first frame (e.g. `SetUIFloatMultiple` in startup `ln_*.txt` scripts) find and write
+    /// the trait; the first [`Self::write_changed`] call preserves any intervening script
+    /// write while still updating on later computed value changes [design].
+    #[track_caller]
+    pub fn seed_code_trait(&mut self, tile: TileId, name: &str, v: Value) {
+        self.entered("seed_code_trait");
+        if !self.is_live(tile) || self.tile(tile).get(name).is_some() {
+            return;
+        }
+        self.set_trait(tile, name, v);
+        if let Some(serial) = self.trait_write_serial(tile, name) {
+            self.code_seeded.insert((tile, name.to_string()), serial);
+        }
+    }
+
     /// Sets a trait as the game's code does for a value it writes only when the value
     /// changes: nothing when `v` is what the code wrote last, whatever a script set since.
     #[track_caller]
@@ -823,6 +858,12 @@ impl Ui {
         let key = (tile, name.to_string());
         if self.code_written.get(&key) == Some(&v) {
             return;
+        }
+        if let Some(seed_serial) = self.code_seeded.remove(&key) {
+            if self.trait_write_serial(tile, name) != Some(seed_serial) {
+                self.code_written.insert(key, v);
+                return;
+            }
         }
         self.set_trait(tile, name, v.clone());
         self.code_written.insert(key, v);
@@ -1214,10 +1255,12 @@ impl Ui {
     }
 
     fn read_doc(&mut self, src: &dyn Source, path: &str) -> Option<xml::Doc> {
-        let bytes = src.read(path)?;
-        let mut doc = xml::parse(&xml::decode(&bytes));
+        let mut doc = src.read_doc(path)?;
         for w in &doc.warnings {
             self.warnings.push(format!("{path}: {w}"));
+        }
+        if !src.allows_uio_prefab_edits(path) {
+            return Some(doc);
         }
         // [design] Patch prefab syntax before fill/expansion, including named tiles in
         // template bodies that have no TileId until a template is instantiated.
@@ -1480,10 +1523,11 @@ impl Ui {
             self.free.push(Reverse(t.index));
         }
         // Forget what was kept by the tiles' ids, so nothing grows as menus open and close.
-        if !self.uio_tiles.is_empty() || !self.code_written.is_empty() {
+        if !self.uio_tiles.is_empty() || !self.code_written.is_empty() || !self.code_seeded.is_empty() {
             let gone: IndexSet<TileId> = gone.into_iter().collect();
             self.uio_tiles.retain(|t| !gone.contains(t));
             self.code_written.retain(|(t, _), _| !gone.contains(t));
+            self.code_seeded.retain(|(t, _), _| !gone.contains(t));
         }
         self.gen += 1;
     }
@@ -3071,7 +3115,7 @@ fn untargeted_nodes(nodes: &mut Vec<Node>) -> Option<&mut Vec<Node>> {
 /// file there; MCM's `MCM\MCM.xml` a file in a folder under it], collapsing `.` and
 /// `..` path segments so sibling paths under `menus\` (such as `..\sibling\file.xml`)
 /// match UIO's path resolution while preserving authored case [design].
-fn prefab_path(file: &str) -> String {
+pub fn prefab_path(file: &str) -> String {
     let raw = format!("menus\\prefabs\\{}", file.trim().replace('/', "\\"));
     let mut parts = Vec::new();
     for part in raw.split('\\') {

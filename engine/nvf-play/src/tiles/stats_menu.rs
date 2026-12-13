@@ -822,6 +822,15 @@ fn write_rows(ui: &mut Ui, rows: &[MadeRow], data: &[Row]) {
         ui.write_changed(made.tile, "user1", number.map_or(Value::Num(made.empty_number), Value::Str));
         ui.write_changed(made.tile, "user0", flag(row.mark.is_some()));
         ui.write_changed(made.tile, "user2", Value::Str(row.mark.clone().unwrap_or_default()));
+        // PipBoyUITweaks injects `stats_list_template_extra` whose `_Modifier` defaults to 0
+        // (red) until `OpenStatsMenu.gek` runs; seed `_Modifier` from the row's signed mark when
+        // that tile exists (no-op on vanilla) [design].
+        if let Some(extra) = find_named(ui, made.tile, "stats_list_template_extra") {
+            if ui.tile(extra).get("_Modifier").is_some() {
+                let positive = row.mark.as_deref().is_some_and(|m| m.contains('+'));
+                ui.write_changed(extra, "_Modifier", flag(positive));
+            }
+        }
     }
 }
 
@@ -1269,6 +1278,27 @@ fn row_fits(ui: &Ui, row_tile: TileId, piece: &Piece) -> Option<(f64, f64)> {
     Some((r.left + r.width / 2.0, mid_y))
 }
 
+/// Whether a row is a populated entry whose label is blank, such as a mod's perk with no FULL
+/// name (#6658): the label the model wrote on the row (its `string`, the EFF list's `user0`) is
+/// empty or only spaces, and so is what its text tile resolved to. A row whose text is blank while
+/// the model wrote words, or on which the model wrote nothing yet, is a template not yet filled
+/// in, and stays unready [design].
+fn blank_entry(ui: &Ui, p: &Paths, row: &MadeRow) -> bool {
+    let label = if matches!(p.tab, TabPaths::Status(_)) { "user0" } else { "string" };
+    let blank = |t: TileId, name: &str| ui.tile(t).get(name).is_some_and(|v| v.text().trim().is_empty());
+    blank(row.tile, label) && ui.tile(row.text).get("string").is_none_or(|v| v.text().trim().is_empty())
+}
+
+/// Where a blank entry's row takes the pointer: the middle of its own box, while it is shown,
+/// wholly on the canvas and inside what clips it (a unit's slack for rounding) [design: as
+/// [`shows_whole`] for its words].
+fn blank_row_middle(ui: &Ui, row_tile: TileId) -> Option<(f64, f64)> {
+    let b = layout::tile_box(ui, row_tile, &|_, _, _| (0.0, 0.0), true)?;
+    let r = b.rect;
+    let in_clip = b.clip.is_none_or(|c| r.left >= c.left - 1.0 && r.top >= c.top - 1.0 && r.left + r.width <= c.left + c.width + 1.0 && r.top + r.height <= c.top + c.height + 1.0);
+    (b.visible && wholly_on_canvas(&r) && in_clip).then_some((r.left + r.width / 2.0, r.top + r.height / 2.0))
+}
+
 /// The window the description is read through: what clips it, else its parent's place and
 /// height at its own width (the scroll moves the text itself, not the window).
 fn description_window(ui: &Ui, p: &Paths, desc: &Piece) -> layout::Rect {
@@ -1287,8 +1317,14 @@ pub fn usable(ui: &Ui, p: &Paths, rows: &[MadeRow], shown: std::ops::Range<usize
     let mut wanted: Vec<(StatsTile, (f64, f64))> = Vec::with_capacity(rows.len() + p.tabs.len());
     for row in rows.iter().filter(|r| shown.contains(&r.index)) {
         let i = row.index;
-        let piece = pieces.iter().filter(is_text).find(|x| x.tile == row.text).ok_or_else(|| format!("row {i} is not shown"))?;
-        let middle = row_fits(ui, row.tile, piece).ok_or_else(|| format!("row {i} does not fit"))?;
+        // A blank entry paints no words (or only spaces) by right: its row's own box stands in.
+        let blank = blank_entry(ui, p, row);
+        let middle = match pieces.iter().filter(is_text).find(|x| x.tile == row.text) {
+            Some(piece) => row_fits(ui, row.tile, piece).or_else(|| blank.then(|| blank_row_middle(ui, row.tile)).flatten()),
+            None if blank => blank_row_middle(ui, row.tile),
+            None => return Err(format!("row {i} is not shown")),
+        }
+        .ok_or_else(|| format!("row {i} does not fit"))?;
         // The EFF list's rows are only read.
         if !matches!(p.tab, TabPaths::Status(_)) {
             wanted.push((StatsTile::Row(i), middle));
@@ -3812,6 +3848,44 @@ mod tests {
         assert!(run(&mut ui, &snap(), &mut v, true, &mut t).unwrap_err().contains("row 0 does not fit"));
     }
 
+    /// The fixture's row text bound to the row's `string`, as the real file reads it.
+    fn bound_text(x: &str) -> String {
+        x.replace(r#"<text name="ListItemText"><string>Row</string></text>"#, r#"<text name="ListItemText"><string><copy src="parent()" trait="string"/></string></text>"#)
+    }
+
+    /// #6658 [design]: a populated list whose first entry has a blank name (a mod's perk with no
+    /// FULL), empty or only spaces, is ready: the row's own box takes the pointer in place of words.
+    #[test]
+    fn a_blank_first_entry_keeps_the_tile_page() {
+        for name in ["", "   "] {
+            let (mut ui, mut v, mut t) = (tree_changed(bound_text), view(), StatsTiles::default());
+            let mut s = snap();
+            s.perks[0].name = name.into();
+            s.perks[0].value = None;
+            let menu = run_tab(&mut ui, &s, &mut v, 3, &mut t).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+            assert_eq!(ui.tile(t.written.rows[0].text).get("string").map(|v| v.text().to_string()).as_deref(), Some(name));
+            // The other entry still reads as written.
+            assert_eq!(text(&ui, t.written.rows[1].text, "string"), "Perk B");
+            assert_eq!(Some(menu), ui.menu(STATS_MENU));
+        }
+    }
+
+    /// #6658 [design]: blank row text while the model wrote a name is a template the tree has
+    /// not filled in: still refused, so the hand-built page stands in.
+    #[test]
+    fn an_unfilled_row_template_is_still_unready() {
+        // The template's text never reads the row: the model's names do not reach it.
+        let unbound = |x: &str| x.replace(r#"<text name="ListItemText"><string>Row</string></text>"#, r#"<text name="ListItemText"><string></string></text>"#);
+        let (mut ui, mut v, mut t) = (tree_changed(unbound), view(), StatsTiles::default());
+        assert_eq!(run_tab(&mut ui, &snap(), &mut v, 3, &mut t).unwrap_err(), "row 0 is not shown");
+        let (mut ui, mut v, mut t) = (tree_changed(unbound), view(), StatsTiles::default());
+        assert_eq!(run(&mut ui, &snap(), &mut v, true, &mut t).unwrap_err(), "row 0 is not shown");
+        // Bound, the same names make the page.
+        let (mut ui, mut v, mut t) = (tree_changed(bound_text), view(), StatsTiles::default());
+        run_tab(&mut ui, &snap(), &mut v, 3, &mut t).unwrap();
+        assert_eq!(text(&ui, t.written.rows[0].text, "string"), "Perk A (2)");
+    }
+
     /// With nothing in the model changed, what a script does to the tree is seen on the next
     /// final pass, and the page comes back when it is put right.
     #[test]
@@ -4302,5 +4376,36 @@ mod tests {
         app.world_mut().resource_mut::<PipBoyScreen>().pointer = Some(Vec2::new(746.0, 355.0));
         app.update();
         assert_eq!(app.world().resource::<StatsView>().aimed(), Some(2));
+    }
+
+    #[test]
+    fn stats_list_template_extra_modifier_is_seeded_from_mark_without_changing_vanilla() {
+        let mut s = snap();
+        s.special[0].mark = Some("(+)".into());
+        s.special[1].mark = Some("(-)".into());
+        s.special[2].mark = None;
+
+        // Vanilla fixture has no `stats_list_template_extra` child and keeps existing row traits.
+        let (mut ui_vanilla, mut v_vanilla, mut t_vanilla) = (tree(), view(), StatsTiles::default());
+        run(&mut ui_vanilla, &s, &mut v_vanilla, true, &mut t_vanilla).unwrap();
+        assert!(find_named(&ui_vanilla, t_vanilla.written.rows[0].tile, "stats_list_template_extra").is_none());
+        assert_eq!(text(&ui_vanilla, t_vanilla.written.rows[0].tile, "user2"), "(+)");
+
+        // Modded template injects `stats_list_template_extra` with `_Modifier`.
+        let modded = |x: &str| {
+            x.replace(
+                r#"<text name="ListItemText"><string>Row</string></text>"#,
+                r#"<text name="ListItemText"><string>Row</string></text><rect name="stats_list_template_extra"><_Modifier>0</_Modifier></rect>"#,
+            )
+        };
+        let (mut ui_mod, mut v_mod, mut t_mod) = (tree_changed(modded), view(), StatsTiles::default());
+        run(&mut ui_mod, &s, &mut v_mod, true, &mut t_mod).unwrap();
+        let modifier_at = |idx: usize| {
+            let extra = find_named(&ui_mod, t_mod.written.rows[idx].tile, "stats_list_template_extra").unwrap();
+            num(&ui_mod, extra, "_Modifier")
+        };
+        assert_eq!(modifier_at(0), 1.0, "positive mark seeds _Modifier = 1");
+        assert_eq!(modifier_at(1), 0.0, "negative mark seeds _Modifier = 0");
+        assert_eq!(modifier_at(2), 0.0, "unmarked row keeps _Modifier = 0");
     }
 }

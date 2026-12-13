@@ -236,6 +236,13 @@ script), and whether that base's model has a sequence named like the group.
 - `IsAnimPlaying [AnimGroup]` is 1 while the calling object plays an animation; with a
   group, only an animation of that group's "sequence type"; the page's example is an
   activator, `myActivator.isAnimPlaying forward` [documented: GECK wiki IsAnimPlaying].
+  On an actor, an idle (IDLE record) it plays counts as the SpecialIdle group: the idle
+  clips' sequences are named `SpecialIdle_…` [observed: `fnvtool nif anim` lists
+  `DLCAnchJumpDown.kf` in TTW's `Fallout - Meshes.bsa` with one sequence,
+  `SpecialIdle_DLCAnchJumpDown`; animation.md §1]. Operation Anchorage's Montgomery
+  script waits for `IsAnimPlaying SpecialIdle` to read 1 then 0 after his vent
+  `PlayIdle` (#7636) [hypothesis: the original reads 1 during the idle; observer check
+  7636-moveto-disabled-actor, step (d)].
 - `LoopGroup <group> [flags]` loops a group a number of times on an actor, with the same
   flags [documented: GECK wiki LoopGroup]; no opcode is known for it and no shipped
   script calls it [observed: script-functions-catalogue.md has no opcode for it].
@@ -545,7 +552,7 @@ controller type, with the models, bases and references whose sequences have one:
   cycle count went up past the end; the bear trap's sound played twice).
 - Seen in a run [observed in NVForever, 2026-10-11]: the player at (-68124, -17000) by the
   trap `0x00165495`, `trapbearskillreq01` set to 0 by the test aid, the trap activated
-  at 15 s and button 1 picked at 15.1 s: "You have disarmed the trap.", "playgroup:
+  at 15 s and button 1 picked at 15.1 s: the disarmed message, "playgroup:
   0x00165495 plays Forward (once, 0.10 s), flag 1", "passes the sound key TRPBearFire of
   Forward at 0.033 s", and the sound `sound\fx\trp\bear\fire\trp_bear_fire_01.wav` played
   at 217 units; "1 object group sounds" in the anim sounds summary.
