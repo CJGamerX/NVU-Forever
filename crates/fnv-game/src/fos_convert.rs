@@ -868,7 +868,7 @@ pub fn convert_fos_with_cosave(
     // 6. Player identity, level, SPECIAL, tag skills, XP/Karma, inventory, and place.
     if !fos.header.player_name.is_empty() {
         g.player.name = Some(fos.header.player_name.clone());
-        g.name_overrides.insert(FormId(PLAYER_BASE), fos.header.player_name.clone());
+        g.set_name_override(FormId(PLAYER_BASE), fos.header.player_name.clone());
     }
     if fos.header.level >= 1 {
         g.player.level = Some(fos.header.level as i32);
@@ -2204,6 +2204,7 @@ pub fn convert_fos_with_cosave(
             if !name.is_empty() {
                 g.forms.names.remove(&bid);
                 g.forms.saved_names.insert(bid, name.clone());
+                g.names_changed();
                 inc_ok("actor_base_names");
                 applied_any = true;
             }
@@ -2257,6 +2258,7 @@ pub fn convert_fos_with_cosave(
             if !name.is_empty() {
                 g.forms.names.remove(&tid);
                 g.forms.saved_names.insert(tid, name.clone());
+                g.names_changed();
                 inc_ok("tact_names");
                 applied_any = true;
             }

@@ -5,11 +5,13 @@
 //!
 //! - **Escort**: it walks to the destination and stops whenever the one it leads is more
 //!   than the escort distance away, facing it, until it is within the distance less
-//!   [`ESCORT_SLACK`] again.
+//!   [`ESCORT_SLACK`] again; the player gone on ahead, nearer the destination, is not
+//!   waited for (#7047).
 //! - **Find**: it goes to the search location, then looks in the area for what the
 //!   package names, nearest first, goes to it and acts on it ([`Act`]), until it has
 //!   found the package's count; with nothing (more) to find its goal is met and it looks
-//!   again every [`LOOK_SECONDS`]. With Allow Buying a vendor of the area whose merchant
+//!   again every [`LOOK_SECONDS`]. Without a way after an actor it goes after, it tries
+//!   again within seconds ([`Ai::find_chases`], #7047). With Allow Buying a vendor of the area whose merchant
 //!   container holds what it looks for counts too: it goes up to the vendor and buys one
 //!   ([`Ai::offer`], [`buying_price`]).
 //! - **Use Item At**: it chooses what to use (the package's reference, the nearest free
@@ -65,6 +67,8 @@ pub enum Act {
     Harvests,
     /// Sits on (or lies on) furniture.
     Uses,
+    /// Activates an activator (`Game::activate`): its OnActivate block runs.
+    Activates,
     /// Attacks an actor (Allow Killing): combat takes over.
     Attacks,
     /// Buys one of the items it looks for from a vendor (Allow Buying).
@@ -94,9 +98,15 @@ const AREA_HEIGHT: f32 = 512.0;
 /// Fewest exterior cells searched around the centre, each way: an area of radius
 /// infinite or larger than this many cells is cut there [our choice].
 const MAX_CELLS: i32 = 2;
-/// The object types that are weapons: any, ranged, melee [documented: xEdit
-/// wbObjectTypeEnum; our choice: ranged and melee are not told apart].
-const WEAPON_TYPES: [u32; 3] = [12, 21, 22];
+/// The object types that are weapons: any (12), ranged (21), melee (22) [documented:
+/// xEdit wbObjectTypeEnum, "Weapons: Any", "Weapons: Ranged", "Weapons: Melee"]. Ranged
+/// and melee are told apart by the weapon's animation type as the combat AI does
+/// (`fnv_game::style_weapon::reach_of`: hand to hand, one-hand and two-hand melee are
+/// melee, the guns and launchers ranged) [design]; grenades, mines and thrown weapons are
+/// only "Weapons: Any" [hypothesis] (#7376).
+const WEAPON_ANY: u32 = 12;
+const WEAPON_RANGED: u32 = 21;
+const WEAPON_MELEE: u32 = 22;
 /// fBarterBuyBase and fBarterBuyMult when the load order does not set them [documented:
 /// GECK wiki "Barter System Formula"; FalloutNV.esm sets the same, barter-menu.md §4].
 const BUY_BASE: f32 = 1.55;
@@ -153,7 +163,12 @@ pub(crate) fn of_type(game: &Game, r: FormId, base: FormId, sig: &[u8; 4], code:
         9 => sig == b"MISC",
         10 => sig == b"FLOR",
         11 => sig == b"FURN",
-        c if WEAPON_TYPES.contains(&c) => sig == b"WEAP",
+        WEAPON_ANY => sig == b"WEAP",
+        WEAPON_RANGED | WEAPON_MELEE => {
+            use fnv_game::style_weapon::{reach_of, Reach};
+            let reach = reach_of(game.data.weapon_anim_types.get(&base).copied());
+            sig == b"WEAP" && reach == if code == WEAPON_MELEE { Reach::Melee } else { Reach::Ranged }
+        }
         13 => sig == b"AMMO",
         14 => actor && (sig == b"NPC_" || ref_sig.is_some_and(|s| &s == b"ACHR")),
         15 => actor && (sig == b"CREA" || ref_sig.is_some_and(|s| &s == b"ACRE")),
@@ -170,6 +185,18 @@ impl Ai {
     fn feet(&self, actor: FormId) -> Place {
         let w = &self.agents[&actor].walker;
         Place { space: w.space, pos: w.feet }
+    }
+
+    /// The actor a Find package's walk goes after, while it goes after one: a way there
+    /// not found is tried again shortly, the package kept, rather than set aside for a
+    /// game hour, as a Follow's is ([`Ai::follow_no_way`], up to its
+    /// `FOLLOW_NO_WAY_GIVE_UP`) [design: the rule of #7047 on the sibling walk; an object
+    /// that does not move keeps the set-aside].
+    pub(crate) fn find_chases(&self, game: &Game, actor: FormId) -> Option<FormId> {
+        match &self.agents[&actor].errand {
+            Some(Errand::Find { looking: true, at: Some(object), .. }) if self.moves(game, *object) => Some(*object),
+            _ => None,
+        }
     }
 
     fn errand_mut(&mut self, actor: FormId) -> &mut Option<Errand> {
@@ -272,7 +299,9 @@ impl Ai {
                         let f = self.feet(actor);
                         t.space == f.space && hdist(t.pos, f.pos) <= (e.distance - ESCORT_SLACK).max(self.cfg.arrive)
                     });
-                    if near || !Self::alive(game, e.target) {
+                    // The player it waited for has gone past it towards the destination
+                    // (#7047): it goes on too.
+                    if near || !Self::alive(game, e.target) || self.escort_led_ahead(game, actor, &e) {
                         self.escort_on(game, nav, actor, package, &e);
                     }
                 } else if travelling && far {
@@ -292,8 +321,15 @@ impl Ai {
                         let a = self.agents.get_mut(&actor).expect("listed");
                         (a.walker.follower, a.activity) = (None, Activity::There);
                         self.find_reached(game, nav, actor, package, &f, object);
-                    } else if !travelling {
+                    } else if !travelling && !self.no_way_pending(game, actor, object) {
+                        // Without a way after it, it waits and tries again shortly
+                        // (`Ai::find_chases`, #7047); a way found again starts the waits
+                        // over.
                         self.plan(game, nav, actor, package, t, None);
+                        let a = self.agents.get_mut(&actor).expect("listed");
+                        if a.activity == Activity::Travelling && a.no_way_to.is_some_and(|(r, _, _)| r == object) {
+                            (a.no_way_to, a.no_way_since) = (None, None);
+                        }
                     }
                 }
                 // Gone before it got there (someone else took it): it looks again.
@@ -310,13 +346,34 @@ impl Ai {
     // ---- Escort ------------------------------------------------------------------
 
     /// Whether the one an escort leads is too far behind: farther than the escort
-    /// distance, or in another space. One that is gone or dead is not waited for.
+    /// distance, or in another space. One that is gone or dead is not waited for, nor
+    /// the player gone on ahead ([`Ai::escort_led_ahead`], #7047).
     fn escort_too_far(&self, game: &Game, actor: FormId, e: &Escort) -> bool {
         if !Self::alive(game, e.target) {
             return false;
         }
         let feet = self.feet(actor);
-        goal::place_of_ref(game, e.target).is_none_or(|t| t.space != feet.space || hdist(t.pos, feet.pos) > e.distance)
+        goal::place_of_ref(game, e.target).is_none_or(|t| t.space != feet.space || hdist(t.pos, feet.pos) > e.distance) && !self.escort_led_ahead(game, actor, e)
+    }
+
+    /// Whether the one an escort leads is the player and has gone on ahead: already at
+    /// the destination (inside its cell, for an interior), or in the escort's space and
+    /// nearer the destination than the escort is. The escort then goes on towards the
+    /// destination rather than standing to wait [design: LootJunkieAzza/NVForever#7047,
+    /// not checked against a source]. A player behind it is waited for as before
+    /// (packages.md §3.1, §4).
+    fn escort_led_ahead(&self, game: &Game, actor: FormId, e: &Escort) -> bool {
+        if e.target != FormId::PLAYER_REF {
+            return false;
+        }
+        let Some(t) = goal::place_of_ref(game, e.target) else { return false };
+        let feet = self.feet(actor);
+        match e.to.as_ref() {
+            Goal::Near { place, .. } => self.way_to(t, &e.to).is_none() || (t.space == feet.space && place.space == feet.space && hdist(t.pos, place.pos) < hdist(feet.pos, place.pos)),
+            Goal::Inside { .. } => self.way_to(t, &e.to).is_none(),
+            // No destination: it stays with the one it leads [our choice, `goal::escort`].
+            _ => false,
+        }
     }
 
     fn escort_wait(&mut self, game: &mut Game, actor: FormId, package: FormId, e: &Escort) {
@@ -601,6 +658,13 @@ impl Ai {
         } else if &sig == b"FURN" {
             self.set_using(game, actor, Some(object));
             Act::Uses
+        } else if &sig == b"ACTI" {
+            // An activator is activated [documented: GECK wiki Category:Packages, "Find:
+            // Idles play when 'activating' the target of the find"; hypothesis: with the
+            // default activation, as an item is picked up] (#7376).
+            let _ = game.activate(actor, object, ActMode::Default);
+            game.extra.entry(actor).or_default().used_item = Some(base);
+            Act::Activates
         } else {
             Act::Reaches
         };
@@ -777,17 +841,21 @@ impl Ai {
     // ---- Flee Not Combat -------------------------------------------------------------
 
     /// What threatens a fleeing actor now: the package's target within the flee
-    /// distance, else the nearest actor within it, either of them only when it is an
-    /// enemy: one of the two would attack the other [observed: a Goodsprings settler given
-    /// VTerrifyingPresencePackage (flee the player, 768) 200 units from the player, who
-    /// was no enemy, stood for 0.4 game hours in procedure FLEE, packages.md §4;
-    /// hypothesis: that an enemy makes it run].
+    /// distance, whoever it is, else the nearest enemy within it (one of the two would
+    /// attack the other). A named target is fled from even when neither would attack the
+    /// other [observed: issue #7392's capture, 2026-12-11: VMS49StaceyREF on
+    /// VMS49ChaseePackage ran across Freeside from VMS49MaxREF, GetFactionRelation 0 both
+    /// ways and IsInCombat 0; a Goodsprings settler given VTerrifyingPresencePackage (flee
+    /// the player, 768) read FLEE 10 / 16 with the player no enemy, standing at its "near
+    /// current location" destination, packages.md §4]. With no target named only an
+    /// enemy counts [observed: EasyPeteRef stood in DONE with the player about,
+    /// packages.md §4; hypothesis: that an enemy makes it run].
     fn threat(&self, game: &mut Game, actor: FormId, f: &Flee) -> Option<(FormId, Place)> {
         let feet = self.feet(actor);
         let near = |game: &Game, r: FormId| goal::place_of_ref(game, r).filter(|p| p.space == feet.space && hdist(p.pos, feet.pos) <= f.distance && Self::alive(game, r));
         let enemy = |game: &mut Game, r: FormId| game.would_attack(r, actor) || game.would_attack(actor, r);
         if let Some(t) = f.from {
-            return near(game, t).filter(|_| enemy(game, t)).map(|p| (t, p));
+            return near(game, t).map(|p| (t, p));
         }
         let mut best: Option<(f32, FormId, Place)> = None;
         for c in std::iter::once(FormId::PLAYER_REF).chain(self.agents.keys().copied()).filter(|r| *r != actor) {

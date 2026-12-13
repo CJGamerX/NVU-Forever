@@ -652,6 +652,9 @@ fn save_plugin(
     let tmp = dir.join(format!("{name}.tmp"));
     std::fs::write(&tmp, &w.bytes).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The scripts' file questions keep what they read of the folders: a new plugin must
+    // show (FileExists, GetFilesInFolder; `fnv_game::mod_files::files_changed`).
+    fnv_game::mod_files::files_changed();
     // Read back: say so when the file does not parse.
     if let Err(e) = fnv_esm::Plugin::open(&path) {
         return Err(format!("{} was written but does not read back: {e}", path.display()));

@@ -19,7 +19,7 @@
 //! ([`Ai::push`]: over the navmesh, as far as it has room); left alone again it goes
 //! back to where its package has it (docs/design/actor-behaviour.md §5.7).
 
-use crate::alert::Search;
+use crate::alert::{Search, NO_WAY_RETRY_MAX, NO_WAY_RETRY_SECONDS};
 use crate::goal::{self, Goal, Route, Talk};
 use crate::sandbox::{Doing, Sandbox};
 use fnv_game::ai::AiPhase;
@@ -201,19 +201,53 @@ pub fn drawn_walk_share(game: &Game, actor: FormId) -> f32 {
     if game.awareness.state(actor).in_combat() || !game.weapon_is_out(actor) {
         return 1.0;
     }
-    // The weapon it holds by the rules (none: its fists); only an actor the simulation
-    // holds no equipment for falls back on the one the animating side last drew for it,
-    // which is not cleared when the weapon is taken off (`Game::set_held_weapon`).
-    let weapon = match game.world.equipment(actor) {
-        Some(items) => items.into_iter().find(|i| game.world.forms.item(*i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon)),
-        None => game.extra.get(&actor).and_then(|e| e.held_weapon),
-    };
-    let stance = weapon.and_then(|w| game.data.weapon_anim_types.get(&w).copied());
+    let stance = held_stance(game, actor);
     let light = || fnv_game::combat::worn_armor_class(&game.world, actor) == fnv_sim::forms::ArmorClass::Light;
     if !stance.is_some_and(|t| DRAWN_WALK_ANIM_TYPES.contains(&t)) || crate::alert::creature(game, actor) || !light() {
         return 1.0;
     }
     1.0 / game.world.forms.setting_f32("fMoveNoWeaponMult").filter(|m| *m > 0.0).unwrap_or(NO_WEAPON_MULT)
+}
+
+/// The WEAP DNAM animation type of the weapon `actor` holds by the rules (none: its
+/// fists); only an actor the simulation holds no equipment for falls back on the one the
+/// animating side last drew for it, which is not cleared when the weapon is taken off
+/// (`Game::set_held_weapon`).
+fn held_stance(game: &Game, actor: FormId) -> Option<i64> {
+    let weapon = match game.world.equipment(actor) {
+        Some(items) => items.into_iter().find(|i| game.world.forms.item(*i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon)),
+        None => game.extra.get(&actor).and_then(|e| e.held_weapon),
+    };
+    weapon.and_then(|w| game.data.weapon_anim_types.get(&w).copied())
+}
+
+/// The two-handed weapon stances, by WEAP DNAM animation type: Melee (2 Hand) 2, the
+/// rifles 5-7, Handle (2 Hand) 8 and Launcher (2 Hand) 9 [documented: xEdit
+/// wbWeaponAnimTypeEnum, schemas/fnv/objects.json], the "(2 Hand)" types
+/// `fnv_combat::WeaponStats::two_handed` reads.
+pub const TWO_HANDED_ANIM_TYPES: [i64; 6] = [2, 5, 6, 7, 8, 9];
+
+/// fMove2HBigPenalty when the load order does not set it [observed: 0.1 in FalloutNV.esm,
+/// as `fnv_combat::tuning` reads it].
+const MOVE_2H_PENALTY: f32 = 0.1;
+
+/// The share of its run a person keeps running outside combat with a two-handed weapon
+/// drawn: 1 − fMove2HBigPenalty (0.9), as a fighter's (the engine's `npc_combat::pace`,
+/// which sets `Awarenesses::pace` in combat) and the player's always [documented: GECK
+/// wiki Movement Settings, the settings "apply to all actors unless otherwise noted";
+/// observed: two fiends with a baseball bat or pool cue drawn ran 309.2 and 309.9, the
+/// people's 344 × 0.9, actors.md §8.10]. 1 in combat (the combat AI's pace holds there),
+/// holstered, with another weapon, and for a creature [design: as the combat AI leaves out
+/// a creature's body weapon; every two-handed stance pays the one setting, the owner's
+/// playtest list 5 item 61] (#7377).
+pub fn drawn_run_share(game: &Game, actor: FormId) -> f32 {
+    if game.awareness.state(actor).in_combat() || !game.weapon_is_out(actor) || crate::alert::creature(game, actor) {
+        return 1.0;
+    }
+    if !held_stance(game, actor).is_some_and(|t| TWO_HANDED_ANIM_TYPES.contains(&t)) {
+        return 1.0;
+    }
+    (1.0 - game.world.setting_f32("fMove2HBigPenalty").unwrap_or(MOVE_2H_PENALTY)).clamp(0.1, 1.0)
 }
 
 impl Default for AiConfig {
@@ -334,6 +368,10 @@ pub enum AiEvent {
     /// It has caught up with the one it follows and stands, `away` units from it, having
     /// been to stop within `stop_at` ([`follow_stop_at`]).
     CaughtUp { package: FormId, target: FormId, away: f32, stop_at: f32 },
+    /// A Follow or Accompany package found no way after `target` (`why`): it stands,
+    /// keeps the package and tries again in `retry` seconds ([`Ai::follow_no_way`], #7047).
+    /// Also a Dialogue package's walk up to an actor, and a Find package's after one.
+    FollowNoWay { package: FormId, target: FormId, why: String, retry: f64 },
     /// It was to talk and did not (it has no line to say).
     NoTalk { package: FormId, why: String },
     /// It is near enough to force-greet `target`, `away` units off, but something solid
@@ -581,6 +619,14 @@ pub const COLUMN_GAP: f32 = 128.0;
 pub const CATCH_UP_BOOST: f32 = 0.5;
 /// See [`CATCH_UP_BOOST`]; game units.
 pub const CATCH_UP_SPAN: f32 = 1024.0;
+/// A walk after someone that has found no way after it for this many seconds in a row
+/// gives up: the package is set aside as for any other way not found
+/// ([`Ai::follow_no_way`], [`Ai::set_aside`]) [design: review of #7182; a target that
+/// stays out of reach (a rooftop, another navmesh island, behind a locked door) must not
+/// hold the actor standing and searching for good while its next package waits; three
+/// minutes is about a dozen tries at the waits of `alert::NO_WAY_RETRY_SECONDS`, long
+/// enough for a player who stepped off the navmesh or through a door to come back].
+pub const FOLLOW_NO_WAY_GIVE_UP: f64 = 180.0;
 
 /// How much faster than its own pace a follower `gap` units beyond its distance goes
 /// ([`CATCH_UP_BOOST`]): 1 within [`FOLLOW_RUN_BEHIND`].
@@ -671,6 +717,8 @@ impl Mover for Passed {}
 
 /// One actor the AI moves.
 pub struct Agent {
+    /// Off-screen handovers share the 18-second interval for their first low update.
+    pub(crate) first_low: bool,
     pub walker: Walker,
     pub activity: Activity,
     /// The package the actor was last seen with.
@@ -678,6 +726,9 @@ pub struct Agent {
     pub(crate) goal: Option<Goal>,
     /// Index of the patrol point being walked to.
     pub(crate) route_at: usize,
+    /// A repeatable patrol whose chain ends walks it back towards its first point
+    /// ([`Ai::patrol_on`]).
+    pub(crate) route_back: bool,
     pub(crate) trip_started: f64,
     pub(crate) trip_from: f32,
     /// The door that opens in place the actor is standing at, waiting for it to open.
@@ -706,6 +757,9 @@ pub struct Agent {
     /// how long it waited this time: until then it holds its ground without a new search
     /// (#3785).
     pub(crate) no_way_to: Option<(FormId, f64, f64)>,
+    /// The one a walk after someone found no way after, and when the first of its
+    /// failures in a row was (`Game::time`; [`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
+    pub(crate) no_way_since: Option<(FormId, f64)>,
     /// A target its chase found out of its reach on its last tries in a row, and how many
     /// (`Ai::close_in`; `fnv_game::combat_group::OutOfReach` at
     /// [`crate::alert::REACH_TRIES`]).
@@ -860,6 +914,8 @@ pub struct Ai {
     /// The world's epoch and presence serial last brought into the graph's load doors
     /// ([`Ai::apply_door_presence`]).
     applied_presence: Option<(u64, u64)>,
+    /// The game's `minimal_use_serial` last brought into the graph ([`Ai::apply_minimal_use`]).
+    applied_minimal_use: Option<u64>,
     /// Lazily-built reverse index of doors and obstacles by FormID and enable-parent
     /// ancestors so presence ticks stay O(changed) instead of scanning every door/obstacle
     /// in the world on dynamic or unrelated presence changes [design].
@@ -890,6 +946,10 @@ pub struct Ai {
     restrained: std::collections::BTreeSet<FormId>,
     /// Actors the player woke and who stay up (`Game::woken`).
     woken: std::collections::BTreeSet<FormId>,
+    /// Actors put off the furniture their package gave them by a death, a knockout or a
+    /// Disable ([`Game::lets_go_of_furniture`]), whose package begins again once they are
+    /// up or enabled again (#7043).
+    unseated: std::collections::BTreeSet<FormId>,
     /// The columns of followers: for each one followed, its followers in their order
     /// in the line ([`Ai::ahead_in_column`]).
     columns: BTreeMap<FormId, Vec<FormId>>,
@@ -1062,7 +1122,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1280,6 +1340,19 @@ impl Ai {
             }
         }
         Some(again)
+    }
+
+    /// Bring the graph's Minimal Use doors in line with the game's: the authored flag with
+    /// a script's SetMinimalUse over it (`fnv_nav::NavGraph::sync_minimal_use`), when the
+    /// game's `minimal_use_serial` moved since the last call. Paths planned from then on
+    /// leave such a door out while another way leads there; a walk under way goes on
+    /// [design]. Returns whether any door changed.
+    pub fn apply_minimal_use(&mut self, game: &Game, nav: &mut NavGraph) -> bool {
+        if self.applied_minimal_use == Some(game.minimal_use_serial) {
+            return false;
+        }
+        self.applied_minimal_use = Some(game.minimal_use_serial);
+        nav.sync_minimal_use(game.minimal_use_overrides())
     }
 
     /// Bring the graph's load doors in line with whether the game has them in the world
@@ -1549,7 +1622,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -1595,7 +1668,7 @@ impl Ai {
         // #3041: VERStalkersSouth01 moves 18 stalkers at 0.1 s intervals before clearing
         // StalkersOn 1.8 s later) [design: matches `SCRIPT_MOVE_HOLD`].
         if !self.coming.contains(&actor) {
-            let every = if self.far.contains(&actor) {
+            let every = if self.far.contains(&actor) && !self.agents.get(&actor).is_some_and(|a| a.first_low) {
                 crate::process::FAR_PROCESS_SECONDS
             } else {
                 crate::process::LOW_PROCESS_SECONDS
@@ -1645,6 +1718,16 @@ impl Ai {
         a.errand = None;
         self.set_using(game, actor, None);
         self.release(actor);
+    }
+
+    /// Undo [`Ai::root`] and [`Ai::fix_heading`]: `actor` may walk and turn again, its
+    /// packages choosing anew (the engine decides who: a creature whose Immobile flag
+    /// was cleared at runtime, #7419).
+    pub fn unroot(&mut self, actor: FormId) {
+        if let Some(a) = self.agents.get_mut(&actor) {
+            a.rooted = false;
+            a.fixed = false;
+        }
     }
 
     /// A rooted actor that never turns either: no conversation, spoken line, script Look
@@ -1737,6 +1820,27 @@ impl Ai {
             a.goal = Some(Goal::Near { place, radius, reference: None });
         }
         let a = &self.agents[&actor];
+        // A patroller taken off its point during the point's idle time (a random
+        // conversation walks it to its partner and turns it to face him; a push) goes
+        // back to the point for the rest of the wait, its clock running on, and faces
+        // the point's heading there (`arrived`); one left on its point, the partner of
+        // such a conversation, turns back to the heading. Before, the wait kept it where
+        // it was left, turned round, for the rest of a 10,000 s wait (#6519)
+        // [documented: a patrol point carries a facing, packages.md Patrol; GECK wiki,
+        // the heading marker "shows which way an actor standing there will face";
+        // hypothesis: that the original takes it back for the rest of the wait and does
+        // not run the point's script and topic again].
+        if let (Some(package), Activity::There, None, Some(_), None, Some(Goal::Route(route))) = (a.package, a.activity, &a.sandbox, a.wait_until, a.talk, &a.goal) {
+            let Some(&(point, place)) = route.points.get(a.route_at) else { return };
+            let feet = Place { space: a.walker.space, pos: a.walker.feet };
+            if self.within(feet, place, 0.0) {
+                self.face_patrol_point(game, actor, point);
+            } else {
+                self.log(game, actor, why(package, hdist(feet.pos, place.pos)));
+                self.plan(game, nav, actor, package, place, Some(point));
+            }
+            return;
+        }
         let (Some(package), Activity::There, None, None, None) = (a.package, a.activity, &a.sandbox, a.wait_until, a.talk) else { return };
         let feet = Place { space: a.walker.space, pos: a.walker.feet };
         let Some(goal) = a.goal.clone() else { return };
@@ -1953,6 +2057,20 @@ impl Ai {
         for a in unwalked {
             game.walk_up_arrived(a);
         }
+        // Out of the high process an actor is stepped only now and then (`crate::process`),
+        // with No Low Level Processing not at all: one dead or disabled there lets go of
+        // what it kept now, not at its next update, so no other actor is refused the seat
+        // or marker meanwhile [design, #7043].
+        let fallen: std::collections::BTreeSet<FormId> = self
+            .taken
+            .values()
+            .chain(self.markers.values())
+            .copied()
+            .filter(|a| self.low.contains_key(a) && self.agents.contains_key(a) && game.lets_go_of_furniture(*a))
+            .collect();
+        for a in fallen {
+            self.let_go_if_fallen(game, a);
+        }
         let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
         for actor in actors {
             self.step_actor(game, nav, actor, dt, open, quiet);
@@ -1976,13 +2094,21 @@ impl Ai {
     /// Tell the game what `actor` does within its package (`fnv_game::ai::AiPhase`), for
     /// GetCurrentAIProcedure: nothing for an actor out of the high process (the original
     /// reads its package's main procedure there, 45 for a Sandbox; docs/spec-notes/packages.md
-    /// §4, procedure codes), its sandbox's doing in a sandbox, else on its way or there.
+    /// §4, procedure codes), observing combat while it runs from or watches a fight as
+    /// a spectator, its sandbox's doing in a sandbox, fleeing while a Flee Not Combat
+    /// package has a threat, else on its way or there.
     pub(crate) fn publish_phase(&self, game: &mut Game, actor: FormId) {
         let Some(a) = self.agents.get(&actor) else { return };
         let phase = if self.low.contains_key(&actor) || a.package.is_none() {
             None
+        } else if self.social.fleeing.contains_key(&actor) {
+            // A spectator running from a fight, or watching it from its flee spot
+            // (`crate::social`): its package waits meanwhile.
+            Some(AiPhase::ObservingCombat)
         } else if let Some(sb) = &a.sandbox {
             Some(AiPhase::Sandbox(sb.phase()))
+        } else if matches!(a.errand, Some(crate::errand::Errand::Flee { from: Some(_), .. })) {
+            Some(AiPhase::Fleeing)
         } else if a.activity == Activity::Travelling {
             Some(AiPhase::Travelling)
         } else {
@@ -2001,9 +2127,44 @@ impl Ai {
         // actors "will not move from their current position, or enter combat, but will
         // continue to \"think\" (pick packages ...)"; "will still attempt to run the
         // package and perform various animations"]: see [`RESTRAINED_REACH`].
+        //
+        // Dead, knocked out or not present (disabled, deleted): the furniture and idle
+        // marker it used or had kept are free for others, and a sandbox chooses afresh
+        // once it is up again, as after combat ([`Ai::interrupt_sandbox`]). Not for
+        // SetUnconscious alone: the scheduled sleepers (SCPT 0x00159A99) set it lying in
+        // bed and stay there (docs/spec-notes/unconscious.md §5.1, §5.2 rule 6)
+        // [hypothesis, from those scripts]. Before, a dead or disabled sitter kept its
+        // seat from every other actor for good (#7043).
+        self.let_go_if_fallen(game, actor);
         let held = game.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold());
         if !game.present(actor) || held {
             return;
+        }
+        // Up or enabled again after it lost the furniture its package gave it: its
+        // package begins again and takes it back there, as for an actor the player woke
+        // (below) [design, #7043]; else it would stand by its seat until its package
+        // changed.
+        //
+        // Begun again here, only this layer's start runs: the game's begin script, start
+        // doors and OnPackageStart run from `Game::set_package`, which the package
+        // staying the same does not reach, and the goal met before keeps its end script
+        // from running twice (`Game::package_goal_met`). Not a patrol, though: begun
+        // again it starts over at its nearest or first point and runs the arrival
+        // script of every point it walks to again (as after a restraint, #3458). It
+        // goes on from the point it sat at instead: back on that point's furniture while
+        // the point's wait (or the patrol's end) holds it there, else on to the next
+        // point once the wait is over (`patrol_on`) [design, furniture.md].
+        if self.unseated.remove(&actor) {
+            let a = &self.agents[&actor];
+            let patrol = match (&a.goal, a.package) {
+                (Some(Goal::Route(route)), Some(_)) => Some(route.points.get(a.route_at).map(|p| p.0).filter(|_| a.wait_until.is_none_or(|t| t > game.time))),
+                _ => None,
+            };
+            match patrol {
+                Some(Some(point)) => self.use_patrol_furniture(game, actor, point),
+                Some(None) => {}
+                None => self.agents.get_mut(&actor).expect("listed").package = None,
+            }
         }
         if self.agents[&actor].rooted {
             // A rooted actor's weapon use (a script's UseWeapon, or its Use Weapon
@@ -2373,7 +2534,8 @@ impl Ai {
                     }
                 } else if near && on_the_spot {
                     self.talk_start(game, actor, package, &talk, away);
-                } else if triggered && !stays {
+                } else if triggered && !stays && !self.no_way_pending(game, actor, talk.target) {
+                    // Not while it waits to try again after a way not found (#7047).
                     self.approach(game, nav, actor, package, &talk, target, true);
                 }
             }
@@ -2418,7 +2580,7 @@ impl Ai {
             return;
         }
         match phase {
-            Talking::Waiting if talk.trigger.holds(game, feet, target) => self.approach(game, nav, actor, package, &talk, target, true),
+            Talking::Waiting if talk.trigger.holds(game, feet, target) && !self.no_way_pending(game, actor, talk.target) => self.approach(game, nav, actor, package, &talk, target, true),
             Talking::Approaching { to, .. } if !travelling => {
                 let moved = to.space != target.space || goal::dist(to.pos, target.pos) > REPLAN_DISTANCE;
                 if moved {
@@ -2439,9 +2601,9 @@ impl Ai {
     /// walks; on its way after a target that moves it keeps step with it
     /// ([`keep_step_speed`]) near its distance, so it stops only once the target stops or
     /// slows [our choice]. A target that is gone or dead is not followed: the actor stands.
-    /// Without a way to the target the package is set aside like any other that cannot
-    /// be reached. Several actors following one target walk after it in a line, each
-    /// after the one ahead of it ([`Ai::ahead_in_column`]).
+    /// Without a way to the target it stands and tries again shortly, the package kept
+    /// ([`Ai::follow_no_way`], #7047). Several actors following one target walk after it
+    /// in a line, each after the one ahead of it ([`Ai::ahead_in_column`]).
     fn follow_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         let a = &self.agents[&actor];
         let (Some(package), Some(Goal::Follow(mut f))) = (a.package, a.goal.clone()) else { return };
@@ -2511,7 +2673,9 @@ impl Ai {
             }
             return;
         }
-        if self.agents[&actor].activity == Activity::There && away > keep + FOLLOW_SLACK {
+        // No way after it a moment ago: it stands until the retry is due (#7047).
+        let retry_later = self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == f.target && game.time < until);
+        if self.agents[&actor].activity == Activity::There && away > keep + FOLLOW_SLACK && !retry_later {
             self.follow_plan(game, nav, actor, package, f, target, away, lead_away, None, true);
         }
     }
@@ -2585,6 +2749,10 @@ impl Ai {
                 }
                 a.activity = Activity::Travelling;
                 a.following = Some((target, game.time + REPLAN_SECONDS, target_pace));
+                // A way found again: the next failure waits the shortest time.
+                if a.no_way_to.is_some_and(|(t, _, _)| t == f.target) {
+                    (a.no_way_to, a.no_way_since) = (None, None);
+                }
                 if first {
                     let away = away.is_finite().then_some(away);
                     self.log(game, actor, AiEvent::Follow { package, target: f.target, away, length, doors, running });
@@ -2593,19 +2761,83 @@ impl Ai {
             Err(e) => {
                 a.following = None;
                 let from = Place { space: a.walker.space, pos: a.walker.feet };
-                self.no_way_after(game, nav, actor, package, from, target, e);
+                self.follow_no_way(game, nav, actor, package, f.target, from, target, e);
             }
         }
     }
 
+    /// No way after `after`, the one a Follow or Accompany package walks after (#7047):
+    /// the target moves, so the way may be there again soon (it steps back from a separate
+    /// navmesh island, from more than `fnv_nav::path::SNAP_RADIUS` off the navmesh, or
+    /// from behind a closed door). The actor stands, keeps the package, and tries again
+    /// after [`crate::alert::NO_WAY_RETRY_SECONDS`], doubled at each failure in a row up
+    /// to [`crate::alert::NO_WAY_RETRY_MAX`] (`Agent::no_way_to`, as `Ai::close_in` does),
+    /// so a way that cannot be found is not searched for at every update (#4788). After
+    /// [`FOLLOW_NO_WAY_GIVE_UP`] seconds of failures in a row (`Agent::no_way_since`; a way
+    /// found starts the count again) it gives up and the package is set aside
+    /// ([`AiEvent::Unreachable`]) [design: review of #7182]. Other
+    /// packages without a way are set aside for `AiConfig::retry_hours` ([`Ai::set_aside`])
+    /// [hypothesis, as `Game::block_package`'s: the original's handling is not documented].
+    /// A creature that cannot open doors, the way needing one, has the package set aside
+    /// as before ([`AiEvent::DoorsClosedToIt`]). A Dialogue package's walk up to an actor
+    /// ([`Ai::approach`]) and a Find package's after one ([`Ai::no_way`]) go after a
+    /// target that moves too, and take the same short waits [design: the rule of #7047
+    /// on the sibling walks; a target that does not move keeps the set-aside].
+    #[allow(clippy::too_many_arguments)]
+    fn follow_no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, after: FormId, from: Place, to: Place, e: PathError) {
+        let params = self.path_params(game, actor);
+        if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
+            self.log(game, actor, AiEvent::DoorsClosedToIt { package });
+            return self.set_aside(game, actor, package);
+        }
+        let now = game.time;
+        // The same reasons an unreachable report gives, the door that closes the way among
+        // them (#6806: the reported line names it).
+        let (why, _) = why_unreachable(game, nav, from, to, &params, &e);
+        let a = self.agents.get_mut(&actor).expect("listed");
+        // The first failure of this run of them; a way found in between started it again.
+        let since = match (a.no_way_to, a.no_way_since) {
+            (Some((t, _, _)), Some((s, at))) if t == after && s == after => at,
+            _ => now,
+        };
+        if now - since >= FOLLOW_NO_WAY_GIVE_UP {
+            (a.no_way_to, a.no_way_since) = (None, None);
+            return self.unreachable_why(game, nav, actor, package, from, to, &params, &e);
+        }
+        a.no_way_since = Some((after, since));
+        let retry = match a.no_way_to {
+            Some((t, _, wait)) if t == after => (wait * 2.0).min(NO_WAY_RETRY_MAX),
+            _ => NO_WAY_RETRY_SECONDS,
+        };
+        a.no_way_to = Some((after, now + retry, retry));
+        (a.walker.follower, a.activity) = (None, Activity::There);
+        self.log(game, actor, AiEvent::FollowNoWay { package, target: after, why, retry });
+    }
+
+    /// Whether `r` is an actor (the player, one handed to the AI, a placed NPC or
+    /// creature): a target that moves, whose way that is not there now may be soon
+    /// ([`Ai::follow_no_way`], #7047).
+    pub(crate) fn moves(&self, game: &Game, r: FormId) -> bool {
+        r == FormId::PLAYER_REF || self.agents.contains_key(&r) || game.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
+    }
+
+    /// Whether `actor` found no way after `after` a moment ago and is not to look for
+    /// one again yet ([`Ai::follow_no_way`], #7047).
+    pub(crate) fn no_way_pending(&self, game: &Game, actor: FormId, after: FormId) -> bool {
+        self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == after && game.time < until)
+    }
+
     /// Plan the way to the one `actor` is to talk to; without one the package is set
-    /// aside like any other that cannot be reached.
+    /// aside like any other that cannot be reached, unless the one it goes up to is an
+    /// actor: then it waits where it stands and tries again shortly, the package kept
+    /// ([`Ai::follow_no_way`], #7047).
     #[allow(clippy::too_many_arguments)]
     fn approach(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, talk: &Talk, target: Place, first: bool) {
         let running = game.package_def(&package).is_some_and(|d| d.has(flags::ALWAYS_RUN));
         let params = self.path_params(game, actor);
         let speed = self.pace(game, actor, running);
         let own = Ai::walk_pace_of(game, actor, running, speed);
+        let moving = self.moves(game, talk.target);
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, own);
         let from = Place { space: a.walker.space, pos: a.walker.feet };
@@ -2624,10 +2856,20 @@ impl Ai {
                 }
                 a.activity = Activity::Travelling;
                 a.talk = Some(Talking::Approaching { to: target, replan: game.time + REPLAN_SECONDS });
+                // A way found again: the next failure waits the shortest time.
+                if a.no_way_to.is_some_and(|(t, _, _)| t == talk.target) {
+                    (a.no_way_to, a.no_way_since) = (None, None);
+                }
                 if first {
                     let away = (from.space == target.space).then(|| goal::dist(from.pos, target.pos));
                     self.log(game, actor, AiEvent::Approach { package, target: talk.target, away, length, doors, running });
                 }
+            }
+            // An actor it goes up to has stepped out of reach (#7047): it waits where it
+            // stands (as for a target gone, `Ai::talk_step`) and tries again shortly.
+            Err(e) if moving => {
+                a.talk = Some(Talking::Waiting);
+                self.follow_no_way(game, nav, actor, package, talk.target, from, target, e);
             }
             Err(e) => {
                 a.talk = None;
@@ -2821,6 +3063,23 @@ impl Ai {
         let a = &self.agents[&actor];
         let place = Place { space: a.walker.space, pos: a.walker.feet };
         goal::cell_of_place(game.world.placed, &place).is_some_and(|c| game.loaded_cells.contains(&c))
+    }
+
+    /// A dead, knocked-out or absent `actor` ([`Game::lets_go_of_furniture`]) lets go of
+    /// the furniture and idle markers it used or had kept ([`Ai::step_actor`], #7043).
+    fn let_go_if_fallen(&mut self, game: &Game, actor: FormId) {
+        if !game.lets_go_of_furniture(actor) {
+            return;
+        }
+        let a = &self.agents[&actor];
+        // Not a Dialogue package that has talked from its seat: begun again it would
+        // greet a second time (as for a restraint, in `step_actor_inner`).
+        if a.using.is_some() && a.sandbox.is_none() && !matches!(a.talk, Some(Talking::Speaking | Talking::Done)) {
+            self.unseated.insert(actor);
+        }
+        self.interrupt_sandbox(game, actor);
+        self.set_using(game, actor, None);
+        self.release(actor);
     }
 
     /// What `actor` had kept for it, furniture and idle markers, is free again.
@@ -3170,8 +3429,9 @@ impl Ai {
                 }
             }
             Goal::Route(route) => {
-                let start = self.patrol_start(game, actor, package, route, feet);
-                self.agents.get_mut(&actor).expect("listed").route_at = start;
+                let (start, back) = self.patrol_start(game, actor, package, route, feet);
+                let a = self.agents.get_mut(&actor).expect("listed");
+                (a.route_at, a.route_back) = (start, back);
                 let (point, place) = route.points[start];
                 self.plan(game, nav, actor, package, place, Some(point));
             }
@@ -3204,14 +3464,14 @@ impl Ai {
     /// The point a patrol taken up begins at: a repeatable patrol starts at the nearest
     /// point, another at the first [documented: GECK wiki, Patrol Package]; after a load,
     /// where the save had it ([`crate::progress`]).
-    fn patrol_start(&mut self, game: &mut Game, actor: FormId, package: FormId, route: &Route, feet: Place) -> usize {
+    fn patrol_start(&mut self, game: &mut Game, actor: FormId, package: FormId, route: &Route, feet: Place) -> (usize, bool) {
         match self.restored_patrol(actor, package, route.points.len()) {
-            Some(i) => {
+            Some((i, back)) => {
                 self.log(game, actor, AiEvent::Resumed { package, patrol_point: Some(route.points[i].0), sandbox: false });
-                i
+                (i, back)
             }
-            None if route.repeatable => nearest_point(route, feet),
-            None => 0,
+            None if route.repeatable => (nearest_point(route, feet), false),
+            None => (0, false),
         }
     }
 
@@ -3250,8 +3510,9 @@ impl Ai {
         // A patrol taken up while restrained starts, once released, where `begin` would
         // have started it (the release plans the walk to `route_at`).
         if let Goal::Route(route) = &goal {
-            let start = self.patrol_start(game, actor, package, route, feet);
-            self.agents.get_mut(&actor).expect("listed").route_at = start;
+            let (start, back) = self.patrol_start(game, actor, package, route, feet);
+            let a = self.agents.get_mut(&actor).expect("listed");
+            (a.route_at, a.route_back) = (start, back);
         }
         self.agents.get_mut(&actor).expect("listed").goal = Some(goal);
         if near {
@@ -3281,12 +3542,13 @@ impl Ai {
 
     /// The pace of a package's walk: the walking or running speed, the walk times
     /// [`drawn_walk_share`] (a person walking with a pistol drawn outside combat, #2124),
+    /// the run times [`drawn_run_share`] (a two-handed weapon drawn, #7377),
     /// times fMoveSneakMult (0.57 in FalloutNV.esm [observed]) while the actor sneaks
     /// (`Game::sneaks`: SetForceSneak, the package's Always Sneak) [hypothesis: the
     /// setting's name; the player's sneaking pace uses it too].
     pub(crate) fn pace(&self, game: &Game, actor: FormId, running: bool) -> f32 {
         let own = self.calm_speeds(actor);
-        let speed = if running { own.run } else { own.walk * drawn_walk_share(game, actor) };
+        let speed = if running { own.run * drawn_run_share(game, actor) } else { own.walk * drawn_walk_share(game, actor) };
         speed * sneak_share(game, actor)
     }
 
@@ -3380,8 +3642,14 @@ impl Ai {
     ///   such actors only by scripts or not at all, Gomez in the NCR safehouse's side
     ///   room, Malcolm Holmes back to his holding cell; observer check 145];
     /// - otherwise the package is set aside ([`Ai::unreachable`]).
+    ///
+    /// A Find package's walk after an actor ([`Ai::find_chases`]) is not set aside: the
+    /// actor moves, so it waits and tries again shortly ([`Ai::follow_no_way`], #7047).
     #[allow(clippy::too_many_arguments)]
     fn no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, patrol_point: Option<FormId>, e: PathError, params: &PathParams) {
+        if let Some(after) = self.find_chases(game, actor) {
+            return self.follow_no_way(game, nav, actor, package, after, from, to, e);
+        }
         if !matches!(e, PathError::Unreachable { .. }) {
             let (why, _) = why_unreachable(game, nav, from, to, params, &e);
             return self.unreachable(game, actor, package, why);
@@ -3403,7 +3671,8 @@ impl Ai {
         self.unreachable_why(game, nav, actor, package, from, to, params, &e)
     }
 
-    /// [`Ai::no_way`] for a walk after someone (a Follow, the way up to whom it talks to):
+    /// [`Ai::no_way`] for a walk after someone (the way up to whom it talks to, when that
+    /// is not an actor; a Follow's, and the way up to an actor, is [`Ai::follow_no_way`]):
     /// only the creature that cannot open doors is told apart.
     #[allow(clippy::too_many_arguments)]
     fn no_way_after(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, e: PathError) {
@@ -3825,6 +4094,18 @@ impl Ai {
             self.errand_arrived(game, nav, actor, package);
             return;
         }
+        // Back at the patrol point whose wait it was taken from (`back_to_package`): it
+        // stands out the rest of the wait facing the point, not arriving afresh.
+        if a.wait_until.is_some() {
+            if let Some(Goal::Route(r)) = &a.goal {
+                let point = r.points.get(a.route_at).map(|p| p.0);
+                a.activity = Activity::There;
+                if let Some(point) = point {
+                    self.face_patrol_point(game, actor, point);
+                }
+                return;
+            }
+        }
         let route = match &a.goal {
             Some(Goal::Route(r)) => Some((r.clone(), a.route_at)),
             _ => None,
@@ -3896,18 +4177,30 @@ impl Ai {
     }
 
     /// From the patrol point just reached (and waited at) to the next: along the chain;
-    /// where the chain loops, round again; a repeatable patrol whose chain ends starts
-    /// over at its first point [hypothesis: the documentation says "loop or go back and
-    /// forth"]; else the patrol is done.
+    /// where the chain loops, round again; a repeatable patrol whose chain ends walks it
+    /// back to its first point and out again, point by point [documented: repeatable
+    /// patrols "loop or go back and forth", GECK wiki Patrol Package; hypothesis: that a
+    /// chain that comes back to a point is the loop and one that ends goes back and forth;
+    /// before #7376 such a patrol walked from its last point straight to its first];
+    /// else the patrol is done.
     pub(crate) fn patrol_on(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         let a = &self.agents[&actor];
         let (Some(package), Some(Goal::Route(route))) = (a.package, a.goal.clone()) else { return };
         let at = a.route_at;
         let on_point = a.using.is_some() && a.using == route.points.get(at).map(|p| p.0);
-        let next = if at + 1 < route.points.len() {
-            Some(at + 1)
+        let len = route.points.len();
+        let (next, back) = if route.loops_to.is_none() && route.repeatable && len > 1 {
+            // Back and forth: turn at either end.
+            match (a.route_back, at) {
+                (true, 0) => (Some(1), false),
+                (true, _) => (Some(at - 1), true),
+                (false, _) if at + 1 < len => (Some(at + 1), false),
+                (false, _) => (Some(at.saturating_sub(1)), true),
+            }
+        } else if at + 1 < len {
+            (Some(at + 1), false)
         } else {
-            route.loops_to.or(route.repeatable.then_some(0)).filter(|_| route.points.len() > 1)
+            (route.loops_to.filter(|_| len > 1), false)
         };
         match next {
             Some(n) => {
@@ -3915,7 +4208,8 @@ impl Ai {
                 if on_point {
                     self.set_using(game, actor, None);
                 }
-                self.agents.get_mut(&actor).expect("listed").route_at = n;
+                let a = self.agents.get_mut(&actor).expect("listed");
+                (a.route_at, a.route_back) = (n, back);
                 let (point, place) = route.points[n];
                 self.plan(game, nav, actor, package, place, Some(point));
             }
@@ -3936,6 +4230,21 @@ impl Ai {
 
     /// Use the patrol point `point` when it is furniture that is free (or kept for
     /// `actor`) and fits it (`crate::furniture`).
+    /// Back on the patrol point it waits at (`back_to_package`, #6519): furniture at a
+    /// point with an idle time is used again, as on arrival (a conversation's starter gets
+    /// off it, `crate::social`); otherwise it turns to the point's heading.
+    fn face_patrol_point(&mut self, game: &mut Game, actor: FormId, point: FormId) {
+        if game.world.placed.get(point).and_then(|p| p.patrol_idle).is_some_and(|s| s > 0.0) {
+            self.use_patrol_furniture(game, actor, point);
+        }
+        if self.agents[&actor].using.is_some() {
+            return;
+        }
+        let Some(heading) = game.world.placed.get(point).map(|p| p.rot[2]) else { return };
+        self.agents.get_mut(&actor).expect("listed").face_to = Some(heading);
+        self.log(game, actor, AiEvent::ArrivalFacing { heading });
+    }
+
     fn use_patrol_furniture(&mut self, game: &Game, actor: FormId, point: FormId) {
         let furniture = game.world.placed.get(point).is_some_and(|p| game.data.furniture.contains_key(&p.base));
         if furniture && self.taken.get(&point).is_none_or(|u| *u == actor) && self.furniture.fits_assigned(game, actor, point) {
