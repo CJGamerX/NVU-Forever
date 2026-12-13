@@ -1625,7 +1625,8 @@ impl SaidLines {
 
 /// Lazy secondary indices over sparse flags in `Game::extra` so per-frame ticks
 /// (`end_timed_packages`, `tick_knockouts`, `tick_concussions`, `companions_sneak`,
-/// `destruction_tick`, `burning_explosives`, `marked_for_delete_refs`, `package_actors`) stay `O(matching)`
+/// `destruction_tick`, `burning_explosives`, `marked_for_delete_refs`, `package_actors`) and script
+/// queries (`Game::followers_of`, `Game::teammates`) stay `O(matching)`
 /// instead of full-scanning thousands of `RefExtra` entries every frame on long
 /// playthrough saves [design]. Never serialized.
 #[derive(Default)]
@@ -1640,6 +1641,13 @@ pub(crate) struct ExtraIndex {
     pub(crate) teammates: BTreeSet<FormId>,
     pub(crate) marked_for_delete: BTreeSet<FormId>,
     pub(crate) burning: BTreeSet<FormId>,
+    /// The references whose `RefExtra::current_package` is set, by that package, so
+    /// `Game::followers_of` (GetFollowers) visits only the actors on a Follow or Accompany
+    /// package instead of every `RefExtra` [observed: 2026-12-12, the script profiler on
+    /// a 244-plugin load order, `getfollowers` 80 to 90 µs a call, 1.3 calls a frame].
+    pub(crate) by_package: BTreeMap<FormId, BTreeSet<FormId>>,
+    /// The package each reference is filed under in `by_package` (its reverse).
+    pub(crate) package_of: BTreeMap<FormId, FormId>,
 }
 
 /// Runtime reference state. The map can be read directly, but every mutable
@@ -1744,6 +1752,23 @@ impl ExtraIndex {
         set(&mut self.teammates, r, r != FormId::PLAYER_REF && e.is_some_and(|e| e.teammate));
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
+        let package = e.and_then(|e| e.current_package);
+        let filed = self.package_of.get(&r).copied();
+        if filed != package {
+            if let Some(old) = filed {
+                if let Some(actors) = self.by_package.get_mut(&old) {
+                    actors.remove(&r);
+                    if actors.is_empty() {
+                        self.by_package.remove(&old);
+                    }
+                }
+                self.package_of.remove(&r);
+            }
+            if let Some(new) = package {
+                self.by_package.entry(new).or_default().insert(r);
+                self.package_of.insert(r, new);
+            }
+        }
     }
 }
 
@@ -2634,6 +2659,10 @@ pub struct Game<'a> {
     /// The last dialogue line said, for the log of a conversation that combat breaks off
     /// ([`Game::break_off_for_combat`]). Not saved.
     pub(crate) last_line_said: Option<FormId>,
+    /// Co-op: why the world asked this player's conversation to end once the line being
+    /// said has finished ([`Game::break_off_after_line`]: the player walked away); taken
+    /// when the line ends or the conversation does. Not saved.
+    pub(crate) break_after_line: Option<&'static str>,
     /// Co-op, the host's setting "Players can kill NPCs in conversation" (on by default).
     pub coop_talk_kill: bool,
     /// The hello and idle chatter lines said of late, with when (`Game::time`): no actor
@@ -2739,6 +2768,10 @@ pub struct Game<'a> {
     /// not a leveled-list function ([`Game::settle_actor_sources`]) [design: a mod that
     /// edits every list in one loop took 25 s with a walk per edit].
     pub(crate) actor_sources_stale: bool,
+    /// The placed references the plugins mark persistent, by base form, for GetFormRefs
+    /// ([`Game::persistent_placed_of_base`]); built on first use, with the address of the
+    /// placed table it was built from.
+    pub(crate) persistent_by_base: Option<(usize, std::collections::HashMap<FormId, Vec<FormId>>)>,
     /// Tests: how many times every placed actor's inventory source was worked out again.
     #[cfg(test)]
     pub(crate) actor_source_walks: u32,
@@ -2893,6 +2926,12 @@ pub struct GameSnapshot {
     /// persistent across game sessions"].
     #[serde(default, skip_serializing_if = "crate::nvse_nx::NxVars::is_empty")]
     pub nx: crate::nvse_nx::NxVars,
+    /// The extender sections ([`EXTENDER_SECTIONS`]) the save holds, by their field names:
+    /// a load tells "none was saved" (not listed) from "saved, but missing or unreadable"
+    /// (listed, and empty or unknown here; [`GameSnapshot::extender_gaps`], #7912). None in
+    /// a save made before the field, which cannot tell them apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extender_saved: Option<Vec<String>>,
     /// Explicit SetPersistent overrides, including clears of authored persistence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub persistent_overrides: BTreeMap<FormId, bool>,
@@ -3105,7 +3144,68 @@ pub struct GameSnapshot {
     pub coop_checkpoint_gear: BTreeMap<FormId, Vec<(FormId, i32)>>,
 }
 
+/// The sections of `listed` that did not load: unknown, or `held` says empty or unreadable.
+fn extender_gaps<'n>(listed: impl Iterator<Item = &'n str>, held: impl Fn(&str) -> Result<bool, String>) -> Vec<String> {
+    listed.filter_map(|name| {
+        if !EXTENDER_SECTIONS.contains(&name) {
+            return Some(format!("{name} (not known to this build)"));
+        }
+        match held(name) {
+            Ok(true) => None,
+            Ok(false) => Some(format!("{name} (missing or unreadable)")),
+            Err(e) => Some(format!("{name} (unreadable: {e})")),
+        }
+    }).collect()
+}
+
+/// The script extenders' sections of [`GameSnapshot`], by their field names in the save:
+/// each is left out when empty, so only [`GameSnapshot::extender_saved`] says one was saved.
+pub const EXTENDER_SECTIONS: [&str; 5] = ["ext", "lambdas", "nx", "aux_timers", "jip10"];
+
 impl GameSnapshot {
+    /// The [`EXTENDER_SECTIONS`] this snapshot holds (not empty).
+    pub fn extender_held(&self) -> Vec<&'static str> {
+        let held = [!self.ext.is_empty(), !self.lambdas.is_empty(), !self.nx.is_empty(), !self.aux_timers.is_empty(), !self.jip10.is_empty()];
+        EXTENDER_SECTIONS.iter().zip(held).filter(|(_, h)| *h).map(|(n, _)| *n).collect()
+    }
+
+    /// Record [`GameSnapshot::extender_held`] as [`GameSnapshot::extender_saved`], as the
+    /// snapshot is taken and again just before it is written.
+    pub fn mark_extender_saved(&mut self) {
+        self.extender_saved = Some(self.extender_held().into_iter().map(str::to_string).collect());
+    }
+
+    /// The extender sections the save says it holds that did not load (#7912): one this
+    /// build knows that came back empty (missing, or written in a shape it does not read),
+    /// or one it does not know (a newer build's). Empty when every listed section loaded,
+    /// when none was saved, and for a save made before [`GameSnapshot::extender_saved`].
+    /// Ask it as the save is read, before a load order's remap drops entries.
+    pub fn extender_gaps(&self) -> Vec<String> {
+        let held = self.extender_held();
+        extender_gaps(self.extender_saved.iter().flatten().map(String::as_str), |name| Ok(held.contains(&name)))
+    }
+
+    /// [`GameSnapshot::extender_gaps`] of a snapshot not yet read into its type (a save
+    /// made with another load order, before the remap): each listed section is read on its
+    /// own, and one that cannot be read is named with why.
+    pub fn extender_gaps_in(game: &serde_json::Value) -> Vec<String> {
+        fn held<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, empty: impl Fn(&T) -> bool) -> Result<bool, String> {
+            v.map_or(Ok(false), |v| T::deserialize(v).map(|t| !empty(&t)).map_err(|e| e.to_string()))
+        }
+        let listed = game.get("extender_saved").and_then(|l| l.as_array());
+        extender_gaps(listed.into_iter().flatten().filter_map(|n| n.as_str()), |name| {
+            let v = game.get(name);
+            match name {
+                "ext" => held(v, fnv_script::vm::ExtStore::is_empty),
+                "lambdas" => held(v, Vec::<SavedLambda>::is_empty),
+                "nx" => held(v, crate::nvse_nx::NxVars::is_empty),
+                "aux_timers" => held(v, Vec::<crate::nvse_jip2::SavedAuxTimer>::is_empty),
+                "jip10" => held(v, crate::nvse_jip10::Jip10Saved::is_empty),
+                _ => Ok(false),
+            }
+        })
+    }
+
     /// Whether [`Game::restore`] and `World::restore` can take this snapshot: a load asks
     /// before it starts anything from the save (docs/design/save-load.md §6).
     pub fn check(&self) -> Result<(), String> {
@@ -3911,6 +4011,7 @@ impl<'a> Game<'a> {
             conversation_held: BTreeMap::new(),
             conversation_restarts: BTreeMap::new(),
             last_line_said: None,
+            break_after_line: None,
             coop_talk_kill: true,
             idle_said: BTreeMap::new(),
             said: SaidLines::default(),
@@ -3938,6 +4039,7 @@ impl<'a> Game<'a> {
             held_deaths: Vec::new(),
             dying: Vec::new(),
             actor_sources_stale: false,
+            persistent_by_base: None,
             #[cfg(test)]
             actor_source_walks: 0,
             hits_running: Vec::new(),
@@ -10185,7 +10287,7 @@ impl<'a> Game<'a> {
         } else {
             (self.menu, self.menu_under.filter(|&m| m != menus::BOOK))
         };
-        GameSnapshot {
+        let mut snap = GameSnapshot {
             format: match (retired_scene_bases.is_empty(), self.lambdas.is_empty()) {
                 (true, true) => SNAPSHOT_FORMAT,
                 (true, false) => LAMBDA_SNAPSHOT_FORMAT,
@@ -10199,6 +10301,7 @@ impl<'a> Game<'a> {
             // A created reference deleted since keeps no variables: its FormID is not
             // used again, so they could never be read.
             nx: crate::nvse_nx::NxVars(self.nx.0.iter().filter(|(id, _)| !sim.deleted_created.contains_key(id) && !self.world.is_transient_reference(**id)).map(|(k, v)| (*k, v.clone())).collect()),
+            extender_saved: None,
             // Inventory handles are live-only. Save authored refs, the player, and
             // created refs that the simulation snapshot will restore.
             persistent_overrides: self.other.persistent_overrides.iter()
@@ -10280,7 +10383,9 @@ impl<'a> Game<'a> {
             coop_presence: self.coop_presence.clone(),
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
-        }
+        };
+        snap.mark_extender_saved();
+        snap
     }
 
     pub fn restore(data: &'a GameData, world: World<'a>, cfg: GameConfig, s: &GameSnapshot) -> Result<Game<'a>, String> {

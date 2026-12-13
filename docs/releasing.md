@@ -3,6 +3,15 @@
 How a stable release is built and published. The nightly channel is separate:
 [design/nightly-channel.md](design/nightly-channel.md).
 
+## Before the tag (#7892)
+
+CI runs unit tests only: it has no game data, so it runs no smoke scenario. A stable
+release is cut from a commit the run on main passed on (`tools/smoke/main_run.py`,
+[development.md](development.md), "The run on main"): its last record in
+`<state>/runs.jsonl` is for that commit and selection `all`, with no failed scenario, or
+each failure it lists is named in the release's notes as a known problem. A nightly needs
+no such run (design/nightly-channel.md: "CI green, nothing more").
+
 ## Steps
 
 1. Write the release's notes in `tools/release/notes/<tag>.md` (for example `v0.9.3.md`).

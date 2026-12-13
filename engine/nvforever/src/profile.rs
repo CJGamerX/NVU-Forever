@@ -389,6 +389,9 @@ impl Plugin for ProfilePlugin {
         );
         // The particle builds count into it when it is there (`profile particles:`).
         app.insert_resource(ParticleCull { every, ..default() }).add_systems(Last, report_particles);
+        // #7560: the ambient audio counters.
+        nvf_play::audio_probe::enable();
+        app.insert_resource(AudioWindow { every, ..default() }).add_systems(Last, report_audio);
         // #7557: the streaming and planning counters of nvf_play::perf_probe.
         nvf_play::perf_probe::enable();
         app.insert_resource(StreamingWindow { every, ..default() }).add_systems(Last, report_streaming);
@@ -614,6 +617,36 @@ fn report_streaming(time: Res<Time<Real>>, mut w: ResMut<StreamingWindow>) {
         per(c[21])
     );
     *w = StreamingWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile audio:` (#7560).
+#[derive(Resource, Default)]
+struct AudioWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile audio:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters
+/// of `nvf_play::audio_probe::K`, in its order; the queue's most is the window's largest).
+fn report_audio(time: Res<Time<Real>>, mut w: ResMut<AudioWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = nvf_play::audio_probe::take();
+    let p = |i: usize| c[i] as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile audio: {} frames; per frame: ambient {:.3} passes, {:.2} loops, {:.2} sounding, {:.2} compares, {:.5} ms, {:.4} stops; grid {:.3} queries, {:.2} buckets, {:.2} out, sort {:.5} ms; split {:.3} merges, {:.2} theirs, {:.5} ms; cover {:.3} scans, {:.2} notes, {:.3} expired, {:.5} ms, {:.3} noted; queue {:.3} drains, {:.3} requests, {:.4} full, most {}",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4) / 1e6, p(5),
+        p(6), p(7), p(8), p(9) / 1e6,
+        p(10), p(11), p(12) / 1e6,
+        p(13), p(14), p(15), p(16) / 1e6, p(21),
+        p(17), p(18), p(19), c[20]
+    );
+    *w = AudioWindow { every: w.every, ..default() };
 }
 
 /// The changed (modified) meshes and game materials of a window, by the source holding

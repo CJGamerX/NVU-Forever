@@ -1328,6 +1328,16 @@ All rules here are engine choices unless tagged otherwise. Layer 6 replaces the 
   N counts 30 fps frames; every text key time in these files is a multiple of 1/30 s;
   `mtidle.kf` has no such key]. A change requested during a fade waits for the fade to
   end, so weights never jump.
+- **A set without an idle** (#2980): when the unarmed stance finds no `mtidle.kf`, or one
+  that does not load, the set takes as its idle the first that loads of the fists'
+  `h2hidle.kf`, the crouched `sneakmtidle.kf`, then the swimming `swimmtidle.kf` and
+  `swimidle.kf`, each looked for where §8.3's lookup looks
+  (`fnv_actor::locomotion::idle_fallbacks`, `locomotion::ClipSet::fill_missing_idle`)
+  [design: a standing pose before a floating one]. Before, such a set was dropped and the
+  creature got no clips at all: its bind pose, a T-pose, until an attack or aim clip covered
+  it. The log line `actor locomotion: <folder> … Idle stood in for by <path>` names it.
+  Whether this is the lakelurk's T-pose is not known [hypothesis; observer check
+  2980-lakelurk-idle-on-the-shore].
 - **Pose blend**: per skeleton node, translation and scale are lerped and rotations
   nlerped along the shorter arc by weight; a node that only one clip drives blends
   towards its bind pose by the missing weight.
@@ -2528,6 +2538,15 @@ Per prefix (length of equip / unequip in seconds; where the weapon hangs, §9.2)
 
 No NPC's own choice takes a weapon flagged Player Only or Not Used In Normal Combat
 (2026-10-21, [weapon-data-fields](weapon-data-fields.md) §1).
+Nor does it take one that can hurt nothing: base damage 0 and no projectile
+(`fnv_sim::forms::weapon_can_hurt`, issue #7803). The binoculars are one
+[observed: fnvtool esm decode, FalloutNV.esm WEAP 0x000E6346 `WeapNVBinoculars`: equip type Melee Weapons,
+base damage 0, no projectile, animation type Pistol - Ballistic (1 Hand)]; Arcade held
+them and struck for 0 [observed: player report R-EVKFDCCR, 0.9.2 run log]. An actor
+carrying only such weapons draws none and fights unarmed [hypothesis: the original never
+has an NPC fight with them]. A weapon of base damage 0 that fires a projectile is kept:
+the projectile (and the explosion it may set off) is the other way the record gives a
+weapon damage [hypothesis].
 
 - **The model held in third person** (owner's playtest list 7 item 28, 2026-10-23,
   `fnv_actor::records::held_world_model`): `MODL`, unless `MOD4` "World Model" differs

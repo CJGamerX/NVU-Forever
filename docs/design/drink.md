@@ -51,7 +51,7 @@ clear.
 
 **Smoke tests.** `drink-contest-solo` (the gate, the stake page, a contest against the NPCs, the
 win shot) and `drink-contest-coop-invite` (an invitation in a session, answered by nobody),
-in `tools/smoke/scenarios.toml`.
+in `tools/smoke/scenarios/`.
 
 **Caps.** [design] A contest led by a guest may include the host only at stake 0: the host's game
 declines a guest's invitation with a stake above 0, and the host's guard drops a guest leader's

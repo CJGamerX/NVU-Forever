@@ -1104,6 +1104,8 @@ enum PauseButton {
     Delete,
     /// An answer of the delete question: yes or no.
     DeleteAnswer(bool),
+    /// An answer of the newer-build question before loading: load (true) or cancel.
+    LoadAnswer(bool),
     /// An answer of the save page's overwrite question: yes or no.
     OverwriteAnswer(bool),
     /// "Report a Bug" under the column ([`ReportEntry`]).
@@ -1778,6 +1780,10 @@ pub struct PauseView {
     keep_selected: usize,
     /// The load page asks whether to delete the save at this row.
     delete_ask: Option<usize>,
+    /// The load page asks whether to load the save at this row, which a newer build or save
+    /// format made, and says why (`fnv_save::SaveHeader::load_warning`; a nightly's,
+    /// docs/design/nightly-channel.md §6; a newer release's or format's, #7912).
+    load_ask: Option<(usize, String)>,
     /// The save page asks whether to overwrite the manual save at this index in
     /// `LoadList::saves`, and whether Yes (true) or No (false, default) is focused.
     overwrite_ask: Option<(usize, bool)>,
@@ -1811,7 +1817,7 @@ impl PauseView {
     /// [design, #2403] Read-only logical progress for the reports watchdog. Excludes
     /// hover, dragging and render caches; the caller hashes this without sending text.
     pub fn progress(&self) -> impl std::fmt::Debug + '_ {
-        (self.main_selected, self.confirm, self.scroll, self.scope, self.focus, self.keep_selected, self.delete_ask, self.overwrite_ask, self.dropdown, &self.search.query)
+        (self.main_selected, self.confirm, self.scroll, self.scope, self.focus, self.keep_selected, self.delete_ask, self.load_ask.as_ref().map(|a| a.0), self.overwrite_ask, self.dropdown, &self.search.query)
     }
 
     /// The settings page's window's lines: as set this frame ([`PauseView::set_lines`]), else
@@ -2033,6 +2039,8 @@ struct Drawn {
     keep: Option<(&'static str, u32, usize)>,
     /// The load page's delete question: the row it asks about.
     delete_ask: Option<usize>,
+    /// The load page's newer-build question: the row it asks about and the warning.
+    load_ask: Option<(usize, String)>,
     /// The save page's overwrite question: the manual save index and whether Yes is focused.
     overwrite_ask: Option<(usize, bool)>,
     /// The next numbered slot name shown on the save page's "New Save" row.
@@ -3635,14 +3643,29 @@ fn slider_row(r: &mut ChildSpawnerCommands, look: &PauseLook, parts: &RowParts, 
 /// of [`LOAD_ROWS`] from [`PauseView::scroll`], moved by the wheel, the scroll bar or the
 /// keys, never by the pointer), left of the column; the scroll bar at the rows' right
 /// when not all of them fit.
+/// The newer-build question's last line, under the warning.
+const LOAD_ASK: &str = "Load it anyway?";
+
 fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: &LoadList, selected: usize, glyphs: &crate::pad::PadGlyphs) {
     let f = &look.faces;
     let panel = |top: f32, height: f32| from_right(RIGHT + COLUMN, top, LOAD_WIDTH, height);
-    if fos_import::draw(root, f, &list.import, d.delete_ask.is_some(), glyphs) {
+    if fos_import::draw(root, f, &list.import, d.delete_ask.is_some() || d.load_ask.is_some(), glyphs) {
         return;
     }
     let frame = from_right(RIGHT + COLUMN + LOAD_WIDTH - THUMB_DRAWN.x - 10.0, DETAILS_TOP - THUMB_DRAWN.y - 10.0, THUMB_DRAWN.x, THUMB_DRAWN.y);
-    if !d.load_codemod_warnings.is_empty() {
+    let load_ask = d.load_ask.as_ref().filter(|(r, _)| *r == selected).map(|(_, w)| w.as_str());
+    if let Some(warning) = load_ask {
+        // The newer-build question in the thumbnail's place (docs/design/nightly-channel.md §6).
+        root.spawn((DetailLine, Text::new(format!("{warning} {LOAD_ASK}")), Node { display: Display::None, ..default() }));
+        root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.8)))).with_children(|t| {
+            sm_text(t, &f.small, "Made by a newer build", 10.0, 25.0, color(Shade::Bright));
+            let lines = note_wrapped(&f.small.font, warning, THUMB_DRAWN.x - 20.0);
+            for (i, line) in lines.iter().take(6).enumerate() {
+                crate::interface::set_line(t, &f.small, line, 10.0, 52.0 + i as f32 * 25.0, color(Shade::Bright));
+            }
+            sm_text(t, &f.small, LOAD_ASK, 10.0, 227.0, color(Shade::Bright));
+        });
+    } else if !d.load_codemod_warnings.is_empty() {
         root.spawn((frame, BackgroundColor(Color::BLACK.with_alpha(0.8)))).with_children(|t| {
             sm_text(t, &f.small, "Code mod warnings", 10.0, 25.0, color(Shade::Bright));
             let lines: Vec<_> = d.load_codemod_warnings.iter()
@@ -3691,7 +3714,11 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
     // Delete, right of the thumbnail; asked, the question and its answers under it.
     let side = |top: f32, height: f32| from_right(RIGHT + COLUMN, top, DELETE_WIDTH, height);
     let top = DETAILS_TOP - THUMB_DRAWN.y - 10.0;
-    match d.delete_ask.filter(|r| *r == selected) {
+    if load_ask.is_some() {
+        let (yes, no) = (crate::pad::hint(&[KeyCode::KeyY, KeyCode::Enter], crate::pad::PAUSE_AT), crate::pad::hint(&[KeyCode::KeyN, KeyCode::Escape], crate::pad::PAUSE_AT));
+        right_entry(root, &f.small, &format!("Load  {yes}"), side(top, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::LoadAnswer(true), glyphs);
+        right_entry(root, &f.small, &format!("Cancel  {no}"), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::LoadAnswer(false), glyphs);
+    } else { match d.delete_ask.filter(|r| *r == selected) {
         None => right_entry(root, &f.small, &format!("Delete  {}", crate::pad::hint(&[KeyCode::Delete], crate::pad::PAUSE_AT)), side(top, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::Delete, glyphs),
         Some(_) => {
             root.spawn((DetailLine, Text::new("Delete this save?"), Node { display: Display::None, ..default() }));
@@ -3703,7 +3730,7 @@ fn load_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list:
             right_entry(root, &f.small, &format!("Yes  {yes}"), side(top + ITEM, ITEM), DELETE_WIDTH, Shade::Bright, true, PauseButton::DeleteAnswer(true), glyphs);
             right_entry(root, &f.small, &format!("No  {no}"), side(top + 2.0 * ITEM, ITEM), DELETE_WIDTH, Shade::Bright, false, PauseButton::DeleteAnswer(false), glyphs);
         }
-    }
+    } }
     // With the scroll bar the rows leave room for it at their right.
     let bar = LOAD_WINDOW.marker(n, first).is_some();
     let width = if bar { LOAD_WIDTH - BAR_W - BAR_GAP } else { LOAD_WIDTH };
@@ -3892,6 +3919,7 @@ fn open(
     view.main_selected = 0;
     view.confirm = None;
     view.delete_ask = None;
+    view.load_ask = None;
     view.overwrite_ask = None;
     view.scroll = 0;
     *status = PauseStatus::default();
@@ -4749,6 +4777,7 @@ fn choose(
             menu.list.open(menu.cfg.dir.as_deref());
             view.scroll = 0;
             view.delete_ask = None;
+            view.load_ask = None;
         } else if matches!(p, Page::Save { .. }) {
             menu.list.open_save(&menu.cfg);
             view.scroll = 0;
@@ -4780,6 +4809,7 @@ fn choose(
         view.confirm = None;
         view.dropdown = None;
         view.delete_ask = None;
+        view.load_ask = None;
         view.overwrite_ask = None;
         if !resume.pending() {
             commands.queue(request_resume);
@@ -5242,7 +5272,7 @@ fn choose(
     let on_save = matches!(*page, Page::Save { .. });
     let load_selection_before = if let Page::Load { selected } = *page { Some(selected) } else { None };
     let on_load = load_selection_before.is_some();
-    let import_actions = on_load && view.delete_ask.is_none();
+    let import_actions = on_load && view.delete_ask.is_none() && view.load_ask.is_none();
     let in_window = |b: &PauseButton| match b {
         PauseButton::SaveRow(i) => on_save && LOAD_WINDOW.holds(save_first, *i),
         PauseButton::LoadRow(i) => on_load && menu.list.import.originals.is_none() && LOAD_WINDOW.holds(load_first, *i),
@@ -5278,7 +5308,7 @@ fn choose(
                     *focus = *yes;
                 }
             }
-            (PointerState::Hovered, PauseButton::LoadRow(i), Page::Load { selected }) if moved && view.delete_ask.is_none() => *selected = *i,
+            (PointerState::Hovered, PauseButton::LoadRow(i), Page::Load { selected }) if moved && view.delete_ask.is_none() && view.load_ask.is_none() => *selected = *i,
             (PointerState::Hovered, PauseButton::Column(i), Page::Main) if moved && view.confirm.is_none() && !under_main && !pause_overlay => view.main_selected = *i,
             (PointerState::Hovered, PauseButton::Confirm(i), Page::Main) if moved && view.confirm.is_some() => view.confirm = Some(*i),
             _ => {}
@@ -5406,7 +5436,7 @@ fn choose(
     }
     view.dropdown = None;
     if let Page::Load { selected } = &mut *page {
-        let import_took_input = view.delete_ask.is_none() && fos_import::choose(
+        let import_took_input = view.delete_ask.is_none() && view.load_ask.is_none() && fos_import::choose(
             &mut menu, &mut view, selected, clicked, &pressed, &act, &import_context, &mut commands, tab_back,
         );
         if import_took_input {
@@ -5444,6 +5474,7 @@ fn choose(
             *page = Page::Main;
             view.overwrite_ask = None;
             view.delete_ask = None;
+            view.load_ask = None;
             view.scroll = 0;
             view.main_selected = i;
             if closes {
@@ -5619,6 +5650,7 @@ fn choose(
                     menu.list.open(menu.cfg.dir.as_deref());
                     view.scroll = 0;
                     view.delete_ask = None;
+                    view.load_ask = None;
                     *page = Page::Load { selected: 0 };
                 }
                 Some(Entry::Settings) => {
@@ -6095,6 +6127,24 @@ fn choose(
                 info!("pause menu: delete cancelled");
             }
         }
+        Page::Load { selected } if view.load_ask.is_some() => {
+            // The newer-build question has the keys, as the delete question does.
+            let yes = keys.any_just_pressed([KeyCode::KeyY, KeyCode::Enter, KeyCode::NumpadEnter]) || clicked == Some(PauseButton::LoadAnswer(true)) || act("yes");
+            let no = keys.any_just_pressed([KeyCode::KeyN, KeyCode::Escape, KeyCode::Backspace]) || clicked == Some(PauseButton::LoadAnswer(false)) || act("no") || act("back");
+            if yes {
+                let row = view.load_ask.take().map_or(*selected, |a| a.0);
+                if let Some((path, _)) = menu.list.saves.get(row) {
+                    info!("pause menu: load {} (newer build's save, the player went on)", path.display());
+                    commands.queue(reset_resume);
+                    LOAD_PAGE_BACK.store(false, std::sync::atomic::Ordering::Relaxed);
+                    LOAD_PAGE_PICKED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    menu.loads.write(crate::save::LoadRequest { path: path.clone() });
+                }
+            } else if no {
+                view.load_ask = None;
+                info!("pause menu: load of a newer build's save cancelled");
+            }
+        }
         Page::Load { selected } => {
             let rows = menu.list.saves.len();
             let mut pick = None;
@@ -6122,6 +6172,14 @@ fn choose(
                 if !warnings.is_empty() && !view.drawn.as_ref().is_some_and(|drawn|
                     drawn.page == (Page::Load { selected: i }) && drawn.load_codemod_warnings == warnings
                 ) {
+                    return;
+                }
+                // A save a newer build or save format made asks first (a nightly's,
+                // docs/design/nightly-channel.md §6; a newer release's or format's, #7912).
+                if let Some(warning) = header.load_warning(nvf_build::this()) {
+                    info!("pause menu: load {}? {warning}", stem(path));
+                    view.load_ask = Some((i, warning));
+                    menu.list.import.status = None;
                     return;
                 }
                 info!("pause menu: load {}", path.display());
@@ -6154,7 +6212,7 @@ fn choose(
             view.scroll = crate::menu::model::keep_in_view(view.scroll, selected, 1 + menu.list.saves.len(), LOAD_ROWS);
             None
         }
-        Page::Load { .. } if view.delete_ask.is_none() => Some((menu.list.saves.len(), LOAD_WINDOW)),
+        Page::Load { .. } if view.delete_ask.is_none() && view.load_ask.is_none() => Some((menu.list.saves.len(), LOAD_WINDOW)),
         Page::Load { selected } => {
             view.scroll = crate::menu::model::keep_in_view(view.scroll, selected, menu.list.saves.len(), LOAD_ROWS);
             None
@@ -6714,6 +6772,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         dropdown: view.dropdown.filter(|_| matches!(page, Page::Settings { .. })),
         keep,
         delete_ask: view.delete_ask.filter(|_| matches!(page, Page::Load { .. })),
+        load_ask: view.load_ask.clone().filter(|_| matches!(page, Page::Load { .. })),
         overwrite_ask: view.overwrite_ask.filter(|_| matches!(page, Page::Save { .. })),
         new_save_name: matches!(page, Page::Save { .. }).then(|| world.resource::<LoadList>().next_name.clone()),
         view_w,
@@ -6956,6 +7015,7 @@ fn close(mut commands: Commands, mut paused: ResMut<Paused>, mut page: ResMut<Pa
     view.drawn = None;
     view.confirm = None;
     view.delete_ask = None;
+    view.load_ask = None;
     view.overwrite_ask = None;
     view.dragging = None;
     view.bar_dragging = false;
@@ -7008,6 +7068,7 @@ pub fn close_pause(world: &mut World) {
     if let Some(mut view) = world.get_resource_mut::<PauseView>() {
         view.confirm = None;
         view.delete_ask = None;
+        view.load_ask = None;
         view.overwrite_ask = None;
     }
     if world.contains_resource::<crate::graphics_resume::GraphicsResume>()
@@ -9252,6 +9313,81 @@ mod tests {
         app.update();
         assert_eq!(app.world().resource::<PauseView>().delete_ask, Some(0));
         assert!(app.world().resource::<LoadList>().import.status.is_none());
+    }
+
+    /// A stable build asks before loading a save a newer nightly made, says why, and loads
+    /// it only on the player's word; Cancel stays on the page (docs/design/nightly-channel.md
+    /// §6). A stable build's save loads at once.
+    #[test]
+    fn a_stable_build_asks_before_loading_a_newer_nightly_save() {
+        if nvf_build::channel() == nvf_build::Channel::Nightly {
+            return; // a nightly build loads anything without asking
+        }
+        let loads = |app: &App| {
+            let m = app.world().resource::<Messages<crate::save::LoadRequest>>();
+            m.get_cursor().read(m).map(|r| r.path.clone()).collect::<Vec<_>>()
+        };
+        let mut app = resume_app();
+        press_only(&mut app, KeyCode::KeyL);
+        app.update();
+        let mut nightly = SaveHeader::new(SaveKind::Manual);
+        nightly.build = Some(format!("{}+nightly.20261210.1", nvf_build::VERSION));
+        app.world_mut().resource_mut::<LoadList>().saves = vec![
+            (PathBuf::from("From nightly.nvfsave"), nightly),
+            (PathBuf::from("From stable.nvfsave"), SaveHeader::new(SaveKind::Manual)),
+        ];
+        let warning = format!("Made by Nightly 10 Dec 2026 (after {0}); it may not load in {0}.", nvf_build::VERSION);
+
+        press_only(&mut app, KeyCode::Enter);
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().load_ask, Some((0, warning.clone())));
+        assert!(loads(&app).is_empty());
+
+        // Cancel: no load, the page stays.
+        press_only(&mut app, KeyCode::Escape);
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().load_ask, None);
+        assert_eq!(*app.world().resource::<Page>(), Page::Load { selected: 0 });
+        assert!(loads(&app).is_empty());
+
+        // Asked again, the player goes on: it loads.
+        press_only(&mut app, KeyCode::Enter);
+        app.update();
+        assert!(app.world().resource::<PauseView>().load_ask.is_some());
+        press_only(&mut app, KeyCode::Enter);
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().load_ask, None);
+        assert_eq!(loads(&app), [PathBuf::from("From nightly.nvfsave")]);
+
+        // A stable build's save loads without the question.
+        let mut app = resume_app();
+        press_only(&mut app, KeyCode::KeyL);
+        app.update();
+        app.world_mut().resource_mut::<LoadList>().saves = vec![(PathBuf::from("From stable.nvfsave"), SaveHeader::new(SaveKind::Manual))];
+        press_only(&mut app, KeyCode::Enter);
+        app.update();
+        assert_eq!(app.world().resource::<PauseView>().load_ask, None);
+        assert_eq!(loads(&app), [PathBuf::from("From stable.nvfsave")]);
+    }
+
+    /// The newer-build question is drawn in the thumbnail's place, with Load and Cancel where
+    /// Delete was (docs/design/nightly-channel.md §6).
+    #[test]
+    fn the_newer_build_question_shows_the_warning_and_its_answers() {
+        let warning = "Made by Nightly 10 Dec 2026 (after 0.9.2); it may not load in 0.9.2.";
+        let mut app = settings_app(&[], Page::Load { selected: 0 });
+        app.init_resource::<Settings>();
+        app.world_mut().resource_mut::<LoadList>().saves = vec![(PathBuf::from("From nightly.nvfsave"), SaveHeader::new(SaveKind::Manual))];
+        app.world_mut().resource_mut::<PauseView>().load_ask = Some((0, warning.to_string()));
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(world.resource::<PauseView>().drawn.as_ref().unwrap().load_ask, Some((0, warning.to_string())));
+        let mut texts = world.query::<&Text>();
+        let text = texts.iter(world).map(|t| t.0.as_str()).collect::<Vec<_>>().join(" | ");
+        assert!(text.contains(warning) && text.contains("Load it anyway?") && text.contains("Made by a newer build"), "{text}");
+        let mut buttons = world.query::<&PauseButton>();
+        let buttons: Vec<PauseButton> = buttons.iter(world).copied().collect();
+        assert!(buttons.contains(&PauseButton::LoadAnswer(true)) && buttons.contains(&PauseButton::LoadAnswer(false)) && !buttons.contains(&PauseButton::Delete), "{buttons:?}");
     }
 
     fn temp_save_dir(tag: &str) -> PathBuf {
