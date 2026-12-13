@@ -203,6 +203,10 @@ pub struct NpcState {
     pub weapon: u32,
     /// Attacks begun (wrapping), counted as [`PlayerState::attacks`] are.
     pub attacks: u8,
+    /// Whether it blocks ([`npc_block::BLOCKING`]) and, in the low bits, a count of the blows
+    /// its block took (wrapping at [`npc_block::COUNT`] + 1): a guest's copy plays one block hit
+    /// whenever the count goes up, however far.
+    pub blocks: u8,
     /// The furniture reference it is using or walking up to (a chair, a bed), 0 for
     /// none; [`npc_flag::SEATED`] once it is on it.
     pub furniture: u32,
@@ -249,8 +253,16 @@ pub mod npc_flag {
     pub const KNOCKED: u8 = 128;
 }
 
-/// NPC states in one packet (45 bytes each: under 1200 bytes in all).
-pub const NPCS_PER_PACKET: usize = 26;
+/// [`NpcState::blocks`] bits.
+pub mod npc_block {
+    /// It holds a block (a melee fighter's guard).
+    pub const BLOCKING: u8 = 0x80;
+    /// The blows its block took, wrapping.
+    pub const COUNT: u8 = 0x7F;
+}
+
+/// NPC states in one packet (46 bytes each: under 1200 bytes in all).
+pub const NPCS_PER_PACKET: usize = 25;
 /// How often the host sends its NPCs.
 pub const NPC_HZ: u32 = 10;
 /// How often the host sends the lines its NPCs are saying (and at once when they change).
@@ -361,6 +373,9 @@ pub struct HitView {
     pub weapon: u32,
     pub location: i32,
     pub critical: bool,
+    /// A melee power attack (a block does not stop it: it breaks through, as against the
+    /// host's own NPCs' blocks). Sent in the second bit of the critical flag's byte.
+    pub power: bool,
     pub limb: Option<LimbView>,
 }
 
@@ -501,6 +516,10 @@ pub struct PlayerState {
     pub attack_kind: u8,
     /// Reloads begun so far.
     pub reloads: u16,
+    /// Blows this player's block took, wrapping, counted as [`Self::attacks`] are: the others'
+    /// copy plays one block hit whenever the count goes up, however far. The host counts them (a
+    /// guest's own count is not used: the host gives its own in what it passes on).
+    pub blocks: u8,
     /// Worn armour and clothing (ARMO FormIDs), the first `worn_len`.
     pub worn: [u32; MAX_WORN],
     pub worn_len: u8,
@@ -592,12 +611,17 @@ pub mod more_flag {
     /// The player has the Meltdown perk: the host gives off the Meltdown explosion for this
     /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
     pub const MELTDOWN: u8 = 0x10;
+    /// The player holds a block (Block held with fists or a melee weapon out): the others
+    /// draw the block idle, and the host's NPCs' blows meet the guard [design]. Not 0x20:
+    /// that bit is left to the "behind a loading screen" state proposed in #7760, so that
+    /// a held block is never read as a load, whichever of the two is merged first.
+    pub const BLOCKING: u8 = 0x40;
 }
 
 impl PlayerState {
     /// A state with nothing in hand and nothing worn.
     pub fn at(place: Place, feet: [f32; 3], yaw: f32) -> Self {
-        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
+        Self { place, feet, yaw, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, attack_kind: 0, reloads: 0, blocks: 0, worn: [0; MAX_WORN], worn_len: 0, pipboy: 0, furniture: 0, more: 0, emote: EmoteState::default(), light: LightLook::default() }
     }
 
     pub fn has(&self, f: u8) -> bool {
@@ -835,11 +859,14 @@ struct Peer {
     hits: VecDeque<u16>,
     /// A guest's unlocks, doors and revives lately (host only).
     copies: Copies,
+    /// The blows this guest's block took, wrapping: put in the state passed on to the others
+    /// ([`PlayerState::blocks`]; host only).
+    block_hits: u8,
 }
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -1253,6 +1280,14 @@ impl Session {
         self.world.hit_seq = self.world.hit_seq.wrapping_add(1);
         let msg = Msg::Hit { id: self.world.hit_seq, by, hit };
         self.send_hit_copies(msg, addr);
+    }
+
+    /// A blow met guest `id`'s block in the host's world: the state passed on to the other
+    /// players counts it ([`PlayerState::blocks`], host only).
+    pub fn count_block_hit(&mut self, id: u8) {
+        if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+            p.block_hits = p.block_hits.wrapping_add(1);
+        }
     }
 
     /// The host's game clock now; [`Session::tick`] sends it every [`CLOCK_EVERY`].
@@ -1800,6 +1835,7 @@ impl Session {
                 };
                 p.last_heard = now;
                 let id = p.id;
+                let block_hits = p.block_hits;
                 let back = std::mem::take(&mut p.lost);
                 let stale = p.last_seq.is_some_and(|s| !fresh(seq, s));
                 if !stale {
@@ -1811,6 +1847,8 @@ impl Session {
                 if stale {
                     return;
                 }
+                // The blows its block took are the host's count, not the guest's.
+                let state = PlayerState { blocks: block_hits, ..state };
                 let relay = Msg::State { id, seq, state };
                 for addr in self.peers.iter().filter(|o| o.id != id).filter_map(|o| o.addr) {
                     self.sock_send(&relay, addr);
@@ -2441,6 +2479,11 @@ impl Link {
         self.with(|s| s.send_hit_to(id, by, hit));
     }
 
+    /// [`Session::count_block_hit`].
+    pub fn count_block_hit(&self, id: u8) {
+        self.with(|s| s.count_block_hit(id));
+    }
+
     /// [`Session::set_clock`].
     pub fn set_clock(&self, clock: ClockView) {
         self.with(|s| s.set_clock(clock));
@@ -2636,6 +2679,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(&state.attacks.to_le_bytes());
             b.push(state.attack_kind);
             b.extend_from_slice(&state.reloads.to_le_bytes());
+            b.push(state.blocks);
             let worn = state.worn();
             b.push(worn.len() as u8);
             for w in worn {
@@ -2680,6 +2724,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.push(n.flags);
                 b.extend_from_slice(&n.weapon.to_le_bytes());
                 b.push(n.attacks);
+                b.push(n.blocks);
                 b.extend_from_slice(&n.furniture.to_le_bytes());
                 b.extend_from_slice(&n.base.to_le_bytes());
                 b.extend_from_slice(&((n.level & 0x7FFF) | if n.hostile { 0x8000 } else { 0 }).to_le_bytes());
@@ -2695,7 +2740,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(&hit.dealt.to_le_bytes());
             b.extend_from_slice(&hit.weapon.to_le_bytes());
             b.extend_from_slice(&hit.location.to_le_bytes());
-            b.push(u8::from(hit.critical));
+            b.push(u8::from(hit.critical) | (u8::from(hit.power) << 1));
             match hit.limb {
                 Some(l) => {
                     b.push(1);
@@ -2854,6 +2899,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             state.attacks = r.u16()?;
             state.attack_kind = r.u8()?;
             state.reloads = r.u16()?;
+            state.blocks = r.u8()?;
             let n = r.u8()? as usize;
             if n > MAX_WORN {
                 return None;
@@ -2930,20 +2976,24 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
                 let reference = r.u32()?;
                 let feet = [r.finite()?, r.finite()?, r.finite()?];
                 let (heading, pitch) = (r.finite()?, r.finite()?);
-                let (flags, weapon, attacks, furniture, base, level, look, space) = (r.u8()?, r.u32()?, r.u8()?, r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u32()?);
-                npcs.push(NpcState { reference, feet, heading, pitch, flags, weapon, attacks, furniture, base, level: level & 0x7FFF, all_levels: look & 128 != 0, rolls: look & 127, hostile: level & 0x8000 != 0, space });
+                let (flags, weapon, attacks, blocks, furniture, base, level, look, space) = (r.u8()?, r.u32()?, r.u8()?, r.u8()?, r.u32()?, r.u32()?, r.u16()?, r.u8()?, r.u32()?);
+                npcs.push(NpcState { reference, feet, heading, pitch, flags, weapon, attacks, blocks, furniture, base, level: level & 0x7FFF, all_levels: look & 128 != 0, rolls: look & 127, hostile: level & 0x8000 != 0, space });
             }
             Msg::Npcs { seq, npcs }
         }
         10 => {
             let (id, by) = (r.u16()?, r.u32()?);
-            let (target, dealt, weapon, location, critical) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()? != 0);
+            let (target, dealt, weapon, location, flags) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()?);
+            if flags > 3 {
+                return None;
+            }
+            let (critical, power) = (flags & 1 != 0, flags & 2 != 0);
             let limb = match r.u8()? {
                 0 => None,
                 1 => Some(LimbView { condition: r.u16()?, health_percent: r.finite64()?, damage: r.finite64()?, points: r.u8()? != 0 }),
                 _ => return None,
             };
-            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, limb } }
+            Msg::Hit { id, by, hit: HitView { target, dealt, weapon, location, critical, power, limb } }
         }
         12 => Msg::Unlock { reference: r.u32()?, terminal: r.u8()? != 0 },
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
@@ -3176,11 +3226,12 @@ mod tests {
                     attacks: 65535,
                     attack_kind: attack::POWER_LEFT,
                     reloads: 3,
+                    blocks: 250,
                     worn: [1, 2, 3, 0, 0, 0, 0, 0, 0, 0],
                     worn_len: 3,
                     pipboy: 2,
                     furniture: 0x0011_C601,
-                    more: more_flag::SWIMMING,
+                    more: more_flag::SWIMMING | more_flag::BLOCKING,
                     emote: EmoteState { id: 5, variant: 1, phase: emote::STAY, step: 2, t: 3.25 },
                     ..state(4.0)
                 },
@@ -3194,11 +3245,49 @@ mod tests {
     }
 
     fn npc(reference: u32) -> NpcState {
-        NpcState { reference, feet: [1.5, -2.0, 300.25], heading: 1.0, pitch: -0.25, flags: npc_flag::MOVING | npc_flag::DRAWN, weapon: 0x0E37, attacks: 200, furniture: 0, base: 0x00AB_C104, level: 20, all_levels: true, rolls: 3, hostile: true, space: 0xDA726 }
+        NpcState { reference, feet: [1.5, -2.0, 300.25], heading: 1.0, pitch: -0.25, flags: npc_flag::MOVING | npc_flag::DRAWN, weapon: 0x0E37, attacks: 200, blocks: npc_block::BLOCKING | 5, furniture: 0, base: 0x00AB_C104, level: 20, all_levels: true, rolls: 3, hostile: true, space: 0xDA726 }
+    }
+
+    #[test]
+    fn every_more_flag_is_a_bit_of_its_own() {
+        // Two states on one bit are read as each other (a held block as a loading screen).
+        let bits = [more_flag::SWIMMING, more_flag::COMBAT, more_flag::NO_TRAVEL, more_flag::IN_MENU, more_flag::MELTDOWN, more_flag::BLOCKING];
+        let mut seen = 0u8;
+        for b in bits {
+            assert_eq!(b.count_ones(), 1, "{b:#04x} is one bit");
+            assert_eq!(seen & b, 0, "{b:#04x} is taken twice");
+            seen |= b;
+        }
+        assert_eq!(seen & 0x20, 0, "0x20 is left to the loading state");
+    }
+
+    #[test]
+    fn a_block_is_told_and_counted_on_the_wire() {
+        // Blocking rides its own bit, not the aiming one, and the count goes with the state.
+        let s = PlayerState { flags: flag::DRAWN, more: more_flag::BLOCKING, blocks: 9, ..state(1.0) };
+        let Some(Msg::State { state: got, .. }) = decode(&encode(&Msg::State { id: 1, seq: 1, state: s })) else { panic!() };
+        assert_eq!((got.more & more_flag::BLOCKING, got.blocks, got.has(flag::AIMING)), (more_flag::BLOCKING, 9, false));
+        let n = NpcState { blocks: npc_block::BLOCKING | 3, ..npc(5) };
+        let Some(Msg::Npcs { npcs, .. }) = decode(&encode(&Msg::Npcs { seq: 1, npcs: vec![n] })) else { panic!() };
+        assert_eq!(npcs[0].blocks, npc_block::BLOCKING | 3);
+        // A full packet of NPCs still fits one datagram with the longer states.
+        assert!(encode(&Msg::Npcs { seq: 1, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() }).len() <= 1200);
+    }
+
+    #[test]
+    fn a_power_attack_goes_with_a_hit() {
+        for (critical, power) in [(false, false), (true, false), (false, true), (true, true)] {
+            let msg = Msg::Hit { id: 1, by: 0, hit: HitView { critical, power, ..hit(3) } };
+            assert_eq!(decode(&encode(&msg)), Some(msg));
+        }
+        // Magic, version, kind, id, by, target, dealt, weapon and location come first.
+        let mut b = encode(&Msg::Hit { id: 1, by: 0, hit: hit(3) });
+        b[28] = 4;
+        assert_eq!(decode(&b), None, "a flag the protocol does not define");
     }
 
     fn hit(target: u32) -> HitView {
-        HitView { target, dealt: 12.5, weapon: 0x0E37, location: 1, critical: true, limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }) }
+        HitView { target, dealt: 12.5, weapon: 0x0E37, location: 1, critical: true, power: false, limb: Some(LimbView { condition: 25, health_percent: 37.5, damage: 6.25, points: true }) }
     }
 
     fn line() -> LineView {
@@ -3210,7 +3299,7 @@ mod tests {
     }
 
     fn pose(reference: u32) -> ActorPose {
-        ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3 }.quantised()
+        ActorPose { reference, feet: [100.0, -200.0, 50.0], heading: 1.0, pitch: 0.0, flags: npc_flag::MOVING, attacks: 3, blocks: npc_block::BLOCKING | 9 }.quantised()
     }
 
     #[test]
@@ -3219,7 +3308,7 @@ mod tests {
             Msg::Npcs { seq: 7, npcs: Vec::new() },
             Msg::Npcs { seq: u32::MAX, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() },
             Msg::Hit { id: 65_000, by: 0, hit: hit(0x00AB_C104) },
-            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, limb: None } },
+            Msg::Hit { id: 1, by: 0x00AB_C105, hit: HitView { target: 7, dealt: 0.0, weapon: 0, location: HitView::OBJECT, critical: false, power: false, limb: None } },
             Msg::Unlock { reference: 0x0001_2345, terminal: true },
             Msg::Clock(ClockView { year: 2281.0, month: 9.0, day: 19.0, hour: 13.25, days_passed: 6.05 }),
             Msg::Scene(SceneView::default()),
@@ -3900,7 +3989,7 @@ mod tests {
         assert!(decode(&look).is_none());
         // Too many worn items.
         let mut s = encode(&Msg::State { id: 1, seq: 1, state: state(1.0) });
-        let worn_at = 4 + 1 + 1 + 1 + 4 + 1 + 4 + 20 + 1 + 4 + 2 + 1 + 2;
+        let worn_at = 4 + 1 + 1 + 1 + 4 + 1 + 4 + 20 + 1 + 4 + 2 + 1 + 2 + 1;
         assert_eq!(s[worn_at], 0);
         s[worn_at] = MAX_WORN as u8 + 1;
         assert!(decode(&s).is_none());

@@ -582,7 +582,7 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
         return Err(Reason::Bounds);
     }
     // The small enumerations and bit sets stay within what the protocol defines.
-    let known_more = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN;
+    let known_more = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::BLOCKING;
     if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) || s.more & !known_more != 0 {
         return Err(Reason::Bounds);
     }
@@ -827,7 +827,7 @@ mod tests {
         for s in bad {
             assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "{s:?}");
         }
-        let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: 31, ..at(0.0, 0.0) };
+        let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: 0x5F, ..at(0.0, 0.0) };
         assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
     }
 

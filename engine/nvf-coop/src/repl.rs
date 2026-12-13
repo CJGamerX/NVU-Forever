@@ -739,7 +739,7 @@ impl Shadow {
 
 // ---- the compact actor stream ---------------------------------------------------------
 
-/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 45 for
+/// One moving actor's pose, [`ACTOR_BYTES`] on the wire (against 46 for
 /// `crate::net::NpcState`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActorPose {
@@ -754,9 +754,11 @@ pub struct ActorPose {
     pub flags: u8,
     /// Attacks begun (wrapping).
     pub attacks: u8,
+    /// `crate::net::NpcState::blocks`: blocking, and the blows its block took.
+    pub blocks: u8,
 }
 
-pub const ACTOR_BYTES: usize = 18;
+pub const ACTOR_BYTES: usize = 19;
 /// Actor poses per packet (fits the 1200-byte budget with the header).
 pub const ACTORS_PER_PACKET: usize = 60;
 const QUARTER: f32 = 4.0;
@@ -786,6 +788,7 @@ impl ActorPose {
         b.push(((self.pitch / std::f32::consts::FRAC_PI_2).clamp(-1.0, 1.0) * 127.0).round() as i8 as u8);
         b.push(self.flags);
         b.push(self.attacks);
+        b.push(self.blocks);
     }
 
     /// A pose as [`ActorPose::write`] wrote it; every value read is finite.
@@ -795,7 +798,7 @@ impl ActorPose {
         let heading = f32::from(r.u16()?) / 65536.0 * std::f32::consts::TAU;
         // -128 is past straight down; `write` never sends it (#4948).
         let pitch = f32::from((r.u8()? as i8).max(-127)) / 127.0 * std::f32::consts::FRAC_PI_2;
-        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()? })
+        Some(ActorPose { reference, feet, heading, pitch, flags: r.u8()?, attacks: r.u8()?, blocks: r.u8()? })
     }
 
     /// The same pose as the guest will draw it (quantised), to compare with the last sent.
@@ -1090,8 +1093,8 @@ mod tests {
     }
 
     #[test]
-    fn a_pose_is_18_bytes_and_close_enough() {
-        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200 };
+    fn a_pose_is_19_bytes_and_close_enough() {
+        let p = ActorPose { reference: 0x0010_2030, feet: [-123_456.3, 98_765.6, -1_234.9], heading: 5.0, pitch: -0.4, flags: 0x15, attacks: 200, blocks: 0x83 };
         let mut b = Vec::new();
         p.write(&mut b);
         assert_eq!(b.len(), ACTOR_BYTES);
@@ -1102,7 +1105,7 @@ mod tests {
         }
         assert!((q.heading - p.heading).abs() < 1e-3);
         assert!((q.pitch - p.pitch).abs() < 0.013);
-        assert_eq!((q.flags, q.attacks), (p.flags, p.attacks));
+        assert_eq!((q.flags, q.attacks, q.blocks), (p.flags, p.attacks, p.blocks));
         // Quantising twice changes nothing (what is compared with the last sent).
         assert_eq!(q.quantised(), q);
         // Not finite on the way in: finite on the way out.

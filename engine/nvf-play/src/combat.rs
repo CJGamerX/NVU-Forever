@@ -316,6 +316,45 @@ pub struct BlockedBlow {
     pub dealt: f32,
 }
 
+/// The co-op blocks the host's combat knows of (docs/design/combat-ai.md §14.3): each guest's
+/// stand-in actor blocks as the host's NPCs do, with a guard it faces, so the host's NPCs'
+/// melee blows on it are reduced as they are on the host's own player.
+#[derive(Debug, Clone, Default)]
+pub struct CoopGuards {
+    /// Each guest stand-in holding a block now, and the way it faces (horizontal, game space).
+    pub guests: HashMap<FormId, [f32; 2]>,
+    /// Until when (`Combat::time`) a stand-in cannot block: a power attack broke its block.
+    pub down_until: HashMap<FormId, f32>,
+    /// Stand-ins whose block stopped a blow since co-op last took them: it counts each for
+    /// the other players' copies of that block (`PlayerState::blocks` in the co-op protocol).
+    pub blocked: Vec<FormId>,
+    /// Blows the host's own player's block stopped, wrapping: sent in its state for the
+    /// guests' copy of it.
+    pub player_hits: u8,
+}
+
+impl CoopGuards {
+    /// What a guest stand-in's block makes of a melee blow of `dealt` going along `dir`
+    /// (attacker to blocker) at `time`, `power` for a power attack: the damage left and
+    /// whether it broke through (`damage::against_block`, as an NPC's block meets it); None
+    /// when `target` holds no block, is not faced by the blow or cannot block just now. A
+    /// break keeps the block down for `CombatTuning::guard_break` seconds, as the host's own
+    /// player's is [design: the same rule for every player].
+    pub fn meet(&mut self, tuning: &CombatTuning, target: FormId, dir: [f32; 3], dealt: f32, power: bool, time: f32) -> Option<(f32, bool)> {
+        let facing = *self.guests.get(&target)?;
+        if time < self.down_until.get(&target).copied().unwrap_or(0.0) || !damage::from_front(facing, dir) {
+            return None;
+        }
+        let (left, broken) = damage::against_block(tuning, dealt, power);
+        if broken {
+            self.down_until.insert(target, time + tuning.guard_break);
+        } else {
+            self.blocked.push(target);
+        }
+        Some((left, broken))
+    }
+}
+
 /// Who fired a projectile: the actor, its weapon and the ammunition it was loaded with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct By {
@@ -1049,6 +1088,8 @@ pub struct RelayedHit {
     pub weapon: Option<FormId>,
     pub location: i32,
     pub critical: bool,
+    /// A melee power attack: a block does not stop it (`damage::against_block`).
+    pub power: bool,
     pub limb: Option<fnv_game::combat::LimbHit>,
 }
 
@@ -1070,6 +1111,9 @@ pub struct CombatStats {
     /// are not applied here. The player's own are kept here for the host; others (none
     /// should land, the guest's NPCs not fighting) are dropped. `None` in any other game.
     pub relay: Option<Vec<RelayedHit>>,
+    /// A co-op guest's: the melee blow about to be relayed is a power attack, which the host
+    /// takes with it (set at the blow, taken by the relay).
+    pub relay_power: bool,
     /// A co-op host's: hits on the other players' actors (`fnv_game::Game::coop_actors`),
     /// each with who dealt it, for their own games to take; they do nothing here.
     pub coop_hits: Vec<(Option<FormId>, RelayedHit)>,
@@ -1452,6 +1496,8 @@ pub struct Combat {
     pub blocked_blows: Vec<BlockedBlow>,
     /// Until when (`time`) the player cannot block: a power attack broke its block.
     guard_down_until: f32,
+    /// The other players' blocks in a co-op host's world ([`CoopGuards`]).
+    pub coop_guards: CoopGuards,
     marks: Vec<Mark>,
     rng: SplitMix,
     /// The melee swings' own rolls (variants), so they leave the hit rolls as they were.
@@ -1596,6 +1642,7 @@ impl Combat {
             blocked_blows: Vec::new(),
             fresh_reload: false,
             guard_down_until: 0.0,
+            coop_guards: CoopGuards::default(),
             marks: Vec::new(),
             rng: SplitMix(1),
             swing_rng: SplitMix(2),
@@ -2314,6 +2361,12 @@ impl Combat {
     /// (`crate::aim_zoom`) and come back once the cycle is through, if Block is still held.
     pub fn player_sights_held_down(&self) -> bool {
         !self.melee && self.cycle.as_ref().is_some_and(|c| sights_held_down(&c.phase))
+    }
+
+    /// Whether the player holds a block: Block held, fists or a melee weapon ready
+    /// (combat.md §5.4). Co-op sends it as the player's blocking state.
+    pub fn player_blocks(&self, aiming: bool, ready: bool) -> bool {
+        self.melee && aiming && ready
     }
 
     /// The player's melee swing is playing (VATS mode waits for it, vats-mode.md §16.2).
@@ -5611,8 +5664,21 @@ fn remote_hits(
             info!("combat: {by}'s shot (another game's) hits {}{}{}", r, if ran { ", its hit blocks ran" } else { "" }, if pushed { ", knocked away" } else { "" });
             continue;
         }
-        let info = HitInfo { attacker: Some(by), weapon: hit.weapon, location: hit.location, critical: hit.critical, limb: hit.limb, ..HitInfo::default() };
+        let mut info = HitInfo { attacker: Some(by), weapon: hit.weapon, location: hit.location, critical: hit.critical, limb: hit.limb, ..HitInfo::default() };
         let mut dealt = hit.dealt;
+        // A guest's melee blow on one of this world's people who blocks, from its front: the
+        // block stops part of it, or a power attack breaks through and the blocker staggers, as
+        // for this player's own blows (docs/design/combat-ai.md §14.3). The guest's own game
+        // knows no one's guard.
+        let mut guard_broken = false;
+        if hit.target != FormId::PLAYER_REF {
+            if let Some(c) = combat.as_deref_mut() {
+                if let Some(after) = remote_blow_blocked(c, &sim, by, hit) {
+                    (dealt, guard_broken) = after;
+                    info.blocking = !guard_broken;
+                }
+            }
+        }
         // A hit on this player in the host's world, dealt against an actor that wears
         // nothing there: this player's armour takes its part here, as an explosion's
         // damage meets it (`fly`).
@@ -5620,8 +5686,32 @@ fn remote_hits(
             let (dt, dr) = target_armor(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF);
             dealt = (dealt - dt).max(dealt * c.tuning.dt_floor) * (1.0 - dr.clamp(0.0, c.rules.max_armor_rating) / 100.0);
         }
-        apply_hit(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &[], false, None);
+        apply_hit(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &[], guard_broken, None);
     }
+}
+
+/// What a blocker makes of a co-op guest `by`'s melee or unarmed blow `hit` on it: the damage
+/// left and whether the blow broke through, or None when the target holds no block, the blow
+/// is no melee or unarmed one, or it does not come from the blocker's front. The blow
+/// goes from where `by` stands to where the target does. Records the stopped blow
+/// (`Combat::blocked_blows`) so the attacker recoils and the blocker plays its block hit.
+fn remote_blow_blocked(c: &mut Combat, sim: &SimState, by: FormId, hit: RelayedHit) -> Option<(f32, bool)> {
+    let facing = *c.guarding.get(&hit.target)?;
+    // No weapon is fists.
+    let melee = hit.weapon.is_none_or(|w| c.forms.weapons.get(&w).is_some_and(|w| AttackKind::of(w) != AttackKind::Gun));
+    if !melee {
+        return None;
+    }
+    let (from, to) = (sim.world.peek(by)?.pos, sim.world.peek(hit.target)?.pos);
+    let dir = vec::sub(to, from);
+    if !damage::from_front(facing, dir) {
+        return None;
+    }
+    let (left, broken) = damage::against_block(&c.tuning, hit.dealt, hit.power);
+    if !broken {
+        c.blocked_blows.push(BlockedBlow { attacker: by, blocker: hit.target, damage: hit.dealt, dealt: left });
+    }
+    Some((left, broken))
 }
 
 /// The height above a shooter's feet a remote shot is taken to leave from, for its push
@@ -5759,7 +5849,7 @@ fn hit_actor_inner(
     if target != FormId::PLAYER_REF {
         if let Some(out) = stats.relay.as_mut() {
             if mine {
-                out.push(RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, limb: info.limb });
+                out.push(RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, power: std::mem::take(&mut stats.relay_power), limb: info.limb });
             }
             return None;
         }
@@ -5843,7 +5933,7 @@ fn hit_actor_inner(
     }
     // Another co-op player's: their game takes it, with their own armour (`remote_hits`).
     if rt.game.is_coop_actor(target) {
-        stats.coop_hits.push((info.attacker, RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, limb: info.limb }));
+        stats.coop_hits.push((info.attacker, RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, power: false, limb: info.limb }));
         return Some((HitResult { dealt: dealt as f64, immune: true, ..HitResult::default() }, None));
     }
     // The hit's effects go on before its damage (`hit_effects`).
@@ -6513,6 +6603,9 @@ fn melee(
             items.extend(vats_special.and_then(|s| s.effect));
             note_hit_point(script.as_deref_mut(), target, hit.point);
             note_armour(script.as_deref_mut(), target, &d);
+            // A co-op guest's power attack goes to the host with the blow: the host's NPC's block
+            // does not stop it (`remote_hits`).
+            stats.relay_power = stats.relay.is_some() && power.is_some();
             let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some());
             armour_lines(script.as_deref_mut(), Some(FormId::PLAYER_REF), target, &d, c.tuning.dt_floor);
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
@@ -6790,7 +6883,7 @@ fn actor_attacks(
     let gravity = phys.world.params.gravity;
     // The player blocks with Block held and fists or a melee weapon drawn (combat.md §5.4);
     // NPC blows from its front are then blocked as an NPC's are (combat-ai.md §14.3).
-    let player_guard = (c.melee && control.as_deref().is_some_and(|k| k.aiming) && anim.as_deref().is_some_and(|a| a.ready)).then(|| player.as_deref().map(|p| p.look_dir())).flatten().map(|d| [d[0], d[1]]);
+    let player_guard = c.player_blocks(control.as_deref().is_some_and(|k| k.aiming), anim.as_deref().is_some_and(|a| a.ready)).then(|| player.as_deref().map(|p| p.look_dir())).flatten().map(|d| [d[0], d[1]]);
     let script_shots = std::mem::take(&mut c.script_shots);
     for (s, scripted) in shots.read().map(|s| (s, false)).chain(script_shots.iter().map(|s| (s, true))) {
         if let Some(probe) = launch_probe.as_deref_mut() { probe.request(s, scripted); }
@@ -6954,9 +7047,16 @@ fn actor_attacks(
         let guard = if b.target == FormId::PLAYER_REF { player_guard } else { c.guarding.get(&b.target).copied() };
         let mut guard_broken = false;
         let mut blocked = false;
-        if guard.is_some_and(|f| damage::from_front(f, b.dir)) {
+        // Another player's stand-in blocks as the host's own player does (co-op host).
+        let met = if c.coop_guards.guests.contains_key(&b.target) {
+            let power = b.anim.is_some();
+            c.coop_guards.meet(&c.tuning, b.target, b.dir, d.dealt, power, c.time)
+        } else {
+            guard.filter(|f| damage::from_front(*f, b.dir)).map(|_| damage::against_block(&c.tuning, d.dealt, b.anim.is_some()))
+        };
+        if let Some((left, broken)) = met {
             let before = d.dealt;
-            (d.dealt, guard_broken) = damage::against_block(&c.tuning, before, b.anim.is_some());
+            (d.dealt, guard_broken) = (left, broken);
             if guard_broken {
                 stats.blocks_broken += 1;
                 info!("combat: {}'s power attack breaks {}'s block ({before:.1}, all dealt)", b.attacker, b.target);
@@ -6969,6 +7069,7 @@ fn actor_attacks(
                 info!("combat: {} blocks {}'s blow: {:.1} of {before:.1} stopped", b.target, b.attacker, before - d.dealt);
                 if b.target == FormId::PLAYER_REF {
                     c.player_blocked_at = Some(c.time);
+                    c.coop_guards.player_hits = c.coop_guards.player_hits.wrapping_add(1);
                 }
                 c.blocked_blows.push(BlockedBlow { attacker: b.attacker, blocker: b.target, damage: before, dealt: d.dealt });
                 if let Some(sound) = block_sound(c, &sim, sfx.as_deref(), b.target) {
@@ -8198,7 +8299,7 @@ fn fly(
                     if let Some(out) = stats.relay.as_mut() {
                         let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                         let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                        out.push(RelayedHit { target: r, dealt: d.dealt, weapon: Some(id), location: OBJECT_LOCATION, critical: false, limb: None });
+                        out.push(RelayedHit { target: r, dealt: d.dealt, weapon: Some(id), location: OBJECT_LOCATION, critical: false, power: false, limb: None });
                         let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
                         phys.world.push_ref(obj as u32, p.point, impulse, OBJECT_PUSH_MAX_SPEED);
                         continue;
@@ -8995,6 +9096,33 @@ mod tests {
         }
     }
 
+    /// A guest's stand-in holds a block on the host: a blow from its front is reduced as the
+    /// host's own player's is, a power attack breaks through and keeps it down for a while,
+    /// a blow from behind or on a stand-in that does not block is whole.
+    #[test]
+    fn a_blocking_guest_stand_in_meets_npc_blows_like_the_hosts_player() {
+        let t = CombatTuning::default();
+        let guest = FormId(0xFF00_0812);
+        let mut g = CoopGuards::default();
+        // Facing +Y; a blow coming along -Y (attacker in front of it).
+        let front = [0.0, -1.0, 0.0];
+        let behind = [0.0, 1.0, 0.0];
+        // Not blocking: whole.
+        assert_eq!(g.meet(&t, guest, front, 20.0, false, 1.0), None);
+        g.guests.insert(guest, [0.0, 1.0]);
+        let (left, broken) = g.meet(&t, guest, front, 20.0, false, 1.0).expect("blocked");
+        assert!(!broken);
+        assert_eq!(left, damage::against_block(&t, 20.0, false).0);
+        assert!(left < 20.0);
+        assert_eq!(g.blocked, vec![guest]);
+        // From behind: whole.
+        assert_eq!(g.meet(&t, guest, behind, 20.0, false, 2.0), None);
+        // A power attack breaks through: all of it, and the block is down for guard_break.
+        assert_eq!(g.meet(&t, guest, front, 20.0, true, 3.0), Some((20.0, true)));
+        assert_eq!(g.meet(&t, guest, front, 20.0, false, 3.0 + t.guard_break * 0.5), None);
+        assert!(g.meet(&t, guest, front, 20.0, false, 3.0 + t.guard_break + 0.01).is_some());
+    }
+
     #[test]
     fn player_capsule_sides_follow_heading() {
         use fnv_game::combat::{LEFT_ARM, LEFT_MOBILITY, RIGHT_ARM, RIGHT_MOBILITY};
@@ -9774,6 +9902,7 @@ mod tests {
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
+                coop_guards: CoopGuards::default(),
                 marks: Vec::new(),
                 rng: SplitMix(1),
                 swing_rng: SplitMix(2),
@@ -10004,6 +10133,7 @@ mod tests {
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
+                coop_guards: CoopGuards::default(),
                 marks: Vec::new(),
                 rng: SplitMix(1),
                 swing_rng: SplitMix(2),
@@ -10375,6 +10505,7 @@ mod tests {
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
+                coop_guards: CoopGuards::default(),
                 marks: Vec::new(),
                 rng: SplitMix(1),
                 swing_rng: SplitMix(2),
@@ -10719,6 +10850,7 @@ mod tests {
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
                 guard_down_until: 0.0,
+                coop_guards: CoopGuards::default(),
                 marks: Vec::new(),
                 rng: SplitMix(1),
                 swing_rng: SplitMix(2),

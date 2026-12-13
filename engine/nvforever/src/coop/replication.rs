@@ -980,7 +980,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         let mut poses = Vec::new();
         let eye = [feet[0], feet[1], feet[2] + 120.0];
         for n in &r.host_npcs {
-            let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks }.quantised();
+            let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks, blocks: n.blocks }.quantised();
             let d = (n.feet[0] - feet[0]).hypot(n.feet[1] - feet[1]);
             let hz = repl::pose_hz(d, repl::in_view(eye, yaw, n.feet));
             let go = match sent.get(&n.reference) {
@@ -1188,6 +1188,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         flags,
                         weapon: s.weapon,
                         attacks: p.attacks,
+                        blocks: p.blocks,
                         furniture: s.furniture,
                         base: s.base,
                         level: s.level,

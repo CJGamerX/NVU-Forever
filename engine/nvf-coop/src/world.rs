@@ -356,7 +356,7 @@ mod tests {
     }
 
     fn hit() -> HitView {
-        HitView { target: 0x00AB_C104, dealt: 25.0, weapon: GUN, location: 1, critical: false, limb: Some(LimbView { condition: 25, health_percent: 50.0, damage: 10.0, points: true }) }
+        HitView { target: 0x00AB_C104, dealt: 25.0, weapon: GUN, location: 1, critical: false, power: false, limb: Some(LimbView { condition: 25, health_percent: 50.0, damage: 10.0, points: true }) }
     }
 
     fn refused(why: &'static str) -> Verdict {
