@@ -1233,6 +1233,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [observed: gaps2, ar_Null; 2026-11-25, FNV 1.4.0.525,
         // w6d8_13_teammate_count_vs_getteammates_on_death: c2=2 a2=2 deadA=1 tmA=0 c1=1 a1=1 plrTm=0 cPlr=0].
         "getteammates" => {
+            // The index makes the walk proportional to the teammates (`Game::teammates`).
+            g.extra.refresh_index();
             let t: Vec<XVal> = g.teammates().into_iter().map(|r| XVal::Ref(r.0)).collect();
             if t.is_empty() { zero } else { list(g, t) }
         }
@@ -1334,6 +1336,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Actors currently following the calling reference (`Follow` / `Accompany` package)
         // [documented: GECK wiki GetFollowers; observed: gaps7, ar_Null when empty].
         "getfollowers" => {
+            // The index makes the walk proportional to the followers (`Game::followers_of`).
+            g.extra.refresh_index();
             let followers = subject.map(|leader| g.followers_of(leader)).unwrap_or_default();
             if followers.is_empty() {
                 zero
