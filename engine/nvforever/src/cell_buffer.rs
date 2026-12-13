@@ -52,6 +52,7 @@ pub struct CellBuffer {
     /// worldspaces behind currently drawn exterior or interior doors [design, #3052].
     behind_doors: HashSet<u32>,
     behind_worlds: HashSet<u32>,
+    child_worlds_enabled: bool,
     doors_seen: HashSet<(u32, (i32, i32))>,
     door_sources: HashSet<Key>,
     next_door_sources: HashSet<Key>,
@@ -99,8 +100,9 @@ impl CellBuffer {
         }
     }
 
-    /// Retain historical exterior-to-interior buffering. Child worldspaces only count
-    /// while one of the currently drawn cells has a load door to them [design, #3052].
+    /// Retain historical exterior-to-interior buffering. With `child_worlds` (the
+    /// `child-world-door-handoff` row, off by default), child worldspaces also count while
+    /// one of the currently drawn cells has a load door to them [design, #3052].
     pub fn note_doors(
         &mut self,
         refs: &RefTable,
@@ -108,6 +110,7 @@ impl CellBuffer {
         interior: Option<u32>,
         exterior: impl Iterator<Item = (i32, i32)>,
         persistent_by_grid: &HashMap<(i32, i32), Vec<u32>>,
+        child_worlds: bool,
     ) {
         let next = &mut self.next_door_sources;
         next.clear();
@@ -115,11 +118,12 @@ impl CellBuffer {
             Some(cell) => { next.insert(Key::Interior(cell)); }
             None => next.extend(exterior.map(|xy| Key::Exterior(world, xy))),
         }
-        if self.door_sources == *next {
+        if self.door_sources == *next && self.child_worlds_enabled == child_worlds {
             return;
         }
 
         std::mem::swap(&mut self.door_sources, next);
+        self.child_worlds_enabled = child_worlds;
         self.behind_worlds.clear();
         for &source in &self.door_sources {
             let (cell, persistent, note_interior) = match source {
@@ -138,7 +142,8 @@ impl CellBuffer {
                 };
                 match refs.world_of(to) {
                     None if note_interior => { self.behind_doors.insert(to.0); }
-                    Some(dest) if !matches!(source, Key::Exterior(world, _) if dest.0 == world)
+                    Some(dest) if child_worlds
+                        && !matches!(source, Key::Exterior(world, _) if dest.0 == world)
                         && refs.world_parents.contains_key(&dest) =>
                     {
                         self.behind_worlds.insert(dest.0);
@@ -195,7 +200,7 @@ fn keep_newest<K: Copy + Eq + std::hash::Hash>(m: &mut HashMap<K, u64>, n: usize
 
 /// Note the cells drawn this frame (after `world::stream`), and the interiors behind
 /// their doors (the placed references: the played game's, else the residents' own).
-pub fn remember(mut streamer: ResMut<Streamer>, world: Res<WorldData>, sim: Option<Res<nvf_play::sim::SimState>>, residents: Option<ResMut<crate::residents::Residents>>) {
+pub fn remember(mut streamer: ResMut<Streamer>, world: Res<WorldData>, sim: Option<Res<nvf_play::sim::SimState>>, residents: Option<ResMut<crate::residents::Residents>>, handoff: Option<Res<nvf_play::door_handoff::ChildWorldHandoff>>) {
     let refs: Option<&'static RefTable> = match sim {
         Some(s) => Some(s.refs),
         None => residents.and_then(|mut r| r.own_game().map(|g| g.world.placed)),
@@ -204,7 +209,7 @@ pub fn remember(mut streamer: ResMut<Streamer>, world: Res<WorldData>, sim: Opti
     // The loading screen's placeholder key is no cell.
     let drawn = s.loaded.keys().copied().filter(|&(x, _)| x != i32::MIN);
     if let Some(refs) = refs {
-        s.buffer.note_doors(refs, world.world, s.interior, drawn.clone(), &world.persistent_by_grid);
+        s.buffer.note_doors(refs, world.world, s.interior, drawn.clone(), &world.persistent_by_grid, handoff.is_some_and(|h| h.on));
     }
     s.buffer.remember(world.world, s.interior, drawn);
 }
@@ -348,26 +353,35 @@ mod tests {
         refs.by_cell.entry(c_main).or_default().push(d_main);
         refs.by_cell.entry(c_oasis).or_default().push(d_oasis);
 
-        let mut b = CellBuffer::default();
+        // The `child-world-door-handoff` row off (its default): the door counts for nothing.
+        let mut off = CellBuffer::default();
+        off.note_doors(&refs, w_main.0, None, std::iter::once((0, 0)), &HashMap::new(), false);
+        assert!(!off.holds(Space::World(w_oasis.0), [100.0, 100.0, 0.0]), "row off: the child worldspace is not buffered");
+
+        let mut b = off;
         assert!(!b.holds(Space::World(w_oasis.0), [100.0, 100.0, 0.0]));
-        b.note_doors(&refs, w_main.0, None, std::iter::once((0, 0)), &HashMap::new());
+        b.note_doors(&refs, w_main.0, None, std::iter::once((0, 0)), &HashMap::new(), true);
         assert!(b.holds(Space::World(w_oasis.0), [100.0, 100.0, 0.0]));
         assert!(!b.holds(Space::World(w_main.0), [100.0, 100.0, 0.0]));
         assert_eq!(b.len(), (0, 0), "GetBufferedCells stays unchanged");
 
+        // The same cells stay loaded when the player switches the row off.
+        b.note_doors(&refs, w_main.0, None, std::iter::once((0, 0)), &HashMap::new(), false);
+        assert!(!b.holds(Space::World(w_oasis.0), [100.0, 100.0, 0.0]));
+
         // Leave the source grid, then return from an interior with its own door to Oasis.
-        b.note_doors(&refs, w_main.0, None, std::iter::once((1, 0)), &HashMap::new());
+        b.note_doors(&refs, w_main.0, None, std::iter::once((1, 0)), &HashMap::new(), true);
         assert!(!b.holds(Space::World(w_oasis.0), [100.0, 100.0, 0.0]));
         let interior = FormId(0x300);
         let interior_door = FormId(0x3000);
         refs.refs.insert(interior_door, door(interior_door, interior, d_oasis));
         refs.by_cell.insert(interior, vec![interior_door]);
-        b.note_doors(&refs, w_main.0, Some(interior.0), std::iter::empty(), &HashMap::new());
+        b.note_doors(&refs, w_main.0, Some(interior.0), std::iter::empty(), &HashMap::new(), true);
         assert!(b.holds(Space::World(w_oasis.0), [100.0, 100.0, 0.0]));
 
         // Looking at the exit door from child worldspace `w_oasis` back to root worldspace
         // `w_main` must NOT pin `w_main` in `behind_worlds`.
-        b.note_doors(&refs, w_oasis.0, None, std::iter::once((0, 0)), &HashMap::new());
+        b.note_doors(&refs, w_oasis.0, None, std::iter::once((0, 0)), &HashMap::new(), true);
         assert!(!b.holds(Space::World(w_main.0), [100.0, 100.0, 0.0]), "root worldspace gate cell not pinned by behind_worlds");
         assert!(!b.holds(Space::World(w_oasis.0), [100.0, 100.0, 0.0]), "leaving the interior evicts Oasis");
         assert!(!b.holds(Space::World(w_main.0), feet((10, 10))), "distant root worldspace cell not buffered");

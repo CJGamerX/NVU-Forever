@@ -192,7 +192,8 @@ matching `KNOWN` in `engine/nvf-play/src/settings_layout.rs` and the per-row ent
 `docs/settings-reference.md` (checked without building the engine by
 `tools/smoke/tests/test_settings_count.py`, and against `SECTIONS` by
 `settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). The default-off
-`menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
+`child-world-door-handoff` switch follows `sneak-bounding-box` in Gameplay › Game (#4286).
+The default-off `menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
 Beyond the #1953
 table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#1966's `enhanced` is gone),
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #5092's `fps-counter-version` (after it, not greyed: the text overlay follows it too), #2317's

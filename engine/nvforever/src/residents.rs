@@ -1422,6 +1422,9 @@ struct Core {
     /// Cells whose actors were handed over (`all`), and the worldspace whose grid squares
     /// the exterior ones are: a grid square names another cell in another worldspace.
     cells_seen: HashSet<CellKey>,
+    /// The `child-world-door-handoff` row (off by default; #3052): whether the persistent actors
+    /// behind a load door into a child worldspace are handed to the AI ([`Core::take_cells`]).
+    child_world_handoff: bool,
     /// A co-op host: the exterior cells of other worldspaces (or of this one while the
     /// host is indoors) around guests away from it whose actors were handed over, by
     /// worldspace and grid square ([`ResidentsCore::take_cells`]).
@@ -2027,6 +2030,7 @@ impl Residents {
             known: HashSet::new(),
             flags_gen: 0,
             cells_seen: HashSet::new(),
+            child_world_handoff: false,
             far_seen: HashSet::new(),
             far_persistent: HashMap::new(),
             cells_seen_world: 0,
@@ -2323,6 +2327,14 @@ fn root_in_ai(ai: &mut Ai, game: &Game, r: &Resident) {
 }
 
 impl Core {
+    fn set_child_world_handoff(&mut self, enabled: bool) {
+        if enabled && !self.child_world_handoff {
+            // Revisit already loaded doors once. Existing residents are deduplicated by add.
+            self.cells_seen.clear();
+        }
+        self.child_world_handoff = enabled;
+    }
+
     /// Look up who of the listed creatures cannot walk ([`cannot_walk`], or flagged
     /// Immobile), before they are handed to the AI.
     fn check_rooted(&mut self, game: &Game, world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>) {
@@ -2568,7 +2580,8 @@ impl Core {
                             // near an exit gate never dumps the whole wasteland's persistent
                             // cell into AI at once.
                             Some(dest_world)
-                                if !behind_worlds.contains(&dest_world)
+                                if self.child_world_handoff
+                                    && !behind_worlds.contains(&dest_world)
                                     && (matches!(key, CellKey::Interior(_)) || dest_world.0 != world.world)
                                     && world.index.worldspaces.get(&dest_world.0).is_some_and(|ws| ws.parent.is_some()) =>
                             {
@@ -4570,6 +4583,13 @@ fn update_held_dialogue(
     None
 }
 
+type ResidentStreaming<'w> = (
+    Option<Res<'w, ActorWorld>>,
+    ResMut<'w, crate::readahead::ReadAhead>,
+    Res<'w, crate::stream_pace::StreamPace>,
+    Option<Res<'w, nvf_play::door_handoff::ChildWorldHandoff>>,
+);
+
 type DriveTime<'w> = (
     Res<'w, Time>,
     Res<'w, Time<Virtual>>,
@@ -4596,7 +4616,7 @@ pub fn drive(
     mut nav: ResMut<NavState>,
     world: Res<WorldData>,
     streamer: Res<Streamer>,
-    (actor_world, mut ahead, pace): (Option<Res<ActorWorld>>, ResMut<crate::readahead::ReadAhead>, Res<crate::stream_pace::StreamPace>),
+    (actor_world, mut ahead, pace, handoff): ResidentStreaming,
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
     (root, staged_root, staged_streamer, staged_render, mut arrivals): Roots,
@@ -4633,6 +4653,7 @@ pub fn drive(
         dialogue_look.as_deref().copied().unwrap_or_default(),
     );
     let res = &mut *res;
+    res.core.set_child_world_handoff(handoff.is_some_and(|h| h.on));
     // Start once the world around the camera has loaded (the actors can be seen).
     if !res.started {
         if !streamer.settled {
@@ -6283,9 +6304,16 @@ pub(crate) mod tests {
             waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
         };
         streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
+        // Off, the row's default: nothing behind the door is handed over.
         let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        assert!(!residents.core.child_world_handoff);
         residents.core.take_cells(&world, &streamer, None, &refs);
+        assert!(!residents.core.known.contains(&birch.0), "child-world-door-handoff off: Oasis's persistent actor is not handed over");
+        assert!(!residents.core.known.contains(&temp_actor.0));
 
+        // Enabling the row must work without leaving and re-entering the cell.
+        residents.core.set_child_world_handoff(true);
+        residents.core.take_cells(&world, &streamer, None, &refs);
         assert!(residents.core.known.contains(&birch.0), "persistent actor in Oasis handed over");
         assert!(!residents.core.known.contains(&temp_actor.0), "non-persistent actor not pulled from persistent cell");
     }
@@ -6359,9 +6387,10 @@ pub(crate) mod tests {
             waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
         };
         streamer.loaded.insert((0, 0), Entity::PLACEHOLDER);
-        streamer.buffer.note_doors(&refs, world.world, None, std::iter::once((0, 0)), &world.persistent_by_grid);
+        streamer.buffer.note_doors(&refs, world.world, None, std::iter::once((0, 0)), &world.persistent_by_grid, true);
 
         let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.child_world_handoff = true;
         residents.core.take_cells(&world, &streamer, None, &refs);
 
         assert!(!residents.core.known.contains(&distant_wastelander.0), "exit door to root worldspace must not dump distant wasteland persistent actors");
@@ -6632,9 +6661,10 @@ pub(crate) mod tests {
             waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
         };
         streamer.loaded.insert(ext_grid, Entity::PLACEHOLDER);
-        streamer.buffer.note_doors(refs, world.world, None, std::iter::once(ext_grid), &world.persistent_by_grid);
+        streamer.buffer.note_doors(refs, world.world, None, std::iter::once(ext_grid), &world.persistent_by_grid, true);
 
         let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.child_world_handoff = true;
         g.loaded_cells.insert(FormId(c_waste_grid));
         residents.core.take_cells(&world, &streamer, None, refs);
         residents.core.take_other_placements(&mut g);

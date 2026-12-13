@@ -1044,6 +1044,13 @@ in `crates/fnv-ai/tests/carry.rs` ("process levels") and `cell_buffer.rs`.
 
 - **Persistent actors behind child-worldspace doors (#3052)**
   [design, #3052]:
+  - Behind a setting, off by default [design, maintainer decision 2026-12-13 on #4286]:
+    the Gameplay › Game row `child-world-door-handoff` ("Actors behind
+    world doors", `docs/settings-reference.md`). Off, nothing below happens: no persistent
+    actor of a child worldspace is handed to the AI because a door leads there, and the
+    buffer ignores such doors, as before #4286. The row stays off until the original is
+    observed to hand such actors to its Low process level at those doors. Everything
+    below, the evidence included, describes the row on.
   - Load doors from loaded cells into a child worldspace (one with a parent worldspace,
     such as Oasis behind `WastelandDoorToOasis`, Freeside, or the Strip) hand over that
     child worldspace's persistent actors to the AI (`Core::take_cells`), and the child

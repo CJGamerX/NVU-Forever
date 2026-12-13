@@ -38875,14 +38875,27 @@ order = [[
 [[scenario]]
 name = "persistent-actor-handover"
 source = "issue #3052, docs/design/actor-behaviour.md §5.9, child-worldspace door handover"
-note = "Stay in FreesideWorld outside FreesideGateToStripREF (00116425). The gate leads to TheStripWorldNew. Its persistent VStreetBot02REF (0014B5DA) must join before the player enters the Strip."
+note = "With the Actors behind world doors row (child-world-door-handoff, off by default) switched on from the start (NVF_PLAY_TEST_START_SETTINGS). Stay in FreesideWorld outside FreesideGateToStripREF (00116425). The gate leads to TheStripWorldNew. Its persistent VStreetBot02REF (0014B5DA) must join before the player enters the Strip."
 areas = ["ai", "residents", "process-levels"]
-paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/cell_buffer.rs", "crates/fnv-ai/src/process.rs"]
-env = { RUST_LOG = "info,nvforever::residents=debug", NVF_PLAY_TEST_GOD = "1" }
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/cell_buffer.rs", "crates/fnv-ai/src/process.rs", "engine/nvf-play/src/door_handoff.rs"]
+env = { NVFOREVER_HOME = "persistent-actor-handover-home", RUST_LOG = "info,nvforever::residents=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_START_SETTINGS = "child-world-door-handoff" }
 args = ["--play", "--world", "FreesideWorld", "--pos=-6850,-10120,1040", "--heading", "220", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all", "--size", "1280x720"]
 run_seconds = 32
 expect = [
   { re = 'persistent behind a door into TheStripWorldNew: .*VStreetBot02REF', label = "a persistent Strip resident joins while the player is outside" },
+]
+
+[[scenario]]
+name = "persistent-actor-handover-off"
+source = "issue #3052, maintainer decision 2026-12-13 on #4286, docs/design/actor-behaviour.md §5.9: the child-world-door-handoff row off (its default)"
+note = "The same spot as persistent-actor-handover with the Actors behind world doors row left off, so no persistent Strip resident joins while the player is outside the gate."
+areas = ["ai", "residents", "process-levels"]
+paths = ["engine/nvforever/src/residents.rs", "engine/nvforever/src/cell_buffer.rs", "engine/nvf-play/src/door_handoff.rs"]
+env = { NVFOREVER_HOME = "persistent-actor-handover-off-home", RUST_LOG = "info,nvforever::residents=debug", NVF_PLAY_TEST_GOD = "1" }
+args = ["--play", "--world", "FreesideWorld", "--pos=-6850,-10120,1040", "--heading", "220", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all", "--size", "1280x720"]
+run_seconds = 32
+forbid = [
+  { re = 'persistent behind a door into TheStripWorldNew' },
 ]
 
 [[scenario]]

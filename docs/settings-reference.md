@@ -132,6 +132,18 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   (`docs/spec-notes/sneak-bounding-box.md`, #3845).
 - Registered in `engine/nvf-play/src/player.rs`
 
+### `child-world-door-handoff`: Actors behind world doors
+
+- On the page: Let persistent actors beyond a load door into a child worldspace start their routines before you enter. This door trigger is unconfirmed in the original game.
+- In full: [design] A loaded exterior or interior cell with a load door into a
+  child worldspace lets the AI take its persistent actors early. Offscreen actors
+  start in Low, with their first updates spread over 18 seconds. The destination
+  counts as buffered while the door is loaded. Root worlds are excluded.
+  Turning this off stops new handovers and removes the extra buffering. Actors
+  already admitted keep their normal AI lifecycle. See `docs/design/actor-behaviour.md` §5.9.
+- Off by default (maintainer decision on #4286, 2026-12-13).
+- Registered in `engine/nvf-play/src/door_handoff.rs`
+
 ## Gameplay › V.A.T.S.
 
 ### `vats-style`: V.A.T.S. style
