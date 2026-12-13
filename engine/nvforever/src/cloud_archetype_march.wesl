@@ -93,8 +93,9 @@ struct CloudArchetypeUniform {
     lab11: vec4<f32>,
     // LAB per-cloud range (0 every cloud alike): x varsoft; yzw unused (0).
     lab12: vec4<f32>,
-    // x LAB softshade (`arch_light_tap_dist`), y LAB fringe (`arch_density_cells`); zw unused (0).
-    // The slot keeps the slots after it in their places.
+    // x LAB softshade (`arch_light_tap_dist`), y LAB fringe (`arch_density_cells`),
+    // z LAB overhaze (`nvf_archetype_over_haze` -> medium_trace.wesl `medium_apply_aerial`);
+    // w unused (0). The slot keeps the slots after it in their places.
     pad13: vec4<f32>,
     // LAB per-cloud body (0 every cloud alike, no second lattice): x the depth of the thinning
     // (vardens), y the carve's own share (varcarve), z varwarp, w varmix.
@@ -169,6 +170,12 @@ fn nvf_archetype_horizon_colour(sky_preset: vec2<f32>) -> vec3<f32> {
 // the rain and overcast deck at 1].
 fn nvf_archetype_deck_fog() -> f32 {
     return clamp(vc_arch.lab20.w, 0.0, 1.0) * arch_deck_share();
+}
+
+// LAB overhaze (pad13.z; 0 off): overhead aerial-haze relief for high clouds (medium_trace.wesl
+// `medium_apply_aerial`), 0..1; 0 leaves the old path untouched.
+fn nvf_archetype_over_haze() -> f32 {
+    return clamp(vc_arch.pad13.z, 0.0, 1.0);
 }
 
 // Bent spherical shell height above the cloud base (`y_above`), matching NVForever's horizon bend.

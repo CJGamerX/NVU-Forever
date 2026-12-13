@@ -924,8 +924,8 @@ pub struct CloudArchetypeUniform {
     /// LAB per-cloud range ([`EdgeLab`]): x `varsoft`; yzw unused (0).
     pub lab12: Vec4,
     /// LAB x `softshade` ([`EdgeLab::uniform_soft_shade`]), y `fringe`
-    /// ([`EdgeLab::uniform_fringe`]); zw unused (0). The slot keeps the slots after it in their
-    /// places.
+    /// ([`EdgeLab::uniform_fringe`]), z `overhaze` ([`EdgeLab::uniform_over_haze`], read by
+    /// medium_trace.wesl); w unused (0). The slot keeps the slots after it in their places.
     pub pad13: Vec4,
     /// LAB per-cloud body ([`EdgeLab::uniform_cloud`]): x the depth of the thinning (`vardens`),
     /// y `varcarve`, z `varwarp`, w `varmix`.
@@ -961,8 +961,8 @@ pub struct CloudArchetypeUniform {
 /// `varmix`, the day keys `dayvar`, `daylayout`, `thinfade`, `thinstart`, `varsize`, `tufts`,
 /// `varflat`, `fragments`, and the deck's `relief`, `deckshade`, `storm`, `rainstorm` and
 /// `lidcap`, `varheight`, the high layer's `high`, `highscale` and `highwisp`, `softshade`,
-/// `deckfog`, `underlight` (the gain on [`under_light_rule`]) and `fringe`) replace a value; at
-/// their off values
+/// `deckfog`, `underlight` (the gain on [`under_light_rule`]), `fringe` and `overhaze`) replace a
+/// value; at their off values
 /// ([`EdgeLab::OFF`]) the clouds are drawn as without them, at the shipped ones
 /// ([`EdgeLab::SHIPPED`], the defaults) with the look that ships.
 ///
@@ -1191,6 +1191,12 @@ pub struct EdgeLab {
     /// damps the curl displacement toward 0.20, so edges read soft, cottony and frayed without
     /// C-shaped hooks or crescents (cloud_archetype_march.wesl `arch_density_cells`). 0 off.
     pub fringe: f32,
+    /// `overhaze`, 0..1: overhead aerial-haze relief for high clouds (medium_trace.wesl
+    /// `medium_apply_aerial`, `OVER_HAZE_LO`..`OVER_HAZE_HI`). Reuses `deckfog`'s low-air path
+    /// length (`DECK_FOG_DEPTH`) scaled by `smoothstep(0.22, 0.55, dir.y)` and combined via `max`
+    /// with `deck_fog`, so horizon rays (`dir.y <= 0.22`) and overcast/storm decks already handled
+    /// by `deckfog` are unchanged. 0 off.
+    pub overhaze: f32,
 }
 
 impl EdgeLab {
@@ -1231,6 +1237,7 @@ impl EdgeLab {
         deckfog: 0.0,
         underlight: 0.0,
         fringe: 0.0,
+        overhaze: 0.0,
     };
 
     /// The look that ships [design: tuned by eye from stills, 13 Dec 2026, with `NVF_CLOUD_LAB`]: the fair and broken skies' edges, per-cloud and
@@ -1338,6 +1345,12 @@ impl EdgeLab {
     /// uses the wisp channels and full curl displacement, bit for bit as before).
     pub fn uniform_fringe(&self) -> f32 {
         self.fringe.clamp(0.0, 1.0)
+    }
+
+    /// `pad13.z` of the uniform: `overhaze` held to 0..1. 0 at the off value (the clouds' aerial
+    /// perspective is untouched, bit for bit as before).
+    pub fn uniform_over_haze(&self) -> f32 {
+        self.overhaze.clamp(0.0, 1.0)
     }
 
     /// `lab20.w` of the uniform: `deckfog` held to 0..1. 0 at the off value (the clouds' aerial
@@ -2173,6 +2186,7 @@ impl CloudLab {
                 "deckfog" => lab.edges.deckfog = v,
                 "underlight" => lab.edges.underlight = v,
                 "fringe" => lab.edges.fringe = v,
+                "overhaze" => lab.edges.overhaze = v,
                 _ => {}
             }
         }
@@ -3506,7 +3520,7 @@ fn update_cloud_archetype_uniform(
         lab10: edges[1],
         lab11: edges[2],
         lab12: edges[3],
-        pad13: Vec4::new(day_edges.uniform_soft_shade(), day_edges.uniform_fringe(), 0.0, 0.0),
+        pad13: Vec4::new(day_edges.uniform_soft_shade(), day_edges.uniform_fringe(), day_edges.uniform_over_haze(), 0.0),
         lab14: day_edges.uniform_cloud(day_dens),
         lab15,
         lab16: day_edges.uniform_thin(),
@@ -4027,6 +4041,7 @@ mod tests {
             deckfog: 1.0,
             underlight: 1.0,
             fringe: 0.0,
+            overhaze: 0.0,
         };
         assert_eq!(EdgeLab::SHIPPED, approved);
         let o = EdgeLab::OFF;
@@ -4257,6 +4272,7 @@ mod tests {
             ("deckfog", |l| Some(l.edges.deckfog)),
             ("underlight", |l| Some(l.edges.underlight)),
             ("fringe", |l| Some(l.edges.fringe)),
+            ("overhaze", |l| Some(l.edges.overhaze)),
         ];
         let arms = include_str!("cloud_archetypes.rs").matches(&["\" => ", "lab."].concat()).count();
         assert_eq!(keys.len(), arms, "every arm of CloudLab::apply is in the table");
@@ -4320,6 +4336,15 @@ mod tests {
         assert_eq!(fr.edges.uniform_fringe(), 1.0);
         fr.apply("fringe=-1");
         assert_eq!(fr.edges.uniform_fringe(), 0.0);
+        // overhaze: read, held to 0..1 in the uniform, 0 at off and shipped.
+        let mut oh = CloudLab::shipped();
+        assert_eq!(oh.edges.uniform_over_haze(), EdgeLab::OFF.uniform_over_haze());
+        oh.apply("overhaze=0.6");
+        assert_eq!(oh.edges.uniform_over_haze(), 0.6);
+        oh.apply("overhaze=3");
+        assert_eq!(oh.edges.uniform_over_haze(), 1.0);
+        oh.apply("overhaze=-1");
+        assert_eq!(oh.edges.uniform_over_haze(), 0.0);
     }
 
     /// The arithmetic of steps 3 to 5 of `arch_density_cells` as it was before the edge lab, for
@@ -4446,6 +4471,8 @@ mod tests {
         assert!([0.0f32, 0.5, 1.0].iter().all(|&w| s.uniform_under_light(w) == 0.0));
         // fringe at 0: the outer edge band as it was, behind its switch.
         assert_eq!(s.uniform_fringe(), 0.0);
+        // overhaze at 0: overhead clouds' aerial perspective as it was, behind its switch.
+        assert_eq!(s.uniform_over_haze(), 0.0);
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
         // march, the uniform's lab21.zw unused and no lab22. The six edge keys left out of the look
         // are gone too, and the lattice's cells are a constant.
@@ -4694,6 +4721,110 @@ mod tests {
         let (l5, c5) = eval(0.5, -0.10, 0.0, sample_a, means);
         let (l1, c1) = eval(1.0, -0.10, 0.0, sample_a, means);
         assert!((l5 - 0.5 * (l0 + l1)).abs() < 1e-6 && (c5 - 0.5 * (c0 + c1)).abs() < 1e-6);
+    }
+
+    /// overhaze: off at 0 (bit-identical to the old path, matching OFF's uniform packing in
+    /// `pad13.z`), untouched for rays at or below `dir.y == 0.22` at every overhaze value,
+    /// non-stacking with `deckfog` on overcast/storm decks (`max`), and reusing `DECK_FOG_DEPTH`
+    /// to clamp overhead fair clouds' aerial distance from `dir.y` 0.22..0.55.
+    #[test]
+    fn overhaze_relieves_high_clouds_without_touching_horizon_or_decks() {
+        let mut lab = CloudLab::shipped();
+        assert_eq!(lab.edges.overhaze, 0.0);
+        assert_eq!(lab.edges.uniform_over_haze(), EdgeLab::OFF.uniform_over_haze());
+        assert_eq!(EdgeLab::OFF.uniform_over_haze(), 0.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_over_haze(), 0.0);
+        let pad13_off = Vec4::new(
+            EdgeLab::OFF.uniform_soft_shade(),
+            EdgeLab::OFF.uniform_fringe(),
+            EdgeLab::OFF.uniform_over_haze(),
+            0.0,
+        );
+        assert_eq!(pad13_off, Vec4::ZERO);
+        lab.apply("overhaze=0.5");
+        assert_eq!(lab.edges.overhaze, 0.5);
+        assert_eq!(lab.edges.uniform_over_haze(), 0.5);
+        lab.apply("overhaze=2.5");
+        assert_eq!(lab.edges.uniform_over_haze(), 1.0);
+        lab.apply("overhaze=-0.5");
+        assert_eq!(lab.edges.uniform_over_haze(), 0.0);
+
+        let march = include_str!("cloud_archetype_march.wesl");
+        for line in [
+            "fn nvf_archetype_over_haze() -> f32 {",
+            "return clamp(vc_arch.pad13.z, 0.0, 1.0);",
+        ] {
+            assert!(march.contains(line), "march: {line}");
+        }
+        let trace = include_str!("medium_trace.wesl");
+        for line in [
+            "const DECK_FOG_DEPTH: f32 = 0.05;",
+            "const OVER_HAZE_LO: f32 = 0.22;",
+            "const OVER_HAZE_HI: f32 = 0.55;",
+            "if over_haze > 0.0 && dir.y > OVER_HAZE_LO {",
+            "over_w = over_haze * smoothstep(OVER_HAZE_LO, OVER_HAZE_HI, dir.y);",
+            "relief = max(relief, over_w);",
+        ] {
+            assert!(trace.contains(line), "trace: {line}");
+        }
+        assert_eq!(trace.matches("select(0.0, nvf_archetype_over_haze(), used_arch)").count(), 2);
+
+        let eval_d_air = |hit_dist: f32, dir_y: f32, deck_fog: f32, over_haze: f32, fog_near: f32, fog_far: f32| -> f32 {
+            let mut d_air = hit_dist;
+            let mut over_w = 0.0f32;
+            if over_haze > 0.0 && dir_y > 0.22 {
+                over_w = over_haze * smoothstep(0.22, 0.55, dir_y);
+            }
+            let has_deck = deck_fog > 0.0 && dir_y > 0.0;
+            if has_deck || over_w > 0.0 {
+                let near = fog_near.max(0.0);
+                let far = fog_far.max(near + 1.0);
+                let low_air = (0.05 * (far - near)).max(1.0);
+                let d_low = hit_dist.min(low_air / dir_y.max(0.02));
+                let mut relief = 0.0f32;
+                if has_deck {
+                    relief = deck_fog * smoothstep(0.0, 0.02, dir_y);
+                }
+                if over_w > 0.0 {
+                    relief = relief.max(over_w);
+                }
+                d_air = hit_dist + (d_low - hit_dist) * relief;
+            }
+            d_air
+        };
+        let fair_base = crate::cloud_shadows::PLANE_ABOVE_GROUND + FAIR_ALTITUDE_LIFT;
+        // Horizon and below (dir.y <= 0.22): bit-identical at every overhaze value.
+        for dir_y in [-0.1f32, 0.0, 0.01, 0.10, 0.22] {
+            for deck_fog in [0.0f32, 0.5, 1.0] {
+                let hit = 120_000.0f32;
+                let base = eval_d_air(hit, dir_y, deck_fog, 0.0, 1_000.0, 55_000.0);
+                let with = eval_d_air(hit, dir_y, deck_fog, 1.0, 1_000.0, 55_000.0);
+                assert_eq!(with.to_bits(), base.to_bits(), "dir_y {dir_y} deck {deck_fog}");
+            }
+        }
+        // Full overcast/storm deck (deck_fog == 1.0): unchanged and never stacks.
+        for dir_y in [0.05f32, 0.22, 0.35, 0.55, 0.85, 1.0] {
+            let hit = fair_base / dir_y;
+            let base = eval_d_air(hit, dir_y, 1.0, 0.0, 1_000.0, 55_000.0);
+            let with = eval_d_air(hit, dir_y, 1.0, 1.0, 1_000.0, 55_000.0);
+            assert_eq!(with.to_bits(), base.to_bits(), "full deck at dir_y {dir_y}");
+            assert!(with > 0.0 && with <= hit);
+        }
+        // Overhead fair clouds (35, 55, 90 deg) under both reference fog curves: relief lowers d_air
+        // to d_low at overhaze=1 and blends linearly at overhaze=0.5.
+        for (near, far, power) in [(-10.0f32, 200_000.0f32, 0.60f32), (1_000.0f32, 55_000.0f32, 0.55f32)] {
+            let curve = |d: f32| ((d - near) / (far - near)).clamp(0.0, 1.0).powf(power);
+            for deg in [35.0f32, 55.0, 90.0] {
+                let y = deg.to_radians().sin();
+                let hit = fair_base / y;
+                let d0 = eval_d_air(hit, y, 0.0, 0.0, near, far);
+                let d5 = eval_d_air(hit, y, 0.0, 0.5, near, far);
+                let d1 = eval_d_air(hit, y, 0.0, 1.0, near, far);
+                assert_eq!(d0.to_bits(), hit.to_bits());
+                assert!((d5 - 0.5 * (d0 + d1)).abs() < 1e-3, "{deg}: {d5} vs {d0}..{d1}");
+                assert!(d1 > 0.0 && d1 < d0 && curve(d1) < curve(d0), "{deg}: {} -> {}", curve(d0), curve(d1));
+            }
+        }
     }
 
     /// Per-cloud body terms: `vardens` thins clouds by their own value and never under 0.6 of the
