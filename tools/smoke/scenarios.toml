@@ -10095,6 +10095,23 @@ order = [[
 ]]
 
 [[scenario]]
+name = "vault34-north-gate-password"
+source = "#7536 player report: Vault 34's North Gate terminal (0x0012FC74, Very Hard) refused after a password was taken from the flooded area. The doorway trigger v34AssignKeycards (0x0013312D, a 256 x 24 x 224 box at -2288,-2864,6432; script V34Keycards 0x001330F8, OnTriggerEnter Player, once) gives V34F2Keycard (Utility Terminal Password, the terminal's PNAM) to v34Floater02REF and V34F3Keycard to v34Floater01REF [documented: FalloutNV.esm, fnvtool]"
+note = "The player is put just north of the doorway and walks south through it (GOTO, LOOK 180, MOVE), as a player heading for the flooded rooms does; then takes everything from v34Floater02REF (RemoveAllItems to the player, a stand-in for the loot menu: a note reaching the player's inventory files with the notes either way) and opens the terminal. Science 15, so only the note opens it. Teleporting past the doorway skips the trigger, as in the original's data"
+areas = ["terminal", "scripts"]
+paths = ["crates/fnv-game/src/terminal.rs", "engine/nvf-play/src/script_trigger.rs"]
+env = { NVFOREVER_HOME = "vault34-gate-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOTO = "8:-2288:-2650:6400", NVF_PLAY_TEST_LOOK = "9:180:0", NVF_PLAY_TEST_MOVE = "10:1:0,13:0:0", NVF_PLAY_TEST_CONSOLE = "15:v34Floater02REF.removeallitems player;15.8:close", NVF_PLAY_TEST_TERMINAL = "20:open:0012FC74,24:exit" }
+args = ["--cell", "Vault34a", "--play", "--no-voice", "--no-messages"]
+run_seconds = 30
+expect = [
+  { text = "script: player entered trigger 0x0013312D", label = "the player walks into the doorway trigger" },
+  { text = "OnTriggerEnter of FalloutNV.esm|SCPT 0x001330F8 ran on Some(0x0013312D)", label = "V34Keycards runs and puts the passwords on the floaters" },
+  { text = "V34F2Keycard 0x00133108 filed with the player's notes", label = "the Utility password taken from floater 02 is one of the player's notes" },
+  { text = "terminal: open 0x0012FC74 V34NorthGateTerminal: its menu", label = "the North Gate terminal opens at its menu with the note" },
+]
+forbid = ["V34NorthGateTerminal refused"]
+
+[[scenario]]
 name = "beyond-the-beef-ted-follows"
 source = "#5175: the quest pilot's beyond-the-beef run, step 64: VMS18TedGundersonREF did not come to the player in 60 s once the player was put at VMS18TedReturnTriggerREF on the casino floor. VMS18TedFollowPlayer (Follow, target the player, condition VMS18.bTedFollowing == 1) [documented: FalloutNV.esm, fnvtool ai show]"
 note = "In the Ultra-Luxe kitchen: Ted is enabled (as INFO 0x0010FB10 does), the player put beside him, VMS18.bTedFollowing set to 1 and Ted's packages chosen again (as his follow-me topic does); then the player is put on the return trigger in ULCasino, as the pilot does. On main 2026-12-12 Ted comes along as a follower, walks to Heck and says his returned line (INFO 0x00119500)"
@@ -10780,12 +10797,14 @@ env = { NVF_PLAY_TEST_DEVICE_LOST = "10" }
 args = ["--cell", "Goodsprings"]
 run_seconds = 30
 exit = 1
-# The run ends at the first panic after the loss: its last lines are that panic's.
-ends = "panicked at"
+# Since #5336 the loss stops the game through Bevy's error handler: no panic follows it, and
+# the run ends at the loss's crash report.
+ends = "render: crash report written to"
 expect = [
   "test aid: destroying the graphics device (NVF_PLAY_TEST_DEVICE_LOST)",
-  { re = 'render: the graphics device was lost \(Destroyed by the test aid NVF_PLAY_TEST_DEVICE_LOST\); the panic below is its consequence and the game stops', label = "the loss named before the panic that followed it" },
-  { re = 'panic on thread .* crash report written to .*crash-\d{8}-\d{6}-\d+\.txt', label = "one crash report, written by the first panic after the loss" },
+  { re = 'render: DeviceLost GPU error, the game stops', count = 1, label = "the game stops at the loss, once" },
+  { re = 'render: crash report written to .*crash-\d{8}-\d{6}-\d+\.txt', count = 1, label = "one crash report, written for the loss" },
+  { text = "panicked at", max = 0, label = "no panic follows the loss" },
   { text = "run log: the game exited normally", max = 0, label = "the run stops at the loss" },
 ]
 
@@ -21656,10 +21675,10 @@ expect = [
 [[scenario]]
 name = "knockdown-push-then-kill"
 source = "issue #2749 (engine/nvforever/src/deaths.rs; crates/fnv-game/src/unconscious.rs DEAD_SHOVE_KEPT): Kimball's visit, the Legion route. The end script of the Legion sniper's package 0x00164F88 is PushActorAway on the Ranger and then KillActor on him. The Ranger was dead before he was ever shown knocked down, so the push's shove was never taken and his body dropped where it stood instead of going off the tower"
-note = "knockdown-push's placement (Easy Pete 300 units north of the player at 14 s); at 16 s one console line pushes him with force 10 from the player and kills him. He dies thrown as a ragdoll: the shove is taken by the death, not lost"
+note = "knockdown-push's placement (Easy Pete 300 units north of the player at 14 s); at 16 s the script test aid pushes him with force 10 from the player and kills him in the same frame, as one script does (the console runs each statement of a line in its own frame, so the knockdown was shown between them, #7658). He dies thrown as a ragdoll: the shove is taken by the death, not lost"
 areas = ["combat", "knockouts", "scripts"]
 paths = ["crates/fnv-game/src/unconscious.rs", "engine/nvforever/src/deaths.rs", "engine/nvforever/src/knockouts.rs", "engine/nvforever/src/ragdoll.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "14:moveto:EasyPeteRef:player:0:300:0", NVF_PLAY_TEST_CONSOLE = "16:player.pushactoraway EasyPeteRef 10;EasyPeteRef.killactor;16.6:close" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "14:moveto:EasyPeteRef:player:0:300:0,16:call:player:PushActorAway:EasyPeteRef:10,16:call:EasyPeteRef:KillActor" }
 args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 30
 expect = [
@@ -23929,6 +23948,21 @@ expect = [
 ]
 
 [[scenario]]
+name = "rooms-repconn-office-2f"
+source = "issue #7669 (player report R-NQYTHQ92, 0.9.2; docs/spec-notes/level-design.md §3.1): \"missing section of interior\" on REPCONN's office 2nd floor, the camera in room 000E8ABB at (1087, -1070, 1). On main the culled picture there is the same as with --no-room-culling at 72 views (12 headings, 3 pitches) from that spot and from the floor's door; #6342 (meshes kept in the rooms of their unplaced transform, fixed after 0.9.2) is the likely cause"
+note = "RepconHQ02 0x000E5A8D, the report's spot looking north-west: the doorways west (portal 000E8AC6 to 000E8AC1) and north (000E8AC4 and 000E8AC7 to 000E8ABC) show the rooms beyond, and those rooms' own portals on. Unseen, so the robots stay where they are; one frame in target/smoke (repconn_office_2f.png)"
+areas = ["renderer"]
+paths = ["engine/nvforever/src/rooms.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SHOTS = "9:repconn_office_2f.png" }
+args = ["--cell", "RepconHQ02", "--pos=1087,-1070,1", "--heading", "315", "--play", "--no-voice", "--no-messages"]
+run_seconds = 12
+expect = [
+  "rooms: 000E5A8D: 9 rooms, 11 portals",
+  { re = 'rooms: 000E5A8D: camera in room 000E8ABB, (?P<n>\d+) of 9 rooms in view, [1-9]\d* meshes hidden', range = [5, 9], label = "the rooms seen through the doorways west and north are drawn" },
+]
+manual = "repconn_office_2f.png: the corridor and the rooms through its doorways drawn whole; no fog colour or empty space where walls or floor should be"
+
+[[scenario]]
 name = "rooms-repconn-basement-catwalk"
 source = "issue #6938 (player report R-3YKB37DX; docs/spec-notes/level-design.md §3.1): in the REPCONN basement the camera on the catwalk stands where the hall's room box 0008D54B and the catwalk's 000CD148 overlap; only the hall's portals were followed, so the rooms past the catwalk were culled and the fog colour showed through"
 note = "RocketLabBasement 0x0007EA61, the report's spot (-1266, -2756, 8129) looking south along the catwalk (portals 000CD162 to 000CD815 and 000CD163 to 000CD150 ahead). Before the fix the log read 'camera in room 0008D54B, 1 of 22 rooms in view'. Unseen, so the Nightkin stay where they are; one frame in target/smoke (repconn_basement_catwalk.png)"
@@ -24174,10 +24208,10 @@ expect = [
 [[scenario]]
 name = "ragdoll-killed-getting-up"
 source = "#2218 (owner's playtest): actors killed by grenade rifle rounds stood upright, dead; a blast knocks the actor down, it gets up, and the next blast kills it while its get-up clip plays: its ragdoll had left the world and the clip held the bones, so the corpse stood (engine/nvforever/src/knockouts.rs)"
-note = "Chet in the general store is pushed down at 6 s (PushActorAway), starts getting up about 2.4 s later (a 2 s clip) and is killed by a test-aid hit at 9.2 s, part way up; the base game alone"
+note = "Chet in the general store is put back on his own spot at 5.5 s (where the data places him: his sweeping walks him onto the desk behind the counter, where he got up on the desk, #7658), pushed down at 6 s (PushActorAway), starts getting up about 2.4 s later (a 2 s clip) and is killed by a test-aid hit at 9.2 s, part way up; the base game alone"
 areas = ["ragdoll", "combat"]
 paths = ["engine/nvforever/src/knockouts.rs", "engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/deaths.rs"]
-env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "6:player.pushactoraway 00104C79 20;7:close", NVF_PLAY_TEST_HIT = "9.2:0x00104C79:1000" }
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "5.5:moveto:GSChetRef:player:-581:-61:0", NVF_PLAY_TEST_CONSOLE = "6:player.pushactoraway 00104C79 20;7:close", NVF_PLAY_TEST_HIT = "9.2:0x00104C79:1000" }
 args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm"]
 run_seconds = 18
 order = [[
@@ -43333,6 +43367,40 @@ forbid = [
   { text = "Pip-Boy check Full", label = "no check for the full Tab Pip-Boy" },
 ]
 manual = "check_before.png: third-person body, arms down; check_glance_*after_*.png: arms down, no left arm raised to the wrist; check_*_up.png: the glance up with the weapon hidden"
+
+[[scenario]]
+name = "physical-no-pack-write"
+source = "[design, #7711] docs/design/graphics-enhanced.md §3.25 (engine/nvforever/src/settings.rs `physical_pbr_start`): the first half of the no-pack round trip (physical-no-pack-read starts in the same home): Physical lighting asked on the command line on data without a material pack stays on and the start says there is no pack; a switch changed on the page writes every row, so the home's NVForever.ini keeps Physical lighting on"
+note = "The same paths as physical-no-pack-read, so a change that selects that one selects this one, which writes the INI it reads. Needs a Data folder with no file under textures\\pbr\\ (the game's own data)."
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-assets/src/data.rs"]
+env = { NVFOREVER_HOME = "physical-no-pack-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:page,13:glow" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics-only", "physical-pbr"]
+run_seconds = 17
+expect = [
+  { text = 'physical PBR: on (asked on the command line; no material pack under textures\pbr\)', count = 1, label = "the command line's ask keeps it on without a pack, and the start says so" },
+  { text = "settings: glow on", label = "a row changed on the page: every row is written, Physical lighting's on with them" },
+]
+forbid = [{ text = "Caught rendering error", label = "a rendering (validation) error" }]
+
+[[scenario]]
+name = "physical-no-pack-read"
+source = "[design, #7711] docs/design/graphics-enhanced.md §3.25 (engine/nvforever/src/settings.rs `physical_pbr_start`, `physical_pbr_status`): the second half: a start in physical-no-pack-write's home reads Physical lighting on from NVForever.ini, but the data has no material pack, so the run starts with it off and says why in one line; the page's row is greyed with the reason and the test aid cannot flip it"
+note = "Needs a Data folder with no file under textures\\pbr\\ (the game's own data); physical-no-pack-write runs first and leaves the row on in the home's INI."
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-assets/src/data.rs"]
+env = { NVFOREVER_HOME = "physical-no-pack-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:page,13:physical-pbr" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 17
+expect = [
+  { text = 'physical PBR: off (no material pack under textures\pbr\)', count = 1, label = "the INI's on is held off without a pack, the reason in one line" },
+  { text = 'test aid NVF_PLAY_TEST_SETTINGS: physical-pbr is greyed now (Needs a material pack (textures\pbr\).): not changed', label = "the row is greyed with the reason; the stored choice is kept" },
+]
+forbid = [
+  { text = "lights: physical PBR linear lighting installed", label = "the physical light loop installed although the run holds it off" },
+  { text = "subsurface scattering: on", label = "skin scattering, which needs Physical lighting" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
 
 [[scenario]]
 name = "physical-lighting"
