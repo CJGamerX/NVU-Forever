@@ -78,6 +78,13 @@ pub const UNARMED: u16 = 45;
 pub const INVENTORY_WEIGHT: u16 = 46;
 pub const UNARMED_DAMAGE: u16 = 56;
 pub const ASSISTANCE: u16 = 57;
+/// Ignore Crippled Limbs: while it is above 0, crippled legs neither slow the actor nor
+/// change its movement animations, and crippled arms or a crippled head add no gun spread
+/// [documented: GECK wiki Stats List, "If this is non-zero, movement animations and
+/// speed are unaffected by having crippled legs, and gun spread is unaffected by having
+/// crippled arms or a crippled head"; xEdit ActorValue, 72 IgnoreCrippledLimbs]. The
+/// limbs stay crippled (`Game::is_crippled`, IsLimbCrippled, sleep healing).
+pub const IGNORE_CRIPPLED_LIMBS: u16 = 72;
 
 /// The S.P.E.C.I.A.L. codes, Strength to Luck.
 pub const SPECIALS: std::ops::RangeInclusive<u16> = STRENGTH..=LUCK;
