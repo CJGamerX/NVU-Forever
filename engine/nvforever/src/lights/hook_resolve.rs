@@ -119,6 +119,21 @@ fn item_end(text: &str) -> usize {
             b'}' => {
                 depth -= 1;
                 if braced && depth == 0 {
+                    // An `if` goes on through its `else` (comments may stand between).
+                    let mut next = i + 1;
+                    loop {
+                        while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                            next += 1;
+                        }
+                        if !bytes[next..].starts_with(b"//") {
+                            break;
+                        }
+                        next += text[next..].find('\n').unwrap_or(text.len() - next);
+                    }
+                    if bytes[next..].starts_with(b"else") && !bytes.get(next + 4).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                        i = next + 4;
+                        continue;
+                    }
                     // An import's list (`import a::{b, c};`) ends at its `;`.
                     return i + 1 + usize::from(bytes.get(i + 1) == Some(&b';'));
                 }
