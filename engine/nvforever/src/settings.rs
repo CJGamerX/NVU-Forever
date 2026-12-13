@@ -814,6 +814,8 @@ pub(crate) const FPS_COUNTER_NOTE: &str = "On: a panel of performance readings a
 pub(crate) const FPS_COUNTER_SWITCHES: &str = "--fps";
 
 /// The upscaling row's note (#2242), NVForever's own words [design].
+/// The version row's note (#5092).
+pub(crate) const FPS_VERSION_NOTE: &str = "The NVForever version and whether it is an official release or a local or fork build: last in the frame rate counter, first in the text overlay.";
 pub(crate) const FPS_UPSCALING_NOTE: &str = "The upscaler drawing now: its name and mode, and the sizes the world is drawn at and rebuilt to. Off and the window's size while nothing upscales.";
 
 /// The frame split row's note.
@@ -1050,6 +1052,15 @@ fn register_counter_rows(app: &mut App) {
             |w| w.resource::<FpsCounter>().rows.upscale,
             |w, on| w.resource_mut::<FpsCounter>().rows.upscale = on,
         ),
+        // [design, #5092] The build's version and provenance (`nvf_build::provenance`), on
+        // by default: in the counter's last row and the text overlay's first line.
+        row(
+            "fps-counter-version",
+            "Counter: version",
+            FPS_VERSION_NOTE,
+            |w| w.resource::<FpsCounter>().rows.version,
+            |w, on| w.resource_mut::<FpsCounter>().rows.version = on,
+        ),
     ];
     for r in rows {
         add_setting(app, r);
@@ -1161,6 +1172,7 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("fps-counter-ram", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-loaded", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-upscaling", "a benchmark draws its own performance overlay, whatever this row says"),
+    ("fps-counter-version", "a benchmark draws its own performance overlay, whatever this row says"),
     ("fps-counter-low", "a benchmark draws its own performance overlay, whatever this row says"),
 ];
 
@@ -2013,6 +2025,8 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // The ray-traced lighting rows (#3009): read once at the start like Physical lighting, off in
     // every preset, greyed while the device refused their feature in this run (rt_settings.rs).
     crate::rt_settings::add_rows(app, GROUP_GRAPHICS);
+    // Texture size (#3780; texture_size.rs): read once at the start too.
+    crate::texture_size::add_row(app, GROUP_GRAPHICS);
     // World decal limit (#3776; decals.rs).
     crate::decals::add_row(app, GROUP_GRAPHICS);
     // #5135: eye adaptation runs under the run's Physical lighting even with the light glow
@@ -5419,7 +5433,7 @@ mod benchmark_tests {
             }
         }
         marked.sort_unstable();
-        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "smooth-terrain", "subsurface-scattering"]);
+        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "smooth-terrain", "subsurface-scattering", "texture-size"]);
     }
 
     /// Only the rows a benchmark reads, and the Upscaler row's older key, reach the rows from

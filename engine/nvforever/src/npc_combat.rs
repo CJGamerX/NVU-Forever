@@ -2217,9 +2217,14 @@ pub(crate) fn fight(
             let me_name = tactics::who(g, me);
             match g.awareness.tactics.flights.get(&me).copied() {
                 Some(fl) => {
+                    // Its foe, seen, within the boost radius corners it once, not on every
+                    // update it stays there: again after the flee wait, a fresh hit or the
+                    // foe leaving the radius (`Game::cornered_anew`, #7053).
+                    let near = sees_now && away <= gs.flee_boost_radius;
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
-                        let cornered = sees_now && away <= gs.flee_boost_radius;
+                        let hurt = health < at_spot - 0.5;
+                        let cornered = g.cornered_anew(me, near, hurt);
                         let waited = g.time - arrived >= gs.flee_wait;
                         // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
                         // checks again; only hurt or cornered raise its confidence first
@@ -2243,6 +2248,10 @@ pub(crate) fn fight(
                                 }
                             }
                         }
+                    } else {
+                        // On its way: never cornered, but the foe out of the radius ends
+                        // the last cornering.
+                        g.cornered_anew(me, near, false);
                     }
                 }
                 // A coward or a child checks at once, hurt or not (`Game::always_flees`,
@@ -3961,7 +3970,7 @@ mod tests {
     #[test]
     fn a_fleeing_actor_on_its_way_is_not_locked_on_its_attacker() {
         use fnv_game::combat_group::{FleeBy, Flight};
-        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false };
+        let flight = |spot: Option<FleeBy>, arrived: Option<f64>| Flight { from: FormId(0x4E00_0EC3), from_at: [0.0; 3], since: 1.0, spot: spot.map(|by| ([0.0, -1700.0, 0.0], by)), arrived, forced: false, cornered: None };
         // Not fleeing: the lock is free to hold.
         assert!(!runs_off(None));
         // On its way, whatever it flees to (and before its way is planned): no lock.
