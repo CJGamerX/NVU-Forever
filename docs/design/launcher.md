@@ -170,6 +170,16 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
   prints one `benchmark upload: …` line a run, which the card shows under that run's result for
   the runs of this session.
 - **Website / GitHub**: open nv-forever.com and the repository in the browser.
+- **Introduction** (#6624, `src/intro.rs`): a few short pages over the window on what
+  NVForever adds and how each part is reached: the Vanilla and Enhanced looks, the settings
+  here and on the pause menu's Settings page, mods and code mods, and where logs, screenshots
+  and photos go, with buttons to the launcher's pages and the home's folders. It opens by
+  itself while `[Launcher] IntroSeen` is absent or `0` in the home's `NVForever.ini` (a new
+  home), and from **INTRODUCTION** under Website and GitHub at any time. Skip, Done, Escape
+  or a page's button closes it and writes `IntroSeen=1`; with "Show this again at the next
+  start" ticked it writes `IntroSeen=0`. A test aid that names a page (`NVF_LAUNCHER_PAGE`)
+  or a screenshot (`NVF_LAUNCHER_SHOT`) does not get it unless the page is `intro`. The
+  words are NVForever's own; a test holds the Settings page's tab names to `LAUNCHER_TABS`.
 
 ## Top and bottom bars
 

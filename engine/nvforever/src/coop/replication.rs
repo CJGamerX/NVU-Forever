@@ -7,7 +7,9 @@
 //!   guest, so a reference coming into a guest's area goes too), and sends each guest
 //!   what differs from what it last sent that guest ([`nvf_coop::repl::Shadow`]), on the
 //!   reliable stream. A value still as the plugins place it is not sent: both games
-//!   have it.
+//!   have it. A guest's area takes in the enable parents of what is in it, wherever
+//!   they stand (`in_area_or_enabling`, issue #7743: the host's Wild Wasteland
+//!   enabler is far from the items it enables).
 //! - **Desync detector.** Every [`DIGEST_EVERY`] a guest hashes what it holds of the
 //!   references it has made in its area; the host compares with its own, logs each one
 //!   that differs (`replication desync:`) and sends it whole again. That also takes
@@ -396,6 +398,18 @@ fn in_area(world: &fnv_sim::World, r: FormId, place: Place, feet: [f32; 3]) -> b
         Place::Interior(c) => cell.is_some_and(|x| x.0 == c),
         Place::Exterior(w) => cell.and_then(|c| world.placed.world_of(c)).is_some_and(|x| x.0 == w) && (pos[0] - feet[0]).hypot(pos[1] - feet[1]) <= REACH,
     }
+}
+
+/// Whether reference `r` belongs to the area of a player at `place`, `feet`: it is in it,
+/// or it is the enable parent (or a parent's parent) of a reference that is
+/// (`children`: `coop::enable_children`). Whether a reference is there follows its
+/// parent, and a parent can stand anywhere: Wild Wasteland's items follow one enabler,
+/// `WildWastelandEnabler` 0x000ED563, Initially Disabled and enabled by the trait's quest
+/// script [documented: docs/spec-notes/dead-on-spawn.md §5.3]. Without this the host's
+/// enabler, far from the guest, never reached it, and a guest without the trait had the
+/// host's Wild Wasteland items disabled (issue #7743).
+fn in_area_or_enabling(world: &fnv_sim::World, children: &HashMap<FormId, Vec<FormId>>, r: FormId, place: Place, feet: [f32; 3]) -> bool {
+    in_area(world, r, place, feet) || super::enables_near(children, r, |c| in_area(world, c, place, feet))
 }
 
 /// One guest's changes this tick: each reference of `area` (on a sweep, the host's
@@ -922,15 +936,16 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     }
     let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x));
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
+    let children = super::enable_children(sim.world.placed);
     for &(id, place, feet, yaw) in &guests {
         let shadow = r.shadows.entry(id).or_default();
         let forced = r.forced.remove(&id).unwrap_or_default();
         let area: Vec<FormId> = if sweep {
-            let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area(&sim.world, k, place, feet)).collect();
+            let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect();
             r.interest.insert(id, refs.len());
             refs
         } else {
-            r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area(&sim.world, k, place, feet)).collect()
+            r.dirty.iter().copied().filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect()
         };
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf), |rf, v| is_authored(&sim.world, rf, v));
         // The actors the host draws: Life and Anim each tick, Look on a sweep.
@@ -1221,8 +1236,12 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
         let hidden = &coop.hidden;
         let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && k.0 < GUEST_CREATED && !hidden.contains(&k)).collect();
         let mut d = Digest { refs: Vec::new() };
+        // With the enable parents of what is here, wherever they stand: a parent this
+        // game alone enabled (its own player's Wild Wasteland enabler) is the host's again
+        // (issue #7743).
+        let children = super::enable_children(sim.world.placed);
         for rf in refs {
-            if in_area(&sim.world, rf, place, feet) {
+            if in_area_or_enabling(&sim.world, &children, rf, place, feet) {
                 if let Some(v) = world_values(&sim.world, rf) {
                     d.refs.push((rf.0, repl::digest_of(&v)));
                 }
@@ -2024,6 +2043,89 @@ fn no_way(graph: &fnv_nav::NavGraph, world: &fnv_sim::World, from: fnv_nav::Plac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn placed_in(id: u32, cell: u32, disabled: bool, parent: Option<u32>) -> fnv_sim::refs::PlacedRef {
+        fnv_sim::refs::PlacedRef {
+            id: FormId(id), sig: *b"REFR", edid: None, base: FormId(0x1F), cell: Some(FormId(cell)), stored_in: None, plugin: 0,
+            flags: if disabled { fnv_sim::refs::FLAG_INITIALLY_DISABLED } else { 0 },
+            in_persistent_group: false, pos: [0.0; 3], rot: [0.0; 3], scale: None, count: None, ammo: None,
+            health: None, owner: None, lock: None, teleport: None,
+            enable_parent: parent.map(|p| fnv_sim::refs::EnableParent { reference: FormId(p), opposite: false, pop_in: false }), linked: None,
+            patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
+            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false,
+            prompt: None, radiation: None, radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
+        }
+    }
+
+    /// The host's sweep for a guest at `place`, as `host_side` makes it, applied to the
+    /// guest's world as `guest_side` applies the enabled flags.
+    fn sweep_to_guest(host: &fnv_sim::World, guest: &mut fnv_sim::World, shadow: &mut Shadow, forced: &BTreeSet<u32>, place: Place) {
+        let children = crate::coop::enable_children(host.placed);
+        let area: Vec<FormId> = host.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(host, &children, k, place, [0.0; 3])).collect();
+        for c in guest_changes(shadow, &area, forced, |rf| world_values(host, rf), |rf, v| is_authored(host, rf, v)) {
+            if let Value::Enabled { enabled, .. } = c.value {
+                guest.set_enabled(FormId(c.reference), enabled).unwrap();
+            }
+        }
+    }
+
+    /// Issue #7743: Wild Wasteland's items follow one enabler, Initially Disabled and placed
+    /// far from them, that the trait's quest script enables [documented:
+    /// docs/spec-notes/dead-on-spawn.md §5.3]. The host has the trait, the guest has not:
+    /// the guest, in the item's cell, is sent the host's enabled enabler, so the item is
+    /// there for it too (before, only what stood in the guest's area went, and the item
+    /// stayed disabled). The other way round, a guest whose own game enabled its enabler
+    /// while the host's has not names it in its digest, and is sent the host's flag.
+    #[test]
+    fn the_hosts_wild_wasteland_enabler_reaches_a_guest_in_the_items_cell() {
+        const ITEM_CELL: u32 = 0x0010_0100;
+        const ENABLER_CELL: u32 = 0x0010_0200;
+        const ENABLER: u32 = 0x000E_D563;
+        const SKELETON: u32 = 0x000E_D565;
+        const UNDER_SKELETON: u32 = 0x0010_0003;
+        let mut table = fnv_sim::RefTable::default();
+        for p in [placed_in(ENABLER, ENABLER_CELL, true, None), placed_in(SKELETON, ITEM_CELL, false, Some(ENABLER)), placed_in(UNDER_SKELETON, ITEM_CELL, false, Some(SKELETON))] {
+            table.refs.insert(p.id, p);
+        }
+        // Leaked: `enable_children` keeps the first table it reads by its address.
+        let table: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
+        let forms = fnv_sim::FormStore::default();
+        let here = Place::Interior(ITEM_CELL);
+        let children = crate::coop::enable_children(table);
+
+        // The host has the trait: its quest script enabled the enabler.
+        let mut host = fnv_sim::World::new(&forms, table, Default::default());
+        host.set_enabled(FormId(ENABLER), true).unwrap();
+        assert!(host.is_enabled(FormId(SKELETON)).unwrap() && host.is_enabled(FormId(UNDER_SKELETON)).unwrap());
+        assert!(!in_area(&host, FormId(ENABLER), here, [0.0; 3]), "the enabler stands elsewhere");
+        assert!(in_area_or_enabling(&host, &children, FormId(ENABLER), here, [0.0; 3]), "it enables what is here");
+        assert!(!in_area_or_enabling(&host, &children, FormId(ENABLER), Place::Interior(0x0010_0300), [0.0; 3]), "nothing it enables is there");
+
+        // The guest has not.
+        let mut guest = fnv_sim::World::new(&forms, table, Default::default());
+        assert!(!guest.is_enabled(FormId(SKELETON)).unwrap());
+        let mut shadow = Shadow::default();
+        sweep_to_guest(&host, &mut guest, &mut shadow, &BTreeSet::new(), here);
+        assert!(guest.is_enabled(FormId(SKELETON)).unwrap(), "the host's Wild Wasteland item is there for the guest");
+        assert!(guest.is_enabled(FormId(UNDER_SKELETON)).unwrap(), "and what follows it");
+
+        // The other way round: the guest has the trait, the host has not.
+        let host = fnv_sim::World::new(&forms, table, Default::default());
+        let mut guest = fnv_sim::World::new(&forms, table, Default::default());
+        guest.set_enabled(FormId(ENABLER), true).unwrap();
+        let digest: Vec<(u32, u32)> = guest
+            .changed()
+            .map(|(k, _)| k)
+            .filter(|&k| in_area_or_enabling(&guest, &children, k, here, [0.0; 3]))
+            .filter_map(|k| world_values(&guest, k).map(|v| (k.0, repl::digest_of(&v))))
+            .collect();
+        assert_eq!(digest.iter().map(|d| d.0).collect::<Vec<_>>(), vec![ENABLER], "the guest's digest names its enabler");
+        let forced: BTreeSet<u32> = out_of_step(&digest, &HashMap::new(), 0.0, |rf| world_values(&host, rf)).into_iter().map(|(r, _)| r).collect();
+        assert_eq!(forced, BTreeSet::from([ENABLER]));
+        let mut shadow = Shadow::default();
+        sweep_to_guest(&host, &mut guest, &mut shadow, &forced, here);
+        assert!(!guest.is_enabled(FormId(SKELETON)).unwrap(), "the host's world has no Wild Wasteland item here");
+    }
 
     #[test]
     fn a_blast_goes_to_the_guests_in_its_place_and_in_sight_not_back_to_its_sender() {
