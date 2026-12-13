@@ -318,7 +318,7 @@ mod tests {
         assert!(balanced(&hooked));
         for on in [false, true] {
             for sun in [false, true] {
-                let known = [("NVF_AMBIENT_OCCLUSION", on), ("NVF_SUN_VISIBILITY", sun)];
+                let known = [("NVF_AMBIENT_OCCLUSION", on), ("NVF_SUN_VISIBILITY", sun), ("NVF_RTGI_VOLUME", false)];
                 let r = resolve_known(&hooked, &known);
                 let case = format!("ambient occlusion {on}, sun {sun}");
                 assert!(!code(&r).contains("NVF_AMBIENT_OCCLUSION"), "{case}: every condition resolved");
@@ -726,8 +726,8 @@ mod tests {
     /// The display-value sum's fit (`nvf_ao_multibounce_display`): the factor decoded by the
     /// sRGB curve, the plain fit on that linear light, encoded back; the plain factor while
     /// off; never below it; 1 stays 1 and 0 stays 0; a lighter surface keeps more. The
-    /// shader's sRGB pair is the display sum's own (lights/display_shader.rs
-    /// `DISPLAY_HELPERS`), constant for constant.
+    /// shader's sRGB pair is the display sum's own (`nvf_display_to_linear` and
+    /// `nvf_linear_to_display` in the vendored `pbr_functions.wesl`), constant for constant.
     #[test]
     fn the_display_multibounce_fits_the_linear_light_of_the_display_factor() {
         let wesl = wesl();
@@ -738,7 +738,7 @@ mod tests {
             assert!(wesl.contains(c), "{c}");
         }
         // The same sRGB pair as the display sum's (the scalar decode spelled for an f32).
-        let display = unix_lines(include_str!("lights/display_shader.rs"));
+        let display = crate::lights::hook_text::vendored();
         let decode = "select(pow((x + 0.055) / 1.055, vec3(2.4)), x / 12.92, x <= vec3(0.04045))";
         let encode = "select(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3(0.0031308))";
         assert!(display.contains(decode) && display.contains(encode), "the display sum's pair moved");

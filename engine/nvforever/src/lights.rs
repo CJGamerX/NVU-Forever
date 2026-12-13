@@ -2115,7 +2115,9 @@ mod tests {
     /// `NVF_LIGHTS_DISPLAY`'s).
     #[test]
     fn the_reflection_gate_gates_both_blocks() {
-        assert_eq!(ungated_blocks(&hook_text::vendored()).len(), 0, "the vendored file names its runs in each block's condition");
+        // The vendored file's one plain block is the physical loop's own (its flat ambient
+        // under `@if(NVF_LIGHTS_PHYSICAL)`); every display-value one names the opt-in.
+        assert_eq!(ungated_blocks(&hook_text::vendored()).len(), 1, "the vendored file names its runs in each block's condition");
         for sss in [false, true] {
             for rt_hard in [false, true] {
                 let gated = hook_text::hooked(PbrFunctionsRun { physical: false, sss, rt_hard, pairing: false });

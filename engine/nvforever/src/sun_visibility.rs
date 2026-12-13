@@ -1351,7 +1351,9 @@ pub(crate) mod tests {
         let (_, hooked) = hooked();
         assert_eq!(hooked.matches("@if(DISTANCE_FOG && !NVF_SUN_VISIBILITY)").count(), 1, "Bevy's fog block under the def's absence");
         assert_eq!(hooked.matches("@if(DISTANCE_FOG && NVF_SUN_VISIBILITY)").count(), 1, "its twin under the def");
-        assert!(!hooked.contains("@if(DISTANCE_FOG)"), "no fog block outside the two");
+        // The one plain `@if(DISTANCE_FOG)` left is Bevy's `apply_fog` function, not a block.
+        assert_eq!(hooked.matches("@if(DISTANCE_FOG)").count(), 1, "no fog block outside the two");
+        assert!(hooked.contains("@if(DISTANCE_FOG)\nfn apply_fog("), "Bevy's fog function");
 
         // No producer, no debug view: the plumbing is off and nothing is marked.
         let mut app = App::new();
@@ -1488,7 +1490,10 @@ pub(crate) mod tests {
         let (_, out) = hooked();
         let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s} missing"));
         let directional = at("    // directional lights (direct)\n");
-        let receiver = directional + out[directional..].find("shadow *= in.directional_shadow_factor;\n        }\n").expect("receiver block");
+        // The receiver condition closes after its shadow factor (the contact shadow's comment,
+        // whose hook is Physical lighting's, may stand between them).
+        let factor = directional + out[directional..].find("shadow *= in.directional_shadow_factor;\n").expect("receiver block");
+        let receiver = factor + out[factor..].find("\n        }\n").expect("receiver block's end");
         let hook = at("shadow = nvf_parts.w;");
         let contrib = at("var light_contrib = lighting::directional_light(i, &lighting_input");
         let display = at("nvf_directional_display(i, in.N) * shadow");

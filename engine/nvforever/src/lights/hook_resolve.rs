@@ -52,7 +52,12 @@ pub fn resolve(source: &str, on: &[&str]) -> String {
                 rest = strip_attribute(&mut out, after);
             }
             Expr::Bool(false) => {
-                let end = item_end(after);
+                let mut end = item_end(after);
+                // A comment closing the item's last line goes with it.
+                let line = after[end..].find('\n').unwrap_or(after.len() - end);
+                if after[end..end + line].trim_start().starts_with("//") {
+                    end += line;
+                }
                 assert!(!next_is_chain(&after[end..]), "an @elif/@else after `@if({cond})`");
                 rest = strip_attribute(&mut out, &after[end..]);
             }
@@ -114,7 +119,8 @@ fn item_end(text: &str) -> usize {
             b'}' => {
                 depth -= 1;
                 if braced && depth == 0 {
-                    return i + 1;
+                    // An import's list (`import a::{b, c};`) ends at its `;`.
+                    return i + 1 + usize::from(bytes.get(i + 1) == Some(&b';'));
                 }
             }
             b';' if depth == 0 && !braced => return i + 1,
