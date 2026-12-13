@@ -161,6 +161,48 @@ impl Game<'_> {
             .filter(|&src| src != FormId::PLAYER_BASE)
     }
 
+    /// The actor base an `AddSpell` on `r` lands on: a reference's own base form, or `r`
+    /// when it is an actor base itself; never the record its "Actor Effect List" template
+    /// flag names [documented: `schemas/script/notes.json` `AddSpell`, "the effect lands on
+    /// the base object"; hypothesis: the original keeps it with the reference's own base.
+    /// The case behind it is the mod Securitrons On Alert, whose script calls `AddSpell` on
+    /// Victor (base `Victor`, the flag set, template `VSecuritronMk1TEMPLATE`): landing on
+    /// the template gave the spell's face to every Securitron reading its effects from that
+    /// template, and the mod is written for only Victor to show it]. A base that is no
+    /// actor record of its own (a leveled pick, or a clone not in `data.actors`) keeps
+    /// `resolve_spells_source`'s answer, so a clone still uses the template.
+    ///
+    /// Known gap: with a two-step chain (A takes its list from B, B from C), a spell added
+    /// on a B reference is saved on B, and A's actors read only A and C, so they miss it
+    /// (before, every addition went to C). Rare in the shipped data.
+    /// `None` for the player and for forms that are no actors.
+    pub(crate) fn own_spells_base(&self, r: FormId) -> Option<FormId> {
+        if r == FormId::PLAYER_REF || r == FormId::PLAYER_BASE {
+            return None;
+        }
+        let own = match crate::functions::base_of(self, r) {
+            Some(b) if self.data.actors.contains_key(&b) => b,
+            Some(_) => return self.resolve_spells_source(r),
+            None => r,
+        };
+        (own != FormId::PLAYER_BASE && crate::functions::actor::is_actor_base(self, own)).then_some(own)
+    }
+
+    /// The saved `AddSpell` additions that reach an actor whose own base is `own` and
+    /// whose actor-effect list comes from `src`: those made on its own base, then those
+    /// made on the template record itself (which every actor reading it shares).
+    pub(crate) fn added_base_spells(&self, own: Option<FormId>, src: Option<FormId>) -> Vec<FormId> {
+        let mut out: Vec<FormId> = Vec::new();
+        for k in [own, src.filter(|s| Some(*s) != own)].into_iter().flatten() {
+            for &s in self.forms.base_spells.get(&k).into_iter().flatten() {
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+        out
+    }
+
     /// Persist `spell` (`SPEL`) into `FormChanges::base_spells[src]` (deduplicated) and
     /// keep any cached session SPLO lists (`other.jip8.actor_effects`, `other.generic[(6, ..)]`)
     /// resolving to `src` synchronized in the same session.
@@ -209,10 +251,7 @@ impl Game<'_> {
         if crate::functions::base_of(self, r).is_none() {
             return;
         }
-        let from_base = self
-            .resolve_spells_source(r)
-            .and_then(|src| self.forms.base_spells.get(&src))
-            .is_some_and(|list| list.contains(&spell));
+        let from_base = self.added_base_spells(self.own_spells_base(r), self.resolve_spells_source(r)).contains(&spell);
         if from_base {
             let e = self.extra.entry(r).or_default();
             if !e.removed_spells.contains(&spell) {
@@ -227,11 +266,9 @@ impl Game<'_> {
     pub(crate) fn base_spell_list(&self, base: FormId) -> Vec<FormId> {
         let src = self.data.base_template_source(base, |d| d.template_spells);
         let mut out = self.data.actors.get(&src).map(|d| d.spells.clone()).unwrap_or_default();
-        if let Some(added) = self.forms.base_spells.get(&src) {
-            for &s in added {
-                if !out.contains(&s) {
-                    out.push(s);
-                }
+        for s in self.added_base_spells(Some(base), Some(src)) {
+            if !out.contains(&s) {
+                out.push(s);
             }
         }
         out
@@ -248,8 +285,10 @@ impl Game<'_> {
         if crate::functions::base_of(self, r).is_none() {
             return;
         }
-        let Some(src) = self.resolve_spells_source(r) else { return };
-        let Some(added) = self.forms.base_spells.get(&src) else { return };
+        let added = self.added_base_spells(self.own_spells_base(r), self.resolve_spells_source(r));
+        if added.is_empty() {
+            return;
+        }
         let missing: Vec<FormId> = {
             let ex = self.extra.get(&r);
             added
@@ -432,13 +471,22 @@ impl Game<'_> {
             return;
         }
         let Some(x) = self.extra.get(&r) else { return };
+        // The sources of `r`'s permanent effects that are not a worn item's, read in one
+        // walk of every active effect (and only when `r` lists an ability), not one walk
+        // per ability in its spell list. IsSpellTarget and IsSpellTargetAlt sync their
+        // subject first, and cost 11 and 16 µs a call [observed: 2026-12-12, the script
+        // profiler on a 244-plugin load order, 4.3 and 2.7 calls a frame]; these walks,
+        // one per ability (many on the player, perks and traits included), are most of
+        // it [hypothesis: read from the code, not timed apart].
+        let effects = &self.effects;
+        let mut have: Option<Vec<FormId>> = None;
         let mut missing: Vec<FormId> = Vec::new();
         for &s in &x.spells {
-            if self.spell_type(s) == Some(SPELL_ABILITY)
-                && !x.dispelled.contains(&s)
-                && !self.effects.iter().any(|e| e.target == r && e.source == s && e.permanent && e.worn.is_none())
-            {
-                missing.push(s);
+            if self.spell_type(s) == Some(SPELL_ABILITY) && !x.dispelled.contains(&s) {
+                let have = have.get_or_insert_with(|| effects.iter().filter(|e| e.target == r && e.permanent && e.worn.is_none()).map(|e| e.source).collect());
+                if !have.contains(&s) {
+                    missing.push(s);
+                }
             }
         }
         for spell in missing {
@@ -590,7 +638,11 @@ impl Game<'_> {
         } else {
             false
         };
-        if worn.is_empty() && !self.effects.iter().any(|e| e.target == r && e.worn.is_some()) {
+        // `r`'s worn items' effects, read once: whether there are any decides the early
+        // way out, and the list is what is compared below (was two walks of every active
+        // effect; `Game::sync_abilities` has the IsSpellTarget cost, observed 2026-12-12).
+        let mut have: Vec<(FormId, FormId)> = self.effects.iter().filter(|e| e.target == r).filter_map(|e| Some((e.worn?, e.source))).collect();
+        if worn.is_empty() && have.is_empty() {
             return;
         }
         let loaded = self.effects_loaded(r);
@@ -602,7 +654,6 @@ impl Game<'_> {
             let off = self.extra.get(&r).map(|x| x.worn_dispelled.as_slice()).unwrap_or(&[]);
             worn.into_iter().filter(|w| !off.contains(&w.0)).collect()
         };
-        let mut have: Vec<(FormId, FormId)> = self.effects.iter().filter(|e| e.target == r).filter_map(|e| Some((e.worn?, e.source))).collect();
         have.sort();
         have.dedup();
         for &(item, ench) in &have {
@@ -784,7 +835,8 @@ impl Game<'_> {
             }
         };
         let mut actors = cache.actors.clone();
-        actors.extend(self.moved.iter().filter(|r| is_actor(r)));
+        // Moved actors outside the loaded cells would go at `effects_loaded` below.
+        actors.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
         actors.extend(cache.bucket_actors_in(&self.loaded_cells).filter(|&r| {
             r >= FormId::FIRST_DYNAMIC || self.extra.get(&r).is_some_and(|e| e.current_package.is_some())
         }));

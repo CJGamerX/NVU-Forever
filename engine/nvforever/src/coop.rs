@@ -2678,14 +2678,16 @@ fn draw(
         // The furniture holding the player: its puppet gets on, sits or lies there, and
         // gets off, as an NPC does (`crate::furniture`) [observed: buckallobill, in game,
         // FNV 1.4.0.525: without it players stood on beds, chairs and couches]. Meanwhile
-        // the furniture, not the network, places the body (`actors` leaves it out).
+        // the furniture, not the network, places the body (`actors` leaves it out). A body
+        // lying down or dead is told to sit nowhere: `furniture::drive_actors` would take
+        // the order away again every frame (#7043).
         if let Ok((sitting, on, leaving)) = seats.get(e) {
             match newest.furniture {
                 0 if on && !leaving => {
                     commands.entity(e).insert(crate::furniture::GetUp);
                     info!("co-op: {} gets off its furniture", label(id, &p.name));
                 }
-                f if f != 0 && !sitting && !on => {
+                f if f != 0 && !sitting && !on && !lying.contains(e) => {
                     commands.entity(e).insert(crate::furniture::SitOn { furniture: f, stay: None, at_once: false });
                     info!("co-op: {} uses furniture {f:#010X}", label(id, &p.name));
                 }
@@ -3298,7 +3300,6 @@ fn follow_npcs(
     mut told: Local<usize>,
     (sfx, listener, mut sounds, mut sim, loc, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Option<ResMut<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<SecondListener>>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
-    mut knocked: Local<HashSet<u32>>,
     mut streamed_since: Local<Option<f32>>,
 ) {
     let now = time.elapsed_secs();
@@ -3601,37 +3602,61 @@ fn follow_npcs(
             hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location: -1, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
         }
     }
-    // Knockdowns: lying here while the host's lies, held down (this
-    // game's own clock would get it up after its time), and getting up when the host's
-    // does; `knockouts.rs` draws the fall and the get-up from the game's knockout.
-    knocked.retain(|r| coop.npcs.contains_key(r));
-    for (&r, t) in &coop.npcs {
+    // Knockdowns: lying here while the host's lies, getting up when the host's does
+    // ([`follow_knockdowns`]).
+    for (id, down) in follow_knockdowns(g, &coop.npcs) {
+        if down {
+            info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
+        } else {
+            info!("co-op: {} is up in the host's world: gets up here too", g.data.name(id));
+        }
+    }
+}
+
+/// A guest's knock-downs of the host's NPCs (`npcs`) follow the host's: one the host's
+/// newest state has lying (`npc_flag::KNOCKED`) lies here too, held down (this game's own
+/// clock would get it up after its time: SetUnconscious's flag holds it), and one lying
+/// here that the host's state has up begins to get up; `knockouts.rs` draws the fall and
+/// the get-up from the game's knockout. Returned: those knocked down (`true`) and those
+/// getting up (`false`) this frame.
+///
+/// Decided from the host's state and this game's alone, with nothing remembered: a guest
+/// that only got an NPC up when it remembered knocking it down left the host's ED-E lying
+/// for good once that memory was lost (it was dropped whenever the host's states paused
+/// past [`NPC_FORGET`]), looping its knock-down clip as it followed the host along the
+/// ground [observed: report R-QDRWBUFL, #6094]. A guest knocks down no NPC of the host's
+/// itself (its hits go to the host, `CombatStats::relay`), so whatever lies here and is up
+/// on the host gets up, however it came to lie [design].
+fn follow_knockdowns(g: &mut fnv_game::Game, npcs: &HashMap<u32, NpcTrack>) -> Vec<(FormId, bool)> {
+    let mut changed = Vec::new();
+    for (&r, t) in npcs {
         let Some(&(_, s)) = t.samples.back() else { continue };
         let id = FormId(r);
-        if g.is_dead(id) {
-            knocked.remove(&r);
+        if g.is_dead(id) || s.has(npc_flag::DEAD) {
             continue;
         }
         let lying = g.knockout(id).is_some_and(|k| k.lying());
-        if s.has(npc_flag::KNOCKED) {
-            if !lying {
-                let at = g.time;
+        let at = g.time;
+        match (s.has(npc_flag::KNOCKED), lying) {
+            (true, false) => {
                 let e = g.extra.entry(id).or_default();
-                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, held: false, rising: None, pushed: false, shove: None });
+                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
                 e.unconscious = true;
-                knocked.insert(r);
-                info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
+                changed.push((id, true));
             }
-        } else if knocked.remove(&r) {
-            let at = g.time;
-            let e = g.extra.entry(id).or_default();
-            e.unconscious = false;
-            if let Some(k) = e.knocked_out.as_mut().filter(|k| k.lying()) {
-                k.rising = Some(at);
-                info!("co-op: {} gets up in the host's world: up here too", g.data.name(id));
+            (false, true) => {
+                let e = g.extra.entry(id).or_default();
+                e.unconscious = false;
+                if let Some(k) = e.knocked_out.as_mut() {
+                    k.rising = Some(at);
+                }
+                changed.push((id, false));
             }
+            _ => {}
         }
     }
+    changed.sort_by_key(|(id, _)| id.0);
+    changed
 }
 
 
@@ -3782,11 +3807,10 @@ fn presence_of(world: &fnv_sim::World, flag: Flag) -> Vec<(u32, bool)> {
     world.changed().filter(|(r, st)| flag.authored(world, *r).is_some_and(|a| a != flag.of(st))).map(|(r, st)| (r.0, flag.of(st))).collect()
 }
 
-/// `refs` and every reference that follows one of them as its enable parent, or follows
-/// one of those in turn: what an Enable or Disable of `refs` changes.
-/// The parents' children are read once from the game's table (it is the same all run);
-/// a test's own table is read each time.
-fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> Vec<FormId> {
+/// Each reference that is some placed reference's enable parent, with the references that
+/// follow it. Read once from the game's table (it is the same all run); a test's own table
+/// is read each time.
+fn enable_children(placed: &fnv_sim::refs::RefTable) -> std::borrow::Cow<'static, HashMap<FormId, Vec<FormId>>> {
     fn children_of(placed: &fnv_sim::refs::RefTable) -> HashMap<FormId, Vec<FormId>> {
         let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
         for (id, p) in &placed.refs {
@@ -3798,14 +3822,16 @@ fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> 
     }
     static GAME: std::sync::OnceLock<(usize, HashMap<FormId, Vec<FormId>>)> = std::sync::OnceLock::new();
     let key = placed as *const _ as usize;
-    let mine;
-    let children = match GAME.get_or_init(|| (key, children_of(placed))) {
-        (k, c) if *k == key => c,
-        _ => {
-            mine = children_of(placed);
-            &mine
-        }
-    };
+    match GAME.get_or_init(|| (key, children_of(placed))) {
+        (k, c) if *k == key => std::borrow::Cow::Borrowed(c),
+        _ => std::borrow::Cow::Owned(children_of(placed)),
+    }
+}
+
+/// `refs` and every reference that follows one of them as its enable parent, or follows
+/// one of those in turn: what an Enable or Disable of `refs` changes.
+fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> Vec<FormId> {
+    let children = enable_children(placed);
     let mut seen: HashSet<FormId> = refs.iter().copied().collect();
     let mut out = refs.clone();
     let mut todo = refs;
@@ -3818,6 +3844,27 @@ fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> 
         }
     }
     out
+}
+
+/// Whether a reference that follows `parent` as its enable parent, or follows one of
+/// those in turn, is `near` (`children`: [`enable_children`]). A parent placed far from
+/// what it enables decides whether that is there (Wild Wasteland's enabler, issue #7743).
+fn enables_near(children: &HashMap<FormId, Vec<FormId>>, parent: FormId, near: impl Fn(FormId) -> bool) -> bool {
+    let Some(first) = children.get(&parent) else { return false };
+    let mut seen: HashSet<FormId> = HashSet::from([parent]);
+    let mut todo: Vec<FormId> = first.clone();
+    while let Some(c) = todo.pop() {
+        if !seen.insert(c) {
+            continue;
+        }
+        if near(c) {
+            return true;
+        }
+        if let Some(more) = children.get(&c) {
+            todo.extend(more.iter().copied());
+        }
+    }
+    false
 }
 
 /// A guest takes the host's flags (`refs`), except for what `skip` holds; what it changes
@@ -4394,7 +4441,7 @@ fn downed_body(
             let at = g.time;
             let e = g.extra.entry(r).or_default();
             if lying {
-                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, held: false, rising: None, pushed: false, shove: None });
+                e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
                 e.unconscious = true;
                 info!("co-op: {} lies knocked down: its body falls here too", label(id, &p.name));
             } else {
@@ -4511,7 +4558,7 @@ fn downed_body(
 
 /// Where a reference is in this game's world, as [`net::NpcState::space`] tells it: its
 /// interior cell, or the worldspace of its exterior cell; 0 when it has no cell.
-fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
+pub(crate) fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
     let cell = world.peek(r).and_then(|s| s.cell).or_else(|| world.placed.get(r).and_then(|p| p.cell));
     cell.map_or(0, |c| world.placed.world_of(c).map_or(c.0, |w| w.0))
 }
@@ -5148,6 +5195,130 @@ mod tests {
         s
     }
 
+    /// A guest's game with no plugins, for the knock-downs' tests.
+    fn bare_game() -> fnv_game::Game<'static> {
+        let empty = crate::outfits::tests::empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let functions = fnv_script::FunctionTable::load(&path).unwrap();
+        let no_refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
+        let no_forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let data: &'static fnv_game::GameData = Box::leak(Box::new(fnv_game::GameData::build(empty.lo, empty.schema, functions, &json, no_refs)));
+        fnv_game::Game::new(data, fnv_sim::World::new(no_forms, no_refs, Default::default()), Default::default())
+    }
+
+    /// The host's ED-E (`NVDLC04EDEREF`, 0x04004D16) as the guest hears it.
+    const EDE: u32 = 0x0400_4D16;
+
+    fn ede_state(feet: [f32; 3], flags: u8) -> net::NpcState {
+        net::NpcState { reference: EDE, feet, heading: 0.0, pitch: 0.0, flags, weapon: 0, attacks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 7 }
+    }
+
+    fn lying(g: &fnv_game::Game, r: u32) -> bool {
+        g.knockout(FormId(r)).is_some_and(|k| k.lying())
+    }
+
+    /// #6094: a guest's shot knocks the host's ED-E down on the host, so it lies on the
+    /// guest's screen too; once the host's ED-E is up again, the guest's gets up, also
+    /// when the guest no longer remembers having knocked it down (the host's states
+    /// paused past [`NPC_FORGET`] meanwhile). Before, it lay for good there, following
+    /// the host along the ground and looping its knock-down clip [observed: report
+    /// R-QDRWBUFL's log].
+    #[test]
+    fn a_host_npc_knocked_down_by_a_guests_hit_gets_up_with_the_hosts() {
+        let mut g = bare_game();
+        let at = [5954.0, 6523.0, 13980.0];
+        let mut npcs = HashMap::new();
+        let mut t = NpcTrack::default();
+        t.heard(0.0, ede_state(at, 0));
+        npcs.insert(EDE, t);
+        // Hovering, up on the host: nothing to do here.
+        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(!lying(&g, EDE));
+        // The host's ED-E goes down from the guest's hit: down here, held down.
+        npcs.get_mut(&EDE).unwrap().heard(0.1, ede_state(at, npc_flag::KNOCKED));
+        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), true)]);
+        assert!(lying(&g, EDE) && g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious), "down and held down here");
+        // Still down on the host: no change, and this game's own clock does not get it up.
+        npcs.get_mut(&EDE).unwrap().heard(0.2, ede_state(at, npc_flag::KNOCKED));
+        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        g.time += 60.0;
+        let _ = g.tick_knockouts(1.0);
+        assert!(lying(&g, EDE), "held down while the host's lies");
+        // The host's states pause (ED-E forgotten here), and come back with it up.
+        npcs.clear();
+        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        let mut t = NpcTrack::default();
+        t.heard(5.0, ede_state(at, 0));
+        npcs.insert(EDE, t);
+        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), false)]);
+        let k = g.knockout(FormId(EDE)).expect("getting up");
+        assert!(k.rising.is_some() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.unconscious), "it gets up");
+        // Its get-up clip over (`knockouts.rs`), the knock-down is over.
+        g.finish_getting_up(FormId(EDE));
+        assert!(g.knockout(FormId(EDE)).is_none() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.out_cold()));
+        // And nothing more happens while the host's stays up.
+        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+    }
+
+    /// Lying here however it came to (a knock-down this game started itself, with no
+    /// state of the host's saying so): up on the host, it gets up here [design: a guest's
+    /// copy of the host's NPC follows the host's knock-down, #6094]. A dead one is left
+    /// to the deaths.
+    #[test]
+    fn a_host_npc_lying_only_on_the_guest_gets_up() {
+        let mut g = bare_game();
+        let e = g.extra.entry(FormId(EDE)).or_default();
+        e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 0.0, facing_up: Some(true), left_up: None, held: false, rising: None, pushed: false, shove: None });
+        let mut npcs = HashMap::new();
+        let mut t = NpcTrack::default();
+        t.heard(0.0, ede_state([0.0, 0.0, 100.0], 0));
+        npcs.insert(EDE, t);
+        assert_eq!(follow_knockdowns(&mut g, &npcs), vec![(FormId(EDE), false)]);
+        assert!(!lying(&g, EDE));
+        // Dead on the host: not stood up here.
+        let mut g = bare_game();
+        let e = g.extra.entry(FormId(EDE)).or_default();
+        e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 0.0, facing_up: None, left_up: None, held: false, rising: None, pushed: false, shove: None });
+        let mut t = NpcTrack::default();
+        t.heard(0.0, ede_state([0.0, 0.0, 100.0], npc_flag::DEAD));
+        npcs.insert(EDE, t);
+        assert!(follow_knockdowns(&mut g, &npcs).is_empty());
+        assert!(lying(&g, EDE));
+    }
+
+    /// A hovering robot's height reaches the guest as the host draws it: the host sends
+    /// its drawn root, hover and all, and the guest draws it there, blended between two
+    /// states and carried on past the last while it moves, never brought down to the
+    /// ground (#6094: the host's ED-E was seen half sunk into the ground on a guest; its
+    /// height in the states was not what sank it, its knock-down there was) [design].
+    #[test]
+    fn a_hovering_npcs_height_reaches_the_guest_as_the_host_draws_it() {
+        // Bobbing over ground at z 13916, moving along x at 200 units/s.
+        let hover = |k: u32| 13980.0 + if k.is_multiple_of(2) { 0.0 } else { 6.0 };
+        let mut t = NpcTrack::default();
+        for k in 0..4 {
+            t.heard(k as f32 * 0.1, ede_state([5954.0 + k as f32 * 20.0, 6523.0, hover(k)], npc_flag::MOVING));
+        }
+        let top = 400.0;
+        let mut at = 0.0;
+        while at < 0.3 {
+            let (feet, _, _) = t.pose(at, top).unwrap();
+            assert!((13980.0..=13986.0).contains(&feet[2]), "drawn at z {} at {at}: not the host's height", feet[2]);
+            at += 1.0 / 60.0;
+        }
+        // Halfway between two states: halfway between their heights.
+        let (mid, _, _) = t.pose(0.05, top).unwrap();
+        assert!((mid[2] - 13983.0).abs() < 1e-3, "{mid:?}");
+        // Past the last state, carried on along its way at the height it was going.
+        let (on, _, moving) = t.pose(0.35, top).unwrap();
+        assert!(moving && on[2] > 13916.0 + 50.0, "carried on at z {}", on[2]);
+        // Standing (not moving): at the last state's height exactly.
+        let mut still = NpcTrack::default();
+        still.heard(0.0, ede_state([0.0, 0.0, 13980.0], 0));
+        assert_eq!(still.pose(1.0, top).unwrap().0[2], 13980.0);
+    }
+
     /// Two of an NPC's states heard in one frame (one came late) are blended over time,
     /// not put on at once: a runner at about 516 units/s snapped 48-56
     /// units on a guest [observed: buckallobill, in game, FNV 1.4.0.525].
@@ -5378,15 +5549,17 @@ mod tests {
         for p in [bottle, placed(PARENT, true), placed(CRATE, false), placed(SIGN, true), placed(GECKO, true)] {
             table.refs.insert(p.id, p);
         }
+        // Leaked: `enable_children` keeps the first table it reads by its address.
+        let table: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
         let forms = fnv_sim::FormStore::default();
-        let mut host = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut host = fnv_sim::World::new(&forms, table, Default::default());
         host.set_enabled(FormId(PARENT), true).unwrap();
         host.set_enabled(FormId(CRATE), false).unwrap();
         let _ = host.get(FormId(BOTTLE)).unwrap();
         let list = presence_of(&host, Flag::Enabled);
         assert_eq!(list, vec![(CRATE, false), (PARENT, true)]);
 
-        let mut guest = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut guest = fnv_sim::World::new(&forms, table, Default::default());
         guest.set_enabled(FormId(SIGN), true).unwrap();
         guest.set_enabled(FormId(GECKO), true).unwrap();
         assert!(!guest.is_enabled(FormId(BOTTLE)).unwrap());
@@ -5398,7 +5571,7 @@ mod tests {
         assert_eq!(flipped.len(), 2);
         assert!(guest.is_enabled(FormId(BOTTLE)).unwrap(), "the bottles come with their parent");
         // Their collision is asked for too [observed: buckallobill, in game: a guest's shots went through bottles drawn with no body].
-        let mut told = with_enable_children(&table, flipped);
+        let mut told = with_enable_children(table, flipped);
         told.sort();
         assert_eq!(told, vec![FormId(CRATE), FormId(BOTTLE), FormId(PARENT)]);
         assert!(!guest.is_enabled(FormId(CRATE)).unwrap());

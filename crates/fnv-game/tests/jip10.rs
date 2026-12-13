@@ -365,3 +365,25 @@ fn compound_bitwise_or_shift_with_cached_ini_runs_end_to_end() {
         XVal::Num(3.0),
     );
 }
+
+/// Variable writes through the game's host after the per-statement cost work (the declared
+/// type borrowed, the unit's key lent instead of copied): a quest's float keeps its
+/// fraction, a reference's short truncates and reads back for the next `set`, and a
+/// foreach over a string map in a function's temporary `array_var`/`string_var` locals
+/// visits its keys in case-insensitive order.
+#[test]
+fn variable_writes_and_string_map_foreach_through_the_game_host() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "set TestQuest.fOwn to 2.5");
+    assert_eq!(n(&mut g, "TestQuest.fOwn"), 2.5);
+    q(&mut g, "set ActiRef.iHits to 7.9");
+    assert_eq!(n(&mut g, "GetVariable \"iHits\" ActiRef"), 7.0);
+    q(&mut g, "set ActiRef.iHits to ActiRef.iHits + 3");
+    assert_eq!(n(&mut g, "GetVariable \"iHits\" ActiRef"), 10.0);
+    let text = s(
+        &mut g,
+        "let aList := ar_Map \"b\"::2, \"A\"::1, \"c\"::3\nlet sOut := \"\"\nlet fX := 0\nforeach aEl <- aList\nlet sOut := sOut + aEl[\"key\"]\nlet fX := fX + aEl[\"value\"]\nloop\nlet sOut := sOut + (sv_Construct \"=%g\" fX)\nSetFunctionValue sOut",
+    );
+    assert_eq!(text, "Abc=6");
+}

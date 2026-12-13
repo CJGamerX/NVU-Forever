@@ -209,6 +209,10 @@ pub struct PlayerControl {
     /// camera has travelled from its place behind the player to the first-person eye, 0 to 1.
     /// [`Self::pov`] stays the player's own.
     pub talk_camera: f32,
+    /// A conversation's free camera stands clear of the eye (`crate::dialogue_orbit`, #6623):
+    /// counted as a third-person view, so the player's body is drawn. [`Self::pov`] stays
+    /// the player's own, and [`place_camera`] places the close-up under it as before.
+    pub talk_orbit: bool,
 }
 
 impl Default for PlayerControl {
@@ -238,6 +242,7 @@ impl Default for PlayerControl {
             cinematic: false,
             scene_cam: false,
             talk_camera: 0.0,
+            talk_orbit: false,
         }
     }
 }
@@ -274,7 +279,7 @@ impl PlayerControl {
     /// conversation's close-up has come so close that the body goes
     /// ([`TALK_CAMERA_CLOSE`]), or a camera that does (the creator's, a kill camera).
     pub fn third_person_view(&self) -> bool {
-        self.portrait.is_some() || self.cinematic || self.scene_cam || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
+        self.portrait.is_some() || self.cinematic || self.scene_cam || self.talk_orbit || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
     }
 
     /// The heading the view looks along for a player facing `heading`: turned by the
@@ -543,7 +548,7 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     }
     g.gaps.always_run = control.always_run;
     // The player's own view: a conversation's close-up does not change what scripts see.
-    g.set_first_person(!PlayerControl { talk_camera: 0.0, ..*control }.third_person_view());
+    g.set_first_person(!PlayerControl { talk_camera: 0.0, talk_orbit: false, ..*control }.third_person_view());
     let mut m = g.motion(fnv_sim::FormId::PLAYER_REF);
     if m.sneaking != control.sneak {
         m.sneaking = control.sneak;
@@ -610,7 +615,7 @@ pub const SPOT_SLIDER_STEP: f32 = 5.0;
 pub const SHOULDER_STEP: f32 = 25.0;
 /// How close the third-person camera may come to what is behind it, game units
 /// [engineering choice].
-const WALL_MARGIN: f32 = 8.0;
+pub(crate) const WALL_MARGIN: f32 = 8.0;
 
 /// Speed while sneaking as a fraction of walking or running: `fMoveSneakMult`, 0.57 in
 /// FalloutNV.esm (used when the plugins lack it) [observed: the player sneaking forward
@@ -876,13 +881,20 @@ pub fn read_controls(
     campfire: Option<Res<crate::campfire::SecondAction>>,
     weapon_wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
+    (phase3f, phase3g): (
+        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
+        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
+    ),
     aim: AimContext<'_, '_>,
 ) {
     control.holstered_by_input = false;
     if let Some(held) = held_sneak.as_deref_mut() {
         control.sneak = held.base(control.sneak);
     }
-    if *state.get() != PlayState::Playing {
+    if *state.get() != PlayState::Playing
+        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
+        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+    {
         if (cfg!(target_os = "android") || held_sneak.is_some()) && std::mem::take(&mut *native_sneak_hold) {
             control.sneak = false;
         }
@@ -1742,7 +1754,9 @@ pub fn place_camera(
         control.crosshair = None;
         return;
     }
-    let third_view = control.third_person_view();
+    // The conversation's free camera starts from the close-up placed here, as if it were not
+    // there (`crate::dialogue_orbit`).
+    let third_view = PlayerControl { talk_orbit: false, ..*control }.third_person_view();
     // On its way to or from a conversation's close-up the camera is between the two places.
     let close = control.talk_camera;
     if !third_view && (close <= 0.0 || close >= 1.0) {
@@ -2380,6 +2394,41 @@ mod tests {
 
     fn control(app: &App) -> PlayerControl {
         *app.world().resource::<PlayerControl>()
+    }
+
+    #[test]
+    fn code_mod_modal_and_devtools_drop_aim_and_require_a_new_fire_press() {
+        for devtools in [false, true] {
+            let mut app = app();
+            app.init_resource::<crate::codemod_p3f::Phase3fBridge>()
+                .init_resource::<crate::codemod_p3g::Phase3gBridge>();
+            app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            assert!(control(&app).trigger);
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().clear();
+            {
+                let mut c = app.world_mut().resource_mut::<PlayerControl>();
+                c.aiming = true;
+                c.aim_latched = true;
+            }
+            if devtools {
+                app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(true);
+            } else {
+                app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(true);
+            }
+            app.update();
+            let c = control(&app);
+            assert!(!c.trigger && !c.aiming && !c.aim_latched, "devtools={devtools}");
+            app.world().resource::<crate::codemod_p3f::Phase3fBridge>().set_modal_open(false);
+            app.world().resource::<crate::codemod_p3g::Phase3gBridge>().set_devtools_open(false);
+            app.update();
+            assert!(!control(&app).trigger, "held fire must not resume on close");
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().reset_all();
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+            app.update();
+            assert!(control(&app).trigger, "a new fire press must work");
+        }
     }
 
     #[test]
