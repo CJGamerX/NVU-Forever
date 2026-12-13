@@ -2786,6 +2786,9 @@ fn stand_ins(
         if !kept.contains(&r) {
             let _ = sim.world.set_deleted(r, true);
             rt.game.coop_actors.remove(&r);
+            rt.game.coop_player_perks.remove(&r);
+            rt.game.coop_player_vars.retain(|(_, p), _| *p != r);
+            rt.game.coop_trigger_spent.retain(|(_, p)| *p != r);
             rt.game.extra.remove(&r);
             info!("co-op: {r}, a player's actor, is gone");
         }

@@ -138,6 +138,8 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
+        // A perk list is small and changes seldom: a burst of 4, one a second [design].
+        Kind::Item(repl_kind::PERKS) => r(4.0, 1.0),
         Kind::Item(_) => None,
     }
 }

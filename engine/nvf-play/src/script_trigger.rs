@@ -315,7 +315,39 @@ fn actors(rt: &mut Runtime, phys: &PhysState, player: Capsule) -> Vec<(FormId, C
         let k = (fnv_game::functions::scale_of(g, r) as f32).max(0.0);
         out.push((r, Capsule { feet, radius: npc.radius * k, height: npc.height * k }));
     }
+    out.extend(coop_players(rt));
     out
+}
+
+/// The other players' actors of a co-op host's world with their capsules: present, living
+/// and in the loaded cells. They set off only the triggers that run for any player
+/// ([`for_this_actor`]).
+fn coop_players(rt: &Runtime) -> Vec<(FormId, Capsule)> {
+    let g = &rt.game;
+    let npc = CharacterParams::default();
+    g.coop_actors
+        .keys()
+        .copied()
+        .filter(|&r| {
+            g.present(r)
+                && !g.extra.get(&r).is_some_and(|e| e.dead)
+                && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c))
+        })
+        .filter_map(|r| {
+            let feet = g.world.peek(r)?.pos;
+            Some((r, Capsule { feet, radius: npc.radius, height: npc.height }))
+        })
+        .collect()
+}
+
+/// Whether actor `a` setting off trigger `t` is a thing that happens: every actor but
+/// another player's does; another player's actor sets off the triggers whose scripts run
+/// for any player (a random encounter, a trigger that asks the player's perks:
+/// `fnv_game::Game::coop_player_script`) and none else, so a trap or a story trigger
+/// (which the game of the player who walked in runs itself, or the host's alone) does
+/// not fire twice or for the wrong player.
+fn for_this_actor(g: &fnv_game::Game, t: FormId, a: FormId) -> bool {
+    !g.is_coop_actor(a) || g.coop_player_script(t)
 }
 
 /// Decode a reference's Projectile Zone primitive (`XPRM` with `XTRI == PROJECTILE_ZONE`
@@ -523,7 +555,7 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
         let who = if guest { vec![(FormId::PLAYER_REF, player)] } else { actors(rt, phys, player) };
         for (a, cap) in who {
             for (t, s) in &shapes {
-                if s.touches(&cap) {
+                if s.touches(&cap) && for_this_actor(&rt.game, *t, a) {
                     now.insert((*t, a));
                 }
             }
@@ -811,6 +843,24 @@ mod tests {
                 with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, false));
             }
             assert_eq!(rt.triggers.projectile_zone_decodes, 3, "pose changes on actors and non-layer-23 REFRs must not re-decode XPRM");
+        }
+
+        /// A co-op guest's stand-in counts for a trigger only while living: a downed one
+        /// (`extra.dead`) lying inside a random-encounter or Wild Wasteland trigger does not
+        /// set it off on the host, as `actors` skips any dead actor.
+        #[test]
+        fn a_downed_coop_stand_in_does_not_set_off_triggers() {
+            let (mut state, mut sim, _play, _phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            with_world(rt, &mut sim, |rt| {
+                rt.game.coop_actors.insert(NPC_REF, "Guest".into());
+                let ids = |rt: &Runtime| coop_players(rt).into_iter().map(|(r, _)| r).collect::<Vec<_>>();
+                assert_eq!(ids(rt), vec![NPC_REF], "a living stand-in in a loaded cell counts");
+                rt.game.extra.entry(NPC_REF).or_default().dead = true;
+                assert!(ids(rt).is_empty(), "a downed stand-in does not");
+                rt.game.extra.entry(NPC_REF).or_default().dead = false;
+                assert_eq!(ids(rt), vec![NPC_REF], "up again: counts again");
+            });
         }
 
         /// #3662 / PR #4101: moving a layer-23 Projectile Zone updates its world-space
