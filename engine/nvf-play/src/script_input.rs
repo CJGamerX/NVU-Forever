@@ -29,11 +29,19 @@ impl Plugin for ScriptInputPlugin {
             .add_systems(PreUpdate, publish_virtual_controls.run_if(resource_exists::<Bindings>).after(script_input).after(crate::pad::PlatformInputSystems::Remember).before(bevy::ui::UiSystems::Focus))
             // The player's state the scripts read (sights up, for the HUD bars' aiming
             // condition) is handed over after combat has updated it this frame and before
-            // the scripts run [design]. `tell_magazine` keeps its own place: it also
-            // applies the scripts' pending ammo writes, which must reach combat first.
+            // the scripts run [design]; so is the magazine's count (GetPlayerCurrentAmmoRounds
+            // reads this frame's, after a shot, #7899).
             .add_systems(Update, tell_player_state.after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts))
-            .add_systems(Update, (tell_magazine, mod_file_roots))
-            .add_systems(Update, script_moves.after(crate::PlaySet::Input));
+            // `tell_magazine` applies the scripts' pending ammo writes
+            // (SetPlayerCurrentAmmoRounds), which must reach combat before it steps: before
+            // PlaySet::Activation, where the player fires (#7899).
+            .add_systems(Update, tell_magazine.before(crate::PlaySet::Activation))
+            // The mod-file roots are in place before the scripts run [design, #7899].
+            .add_systems(Update, mod_file_roots.before(crate::PlaySet::Scripts))
+            // The scripts' moves (SetPlayerMovementFlags, Jump, SetAutoMove, SetVelEx) go on
+            // the controls once they are read and before the player's body steps on them;
+            // after the step, the next frame's controls would overwrite them (#7899).
+            .add_systems(Update, script_moves.after(crate::PlaySet::Input).before(crate::PlaySet::Physics));
     }
 }
 
@@ -531,6 +539,10 @@ fn tell_player_state(
     }
     told.kill_cam = kill_cam.is_some_and(|k| k.kill_playing());
     sync_pad_state(&mut rt.game, &pads);
+    // The rounds left after this frame's shots, as `tell_magazine` told them before combat.
+    if let Some(c) = combat.as_deref() {
+        rt.game.player_magazine = c.magazine_for_save().map(|m| m.1);
+    }
 }
 
 /// Marker inserted once [`init_mod_file_roots`] has populated `fnv_game::mod_files` for
