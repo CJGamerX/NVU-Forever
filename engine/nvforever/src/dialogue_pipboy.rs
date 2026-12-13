@@ -256,7 +256,7 @@ fn resolved_model_path_with_biped_models(
 /// `SCREEN_MARK`), the offscreen dialogue image is alpha-composited over the world
 /// by UI `ImageNode`, so it must write `alpha = 1.0` to keep the CRT opaque.
 pub(crate) fn dialogue_screen_material(source: &NifMaterial, image: Handle<Image>) -> NifMaterial {
-    let mut m = pipboy_arm::menus_material(source, image, pipboy_arm::ScreenFit::STOCK);
+    let mut m = pipboy_arm::menus_material(source, image);
     m.base.unlit = true;
     m.base.alpha_mode = AlphaMode::Opaque;
     m.base.emissive = LinearRgba::BLACK;

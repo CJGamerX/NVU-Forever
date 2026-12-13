@@ -315,7 +315,7 @@ fn the_open_pipboy_releases_and_reclaims_its_screen_when_slot_six_changes() {
     let restored_target = Vec2::new(610., 420.);
     // The flat layout knows the old point. Aim the physical cursor at the new device
     // point, so stale flat coordinates cannot satisfy the first-frame assertion.
-    let uv = crate::pipboy_arm::ScreenFit::from_mesh(&app.world().get::<crate::pipboy_arm::PartMesh>(case.screen).unwrap().0).screen_uv(restored_target);
+    let uv = restored_target / nvf_play::pipboy::CANVAS * crate::pipboy_arm::UV_EXTENT;
     let local = (uv * 2. - Vec2::ONE).extend(0.);
     let position = app.world().get::<GlobalTransform>(case.screen).unwrap().transform_point(local);
     let mut cams = app.world_mut().query_filtered::<(&Camera, &GlobalTransform), With<nvf_play::PlayerCamera>>();

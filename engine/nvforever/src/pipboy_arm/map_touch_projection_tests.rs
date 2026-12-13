@@ -11,19 +11,38 @@ mod map_projection_controls {
         camera.world_to_viewport(at,point).unwrap()
     }
     #[test]
-    fn published_map_uses_the_visible_replacement_screen_fit() {
+    fn published_map_uses_only_the_claimed_replacement_screen() {
         let mut app = model_control_fixture();
         app.init_resource::<TouchMap>().init_resource::<crate::touch::pipboy_model::Geometry>();
-        { let mut pip = app.world_mut().resource_mut::<PipBoy>(); pip.page = Page::Data; pip.frame = Frame::Device; pip.tabs[Page::Data.index()] = 1; }
-        let original = { let world = app.world_mut(); let mut q = world.query::<(Entity, &PipBoyPart)>(); q.iter(world).find_map(|(e, p)| (*p == PipBoyPart::Screen).then_some(e)).unwrap() };
-        app.world_mut().entity_mut(original).insert(Visibility::Hidden);
+        {
+            let mut pip = app.world_mut().resource_mut::<PipBoy>();
+            pip.page = Page::Data;
+            pip.frame = Frame::Device;
+            pip.tabs[Page::Data.index()] = 1;
+        }
+        let world = app.world_mut();
+        let mut parts = world.query::<(Entity, &PipBoyPart)>();
+        let original = parts.iter(world).find_map(|(e, p)| (*p == PipBoyPart::Screen).then_some(e)).unwrap();
         let mut mesh = (*square()).clone();
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.2f32, -0.3], [0.7, -0.3], [0.7, 1.7], [0.2, 1.7]]);
-        let fit = ScreenFit::from_mesh(&mesh);
-        let replacement = app.world_mut().spawn((PipBoyPart::Screen, PartMesh(Arc::new(mesh)), GlobalTransform::from(Transform::from_xyz(0.0, 1.0, -10.0).with_scale(Vec3::new(2.0, 1.5, 1.0))), Visibility::Visible, InheritedVisibility::VISIBLE)).id();
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, vec![[0.2f32, 0.1], [1.0, 0.1], [1.0, 0.9], [0.2, 0.9]]);
+        let replacement = world.spawn((
+            PipBoyPart::Screen,
+            PartMesh(Arc::new(mesh)),
+            GlobalTransform::from(Transform::from_xyz(0.0, 1.0, -10.0).with_scale(Vec3::new(2.0, 1.5, 1.0))),
+            Visibility::Visible,
+            InheritedVisibility::VISIBLE,
+        )).id();
+        app.insert_resource(ModelScreenClaim(Some(replacement)));
         frame(&mut app);
-        let raw = { let world = app.world_mut(); let mut q = world.query_filtered::<(&Camera, &GlobalTransform), With<PlayerCamera>>(); let (c, g) = q.single(world).unwrap(); c.world_to_viewport(g, Vec3::new(0.0, 1.0, -10.0)).unwrap() };
-        let expected = fit.canvas_point(Vec2::new(0.45, 0.7)).unwrap();
+
+        let geometry = app.world().resource::<crate::touch::pipboy_model::Geometry>();
+        assert!(geometry.entities.contains(&replacement));
+        assert!(!geometry.entities.contains(&original));
+        let world = app.world_mut();
+        let mut cameras = world.query_filtered::<(&Camera, &GlobalTransform), With<PlayerCamera>>();
+        let (camera, at) = cameras.single(world).unwrap();
+        let raw = camera.world_to_viewport(at, Vec3::new(0.0, 1.0, -10.0)).unwrap();
+        let expected = Vec2::new(0.6, 0.5) / 0.8 * CANVAS;
         assert!(app.world().resource::<TouchMap>().projected_point(raw).unwrap().distance(expected) < 0.01);
         app.world_mut().entity_mut(replacement).insert(Visibility::Hidden);
         frame(&mut app);
@@ -44,10 +63,10 @@ mod map_projection_controls {
                 camera.computed.target_info=Some(bevy::camera::RenderTargetInfo{physical_size:UVec2::new((1280.*density) as u32,(960.*density) as u32),scale_factor:density});}
             // Keep the complete authored mesh inside both real lens frusta;
             // clipped source geometry is deliberately unavailable in production.
-            let (screen,fit)={let world=app.world_mut();let mut q=world.query::<(Entity,&PipBoyPart,&PartMesh)>();q.iter(world).find_map(|(e,p,m)|(*p==PipBoyPart::Screen).then_some((e,ScreenFit::from_mesh(&m.0)))).unwrap()};
+            let screen={let world=app.world_mut();let mut q=world.query::<(Entity,&PipBoyPart)>();q.iter(world).find_map(|(e,p)|(*p==PipBoyPart::Screen).then_some(e)).unwrap()};
             app.world_mut().entity_mut(screen).insert(GlobalTransform::from(Transform::from_xyz(0.,1.,-10.).with_scale(Vec3::new(2.,1.5,1.))));
             frame(&mut app);let uv=Vec2::splat(0.4);let raw=point(&mut app,uv);
-            let want=fit.canvas_point(uv).unwrap();let actual=app.world().resource::<TouchMap>().projected_point(raw).unwrap();
+            let want=canvas_point(uv).unwrap();let actual=app.world().resource::<TouchMap>().projected_point(raw).unwrap();
             assert!((actual-want).length()<0.01,"published mapper must match the actual posed screen UV at each lens/density");
             let camera={let world=app.world_mut();let mut q=world.query_filtered::<(&Camera,&GlobalTransform),With<PlayerCamera>>();let (c,t)=q.single(world).unwrap();(c.clone(),*t)};
             let ray=camera.0.viewport_to_world(&camera.1,raw).unwrap();let front=ray.origin+Vec3::from(ray.direction)*5.0;
@@ -79,6 +98,6 @@ pub(crate) fn attach_map_pointer_fixture(app:&mut App) {
 pub(crate) fn map_pointer_fixture_raw(app:&mut App,canvas:Vec2)->Vec2 {
     let world=app.world_mut();let mut parts=world.query::<(&PipBoyPart,&PartMesh,&GlobalTransform)>();
     let (_,mesh,global)=parts.iter(world).find(|(p,_,_)|**p==PipBoyPart::Screen).unwrap();
-    let shape=pointer_pose(&mesh.0,None,global.to_matrix()).unwrap();let world_point=shape.at_uv(ScreenFit::from_uvs(&shape.uvs).screen_uv(canvas)).unwrap();
+    let shape=pointer_pose(&mesh.0,None,global.to_matrix()).unwrap();let world_point=shape.at_uv(canvas/CANVAS*UV_EXTENT).unwrap();
     let mut q=world.query_filtered::<(&Camera,&GlobalTransform),With<PlayerCamera>>();let (c,g)=q.single(world).unwrap();c.world_to_viewport(g,world_point).unwrap()
 }
