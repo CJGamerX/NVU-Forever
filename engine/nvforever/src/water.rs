@@ -1081,8 +1081,9 @@ pub fn update_water_sky(
     let (preset_sun, preset_sky, preset_sat) = match presets.as_deref() {
         Some(t) if sky.interior.is_none() => {
             let v = t.effective_values(in_studio);
-            let l = v.lighting.resolve(false, sky.sun_elevation());
-            (l.sun, l.sky, v.atmosphere.sky_saturation)
+            let sun_elev = sky.sun_elevation();
+            let l = v.lighting.resolve(false, sun_elev);
+            (l.sun, l.sky, v.atmosphere.resolve(false, sun_elev).sky_saturation)
         }
         _ => (1.0, 1.0, 1.0),
     };

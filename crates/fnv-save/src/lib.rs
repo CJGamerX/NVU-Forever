@@ -199,6 +199,30 @@ impl SaveHeader {
         }
         (version_order(&made.version, &this.version) != std::cmp::Ordering::Less).then(|| format!("Made by {}; it may not load in {}.", made.display(), this.display()))
     }
+
+    /// What the Load menu says before build `this` loads the save, when a newer build or
+    /// save format made it (#7912): [`SaveHeader::nightly_warning`]'s nightly case, a
+    /// release newer than `this` (on either channel), or a header format of a later
+    /// number than [`HEADER_FORMAT`]. A newer build may have saved state this one does not
+    /// know, which it drops, and its next save loses. None for a save of `this` release
+    /// or an older one (a nightly loading an older nightly's save, as §6 has it).
+    pub fn load_warning(&self, this: &nvf_build::Build) -> Option<String> {
+        if let Some(n) = format_number(&self.format, HEADER_FORMAT).filter(|&n| Some(n) > format_number(HEADER_FORMAT, HEADER_FORMAT)) {
+            return Some(format!("Made with save format {n}, newer than {} reads; it may not load.", this.display()));
+        }
+        if let Some(w) = self.nightly_warning(this) {
+            return Some(w);
+        }
+        let made = self.made_by();
+        (version_order(&made.version, &this.version) == std::cmp::Ordering::Greater).then(|| format!("Made by {}, newer than {}; it may not load.", made.display(), this.display()))
+    }
+}
+
+/// The number after the `/` of a format name of the same kind as `ours`
+/// (`nvf.save.header/2` against `nvf.save.header/1`); None for another kind or no number.
+fn format_number(format: &str, ours: &str) -> Option<u32> {
+    let (kind, n) = format.trim().rsplit_once('/')?;
+    (Some(kind) == ours.rsplit_once('/').map(|o| o.0)).then(|| n.parse().ok()).flatten()
 }
 
 /// `0.9.2` against `0.10.0`, part by part as numbers (a missing or non-numeric part counts
@@ -1815,6 +1839,39 @@ mod tests {
         old.nvforever_version = "0.5.0".into();
         assert_eq!(old.made_by(), stable("0.5.0"));
         assert_eq!(old.nightly_warning(&stable("0.9.2")), None);
+    }
+
+    /// A save a newer build or a newer header format made asks before loading in any
+    /// channel; one of this release or an older one does not (#7912).
+    #[test]
+    fn a_newer_build_or_format_asks_before_loading() {
+        use nvf_build::Build;
+        let stable = |v: &str| Build { version: v.into(), nightly: None };
+        let nightly = |v: &str, id: &str| Build { version: v.into(), nightly: Some(id.into()) };
+        let saved_by = |b: &Build| SaveHeader { nvforever_version: b.version.clone(), build: (b.nightly.is_some()).then(|| b.describe()), ..header() };
+
+        // A newer stable release, in a stable build and in a nightly of an older release.
+        let newer = saved_by(&stable("0.9.3"));
+        assert_eq!(newer.load_warning(&stable("0.9.2")).as_deref(), Some("Made by 0.9.3, newer than 0.9.2; it may not load."));
+        assert!(newer.load_warning(&stable("0.9.10")).is_none(), "0.9.10 is after 0.9.3");
+        assert_eq!(newer.load_warning(&nightly("0.9.2", "20261210.1")).as_deref(), Some("Made by 0.9.3, newer than Nightly 10 Dec 2026 (after 0.9.2); it may not load."));
+        assert!(saved_by(&stable("0.10.0")).load_warning(&stable("0.9.9")).is_some());
+        // Same or older: no question.
+        assert_eq!(saved_by(&stable("0.9.2")).load_warning(&stable("0.9.2")), None);
+        assert_eq!(saved_by(&stable("0.9.1")).load_warning(&stable("0.9.2")), None);
+        assert_eq!(saved_by(&stable("0.9.2")).load_warning(&nightly("0.9.2", "20261210.1")), None);
+        // A nightly's save keeps §6's rule.
+        let n = saved_by(&nightly("0.9.2", "20261210.1"));
+        assert_eq!(n.load_warning(&stable("0.9.2")), n.nightly_warning(&stable("0.9.2")));
+        assert_eq!(n.load_warning(&nightly("0.9.2", "20261209.1")), None, "a nightly loads an older nightly's save");
+        assert!(saved_by(&nightly("0.9.3", "20261220.1")).load_warning(&nightly("0.9.2", "20261210.1")).is_some(), "a nightly of a later release");
+
+        // A newer header format, whatever the version says; ours and an older one load.
+        let later_format = SaveHeader { format: "nvf.save.header/2".into(), ..saved_by(&stable("0.9.2")) };
+        assert_eq!(later_format.load_warning(&stable("0.9.2")).as_deref(), Some("Made with save format 2, newer than 0.9.2 reads; it may not load."));
+        assert_eq!(SaveHeader { format: "nvf.save.header/0".into(), ..saved_by(&stable("0.9.2")) }.load_warning(&stable("0.9.2")), None);
+        assert_eq!(format_number("nvf.engine.state/9", HEADER_FORMAT), None, "another kind of format");
+        assert_eq!(format_number(HEADER_FORMAT, HEADER_FORMAT), Some(1));
     }
 
     #[test]
