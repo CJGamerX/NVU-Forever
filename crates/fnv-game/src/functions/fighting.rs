@@ -247,15 +247,23 @@ pub fn get_killing_blow_limb(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value
 
 /// `actor.GetArmorRating`: the total damage resistance of the armour the actor has
 /// equipped [documented: catalogue summary]: the sum of the equipped ARMO's DNAM DR
-/// (stored × 100, [documented: xEdit wbDiv(100)]), rounded down [hypothesis: an
-/// integer, as the page's return type]. New Vegas armour protects by its DT, and most
-/// armour has DR 0 [observed: `fnvtool esm decode`]; the one shipped use scales the
-/// target's rating by 0.15 (FalloutNV.esm `SCPT 0x0011D9EF`) [observed]. Equipped is the
-/// world's equipped flags; the condition of the armour is not counted [hypothesis].
+/// (stored × 100, [documented: xEdit wbDiv(100)]), each piece scaled by its condition
+/// (`Game::armour_rating`), plus the actor's Damage Resistance actor value, so a
+/// `ModAV DamageResist` counts [hypothesis: reported in #4331 from an uncommitted
+/// probe, `w6d6p3_10b_armor_rating_dr1000`: a DR 10 piece reads 10.00 at full
+/// condition, 25.00 after `ModAV DamageResist 15`, 8.00 at 25 % condition;
+/// docs/spec-notes/actor-values.md]. The result is a whole number, rounded to the
+/// nearest (the 25 % case's 7.5 reads 8) [hypothesis: the same report; rounding up
+/// fits it too]. New Vegas armour protects by its DT, and
+/// most armour has DR 0 [observed: `fnvtool esm decode`]; the one shipped use scales
+/// the target's rating by 0.15 (FalloutNV.esm `SCPT 0x0011D9EF`) [observed]. Equipped
+/// is the world's equipped flags.
 pub fn get_armor_rating(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    // The sum is `Game::armour_rating`, shared with the combat AI's threat ratios.
-    Ok(Value::Num(g.armour_rating(r).floor()))
+    // The armour sum is `Game::armour_rating`, shared with the combat AI's threat ratios.
+    let armour = g.armour_rating(r);
+    let av = super::actor::actor_value(g, r, crate::actor_values::DAMAGE_RESISTANCE).unwrap_or(0.0);
+    Ok(Value::Num((armour + av).round()))
 }
 
 /// `actor.GetArmorRatingUpperBody` returns 0, 1, or 2 for no torso armour, light,
