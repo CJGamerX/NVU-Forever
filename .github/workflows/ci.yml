@@ -16,8 +16,12 @@ name: ci
 #   reads the script-function audit) and their tests catch a rename (#2000). A *.md
 #   under tools/ is a tool's input (release notes, probe READMEs) and counts as code.
 #   Docs-only pushes to main do not run at all (a *.md under tools/ does).
-# - a newer push to the same pull request cancels its run still in progress; on main every
-#   push's run completes, so a red main can be traced to the merge that caused it (#2000).
+# - a newer push to the same pull request cancels its run still in progress. On main a run
+#   in progress is never cancelled, but GitHub keeps only one run waiting behind it, so a
+#   newer push replaces the waiting one: most pushes to main get no verdict of their own
+#   (832 of 1000 runs cancelled, 2026-12-02 to 12-13, #7890), and a run that completes
+#   judges every merge since the last one that did. main-red.yml names those merges when
+#   it fails (#7891).
 # - one Windows job, `windows-clippy`, lints both workspaces (#3143): about 35 source
 #   files carry `cfg(windows)` code (DLSS, the crash handler, the exit watch, CPU
 #   placement, the launcher) that the Linux jobs never compile, and a Windows-only clippy
