@@ -499,6 +499,31 @@ fn continue_if_pc_near_keeps_the_package_while_the_player_is_in_the_cell() {
     assert_eq!(g.update_package(shop), Some(id(P_DEFAULT)));
 }
 
+/// IsContinuingPackagePCNear reads 1 only while the actor wants another package and
+/// Continue If PC Near holds it with the player in its cell: not while its package is
+/// still the one it would choose, and not once the player has left (#7376).
+#[test]
+fn is_continuing_package_pc_near_reads_the_held_wish() {
+    assert!(fnv_game::functions::lookup(0x1096).is_some(), "IsContinuingPackagePCNear (0x1096, condition 150) is registered");
+    let f = fixture();
+    let mut g = game(&f, None);
+    let shop = id(REF_F);
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    // In its hours, with the player in the shop: held, but nothing else is wanted.
+    assert_eq!(g.package_held(shop), Some("continue if PC near"));
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    assert!(!g.continuing_package_pc_near(shop));
+    // Closing time: the choice wants the default package and the player holds the shop open.
+    set(&mut g, G_HOUR, 21.0);
+    assert_eq!(g.update_package(shop), Some(id(P_SHOP)));
+    assert!(g.continuing_package_pc_near(shop));
+    // The player leaves the cell: no longer held, at once.
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL_FAR));
+    assert!(!g.continuing_package_pc_near(shop));
+    assert_eq!(g.update_package(shop), Some(id(P_DEFAULT)));
+    assert!(!g.extra[&shop].continuing_pc_near);
+}
+
 #[test]
 fn day_of_week_schedules_follow_the_calendar() {
     let f = fixture();
@@ -641,9 +666,10 @@ fn reset_ai_drops_the_script_package_and_the_codes_follow_the_package() {
     assert_eq!(call(&mut g, procedure, &[]), 13.0);
 }
 
-/// A script package stays chosen until its goal is met; the next choice after that
-/// removes it and goes back to the list (owner-decision-captures.md §7, od_06: Ringo's
-/// DefaultStayAtEditorLocation read DONE, then his list package with no ResetAI).
+/// A script package stays chosen until its goal is met; the first choice once it has
+/// read DONE for `FINISHED_SCRIPT_PACKAGE_HOLD` removes it and goes back to the list
+/// (owner-decision-captures.md §7, od_06: Ringo's DefaultStayAtEditorLocation read DONE,
+/// then his list package with no ResetAI).
 #[test]
 fn a_script_package_whose_goal_was_met_is_removed_at_the_next_choice() {
     use fnv_game::functions::Ctx;
@@ -661,10 +687,50 @@ fn a_script_package_whose_goal_was_met_is_removed_at_the_next_choice() {
     assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)));
     g.package_goal_met(a);
     assert_eq!((call(&mut g, package, &[]), call(&mut g, procedure, &[])), (14.0, 17.0));
-    // The next choice: back to the noon sandbox of the list.
+    // The next choice once the hold is over: back to the noon sandbox of the list.
+    g.time += fnv_game::ai::FINISHED_SCRIPT_PACKAGE_HOLD + 0.1;
     g.evaluate_package(a);
     assert!(g.extra[&a].script_package.is_none());
     assert_eq!((call(&mut g, package, &[]), call(&mut g, procedure, &[])), (36.0, 45.0));
+}
+
+/// A finished script package stays current, reading DONE, for 14.4 s: choices
+/// in that time keep it (issue #5175: Jeannie May left Boone's sniper target a couple
+/// of seconds after reaching it, before his script's 10 s check could see her there).
+/// ResetAI still takes it off at once.
+#[test]
+fn a_finished_script_package_stays_current_for_its_hold() {
+    use fnv_game::ai::FINISHED_SCRIPT_PACKAGE_HOLD;
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut g = game(&f, Some(10.0));
+    let a = id(REF_A);
+    let call = |g: &mut Game, op: u16, args: &[ArgValue]| -> f64 {
+        let ctx = Ctx { unit: "test".into(), opcode: op, on: Some(a), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, args).num()
+    };
+    // 0.12 game hours at TimeScale 30.
+    assert!((FINISHED_SCRIPT_PACKAGE_HOLD - 0.12 * 3600.0 / 30.0).abs() < 1e-9);
+    call(&mut g, 0x1097, &[ArgValue::Value(Value::Ref(P_MORNING))]);
+    assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)));
+    let start = g.time;
+    g.package_goal_met(a);
+    // Boone's 10 s count, and just before the hold ends: still the finished package.
+    for after in [0.0, 10.0, 14.3] {
+        g.time = start + after;
+        assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)), "{after} s after the goal");
+        assert_eq!(g.extra[&a].script_package, Some(id(P_MORNING)));
+    }
+    g.time = start + 14.5;
+    assert_eq!(g.evaluate_package(a), Some(id(P_DEFAULT)));
+    assert!(g.extra[&a].script_package.is_none());
+    // ResetAI does not wait for the hold.
+    call(&mut g, 0x1097, &[ArgValue::Value(Value::Ref(P_MORNING))]);
+    assert_eq!(g.evaluate_package(a), Some(id(P_MORNING)));
+    g.package_goal_met(a);
+    call(&mut g, 0x11FA, &[]);
+    assert!(g.extra[&a].script_package.is_none());
 }
 
 /// The same script package added again after its goal was met, before any choice dropped

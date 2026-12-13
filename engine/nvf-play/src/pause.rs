@@ -3288,7 +3288,9 @@ fn window_bar(root: &mut ChildSpawnerCommands, look: &PauseLook, rows: usize, fi
 /// column's entries in the small face [design: owner 2026-11-15; the original shows its own
 /// at the bottom left, observed].
 fn version(root: &mut ChildSpawnerCommands, f: &Faces, top: f32) {
-    let words = concat!("NVForever ", env!("CARGO_PKG_VERSION"));
+    // A nightly says so: "NVForever Nightly 10 Dec 2026 (after 0.9.2)" (docs/design/nightly-channel.md §3).
+    let words = format!("NVForever {}", nvf_build::display());
+    let words = words.as_str();
     let w = COLUMN - 5.0;
     root.spawn(from_right(RIGHT, top, w, ITEM)).with_children(|t| {
         sm_text(t, &f.small, words, w - f.small.font.width(words) - 10.0, 30.0, color(Shade::Bright));

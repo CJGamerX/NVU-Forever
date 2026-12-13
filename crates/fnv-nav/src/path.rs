@@ -106,6 +106,13 @@ pub struct PathParams {
     /// for asking whether two places are joined by doors at all
     /// ([`NavGraph::joined_by_doors`]), never for a walk.
     pub through_disabled: bool,
+    /// Minimal Use doors ([`NavGraph::minimal_use_doors`]) may be used. Off, the door route
+    /// leaves them out; [`NavGraph::door_route`] and [`NavGraph::find_path`] ask again with
+    /// it on when there is no way without them: an actor uses such a door only when no
+    /// other way leads there [documented: GECK wiki, Door, "keeps NPCs from using the door
+    /// as a shortcut"; hypothesis: a way without them is taken however long, and one through
+    /// them is costed as any other].
+    pub through_minimal_use: bool,
 }
 
 impl Default for PathParams {
@@ -132,6 +139,7 @@ impl Default for PathParams {
             opens_doors: true,
             refused_doors: Vec::new(),
             through_disabled: false,
+            through_minimal_use: false,
         }
     }
 }
@@ -435,9 +443,15 @@ impl NavGraph {
     /// ([`NavGraph::disabled_doors`]: a disabled door is not there to use [hypothesis: the
     /// original's actors do not walk through a disabled load door; issue #2566]), its
     /// arrival is usable and the door is not locked, or the traveller holds its key or
-    /// owns it, or may open locks.
+    /// owns it, or may open locks. A Minimal Use door only with
+    /// [`PathParams::through_minimal_use`].
     pub fn door_open(&self, d: &DoorEdge, p: &PathParams) -> bool {
-        if (self.disabled_doors.contains(&d.door) && !p.through_disabled) || !self.usable(d.to) || !p.opens_doors || p.refused_doors.contains(&d.door) {
+        if (self.disabled_doors.contains(&d.door) && !p.through_disabled)
+            || (self.minimal_use_doors.contains(&d.door) && !p.through_minimal_use)
+            || !self.usable(d.to)
+            || !p.opens_doors
+            || p.refused_doors.contains(&d.door)
+        {
             return false;
         }
         match self.door_locks.get(&d.door) {
@@ -453,6 +467,19 @@ impl NavGraph {
     /// number of interiors and worldspaces) without searching triangles. `Unreachable`
     /// when no chain of open doors joins the two areas.
     pub fn door_route(&self, from: Place, to: Place, p: &PathParams) -> Result<Vec<DoorEdge>, PathError> {
+        match self.door_route_once(from, to, p) {
+            Err(PathError::Unreachable { .. }) if self.minimal_use_fallback(p) => self.door_route_once(from, to, &PathParams { through_minimal_use: true, ..p.clone() }),
+            found => found,
+        }
+    }
+
+    /// Whether a search with `p` that found no way is to be asked again through the Minimal
+    /// Use doors ([`PathParams::through_minimal_use`]).
+    fn minimal_use_fallback(&self, p: &PathParams) -> bool {
+        !p.through_minimal_use && !self.minimal_use_doors.is_empty()
+    }
+
+    fn door_route_once(&self, from: Place, to: Place, p: &PathParams) -> Result<Vec<DoorEdge>, PathError> {
         let (start, s_at) = self.nearest(from.space, from.pos, SNAP_RADIUS).ok_or(PathError::NoTriangle { which: "start", at: from.pos })?;
         let (goal, g_at) = self.nearest(to.space, to.pos, SNAP_RADIUS).ok_or(PathError::NoTriangle { which: "goal", at: to.pos })?;
         let route = self.route_between(start, s_at, goal, g_at, p, &[]).ok_or(PathError::Unreachable { expanded: 0 })?;
@@ -471,7 +498,7 @@ impl NavGraph {
     /// its actors out of sight at such a place instead, packages.md §11), `None` when
     /// either place has no navmesh near it.
     pub fn joined_by_doors(&self, from: Place, to: Place) -> Option<bool> {
-        let any = PathParams { open_locked: true, through_disabled: true, ..PathParams::default() };
+        let any = PathParams { open_locked: true, through_disabled: true, through_minimal_use: true, ..PathParams::default() };
         match self.door_route(from, to, &any) {
             Ok(_) => Some(true),
             Err(PathError::NoTriangle { .. }) => None,
@@ -487,8 +514,11 @@ impl NavGraph {
     /// unreachable place apart in the logs (#2405: "0 triangles searched" read as no
     /// door at all, while a locked door in the same room closed the way).
     pub fn doors_closing(&self, from: Place, to: Place, p: &PathParams) -> Option<Vec<u32>> {
+        // A Minimal Use door closes no way: a path takes one when it has to.
+        let p = &PathParams { through_minimal_use: true, ..p.clone() };
         let all = PathParams {
             open_locked: true,
+            through_minimal_use: true,
             opens_doors: true,
             refused_doors: Vec::new(),
             open_doors: self.in_place.keys().copied().collect(),
@@ -641,7 +671,10 @@ impl NavGraph {
         // the same.
         let _span = tracing::info_span!("nav::find_path").entered();
         let t0 = std::time::Instant::now();
-        let found = self.search_path(from, to, p);
+        let found = match self.search_path(from, to, p) {
+            Err(PathError::Unreachable { .. }) if self.minimal_use_fallback(p) => self.search_path(from, to, &PathParams { through_minimal_use: true, ..p.clone() }),
+            found => found,
+        };
         probe::searched(found.is_ok());
         // A slow search (one that ran to its limit, or searched a whole area for an
         // unreachable place) is said at debug level with its ends and outcome, so a caller
@@ -1514,6 +1547,35 @@ mod tests {
         params.refused_doors.push(2);
         assert_eq!(graph.route_between(0, centre, 2, centre, &params, &[]), None);
         assert!(!reverse_reaches(&graph, &params, &[]));
+    }
+
+    /// A Minimal Use door is left out of a way while another leads there, however longer,
+    /// and used when none does (#7377) [documented: GECK wiki, Door].
+    #[test]
+    fn a_minimal_use_door_is_used_only_when_no_other_way_leads_there() {
+        let centre = [64.0, 64.0, 0.0];
+        // Door 1 goes straight from area 0 to area 2; doors 2 and 3 go round by area 1.
+        let mut graph = door_fixture(3, &[(0, 2, centre), (0, 1, centre), (1, 2, centre)]);
+        let params = PathParams::default();
+        let (from, to) = (Place { space: Space::Interior(1), pos: centre }, Place { space: Space::Interior(3), pos: centre });
+        let doors = |g: &NavGraph| g.door_route(from, to, &params).unwrap().iter().map(|d| d.door).collect::<Vec<_>>();
+        let walked = |g: &NavGraph| g.find_path(from, to, &params).unwrap().legs.iter().filter_map(|l| l.door.map(|d| d.door)).collect::<Vec<_>>();
+        assert_eq!(doors(&graph), [1], "the short way");
+        graph.minimal_use_authored.insert(1);
+        assert!(graph.sync_minimal_use([]));
+        assert_eq!(doors(&graph), [2, 3], "round, not through the Minimal Use door");
+        assert_eq!(walked(&graph), [2, 3]);
+        assert!(graph.doors_closing(from, to, &params).is_some_and(|d| d.is_empty()), "a Minimal Use door closes no way");
+        // The way round is Minimal Use too (a script's SetMinimalUse): the short way again.
+        assert!(graph.sync_minimal_use([(3, true)]));
+        assert_eq!(doors(&graph), [1]);
+        assert_eq!(walked(&graph), [1]);
+        // SetMinimalUse 0 on the authored one: an ordinary door.
+        assert!(graph.sync_minimal_use([(1, false)]));
+        assert_eq!(doors(&graph), [1]);
+        assert!(!graph.sync_minimal_use([(1, false)]), "nothing changed");
+        assert!(graph.sync_minimal_use([]));
+        assert_eq!(doors(&graph), [2, 3]);
     }
 
     #[test]

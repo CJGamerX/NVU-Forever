@@ -1903,6 +1903,12 @@ impl Game<'_> {
         {
             return false;
         }
+        // "This will not force an actor to attack a friend/ally" [documented: GECK wiki
+        // Ambush Package]: not sprung on one its factions count as an Ally or a Friend,
+        // unless either is Frenzied (who has no friends), as StartCombat (#7376).
+        if !self.is_frenzied(actor) && !self.is_frenzied(target) && matches!(faction_relation(self, actor, self.as_player(target)), 2 | 3) {
+            return false;
+        }
         let Some(detection) = self.detection.get(actor, target).copied().filter(|d| d.band == Band::Detected) else { return false };
         let Some(sighting) = detection.ambush_sighting else { return false };
         if self.extra.get(&actor).and_then(|e| e.current_package) != Some(sighting.package)
