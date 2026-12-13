@@ -144,6 +144,29 @@ quicksave/quickload, Esc pause, `` ` `` console, F12 screenshot, saved as
 [spec-notes/controls.md](spec-notes/controls.md). In the explorer:
 W/A/S/D move, Q/E down/up, Shift faster, right mouse drag look, wheel speed, `[`/`]` hour.
 
+### The script profiler
+
+Where the frames' script time goes on a mod list: set `NVF_SCRIPT_PROFILE` before a
+`--play` run. `1` logs a report every 10 s (`NVF_SCRIPT_PROFILE_SECONDS` sets another
+interval), lines starting `script profile:`; a path also writes the report there as JSON,
+replaced at each report:
+
+```powershell
+$env:NVF_SCRIPT_PROFILE = "$PWD\script-profile.json"
+cargo run --release --bin nvforever -- --data $D --play --load "Save 3"
+python ..\tools\profile\script_profile.py script-profile.json > scripts.md            # the last window
+python ..\tools\profile\script_profile.py --compare before.json after.json            # a change's effect
+```
+
+The report names, in ms a frame: the scripts by their own time (with statements a frame
+and ns a statement, the interpreter's share), the engine functions scripts call by their
+own time (the engine's hotpaths, to optimise in Rust), which script calls them, functions
+slow per call, scripts with a run of 4 ms or more, scripts run over 50 times a frame, and
+the scripts' problems (script errors such as the step budget, skipped calls of functions
+not built, failed calls); the summariser adds every plugin's scripts up. Own time leaves
+out the runs and functions underneath. Off, it costs one test a run and a call
+(`crates/fnv-game/src/script_profile.rs`).
+
 The asset viewer:
 
 ```powershell
