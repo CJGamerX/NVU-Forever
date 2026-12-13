@@ -18153,7 +18153,7 @@ expect = [
   "settings layout: scope-3d -> Debug",
   { text = "pause menu: tab Tweaks; selected category", label = "the Tweaks tab opens on its Category row" },
   { re = 'pause menu: inspect: Tweaks, keys on the rows, selected category, lines 1-\d+ of \d+', label = "its group's categories under it" },
-  { re = 'pause menu: inspect: words Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "the rail's words" },
+  { re = 'pause menu: inspect: words Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| Search: ', label = "the rail's words (no Search line), then the search's box over the rows on a tab (#6625)" },
   { text = "pause menu: settings window of 11 lines", count = 1, label = "the window's lines worked out from the layout, once (#2377)" },
   { re = 'pause menu: settings list (\d+) wide from \d+ in a view \d+ wide, band \d+-\d+', label = "the list's width from the view, logged (#2377)" },
   "pause menu: inspect: window 11 lines, 11 drawn",
@@ -18376,7 +18376,7 @@ forbid = [{ re = 'NVF_PLAY_TEST_(SETTINGS|PAUSE_MENU): ("|no switch|\S+ is a (li
 
 [[scenario]]
 name = "settings-search-input"
-source = "#1953 point 5: Ctrl+F opens the settings page's search and what is typed goes into it, the window's text messages and the keys' presses alike: N, L, S, Q, W and S save, load, quit, rebind or change nothing; Backspace takes a letter off and does not leave the page; Esc closes the search and the page stays"
+source = "#1953 point 5, #6625: Ctrl+F puts the keys in the settings page's search box (always over the rows) and what is typed goes into it, the window's text messages and the keys' presses alike: N, L, S, Q, W and S save, load, quit, rebind or change nothing; Backspace takes a letter off and does not leave the page; Esc closes the search and the page stays"
 note = "ctrl-f, type:<text> and backspace go in as real input the next frame (the window's KeyboardInput messages before Bevy reads them, so ButtonInput has the letters pressed too); nothing's words hold nlsqws"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/bindings.rs", "engine/nvf-play/src/pad.rs"]
@@ -18385,7 +18385,8 @@ args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 22
 order = [[
   "pause menu: tab Gameplay; selected difficulty",
-  { text = "pause menu: search open", label = "Ctrl+F opens the search" },
+  { text = "pause menu: the keys in the search box", label = "Ctrl+F puts the keys in the box over the tab (#6625)" },
+  { text = "pause menu: search open", label = "the first letter typed lists the results" },
   { text = 'pause menu: search "nlsqws": 0 result(s); keys', label = "the letters are the search's text" },
   { text = "pause menu: inspect: Search, keys on the search text, selected none, lines 0-0 of 0", label = "the keys stay in the text" },
   { re = 'pause menu: inspect: words .*\| Search: nlsqws \| No results\.', label = "the line shows the text, the page says nothing was found" },
@@ -18463,8 +18464,34 @@ forbid = [
 ]
 
 [[scenario]]
+name = "settings-search-box-any-tab"
+source = "#6625: the settings page's search box is over the rows on every tab; Ctrl+F puts the keys in it with the tab still listed, typing lists the results at once, taking the last letter off shows the tab again with the keys still in the box, and Down gives them back to the tab's rows"
+note = "ctrl-f, type:<text> and backspace go in as real input the next frame; down presses Down"
+areas = ["settings"]
+paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/bindings.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:23", NVF_PLAY_TEST_SETTINGS = "11:tab:Display", NVF_PLAY_TEST_PAUSE_MENU = "12:ctrl-f,13:inspect,14:type:hud,15:backspace,16:backspace,17:backspace,18:inspect,19:down,20:inspect" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 25
+order = [[
+  { re = 'pause menu: tab Display; selected (\S+)', label = "on the Display tab" },
+  { text = "pause menu: the keys in the search box", label = "Ctrl+F puts the keys in the box" },
+  { text = "pause menu: inspect: Display, keys on the search text", label = "the tab stays listed while nothing is typed" },
+  { text = "pause menu: search open", label = "the first letter lists the results" },
+  { re = 'pause menu: search "hud": [1-9]\d* result\(s\)', label = "found as typed" },
+  { text = "pause menu: search closed", label = "the last letter taken off closes the results" },
+  { re = 'pause menu: tab Display; selected (\S+)', label = "back on the tab it came from" },
+  { text = "pause menu: inspect: Display, keys on the search text", label = "the keys still in the box" },
+  { text = "pause menu: the keys on the rows", label = "Down gives the keys to the tab's rows" },
+  { text = "pause menu: inspect: Display, keys on the rows", label = "on the tab's rows" },
+]]
+forbid = [
+  { re = 'NVF_PLAY_TEST_(SETTINGS|PAUSE_MENU): ("|no switch|\S+ is a (list|slider):)', label = "every aid step is understood" },
+  { text = "pause menu: inspect: Search, keys on the rows", label = "the results never took the keys" },
+]
+
+[[scenario]]
 name = "settings-search-language"
-source = "#1953 points 5 and 6 with a language chosen (#1443): the rail, the search's line, the headings saying where a row lives and the empty lists' words are drawn in it, and the search still finds a row by its English INI key"
+source = "#1953 points 5 and 6 with a language chosen (#1443): the rail (no Search line since #6625), the search's line, the headings saying where a row lives and the empty lists' words are drawn in it, and the search still finds a row by its English INI key"
 note = "the made-up language marks its words [xx] (tools/smoke/fixtures/lang/xx.toml); the language row itself is then the one row away from its default"
 areas = ["settings"]
 paths = ["engine/nvf-play/src/pause.rs", "engine/nvf-play/src/settings_view.rs", "engine/nvf-play/src/settings_layout.rs", "engine/nvf-play/src/language.rs", "crates/fnv-util/src/words.rs", "tools/smoke/fixtures/lang/xx.toml"]
@@ -18475,7 +18502,7 @@ order = [[
   "language: xx",
   "settings: language Smoke Language",
   { text = 'pause menu: search "menu-pause": 1 result(s); keys menu-pause', label = "the English key is found under another language" },
-  { text = "pause menu: inspect: words [xx] Search | [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] NVF Features | [xx] Tweaks | [xx] Debug | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail, the search's line and where the row lives, translated" },
+  { text = "pause menu: inspect: words [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] NVF Features | [xx] Tweaks | [xx] Debug | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail, the search's line and where the row lives, translated" },
   'pause menu: search "zzzz": 0 result(s); keys',
   { re = 'pause menu: inspect: words .*\| \[xx\] Search: zzzz \| \[xx\] No results\.$', label = "nothing found, in the language" },
   "pause menu: search closed",

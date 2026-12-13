@@ -312,16 +312,16 @@ impl SettingsScope {
     }
 }
 
-/// The rail's first two lines [design: #1953].
+/// The search box's name and the rail's first line [design: #1953, #6625].
 pub const SEARCH: &str = "Search";
 pub const CHANGED: &str = "Changed";
 pub(crate) const CODE_MODS_TAB: &str = "Code Mods";
 
-/// A line of the rail left of the column: Search, Changed, the tabs, then the page's
-/// Defaults and Back (drawn at the bottom right, reached by the rail's keys).
+/// A line of the rail left of the column: Changed, the tabs, then the page's Defaults and
+/// Back (drawn at the bottom right, reached by the rail's keys). The search is no rail
+/// line: its box is over the rows on every tab [design: #6625].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailItem {
-    Search,
     Changed,
     Tab(&'static str),
     Defaults,
@@ -332,7 +332,6 @@ impl RailItem {
     /// Its name in English (the log's).
     pub fn name(self) -> &'static str {
         match self {
-            RailItem::Search => SEARCH,
             RailItem::Changed => CHANGED,
             RailItem::Tab(t) => t,
             RailItem::Defaults => "Defaults",
@@ -340,18 +339,20 @@ impl RailItem {
         }
     }
 
-    /// The rail's line for scope `s`.
-    pub fn of(s: SettingsScope) -> RailItem {
+    /// The rail's line for scope `s`; none for the search's results, whose box is over the
+    /// rows [design: #6625].
+    pub fn of(s: SettingsScope) -> Option<RailItem> {
         match s {
-            SettingsScope::Tab(t) => RailItem::Tab(t),
-            SettingsScope::Search => RailItem::Search,
-            SettingsScope::Changed => RailItem::Changed,
+            SettingsScope::Tab(t) => Some(RailItem::Tab(t)),
+            SettingsScope::Search => None,
+            SettingsScope::Changed => Some(RailItem::Changed),
         }
     }
 }
 
 /// Where the keys are on the settings page: on the rows, on the rail (F6, a
-/// controller's Y), or in the search's text (typing) [design: #1953].
+/// controller's Y), or in the search's box over the rows (typing), on any tab
+/// [design: #1953, #6625].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SettingsFocus {
     #[default]
@@ -360,9 +361,9 @@ pub enum SettingsFocus {
     SearchText,
 }
 
-/// The rail's lines: Search, Changed, every tab of `layout`, Defaults, Back.
+/// The rail's lines: Changed, every tab of `layout`, Defaults, Back.
 pub fn rail(layout: &ResolvedLayout) -> Vec<RailItem> {
-    let mut out = vec![RailItem::Search, RailItem::Changed];
+    let mut out = vec![RailItem::Changed];
     out.extend(layout.tab_names().into_iter().map(RailItem::Tab));
     out.extend([RailItem::Defaults, RailItem::Back]);
     out
