@@ -5760,11 +5760,16 @@ mod tests {
             }
             assert_eq!(c.day, if set > 24.0 { 19.0 } else { 18.0 }, "25 rolls the date at the next advance, -1 does not");
         }
-        let mut sky = SkyState::default();
-        for hour in [f32::NAN, f32::INFINITY] {
+        for hour in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut sky = SkyState::default();
+            sky.note_calendar(&at_23, 1);
+            assert_eq!(sky.clock_hours(), base + 23.0);
             sky.note_calendar(&Calendar { hour, ..at_23 }, 1);
             assert_eq!(sky.clock_hours(), base, "a GameHour of {hour} counts as 0");
         }
+        let mut sky = SkyState::default();
+        sky.note_calendar(&at_23, 1);
+        sky.note_calendar(&Calendar { hour: 0.0, ..at_23 }, 1);
         sky.note_calendar(&Calendar { year: 1e12, ..at_23 }, 1);
         sky.note_calendar(&Calendar { hour: 1e12, ..at_23 }, 1);
         assert_eq!(sky.clock_hours(), base, "absurd parts are not noted");

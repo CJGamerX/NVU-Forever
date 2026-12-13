@@ -2996,8 +2996,9 @@ mod tests {
     }
 
     /// #7797: a sky rebuilt in the other half of the day (a worldspace door, a script's
-    /// climate: worldspace.rs `carry_sky`) moves the clouds' clock by nothing, and a sky made
-    /// afresh that notes the same calendar reads the same clock: it hangs on no session.
+    /// climate: worldspace.rs `carry_sky`) keeps the clouds' clock and its source, so it moves
+    /// the clock by nothing and a fast travel through a rebuild still counts as a jump; a sky
+    /// made afresh that notes the same calendar reads the same clock: it hangs on no session.
     #[test]
     fn played_clock_holds_over_sky_rebuilds() {
         use fnv_sim::clock::FineClock;
@@ -3028,14 +3029,27 @@ mod tests {
                 prev_classification: None,
                 target_amount: 0.3,
             };
+            s.follow_clock_source(sky.clock_source());
             s.step(base);
             let mut carried = fresh_played_sky(&later);
             crate::worldspace::carry_climate_sky(&sky, &mut carried, |_| None);
             assert_eq!(carried.clock_hours(), sky.clock_hours(), "carried as it stood");
+            assert_eq!(carried.clock_source(), sky.clock_source(), "and its source with it");
             note_played_clock(&mut carried, &later);
             assert_eq!(carried.clock_hours(), sky.clock_hours(), "the next note moves nothing");
+            s.follow_clock_source(carried.clock_source());
             s.step(AtmosphereInput { real_secs: 0.016, game_hours: carried.clock_hours(), ..base });
             assert_eq!(s.jump_offset_secs, 0.0, "a rebuild is no time jump");
+            // A 6-hour fast travel into another worldspace: the sky is rebuilt there and the
+            // clouds count the hours as a jump, no re-seed hiding them.
+            let arrived = FineClock::default().advance(later, 6.0);
+            let mut there = fresh_played_sky(&arrived);
+            crate::worldspace::carry_climate_sky(&carried, &mut there, |_| None);
+            note_played_clock(&mut there, &arrived);
+            assert!((there.clock_hours() - carried.clock_hours() - 6.0).abs() < 1e-3);
+            s.follow_clock_source(there.clock_source());
+            s.step(AtmosphereInput { real_secs: 0.032, game_hours: there.clock_hours(), ..base });
+            assert!((s.jump_offset_secs - 6.0 * GAME_HOUR_TO_CLOUD_SECS).abs() < 0.5, "a fast travel through a rebuild moves the drift: {}", s.jump_offset_secs);
             let mut fresh = fresh_played_sky(&later);
             note_played_clock(&mut fresh, &later);
             assert_eq!(fresh.clock_hours(), carried.clock_hours(), "a fresh sky noting the same calendar reads the same clock");
