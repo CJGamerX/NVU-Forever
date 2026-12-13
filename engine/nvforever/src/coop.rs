@@ -372,6 +372,10 @@ pub(crate) struct Coop {
     /// (`replication`); off, players' hits on each other (and their companions') are
     /// dropped by the host.
     pub(crate) friendly_fire: bool,
+    /// The host's "Shared faction standing" row (`games::sync_lobby_settings`): its world
+    /// judges each guest through its own disguises and its guests show its reputations
+    /// (`fnv_game::coop_standing`).
+    pub(crate) shared_standing: bool,
     /// The host's "Extra co-op games" row, to send the guests (`games`, `replication`).
     pub(crate) extra_games: bool,
     /// What a guest heard the host choose for the extra games.
@@ -510,6 +514,7 @@ impl Coop {
             told_respawn: false,
             alone_down: false,
             friendly_fire: std::env::var(FRIENDLY_FIRE_ENV).is_ok_and(|v| v == "1"),
+            shared_standing: false,
             extra_games: false,
             host_extra: None,
             lobby_rows: Vec::new(),
@@ -2770,6 +2775,15 @@ fn stand_ins(
         }
     }
     let (Some(sim), Some(rt)) = (sim.as_deref_mut(), script.as_deref_mut().and_then(|s| s.rt.as_mut())) else { return };
+    // Shared faction standing counts in a hosted world only (`fnv_game::coop_standing`).
+    let shared = host && coop.shared_standing;
+    if rt.game.coop_standing.on != shared {
+        info!("co-op: shared faction standing {}", if shared { "on: each player's own disguises count" } else { "off" });
+        rt.game.coop_standing.on = shared;
+    }
+    if !host && !rt.game.coop_standing.worn.is_empty() {
+        rt.game.coop_standing.worn.clear();
+    }
     // Made again below, for the stand-ins that are in this world this frame.
     if let Some(h) = hit_poses.as_deref_mut().filter(|h| !h.0.is_empty()) {
         h.0.clear();
@@ -2779,6 +2793,7 @@ fn stand_ins(
         if !kept.contains(&r) {
             let _ = sim.world.set_deleted(r, true);
             rt.game.coop_actors.remove(&r);
+            rt.game.coop_standing.worn.remove(&r);
             rt.game.extra.remove(&r);
             info!("co-op: {r}, a player's actor, is gone");
         }
@@ -2887,6 +2902,11 @@ fn stand_ins(
         let x = rt.game.extra.entry(r).or_default();
         x.ai_off = true;
         x.force_sneak = newest.has(flag::SNEAKING);
+        // What it wears, for its own disguises (`fnv_game::coop_standing`).
+        let worn: Vec<FormId> = newest.worn().iter().map(|&w| FormId(w)).collect();
+        if rt.game.coop_standing.worn.get(&r) != Some(&worn) {
+            rt.game.coop_standing.worn.insert(r, worn);
+        }
     }
 }
 
@@ -3328,6 +3348,7 @@ fn follow_npcs(
                 g.toggles.actors_ai_off = was;
                 g.coop_guest = false;
                 g.world_logic_off = false;
+                g.coop_standing.host_reputation = None;
                 g.set_remote_speech(Vec::new(), |_| false);
             }
             // What the host's world hid of this one's is back.

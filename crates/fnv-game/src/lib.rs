@@ -89,6 +89,7 @@ pub mod coop_story;
 pub mod coop_rewards;
 pub mod coop_kills;
 pub mod coop_services;
+pub mod coop_standing;
 pub mod cond;
 pub mod drivables;
 pub mod coverage;
