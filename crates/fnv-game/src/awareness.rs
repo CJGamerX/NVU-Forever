@@ -1847,6 +1847,16 @@ impl Game<'_> {
     }
 }
 
+/// How a combat start ended ([`Game::start_combat_outcome`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CombatStart {
+    Started,
+    /// The actor cannot fight (dead, a fixture, restrained, the player …).
+    Refused,
+    /// An `ITR:OnPreStartCombat` handler returned 0.
+    Vetoed,
+}
+
 impl Game<'_> {
     /// The StartCombat targets not measured since, for a save.
     pub(crate) fn scripted_combat(&self) -> BTreeSet<(FormId, FormId)> {
@@ -1882,8 +1892,42 @@ impl Game<'_> {
     /// target at once (Combat); one it cannot see it loses and searches for, as any
     /// other (`Awareness::settle`) [engineering choice]. The target's combat group (the
     /// catalogue's second case) is not built: there are no combat groups yet.
-    pub fn start_combat(&mut self, actor: FormId, target: FormId) {
-        self.begin_combat(actor, target, None);
+    ///
+    /// Returns whether the order took: false when the actor cannot fight (below) or an
+    /// `ITR:OnPreStartCombat` handler vetoed it ([`Game::itr_pre_start_combat_allows`]).
+    pub fn start_combat(&mut self, actor: FormId, target: FormId) -> bool {
+        self.start_combat_outcome(actor, target) == CombatStart::Started
+    }
+
+    /// [`Game::start_combat`], telling a refusal from a handler's veto.
+    pub(crate) fn start_combat_outcome(&mut self, actor: FormId, target: FormId) -> CombatStart {
+        self.begin_combat(actor, target, None)
+    }
+
+    /// Whether ITR's `ITR:OnPreStartCombat` handlers let `actor` start combat with
+    /// `target`. A handler's `SetFunctionValue 0` vetoes; a nonzero value, no explicit
+    /// value or no handler allows [documented: Nexus #96922 changelog, v2.2.0, the
+    /// cancellable `ITR:OnPre*` events]. The arguments are (actor, target) with the actor
+    /// as the calling reference [documented: issue #5775; hypothesis: no public
+    /// parameter page]. A veto is sticky: a later handler cannot allow again, as
+    /// `ITR:OnPreFastTravel` documents for its veto [hypothesis for this event]. Not
+    /// sent while the actor already fights the target (an AI package re-issues its
+    /// attack order every tick) nor for a combat start a handler itself causes, which
+    /// goes ahead unasked [design]. No handler: no allocation, no dispatch.
+    pub fn itr_pre_start_combat_allows(&mut self, actor: FormId, target: FormId) -> bool {
+        const EVENT: &str = "ITR:OnPreStartCombat";
+        if !self.handled("itr:onprestartcombat") || self.handling_event(EVENT) {
+            return true;
+        }
+        let fighting = self.awareness.actors.get(&actor).is_some_and(|a| {
+            a.state == State::Combat && a.targets.get(&target).is_some_and(|t| t.band == Band::Detected)
+        });
+        if fighting {
+            return true;
+        }
+        self.dispatch_pre_event(EVENT, Some(actor), Some(target), true, |_| {
+            vec![fnv_script::vm::XVal::Ref(actor.0), fnv_script::vm::XVal::Ref(target.0)]
+        })
     }
 
     /// Spring an ambush on a detected target whose measured location passes the
@@ -1917,10 +1961,10 @@ impl Game<'_> {
         {
             return false;
         }
-        inside_trigger(self, sighting.cell, sighting.at) && self.begin_combat(actor, target, Some(detection))
+        inside_trigger(self, sighting.cell, sighting.at) && self.begin_combat(actor, target, Some(detection)) == CombatStart::Started
     }
 
-    fn begin_combat(&mut self, actor: FormId, target: FormId, ambush: Option<Detection>) -> bool {
+    fn begin_combat(&mut self, actor: FormId, target: FormId, ambush: Option<Detection>) -> CombatStart {
         // A fixture, combat-disabled, or restrained actor takes no combat target
         // (`Game::is_fixture`, `Game::combat_disabled`, issue #2431; SetRestrained 1
         // blocked StartCombat Player with IsInCombat=0, GetLifeState=5 [observed:
@@ -1933,7 +1977,14 @@ impl Game<'_> {
             || self.combat_disabled(actor)
             || self.extra.get(&actor).is_some_and(|e| e.restrained)
         {
-            return false;
+            return CombatStart::Refused;
+        }
+        // Handlers may change the world; check the actors again after them.
+        if !self.itr_pre_start_combat_allows(actor, target) {
+            return CombatStart::Vetoed;
+        }
+        if self.is_dead(actor) || self.is_dead(target) {
+            return CombatStart::Refused;
         }
         let t = self.awareness_timers();
         let now = self.time;
@@ -1955,7 +2006,7 @@ impl Game<'_> {
                 self.detection_bark(actor, Some(target), topic);
             }
         }
-        true
+        CombatStart::Started
     }
 
     /// Whether `actor` fights `foe` only because a script told it to: a StartCombat on the

@@ -1897,7 +1897,14 @@ below cover them all.
   Reflections on authored materials, every surface keeps the sky's light, the pack's
   materials keep their reflections, and every other surface reflects a blurred sky (the
   sky's diffuse light along the reflection) in place of the sky's sharp reflection; without
-  a pack the sky's light, its reflection too, reaches every surface.
+  a pack (asked on the command line) the sky's light, its reflection too, reaches every
+  surface. Needs a material pack (any file under `textures\pbr\`, loose or in an archive): without
+  one the row's choice is held off at the start (the log says
+  `physical PBR: off (no material pack under textures\pbr\)`), and the game's page greys
+  the row ("Needs a material pack (textures\pbr\).") with the choice kept in the INI, so
+  installing a pack brings it back (#7711). The launcher cannot see the load order's
+  archives, so it keeps the row live. `--graphics-only physical-pbr` still turns it on
+  without a pack, and the log says so.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.25
 
@@ -1909,7 +1916,8 @@ below cover them all.
   edge, and its diffuse light is blurred on the screen; eyes take a cornea clear coat, iris
   depth and lid occlusion; hair takes a strand BSDF along the texture's painted strands;
   outfits and armour are shaded as leather, cloth or metal by their texture's path and
-  their normal map's specular mask. Greyed while Physical lighting is off.
+  their normal map's specular mask. Greyed while Physical lighting is off, and in the game
+  while the load order has no material pack (Physical lighting is held off then).
   Read at the start. Off by default and in every preset.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.26
