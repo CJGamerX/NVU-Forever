@@ -148,6 +148,8 @@ impl Plugin for PerfOverlayPlugin {
         // In Update: the panel is drawn at the UI scale, fixed once the INI is read
         // (`nvf_play::interface::fix_ui_scale`, PostStartup).
         app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
+        // The build the version row and the text overlay name, once in the log (#5092).
+        app.add_systems(Startup, || info!("build: {}", nvf_build::tag()));
         // The GPU timestamps are a plugin, added now or not at all: from the INI as the
         // settings will apply it (`split::timestamps_at_start`).
         split::build(app, split::timestamps_at_start(self.0, self.1.as_ref()));
@@ -380,11 +382,12 @@ fn log_every() -> Option<f64> {
 }
 
 /// The rows on one line as the panel shows them: each label (with the mark of a row that
-/// warns) and its value, `; ` between rows, the graph row (no text) left out:
+/// warns) and its value, `; ` between rows, the graph row (no text) and the version row
+/// (the same all run; the log's start says the build) left out:
 /// `FPS 156  (78 rendered)  12.8 ms  1% low 14.0; CPU 34%  game 1.6 cores; GPU 71%`.
 fn rows_log(rows: &[readings::Row]) -> String {
     rows.iter()
-        .filter(|r| !r.graph)
+        .filter(|r| !r.graph && r.label != readings::VERSION_LABEL)
         .map(|r| format!("{}{} {}", r.label, if r.warn { draw::MARK } else { "" }, r.value.trim_start()))
         .collect::<Vec<_>>()
         .join("; ")
@@ -555,8 +558,10 @@ mod tests {
             vram_warn: true,
             ..Readings::default()
         };
-        // The graph row has no text; the RAM row nothing to read.
+        // The graph row has no text; the RAM row nothing to read; the version row (on by
+        // default, #5092) is the same all run and left out.
         let on = Rows { graph: true, ..Rows::default() };
+        assert!(on.version);
         assert_eq!(rows_log(&readings::rows(&r, &on)), "FPS 156  (78 rendered)  12.8 ms  1% low 14.0; CPU 34%  game 1.6 cores; GPU 71%; VRAM! 10.9 / 11.4 GB");
         let plain = Readings { frame: r.frame.map(|f| readings::FrameReading { shown_fps: None, ..f }), ..Readings::default() };
         assert_eq!(rows_log(&readings::rows(&plain, &on)), "FPS 78  12.8 ms  1% low 14.0; CPU Not available; GPU Not available");

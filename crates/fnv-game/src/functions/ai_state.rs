@@ -34,6 +34,12 @@ use fnv_sim::FormId;
 pub fn reset_ai(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let e = g.extra.entry(r).or_default();
+    // A finished package (its end script ran) that is chosen again begins afresh: its
+    // duration, start doors and begin script run again [hypothesis: as a completed re-add,
+    // #7046; no source read says what ResetAI does with a package it did not finish, so one
+    // still running is only taken up afresh by the AI, `ai_reset`]. A finished errand
+    // (`package_invalidated`) is restarted by the choice itself (`Game::set_package`).
+    let finished = e.current_package.filter(|_| e.package_goal_met && !e.package_invalidated);
     e.script_package = None;
     e.package_goal_met = false;
     e.package_reached = false;
@@ -56,6 +62,9 @@ pub fn reset_ai(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     } else if let Some(e) = g.extra.get_mut(&r) {
         // The runner's inputs choose packages: the choice is asked for again.
         e.current_package = None;
+    }
+    if let Some(p) = finished {
+        g.restart_package_or_hold(r, p);
     }
     none()
 }
