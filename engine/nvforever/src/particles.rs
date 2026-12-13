@@ -1366,6 +1366,9 @@ fn draw(
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
     let frame = views.frame();
+    if let Some(c) = counts.as_deref_mut() {
+        c.views(frame.count());
+    }
     for live in p.systems.values_mut().flatten().flatten() {
         let Some([right, up, back]) = (if live.camera_local { Some([Vec3::X, Vec3::Z, -Vec3::Y]) } else { world_basis }) else { continue };
         let alive = !live.particles.is_empty();
@@ -1492,6 +1495,11 @@ impl FrameViews {
     /// Whether some camera may see `bounds` (game space) of render entity `e`, placed by
     /// its `GlobalTransform` (the world root's turn: game space to Bevy's). True when in
     /// doubt: no bounds, no placement, no camera, a camera drawing its layers unset.
+    /// The active cameras counted (the profile's view count, #7556).
+    pub fn count(&self) -> usize {
+        self.views.len()
+    }
+
     pub fn may_see(&self, bounds: Option<Aabb>, e: Entity, views: &ParticleViews) -> bool {
         let Some(b) = bounds.filter(|_| !self.unsure) else { return true };
         let Ok((g, layers)) = views.placed.get(e) else { return true };

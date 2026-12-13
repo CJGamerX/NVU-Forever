@@ -493,11 +493,18 @@ pub struct ParticleCull {
     unseen_quads: [u64; 2],
     /// The largest square count of one system in the window.
     most_quads: [u64; 2],
+    /// Active cameras summed over the frames (once a frame, from the regular build).
+    views: u64,
 }
 
 impl ParticleCull {
     /// A system's mesh built this frame: `quads` squares, `bytes` allocated, `secs` spent,
     /// `unseen` of the squares outside every view.
+    /// The frame's active camera count.
+    pub fn views(&mut self, n: usize) {
+        self.views += n as u64;
+    }
+
     pub fn built(&mut self, kind: ParticleKind, quads: usize, bytes: usize, secs: f64, unseen: usize) {
         let k = kind as usize;
         self.quads[k] += quads as u64;
@@ -560,7 +567,7 @@ fn particle_build_line(c: &ParticleCull) -> String {
             c.most_quads[k]
         )
     };
-    format!("profile particle builds: {} frames; per frame: regular {}; effect {}", c.frames, kind(0), kind(1))
+    format!("profile particle builds: {} frames; per frame: regular {}; effect {}; {:.2} views", c.frames, kind(0), kind(1), per(c.views as f64))
 }
 
 /// The mesh change sync's counts of a window (`mesh_asset_sync`, #7556): Modified mesh
