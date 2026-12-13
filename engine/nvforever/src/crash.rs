@@ -875,7 +875,7 @@ pub fn run_log_path() -> Option<&'static Path> {
 fn report_text(thread: &str, message: &str, location: &str, place: &str, command: &str, run_log: Option<&Path>, backtrace: &str) -> String {
     format!(
         "NVForever {} crashed (panic)\ntime (UTC): {}\nthread: {thread}\nmessage: {message}\nat: {location}\nwhere: {}\ncommand line: {command}\nrun log: {}\n\nbacktrace:\n{backtrace}\n",
-        env!("CARGO_PKG_VERSION"),
+        nvf_build::describe(),
         stamp(now_secs()),
         if place.is_empty() { "not known yet (before the first frame)" } else { place },
         run_log.map_or_else(|| "none".to_string(), |p| p.display().to_string()),

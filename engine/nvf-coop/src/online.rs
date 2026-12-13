@@ -272,7 +272,7 @@ impl Online {
         let body = CreateLobby {
             wire: WIRE_VERSION,
             protocol: crate::net::VERSION as u32,
-            build: env!("CARGO_PKG_VERSION").into(),
+            build: nvf_build::describe().into(),
             load_order_hash: info.load_order_hash.clone(),
             max_players: (crate::net::MAX_GUESTS + 1) as u8,
             host_key: key_hex(key),
@@ -479,8 +479,8 @@ impl Online {
             }
             FromIo::LookedUp(info) => {
                 if let Side::Guest { load_order_hash, .. } = &self.side {
-                    if info.protocol != crate::net::VERSION as u32 {
-                        return self.fail(format!("The host runs another version of NVForever ({}): update both games to the same one.", info.build));
+                    if let Some(why) = host_refusal(&info.build, info.protocol, nvf_build::this()) {
+                        return self.fail(why);
                     }
                     if !info.load_order_hash.is_empty() && !load_order_hash.is_empty() && info.load_order_hash != *load_order_hash {
                         return self.fail("The host runs a different load order: both games need the same plugins in the same order.".into());
@@ -1339,8 +1339,38 @@ fn route_addrs(v4_port: Option<u16>, v6_port: Option<u16>) -> Vec<SocketAddr> {
     out
 }
 
+/// Why a guest of build `mine` does not join a host whose lobby says build `host_build` and
+/// co-op protocol `protocol`, if it does not. Two stable builds go by the protocol number,
+/// as before; a nightly joins only the very same nightly (docs/design/nightly-channel.md §3).
+fn host_refusal(host_build: &str, protocol: u32, mine: &nvf_build::Build) -> Option<String> {
+    let host = nvf_build::Build::parse(host_build);
+    if !mine.plays_with(&host) {
+        return Some(format!("The host runs NVForever {}, this game NVForever {}: both need the same build.", host.display(), mine.display()));
+    }
+    (protocol != crate::net::VERSION as u32).then(|| format!("The host runs another version of NVForever ({host_build}): update both games to the same one."))
+}
+
 #[cfg(test)]
 mod tests {
+    /// A nightly joins only the same nightly; stable builds go by the protocol number
+    /// (docs/design/nightly-channel.md §3).
+    #[test]
+    fn a_nightly_joins_only_the_same_nightly() {
+        use super::host_refusal;
+        use nvf_build::Build;
+        let p = crate::net::VERSION as u32;
+        let stable = Build::parse("0.9.2");
+        let nightly = Build::parse("0.9.2+nightly.20261210.1");
+        assert_eq!(host_refusal("0.9.2", p, &stable), None);
+        assert_eq!(host_refusal("0.9.1", p, &stable), None, "an older stable build with the same protocol, as before");
+        assert!(host_refusal("0.9.2", p + 1, &stable).unwrap().contains("another version"));
+        assert_eq!(host_refusal("0.9.2+nightly.20261210.1", p, &nightly), None);
+        let why = host_refusal("0.9.2", p, &nightly).unwrap();
+        assert_eq!(why, "The host runs NVForever 0.9.2, this game NVForever Nightly 10 Dec 2026 (after 0.9.2): both need the same build.");
+        assert!(host_refusal("0.9.2+nightly.20261211.1", p, &nightly).is_some());
+        assert!(host_refusal("0.9.2+nightly.20261210.1", p, &stable).is_some());
+    }
+
     /// A join with no path and no relay asks the host for UPnP only when the host's port
     /// was not opened (#5002 test 6).
     #[test]

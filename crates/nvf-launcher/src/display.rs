@@ -146,6 +146,8 @@ pub fn named_choices(key: &str) -> Option<Vec<Choice>> {
         "fsr-library" => &["Built-in", "Game folder"],
         "frame-generation-frames" => &["2x", "3x", "4x"],
         "decal-limit" => &["100", "200", "300", "500"],
+        // nvforever quality_governor.rs `Mode`, kept by name.
+        "adaptive-quality" => &["Off", "Balanced", "Aggressive"],
         // nvf-play reticle/look.rs `SIZES`, `THICKNESSES`, `GAPS`, `COLOURS`, kept by name.
         "crosshair-size" => &["Small", "Medium", "Large"],
         "crosshair-thickness" => &["Thin", "Medium", "Thick"],

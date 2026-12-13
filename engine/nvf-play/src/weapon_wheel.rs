@@ -668,7 +668,7 @@ fn act(n: usize, hotkeys: &Hotkeys, sim: &mut SimState, control: &mut PlayerCont
         return "Ammo Swap".into();
     }
     let slot = hotkeys.0[n];
-    let name = slot.map_or_else(String::new, |s| crate::menu::model::display_name(sim.forms, FormId(s.item)));
+    let name = slot.map_or_else(String::new, |s| crate::menu::model::display_name(&sim.world, FormId(s.item)));
     if !put_away {
         if let Some(s) = slot {
             let item = FormId(s.item);

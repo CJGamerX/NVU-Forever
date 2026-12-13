@@ -215,6 +215,7 @@ pub(super) enum GuestOutput {
     Hook(Vec<u8>),
     PreDamage(super::v02::combat_pipeline::DamageDecision),
     DialogueChoice(super::v02::dialogue_audio::DialogueResponse),
+    InteropCall(Result<Vec<u8>, types::Error>),
 }
 
 pub(super) enum GuestCall<'a> {
@@ -223,6 +224,7 @@ pub(super) enum GuestCall<'a> {
     Config(&'a str),
     Event(events::Event),
     EventV02(super::v02::events_v02::EventV02),
+    EventV03(super::v03::events_v03::EventV03),
     PreDamage(super::v02::combat_pipeline::PreDamageEvent),
     DialogueChoice(super::v02::dialogue_audio::DialogueChoiceEvent),
     Hook(hooks::Hook, Vec<u8>),
@@ -231,6 +233,11 @@ pub(super) enum GuestCall<'a> {
         id: u32,
         args: &'a [types::Value],
         context: &'a CallCtx,
+    },
+    InteropCall {
+        caller_mod_id: String,
+        fn_name: String,
+        payload: Vec<u8>,
     },
 }
 
@@ -272,6 +279,11 @@ impl GuestCall<'_> {
                     f.call_async(&mut tier.store, (event,)).await?;
                 }
             }
+            Self::EventV03(event) => {
+                if let Some(f) = tier.on_event_v03 {
+                    f.call_async(&mut tier.store, (event,)).await?;
+                }
+            }
             Self::PreDamage(event) => {
                 if let Some(f) = tier.on_pre_damage {
                     let (decision,) = f.call_async(&mut tier.store, (event,)).await?;
@@ -298,6 +310,19 @@ impl GuestCall<'_> {
                     .call_async(&mut tier.store, (id, args.to_vec(), context.clone()))
                     .await?;
                 return Ok(GuestOutput::Function(value));
+            }
+            Self::InteropCall {
+                caller_mod_id,
+                fn_name,
+                payload,
+            } => {
+                let f = tier.on_interop_call.ok_or_else(|| {
+                    wasmtime::Error::msg("guest on-interop-call export is missing")
+                })?;
+                let (value,) = f
+                    .call_async(&mut tier.store, (caller_mod_id, fn_name, payload))
+                    .await?;
+                return Ok(GuestOutput::InteropCall(value));
             }
         }
         Ok(GuestOutput::Unit)
