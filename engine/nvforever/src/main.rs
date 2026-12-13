@@ -330,6 +330,8 @@ mod place_layers;
 mod occlusion;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod room_beam_census;
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+mod env_light_log;
 mod rooms;
 mod terrain;
 mod terrain_surface;
@@ -2527,6 +2529,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Startup, move || info!("scene cube: off ({why})"));
     }
     scene_cube::install(&mut app, scene_mode, &scene_source);
+    // The developer aid NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1 (env_light_log.rs, #6467): one line per
+    // change of the world camera's environment sources, each source's light up, toward the
+    // horizon and down in one unit; only in a build with the aids, and nothing is added without it.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    env_light_log::install(&mut app, scene_mode.is_some());
     let start_upscaler = {
         let ini = start_given.as_ref().and_then(|_| settings::settings_text_at_start()).map(|text| settings::UpscalerIni::read(&text));
         settings::upscaler_after_ini(graphics.upscaler, ini.as_ref(), start_given.as_ref())
