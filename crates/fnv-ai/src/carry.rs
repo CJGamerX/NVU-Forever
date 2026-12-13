@@ -1765,6 +1765,27 @@ impl Ai {
             a.goal = Some(Goal::Near { place, radius, reference: None });
         }
         let a = &self.agents[&actor];
+        // A patroller taken off its point during the point's idle time (a random
+        // conversation walks it to its partner and turns it to face him; a push) goes
+        // back to the point for the rest of the wait, its clock running on, and faces
+        // the point's heading there (`arrived`); one left on its point, the partner of
+        // such a conversation, turns back to the heading. Before, the wait kept it where
+        // it was left, turned round, for the rest of a 10,000 s wait (#6519)
+        // [documented: a patrol point carries a facing, packages.md Patrol; GECK wiki,
+        // the heading marker "shows which way an actor standing there will face";
+        // hypothesis: that the original takes it back for the rest of the wait and does
+        // not run the point's script and topic again].
+        if let (Some(package), Activity::There, None, Some(_), None, Some(Goal::Route(route))) = (a.package, a.activity, &a.sandbox, a.wait_until, a.talk, &a.goal) {
+            let Some(&(point, place)) = route.points.get(a.route_at) else { return };
+            let feet = Place { space: a.walker.space, pos: a.walker.feet };
+            if self.within(feet, place, 0.0) {
+                self.face_patrol_point(game, actor, point);
+            } else {
+                self.log(game, actor, why(package, hdist(feet.pos, place.pos)));
+                self.plan(game, nav, actor, package, place, Some(point));
+            }
+            return;
+        }
         let (Some(package), Activity::There, None, None, None) = (a.package, a.activity, &a.sandbox, a.wait_until, a.talk) else { return };
         let feet = Place { space: a.walker.space, pos: a.walker.feet };
         let Some(goal) = a.goal.clone() else { return };
@@ -3858,6 +3879,18 @@ impl Ai {
             self.errand_arrived(game, nav, actor, package);
             return;
         }
+        // Back at the patrol point whose wait it was taken from (`back_to_package`): it
+        // stands out the rest of the wait facing the point, not arriving afresh.
+        if a.wait_until.is_some() {
+            if let Some(Goal::Route(r)) = &a.goal {
+                let point = r.points.get(a.route_at).map(|p| p.0);
+                a.activity = Activity::There;
+                if let Some(point) = point {
+                    self.face_patrol_point(game, actor, point);
+                }
+                return;
+            }
+        }
         let route = match &a.goal {
             Some(Goal::Route(r)) => Some((r.clone(), a.route_at)),
             _ => None,
@@ -3982,6 +4015,21 @@ impl Ai {
 
     /// Use the patrol point `point` when it is furniture that is free (or kept for
     /// `actor`) and fits it (`crate::furniture`).
+    /// Back on the patrol point it waits at (`back_to_package`, #6519): furniture at a
+    /// point with an idle time is used again, as on arrival (a conversation's starter gets
+    /// off it, `crate::social`); otherwise it turns to the point's heading.
+    fn face_patrol_point(&mut self, game: &mut Game, actor: FormId, point: FormId) {
+        if game.world.placed.get(point).and_then(|p| p.patrol_idle).is_some_and(|s| s > 0.0) {
+            self.use_patrol_furniture(game, actor, point);
+        }
+        if self.agents[&actor].using.is_some() {
+            return;
+        }
+        let Some(heading) = game.world.placed.get(point).map(|p| p.rot[2]) else { return };
+        self.agents.get_mut(&actor).expect("listed").face_to = Some(heading);
+        self.log(game, actor, AiEvent::ArrivalFacing { heading });
+    }
+
     fn use_patrol_furniture(&mut self, game: &Game, actor: FormId, point: FormId) {
         let furniture = game.world.placed.get(point).is_some_and(|p| game.data.furniture.contains_key(&p.base));
         if furniture && self.taken.get(&point).is_none_or(|u| *u == actor) && self.furniture.fits_assigned(game, actor, point) {

@@ -2591,6 +2591,55 @@ fn a_patrol_waits_out_a_points_idle_time() {
     assert!(s.game.events.iter().any(|e| said(&e.kind)), "says M2's topic");
 }
 
+/// Taken off its patrol point during the point's idle time (a random conversation walks
+/// it to its partner and turns it to face him; a push), a patroller goes back to the point
+/// for the rest of the wait and faces the point's heading again, without arriving afresh
+/// (the point's script and topic ran on the first arrival). Before, it stood where it was
+/// left, turned round, for the whole wait: the NCR veteran ranger at the Legate's camp
+/// (LegateCampRangerOliverGuard02REF, 10,000 s at his point; #6519).
+#[test]
+fn a_patroller_taken_off_its_point_mid_wait_goes_back_and_faces_the_point() {
+    use std::f32::consts::PI;
+    let mut f = fixture();
+    let heading = 1.2;
+    {
+        let m2 = f.refs.refs.get_mut(&FormId(M2)).unwrap();
+        m2.patrol_idle = Some(600.0);
+        m2.rot[2] = heading;
+    }
+    let mut s = sim(&f, &[R_PATROL]);
+    let actor = FormId(R_PATROL);
+    let waits = |s: &Sim| s.events(R_PATROL).iter().filter(|e| matches!(e, AiEvent::PatrolWait { patrol_point, .. } if patrol_point.0 == M2)).count();
+    for _ in 0..120 {
+        if waits(&s) > 0 {
+            break;
+        }
+        s.run(0.5);
+    }
+    assert_eq!(waits(&s), 1, "waits at M2");
+    s.run(1.0);
+    // Moved 60 units off the point and turned the other way, as after the walk to a
+    // conversation partner.
+    assert!(s.ai.stands(&s.game, actor));
+    assert!(s.ai.push(&mut s.game, &s.nav, actor, [-60.0, 0.0]) > 59.0);
+    let away = heading + PI;
+    s.ai.agents.get_mut(&actor).unwrap().walker.heading = away;
+    let feet = s.feet(R_PATROL);
+    s.game.set_actor_place(actor, Some(FormId(CELL_A)), feet, away).unwrap();
+    s.run(20.0);
+    let events = s.events(R_PATROL);
+    assert!(events.iter().any(|e| matches!(e, AiEvent::PushedBack { .. })), "goes back: {events:?}");
+    assert!(dist(s.feet(R_PATROL), [350.0, 350.0, 0.0]) <= 10.0, "at M2: {:?}", s.feet(R_PATROL));
+    let turned = s.ai.agents[&actor].walker.heading;
+    let off = (turned - heading).rem_euclid(2.0 * PI);
+    assert!(off.min(2.0 * PI - off) < 0.05, "faces M2's heading {heading}, not {turned}");
+    assert!((s.game.world.peek(actor).unwrap().rot[2] - turned).abs() < 1e-4, "the game has the heading");
+    // Still the same wait: not begun again, and not on to M3 yet.
+    assert_eq!(waits(&s), 1, "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, AiEvent::Trip { patrol_point: Some(p), .. } if p.0 == M3)), "{events:?}");
+    assert_eq!(s.ai.agents[&actor].activity, Activity::There);
+}
+
 /// A patroller restrained on arriving at a point (its result script's `setrestrained 1`
 /// before a line, as Pete's mural markers in the Nellis museum do) and released once the
 /// line is said goes on to the next point: the arrival, its script and its topic happen
