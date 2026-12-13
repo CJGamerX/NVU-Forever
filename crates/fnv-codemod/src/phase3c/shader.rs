@@ -314,6 +314,7 @@ fn validate_wrapped_wgsl_variant(
                     0
                 },
                 depth: 0,
+                loop_trips: 0,
             });
             continue;
         }
@@ -334,7 +335,7 @@ fn validate_wrapped_wgsl_variant(
         if audit
             .counters
             .iter()
-            .any(|p| audit.stores.iter().filter(|q| *q == p).count() != 1)
+            .any(|lv| audit.stores.iter().filter(|q| *q == lv).count() != 1)
         {
             return Err("loops may not modify their counter".into());
         }
@@ -531,6 +532,8 @@ struct Cost {
     expressions: usize,
     textures: usize,
     depth: usize,
+    /// Worst-case dynamic loop trips executed inside this block or callee (`0` if loop-free).
+    loop_trips: usize,
 }
 impl Cost {
     fn charge(&mut self, other: Self, times: usize) {
@@ -544,6 +547,26 @@ impl Cost {
             .textures
             .saturating_add(other.textures.saturating_mul(times));
         self.depth = self.depth.max(other.depth);
+        self.loop_trips = self
+            .loop_trips
+            .saturating_add(other.loop_trips.saturating_mul(times));
+    }
+}
+
+fn store_local(
+    expr: &naga::Arena<E>,
+    mut pointer: Handle<E>,
+) -> Result<Handle<naga::LocalVariable>, String> {
+    loop {
+        match expr[pointer] {
+            E::LocalVariable(local) => return Ok(local),
+            E::Access { base, .. } | E::AccessIndex { base, .. } => pointer = base,
+            ref other => {
+                return Err(format!(
+                    "forbidden store target {other:?} in mod post-shader"
+                ));
+            }
+        }
     }
 }
 
@@ -552,8 +575,8 @@ struct Audit<'a> {
     callees: &'a [Cost],
     statements: &'a mut usize,
     trips: usize,
-    counters: Vec<Handle<E>>,
-    stores: Vec<Handle<E>>,
+    counters: Vec<Handle<naga::LocalVariable>>,
+    stores: Vec<Handle<naga::LocalVariable>>,
 }
 impl Audit<'_> {
     fn block(&mut self, block: &[S]) -> Result<Cost, String> {
@@ -576,17 +599,29 @@ impl Audit<'_> {
                         }
                     }
                 }
-                S::Store { pointer, .. } => self.stores.push(*pointer),
+                S::Store { pointer, .. } => {
+                    self.stores
+                        .push(store_local(&self.f.expressions, *pointer)?);
+                }
                 S::Return { .. } | S::Break | S::Continue => (),
                 S::Block(inner) => cost.charge(self.block(inner)?, 1),
                 S::If { accept, reject, .. } => {
-                    cost.charge(self.block(accept)?, 1);
-                    cost.charge(self.block(reject)?, 1);
+                    let base_trips = cost.loop_trips;
+                    let a = self.block(accept)?;
+                    let r = self.block(reject)?;
+                    cost.charge(a, 1);
+                    cost.charge(r, 1);
+                    cost.loop_trips = base_trips.saturating_add(a.loop_trips.max(r.loop_trips));
                 }
                 S::Switch { cases, .. } => {
+                    let base_trips = cost.loop_trips;
+                    let mut branch_trips = 0usize;
                     for case in cases {
-                        cost.charge(self.block(&case.body)?, 1);
+                        let c = self.block(&case.body)?;
+                        branch_trips = branch_trips.max(c.loop_trips);
+                        cost.charge(c, 1);
                     }
+                    cost.loop_trips = base_trips.saturating_add(branch_trips);
                 }
                 S::Call { function, .. } => {
                     let mut callee = self.callees[function.index()];
@@ -602,9 +637,29 @@ impl Audit<'_> {
                     self.counters.push(counter);
                     // The final failed condition runs once more, not the payload.
                     let split = body.iter().take_while(|s| matches!(s, S::Emit(_))).count() + 1;
-                    cost.charge(self.block(&body[..split])?, trips + 1);
-                    cost.charge(self.block(&body[split..])?, trips);
-                    cost.charge(self.block(continuing)?, trips);
+                    let base_trips = cost.loop_trips;
+                    let head = self.block(&body[..split])?;
+                    let tail = self.block(&body[split..])?;
+                    let cont = self.block(continuing)?;
+                    // Per-loop-nest iteration budget (`codemod-shader-max-loops`,
+                    // "Maximum iterations of a proven bounded loop"): count both
+                    // this loop's own `trips` outer iterations and every inner loop
+                    // iteration executed across all `trips` entries (`trips * (1 + inner)`).
+                    // Independent top-level sequential loops (e.g., separable blur passes)
+                    // are each bounded by `self.trips` while fragment-wide work stays
+                    // capped by statements/expressions/textures; sequential loops inside
+                    // a helper still sum into `tail.loop_trips` if called inside an outer loop.
+                    let nested_trips = trips.saturating_mul(1usize.saturating_add(tail.loop_trips));
+                    if nested_trips > self.trips {
+                        return Err(format!(
+                            "nested loop trips {nested_trips} exceeds maximum {}",
+                            self.trips
+                        ));
+                    }
+                    cost.charge(head, trips + 1);
+                    cost.charge(tail, trips);
+                    cost.charge(cont, trips);
+                    cost.loop_trips = base_trips.saturating_add(nested_trips);
                 }
                 S::Loop { .. } => return Err("unproven loops are forbidden".into()),
                 S::Kill => return Err("discard is forbidden".into()),
@@ -620,7 +675,7 @@ impl Audit<'_> {
         &self,
         body: &naga::Block,
         continuing: &naga::Block,
-    ) -> Option<(Handle<E>, usize)> {
+    ) -> Option<(Handle<naga::LocalVariable>, usize)> {
         let expr = &self.f.expressions;
         let integer = |h: Handle<E>| match expr[h] {
             E::Literal(naga::Literal::I32(n)) => Some(i64::from(n)),
@@ -660,7 +715,10 @@ impl Audit<'_> {
         };
         let start = integer(self.f.local_variables[local].init?)?;
         let trips = usize::try_from(integer(right)? - start).ok()?;
-        if !(1..=self.trips).contains(&trips) || !emitted(body, left) {
+        if !(1..=self.trips).contains(&trips)
+            || !emitted(body, left)
+            || !emitted(body, *condition)
+        {
             return None;
         }
         let mut updates = continuing.iter().filter(|s| !matches!(s, S::Emit(_)));
@@ -682,14 +740,18 @@ impl Audit<'_> {
         let E::Load { pointer: source } = expr[left] else {
             return None;
         };
-        (*target == pointer
-            && source == pointer
+        (matches!(expr[*target], E::LocalVariable(l) if l == local)
+            && matches!(expr[source], E::LocalVariable(l) if l == local)
             && emitted(continuing, left)
+            && emitted(continuing, *value)
             && integer(right) == Some(1)
             && updates.next().is_none())
-        .then_some((pointer, trips))
+        .then_some((local, trips))
     }
 }
+#[cfg(test)]
+mod proptest_fuzz;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -703,6 +703,12 @@ impl NavGraph {
         }
         let (start, s_at) = self.nearest(from.space, from.pos, SNAP_RADIUS).ok_or(PathError::NoTriangle { which: "start", at: from.pos })?;
         let (goal, g_at) = self.nearest(to.space, to.pos, SNAP_RADIUS).ok_or(PathError::NoTriangle { which: "goal", at: to.pos })?;
+        // [design, #3273] The ordinary route found no way: before the retry searches
+        // triangles, a goal no drop or door leads to at all (every one counted) is out of
+        // reach at once, not after a search of everything round the start.
+        if !p.ledges && p.safe_drop_max.is_some() && self.no_drop_or_door_reaches(start, goal) {
+            return Err(PathError::Unreachable { expanded: 0 });
+        }
         // [design, #2716] Test the points against every refusing oriented footprint,
         // then exempt only these two triangles throughout this path's leg searches.
         if !self.door_endpoint_open(start, s_at, p) || !self.door_endpoint_open(goal, g_at, p) {

@@ -1676,16 +1676,28 @@ pub fn add_script_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     // (delaycounter 1 until MenuMode 1009), so a second talk after Stay Here never
     // opened one and the floor box never came back, issue #2424]. A call while it
     // still runs changes nothing, so a script adding it every frame does not restart it.
-    if e.current_package == Some(p) && e.package_goal_met {
+    let restart = e.current_package == Some(p) && e.package_goal_met;
+    if restart {
         e.package_goal_met = false;
         e.package_reached = false;
         e.ai_reset = true;
+        // Begun afresh here: `set_package` does not restart a finished errand a second time.
+        e.package_invalidated = false;
     }
     e.script_package = Some(p);
     if g.hold_for_talk(r, Some(p)) {
-        // The speaker of a co-op conversation takes it up once the conversation closes.
+        // The speaker of a co-op conversation takes it up once the conversation closes,
+        // begun afresh then (#7046).
+        if restart {
+            g.restart_package_or_hold(r, p);
+        }
     } else if g.runs_packages() {
         g.set_package(r, Some(p));
+        // `set_package` keeps the package it already runs as it is: begun afresh, it
+        // also gets its duration, start doors and begin script again (#7046).
+        if restart {
+            g.restart_package(r, p);
+        }
     } else {
         g.extra.entry(r).or_default().current_package = Some(p);
     }

@@ -102,8 +102,8 @@ pub struct Row {
     pub name: String,
     pub count: i32,
     /// Weight of one unit as authored (`None`: not decoded). Ammunition weighs nothing in
-    /// the totals outside Hardcore mode (the simulation's rule), but its row shows the
-    /// authored weight.
+    /// the totals outside Hardcore mode (the simulation's rule); the item figures show the
+    /// weight the player's rules count (`crate::pipboy::items::info_of`, #7396).
     pub weight: Option<f32>,
     /// Value of one unit.
     pub value: Option<i32>,

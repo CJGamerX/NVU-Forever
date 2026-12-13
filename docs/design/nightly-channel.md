@@ -246,8 +246,13 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
 
 ## 10. Bug reports
 
-- The issue templates gain a **Build** field (Stable 0.9.2 / Nightly + date), read from the
-  pause menu or launcher.
+- The Bug, Crash and Differs-from-the-original forms gain a required **Build** dropdown
+  (Stable / Nightly / Built from source) above the version field, and the version field asks
+  for the version line word for word (`0.9.2`, `Nightly 12 Dec 2026 (after 0.9.2)`, plus the
+  build id from the launcher). Where to find it: under the pause menu's column, and the
+  launcher's Version card. Done (#7818, part of #7279). No in-game link pre-fills a form:
+  "Report a Bug" opens the in-game report form, which already sends the channel and build id
+  (`reports/form.rs`).
 - The `player-report` issues the reports pipeline files carry the channel; a crash only seen
   on Nightly gets a `nightly` label.
 
