@@ -1521,8 +1521,7 @@ fn project_nevada_pn_nvse_shims_cover_expl_proj_list_and_condition_penalty() {
         b.extend(0u32.to_le_bytes()); // sound_level
         b
     };
-    let mut proj_data = vec![0u8; 84];
-    proj_data[36..40].copy_from_slice(&PN_EXPL.to_le_bytes()); // DATA/explosion
+    let proj_data = vec![0u8; 84];
 
     let cell = record(b"CELL", 0, PN_CELL, &[sub(b"EDID", z("PnCell")), sub(b"DATA", vec![1])]);
     let expl_ref = record(b"REFR", 0, PN_EXPL_REF, &[sub(b"EDID", z("PnExplRef")), sub(b"NAME", PN_EXPL.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
@@ -1570,65 +1569,83 @@ fn project_nevada_pn_nvse_shims_cover_expl_proj_list_and_condition_penalty() {
     let mut g = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(PN_CELL)));
 
-    // Vanilla-unchanged defaults and unconfirmed native opcode remains 0 before any PN_* call.
-    assert_eq!(q(&mut g, r#"SetFunctionValue (GetCommandOpcode "PN_GetProjectileExplosion")"#), n(0.0));
-    assert!((g.condition_damage_penalty() - 0.67).abs() < 1e-6);
-    assert!((g.weapon_condition_mult(0.5) - (1.0 - 0.25 * 0.67)).abs() < 1e-6);
+    for (name, opcode) in [
+        ("PN_GetProjectileExplosion", 8485),
+        ("PN_GetExplosionDamage", 8486),
+        ("PN_GetExplosionForce", 8487),
+        ("PN_SetExplosionForce", 8489),
+        ("PN_ListClear", 8490),
+        ("PN_SetConditionDamagePenalty", 8492),
+    ] {
+        assert_eq!(q(&mut g, &format!(r#"SetFunctionValue (GetCommandOpcode "{name}")"#)), n(f64::from(opcode)));
+    }
 
-    // PN_GetProjectileExplosion reads authored PROJ DATA/explosion and respects JIP overrides.
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetProjectileExplosion PnProj)"), XVal::Ref(PN_EXPL));
-    q(&mut g, "SetProjectileExplosion PnProj PnExplAlt");
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetProjectileExplosion PnProj)"), XVal::Ref(PN_EXPL_ALT));
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetProjectileExplosion PnExpl)"), XVal::Ref(0));
+    // wpn_02: an explicit null JIP argument leaves the second override in place.
+    for (arg, expected) in [("", 0), ("PnExpl", PN_EXPL), ("PnExplAlt", PN_EXPL_ALT), ("0", PN_EXPL_ALT)] {
+        if !arg.is_empty() {
+            q(&mut g, &format!("SetProjectileExplosion PnProj {arg}"));
+        }
+        for cmd in ["PN_GetProjectileExplosion", "GetProjectileExplosion"] {
+            assert_eq!(q(&mut g, &format!("SetFunctionValue ({cmd} PnProj)")), XVal::Ref(expected));
+        }
+    }
+    for arg in ["PnExpl", "0"] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_GetProjectileExplosion {arg})")), XVal::Ref(0));
+    }
 
-    // PN_GetExplosionDamage / PN_GetExplosionForce work on base forms AND placed EXPL references.
+    // wpn_03: explicit forms, shared EXPL traits, zero setter return and signed force.
     assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionDamage PnExpl)"), n(85.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionTraitNumeric PnExpl 1)"), n(85.0));
+    q(&mut g, "SetExplosionTraitNumeric PnExpl 1 123.5");
+    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionDamage PnExpl)"), n(123.5));
     assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(120.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PnExplRef.PN_GetExplosionDamage)"), n(85.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PnExplRef.PN_GetExplosionForce)"), n(120.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionDamage PnProj)"), n(0.0));
-
-    // PN_SetExplosionForce updates the canonical DATA/force override shared with JIP & explosion_traits.
-    q(&mut g, "PN_SetExplosionForce 175 PnExpl");
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(175.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PnExplRef.PN_GetExplosionForce)"), n(175.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionTraitNumeric PnExpl 0)"), n(175.0));
-    assert_eq!(g.explosion_traits(FormId(PN_EXPL)).unwrap().force, 175.0);
-
-    // Reference-subject form of PN_SetExplosionForce and coherence with JIP damage setter.
+    for cmd in ["PN_GetExplosionDamage PnProj", "PN_GetExplosionForce PnProj", "PN_SetExplosionForce 99 PnProj"] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue ({cmd})")), n(0.0));
+    }
+    assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionTraitNumeric PnExpl 0)"), n(120.0));
+    for force in [175.5, 0.0, -25.0] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_SetExplosionForce {force} PnExpl)")), n(0.0));
+        assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(force));
+        assert_eq!(q(&mut g, "SetFunctionValue (GetExplosionTraitNumeric PnExpl 0)"), n(force));
+        assert_eq!(g.explosion_traits(FormId(PN_EXPL)).unwrap().force, force as f32);
+        assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExplAlt)"), n(50.0));
+    }
+    // A subject alone must never select the target.
     q(&mut g, "PnExplRef.PN_SetExplosionForce 210");
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(210.0));
-    q(&mut g, "SetExplosionTraitNumeric PnExpl 1 95");
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionDamage PnExpl)"), n(95.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (PnExplRef.PN_GetExplosionForce)"), n(0.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(-25.0));
 
-    // PN_ListClear clears FLST forms via canonical edited_list state and rejects non-FLST forms.
-    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(2.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_ListClear PnExpl)"), n(0.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_ListClear PnProj)"), n(0.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(2.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(210.0));
-    assert_eq!(q(&mut g, "SetFunctionValue (PN_GetProjectileExplosion PnProj)"), XVal::Ref(PN_EXPL_ALT));
-    q(&mut g, "PN_ListClear PnList");
-    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(0.0));
-    q(&mut g, "ListAddForm PnList PnExpl");
-    assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(1.0));
+    // wpn_04: null, authored, empty and repopulated. Non-FLST safety is [design].
+    for arg in ["0", "PnExpl", "PnProj"] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_ListClear {arg})")), n(0.0));
+    }
+    for count in [2.0, 0.0, 2.0] {
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(count));
+        assert_eq!(q(&mut g, "SetFunctionValue (PN_ListClear PnList)"), n(0.0));
+        assert_eq!(q(&mut g, "SetFunctionValue (ListGetCount PnList)"), n(0.0));
+        if count == 0.0 {
+            q(&mut g, "ListAddForm PnList PnExpl");
+            q(&mut g, "ListAddForm PnList PnExplAlt");
+        }
+    }
 
-    // PN_SetConditionDamagePenalty updates the canonical condition damage penalty and weapon damage mult.
-    q(&mut g, "PN_SetConditionDamagePenalty 1.0");
-    assert!((g.condition_damage_penalty() - 1.0).abs() < 1e-6);
-    assert_eq!(q(&mut g, "SetFunctionValue (GetConditionDamagePenalty)"), n(1.0));
-    assert!((g.weapon_condition_mult(0.5) - 0.75).abs() < 1e-6);
-
-    // Negative penalty clamps to 0.0 (matching SetConditionDamagePenalty).
-    q(&mut g, "PN_SetConditionDamagePenalty -0.5");
-    assert_eq!(g.condition_damage_penalty(), 0.0);
-    assert!((g.weapon_condition_mult(0.5) - 1.0).abs() < 1e-6);
+    // wpn_05: reject both outliers from 0.20, accept both endpoints and restore.
+    let jip = q(&mut g, "SetFunctionValue (GetConditionDamagePenalty)");
+    assert_eq!(g.condition_damage_penalty(), 0.67);
+    for (input, expected) in [(0.2, 0.2), (-0.5, 0.2), (0.2, 0.2), (2.0, 0.2), (0.0, 0.0), (1.0, 1.0), (0.67, 0.67)] {
+        assert_eq!(q(&mut g, &format!("SetFunctionValue (PN_SetConditionDamagePenalty {input})")), n(0.0));
+        assert_eq!(g.condition_damage_penalty(), expected);
+        assert_eq!(q(&mut g, "SetFunctionValue (GetConditionDamagePenalty)"), jip);
+        assert!((g.weapon_condition_mult(0.25) - (1.0 - 0.5 * expected)).abs() < 1e-6);
+    }
+    q(&mut g, "SetConditionDamagePenalty 0.5");
+    assert_eq!(g.condition_damage_penalty(), 0.5);
 
     // Session-scoped state resets cleanly on a fresh Game.
     let world_reloaded = World::new(&forms, &refs, SimConfig::default());
     let mut g_reloaded = Game::new(&data, world_reloaded, GameConfig { strict: true, ..GameConfig::default() });
     g_reloaded.player_entered(Some(FormId(PN_CELL)));
-    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (PN_GetProjectileExplosion PnProj)"), XVal::Ref(PN_EXPL));
+    assert_eq!(q(&mut g_reloaded, "SetFunctionValue (PN_GetProjectileExplosion PnProj)"), XVal::Ref(0));
     assert_eq!(q(&mut g_reloaded, "SetFunctionValue (PN_GetExplosionForce PnExpl)"), n(120.0));
     assert_eq!(q(&mut g_reloaded, "SetFunctionValue (ListGetCount PnList)"), n(2.0));
     assert!((g_reloaded.condition_damage_penalty() - 0.67).abs() < 1e-6);
