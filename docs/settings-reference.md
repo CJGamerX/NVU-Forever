@@ -2172,6 +2172,21 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - Command-line switches: `--no-grass`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `texture-size`: Texture size
+
+- On the page: Half or Quarter: world textures load smaller and use less video memory. Menus
+  keep full size. Takes effect at the next start.
+- In full: [design, #3780] A list: Full (the default), Half, Quarter. Half and Quarter leave
+  the largest one or two mip levels of each world texture out as it loads, never below 64
+  texels on the longer side nor fewer than 3 levels; a block-compressed texture keeps a
+  largest level whose sides are multiples of 4. Interface pictures (those in an `interface`
+  folder: the main menu, the base game's loading screens, the credits), fonts and cube maps
+  keep every level; distant (LOD) textures read from files are cut like the others. Read once
+  at the start, so a change applies at the next start. No quality preset sets it. Kept in the INI as `Full`, `Half` or `Quarter`. The test aid
+  `NVF_TEXTURE_SIZE` (a choice's name, or 0, 1, 2) overrides the saved row for a run. The
+  original's `iTexMipMapSkip` is not read.
+- Registered in `engine/nvforever/src/texture_size.rs`
+
 ### `anisotropic`: Anisotropic filtering 16x
 
 - On the page: On: textures seen at a slant stay sharp further (16x instead of 8x). For
