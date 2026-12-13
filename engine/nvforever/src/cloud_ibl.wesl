@@ -545,14 +545,18 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
             m.x = m.x * deck.z;
         }
         if m.x > 0.02 {
-            let local_top = max(mix(0.24, 1.0, m.y) * top_k, 0.16);
+            // LAB relief: closed before the slab's top, and its base fade from the floor, as
+            // arch_density_deck has them.
+            let h_top = min(1.0, (domain_h + (above_d - above)) / domain_h);
+            let base_lo = max(-(above_d - above), 0.0);
+            let local_top = min(max(mix(0.24, 1.0, m.y) * top_k, 0.16), h_top);
             let h_in = h_d / local_top;
             if h_in < 1.0 {
                 let lut = textureSampleLevel(vc_height_lut, vc_clamp_sampler, vec2<f32>(h_in, (0.5 + clamp(m.z, 0.0, 1.0) * 3.0) / 8.0), 0.0);
                 let prof = lut.r;
                 if prof > 0.01 {
                     let s_eff = clamp(m.x * prof - 0.18, 0.0, 1.0);
-                    let base_fade = smoothstep(0.0, 900.0, above_d);
+                    let base_fade = smoothstep(base_lo, base_lo + 900.0, above);
                     let top_fade = smoothstep(0.0, 1100.0, (local_top - h_d) * domain_h);
                     let ramp = mix(0.18, 1.0, smoothstep(0.0, 0.55, s_eff));
                     let stops = clamp(vc_arch.carve.w * 0.72, 2.2, 4.0);

@@ -363,7 +363,11 @@ fn arch_density_deck(
         let n_sc = textureSampleLevel(vc_shape_volume, noise_sampler, q_s, clamp(log2(foot_s * 2.3 / ARCH_SHAPE_TEXEL), 0.0, 5.0)).r;
         scud = vc_arch.ground_bounce.w * 0.8 * scud_band * (1.0 - smoothstep(0.26, 0.40, n_sc));
     }
-    let local_top = max(mix(0.24, 1.0, m.y) * top_k, 0.16);
+    // LAB relief: a deck whose profile is read lower (thin rolls) or taller (`top_k` over 1) closes
+    // before the slab's top: its top held to where the profile stands at `above = domain_h`, so the
+    // column ends in its own top fade, not in the slab's ceiling (1 without relief: unchanged).
+    let h_top = min(1.0, (domain_h + (above_d - above)) / domain_h);
+    let local_top = min(max(mix(0.24, 1.0, m.y) * top_k, 0.16), h_top);
     if h_d >= local_top {
         return arch_scud_out(0.0, scud, 1.0, 1.0);
     }
@@ -423,8 +427,13 @@ fn arch_density_deck(
     let s3 = clamp(s2 / z_edge, 0.0, 1.0);
     let deck_stops = max(vc_arch.carve.w * 0.86, 3.2);
     let base_undulate = mix(1400.0, 2400.0, w_storm) * n_s;
+    // The base fade, read on the slab's own height: where the relief lowers the deck by more than
+    // its undulation, the fade starts at the slab's floor instead of below it, so a roll that comes
+    // down ends in its fade, not cut flat by the floor (without relief, or lowered less: the same
+    // fade as before, `smoothstep(base_undulate, base_undulate + 1500, above_d)`).
+    let base_lo = max(base_undulate - (above_d - above), 0.0);
     let sigma = vc_arch.ground_bounce.w * 1.15 * exp2(-deck_stops * (1.0 - s3))
-        * smoothstep(0.0, 0.08, s3) * smoothstep(base_undulate, base_undulate + 1500.0, above_d);
+        * smoothstep(0.0, 0.08, s3) * smoothstep(base_lo, base_lo + 1500.0, above);
     return arch_scud_out(sigma, scud, h_local, amb_h);
 }
 

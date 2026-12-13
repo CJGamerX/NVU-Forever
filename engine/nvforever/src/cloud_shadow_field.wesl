@@ -500,7 +500,11 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
             top_k = deck.y;
             cov = cov * deck.z;
         }
-        let local_top = max(mix(0.24, 1.0, m.y) * top_k, 0.16);
+        // LAB relief: closed before the slab's top, and its base fade from the floor, as
+        // arch_density_deck has them.
+        let h_top = min(1.0, (domain_h + (above_d - above)) / domain_h);
+        let base_lo = max(-(above_d - above), 0.0);
+        let local_top = min(max(mix(0.24, 1.0, m.y) * top_k, 0.16), h_top);
         if cov > 0.02 && h_d < local_top {
             let h_local = clamp(h_d / local_top, 0.0, 1.0);
             let lut_v = (0.5 + clamp(m.z, 0.0, 1.0) * 3.0) / 8.0;
@@ -520,7 +524,7 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
                     let s3 = clamp(s2 / z_edge, 0.0, 1.0);
                     let deck_stops = max(vc_arch.carve.w * 0.84, 3.2);
                     sigma_deck = vc_arch.ground_bounce.w * 1.18 * exp2(-deck_stops * (1.0 - s3))
-                        * smoothstep(0.0, 0.08, s3) * smoothstep(0.0, 500.0, above_d);
+                        * smoothstep(0.0, 0.08, s3) * smoothstep(base_lo, base_lo + 500.0, above);
                 }
             }
         }
