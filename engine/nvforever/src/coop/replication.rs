@@ -1948,18 +1948,18 @@ pub(super) fn shots_out(mut coop: ResMut<Coop>, combat: Option<ResMut<nvf_play::
     // A guest's stand-in fires in this world too: that guest has its shot already.
     let theirs: Vec<u32> = coop.peers.values().filter_map(|p| p.actor.map(|a| a.0)).collect();
     let coop = &mut *coop;
-    let sent = shots_for(&launched, &theirs, &mut coop.repl.shot_gate, time.elapsed_secs());
+    let sent = shots_for(&launched, &theirs, &mut coop.repl.shot_gate, time.elapsed_secs(), std::time::Instant::now());
     coop.repl.shots.extend(sent);
 }
 
 /// The wire shots for the `launched` ones of this game: not a guest's stand-in's (`theirs`:
 /// their references) and no faster than [`repl::SHOT_GAP`] a shooter and projectile.
-fn shots_for(launched: &[nvf_play::combat::Launch], theirs: &[u32], gate: &mut ShotGate, now: f32) -> Vec<Shot> {
+fn shots_for(launched: &[nvf_play::combat::Launch], theirs: &[u32], gate: &mut ShotGate, now: f32, sampled: std::time::Instant) -> Vec<Shot> {
     launched
         .iter()
         .filter(|l| !theirs.contains(&l.shooter.0))
         .filter(|l| gate.allow(l.shooter.0, l.projectile.0, now))
-        .map(|l| Shot { projectile: l.projectile.0, weapon: l.weapon.0, shooter: l.shooter.0, origin: l.at, dir: l.dir, age_ms: 0 })
+        .map(|l| Shot { projectile: l.projectile.0, weapon: l.weapon.0, shooter: l.shooter.0, origin: l.at, dir: l.dir, age_ms: sampled.saturating_duration_since(l.started).as_millis().min(u128::from(Shot::AGE_MAX_MS)) as u16 })
         .collect()
 }
 
@@ -2230,20 +2230,21 @@ mod tests {
     use super::*;
 
     fn launch(shooter: u32, projectile: u32) -> nvf_play::combat::Launch {
-        nvf_play::combat::Launch { projectile: FormId(projectile), weapon: FormId(0x77), shooter: FormId(shooter), at: [10.0, 20.0, 30.0], dir: [0.0, 1.0, 0.0] }
+        nvf_play::combat::Launch { started: std::time::Instant::now(), projectile: FormId(projectile), weapon: FormId(0x77), shooter: FormId(shooter), at: [10.0, 20.0, 30.0], dir: [0.0, 1.0, 0.0] }
     }
 
     #[test]
     fn the_host_sends_a_flame_as_a_shot_and_not_faster_than_the_gap_or_a_guests_own() {
         let mut gate = ShotGate::default();
         let flame = launch(0x100, 0x55);
-        let sent = shots_for(&[flame], &[], &mut gate, 1.0);
-        assert_eq!(sent, vec![Shot { projectile: 0x55, weapon: 0x77, shooter: 0x100, origin: [10.0, 20.0, 30.0], dir: [0.0, 1.0, 0.0], age_ms: 0 }]);
+        let sampled = flame.started + std::time::Duration::from_millis(40);
+        let sent = shots_for(&[flame], &[], &mut gate, 1.0, sampled);
+        assert_eq!(sent, vec![Shot { projectile: 0x55, weapon: 0x77, shooter: 0x100, origin: [10.0, 20.0, 30.0], dir: [0.0, 1.0, 0.0], age_ms: 40 }]);
         // The same shooter's next flame a frame later is not sent; one a gap later is.
-        assert!(shots_for(&[flame], &[], &mut gate, 1.0 + 1.0 / 60.0).is_empty());
-        assert_eq!(shots_for(&[flame], &[], &mut gate, 1.0 + repl::SHOT_GAP + 0.01).len(), 1);
+        assert!(shots_for(&[flame], &[], &mut gate, 1.0 + 1.0 / 60.0, sampled).is_empty());
+        assert_eq!(shots_for(&[flame], &[], &mut gate, 1.0 + repl::SHOT_GAP + 0.01, sampled + std::time::Duration::from_secs(1))[0].age_ms, Shot::AGE_MAX_MS);
         // A guest's stand-in's shot goes nowhere: that guest has it already.
-        assert!(shots_for(&[launch(0x200, 0x55)], &[0x200], &mut ShotGate::default(), 5.0).is_empty());
+        assert!(shots_for(&[launch(0x200, 0x55)], &[0x200], &mut ShotGate::default(), 5.0, sampled).is_empty());
         // What went is what the guest unpacks.
         assert_eq!(repl::unpack_shot(&repl::pack_shot(&sent[0])), Some(sent[0]));
     }

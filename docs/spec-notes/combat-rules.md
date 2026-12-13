@@ -1820,6 +1820,12 @@ animation.md §9.9.
   and its sound where it lands. The copy has no explosion and writes no hit, push or
   damage: the blast, the damage and the burning are the host's world's. [hypothesis: ten
   a second reads as the whole stream of a flamer; not compared with the original.]
+  [design] The host measures time from launch to collection, capped at 250 ms.
+  The reliable stream does not refresh this age on resend, so a lost packet
+  can still make a flight appear late. Audience selection uses the host
+  player's place. Guests in another interior receive no flights there.
+  Remote visuals do not contribute local detection sounds. A beam without
+  a fade is visible for its arrival frame only.
 - **Open:** whether the game draws a hitscan bullet at all outside its tracer chance,
   and at what speed; whether a billboard shows +z or −z (the flash glows and the beam
   show with +z); the flame's model has no shape of its own (add-on nodes only): its
