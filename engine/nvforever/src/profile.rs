@@ -12,7 +12,8 @@
 //! name), the schedules, the render graph's nodes and the render app's systems. They exist
 //! only in a build with Bevy's `trace` feature (`cargo build --release --features
 //! profile`); without it the lines say no spans were seen. The layer is installed only
-//! when the variable is set.
+//! when the variable is set. rapier's own inner spans are filtered out of that build
+//! ([`SOLVER_SPAN_DIRECTIVES`], #2871); `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1` keeps them.
 //!
 //! A frame of 100 ms or more ([`HITCH_MS`], real time from one frame's report to the
 //! next; `NVF_PLAY_TEST_PROFILE_HITCH_MS=<ms>` sets another threshold, to see what the
@@ -164,8 +165,56 @@ pub fn ai_lock_serial(serial: u64) {
     }
 }
 
-/// Time per span key in the current window: (seconds, entries).
-static TOTALS: Mutex<Option<HashMap<String, (f64, u64)>>> = Mutex::new(None);
+/// Time per span key: (seconds, entries), in the current window (`totals`) and since the
+/// last frame's report (`frame`). One lock for both, taken once per span exit (#2871).
+struct Sums {
+    totals: Option<HashMap<String, (f64, u64)>>,
+    frame: Option<HashMap<String, (f64, u64)>>,
+}
+
+static SUMS: Mutex<Sums> = Mutex::new(Sums { totals: None, frame: None });
+
+/// Adds one exit of `key` to a map, allocating the key only the first time it is seen.
+fn add_exit(map: &mut Option<HashMap<String, (f64, u64)>>, key: &str, secs: f64) {
+    let map = map.get_or_insert_with(HashMap::new);
+    let e = match map.get_mut(key) {
+        Some(e) => e,
+        None => map.entry(key.to_string()).or_default(),
+    };
+    e.0 += secs;
+    e.1 += 1;
+}
+
+/// The filter directives the `profile` build adds to the log filter: rapier's own spans
+/// (its `#[profiling::function]`s, at INFO level, which Bevy's `trace` feature turns into
+/// spans through `bevy_render`'s `profiling/profile-with-tracing`) are left out, so the
+/// solver's tens of thousands of inner calls a frame in a battle do not each pay the span
+/// layers' cost (#2871: [observed] `battle-50` 36 ms a frame in the profile build against
+/// 19 ms in release). Their warnings and errors stay. `phys::world_step` and the other
+/// `phys::*` spans around the step, and the solver timers (`fnv-phys/solver-timers`),
+/// stay. `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS=1` keeps rapier's spans, for profiling the
+/// solver itself. A `RUST_LOG` variable replaces the whole filter, these directives too.
+pub const SOLVER_SPAN_DIRECTIVES: &str = "rapier3d=warn,parry3d=warn";
+
+/// [`SOLVER_SPAN_DIRECTIVES`] when they apply: in a `profile` build, unless `keep`
+/// (`NVF_PLAY_TEST_PROFILE_SOLVER_SPANS`) asks for the spans.
+fn solver_span_directives(profile_build: bool, keep: Option<&str>) -> Option<&'static str> {
+    let keep = keep.is_some_and(|v| !v.trim().is_empty() && v.trim() != "0");
+    (profile_build && !keep).then_some(SOLVER_SPAN_DIRECTIVES)
+}
+
+/// The log filter with the profile build's directives added (`filter`: the one it starts from).
+pub fn log_filter(filter: String) -> String {
+    let keep = std::env::var("NVF_PLAY_TEST_PROFILE_SOLVER_SPANS").ok();
+    log_filter_from(filter, cfg!(feature = "profile"), keep.as_deref())
+}
+
+fn log_filter_from(filter: String, profile_build: bool, keep: Option<&str>) -> String {
+    match solver_span_directives(profile_build, keep) {
+        Some(d) => format!("{},{d}", filter.trim_end_matches(',')),
+        None => filter,
+    }
+}
 
 /// NPC outfit work in this report window. Callers accumulate locally, then add once
 /// per system call; no per-actor locks and no timings when profiling is disabled.
@@ -203,9 +252,6 @@ pub fn outfit_replacements(count: usize, ms: f64) {
 /// and the window's frame took 100-500 ms on long tours with nothing else in them).
 static PIPELINES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PIPELINES_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Time per span key since the last frame's report: (seconds, entries).
-static FRAME: Mutex<Option<HashMap<String, (f64, u64)>>> = Mutex::new(None);
 
 /// The layer, when the profile is asked for.
 pub fn layer() -> Option<BoxedLayer> {
@@ -287,15 +333,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for SpanTimes {
         let Some(t) = ext.get_mut::<Timing>() else { return };
         let Some(at) = t.entered.take() else { return };
         let secs = at.elapsed().as_secs_f64();
-        let mut totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner());
-        let e = totals.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
-        e.0 += secs;
-        e.1 += 1;
-        drop(totals);
-        let mut frame = FRAME.lock().unwrap_or_else(|e| e.into_inner());
-        let e = frame.get_or_insert_with(HashMap::new).entry(t.key.clone()).or_default();
-        e.0 += secs;
-        e.1 += 1;
+        let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        add_exit(&mut sums.totals, &t.key, secs);
+        add_exit(&mut sums.frame, &t.key, secs);
     }
 }
 
@@ -812,7 +852,7 @@ fn report(
     *pipelines_before = pipelines;
     // A slow frame's own spans: those ended since the last report, whatever the thread.
     let now = Instant::now();
-    let frame = FRAME.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let frame = SUMS.lock().unwrap_or_else(|e| e.into_inner()).frame.take().unwrap_or_default();
     if let Some(at) = last.replace(now) {
         let ms = now.duration_since(at).as_secs_f64() * 1000.0;
         if ms >= hitch_ms() {
@@ -836,7 +876,7 @@ fn report(
     if w.since < w.every {
         return;
     }
-    let totals = TOTALS.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
+    let totals = SUMS.lock().unwrap_or_else(|e| e.into_inner()).totals.take().unwrap_or_default();
     let frames = w.frames.max(1) as f64;
     let cpu = process_cpu_secs();
     let cpu_ms = cpu.zip(w.cpu_at).map(|(now, at)| (now - at) * 1000.0 / frames);
@@ -1375,6 +1415,42 @@ fn task_stat(stat: &str) -> Option<(String, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn solver_spans_are_left_out_of_the_profile_build_only() {
+        assert_eq!(solver_span_directives(true, None), Some(SOLVER_SPAN_DIRECTIVES));
+        assert_eq!(solver_span_directives(true, Some("0")), Some(SOLVER_SPAN_DIRECTIVES));
+        assert_eq!(solver_span_directives(true, Some("1")), None);
+        assert_eq!(solver_span_directives(false, None), None);
+    }
+
+    #[test]
+    fn solver_span_filter_drops_rapier_spans_and_keeps_the_rest() {
+        use bevy::log::tracing::{self, Level};
+        use bevy::log::tracing_subscriber::{layer::SubscriberExt, EnvFilter, Registry};
+        // As the LogPlugin builds it: its level (INFO), then the filter.
+        let filter = format!("info,{}", log_filter_from(bevy::log::DEFAULT_FILTER.to_string(), true, None));
+        let subscriber = Registry::default().with(EnvFilter::try_new(&filter).expect("the directives parse"));
+        tracing::subscriber::with_default(subscriber, || {
+            // rapier's `#[profiling::function]` spans: INFO, under the rapier3d target.
+            assert!(tracing::span!(target: "rapier3d::dynamics::solver", Level::INFO, "solve").is_disabled());
+            assert!(tracing::span!(target: "parry3d::query", Level::INFO, "cast").is_disabled());
+            assert!(tracing::enabled!(target: "rapier3d::dynamics", Level::WARN));
+            // The engine's own spans around the step stay.
+            assert!(!tracing::span!(target: "nvf_play::player", Level::INFO, "phys::world_step").is_disabled());
+        });
+    }
+
+    #[test]
+    fn exits_add_up_under_their_key() {
+        let mut map = None;
+        add_exit(&mut map, "phys::world_step", 0.5);
+        add_exit(&mut map, "phys::world_step", 0.25);
+        add_exit(&mut map, "other", 1.0);
+        let map = map.unwrap();
+        assert_eq!(map["phys::world_step"], (0.75, 2));
+        assert_eq!(map["other"], (1.0, 1));
+    }
 
     #[test]
     fn particles_line_gives_per_frame_counts() {
