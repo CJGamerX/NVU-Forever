@@ -35,6 +35,7 @@ fnv-util = { path = "../fnv-util" }
 # The game's settings menu: its tabs, categories and row order, and the menu file it writes
 # beside NVForever.ini (src/catalog.rs), so the Settings page is the game's.
 nvf-settings-layout = { path = "../nvf-settings-layout" }
+nvf-build = { path = "../nvf-build" }
 # DLSS: NVIDIA's licence and the game's own download, checks and folder (src/dlss.rs, #2765).
 nvf-dlss-files = { path = "../nvf-dlss-files", optional = true }
 # A new install ID after "Delete them now" (src/reports.rs), as the game makes it.
