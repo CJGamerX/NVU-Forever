@@ -21,6 +21,7 @@ pub mod aim_zoom;
 pub mod touch_action_presentation;
 pub mod touch_movement;
 pub mod ambient;
+pub mod audio_probe;
 pub mod audio_out;
 pub mod bindings;
 pub mod blocking;
