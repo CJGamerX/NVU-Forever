@@ -503,6 +503,8 @@ pub struct ShotVisuals {
 /// a missile that flies, not a hitscan bullet or a lobbed grenade ([`launch_worth`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Launch {
+    /// Monotonic host time, never serialized. Only the elapsed interval travels.
+    pub started: std::time::Instant,
     pub projectile: FormId,
     pub weapon: FormId,
     pub shooter: FormId,
@@ -522,7 +524,7 @@ fn note_launch(launched: &mut Vec<Launch>, first: Option<&Projectile>, projectil
     if launched.len() >= LAUNCHED_MAX {
         launched.remove(0);
     }
-    launched.push(Launch { projectile, weapon, shooter, at, dir: vec::normalize(p.vel) });
+    launched.push(Launch { started: std::time::Instant::now(), projectile, weapon, shooter, at, dir: vec::normalize(p.vel) });
 }
 
 /// Whether a projectile's flight is worth sending to the other players' games: a flame, a
@@ -7242,30 +7244,31 @@ fn fly_remote(
             started.push((f, r.lead.clamp(0.0, 0.25)));
         }
     }
-    let mut landed: Vec<(FormId, FormId, Vec<crate::remote_shot::Landed>)> = Vec::new();
+    let mut landed: Vec<(FormId, Vec<crate::remote_shot::Landed>)> = Vec::new();
     {
         let world = view(&mut phys, script.as_deref(), Some(&sim));
         for f in &mut c.remote.flying {
             let l = f.step(&world, dt);
-            landed.push((f.weapon, f.owner, l));
+            landed.push((f.weapon, l));
         }
         for (mut f, lead) in started {
             // Run up to the present, with this frame's step, so it is drawn where it is.
             let mut l = crate::remote_shot::advance(&mut f, &world, lead);
             l.extend(f.step(&world, dt));
-            landed.push((f.weapon, f.owner, l));
+            landed.push((f.weapon, l));
+            visuals.flying.extend(f.arrival_flash());
             c.remote.flying.push(f);
         }
     }
     c.remote.flying.retain(crate::remote_shot::Flight::alive);
     visuals.flying.extend(c.remote.flying.iter().filter_map(crate::remote_shot::Flight::visual));
     let Some(s) = sfx.as_deref() else { return };
-    for (weapon, shooter, hits) in landed {
+    for (weapon, hits) in landed {
         for h in hits {
             let (impact, _) = impact_for(s, script.as_deref(), &sim, weapon, h.actor, h.material);
             let Some(impact) = impact else { continue };
             let actor = h.actor.map(actor_ref);
-            show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter, point: h.point, normal: h.normal, dir: h.dir, actor, no_spray: false, no_decal: false, splatter: false }, &mut sounds, &mut impacts);
+            show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: FormId(0), point: h.point, normal: h.normal, dir: h.dir, actor, no_spray: false, no_decal: false, splatter: false, shot: None }, &mut sounds, &mut impacts);
         }
     }
 }
@@ -11247,7 +11250,7 @@ mod launch_tests {
         note_launch(&mut c.launched, Some(&proj("Missile", true)), FormId(0x56), FormId(0x78), FormId(0x100), [1.0, 2.0, 3.0]);
         note_launch(&mut c.launched, None, FormId(0x57), FormId(0x78), FormId(0x100), [1.0, 2.0, 3.0]);
         let l = c.take_launched();
-        assert_eq!(l, vec![Launch { projectile: FormId(0x55), weapon: FormId(0x77), shooter: FormId(0x100), at: [1.0, 2.0, 3.0], dir: [0.0, 1.0, 0.0] }]);
+        assert_eq!(l, vec![Launch { started: l[0].started, projectile: FormId(0x55), weapon: FormId(0x77), shooter: FormId(0x100), at: [1.0, 2.0, 3.0], dir: [0.0, 1.0, 0.0] }]);
         assert!(c.take_launched().is_empty());
         for i in 0..200 {
             note_launch(&mut c.launched, Some(&proj("Flame", false)), FormId(i + 1), FormId(0x77), FormId(0x100), [0.0; 3]);

@@ -82,7 +82,6 @@ pub struct Flight {
     pub id: u64,
     pub proj: FormId,
     pub weapon: FormId,
-    pub owner: FormId,
     p: Projectile,
     /// A beam stands where it was found at once: from, to, and what is left of its fade.
     beam: Option<(V3, V3)>,
@@ -106,7 +105,7 @@ impl Flight {
             p.hitscan = false;
         }
         let drawn = matches!(p.motion, Motion::Flame | Motion::Beam) || (p.motion == Motion::Missile && !p.hitscan);
-        (drawn && !p.mine).then(|| Flight { id, proj: r.projectile, weapon: r.weapon, owner: r.shooter, dir: vec::normalize(r.dir), p, beam: None, left: stats.fade_duration, fade: stats.fade_duration, age: 0.0 })
+        (drawn && !p.mine).then(|| Flight { id, proj: r.projectile, weapon: r.weapon, dir: vec::normalize(r.dir), p, beam: None, left: stats.fade_duration, fade: stats.fade_duration, age: 0.0 })
     }
 
     /// Whether it is still to be drawn.
@@ -142,15 +141,26 @@ impl Flight {
         out
     }
 
-    /// What to draw of it now.
+    /// A beam with no fade may expire during catch-up. Show it once
+    /// on its arrival frame before the normal retention pass [design].
+    pub(crate) fn arrival_flash(&self) -> Option<ShotVisual> {
+        if self.beam.is_some() && self.fade <= 0.0 && !self.alive() {
+            self.visual()
+        } else {
+            None
+        }
+    }
+
+    /// A remote visual never contributes a local detection sound. The
+    /// collision query still uses the stand-in to ignore its own body.
     pub fn visual(&self) -> Option<ShotVisual> {
         if let Some((from, to)) = self.beam {
             let d = vec::sub(to, from);
             let len = vec::len(d);
             let dir = if len > 1e-3 { vec::scale(d, 1.0 / len) } else { self.dir };
-            return Some(ShotVisual { id: self.id, projectile: self.proj, owner: self.owner, pos: from, dir, beam: Some(len), travelled: len, strength: beam_strength(true, self.left, self.fade) });
+            return Some(ShotVisual { id: self.id, projectile: self.proj, owner: FormId(0), shot: None, pos: from, dir, beam: Some(len), travelled: len, strength: beam_strength(true, self.left, self.fade) });
         }
-        self.p.alive.then_some(ShotVisual { id: self.id, projectile: self.proj, owner: self.owner, pos: self.p.pos, dir: self.dir, beam: None, travelled: self.p.travelled, strength: 1.0 })
+        self.p.alive.then_some(ShotVisual { id: self.id, projectile: self.proj, owner: FormId(0), shot: None, pos: self.p.pos, dir: self.dir, beam: None, travelled: self.p.travelled, strength: 1.0 })
     }
 }
 
@@ -339,9 +349,26 @@ mod tests {
         let f = Flight::new(1, &player, &stats("Missile", 600.0, 500.0), 0.0, &tuning).unwrap();
         let stand_in = crate::hitvol::PLAYER_PUPPETS.start as ActorId;
         assert_eq!(f.p.shooter, Some(stand_in));
+        let visual = f.visual().unwrap();
+        assert_eq!(visual.owner, FormId(0));
+        assert!(visual.shot.is_none());
         assert_ne!(stand_in, FormId::PLAYER_REF.0 as ActorId, "this game's own player is not the shooter");
         let npc = Flight::new(1, &shot(0x55), &stats("Missile", 600.0, 500.0), 0.0, &tuning).unwrap();
         assert_eq!(npc.p.shooter, Some(0x100));
+    }
+
+    #[test]
+    fn an_instant_remote_beam_has_one_silent_arrival_frame() {
+        let mut spec = stats("Continuous Beam", 600.0, 500.0);
+        spec.fade_duration = 0.0;
+        let mut f = Flight::new(1, &shot(0x55), &spec, 0.0, &CombatTuning::default()).unwrap();
+        let room = Room { wall: Some(200.0), actor: None };
+        advance(&mut f, &room, 0.1);
+        f.step(&room, 1.0 / 60.0);
+        let flash = f.arrival_flash().unwrap();
+        assert_eq!(flash.owner, FormId(0));
+        assert!(flash.shot.is_none() && flash.beam.is_some() && flash.strength > 0.0);
+        assert!(!f.alive(), "not retained for a second draw");
     }
 
     #[test]
