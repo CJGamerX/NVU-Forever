@@ -31,8 +31,9 @@ fn dispatch_cache_hits_and_preserves_precedence_and_unknown_miss() {
     assert!(matches!(first, Some(Ok(XVal::Num(n))) if n == 0.0));
     assert!(g.player.hardcore_was_off);
 
-    let cached_idx = NVSE_DISPATCH_CACHE.with(|c| c.borrow().get("disablehardcoretracking").copied());
-    assert!(cached_idx.is_some(), "resolved function must populate dispatch cache");
+    // A registered name goes straight to its dispatcher and is not cached (#7895).
+    assert_eq!(registered_dispatcher("disablehardcoretracking").map(|i| NVSE_DISPATCHERS[i].0), Some("hardcore_tracking"));
+    assert!(NVSE_DISPATCH_CACHE.with(|c| c.borrow().get("disablehardcoretracking").is_none()));
     let second = call(&mut g, &ctx, "disablehardcoretracking", None, &[]);
     assert!(matches!(second, Some(Ok(XVal::Num(n))) if n == 0.0));
 
@@ -41,7 +42,13 @@ fn dispatch_cache_hits_and_preserves_precedence_and_unknown_miss() {
     let r1 = call(&mut g, &ctx, "getuifloat", None, &ui_args);
     let r2 = call(&mut g, &ctx, "getuifloat", None, &ui_args);
     assert_eq!(r1, r2);
-    assert!(NVSE_DISPATCH_CACHE.with(|c| c.borrow().contains_key("getuifloat")));
+    assert_eq!(registered_dispatcher("getuifloat").map(|i| NVSE_DISPATCHERS[i].0), Some("ui_functions"));
+
+    // A name the registry does not list is found by the walk and cached to its dispatcher.
+    assert!(registered_dispatcher("setcasinowinningslevel").is_some());
+    let unlisted = "nvf_test_unlisted_name";
+    assert!(registered_dispatcher(unlisted).is_none());
+    assert!(call(&mut g, &ctx, unlisted, None, &[]).is_none());
 
     // enablekey clears ITR key_masks both cold and warm.
     g.other.itr.key_masks.insert(42, std::collections::BTreeSet::from([1]));
@@ -72,7 +79,7 @@ fn own_names_are_taken_by_no_dispatcher() {
     ];
     for name in OWN_NAMES {
         for args in shapes {
-            for (idx, dispatch) in NVSE_DISPATCHERS.iter().enumerate() {
+            for (idx, (_, dispatch)) in NVSE_DISPATCHERS.iter().enumerate() {
                 let on = Some(FormId::PLAYER_REF);
                 assert!(dispatch(&mut g, &ctx, name, on, on, args).is_none(), "dispatcher {idx} takes {name}: drop it from OWN_NAMES");
             }

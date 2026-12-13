@@ -83,10 +83,6 @@ mod knock_run;
 pub(crate) mod melee_knockback;
 mod sandbox_interrupt;
 
-/// Where the function catalogue is when `NVF_PLAY_SCRIPT_FUNCTIONS` is not set (as
-/// `nvf_play::script`).
-const DEFAULT_FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/script/functions.json");
-
 /// The game's periodic package choice, seconds [documented: GECK wiki; packages.md §3].
 const PACKAGE_INTERVAL: f64 = 10.0;
 
@@ -2117,10 +2113,8 @@ impl Residents {
             None
         } else {
             let forms: &'static FormStore = Box::leak(Box::new(FormStore::build(world.lo, world.schema)));
-            let path = std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").map(std::path::PathBuf::from).unwrap_or_else(|| DEFAULT_FUNCTIONS.into());
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            let table = fnv_script::FunctionTable::load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            // The catalogue the scripts use: built in, or the explicit override (#7897).
+            let (json, table) = nvf_play::script::function_catalogue()?;
             let data: &'static GameData = Box::leak(Box::new(GameData::build(world.lo, world.schema, table, &json, refs)));
             let game = Game::new(data, World::new(forms, refs, SimConfig::default()), GameConfig::default());
             for r in &core.list {
