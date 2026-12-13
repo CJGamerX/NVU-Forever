@@ -7127,6 +7127,10 @@ fn finish_resume(world: &mut World) {
     }
 }
 
+/// The Mods page's nine past blank pages, one test each (#7901).
+#[cfg(test)]
+mod mods_page_regressions;
+
 #[cfg(test)]
 mod tests {
     #[test]
