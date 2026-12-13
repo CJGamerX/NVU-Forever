@@ -492,3 +492,99 @@ fn essential_knockout_clears_combat_and_crippled_limbs_at_knockout() {
     assert_eq!(ask(&mut g2, HERO_REF, GET_ACTOR_VALUE, &[av(LEFT_MOBILITY_CONDITION)]), 100.0);
     assert!(!g2.is_crippled(HERO_REF, LEFT_MOBILITY_CONDITION as u16));
 }
+
+/// A knockout and a death take an actor off its furniture (GetSitting and its kin read
+/// 0) and a death ends its weapon use; SetUnconscious alone keeps a scheduled sleeper in
+/// its bed (#7043; docs/spec-notes/unconscious.md §5.1-§5.2).
+#[test]
+fn a_knockout_and_a_death_let_go_of_furniture_but_set_unconscious_does_not() {
+    use fnv_game::game::FurnitureUse;
+    use fnv_game::use_weapon::WeaponUse;
+    let f = fixture();
+    let mut g = game(&f);
+    let bed = FurnitureUse { reference: FormId(0x400), marker_id: 1, state: 3 };
+    let chair = FurnitureUse { reference: FormId(0x401), marker_id: 14, state: 3 };
+    // SetUnconscious 1 in bed: it stays there.
+    g.set_furniture_use(BOXER_REF, Some(bed));
+    g.extra.entry(BOXER_REF).or_default().unconscious = true;
+    wait(&mut g, 1.0);
+    assert_eq!(g.furniture_use(BOXER_REF), Some(bed));
+    assert!(g.is_out_cold(BOXER_REF) && !g.lets_go_of_furniture(BOXER_REF));
+    g.extra.get_mut(&BOXER_REF).unwrap().unconscious = false;
+    // KillActor knocks the essential hero out: off its chair.
+    g.set_furniture_use(HERO_REF, Some(chair));
+    ask(&mut g, HERO_REF, KILL_ACTOR, &[]);
+    assert_eq!(g.knockout(HERO_REF).map(|k| k.cause), Some(Cause::Essential));
+    assert_eq!(g.furniture_use(HERO_REF), None);
+    assert!(g.lets_go_of_furniture(HERO_REF));
+    // The boxer dies in its bed, a script's weapon use under way: both end.
+    g.give_weapon_use(BOXER_REF, WeaponUse::of_script(None, None, HERO_REF, 3, false, false, false, false, None));
+    ask(&mut g, BOXER_REF, KILL_ACTOR, &[]);
+    assert!(g.is_dead(BOXER_REF));
+    assert_eq!(g.furniture_use(BOXER_REF), None);
+    assert!(g.weapon_use(BOXER_REF).is_none());
+    assert!(g.lets_go_of_furniture(BOXER_REF));
+}
+
+/// Disable, plain or faded, ends what scripts had the actor do: its weapon use, its own
+/// Look and a StartConversation walk-up it owed; enabled again, none of them is back
+/// (#7043).
+#[test]
+fn disable_ends_the_actors_weapon_use_look_and_walk_up() {
+    use fnv_game::functions::senses::Look;
+    use fnv_game::use_weapon::WeaponUse;
+    const DISABLE: u16 = 0x1022;
+    const ENABLE: u16 = 0x1021;
+    let f = fixture();
+    let mut g = game(&f);
+    let order = |g: &mut Game| {
+        g.give_weapon_use(BOXER_REF, WeaponUse::of_script(None, None, HERO_REF, 3, false, false, false, false, None));
+        g.senses.looks.insert(BOXER_REF, Look { target: HERO_REF, rotate_body: true });
+        g.walk_up_greets.insert(BOXER_REF, None);
+    };
+    let ended = |g: &Game| g.weapon_use(BOXER_REF).is_none() && !g.senses.looks.contains_key(&BOXER_REF) && !g.walk_up_greets.contains_key(&BOXER_REF);
+    order(&mut g);
+    // Another actor's Look at it is not its own: left alone here.
+    g.senses.looks.insert(HERO_REF, Look { target: BOXER_REF, rotate_body: false });
+    ask(&mut g, BOXER_REF, DISABLE, &[]);
+    assert!(!g.present(BOXER_REF));
+    assert!(ended(&g));
+    assert!(g.senses.looks.contains_key(&HERO_REF));
+    ask(&mut g, BOXER_REF, ENABLE, &[num(0.0)]);
+    assert!(g.present(BOXER_REF));
+    assert!(ended(&g));
+    // Faded: held while it fades out, ended once it is disabled.
+    order(&mut g);
+    ask(&mut g, BOXER_REF, DISABLE, &[num(1.0)]);
+    assert!(g.present(BOXER_REF) && !ended(&g), "held while it fades");
+    wait(&mut g, fnv_game::functions::FADE_OUT_HOLD + 1.0);
+    assert!(!g.present(BOXER_REF));
+    assert!(ended(&g));
+}
+
+/// A death and MarkForDelete end what scripts had the actor do, as Disable does: its
+/// weapon use, its own Look and a StartConversation walk-up it owed (#7043).
+#[test]
+fn death_and_mark_for_delete_end_the_actors_look_and_walk_up() {
+    use fnv_game::functions::senses::Look;
+    use fnv_game::use_weapon::WeaponUse;
+    const MARK_FOR_DELETE: u16 = 0x11BB;
+    let f = fixture();
+    let mut g = game(&f);
+    let order = |g: &mut Game, r: FormId, at: FormId| {
+        g.give_weapon_use(r, WeaponUse::of_script(None, None, at, 3, false, false, false, false, None));
+        g.senses.looks.insert(r, Look { target: at, rotate_body: true });
+        g.walk_up_greets.insert(r, None);
+    };
+    let ended = |g: &Game, r: FormId| g.weapon_use(r).is_none() && !g.senses.looks.contains_key(&r) && !g.walk_up_greets.contains_key(&r);
+    // The boxer dies.
+    order(&mut g, BOXER_REF, HERO_REF);
+    ask(&mut g, BOXER_REF, KILL_ACTOR, &[]);
+    assert!(g.is_dead(BOXER_REF));
+    assert!(ended(&g, BOXER_REF));
+    // The hero is deleted.
+    order(&mut g, HERO_REF, BOXER_REF);
+    ask(&mut g, HERO_REF, MARK_FOR_DELETE, &[]);
+    assert!(!g.present(HERO_REF));
+    assert!(ended(&g, HERO_REF));
+}

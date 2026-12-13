@@ -1999,6 +1999,7 @@ pub fn travel(
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     (seamless, slots, current, children, layered): TravelSlots,
+    (budget, mut trim): (Option<Res<crate::memory_budget::MemoryBudget>>, Option<ResMut<nvf_assets::release::TravelTrim>>),
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
@@ -2021,6 +2022,10 @@ pub fn travel(
         commands.entity(sp.entity).despawn();
     }
     despawn_all_dying(&mut commands, &mut streamer.dying);
+    // [design, #5439] With the GPU budget tight, the release sweep (`Last`, this frame:
+    // the despawns above are applied at the end of `Update`) drops what the place left
+    // alone used, behind the loading screen.
+    crate::memory_budget::ask_travel_trim(budget.as_deref(), trim.as_deref_mut());
     // The destination appears at once, as after a loading screen.
     streamer.fades.clear();
     streamer.settled = false;
