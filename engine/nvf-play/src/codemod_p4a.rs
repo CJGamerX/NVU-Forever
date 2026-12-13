@@ -22,8 +22,8 @@ use fnv_codemod::modifiers::{OwnerScope, TierKind};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase4a::{
     ActionFlags, ActorFrameIn, AnalogPush, AnimEvent, AnimKey, ClaimSpec, FrameFlags,
-    GroundSample, HitInfo, Intent, Phase4aAction, Phase4aCommand, Phase4aHost,
-    RootMotionMode, RootTransform, SkeletonInfo, SpeedClass,
+    GroundSample, HitInfo, Intent, Phase4aAction, Phase4aCommand, Phase4aHost, RigBalance,
+    RigBodyState, RigCommand, RigInfo, RootMotionMode, RootTransform, SkeletonInfo, SpeedClass,
     Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
 };
 use fnv_codemod::phase4a::{
@@ -72,6 +72,12 @@ struct Inner {
     budget: Option<Duration>,
     /// The player's Cache per mod, bytes; `None`: `mod_cache::MAX_CACHE_TOTAL_BYTES`.
     cache_most: Option<u64>,
+    /// Committed physical rigs: actor by (owner, token).
+    rigs: BTreeMap<(OwnerScope, HandleToken), u32>,
+    /// Published by the engine's rig system for `physical-rig` reads.
+    layouts: HashMap<u32, RigInfo>,
+    body_states: HashMap<u32, Vec<RigBodyState>>,
+    balances: HashMap<u32, RigBalance>,
     /// Each mod's share of the motion budget the last frame (`motion-load`).
     loads: HashMap<String, f32>,
 }
@@ -172,6 +178,39 @@ impl Phase4aBridge {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Actors with a physical rig, each once, ascending.
+    pub fn rig_actors(&self) -> Vec<u32> {
+        let mut actors: Vec<u32> = self.lock().rigs.values().copied().collect();
+        actors.sort_unstable();
+        actors.dedup();
+        actors
+    }
+
+    /// Publish an actor's rig layout (`None`: the rig is gone).
+    pub fn set_rig_layout(&self, actor: u32, layout: Option<RigInfo>) {
+        let mut inner = self.lock();
+        match layout {
+            Some(l) => {
+                inner.layouts.insert(actor, l);
+            }
+            None => {
+                inner.layouts.remove(&actor);
+                inner.body_states.remove(&actor);
+                inner.balances.remove(&actor);
+            }
+        }
+    }
+
+    /// Publish an actor's rig bodies after a physics step.
+    pub fn set_rig_body_states(&self, actor: u32, states: Vec<RigBodyState>) {
+        self.lock().body_states.insert(actor, states);
+    }
+
+    /// Publish an actor's rig's centre of mass and contacts after a physics step.
+    pub fn set_rig_balance(&self, actor: u32, balance: RigBalance) {
+        self.lock().balances.insert(actor, balance);
+    }
+
     /// Publish the share of the motion budget a mod's calls took this frame.
     pub fn set_motion_load(&self, mod_id: &str, load: f32) {
         self.lock().loads.insert(mod_id.to_owned(), load);
@@ -270,6 +309,12 @@ impl Phase4aHost for Phase4aBridge {
                     Phase4aCommand::ReleaseMovement { token } => {
                         inner.movement.remove(&(owner.clone(), *token));
                     }
+                    Phase4aCommand::CreateRig { token, actor } => {
+                        inner.rigs.insert((owner.clone(), *token), *actor);
+                    }
+                    Phase4aCommand::DestroyRig { token } => {
+                        inner.rigs.remove(&(owner.clone(), *token));
+                    }
                 },
                 Phase4aAction::Scope(event) => match event {
                     ScopeEvent::HandlesReleased { owner, released } => {
@@ -281,6 +326,9 @@ impl Phase4aHost for Phase4aBridge {
                                 HandleKind::MovementClaim => {
                                     inner.movement.remove(&(owner.clone(), *token));
                                 }
+                                HandleKind::PhysicalRig => {
+                                    inner.rigs.remove(&(owner.clone(), *token));
+                                }
                                 _ => {}
                             }
                         }
@@ -288,6 +336,7 @@ impl Phase4aHost for Phase4aBridge {
                     ScopeEvent::OwnerRetired { owner, .. } => {
                         inner.pose.retain(|(o, _), _| o != owner);
                         inner.movement.retain(|(o, _), _| o != owner);
+                        inner.rigs.retain(|(o, _), _| o != owner);
                     }
                     ScopeEvent::LayersCleared { .. } => {}
                 },
@@ -350,6 +399,18 @@ impl Phase4aHost for Phase4aBridge {
         }
         cache.insert(path.to_owned(), sampled.clone());
         Ok((*sampled).clone())
+    }
+
+    fn rig_info(&self, actor: u32) -> Option<RigInfo> {
+        self.lock().layouts.get(&actor).cloned()
+    }
+
+    fn rig_body_states(&self, actor: u32) -> Option<Vec<RigBodyState>> {
+        self.lock().body_states.get(&actor).cloned()
+    }
+
+    fn rig_balance(&self, actor: u32) -> Option<RigBalance> {
+        self.lock().balances.get(&actor).cloned()
     }
 
     fn motion_load(&self, mod_id: &str) -> Option<f32> {
@@ -478,10 +539,23 @@ pub struct MotionFrame {
     player_counts: Option<CombatCounts>,
     /// Keys mods emitted this frame, for the engine's consumers.
     pub keys: Vec<(String, u32, AnimKey)>,
+    /// Rig commands mods queued this frame, in order, for the rig system.
+    pub rig: Vec<(String, RigCommand)>,
     /// Actors the engine owns this frame (dead, out cold, in conversation):
     /// still sent, flagged `suspended`, but their root motion and pose are
     /// not used (design §6.2 Suspension).
     pub suspended: HashSet<u32>,
+    /// Actors whose physical rig has its root body out of the animation's
+    /// hands (powered or limp), set by the engine's rig system: flagged
+    /// `ragdolled` to mods, their walking held still and their attacks held
+    /// (design §6.5).
+    pub stunned: HashSet<u32>,
+    /// Actors down in their rig or a moment past it (getting up), set by the
+    /// engine's rig system: the engine's own idles do not suspend them.
+    pub rising: HashSet<u32>,
+    /// Actors whose rig's mod turned the engine's hit reactions off
+    /// (`set-hit-reactions`), set by the engine's rig system.
+    pub own_reactions: HashSet<u32>,
     /// NPCs' and creatures' attacks and reloads since the last prepare, from
     /// the engine's combat (`nvforever::codemod_motion`), as events for their
     /// next frame (design §6.7).
@@ -510,6 +584,14 @@ pub struct MotionFrame {
     /// (`nvforever::head_look`), which leaves that head's bones to the mod.
     /// Sent as the intent's `look-target`.
     pub npc_looks: HashMap<u32, [f32; 3]>,
+    /// Each rig's death hold (`set-death-hold`, seconds, those above 0), set
+    /// by the engine's rig system: a killing hit leaves the rig the mod's that
+    /// long (`nvforever::deaths`).
+    pub death_holds: HashMap<u32, f32>,
+    /// Actors killed and held (`nvforever::deaths`): sent flagged dead but not
+    /// suspended, so the mod's rig commands for them are kept until the
+    /// corpse's ragdoll takes them.
+    pub death_held: HashSet<u32>,
 }
 
 /// The animation prefix of `weapon` (WEAP Animation Type, `fnv_actor::weapon::
@@ -525,9 +607,12 @@ pub fn weapon_prefix(forms: &fnv_combat::CombatForms, weapon: Option<FormId>) ->
 
 impl MotionFrame {
     /// Whether the engine's own animation (a special idle, furniture) holds `actor`'s
-    /// pose: never the player's.
+    /// pose: never the player's, and an idle the engine plays (a cower) does not take
+    /// the pose of an actor the mod has down or getting up ([`Self::rising`]) [observed in
+    /// NVForever: the owner's play of 2026-12-13, a settler felled beside a house began
+    /// CowerIdles, was suspended and never rose].
     fn busy(&self, actor: u32) -> bool {
-        actor != PLAYER && self.npc_busy.contains(&actor)
+        actor != PLAYER && self.npc_busy.contains(&actor) && !self.rising.contains(&actor)
     }
 
     /// Budget left this frame.
@@ -562,6 +647,22 @@ impl MotionFrame {
         }
         let taken = (self.keys.len() - before) as u64;
         self.stats.entry(mod_id.to_owned()).or_default().keys += taken;
+    }
+
+    /// Keep a call's rig commands, except for actors the engine owns now.
+    pub fn take_rig(&mut self, mod_id: &str, commands: Vec<RigCommand>) {
+        for c in commands {
+            let actor = match &c {
+                RigCommand::SetModes { actor, .. }
+                | RigCommand::SetTargets { actor, .. }
+                | RigCommand::Impulse { actor, .. }
+                | RigCommand::HitReactions { actor, .. }
+                | RigCommand::DeathHold { actor, .. } => *actor,
+            };
+            if !self.suspended.contains(&actor) {
+                self.rig.push((mod_id.to_owned(), c));
+            }
+        }
     }
 
     /// Record a mod's prepare call this frame.
@@ -940,9 +1041,10 @@ pub fn player_hit_events(hits: &[crate::combat::PlayerHitAt]) -> Vec<AnimEvent> 
 pub fn hit_events(
     hits: &[crate::combat::ActorHit],
     pushes: &[crate::combat::ActorPush],
+    held: &HashMap<u32, f32>,
 ) -> HashMap<u32, Vec<AnimEvent>> {
     let mut out: HashMap<u32, Vec<AnimEvent>> = HashMap::new();
-    for hit in hits.iter().filter(|h| !h.died) {
+    for hit in hits.iter().filter(|h| !h.died || held.contains_key(&h.form_id)) {
         let part = usize::try_from(hit.location)
             .ok()
             .and_then(|l| fnv_combat::data::BODY_LOCATIONS.get(l))
@@ -1235,7 +1337,7 @@ pub fn motion_prepare(
     root.carried.clear();
     let hits: Vec<_> = hits.read().copied().collect();
     let pushes: Vec<_> = pushes.read().copied().collect();
-    let mut hit_events = hit_events(&hits, &pushes);
+    let mut hit_events = hit_events(&hits, &pushes, &frame.death_holds);
     if let Some(f) = feedback.as_deref_mut() {
         let mine = player_hit_events(&std::mem::take(&mut f.player_hits_for_mods));
         if !mine.is_empty() {
@@ -1250,6 +1352,7 @@ pub fn motion_prepare(
     frame.tick = frame.tick.wrapping_add(1);
     frame.held.clear();
     frame.keys.clear();
+    frame.rig.clear();
     frame.suspended.clear();
     frame.spent = Duration::ZERO;
     frame.dt = time.delta_secs();
@@ -1322,9 +1425,16 @@ pub fn motion_prepare(
             (input, lod_runs(lod, frame.tick, actor))
         };
         let busy = frame.busy(actor);
-        let suspension = actor_suspension(script.as_deref(), actor) | if busy { FrameFlags::SUSPENDED } else { 0 };
+        let mut suspension = actor_suspension(script.as_deref(), actor) | if busy { FrameFlags::SUSPENDED } else { 0 };
+        // Killed and held: the mod plays its death on the rig (`set-death-hold`).
+        if frame.death_held.contains(&actor) {
+            suspension &= !FrameFlags::SUSPENDED;
+        }
         let scripted = busy && suspension & (FrameFlags::DEAD | FrameFlags::RAGDOLLED) == 0 && !actor_talking(script.as_deref(), actor);
         input.flags.0 |= suspension;
+        if frame.stunned.contains(&actor) {
+            input.flags.0 |= FrameFlags::RAGDOLLED;
+        }
         if suspension & FrameFlags::SUSPENDED != 0 {
             frame.suspended.insert(actor);
         }
@@ -1435,6 +1545,7 @@ pub fn motion_prepare(
                         frame.states.insert((mod_id.clone(), out.actor), out.state);
                     }
                     frame.take_keys(&mod_id, prepared.keys);
+                    frame.take_rig(&mod_id, prepared.rig);
                 }
                 Err(fnv_codemod::MotionCallError::NoMotionTier) => {}
                 Err(e) => {
@@ -1480,6 +1591,43 @@ pub fn motion_prepare(
     frame.mod_carried = carried;
 }
 
+/// Stunned actors ([`MotionFrame::stunned`]) do not walk: their root motion
+/// is held at zero, whoever asked for it.
+pub fn hold_stunned(
+    frame: Res<MotionFrame>,
+    mut root: ResMut<RootMotionOverride>,
+    control: Option<ResMut<crate::control::PlayerControl>>,
+) {
+    hold_still(&frame.stunned, &mut root);
+    if frame.stunned.contains(&PLAYER) {
+        if let Some(mut c) = control {
+            hold_hands(&mut c);
+        }
+    }
+}
+
+/// A stunned player cannot fire, swing, reload or swap ammunition (design
+/// §6.5, §24): the controls combat reads this frame are taken back, as a
+/// held object takes the trigger (`crate::grab`). The weapon stays out.
+fn hold_hands(c: &mut crate::control::PlayerControl) {
+    c.trigger = false;
+    c.reload = false;
+    c.ammo_swap = false;
+    c.aiming = false;
+}
+
+fn hold_still(stunned: &HashSet<u32>, root: &mut RootMotionOverride) {
+    for &actor in stunned {
+        if actor == PLAYER {
+            root.player = Some([0.0, 0.0]);
+            root.player_pass = None;
+            root.player_view = None;
+        } else {
+            root.npcs.insert(actor, [0.0, 0.0]);
+            root.carried.remove(&actor);
+        }
+    }
+}
 
 /// Whether a code mod holds a pose claim on the player: the mod poses the body,
 /// so the engine's own lean into starts, stops and turns stands aside
@@ -1513,7 +1661,8 @@ pub fn install(app: &mut App) {
     .add_systems(Update, publish_posed.before(crate::PlaySet::Input))
     .add_systems(
         Update,
-        motion_prepare
+        (motion_prepare, hold_stunned)
+            .chain()
             .after(crate::PlaySet::Input)
             .before(crate::PlaySet::Physics),
     );
@@ -1701,10 +1850,12 @@ mod tests {
     }
 
     #[test]
-    fn the_engines_idle_holds_an_npc_never_the_player() {
+    fn an_npc_down_in_its_rig_or_rising_is_not_suspended_by_the_engines_idle() {
         let mut frame = MotionFrame::default();
         frame.npc_busy.insert(7);
         assert!(frame.busy(7));
+        frame.rising.insert(7);
+        assert!(!frame.busy(7), "a cower does not hold an actor getting up");
         frame.npc_busy.insert(PLAYER);
         assert!(!frame.busy(PLAYER));
     }
@@ -1728,6 +1879,10 @@ mod tests {
         // Carried, slow a moment: still carried, until it has been slow a while.
         assert_eq!(carry_step(false, [3.0, 4.0], Some(0.0), 0.1), Some(0.1));
         assert_eq!(carry_step(false, [3.0, 4.0], Some(0.25), 0.1), None);
+        let mut root = RootMotionOverride::default();
+        root.carried.insert(7, [1.0, 0.0]);
+        hold_still(&HashSet::from([7]), &mut root);
+        assert!(root.carried.is_empty(), "a stunned NPC is not carried");
     }
 
     #[test]
@@ -1800,6 +1955,36 @@ mod tests {
         assert!(x.abs() < 1e-6 && y.abs() < 1e-6 && (z - half_turn).abs() < 1e-5 && (w - half_turn).abs() < 1e-5);
         assert!(head.positions.is_empty(), "no translation keys: none sent");
         assert_eq!(g.text_keys, vec![(0.25, "hit".to_owned())]);
+    }
+
+    #[test]
+    fn a_stunned_player_cannot_fire_or_reload() {
+        let mut app = App::new();
+        app.insert_resource(MotionFrame::default())
+            .init_resource::<RootMotionOverride>()
+            .insert_resource(crate::control::PlayerControl {
+                trigger: true,
+                reload: true,
+                ammo_swap: true,
+                weapon_out: true,
+                ..Default::default()
+            })
+            .add_systems(Update, hold_stunned);
+        app.update();
+        let c = app.world().resource::<crate::control::PlayerControl>();
+        assert!(c.trigger && c.reload, "not stunned: the controls stand");
+        app.world_mut()
+            .resource_mut::<MotionFrame>()
+            .stunned
+            .insert(PLAYER);
+        app.update();
+        let c = app.world().resource::<crate::control::PlayerControl>();
+        assert!(!c.trigger && !c.reload && !c.ammo_swap);
+        assert!(c.weapon_out, "the weapon stays out");
+        assert_eq!(
+            app.world().resource::<RootMotionOverride>().player,
+            Some([0.0, 0.0])
+        );
     }
 
     #[test]
@@ -1902,6 +2087,82 @@ mod tests {
     }
 
     #[test]
+    fn rigs_follow_commands_releases_and_retire() {
+        let bridge = Phase4aBridge::new();
+        let (a, b) = (owner("mod-a"), owner("mod-b"));
+        let tok = |n| HandleToken::new(n).unwrap();
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: a.clone(),
+                command: Phase4aCommand::CreateRig {
+                    token: tok(1),
+                    actor: 7,
+                },
+            },
+            Phase4aAction::Command {
+                owner: a.clone(),
+                command: Phase4aCommand::CreateRig {
+                    token: tok(2),
+                    actor: 5,
+                },
+            },
+            Phase4aAction::Command {
+                owner: b.clone(),
+                command: Phase4aCommand::CreateRig {
+                    token: tok(1),
+                    actor: 7,
+                },
+            },
+        ]);
+        assert_eq!(
+            bridge.rig_actors(),
+            vec![5, 7],
+            "each actor once, ascending"
+        );
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: a.clone(),
+            command: Phase4aCommand::DestroyRig { token: tok(2) },
+        }]);
+        assert_eq!(bridge.rig_actors(), vec![7]);
+        bridge.apply_actions(&[Phase4aAction::Scope(ScopeEvent::HandlesReleased {
+            owner: b.clone(),
+            released: vec![(tok(1), OwnedResource::new(HandleKind::PhysicalRig, 7))],
+        })]);
+        assert_eq!(bridge.rig_actors(), vec![7], "mod-a's rig on 7 stays");
+        bridge.apply_actions(&[Phase4aAction::Scope(ScopeEvent::OwnerRetired {
+            owner: a.clone(),
+            reason: fnv_codemod::RetireReason::Unload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        })]);
+        assert!(bridge.rig_actors().is_empty());
+
+        let layout = RigInfo {
+            bodies: vec!["Bip01 Pelvis".into()],
+            parents: vec![-1],
+            masses: vec![12.0],
+        };
+        bridge.set_rig_layout(7, Some(layout.clone()));
+        let state = RigBodyState {
+            body: 0,
+            pos: [1.0, 2.0, 3.0],
+            rot: [0.0, 0.0, 0.0, 1.0],
+            lin_vel: [0.0; 3],
+            ang_vel: [0.0; 3],
+        };
+        bridge.set_rig_body_states(7, vec![state]);
+        let balance = RigBalance { center: [0.0, 0.0, 40.0], mass: 70.0, ..Default::default() };
+        bridge.set_rig_balance(7, balance.clone());
+        assert_eq!(bridge.rig_balance(7), Some(balance));
+        assert_eq!(bridge.rig_info(7), Some(layout));
+        assert_eq!(bridge.rig_body_states(7), Some(vec![state]));
+        bridge.set_rig_layout(7, None);
+        assert_eq!(bridge.rig_info(7), None);
+        assert_eq!(bridge.rig_body_states(7), None, "states go with the layout");
+        assert_eq!(bridge.rig_balance(7), None, "so does the balance");
+    }
+
+    #[test]
     fn hits_become_events_with_their_shove() {
         use crate::combat::{ActorHit, ActorPush};
         let hit = |form_id, location, crippled, died| ActorHit {
@@ -1929,6 +2190,7 @@ mod tests {
                 hit(9, 0, false, true),
             ],
             &pushes,
+            &HashMap::new(),
         );
         let AnimEvent::HitTaken(info) = &out[&7][0] else {
             panic!("{:?}", out[&7])
@@ -1944,6 +2206,9 @@ mod tests {
         assert_eq!((none.body_part.as_str(), none.force), ("", 0.0));
         assert_eq!(out[&8].len(), 1);
         assert!(!out.contains_key(&9), "a killing hit is the death event's");
+        // Held, its mod plays the death: told the way the killing hit went.
+        let held = hit_events(&[hit(9, 0, false, true)], &[], &HashMap::from([(9, 1.5)]));
+        assert!(matches!(&held[&9][..], [AnimEvent::HitTaken(h)] if h.body_part == "Torso"), "{held:?}");
     }
 
     #[test]
@@ -1978,6 +2243,37 @@ mod tests {
                 .as_deref(),
             Some(&b"xyz"[..])
         );
+    }
+
+    #[test]
+    fn stunned_actors_are_held_still() {
+        let mut root = RootMotionOverride {
+            player: Some([50.0, 0.0]),
+            player_pass: Some([1.0, 0.0, 2.0]),
+            player_view: Some([20.0, 0.2]),
+            npcs: HashMap::from([(7, [10.0, 0.0]), (8, [3.0, 3.0])]),
+            ..Default::default()
+        };
+        hold_still(&HashSet::from([PLAYER, 7]), &mut root);
+        assert_eq!(root.player, Some([0.0, 0.0]));
+        assert_eq!(root.player_pass, None, "a stunned player passes through nothing");
+        assert_eq!(root.player_view, None, "nor dips the view");
+        assert_eq!(root.npcs[&7], [0.0, 0.0]);
+        assert_eq!(root.npcs[&8], [3.0, 3.0], "others walk on");
+    }
+
+    #[test]
+    fn rig_commands_of_suspended_actors_are_dropped() {
+        let mut frame = MotionFrame::default();
+        frame.suspended.insert(2);
+        let impulse = |actor| RigCommand::Impulse {
+            actor,
+            body: 0,
+            point: [0.0; 3],
+            impulse: [0.0, 0.0, 1.0],
+        };
+        frame.take_rig("m", vec![impulse(1), impulse(2)]);
+        assert_eq!(frame.rig, vec![("m".to_owned(), impulse(1))]);
     }
 
     #[test]

@@ -14,7 +14,7 @@
 use super::{contain_host_panic, v04, Host, RetireReason, Tier, VisualLog, EPOCH_PERIOD};
 use crate::phase4a::{
     validate_motion_outputs, validate_pose_outputs, ActorFrameIn, ActorPost, AnimKey, CallBuffer,
-    MotionOut, OutputError, PoseOut,
+    MotionOut, OutputError, PoseOut, RigCommand,
 };
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,8 @@ pub struct MotionPrepared {
     pub refused: Vec<OutputError>,
     /// `anim-events.emit` keys from this call, in order.
     pub keys: Vec<(u32, AnimKey)>,
+    /// `physical-rig` commands from this call, in order.
+    pub rig: Vec<RigCommand>,
 }
 
 /// Validated `on-pose-finalize` results for one mod.
@@ -61,6 +63,8 @@ pub struct PoseFinalized {
     pub refused: Vec<OutputError>,
     /// `anim-events.emit` keys from this call, in order.
     pub keys: Vec<(u32, AnimKey)>,
+    /// `physical-rig` commands from this call, in order.
+    pub rig: Vec<RigCommand>,
 }
 
 impl Host {
@@ -101,6 +105,7 @@ impl Host {
             outputs,
             refused,
             keys: buffer.keys,
+            rig: buffer.rig,
         })
     }
 
@@ -133,6 +138,7 @@ impl Host {
             poses,
             refused,
             keys: buffer.keys,
+            rig: buffer.rig,
         })
     }
 

@@ -293,10 +293,6 @@ traversal) stays as the requirement for that extension. [design]
 
 ### 6.5 `physical-rig` (capability `physics.rig`)
 
-**In the next pull request.** Physical rigs (`physical-rig`, `physics.rig`, the engine's
-motors, hit reactions and death holds) come in their own pull request on top of the core
-tier; this section is the design it follows. [design]
-
 ```wit
 interface physical-rig {
     enum body-mode { kinematic, powered, limp }
@@ -703,10 +699,6 @@ far less [hypothesis].
 
 ## 16. M4 as built (2026-12-09)
 
-**In the next pull request.** Physical rigs (`physical-rig`, `physics.rig`, the engine's
-motors, hit reactions and death holds) come in their own pull request on top of the core
-tier; this section is the design it follows. [design]
-
 **Interface** (`physical-rig`, capability `physics.rig`, label "Drive physical bodies on
 living characters"). `create-rig(actor)` and `destroy-rig` run in the gameplay tier and
 make an owned handle (`physical-rig`; at most 24 per mod: 16 until 2026-12-12, raised so 20 people and the player each hold one), released with the mod's other
@@ -1011,10 +1003,6 @@ legs, the engine's foot placement (`foot_ik.rs`) stays off that actor
 Pete's head turns. [design]
 
 ## 24. Stunned players and impacts (2026-12-09)
-
-**In the next pull request.** Physical rigs (`physical-rig`, `physics.rig`, the engine's
-motors, hit reactions and death holds) come in their own pull request on top of the core
-tier; this section is the design it follows. [design]
 
 - **The player cannot fire while stunned.** While the player's rig has its root body out
   of the animation's hands (§16), `codemod_p4a::hold_stunned` takes back the trigger,

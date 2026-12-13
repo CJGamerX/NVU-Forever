@@ -8,7 +8,7 @@ use nvforever_codemod::log::{self, Level};
 use nvforever_codemod::types::{Quat, Vec3};
 use nvforever_codemod::v02::spatial_query;
 use nvforever_codemod::v04::{
-    anim_assets, motion_types, pose_control, ActorFrameIn, AnimEvent, ActorPost, ClaimBones, ClaimSpec,
+    anim_assets, motion_types, physical_rig, pose_control, ActorFrameIn, AnimEvent, ActorPost, ClaimBones, ClaimSpec,
     CodeModV04, MotionOut, PoseOut,
 };
 use nvforever_codemod::{events, export_codemod_v04, refs, Event};
@@ -101,7 +101,8 @@ fn read_phase(state: &[u8]) -> f32 {
         .map_or(0.0, |b| f32::from_le_bytes(b.try_into().unwrap()))
 }
 
-/// Claim the pose of each actor near the player not claimed yet.
+/// Claim the pose of, and ask for a rig for, each actor near the player not
+/// claimed yet.
 fn look_for_actors() {
     let Ok(at) = refs::position(PLAYER) else {
         return;
@@ -124,6 +125,9 @@ fn look_for_actors() {
         match pose_control::claim_pose(actor, &spec) {
             Ok(_) => info(&format!("motion-creatures: claimed {actor:08X}")),
             Err(e) => info(&format!("motion-creatures: {actor:08X} not claimed: {}", e.message)),
+        }
+        if let Err(e) = physical_rig::create_rig(actor) {
+            info(&format!("motion-creatures: no rig for {actor:08X}: {}", e.message));
         }
     }
 }

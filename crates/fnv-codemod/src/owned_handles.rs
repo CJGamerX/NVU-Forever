@@ -74,10 +74,11 @@ pub enum HandleKind {
     SimAgent,
     PoseClaim,
     MovementClaim,
+    PhysicalRig,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 41] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -118,6 +119,7 @@ impl HandleKind {
         Self::SimAgent,
         Self::PoseClaim,
         Self::MovementClaim,
+        Self::PhysicalRig,
     ];
 
     /// WIT spelling.
@@ -163,6 +165,7 @@ impl HandleKind {
             Self::SimAgent => "sim-agent",
             Self::PoseClaim => "pose-claim",
             Self::MovementClaim => "movement-claim",
+            Self::PhysicalRig => "physical-rig",
         }
     }
 
@@ -191,7 +194,8 @@ impl HandleKind {
             | Self::AttachedProp
             | Self::SkinnedRig
             | Self::PoseClaim
-            | Self::MovementClaim => CleanupDomain::Animation,
+            | Self::MovementClaim
+            | Self::PhysicalRig => CleanupDomain::Animation,
             Self::AiOrder | Self::EncounterSpawner => CleanupDomain::Ai,
             Self::DialogueTree | Self::ActivatorPrompt => CleanupDomain::Dialogue,
             Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
@@ -801,7 +805,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 40);
+        assert_eq!(HandleKind::ALL.len(), 41);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());
