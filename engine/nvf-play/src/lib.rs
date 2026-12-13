@@ -87,6 +87,7 @@ pub mod touch_ui_options;
 pub mod difficulty;
 pub mod hardcore;
 pub mod dismember;
+pub mod door_handoff;
 pub mod doors;
 pub mod created_spots;
 pub mod dropped;
@@ -587,7 +588,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(script_texture_filter::ScriptTextureFilterPlugin)
             .add_plugins((chargen::ChargenPlugin, creator::CreatorPlugin, fade::FadePlugin))
             .add_plugins((levelup::LevelUpPlugin, sneak_gauges::SneakGaugesPlugin, sound_cover::SoundCoverPlugin))
-            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin))
+            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin, door_handoff::ChildWorldHandoffPlugin))
             .add_plugins(perk_marks::PerkMarksPlugin)
             .add_plugins(softlock::SoftlockPlugin)
             .add_plugins(sup_screen::SupScreenPlugin)

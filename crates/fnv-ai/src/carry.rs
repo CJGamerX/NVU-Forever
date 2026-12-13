@@ -717,6 +717,8 @@ impl Mover for Passed {}
 
 /// One actor the AI moves.
 pub struct Agent {
+    /// Off-screen handovers share the 18-second interval for their first low update.
+    pub(crate) first_low: bool,
     pub walker: Walker,
     pub activity: Activity,
     /// The package the actor was last seen with.
@@ -1620,7 +1622,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -1666,7 +1668,7 @@ impl Ai {
         // #3041: VERStalkersSouth01 moves 18 stalkers at 0.1 s intervals before clearing
         // StalkersOn 1.8 s later) [design: matches `SCRIPT_MOVE_HOLD`].
         if !self.coming.contains(&actor) {
-            let every = if self.far.contains(&actor) {
+            let every = if self.far.contains(&actor) && !self.agents.get(&actor).is_some_and(|a| a.first_low) {
                 crate::process::FAR_PROCESS_SECONDS
             } else {
                 crate::process::LOW_PROCESS_SECONDS
