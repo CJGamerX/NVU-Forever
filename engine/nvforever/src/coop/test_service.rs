@@ -13,6 +13,9 @@
 //!   the test guest stands at that place and plays that emote from `from` to `to` seconds
 //!   after it is welcomed (its clip time runs on), so the host's smoke run can check the
 //!   puppet it draws for the guest plays it (`emote_play::puppets`).
+//! - `NVF_COOP_TEST_GUEST_AT=<worldspace FormID>:<x>:<y>:<z>[:<yaw degrees>]`: the test guest
+//!   stands there outdoors (its state is sent), so the host has another player to draw, to
+//!   find on the maps and to travel to; without it the guest sends no state.
 //! - `NVF_COOP_TEST_GUEST_WALK=<x>:<y>:<z>:<radius>:<seconds>`: once let in, the guest walks a
 //!   circle of that radius round (x, y, z) in a lap of that many seconds, so its stand-in
 //!   moves in the host's world (a check of what holds a view while the world goes on).
@@ -36,6 +39,18 @@ use nvf_coop::stack::{self, Stack};
 const GUEST_ENV: &str = "NVF_COOP_TEST_GUEST";
 /// `NVF_COOP_TEST_GUEST_EMOTE`: where the test guest stands and which emote it plays.
 const GUEST_EMOTE_ENV: &str = "NVF_COOP_TEST_GUEST_EMOTE";
+/// Where the test guest stands (module notes).
+const AT_ENV: &str = "NVF_COOP_TEST_GUEST_AT";
+
+/// The test guest's place from `NVF_COOP_TEST_GUEST_AT`: `<world hex>:<x>:<y>:<z>[:<yaw>]`.
+fn guest_state(spec: &str) -> Option<nvf_coop::net::PlayerState> {
+    let mut it = spec.split(':').map(str::trim);
+    let world = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+    let mut n = || it.next().and_then(|v| v.parse::<f32>().ok());
+    let feet = [n()?, n()?, n()?];
+    let yaw = n().unwrap_or(0.0).to_radians();
+    Some(nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(world), feet, yaw))
+}
 /// How long the test guest tries to get in; once in, it stays for the rest of the run.
 const GUEST_TRIES_FOR: Duration = Duration::from_secs(60);
 static LOCAL: OnceLock<Option<nvf_signal_server::Server>> = OnceLock::new();
@@ -132,6 +147,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
         let emote = std::env::var(GUEST_EMOTE_ENV).ok().and_then(|t| GuestEmote::parse(&t));
         let start = Instant::now();
         let mut welcomed: Option<Instant> = None;
+        let at = std::env::var(AT_ENV).ok().and_then(|v| guest_state(&v));
         let menu_window = std::env::var("NVF_COOP_TEST_GUEST_MENU").ok().and_then(|v| {
             let (from, to) = v.split_once(':')?;
             Some((from.trim().parse::<f32>().ok()?, to.trim().parse::<f32>().ok()?))
@@ -144,6 +160,9 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
         let mut sent: Option<bool> = None;
         loop {
             let now = Instant::now();
+            if let Some(state) = at {
+                guest.set_state(state);
+            }
             guest.tick(now);
             guest.take_events();
             for e in control.events() {
@@ -203,6 +222,21 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
     });
     if let Err(e) = spawned {
         warn!("co-op test guest: cannot start its thread: {e}");
+    }
+}
+
+#[cfg(test)]
+mod at_tests {
+    use super::*;
+
+    #[test]
+    fn the_test_guests_place_is_a_worldspace_and_a_spot() {
+        let s = guest_state("000DA726:-67700:1400:9000:90").expect("a place");
+        assert_eq!(s.place, nvf_coop::net::Place::Exterior(0x000D_A726));
+        assert_eq!(s.feet, [-67700.0, 1400.0, 9000.0]);
+        assert!((s.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(guest_state("000DA726:1:2").is_none(), "a z is needed");
+        assert!(guest_state("zz:1:2:3").is_none());
     }
 }
 

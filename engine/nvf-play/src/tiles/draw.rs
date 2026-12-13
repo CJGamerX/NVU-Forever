@@ -897,6 +897,10 @@ pub struct Piece {
     /// its texels' size times its zoom ([`Placed::At`]), none otherwise or without either trait
     /// [design: `map_menu.xml`'s map markers crop their icons so, 14 texels times the zoom].
     pub crop: Option<(f64, f64)>,
+    /// A map marker's co-op player head ([`crate::coop_mates::HEAD`] on a `MapMarker` row of
+    /// the World or Local Map): drawn as its face part. The same file is also a HUD message's
+    /// default icon and the reputation face, which are drawn as they are.
+    pub head: bool,
 }
 
 /// Which tiles of the menu draw.
@@ -1022,6 +1026,13 @@ fn under(ui: &Ui, id: TileId, of: &[TileId]) -> bool {
     false
 }
 
+/// Whether a picture named `name` on a tile that is (`on_map_marker`) or is not a map marker
+/// is a co-op player's head to crop: only the maps' markers, as the file is also used by HUD
+/// messages and the reputation face.
+fn is_map_head(on_map_marker: bool, name: &str) -> bool {
+    on_map_marker && crate::coop_mates::is_head(name)
+}
+
 fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, resolve_font: &dyn Fn(f64) -> u8, measure: &layout::Measure<'_>) -> Option<Piece> {
     if !item.visible || item.alpha <= 0.0 {
         return None;
@@ -1084,7 +1095,8 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
         Kind::Image(image) if image.cropx.is_some() || image.cropy.is_some() => Some((image.cropx.unwrap_or(0.0), image.cropy.unwrap_or(0.0))),
         _ => None,
     };
-    Some(Piece { tile: item.tile, look, rect: item.rect, clip: item.clip, colour: [r, g, bl, alpha], depth: item.depth, tex: None, turn, crop })
+    let head = matches!(&look, Look::Picture { name, .. } if is_map_head(super::map_menu::keeps_file_brightness(ui, item.tile), name));
+    Some(Piece { tile: item.tile, look, rect: item.rect, clip: item.clip, colour: [r, g, bl, alpha], depth: item.depth, tex: None, turn, crop, head })
 }
 
 /// The pieces to draw of `menu`, in drawing order (stable by summed `depth`
@@ -1595,7 +1607,16 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
         Look::Box => Some(p.spawn((node, BackgroundColor(colour), Ink::Fill, Pickable::IGNORE)).id()),
         Look::Picture { fit, .. } => {
             let (image, rect, size) = picture?;
+            // A co-op player's head on the maps: its face stretched over the marker's box,
+            // not through the marker template's zoom and crop (a corner of the picture).
+            let head = piece.head;
+            let rect = if head { Some(crate::coop_mates::head_part(rect.unwrap_or(Rect::new(0.0, 0.0, size.x, size.y)))) } else { rect };
+            let fit = if head { &Fit::Stretch } else { fit };
             let picture = |image_mode| ImageNode { color: colour, rect, image_mode, ..ImageNode::new(image.clone()) };
+            if head {
+                // Over the whole box: the template's crop offset and zoom are the marker icons'.
+                return Some(p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id());
+            }
             let mut cut = node.clone();
             cut.overflow = Overflow::clip();
             Some(match placed(*fit, rect.is_some(), (f64::from(size.x), f64::from(size.y))) {
@@ -2875,6 +2896,32 @@ mod tests {
         assert!((drawn[0].colour[3] - (40.0f32 / 255.0).powf(2.2)).abs() < 1e-6, "the hand-built fill's curve");
     }
 
+    /// The head's file is also a HUD message's default icon and the reputation face: only a
+    /// map marker's picture of it is cropped to the face.
+    #[test]
+    fn only_a_map_markers_head_picture_is_cropped() {
+        assert!(is_map_head(true, crate::coop_mates::HEAD) && !is_map_head(false, crate::coop_mates::HEAD));
+        assert!(!is_map_head(true, r"interface\icons\world map\icon_map_vault.dds"));
+        let (mut ui, src) = hud();
+        let menu = ui.menu(HUD_MENU).unwrap();
+        ui.add_code_tile_from_template(&src, "HUDMainMenu/Piece", "row", None).unwrap();
+        let head = crate::coop_mates::HEAD;
+        assert!(ui.inject_text(
+            &src,
+            "HUDMainMenu/Piece",
+            &format!(
+                r#"<rect name="Mod"><x>5</x><y>6</y><width>50</width><height>20</height>
+                    <image name="MapMarker"><filename>{head}</filename><width>24</width><height>24</height></image>
+                    <image name="MessageIcon"><filename>{head}</filename><width>24</width><height>24</height></image></rect>"#
+            )
+        ));
+        ui.update();
+        let (drawn, _) = pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false);
+        let by = |name: &str| drawn.iter().find(|p| ui.tile(p.tile).name == name).unwrap_or_else(|| panic!("{name} drawn"));
+        assert!(by("MapMarker").head, "a map head is cropped");
+        assert!(!by("MessageIcon").head, "a HUD message with the default icon is not");
+    }
+
     #[test]
     fn only_the_mods_tiles_draw_and_code_copies_never() {
         let (mut ui, src) = hud();
@@ -2998,6 +3045,7 @@ mod tests {
                 tex: None,
                 turn: None,
                 crop: None,
+                head: false,
             };
             assert!(piece_lines(&piece, &font).is_empty(), "scale={bad_scale}");
         }
@@ -3510,6 +3558,7 @@ mod tests {
             tex: None,
             turn: None,
             crop: None,
+            head: false,
         };
         let mut dimmer = model.clone();
         dimmer.colour[3] = 0.5;

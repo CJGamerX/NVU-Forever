@@ -1918,7 +1918,7 @@ fn append_limb_box(ui: &Ui, pieces: &mut Vec<Piece>, limb: LimbPaths) {
         layout::Rect { left: (r.left + r.width - t).max(r.left), top: r.top, width: t, height: r.height },
     ];
     for rect in edges {
-        pieces.push(Piece { tile: base.tile, look: Look::Box, rect, clip: base.clip, colour, depth, tex: None, turn: None, crop: None });
+        pieces.push(Piece { tile: base.tile, look: Look::Box, rect, clip: base.clip, colour, depth, tex: None, turn: None, crop: None, head: false });
     }
 }
 

@@ -101,6 +101,24 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   nothing and the wheel never opens; a session ending closes the wheel and ends the emote
   playing. Smoke: `emote-wheel-hosted` (a hosted lobby) and `emote-wheel-single-player`.
 
+## Map heads and travel to a player
+
+- [design] Every other player shows on the World Map and the Local Map as the same plain
+  Vault Boy head, with its name. One out of touch or behind a loading screen is not drawn.
+- [design] Indoors, the head on the World Map sits at the door outdoors into that interior,
+  with "In <place>" under the name. An interior with no way outdoors has no head there.
+- [design] Travel to a player starts from the World Map only (choosing its head asks the
+  usual fast travel question); the Local Map's heads are for looking.
+- [design] The trip ends 64 units to the player's right, facing the way the player faces.
+- [design] The trip is refused when the player is down, out of touch, behind a loading
+  screen, in a fight, in a conversation, or has fast travel turned off by a script. The
+  answer is checked again when the question is answered Yes.
+- [design] A player behind a loading screen marks its state as loading, so the host takes
+  its stand-in, light and name tag out of the place it was last seen in at once, and the
+  host's checks refuse its world actions (hits, unlocks, doors) as from an absent guest.
+  Past 120 seconds of it, the host treats the player as out of touch until a state without
+  the mark arrives.
+
 ## Explosions (`nvf_coop::repl::Blast`, nvforever `coop/replication.rs`)
 
 - [design] Every player's game shows and sounds a blast the others caused: a projectile's, a
