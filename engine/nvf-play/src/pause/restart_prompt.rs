@@ -263,8 +263,10 @@ fn free_to_ask(world: &World) -> bool {
 /// Follow the settings page, and ask when the question is due.
 fn watch(world: &mut World) {
     let on_page = world.get_resource::<Paused>().is_some_and(|p| p.0) && world.get_resource::<Page>().is_some_and(|p| matches!(p, Page::Settings { .. }));
-    let now = snapshot(world);
-    world.resource_mut::<Watch>().step(on_page, || now);
+    if world.resource::<Watch>().on_page != on_page {
+        let now = snapshot(world);
+        world.resource_mut::<Watch>().step(on_page, || now);
+    }
     if !world.resource::<RestartPromptSwitch>().0 || world.resource::<Watch>().due().is_none() || !matches!(world.resource::<Prompt>().stage, Stage::Closed) || !free_to_ask(world) {
         return;
     }
@@ -587,6 +589,75 @@ mod tests {
         assert_eq!(rows, &["Texture Size"], "the question still names the rows");
         assert_eq!(failed.as_deref(), Some("disk full"));
         assert_eq!(notes(place, None, failed.as_deref())[0], "The game was not saved: disk full.");
+    }
+
+    #[derive(Resource, Default)]
+    struct Size(bool);
+
+    /// A world with the question's row on and one row read at the start (`size`), the pause
+    /// menu up on the settings page.
+    fn world_on_settings() -> App {
+        let mut app = App::new();
+        app.add_message::<MainMenuRequest>().add_message::<crate::save::SaveRequest>().init_resource::<FormOver>().init_resource::<Size>();
+        add(&mut app);
+        add_setting(&mut app, Setting { key: "size", group: "Graphics", label: "Texture size", note: "From the next start.", switches: "", get: |w| w.resource::<Size>().0, set: |w, on| w.resource_mut::<Size>().0 = on, slider: None });
+        crate::settings::set_applies_at_start(&mut app, "size");
+        app.world_mut().resource_mut::<RestartPromptSwitch>().0 = true;
+        app.insert_resource(Paused(true)).insert_resource(Page::Settings { selected: None });
+        watch(app.world_mut());
+        app
+    }
+
+    fn leave_settings(app: &mut App) {
+        *app.world_mut().resource_mut::<Page>() = Page::Main;
+        watch(app.world_mut());
+    }
+
+    fn asking(app: &App) -> Option<(Vec<Choice>, Vec<String>)> {
+        match &app.world().resource::<Prompt>().stage {
+            Stage::Asking { choices, rows, .. } => Some((choices.clone(), rows.clone())),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn leaving_settings_after_a_start_time_change_asks_and_each_choice_answers() {
+        // Nothing changed: no question.
+        let mut app = world_on_settings();
+        leave_settings(&mut app);
+        assert!(asking(&app).is_none());
+        // Changed: asked over the column, the row named; no saves folder here, so no save offered.
+        let mut app = world_on_settings();
+        app.world_mut().resource_mut::<Size>().0 = true;
+        leave_settings(&mut app);
+        let (choices, rows) = asking(&app).expect("asked");
+        assert_eq!(choices, [Choice::Restart, Choice::Later]);
+        assert_eq!(rows, ["Texture Size"]);
+        assert!(app.world().resource::<FormOver>().0, "the pause menu takes no key meanwhile");
+        // Restart: the hand-over's return to the main menu, and the question closes.
+        take(app.world_mut(), Choice::Restart);
+        assert_eq!(app.world().resource::<Messages<MainMenuRequest>>().len(), 1);
+        assert!(asking(&app).is_none());
+        // Later on another world: nothing asked of the hand-over, and the same values do not ask again.
+        let mut app = world_on_settings();
+        app.world_mut().resource_mut::<Size>().0 = true;
+        leave_settings(&mut app);
+        take(app.world_mut(), Choice::Later);
+        assert!(app.world().resource::<Messages<MainMenuRequest>>().is_empty());
+        *app.world_mut().resource_mut::<Page>() = Page::Settings { selected: None };
+        watch(app.world_mut());
+        leave_settings(&mut app);
+        assert!(asking(&app).is_none(), "Later holds");
+    }
+
+    #[test]
+    fn the_row_off_asks_nothing() {
+        let mut app = world_on_settings();
+        app.world_mut().resource_mut::<RestartPromptSwitch>().0 = false;
+        app.world_mut().resource_mut::<Size>().0 = true;
+        leave_settings(&mut app);
+        assert!(asking(&app).is_none());
+        assert!(!app.world().resource::<FormOver>().0);
     }
 
     #[test]
