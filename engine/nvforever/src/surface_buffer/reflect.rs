@@ -2137,7 +2137,7 @@ mod tests {
             let (right, left) = (at(u + PIXEL, 0.0, 301.5), at(u - PIXEL, 0.0, 301.5));
             let (down, up) = (at(u, -PIXEL, 300.0), at(u, PIXEL, 300.0));
             assert_eq!(depth_normal(o, right, left, down, up, fallback), fallback, "a wire 1.5 units before the wall, {u} off the axis");
-            assert!(1.5 < 0.01 * 300.0, "the first rule's limit, 1 % of the distance, would not take it");
+            // The first rule's limit, 1 % of the distance (3 units here), would not take this 1.5-unit jump.
             if u > 0.0 {
                 assert!((right.unwrap() - o).truncate().length() > 1.5 && (left.unwrap() - o).truncate().length() > 1.5, "between the points the step outgrows the jump");
             }
