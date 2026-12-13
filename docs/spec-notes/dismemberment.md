@@ -466,9 +466,10 @@ and whether each was severed or exploded (`RefExtra::limbs_gone`).
   `IsLimbGone 1` [observed: FalloutNV.esm, CookCookScript 0x000F81BB, FiendVioletScript
   0x000F81B9, FiendDriverNephiScript 0x000F81BA]. In the original OnDeath came 2.0 s
   (fDyingTimer) after the death (npc-behaviour-compare.md §16.3) [hypothesis: that the
-  roll is recorded before it]. The 2 s delay itself is not made, so a goo or ash death,
-  whose GooEnd or DisintegrateEnd the effect's script sets later, still reads as whole in
-  OnDeath. Headless runs (no roll after the hit) run OnDeath with the hit, as before.
+  roll is recorded before it]. The 2 s wait starts once the roll is recorded and
+  OnDeath runs when it is over (npc-behaviour-compare.md §16.3, #7372), so a goo or ash
+  death whose GooEnd or DisintegrateEnd the effect's script sets within those 2 s reads
+  as such in OnDeath. Headless runs (no roll after the hit) start it with the hit.
 
 The engine (`engine/nvforever/src/dismember.rs`) [design]:
 

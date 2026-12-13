@@ -207,13 +207,14 @@ fn faithful_keeps_its_composed_text() {
     // once upstream main e33538e4f and binding 58's single declaration were
     // merged in, then the outdoor branch at 2cf9ae9e4a once upstream main with #4980 and #4985 was merged in
     // and its outdoor row made opt-in, then upstream main 2d9719e714 once the outdoor branch had merged there (#4992)
-    // and main's own shader sources had moved on: the base's four values taken there with this test), with the four sets of definitions
+    // and main's own shader sources had moved on: the base's four values taken there with this test;
+    // pinned again for #7061, whose `is_spot` flag on the shadow samplers changes the composed text), with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0x7fa3_d740_fa72_5e1du64), (true, false, 0x8a67_7a70_5bae_1447),
-        (false, true, 0xf224_40d9_0038_8197), (true, true, 0x685d_8227_dc52_1cdd),
+        (false, false, 0x659d_5903_eea6_1e1cu64), (true, false, 0x1ae9_b51d_4080_607a),
+        (false, true, 0x9318_76f9_6106_2156), (true, true, 0x3a17_f530_4864_46a4),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }

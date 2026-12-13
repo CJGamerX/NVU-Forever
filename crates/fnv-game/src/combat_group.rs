@@ -291,6 +291,9 @@ pub struct Tactics {
     pub started: BTreeMap<FormId, f64>,
     pub notes: Vec<GroupNote>,
     pub settings: Option<GroupSettings>,
+    /// The [`fnv_sim::World::settings_generation`] `settings` were read at: a game
+    /// setting changed since (SetNumericGameSetting, `setgs`) reads them again (#7365).
+    pub settings_generation: u64,
 }
 
 impl Tactics {
@@ -340,6 +343,66 @@ pub fn alarm_confidence(threshold: f64, mult: f64) -> f64 {
     (threshold + 0.5) * mult
 }
 
+/// Why a fleeing actor waiting at its flee spot checks again whether to flee
+/// (docs/design/combat-ai.md §12.2) [documented: GECK wiki Confidence, Flee Behavior:
+/// attacked or cornered there its confidence rises; healed there it checks without a
+/// rise, "In this case, Confidence is NOT modified" (as quoted in #5542)].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpotCheck {
+    /// Its health fell since it reached the spot (or last checked there).
+    Hurt,
+    /// Its enemy, in sight, came within fCombatFleeBoostConfidenceTargetRadius.
+    Cornered,
+    /// Its health rose since it reached the spot (or last checked there): a stimpak or
+    /// other healing (#5542).
+    Healed,
+    /// It waited fCombatFleeWaitTime there [hypothesis: the wiki lists the setting
+    /// without saying what it does].
+    Waited,
+}
+
+impl SpotCheck {
+    /// Whether this check raises its confidence a level first: hurt or cornered, not
+    /// healed [documented: Confidence, Flee Behavior], nor after the wait [hypothesis].
+    pub fn boosts(self) -> bool {
+        matches!(self, SpotCheck::Hurt | SpotCheck::Cornered)
+    }
+
+    /// Whether a check that still says flee sends it on to a new spot: hurt or cornered.
+    /// Healed or waited, it stays where it hides [design].
+    pub fn flees_on(self) -> bool {
+        self.boosts()
+    }
+
+    /// The words of the log line.
+    pub fn why(self) -> &'static str {
+        match self {
+            SpotCheck::Hurt => "hurt at its flee spot",
+            SpotCheck::Cornered => "cornered",
+            SpotCheck::Healed => "healed at its flee spot",
+            SpotCheck::Waited => "waited at its flee spot",
+        }
+    }
+}
+
+/// Whether a fleeing actor at its flee spot checks again, and why: its `health` against
+/// the health it had there (`fled_health`), whether it is `cornered`, whether it has
+/// `waited` long enough. Half a point either way is noise [design]. Hurt comes before
+/// cornered (both boost), healed before waited (neither does).
+pub fn spot_check(health: f64, fled_health: f64, cornered: bool, waited: bool) -> Option<SpotCheck> {
+    if health < fled_health - 0.5 {
+        Some(SpotCheck::Hurt)
+    } else if cornered {
+        Some(SpotCheck::Cornered)
+    } else if health > fled_health + 0.5 {
+        Some(SpotCheck::Healed)
+    } else if waited {
+        Some(SpotCheck::Waited)
+    } else {
+        None
+    }
+}
+
 /// A flee check's result.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FleeCheck {
@@ -356,6 +419,11 @@ pub struct FleeCheck {
 
 impl Game<'_> {
     pub fn group_settings(&mut self) -> GroupSettings {
+        let generation = self.world.settings_generation();
+        if self.awareness.tactics.settings_generation != generation {
+            self.awareness.tactics.settings_generation = generation;
+            self.awareness.tactics.settings = None;
+        }
         match self.awareness.tactics.settings {
             Some(s) => s,
             None => {
@@ -538,6 +606,23 @@ impl Game<'_> {
     /// `actor` stops fleeing and fights again.
     pub fn end_flight(&mut self, actor: FormId) {
         self.awareness.tactics.flights.remove(&actor);
+    }
+
+    /// `actor`, fleeing and at its flee spot, checks again (`why`, [`spot_check`]): its
+    /// confidence rises first when hurt or cornered ([`SpotCheck::boosts`]), not when
+    /// healed or after the wait; then a flee check with this fight's confidence
+    /// `modifier`. If it no longer flees it fights again ([`Game::end_flight`]); fleeing
+    /// on to a new spot is the caller's ([`SpotCheck::flees_on`]), which knows where the
+    /// enemy stands.
+    pub fn recheck_at_flee_spot(&mut self, actor: FormId, why: SpotCheck, modifier: f64) -> FleeCheck {
+        if why.boosts() {
+            self.boost_confidence(actor);
+        }
+        let check = self.flee_check(actor, modifier);
+        if !check.flees {
+            self.end_flight(actor);
+        }
+        check
     }
 
     /// The first of `foe`'s side to start this fight: the member of its combat group that
@@ -910,6 +995,23 @@ mod tests {
         assert_eq!(alarm_confidence(0.0, 3.0), 1.5);
         assert!(1.0 < alarm_confidence(0.0, 3.0));
         assert!(4.0 >= alarm_confidence(0.5, 3.0));
+    }
+
+    #[test]
+    fn a_flee_spot_check_names_its_cause() {
+        // Nothing changed and the wait is not over: no check.
+        assert_eq!(spot_check(40.0, 40.0, false, false), None);
+        assert_eq!(spot_check(40.3, 40.0, false, false), None, "half a point is noise");
+        // Hurt or cornered: a check with a boost, and it may flee on.
+        assert_eq!(spot_check(30.0, 40.0, true, true), Some(SpotCheck::Hurt));
+        assert_eq!(spot_check(40.0, 40.0, true, true), Some(SpotCheck::Cornered));
+        // Healed (#5542): a check without a boost, before the wait is over.
+        assert_eq!(spot_check(65.0, 40.0, false, false), Some(SpotCheck::Healed));
+        assert_eq!(spot_check(65.0, 40.0, false, true), Some(SpotCheck::Healed));
+        assert_eq!(spot_check(40.0, 40.0, false, true), Some(SpotCheck::Waited));
+        assert!(SpotCheck::Hurt.boosts() && SpotCheck::Cornered.boosts());
+        assert!(!SpotCheck::Healed.boosts() && !SpotCheck::Waited.boosts());
+        assert!(!SpotCheck::Healed.flees_on());
     }
 
     #[test]
