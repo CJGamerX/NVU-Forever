@@ -36,6 +36,7 @@ fnv-install.workspace = true
 fnv-util.workspace = true
 # The settings page's tabs, categories and row order, shared with the launcher (settings_layout.rs).
 nvf-settings-layout.workspace = true
+nvf-build.workspace = true
 fnv-combat.workspace = true
 fnv-actor.workspace = true
 fnv-voice.workspace = true
@@ -46,6 +47,8 @@ swash = "0.2.10"
 fnv-dds.workspace = true
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# A save body field that fails to read is named by its path (save/null_floats.rs, #7649).
+serde_path_to_error = "0.1"
 # Photo Mode's camera path files (photo_path.rs); the version nvforever reads TOML with.
 toml = { version = "1", default-features = false, features = ["parse", "display", "serde", "std"] }
 # A new hacking game on every visit to a terminal (terminal.rs); the generator
@@ -63,6 +66,9 @@ png = "0.18"
 # Photo mode names its pictures by the local date and time (photo_mode.rs); the version
 # fnv-game already builds (docs/design/dependencies.md), no second copy.
 jiff = "1"
+# The tool kit for live in-game tools (src/tool_kit/): the egui version nvforever
+# already builds its tool panel with (docs/design/dependencies.md), no second copy.
+bevy_egui.workspace = true
 # Co-op proximity voice chat (coop_voice/, #5224): the Opus codec as libopus 1.3.1 translated
 # to Rust, so no C toolchain or system library (BSD-3-Clause; docs/design/dependencies.md).
 unsafe-libopus = "0.2"

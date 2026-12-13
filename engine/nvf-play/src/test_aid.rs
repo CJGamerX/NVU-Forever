@@ -177,7 +177,7 @@
 //! view (as with `--auto-walk`). Not the aids that only measure ([`MEASURING_AIDS`]:
 //! `NVF_PLAY_TEST_SAMPLE`, `NVF_PLAY_TEST_PROFILE`, `NVF_PLAY_TEST_PROFILE_COUNTS`,
 //! `NVF_PLAY_TEST_PROFILE_HITCH_MS`, `NVF_PLAY_TEST_PROFILE_HITCH_SPANS`,
-//! `NVF_PLAY_TEST_TILE_COUNTS`, `NVF_PLAY_TEST_HITVOL_SCAN`,
+//! `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS`, `NVF_PLAY_TEST_TILE_COUNTS`, `NVF_PLAY_TEST_HITVOL_SCAN`,
 //! `NVF_PLAY_TEST_HITVOL_COMPARE`, `NVF_PLAY_TEST_MOD_LOG`, `NVF_PLAY_TEST_GAME_DIGEST`,
 //! `NVF_PLAY_TEST_POSE_WATCH`, `NVF_PLAY_TEST_BODY_WATCH`, and `NVF_PLAY_TEST_MUTE`, which
 //! only silences the output device, `crate::audio_out`): with them alone the run is played by
@@ -561,12 +561,14 @@ fn take_due<T: Clone>(due: &mut Vec<(f32, T)>, now: f32) -> Vec<T> {
 /// for anyone also sets `NVF_PLAY_TEST_UNATTENDED`, which does nothing but drive the run:
 /// `drives_run` looks at the name alone, so any value counts, and a load's new run drops it
 /// like any driving aid (`profile-slow-frames`).
-pub const MEASURING_AIDS: [&str; 13] = [
+pub const MEASURING_AIDS: [&str; 14] = [
     "NVF_PLAY_TEST_SAMPLE",
     "NVF_PLAY_TEST_PROFILE",
     "NVF_PLAY_TEST_PROFILE_COUNTS",
     "NVF_PLAY_TEST_PROFILE_HITCH_MS",
     "NVF_PLAY_TEST_PROFILE_HITCH_SPANS",
+    // Keeps rapier's own spans in the profile build (nvforever profile.rs, #2871).
+    "NVF_PLAY_TEST_PROFILE_SOLVER_SPANS",
     "NVF_PLAY_TEST_TILE_COUNTS",
     "NVF_PLAY_TEST_HITVOL_SCAN",
     "NVF_PLAY_TEST_HITVOL_COMPARE",
@@ -647,7 +649,13 @@ fn drop_desktop_input(
     }
 }
 
-fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, With<Gamepad>>, presses: Option<Res<RealPresses>>) {
+/// A controller an aid makes stand in for a real one (split screen's stand-in controllers,
+/// nvforever `split::test_pads`): not the desktop's, so an unattended run keeps it
+/// ([`drop_desktop_pads`]; #7387: they were left out with the desktop's).
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct AidPad;
+
+fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, (With<Gamepad>, Without<AidPad>)>, presses: Option<Res<RealPresses>>) {
     let scripted = presses.and_then(|p| p.pad);
     for pad in pads.iter().filter(|p| Some(*p) != scripted) {
         info!("test aid: a controller of the desktop ({pad}) left out (an unattended run)");
@@ -1559,6 +1567,7 @@ mod tests {
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE"));
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE_HITCH_MS"));
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE_HITCH_SPANS"));
+        assert!(!drives_run("NVF_PLAY_TEST_PROFILE_SOLVER_SPANS"));
         assert!(!drives_run("NVF_PLAY_TEST_TILE_COUNTS"));
         // The mod log's run is the owner's, by hand: with the aid driving it the cursor
         // was not grabbed and the mouse did not turn the view (the first run of 2026-11-12).

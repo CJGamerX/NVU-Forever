@@ -731,7 +731,7 @@ impl Game<'_> {
                     }
                 }
                 if let Some(name) = self.name_overrides.get(&source).cloned() {
-                    self.name_overrides.insert(clone, name);
+                    self.set_name_override(clone, name);
                 }
                 self.set_item_playable(clone, t.is_playable());
                 if let Some(w) = self.world.effective_weight(source) {
