@@ -1384,7 +1384,7 @@ name = "ambient-occlusion-lighting"
 source = "#2897 stage b, docs/design/graphics-enhanced.md §3.1.2: the switch's default placement, the occlusion on the ambient light and on lamps without a shadow inside the lighting, on the multisampled view at Goodsprings at noon: the hook goes in, the main camera takes the bindings once, and every material that reads it (NIF, terrain, grass, trees, Bevy's own) compiles and draws"
 areas = ["renderer", "graphics"]
 paths = [
-  "engine/nvforever/src/ssao*", "engine/nvforever/src/ssao_lighting/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
+  "engine/nvforever/src/ssao*", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
   "engine/nvforever/src/water.rs", "engine/nvforever/src/grass.rs", "engine/nvforever/src/tree.rs", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-shader-tests/**",
 ]
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics-only", "ambient-occlusion"]
@@ -1417,7 +1417,7 @@ name = "ambient-occlusion-lighting-interior"
 source = "#2897 stage b, docs/design/graphics-enhanced.md §3.1.2: the default placement in an interior lit by lamps (the Prospector Saloon), where the lamps take the factor too"
 areas = ["renderer", "graphics"]
 paths = [
-  "engine/nvforever/src/ssao*", "engine/nvforever/src/ssao_lighting/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
+  "engine/nvforever/src/ssao*", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
   "engine/nvforever/src/water.rs", "engine/nvforever/src/grass.rs", "engine/nvforever/src/tree.rs", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-shader-tests/**",
 ]
 args = ["--cell", "GSProspectorSaloonInterior", "--play", "--no-voice", "--no-messages", "--graphics-only", "ambient-occlusion"]
@@ -2464,7 +2464,7 @@ name = "ambient-occlusion-lighting-taa"
 source = "#2897 stage b, docs/design/graphics-enhanced.md §3.1.2: the default placement with temporal anti-aliasing instead of multisampling: the single-sampled pipelines without an upscaler"
 areas = ["renderer", "graphics"]
 paths = [
-  "engine/nvforever/src/ssao*", "engine/nvforever/src/ssao_lighting/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
+  "engine/nvforever/src/ssao*", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
   "engine/nvforever/src/water.rs", "engine/nvforever/src/grass.rs", "engine/nvforever/src/tree.rs", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-shader-tests/**",
 ]
 args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics-only", "ambient-occlusion,taa"]
@@ -2497,7 +2497,7 @@ name = "ambient-occlusion-lighting-fsr"
 source = "#2897 stage b, docs/design/graphics-enhanced.md §3.1.2: the default placement under FSR Quality in Doc Mitchell's house: the occlusion at the render size (engine/nvforever/src/upscaler/prep.rs) between the prepass and the main pass, which draws at that size"
 areas = ["renderer", "graphics"]
 paths = [
-  "engine/nvforever/src/ssao*", "engine/nvforever/src/ssao_lighting/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
+  "engine/nvforever/src/ssao*", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
   "engine/nvforever/src/water.rs", "engine/nvforever/src/grass.rs", "engine/nvforever/src/tree.rs", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-shader-tests/**", "engine/nvforever/src/upscaler/prep.rs",
 ]
 env = { WGPU_BACKEND = "vulkan" }
@@ -2531,7 +2531,7 @@ name = "ambient-occlusion-lighting-switch"
 source = "#2897 stage b, docs/design/graphics-enhanced.md §3.1.2: the row Off and on again in play (since 2026-11-19 a list: back at Performance, Off/Performance/Quality, [design, #3075]): the bindings go and come back (each said once), the estimate is said again at its new level, and the pause menu waits for the material pipelines the change rebuilds"
 areas = ["renderer", "graphics", "settings"]
 paths = [
-  "engine/nvforever/src/ssao*", "engine/nvforever/src/ssao_lighting/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
+  "engine/nvforever/src/ssao*", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/mesh*.rs",
   "engine/nvforever/src/water.rs", "engine/nvforever/src/grass.rs", "engine/nvforever/src/tree.rs", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-shader-tests/**",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:14", NVF_PLAY_TEST_SETTINGS = "11:ambient-occlusion=Off,12.5:ambient-occlusion=Performance" }
@@ -45046,7 +45046,7 @@ expect = [
 name = "physical-lighting-occlusion"
 source = "[design, #3827 part 2] docs/design/graphics-enhanced.md §3.25 (the `NVF_LIGHTS_PHYSICAL` and `NVF_AMBIENT_OCCLUSION` hooks in vendored pbr_functions.wesl (#6219), ssao_lighting.wesl `nvf_physical_occlusion`): with --graphics-only physical-pbr,ambient-occlusion at Goodsprings at noon, the occlusion goes into the physical light loop (the local occlusion, the sky visibility and the sun's contact shadow), every material that reads it compiles and draws, and the RTGI hook goes into the physical loop too. Whether the look is right is checked in pictures by hand"
 areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/ssao*", "engine/nvforever/src/ssao_lighting/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/nvf-shader-tests/**", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl"]
+paths = ["engine/nvforever/src/ssao*", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/nvf-shader-tests/**", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl"]
 args = ["--cell", "Goodsprings", "--hour", "12", "--play", "--no-voice", "--no-messages", "--graphics-only", "physical-pbr,ambient-occlusion"]
 run_seconds = 16
 order = [[
@@ -45073,7 +45073,7 @@ note = "Written 2026-11-26 (#4287, the occlusion's hook for the physical loop); 
 name = "physical-lighting-occlusion-interior"
 source = "[design, #3827 part 2] docs/design/graphics-enhanced.md §3.25 (the `NVF_LIGHTS_PHYSICAL` and `NVF_AMBIENT_OCCLUSION` hooks in vendored pbr_functions.wesl (#6219), ssao_lighting.wesl `nvf_physical_occlusion`): with --graphics-only physical-pbr,ambient-occlusion in the Prospector Saloon, lit by lamps, the occlusion goes into the physical light loop (the local occlusion, the sky visibility and the sun's contact shadow), every material that reads it compiles and draws, and the RTGI hook goes into the physical loop too. Whether the look is right is checked in pictures by hand"
 areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/ssao*", "engine/nvforever/src/ssao_lighting/**", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/nvf-shader-tests/**", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl"]
+paths = ["engine/nvforever/src/ssao*", "engine/nvforever/src/lights.rs", "engine/nvforever/src/lights/display_shader.rs", "engine/nvf-shader-tests/**", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl"]
 args = ["--cell", "GSProspectorSaloonInterior", "--play", "--no-voice", "--no-messages", "--graphics-only", "physical-pbr,ambient-occlusion"]
 run_seconds = 16
 order = [[
