@@ -3467,7 +3467,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      [design, #2535] The widened block keeps standing creatures apart but not
      moving ones, and the change from walking to standing can let one creature
      pass briefly into the other. Both are left for the follow-up on the character
-     controller's movement path.
+     controller's movement path. [design, #2535, 2026-12-13] Since #3341 a fighting
+     creature is walked by the character controller to its walk's end, and
+     `fnv_ai::apart` keeps creatures their widths apart where no block does; the
+     chase question moved to observer check 2535-wide-creatures-moving-apart.
 
 ## Added 2026-11-21 (script effects shown by name, #3119)
 
