@@ -3,6 +3,7 @@
 
 use crate::catalog::{self, Catalog, Kind, Row};
 use crate::catalog::rule_holds;
+use crate::home_folder;
 use crate::launch::{self, Start};
 use crate::news::{self, Post, Source};
 use crate::path_box::{self, PathBox, PathKind};
@@ -16,7 +17,7 @@ mod themes;
 use nvf_settings_layout::menu;
 use eframe::egui::{self, load::Bytes, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Sense, Stroke, Vec2};
 use egui_commonmark::{CommonMarkCache, CommonMarkViewer};
-use fnv_install::{guard_write, ini_get, ini_pairs, ini_set, plugins, write_whole, Config, EngineHome, GameInstall};
+use fnv_install::{guard_write, ini_get, ini_set, plugins, write_whole, Config, EngineHome, GameInstall};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -210,6 +211,10 @@ pub struct App {
     edits: BTreeMap<String, String>,
     // Game folder.
     game_edit: String,
+    /// The Home folder row's move waiting for the player's Move or Cancel (#6080).
+    home_pending: Option<home_folder::Pending>,
+    /// A home move running off the UI thread: its target and its answer.
+    home_job: Option<(PathBuf, Receiver<Result<fnv_install::home_location::CopyReport, String>>)>,
     /// The start card's Custom… window, open while `Some`: the quest and film as typed there,
     /// put into the NVForever.ini card's start by its OK (#4288, #4313).
     start_custom: Option<crate::start::Fields>,
@@ -309,12 +314,17 @@ pub struct App {
     tools: Vec<Tool>,
     /// The name typed for a new tool.
     tool_name: String,
-    /// The tool whose name, path, arguments and folder are being edited.
+    /// The tool whose name, path, arguments, folder and close box are being
+    /// edited in the tool editor window (`tool_edit_window`).
     tool_edit: Option<usize>,
     tool_edit_name: String,
     tool_edit_path: String,
     tool_edit_args: String,
     tool_edit_work: String,
+    tool_edit_close: bool,
+    /// Why the editor's last Save was refused, shown in the window until the next Save or the
+    /// editor is opened again.
+    tool_edit_error: Option<String>,
     /// The programs already started once after the notice that they may change `Data`, by stored
     /// path (`tools-ack.txt`).
     tool_acks: std::collections::BTreeSet<String>,
@@ -657,12 +667,24 @@ enum PathFor {
     /// The tool editor's Program box, for the tool whose editor opened it: an answer after the
     /// editor closed or moved to another tool is dropped.
     ToolEditPath(usize),
+    /// The tool editor's Start in box, guarded as `ToolEditPath`.
+    ToolEditWorkdir(usize),
     /// The NVForever.ini card's Game program box.
     IniExe,
     /// The Game page's game folder box.
     GameFolder,
+    /// The Game page's Home folder row: the folder to move the home to (#6080).
+    HomeFolder,
     /// The Game page's program row: written to `[Launcher] Exe` at once.
     LauncherExe,
+}
+
+/// What a click on the Home folder row asked for (#6080). Applied after the card is drawn.
+enum HomeAct {
+    Change,
+    Reset,
+    Move,
+    Cancel,
 }
 
 /// What a click on a Tools tab row asked for. Applied after the rows are drawn.
@@ -671,6 +693,10 @@ enum ToolAct {
     Locate(usize),
     Edit(usize),
     Remove(usize),
+}
+
+/// What the tool editor window ended a frame with.
+enum ToolEditAct {
     Save,
     Cancel,
 }
@@ -908,6 +934,8 @@ impl App {
             stored: BTreeMap::new(),
             edits: BTreeMap::new(),
             game_edit: String::new(),
+            home_pending: None,
+            home_job: None,
             start_custom: None,
             mods: None,
             mods_dirty: false,
@@ -959,6 +987,8 @@ impl App {
             tool_edit_path: String::new(),
             tool_edit_args: String::new(),
             tool_edit_work: String::new(),
+            tool_edit_close: false,
+            tool_edit_error: None,
             tool_acks: Default::default(),
             tool_ask: None,
             path_box: None,
@@ -1136,6 +1166,11 @@ impl App {
         // Started by the updater (update::restart): say what changed.
         for a in std::env::args_os().skip(1) {
             match a.to_str().unwrap_or_default() {
+                home_folder::MOVED_ARG => {
+                    if let Some(h) = &app.home {
+                        app.message = Some((format!("NVForever's home folder is now {}.", h.root.display()), false));
+                    }
+                }
                 "--updated" | "--rolled-back" => {
                     // The version the swap wrote (an archive without a launcher leaves this one).
                     let installed = install_dir(app.game().as_ref()).ok().and_then(|d| update::read_manifest(&d)).map_or_else(|| version().to_string(), |m| m.version);
@@ -1186,7 +1221,8 @@ impl App {
 
     fn reload_ini(&mut self) {
         self.ini_text = self.ini_path().and_then(|p| std::fs::read_to_string(p).ok()).unwrap_or_default();
-        self.stored = ini_pairs(&self.ini_text, "Settings").into_iter().collect();
+        // As the game reads them: an older pair as the row that took it over (catalog::stored_rows).
+        self.stored = catalog::stored_rows(&self.ini_text);
         self.edits.clear();
         // The game writes its menu at each start (src/catalog.rs): the page follows it, on the
         // same tab.
@@ -1806,6 +1842,7 @@ impl eframe::App for App {
         self.poll_ffx();
         let running = self.running();
         self.poll_update(ctx, running);
+        self.poll_home_move(ctx);
         if self.upd.refuses_close() && ctx.input(|i| i.viewport().close_requested()) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.message = Some(("Installing the update: the launcher closes by itself when it is done.".into(), false));
@@ -1870,6 +1907,7 @@ impl eframe::App for App {
         self.manual_window(ctx);
         self.backup_cut_window(ctx);
         self.master_ask_window(ctx);
+        self.tool_edit_window(ctx);
         self.path_box_window(ctx);
         // Last, after everything that can draw a link (a post's Markdown is in the central
         // panel): egui's own link opening would skip the https rule.
@@ -4444,21 +4482,24 @@ impl App {
                         act = Some(ToolAct::Remove(index));
                     }
                 });
-                if !tool.args.trim().is_empty() || !tool.workdir.trim().is_empty() {
-                    let mut line = tool.args.trim().to_string();
-                    if !tool.workdir.trim().is_empty() {
-                        line = format!("{line} · in {}", tool.workdir.trim());
-                    }
-                    ui.label(RichText::new(line).small().color(theme::p().weak));
+                let mut parts = Vec::new();
+                if !tool.args.trim().is_empty() {
+                    parts.push(tool.args.trim().to_string());
+                }
+                if !tool.workdir.trim().is_empty() {
+                    parts.push(format!("in {}", tool.workdir.trim()));
+                }
+                if tool.close {
+                    parts.push("closes the launcher".to_string());
+                }
+                if !parts.is_empty() {
+                    ui.label(RichText::new(parts.join(" · ")).small().color(theme::p().weak));
                 }
                 ui.separator();
             }
         });
-        if let Some(index) = self.tool_edit {
-            self.tool_edit_card(ui, index, &mut act);
-        }
         match act {
-            Some(ToolAct::Run(index)) => self.ask_or_run_tool(index),
+            Some(ToolAct::Run(index)) => self.ask_or_run_tool(ui.ctx(), index),
             Some(ToolAct::Locate(index)) => {
                 if cfg!(windows) {
                     if let Some(path) = pick_file("Locate the tool") {
@@ -4471,60 +4512,99 @@ impl App {
             }
             Some(ToolAct::Edit(index)) => self.begin_tool_edit(index),
             Some(ToolAct::Remove(index)) => self.remove_tool(index),
-            Some(ToolAct::Save) => self.save_tool_edit(),
-            Some(ToolAct::Cancel) => self.tool_edit = None,
             None => {}
         }
         self.tool_ask_window(ui.ctx());
     }
 
-    /// The row of boxes the Tools tab edits a tool with.
-    fn tool_edit_card(&mut self, ui: &mut egui::Ui, index: usize, act: &mut Option<ToolAct>) {
+    /// The tool editor, its own window while a tool's Edit… is open: Name, Program, Arguments,
+    /// Start in and the close box, with Save and Cancel at the bottom. Escape or
+    /// the close button is Cancel (Escape only while no path box is open over it).
+    fn tool_edit_window(&mut self, ctx: &egui::Context) {
+        let Some(index) = self.tool_edit else { return };
         if index >= self.tools.len() {
             self.tool_edit = None;
             return;
         }
-        card(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(format!("Edit {}", self.tool_edit_name)).small().color(theme::p().gold));
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Name").small().color(theme::p().weak));
-                ui.add(egui::TextEdit::singleline(&mut self.tool_edit_name).desired_width((ui.available_width() - 60.0).max(80.0)));
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Program").small().color(theme::p().weak));
-                ui.add(egui::TextEdit::singleline(&mut self.tool_edit_path).desired_width((ui.available_width() - 130.0).max(80.0)));
-                if ui.button("Locate…").clicked() {
-                    if cfg!(windows) {
-                        if let Some(path) = pick_file("Locate the tool") {
-                            let game_root = self.game().map(|g| g.root);
-                            self.tool_edit_path = tools::stored_path(&path, game_root.as_deref());
+        let game_root = self.game().map(|g| g.root);
+        let mut open = true;
+        let mut act: Option<ToolEditAct> = None;
+        let title = self.tools[index].name.clone();
+        egui::Window::new(format!("Edit {title}"))
+            .collapsible(false)
+            .resizable(false)
+            .constrain(true)
+            .max_size(fit_to_screen(ctx))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_min_width(480.0);
+                let field = 320.0;
+                egui::Grid::new("tool-edit-grid").num_columns(2).spacing([10.0, 8.0]).show(ui, |ui| {
+                    ui.label(RichText::new("Name").small().color(theme::p().weak));
+                    ui.add(egui::TextEdit::singleline(&mut self.tool_edit_name).desired_width(field));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Program").small().color(theme::p().weak));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.tool_edit_path).desired_width(field));
+                        if ui.button("Locate…").clicked() {
+                            if cfg!(windows) {
+                                if let Some(path) = pick_file("Locate the tool") {
+                                    self.tool_edit_path = tools::stored_path(&path, game_root.as_deref());
+                                }
+                            } else {
+                                // The box takes full paths: a stored path relative to the game folder is shown resolved.
+                                let shown = if self.tool_edit_path.trim().is_empty() { String::new() } else { tools::resolved_path(&self.tool_edit_path, game_root.as_deref()).display().to_string() };
+                                self.ask_path(PathBox::new("Locate the tool", PathKind::File, PathFor::ToolEditPath(index)).with_text(&shown));
+                            }
                         }
-                    } else {
-                        // The box takes full paths: a stored path relative to the game folder is shown resolved.
-                        let game_root = self.game().map(|g| g.root);
-                        let shown = if self.tool_edit_path.trim().is_empty() { String::new() } else { tools::resolved_path(&self.tool_edit_path, game_root.as_deref()).display().to_string() };
-                        self.ask_path(PathBox::new("Locate the tool", PathKind::File, PathFor::ToolEditPath(index)).with_text(&shown));
+                    });
+                    ui.end_row();
+
+                    ui.label(RichText::new("Arguments").small().color(theme::p().weak));
+                    ui.add(egui::TextEdit::singleline(&mut self.tool_edit_args).hint_text("for example -FNV -edit").desired_width(field));
+                    ui.end_row();
+
+                    ui.label(RichText::new("Start in").small().color(theme::p().weak));
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.tool_edit_work).hint_text("the program's own folder when empty").desired_width(field));
+                        if ui.button("Browse…").clicked() {
+                            if cfg!(windows) {
+                                if let Some(path) = pick_folder("Start the tool in") {
+                                    self.tool_edit_work = tools::stored_path(&path, game_root.as_deref());
+                                }
+                            } else {
+                                let shown = if self.tool_edit_work.trim().is_empty() { String::new() } else { tools::resolved_path(&self.tool_edit_work, game_root.as_deref()).display().to_string() };
+                                self.ask_path(PathBox::new("Start the tool in", PathKind::Folder, PathFor::ToolEditWorkdir(index)).with_text(&shown));
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+                ui.add_space(4.0);
+                ui.checkbox(&mut self.tool_edit_close, "Close the launcher when it starts");
+                if let Some(error) = &self.tool_edit_error {
+                    ui.label(RichText::new(error).small().color(theme::p().bad));
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(gold_button("Save", true)).clicked() {
+                        act = Some(ToolEditAct::Save);
                     }
-                }
+                    if ui.button("Cancel").clicked() {
+                        act = Some(ToolEditAct::Cancel);
+                    }
+                });
             });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Arguments").small().color(theme::p().weak));
-                ui.add(egui::TextEdit::singleline(&mut self.tool_edit_args).hint_text("for example -FNV -edit").desired_width((ui.available_width() - 90.0).max(80.0)));
-            });
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Folder").small().color(theme::p().weak));
-                ui.add(egui::TextEdit::singleline(&mut self.tool_edit_work).hint_text("the program's own folder when empty").desired_width((ui.available_width() - 90.0).max(80.0)));
-            });
-            ui.horizontal(|ui| {
-                if ui.add(gold_button("Save", true)).clicked() {
-                    *act = Some(ToolAct::Save);
-                }
-                if ui.button("Cancel").clicked() {
-                    *act = Some(ToolAct::Cancel);
-                }
-            });
-        });
+        if !open || (self.path_box.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+            act = Some(ToolEditAct::Cancel);
+        }
+        match act {
+            Some(ToolEditAct::Save) => self.save_tool_edit(),
+            Some(ToolEditAct::Cancel) => self.tool_edit = None,
+            None => {}
+        }
     }
 
     /// Adds a tool the player picked, under the typed name or the program's own.
@@ -4535,7 +4615,7 @@ impl App {
             self.tool_name.trim().to_string()
         };
         let game_root = self.game().map(|g| g.root);
-        self.tools.push(Tool { name: name.clone(), path: tools::stored_path(path, game_root.as_deref()), args: String::new(), workdir: String::new() });
+        self.tools.push(Tool { name: name.clone(), path: tools::stored_path(path, game_root.as_deref()), args: String::new(), workdir: String::new(), ..Tool::default() });
         self.tool_name.clear();
         self.after_tools(format!("Added {name}. Set its arguments on its row."));
     }
@@ -4546,6 +4626,8 @@ impl App {
         self.tool_edit_path = tool.path;
         self.tool_edit_args = tool.args;
         self.tool_edit_work = tool.workdir;
+        self.tool_edit_close = tool.close;
+        self.tool_edit_error = None;
         self.tool_edit = Some(index);
     }
 
@@ -4554,7 +4636,7 @@ impl App {
         let name = self.tool_edit_name.trim().to_string();
         let path = self.tool_edit_path.trim().to_string();
         if name.is_empty() || path.is_empty() {
-            self.message = Some(("A tool needs a name and a program.".into(), true));
+            self.tool_edit_error = Some("A tool needs a name and a program.".into());
             return;
         }
         let Some(tool) = self.tools.get_mut(index) else {
@@ -4565,6 +4647,7 @@ impl App {
         tool.path = path;
         tool.args = self.tool_edit_args.trim().to_string();
         tool.workdir = self.tool_edit_work.trim().to_string();
+        tool.close = self.tool_edit_close;
         self.tool_edit = None;
         self.after_tools(format!("Saved {name}."));
     }
@@ -4574,8 +4657,28 @@ impl App {
             return;
         }
         let tool = self.tools.remove(index);
-        if self.tool_edit.is_some_and(|i| i == index) {
-            self.tool_edit = None;
+        // The rows below the removed one move up by one: the editor and an open path box or file
+        // dialog for a tool follow theirs, and close when it is the removed one.
+        self.tool_edit = self.tool_edit.and_then(|i| row_after_remove(i, index));
+        let path_row = match self.path_box.as_mut().map(|b| &mut b.purpose) {
+            Some(PathFor::LocateTool(i, _) | PathFor::ToolEditPath(i) | PathFor::ToolEditWorkdir(i)) => Some(i),
+            _ => None,
+        };
+        if let Some(i) = path_row {
+            match row_after_remove(*i, index) {
+                Some(moved) => *i = moved,
+                None => self.path_box = None,
+            }
+        }
+        let dialog_row = match self.path_dialog.as_mut().map(|(_, b)| &mut b.purpose) {
+            Some(PathFor::LocateTool(i, _) | PathFor::ToolEditPath(i) | PathFor::ToolEditWorkdir(i)) => Some(i),
+            _ => None,
+        };
+        if let Some(i) = dialog_row {
+            match row_after_remove(*i, index) {
+                Some(moved) => *i = moved,
+                None => self.path_dialog = None,
+            }
         }
         self.after_tools(format!("Removed {}. The program was not deleted.", tool.name));
     }
@@ -4592,12 +4695,12 @@ impl App {
     /// moved or replaced one counts as new) first gets the notice that it may change files in
     /// the game's `Data` folder (owner's decision on #5315, 2026-12-07); a program that is not
     /// found is not asked about, `run_tool` says so.
-    fn ask_or_run_tool(&mut self, index: usize) {
+    fn ask_or_run_tool(&mut self, ctx: &egui::Context, index: usize) {
         let Some(tool) = self.tools.get(index) else { return };
         let game_root = self.game().map(|g| g.root);
         let found = tools::resolved_path(&tool.path, game_root.as_deref()).is_file();
         if !found || self.tool_acks.contains(tool.path.trim()) {
-            self.run_tool(index);
+            self.run_tool(ctx, index);
         } else {
             self.tool_ask = Some((index, tool.path.trim().to_string()));
         }
@@ -4637,7 +4740,7 @@ impl App {
         if answer.is_some() || !open {
             self.tool_ask = None;
         }
-        if answer == Some(true) && self.run_tool(index) {
+        if answer == Some(true) && self.run_tool(ctx, index) {
             self.tool_acks.insert(tool.path.trim().to_string());
             if let Err(e) = self.write_tool_acks() {
                 self.message = Some((format!("Started {}. Not remembered, so its next Run asks again: {e}", tool.name), true));
@@ -4659,8 +4762,9 @@ impl App {
     }
 
     /// Starts a tool with its arguments, in its folder or its own. Nothing waits on it: it keeps
-    /// running beside the launcher, and a thread reaps it when it ends. Says whether it started.
-    fn run_tool(&mut self, index: usize) -> bool {
+    /// running beside the launcher, and a thread reaps it when it ends. A tool with its close box
+    /// ticked closes the launcher once it started, as Play does with CloseOnPlay. Says whether it started.
+    fn run_tool(&mut self, ctx: &egui::Context, index: usize) -> bool {
         let Some(tool) = self.tools.get(index).cloned() else { return false };
         let game_root = self.game().map(|g| g.root);
         let path = tools::resolved_path(&tool.path, game_root.as_deref());
@@ -4668,20 +4772,18 @@ impl App {
             self.message = Some((format!("{} is not at {}. Use Locate… to set it.", tool.name, path.display()), true));
             return false;
         }
-        let mut command = std::process::Command::new(&path);
-        command.args(tools::split_args(&tool.args));
         let workdir = tools::resolved_path(&tool.workdir, game_root.as_deref());
-        if !tool.workdir.trim().is_empty() && workdir.is_dir() {
-            command.current_dir(&workdir);
-        } else if let Some(parent) = path.parent() {
-            command.current_dir(parent);
-        }
+        let workdir = (!tool.workdir.trim().is_empty() && workdir.is_dir()).then_some(workdir);
+        let mut command = tools::tool_command(&tool, &path, workdir.as_deref());
         match command.spawn() {
             Ok(mut child) => {
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
                 self.message = Some((format!("Started {}.", tool.name), false));
+                if tool.close {
+                    self.close_self(ctx, "A tool started, and its \"Close the launcher when it starts\" is on.", false);
+                }
                 true
             }
             Err(e) => {
@@ -5888,8 +5990,14 @@ impl App {
                 self.tool_edit_path = tools::stored_path(&path, game_root.as_deref());
             }
             PathFor::ToolEditPath(_) => {}
+            PathFor::ToolEditWorkdir(index) if self.tool_edit == Some(index) => {
+                let game_root = self.game().map(|g| g.root);
+                self.tool_edit_work = tools::stored_path(&path, game_root.as_deref());
+            }
+            PathFor::ToolEditWorkdir(_) => {}
             PathFor::IniExe => self.ini.exe = path.display().to_string(),
             PathFor::GameFolder => self.game_edit = path.display().to_string(),
+            PathFor::HomeFolder => self.home_pending = Some(home_folder::Pending { to: path, copy: true }),
             PathFor::LauncherExe => self.set_launcher_key("Exe", &path.display().to_string()),
         }
     }
@@ -8995,6 +9103,9 @@ impl App {
             }
         });
         ui.add_space(12.0);
+        ui.label(RichText::new("HOME FOLDER").small().strong().color(theme::p().gold_text));
+        self.home_card(ui);
+        ui.add_space(12.0);
         ui.label(RichText::new("FOLDERS").small().strong().color(theme::p().gold_text));
         if let Some(h) = self.home.clone() {
             ui.horizontal_wrapped(|ui| {
@@ -9008,6 +9119,128 @@ impl App {
         }
         // The profile row is on the Mods page's Profile tab (#4659); the new game's start is in
         // the NVForever.ini card above (#4313).
+    }
+
+    /// The Home folder row (#6080): where NVForever's settings, load order, saves, logs, mods
+    /// and screenshots are, where that comes from, and Change… / Reset to default.
+    fn home_card(&mut self, ui: &mut egui::Ui) {
+        let Some(choice) = fnv_install::home_location::current() else {
+            card(ui, |ui| {
+                ui.label(RichText::new("No home folder could be found for this user.").color(theme::p().bad));
+            });
+            return;
+        };
+        let busy = self.home_job.is_some();
+        let mut act: Option<HomeAct> = None;
+        card(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Where NVForever keeps its settings, load order, saves, logs, mods and screenshots.").small().color(theme::p().weak));
+            ui.label(home_folder::source_line(&choice));
+            if let Some(m) = home_folder::missing_line(&choice) {
+                ui.label(RichText::new(m).color(theme::p().bad));
+            }
+            let env = choice.source == fnv_install::home_location::HomeSource::Env;
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!env && !busy, egui::Button::new("Change…")).clicked() {
+                    act = Some(HomeAct::Change);
+                }
+                let reset = choice.source == fnv_install::home_location::HomeSource::Chosen || choice.missing.is_some();
+                if ui.add_enabled(!env && !busy && reset, egui::Button::new("Reset to default")).clicked() {
+                    act = Some(HomeAct::Reset);
+                }
+            });
+            if let Some((to, _)) = &self.home_job {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!("Moving the home folder to {}…", to.display()));
+                });
+            }
+            if let Some(p) = &mut self.home_pending {
+                ui.add_space(6.0);
+                ui.label(RichText::new(format!("Move the home folder to {}?", p.to.display())).strong());
+                ui.radio_value(&mut p.copy, true, "Copy my settings, load order, saves and mods there (files already there are kept; the old folder is left as it is)");
+                ui.radio_value(&mut p.copy, false, "Start empty there");
+                ui.horizontal(|ui| {
+                    if ui.add_enabled(!busy, egui::Button::new(RichText::new("Move").strong())).clicked() {
+                        act = Some(HomeAct::Move);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        act = Some(HomeAct::Cancel);
+                    }
+                });
+                ui.label(RichText::new("The launcher starts again on the new folder when the move is done.").small().color(theme::p().weak));
+            }
+        });
+        match act {
+            Some(HomeAct::Change) => {
+                if cfg!(windows) {
+                    if let Some(d) = pick_folder("NVForever's home folder") {
+                        self.home_pending = Some(home_folder::Pending { to: d, copy: true });
+                    }
+                } else {
+                    let shown = choice.root.display().to_string();
+                    self.ask_path(PathBox::new("NVForever's home folder", PathKind::Folder, PathFor::HomeFolder).with_text(&shown));
+                }
+            }
+            Some(HomeAct::Reset) if choice.source == fnv_install::home_location::HomeSource::Chosen => {
+                // Back to the default is a move like any other: copy or start empty there.
+                match fnv_install::home_location::default_home() {
+                    Some(d) => self.home_pending = Some(home_folder::Pending { to: d, copy: true }),
+                    None => self.message = Some(("No default home folder could be found for this user.".into(), true)),
+                }
+            }
+            Some(HomeAct::Reset) => {
+                // The chosen folder is gone and the default is in use already: forget the choice.
+                let r = fnv_install::home_location::location_file()
+                    .ok_or_else(|| "no local data folder".to_string())
+                    .and_then(|f| fnv_install::home_location::store_choice(&f, None, None).map_err(|e| e.to_string()));
+                self.message = Some(match r {
+                    Ok(()) => ("The home folder is back to the default.".into(), false),
+                    Err(e) => (format!("The home folder could not be reset: {e}"), true),
+                });
+            }
+            Some(HomeAct::Move) => self.begin_home_move(&choice, ui.ctx()),
+            Some(HomeAct::Cancel) => self.home_pending = None,
+            None => {}
+        }
+    }
+
+    /// Checks the pending move and starts its copy (#6080).
+    fn begin_home_move(&mut self, choice: &fnv_install::home_location::HomeChoice, ctx: &egui::Context) {
+        let Some(p) = self.home_pending.clone() else { return };
+        let running = self.running() || self.install_running();
+        let game = self.game();
+        if let Some(why) = home_folder::refusal(&p.to, choice, game.as_ref(), running) {
+            self.message = Some((why, true));
+            return;
+        }
+        let c = ctx.clone();
+        match home_folder::start(choice.root.clone(), p.clone(), game, move || c.request_repaint()) {
+            Ok(rx) => {
+                self.home_pending = None;
+                self.home_job = Some((p.to, rx));
+            }
+            Err(e) => self.message = Some((e, true)),
+        }
+    }
+
+    /// A finished home move: say how it went, and start the launcher again on the new home.
+    fn poll_home_move(&mut self, ctx: &egui::Context) {
+        let Some((to, rx)) = &self.home_job else { return };
+        let Ok(r) = rx.try_recv() else { return };
+        let to = to.clone();
+        self.home_job = None;
+        match r {
+            Ok(report) => {
+                self.message = Some((home_folder::done_line(&to, &report), false));
+                let again = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg(home_folder::MOVED_ARG).spawn().map(|_| ()));
+                match again {
+                    Ok(()) => self.close_self(ctx, "The launcher has started again on the new home folder, so this one closes.", true),
+                    Err(e) => self.message = Some((format!("{} Start the launcher again to use it ({e}).", home_folder::done_line(&to, &report)), false)),
+                }
+            }
+            Err(e) => self.message = Some((format!("The home folder was not moved: {e}. The current one is still in use."), true)),
+        }
     }
 
     fn save_game_folder(&mut self) {
@@ -9378,6 +9611,16 @@ fn preview(body: &str, open: bool) -> (&str, bool) {
     }
 }
 
+/// Where row `row` of a list is after row `removed` was taken out: one up when it was below,
+/// gone when it was that row.
+fn row_after_remove(row: usize, removed: usize) -> Option<usize> {
+    match row.cmp(&removed) {
+        std::cmp::Ordering::Less => Some(row),
+        std::cmp::Ordering::Equal => None,
+        std::cmp::Ordering::Greater => Some(row - 1),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9393,6 +9636,14 @@ mod tests {
         App::rename_mod_dir(&t, "Some Mod", "Other Mod").unwrap();
         assert!(t.join("Other Mod").is_dir() && !t.join("Some Mod").exists());
         std::fs::remove_dir_all(&t).ok();
+    }
+
+    #[test]
+    fn a_removed_tool_row_moves_the_rows_below_it_up() {
+        assert_eq!(row_after_remove(0, 2), Some(0));
+        assert_eq!(row_after_remove(2, 2), None);
+        assert_eq!(row_after_remove(3, 2), Some(2));
+        assert_eq!(row_after_remove(1, 0), Some(0));
     }
 
     #[test]
@@ -9882,11 +10133,13 @@ mod tests {
             assert!(!rule_holds(&rule("glow", &[]), Some(&menu::Kind::Switch), off, off), "{off}");
         }
         // The shared rules of #3009's rows under Physical lighting (built in, by the value): the
-        // lamp shadows greyed, the look not (it sets the bounce's gain there).
+        // lamp shadows and the bounce light outdoors greyed, the look not (it sets the bounce's
+        // gain there).
         let live_under_physical = |key: &str| nvf_settings_layout::needs(key).into_iter().filter(|r| r.parent == "physical-pbr").all(|r| rule_holds(&menu::Rule::of(r, |w| w.to_string()), None, "1", "1"));
         assert!(!live_under_physical("rt-lamp-shadows"), "greyed under Physical lighting");
+        assert!(!live_under_physical("rt-bounce-light-outdoors"), "greyed under Physical lighting");
         let live_without_physical = |key: &str| nvf_settings_layout::needs(key).into_iter().filter(|r| r.parent == "physical-pbr").all(|r| rule_holds(&menu::Rule::of(r, |w| w.to_string()), None, "0", "0"));
-        assert!(live_without_physical("rt-lamp-shadows"), "live with Physical lighting off");
+        assert!(live_without_physical("rt-lamp-shadows") && live_without_physical("rt-bounce-light-outdoors"), "live with Physical lighting off");
         assert!(live_under_physical("rt-bounce-look"), "live under Physical lighting");
         // A switch on one of its choices, On or Off, as the INI keeps it (#5135).
         for kind in [Some(&menu::Kind::Switch), None] {
