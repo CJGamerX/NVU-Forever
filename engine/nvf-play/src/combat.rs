@@ -161,6 +161,8 @@ mod bullet_snap_tests;
 mod showoff_combat_tests;
 #[cfg(test)]
 mod destruction_blast_tests;
+#[cfg(test)]
+mod idle_no_attacking_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
@@ -789,11 +791,15 @@ pub struct PlayerLimbs {
     pub condition: [f32; 7],
     /// The share of normal movement speed the legs allow (`fnv_game::Game::leg_speed_mult`).
     pub leg_speed: f32,
+    /// The player's Ignore Crippled Limbs (72) is non-zero (`fnv_game::Game::ignores_crippled_limbs`):
+    /// crippled legs do not change the movement animations, crippled arms and head add no
+    /// gun spread [documented: GECK wiki Stats List]. The limbs still count as crippled.
+    pub ignore_crippled: bool,
 }
 
 impl Default for PlayerLimbs {
     fn default() -> Self {
-        PlayerLimbs { condition: [100.0; 7], leg_speed: 1.0 }
+        PlayerLimbs { condition: [100.0; 7], leg_speed: 1.0, ignore_crippled: false }
     }
 }
 
@@ -827,6 +833,23 @@ impl PlayerLimbs {
     /// owner's request 2026-10-16].
     pub fn limping(&self) -> bool {
         self.crippled(29) || self.crippled(30)
+    }
+
+    /// The body plays the limping clips: a leg is crippled ([`PlayerLimbs::limping`]) and
+    /// Ignore Crippled Limbs is 0 ("movement animations … are unaffected by having
+    /// crippled legs" [documented: GECK wiki Stats List]).
+    pub fn limp_animation(&self) -> bool {
+        self.limping() && !self.ignore_crippled
+    }
+
+    /// The arms and head crippled for the gun spread (left arm, right arm, head): none
+    /// under Ignore Crippled Limbs [documented: GECK wiki Stats List].
+    pub fn spread_limbs(&self) -> [bool; 3] {
+        if self.ignore_crippled {
+            return [false; 3];
+        }
+        let (l, r) = self.arms();
+        [l, r, self.crippled(fnv_game::combat::HEAD)]
     }
 
     /// The crippled limbs, named.
@@ -2429,7 +2452,7 @@ impl Plugin for CombatPlugin {
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
-                (track_limbs, (perk_speed, stat_speed), player_flinch, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
+                (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
             )
             // The fights, shots in flight and their results are the world's: they go on behind
             // this player's menu while another co-op player is in play (`crate::coop_hold`), and
@@ -2821,8 +2844,14 @@ fn stat_speed(mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>
 /// Read the player's limb conditions from the script runtime (step C8).
 fn track_limbs(mut limbs: ResMut<PlayerLimbs>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
-    let (now, legs) = with_world(rt, &mut sim, |rt| (rt.game.limb_conditions(FormId::PLAYER_REF), rt.game.leg_speed_mult(FormId::PLAYER_REF)));
+    let (now, legs, ignore) = with_world(rt, &mut sim, |rt| {
+        (rt.game.limb_conditions(FormId::PLAYER_REF), rt.game.leg_speed_mult(FormId::PLAYER_REF), rt.game.ignores_crippled_limbs(FormId::PLAYER_REF))
+    });
     let now = now.map(|v| v as f32);
+    if ignore != limbs.ignore_crippled {
+        limbs.ignore_crippled = ignore;
+        info!("combat: the player {} crippled limbs (Ignore Crippled Limbs)", if ignore { "ignores" } else { "no longer ignores" });
+    }
     if legs as f32 != limbs.leg_speed {
         limbs.leg_speed = legs as f32;
         info!("movement: the player's legs allow {:.0}% of the speed", legs * 100.0);
@@ -2875,6 +2904,18 @@ fn player_flinch(mut c: ResMut<Combat>, mut feedback: ResMut<HitFeedback>, mut p
         info!("combat: the player flinches for {:.1} s ({why}): view thrown off by {yaw:.1}°, {pitch:.1}°{}", c.tuning.flinch_time, if broke { ", the swing broken off" } else { "" });
     }
     if now < c.flinch_until {
+        control.trigger = false;
+    }
+}
+
+/// While the player plays an idle flagged "No Attacking" (`Game::idle_blocks_attack`: the
+/// first-person `1stPHit*` reactions among the 67 records that set it, idles.md §9), no
+/// attack starts: the trigger counts as released, as during a flinch [documented: GECK
+/// wiki Idle Animations, "No Attacking: When checked this will prevent attacking while the
+/// idle animation is being played"; #7378]. Ranged, melee and thrown attacks all start
+/// from the trigger; a held trigger fires again only once pressed again after the idle.
+fn player_idle_holds_attacks(script: Option<Res<ScriptState>>, mut control: ResMut<PlayerControl>) {
+    if control.trigger && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.idle_blocks_attack(FormId::PLAYER_REF)) {
         control.trigger = false;
     }
 }
@@ -3374,9 +3415,9 @@ fn player_stance(control: &PlayerControl, phys: &PhysState, limbs: &PlayerLimbs,
         strength,
         aiming_move_divisor: perks.aiming_move_divisor,
         strength_req_cut: perks.strength_req_cut,
-        left_arm_crippled: limbs.arms().0,
-        right_arm_crippled: limbs.arms().1,
-        head_crippled: limbs.crippled(fnv_game::combat::HEAD),
+        left_arm_crippled: limbs.spread_limbs()[0],
+        right_arm_crippled: limbs.spread_limbs()[1],
+        head_crippled: limbs.spread_limbs()[2],
     }
 }
 
@@ -8550,6 +8591,20 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Ignore Crippled Limbs: no limping clips and no crippled-limb spread, the limbs still
+    /// crippled [documented: GECK wiki Stats List] (issue #7380, gap 4).
+    #[test]
+    fn ignoring_crippled_limbs_drops_the_limp_and_the_spread_limbs() {
+        use super::*;
+        let mut limbs = PlayerLimbs { condition: [0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 100.0], ..PlayerLimbs::default() };
+        assert!(limbs.limp_animation());
+        assert_eq!(limbs.spread_limbs(), [true, true, true]);
+        limbs.ignore_crippled = true;
+        assert!(!limbs.limp_animation());
+        assert_eq!(limbs.spread_limbs(), [false; 3]);
+        assert!(limbs.limping() && limbs.crippled(27), "the limbs stay crippled (fast travel, HUD)");
+    }
+
     #[test]
     fn only_a_placed_mines_blast_is_unshared() {
         use super::*;

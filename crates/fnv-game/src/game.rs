@@ -372,6 +372,12 @@ pub struct RefExtra {
     /// is chosen.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub package_reached: bool,
+    /// The last periodic choice (or schedule duration end) wanted another package but
+    /// Continue If PC Near held the current one with the player in the cell: what
+    /// IsContinuingPackagePCNear reads ([`Game::continuing_package_pc_near`], #7376).
+    /// Cleared when a choice is not held or a new package is chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub continuing_pc_near: bool,
     /// Once Per Day packages: GameDaysPassed when the actor last chose each.
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub package_chosen_at: BTreeMap<FormId, f32>,
@@ -2173,6 +2179,11 @@ pub struct Game<'a> {
     /// Navmeshes the scripts enabled or disabled, and setAllReachable
     /// (`functions::navigation`). Saved.
     pub nav_switches: crate::functions::navigation::NavSwitches,
+    /// Changes whenever a script's SetMinimalUse changes a door
+    /// ([`Game::minimal_use_overrides`]); every game starts from a number of its own, so a
+    /// cache of the overrides read from another game (a loaded save) is never taken for
+    /// this one's. Not saved.
+    pub minimal_use_serial: u64,
     /// SetAllVisible and SetNoAvoidance: this frame's word, cleared at each
     /// [`Game::tick`] (`functions::navigation::FrameSwitches`). Not part of the saved
     /// state: the original clears them every frame.
@@ -2597,6 +2608,10 @@ pub struct Game<'a> {
     /// GetIsCurrentPackage answers meanwhile); each chooses again once it is over
     /// ([`Game::release_conversation_packages`]). Not saved.
     pub(crate) conversation_held: BTreeMap<FormId, Option<FormId>>,
+    /// Held actors whose package (the value), finished and taken up again while the
+    /// conversation held them, begins afresh once it is over ([`Game::restart_package`],
+    /// #7046). Not saved.
+    pub(crate) conversation_restarts: BTreeMap<FormId, FormId>,
     /// The last dialogue line said, for the log of a conversation that combat breaks off
     /// ([`Game::break_off_for_combat`]). Not saved.
     pub(crate) last_line_said: Option<FormId>,
@@ -3740,6 +3755,7 @@ impl<'a> Game<'a> {
             awareness: Default::default(),
             provocations: Default::default(),
             nav_switches: Default::default(),
+            minimal_use_serial: crate::functions::objects::next_minimal_use_serial(),
             frame_switches: Default::default(),
             combat_lines: Default::default(),
             radio: Default::default(),
@@ -3870,6 +3886,7 @@ impl<'a> Game<'a> {
             moving_talkers: BTreeSet::new(),
             coop_talking: BTreeSet::new(),
             conversation_held: BTreeMap::new(),
+            conversation_restarts: BTreeMap::new(),
             last_line_said: None,
             coop_talk_kill: true,
             idle_said: BTreeMap::new(),
@@ -8342,6 +8359,11 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// Doors a script's SetMinimalUse set, with the flag it set (`RefExtra::minimal_use`).
+    pub fn minimal_use_overrides(&self) -> impl Iterator<Item = (u32, bool)> + '_ {
+        self.extra.iter().filter_map(|(r, e)| e.minimal_use.map(|on| (r.0, on)))
+    }
+
     /// Whether a reference is in the world and enabled (enable parents followed). Reads
     /// the world's reference states alone, so it changes only with
     /// `fnv_sim::World::presence_serial` (the AI's obstacle poll relies on that,
@@ -8554,8 +8576,12 @@ impl<'a> Game<'a> {
             self.enable_event_active.remove(&r);
         }
         let still_enabled = self.world.get(r).is_ok_and(|s| s.enabled());
-        if self.world.set_enabled(r, false).is_ok() && still_enabled {
-            self.script_looks.disabled_after_fade.push(r);
+        if self.world.set_enabled(r, false).is_ok() {
+            // As a plain Disable: what scripts had it do is over (#7043).
+            crate::functions::refs::drop_orders(self, r);
+            if still_enabled {
+                self.script_looks.disabled_after_fade.push(r);
+            }
         }
     }
 

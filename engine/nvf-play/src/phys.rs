@@ -2739,6 +2739,8 @@ impl PhysState {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
         let plan = cells::plan(self.space, &known, feet);
+        crate::perf_probe::add(crate::perf_probe::K::PhysPlans, 1);
+        crate::perf_probe::add(crate::perf_probe::K::PhysNonEmpty, (!plan.load.is_empty() || !plan.unload.is_empty()) as u64);
         for c in plan.unload {
             self.unload(c);
         }

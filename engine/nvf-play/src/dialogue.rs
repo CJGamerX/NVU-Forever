@@ -589,6 +589,16 @@ impl DialogueScreen {
         (self.list, self.selected, self.framed)
     }
 
+    /// After an act: the selection on a choice still offered. A failed speech challenge
+    /// with no failure line takes its own row away and leaves the list (the lines said, so
+    /// [`DialogueScreen::list`]) as it was; the last row's selection stood past the end and
+    /// the draw before the next input framed nothing (#7553, BUG-0192) [design].
+    fn keep_in(&mut self, conv: Option<&fnv_game::dialogue::Conversation>) {
+        if let Some(c) = conv {
+            self.selected = self.selected.min(c.choices.len().saturating_sub(1));
+        }
+    }
+
     fn new(talks: Vec<TalkScript>, unattended: bool) -> DialogueScreen {
         let aid_delay = std::env::var("NVF_PLAY_TEST_TALK_DELAY").ok().and_then(|d| d.trim().parse().ok()).unwrap_or(AID_CHOOSE_SECONDS);
         let debug_break = debug_switch(std::env::var("NVF_PLAY_DEBUG_TALK_BREAK").ok().as_deref());
@@ -1089,6 +1099,7 @@ pub(crate) fn input(
             (None, _) => info!("dialogue: {op} {index:?} by {by}"),
         }
         notes.push(serde_json::json!({"kind": "talk_input", "op": op, "index": index, "by": by, "error": error}));
+        sc.keep_in(rt.game.dialogue.as_ref());
     }
     for n in notes {
         st.trace_note(n);

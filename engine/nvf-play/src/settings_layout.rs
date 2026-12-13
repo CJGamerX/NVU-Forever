@@ -7,7 +7,7 @@
 //! **Eight tabs, the original's four categories first** [design: #1953; the original's
 //! Settings opens Gameplay, Display, Audio and Controls, observed in the original's pause
 //! menu, 2026-11-09; the owner's menu overhaul, 2026-11-15]: Gameplay, Display, Audio,
-//! Controls, then Graphics, NVF Features, Tweaks and Debug ([`TAB_ORDER`]). Each tab lists
+//! Controls, then Graphics, NVF Features, Tweaks and Debug. Code Mods follows Debug when packages are discovered. Each tab lists
 //! its [`SECTIONS`] in order, each a **category**: a heading the player can open and close,
 //! an empty line after each open one ([`ResolvedLayout::tab_entries`]).
 //!
@@ -21,7 +21,7 @@
 //!
 //! **A row the table does not name** stays under the group it registered with, used as its
 //! tab with no heading, after the tab's named rows, in registry order; a group that is
-//! none of the tabs becomes a tab of its own after Debug ([`resolve_layout`]). The engine's
+//! none of the tabs becomes a tab of its own after the named tabs ([`resolve_layout`]). The engine's
 //! own rows are all named (a test keeps it so); the fallback is for what a later change
 //! adds before it places its row.
 //!
@@ -46,11 +46,11 @@ pub use nvf_settings_layout::*;
 use crate::settings::Setting;
 
 #[cfg(test)]
-pub const DESKTOP_TAB_ORDER: [&str; 8] = nvf_settings_layout::TAB_ORDER;
+pub const DESKTOP_TAB_ORDER: [&str; 9] = nvf_settings_layout::TAB_ORDER;
 #[cfg(target_os = "android")]
-pub const TAB_ORDER: [&str; 9] = MOBILE_TAB_ORDER;
+pub const TAB_ORDER: [&str; 10] = MOBILE_TAB_ORDER;
 #[cfg(not(target_os = "android"))]
-pub const TAB_ORDER: [&str; 8] = nvf_settings_layout::TAB_ORDER;
+pub const TAB_ORDER: [&str; 9] = nvf_settings_layout::TAB_ORDER;
 
 /// One line of a section: a registered row (its index in the registry) or a Controls row
 /// (its name after [`CONTROL_PREFIX`]).
@@ -133,11 +133,14 @@ pub struct ResolvedLayout {
 /// missing optional row left out, a section left with none dropped), then each tab's
 /// unnamed rows, then the unnamed groups' tabs. Every registered row is in it once.
 pub fn resolve_layout(list: &[Setting]) -> ResolvedLayout {
-    if cfg!(target_os = "android") {
+    let mut layout = if cfg!(target_os = "android") {
         resolve_layout_with(list, &TAB_ORDER, MOBILE_SECTIONS, ANDROID_SECTIONS)
     } else {
         resolve_layout_with(list, &TAB_ORDER, &[], &[])
-    }
+    };
+    // Budget rows register only after package discovery. Keep other empty tabs.
+    layout.tabs.retain(|tab| tab.name != "Code Mods" || !tab.sections.is_empty());
+    layout
 }
 
 #[cfg(test)]
@@ -350,7 +353,7 @@ mod shared_table_tests {
     /// full-detail scenery row; #3014's distant objects row; #2993's aerial perspective row;
     /// #2995's night sky detail row; #3013's distant lights row; #3322's terrain parallax row;
     /// #2991's volumetric clouds row; #3348's HDR output row; #3783's occlusion culling row;
-    /// #3032's volumetric light row and its strength; #3776's world decal limit row;
+    /// #3032's volumetric light row and its strength; #3776's world decal limit row; #3780's texture size row;
     /// #3843's localized armor DT/DR row; the casino screens' poker tables and Caravan tips
     /// rows; the physical lighting, subsurface scattering and screen-space bounce light rows; the Light campfires row;
     /// #4690's tonemapping preset row; the Pip-Boy glance row; the third-person body motion
@@ -508,6 +511,7 @@ mod shared_table_tests {
         ("fps-counter-ram", "Display"),
         ("fps-counter-loaded", "Display"),
         ("fps-counter-upscaling", "Display"),
+        ("fps-counter-version", "Display"),
         ("display-sync", "Display"),
         ("frame-cap", "Display"),
         ("physics-rate", "Display"),
@@ -548,6 +552,7 @@ mod shared_table_tests {
         ("terrain-parallax-contrast", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
         ("occlusion-culling", "Graphics"),
+        ("texture-size", "Graphics"),
         ("full-detail", "Graphics"),
         ("distant-objects", "Graphics"),
         ("smooth-terrain", "Graphics"),
@@ -573,6 +578,8 @@ mod shared_table_tests {
         ("water-effects", "Graphics"),
         ("water-mirror", "Graphics"),
         ("quality", "Graphics"),
+        // Adaptive quality (nvforever quality_governor.rs).
+        ("adaptive-quality", "Graphics"),
         ("volume-master", "Sound"),
         ("volume-music", "Sound"),
         ("volume-footstep", "Sound"),
@@ -587,6 +594,14 @@ mod shared_table_tests {
         ("god-mode", "Debug"),
         ("navmesh", "Debug"),
         ("terrain-wireframe", "Debug"),
+        ("codemod-asset-budget", "Code Mods"),
+        ("codemod-gltf-max-texture-dim", "Code Mods"),
+        ("codemod-gltf-max-file-mb", "Code Mods"),
+        ("codemod-gltf-max-texture-mb", "Code Mods"),
+        ("codemod-gltf-max-textures", "Code Mods"),
+        ("codemod-gltf-max-nodes", "Code Mods"),
+        ("codemod-gltf-max-vertices", "Code Mods"),
+        ("codemod-gltf-max-keyframes", "Code Mods"),
         ("send-reports", "Reports"),
         ("reports-delete", "Reports"),
         ("coop", "Gameplay"),
@@ -840,11 +855,21 @@ mod shared_table_tests {
     }
 
     #[test]
+    fn runtime_layout_shows_code_mods_only_with_registered_budgets() {
+        let stock = super::resolve_layout(&registry(&[("difficulty", "Gameplay")]));
+        assert!(stock.tab("Code Mods").is_none());
+        assert!(stock.tab("Tweaks").is_some());
+
+        let installed = super::resolve_layout(&registry(&[("codemod-asset-budget", "Code Mods")]));
+        assert_eq!(installed.tab("Code Mods").unwrap().sections[0].placement.heading, Some("Asset budget"));
+    }
+
+    #[test]
     fn desktop_layout_excludes_android_sections_and_stamp() {
         let list = registry(&[("difficulty", "Gameplay"), ("hud-scale-v2", "Display"), ("touch-dialogue", "Gameplay"), ("controller-ads-v1", "Controller")]);
         let at = |k: &str| list.iter().position(|s| s.key == k).unwrap();
         let l = super::resolve_desktop_layout(&list);
-        assert_eq!(l.tab_names()[..8], DESKTOP_TAB_ORDER);
+        assert_eq!(l.tab_names()[..DESKTOP_TAB_ORDER.len()], DESKTOP_TAB_ORDER);
         // None of the Android-only keys are named by desktop SECTIONS; they remain unnamed.
         assert_eq!(l.unnamed(), 3);
         assert_eq!(l.placement_of(at("hud-scale-v2")), Some(Placement::tab("Display")));
@@ -985,7 +1010,7 @@ mod shared_table_tests {
         let list = registry(&[("difficulty", "Gameplay"), ("new-switch", "Gameplay"), ("odd-sound", "Sound"), ("x1", "Mods"), ("volume-master", "Sound"), ("x2", "Extras"), ("x3", "Mods")]);
         let l = resolve_layout(&list);
         // After Debug, in the order the groups first appear in the registry; Sound is not Audio.
-        assert_eq!(l.tab_names()[8..], ["Sound", "Mods", "Extras"]);
+        assert_eq!(l.tab_names()[TAB_ORDER.len()..], ["Sound", "Mods", "Extras"]);
         assert_eq!(keys(&list, &l, "Gameplay"), ["[Game]", "difficulty", "", "new-switch"]);
         assert_eq!(keys(&list, &l, "Sound"), ["odd-sound"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master"]);
@@ -1341,7 +1366,7 @@ mod android_profile_tests {
         let list = registry(&[("difficulty", "Gameplay"), ("new-switch", "Gameplay"), ("odd-sound", "Sound"), ("x1", "Mods"), ("volume-master", "Sound"), ("x2", "Extras"), ("x3", "Mods")]);
         let l = resolve_layout(&list);
         // After Debug, in the order the groups first appear in the registry; Sound is not Audio.
-        assert_eq!(l.tab_names()[8..], ["Sound", "Mods", "Extras"]);
+        assert_eq!(l.tab_names()[TAB_ORDER.len()..], ["Sound", "Mods", "Extras"]);
         assert_eq!(keys(&list, &l, "Gameplay"), ["[Game]", "difficulty", "", "new-switch"]);
         assert_eq!(keys(&list, &l, "Sound"), ["odd-sound"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master"]);
@@ -1481,7 +1506,7 @@ mod android_profile_tests {
             }
         }
         assert_eq!(before, list.iter().map(|s| (s.key, s.group, s.label, s.note)).collect::<Vec<_>>());
-        assert_eq!(resolve_desktop_layout(&list).tab_names()[..8], DESKTOP_TAB_ORDER);
+        assert_eq!(resolve_desktop_layout(&list).tab_names()[..DESKTOP_TAB_ORDER.len()], DESKTOP_TAB_ORDER);
     }
 
     #[test]
@@ -1580,11 +1605,13 @@ mod android_profile_tests {
     #[test]
     fn platform_profile_and_missing_optional_mobile_rows_keep_the_shared_page() {
         let list = registry(&[("difficulty", "Gameplay"), ("touch-gyro-v1", "Controller"), ("odd", "Mods")]);
-        let expected = if cfg!(target_os = "android") {
+        let mut expected = if cfg!(target_os = "android") {
             resolve_mobile_layout(&list)
         } else {
             resolve_desktop_layout(&list)
         };
+        // The explicit profile includes the optional tab in its table.
+        expected.tabs.retain(|tab| tab.name != "Code Mods");
         assert_eq!(super::resolve_layout(&list), expected);
         let mobile = resolve_mobile_layout(&list);
         assert_eq!(keys(&list, &mobile, MOBILE_TAB), ["[Gyroscope]", "touch-gyro-v1"]);

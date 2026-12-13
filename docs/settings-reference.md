@@ -776,6 +776,34 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - Command-line switches: `--physics-hz`
 - Registered in `engine/nvf-play/src/phys_rate.rs`
 
+### `adaptive-quality`: Adaptive quality
+
+- On the page: While the frame rate stays under target, lowers sun shadows, cloud quality and
+  upscaling mode, then raises them when there is room. Aggressive lowers further. Saved
+  choices stay.
+- In full: [design] A list: Off (the default), Balanced,
+  Aggressive. On, a governor watches the mean frame time over 2 s of play (less what the
+  frame limiter waited) against a target: the frame cap, else the display's refresh rate
+  with vertical sync, else 60 fps (held to 30-144). A reading needs at least 30 frames and
+  one frame counts as at most three target frames, so a single long hitch is not a load.
+  Loading screens, the pause menu, other menus, conversations, cells loading around you,
+  the game's window not in front and the 3 s after any of those do not count, nor frames
+  while DLSS frame generation runs. After 5 s at 10 % or more over the target it takes one
+  step: sun shadows in Performance mode (with sun shadows off, nothing until they are turned
+  on), volumetric clouds a level lower and the upscaling mode a step lower (never past
+  Performance, never turning an upscaler on). With the Android thermal adjustment also
+  lowering FSR, each lowers your chosen mode and the lower of the two wins; they do not add
+  up. At 50 % over, Aggressive takes two steps at once (clouds and upscaling two lower);
+  Balanced never takes the second, and switching to it from Aggressive's second step goes
+  back to the first. Each minute of continuous room (15 % under the target, or
+  on it while vertical sync holds the frames) gives one step back; a step back that has to
+  be undone within 30 s holds the next one back by 2 minutes, doubling to 10 at most. The
+  rows themselves, the page and NVForever.ini keep your choices: the steps are only in force
+  while needed, and Off restores everything at once. Each step is one line in the log.
+  The hysteresis is the Android thermal policy's (`mobile_performance_policy.rs`). A
+  benchmark run does not read this row.
+- Registered in `engine/nvforever/src/quality_governor.rs`
+
 ## Display › Upscaling and Anti-Aliasing
 
 ### `upscaler`: Upscaler
@@ -1317,6 +1345,21 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
   and with DLSS the model asked for. Reads Off and the window's size while nothing upscales,
   also when the upscaler asked for cannot run on this computer. Follows a change within a
   frame or two, showing the upscaler without sizes until then.
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `fps-counter-version`: Counter: version
+
+- On the page: The NVForever version and whether it is an official release or a local or
+  fork build: last in the frame rate counter, first in the text overlay.
+- In full: The build's version (with a nightly's build id) and who made it, on by default:
+  official release or official nightly (the project's own release or nightly workflow made
+  it), fork build (another repository's copy of those workflows, named in the text overlay),
+  or local build (built anywhere else, so it may hold changes of its own). The counter's last
+  row reads `NVF 0.9.2 official release`; the text overlay's first line `NVForever 0.9.2
+  (official release)`, with the commit when the build knows it. It is the check the player
+  reports and the benchmark results read (`nvf_build::provenance`, #5092). Not greyed while
+  the counter is off: the text overlay follows it too. A benchmark's own overlay leaves it
+  out. Self-reported by the build, so a label, never proof a build is genuine.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-low`: Counter: last figure
@@ -1869,7 +1912,14 @@ below cover them all.
   Reflections on authored materials, every surface keeps the sky's light, the pack's
   materials keep their reflections, and every other surface reflects a blurred sky (the
   sky's diffuse light along the reflection) in place of the sky's sharp reflection; without
-  a pack the sky's light, its reflection too, reaches every surface.
+  a pack (asked on the command line) the sky's light, its reflection too, reaches every
+  surface. Needs a material pack (any file under `textures\pbr\`, loose or in an archive): without
+  one the row's choice is held off at the start (the log says
+  `physical PBR: off (no material pack under textures\pbr\)`), and the game's page greys
+  the row ("Needs a material pack (textures\pbr\).") with the choice kept in the INI, so
+  installing a pack brings it back (#7711). The launcher cannot see the load order's
+  archives, so it keeps the row live. `--graphics-only physical-pbr` still turns it on
+  without a pack, and the log says so.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.25
 
@@ -1881,7 +1931,8 @@ below cover them all.
   edge, and its diffuse light is blurred on the screen; eyes take a cornea clear coat, iris
   depth and lid occlusion; hair takes a strand BSDF along the texture's painted strands;
   outfits and armour are shaded as leather, cloth or metal by their texture's path and
-  their normal map's specular mask. Greyed while Physical lighting is off.
+  their normal map's specular mask. Greyed while Physical lighting is off, and in the game
+  while the load order has no material pack (Physical lighting is held off then).
   Read at the start. Off by default and in every preset.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.26
@@ -2120,6 +2171,21 @@ graphics preset leaves the switch off. Enhanced turns it on.
   next frames. Off: it is hidden and none grows on new cells.
 - Command-line switches: `--no-grass`
 - Registered in `engine/nvforever/src/settings.rs`
+
+### `texture-size`: Texture size
+
+- On the page: Half or Quarter: world textures load smaller and use less video memory. Menus
+  keep full size. Takes effect at the next start.
+- In full: [design, #3780] A list: Full (the default), Half, Quarter. Half and Quarter leave
+  the largest one or two mip levels of each world texture out as it loads, never below 64
+  texels on the longer side nor fewer than 3 levels; a block-compressed texture keeps a
+  largest level whose sides are multiples of 4. Interface pictures (those in an `interface`
+  folder: the main menu, the base game's loading screens, the credits), fonts and cube maps
+  keep every level; distant (LOD) textures read from files are cut like the others. Read once
+  at the start, so a change applies at the next start. No quality preset sets it. Kept in the INI as `Full`, `Half` or `Quarter`. The test aid
+  `NVF_TEXTURE_SIZE` (a choice's name, or 0, 1, 2) overrides the saved row for a run. The
+  original's `iTexMipMapSkip` is not read.
+- Registered in `engine/nvforever/src/texture_size.rs`
 
 ### `anisotropic`: Anisotropic filtering 16x
 
@@ -2882,11 +2948,63 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - Command-line switches: `--scope-3d`
 - Registered in `engine/nvforever/src/settings.rs`
 
+## Code Mods › Asset budget
+
+[design, #7445] Each new glTF import uses one set of limits. Standard, High and Total
+Conversion allow, respectively, 16/64/256 MiB per file and for all buffers together,
+64/256/512 buffers, 64/256/1024 MiB of decoded textures, 32/128/512 textures and images,
+2048/4096/4096 pixels per side, 256/1024/4096 nodes and primitives, and
+200,000/1,000,000/4,000,000 vertices. Indices are limited to three times the vertex count.
+Custom allows 512 buffers. Set the preset and texture side by name in `[Settings]` of
+`NVForever.ini`. The six sliders use the usual 0 to 1 scale, in 32 steps (40 for vertices).
+Changing presets keeps the custom values. Larger imports may use more RAM and GPU memory.
+
+### `codemod-asset-budget`: Preset
+
+- On the page: Limits each new model import. Larger budgets can increase memory use and loading time. Changes do not reload existing models.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-texture-dim`: Texture side
+
+- On the page: Maximum width or height of a texture in pixels.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-file-mb`: File and buffer size
+
+- On the page: Maximum size of each file and of all geometry buffers together, from 16 to 512 MiB.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-texture-mb`: Decoded textures
+
+- On the page: Maximum total size of unique decoded images per model, from 64 to 2048 MiB.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-textures`: Texture count
+
+- On the page: Maximum number of textures and images per model, from 32 to 1024 each.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-nodes`: Nodes and primitives
+
+- On the page: Maximum nodes and maximum triangle primitives per model, from 256 to 8192 each.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-vertices`: Vertices
+
+- On the page: Maximum vertices per model, from 200,000 to 8 million. The index limit is three times this value.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
+### `codemod-gltf-max-keyframes`: Animation keyframes
+
+- On the page: Maximum total keyframes across all clips and channels of a model, from 16,384 to 524,288.
+- Standard allows 16,384, High 65,536 and Total Conversion 262,144. Custom steps by 16,384.
+  Each channel counts its timestamps, not the extra tangents in a cubic spline.
+- Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
+
 ## Code Mods
 
-[design, M3b] The game shows this tab when it discovers code-mod packages. Each package
+[design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. The tab does not add
-rows to the game-wide settings registry.
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset budget rows belong to the game-wide settings registry.

@@ -3372,6 +3372,15 @@ fn sync_hidden_biped_slots(
 #[path = "player_body/hidden_biped_slots_tests.rs"]
 mod hidden_biped_slots_tests;
 
+/// Draw the Pip-Boy light's glow shapes that `part_uses` leaves out of every actor
+/// (`fnv_actor::mesh::hidden_for_pipboy`): the player's third-person rig spawns them,
+/// hidden until the light is on (`flashlight::PipBoyLightGlow`, #6620).
+fn keep_light_glow(uses: &mut [(usize, PartUse)]) {
+    for (_, u) in uses {
+        u.hidden_shapes.retain(|n| !fnv_actor::mesh::is_light_effect_shape(n));
+    }
+}
+
 /// Spawn one rig of appearance `a` under `parent` (its transform set each frame).
 /// `shows` (first person): per part of `a`, how it shows.
 fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &mut ActorCtx, a: &Appearance, view: View, shows: Option<&[Show]>) -> Result<Rig, String> {
@@ -3380,6 +3389,11 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     let mut uses = part_uses(a, world, ctx, &mut stats);
     if stats.parts_missing > 0 {
         warn!("player {view:?} rig: {} parts not loaded", stats.parts_missing);
+    }
+    if view == View::Third {
+        // The Pip-Boy light's glow (`PipboyLightEffect`), left out of every other actor,
+        // is drawn on the player's body while the light is on (flashlight.rs, #6620).
+        keep_light_glow(&mut uses);
     }
     if let Some(shows) = shows {
         // Upper-body models show their `Arms` shapes and the worn forearm sleeve.
@@ -3494,6 +3508,15 @@ fn build_rig(commands: &mut Commands, parent: Entity, world: &ActorWorld, ctx: &
     let drawn = (spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of))
         .map(|((&entity, &p), &s)| Drawn { entity, head: hide[p], arm: arms[p][s] })
         .collect();
+    if view == View::Third {
+        for ((&e, &p), &s) in spawned.drawn.iter().zip(&spawned.part_of).zip(&spawned.shape_of) {
+            if uses[p].part.shapes[s].name.as_deref().is_some_and(fnv_actor::mesh::is_light_effect_shape) {
+                // Hidden until the light is on (`flashlight::show_pipboy_glow`); a sheet of
+                // light casts no shadow.
+                commands.entity(e).insert((crate::flashlight::PipBoyLightGlow, Visibility::Hidden, bevy::light::NotShadowCaster));
+            }
+        }
+    }
     let slots: Vec<_> = part_index.iter().map(|&i| biped_part_slots(&world.actors, &a.parts[i])).collect();
     for (&entity, &part) in spawned.drawn.iter().zip(&spawned.part_of) {
         if slots[part] != 0 {
@@ -5856,7 +5879,7 @@ fn drive_body(
         female: body.female,
         // No limp with the weapon drawn: its own walk plays (`locomotion::Locomotion::
         // posture_set`, owner 2026-11-30; most weapon limps hold no leg tracks).
-        limping: limbs.as_deref().is_some_and(|l| l.limping()) && m.hands.phase != WeaponPhase::Drawn,
+        limping: limbs.as_deref().is_some_and(|l| l.limp_animation()) && m.hands.phase != WeaponPhase::Drawn,
         toddler: is_toddler,
         prefix,
         grip: m.grip,
@@ -6517,6 +6540,26 @@ fn should_suppress_first_person(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #6620: the player's third-person rig keeps the Pip-Boy light's glow shape that
+    /// `part_uses` leaves out (spawned hidden, shown with the light), and leaves every
+    /// other hidden shape (the other sleeve, the hair's hat shape) hidden.
+    #[test]
+    fn the_third_person_rig_keeps_the_pipboy_light_glow() {
+        let use_of = |hidden: &[&str]| PartUse {
+            part: Arc::new(nvf_assets::actor::PreparedPart::default()),
+            materials: vec![],
+            layers: vec![],
+            meshes: vec![],
+            hidden_shapes: hidden.iter().map(|n| n.to_string()).collect(),
+            by_ancestor: false,
+            no_shadow: false,
+        };
+        let mut uses = vec![(0, use_of(&["PipboyLightEffect:0", "PipBoyOff"])), (1, use_of(&["Hat"]))];
+        keep_light_glow(&mut uses);
+        assert_eq!(uses[0].1.hidden_shapes, ["PipBoyOff"]);
+        assert_eq!(uses[1].1.hidden_shapes, ["Hat"]);
+    }
 
     /// #7149: holstered, the `Weapon` node rests at the holster clip's place, so an idle
     /// with no `Weapon` track (the drink from water) leaves a rifle on the back instead of

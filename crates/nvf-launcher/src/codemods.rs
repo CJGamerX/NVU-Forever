@@ -1,7 +1,7 @@
 //! Repository catalogs and the launcher-owned code-mod install boundary.
 
 mod install;
-pub(crate) use install::lock as lock_home;
+pub(crate) use install::{has_package_manifests, lock as lock_home};
 mod version;
 pub(crate) mod view;
 
