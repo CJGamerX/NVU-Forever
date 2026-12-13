@@ -358,7 +358,6 @@ fn keys(world: &mut World) {
         *selected = (chosen + step) % n;
         p.dirty = true;
     }
-    drop(p);
     if esc {
         take(world, Choice::Later);
     } else if pick {
