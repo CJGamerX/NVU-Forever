@@ -86,7 +86,7 @@ impl<'a> Game<'a> {
     }
 
     /// `actor`'s armour rating: the summed Damage Resistance of the armour it has
-    /// equipped, in percent, as `GetArmorRating` returns it (unrounded here). The GECK
+    /// equipped, in percent, the armour part of `GetArmorRating` (unrounded here). The GECK
     /// wiki's Confidence page names an "armor rating" in its health calculation
     /// [documented: GECK wiki Confidence, Health Calculation]; that it is this sum (DR,
     /// not New Vegas's DT) is [hypothesis: the formula divides by 100 as a percentage,
@@ -94,13 +94,23 @@ impl<'a> Game<'a> {
     /// mostly by DT and most of it has DR 0 [observed: `fnvtool esm decode`, noted at
     /// `functions::fighting::get_armor_rating`], so in the shipped data this moves few
     /// ratios.
+    ///
+    /// Each piece counts at its condition's share ([`Game::armor_condition_mult`]): a
+    /// DR 10 piece at 25 % condition gives 7.5 [hypothesis: reported in #4331 from an
+    /// uncommitted probe, `w6d6p3_10b_armor_rating_dr1000`: GetArmorRating 8.00 at 25 %
+    /// against 10.00 at full; docs/spec-notes/actor-values.md]. The threat ratios read the same scaled sum
+    /// [design: damaged armour protects less].
     pub fn armour_rating(&mut self, actor: FormId) -> f64 {
-        let equipped = self.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).map(|i| i.equipped()).unwrap_or_default();
-        equipped
-            .into_iter()
-            .filter(|&i| self.world.resolve_item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Armor))
-            .filter_map(|i| self.world.effective_armor_dr(i))
-            .map(f64::from)
+        let worn: Vec<(FormId, f32)> = self
+            .world
+            .get(actor)
+            .ok()
+            .and_then(|s| s.inventory.as_ref())
+            .map(|inv| inv.equipped().into_iter().map(|i| (i, inv.condition_in_use(i).unwrap_or(1.0))).collect())
+            .unwrap_or_default();
+        worn.into_iter()
+            .filter(|&(i, _)| self.world.resolve_item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Armor))
+            .filter_map(|(i, condition)| self.world.effective_armor_dr(i).map(|dr| f64::from(dr) * self.armor_condition_mult(condition)))
             .sum()
     }
 

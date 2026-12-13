@@ -999,7 +999,11 @@ and "Body in first person" on the settings page (key `first-person-body`).
 
 - On, first person draws the third-person body too, without its head parts (head, hair,
   headgear: the `HEAD_SLOTS` rule of the stand-in body), so looking down shows the
-  chest, legs and feet in the outfit worn. The view is unchanged: the camera stays at the
+  chest, legs and feet in the outfit worn. A piece covering the upper body and a head
+  slot (the radiation suits' hood) hides its head shapes alone: the shapes of head
+  partitions (body parts 1, 2, 13 and their neck sections), split from a shape of both,
+  and a body-labelled shape weighted to the head; a shape no partition says anything of
+  goes with the head (`first_person::head_by_shape`, `head_partitions`, #6525). The view is unchanged: the camera stays at the
   arms rig's `Camera1st`.
 - The body is moved to the view, not the view to the body: each frame it stands where
   its eyes are under the camera and 4 units behind (`OWN_BODY_BACK`), feet on the
@@ -1008,7 +1012,12 @@ and "Body in first person" on the settings page (key `first-person-body`).
   in), as the arms rig alone follows the view.
 - While the arms rig's arms are up (weapon out, being drawn or put away) the body's own
   arms, hands, gloves and Pip-Boy are hidden (the shapes the arms rig draws,
-  `fnv_actor::first_person::shape_shows`), and its weapon while it is in the hand. With
+  `fnv_actor::first_person::shape_shows`), and every arm partition of worn armour that
+  overlaps the arms rig's arms, whether or not that rig draws the piece itself: a sleeve
+  by its partitions alone whole, a sleeve beside pads or a torso by its arm partitions
+  (3–6), even where a named `Arms…` shape already draws that arm, and of an outfit with no
+  `Arms…` shape every arm partition (`first_person::hidden_arm_partitions`, #5863); and
+  its weapon while it is in the hand. With
   the weapon away the body's arms hang at its sides and its weapon is in its holster.
 - On furniture the seated body is drawn without its head and the view is its eye, as
   before, and (owner decision 2026-10-10: "limited to a real person's head movement")

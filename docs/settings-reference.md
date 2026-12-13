@@ -31,7 +31,18 @@ The Controls tab's own rows (Input Device, Automatic Input Switching, Rumble, In
 sensitivities, the controls) stand under the Controls headings the page shows them in. The
 Tweaks tab's rows (#1892) are listed in docs/design/settings-tweaks-layout.md (including
 `tweak-keep-chosen-ammo` — Keep Chosen Ammo, under Tweaks › Combat › Weapons and Armour,
-off by default, saved in `NVForever.ini` `[Settings]` [design: #3305]); the flashlight's
+off by default, saved in `NVForever.ini` `[Settings]` [design: #3305]; and #6527's two
+rows, both off by default and not in the original [design]: `tweak-breath-sights` — Held
+breath: down the sights, under Tweaks › Gameplay › Weapons and Reloading right after Hold
+Breath Through a Scope's Activate key row and greyed while Hold Breath Through a Scope is
+off: holding the breath (Shift, or Activate with its option) down a gun's iron sights with
+no scope steadies the aim's sway there (a crippled arm's sway of the view and the gun's own
+drift) to Held Breath Sway's share, at Held Breath AP's cost, as through a scope; and
+`tweak-hotkey-two` — Hotkey 2, under Tweaks › Quality of Life › Weapons and Aiming right
+after Double-Tap Reload Changes Ammo: key 2 (the Ammo Swap control, D-pad right on a
+controller) uses hotkey slot 2 like the other seven instead of swapping the ammo, and the
+Pip-Boy's hotkey panel and the weapon wheel take an item in slot 2; the ammo is then changed
+with Double-Tap Reload Changes Ammo or in the Pip-Boy); the flashlight's
 own rows, on that tab too, are listed here (Tweaks › Flashlight).
 
 Android-specific rows and HUD compatibility are documented in [the Android settings supplement](settings-reference-android.md); they are not part of the desktop launcher's built-in table.
@@ -131,6 +142,18 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   `bSneakBoundingBoxFix` behaviour in JIP LN NVSE Plugin v57.30
   (`docs/spec-notes/sneak-bounding-box.md`, #3845).
 - Registered in `engine/nvf-play/src/player.rs`
+
+### `child-world-door-handoff`: Actors behind world doors
+
+- On the page: Let persistent actors beyond a load door into a child worldspace start their routines before you enter. This door trigger is unconfirmed in the original game.
+- In full: [design] A loaded exterior or interior cell with a load door into a
+  child worldspace lets the AI take its persistent actors early. Offscreen actors
+  start in Low, with their first updates spread over 18 seconds. The destination
+  counts as buffered while the door is loaded. Root worlds are excluded.
+  Turning this off stops new handovers and removes the extra buffering. Actors
+  already admitted keep their normal AI lifecycle. See `docs/design/actor-behaviour.md` §5.9.
+- Off by default (maintainer decision on #4286, 2026-12-13).
+- Registered in `engine/nvf-play/src/door_handoff.rs`
 
 ## Gameplay › V.A.T.S.
 
@@ -447,6 +470,22 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   speaker and the mouse moves only the cursor. Off: no close-up; you can look around.
 - Command-line switches: `--no-dialogue-zoom`
 - Registered in `engine/nvf-play/src/dialogue_look.rs`
+
+### `dialogue-free-camera`: Free camera in conversations
+
+- On the page: On: in the close-up, hold the right mouse button and move the mouse (or use
+  the right stick) to circle the speaker; the wheel, held so, zooms out. Off: the close-up
+  stays put.
+- In full: On: while "Close In on the Speaker" holds the view in a conversation, the mouse
+  moved with the right button held (or the right stick) circles the camera round the
+  speaker, and the wheel with the right button held (or Page Up / Page Down, a
+  controller's bumpers) pulls it back, up to 300 units, the view widening back to your
+  field of view as it goes; the middle button or R3 puts it back on the close-up. Choosing
+  a line and scrolling the choices work as before. When the conversation ends the camera
+  comes back onto the close-up, which then eases out as usual. Off (the default): the
+  close-up stays fixed, as in the original. Needs "Close In on the Speaker".
+- Command-line switches: `--dialogue-free-camera`
+- Registered in `engine/nvf-play/src/dialogue_orbit.rs`
 
 ### `dialogue-look`: Turn to Each Other
 
@@ -891,6 +930,23 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - More: docs/design/graphics-enhanced.md
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `pipboy-native-res`: Sharp Pip-Boy screen
+
+- On the page: On: while the Pip-Boy is up, the world is drawn at display resolution so the
+  screen's text stays sharp. Costs frame rate in the Pip-Boy only. Not in the original.
+- In full: While the full Pip-Boy is raised or up on the arm, the world is drawn at display
+  resolution instead of the upscaler's lower one: SGSR 2, FSR 3.1, MetalFX and DLSS run at
+  their Native AA mode (DLAA for DLSS), and the macOS render scale stands aside. The menus'
+  image is not what blurs (it is the same size at any render scale); the text softens because
+  the world, with the screen in it, is drawn smaller and stretched back. The game stands still
+  behind the full Pip-Boy, so the cost lands there only. The live glance and the screen menu
+  are left alone (the screen menu is drawn at display resolution already). The upscaler starts
+  its history again when the Pip-Boy goes up and down. Greyed with Upscaler Off. Off by
+  default. Not in the original.
+- Command-line switches: none
+- More: issue #6619, `engine/nvforever/src/upscaler/pipboy_native.rs`
+- Registered in `engine/nvforever/src/settings.rs`
+
 ## Display › Frame Generation and Latency
 
 ### `frame-generation`: Frame generation
@@ -983,6 +1039,21 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   menus keep the game's font.
 - Registered in `engine/nvf-play/src/pause.rs` (`MenuFont`), the font in
   `engine/nvf-play/src/vector_font.rs`
+### `settings-view`: Settings view
+
+- On the page: Simple lists the settings most players change, Advanced every one; the rail's
+  View line or F2 switches between them. Off: one list of every row, as before.
+- In full: Simple and Advanced (the default) opens the page in its Simple view, Advanced first
+  in its Advanced view; with either the page's rows stand in columns (two in Simple, up to
+  three in Advanced, as many as the view's width allows), the pause column folds away while
+  the page is open (Back goes to it), and the page is drawn a little smaller to fit them.
+  Off keeps the single list beside the pause column. The Simple view's rows are
+  `nvf_settings_layout::SIMPLE`; a tab with none (Tweaks, Debug, Code Mods) leaves the rail
+  in Simple, and the search and the Changed list always reach every row (choosing a row
+  Simple does not list goes to the Advanced view) [design proposal: #7674]. The launcher
+  shows every row whatever this says (owner 2026-12-12).
+- Registered in `engine/nvf-play/src/pause.rs`
+
 ### `sneak-gauges`: Light and noise gauges while sneaking
 
 - On the page: On: two bars under the sneak word show how lit you are and how much noise you
@@ -2937,17 +3008,6 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - More: docs/spec-notes/world.md §3 "Smoothing"
 - Registered in `engine/nvforever/src/settings.rs` (drawn by `engine/nvforever/src/terrain_wireframe.rs`)
 
-### `scope-3d`: 3D scopes (test)
-
-- On the page: On: a scoped gun stays on screen and shows the zoomed view in its lens. Off:
-  the full-screen scope picture, as in the original.
-- In full: On: aiming a scoped gun keeps the gun on screen and shows the zoomed view in its
-  scope's lens, with the reticle; the view around it zooms only a little. Off: the
-  full-screen scope picture with its black border, as in the original. Guns whose scope lens
-  is not known yet keep the picture.
-- Command-line switches: `--scope-3d`
-- Registered in `engine/nvforever/src/settings.rs`
-
 ## Code Mods › Asset budget
 
 [design, #7445] Each new glTF import uses one set of limits. Standard, High and Total
@@ -3001,10 +3061,42 @@ Changing presets keeps the custom values. Larger imports may use more RAM and GP
   Each channel counts its timestamps, not the extra tangents in a cubic spline.
 - Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
 
+## Code Mods › Shader budget
+
+[design, #7469] Limits for new post-process shader registrations, not permissions.
+These controls apply only to shader registrations with separate `render.shader` consent.
+Higher limits can reduce frame rates. Choose a number in
+`[Settings]`; the middle choice is the default. Asset presets never change these limits.
+
+### `codemod-shader-max-loops`: Loop iterations
+
+- On the page: Maximum iterations of a proven bounded loop. Unbounded loops remain unavailable. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 16, 32, 64, 128, 256.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-textures`: Texture operations
+
+- On the page: Maximum texture operations per fragment, including calls and repeated samples. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 16, 32, 64, 128, 256.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-statements`: Dynamic statements
+
+- On the page: Maximum statements per fragment, including repeated work in loops and calls. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 256, 512, 1024, 2048, 4096.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-expressions`: Dynamic expressions
+
+- On the page: Maximum expressions per fragment, including repeated work in loops and calls. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 512, 1024, 2048, 4096, 8192.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
 ## Code Mods
 
 [design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. Only the asset budget rows belong to the game-wide settings registry.
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset and shader budget
+rows belong to the game-wide settings registry.

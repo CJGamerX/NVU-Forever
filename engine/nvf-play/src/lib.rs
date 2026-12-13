@@ -76,6 +76,7 @@ pub mod cursor;
 pub mod crime;
 pub mod dialogue;
 pub mod dialogue_look;
+pub mod dialogue_orbit;
 pub mod dialogue_zoom;
 pub mod dialogue_menu;
 pub mod dialogue_device;
@@ -86,6 +87,7 @@ pub mod touch_ui_options;
 pub mod difficulty;
 pub mod hardcore;
 pub mod dismember;
+pub mod door_handoff;
 pub mod doors;
 pub mod created_spots;
 pub mod dropped;
@@ -103,6 +105,7 @@ pub mod flashlight;
 pub mod free_cam;
 pub mod script_camera;
 pub mod camera_path;
+pub mod photo_folder;
 pub mod photo_lights;
 pub mod photo_path;
 pub mod photo_path_tab;
@@ -585,7 +588,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(script_texture_filter::ScriptTextureFilterPlugin)
             .add_plugins((chargen::ChargenPlugin, creator::CreatorPlugin, fade::FadePlugin))
             .add_plugins((levelup::LevelUpPlugin, sneak_gauges::SneakGaugesPlugin, sound_cover::SoundCoverPlugin))
-            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin))
+            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin, door_handoff::ChildWorldHandoffPlugin))
             .add_plugins(perk_marks::PerkMarksPlugin)
             .add_plugins(softlock::SoftlockPlugin)
             .add_plugins(sup_screen::SupScreenPlugin)
@@ -611,6 +614,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(collision_view::CollisionViewPlugin)
             .add_plugins(free_cam::FreeCamPlugin)
             .add_plugins(script_camera::ScriptCameraPlugin)
+            .add_plugins(dialogue_orbit::DialogueOrbitPlugin)
             .add_plugins(photo_mode::PhotoModePlugin)
             // Which live in-game tool (nvforever's visual preset editor) has the screen.
             .init_resource::<live_tool::LiveTool>()

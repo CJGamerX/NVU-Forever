@@ -1395,6 +1395,13 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   take a side and do not run. It runs from the middle of the fighters within 1,500
   units, not only the nearest, so as not to run into the fight's far side [design for
   each: review of #1216; tests `spectators_run_only_from_a_real_fight_and_not_the_players_side`].
+  While it runs from the fight or watches it from its spot, GetCurrentAIProcedure reads 9
+  OBSERVE_COMBAT and IsInCombat 0 (`AiPhase::ObservingCombat`, #7376) [observed: onlookers
+  in procedure OBSERVE_COMBAT read IsInCombat 0, `hv_knights` and `geckos`, 606 samples,
+  npc-behaviour-compare.md; documented: GECK wiki GetCurrentAIProcedure]; its
+  GetCurrentAIPackage stays its own package's [hypothesis: 9 SPECTATOR there, and whether
+  onlookers that do not run read 9 too, are observer check
+  7376-observe-combat-onlookers's].
 - **Avoid Radiation** ("Allow actors to avoid entering radiated areas" [documented:
   Category:Packages]): for an actor whose Rad Resistance is below
   `fRadiationResistanceAvoidLevel` (50) [hypothesis: the setting's name], the radiation
