@@ -923,8 +923,9 @@ pub struct CloudArchetypeUniform {
     pub lab11: Vec4,
     /// LAB per-cloud range ([`EdgeLab`]): x `varsoft`; yzw unused (0).
     pub lab12: Vec4,
-    /// LAB x `softshade` ([`EdgeLab::uniform_soft_shade`]); yzw unused (0). The slot keeps the
-    /// slots after it in their places.
+    /// LAB x `softshade` ([`EdgeLab::uniform_soft_shade`]), y `fringe`
+    /// ([`EdgeLab::uniform_fringe`]); zw unused (0). The slot keeps the slots after it in their
+    /// places.
     pub pad13: Vec4,
     /// LAB per-cloud body ([`EdgeLab::uniform_cloud`]): x the depth of the thinning (`vardens`),
     /// y `varcarve`, z `varwarp`, w `varmix`.
@@ -959,8 +960,9 @@ pub struct CloudArchetypeUniform {
 /// `shapemix`, `shapescale`, and the per-cloud keys `varsoft`, `vardens`, `varcarve`, `varwarp`,
 /// `varmix`, the day keys `dayvar`, `daylayout`, `thinfade`, `thinstart`, `varsize`, `tufts`,
 /// `varflat`, `fragments`, and the deck's `relief`, `deckshade`, `storm`, `rainstorm` and
-/// `lidcap`, `varheight`, the high layer's `high`, `highscale` and `highwisp`, `deckfog`,
-/// `underlight`, the gain on [`under_light_rule`]) replace a value; at their off values
+/// `lidcap`, `varheight`, the high layer's `high`, `highscale` and `highwisp`, `softshade`,
+/// `deckfog`, `underlight` (the gain on [`under_light_rule`]) and `fringe`) replace a value; at
+/// their off values
 /// ([`EdgeLab::OFF`]) the clouds are drawn as without them, at the shipped ones
 /// ([`EdgeLab::SHIPPED`], the defaults) with the look that ships.
 ///
@@ -1182,6 +1184,13 @@ pub struct EdgeLab {
     /// 1 as designed; the cloud IBL and the ground keep their light (cloud_archetype_march.wesl
     /// `arch_under_light`). 0 off.
     pub underlight: f32,
+    /// `fringe`, 0..1: in the outer edge band of fair and broken clouds (`raw1` below 0.28, full at
+    /// or below 0), replaces the wisp channels' `|perlin|` zero-crossing sheets with the detail
+    /// volume's unwarped Worley billow channels re-centred on the wisp mean (`carve.y`, scaled
+    /// around the mean by 1.15 so the translucent fringe keeps its width and far-mip mean), and
+    /// damps the curl displacement toward 0.20, so edges read soft, cottony and frayed without
+    /// C-shaped hooks or crescents (cloud_archetype_march.wesl `arch_density_cells`). 0 off.
+    pub fringe: f32,
 }
 
 impl EdgeLab {
@@ -1221,6 +1230,7 @@ impl EdgeLab {
         softshade: 0.0,
         deckfog: 0.0,
         underlight: 0.0,
+        fringe: 0.0,
     };
 
     /// The look that ships [design: tuned by eye from stills, 13 Dec 2026, with `NVF_CLOUD_LAB`]: the fair and broken skies' edges, per-cloud and
@@ -1322,6 +1332,12 @@ impl EdgeLab {
     /// `pad13.x` of the uniform: `softshade` held to 0..1. 0 at the off value (the light tap a point).
     pub fn uniform_soft_shade(&self) -> f32 {
         self.softshade.clamp(0.0, 1.0)
+    }
+
+    /// `pad13.y` of the uniform: `fringe` held to 0..1. 0 at the off value (the outer edge band
+    /// uses the wisp channels and full curl displacement, bit for bit as before).
+    pub fn uniform_fringe(&self) -> f32 {
+        self.fringe.clamp(0.0, 1.0)
     }
 
     /// `lab20.w` of the uniform: `deckfog` held to 0..1. 0 at the off value (the clouds' aerial
@@ -2156,6 +2172,7 @@ impl CloudLab {
                 "softshade" => lab.edges.softshade = v,
                 "deckfog" => lab.edges.deckfog = v,
                 "underlight" => lab.edges.underlight = v,
+                "fringe" => lab.edges.fringe = v,
                 _ => {}
             }
         }
@@ -3489,7 +3506,7 @@ fn update_cloud_archetype_uniform(
         lab10: edges[1],
         lab11: edges[2],
         lab12: edges[3],
-        pad13: Vec4::new(day_edges.uniform_soft_shade(), 0.0, 0.0, 0.0),
+        pad13: Vec4::new(day_edges.uniform_soft_shade(), day_edges.uniform_fringe(), 0.0, 0.0),
         lab14: day_edges.uniform_cloud(day_dens),
         lab15,
         lab16: day_edges.uniform_thin(),
@@ -4009,6 +4026,7 @@ mod tests {
             lidcap: 1.0,
             deckfog: 1.0,
             underlight: 1.0,
+            fringe: 0.0,
         };
         assert_eq!(EdgeLab::SHIPPED, approved);
         let o = EdgeLab::OFF;
@@ -4238,6 +4256,7 @@ mod tests {
             ("softshade", |l| Some(l.edges.softshade)),
             ("deckfog", |l| Some(l.edges.deckfog)),
             ("underlight", |l| Some(l.edges.underlight)),
+            ("fringe", |l| Some(l.edges.fringe)),
         ];
         let arms = include_str!("cloud_archetypes.rs").matches(&["\" => ", "lab."].concat()).count();
         assert_eq!(keys.len(), arms, "every arm of CloudLab::apply is in the table");
@@ -4292,6 +4311,15 @@ mod tests {
         assert_eq!(under.edges.uniform_under_light(1.0), 2.0);
         under.apply("underlight=0");
         assert_eq!(under.edges.uniform_under_light(1.0), 0.0);
+        // fringe: read, held to 0..1 in the uniform, 0 at off and shipped.
+        let mut fr = CloudLab::shipped();
+        assert_eq!(fr.edges.uniform_fringe(), EdgeLab::OFF.uniform_fringe());
+        fr.apply("fringe=0.6");
+        assert_eq!(fr.edges.uniform_fringe(), 0.6);
+        fr.apply("fringe=3");
+        assert_eq!(fr.edges.uniform_fringe(), 1.0);
+        fr.apply("fringe=-1");
+        assert_eq!(fr.edges.uniform_fringe(), 0.0);
     }
 
     /// The arithmetic of steps 3 to 5 of `arch_density_cells` as it was before the edge lab, for
@@ -4416,6 +4444,8 @@ mod tests {
         // underlight at 0: the deck's light as the model gives it, behind its switch, at any
         // storm weight.
         assert!([0.0f32, 0.5, 1.0].iter().all(|&w| s.uniform_under_light(w) == 0.0));
+        // fringe at 0: the outer edge band as it was, behind its switch.
+        assert_eq!(s.uniform_fringe(), 0.0);
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
         // march, the uniform's lab21.zw unused and no lab22. The six edge keys left out of the look
         // are gone too, and the lattice's cells are a constant.
@@ -4578,6 +4608,92 @@ mod tests {
             // Never finer than the view's own level.
             assert!(tap_dist(dist, 1_400.0, 1.0) >= dist + 1_400.0);
         }
+    }
+
+    /// fringe: off at 0 (bit-for-bit identical to the old path, matching OFF's uniform packing),
+    /// active in the outer edge band (`raw1` below 0.28, full at or below 0), untouched in the
+    /// cloud body (`raw1 >= 0.28`), mean-preserving at far mips (`b_raw == mean_b`), and clamping
+    /// to 0..1 in `pad13.y`.
+    #[test]
+    fn fringe_replaces_outer_wisps_without_moving_body_or_mean() {
+        let mut lab = CloudLab::shipped();
+        assert_eq!(lab.edges.fringe, 0.0);
+        assert_eq!(lab.edges.uniform_fringe(), EdgeLab::OFF.uniform_fringe());
+        assert_eq!(EdgeLab::OFF.uniform_fringe(), 0.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_fringe(), 0.0);
+        let pad13_off = Vec4::new(EdgeLab::OFF.uniform_soft_shade(), EdgeLab::OFF.uniform_fringe(), 0.0, 0.0);
+        assert_eq!(pad13_off, Vec4::ZERO);
+        lab.apply("fringe=0.5");
+        assert_eq!(lab.edges.fringe, 0.5);
+        assert_eq!(lab.edges.uniform_fringe(), 0.5);
+        lab.apply("fringe=2.5");
+        assert_eq!(lab.edges.uniform_fringe(), 1.0);
+        lab.apply("fringe=-0.5");
+        assert_eq!(lab.edges.uniform_fringe(), 0.0);
+        let march = include_str!("cloud_archetype_march.wesl");
+        for line in [
+            "const ARCH_FRINGE_LO: f32 = 0.0;",
+            "const ARCH_FRINGE_HI: f32 = 0.28;",
+            "const ARCH_FRINGE_BILLOW: f32 = 1.0;",
+            "const ARCH_FRINGE_CONTRAST: f32 = 1.15;",
+            "const ARCH_FRINGE_CURL_KEEP: f32 = 0.20;",
+            "let fringe: f32 = clamp(vc_arch.pad13.y, 0.0, 1.0);",
+            "live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);",
+        ] {
+            assert!(march.contains(line), "{line}");
+        }
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let eval = |fringe: f32, raw1: f32, f_bil: f32, e: [f32; 4], means: [f32; 2]| -> (f32, f32) {
+            let fr = fringe.clamp(0.0, 1.0);
+            let fw = if fr > 0.0 { fr * (1.0 - smoothstep(0.0, 0.28, raw1)) } else { 0.0 };
+            let curl_k = if fw > 0.0 { lerp(1.0, 0.20, fw) } else { 1.0 };
+            let live = if fw > 0.0 {
+                let w_raw = lerp(e[0], e[1], 0.45);
+                let b_raw = lerp(e[2], e[3], 0.40);
+                let b_fringe = (means[0] + (b_raw - means[1]) * 1.15).clamp(0.0, 1.0);
+                let w_use = lerp(w_raw, b_fringe, fw);
+                lerp(w_use, b_raw, f_bil)
+            } else {
+                lerp(lerp(e[0], e[1], 0.45), lerp(e[2], e[3], 0.40), f_bil)
+            };
+            (live, curl_k)
+        };
+        let means = [0.30f32, 0.52];
+        let sample_a = [0.02f32, 0.05, 0.44, 0.48];
+        let sample_b = [0.85f32, 0.90, 0.44, 0.48];
+        // Off (fringe=0): untouched everywhere.
+        for raw1 in [-0.25f32, -0.10, 0.0, 0.14, 0.28, 0.60] {
+            let (l0, c0) = eval(0.0, raw1, 0.0, sample_a, means);
+            let old = lerp(sample_a[0], sample_a[1], 0.45);
+            assert_eq!((l0.to_bits(), c0), (old.to_bits(), 1.0), "raw1 {raw1}");
+        }
+        // Cloud body (raw1 >= 0.28): untouched even at fringe=1.
+        for raw1 in [0.28f32, 0.40, 0.80] {
+            for f_bil in [0.0f32, 0.4, 1.0] {
+                assert_eq!(eval(1.0, raw1, f_bil, sample_a, means), eval(0.0, raw1, f_bil, sample_a, means));
+            }
+        }
+        // Outer vapour band (raw1 <= 0) at fringe=1: wisp channels drop out completely and curl damps to 0.20.
+        for raw1 in [-0.25f32, -0.10, 0.0] {
+            let (la, ca) = eval(1.0, raw1, 0.0, sample_a, means);
+            let (lb, cb) = eval(1.0, raw1, 0.0, sample_b, means);
+            assert!((la - lb).abs() < 1e-6, "wisp channels ignored at raw1 {raw1}: {la} vs {lb}");
+            assert!((ca - 0.20).abs() < 1e-6 && (cb - 0.20).abs() < 1e-6);
+        }
+        // Far-mip limit (horizon view: detail averages to its means): exact mean preservation.
+        let at_means = [means[0], means[0], means[1], means[1]];
+        for raw1 in [-0.20f32, 0.0, 0.14, 0.40] {
+            for f_bil in [0.0f32, 0.35, 1.0] {
+                let (l1, _) = eval(1.0, raw1, f_bil, at_means, means);
+                let (l0, _) = eval(0.0, raw1, f_bil, at_means, means);
+                assert!((l1 - l0).abs() < 1e-6, "mean preserved at raw1 {raw1} f_bil {f_bil}: {l1} vs {l0}");
+            }
+        }
+        // Intermediate fringe=0.5 blends smoothly between 0 and 1.
+        let (l0, c0) = eval(0.0, -0.10, 0.0, sample_a, means);
+        let (l5, c5) = eval(0.5, -0.10, 0.0, sample_a, means);
+        let (l1, c1) = eval(1.0, -0.10, 0.0, sample_a, means);
+        assert!((l5 - 0.5 * (l0 + l1)).abs() < 1e-6 && (c5 - 0.5 * (c0 + c1)).abs() < 1e-6);
     }
 
     /// Per-cloud body terms: `vardens` thins clouds by their own value and never under 0.6 of the

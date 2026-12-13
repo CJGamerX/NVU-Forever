@@ -93,8 +93,8 @@ struct CloudArchetypeUniform {
     lab11: vec4<f32>,
     // LAB per-cloud range (0 every cloud alike): x varsoft; yzw unused (0).
     lab12: vec4<f32>,
-    // x LAB softshade (`arch_light_tap_dist`); yzw unused (0). The slot keeps the slots after it in
-    // their places.
+    // x LAB softshade (`arch_light_tap_dist`), y LAB fringe (`arch_density_cells`); zw unused (0).
+    // The slot keeps the slots after it in their places.
     pad13: vec4<f32>,
     // LAB per-cloud body (0 every cloud alike, no second lattice): x the depth of the thinning
     // (vardens), y the carve's own share (varcarve), z varwarp, w varmix.
@@ -524,6 +524,17 @@ const ARCH_RAMP_FLOOR: f32 = 0.15;
 // The share of the profile D over which the LAB vapour fades in from the profile's contour [design:
 // a tenth, narrower than the vapour's own reach of about 0.2 of D at the shipped 0.3].
 const ARCH_VAPOUR_FADE: f32 = 0.1;
+// LAB fringe (pad13.y; 0 off) [design]: in the outer edge band (`raw1` below `ARCH_FRINGE_HI`,
+// full at or below `ARCH_FRINGE_LO`) replace the wisp channels' |perlin| zero-crossing sheets with
+// the detail volume's unwarped Worley billow channels re-centred on the wisp mean (`carve.y`,
+// scaled around the mean by `ARCH_FRINGE_CONTRAST` to match the wisp spread and keep the band's
+// translucent width without shifting the far-mip mean), and damp the curl displacement toward
+// `ARCH_FRINGE_CURL_KEEP` so edge puffs read cottony and frayed rather than curled hooks.
+const ARCH_FRINGE_LO: f32 = 0.0;
+const ARCH_FRINGE_HI: f32 = 0.28;
+const ARCH_FRINGE_BILLOW: f32 = 1.0;
+const ARCH_FRINGE_CONTRAST: f32 = 1.15;
+const ARCH_FRINGE_CURL_KEEP: f32 = 0.20;
 
 // LAB per-cloud values [design]: value noise on a lattice of ARCH_CLOUD_CELLS cells across the
 // archetype maps' repeat (13: about 21,500 units, a cloud's size), read in the maps' own drifting coordinates
@@ -999,10 +1010,27 @@ fn arch_density_cells(
             let curl_mip = clamp(log2(foot / ARCH_CURL_TEXEL) + 0.5, 0.0, 6.0);
             let c_xz = textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pd.xz + pos.y * vec2<f32>(0.55, 0.45)) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
             let c_xy = textureSampleLevel(vc_curl_map, vc_repeat_sampler, vec2<f32>(pd.x + pd.z * 0.5, pd.y) * ARCH_INV_CURL, curl_mip).rg * 2.0 - 1.0;
-            let body_keep = max(mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp)), 0.0);
+            var body_keep: f32 = max(mix(vc_arch.shape.w, 1.0, wisp) * (1.0 - 0.55 * s1 * (1.0 - wisp)), 0.0);
+            let fringe: f32 = clamp(vc_arch.pad13.y, 0.0, 1.0);
+            var fringe_w: f32 = 0.0;
+            if fringe > 0.0 {
+                fringe_w = fringe * (1.0 - smoothstep(ARCH_FRINGE_LO, ARCH_FRINGE_HI, raw1));
+                if fringe_w > 0.0 {
+                    body_keep = body_keep * mix(1.0, ARCH_FRINGE_CURL_KEEP, fringe_w);
+                }
+            }
             pd += vec3<f32>(c_xz.x + 0.5 * c_xy.x, 0.25 * c_xy.y, c_xz.y) * (ARCH_WISP_AMP * vc_arch.lab2.z * body_keep);
             let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, max(detail_mip, 0.0));
-            let live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);
+            var live: f32 = 0.0;
+            if fringe_w > 0.0 {
+                let w_raw: f32 = mix(e.r, e.g, ARCH_DETAIL_WISP_MIX);
+                let b_raw: f32 = mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX);
+                let b_fringe: f32 = clamp(vc_arch.carve.y + (b_raw - vc_arch.carve.z) * ARCH_FRINGE_CONTRAST, 0.0, 1.0);
+                let w_use: f32 = mix(w_raw, b_fringe, fringe_w * ARCH_FRINGE_BILLOW);
+                live = mix(w_use, b_raw, f_bil);
+            } else {
+                live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);
+            }
             n_d = mix(live, n_d, smoothstep(3.0, 4.5, detail_mip));
         }
         n_d_billow = n_d;
