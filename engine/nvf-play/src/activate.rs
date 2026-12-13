@@ -764,9 +764,10 @@ fn actor_action(rt: Option<&mut crate::script::Runtime>, sim: &mut SimState, id:
 
 /// Whether `id`, shown by name only ([`Action::Name`]), is so because this co-op guest has
 /// nothing to trade, play or change with them ([`actor_action_in`]): a living person
-/// (not a creature, not another player) in a guest's game. Its E then says so.
+/// (not a creature, not another player) in a guest's game without Party mode. Its E
+/// then does nothing.
 fn guest_cannot_talk(g: Option<&fnv_game::Game>, sim: &SimState, id: u32) -> bool {
-    g.is_some_and(|g| g.coop_guest && !g.is_coop_actor(FormId(id)) && !g.is_dead(FormId(id))) && sim.is_actor(id) && !sim.is_creature(id)
+    g.is_some_and(|g| g.coop_guest && !g.party.remote && !g.is_coop_actor(FormId(id)) && !g.is_dead(FormId(id))) && sim.is_actor(id) && !sim.is_creature(id)
 }
 
 /// The player's Talk While Sneaking tweak: Shift held while sneaking talks instead of
@@ -1323,6 +1324,15 @@ pub(crate) fn activate(
         if crate::script::choices_by_hand(script.as_deref_mut(), &mut sim, t.form_id) {
             return;
         }
+        // A co-op guest without Party mode, on a person who has nothing for it (no trade,
+        // service, game or chips, `fnv_game::Game::guest_can_talk`): E does nothing, no
+        // conversation and no message. Their OnActivate is not run either: it would only
+        // start the conversation the guest has no part in, or move the host's story
+        // [owner decision 2026-12-11: no option to speak with them, no empty conversations].
+        if t.action == Action::Name && guest_cannot_talk(script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &rt.game), &sim, t.form_id) {
+            info!("activate 0x{:08X} {}: a co-op guest has nothing to trade or use with them: nothing to do", t.form_id, t.name);
+            return;
+        }
         if t.action == Action::Name {
             let recipes_before = recipe_request_count(script.as_deref());
             if let Some(done) = crate::script::script_activate_by_hand(script.as_deref_mut(), &mut sim, t.form_id) {
@@ -1354,13 +1364,6 @@ pub(crate) fn activate(
                 }
                 return;
             }
-        }
-        // A co-op guest's E on a person who has nothing for it (no trade, game or chips,
-        // `fnv_game::Game::guest_can_talk`) says why, rather than nothing (#6942).
-        if t.action == Action::Name && guest_cannot_talk(script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &rt.game), &sim, t.form_id) {
-            info!("activate 0x{:08X} {}: a co-op guest has nothing to trade or play with them; the host talks to them", t.form_id, t.name);
-            hud.show(trf("{name} has nothing to trade or play with you; the host talks to them", &[("name", &t.name)]));
-            return;
         }
         info!("activate 0x{:08X} {}: nothing to do ({})", t.form_id, t.name, if t.action == Action::Hostile { "hostile" } else { "name only" });
         return;

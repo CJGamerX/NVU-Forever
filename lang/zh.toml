@@ -2126,7 +2126,6 @@ name = "简体中文"
 "No loopback port to join from." = "没有可用于加入的本地端口。"
 # [design; engine/nvf-play/src/coop_social*.rs, coop_talk.rs, emotes.rs, world_marks.rs, activate.rs and engine/nvforever/src/emote_play.rs] Co-op social layer: the interaction wheel, duels and trades, the emote wheel, pings and the wait-for-the-other-player prompt. {name}, {what}, {why}, {item}, {count}, {each}, {total}, {caps}, {back}, {ask}, {key}, {feet} and {host} are filled in.
 "Wait for {host}" = "请等待 {host}"
-"{name} has nothing to trade or play with you; the host talks to them" = "{name}没有可与你交易或游玩的内容；由主机玩家与其交谈"
 "Waiting for {name} to answer…" = "正在等待 {name} 回应…"
 "Still {why}" = "仍在{why}"
 "Finish what you are doing first" = "请先完成手头的事"

@@ -891,7 +891,6 @@ name = "Italiano"
 "No loopback port to join from." = "Nessuna porta locale da cui entrare."
 # [design; engine/nvf-play/src/coop_social*.rs, coop_talk.rs, emotes.rs, world_marks.rs, activate.rs and engine/nvforever/src/emote_play.rs] Co-op social layer: the interaction wheel, duels and trades, the emote wheel, pings and the wait-for-the-other-player prompt. {name}, {what}, {why}, {item}, {count}, {each}, {total}, {caps}, {back}, {ask}, {key}, {feet} and {host} are filled in.
 "Wait for {host}" = "Aspetta {host}"
-"{name} has nothing to trade or play with you; the host talks to them" = "{name} non ha niente da scambiare o giocare con te; ci parla l’host"
 "Waiting for {name} to answer…" = "In attesa della risposta di {name}…"
 "Still {why}" = "Ancora: {why}"
 "Finish what you are doing first" = "Finisci prima quello che stai facendo"
