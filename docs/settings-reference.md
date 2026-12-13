@@ -219,10 +219,11 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   back as you stop, and into your turns, with your weapon away.
 - In full: On by default: while the Detached camera turns you to the way you go and your
   weapon is away, your body leans about your feet with how your movement changes: forward as
-  you set off at a run and back as you stop (by how quickly your speed changes, at most 50
-  degrees forward and 35 back; a start shows about 29 and a stop about 21), and into a turn
-  at any pace (by your speed and how quickly you turn, at most 25 degrees: about 6 for an
-  eighth of a turn at a run, 13 for a quarter turn, 24 for a half turn). Walking leans only
+  you set off at a run and back as you stop (by how quickly your speed changes, at most 25
+  degrees forward and 17.5 back; a start shows about 12 and a stop about 8), and into a turn
+  at any pace (by your speed and how quickly you turn, at most 12.5 degrees, a quick half
+  turn at a run near that). With Third-person body motion on too, the two leans add up to
+  at most 24 degrees. Walking leans only
   into turns. It works with Third-person body motion off too. Not in the original. Greyed
   while Detached third-person camera is off.
 - Registered in `engine/nvforever/src/settings.rs`
@@ -1974,8 +1975,8 @@ below cover them all.
 - On the page: Visual look preset: tonemapping, grading, bloom, post, lighting and
   atmosphere. Default is the shipped look. Presets live in the Tonemapping folder. Not in
   the original.
-- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic), and user TOML
-  presets found in `<NVForever home>\Tonemapping\` at the start
+- In full: Default, built-in opt-in looks (AgX Neutral, Mojave Filmic, Mojave Clarity,
+  Desert Noir), and user TOML presets found in `<NVForever home>\Tonemapping\` at the start
   (docs/design/tonemapping-presets.md has the format). Applies tonemapping curve (under
   Physical lighting), colour grading, bloom/halation scaling, post effects (sharpening,
   warmth, vignette, film grain), time-of-day and interior/exterior lighting multipliers,
@@ -2209,21 +2210,23 @@ graphics preset leaves the switch off. Enhanced turns it on.
 ### `terrain-parallax`: Terrain parallax
 
 - On the page: On: ground with height maps (textures\pbr\ sets or a ground pack's diffuse
-  alpha) shows depth near you, for some GPU time. Not with anti-tiling.
+  alpha) shows depth near you, for some GPU time, more with anti-tiling.
 - In full: [design, #3322] On: where a texture pack gives a landscape layer's texture a
   height map (`_p` in its set under `textures\pbr\`, the format of
   docs/spec-notes/pbr-materials.md), the ground near the camera shows that relief: one
   march over the layers' heights, blended as the layers are, moves the texture coordinate
   every ground texture is read at, fading out by 2048 units; each layer moves as far as its
   own set's depth asks, and so does the base texture of a quadrant (#3846). A base or layer
-  without a height map counts as flat. Not drawn while Terrain anti-tiling is on, so the
-  row is greyed then, in the game and in the launcher (#5135). The shadows, the depth prepass, the
+  without a height map counts as flat. With Terrain anti-tiling on too (#7343; greyed under
+  it before, #5135), the march runs over anti-tiling's turned and offset reads, so the relief
+  follows the anti-tiled texture; that costs up to three times the march's height reads
+  where three reads blend (the GPU time is to be measured). The shadows, the depth prepass, the
   collision, the mesh terrain blend and the distant landscape keep the plain surface, and
   so do layers drawn on their own (GPUs without bindless textures; a texture repeat that
   does not divide the cell). A layer or base whose texture has no set takes the height from its
   diffuse's alpha where that is a varying DXT5 alpha, as the ground packs for the original's
-  terrain parallax shaders have it (depth 0.03; read only while the switch is on and
-  anti-tiling is off, over some frames when either is switched in a game). Needs
+  terrain parallax shaders have it (depth 0.03; read only while the switch is on, with
+  anti-tiling or without, over some frames when it is switched on in a game). Needs
   Authored materials: in the game, as this run has it
   (greyed until a restart when it was off at the start; still available after turning it
   off for the next start); in the launcher, as saved. The original draws no relief on its
@@ -2247,7 +2250,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
   as far as the relief does. Applies at once, no restart. Above 100 % the march takes more
   steps (up to twice as many at 200 %); at 0 % the ground is flat but the parallax pipeline
   still draws, so Terrain parallax off is the free choice. Greyed while Terrain parallax is
-  off or greyed (Authored materials, Terrain anti-tiling), in the game and in the launcher.
+  off or greyed (Authored materials), in the game and in the launcher; not by Terrain
+  anti-tiling (#7343).
 - More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Depth control")
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -2266,8 +2270,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
   0 % the picture is the one without the row. The self-shadow under Physical lighting reads
   the same reshaped heights; height blending is not changed. Applies at once, no restart; it
   costs a little arithmetic on heights already read, no texture read. Greyed while Terrain
-  parallax is off or greyed (Authored materials, Terrain anti-tiling), in the game and in the
-  launcher.
+  parallax is off or greyed (Authored materials), in the game and in the launcher; not by
+  Terrain anti-tiling (#7343).
 - More: docs/spec-notes/pbr-materials.md "Terrain layers: parallax" ("Contrast control")
 - Registered in `engine/nvforever/src/settings.rs`
 

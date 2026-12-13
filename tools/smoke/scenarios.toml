@@ -3712,6 +3712,17 @@ expect = ["hdr: this surface offers no Rgba16Float; staying SDR", { re = 'hdr: H
 forbid = ["hdr: window surface Rgba16Float (scRGB)", "hdr: output on (scRGB)", "Caught rendering error"]
 
 [[scenario]]
+name = "hdr-fp16-no-scrgb"
+source = "#6256, docs/design/hdr-output.md Requirements: HDR asked for (NVF_HDR=1) on a surface that offers Rgba16Float in plain sRGB only (forced by the test aid NVF_PLAY_TEST_NO_SCRGB=1, so on any machine) stays SDR: the log names the colour spaces and the configured one, the corner text says the screen offers no HDR, and no HDR surface is made"
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/hdr.rs", "engine/vendor/bevy_render/src/view/window/**"]
+env = { NVF_HDR = "1", NVF_PLAY_TEST_NO_SCRGB = "1" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 12
+expect = [{ re = 'hdr: this surface offers Rgba16Float only in .*not extended linear sRGB \(scRGB\); staying SDR', label = "fp16 without scRGB is no HDR (#6256)" }, { re = 'hdr: window surface configured as \w+ in colour space Auto', label = "the configured format and colour space are logged (an SDR format, Auto)" }, { re = 'hdr: HDR asked for, but (this screen|an X11 window) offers no HDR', label = "the corner text says the screen offers no HDR" }]
+forbid = ["hdr: window surface Rgba16Float (scRGB)", "ExtendedSrgbLinear", "Caught rendering error"]
+
+[[scenario]]
 name = "distant-lights"
 source = "[design, #3013] docs/design/graphics-enhanced.md §3.22 Distant lights at night (engine/nvforever/src/distant_lights.rs, distant_lights.wesl): started with --graphics-only distant-lights at Goodsprings 22:00, the distant lights come on once, list the cells in reach with their light references and glow statics, draw glows, and the glows' pipeline compiles and is ready (pipeline_gate.rs `distant lights pipeline <n> ready`, with NVF_PLAY_TEST_PIPELINE_LOG); the exit summary counts cells, lights, glow statics and glows drawn, without a rendering, validation or pipeline error. Whether towns glow where they should is checked in pictures by hand"
 areas = ["renderer", "graphics"]
@@ -4085,6 +4096,44 @@ forbid = [
   { text = "failed to process shader", label = "a shader that does not build (the volume's or its march module)" },
   { text = "sun visibility: cloud on", label = "the volume alone must not switch the cloud shadows' variant on" },
   { text = "ground reference from the camera", label = "#4727: the Mojave has LAND heights, so the ground is never the camera's" },
+]
+
+[[scenario]]
+name = "volumetric-clouds-clear-night"
+source = "[design, 2026-12-12] docs/design/graphics-enhanced.md §3.23 (the layer rule; engine/nvforever/src/cloud_shadows.rs `cover_verdict`): started under Physical lighting with --graphics-only physical-pbr,volumetric-clouds-high at Goodsprings at 22:00 under NVWastelandClearNight, whose layer 0 names sky\\NVWastelandStarfieldSky.dds (in no archive) under three sky\\alpha.dds placeholders [observed: fnvtool esm decode, bsa list]: the starfield is left out of the volume's cover as a backdrop, the cover is composed from the placeholders alone and the weather is never declared flat. The placeholders' alpha is not quite zero, so the night's cover is a thin one (amount 0.03 in the first run, 2026-12-12; the scenario first expected an empty cover, `a clear sky: the cover is empty`, a guess from the docs calling sky\\alpha.dds transparent, which that run showed wrong) and the volume is drawn over a nearly clear sky. Before the rule every night was shown flat for that one layer (play test 2026-12-12)"
+note = "Written 2026-12-12; first run 2026-12-12 FAIL on the wrong expectation of an empty cover (the run drew the volume at amount 0.03), corrected. The evening and morning fades, which this run does not reach, keep the volume instead of dropping to the flat layers"
+areas = ["renderer", "graphics", "weather"]
+paths = ["engine/nvforever/src/cloud_shadows.rs", "engine/nvforever/src/volumetric_clouds.rs"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "22", "--weather", "NVWastelandClearNight", "--graphics-only", "physical-pbr,volumetric-clouds-high"]
+run_seconds = 20
+expect = [
+  { re = 'cloud shadows: sky.NVWastelandStarfieldSky\.dds: no plain 2D alpha for the volume: left out of its cover as the weather.s backdrop', label = "the starfield is left out of the cover as a backdrop" },
+  { re = 'volumetric clouds: on, slab .*placed by our own field \(amount 0\.0\d: ', label = "the night's cover is composed from its placeholder layers alone and drawn: a thin one (under 0.1), nothing of the starfield in it" },
+]
+forbid = [
+  { text = "no absolute cover, the weather is shown flat", label = "the night weather shown flat for its starfield layer (the producer refused the cover)" },
+  { text = "that is no backdrop: the weather is shown flat", label = "the night weather shown flat for its starfield layer (the volume names the refusal)" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+  { text = "failed and will not be tried again", label = "a pipeline that failed for good" },
+]
+
+[[scenario]]
+name = "volumetric-clouds-backdrop-layer"
+source = "[design, 2026-12-12] docs/design/graphics-enhanced.md §3.23 (the layer rule), docs/design/volumetric-medium.md (Known limits, the opaque BC1 overcast): started with --graphics-only physical-pbr,volumetric-clouds-high at Goodsprings at noon under Lonesome Road's NVDLC04HRWeatherClear, whose layer 0 is the opaque BC1 overcast NVDLC04\\Sky\\NVDLC04CloudOvercast.dds under sky\\wastelandcloudcloudylower01.dds on layer 3 [observed: fnvtool esm decode]: the overcast is left out of the cover as a backdrop (kept flat behind the volume) and the volume is drawn from the layer-3 clouds, where before the rule the weather was shown flat"
+note = "Written 2026-12-12, not yet run. Needs LonesomeRoad.esm (the ten masters), as the other add-on scenarios need theirs. Whether the flat overcast behind the volume looks right is checked in a picture by hand"
+areas = ["renderer", "graphics", "weather"]
+paths = ["engine/nvforever/src/cloud_shadows.rs", "engine/nvforever/src/volumetric_clouds.rs"]
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--weather", "NVDLC04HRWeatherClear", "--graphics-only", "physical-pbr,volumetric-clouds-high"]
+run_seconds = 20
+expect = [
+  { re = '(?i)cloud shadows: nvdlc04.sky.nvdlc04cloudovercast\.dds: no plain 2D alpha for the volume: left out of its cover as the weather.s backdrop', label = "the opaque overcast is left out of the cover as a backdrop" },
+  { text = "volumetric clouds: drawn by the", label = "the volume is drawn from the weather's other layers" },
+]
+forbid = [
+  { text = "no absolute cover, the weather is shown flat", label = "the weather shown flat for its overcast layer (the producer refused the cover)" },
+  { text = "that is no backdrop: the weather is shown flat", label = "the weather shown flat for its overcast layer (the volume names the refusal)" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the backdrop kept flat behind the volume" },
+  { text = "failed and will not be tried again", label = "a pipeline that failed for good with the volume over a flat backdrop" },
 ]
 
 [[scenario]]
@@ -7231,6 +7280,26 @@ expect = [
 ]
 
 [[scenario]]
+name = "novac-boone-shoots-jeannie-may"
+source = "issue #5175 (quest pilot: Jeannie May never reached the dinosaur): One for My Baby's shot. Her line INFO 0x0008E1D1's end script gives her VFreeformNovacMoveToSniperTarget (0x000B8340: Travel to VNovacSniperTargetREF, Must Complete, 2 h duration) and sets nAccusedIndex 1; the package's end script sets bTargetIsWaiting; her own script (SCPT 0x0008E236) counts 10 s, then Boone kills her if the player stands in SniperVictimTriggerREF (0x000CD08D) wearing his beret (0x000B7F53) with her and Boone is in his nest; otherwise it takes the package off and she goes home [documented: FalloutNV.esm]"
+note = "Novac at 22:00 (Boone in the dinosaur's mouth), base game only, god mode. Stand-ins for Boone's talk: VMS53 started with objective 30 shown, VFreeformNovac.nSnipersRevengeStage 10 (the package's conditions want 10 to 19), the beret added and worn. At 4 s her line's end script runs (the info aid) and the player is put in the victim's trigger; she walks out of the motel (Speed Mult 175, her line's) towards the marker and, as she steps into the trigger, its script gives Boone VNovacBooneRevengeJeannieMay (Use Weapon); his shot kills her and her OnHit block completes VMS53 objective 30 and shows 40 (about 28 s after her line on the owner's machine)"
+areas = ["quests", "ai"]
+paths = ["crates/fnv-game/src/ai.rs", "crates/fnv-game/src/functions/misc.rs", "crates/fnv-ai/src/process.rs", "crates/fnv-game/walkthrough/companion-boone.actions.json"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "2:start:VMS53,2:objective:VMS53:30,2:var:VFreeformNovac:nSnipersRevengeStage:10,4:info:0x0008E1D1:JeannieMayCrawfordREF,4:walk:SniperVictimTriggerREF", NVF_PLAY_TEST_CONSOLE = "3:player.additem 000B7F53 1;3.2:player.equipitem 000B7F53;3.5:close;100:JeannieMayCrawfordREF.getdead;100.5:close" }
+args = ["--play", "--plugins", "FalloutNV.esm", "--world", "WastelandNV", "--pos=26560,-33488,7200", "--hour", "22", "--no-voice", "--no-messages"]
+run_seconds = 110
+order = [[
+  { text = "script: VMS53 objective 30 displayed true", label = "One for My Baby shows its objective" },
+  { re = 'test aid: script Walk\("SniperVictimTriggerREF"\)', label = "the player stands in the victim's zone with the beret on" },
+  { text = "script: VMS53 objective 30 completed true", label = "Boone takes his shot: objective 30 done" },
+  { text = "script: VMS53 objective 40 displayed true", label = "and the return to Boone shown" },
+  { re = 'console: GetDead on .*>> 1\.00', label = "Jeannie May is dead" },
+]]
+expect = [
+  { text = "script: VMS53 objective 30 completed true", count = 1, label = "the shot is taken once" },
+]
+
+[[scenario]]
 name = "new-game-walk-off"
 source = "#3046 (players' reports 0.8.0: player_stuck at the bed (2229, 2314) and the Vigor Tester (1857, 1858) in Doc Mitchell's house, 3 installs): a full new game, the opening's menus answered; VCG01 stage 55 gives back movement, the wake-up idle lets the player go beside the bed, and the movement keys walk the player off it (a --cell start runs the opening differently, PR #3195)"
 note = "the keys are held from 100 s, after stage 55 (about 70 s into the run on the owner's machine): forward 4 s, right 4 s, back 6 s; the player ends near (1703, 1977), about 620 units from the bed spot. Stage 55 and the let-go are timed independently: Doc's line takes about 9 s and the stand clip ends about 1.3 s after stage 50 (#5138)"
@@ -8725,7 +8794,7 @@ forbid = [
 
 [[scenario]]
 name = "free-turn-lean"
-source = "owner 2026-12-08, #6536 (engine/nvforever/src/third_motion.rs accel lean; player_body.rs; settings.rs detached-camera-lean; docs/design/player-body.md §1.4; Gameplay › Camera): with Detached third-person camera on and Lean into starts, stops and turns on (its default), Third-person body motion left off, the third-person body running with the weapon away leans forward into a start (at most 50 degrees, about 29 shown), back against a stop (at most 35, about 21 shown), and into the half turn of a reversal (at most 25, about 24 shown)"
+source = "owner 2026-12-08, #6536 (engine/nvforever/src/third_motion.rs accel lean; player_body.rs; settings.rs detached-camera-lean; docs/design/player-body.md §1.4; Gameplay › Camera): with Detached third-person camera on and Lean into starts, stops and turns on (its default), Third-person body motion left off, the third-person body running with the weapon away leans forward into a start (at most 25 degrees, about 12 shown; 50 and 29 before #7657), back against a stop (at most 17.5, about 8 shown), and into the half turn of a reversal (at most 12.5, about 12 shown)"
 note = "In a home of its own (the start's switches are kept in the INI). Detached third-person camera on from the start; third person at 3 s, the camera zoomed to 250 at 3.2 s; a run to the camera's right from 5 s (the body turns a quarter turn to it, so the camera sees its side), a stop at 7 s, the run to the right again from 8.5 s, reversed to the left at 10 s (a half turn), a stop at 12 s. Shots mid-lean: free_turn_lean_start.png at 5.25 s, free_turn_lean_stop.png at 7.2 s, free_turn_lean_turn.png at 10.3 s"
 areas = ["player-body", "controls", "settings"]
 paths = ["engine/nvforever/src/third_motion.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/control.rs"]
@@ -8735,12 +8804,30 @@ run_seconds = 13.5
 expect = [
   { text = "detached camera: 360-degree movement, the body turns to the way it moves (standing, weapon away)", label = "the body turns to travel with the weapon away" },
   { re = 'detached camera lean summary: (?P<n>\d+) frames', range = [100, 1e9], label = "the lean showed with Third-person body motion off" },
-  { re = 'detached camera lean summary: .*most lean ahead (?P<n>[\d.]+) degrees', range = [20, 40], label = "a start at a run leans the body forward, within the 50 degree most" },
-  { re = 'detached camera lean summary: .*back (?P<n>[\d.]+) degrees', range = [12, 30], label = "a stop leans it back, within the 35 degree most" },
-  { re = 'detached camera lean summary: .*to the side (?P<n>[\d.]+) degrees', range = [15, 25.01], label = "the half turn of the reversal leans it into the turn, within the 25 degree most" },
+  { re = 'detached camera lean summary: .*most lean ahead (?P<n>[\d.]+) degrees', range = [8, 16], label = "a start at a run leans the body forward, within the 25 degree most (#7657)" },
+  { re = 'detached camera lean summary: .*back (?P<n>[\d.]+) degrees', range = [5, 12], label = "a stop leans it back, within the 17.5 degree most (#7657)" },
+  { re = 'detached camera lean summary: .*to the side (?P<n>[\d.]+) degrees', range = [8, 12.51], label = "the half turn of the reversal leans it into the turn, within the 12.5 degree most (#7657)" },
 ]
 forbid = [
   { re = 'third-person motion summary', label = "Third-person body motion stays off: the lean needs no main switch" },
+  { re = 'panicked', label = "nothing panics" },
+]
+
+[[scenario]]
+name = "free-turn-lean-with-motion"
+source = "issue #7657 (engine/nvforever/src/third_motion.rs MAX_TOTAL_LEAN; player_body.rs; docs/design/player-body.md §1.4): with Detached third-person camera, Lean into starts, stops and turns and Third-person body motion all on, the two leans add but the body leans no more than 24 degrees in all (it passed 35 at a start before the fix)"
+note = "free-turn-lean's run (Goodsprings, third person at 3 s, zoom 250, a run to the right from 5 s, a stop at 7 s, the run again from 8.5 s, reversed at 10 s, a stop at 12 s) with Third-person body motion on as well, in a home of its own. Shots: free_turn_lean_both_start.png at 5.25 s, free_turn_lean_both_turn.png at 10.3 s"
+areas = ["player-body", "controls", "settings"]
+paths = ["engine/nvforever/src/third_motion.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/control.rs"]
+env = { NVFOREVER_HOME = "free-turn-lean-both-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_START_SETTINGS = "detached-camera,detached-camera-lean,third-person-motion", RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_CONTROL = "3:view,3.2:zoom=250", NVF_PLAY_TEST_MOVE = "5:0:1,7:0:0,8.5:0:1,10:0:-1,12:0:0", NVF_PLAY_TEST_SHOTS = "5.25:free_turn_lean_both_start.png,10.3:free_turn_lean_both_turn.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 13.5
+expect = [
+  { re = 'third-person motion summary: (?P<n>\d+) frames', range = [100, 1e9], label = "Third-person body motion ran" },
+  { re = 'detached camera lean summary: .*most lean ahead (?P<n>[\d.]+) degrees', range = [8, 16], label = "the start leans the body forward as with the motion off" },
+  { re = 'detached camera lean summary: .*in all (?P<n>[\d.]+) degrees', range = [8, 24], label = "both leans together stay within the 24 degree most (#7657)" },
+]
+forbid = [
   { re = 'panicked', label = "nothing panics" },
 ]
 
@@ -8970,6 +9057,30 @@ order = [[
   { re = 'dialogue: conversation with EasyPeteRef ended', label = "the conversation ends, with the blur on" },
 ]]
 manual = "pete_dof.png: hat, hair, beard and brows as sharp as the face; what lies behind him blurred by its distance (the near wall only a little)"
+
+[[scenario]]
+name = "pipboy-blur-fsr"
+source = "#7346: under an upscaler the main passes draw at the render size into the top left of the display-size depth, and the image space blur runs after the upscaler at the display size. Since #6598 it reads the main passes' depth, which is now expanded to the display size first (engine/nvforever/src/upscaler/prep.rs expand_main_depth), as the depth prepass's already was. Without it only the top-left render_size/output_size of the Pip-Boy stayed sharp"
+note = "Goodsprings at noon at 1280x720 with FSR Performance (640x360 -> 1280x720): the Pip-Boy is up from 12 to 17 s. Shot pipboy_blur_fsr.png at 15 s. No WGPU_BACKEND: the default backend, Metal on macOS, where the bug was seen"
+areas = ["renderer", "imagespace", "pipboy"]
+paths = ["engine/nvforever/src/imagespace*", "engine/nvforever/src/upscaler/prep.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_PIPBOY = "12:open,17:close", NVF_PLAY_TEST_SHOTS = "15:pipboy_blur_fsr.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720", "--fsr", "performance"]
+run_seconds = 19
+expect = [
+  { text = "FSR dispatch active: 3.1.4, 640x360 -> 1280x720", label = "FSR Performance is in force" },
+  "pipboy: up, page ITEMS tab Weapons",
+  { text = "image space blur depth: the main passes', expanded to the display size", count = 1, label = "the blur reads the main passes' depth expanded to the display size, said once" },
+]
+forbid = [
+  { text = "Caught rendering error", label = "rendering error under FSR" },
+  { text = "Shader validation error", label = "shader validation under FSR" },
+  { text = "Validation Error", label = "wgpu validation under FSR" },
+  { text = "failed and will not be tried again", label = "pipeline compilation under FSR" },
+  { text = "DeviceLost", label = "GPU device loss under FSR" },
+  { text = "FSR dispatch failed", label = "FSR dispatch" },
+]
+manual = "pipboy_blur_fsr.png: the whole Pip-Boy sharp, not only its top-left quarter; the world behind it blurred"
 
 [[scenario]]
 name = "dialogue-zoom-victor"
@@ -9956,6 +10067,23 @@ run_seconds = 24
 order = [[
   { re = 'pipboy data: note text scrolled from 0 to [1-9]\d* of [1-9]\d*', label = "pipboy data: Page Down scrolls the overflowing note down" },
   { re = 'pipboy data: note text scrolled from [1-9]\d* to 0 of [1-9]\d*', label = "pipboy data: Page Up scrolls the note back to its top" },
+]]
+
+[[scenario]]
+name = "beyond-the-beef-ted-follows"
+source = "#5175: the quest pilot's beyond-the-beef run, step 64: VMS18TedGundersonREF did not come to the player in 60 s once the player was put at VMS18TedReturnTriggerREF on the casino floor. VMS18TedFollowPlayer (Follow, target the player, condition VMS18.bTedFollowing == 1) [documented: FalloutNV.esm, fnvtool ai show]"
+note = "In the Ultra-Luxe kitchen: Ted is enabled (as INFO 0x0010FB10 does), the player put beside him, VMS18.bTedFollowing set to 1 and Ted's packages chosen again (as his follow-me topic does); then the player is put on the return trigger in ULCasino, as the pilot does. On main 2026-12-12 Ted comes along as a follower, walks to Heck and says his returned line (INFO 0x00119500)"
+areas = ["ai", "followers"]
+paths = ["crates/fnv-game/src/followers.rs", "engine/nvforever/src/residents.rs"]
+env = { NVFOREVER_HOME = "ted-follows-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "5:call:VMS18TedGundersonREF:Enable,6:moveto:player:VMS18TedGundersonREF:120:0:0,8:var:VMS18:bTedFollowing:1,8.2:call:VMS18TedGundersonREF:EvaluatePackage,20:moveto:player:VMS18TedReturnTriggerREF:0:0:0" }
+args = ["--cell", "ULKitchen", "--play", "--no-voice", "--no-messages"]
+run_seconds = 60
+expect = [
+  { text = "script: VMS18TedGundersonREF entered trigger VMS18TedReturnTriggerREF", label = "he is on the return trigger" },
+]
+order = [[
+  { re = 'VMS18TedGundersonREF: put at .+ in ULCasino with the player \(follower\)', label = "Ted comes along to the casino floor with the player" },
+  { text = "VMS18TedGundersonREF says 0x00119500", label = "he goes to his father and says his returned line" },
 ]]
 
 [[scenario]]
@@ -14429,6 +14557,35 @@ forbid = [
 ]
 
 [[scenario]]
+name = "preset-editor-tod-preview"
+source = "[design] #7524 stage 4 slice 4: curated opt-in built-in presets Mojave Clarity and Desert Noir apply live under Physical lighting, and the editor's outdoor Preview Hour scrubs sunset and night live without rolling weather or mutating the game clock, restoring the saved hour on Reset and Esc close"
+areas = ["graphics", "ui"]
+paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/main.rs", "engine/nvforever/src/worldspace.rs", "engine/nvforever/src/preset_editor/"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "6:8", NVF_PLAY_TEST_SETTINGS = "6.5:page,7:bind:Visual Preset Editor=F8", NVF_PLAY_TEST_KEYS = "9.5:f8,17:esc", NVF_PLAY_TEST_PRESET_EDITOR = "10.5:pick=Mojave Clarity,11.5:hour=18.5,12.5:pick=Desert Noir,13.5:hour=23.0,14.5:hour=reset,15.5:hour=6.5" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "12.35", "--graphics-only", "physical-pbr,glow,bloom,light-shafts,desert-haze", "--no-voice", "--no-lodgen", "--no-messages"]
+run_seconds = 20
+order = [[
+  { re = 'visual preset editor: open \(active .+\)', label = "the binding opens the editor outdoors" },
+  { text = "visual preset editor: active Mojave Clarity", label = "the editor picks built-in Mojave Clarity" },
+  { text = "tonemapping presets: Mojave Clarity (curve agx", label = "Mojave Clarity applies AgX, sharpening, and lighter haze live" },
+  { re = 'visual preset editor: preview hour 18\.50 \(saved 12\.[345]', label = "Preview Hour scrubs to sunset while saving the outdoor game clock" },
+  { text = "visual preset editor: active Desert Noir", label = "the editor picks built-in Desert Noir" },
+  { text = "tonemapping presets: Desert Noir (curve blender_filmic", label = "Desert Noir applies Blender Filmic, grain, vignette, and lighting live" },
+  { re = 'visual preset editor: preview hour 23\.00 \(saved 12\.[345]', label = "Preview Hour scrubs to night while keeping the original saved hour" },
+  { re = 'visual preset editor: preview hour restored \(12\.[345]', label = "Reset Time restores the saved outdoor hour" },
+  { re = 'visual preset editor: preview hour 6\.50 \(saved 12\.[345]', label = "Preview Hour scrubs again to dawn" },
+  { re = 'visual preset editor: preview hour restored \(12\.[345]', label = "Esc close automatically restores the saved outdoor hour" },
+  { re = 'visual preset editor: closed$', label = "Esc closes the editor cleanly" },
+]]
+forbid = [
+  { text = "visual preset editor: not now", label = "the editor refused to open" },
+  { text = "display clip kept", label = "curve override should not be held under Physical lighting" },
+  { re = 'stray entity command.*bevy_egui' },
+  "bevy_egui::render::systems",
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
+
+[[scenario]]
 name = "photo-mode"
 source = "[design] photo mode opens, pauses the game, moves its camera, changes its sliders, saves a PNG and closes (docs/design/photo-mode.md)"
 areas = ["ui"]
@@ -15699,6 +15856,34 @@ run_seconds = 8
 order = [[
   "setup: game text read as windows-936 (GB18030/GBK)",
   { re = 'main menu: open \(', label = "the main menu opens with code page 936" },
+]]
+
+[[scenario]]
+name = "code-page-65001"
+source = "docs/spec-notes/fonts.md §2.1: explicit UTF-8 starts the engine with code page 65001"
+areas = ["main-menu", "settings"]
+paths = ["crates/fnv-util/src/lib.rs", "crates/fnv-esm/src/encode.rs", "engine/nvforever/src/setup.rs"]
+env = { NVFOREVER_HOME = "code-page-65001-home", NVF_CODE_PAGE = "65001" }
+args = ["--play", "--menu", "--no-voice"]
+run_seconds = 8
+order = [[
+  "setup: game text read as UTF-8 (65001)",
+  { re = 'main menu: open \(', label = "the main menu opens with UTF-8" },
+]]
+
+[[scenario]]
+name = "code-page-utf8-auto"
+source = "[design] docs/spec-notes/fonts.md §2.1: multiple complete UTF-8 text fields select 65001 without a code-page override"
+note = "Run the smoke runner with --data pointing to a private UTF-8-translated Data folder, and set NVF_UTF8_SMOKE_HOME to a disposable writable home with no [Text] CodePage. No game files are shipped."
+areas = ["main-menu", "settings"]
+paths = ["crates/fnv-esm/src/text_guess.rs", "crates/fnv-util/src/lib.rs", "engine/nvforever/src/setup.rs"]
+requires = ["NVF_UTF8_SMOKE_HOME"]
+env = { NVFOREVER_HOME = "{env:NVF_UTF8_SMOKE_HOME}", NVF_CODE_PAGE = "" }
+args = ["--play", "--menu", "--no-voice"]
+run_seconds = 8
+order = [[
+  "setup: game text read as UTF-8 (65001), found in the plugins' text",
+  { re = 'main menu: open \(', label = "the main menu opens after automatic UTF-8 selection" },
 ]]
 
 [[scenario]]
@@ -20279,6 +20464,25 @@ expect = [
   { re = 'hud: enemy health .* 0x[0-9A-F]{8} 100 %', label = "the HUD's enemy bar shows the selected target at full health" },
 ]
 forbid = [{ text = "VATSMenu drawn by hand", label = "the file fell back to the engine-drawn screen" }]
+
+[[scenario]]
+name = "vats-highlight-armoured-human"
+source = "#7627: VATS on raiders (Fallout: New California's mostly) stopped the game with a wgpu validation error, the skinned mesh pipeline drawn with the model-only mesh bind group: the held weapon's copy in the lit part's mask, a skinned shape copied without its skin"
+note = "vats-classic-no-target's spot with the two dogs killed at 3 s and Violet (FiendVioletRef 0x000F570B, a Fiend in armour with her rifle; moved as melee-reach-lead-pipe moves her) put 400 units from the player and set on the player; only she runs her packages. V at 10 s in the classic style finds her, S and S again light other parts, so the mask is built three times with her weapon's and her outfit's shapes. The game must not stop on a GPU validation error. A raider of Fallout: New California would be the closer case; it needs that plugin, so a vanilla armoured human stands in"
+areas = ["combat", "vats"]
+paths = ["engine/nvforever/src/vats_highlight.rs", "engine/nvforever/src/weapons.rs", "engine/nvf-assets/src/actor.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:kill:0x000F573F,3:kill:0x0013E5BB,3:moveto:FiendVioletRef:player:400:0:0,5:combat:FiendVioletRef:player", NVF_PLAY_TEST_EQUIP = "0008F216", NVF_PLAY_TEST_GIVE = "0008ED02:24", NVF_PLAY_TEST_CONTROL = "3:weapon,4.5:reload,9.8:aimvats", NVF_PLAY_TEST_KEYS = "10:v,11:s,12:s", NVF_PLAY_TEST_VATS_STYLE = "classic" }
+args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "000F570B"]
+run_seconds = 16
+expect = [
+  { re = 'vats mode: classic: \d+ targets, 000F570B selected', label = "Violet is the VATS target" },
+  { re = 'vats highlight: 000F570B part \w+: [1-9]\d* triangles on [1-9]\d* shapes', label = "a part of hers is lit" },
+]
+forbid = [
+  { re = 'skinned_mesh_layout|model_only_mesh_bind_group', label = "a skinned pipeline drawn with an unskinned mesh bind group (#7627)" },
+  { re = 'Caught rendering error', label = "a rendering error" },
+  { text = "Validation GPU error, the game stops", label = "the game stopped on a GPU validation error" },
+]
 
 [[scenario]]
 name = "vats-classic-align"
@@ -38462,6 +38666,27 @@ expect = [
 ]
 
 [[scenario]]
+name = "quest-marks-on-npcs"
+source = "issue #2464 (owner): spot-check that compass marks lead to the NPC the objective names. From Camp McCarran's Terminal Building (CampMCTermInt02), VMS08's objectives with actor targets and no conditions [documented: QUST 0x000E790F QSTA/CTDA, fnvtool esm decode]: 10 and 110 Capt. Curtis (CaptainCurtisREF 0x000F6283) and 100 Colonel Hsu (ColonelHsuREF 0x000EEA78), both in this interior, so marked at themselves; 95 Private Crenshaw (PrivateCrenshawREF 0x000F829A) outdoors in WastelandNVmini (0x00148C05), marked at the building's door; Hsu then moved beside the player by MoveTo (a script-moved actor), so his mark follows to his new place; then For the Republic, Part 2 (VMQ05) objective 10, Colonel Moore (VHDColonelMooreREF 0x001206FE) in Hoover Dam's power plant, another worldspace several doors away. A mark placed at an actor itself must stand on that actor's body (engine/nvf-play/src/compass.rs logs the distance)"
+note = "NPCs live by their packages (--play's default), so Curtis and Hsu may walk; the mark follows the body. The player stands beside Curtis as in mccarran-vms08-markers. Curtis sits down at a chair (furniture 0x000FB337) 39 units from where he stands, and a seated actor has no physics character, so his line reads 'itself, no body near the player' and only the mark-on-body range of the others is measured. Moore's way leaves the Terminal Building by the upper floor's door 0x000F627D, which opens straight into WastelandNV (the Mojave), not by the main door 0x000F8476 into WastelandNVmini (McCarran's grounds) [documented: REFR XTEL, fnvtool esm decode]. First run 2026-12-12: every 'its body at' line 0 units off"
+areas = ["hud", "quests"]
+paths = ["engine/nvf-play/src/compass.rs", "crates/fnv-game/src/quest_targets.rs", "engine/nvf-play/src/pipboy/data.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "6:setobjectivedisplayed VMS08 10 1;6.2:setobjectivedisplayed VMS08 95 1;6.4:setobjectivedisplayed VMS08 100 1;6.6:forceactivequest VMS08;7:close;16:startquest VMQ05;16.3:setobjectivedisplayed VMQ05 10 1;16.6:forceactivequest VMQ05;17:close", NVF_PLAY_TEST_SCRIPT = "11:moveto:ColonelHsuREF:player:0:250:0" }
+args = ["--cell", "CampMCTermInt02", "--pos=900,-288,18250", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+expect = [
+  { re = 'quest targets: VMS08 objective 10 target 0x000F6283 CaptainCurtisREF marked', label = "Curtis is marked (objective 10)" },
+  { re = 'quest targets: VMS08 objective 100 target 0x000EEA78 ColonelHsuREF marked', label = "Hsu is marked (objective 100)" },
+  { re = 'quest targets: VMS08 objective 95 target 0x000F829A PrivateCrenshawREF marked', label = "Crenshaw is marked (objective 95)" },
+  { re = 'compass: quest target 0x000F6283 placed at \([-\d]+, [-\d]+, [-\d]+\) itself', label = "Curtis's mark is Curtis himself (same interior)" },
+  { re = 'compass: quest target 0x000EEA78 placed at \([-\d]+, [-\d]+, [-\d]+\) itself, its body at', label = "Hsu's mark is Hsu himself (same interior)" },
+  { re = 'compass: quest target 0x000F829A placed at .* at door 0x000F8476', label = "Crenshaw's mark is the building's door out (McCarranTerm02IntDoorREF)" },
+  { re = 'compass: quest target 0x[0-9A-F]{8} placed at .* itself, its body at .*, (?P<n>\d+) units off', range = [0, 64], all = true, label = "every mark at an actor itself stands on that actor's body" },
+  { re = 'quest targets: VMQ05 objective 10 target 0x001206FE VHDColonelMooreREF marked', label = "Moore is marked from McCarran (another worldspace)" },
+  { re = 'compass: quest target 0x001206FE placed at .* at door 0x000F627D', label = "Moore's mark is the upper floor's door into the Mojave (WastelandNV), the first of the way to Hoover Dam" },
+]
+
+[[scenario]]
 name = "weathers-key-freed"
 source = "issue #2466 (owner's playtest 2026-11-14): at Cottonwood Cove, given the collar key, Mrs. Weathers' collar went off while her sons got away. With the key given, none of the family's collars may go off. Mrs. Weathers' line for the key (INFO 0x0013A62B, topic VFreeformCottonwoodCoveNVCCMrsWeathersTopic009) completes vCCLeftMyHeart objective 50 in its begin script (the family's NVCCSlaveFreePackage becomes valid) and takes off the three collars (SlaveCollar 0x0002F563) only in its end script; the four NVCCSlaveHeadPopper volumes round the pen (SCPT 0x0013A3B8) kill a family member who enters one while GetItemCount of its collar is 1 (PlaceAtMe FakeMediumExplosion, KillActor)"
 note = "The player starts in the north of the pen (outside the gate's dialogue trigger, so Mrs. Weathers' bark package does not start), with the key the Topic009 line asks for (iBuySlaves stays 0: the line for a key not bought); the gate is unlocked (the line wants it unlocked). vCCEyeforaneye's iDeadCount is set to 12 so that the line's end script does not turn the Legion on the family (SetEnemy NVCCSlaveFaction / VCaesarsLegionFaction, the original's rule for a key not paid for): only the collars are under test. Only the family runs packages. Setup and the collar probes come after the scripts' 6.5 s start threshold and before the talk; the talk starts 4.6 s after the last probe. Each family member is followed by name: collared before the key, the key line, then its own entry into a death volume, then alive, then collarless (that last probe comes after the escape so that it cannot race the entry). First run (2026-11-14, combined build): all three left through the gate and crossed the north volume 0x0013A63F about 12 s after the line ended, and lived"
@@ -38953,6 +39178,27 @@ order = [[
   { re = 'ai summary at 08:[23]\d: .* 0 unreachable', label = "half an hour into the morning nobody has failed to reach a place" },
 ]]
 forbid = [{ re = 'cannot reach the place of VSpecial\w*StalkerHunters', label = "a night stalker tries a raid route it cannot reach" }]
+
+[[scenario]]
+name = "stalkers-past-midnight"
+source = "issue #3041 (0.9.2 player reports: 3,347 path failures on 609 installs): a player who spends long enough in Doc Mitchell's character creation passes midnight before VCG01 200 sets the clock to 08:00 (report session a500e200: 23:00 to 00:28); the south night stalkers are on their 23:00 raid (VSpecialWBStalkerHuntersRaidMWF3) by then, and VERStalkersSouth01's day branch moves them to their holding interior one at a time, clearing StalkersOn only after the last, so the raid's condition still passed for each moved stalker and it kept the raid at 08:00 with no way out of the room"
+note = "a new game; SetStage VCG01 200 at 160 s, after the clock has passed midnight (the stalkers start the raid at about 23:50). Before the fix: 'cannot reach the place of VSpecialIvanpahStalkerHuntersRaidMWF3 … no door at all joins the two places' at 08:11"
+areas = ["ai", "schedule"]
+paths = ["crates/fnv-game/src/ai.rs", "crates/fnv-game/src/package.rs", "crates/fnv-ai/src/carry.rs", "engine/nvforever/src/residents.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "160:call:-:SetStage:VCG01:200" }
+args = ["--play", "--new-game", "--no-voice", "--no-messages"]
+run_seconds = 220
+expect = [
+  "new game: VCG00 started at stage 0",
+]
+order = [[
+  { re = 'ai \[23:\d\d\] VERT2NightStalkerSmallWalkingBox01REF: put at .+ by a script \(MoveTo\)', label = "the night branch puts the stalkers out at 23:00" },
+  { re = 'ai \[2[3]:\d\d\] VERT2NightStalkerSmallWalkingBox01REF: runs to .+ \(patrol point VERT3StalkerWalkingBoxRoute', label = "the stalkers set off on their 23:00 raid" },
+  { re = 'ai \[08:00\] the clock was set from 00:\d\d to 08:00 by a script: packages chosen again', label = "the clock is set to 08:00 after midnight" },
+  { re = 'ai \[08:\d\d\] VERT2NightStalkerSmallWalkingBox01REF: put at .+ in 2EOCasHiHotelLobby01 by a script', label = "the day branch moves the stalker, on its raid, to the holding interior" },
+  { re = 'ai summary at 08:[23]\d: .* 0 unreachable', label = "past midnight too, nobody has failed to reach a place half an hour into the morning" },
+]]
+forbid = [{ re = 'cannot reach the place of VSpecial\w*StalkerHunters', label = "a night stalker keeps a raid route it cannot reach" }]
 
 [[scenario]]
 name = "script-physical-wheel-delivery"
@@ -41426,11 +41672,11 @@ manual = "Open terrain-alpha-height-shots/terrain_parallax_ab_9s_a.png and _b.pn
 
 [[scenario]]
 name = "terrain-alpha-height-anti-tiling"
-source = "[design, #5135] engine/nvforever/src/terrain.rs \"Heights from a diffuse's alpha\" (`alpha_heights_wanted`), docs/spec-notes/pbr-materials.md \"Heights from a ground pack's diffuse alpha\": over the generated DXT5 diffuses with a height map in the alpha (NVF_PLAY_TEST_PBR_GROUND_PACK=alpha-height), started with Terrain parallax and Terrain anti-tiling both on: the aid's flip of the parallax row is asked for and refused (the row is greyed under anti-tiling); anti-tiling switched off, the loaded folded materials take alpha heights then, which they could not if they had been made with them, so none was read while anti-tiling was on"
-note = "parallax is flipped at 11 s (refused: greyed) and anti-tiling at 12 s, on the settings page"
+source = "[design, #7343; #5135 before it] engine/nvforever/src/terrain.rs \"Heights from a diffuse's alpha\" (`alpha_heights_wanted`), docs/spec-notes/pbr-materials.md \"Heights from a ground pack's diffuse alpha\": over the generated DXT5 diffuses with a height map in the alpha (NVF_PLAY_TEST_PBR_GROUND_PACK=alpha-height), started with Terrain parallax and Terrain anti-tiling both on: the folded materials take the alpha heights at once under anti-tiling (the march runs over its taps, #7343); the aid's flip of the parallax row is taken (the row is no longer greyed under anti-tiling) and the materials let go of the alpha heights; anti-tiling switched off afterwards flips the loaded materials back, without a rendering or pipeline error"
+note = "parallax is flipped off at 11 s (taken: not greyed under anti-tiling since #7343) and anti-tiling at 12 s, on the settings page. Until #7343 this scenario checked the opposite: the flip refused and no alpha height read while anti-tiling was on."
 areas = ["renderer", "graphics", "terrain", "textures", "settings"]
 paths = [
-  "engine/nvforever/src/terrain.rs", "engine/nvforever/src/settings.rs", "engine/nvf-assets/src/texture.rs",
+  "engine/nvforever/src/terrain.rs", "engine/nvforever/src/terrain.wesl", "engine/nvforever/src/settings.rs", "engine/nvf-assets/src/texture.rs",
   "engine/nvf-assets/src/pbr_field/ground.rs", "engine/nvf-assets/src/pbr_field/ground/", "crates/nvf-settings-layout/src/lib.rs",
 ]
 env = { NVF_PLAY_TEST_PBR_GROUND_PACK = "alpha-height", NVFOREVER_HOME = "terrain-alpha-height-anti-tiling-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "11:terrain-parallax,12:terrain-anti-tiling" }
@@ -41440,17 +41686,18 @@ timeout = 180
 expect = [
   { re = 'pbr ground pack: no sets; a diffuse for each landscape texture with the height map in its alpha', count = 1, label = "the generated alpha-height diffuses are in" },
   { re = 'terrain: the first 6 texture layers of a quadrant are folded into its base', label = "the GPU folds the layers, so folded materials are made" },
+  { re = 'terrain: first folded material with heights from diffuse alphas: [0-6] of [0-6] layers( and the base)? \(depth 0\.03\)', count = 1, label = "a folded material made under anti-tiling took the alphas (#7343: the march runs there; #5135 read none)" },
 ]
 order = [[
-  { text = "test aid NVF_PLAY_TEST_SETTINGS: terrain-parallax", label = "the aid asked for the parallax row's flip (refused: the forbid below)" },
+  { text = "test aid NVF_PLAY_TEST_SETTINGS: terrain-parallax", label = "the aid asked for the parallax row's flip" },
+  { text = "settings: terrain-parallax off", label = "taken: the row is not greyed under anti-tiling (#7343)" },
+  { re = 'terrain: heights from diffuse alphas off: [1-9]\d* folded quadrant materials changed', label = "parallax off under anti-tiling: the materials let go of the alpha heights they held" },
   "settings: terrain-anti-tiling off",
   { re = 'terrain: anti-tiling off \(\d+ folded quadrant materials, [1-9]\d* changed\)', label = "the loaded folded materials flipped back" },
-  { re = 'terrain: heights from diffuse alphas on: [1-9]\d* folded quadrant materials changed, [1-9]\d* textures', label = "anti-tiling off: the materials take the alpha heights, which none held while it was on" },
 ]]
 forbid = [
-  { re = 'settings: terrain-parallax (on|off)', label = "the parallax row is greyed while anti-tiling is on: its flip is refused" },
   { text = "pbr ground pack: FAIL", label = "the ground pack was not written (terrain-alpha-height-anti-tiling)" },
-  { text = "Caught rendering error", label = "a rendering (validation) error with the alpha heights" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the alpha heights under anti-tiling" },
   { text = "failed and will not be tried again", label = "a pipeline that failed for good (terrain-alpha-height-anti-tiling)" },
 ]
 
@@ -41519,6 +41766,79 @@ forbid = [
   { text = "Caught rendering error", label = "a rendering (validation) error while the contrast changes" },
   { text = "failed and will not be tried again", label = "a pipeline that failed for good (terrain-parallax-contrast)" },
 ]
+
+[[scenario]]
+name = "terrain-parallax-anti-tiling"
+source = "[design, #7343] engine/nvforever/src/terrain.wesl `parallax_shift_taps`, engine/nvforever/src/terrain.rs \"Parallax\" (`TerrainLayersKey`, `parallax_def`), engine/nvforever/src/pipeline_gate.rs `anti_tiling_variant`, docs/spec-notes/pbr-materials.md \"Terrain layers: parallax\" (\"With anti-tiling\"): over the generated DXT5 diffuses with a height map in the alpha (NVF_PLAY_TEST_PBR_GROUND_PACK=alpha-height), started with Terrain parallax and Terrain anti-tiling both on under the default Display lighting: the folded materials take the alpha heights, their main-pass pipeline with both TERRAIN_ANTI_TILING and TERRAIN_PARALLAX (the march over the anti-tiling taps) is asked for, compiles and is ready, and the Terrain parallax depth and contrast (#7403) sliders, no longer greyed under anti-tiling, move on the settings page and edit the loaded materials at once, without a rendering or pipeline error"
+note = "The contrast slider is set to 0 % at 10.5 s and the depth slider to 100 % at 11 s first (nothing changes then on a fresh home: they only put back values an interrupted run may have left in the home's INI), then the depth to 200 % at 12 s and back to 100 % at 13 s, the contrast to 100 % at 12.5 s and back to 0 % at 13.5 s. The run ends at the defaults. Under the default Display lighting the parallax self-shadow is not compiled (Physical lighting only, as without anti-tiling). That the composed shader holds `parallax_shift_taps` and validates under both lightings, the self-shadow from the moved taps under Physical lighting, is checked by nvf-shader-tests (physical_pbr `folded_terrain_parallax_contrast_composes_under_both_lightings`) and nvforever's mesh_blend_shader_tests; the look (grazing views changed, head-on still) and the cost are judged by hand and measured (#7343: ground-pass GPU time, parallax + anti-tiling against each alone)."
+areas = ["renderer", "graphics", "terrain", "textures", "settings"]
+paths = [
+  "engine/nvforever/src/terrain.rs", "engine/nvforever/src/terrain.wesl", "engine/nvforever/src/pipeline_gate.rs", "engine/nvforever/src/settings.rs",
+  "engine/nvf-assets/src/terrain_sampling.wesl", "engine/nvf-assets/src/terrain_pbr.wesl", "engine/nvf-play/src/settings_layout.rs", "crates/nvf-settings-layout/src/lib.rs",
+]
+env = { NVF_PLAY_TEST_PBR_GROUND_PACK = "alpha-height", NVFOREVER_HOME = "terrain-parallax-anti-tiling-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_PIPELINE_LOG = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:16", NVF_PLAY_TEST_SETTINGS = "10.5:terrain-parallax-contrast=0,11:terrain-parallax-depth=0.5,12:terrain-parallax-depth=1,12.5:terrain-parallax-contrast=1,13:terrain-parallax-depth=0.5,13.5:terrain-parallax-contrast=0" }
+args = ["--pos=-72000,2152,8390", "--heading", "90", "--play", "--no-voice", "--no-messages", "--no-grass", "--hour", "12", "--size", "1280x720", "--graphics-only", "authored-materials,terrain-parallax,terrain-anti-tiling,no-eye-adaptation"]
+run_seconds = 22
+timeout = 180
+expect = [
+  { re = 'pbr ground pack: no sets; a diffuse for each landscape texture with the height map in its alpha', count = 1, label = "the generated alpha-height diffuses are in (parallax with anti-tiling)" },
+  { re = 'terrain: first folded material with heights from diffuse alphas: [0-6] of [0-6] layers( and the base)? \(depth 0\.03\)', count = 1, label = "a folded material made under anti-tiling took the alphas, so it takes the parallax pipeline" },
+  { re = 'terrain anti-tiling pipeline \d+ ready: path=folded height=off blend=off parallax=on', label = "the folded pipeline with TERRAIN_ANTI_TILING and TERRAIN_PARALLAX (the march over the anti-tiling taps) compiled and is ready" },
+]
+order = [[
+  { text = "test aid NVF_PLAY_TEST_SETTINGS: terrain-parallax-depth=1", label = "the aid moved the depth slider (not greyed under anti-tiling, #7343)" },
+  "settings: terrain-parallax-depth 200%",
+  { re = 'terrain: parallax depth 200% \([1-9]\d* folded quadrant materials with height maps, [1-9]\d* changed\)', label = "200 % under anti-tiling: the loaded anti-tiled materials with alpha heights take the factor at once" },
+  "settings: terrain-parallax-depth 100%",
+  { re = 'terrain: parallax depth 100% \([1-9]\d* folded quadrant materials with height maps, [1-9]\d* changed\)', label = "back at 100 %: likewise" },
+], [
+  { text = "test aid NVF_PLAY_TEST_SETTINGS: terrain-parallax-contrast=1", label = "the aid moved the contrast slider (not greyed under anti-tiling, #7343)" },
+  "settings: terrain-parallax-contrast 100%",
+  { re = 'terrain: parallax contrast 100% \([1-9]\d* folded quadrant materials with height maps, [1-9]\d* changed\)', label = "100 % under anti-tiling: the loaded materials take the part at once (the tap march reads heights through the curve)" },
+  "settings: terrain-parallax-contrast 0%",
+  { re = 'terrain: parallax contrast 0% \([1-9]\d* folded quadrant materials with height maps, [1-9]\d* changed\)', label = "back at 0 %: likewise" },
+]]
+forbid = [
+  { text = "terrain: first folded material with authored height maps", label = "there is no authored set in this run" },
+  { text = "pbr ground pack: FAIL", label = "the ground pack was not written (terrain-parallax-anti-tiling)" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the march over the anti-tiling taps" },
+  { re = 'terrain anti-tiling pipeline \d+ failed', label = "an anti-tiled pipeline (the march over the taps among them) failed" },
+  { text = "failed and will not be tried again", label = "a pipeline that failed for good (terrain-parallax-anti-tiling)" },
+  { text = "still being retried after", label = "a pipeline still retried at the cap (terrain-parallax-anti-tiling)" },
+]
+
+[[scenario]]
+name = "terrain-parallax-anti-tiling-ab"
+source = "[design, #7343] engine/nvforever/src/terrain.wesl `parallax_shift_taps`, engine/nvforever/src/terrain.rs \"Parallax\", docs/spec-notes/pbr-materials.md \"Terrain layers: parallax\" (\"With anti-tiling\"): over the generated DXT5 diffuses with a height map in the alpha (NVF_PLAY_TEST_PBR_GROUND_PACK=alpha-height) with Terrain anti-tiling on, the readback of terrain-alpha-height and terrain-parallax-ground-pack (NVF_PLAY_TEST_TERRAIN_PARALLAX_AB, engine/nvforever/src/terrain_parallax_ab.rs) on its own spot: at a grazing view the Terrain parallax switch alone changes the anti-tiled ground at the centre (the march over the anti-tiling taps moves what is drawn), head-on it changes it little. Engineering comparator policy (the aid's thresholds, set on the plain march's runs), not original-game pixels. Head-on (40 s) the check is not `still` but small and not a translation the march adds [observed: the run on 71804152ec, its shots measured by block matching]: A-B 2.40 levels on a contrast of 23.8 (0.10 of it, against 0.15 for the plain march's head-on, terrain-parallax-ground-pack), correlation 0.981, and the best whole-pixel fit (+2, +0) leaves 1.80 of the 2.40, so the measure says `unclear` (its `still` wants no fitted translation at all) and not `moved` (a fit must explain 70 %). Block shifts over the middle 560 x 400 px fit content moving inward towards the nadir by 0.031 px per px from it, the depth of a 0.03 pack (7.7 units) at 125 units over an average height of one half (0.061 x 0.5), plus a common part of (+0.6, -0.9) px, the 1-degree pitch's (about 0.9 px); so B is A with the expected radial relief, which over a 76 x 57 px box whose floors and tops are not laid out evenly (and the player's shadow in it) can fit a 2 px sideways move. The 40 s line is therefore held to: A-B under 7 levels (the still share, 0.3 x the contrast), an A-B correlation of at least 0.9 and `still` or `unclear`; a `moved` or `changed` head-on, or anything the measure could not judge, still fails"
+note = "When written (#7343) the verdicts were taken from the plain march's (terrain-alpha-height: grazing changed; terrain-parallax-ground-pack: head-on still), expected to hold over the anti-tiled taps since anti-tiling is the same in shots A and C. Shots are saved as terrain-parallax-anti-tiling-ab-shots/terrain_parallax_ab_<seconds>s_<a|b|c>.png: look at them first when a verdict is not the expected one."
+areas = ["renderer", "graphics", "terrain", "textures"]
+paths = [
+  "engine/nvforever/src/terrain.rs", "engine/nvforever/src/terrain.wesl", "engine/nvforever/src/terrain_parallax_ab.rs", "engine/nvforever/src/terrain_parallax_ab/",
+  "engine/nvf-assets/src/terrain_sampling.wesl", "engine/nvf-assets/src/terrain_pbr.wesl", "engine/nvf-assets/src/pbr_field/ground.rs", "engine/nvf-assets/src/pbr_field/ground/",
+]
+env = { NVF_PLAY_TEST_PBR_GROUND_PACK = "alpha-height", NVFOREVER_HOME = "terrain-parallax-anti-tiling-ab-home", NVF_PLAY_TEST_SHOT_DIR = "terrain-parallax-anti-tiling-ab-shots", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PIPELINE_LOG = "1", NVF_PLAY_TEST_TERRAIN_PARALLAX_AB = "9:grazing,40:head-on" }
+args = ["--pos=-72000,2152,8390", "--heading", "90", "--play", "--no-voice", "--no-messages", "--no-grass", "--hour", "12", "--size", "1280x720", "--graphics-only", "authored-materials,terrain-parallax,terrain-anti-tiling,no-eye-adaptation"]
+run_seconds = 75
+timeout = 240
+expect = [
+  { re = 'pbr ground pack: no sets; a diffuse for each landscape texture with the height map in its alpha', count = 1, label = "the generated alpha-height diffuses are in (the anti-tiled readback)" },
+  { re = 'terrain: first folded material with heights from diffuse alphas: [0-6] of [0-6] layers( and the base)? \(depth 0\.03\)', count = 1, label = "a folded material made under anti-tiling took the alphas" },
+  { re = 'terrain anti-tiling pipeline \d+ ready: path=folded height=off blend=off parallax=on', label = "the folded pipeline with the march over the anti-tiling taps compiled and is ready" },
+  { re = 'test aid NVF_PLAY_TEST_TERRAIN_PARALLAX_AB: 2 sequences of three shots: 9 s \(flip, grazing\), 40 s \(flip, head-on\)', count = 1 },
+  { re = 'terrain parallax ab at 9 s: under the centre: the landscape at .* [1-6] folded layers \([1-6] with height maps, the base too\).* shifted share (0\.[5-9]\d|1\.00)', label = "grazing: the view's centre is on ground the march moves (alpha heights, anti-tiled)" },
+  { re = 'terrain parallax ab at 9 s \(flip\): .*; changed$', count = 1, label = "grazing: the switch changes the anti-tiled ground, and off again is as before" },
+  { re = 'terrain parallax ab at 40 s \(flip\): A-B [0-6]\.\d+, .*correlation 0\.9\d+/\d\.\d+/\d\.\d+; (still|unclear)$', count = 1, label = "head-on: little change and no translation the march adds (the radial relief around the nadir may fit a whole pixel or two: see source)" },
+]
+forbid = [
+  { re = 'terrain parallax ab at (9 s .*; (bare|unclear|unsettled|flat)|40 s .*; (bare|unsettled|flat|moved|changed))$', label = "a readback the measure could not judge, or a head-on change or translation (terrain-parallax-anti-tiling-ab)" },
+  { re = 'terrain parallax ab.*FAIL', label = "no spot found, a sequence skipped, or a shot that could not be measured (terrain-parallax-anti-tiling-ab)" },
+  { text = "pbr ground pack: FAIL", label = "the ground pack was not written (terrain-parallax-anti-tiling-ab)" },
+  { text = "Caught rendering error", label = "a rendering (validation) error with the march over the anti-tiling taps" },
+  { re = 'terrain anti-tiling pipeline \d+ failed', label = "an anti-tiled pipeline failed (terrain-parallax-anti-tiling-ab)" },
+  { text = "failed and will not be tried again", label = "a pipeline that failed for good (terrain-parallax-anti-tiling-ab)" },
+  { text = "still being retried after", label = "a pipeline still retried at the cap (terrain-parallax-anti-tiling-ab)" },
+]
+manual = "Open terrain-parallax-anti-tiling-ab-shots/terrain_parallax_ab_9s_a.png and _b.png: the ridge grid in relief in b only, laid at anti-tiling's offset and turned places (no visible repeat grid in either); the 40 s pair alike at the centre."
 
 [[scenario]]
 name = "terrain-base-height"
@@ -42164,6 +42484,30 @@ order = [[
 forbid = [
   { re = 'tonemapping presets: .* left out: ', label = "the stage 3 preset file refused" },
   { re = 'visual preset LUT: could not load ', label = "the 3D LUT failed to load" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
+
+[[scenario]]
+name = "visual-preset-sky-consistency"
+source = "#7524 slice 3 (docs/design/tonemapping-presets.md): under Physical lighting with volumetric clouds and water effects, switching to AgX Neutral and Smoke Stage 2 (AgX curve + sky/sun/ambient/sky_saturation overrides) compiles tone_input.wesl/sky.wesl/volumetric_clouds.wesl cleanly and runs without shader or rendering errors"
+areas = ["graphics", "ui"]
+paths = ["engine/nvf-assets/src/tone_input.wesl", "engine/nvf-assets/src/tone_input.rs", "engine/nvforever/src/lights.rs", "engine/nvforever/src/sky.rs", "engine/nvforever/src/sky.wesl", "engine/nvforever/src/volumetric_clouds.rs", "engine/nvforever/src/water.rs", "engine/nvforever/src/underwater_caustics.rs"]
+note = "NVF_PLAY_TEST_TONE_PRESET=2 seeds Smoke Stage 2 (AgX curve + sky/sun/ambient/sky_saturation). Picks Default, AgX Neutral, then Smoke Stage 2 at Goodsprings with Physical lighting, volumetric clouds and water effects active, then toggles A/B bypass off and back."
+env = { NVFOREVER_HOME = "visual-preset-sky-consistency-home", NVF_PLAY_TEST_TONE_PRESET = "2", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:13", NVF_PLAY_TEST_SETTINGS = "9:page,10:tonemap-preset=Default,11:tonemap-preset=AgX Neutral,12:tonemap-preset=Smoke Stage 2,12.5:bind:Toggle Visual Preset=F11", NVF_PLAY_TEST_KEYS = "15:f11,17:f11" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "14.5", "--graphics-only", "physical-pbr,glow,bloom,volumetric-clouds,water-effects", "--no-voice", "--no-lodgen", "--no-messages"]
+run_seconds = 20
+order = [[
+  { text = "NVF_PLAY_TEST_TONE_PRESET: wrote", label = "the stage 2 preset is written into the run's home" },
+  { text = "settings: tonemap-preset AgX Neutral", label = "the settings row picks AgX Neutral" },
+  { text = "tonemapping presets: AgX Neutral (curve agx", label = "AgX Neutral applies with AgX sky inverse" },
+  { text = "settings: tonemap-preset Smoke Stage 2", label = "the settings row picks Smoke Stage 2" },
+  { text = "tonemapping presets: Smoke Stage 2 (curve agx", label = "Smoke Stage 2 applies sky/sun/ambient/sky_saturation + AgX" },
+  { text = "tonemapping presets: Smoke Stage 2 bypassed (showing Default)", label = "Toggle Visual Preset bypasses to Default" },
+  { text = "tonemapping presets: Smoke Stage 2 restored", label = "the second press restores Smoke Stage 2" },
+]]
+forbid = [
+  { re = 'tonemapping presets: .* left out: ', label = "preset file refused" },
+  { text = "Shader validation error", label = "sky/tone_input/volumetric_clouds shader failed WGSL validation" },
   { text = "Caught rendering error", label = "a rendering (validation) error" },
 ]
 
@@ -45152,6 +45496,44 @@ expect = [
 ]
 
 [[scenario]]
+name = "nipton-captives-death-stops-vnipton"
+source = "issue #7356 (player report R-YP57BE9P): Vulpes Inculta force-greets in Nipton but has no GREETING line, as VNipton (Booted, 0x00131E7C, Start Game Enabled) is not running. Its stage 35 runs `StopQuest VNipton`, and only the OnDeath blocks of the two Powder Ganger captives at the Legion camp east of Nipton set it (vNiptonSurvivorCaptive02REF 0x001349B9, SCPT 0x001547BA; vNiptonSurvivorCaptive01REF 0x00164755, SCPT 0x00164753); every Vulpes GREETING line at that point is VNipton's [documented: FalloutNV.esm; GECK wiki StopQuest: a stopped quest's dialogue is disabled]. The player's previous reports show both captives killed before Nipton (docs/spec-notes/nipton-vulpes-greeting.md §3)"
+note = "Base game only, god mode, at the Legion camp (cell 1,-18) at 12:00. VNipton runs at 5 s; the hit aid kills both captives at 6 and 7 s; at 10 s VNipton is stopped at stage 35. At 14 s the player is put in Nipton's south-road trigger, at 40 s at the greeting marker 0x0016B095: Vulpes comes to talk and has no line, as in the report. Whether the original does the same is observer check 7356"
+areas = ["quests", "dialogue-packages"]
+paths = ["docs/spec-notes/nipton-vulpes-greeting.md", "docs/handoff/observer-checks/7356-nipton-captives-stop-vnipton.md"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "6:kill:0x001349B9,7:kill:0x00164755,14:walk:0x0016B0AC,40:walk:0x0016B095", NVF_PLAY_TEST_CONSOLE = "5:GetQuestRunning VNipton;5.5:close;10:GetQuestRunning VNipton;10.3:GetStage VNipton;10.6:close" }
+args = ["--play", "--plugins", "FalloutNV.esm", "--world", "WastelandNV", "--pos=6000,-72600,9400", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 70
+order = [[
+  { text = "console: GetQuestRunning >> 1.00", label = "VNipton runs on a new game" },
+  { re = 'test aid: script Kill\("0x001349B9"\)', label = "the first captive is killed" },
+  { re = 'test aid: script Kill\("0x00164755"\)', label = "the second captive is killed" },
+  { text = "console: GetQuestRunning >> 0.00", label = "a captive's OnDeath set stage 35, which stopped VNipton" },
+  { text = "console: GetStage >> 35.00", label = "at stage 35" },
+  { re = 'test aid: script Walk\("0x0016B095"\)', label = "the player is put in front of Nipton's town hall" },
+  { re = 'vLegionaryVulpesIncultaREF: does not talk \(vNiptonVulpesDialogueForce\): vLegionaryVulpesIncultaREF has no line of GREETING to say', label = "Vulpes comes to talk and has nothing to say, as in the report" },
+]]
+expect = [
+  { text = "dialogue: conversation with vLegionaryVulpesIncultaREF started", count = 0, label = "no conversation opens" },
+]
+
+[[scenario]]
+name = "nipton-crucified-death-keeps-vnipton"
+source = "issue #7356: the crucified Powder Gangers of Nipton (vNiptonSurvivorCrucifix and its siblings, SCPT 0x001547B9) have no OnDeath block, so killing them leaves VNipton (Booted) running and Vulpes greets the player [documented: FalloutNV.esm]; the player of R-YP57BE9P killed four of them before Vulpes came, which was not the cause"
+note = "Base game only, god mode, Nipton at 12:00. The hit aid kills two crucified men (0x00139FDE, 0x0013BF6E) at 3 and 4 s; at 8 s VNipton still runs. At 10 s the player is put in the south road's trigger, at 36 s at the greeting marker 0x0016B095, where Vulpes greets (as nipton-vulpes-recon-objective)"
+areas = ["quests", "dialogue-packages"]
+paths = ["docs/spec-notes/nipton-vulpes-greeting.md"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:kill:0x00139FDE,4:kill:0x0013BF6E,10:walk:0x0016B0AC,36:walk:0x0016B095", NVF_PLAY_TEST_CONSOLE = "8:GetQuestRunning VNipton;8.5:close" }
+args = ["--play", "--plugins", "FalloutNV.esm", "--world", "WastelandNV", "--pos=-33170,-94400,6950", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 60
+order = [[
+  { re = 'test aid: script Kill\("0x0013BF6E"\)', label = "two crucified men are killed" },
+  { text = "console: GetQuestRunning >> 1.00", label = "VNipton still runs" },
+  { re = 'test aid: script Walk\("0x0016B095"\)', label = "the player is put in front of the town hall" },
+  { text = "dialogue: conversation with vLegionaryVulpesIncultaREF started (topic GREETING)", label = "Vulpes greets the player" },
+]]
+
+[[scenario]]
 name = "surface-buffer-off"
 source = "[design, #6151] docs/design/graphics-enhanced.md §3.28: the thin surface buffer is off without its developer aids (engine/nvforever/src/surface_buffer.rs): one start line says so and nothing of it is made, the developer view included"
 note = "Runs in a release build too (the aids are not read there). Written 2026-12-12 for #6151 S1, S2's view added to the forbidden lines; not yet run."
@@ -45220,6 +45602,31 @@ forbid = [
 ]
 
 [[scenario]]
+name = "surface-buffer-view-single-sample"
+source = "[design, #6151] docs/design/graphics-enhanced.md §3.28: the surface buffer's developer view in its count-only form (stats) on a single-sample view, where no resolve pass runs, with the weight channel's pipeline left out; the count is said every 3 s"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids. Written 2026-12-12 for #6151 S2, not yet run."
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "graphics"]
+paths = ["engine/nvforever/src/surface_buffer.rs", "engine/nvforever/src/surface_buffer/", "engine/nvforever/src/surface_buffer_resolve.wesl", "engine/nvforever/src/surface_buffer_view.wesl", "engine/nvforever/src/surface_buffer_count.wesl", "engine/nvf-assets/src/surface_buffer.wesl", "engine/nvf-assets/src/nif_material.wesl", "engine/vendor/bevy_core_pipeline/src/core_3d/main_opaque_pass_3d_node.rs", "engine/vendor/bevy_pbr/src/material.rs", "engine/vendor/bevy_pbr/src/render/mesh.rs", "engine/vendor/bevy_pbr/src/render/forward_io.wesl", "engine/vendor/bevy_pbr/src/wireframe.rs"]
+env = { NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW = "stats" }
+args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "12", "--msaa", "1", "--no-voice", "--no-messages"]
+run_seconds = 15
+expect = [
+  { text = "surface buffer view: stats (developer aid NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW); stats every 3 s", count = 1, label = "the count alone" },
+  { re = 'surface buffer: on \(single-sample; targets Rgb10a2Unorm, Rgba8Unorm; [0-9.]+ MB at \d+x\d+;', count = 1, label = "the view puts the buffer on" },
+  { re = 'surface buffer stats: [0-9.]+% of [1-9]\d* pixels with data', label = "the count is read back and said" },
+]
+forbid = [
+  { text = "surface buffer: a view's opaque pass drew nothing", label = "the buffer's textures fit the view every frame" },
+  { text = "surface buffer stats: a readback of", label = "the count's readback has its 16 bytes" },
+  { text = "Caught rendering error", label = "a rendering (validation) error in the count" },
+  { text = "GPU validation error", label = "a validation error in the count" },
+  { text = "Shader validation error", label = "a shader of the buffer that does not compile" },
+  { text = "failed and will not be tried again", label = "a pipeline that failed for good" },
+  { text = "panicked", label = "no panic" },
+]
+
+[[scenario]]
 name = "surface-buffer-view-msaa"
 source = "[design, #6151] docs/design/graphics-enhanced.md §3.28: the surface buffer's developer view (NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW, engine/nvforever/src/surface_buffer/view.rs) on a 4x view: the first-sample resolve (surface_buffer/resolve.rs) and the count run every frame and the count is said every 3 s; the roughness channel drawn over the screen; with the generated authored sets mounted and the reflections row on, the NIF writer (nvf-assets nif_material.wesl) compiles with the gate and the cube"
 note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids. Written 2026-12-12 for #6151 S2, not yet run. Nothing in Goodsprings is authored with the generated sets, so the count's data share is expected near 0 here; a real pack (--mod-layer) is the main session's. Run it with the Vulkan validation layers on as well."
@@ -45247,30 +45654,5 @@ forbid = [
   { re = '(?i)failed to process shader|failed to create shader module|wgpu error|validation error', label = "no shader or validation error" },
   { text = "failed and will not be tried again", label = "a pipeline that failed for good" },
   { text = "DeviceLost", label = "the GPU device was lost" },
-  { text = "panicked", label = "no panic" },
-]
-
-[[scenario]]
-name = "surface-buffer-view-single-sample"
-source = "[design, #6151] docs/design/graphics-enhanced.md §3.28: the surface buffer's developer view in its count-only form (stats) on a single-sample view, where no resolve pass runs, with the weight channel's pipeline left out; the count is said every 3 s"
-note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids. Written 2026-12-12 for #6151 S2, not yet run."
-requires = ["NVF_SMOKE_DEV_AIDS"]
-areas = ["renderer", "graphics"]
-paths = ["engine/nvforever/src/surface_buffer.rs", "engine/nvforever/src/surface_buffer/", "engine/nvforever/src/surface_buffer_resolve.wesl", "engine/nvforever/src/surface_buffer_view.wesl", "engine/nvforever/src/surface_buffer_count.wesl", "engine/nvf-assets/src/surface_buffer.wesl", "engine/nvf-assets/src/nif_material.wesl", "engine/vendor/bevy_core_pipeline/src/core_3d/main_opaque_pass_3d_node.rs", "engine/vendor/bevy_pbr/src/material.rs", "engine/vendor/bevy_pbr/src/render/mesh.rs", "engine/vendor/bevy_pbr/src/render/forward_io.wesl", "engine/vendor/bevy_pbr/src/wireframe.rs"]
-env = { NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW = "stats" }
-args = ["--cell", "Goodsprings", "--play", "--size", "1280x720", "--hour", "12", "--msaa", "1", "--no-voice", "--no-messages"]
-run_seconds = 15
-expect = [
-  { text = "surface buffer view: stats (developer aid NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW); stats every 3 s", count = 1, label = "the count alone" },
-  { re = 'surface buffer: on \(single-sample; targets Rgb10a2Unorm, Rgba8Unorm; [0-9.]+ MB at \d+x\d+;', count = 1, label = "the view puts the buffer on" },
-  { re = 'surface buffer stats: [0-9.]+% of [1-9]\d* pixels with data', label = "the count is read back and said" },
-]
-forbid = [
-  { text = "surface buffer: a view's opaque pass drew nothing", label = "the buffer's textures fit the view every frame" },
-  { text = "surface buffer stats: a readback of", label = "the count's readback has its 16 bytes" },
-  { text = "Caught rendering error", label = "a rendering (validation) error in the count" },
-  { text = "GPU validation error", label = "a validation error in the count" },
-  { text = "Shader validation error", label = "a shader of the buffer that does not compile" },
-  { text = "failed and will not be tried again", label = "a pipeline that failed for good" },
   { text = "panicked", label = "no panic" },
 ]
