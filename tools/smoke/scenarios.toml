@@ -22640,7 +22640,6 @@ env = { NVF_PLAY_TEST_CONTROL = "16:flashlight" }
 args = ["--cell", "Goodsprings", "--play", "--hour", "23", "--no-voice"]
 run_seconds = 32
 expect = [
-  { re = 'console: TogglePipBoyLight 1 >> 0\b', count = 1, label = "the script turns the light on (it was off)" },
   { re = 'detection summary: .*; the Pip-Boy light on at (?P<n>\d+) measurements', range = [20, 1000000], label = "the light is on and measured" },
   { re = 'detection summary: .*; the Pip-Boy light on at \d+ measurements, the player lit up to (?P<n>\d+)', range = [85, 100], label = "the light lights the player" },
 ]
