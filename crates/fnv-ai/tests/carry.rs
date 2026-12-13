@@ -2231,6 +2231,50 @@ fn a_repeatable_patrol_starts_at_the_nearest_point_and_goes_round() {
     assert!(!s.game.extra[&actor].package_goal_met);
 }
 
+/// A repeatable patrol whose chain ends (L1 -> L2 -> L3, no link back) goes back and
+/// forth along it, point by point, rather than from its last point straight to its first
+/// ("loop or go back and forth", GECK wiki Patrol Package; #7376).
+#[test]
+fn a_repeatable_patrol_whose_chain_ends_goes_back_and_forth() {
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(L3)).unwrap().linked = None;
+    let mut s = sim(&f, &[R_LOOP]);
+    s.run(60.0);
+    let points: Vec<u32> = s.events(R_LOOP).iter().filter_map(|e| match e {
+        AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+        _ => None,
+    }).collect();
+    // The sentry stands next to L3, the chain's end: there first, then back along it.
+    assert!(points.len() >= 7, "{points:x?}");
+    assert_eq!(&points[..7], &[L3, L2, L1, L2, L3, L2, L1]);
+    let actor = FormId(R_LOOP);
+    assert!(!s.game.extra[&actor].package_goal_met);
+    // A save on the way back keeps the direction: loaded, it goes on back, not out.
+    let arrived = points.len();
+    let back = |s: &Sim| s.ai.progress().iter().find(|p| p.actor == actor).is_some_and(|p| p.patrol_back && p.patrol_point == Some(1));
+    for _ in 0..240 {
+        if back(&s) {
+            break;
+        }
+        s.run(0.5);
+    }
+    assert!(back(&s), "{:?}", s.ai.progress());
+    let json = serde_json::to_string(&s.ai.progress()).unwrap();
+    let before = s.events(R_LOOP).iter().filter(|e| matches!(e, AiEvent::Arrived { patrol_point: Some(_), .. })).count();
+    assert!(before >= arrived);
+    let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
+    ai.add(&s.game, actor).unwrap();
+    ai.restore(serde_json::from_str(&json).unwrap());
+    s.ai = ai;
+    s.run(30.0);
+    let after: Vec<u32> = s.events(R_LOOP).iter().filter_map(|e| match e {
+        AiEvent::Arrived { patrol_point: Some(p), .. } => Some(p.0),
+        _ => None,
+    }).collect();
+    assert!(after.len() >= 2, "{after:x?}");
+    assert_eq!(&after[..2], &[L2, L1]);
+}
+
 #[test]
 fn packages_that_are_not_carried_out_leave_the_actor_where_it_is() {
     let f = fixture();
