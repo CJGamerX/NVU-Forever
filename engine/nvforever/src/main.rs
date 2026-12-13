@@ -330,6 +330,8 @@ mod place_layers;
 mod occlusion;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod room_beam_census;
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+mod env_light_log;
 mod rooms;
 mod terrain;
 mod terrain_surface;
@@ -731,8 +733,9 @@ struct Args {
     /// --upscaler, both must say the same. Off when neither is given.
     #[arg(long, value_enum)]
     fsr: Option<graphics::FsrMode>,
-    /// The temporal upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2) or dlss (NVIDIA DLSS through Streamline, with
-    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), at
+    /// The upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2), dlss (NVIDIA DLSS through Streamline, with
+    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), bilinear (the
+    /// scene drawn smaller and stretched, any GPU; upscaler/scale.rs) or metalfx, at
     /// --upscaler-quality. Saved Graphics settings take precedence in normal play, as for other
     /// switches. Streamline is loaded when the start chooses DLSS or the files are in the dlss
     /// folder; then every switch takes effect at once.
@@ -1281,6 +1284,12 @@ struct Args {
     /// what is behind them (docs/design/dialogue-play.md §8.8).
     #[arg(long)]
     no_dialogue_zoom: bool,
+    /// With --play: in a conversation's close-up the player may circle the speaker and pull
+    /// back (the right mouse button with the mouse and the wheel, the right stick, Page Up /
+    /// Page Down); the camera comes back onto the close-up when it ends. Off by default
+    /// (#6623, docs/design/dialogue-play.md §8.9).
+    #[arg(long)]
+    dialogue_free_camera: bool,
 }
 
 impl Args {
@@ -2520,6 +2529,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Startup, move || info!("scene cube: off ({why})"));
     }
     scene_cube::install(&mut app, scene_mode, &scene_source);
+    // The developer aid NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1 (env_light_log.rs, #6467): one line per
+    // change of the world camera's environment sources, each source's light up, toward the
+    // horizon and down in one unit; only in a build with the aids, and nothing is added without it.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    env_light_log::install(&mut app, scene_mode.is_some());
     let start_upscaler = {
         let ini = start_given.as_ref().and_then(|_| settings::settings_text_at_start()).map(|text| settings::UpscalerIni::read(&text));
         settings::upscaler_after_ini(graphics.upscaler, ini.as_ref(), start_given.as_ref())
@@ -2931,6 +2945,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.insert_resource(if args.menu_pause == "original" { nvf_play::pause::MenuPause::Original } else { nvf_play::pause::MenuPause::Living });
     app.insert_resource(args.dialogue_look_settings());
     app.insert_resource(nvf_play::dialogue_zoom::ZoomSettings { enabled: !args.no_dialogue_zoom });
+    app.insert_resource(nvf_play::dialogue_orbit::OrbitSettings { enabled: args.dialogue_free_camera });
     if let Some(hz) = args.physics_hz {
         app.insert_resource(nvf_play::phys_rate::ForcedRate(hz));
     }
@@ -2976,7 +2991,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .add_plugins(backend_note::BackendNotePlugin)
             // Meshes drawn unculled under the loading screen (pipeline_prewarm.rs).
             .add_plugins(pipeline_prewarm::PipelinePrewarmPlugin)
-            .add_systems(Update, world::loading_gate.after(world::stream))
+            .add_systems(Update, world::loading_gate.after(world::draw_waiting_actors))
             .configure_sets(Update, nvf_play::PlaySet::Physics.before(world::stream));
         // Animation groups scripts play on objects (object_anims.rs).
         app.add_plugins(object_anims::ObjectAnimsPlugin);
@@ -3259,7 +3274,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if let Some(r) = residents {
             app.insert_resource(r)
                 .add_systems(Startup, residents::log_startup)
-                .add_systems(Update, residents::drive.after(world::stream).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
+                .add_systems(Update, residents::drive.after(cell_buffer::remember).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
                 .add_systems(Update, residents::melee_knockback::arrange.after(residents::drive).run_if(resource_exists::<nvf_play::MeleeKnockbackAid>))
                 .add_systems(Last, residents::report.after(bevy::window::ExitSystems));
             // Patrols and sandboxes go on after a load where the save had them.
@@ -4071,6 +4086,12 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
         }
     } else if let Ok(c) = sim.world.calendar() {
         sky.follow_game_clock(c.hour, c.days_passed);
+    }
+    // The clouds' time jumps read the date, which turns at midnight (#7797): noted on the
+    // frames the sky follows or sets the game clock (not while the time-lapse, a still sky or
+    // an hour preview holds the sky), the hand-set first frame of a run included.
+    if let Ok(c) = sim.world.calendar() {
+        sky.note_calendar(&c, sim.world.instance_id());
     }
     *shown = Some(sky.hour);
 }

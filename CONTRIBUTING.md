@@ -9,7 +9,8 @@ breaks them can't be merged, however good it is.
 
 - **Report bugs and differences from the original** with the
   [issue forms](https://github.com/LootJunkieAzza/NVForever/issues/new/choose). Never
-  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine.
+  attach game files. Crash logs from `Documents\My Games\NVForever\logs` are fine. Say which build you ran (Stable or Nightly, and the version line from the pause
+  menu or launcher).
   Report security problems privately instead: see [SECURITY.md](SECURITY.md).
 - **Fix something or build something.** [docs/status.md](docs/status.md) says what is
   built and what is partly built, and the open issues say what is left. Every pull

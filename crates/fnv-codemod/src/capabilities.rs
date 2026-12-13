@@ -135,11 +135,6 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         &["world-builder"],
     ),
     v03(
-        "render.shader",
-        "Reserved: custom post-process shaders are not available",
-        &[],
-    ),
-    v03(
         "render.rtt",
         "Create render-to-texture cameras and bind their images",
         &["render-fx"],
@@ -174,6 +169,12 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Run off-screen A-Life simulation agents and spatial audio reverb/occlusion zones",
         &["world-sim"],
     ),
+    CapabilityDescriptor {
+        token: "render.shader",
+        since: ApiVersion::V031,
+        label: "Run bounded fullscreen post-processing on the main camera",
+        interfaces: &["render-fx"],
+    },
 ];
 
 /// Look up a token regardless of API version.
@@ -421,7 +422,13 @@ mod tests {
                 "world.sim",
             ]
         );
-        assert_eq!(tokens(ApiVersion::V03).count(), 31);
+        let v03: Vec<_> = tokens(ApiVersion::V03).collect();
+        assert_eq!(v03.len(), 31);
+        assert!(tokens(ApiVersion::V031).take(v03.len()).eq(v03.iter().copied()));
+        for token in v03 {
+            validate_permission(ApiVersion::V031, token).unwrap();
+        }
+        assert_eq!(tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(), ["render.shader"]);
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -447,10 +454,11 @@ mod tests {
         let wb_err = validate_permission(ApiVersion::V02, "world.build").unwrap_err();
         assert!(wb_err.to_string().contains("requires api = \"0.3\""));
         validate_permission(ApiVersion::V03, "world.build").unwrap();
-        let rf_err = validate_permission(ApiVersion::V02, "render.shader").unwrap_err();
-        assert!(rf_err.to_string().contains("requires api = \"0.3\""));
-        assert!(validate_permission(ApiVersion::V03, "render.shader")
-            .unwrap_err().to_string().contains("reserved"));
+        for api in [ApiVersion::V02, ApiVersion::V03] {
+            let error = validate_permission(api, "render.shader").unwrap_err();
+            assert!(error.to_string().contains("requires api = \"0.3.1\""));
+        }
+        validate_permission(ApiVersion::V031, "render.shader").unwrap();
         validate_permission(ApiVersion::V03, "render.rtt").unwrap();
         validate_permission(ApiVersion::V03, "render.material").unwrap();
         let ie_err = validate_permission(ApiVersion::V02, "interop.export").unwrap_err();
