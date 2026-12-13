@@ -65,6 +65,8 @@ pub enum Act {
     Harvests,
     /// Sits on (or lies on) furniture.
     Uses,
+    /// Activates an activator (`Game::activate`): its OnActivate block runs.
+    Activates,
     /// Attacks an actor (Allow Killing): combat takes over.
     Attacks,
     /// Buys one of the items it looks for from a vendor (Allow Buying).
@@ -94,9 +96,15 @@ const AREA_HEIGHT: f32 = 512.0;
 /// Fewest exterior cells searched around the centre, each way: an area of radius
 /// infinite or larger than this many cells is cut there [our choice].
 const MAX_CELLS: i32 = 2;
-/// The object types that are weapons: any, ranged, melee [documented: xEdit
-/// wbObjectTypeEnum; our choice: ranged and melee are not told apart].
-const WEAPON_TYPES: [u32; 3] = [12, 21, 22];
+/// The object types that are weapons: any (12), ranged (21), melee (22) [documented:
+/// xEdit wbObjectTypeEnum, "Weapons: Any", "Weapons: Ranged", "Weapons: Melee"]. Ranged
+/// and melee are told apart by the weapon's animation type as the combat AI does
+/// (`fnv_game::style_weapon::reach_of`: hand to hand, one-hand and two-hand melee are
+/// melee, the guns and launchers ranged) [design]; grenades, mines and thrown weapons are
+/// only "Weapons: Any" [hypothesis] (#7376).
+const WEAPON_ANY: u32 = 12;
+const WEAPON_RANGED: u32 = 21;
+const WEAPON_MELEE: u32 = 22;
 /// fBarterBuyBase and fBarterBuyMult when the load order does not set them [documented:
 /// GECK wiki "Barter System Formula"; FalloutNV.esm sets the same, barter-menu.md §4].
 const BUY_BASE: f32 = 1.55;
@@ -153,7 +161,12 @@ pub(crate) fn of_type(game: &Game, r: FormId, base: FormId, sig: &[u8; 4], code:
         9 => sig == b"MISC",
         10 => sig == b"FLOR",
         11 => sig == b"FURN",
-        c if WEAPON_TYPES.contains(&c) => sig == b"WEAP",
+        WEAPON_ANY => sig == b"WEAP",
+        WEAPON_RANGED | WEAPON_MELEE => {
+            use fnv_game::style_weapon::{reach_of, Reach};
+            let reach = reach_of(game.data.weapon_anim_types.get(&base).copied());
+            sig == b"WEAP" && reach == if code == WEAPON_MELEE { Reach::Melee } else { Reach::Ranged }
+        }
         13 => sig == b"AMMO",
         14 => actor && (sig == b"NPC_" || ref_sig.is_some_and(|s| &s == b"ACHR")),
         15 => actor && (sig == b"CREA" || ref_sig.is_some_and(|s| &s == b"ACRE")),
@@ -601,6 +614,13 @@ impl Ai {
         } else if &sig == b"FURN" {
             self.set_using(game, actor, Some(object));
             Act::Uses
+        } else if &sig == b"ACTI" {
+            // An activator is activated [documented: GECK wiki Category:Packages, "Find:
+            // Idles play when 'activating' the target of the find"; hypothesis: with the
+            // default activation, as an item is picked up] (#7376).
+            let _ = game.activate(actor, object, ActMode::Default);
+            game.extra.entry(actor).or_default().used_item = Some(base);
+            Act::Activates
         } else {
             Act::Reaches
         };
@@ -777,17 +797,21 @@ impl Ai {
     // ---- Flee Not Combat -------------------------------------------------------------
 
     /// What threatens a fleeing actor now: the package's target within the flee
-    /// distance, else the nearest actor within it, either of them only when it is an
-    /// enemy: one of the two would attack the other [observed: a Goodsprings settler given
-    /// VTerrifyingPresencePackage (flee the player, 768) 200 units from the player, who
-    /// was no enemy, stood for 0.4 game hours in procedure FLEE, packages.md §4;
-    /// hypothesis: that an enemy makes it run].
+    /// distance, whoever it is, else the nearest enemy within it (one of the two would
+    /// attack the other). A named target is fled from even when neither would attack the
+    /// other [observed: issue #7392's capture, 2026-12-11: VMS49StaceyREF on
+    /// VMS49ChaseePackage ran across Freeside from VMS49MaxREF, GetFactionRelation 0 both
+    /// ways and IsInCombat 0; a Goodsprings settler given VTerrifyingPresencePackage (flee
+    /// the player, 768) read FLEE 10 / 16 with the player no enemy, standing at its "near
+    /// current location" destination, packages.md §4]. With no target named only an
+    /// enemy counts [observed: EasyPeteRef stood in DONE with the player about,
+    /// packages.md §4; hypothesis: that an enemy makes it run].
     fn threat(&self, game: &mut Game, actor: FormId, f: &Flee) -> Option<(FormId, Place)> {
         let feet = self.feet(actor);
         let near = |game: &Game, r: FormId| goal::place_of_ref(game, r).filter(|p| p.space == feet.space && hdist(p.pos, feet.pos) <= f.distance && Self::alive(game, r));
         let enemy = |game: &mut Game, r: FormId| game.would_attack(r, actor) || game.would_attack(actor, r);
         if let Some(t) = f.from {
-            return near(game, t).filter(|_| enemy(game, t)).map(|p| (t, p));
+            return near(game, t).map(|p| (t, p));
         }
         let mut best: Option<(f32, FormId, Place)> = None;
         for c in std::iter::once(FormId::PLAYER_REF).chain(self.agents.keys().copied()).filter(|r| *r != actor) {

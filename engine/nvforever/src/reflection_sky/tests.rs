@@ -1030,42 +1030,69 @@ fn every_near_room(rooms: &crate::rooms::Rooms, eye: Vec3) -> Vec<(u32, RoomBox)
     room_probes::probe_rooms(&rooms.rooms, crate::world::bevy_to_game(eye)).into_iter().map(|i| (rooms.rooms[i].id, bevy_box(&rooms.rooms[i]))).collect()
 }
 
-/// Under Scene (the scene cube installed) the room the eye is in gets no probe, so the capture
-/// anchored to it is seen there; the room across the portal keeps its own box.
+/// Under Scene (the scene cube installed) the room the bound capture is anchored to gets no
+/// probe, so that capture is seen there; every other near room keeps its own box, the eye's
+/// too. Stepping from the corridor into the command room, the command room keeps its probe
+/// while the corridor's capture is shown; once the command room's is shown, the corridor gets
+/// its probe back and the command room has none.
 #[test]
-fn under_scene_the_eyes_room_has_no_probe_and_the_others_keep_theirs() {
+fn under_scene_the_shown_captures_room_has_no_probe_and_the_others_keep_theirs() {
     let rooms = hidden_valley_rooms();
-    let cell = rooms.cell;
     let (corridor, command) = (rooms.rooms[0].id, rooms.rooms[1].id);
-    for (y, inside, across) in [(200.0, corridor, command), (5.0, corridor, command), (-5.0, command, corridor), (-400.0, command, corridor)] {
-        let eye = bevy_at(Vec3::new(0.0, y, 0.0));
-        let (wanted, served) = wanted_probes(&rooms, cell, eye, true);
-        assert_eq!(served, Some(inside), "the eye's room is left to the capture at y {y}");
-        let ids: Vec<u32> = wanted.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, vec![across], "only the room across the portal has a probe at y {y}");
-        let other = rooms.rooms.iter().find(|r| r.id == across).unwrap();
-        assert_eq!(wanted[0].1, bevy_box(other), "with its own box");
+    for (shown, other) in [(corridor, command), (command, corridor)] {
+        for y in [200.0, 5.0, -5.0, -400.0] {
+            let eye = bevy_at(Vec3::new(0.0, y, 0.0));
+            let (wanted, served) = wanted_probes(&rooms, eye, true, Some(shown));
+            assert_eq!(served, Some(shown), "the shown capture's room is left to it, eye at y {y}");
+            let ids: Vec<u32> = wanted.iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, vec![other], "the other room has its probe, the eye in it or not, y {y}");
+            let room = rooms.rooms.iter().find(|r| r.id == other).unwrap();
+            assert_eq!(wanted[0].1, bevy_box(room), "with its own box");
+        }
     }
-    // In no room's box: nothing is left out.
-    let outside = bevy_at(Vec3::new(0.0, 900.0, 0.0));
-    assert_eq!(wanted_probes(&rooms, cell, outside, true), (every_near_room(&rooms, outside), None));
-    // Many rooms: the eye's is left out and the list is not refilled past it (up to 7 others).
+    // The eye in the command room, the corridor's capture still shown (its capture not yet
+    // landed): the corridor is left out, the command room keeps its synthetic probe.
+    let in_command = bevy_at(Vec3::new(0.0, -400.0, 0.0));
+    assert_eq!(wanted_probes(&rooms, in_command, true, Some(corridor)), (vec![(command, bevy_box(&rooms.rooms[1]))], Some(corridor)));
+    // Its capture shown: the command room is left out, the corridor has one again.
+    assert_eq!(wanted_probes(&rooms, in_command, true, Some(command)), (vec![(corridor, bevy_box(&rooms.rooms[0]))], Some(command)));
+    // A room not of these markers (the interior left, read a frame late): nothing is left out.
+    assert_eq!(wanted_probes(&rooms, in_command, true, Some(0x0012_3456)), (every_near_room(&rooms, in_command), None));
+    // Many rooms: the shown one is left out and the list is not refilled past it (up to 7
+    // others); one beyond the nearest is named but leaves the list whole.
     let mut many = crate::rooms::Rooms::default();
     many.cell = Some(0x42);
     many.rooms = (0..12).map(|i| crate::rooms::RoomBox { id: i, center: Vec3::new(i as f32 * 500.0, 0.0, 0.0), rot: Mat3::IDENTITY, half: Vec3::splat(400.0) }).collect();
-    let (wanted, served) = wanted_probes(&many, many.cell, bevy_at(Vec3::ZERO), true);
+    let eye = bevy_at(Vec3::ZERO);
+    let (wanted, served) = wanted_probes(&many, eye, true, Some(0));
     assert_eq!(served, Some(0));
     assert_eq!(wanted.iter().map(|(id, _)| *id).collect::<Vec<_>>(), (1..room_probes::MAX_ROOM_PROBES as u32).collect::<Vec<_>>());
+    assert_eq!(wanted_probes(&many, eye, true, Some(11)), (every_near_room(&many, eye), Some(11)));
 }
 
-/// Without the scene cube (Off, Sky and room, or Scene not installed) the list is main's.
+/// Under Scene with no capture bound (before the first, after an interior change or a
+/// fall-back to the synthetic cube) or one anchored by the rays, the eye or outdoors
+/// (scene_cube.rs publishes no room then): nobody is left out, main's list.
+#[test]
+fn under_scene_without_a_bound_marker_capture_every_near_room_keeps_its_probe() {
+    let rooms = hidden_valley_rooms();
+    for y in [200.0, 5.0, -5.0, -400.0, 900.0] {
+        let eye = bevy_at(Vec3::new(0.0, y, 0.0));
+        assert_eq!(wanted_probes(&rooms, eye, true, None), (every_near_room(&rooms, eye), None), "main's list at y {y}");
+    }
+}
+
+/// Without the scene cube (Off, Sky and room, or Scene not installed) the list is main's,
+/// whatever room is named.
 #[test]
 fn without_the_scene_cube_every_near_room_keeps_its_probe() {
     let rooms = hidden_valley_rooms();
     for y in [200.0, 5.0, -5.0, -400.0, 900.0] {
         let eye = bevy_at(Vec3::new(0.0, y, 0.0));
-        let (wanted, served) = wanted_probes(&rooms, rooms.cell, eye, false);
-        assert_eq!(served, None);
-        assert_eq!(wanted, every_near_room(&rooms, eye), "main's list at y {y}");
+        for shown in [None, Some(rooms.rooms[0].id), Some(rooms.rooms[1].id)] {
+            let (wanted, served) = wanted_probes(&rooms, eye, false, shown);
+            assert_eq!(served, None);
+            assert_eq!(wanted, every_near_room(&rooms, eye), "main's list at y {y}");
+        }
     }
 }

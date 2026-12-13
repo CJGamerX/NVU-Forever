@@ -245,6 +245,9 @@ pub fn register(app: &mut App) {
     }
     // The Quality and Enhanced effects rows over the rows above (#1966).
     crate::quality::register(app, GROUP_GRAPHICS);
+    // Adaptive quality (quality_governor.rs): off by default, not a
+    // benchmark's (`BENCHMARK_ABSENT`).
+    crate::quality_governor::register(app, GROUP_GRAPHICS);
     // Renderer edits are latched by the shared settings setters, including Defaults.
     // Draw-distance streaming has no resume readiness contract yet (#1820) [design].
     register_pipeline_waits(app);
@@ -305,6 +308,9 @@ pub fn register(app: &mut App) {
         );
     }
     register_terrain_wireframe(app);
+    if app.world().contains_resource::<nvf_play::codemods::Launch>() {
+        crate::codemod_gltf::budget::register(app);
+    }
     if app.world().contains_resource::<FlashlightLook>() {
         register_flashlight(app);
     }
@@ -1093,6 +1099,7 @@ pub(crate) fn read_ini_in_benchmark() {
 /// "Stored settings"). Every other row of those two tabs it registers and reads.
 pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("quality", "it reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI"),
+    (crate::quality_governor::KEY, "a benchmark measures fixed settings, which the governor would lower while it measures"),
     ("head-tracking", "actors' animation, not the picture"),
     ("foot-ik", "actors' animation, not the picture"),
     ("npc-diagonal-movement", "actors' animation, not the picture"),
@@ -1841,12 +1848,13 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         ),
         // #3322: needs Authored materials (nvf_settings_layout NEEDS, for the next start) and
         // the run's state of it (`parallax_status`), whose height maps it draws; switched
-        // while the game runs (terrain.rs `sync_parallax`). Greyed while anti-tiling is on,
-        // under which the march never runs (#5135; NEEDS_CHOICE, `parallax_status`).
+        // while the game runs (terrain.rs `sync_parallax`). Drawn under anti-tiling too, as a
+        // march over its taps, for more GPU time (#7343; terrain.wesl `parallax_shift_taps`;
+        // #5135 greyed it there).
         (
             "terrain-parallax",
             "Terrain parallax",
-            "On: ground with height maps (textures\\pbr\\ sets or a ground pack's diffuse alpha) shows depth near you, for some GPU time. Not with anti-tiling.",
+            "On: ground with height maps (textures\\pbr\\ sets or a ground pack's diffuse alpha) shows depth near you, for some GPU time, more with anti-tiling.",
             "--graphics-only",
             |w| w.resource::<Graphics>().terrain_parallax,
             |w, on| w.resource_mut::<Graphics>().terrain_parallax = on,
@@ -2011,28 +2019,33 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // off (graphics.rs `apply`), so the game's page greys the row by both. The launcher keeps
     // the shared NEEDS rule on the glow alone: its rules cannot say "or", and Physical
     // lighting takes effect only at the next start, which is what the launcher shows.
+    // #7711: Physical lighting is held off while the mount has no material pack (main.rs,
+    // `physical_pbr_start`), so the game's page greys its row then, the stored choice kept
+    // (a missing file, which the launcher's shared rules cannot see: settings-page.md §0.6),
+    // and Subsurface scattering, which needs it, with the same words.
+    nvf_play::settings::set_disabled_status(app, "physical-pbr", |w| physical_pbr_status(material_pack(w)));
+    nvf_play::settings::set_needs_in_game(app, "subsurface-scattering", |w| sss_status(w.get_resource::<Graphics>().is_some_and(|g| g.physical_pbr), material_pack(w)));
     nvf_play::settings::set_needs_in_game(app, "eye-adaptation", |w| eye_status(w.get_resource::<Graphics>().is_some_and(|g| g.glow), nvf_assets::authored::physical_pbr()));
     nvf_play::settings::set_needs_in_game(app, "terrain-parallax", |w| {
         let g = w.get_resource::<Graphics>();
-        // By the anti-tiling switch alone: it differs from where anti-tiling applies only with the test argument `--terrain-tile 0`.
-        parallax_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials), g.is_some_and(|g| g.terrain_anti_tiling))
+        parallax_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials))
     });
     // #7342: the terrain parallax's depth, 0 to 200 % in steps of 10 (terrain.rs
     // `TerrainParallaxDepth`, applied at once by `sync_parallax_depth`); greyed in the game
     // while Terrain parallax is off or greyed (`parallax_depth_status`), in the launcher by the
-    // shared rules, which name the same three rows.
+    // shared rules, which name the same two rows.
     nvf_play::settings::set_needs_in_game(app, TERRAIN_PARALLAX_DEPTH_KEY, |w| {
         let g = w.get_resource::<Graphics>();
-        parallax_depth_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials), g.is_some_and(|g| g.terrain_parallax), g.is_some_and(|g| g.terrain_anti_tiling))
+        parallax_depth_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials), g.is_some_and(|g| g.terrain_parallax))
     });
     add_setting(app, Setting::slider(TERRAIN_PARALLAX_DEPTH_KEY, GROUP_GRAPHICS, "Terrain parallax depth", TERRAIN_PARALLAX_DEPTH_NOTE, parallax_depth_slider()));
     // #7403: the terrain parallax's contrast, 0 to 100 % in steps of 10 (terrain.rs
     // `TerrainParallaxContrast`, applied at once by `sync_parallax_contrast`), right after the
-    // depth; greyed as the depth row is, by the same rule in the game and the same three rows
+    // depth; greyed as the depth row is, by the same rule in the game and the same two rows
     // in the shared rules.
     nvf_play::settings::set_needs_in_game(app, TERRAIN_PARALLAX_CONTRAST_KEY, |w| {
         let g = w.get_resource::<Graphics>();
-        parallax_depth_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials), g.is_some_and(|g| g.terrain_parallax), g.is_some_and(|g| g.terrain_anti_tiling))
+        parallax_depth_status(nvf_assets::authored::enabled(), g.is_some_and(|g| g.authored_materials), g.is_some_and(|g| g.terrain_parallax))
     });
     add_setting(app, Setting::slider(TERRAIN_PARALLAX_CONTRAST_KEY, GROUP_GRAPHICS, "Terrain parallax contrast", TERRAIN_PARALLAX_CONTRAST_NOTE, parallax_contrast_slider()));
     // #3032 stage 3: the light in the air's strength, 0 to 200 % in steps of 10 (greyed while
@@ -2095,13 +2108,12 @@ fn air_strength_slider() -> Slider {
 /// saved value (`row`, which the launcher's NEEDS rule follows for the next start): free
 /// while the run has authored materials, even with the row turned off for the next start
 /// (the height maps stay loaded); greyed with a restart note while the row is on but the run
-/// started without them; the NEEDS words while both are off [design, #3322 review]. Then,
-/// in the shared rules' order (NEEDS before NEEDS_CHOICE), greyed while Terrain anti-tiling
-/// is on (`anti_tiling`), under which the march never runs: this rule is read instead of the
-/// shared ones, so it says that itself [design, #5135].
-pub(crate) fn parallax_status(session: bool, row: bool, anti_tiling: bool) -> Option<&'static str> {
+/// started without them; the NEEDS words while both are off [design, #3322 review]. Not
+/// greyed by Terrain anti-tiling: the march runs under it, over its taps (#7343; #5135
+/// greyed it while no march ran there).
+pub(crate) fn parallax_status(session: bool, row: bool) -> Option<&'static str> {
     match (session, row) {
-        (true, _) => anti_tiling.then_some(PARALLAX_ANTI_TILING),
+        (true, _) => None,
         (false, true) => Some(PARALLAX_RESTART),
         (false, false) => Some(PARALLAX_NEEDS),
     }
@@ -2122,14 +2134,13 @@ pub(crate) const PARALLAX_DEPTH_NEEDS: &str = "Needs Terrain Parallax.";
 
 /// The Terrain parallax depth row's availability in the game: greyed as Terrain parallax is
 /// greyed for the run's Authored materials ([`parallax_status`]'s words), then while that row
-/// is off (`parallax`), then while Terrain anti-tiling is on, in the shared rules' order
-/// (NEEDS before NEEDS_CHOICE): nothing it sets is drawn then [design, #7342]. The Terrain
-/// parallax contrast row's too, for the same reason [design, #7403].
-pub(crate) fn parallax_depth_status(session: bool, authored: bool, parallax: bool, anti_tiling: bool) -> Option<&'static str> {
-    match parallax_status(session, authored, false) {
+/// is off (`parallax`), in the shared rules' order: nothing it sets is drawn then [design,
+/// #7342]. The Terrain parallax contrast row's too, for the same reason [design, #7403]. Not
+/// by Terrain anti-tiling, under which the march draws too (#7343).
+pub(crate) fn parallax_depth_status(session: bool, authored: bool, parallax: bool) -> Option<&'static str> {
+    match parallax_status(session, authored) {
         Some(why) => Some(why),
-        None if !parallax => Some(PARALLAX_DEPTH_NEEDS),
-        None => anti_tiling.then_some(PARALLAX_ANTI_TILING),
+        None => (!parallax).then_some(PARALLAX_DEPTH_NEEDS),
     }
 }
 
@@ -2201,9 +2212,6 @@ pub(crate) const EYE_NEEDS: &str = "Needs Light Glow (HDR).";
 /// The NEEDS words of the Terrain parallax row (nvf_settings_layout `NEEDS`).
 pub(crate) const PARALLAX_NEEDS: &str = "Needs Authored Materials.";
 
-/// The NEEDS_CHOICE words of the Terrain parallax row while anti-tiling is on (#5135).
-pub(crate) const PARALLAX_ANTI_TILING: &str = "Not with Terrain anti-tiling.";
-
 /// What the Terrain parallax row says while Authored materials waits for the next start.
 pub(crate) const PARALLAX_RESTART: &str = "After a restart (Authored Materials)";
 
@@ -2230,24 +2238,99 @@ pub(crate) fn authored_after_ini(command_line: bool, given: Option<&nvf_play::se
 /// The Physical lighting row's note (graphics-enhanced.md §3.25).
 const PHYSICAL_PBR_NOTE: &str = "On: light, sky, fog and exposure follow physical rules instead of the original's display values. Takes effect at the next start. Not in the original.";
 
-/// The run's Physical PBR lighting state, decided before the first shader hook and material
-/// by [`authored_after_ini`]'s rule: the command line's (`--graphics-only physical-pbr`),
-/// then the INI's stored row. In a build with the developer aids (dev_aids.rs),
-/// `NVF_PHYSICAL_PBR=1` or `0` overrides both, for comparing.
-pub(crate) fn physical_pbr_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
-    if let Some(v) = crate::dev_aids::var("NVF_PHYSICAL_PBR") {
-        return v.trim() == "1";
+/// The NEEDS words of the Physical lighting row while the load order has no material pack
+/// (#7711; our own words): the row is greyed with them, its stored choice kept.
+pub(crate) const PHYSICAL_PBR_NEEDS: &str = "Needs a material pack (textures\\pbr\\).";
+
+/// Whether this run's mount has a material pack: any file under `textures\pbr\`
+/// (nvf_assets `GameData::has_material_pack`), found once at the start and inserted by
+/// main.rs. Missing (a run that mounts nothing, the tests): taken as present, so nothing is
+/// greyed for it ([`material_pack`]).
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MaterialPack(pub bool);
+
+/// Whether this run's mount has a material pack ([`MaterialPack`]; true without one).
+pub(crate) fn material_pack(world: &World) -> bool {
+    world.get_resource::<MaterialPack>().is_none_or(|p| p.0)
+}
+
+/// The Physical lighting row's availability in the game (#7711): greyed while the mount has
+/// no material pack (`pack`), whatever the row holds; its stored value is kept, so a pack
+/// installed later brings the choice back without the page [design].
+pub(crate) fn physical_pbr_status(pack: bool) -> Option<&'static str> {
+    (!pack).then_some(PHYSICAL_PBR_NEEDS)
+}
+
+/// The Subsurface scattering row's availability in the game: the shared rule (greyed while
+/// Physical lighting's row is off, nvf-settings-layout `NEEDS`), and greyed with the
+/// pack's words while the mount has none, as Physical lighting then stays off (#7711).
+pub(crate) fn sss_status(physical_row: bool, pack: bool) -> Option<&'static str> {
+    if !physical_row {
+        return Some(SSS_NEEDS);
     }
-    let Some(given) = given else { return command_line };
+    physical_pbr_status(pack)
+}
+
+/// The NEEDS words of the Subsurface scattering row (nvf_settings_layout `NEEDS`).
+pub(crate) const SSS_NEEDS: &str = "Needs Physical Lighting.";
+
+/// Where a run's asked-for Physical lighting came from ([`physical_pbr_asked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysicalAsk {
+    /// The developer aid `NVF_PHYSICAL_PBR=1` or `0`: taken as it is, for comparing.
+    Forced(bool),
+    /// The INI's stored row (the settings page's choice), on or off.
+    Stored(bool),
+    /// The command line's state (`--graphics-only physical-pbr`, or no INI read).
+    CommandLine(bool),
+}
+
+/// The run's asked-for Physical PBR lighting, before the material pack is weighed
+/// ([`physical_pbr_start`]): by [`authored_after_ini`]'s rule, the command line's
+/// (`--graphics-only physical-pbr`), then the INI's stored row. In a build with the developer
+/// aids (dev_aids.rs), `NVF_PHYSICAL_PBR=1` or `0` overrides both, for comparing.
+pub(crate) fn physical_pbr_asked(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> PhysicalAsk {
+    if let Some(v) = crate::dev_aids::var("NVF_PHYSICAL_PBR") {
+        return PhysicalAsk::Forced(v.trim() == "1");
+    }
+    let Some(given) = given else { return PhysicalAsk::CommandLine(command_line) };
     let stored = stored_at_start("physical-pbr").and_then(|v| nvf_play::settings::parse_switch(&v));
-    nvf_play::settings::switch_after_ini(command_line, stored, given, "--graphics-only")
+    physical_ask_of(command_line, stored, given)
+}
+
+/// [`physical_pbr_asked`]'s choice between the command line and the INI's `stored` row, by
+/// `switch_after_ini`'s precedence: the stored state unless the command line keeps its own
+/// (a test run that named `--graphics-only`).
+fn physical_ask_of(command_line: bool, stored: Option<bool>, given: &nvf_play::settings::GivenSwitches) -> PhysicalAsk {
+    match stored {
+        Some(v) if given.keeping("--graphics-only").is_none() => PhysicalAsk::Stored(v),
+        _ => PhysicalAsk::CommandLine(command_line),
+    }
+}
+
+/// The run's Physical PBR lighting state and its log words (#7711): the asked-for state
+/// ([`physical_pbr_asked`]), but the settings page's stored choice is held off while the
+/// mount has no material pack (`pack`, asked only then), as the light it is tuned for
+/// comes from a pack's maps and the original's textures blow out under it [observed, #7711:
+/// the sky white, the ground a flat sepia]. An explicit ask keeps it on: the developer aid,
+/// and `--graphics-only physical-pbr` (the smoke scenarios run it on the game's own data),
+/// with the log saying there is no pack.
+pub(crate) fn physical_pbr_start(ask: PhysicalAsk, pack: impl FnOnce() -> bool) -> (bool, &'static str) {
+    match ask {
+        PhysicalAsk::Stored(false) | PhysicalAsk::CommandLine(false) => (false, "off"),
+        PhysicalAsk::Forced(false) => (false, "off (NVF_PHYSICAL_PBR=0)"),
+        _ if pack() => (true, "on"),
+        PhysicalAsk::Stored(true) => (false, "off (no material pack under textures\\pbr\\)"),
+        PhysicalAsk::CommandLine(true) => (true, "on (asked on the command line; no material pack under textures\\pbr\\)"),
+        PhysicalAsk::Forced(true) => (true, "on (NVF_PHYSICAL_PBR=1; no material pack under textures\\pbr\\)"),
+    }
 }
 
 /// The Subsurface scattering row's note (graphics-enhanced.md §3.26).
 const SSS_NOTE: &str = "On: skin lets light through; eyes look wet, hair and outfits sheen. Needs Physical lighting and a restart. Not in the original.";
 
 /// The run's Subsurface scattering state, decided before the first shader hook and material
-/// by [`physical_pbr_after_ini`]'s rule (`NVF_SSS=1`/`0` overrides in a build with the
+/// by [`physical_pbr_asked`]'s rule (`NVF_SSS=1`/`0` overrides in a build with the
 /// developer aids). nvf_assets `authored::sss_enabled` is off without Physical PBR.
 pub(crate) fn sss_after_ini(command_line: bool, given: Option<&nvf_play::settings::GivenSwitches>) -> bool {
     if let Some(v) = crate::dev_aids::var("NVF_SSS") {
@@ -4269,20 +4352,16 @@ dlss-model=Preset K
     /// #3322 review: in the game the Terrain parallax row follows the run's Authored
     /// materials state, not the row's saved value (the launcher's NEEDS rule, for the next
     /// start): free while the run has them, even with the row turned off; greyed with a
-    /// restart note while the row is on but the run started without them. #5135: greyed
-    /// while Terrain anti-tiling is on, after the Authored materials words, as the shared
-    /// rules have it.
+    /// restart note while the row is on but the run started without them. #7343: not greyed
+    /// by Terrain anti-tiling (the march runs over its taps; #5135 greyed it there).
     #[test]
     fn the_terrain_parallax_row_follows_this_runs_authored_materials() {
-        assert_eq!(parallax_status(true, true, false), None);
-        assert_eq!(parallax_status(true, false, false), None, "turned off for the next start: still drawn this run");
-        assert_eq!(parallax_status(false, true, false), Some(PARALLAX_RESTART));
-        assert_eq!(parallax_status(false, false, false), Some(PARALLAX_NEEDS));
-        assert_eq!(parallax_status(true, true, true), Some(PARALLAX_ANTI_TILING), "no march under anti-tiling");
-        assert_eq!(parallax_status(false, false, true), Some(PARALLAX_NEEDS), "the Authored materials words first");
-        assert_eq!(parallax_status(false, true, true), Some(PARALLAX_RESTART));
+        assert_eq!(parallax_status(true, true), None);
+        assert_eq!(parallax_status(true, false), None, "turned off for the next start: still drawn this run");
+        assert_eq!(parallax_status(false, true), Some(PARALLAX_RESTART));
+        assert_eq!(parallax_status(false, false), Some(PARALLAX_NEEDS));
         let shared: Vec<_> = nvf_play::settings_layout::needs("terrain-parallax").iter().map(|r| (r.parent, r.choices, r.why)).collect();
-        assert_eq!(shared, [("authored-materials", &[][..], PARALLAX_NEEDS), ("terrain-anti-tiling", &["Off"][..], PARALLAX_ANTI_TILING)], "the same words and order as the shared rules");
+        assert_eq!(shared, [("authored-materials", &[][..], PARALLAX_NEEDS)], "the same words as the shared rules, and no anti-tiling rule (#7343)");
         assert!(PARALLAX_RESTART.len() <= 40);
         let mut app = rows_app();
         let i = row(&app, "terrain-parallax");
@@ -4291,34 +4370,33 @@ dlss-model=Preset K
         app.world_mut().resource_mut::<Graphics>().authored_materials = false;
         assert_eq!(status(&app), None, "the saved row off does not grey it while this run has them");
         app.world_mut().resource_mut::<Graphics>().terrain_anti_tiling = true;
-        assert_eq!(status(&app), Some(PARALLAX_ANTI_TILING), "greyed with anti-tiling on");
+        assert_eq!(status(&app), None, "free with anti-tiling on (#7343)");
         app.world_mut().resource_mut::<Graphics>().terrain_anti_tiling = false;
         assert_eq!(status(&app), None);
         let note = app.world().resource::<nvf_play::settings::Settings>().list()[i].note;
         assert!(!note.contains("original"), "the page note says what the row adds, not what the original lacks (observer check 268: it draws none)");
-        assert!(note.contains("anti-tiling") && note.contains("diffuse alpha"), "{note}");
+        assert!(note.contains("more with anti-tiling") && note.contains("diffuse alpha") && !note.contains("Not with"), "{note}");
     }
 
     /// #7342: the Terrain parallax depth row is a slider of 0 to 200 % in steps of 10 from
     /// 100 %, with no command-line switch and a note of two lines' worth; it sets
     /// `TerrainParallaxDepth`; in the game it is greyed while Terrain parallax is greyed (by
-    /// this run's Authored materials, or anti-tiling) or off, with the shared rules' words in
-    /// their order, and a greyed slider is not moved.
+    /// this run's Authored materials) or off, with the shared rules' words in their order, and
+    /// a greyed slider is not moved. #7343: not greyed by Terrain anti-tiling.
     #[test]
     fn the_terrain_parallax_depth_row_scales_and_greys_with_terrain_parallax() {
         use crate::terrain::TerrainParallaxDepth;
-        assert_eq!(parallax_depth_status(true, true, true, false), None);
-        assert_eq!(parallax_depth_status(true, false, true, false), None, "as Terrain parallax: this run's Authored materials decide");
-        assert_eq!(parallax_depth_status(true, true, false, false), Some(PARALLAX_DEPTH_NEEDS));
-        assert_eq!(parallax_depth_status(true, true, true, true), Some(PARALLAX_ANTI_TILING));
-        assert_eq!(parallax_depth_status(true, true, false, true), Some(PARALLAX_DEPTH_NEEDS), "the NEEDS words before the NEEDS_CHOICE ones");
-        assert_eq!(parallax_depth_status(false, false, true, true), Some(PARALLAX_NEEDS), "the Authored materials words first");
-        assert_eq!(parallax_depth_status(false, true, false, false), Some(PARALLAX_RESTART));
+        assert_eq!(parallax_depth_status(true, true, true), None);
+        assert_eq!(parallax_depth_status(true, false, true), None, "as Terrain parallax: this run's Authored materials decide");
+        assert_eq!(parallax_depth_status(true, true, false), Some(PARALLAX_DEPTH_NEEDS));
+        assert_eq!(parallax_depth_status(false, false, true), Some(PARALLAX_NEEDS), "the Authored materials words first");
+        assert_eq!(parallax_depth_status(false, false, false), Some(PARALLAX_NEEDS), "the Authored materials words first");
+        assert_eq!(parallax_depth_status(false, true, false), Some(PARALLAX_RESTART));
         let shared: Vec<_> = nvf_play::settings_layout::needs(TERRAIN_PARALLAX_DEPTH_KEY).iter().map(|r| (r.parent, r.choices, r.why)).collect();
         assert_eq!(
             shared,
-            [("authored-materials", &[][..], PARALLAX_NEEDS), ("terrain-parallax", &[][..], PARALLAX_DEPTH_NEEDS), ("terrain-anti-tiling", &["Off"][..], PARALLAX_ANTI_TILING)],
-            "the same words and order as the shared rules"
+            [("authored-materials", &[][..], PARALLAX_NEEDS), ("terrain-parallax", &[][..], PARALLAX_DEPTH_NEEDS)],
+            "the same words and order as the shared rules, and no anti-tiling rule (#7343)"
         );
         assert!(TERRAIN_PARALLAX_DEPTH_NOTE.chars().count() <= 150, "two lines' worth");
         let mut app = rows_app();
@@ -4340,7 +4418,9 @@ dlss-model=Preset K
         assert_eq!(nvf_play::settings::set_slider(app.world_mut(), i, 0.25), Some(0.25));
         assert_eq!(*app.world().resource::<TerrainParallaxDepth>(), TerrainParallaxDepth(0.5), "50 %");
         app.world_mut().resource_mut::<Graphics>().terrain_anti_tiling = true;
-        assert_eq!(status(&app), Some(PARALLAX_ANTI_TILING), "greyed as Terrain parallax is");
+        assert_eq!(status(&app), None, "free with anti-tiling on, as Terrain parallax is (#7343)");
+        assert_eq!(nvf_play::settings::set_slider(app.world_mut(), i, 1.0), Some(1.0), "and moved");
+        assert_eq!(*app.world().resource::<TerrainParallaxDepth>(), TerrainParallaxDepth(2.0), "200 % under anti-tiling");
     }
 
     /// #7403: the Terrain parallax contrast row is a slider of 0 to 100 % in steps of 10 from
@@ -4352,7 +4432,7 @@ dlss-model=Preset K
         use crate::terrain::TerrainParallaxContrast;
         let shared = |key: &'static str| nvf_play::settings_layout::needs(key).iter().map(|r| (r.parent, r.choices, r.why)).collect::<Vec<_>>();
         assert_eq!(shared(TERRAIN_PARALLAX_CONTRAST_KEY), shared(TERRAIN_PARALLAX_DEPTH_KEY), "the depth row's rules, word for word");
-        assert_eq!(shared(TERRAIN_PARALLAX_CONTRAST_KEY).len(), 3);
+        assert_eq!(shared(TERRAIN_PARALLAX_CONTRAST_KEY).len(), 2, "Authored materials and Terrain parallax; no anti-tiling rule (#7343)");
         let note = TERRAIN_PARALLAX_CONTRAST_NOTE;
         assert!(note.chars().count() <= 150, "two lines' worth: {}", note.chars().count());
         assert!(nvf_play::settings::note_over_budget(note).is_none());
@@ -4379,7 +4459,9 @@ dlss-model=Preset K
         assert_eq!(nvf_play::settings::set_slider(app.world_mut(), i, 0.0), Some(0.0));
         assert_eq!(app.world().resource::<TerrainParallaxContrast>().0.to_bits(), 0, "back at 0 %: +0, the default");
         app.world_mut().resource_mut::<Graphics>().terrain_anti_tiling = true;
-        assert_eq!((status(&app, i), status(&app, depth)), (Some(PARALLAX_ANTI_TILING), Some(PARALLAX_ANTI_TILING)), "greyed as the depth row is");
+        assert_eq!((status(&app, i), status(&app, depth)), (None, None), "free with anti-tiling on, as the depth row is (#7343)");
+        assert_eq!(nvf_play::settings::set_slider(app.world_mut(), i, 1.0), Some(1.0), "and moved");
+        assert_eq!(*app.world().resource::<TerrainParallaxContrast>(), TerrainParallaxContrast(1.0), "100 % under anti-tiling");
         app.world_mut().resource_mut::<Graphics>().terrain_anti_tiling = false;
         app.world_mut().resource_mut::<Graphics>().terrain_parallax = false;
         assert_eq!((status(&app, i), status(&app, depth)), (Some(PARALLAX_DEPTH_NEEDS), Some(PARALLAX_DEPTH_NEEDS)));
@@ -4443,6 +4525,76 @@ dlss-model=Preset K
         assert_eq!(status(&app), eye_status(false, nvf_assets::authored::physical_pbr()), "by this run's Physical lighting");
         let note = app.world().resource::<nvf_play::settings::Settings>().list()[i].note;
         assert!(note.contains("Physical lighting") && note.len() < 158, "{note}");
+    }
+
+    /// #7711: the start rule of Physical lighting: the stored row's on is held off without a
+    /// material pack, an explicit ask (the command line, the developer aid) keeps it on and
+    /// says so, and the pack is asked only when the row is asked on.
+    #[test]
+    fn physical_lighting_starts_off_without_a_material_pack_unless_asked_explicitly() {
+        use PhysicalAsk::*;
+        let no_pack = "off (no material pack under textures\\pbr\\)";
+        assert_eq!(physical_pbr_start(Stored(true), || true), (true, "on"), "a pack: unchanged");
+        assert_eq!(physical_pbr_start(Stored(true), || false), (false, no_pack), "the page's choice without a pack: off");
+        assert_eq!(physical_pbr_start(CommandLine(true), || true), (true, "on"));
+        assert_eq!(physical_pbr_start(CommandLine(true), || false), (true, "on (asked on the command line; no material pack under textures\\pbr\\)"));
+        assert_eq!(physical_pbr_start(Forced(true), || false), (true, "on (NVF_PHYSICAL_PBR=1; no material pack under textures\\pbr\\)"), "the developer aid forces it on");
+        assert_eq!(physical_pbr_start(Forced(true), || true), (true, "on"));
+        assert_eq!(physical_pbr_start(Forced(false), || true), (false, "off (NVF_PHYSICAL_PBR=0)"), "the developer aid forces it off");
+        for ask in [Stored(false), CommandLine(false), Forced(false)] {
+            assert!(!physical_pbr_start(ask, || panic!("the pack is asked only for an on")).0, "{ask:?}");
+        }
+        // Every start line still holds the words the smoke scenarios look for.
+        assert!(physical_pbr_start(CommandLine(true), || false).1.starts_with("on"));
+    }
+
+    /// #7711: where the asked-for state comes from: the INI's stored row over the command
+    /// line, unless a test run named `--graphics-only` (it keeps the command line's), as
+    /// `switch_after_ini` decides for the other start-time rows.
+    #[test]
+    fn physical_lightings_ask_is_the_stored_row_unless_the_command_line_keeps_its_own() {
+        let given = |given: &[&str], win| GivenSwitches { given: given.iter().map(|g| g.to_string()).collect(), win };
+        assert_eq!(physical_ask_of(false, Some(true), &given(&[], false)), PhysicalAsk::Stored(true));
+        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics-only"], false)), PhysicalAsk::Stored(false), "a player's run: the INI wins");
+        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics-only"], true)), PhysicalAsk::CommandLine(true), "a test run keeps the command line");
+        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics"], true)), PhysicalAsk::Stored(false), "another switch keeps nothing of this row");
+        assert_eq!(physical_ask_of(true, None, &given(&[], false)), PhysicalAsk::CommandLine(true), "nothing stored");
+    }
+
+    /// #7711: the game's page greys Physical lighting while the mount has no material pack,
+    /// with words of the NEEDS kind within the note budget, and Subsurface scattering with
+    /// it; the stored choice is kept (not changed by the page, written back as it was).
+    #[test]
+    fn the_physical_lighting_row_is_greyed_without_a_material_pack_and_keeps_its_choice() {
+        assert_eq!(physical_pbr_status(true), None);
+        assert_eq!(physical_pbr_status(false), Some(PHYSICAL_PBR_NEEDS));
+        assert!(PHYSICAL_PBR_NEEDS.starts_with("Needs ") && nvf_play::settings::note_over_budget(PHYSICAL_PBR_NEEDS).is_none());
+        assert_eq!((sss_status(false, true), sss_status(false, false)), (Some(SSS_NEEDS), Some(SSS_NEEDS)));
+        assert_eq!((sss_status(true, true), sss_status(true, false)), (None, Some(PHYSICAL_PBR_NEEDS)));
+        assert_eq!(nvf_play::settings_layout::needs("subsurface-scattering").first().map(|r| (r.parent, r.why)), Some(("physical-pbr", SSS_NEEDS)), "the shared rule's words");
+
+        let dir = std::env::temp_dir().join(format!("nvf-physical-no-pack-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let mut app = ini_app(&path, "[Settings]\nphysical-pbr=1\n", UpscalerChoice::Off, GivenSwitches::default());
+        assert!(app.world().resource::<Graphics>().physical_pbr, "the INI's choice read");
+        let (physical, sss, glow) = (row(&app, "physical-pbr"), row(&app, "subsurface-scattering"), row(&app, "glow"));
+        let status = |app: &App, i: usize| app.world().resource::<Settings>().disabled_status(app.world(), i);
+        assert_eq!((status(&app, physical), status(&app, sss)), (None, None), "no answer from the mount: taken as a pack");
+        app.insert_resource(MaterialPack(true));
+        assert_eq!((status(&app, physical), status(&app, sss)), (None, None), "a pack");
+        app.insert_resource(MaterialPack(false));
+        assert_eq!((status(&app, physical), status(&app, sss)), (Some(PHYSICAL_PBR_NEEDS), Some(PHYSICAL_PBR_NEEDS)));
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), physical), None, "greyed: not changed");
+        assert!(app.world().resource::<Graphics>().physical_pbr);
+        // Another row's change writes every row: the stored choice goes back as it was.
+        assert!(nvf_play::settings::flip(app.world_mut(), glow).is_some());
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stored = text.lines().find_map(|l| l.strip_prefix("physical-pbr=")).and_then(nvf_play::settings::parse_switch);
+        assert_eq!(stored, Some(true), "the INI keeps the choice for a start with a pack: {text}");
+        app.world_mut().resource_mut::<Graphics>().physical_pbr = false;
+        assert_eq!(status(&app, sss), Some(SSS_NEEDS), "the row off: the shared rule's words");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #2661: the mesh terrain blend's row stands among the Graphics switches, off in a
