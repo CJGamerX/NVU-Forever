@@ -1497,8 +1497,8 @@ fn arch_eval_cirrus(
 //   patch by `vc_curl_map` A (cell size) and B (loose clustering and uneven gaps) with a smooth
 //   threshold-free remap, varying veil-to-dapple contrast, and fine-cell erosion at the margins so
 //   patches fray into isolated soft tufts.
-// - Cirrus fibres (`form` -> 1): three anisotropic wind-aligned scales stretched 7.5x, 11x and
-//   8.5x along the upper wind with slight fanning (0 deg, +6.5 deg, -5.5 deg) from
+// - Cirrus fibres (`form` -> 1): three anisotropic wind-aligned scales stretched 5.0x, 7.3x and
+//   5.7x along the upper wind with slight fanning (0 deg, +6.5 deg, -5.5 deg) from
 //   `vc_detail_volume` B/A (Worley spindles) and `vc_curl_map` A/B (smooth brushed fBm), plus an
 //   upwind mid-scale read so strands start with a denser generating head and thin downwind.
 // - Mixed days (`highwisp` around 0.5): an upwind macro read shifts `form` toward fibres on the
@@ -1517,6 +1517,10 @@ const ARCH_HIGH_CELL_STRETCH_FINE: f32 = 1.35;
 const ARCH_HIGH_FIBRE_MAIN: f32 = 15000.0;
 const ARCH_HIGH_FIBRE_LONG: f32 = 24500.0;
 const ARCH_HIGH_FIBRE_SHEET: f32 = 34000.0;
+// The three fibre scales' length along the wind over their width (were 7.5, 11 and 8.5).
+const ARCH_HIGH_FIBRE_ASPECT_MAIN: f32 = 5.0;
+const ARCH_HIGH_FIBRE_ASPECT_LONG: f32 = 7.3;
+const ARCH_HIGH_FIBRE_ASPECT_SHEET: f32 = 5.7;
 const ARCH_HIGH_SHEAR_ALONG: f32 = 1500.0;
 const ARCH_HIGH_SHEAR_ACROSS: f32 = 350.0;
 const ARCH_HIGH_CELL_NUDGE_ALONG: f32 = 150.0;
@@ -1611,8 +1615,8 @@ fn arch_high_cell_density(
 }
 
 // Anisotropic cirrus fibre density in [0, 1] from three fanned non-harmonic wind-stretched noise
-// scales (`s1_b`/`s1_a` primary 7.5x spindles, `s2_b`/`s2_a` longer 11x fanned spindles,
-// `s3_a`/`s3_b` 8.5x brushed fBm sheets) plus upwind-correlated head/tail modulation (`head_noise`
+// scales (`s1_b`/`s1_a` primary 5.0x spindles, `s2_b`/`s2_a` longer 7.3x fanned spindles,
+// `s3_a`/`s3_b` 5.7x brushed fBm sheets) plus upwind-correlated head/tail modulation (`head_noise`
 // here vs `tail_noise` upwind) so strands start denser at their head and thin downwind, with
 // varying veil-to-strand contrast and footprint-aware horizon softening [design].
 fn arch_high_fibre_density(
@@ -1772,24 +1776,27 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
         let across_f = across_m;
         let warp_up_uv = warp_uv - wind_dir * (6500.0 / 38000.0);
         let wm_up = textureSampleLevel(vc_curl_map, vc_repeat_sampler, warp_up_uv, mip_w);
-        // Primary 7.5x stretched Worley spindles (0 deg).
+        // The fibres' aspect along the wind: two thirds of the first 7.5, 11 and 8.5, which drew long
+        // soft smears at the fibre end [design: tuned by eye from stills, 13 Dec 2026]; the warp
+        // (1,500 by 350) and the cells' stretch are unchanged, so no isotropic warp comes in.
+        // Primary 5.0x stretched Worley spindles (0 deg).
         let s_f1 = ARCH_HIGH_FIBRE_MAIN * scale;
         let mip_f1 = clamp(log2(foot_h * 64.0 / s_f1), 0.0, 4.5);
-        let q_f1 = vec3<f32>(along_f / (7.5 * s_f1) + 0.17, 0.29 + 0.12 * pc.b, across_f / s_f1 + 0.41);
+        let q_f1 = vec3<f32>(along_f / (ARCH_HIGH_FIBRE_ASPECT_MAIN * s_f1) + 0.17, 0.29 + 0.12 * pc.b, across_f / s_f1 + 0.41);
         let e_f1 = textureSampleLevel(vc_detail_volume, noise_sampler, q_f1, mip_f1);
-        // Longer 11x stretched Worley spindles fanned +6.5 deg at a non-harmonic scale.
+        // Longer 7.3x stretched Worley spindles fanned +6.5 deg at a non-harmonic scale.
         let s_f2 = ARCH_HIGH_FIBRE_LONG * scale;
         let mip_f2 = clamp(log2(foot_h * 64.0 / s_f2), 0.0, 4.5);
         let along_f2 = along_f * 0.9936 + across_f * 0.1132;
         let across_f2 = -along_f * 0.1132 + across_f * 0.9936;
-        let q_f2 = vec3<f32>(along_f2 / (11.0 * s_f2) + 0.53, 0.71 - 0.10 * pc.a, across_f2 / s_f2 + 0.19);
+        let q_f2 = vec3<f32>(along_f2 / (ARCH_HIGH_FIBRE_ASPECT_LONG * s_f2) + 0.53, 0.71 - 0.10 * pc.a, across_f2 / s_f2 + 0.19);
         let e_f2 = textureSampleLevel(vc_detail_volume, noise_sampler, q_f2, mip_f2);
-        // Smooth 8.5x wind-brushed Perlin fBm sheets fanned -5.5 deg from `vc_curl_map` A/B.
+        // Smooth 5.7x wind-brushed Perlin fBm sheets fanned -5.5 deg from `vc_curl_map` A/B.
         let s_f3 = ARCH_HIGH_FIBRE_SHEET * scale;
         let mip_f3 = clamp(log2(foot_h * 256.0 / s_f3), 0.0, 5.0);
         let along_f3 = along_f * 0.9954 - across_f * 0.0958;
         let across_f3 = along_f * 0.0958 + across_f * 0.9954;
-        let uv_f3 = vec2<f32>(along_f3 / (8.5 * s_f3) + 0.37, across_f3 / s_f3 + 0.61);
+        let uv_f3 = vec2<f32>(along_f3 / (ARCH_HIGH_FIBRE_ASPECT_SHEET * s_f3) + 0.37, across_f3 / s_f3 + 0.61);
         let e_f3 = textureSampleLevel(vc_curl_map, vc_repeat_sampler, uv_f3, mip_f3);
         let fib_d = arch_high_fibre_density(
             env,
