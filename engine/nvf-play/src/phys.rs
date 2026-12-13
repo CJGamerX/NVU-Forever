@@ -1414,6 +1414,21 @@ impl PhysState {
         self.codemod_character(ref_id).and_then(Character::tether_state)
     }
 
+    /// Snapshot all active Phase 2B tether segments `(actor_attach_pos, anchor_pos)`
+    /// across the player and NPCs for Pillar 7 (`3G`) DevTools wireframe gizmos.
+    pub fn codemod_tether_segments(&self) -> Vec<([f32; 3], [f32; 3])> {
+        let mut out = Vec::new();
+        if let Some(t) = self.player.as_ref().and_then(Character::tether_state) {
+            out.push((t.committed_actor_attach_pos, t.committed_anchor_pos));
+        }
+        for npc in self.npcs.values() {
+            if let Some(t) = npc.ch.tether_state() {
+                out.push((t.committed_actor_attach_pos, t.committed_anchor_pos));
+            }
+        }
+        out
+    }
+
     /// Set an owner-keyed ground friction scale layer (`0.0..=10.0`) on a character.
     #[allow(clippy::too_many_arguments)]
     pub fn codemod_set_friction_scale(
@@ -3098,6 +3113,7 @@ fn travel(
     mut player: ResMut<Player>,
     mut location: ResMut<Location>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
+    p3b: Option<Res<crate::codemod_p3b::Phase3bBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
     // Furniture holding the player lets go: the body is not on it any more (#5325).
@@ -3126,6 +3142,24 @@ fn travel(
     // travel; `crate::mem_status`).
     info!("travel: memory before it: {}", crate::mem_status::MemNow::read());
     phys.load_arrival(&ctx, t.feet);
+    if let Some(ref bridge3b) = p3b {
+        bridge3b.on_travel(to);
+        if let Some(int_id) = to.interior {
+            if let Some(cell) = bridge3b.interior_cell_by_form(int_id) {
+                // Ensure solid static floor slab exists before `arrive_player` snaps feet.
+                let cx = (cell.spec.bounds_min[0] + cell.spec.bounds_max[0]) * 0.5;
+                let cy = (cell.spec.bounds_min[1] + cell.spec.bounds_max[1]) * 0.5;
+                let hx = ((cell.spec.bounds_max[0] - cell.spec.bounds_min[0]) * 0.5).max(128.0);
+                let hy = ((cell.spec.bounds_max[1] - cell.spec.bounds_min[1]) * 0.5).max(128.0);
+                let floor_top = cell.spec.default_spawn.pos[2].min(t.feet[2]);
+                phys.world.add_static_box(
+                    int_id,
+                    [cx, cy, floor_top - 16.0],
+                    [hx, hy, 16.0],
+                );
+            }
+        }
+    }
     let hit = phys.arrive_player(t.feet).support;
     let feet = phys.player.as_ref().map_or(t.feet, |c| c.feet);
     player.feet = feet;

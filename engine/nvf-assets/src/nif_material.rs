@@ -698,11 +698,32 @@ pub fn rt_spike() -> bool {
 pub const RT_SHADOWS_DEF: &str = "NVF_RT_SHADOWS";
 const RT_BOUNCE_CONTACT_DEF: &str = "NVF_RT_BOUNCE_CONTACT";
 const RT_HALF_CONTACT_DEF: &str = "NVF_RT_HALF_CONTACT";
-static RT_BOUNCE_CONTACT: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+const RT_CONTACT_AO_DEF: &str = "NVF_RT_CONTACT_AO";
+const RT_CONTACT_DARKER_DEF: &str = "NVF_RT_CONTACT_DARKER";
+
+/// Screen-space and half-resolution contact occlusion on the indoor probe bounce.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ContactAo {
+    Replace,
+    Darker,
+    Stack,
+}
+
+impl ContactAo {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Replace => "replace",
+            Self::Darker => "darker",
+            Self::Stack => "stack",
+        }
+    }
+}
+
+static RT_BOUNCE_CONTACT: std::sync::OnceLock<(bool, bool, ContactAo)> = std::sync::OnceLock::new();
 
 /// Enable the pronounced-look contact rays in eligible world pipelines for this run.
-pub fn set_rt_bounce_contact(on: bool, half: bool) {
-    let _ = RT_BOUNCE_CONTACT.set((on, half));
+pub fn set_rt_bounce_contact(on: bool, half: bool, ao: ContactAo) {
+    let _ = RT_BOUNCE_CONTACT.set((on, half, ao));
 }
 
 /// The run's RT lamp shadows switch ([`set_rt_shadows`]).
@@ -755,10 +776,16 @@ fn rt_effects_opt_in(descriptor: &mut RenderPipelineDescriptor, surface: &NifSur
         // Not under Physical lighting: the contact terms live in the display hook's light
         // (nvforever rtgi_volume.wesl `nvf_rtgi_light`), which the physical light loop does not call.
         if defs.contains(&RT_SHADOWS_DEF) && reads_rtgi_volume(surface, mesh_key) && !crate::authored::physical_pbr() {
-            if let Some((true, half)) = RT_BOUNCE_CONTACT.get().copied() {
+            if let Some((true, half, ao)) = RT_BOUNCE_CONTACT.get().copied() {
                 fragment.shader_defs.push(RT_BOUNCE_CONTACT_DEF.into());
                 if half {
                     fragment.shader_defs.push(RT_HALF_CONTACT_DEF.into());
+                    if ao != ContactAo::Stack && fragment.shader_defs.contains(&AMBIENT_OCCLUSION_DEF.into()) {
+                        fragment.shader_defs.push(RT_CONTACT_AO_DEF.into());
+                        if ao == ContactAo::Darker {
+                            fragment.shader_defs.push(RT_CONTACT_DARKER_DEF.into());
+                        }
+                    }
                 }
             }
         }
@@ -769,7 +796,8 @@ fn rt_effects_opt_in(descriptor: &mut RenderPipelineDescriptor, surface: &NifSur
 /// [`rtgi_volume_opt_out`]).
 pub(crate) fn rt_effects_opt_out(descriptor: &mut RenderPipelineDescriptor) {
     if let Some(fragment) = descriptor.fragment.as_mut() {
-        fragment.shader_defs.retain(|d| *d != ShaderDefVal::from(RT_SPIKE_DEF) && *d != ShaderDefVal::from(RT_SHADOWS_DEF) && *d != ShaderDefVal::from(RT_BOUNCE_CONTACT_DEF) && *d != ShaderDefVal::from(RT_HALF_CONTACT_DEF));
+        let defs = [RT_SPIKE_DEF, RT_SHADOWS_DEF, RT_BOUNCE_CONTACT_DEF, RT_HALF_CONTACT_DEF, RT_CONTACT_AO_DEF, RT_CONTACT_DARKER_DEF].map(ShaderDefVal::from);
+        fragment.shader_defs.retain(|d| !defs.contains(d));
     }
 }
 
