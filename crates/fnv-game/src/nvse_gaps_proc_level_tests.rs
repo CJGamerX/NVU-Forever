@@ -27,11 +27,16 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    fixture_with_far_idle_flags(0)
+    fixture_with_far_idle_flags(0, PERSISTENT_CHILDREN)
 }
 
 /// The fixture, with `flags` the record flags of `ACTOR_FAR_IDLE` (0x400 Persistent).
-fn fixture_with_far_idle_flags(far_idle_flags: u32) -> Fixture {
+/// The cell child groups the references sit in: persistent (type 8) or temporary (type 9).
+/// A reference in a persistent group counts as persistent (`Game::persistent`).
+const PERSISTENT_CHILDREN: i32 = 8;
+const TEMPORARY_CHILDREN: i32 = 9;
+
+fn fixture_with_far_idle_flags(far_idle_flags: u32, children: i32) -> Fixture {
     let achr = |id: FormId, edid: &str, flags: u32| {
         record(b"ACHR", flags, id.0, &[sub(b"EDID", z(edid)), sub(b"NAME", NPC_BASE.0.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
     };
@@ -39,12 +44,12 @@ fn fixture_with_far_idle_flags(far_idle_flags: u32) -> Fixture {
     let far_refs = [achr(ACTOR_FAR_PKG, "ActorFarPkg", 0), achr(ACTOR_FAR_IDLE, "ActorFarIdle", far_idle_flags)].concat();
     let cell_loaded = [
         record(b"CELL", 0, CELL_LOADED.0, &[sub(b"DATA", vec![1])]),
-        group(CELL_LOADED.0.to_le_bytes(), 6, &group(CELL_LOADED.0.to_le_bytes(), 8, &loaded_refs)),
+        group(CELL_LOADED.0.to_le_bytes(), 6, &group(CELL_LOADED.0.to_le_bytes(), children, &loaded_refs)),
     ]
     .concat();
     let cell_far = [
         record(b"CELL", 0, CELL_FAR.0, &[sub(b"DATA", vec![1])]),
-        group(CELL_FAR.0.to_le_bytes(), 6, &group(CELL_FAR.0.to_le_bytes(), 8, &far_refs)),
+        group(CELL_FAR.0.to_le_bytes(), 6, &group(CELL_FAR.0.to_le_bytes(), children, &far_refs)),
     ]
     .concat();
     let bytes = [
@@ -209,7 +214,8 @@ fn assert_same_as_walks(g: &mut Game<'_>, when: &str) {
 /// GetLoadedTypeArray 4.5 to 7.3 ms a call and GetActorsByProcessingLevel about 330 µs].
 #[test]
 fn indexed_reference_lists_match_the_walks_they_replace() {
-    let f = fixture_with_far_idle_flags(fnv_sim::refs::FLAG_PERSISTENT);
+    // Temporary children: persistence comes only from the record flag (and SetPersistent).
+    let f = fixture_with_far_idle_flags(fnv_sim::refs::FLAG_PERSISTENT, TEMPORARY_CHILDREN);
     let mut g = game(&f);
     assert_same_as_walks(&mut g, "no cell loaded");
     // The persistent actor is listed from anywhere; the others only from a loaded cell.
