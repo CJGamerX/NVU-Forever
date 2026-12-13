@@ -5172,7 +5172,13 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     (sky.rs `SkyState::cloud_day_clock`), so a date has one sky whatever hour a session began and in
     every save [design]; the high layer costs about a dozen texture reads per sky pixel that sees it
     (`arch_eval_high`), and the variety keys a few more reads and hashes per density sample; neither is
-    measured [hypothesis: affordable on the reference machines, not profiled].
+    measured [hypothesis: affordable on the reference machines, not profiled]. The CPU ground shadow
+    map (512x512, composed on the main thread) is composed again only when its key moves: the raise's
+    shift along the light in half texels at the most raise, the per-cloud thinning in 1/64, the
+    evening turn in sixteenths, so a raised cloud's shadow lags the sun by under half a texel (about
+    270 world units) and the map is composed about every 4 s with the sun 20 degrees up and every 26 s
+    at 60 (timescale 30; test `ground_key_follows_the_sun_slowly`) [design]. Composing it off the main
+    thread is a follow-up if a profile shows the compose [design].
     The rain and overcast deck (the overcast and storm archetypes' share of the sky):
 
     | Key | Shipped | What it does [design] |

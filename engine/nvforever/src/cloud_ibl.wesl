@@ -521,8 +521,9 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
                     if base_d > 0.0 {
                         // LAB carvevar (lab10.z; 0 off) and the cloud's own body terms (varcarve,
                         // vardens) as arch_density_cells applies them. The LAB edge terms are finer
-                        // than this table's 32x32 faces and are left out.
-                        let edge = arch_edge_terms(uv_c);
+                        // than this table's 32x32 faces and are left out (`ibl_body_terms`: the body
+                        // lattice alone, not the edge and shapemix lattices `arch_edge_terms` reads).
+                        let edge = ibl_body_terms(uv_c);
                         let carve_k = max(1.0 + vc_arch.lab10.z * mix(2.0 * clamp(pv.z, 0.0, 1.0) - 1.0, edge.carve, vc_arch.lab14.y), 0.2);
                         let c_s = vc_arch.carve.x * carve_k * mix(1.0, 0.55, smoothstep(0.0, 0.25, h_in));
                         let s_post = max(base_d - c_s * 0.48, 0.0);
@@ -591,12 +592,35 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(mix(sigma_cells, sigma_deck, w_deck), h_norm);
 }
 
-// LAB deckshade (lab18.y; 0 off): cloud_archetype_march.wesl `arch_deck_shade`, the same function.
+// `arch_edge_terms`'s `dens` and `carve` alone, by the same expressions: the two terms the table
+// uses, without the per-cloud edge lattice and the shapemix lattice it would read for nothing.
+struct IblBody {
+    dens: f32,
+    carve: f32,
+}
+
+fn ibl_body_terms(uv: vec2<f32>) -> IblBody {
+    var e: IblBody;
+    e.dens = 1.0;
+    e.carve = 0.0;
+    if any(vc_arch.lab14 != vec4<f32>(0.0)) {
+        let cw = arch_cloud_vars_salted(uv, 1u);
+        e.dens = 1.0 - vc_arch.lab14.x * (0.5 + 0.5 * cw.x);
+        e.carve = cw.y;
+    }
+    return e;
+}
+
+// LAB deckshade (lab18.y; 0 off): cloud_archetype_march.wesl `arch_deck_shade`, the same function
+// (the centre tap given from the read the light already made at the same place).
 const ARCH_SHADE_REACH: f32 = 18000.0;
 
-fn arch_deck_shade(uv: vec2<f32>) -> f32 {
+fn arch_deck_shade(uv: vec2<f32>, here_a: f32) -> f32 {
     let r = ARCH_SHADE_REACH * vc_arch.map_xform.z;
-    let here = textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv, 0.0).a;
+    var here = here_a;
+    if here < 0.0 {
+        here = textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv, 0.0).a;
+    }
     let around = 0.25 * (textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(r, 0.4 * r), 0.0).a
         + textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(-0.4 * r, r), 0.0).a
         + textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(-r, -0.4 * r), 0.0).a
@@ -680,14 +704,15 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                 var ov_lit = direct * 1.05 + ov_sky * (0.60 + 0.55 * h_norm) * ov_occ * 0.64;
                 // LAB deckshade and storm (lab18.yz; 0 off): as cloud_archetype_march.wesl darkens the
                 // deck (the storm share's light, and its floor by the height in the slab here, the
-                // lowest 12 %; the scud is in the density's mean only).
-                if vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0 {
+                // lowest 12 %; the scud is in the density's mean only). Without a deck the mix
+                // below takes `cell_lit` alone: skipped.
+                if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && overcast_w > 0.0 {
                     let w_storm_l = clamp(vc_arch.weights.w / max(vc_arch.weights.z + vc_arch.weights.w, 1e-5), 0.0, 1.0);
                     let floor_k = 1.0 - 0.40 * vc_arch.lab18.z * w_storm_l * (1.0 - smoothstep(0.0, 0.12, h_norm));
                     let storm_k = 1.0 - 0.30 * vc_arch.lab18.z * w_storm_l;
                     var shade = 1.0;
                     if vc_arch.lab18.y > 0.0 {
-                        shade = arch_deck_shade(sh_uv);
+                        shade = arch_deck_shade(sh_uv, sh.a);
                     }
                     ov_lit = ov_lit * (shade * floor_k * storm_k);
                 }

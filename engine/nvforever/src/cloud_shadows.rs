@@ -913,8 +913,9 @@ pub(crate) fn override_archetype_cloud_shadows(
     let (day_uv, _) = crate::cloud_archetypes::day_layout(day_t, crate::cloud_archetypes::cloud_lab().edges.daylayout);
     // LAB: the per-cloud density and the thin fade thin the ground shadows as they do the clouds.
     let mut ground_lab = crate::cloud_archetypes::ground_lab(day_t);
-    // LAB varheight: a raised cloud's shadow lies along the light from the floor's.
-    if ground_lab.l19.x > 0.0 {
+    // LAB varheight: a raised cloud's shadow lies along the light from the floor's (the fair and
+    // broken layers' only: under a full deck there is nothing to raise, and the key stays still).
+    if ground_lab.l19.x > 0.0 && weights[0] + weights[1] > 1e-4 {
         let light = crate::cloud_archetypes::cloud_light_dir(sky.sun_dir().normalize_or(Vec3::Y));
         ground_lab.raise_shift = crate::cloud_archetypes::ground_raise_shift(light, crate::cloud_archetypes::slab_height(weights[0]));
     }

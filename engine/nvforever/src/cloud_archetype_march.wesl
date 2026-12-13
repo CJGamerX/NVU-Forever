@@ -849,6 +849,14 @@ fn arch_density_cells(
     // LAB varsize/tufts/varflat: this cloud's threshold shift and top factor (0 and 1 without);
     // LAB fragments: small pieces in the ring outside the outline (`d_cap` itself without).
     let cloud_uv = (pos.xz + lean) * vc_arch.map_xform.z + vc_arch.map_xform.xy;
+    // Exact early-out before the form's hashes: the shift `form.x` is never under
+    // -0.35 varsize - 0.55 tufts (`arch_cloud_form`), so `d_cap` before the fragments is at most
+    // `d_hi` (1e-3 over, for rounding). At or under 0 the column is empty, and with the fragments on
+    // at or under -0.5, where `arch_frag_cap` leaves it so: the same return as below.
+    let d_hi = (p_b - thr) * inv_w + 0.35 * clamp(vc_arch.lab17.x, 0.0, 1.0) + 0.55 * clamp(vc_arch.lab17.y, 0.0, 1.0) + 1e-3;
+    if d_hi <= select(0.0, -0.5, vc_arch.lab17.w > 0.0) {
+        return vec3<f32>(0.0, h_norm, 1.0);
+    }
     let form = arch_cloud_form(cloud_uv);
     let d_cap = arch_frag_cap(map_xz * vc_arch.map_xform.z + vc_arch.map_xform.xy, (p_b - thr) * inv_w - form.x, map_mip + 1.0);
     if d_cap <= 0.0 {
@@ -917,14 +925,17 @@ fn arch_density_cells(
     // LAB shapemix (lab11.x; 0 off and no read): a second lookup of the shape volume at shapescale
     // (lab11.y) of its frequency, turned and offset, mixed in where the regime is high, so the sky
     // holds heaps of two sizes. One more read per density sample (the light's taps too) when on.
-    if vc_arch.lab11.x > 0.0 {
+    // Its share is 0 (and the read skipped) where the regime is at or under 0.25 or the cloud's own
+    // share is 0: mix(n_s, n_big, 0) is n_s.
+    let mix_k = clamp(edge.mix_share, 0.0, 1.0) * smoothstep(0.25, 0.75, regime);
+    if vc_arch.lab11.x > 0.0 && mix_k > 0.0 {
         let k = clamp(vc_arch.lab11.y, 0.2, 0.9);
         let q2 = vec3<f32>(0.8 * shape_q.x - 0.6 * shape_q.z, shape_q.y, 0.6 * shape_q.x + 0.8 * shape_q.z) * (ARCH_INV_SHAPE * k)
             + vec3<f32>(0.37, 0.11, 0.73);
         let mip2 = clamp(log2(foot * k / ARCH_SHAPE_TEXEL), 0.0, 5.0);
         let n_big = textureSampleLevel(vc_shape_volume, noise_sampler, q2, mip2).r;
         // LAB varmix: each cloud its own share (`edge.mix_share`, shapemix without).
-        n_s = mix(n_s, n_big, clamp(edge.mix_share, 0.0, 1.0) * smoothstep(0.25, 0.75, regime));
+        n_s = mix(n_s, n_big, mix_k);
     }
     // LAB carvevar (lab10.z; 0 off): the carve swings with the regime, so some stretches of sky
     // hold big merged heaps (less carve) and others small broken ones (more carve). LAB varcarve
@@ -1059,13 +1070,17 @@ fn arch_sample_density(
 // shadow field's A), `around` the mean of four columns ARCH_SHADE_REACH away; `rel` the column's
 // excess over them, and the light times 1 - rel held to 0.4..1.6 at deckshade 1: a column 40 %
 // thicker than around it reads at 0.6, one 40 % thinner at 1.4. Relative, so the mean light stays
-// about as before whatever the deck's own thickness. Four more reads of the field. cloud_ibl.wesl
-// has the same function.
+// about as before whatever the deck's own thickness. Four more reads of the field, and a fifth for
+// `here` unless the caller has it (`here_a`, the field's A at `uv`; under 0 when not read).
+// cloud_ibl.wesl has the same function and gives it the tap its light read at the same place.
 const ARCH_SHADE_REACH: f32 = 18000.0;
 
-fn arch_deck_shade(uv: vec2<f32>) -> f32 {
+fn arch_deck_shade(uv: vec2<f32>, here_a: f32) -> f32 {
     let r = ARCH_SHADE_REACH * vc_arch.map_xform.z;
-    let here = textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv, 0.0).a;
+    var here = here_a;
+    if here < 0.0 {
+        here = textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv, 0.0).a;
+    }
     let around = 0.25 * (textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(r, 0.4 * r), 0.0).a
         + textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(-0.4 * r, r), 0.0).a
         + textureSampleLevel(vc_shadow_field, vc_repeat_sampler, uv + vec2<f32>(-r, -0.4 * r), 0.0).a
@@ -1118,6 +1133,8 @@ fn arch_eval_light(
     var tau_up = 0.0;
     var tau_macro_dbg = 0.0;
     var tau_local_ao = 0.0;
+    // The shadow field's A at the sample's own column, when read below (for `arch_deck_shade`).
+    var here_a = -1.0;
     if vc_arch.lab6.z >= 0.5 {
         // Blurred macro Cloud Shadow Field + 1-2 short unjittered local billow taps
         // (Bauer 2019 slides 33-36): eliminates 6-tap shadow shimmer inside dark bellies, adds
@@ -1163,6 +1180,7 @@ fn arch_eval_light(
         // Smooth macro sky occlusion from above + local 3D billow crevice occlusion.
         let h_here = clamp(arch_above(pos, cam_xz) / domain_h, 0.0, 1.0);
         let sh_here = textureSampleLevel(vc_shadow_field, vc_repeat_sampler, pos.xz * inv_span + vc_arch.map_xform.xy, 0.0);
+        here_a = sh_here.a;
         let up_r = max(vc_arch.lab2.y, 0.05);
         tau_up = sh_here.a * pow(max(1.0 - h_here, 0.0), 1.25) * up_r + tau_local_ao;
     } else {
@@ -1358,8 +1376,8 @@ fn arch_eval_light(
         // LAB underlight (lab21.y; 0 off) [design]: `arch_under_light`, the deck's share of the
         // light the larger of it and the model's own (sunlit breaks and thin parts keep theirs),
         // before deckshade and storm darken the deck's share below. `tau_up` less its local taps:
-        // the column above the point only.
-        if vc_arch.lab21.y > 0.0 {
+        // the column above the point only. Nothing to do without a deck (the mix keeps the light).
+        if vc_arch.lab21.y > 0.0 && arch_deck_share() > 0.0 {
             let under = arch_under_light(tau_up - tau_local_ao, sky_top);
             cells_out = mix(cells_out, max(cells_out, under), arch_deck_share());
         }
@@ -1369,14 +1387,14 @@ fn arch_eval_light(
         // one in the same light. Both on the whole
         // light of the deck's share of the sky: the storm deck takes only 0.35 of `ov_lit`
         // (`overcast_w`), the rest from the cells' model, so a factor on `ov_lit` alone reached a
-        // third of it. cloud_ibl.wesl takes the same.
-        if vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0 {
+        // third of it. cloud_ibl.wesl takes the same. Without a deck the factor is 1: skipped.
+        if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && arch_deck_share() > 0.0 {
             let w_storm_l = clamp(vc_arch.weights.w / max(vc_arch.weights.z + vc_arch.weights.w, 1e-5), 0.0, 1.0);
             let floor_k = 1.0 - 0.40 * vc_arch.lab18.z * w_storm_l * (1.0 - smoothstep(0.0, 0.30, h_local));
             let storm_k = 1.0 - 0.30 * vc_arch.lab18.z * w_storm_l;
             var shade = 1.0;
             if vc_arch.lab18.y > 0.0 {
-                shade = arch_deck_shade(pos.xz * vc_arch.map_xform.z + vc_arch.map_xform.xy);
+                shade = arch_deck_shade(pos.xz * vc_arch.map_xform.z + vc_arch.map_xform.xy, here_a);
             }
             cells_out = cells_out * mix(1.0, shade * floor_k * storm_k, arch_deck_share());
         }
@@ -1933,8 +1951,9 @@ fn nvf_trace_archetype_clouds(
         }
     }
 
-    // Layer the analytical 8 km high-altitude cirrus veil behind the lower cumulus deck.
-    if trans > 0.02 {
+    // Layer the analytical 8 km high-altitude cirrus veil behind the lower cumulus deck. With the
+    // LAB high layer's fade whole (lab20.z at 1) the veil is multiplied by 0: not evaluated.
+    if trans > 0.02 && vc_arch.lab20.z < 1.0 {
         var cirrus = arch_eval_cirrus(origin, dir, cos_t);
         // LAB high (lab20.z; 0: the veil as shipped): the high layer takes the veil's place.
         if vc_arch.lab20.z > 0.0 {

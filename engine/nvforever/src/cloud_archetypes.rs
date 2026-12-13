@@ -1737,15 +1737,21 @@ impl GroundLab {
         self.l18.x != 0.0 || self.l18.z != 0.0 || self.l18.w != 0.0
     }
 
-    /// What the map is recomposed for when it changes: the terms in steps fine enough not to be
-    /// seen (the day's turn in sixteenths).
+    /// What the map is recomposed for when it changes: the terms in steps no finer than the map
+    /// shows [design]: the per-cloud thinning's depth in 1/64 (it moves with the day's swing; a step
+    /// is at most 1/64 of a column's optical depth, about one step of the 8-bit map), the day's turn
+    /// in sixteenths, and the raise's move along the light in half texels of the map at the most
+    /// raise ([`RAISE_SPAN`] of the slab): a raised cloud's shadow moves less than half a texel
+    /// (about 270 world units) between recomposes. With the sun's motion at timescale 30 that is one
+    /// recompose in about 4 s at 20 degrees up and 26 s at 60 (`ground_key_follows_the_sun_slowly`).
     pub fn key(&self) -> GroundKey {
         if !self.on() && !self.deck_on() {
             return [0; 11];
         }
         let q = |v: f32| (v * 64.0).round() as i32;
+        let r = |v: f32| (v * RAISE_KEY_STEPS).round() as i32;
         [
-            (self.l14.x * 256.0).round() as i32,
+            q(self.l14.x),
             (self.l16.x * 256.0).round() as i32 + 1024 * q(self.l16.y),
             self.l15.x as i32,
             self.l15.y as i32,
@@ -1754,12 +1760,15 @@ impl GroundLab {
             q(self.l17.z) + 128 * q(self.l17.w),
             q(self.l18.x) + 128 * q(self.l18.z),
             q(self.l18.w) + 128 * q(self.l19.x),
-            // The raise's move along the light, in quarter-texel steps of the map at the most raise.
-            if self.l19.x > 0.0 { (self.raise_shift.x * 512.0).round() as i32 } else { 0 },
-            if self.l19.x > 0.0 { (self.raise_shift.y * 512.0).round() as i32 } else { 0 },
+            if self.l19.x > 0.0 { r(self.raise_shift.x) } else { 0 },
+            if self.l19.x > 0.0 { r(self.raise_shift.y) } else { 0 },
         ]
     }
 }
+
+/// [`GroundLab::key`]'s steps per unit of `raise_shift`: half a texel of the 512-texel map at the
+/// most raise, [`RAISE_SPAN`] of the slab.
+const RAISE_KEY_STEPS: f32 = RAISE_SPAN * 2.0 * ARCHETYPE_SIZE as f32;
 
 /// Smooth value noise in -1..1 on the unit torus, on a lattice of `n` cells (whole numbers) a
 /// side, the lattice hash's first value (`salt`, deal 0) at the corners: cloud_archetype_march.wesl
@@ -4237,6 +4246,45 @@ mod tests {
         assert!((0..=20).all(|i| EdgeLab::OFF.uniform_under_light(i as f32 / 20.0) == 0.0));
     }
 
+    /// The ground map's key follows the sun's move of a raised cloud's shadow in half texels at the
+    /// most raise: with the sun climbing at timescale 30 (15 degrees a game hour, 120 real seconds)
+    /// the key turns about every 4 s at 20 degrees up and every 26 s at 60 (the old 1/512 steps: about
+    /// every 1.1 s and 7 s), and not at all under a full deck (no raise shift is given there).
+    #[test]
+    fn ground_key_follows_the_sun_slowly() {
+        let omega = std::f64::consts::TAU / 86_400.0 * 30.0;
+        let changes = |elev_deg: f64, secs: f64| {
+            let lab = |e: f64| GroundLab {
+                cells: 13.0,
+                l19: Vec4::new(1.0, 0.0, 0.0, 0.0),
+                raise_shift: ground_raise_shift(Vec3::new(e.cos() as f32, e.sin() as f32, 0.0), slab_height(1.0)),
+                ..GroundLab::default()
+            };
+            let (mut n, mut last) = (0, lab(elev_deg.to_radians()).key());
+            for i in 1..=(secs * 4.0) as usize {
+                let k = lab(elev_deg.to_radians() + omega * i as f64 * 0.25).key();
+                n += usize::from(k != last);
+                last = k;
+            }
+            n
+        };
+        // A minute of sun from 20 and from 60 degrees up (7.5 degrees): as many turns as half-texel
+        // steps the shadow of the most raised cloud moves, cot(e) times the slab over the span.
+        let expect = |e0: f64| {
+            let k = f64::from(RAISE_KEY_STEPS) * f64::from(slab_height(1.0) / ARCHETYPE_WORLD_SPAN);
+            let (a, b) = (e0.to_radians(), e0.to_radians() + omega * 60.0);
+            k * (1.0 / a.tan() - 1.0 / b.tan())
+        };
+        for e0 in [20.0, 60.0] {
+            let n = changes(e0, 60.0) as f64;
+            assert!((n - expect(e0)).abs() <= 2.0, "{e0} degrees: {n} recomposes in 60 s, about {} expected", expect(e0));
+        }
+        // About 11 in that minute at 20 degrees (one per 5 s; 4 s at 20 degrees itself), about 2 at 60.
+        assert!((9.0..=13.0).contains(&expect(20.0)) && (1.0..=3.5).contains(&expect(60.0)));
+        // One step is at most half a texel of the shadow's move at the most raise.
+        assert!((RAISE_SPAN / RAISE_KEY_STEPS - 0.5 / ARCHETYPE_SIZE as f32).abs() < 1e-9);
+    }
+
     /// A build without the developer aids draws the shipped look whatever `NVF_CLOUD_LAB` says:
     /// the variable is read through `dev_aids::var` alone (`None` without a look in such a build),
     /// and with no text the lab is the shipped one exactly; with text the keys apply.
@@ -4441,7 +4489,7 @@ mod tests {
         let ibl = include_str!("cloud_ibl.wesl");
         for gate in [
             "if vc_arch.lab10.w > 0.0 {",
-            "if vc_arch.lab11.x > 0.0 {",
+            "if vc_arch.lab11.x > 0.0 && mix_k > 0.0 {",
             "if edge.feather > 0.0 {",
             "if any(vc_arch.lab14 != vec4<f32>(0.0)) {",
             "if vc_arch.lab15.z > 0.0 {",
@@ -4473,7 +4521,7 @@ mod tests {
             assert!(src.contains("if vc_arch.lab18.z <= 0.0 || w_storm <= 0.0 {"), "{name}: the scud behind its switch");
         }
         for (name, src) in [("march", march), ("ibl", ibl)] {
-            assert!(src.contains("if vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0 {"), "{name}: the deck's shade behind its switch");
+            assert!(src.contains("if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && "), "{name}: the deck's shade behind its switch");
         }
         assert!(march.contains("return arch_scud_out(sigma, scud, h_local, amb_h);"));
         assert!(march.contains("    if scud <= 0.0 {\n        return vec3<f32>(sigma, h, amb);\n    }") || march.contains("    if scud <= 0.0 {\r\n        return vec3<f32>(sigma, h, amb);\r\n    }"), "no scud: the deck's own result");
@@ -4503,7 +4551,7 @@ mod tests {
         // underlight at 0: the deck's light as the model gives it, behind its switch, at any
         // storm weight.
         assert!([0.0f32, 0.5, 1.0].iter().all(|&w| s.uniform_under_light(w) == 0.0));
-        assert!(march.contains("if vc_arch.lab21.y > 0.0 {"));
+        assert!(march.contains("if vc_arch.lab21.y > 0.0 && arch_deck_share() > 0.0 {"));
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
         // march, the uniform's lab21.zw unused and no lab22.
         for gone in ["arch_rain_shafts", "arch_horizon_light", "arch_flash_glow", "lab21.z", "lab21.w", "lab22"] {
