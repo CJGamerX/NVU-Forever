@@ -201,6 +201,13 @@ pub trait FormCheck: Send + Sync {
         let _ = form;
         true
     }
+    /// Whether `data` (a dropped item's condition, mods, saved magazine and owner) is
+    /// possible for `form`: mods only in slots the weapon has, none on anything else, an
+    /// owner that is a form the host knows. By default every one passes.
+    fn item_data(&self, form: u32, data: &crate::repl::ItemData) -> bool {
+        let _ = (form, data);
+        true
+    }
     /// An explosion record (EXPL). By default every form passes.
     fn explosion(&self, form: u32) -> bool {
         let _ = form;

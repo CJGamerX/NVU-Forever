@@ -13,11 +13,17 @@
 //!   the test guest stands at that place and plays that emote from `from` to `to` seconds
 //!   after it is welcomed (its clip time runs on), so the host's smoke run can check the
 //!   puppet it draws for the guest plays it (`emote_play::puppets`).
+//! - `NVF_COOP_TEST_PICKUP=<reference hex>[,<after s>]`: this game's player picks up that
+//!   world reference (a dropped item, say `FF000001`) through the normal pickup path
+//!   (`nvf_play::activate::ActivateNext`: as if Activate were pressed on it, whatever the
+//!   crosshair finds), once it lies in this game's world and `after` seconds of real time
+//!   have passed. Once. A guest's pickup then goes to the host as any other (the host
+//!   confirms it, `Loose::Granted`), so a two-player run can exercise the pickup.
 //! - `NVF_COOP_TEST_GUEST_WALK=<x>:<y>:<z>:<radius>:<seconds>`: once let in, the guest walks a
 //!   circle of that radius round (x, y, z) in a lap of that many seconds, so its stand-in
 //!   moves in the host's world (a check of what holds a view while the world goes on).
 //!
-//! Log: `co-op: test aid NVF_COOP_SIGNAL=local: the matchmaking service runs in this game at
+//! Log: `co-op test pickup: ...`, `co-op: test aid NVF_COOP_SIGNAL=local: the matchmaking service runs in this game at
 //! <url>`, `co-op test guest: <name> welcomed as player <n>`, `co-op test guest: <name>
 //! failed to join: <why>`.
 
@@ -36,6 +42,54 @@ use nvf_coop::stack::{self, Stack};
 const GUEST_ENV: &str = "NVF_COOP_TEST_GUEST";
 /// `NVF_COOP_TEST_GUEST_EMOTE`: where the test guest stands and which emote it plays.
 const GUEST_EMOTE_ENV: &str = "NVF_COOP_TEST_GUEST_EMOTE";
+/// `NVF_COOP_TEST_PICKUP`: which reference this game's player picks up, and when.
+const PICKUP_ENV: &str = "NVF_COOP_TEST_PICKUP";
+
+/// `NVF_COOP_TEST_PICKUP` read: the reference and the seconds to wait (None: unset or not
+/// `<hex>[,<seconds>]`).
+fn parse_pickup(text: &str) -> Option<(u32, f32)> {
+    let mut f = text.split(',').map(str::trim);
+    let reference = u32::from_str_radix(f.next()?.trim_start_matches("0x"), 16).ok()?;
+    let after = match f.next() {
+        Some(a) => a.parse::<f32>().ok().filter(|a| a.is_finite() && *a >= 0.0)?,
+        None => 0.0,
+    };
+    f.next().is_none().then_some((reference, after))
+}
+
+fn pickup_env() -> &'static Option<(u32, f32)> {
+    static PICKUP: OnceLock<Option<(u32, f32)>> = OnceLock::new();
+    PICKUP.get_or_init(|| std::env::var(PICKUP_ENV).ok().and_then(|t| parse_pickup(&t)))
+}
+
+/// Whether the aid is asked for (its system runs only then).
+pub(super) fn pickup_wanted() -> bool {
+    pickup_env().is_some()
+}
+
+/// `NVF_COOP_TEST_PICKUP`: queue the activation of the reference once it lies here.
+pub(super) fn test_pickup(real: Res<Time<Real>>, sim: Res<nvf_play::sim::SimState>, next: Option<ResMut<nvf_play::activate::ActivateNext>>, mut done: Local<bool>) {
+    let (Some((reference, after)), Some(mut next)) = (*pickup_env(), next) else { return };
+    if *done {
+        return;
+    }
+    if queue_pickup(&sim, &mut next, reference, after, real.elapsed_secs()) {
+        *done = true;
+    }
+}
+
+/// Queue the activation of `reference` if it lies in `sim`'s world and `now` is `after`
+/// or later, and none is queued; whether it was queued.
+fn queue_pickup(sim: &nvf_play::sim::SimState, next: &mut nvf_play::activate::ActivateNext, reference: u32, after: f32, now: f32) -> bool {
+    let lying = sim.world.peek(fnv_sim::FormId(reference)).is_some_and(|s| !s.deleted() && s.enabled());
+    if now < after || !lying || next.0.is_some() {
+        return false;
+    }
+    next.0 = Some(reference);
+    info!("co-op test pickup: {reference:#010X} picked up through the normal pickup path ({PICKUP_ENV})");
+    true
+}
+
 /// How long the test guest tries to get in; once in, it stays for the rest of the run.
 const GUEST_TRIES_FOR: Duration = Duration::from_secs(60);
 static LOCAL: OnceLock<Option<nvf_signal_server::Server>> = OnceLock::new();
@@ -253,6 +307,32 @@ mod tests {
             assert!(coop.link.as_ref().unwrap().local_addr().unwrap().ip().is_loopback());
             assert_eq!(LOCAL_BIND_ATTEMPTS.load(Ordering::Relaxed), 0, "direct loopback must never try to bind the matchmaking listener");
         }
+    }
+
+    #[test]
+    fn the_test_pickup_names_a_reference_and_when() {
+        assert_eq!(parse_pickup("FF000001"), Some((0xFF00_0001, 0.0)));
+        assert_eq!(parse_pickup("0xFF000001, 2.5"), Some((0xFF00_0001, 2.5)));
+        assert_eq!(parse_pickup(""), None);
+        assert_eq!(parse_pickup("zz"), None);
+        assert_eq!(parse_pickup("FF000001,-1"), None);
+        assert_eq!(parse_pickup("FF000001,1,2"), None);
+    }
+
+    #[test]
+    fn the_test_pickup_queues_the_activation_once_the_item_lies_here() {
+        let mut sim = nvf_play::sim::SimState {
+            forms: Box::leak(Box::new(fnv_sim::forms::FormStore::default())),
+            refs: Box::leak(Box::new(fnv_sim::RefTable::default())),
+            world: fnv_sim::World::new(Box::leak(Box::new(fnv_sim::forms::FormStore::default())), Box::leak(Box::new(fnv_sim::RefTable::default())), fnv_sim::SimConfig::default()),
+        };
+        let mut next = nvf_play::activate::ActivateNext(None);
+        // Not here yet: nothing queued.
+        assert!(!queue_pickup(&sim, &mut next, 0xFF00_0001, 0.0, 1.0));
+        assert_eq!(next.0, None);
+        // Here but too early.
+        sim.world.set_enabled(fnv_sim::FormId(0xFF00_0001), true).ok();
+        assert!(!queue_pickup(&sim, &mut next, 0xFF00_0001, 5.0, 1.0));
     }
 
     #[test]

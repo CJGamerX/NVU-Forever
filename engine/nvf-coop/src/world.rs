@@ -21,9 +21,12 @@
 //!   guest's feet by its last accepted state.
 //! - **Drop** (`Loose::Dropped`, [`check_loose`]): `count` 1 to [`DROP_COUNT_MAX`]; the
 //!   pose finite and within [`DROP_REACH`] of the guest's feet; `base` a playable
-//!   inventory item ([`crate::guard::FormCheck::item`]). The cell is the game side's.
+//!   inventory item ([`crate::guard::FormCheck::item`]); what it carries
+//!   ([`crate::repl::ItemData`]) in bounds (a condition 0 to 1, three mod slots) and, when
+//!   the host knows its forms, fitting that item ([`crate::guard::FormCheck::item_data`]).
+//!   The cell is the game side's.
 //! - **Take** (`Loose::Took`): nothing here; the game side checks the reference.
-//! - **Made, Refused** (`Loose`), and any change ([`crate::repl::kind::CHANGES`]): the
+//! - **Made, Refused, Granted** (`Loose`), and any change ([`crate::repl::kind::CHANGES`]): the
 //!   host's only; dropped from a guest.
 //! - **Blast** ([`check_blast`]): `explosion` not 0, the position finite and within
 //!   [`BLAST_REACH`] of the guest's feet by its last accepted state, and, when the host
@@ -87,6 +90,7 @@ pub mod why {
     pub const DROP_COUNT: &str = "drop count out of bounds";
     pub const DROP_REACH: &str = "drop out of reach";
     pub const DROP_ITEM: &str = "drop not an item";
+    pub const DROP_DATA: &str = "drop condition or mods out of bounds";
     pub const BLAST_REACH: &str = "blast out of reach";
     pub const BLAST_FORM: &str = "blast not an explosion";
     pub const EFFECTS_ONE: &str = "effects item not one ask";
@@ -163,7 +167,7 @@ pub fn check_carry(ctx: &Ctx, c: &Carry) -> Verdict {
 /// A guest's dropped items, or its take (module notes).
 pub fn check_loose(ctx: &Ctx, l: &Loose) -> Verdict {
     match *l {
-        Loose::Dropped { base, count, pos, rot, .. } => {
+        Loose::Dropped { base, count, pos, rot, data, .. } => {
             if !(1..=DROP_COUNT_MAX).contains(&count) {
                 return rule(why::DROP_COUNT);
             }
@@ -173,6 +177,10 @@ pub fn check_loose(ctx: &Ctx, l: &Loose) -> Verdict {
             if ctx.forms.is_some_and(|f| !f.item(base)) {
                 return rule(why::DROP_ITEM);
             }
+            // What it carries: a condition within 0 and 1, mods this weapon has [design].
+            if !data.in_bounds() || ctx.forms.is_some_and(|f| !f.item_data(base, &data)) {
+                return rule(why::DROP_DATA);
+            }
             let Some(last) = ctx.last else { return rule(why::NO_STATE) };
             if distance(pos, last.feet) > DROP_REACH {
                 return rule(why::DROP_REACH);
@@ -181,7 +189,7 @@ pub fn check_loose(ctx: &Ctx, l: &Loose) -> Verdict {
         }
         // The game side checks the reference.
         Loose::Took { .. } => Verdict::Accept,
-        Loose::Made { .. } | Loose::Refused { .. } => Verdict::Drop(Reason::HostOnly),
+        Loose::Made { .. } | Loose::Refused { .. } | Loose::Granted { .. } => Verdict::Drop(Reason::HostOnly),
     }
 }
 
@@ -317,6 +325,7 @@ impl Rule for HostOnlyItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::repl::ItemData;
     use crate::guard::{FormCheck, Guard};
     use crate::net::{LimbView, Place, PlayerState};
     use std::net::SocketAddr;
@@ -341,6 +350,14 @@ mod tests {
         }
         fn item(&self, form: u32) -> bool {
             form != BAD
+        }
+        /// A gun has mod slots 1 and 2 only; a knife none.
+        fn item_data(&self, form: u32, data: &ItemData) -> bool {
+            let slots = match form {
+                GUN => 0b011,
+                _ => 0,
+            };
+            data.mods & !slots == 0
         }
         fn explosion(&self, form: u32) -> bool {
             form != BAD
@@ -451,7 +468,7 @@ mod tests {
     }
 
     fn dropped(count: i32, pos: [f32; 3]) -> Loose {
-        Loose::Dropped { local: 0xFF80_0001, base: 0x00AB_C109, count, cell: 0x33, pos, rot: [0.0, 0.0, 0.5] }
+        Loose::Dropped { local: 0xFF80_0001, base: 0x00AB_C109, count, cell: 0x33, pos, rot: [0.0, 0.0, 0.5], data: ItemData::default() }
     }
 
     #[test]
@@ -467,12 +484,52 @@ mod tests {
         assert_eq!(check_loose(&c, &dropped(1, [5_000.0, 0.0, 100.0])), refused(why::DROP_REACH));
         assert_eq!(check_loose(&c, &dropped(1, [f32::NAN, 0.0, 0.0])), Verdict::Drop(Reason::Bounds));
         let Loose::Dropped { local, count, cell, pos, rot, .. } = dropped(1, near) else { unreachable!() };
-        assert_eq!(check_loose(&c, &Loose::Dropped { local, base: BAD, count, cell, pos, rot }), refused(why::DROP_ITEM));
+        assert_eq!(check_loose(&c, &Loose::Dropped { local, base: BAD, count, cell, pos, rot, data: ItemData::default() }), refused(why::DROP_ITEM));
         assert_eq!(check_loose(&ctx(Kind::Item(kind::LOOSE), None, now, None), &dropped(1, near)), refused(why::NO_STATE));
         // A take is the game side's to check; Made and Refused are the host's only.
         assert_eq!(check_loose(&c, &Loose::Took { reference: 0xFF00_0042 }), Verdict::Accept);
         assert_eq!(check_loose(&c, &Loose::Made { local: 1, host: 2 }), Verdict::Drop(Reason::HostOnly));
-        assert_eq!(check_loose(&c, &Loose::Refused { reference: 1, base: 2, count: 3 }), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_loose(&c, &Loose::Refused { reference: 1, base: 2, count: 3, data: ItemData::default() }), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_loose(&c, &Loose::Granted { reference: 1 }), Verdict::Drop(Reason::HostOnly), "a guest cannot grant itself a pickup");
+    }
+
+    #[test]
+    fn a_drop_carries_its_condition_and_mods_within_bounds() {
+        let now = Instant::now();
+        let c = ctx(Kind::Item(kind::LOOSE), Some(last(0, now)), now, Some(&Forms));
+        let near = [50.0, 50.0, 100.0];
+        let gun = |data: ItemData| match dropped(1, near) {
+            Loose::Dropped { local, count, cell, pos, rot, .. } => Loose::Dropped { local, base: GUN, count, cell, pos, rot, data },
+            _ => unreachable!(),
+        };
+        // A damaged gun with its first mod: kept as it is.
+        assert_eq!(check_loose(&c, &gun(ItemData { condition: Some(0.37), mods: 1, ..Default::default() })), Verdict::Accept);
+        assert_eq!(check_loose(&c, &gun(ItemData { condition: Some(0.0), mods: 3, magazine: Some(12), owner: Some(0x14) })), Verdict::Accept);
+        assert_eq!(check_loose(&c, &gun(ItemData { condition: Some(1.0), ..Default::default() })), Verdict::Accept);
+        // A condition past full or below none, a mod slot there is none of, a mod this gun
+        // does not have, a magazine past any clip: refused.
+        for bad in [
+            ItemData { condition: Some(1.01), ..Default::default() },
+            ItemData { condition: Some(-0.01), ..Default::default() },
+            ItemData { condition: Some(250.0), ..Default::default() },
+            ItemData { mods: 8, ..Default::default() },
+            ItemData { mods: 4, ..Default::default() },
+            ItemData { magazine: Some(ItemData::MAGAZINE_MAX + 1), ..Default::default() },
+        ] {
+            assert_eq!(check_loose(&c, &gun(bad)), refused(why::DROP_DATA), "{bad:?}");
+        }
+        // A form with no mod slot takes none.
+        let Loose::Dropped { local, count, cell, pos, rot, .. } = gun(ItemData::default()) else { unreachable!() };
+        let knife = |data| Loose::Dropped { local, base: KNIFE, count, cell, pos, rot, data };
+        assert_eq!(check_loose(&c, &knife(ItemData { condition: Some(0.5), ..Default::default() })), Verdict::Accept);
+        assert_eq!(check_loose(&c, &knife(ItemData { mods: 1, ..Default::default() })), refused(why::DROP_DATA));
+        // The same through the guard, on the wire.
+        let mut g = guard(0, now);
+        let wire = |data| repl::pack_loose(&gun(data));
+        assert_eq!(g.admit_item(1, &wire(ItemData { condition: Some(0.5), ..Default::default() }), now), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &wire(ItemData { condition: Some(7.0), ..Default::default() }), now), refused(why::DROP_DATA));
+        // A condition that is not a number does not parse.
+        assert_eq!(g.admit_item(1, &wire(ItemData { condition: Some(f32::NAN), ..Default::default() }), now), Verdict::Drop(Reason::Bounds));
     }
 
     #[test]
