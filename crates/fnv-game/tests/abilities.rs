@@ -1088,8 +1088,9 @@ fn given_and_killed(g: &mut Game) -> FormId {
     r
 }
 
-/// #7395: `ResurrectActor 0` is a full reset [observed: t4b_07, Variable05 1 to 0,
-/// Strength 8 to 5, Caps 123 to 0, IsSpellTarget JasonBrightGlowSpell 1 to 0]: the SetAV,
+/// #7395: `ResurrectActor 0` is a full reset [observed: w6d7_38, ModAV and items;
+/// hypothesis: reported in #7395 from t4b_07, Variable05 1 to 0, Strength 8 to 5,
+/// Caps 123 to 0, IsSpellTarget JasonBrightGlowSpell 1 to 0]: the SetAV,
 /// the ModAV, the added item and the added ability go; what the record gives stays.
 #[test]
 fn resurrect_actor_0_takes_back_what_scripts_gave() {
@@ -1117,9 +1118,10 @@ fn resurrect_actor_0_takes_back_what_scripts_gave() {
     assert_eq!(target(&mut g, r, RAD_IMMUNITY), 0.0);
 }
 
-/// #7395: `ResurrectActor 1` keeps the actor as it was [observed: t4b_07, Variable05 2 to
-/// 2, Strength 8 to 8, Caps 131 to 131, IsSpellTarget JasonBrightGlowSpell 1 to 1;
-/// w6d7_38, ModAV and the added items kept]: nothing goes and nothing is rolled again.
+/// #7395: `ResurrectActor 1` keeps the actor as it was [observed: w6d7_38, ModAV and the
+/// added items kept; hypothesis: reported in #7395 from t4b_07, Variable05 2 to 2,
+/// Strength 8 to 8, Caps 131 to 131, IsSpellTarget JasonBrightGlowSpell 1 to 1]: nothing
+/// goes, and nothing is rolled again [hypothesis: observer check 7395-resurrect-actor-items-and-picks].
 #[test]
 fn resurrect_actor_1_keeps_what_scripts_gave_and_rolls_nothing() {
     let f = fixture();

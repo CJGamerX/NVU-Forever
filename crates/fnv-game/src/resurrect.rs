@@ -29,9 +29,11 @@
 //!   with its weapons in leveled lists of its own item list: without this the second
 //!   squad came with fists, its guns left beside the first one's bodies [observed: owner
 //!   playtest 2026-11-15].
-//! - **The two modes** (#7395) [observed: captures t4b_07, 2026-12-11, two spawned
-//!   GSSettlerAAM given SetAV Variable05, ModAV Strength 3, AddItem Caps 123 and AddSpell
-//!   JasonBrightGlowSpell, killed and raised; and w6d7_38, 2026-11-25]:
+//! - **The two modes** (#7395) [observed: w6d7_38, 2026-11-25, for ModAV, the added
+//!   items and faction ranks; hypothesis: reported in #7395 from capture t4b_07,
+//!   2026-12-11, not committed, for SetAV and spells: two spawned GSSettlerAAM given
+//!   SetAV Variable05, ModAV Strength 3, AddItem Caps 123 and AddSpell
+//!   JasonBrightGlowSpell, killed and raised]:
 //!   - `ResurrectActor 0` (`Game::resurrect_actor` with 0) is a full reset: everything
 //!     above, and what scripts gave it goes: actor values set or modified, S.P.E.C.I.A.L.
 //!     included (Variable05 1 to 0, Strength 8 to 5), the spells added (IsSpellTarget 1 to
@@ -42,7 +44,9 @@
 //!     PlaceAtMe actors and rs1 a placed one; this split is how both are read].
 //!   - `ResurrectActor 1` stands it up as it was: nothing rolled again, no items made up
 //!     or taken, actor values, items and spells as scripts left them (Variable05 2, Strength
-//!     8, Caps 131, IsSpellTarget 1, all kept).
+//!     8, Caps 131, IsSpellTarget 1, all kept). That a leveled actor's picks are not
+//!     rolled again is [hypothesis: both captures raised actors with no TPLT; the owner's
+//!     2026-10-17 "rerolls any level list" names no flag; observer check 7395-resurrect-actor-items-and-picks].
 //!   - Not settled by the captures and kept as they were [hypothesis]: packages,
 //!     essential, AI off, dispositions stay with both; the temporary modifiers of effects
 //!     still on it; the player (`ResurrectActor` on the player resets nothing).
@@ -133,14 +137,16 @@ impl Game<'_> {
     /// `actor.ResurrectActor animate` (module notes): with 0 a dead actor is generated
     /// again and loses what scripts gave it (actor values set and modified, items added,
     /// spells added); with 1 it stands up as it was, nothing rolled again [observed:
-    /// #7395's captures t4b_07 and w6d7_38].
+    /// w6d7_38 for ModAV and items; hypothesis: t4b_07, reported in #7395, for SetAV and
+    /// spells, and the picks not rolled with 1, observer check 7395-resurrect-actor-items-and-picks].
     pub fn resurrect_actor(&mut self, r: FormId, animate: bool) {
         self.raise(r, animate, if animate { Raise::AsItWas } else { Raise::Reset });
     }
 
     fn raise(&mut self, r: FormId, animate: bool, how: Raise) {
         let was_dead = self.is_dead(r);
-        // Generated again: its picks rolled anew (not with ResurrectActor 1).
+        // Generated again: its picks rolled anew (not with ResurrectActor 1
+        // [hypothesis], module notes).
         let regenerate = was_dead && how != Raise::AsItWas;
         // What scripts gave it goes: ResurrectActor 0 on a dead actor that is not the
         // player (ResurrectActor on the player is not settled, resurrect.md §4).
@@ -201,9 +207,9 @@ impl Game<'_> {
 
     /// ResurrectActor 0: the actor values scripts set or modified go back to the
     /// record's, S.P.E.C.I.A.L. included, and the spells scripts added leave it with their
-    /// effects [observed: #7395's captures: t4b_07, Variable05 1 to 0, Strength 8 to 5,
-    /// JasonBrightGlowSpell gone; w6d7_38, ModAV gone]. Faction ranks stay [observed:
-    /// w6d7_38]. Its carried items are reset in [`Game::roll_again`].
+    /// effects [observed: w6d7_38, ModAV gone; hypothesis: reported in #7395 from
+    /// t4b_07, Variable05 1 to 0, Strength 8 to 5, JasonBrightGlowSpell gone]. Faction
+    /// ranks stay [observed: w6d7_38]. Its carried items are reset in [`Game::roll_again`].
     fn forget_what_scripts_gave(&mut self, r: FormId) {
         if let Some(e) = self.extra.get_mut(&r) {
             e.actor_values.clear();

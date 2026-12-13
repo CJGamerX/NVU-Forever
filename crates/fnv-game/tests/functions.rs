@@ -699,6 +699,8 @@ fn resurrect_generates_a_dead_actor_again_where_it_lies() {
     g.stand_where_the_body_lies(adult, [180.0, -10.0, 9.0]);
     assert_eq!(g.world.peek(adult).unwrap().pos, [180.0, -10.0, 9.0]);
     assert!(g.teleported.contains(&adult));
+    // That flag 1 rolls a leveled actor's picks not at all is a hypothesis (#7395;
+    // observer check 7395-resurrect-actor-items-and-picks).
     assert_eq!(g.rolls(adult), 0, "ResurrectActor 1 rolls nothing (#7395)");
     assert_eq!(g.take_resurrections(), vec![fnv_game::resurrect::Resurrection { actor: adult, animate: true, regenerated: true, rolls: 0, restocked: 0 }]);
     assert!(g.take_resurrections().is_empty());

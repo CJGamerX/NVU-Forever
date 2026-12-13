@@ -404,9 +404,10 @@ impl Game<'_> {
     /// `r`'s spell list and their effects end; what its record and race give it (and the
     /// engine's own abilities) stays. A spell a script added to its base
     /// (`FormChanges::base_spells`) is marked removed so it is not given back
-    /// [observed: t4b_07, JasonBrightGlowSpell added with AddSpell to a spawned
-    /// GSSettlerAAM, IsSpellTarget 1 to 0 after ResurrectActor 0; hypothesis: the same
-    /// for addictions and other spell types, the capture tried an ability only].
+    /// [hypothesis: reported in #7395 from capture t4b_07, not committed:
+    /// JasonBrightGlowSpell added with AddSpell to a spawned GSSettlerAAM, IsSpellTarget 1
+    /// to 0 after ResurrectActor 0; the same for addictions and other spell types, the
+    /// capture tried an ability only].
     pub(crate) fn drop_added_spells(&mut self, r: FormId) {
         if r == FormId::PLAYER_REF {
             return;
