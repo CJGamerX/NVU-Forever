@@ -45,6 +45,7 @@ mod theme_picture;
 mod tools;
 #[cfg(feature = "desktop")]
 mod update;
+pub mod watch;
 
 #[cfg(feature = "desktop")]
 pub use app::App;

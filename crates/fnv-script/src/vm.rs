@@ -427,6 +427,47 @@ pub enum Exit {
     Waiting,
 }
 
+/// Operands [`Vm::eval`] keeps in place before it spills to the heap. Deeper postfix
+/// stacks are rare: a condition such as `a == 1 && b == 2 || c` needs four [hypothesis:
+/// not counted over the masters; any depth stays correct, deeper ones only allocate].
+const EVAL_INLINE: usize = 16;
+
+/// The operand stack of [`Vm::eval`]: the first [`EVAL_INLINE`] values in place, the ones
+/// above them in `spill` (empty, and so never allocated, for an ordinary expression).
+/// Invariant: `spill.len() == len.saturating_sub(EVAL_INLINE)`.
+struct EvalStack {
+    inline: [Value; EVAL_INLINE],
+    len: usize,
+    spill: Vec<Value>,
+}
+
+impl EvalStack {
+    fn new() -> Self {
+        EvalStack { inline: [Value::ZERO; EVAL_INLINE], len: 0, spill: Vec::new() }
+    }
+
+    fn push(&mut self, v: Value) {
+        if self.len < EVAL_INLINE {
+            self.inline[self.len] = v;
+        } else {
+            self.spill.push(v);
+        }
+        self.len += 1;
+    }
+
+    fn pop(&mut self) -> Option<Value> {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        if self.len < EVAL_INLINE {
+            Some(self.inline[self.len])
+        } else {
+            self.spill.pop()
+        }
+    }
+}
+
 /// Descent path of `(stmt_idx, arm_idx)` from a block or loop-body root to a visited `Label`.
 type LabelPath = Vec<(usize, usize)>;
 /// Dynamically visited `(label_number, path)` entries within a single block or loop-body scope.
@@ -725,8 +766,14 @@ impl<'t, 'h> Vm<'t, 'h> {
     }
 
     /// Evaluate one expression (conditions, tests).
+    ///
+    /// The operand stack lives on the Rust stack ([`EvalStack`]) and only spills to the
+    /// heap past [`EVAL_INLINE`] operands: every `Set` and every `If` arm evaluates one
+    /// expression, and a heap vector per expression was one allocation per statement
+    /// [observed: 2026-12-12, the script profiler, 244-plugin load order: about 1 µs per
+    /// statement, ~900 ns even in scripts of plain math and variables].
     pub fn eval(&mut self, e: &Expr) -> Result<Value, VmError> {
-        let mut stack: Vec<Value> = Vec::with_capacity(e.0.len());
+        let mut stack = EvalStack::new();
         for t in &e.0 {
             let v = match t {
                 Token::Num { value, text } => Value::Num(literal(text, *value)),
@@ -784,8 +831,8 @@ impl<'t, 'h> Vm<'t, 'h> {
         // script at `if GetStage Q 100 == 1` (GetStage given an extra argument, as three
         // INFO begin scripts of FalloutNV.esm are compiled), running neither arm
         // [observed 2026-10-30, capture o4_00_probe; observer-checks.md check 32].
-        match stack.len() {
-            1 => Ok(stack[0]),
+        match stack.len {
+            1 => Ok(stack.inline[0]),
             0 => Err(VmError::Expression("empty".into())),
             n => Err(VmError::Expression(format!("{n} values left on the stack"))),
         }
@@ -1341,7 +1388,7 @@ impl XKey {
     fn cmp(&self, o: &XKey) -> std::cmp::Ordering {
         match (self, o) {
             (XKey::Num(a), XKey::Num(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
-            (XKey::Str(a), XKey::Str(b)) => a.to_lowercase().cmp(&b.to_lowercase()),
+            (XKey::Str(a), XKey::Str(b)) => cmp_lowercase(a, b),
             (XKey::Num(_), XKey::Str(_)) => std::cmp::Ordering::Less,
             (XKey::Str(_), XKey::Num(_)) => std::cmp::Ordering::Greater,
         }
@@ -1355,6 +1402,23 @@ impl XKey {
             XKey::Num(x) => XVal::Num(*x),
             XKey::Str(s) => XVal::Str(s.clone()),
         }
+    }
+}
+
+/// `a.to_lowercase().cmp(&b.to_lowercase())`, without the two copies when both are ASCII
+/// (ASCII lowercases byte by byte, so comparing the lowered bytes in place gives the same
+/// order). Every string-map lookup compares keys this way at each step of its binary
+/// search, and every new string map sorts with it, so two `String`s per comparison were
+/// paid per `m->key`, per `m["key"]` and per foreach round [observed: 2026-12-12, the
+/// script profiler, 244-plugin load order: ~5.7 µs per statement in Vanilla SWEEP's
+/// GetGameRestarted foreach loop over a string map; that these copies are a large part of
+/// it is a hypothesis]. Other text keeps the full Unicode lowering (final sigma and
+/// multi-character lowercase included).
+fn cmp_lowercase(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
     }
 }
 
@@ -1461,10 +1525,17 @@ impl ExtStore {
     }
     /// One holder fewer; an array nothing holds any more is freed with what it held
     /// [documented: xNVSE 6 frees arrays by reference counting, ext-save.md].
+    ///
+    /// The array itself is taken first without a work list; the list (allocated only when a
+    /// freed array held arrays) holds the nested ones, popped in the same order as before.
+    /// Every write to an `array_var` releases its old array, foreach once per round, so a
+    /// `vec![id]` here was one allocation per such write [observed: 2026-12-12, the script
+    /// profiler: foreach over a string map ~5.7 µs per statement].
     pub fn release(&mut self, v: &XVal) {
         let XVal::Array(id) = v else { return };
-        let mut stack = vec![*id];
-        while let Some(id) = stack.pop() {
+        let mut stack: Vec<u32> = Vec::new();
+        let mut first = Some(*id);
+        while let Some(id) = first.take().or_else(|| stack.pop()) {
             let Some(a) = self.arrays.get_mut(&id) else { continue };
             a.refs = a.refs.saturating_sub(1);
             if a.refs == 0 {
@@ -1487,12 +1558,24 @@ impl ExtStore {
 
     /// Free the arrays made since the last sweep that nothing holds (the temporaries of a
     /// statement), with what only they held.
+    ///
+    /// Runs after every statement: with nothing made it returns at once, and the emptied
+    /// list goes back with its room kept (taking it dropped the buffer, so the next
+    /// statement that made an array allocated a new one).
     pub fn sweep(&mut self) {
-        for id in std::mem::take(&mut self.fresh) {
+        if self.fresh.is_empty() {
+            return;
+        }
+        let mut fresh = std::mem::take(&mut self.fresh);
+        for id in fresh.drain(..) {
             if let Some(a) = self.arrays.get_mut(&id).filter(|a| a.refs == 0) {
                 a.refs = 1;
                 self.release(&XVal::Array(id));
             }
+        }
+        // `release` makes no array, so nothing was added meanwhile; keep the check anyway.
+        if self.fresh.is_empty() {
+            self.fresh = fresh;
         }
     }
 }
@@ -1509,7 +1592,7 @@ fn key_text(k: &XKey) -> String {
 /// without regard to case; ext-arrays.md leaves it open].
 fn same(a: &XVal, b: &XVal) -> bool {
     match (a, b) {
-        (XVal::Str(x), XVal::Str(y)) => x.to_lowercase() == y.to_lowercase(),
+        (XVal::Str(x), XVal::Str(y)) => cmp_lowercase(x, y) == std::cmp::Ordering::Equal,
         (XVal::Ref(x), XVal::Ref(y)) => x == y,
         (XVal::Array(x), XVal::Array(y)) => x == y,
         (XVal::Num(x), XVal::Num(y)) => x == y,
@@ -2450,6 +2533,12 @@ impl Vm<'_, '_> {
     }
 
     /// The loop of [`Vm::foreach`] over array `id`, its source held by the caller.
+    ///
+    /// Each round still makes a new `{"key", "value"}` string map (its id is visible to
+    /// scripts, so it is not reused), but making it no longer copies both key strings at
+    /// every comparison of its sort ([`cmp_lowercase`]), and writing it to the variable
+    /// no longer allocates a work list to release the previous round's map
+    /// ([`ExtStore::release`]) nor copies the variable's declared type in the host.
     fn foreach_array(&mut self, var: &VarRef, id: u32, body: &[Stmt]) -> Result<Flow, VmError> {
         let mut i = 0;
         loop {
@@ -3747,8 +3836,10 @@ impl Vm<'_, '_> {
         if let Some(v) = self.string_function(&lname, c)? {
             return Ok(v);
         }
-        // JIP LN's and lutana's functions (catalogue origins JIP, LU).
-        let origin = self.table.unnumbered.get(&lname).map(|u| u.origin.clone()).unwrap_or_default();
+        // JIP LN's and lutana's functions (catalogue origins JIP, LU). Borrowed from the
+        // table (which outlives the VM), not copied: one `String` per named call saved.
+        let table = self.table;
+        let origin: &str = table.unnumbered.get(&lname).map_or("", |u| u.origin.as_str());
         if lname == "validateregex" {
             return self.regex_function(&lname, c);
         }
@@ -3859,7 +3950,8 @@ impl Vm<'_, '_> {
                 None => Err(VmError::Expression(format!("{name} without its argument"))),
             }
         };
-        match name.to_ascii_lowercase().as_str() {
+        // `lname` is already the lowered name: no second copy per call.
+        match lname.as_str() {
             // `(eval Expression)` inside an expression: coerces string and array results
             // to `1.0`/`0.0` via `xeval_truthy` [observed: 2026-11-23 & 2026-11-24,
             // GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9
@@ -4475,5 +4567,86 @@ mod tests {
         assert_eq!(binary(Op::Mod, Value::Num(7.0), Value::Num(0.0)), Value::Num(7.0));
         assert_eq!(binary(Op::Div, Value::Num(10.0), Value::Num(0.0)), Value::Num(10.0));
         assert_eq!(binary(Op::Mod, Value::Num(7.5), Value::Num(2.0)), Value::Num(1.0));
+    }
+
+    /// The allocation-free key order is the order of the lowered copies it replaced, for
+    /// ASCII and non-ASCII text alike (final sigma, multi-character lowercase, mixed).
+    #[test]
+    fn cmp_lowercase_matches_lowered_copies() {
+        let words = [
+            "", "a", "A", "b", "B", "key", "KEY", "Key", "value", "VALUE", "keys", "ke", "k_y", "k[y", "Z", "z",
+            "_", "@", "`", "{", "0", "9", "Ärger", "ärger", "ÄRGER", "äb", "ΟΔΟΣ", "οδος", "İx", "ix", "straße",
+            "STRASSE", "\u{7f}", "\u{80}",
+        ];
+        for a in words {
+            for b in words {
+                assert_eq!(cmp_lowercase(a, b), a.to_lowercase().cmp(&b.to_lowercase()), "{a:?} vs {b:?}");
+                assert_eq!(
+                    XKey::Str(a.into()).cmp(&XKey::Str(b.into())),
+                    a.to_lowercase().cmp(&b.to_lowercase()),
+                    "XKey {a:?} vs {b:?}"
+                );
+                assert_eq!(
+                    same(&XVal::Str(a.into()), &XVal::Str(b.into())),
+                    a.to_lowercase() == b.to_lowercase(),
+                    "same {a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    /// The in-place operand stack pops what was pushed, last first, below and above the
+    /// spill point, and reports empty the same way a vector did.
+    #[test]
+    fn eval_stack_is_a_stack_past_the_inline_part() {
+        let mut s = EvalStack::new();
+        assert_eq!(s.pop(), None);
+        let n = EVAL_INLINE * 2 + 3;
+        for i in 0..n {
+            s.push(Value::Num(i as f64));
+            assert_eq!(s.len, i + 1);
+        }
+        assert_eq!(s.spill.len(), n - EVAL_INLINE);
+        for i in (0..n).rev() {
+            assert_eq!(s.pop(), Some(Value::Num(i as f64)));
+        }
+        assert_eq!(s.pop(), None);
+        assert_eq!(s.len, 0);
+        s.push(Value::Ref(7));
+        assert_eq!(s.inline[0], Value::Ref(7));
+    }
+
+    /// Releasing an array frees it and, with it, the arrays only it held, nested deeper
+    /// than one level, and leaves an array something else still holds; a sweep after a
+    /// statement frees the unheld temporaries and keeps the held ones.
+    #[test]
+    fn release_and_sweep_free_what_nothing_holds() {
+        let mut x = ExtStore::default();
+        let inner = x.new_array(ArrayKind::List, vec![(XKey::Num(0.0), XVal::Num(1.0))]);
+        let shared = x.new_array(ArrayKind::List, Vec::new());
+        let mid = x.new_array(ArrayKind::List, vec![(XKey::Num(0.0), XVal::Array(inner))]);
+        let outer = x.new_array(
+            ArrayKind::StringMap,
+            vec![(XKey::Str("value".into()), XVal::Array(mid)), (XKey::Str("Key".into()), XVal::Array(shared))],
+        );
+        let temp = x.new_array(ArrayKind::Map, Vec::new());
+        // A variable holds `outer`, another holds `shared`.
+        x.retain(&XVal::Array(outer));
+        x.retain(&XVal::Array(shared));
+        x.sweep();
+        assert!(x.array(temp).is_none(), "an unheld temporary is swept");
+        for id in [inner, shared, mid, outer] {
+            assert!(x.array(id).is_some(), "array {id} is held");
+        }
+        assert_eq!(x.array(outer).map(|a| a.entries[0].0.clone()), Some(XKey::Str("Key".into())), "keys sorted without regard to case");
+        x.release(&XVal::Array(outer));
+        assert!(x.array(outer).is_none() && x.array(mid).is_none() && x.array(inner).is_none());
+        assert_eq!(x.array(shared).map(|a| a.refs), Some(1), "still held by its variable");
+        x.release(&XVal::Array(0));
+        x.release(&XVal::Num(3.0));
+        assert_eq!(x.arrays.len(), 1);
+        // A second statement's sweep with nothing new does nothing.
+        x.sweep();
+        assert_eq!(x.arrays.len(), 1);
     }
 }

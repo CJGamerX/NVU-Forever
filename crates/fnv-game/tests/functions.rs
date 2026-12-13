@@ -2255,6 +2255,20 @@ fn animation_state_told_by_the_engine() {
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 0.0);
     g.set_furniture_use(adult, Some(FurnitureUse { reference: FormId(CONT_REF), marker_id: 11, state: 3 }));
     assert_eq!(call(&mut g, 0x1070, Some(ADULT_REF), &[]), 1.0);
+    // An idle the engine reports playing is the SpecialIdle group (#7636: Montgomery's
+    // vent jump in Operation Anchorage); the body's own group still answers for itself.
+    g.set_furniture_use(adult, None);
+    let plays = |g: &mut Game, name: &str| {
+        let arg = group(g, name);
+        call(g, 0x1128, Some(ADULT_REF), &[arg])
+    };
+    g.set_anim_state(adult, AnimState { group: Some("Idle"), ..Default::default() });
+    assert_eq!(plays(&mut g, "SpecialIdle"), 0.0);
+    g.set_idle_playing(adult, Some(FormId(CONT_REF)));
+    assert_eq!(plays(&mut g, "SpecialIdle"), 1.0);
+    assert_eq!(plays(&mut g, "Idle"), 1.0);
+    g.set_idle_playing(adult, None);
+    assert_eq!(plays(&mut g, "SpecialIdle"), 0.0);
 }
 
 /// The miscellaneous statistics the rules count (docs/spec-notes/misc-stats.md), and

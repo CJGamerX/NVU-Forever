@@ -332,11 +332,14 @@ pub struct SwayInput {
     pub on: bool,
     /// The sprint's share (0–1): a larger bob (`crate::sprint_view`).
     pub sprint: f32,
+    /// The share of the sway and breathing down the sights kept (0–1): the held breath's
+    /// down a gun's sights (`nvf_play::tweaks::sights_steady`, #6527), 1 otherwise.
+    pub steady: f32,
 }
 
 impl Default for SwayInput {
     fn default() -> Self {
-        SwayInput { dt: 0.0, heading: 0.0, pitch: 0.0, velocity: Vec2::ZERO, vertical: 0.0, phase: 0.0, sights: false, sneaking: false, airborne: false, heft: 1.0, breathing: true, hard_landings: true, raised: 0.0, drawn: 0.0, kick: 0.0, punch: Vec3::ZERO, exertion: 0.0, reloading: 0.0, on: false, sprint: 0.0 }
+        SwayInput { dt: 0.0, heading: 0.0, pitch: 0.0, velocity: Vec2::ZERO, vertical: 0.0, phase: 0.0, sights: false, sneaking: false, airborne: false, heft: 1.0, breathing: true, hard_landings: true, raised: 0.0, drawn: 0.0, kick: 0.0, punch: Vec3::ZERO, exertion: 0.0, reloading: 0.0, on: false, sprint: 0.0, steady: 1.0 }
     }
 }
 
@@ -550,12 +553,14 @@ impl ViewSway {
         self.crouched.step(f32::from(u8::from(i.sneaking)), stance, dt);
         let (a, n) = (self.sighted.value.clamp(0.0, 1.0), self.crouched.value.clamp(0.0, 1.0));
         let mix = |share: f32, by: f32| 1.0 + (share - 1.0) * by;
-        let sway_share = g * mix(SIGHTS_SWAY, a);
+        // A held breath down the sights steadies their sway and breathing further (#6527).
+        let sights_sway = SIGHTS_SWAY * i.steady.clamp(0.0, 1.0);
+        let sway_share = g * mix(sights_sway, a);
         let bob_calm = g * mix(SIGHTS_BOB, a) * mix(SNEAK_BOB, n);
         let hush = 1.0 - smoothstep(LIFT_HUSH_FROM, LIFT_HUSH_FULL, -soft_clamp(self.lift.out.value, MAX_LIFT * heft));
         let (bob_share, bob_carried) = (bob_calm * self.bob.value * hush, bob_calm * self.bob_carry.value);
         let breath_calm = mix(SNEAK_BREATH, n);
-        let breath_share = g * self.breath * heft * (1.0 + (EXERTED_SIZE - 1.0) * exertion) * (breath_calm + (SIGHTS_SWAY - breath_calm) * a);
+        let breath_share = g * self.breath * heft * (1.0 + (EXERTED_SIZE - 1.0) * exertion) * (breath_calm + (sights_sway - breath_calm) * a);
         let recoil_share = g * mix(SIGHTS_RECOIL, a);
         let back = -soft_clamp(-self.recoil[0].value, MAX_RECOIL_BACK) * recoil_share;
         let kick_up = soft_clamp(self.recoil[1].value, MAX_RECOIL_UP) * recoil_share;
@@ -683,6 +688,20 @@ mod tests {
             most = most.max(p.offset.x.abs());
         }
         assert!(most > 0.8 * BREATH_WIDTH && most <= BREATH_WIDTH + 1e-4, "a small drift: {most}");
+    }
+
+    #[test]
+    fn a_held_breath_steadies_the_breathing_down_the_sights() {
+        // #6527: down a non-scoped gun's sights, the held breath keeps its share
+        // (Held Breath Sway, 0.2 by default) of the sights' drift; away from them none.
+        let most = |sights: bool, steady: f32| {
+            let mut s = ViewSway::default();
+            (0..600).map(|_| s.update(SwayInput { sights, steady, ..input(0.0, Vec2::ZERO, 0.0) }).offset.x.abs()).skip(300).fold(0.0f32, f32::max)
+        };
+        let (free, held) = (most(true, 1.0), most(true, 0.2));
+        assert!(free > 0.0);
+        assert!((held / free - 0.2).abs() < 0.02, "{held} of {free}");
+        assert!((most(false, 0.2) - most(false, 1.0)).abs() < 1e-5, "only down the sights");
     }
 
     #[test]

@@ -844,6 +844,11 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     }
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
+    // Test aid: this save reads as one a nightly of this release made (smoke
+    // `save-nightly-warning`, docs/design/nightly-channel.md §6).
+    if std::env::var("NVF_PLAY_TEST_SAVE_NIGHTLY").is_ok_and(|n| n == name) {
+        header.build = Some(format!("{}+nightly.20261210.1", nvf_build::VERSION));
+    }
     // A co-op guest's save: its own game, with the character as it is now.
     let (game, engine) = match world.get_resource::<SoloBase>().and_then(|s| s.0.as_deref()) {
         Some(solo) => {

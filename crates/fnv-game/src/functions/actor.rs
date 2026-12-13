@@ -1152,14 +1152,29 @@ fn teammates_unprotected(g: &Game) -> bool {
 /// (SetActorRefEssential) or its base's (ACBS, changed by SetEssential). The reference
 /// flag cannot clear the base's [documented: catalogue notes of SetActorRefEssential].
 /// A teammate in Hardcore reads 0 (the SetPlayerTeammate note, [`essential`]).
+///
+/// SetEssential writes the named base's own ACBS Essential bit [observed:
+/// docs/spec-notes/save-files.md, NPC_ change flag bit 1], so its write is read where
+/// that bit is: on the Base Data source, the template a `Use Base Data` chain ends at
+/// (#7072). A child whose Base Data comes from a template reads the template's write,
+/// and a write on the child itself (or on a middle link of the chain) is hidden by the
+/// template as its own ACBS bit is [hypothesis: ext-last-core.md §10]. A reference
+/// placed with a leveled list or a temporary clone keeps reading its placed base's
+/// write as before [design]; leveled spawns are left to their own check
+/// (docs/spec-notes/unconscious.md §2 rule 2, the spawned trooper).
 pub fn essential_flagged(g: &Game, r: FormId) -> bool {
     if teammates_unprotected(g) && g.is_teammate(r) {
         return false;
     }
     let base = base_of(g, r);
-    let base_flag = base
+    let source = g.base_data_source(r);
+    let set_on = match (base, source) {
+        (Some(b), Some((id, _))) if g.data.actors.contains_key(&b) => Some(id),
+        _ => base,
+    };
+    let base_flag = set_on
         .and_then(|b| g.forms.essential.get(&b).copied())
-        .unwrap_or_else(|| g.base_data_source(r).is_some_and(|(id, d)| g.acbs_flag(id, d, crate::actor_values::acbs::ESSENTIAL, |d| d.essential)));
+        .unwrap_or_else(|| source.is_some_and(|(id, d)| g.acbs_flag(id, d, crate::actor_values::acbs::ESSENTIAL, |d| d.essential)));
     base_flag || g.extra.get(&r).and_then(|e| e.essential).unwrap_or(false)
 }
 

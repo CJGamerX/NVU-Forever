@@ -165,6 +165,7 @@ pub mod nvse_jippp;
 pub mod nvse_pp_devkit;
 pub mod nvse_knvse;
 pub mod nvse_small;
+pub mod script_profile;
 pub mod script_runner;
 pub mod nvse_sup1;
 pub mod nvse_sup3;
