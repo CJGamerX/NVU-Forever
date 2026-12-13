@@ -1582,3 +1582,8 @@ name = "Français"
 "Code mod selection applies on the next game load or new game." = "La sélection s’applique au prochain chargement ou à la prochaine nouvelle partie."
 "Code mod setting saved." = "Paramètre du mod enregistré."
 "Could not save the code mod change. Check the setting's type and bounds." = "Impossible d’enregistrer la modification. Vérifiez le type et les limites du paramètre."
+# [design, #5908; engine/nvforever/src/coop.rs] Co-op: what a guest reads while the host loads a save, and when the lobby does not come back. {host} and {why} are filled in.
+"{host} is loading a save: waiting for their game" = "{host} charge une sauvegarde : en attente de sa partie"
+"Reconnected to {host}: back in their game" = "Reconnecté à {host} : de retour dans sa partie"
+"{host}'s lobby ended: their game did not come back from loading the save" = "Le salon de {host} est terminé : sa partie n'est pas revenue après le chargement de la sauvegarde"
+"The lobby could not be opened again after loading the save ({why}): create a new one to play together" = "Le salon n'a pas pu être rouvert après le chargement de la sauvegarde ({why}) : créez-en un nouveau pour jouer ensemble"

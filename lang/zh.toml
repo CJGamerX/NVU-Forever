@@ -2819,3 +2819,8 @@ name = "简体中文"
 "Code mod selection applies on the next game load or new game." = "模组选择会在下次读档或开始新游戏时生效。"
 "Code mod setting saved." = "代码模组设置已保存。"
 "Could not save the code mod change. Check the setting's type and bounds." = "无法保存更改。请检查设置的类型和取值范围。"
+# [design, #5908; engine/nvforever/src/coop.rs] Co-op: what a guest reads while the host loads a save, and when the lobby does not come back. {host} and {why} are filled in.
+"{host} is loading a save: waiting for their game" = "{host} 正在读取存档：等待其游戏"
+"Reconnected to {host}: back in their game" = "已重新连接到 {host}：回到其游戏中"
+"{host}'s lobby ended: their game did not come back from loading the save" = "{host} 的大厅已结束：读取存档后其游戏没有恢复"
+"The lobby could not be opened again after loading the save ({why}): create a new one to play together" = "读取存档后无法重新打开大厅（{why}）：请新建一个大厅一起游玩"

@@ -1608,3 +1608,8 @@ name = "Русский"
 "Code mod selection applies on the next game load or new game." = "Выбор вступит в силу при следующей загрузке или начале новой игры."
 "Code mod setting saved." = "Настройка мода сохранена."
 "Could not save the code mod change. Check the setting's type and bounds." = "Не удалось сохранить изменение. Проверьте тип и границы значения."
+# [design, #5908; engine/nvforever/src/coop.rs] Co-op: what a guest reads while the host loads a save, and when the lobby does not come back. {host} and {why} are filled in.
+"{host} is loading a save: waiting for their game" = "{host} загружает сохранение: ожидание игры"
+"Reconnected to {host}: back in their game" = "Снова подключено к {host}: вы вернулись в игру"
+"{host}'s lobby ended: their game did not come back from loading the save" = "Лобби {host} закрыто: игра не вернулась после загрузки сохранения"
+"The lobby could not be opened again after loading the save ({why}): create a new one to play together" = "Не удалось снова открыть лобби после загрузки сохранения ({why}): создайте новое, чтобы играть вместе"

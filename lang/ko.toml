@@ -3170,3 +3170,8 @@ name = "한국어"
 "Preview Hour" = "미리보기 시간"
 "Previewing {time} (resets on close)" = "{time} 미리보기 중 (닫으면 복원)"
 "Reset Time" = "시간 복원"
+# [design, #5908; engine/nvforever/src/coop.rs] Co-op: what a guest reads while the host loads a save, and when the lobby does not come back. {host} and {why} are filled in.
+"{host} is loading a save: waiting for their game" = "{host}님이 저장 파일을 불러오는 중: 게임을 기다리는 중"
+"Reconnected to {host}: back in their game" = "{host}님에게 다시 연결됨: 게임으로 돌아옴"
+"{host}'s lobby ended: their game did not come back from loading the save" = "{host}님의 로비가 종료됨: 저장 파일을 불러온 뒤 게임이 돌아오지 않음"
+"The lobby could not be opened again after loading the save ({why}): create a new one to play together" = "저장 파일을 불러온 뒤 로비를 다시 열 수 없음 ({why}): 함께 하려면 새 로비를 만드세요"
