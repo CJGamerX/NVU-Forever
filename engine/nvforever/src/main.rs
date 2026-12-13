@@ -131,6 +131,7 @@ mod knockouts;
 mod coop;
 mod emote_play;
 mod puppet_pipboy;
+mod puppet_use;
 mod mate_heads;
 mod split;
 mod player_knockdown;
@@ -3062,6 +3063,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(emote_play::EmotePlayPlugin);
             // The other players' raised Pip-Boy arm on their puppets (puppet_pipboy.rs).
             app.add_plugins(puppet_pipboy::PuppetPipboyPlugin);
+            // The other players' eating, drinking and injecting on their puppets (puppet_use.rs).
+            app.add_plugins(puppet_use::PuppetUsePlugin);
             // The other players' name tags over their drawn heads, seated or not (mate_heads.rs).
             app.add_plugins(mate_heads::MateHeadsPlugin);
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
