@@ -477,8 +477,16 @@ pub(crate) fn above_trust(cos: f32) -> f32 {
 /// normal is taken ([`depth_normal`]). The step is measured at the pixel's depth (the neighbour
 /// taken along its own view ray to it: one pixel's width there, about 0.1-0.2 % of the distance at
 /// 720p), so a rail one pixel wide standing more than about a pixel's width proud of the wall
-/// behind it is a ridge and one nearer the wall tilts its normal by at most 45 degrees; under the
-/// first rule (a jump of 1 % of the distance, about 5-8 pixels' width) up to about 80. Measured
+/// behind it is a ridge. One nearer the wall keeps the geometric normal, tilted from the wall's
+/// normal by at most about 45 degrees at the screen's centre (under the first rule, a jump of 1 %
+/// of the distance, about 5-8 pixels' width, up to about 80). Off the axis that bound loosens
+/// [design: reasoning on paper, not measured]: the neighbour whose sideways step perspective
+/// shortens (toward the centre for a pixel before both its neighbours, away from it for one
+/// behind both) lies a step of about `w (1 - t s)` sideways (`w` one pixel's width, `t` the
+/// tangent off the axis, `s` the jump over `w`), so where it is the nearer one just under the
+/// limit the normal tilts by about 87 degrees from the wall's normal at a tangent of 1 (`s` 0.95;
+/// 42 from the view ray) and past 90 farther out (about 116 at 1.5, `s` 0.99; 60 from the view
+/// ray), still turned to the eye. Measured
 /// between the two points instead, the step off the screen's centre grows with the jump (by the
 /// jump times the tangent of the pixel's angle off the axis), and from about 45 degrees off it no
 /// jump would be steep enough. A plane's two neighbours lie on opposite sides; a gently curved
@@ -2130,8 +2138,11 @@ mod tests {
     /// distance wide): a wire one pixel wide standing 1.5 units proud of a wall at 300 units (3
     /// pixels' width, half the first rule's 1 %: its normal tilted about 72 degrees) takes the
     /// buffer's normal, on the screen's axis and 56 degrees off it (where the step between the two
-    /// points is wider than the jump); a floor seen grazing from 100 units up at 5000 units and a
-    /// pipe of radius 5 at its nearest pixel at 300 units keep the geometric normal.
+    /// points is wider than the jump); a pixel 0.2 units before the wall keeps a geometric normal
+    /// under 45 degrees from the wall's (both neighbours at one depth: the outward one is taken);
+    /// off the axis, just under the limit, with the inward neighbour the nearer, the normal tilts
+    /// past 45 degrees and still faces the eye; a floor seen grazing from 100 units up at 5000
+    /// units and a pipe of radius 5 at its nearest pixel at 300 units keep the geometric normal.
     #[test]
     fn a_ridge_is_a_slope_against_one_pixels_step() {
         const PIXEL: f32 = 0.0016;
@@ -2150,6 +2161,19 @@ mod tests {
             let close = |x: f32| at(u + x, 0.0, 300.2);
             let n = depth_normal(o, close(PIXEL), close(-PIXEL), down, up, fallback);
             assert!(n != fallback && n.dot(Vec3::Z) > 0.7, "0.2 units before the wall, under a pixel: tilted from the wall's normal by under 45 degrees: {n}");
+        }
+        // Off the axis, just under the limit, the inward neighbour (toward the screen's centre) a
+        // little nearer than the outward one: it is taken, its sideways step shortened by
+        // perspective, and the normal tilts far past 45 degrees from the wall's; all the rule
+        // promises is a normal, finite and turned to the eye.
+        for (u, s) in [(1.0, 0.95), (1.5, 0.99)] {
+            let (z, w) = (300.0, PIXEL * 300.0);
+            let o = at(u, 0.0, z).unwrap();
+            let (right, left) = (at(u + PIXEL, 0.0, z + (s + 0.005) * w), at(u - PIXEL, 0.0, z + s * w));
+            let n = depth_normal(o, right, left, at(u, -PIXEL, z), at(u, PIXEL, z), fallback);
+            assert!(n != fallback && n.is_finite() && (n.length() - 1.0).abs() < 1e-4, "{u} off the axis, {s} of the limit: the geometric normal: {n}");
+            assert!(n.dot(o) < 0.0, "{u} off the axis, {s} of the limit: turned to the eye: {n}");
+            assert!(n.dot(Vec3::Z) < 0.7, "{u} off the axis, {s} of the limit: the 45-degree bound of the screen's centre does not hold here: {n}");
         }
         // A floor 100 units under the eye, the view level; the pixel 0.02 below the horizon.
         let floor = |v: f32| at(0.0, v, 100.0 / -v);

@@ -6271,8 +6271,15 @@ encodes and decodes). Every value 0 means "no data".
   the wall across the jump and its normal came out nearly at right angles to the view ray
   [design]). The fifth round's first rule was a jump of 1 % of the distance (about 5-8 pixels'
   width at 720p), so a rail standing less than that proud of the wall could still tilt its normal
-  by up to about 80 degrees; as a slope it is a ridge from about a pixel's width proud and tilts by
-  at most 45 degrees below that. The step is not measured between the two points: off the
+  by up to about 80 degrees; as a slope it is a ridge from about a pixel's width proud, and below
+  that its normal tilts from the wall's by at most about 45 degrees at the screen's centre. Off
+  the axis that bound loosens [design: reasoning on paper, not measured]: the neighbour whose
+  sideways step perspective shortens (toward the centre for a pixel before both its neighbours)
+  lies about one pixel's width times (1 - the tangent off the axis x the jump's share of the
+  limit) sideways, so where it is the nearer one just under the limit the normal tilts about 87
+  degrees from the wall's at a tangent of 1 (42 from the view ray) and past 90 farther out (about
+  116 at a tangent of 1.5, 60 from the view ray), still turned to the eye (the test
+  `a_ridge_is_a_slope_against_one_pixels_step` holds only that). The step is not measured between the two points: off the
   screen's centre that grows with the jump itself (by the jump times the tangent of the angle off
   the axis), and from about 45 degrees off no jump would be steep enough. A plane's two neighbours
   lie on opposite sides, a grazing floor's too; a gently curved surface's at its nearest pixel on
