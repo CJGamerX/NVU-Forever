@@ -2028,7 +2028,9 @@ bloatfly and protectron folders also keep stance clips there.
 
 - A creature without a drawable weapon gets as its arms each embedded weapon it carries
   whose stance its skeleton has (root or `specialanims`), and its own attack where its
-  folder has `h2hattack…` clips (a fire gecko bites and breathes fire).
+  folder has `h2hattack…` clips (a fire gecko bites and breathes fire). Only weapons its
+  weapon list (CREA LNAM) holds count (#6656, spec-notes/creature-weapon-list.md): the
+  golden geckos carry the fire geckos' breath with no list, and only bite.
 - The arm in use is drawn as a weapon without a model (its stance's draw cycle and aim);
   `npc_combat` fights with it as with any weapon: a gun shoots its projectile from the
   WEAP NNAM node, a melee weapon strikes with its damage and reach, its clips are the
