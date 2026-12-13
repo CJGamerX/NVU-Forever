@@ -896,7 +896,13 @@ test checks the name against `functions.json`). Dispatch is by opcode only.
 - **Added with dialogue (3, 2026-10-10, docs/spec-notes/dialogue.md §6)**:
   StartConversation (with the player as target: the conversation starts at once),
   GetTalkedToPC, GetDialogueEmotion. All three were stubs before; they are still named
-  in the stub list below as it stood after round 4.
+  in the stub list below as it stood after round 4. A StartConversation whose speaker
+  must first walk up to the player (the walk-up it still owes, `Game::walk_up_greets`)
+  is dropped for good when the speaker is disabled, dies or is deleted before it gets
+  there: an Enable soon after does not bring it back, and the conversation starts only
+  if a script calls StartConversation again (`functions::refs::drop_orders`, with the
+  script's weapon use and Look) [design, #7043; what the original does with an owed
+  walk-up across a Disable and Enable is not observed].
 - **Furniture (2026-10-10)**: GetSitting, GetSleeping, GetFurnitureMarkerID,
   IsCurrentFurnitureRef and IsCurrentFurnitureObj answer from the use set on the actor
   (`Game::set_furniture_use`, docs/spec-notes/furniture.md §2–3); 0 for an actor on no

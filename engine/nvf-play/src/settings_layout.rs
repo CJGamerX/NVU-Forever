@@ -353,7 +353,7 @@ mod shared_table_tests {
     /// full-detail scenery row; #3014's distant objects row; #2993's aerial perspective row;
     /// #2995's night sky detail row; #3013's distant lights row; #3322's terrain parallax row;
     /// #2991's volumetric clouds row; #3348's HDR output row; #3783's occlusion culling row;
-    /// #3032's volumetric light row and its strength; #3776's world decal limit row;
+    /// #3032's volumetric light row and its strength; #3776's world decal limit row; #3780's texture size row;
     /// #3843's localized armor DT/DR row; the casino screens' poker tables and Caravan tips
     /// rows; the physical lighting, subsurface scattering and screen-space bounce light rows; the Light campfires row;
     /// #4690's tonemapping preset row; the Pip-Boy glance row; the third-person body motion
@@ -511,6 +511,7 @@ mod shared_table_tests {
         ("fps-counter-ram", "Display"),
         ("fps-counter-loaded", "Display"),
         ("fps-counter-upscaling", "Display"),
+        ("fps-counter-version", "Display"),
         ("display-sync", "Display"),
         ("frame-cap", "Display"),
         ("physics-rate", "Display"),
@@ -551,6 +552,7 @@ mod shared_table_tests {
         ("terrain-parallax-contrast", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
         ("occlusion-culling", "Graphics"),
+        ("texture-size", "Graphics"),
         ("full-detail", "Graphics"),
         ("distant-objects", "Graphics"),
         ("smooth-terrain", "Graphics"),

@@ -3882,6 +3882,7 @@ impl Core {
                         | AiEvent::Resumed { .. }
                         | AiEvent::Approach { .. }
                         | AiEvent::Follow { .. }
+                        | AiEvent::FollowNoWay { .. }
                         | AiEvent::Talk { .. }
                         | AiEvent::NoTalk { .. }
                         | AiEvent::TalkUnseen { .. }
@@ -4049,15 +4050,21 @@ impl Core {
                     b.standing.insert(r.actor.0, [agent.walker.feet[0], agent.walker.feet[1]]);
                 }
             }
-            // The furniture it is to use, once it stands there.
-            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0)).map(|f| f.0);
+            // The furniture it is to use, once it stands there. None while it is dead or
+            // knocked out, also before the AI has let go of it (an update it skipped): a
+            // body that fell is not seated (#7043). SetUnconscious alone keeps it (a
+            // sleeper in bed, `RefExtra::fallen`).
+            let extra = game.extra.get(&r.actor);
+            let fallen = extra.is_some_and(|e| e.fallen());
+            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !fallen).map(|f| f.0);
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
                 r.restart = true;
             }
             // `held` dates from before this frame's `social`: a talk begun since counts too.
-            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !game.extra.get(&r.actor).is_some_and(|e| e.dead || e.out_cold());
-            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none();
+            r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !extra.is_some_and(|e| e.dead || e.out_cold());
+            // No idle marker's idles for one dead or out cold (#7043).
+            let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none() && !extra.is_some_and(|e| e.dead || e.out_cold());
             r.stand = still.then(|| match agent.sandbox.as_ref().map(|s| s.doing) {
                 Some(Doing::AtIdleMarker(m)) => game.world.placed.get(m).map(|p| p.base),
                 _ => None,
@@ -4205,6 +4212,7 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             doors.len()
         ),
         AiEvent::CaughtUp { target, away, stop_at, .. } => format!("has caught up with {}: {away:.0} units away, stops within {stop_at:.0}", n(target)),
+        AiEvent::FollowNoWay { package, target, why, retry } => format!("finds no way after {} ({}): {why}; stands, tries again in {retry:.0}s", n(target), n(package)),
         AiEvent::NoTalk { package, why } => format!("does not talk ({}): {why}", n(package)),
         AiEvent::AwaitsTrigger { package, away } => format!("waits for the player to step into its trigger location ({}): {away:.0} units away; the player is not walked", n(package)),
         AiEvent::TalkUnseen { package, target, away } => format!("waits to talk to {} ({}): {away:.0} units away, with something solid between", n(target), n(package)),
@@ -5697,7 +5705,7 @@ pub(crate) mod tests {
         let way = heading_of([0.0, -100.0]);
         let attacker = [0.0, 400.0, 0.0];
         residents.core.ai.agents.get_mut(&actor).unwrap().walker.heading = way;
-        let fleeing = Flight { from: FormId(0x4E00_0EC3), from_at: attacker, since: 1.0, spot: Some(([0.0, -1700.0, 0.0], FleeBy::Cover)), arrived: None, forced: false };
+        let fleeing = Flight { from: FormId(0x4E00_0EC3), from_at: attacker, since: 1.0, spot: Some(([0.0, -1700.0, 0.0], FleeBy::Cover)), arrived: None, forced: false, cornered: None };
         let lock = (!crate::npc_combat::runs_off(Some(fleeing))).then_some((0x4E00_0EC3, attacker));
         assert!(lock.is_none(), "fleeing to cover, on its way: no lock on its attacker");
         let dt = 1.0 / 60.0;

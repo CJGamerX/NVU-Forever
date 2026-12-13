@@ -113,3 +113,32 @@ fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
     g.tick_packages();
     assert_eq!(chosen(&g), actors);
 }
+
+/// An actor a script created (PlaceAtMe) that runs a package stays in the periodic choice
+/// once it is in an unloaded cell, as a placed actor does; one that runs none does not,
+/// and a deleted one leaves it (#7046).
+#[test]
+fn unloaded_created_actors_running_a_package_stay_in_the_periodic_choice() {
+    use crate::{data::ActorDef, package::PackageDef};
+
+    let (mut data, mut forms, refs) = empty_game();
+    let (cell, far) = (FormId(0x8001), FormId(0x8004));
+    let package = FormId(0x8002);
+    let base = FormId(0x8003);
+    data.package_defs.insert(package, PackageDef::default());
+    data.actors.insert(base, ActorDef { packages: vec![package], ..Default::default() });
+    data.sigs.insert(base, *b"NPC_");
+    forms.sigs.insert(base, *b"NPC_");
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.loaded_cells.insert(cell);
+    let running = g.create_at(base, Some(far), [0.0; 3], [0.0; 3]).unwrap();
+    let idle = g.create_at(base, Some(far), [0.0; 3], [0.0; 3]).unwrap();
+    g.extra.entry(running).or_default().current_package = Some(package);
+
+    let actors = g.package_actors();
+    assert!(actors.contains(&running), "an unloaded created actor running a package");
+    assert!(!actors.contains(&idle), "an unloaded created actor running none");
+
+    g.world.set_deleted(running, true).unwrap();
+    assert!(!g.package_actors().contains(&running), "a deleted created actor");
+}
