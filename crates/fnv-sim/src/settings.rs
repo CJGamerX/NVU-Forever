@@ -57,6 +57,26 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     ("fSandboxDurationMultWandering", Setting::Float(0.5)),
     ("iMinSandboxRescanSeconds", Setting::Int(3)),
     ("iMaxSandboxRescanSeconds", Setting::Int(6)),
+    // [documented: the built-in defaults the running game 1.4.0.525 reports for these
+    // 16 names, which FalloutNV.esm omits as GMST records (#7030); the same numbers are
+    // the Rust fallbacks in crates/fnv-game detection.rs / awareness.rs, which the engine
+    // reads through World::setting_f32].
+    ("fSneakDistanceAttenuationExponent", Setting::Float(2.0)),
+    ("fDetectionNightEyeBonus", Setting::Float(3.0)),
+    ("fSneakPerceptionSkillMin", Setting::Float(10.0)),
+    ("fSneakPerceptionSkillMax", Setting::Float(90.0)),
+    ("fSneakCombatMod", Setting::Float(-0.4)),
+    ("iSneakLevelBonus", Setting::Int(5)),
+    ("iSneakStartBonus", Setting::Int(50)),
+    ("iSneakStartBonusLevelPenatly", Setting::Int(10)),
+    ("iMediumArmorStealthPenalty", Setting::Int(10)),
+    ("iHeavyArmorStealthPenalty", Setting::Int(20)),
+    ("fSneakNoticedMin", Setting::Float(-20.0)),
+    ("fCombatDetectionLostTime", Setting::Float(15.0)),
+    ("fCombatTargetLostRemoveTime", Setting::Float(30.0)),
+    ("fCombatSearchTargetHiddenRemoveTime", Setting::Float(10.0)),
+    ("fCombatSearchTargetHiddenMaxTime", Setting::Float(20.0)),
+    ("fDetectionEventExpireTime", Setting::Float(10.0)),
 ];
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
@@ -134,6 +154,24 @@ mod tests {
         assert_eq!(builtin_default("fCharacterDefaultTurningSpeed"), Some(&Setting::Float(90.0)));
         assert_eq!(builtin_default("iAntiCheatDuration"), Some(&Setting::Int(60)));
         assert_eq!(builtin_default("fSeenDataUpdateRadius"), Some(&Setting::Float(1024.0)));
+        // #7030: the 16 built-in stealth / detection / combat-search defaults the running
+        // game reports and FalloutNV.esm omits as GMST records.
+        assert_eq!(builtin_default("fSneakDistanceAttenuationExponent"), Some(&Setting::Float(2.0)));
+        assert_eq!(builtin_default("fDetectionNightEyeBonus"), Some(&Setting::Float(3.0)));
+        assert_eq!(builtin_default("fSneakPerceptionSkillMin"), Some(&Setting::Float(10.0)));
+        assert_eq!(builtin_default("fSneakPerceptionSkillMax"), Some(&Setting::Float(90.0)));
+        assert_eq!(builtin_default("fSneakCombatMod"), Some(&Setting::Float(-0.4)));
+        assert_eq!(builtin_default("iSneakLevelBonus"), Some(&Setting::Int(5)));
+        assert_eq!(builtin_default("iSneakStartBonus"), Some(&Setting::Int(50)));
+        assert_eq!(builtin_default("iSneakStartBonusLevelPenatly"), Some(&Setting::Int(10)));
+        assert_eq!(builtin_default("iMediumArmorStealthPenalty"), Some(&Setting::Int(10)));
+        assert_eq!(builtin_default("iHeavyArmorStealthPenalty"), Some(&Setting::Int(20)));
+        assert_eq!(builtin_default("fSneakNoticedMin"), Some(&Setting::Float(-20.0)));
+        assert_eq!(builtin_default("fCombatDetectionLostTime"), Some(&Setting::Float(15.0)));
+        assert_eq!(builtin_default("fCombatTargetLostRemoveTime"), Some(&Setting::Float(30.0)));
+        assert_eq!(builtin_default("fCombatSearchTargetHiddenRemoveTime"), Some(&Setting::Float(10.0)));
+        assert_eq!(builtin_default("fCombatSearchTargetHiddenMaxTime"), Some(&Setting::Float(20.0)));
+        assert_eq!(builtin_default("fDetectionEventExpireTime"), Some(&Setting::Float(10.0)));
         assert_eq!(builtin_default("uSyntheticUnknownSetting"), None);
         assert_eq!(builtin_default("fOwnedUnknownSetting"), None);
     }
