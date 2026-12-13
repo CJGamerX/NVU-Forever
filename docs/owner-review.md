@@ -1005,6 +1005,14 @@ the bullet and note the ruling in the spec it links to.
   them on the player's first entry into the saloon after leaving Doc Mitchell. Observer check
   7257-trudy-before-sunny asks the original ([dialogue §5.1](spec-notes/dialogue.md)).
 
+- **`[UI] TileMenus=StartMenu,-StartMenu` turns the start menu's Mods page off (#7552).**
+  [design] A list naming both the Mods page and its opt-out, in either order and any case,
+  used to keep the page on (the name set it, the opt-out only cleared a default). It now
+  turns it off: the opt-out wins, as #976's "on unless the list names `-StartMenu`" reads.
+  Each name alone and the empty list are unchanged. If you rule that the name should win,
+  or the last of the two, only `TileMenus::for_run` changes
+  ([ui-tile-tree.md](design/ui-tile-tree.md) §6).
+
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
 

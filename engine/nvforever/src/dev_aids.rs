@@ -74,6 +74,7 @@ mod tests {
             ("rt_settings.rs", include_str!("rt_settings.rs")),
             ("rt_shadows.rs", include_str!("rt_shadows.rs")),
             ("solid_cores.rs", include_str!("solid_cores.rs")),
+            ("surface_buffer.rs", include_str!("surface_buffer.rs")),
             ("volumetric_clouds.rs", include_str!("volumetric_clouds.rs")),
             ("volumetric_clouds_light.rs", include_str!("volumetric_clouds_light.rs")),
             ("volumetric_clouds_lightvol.rs", include_str!("volumetric_clouds_lightvol.rs")),

@@ -176,6 +176,10 @@ pub struct Flight {
     pub spot: Option<([f32; 3], FleeBy)>,
     /// When it reached its flee spot.
     pub arrived: Option<f64>,
+    /// When it was last cornered at its spot and its confidence went up for that
+    /// ([`Game::cornered_anew`], #7053): kept when it flees on from the same foe, forgotten
+    /// when that foe leaves the boost radius.
+    pub cornered: Option<f64>,
     /// Whether a function started it (`ForceFlee`) rather than the combat AI's own morale
     /// check; only such a flight ends with `RemoveScriptPackage` [documented:
     /// schemas/script/notes.json, RemoveScriptPackage: "it cancels one a function started"].
@@ -568,10 +572,13 @@ impl Game<'_> {
     }
 
     /// `actor` starts fleeing from `from`, at `at` (again, from its flee spot, when it
-    /// fled already: it looks for a new spot).
+    /// fled already: it looks for a new spot). When it flees on from the same foe it keeps
+    /// when it was last cornered, so staying cornered does not boost it again at once
+    /// ([`Game::cornered_anew`], #7053).
     pub fn start_flight(&mut self, actor: FormId, from: FormId, at: [f32; 3]) {
         let now = self.time;
-        self.awareness.tactics.flights.insert(actor, Flight { from, from_at: at, since: now, spot: None, arrived: None, forced: false });
+        let cornered = self.awareness.tactics.flights.get(&actor).filter(|f| f.from == from).and_then(|f| f.cornered);
+        self.awareness.tactics.flights.insert(actor, Flight { from, from_at: at, since: now, spot: None, arrived: None, cornered, forced: false });
         self.awareness.tactics.posts.remove(&actor);
         // "Flee: played when an actor begins to flee. Timing: always plays" [documented:
         // GECK wiki Combat Tab].
@@ -585,6 +592,36 @@ impl Game<'_> {
         let b = self.awareness.tactics.boosts.entry(actor).or_default();
         *b = b.saturating_add(1);
         *b
+    }
+
+    /// Whether fleeing `actor`, at its flee spot (or cornered where it stands), is cornered
+    /// anew there, so its confidence goes up and it checks again ([`Game::boost_confidence`]).
+    /// `near`: the foe it flees, seen, is within fCombatFleeBoostConfidenceTargetRadius of
+    /// it; `hurt`: it took a fresh hit there. Being cornered is an event, the foe coming
+    /// near [documented: GECK wiki Confidence, Flee Behavior: "An enemy comes within
+    /// (gamesetting) distance"], not a state checked again every update: an actor that
+    /// stays cornered (no way out, `fnv_ai` `flee_from`) is cornered again only once
+    /// fCombatFleeWaitTime has passed since the last time, after a fresh hit, or after the
+    /// foe left the radius and came back [design, #7053: boosted every update, a coward
+    /// turned to fight within four updates and a child (#2438) searched for a way out every
+    /// update]. A hit while near counts as this cornering (true) and restarts the wait, so
+    /// one hit is one boost. Running to its spot (not arrived) it is not cornered.
+    pub fn cornered_anew(&mut self, actor: FormId, near: bool, hurt: bool) -> bool {
+        let now = self.time;
+        let wait = self.group_settings().flee_wait;
+        let Some(f) = self.awareness.tactics.flights.get_mut(&actor) else { return false };
+        if !near {
+            f.cornered = None;
+            return false;
+        }
+        if f.arrived.is_none() {
+            return false;
+        }
+        let anew = hurt || f.cornered.is_none_or(|t| now - t >= wait);
+        if anew {
+            f.cornered = Some(now);
+        }
+        anew
     }
 
     /// Whether `actor`, in a combat state, flees and has reached its flee spot (or is
@@ -1022,7 +1059,7 @@ mod tests {
         t.boosts.insert(a, 1);
         t.searched.insert((a, b), 1);
         t.posts.insert(a, Post { at: [0.0; 3], kind: PostKind::Cover, run: true });
-        t.flights.insert(a, Flight { from: b, from_at: [0.0; 3], since: 0.0, spot: None, arrived: None, forced: false });
+        t.flights.insert(a, Flight { from: b, from_at: [0.0; 3], since: 0.0, spot: None, arrived: None, cornered: None, forced: false });
         t.calm(a);
         assert!(t.strengths.is_empty() && t.boosts.is_empty() && t.searched.is_empty() && t.posts.is_empty() && t.flights.is_empty());
     }

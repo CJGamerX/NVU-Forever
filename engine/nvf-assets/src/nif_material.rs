@@ -284,6 +284,10 @@ fn first_person_depth(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshP
     if let Some(fragment) = descriptor.fragment.as_mut() {
         fragment.shader_defs.push("FIRST_PERSON_DEPTH".into());
     }
+    // The entry point that squeezes depth returns its own struct, without the surface buffer's
+    // outputs: its main-pass pipeline keeps the buffer's targets unwritten (bevy_pbr
+    // `nvf_surface_buffer_writes_off`; nothing without the buffer's key bit, as in a prepass).
+    bevy::pbr::nvf_surface_buffer_writes_off(descriptor, mesh_key);
 }
 
 /// The share of the depth range the depth of first-person shapes is squeezed into
