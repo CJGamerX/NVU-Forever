@@ -20210,6 +20210,7 @@ env = { NVF_PLAY_TEST_CONTROL = "16:flashlight" }
 args = ["--cell", "Goodsprings", "--play", "--hour", "23", "--no-voice"]
 run_seconds = 32
 expect = [
+  { re = 'console: TogglePipBoyLight 1 >> 0\b', count = 1, label = "the script turns the light on (it was off)" },
   { re = 'detection summary: .*; the Pip-Boy light on at (?P<n>\d+) measurements', range = [20, 1000000], label = "the light is on and measured" },
   { re = 'detection summary: .*; the Pip-Boy light on at \d+ measurements, the player lit up to (?P<n>\d+)', range = [85, 100], label = "the light lights the player" },
 ]
@@ -41656,11 +41657,11 @@ env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "16:TogglePi
 args = ["--cell", "Goodsprings", "--play", "--hour", "23", "--no-voice"]
 run_seconds = 32
 order = [[
-  { re = '(?i)console: TogglePipBoyLight >> 0\.00', label = "the script turns the light on (it was off)" },
   { text = "flashlight: on", label = "the script's TogglePipBoyLight 1 lights the Pip-Boy light (#7045)" },
   { text = "flashlight: off", label = "TogglePipBoyLight 0 puts it out" },
 ]]
 expect = [
+  { re = 'console: TogglePipBoyLight 1 >> 0\b', count = 1, label = "the script turns the light on (it was off)" },
   { re = 'detection summary: .*; the Pip-Boy light on at (?P<n>\d+) measurements', range = [20, 1000000], label = "detection counts the light a script turned on" },
-  { re = '(?i)console: GetActorLightAmount on player >> (?P<n>[\d.]+)', range = [1, 100], label = "player.GetActorLightAmount reads the measured light" },
+  { re = 'console: player\.GetActorLightAmount >> (?P<n>[\d.]+)', range = [1, 100], label = "player.GetActorLightAmount reads the measured light" },
 ]
