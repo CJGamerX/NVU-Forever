@@ -2239,10 +2239,10 @@ pub struct Game<'a> {
     /// actor ([`Game::coop_actors`]), as that player's game told it (`crate::coop`, the
     /// trigger notes). Only forms that are perks of the load order. Not saved.
     pub coop_player_perks: BTreeMap<FormId, BTreeSet<FormId>>,
-    /// A co-op host's: the player a script run is on behalf of, while it runs (another
-    /// player's actor that set off a trigger): the script's `player` is that player for
-    /// `HasPerk`, and what it shows or plays for "the player" goes to that player alone
-    /// ([`Game::coop_notices`]).
+    /// A co-op host's: the player a perk-trigger script run is on behalf of, while it runs
+    /// (another player's actor that walked into a perk trigger): the script's `player` is
+    /// that player for `HasPerk`, and what it shows or plays for "the player" goes to that
+    /// player alone ([`Game::coop_notices`]). Not set for random encounters.
     pub coop_acting: Option<FormId>,
     /// A co-op host's: messages and sounds scripts showed or played for one other player,
     /// for the network side to send to that player (`crate::coop::CoopNotice`).
@@ -6428,20 +6428,28 @@ impl<'a> Game<'a> {
     pub(crate) fn ref_blocks(&mut self, r: FormId, event: u16, mut subject: Option<Value>, mut action_ref: Option<FormId>) -> bool {
         // Another player's hit, kill or step into a co-op random encounter is the
         // player's (`crate::coop`, the encounter notes): `OnHit player`, `OnDeath player`
-        // and `OnTriggerEnter player` take it.
-        // The same for a trigger that asks the player's perks (`Game::coop_perk_trigger`).
-        // The run is on that player's behalf: its `HasPerk` and what it shows or plays
-        // for the player are that player's ([`Game::coop_acting`]).
+        // and `OnTriggerEnter player` take it, while keeping the host's perks, messages
+        // and sounds as before.
+        // A guest stepping into a perk trigger (`Game::coop_perk_trigger`) runs
+        // `OnTriggerEnter player` / `OnTrigger player` on that player's behalf: its
+        // `HasPerk` and what it shows or plays for the player are that player's
+        // ([`Game::coop_acting`]).
+        let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
+        let perk_trigger = trigger_event && self.coop_perk_trigger(r);
         let mut acting = None;
-        if self.coop_player_script(r) {
+        if self.coop_encounter(r) || perk_trigger {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
-                    acting = Some(FormId(a));
+                    if perk_trigger {
+                        acting = Some(FormId(a));
+                    }
                     subject = Some(Value::Ref(FormId::PLAYER_REF.0));
                 }
             }
             if let Some(a) = action_ref.filter(|a| self.is_coop_actor(*a)) {
-                acting = acting.or(Some(a));
+                if perk_trigger {
+                    acting = acting.or(Some(a));
+                }
                 action_ref = Some(FormId::PLAYER_REF);
             }
         }
@@ -6459,7 +6467,6 @@ impl<'a> Game<'a> {
         // A perk trigger is each player's own once (`crate::coop`, the trigger notes): a
         // player that has spent it does not run it again, another player's run has that
         // player's variables, and its own Disable spends it for that player alone.
-        let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
         let player = acting.unwrap_or(FormId::PLAYER_REF);
         // The host's spent set a co-op save kept holds in a single player load of it too
         // (empty in every other game, so nothing changes there).

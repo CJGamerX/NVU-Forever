@@ -143,9 +143,8 @@ fn lines_leading_to(seeds: BTreeSet<FormId>, links: Vec<GuestLink>) -> BTreeSet<
 // - `OnTriggerEnter player`, `OnHit player`, `OnDeath player`: any player's.
 //
 // The encounter still runs once, in the host's world (a guest's game runs no world
-// scripts), so each fires once per world. `player.HasPerk` is the nearest player's
-// (an encounter asks it as it asks the distance), and `player.GetItemCount` stays the
-// host's.
+// scripts), so each fires once per world. `player.HasPerk` and `player.GetItemCount` stay
+// the host's.
 //
 // ---- triggers that ask the player's perks -------------------------------------------
 //
@@ -357,7 +356,8 @@ fn find_coop_perk_triggers(g: &Game) -> BTreeSet<FormId> {
 /// that player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoopNotice {
-    /// `ShowMessage` of a message without buttons, for player `to` (its actor).
+    /// `ShowMessage` of a buttonless, non-box message without format arguments, for
+    /// player `to` (its actor).
     Shown { to: FormId, message: FormId },
     /// `PlaySound` (not placed), for player `to`.
     Heard { to: FormId, sound: FormId, system: bool },
@@ -1108,24 +1108,6 @@ impl Game<'_> {
     /// ([`Game::coop_perk_triggers`]), with other players in the game.
     pub fn coop_perk_trigger(&self, r: FormId) -> bool {
         !self.coop_actors.is_empty() && self.ref_script(r).is_some_and(|s| self.coop_perk_triggers().contains(&s))
-    }
-
-    /// `r`'s script runs for any player that sets it off: a random encounter or a perk
-    /// trigger.
-    pub fn coop_player_script(&self, r: FormId) -> bool {
-        self.coop_encounter(r) || self.coop_perk_trigger(r)
-    }
-
-    /// The other player a script's `player` is while it runs on the host
-    /// (`None`: the host's own player): the player a run is on behalf of
-    /// ([`Game::coop_acting`]), or for a random encounter, the player nearest the
-    /// encounter ([`Game::nearest_player`]).
-    pub fn coop_player_of(&self, self_ref: Option<FormId>) -> Option<FormId> {
-        if let Some(p) = self.coop_acting.filter(|p| self.is_coop_actor(*p)) {
-            return Some(p);
-        }
-        let s = self_ref.filter(|s| self.coop_encounter(*s))?;
-        self.nearest_player(s).map(|(p, _)| p).filter(|p| self.is_coop_actor(*p))
     }
 
     /// A perk trigger's script (`Game::coop_trigger_run`) disables or deletes the trigger

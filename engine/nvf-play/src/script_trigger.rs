@@ -320,8 +320,8 @@ fn actors(rt: &mut Runtime, phys: &PhysState, player: Capsule) -> Vec<(FormId, C
 }
 
 /// The other players' actors of a co-op host's world with their capsules: present, living
-/// and in the loaded cells. They set off only the triggers that run for any player
-/// ([`for_this_actor`]).
+/// and in the loaded cells. They set off only the perk triggers admitted by
+/// [`for_this_actor`].
 fn coop_players(rt: &Runtime) -> Vec<(FormId, Capsule)> {
     let g = &rt.game;
     let npc = CharacterParams::default();
@@ -341,13 +341,12 @@ fn coop_players(rt: &Runtime) -> Vec<(FormId, Capsule)> {
 }
 
 /// Whether actor `a` setting off trigger `t` is a thing that happens: every actor but
-/// another player's does; another player's actor sets off the triggers whose scripts run
-/// for any player (a random encounter, a trigger that asks the player's perks:
-/// `fnv_game::Game::coop_player_script`) and none else, so a trap or a story trigger
-/// (which the game of the player who walked in runs itself, or the host's alone) does
-/// not fire twice or for the wrong player.
+/// another player's does; another player's actor sets off only triggers that ask the
+/// player's perks (`fnv_game::Game::coop_perk_trigger`) and none else, so random
+/// encounters, traps, and story triggers keep their existing behavior and do not fire
+/// twice or for the wrong player.
 fn for_this_actor(g: &fnv_game::Game, t: FormId, a: FormId) -> bool {
-    !g.is_coop_actor(a) || g.coop_player_script(t)
+    !g.is_coop_actor(a) || g.coop_perk_trigger(t)
 }
 
 /// Decode a reference's Projectile Zone primitive (`XPRM` with `XTRI == PROJECTILE_ZONE`
@@ -846,8 +845,8 @@ mod tests {
         }
 
         /// A co-op guest's stand-in counts for a trigger only while living: a downed one
-        /// (`extra.dead`) lying inside a random-encounter or Wild Wasteland trigger does not
-        /// set it off on the host, as `actors` skips any dead actor.
+        /// (`extra.dead`) lying inside a perk trigger does not set it off on the host, as
+        /// `actors` skips any dead actor.
         #[test]
         fn a_downed_coop_stand_in_does_not_set_off_triggers() {
             let (mut state, mut sim, _play, _phys) = build_harness();
@@ -860,6 +859,20 @@ mod tests {
                 assert!(ids(rt).is_empty(), "a downed stand-in does not");
                 rt.game.extra.entry(NPC_REF).or_default().dead = false;
                 assert_eq!(ids(rt), vec![NPC_REF], "up again: counts again");
+            });
+        }
+
+        /// `for_this_actor` admits a co-op guest's stand-in only for perk triggers, not
+        /// non-perk triggers, while still admitting the host player and regular NPCs.
+        #[test]
+        fn a_coop_stand_in_is_admitted_only_for_perk_triggers() {
+            let (mut state, mut sim, _play, _phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            with_world(rt, &mut sim, |rt| {
+                rt.game.coop_actors.insert(NPC_REF, "Guest".into());
+                assert!(!for_this_actor(&rt.game, PLAIN_REFR, NPC_REF), "a guest stand-in is not admitted to non-perk triggers");
+                assert!(for_this_actor(&rt.game, PLAIN_REFR, FormId::PLAYER_REF), "the host player is still admitted");
+                assert!(for_this_actor(&rt.game, PLAIN_REFR, CREA_REF), "non-coop actors are still admitted");
             });
         }
 

@@ -1047,17 +1047,24 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
 const PERKS_EVERY: f32 = 15.0;
 
 /// The item that tells the host the guest's perks, when they changed since `sent` or it
-/// is time again (`sent`: what went last, and when); notes it as sent.
-fn perks_due(sent: &mut Option<(f32, Vec<u32>)>, perks: Vec<u32>, now: f32) -> Option<Vec<u8>> {
+/// is time again (`sent`: what went last, and when); notes it as sent. Compares without
+/// allocating when unchanged.
+fn perks_due<I>(sent: &mut Option<(f32, Vec<u32>)>, perks: I, now: f32) -> Option<Vec<u8>>
+where
+    I: IntoIterator<Item = u32>,
+    I::IntoIter: Clone,
+{
+    let iter = perks.into_iter();
     let due = match sent {
         None => true,
-        Some((at, last)) => *last != perks || now - *at >= PERKS_EVERY,
+        Some((at, last)) => now - *at >= PERKS_EVERY || !last.iter().copied().eq(iter.clone()),
     };
     if !due {
         return None;
     }
-    let item = repl::pack_perks(&perks);
-    *sent = Some((now, perks));
+    let list: Vec<u32> = iter.collect();
+    let item = repl::pack_perks(&list);
+    *sent = Some((now, list));
     Some(item)
 }
 
@@ -1273,10 +1280,9 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
     }
     guest_drops(link, r, sim, phys, now);
     // The perks and traits of this game's character, for the host's scripts that run for
-    // it (a trigger it walks into that asks `player.HasPerk`).
+    // it (a perk trigger it walks into that asks `player.HasPerk`).
     if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
-        let perks: Vec<u32> = rt.game.player.perks.keys().map(|p| p.0).collect();
-        if let Some(item) = perks_due(&mut r.perks_sent, perks, now) {
+        if let Some(item) = perks_due(&mut r.perks_sent, rt.game.player.perks.keys().map(|p| p.0), now) {
             let _ = link.send_reliable(None, item);
         }
     }
@@ -2602,15 +2608,15 @@ mod tests {
     fn a_guest_tells_the_host_its_perks_when_they_change_and_now_and_then() {
         let mut sent = None;
         let perks = vec![0x000E_D568, 0x0001_5A2C];
-        let first = perks_due(&mut sent, perks.clone(), 1.0).expect("the first time");
+        let first = perks_due(&mut sent, perks.iter().copied(), 1.0).expect("the first time");
         assert_eq!(repl::unpack_perks(&first), Some(perks.clone()));
-        assert!(perks_due(&mut sent, perks.clone(), 2.0).is_none(), "unchanged");
-        assert!(perks_due(&mut sent, perks.clone(), 1.0 + PERKS_EVERY - 0.1).is_none());
-        assert!(perks_due(&mut sent, perks.clone(), 1.0 + PERKS_EVERY).is_some(), "again, in case it was missed");
+        assert!(perks_due(&mut sent, perks.iter().copied(), 2.0).is_none(), "unchanged");
+        assert!(perks_due(&mut sent, perks.iter().copied(), 1.0 + PERKS_EVERY - 0.1).is_none());
+        assert!(perks_due(&mut sent, perks.iter().copied(), 1.0 + PERKS_EVERY).is_some(), "again, in case it was missed");
         let more = vec![0x000E_D568, 0x0001_5A2C, 0x0100_0801];
-        assert_eq!(repl::unpack_perks(&perks_due(&mut sent, more.clone(), 17.0).expect("changed")), Some(more));
+        assert_eq!(repl::unpack_perks(&perks_due(&mut sent, more.iter().copied(), 17.0).expect("changed")), Some(more));
         // The stream started again: nothing sent yet.
         sent = None;
-        assert!(perks_due(&mut sent, Vec::new(), 18.0).is_some(), "a character with none says so");
+        assert!(perks_due(&mut sent, std::iter::empty(), 18.0).is_some(), "a character with none says so");
     }
 }

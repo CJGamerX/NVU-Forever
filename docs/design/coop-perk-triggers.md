@@ -21,14 +21,15 @@ listed the records]
 
 ## What NVForever does [design]
 
-- The host tests every guest's stand-in actor against such triggers (those whose block asks
-  `HasPerk` and names no story, picked from the load order's scripts, `find_coop_perk_triggers`).
-  The script runs on the host for that player (`Game::coop_acting`): `player` is that player,
-  `HasPerk` answers with the perks its game told the host (item `repl::kind::PERKS` 0x15,
-  guest to host: on a change, on a stream start and every 15 s; forms that are PERK records,
-  at most 256), and the message and sound go to that player alone (`repl::Effect::Shown`,
-  `Effect::Heard`). The same run applies to random encounters: their messages and sounds a
-  guest sets off reach that guest only.
+- The host tests every guest's stand-in actor against such perk triggers (those whose
+  `OnTriggerEnter player` / `OnTrigger player` block asks `HasPerk` and names no story,
+  picked from the load order's scripts, `find_coop_perk_triggers`). The script runs on the
+  host for that player (`Game::coop_acting`): `player` is that player, `HasPerk` answers
+  with the perks its game told the host (item `repl::kind::PERKS` 0x15, guest to host: on
+  a change, on a stream start and every 15 s; forms that are PERK records, at most 256),
+  and buttonless corner messages without format arguments and sounds go to that player
+  alone (`repl::Effect::Shown`, `Effect::Heard`). Random encounters are unchanged: their
+  trigger admission, `player.HasPerk`, `ShowMessage`, and `PlaySound` stay as before.
 - What the script does to the world (enabling props) is the world's, seen by all. Enable-parent
   visibility across distant cells (such as `WildWastelandEnabler`) is left to #7768.
 - Each player gets such a trigger once, as each would in its own game: a guest's run has
@@ -45,6 +46,14 @@ listed the records]
   (`7779 1 required`, per [coop-net-core](coop-net-core.md)): adds `repl::kind::PERKS`
   (0x15) and `repl::Effect::Shown` (tag 16) / `Effect::Heard` (tag 17).
 
-Not covered: enable-parent visibility for distant enablers (handled by #7768), and scripts
-that need a guest's scripted activation rather than a trigger volume (for example
-`VFSRobotShopDoorSCRIPT`).
+Not covered:
+- Enable-parent visibility for distant enablers (handled by #7768).
+- Scripts that need a guest's scripted activation rather than a trigger volume (for
+  example `VFSRobotShopDoorSCRIPT`).
+- Messages with buttons, the Message Box flag, or format arguments during a guest-run perk
+  trigger: these are dropped rather than forwarded or shown on the host's screen.
+- Random-encounter trigger admission and encounter `player.HasPerk` / `ShowMessage` /
+  `PlaySound` (preserved as before).
+- Persistence of guest per-player trigger variables or guest spent sets across sessions
+  (session-scoped; only the host's own spent set is saved). Triggers already disabled in
+  single player or in an older pre-feature save remain disabled.
