@@ -438,9 +438,12 @@ trait overrides read back by `GetWaterTrait`.
   the engine's last frame: the first variable the turn about Z (growing to the right), the
   second the turn about X (growing looking down), in radians; a script's own SetAngle is
   not in it [hypothesis: no capture of a moving camera yet (observer check 7494-get-camera-movement-while-turning). The order and the signs are
-  read from a recoil mod's script, which adds the first value up against its horizontal
-  recoil and the second against its vertical one, and takes a turn of the recoil's own
-  sign as the player "following" it; the unit from its thresholds, 0.008 and 0.011 summed
+  read from B42 Recoil (Nexus `#90536`, version 0.5). It has no plugin, so there is no
+  EditorID: its scripts are xNVSE user-defined functions shipped as text files, read in a
+  text editor. `NVSE\user_defined_functions\B42Recoil\ApplyRecoil.txt` and `ApplyReturn.txt`
+  add the first value up against the horizontal recoil and the second against the vertical
+  one, each frame of a shot. `OnFire.txt` takes a sum of the recoil's own sign as the
+  player "following" it. The unit comes from that file's thresholds, 0.008 and 0.011 summed
   over one shot, about half a degree as radians]. Always `(0.0, 0.0)`, that script never
   saw the player turn with the recoil and brought the view back to where the shooting
   began: firing while turning right, the view was pulled left.

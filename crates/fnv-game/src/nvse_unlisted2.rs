@@ -397,9 +397,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, `w6d4_14_get_camera_movement_outvars`:
         // `r=0|z=0.0000,y=0.0000`]. While the view turns, the two values are the look
         // input's turn in the engine's last frame, about Z then about X
-        // (`Senses::camera_movement`) [hypothesis: radians and the game's signs, from a
-        // recoil script that reads a turn with its recoil as "following" it; no capture of
-        // a moving camera yet. Always 0 made that script pull the view back to where the
+        // (`Senses::camera_movement`) [hypothesis: radians and the game's signs, from B42
+        // Recoil (Nexus #90536, docs/spec-notes/ext-unlisted-rest.md), which reads a turn with
+        // its recoil as "following" it; no capture of a moving camera yet. Always 0 made it
+        // pull the view back to where the
         // shooting started whenever the player turned with the recoil].
         "getcameramovement" => {
             let [z, x] = g.senses.camera_movement.map(|v| if v.is_finite() { f64::from(v) } else { 0.0 });

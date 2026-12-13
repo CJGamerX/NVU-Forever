@@ -85,7 +85,7 @@ pub struct Senses {
     /// How far the player's look input (mouse, stick) turned the view in the engine's last
     /// frame, as the engine tells it (GetCameraMovement): the turn about Z, then about X,
     /// in radians, with the game's signs (Z grows turning right, X grows looking down)
-    /// [hypothesis: the unit and the signs, from how a recoil script uses the two values;
+    /// [hypothesis: the unit and the signs, from how B42 Recoil (Nexus #90536) uses the two values;
     /// docs/spec-notes/ext-unlisted-rest.md]. Zero while nothing turned it (a headless run).
     pub camera_movement: [f32; 2],
 }

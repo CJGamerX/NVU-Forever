@@ -13,8 +13,10 @@ What is known: at rest the function returns 0 and writes `(0.0, 0.0)` [observed:
 `w6d4_14_get_camera_movement_outvars`, ext-unlisted-rest.md]. What NVForever writes while
 the look input turns the view: the first variable the turn about Z of the last frame
 (growing to the right), the second the turn about X (growing looking down), in radians; a
-script's own SetAngle is not in it [hypothesis: read from a recoil mod's use of the two
-values and its thresholds, no capture of a moving camera].
+script's own SetAngle is not in it [hypothesis: read from B42 Recoil's use of the two
+values and its thresholds (Nexus `#90536`, version 0.5, its user-defined functions
+`ApplyRecoil`, `ApplyReturn` and `OnFire`; ext-unlisted-rest.md), no capture of a moving
+camera].
 
 In the original, with a script printing both values every frame (and the frame time,
 `GetSecondsPassed`, so a per-frame value can be told from a per-second one):

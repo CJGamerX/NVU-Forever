@@ -350,7 +350,7 @@ pub fn look_with(heading: f32, pitch: f32, delta: Vec2, sensitivity: f32, invert
 /// How far the look input turned the player's view this frame ([`mouse_look`]), for the
 /// scripts' GetCameraMovement: about Z, then about X, in radians with the game's signs
 /// (`fnv_game::functions::senses::Senses::camera_movement`). Zero on a frame the input
-/// turned nothing; a script's own turn (SetAngle, a recoil mod) is never in it.
+/// turned nothing; a script's own turn (SetAngle, such as B42 Recoil's kick) is never in it.
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]
 pub struct LookTurn(pub [f32; 2]);
 
