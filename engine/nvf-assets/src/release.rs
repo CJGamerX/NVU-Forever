@@ -17,7 +17,8 @@
 //! file again. Remembered failures (`None`) are kept: they hold nothing.
 //!
 //! **A travel trim** ([`TravelTrim`], #5439): when the game asks for one (nvforever
-//! `world::travel`, only when the GPU budget is tight, `memory_budget::ask_travel_trim`),
+//! `world::travel`, only when the load's peak would come near the GPU budget,
+//! `memory_budget::at_travel`),
 //! the next sweep runs at once and drops every unused entry whatever its age (the keep
 //! limits [`TRIM`] for that sweep alone; the [`KeepLimits`] resource is not touched), and
 //! the sweep of the frame after drops the textures that the models dropped let go of. One
