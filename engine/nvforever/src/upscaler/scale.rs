@@ -2,12 +2,15 @@
 //! window with a bilinear filter, with no jitter, motion vectors or history (#2414's shape).
 //! The HUD and menus stay at the window's size.
 //!
-//! **Prototype, macOS only for now** (`window_mode.rs`): on macOS a full-screen resolution
-//! below the display's own used to switch the display's video mode (exclusive full screen),
-//! which drops the whole desktop to that mode and, when the mode's aspect is not the
-//! display's (1920x1080 on a 3440x1440 ultrawide), shows the game as a box in the middle.
-//! There, the window stays borderless at the display's size and the chosen resolution
-//! becomes this render scale instead ([`RenderScaleWanted`]).
+//! **Full screen below the display's size** (`window_mode.rs` `full_screen_render_scale`):
+//! on macOS a full-screen resolution below the display's own used to switch the display's
+//! video mode (exclusive full screen), which drops the whole desktop to that mode and, when
+//! the mode's aspect is not the display's (1920x1080 on a 3440x1440 ultrawide), shows the
+//! game as a box in the middle (#5424). A Wayland window has no video modes at all, so full
+//! screen drew the scene at the display's whole size (3840x2160 for 1920x1080, #5657); on
+//! Windows and X11 the same happened when the monitor lists no mode of the size. There, the
+//! window stays borderless at the display's size and the chosen resolution becomes this
+//! render scale instead ([`RenderScaleWanted`]).
 //!
 //! It runs on the temporal upscalers' common preparation (`prep.rs`: the render-size
 //! override, the resolution uniform, the expanded depth) as [`UpscaleSettings::Scale`], and

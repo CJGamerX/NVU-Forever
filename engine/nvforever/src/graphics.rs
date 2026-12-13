@@ -1270,7 +1270,8 @@ fn apply(
     // FSR's preparation and pass draw FSR and MetalFX alike (`metalfx` picks the reconstruction).
     let (fsr, dlss, sgsr2, metalfx) = (upscaler.fsr_pipeline(), upscaler.dlss(), upscaler.sgsr2(), upscaler.metalfx().is_some());
     let temporal = upscaler != UpscalerChoice::Off;
-    // A plain render scale (upscaler/scale.rs, macOS full screen below the display's size):
+    // A plain render scale (upscaler/scale.rs, full screen below the display's size
+    // on macOS and Wayland, or with no video mode of that size):
     // only without a temporal upscaler, which already draws below the window's size. It needs
     // the single-sampled HDR view the upscalers' common preparation needs.
     let asked_scale = scale_wanted.and_then(|w| w.0);
