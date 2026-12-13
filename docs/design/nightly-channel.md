@@ -228,7 +228,13 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
 - The dashboard (NVForever-Data) splits every chart by channel, so nightly crashes never
   lower Stable's crash-free rate.
 - `/v1/config` gains `kill` per channel, so a bad nightly can be silenced without touching
-  Stable.
+  Stable. Built as `kill_channels` (a list: `["nightly"]`, `["stable"]` or both) beside the
+  plain `kill`, which still silences every build so older games keep obeying it (#7822,
+  NVForever-Data#25). The game stops sending for the run when its own channel is listed
+  (`reports/upload.rs` `parse_config`), and says its channel in an `X-NVF-Channel` header on
+  every request, so the server refuses a listed channel before reading the body; for games
+  from before the header the server reads the channel from the report itself
+  (NVForever-Data `docs/wire-format.md`).
 - A nightly player's first report consent is the same popup; no new consent version is
   needed (the same kinds of data are sent).
 
