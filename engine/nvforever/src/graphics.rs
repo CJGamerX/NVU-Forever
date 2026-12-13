@@ -1898,7 +1898,8 @@ mod tests {
         sky.shadows = true;
         sky.shadow_distance = crate::sky::DEFAULT_SHADOW_DISTANCE;
         sky.shadow_reach = 1.0;
-        // Noon outdoors: the day's cascades.
+        // Noon outdoors under a made-up climate: the day's cascades.
+        sky.climate = fnv_world::sky::Climate { sunrise: (6.0, 7.0), sunset: (18.0, 19.0), ..default() };
         sky.hour = 12.0;
         assert_eq!(shadow_key_of(&sky, SHADOW_MAP).phase, SunShadows::Day, "the test's sky is by day");
         world.insert_resource(sky);
