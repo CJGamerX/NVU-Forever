@@ -878,7 +878,8 @@ fn arch_density_cells(
         return vec3<f32>(0.0, h_norm, 1.0);
     }
     let form = arch_cloud_form(cloud_uv);
-    let d_cap = arch_frag_cap(map_xz * vc_arch.map_xform.z + vc_arch.map_xform.xy, (p_b - thr) * inv_w - form.x, map_mip + 1.0);
+    let d_cap0 = (p_b - thr) * inv_w - form.x;
+    let d_cap = arch_frag_cap(map_xz * vc_arch.map_xform.z + vc_arch.map_xform.xy, d_cap0, map_mip + 1.0);
     if d_cap <= 0.0 {
         return vec3<f32>(0.0, h_norm, 1.0);
     }
@@ -918,8 +919,10 @@ fn arch_density_cells(
     // A cloud the form enlarges (`form.x` under 0: varsize, tufts) takes the enlargement at its
     // base and none at its top (the height table's R reaches 1 there), so its column still closes
     // at h_local 1 as an unshifted cloud's does, instead of being sliced flat by the top's cut.
-    // Unchanged where the form shrinks a cloud or is off.
-    let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - max(-form.x, 0.0) * lut.r, 1.0);
+    // Unchanged where the form shrinks a cloud or is off, and on a detached fragment (`d_cap0` at or
+    // under 0: its `d_cap` is the fragment's own, which never took the enlargement).
+    let close_k = select(0.0, max(-form.x, 0.0), d_cap0 > 0.0);
+    let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - close_k * lut.r, 1.0);
     if d_prof <= 0.0 {
         return vec3<f32>(0.0, h_local, amb_h);
     }

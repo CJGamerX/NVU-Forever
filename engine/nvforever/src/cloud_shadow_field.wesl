@@ -430,8 +430,9 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
                 let row = clamp(mix(vc_arch.shape2.z, vc_arch.shape2.w, vig) + (regime - 0.5) * 0.44, 0.0, 1.0);
                 let lut = textureSampleLevel(vc_height_lut, vc_clamp_sampler, vec2<f32>(h_local, (4.5 + row * 3.0) / 8.0), 0.0);
                 let lip = clamp(1.0 - above_c / ARCH_LIP, 0.0, 1.0);
-                // An enlarged cloud closes at its top as in arch_density_cells.
-                let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - max(-form.x, 0.0) * lut.r, 1.0);
+                // An enlarged cloud closes at its top as in arch_density_cells (not a fragment).
+                let close_k = select(0.0, max(-form.x, 0.0), d_cap0 > 0.0);
+                let d_prof = min(d_cap - (1.0 - thr) * inv_w * max(lut.r, 0.55 * lip * lip) - close_k * lut.r, 1.0);
                 if d_prof > 0.0 {
                     let z_soft = max(0.35 + 1.4 * lut.g, 1.0);
                     // Mean shape removal (~0.46) and mean detail removal (carve.yz) so the macro

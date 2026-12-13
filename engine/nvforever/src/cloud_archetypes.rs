@@ -4440,7 +4440,7 @@ mod tests {
         };
         assert_eq!(body(&march, "fn arch_edge_terms("), body(&ibl, "fn ibl_body_terms("), "the same body expressions");
         assert!(block(&march).contains("if all(vc_arch.lab12 == vec4<f32>(0.0)) {"), "the ranges at 0 skip the hash");
-        for line in ["- max(-form.x, 0.0) * lut.r, 1.0);", "let vapour = edge.vapour * smoothstep(0.0, ARCH_VAPOUR_FADE, d_prof);", "const ARCH_VAPOUR_FADE: f32 = 0.1;"] {
+        for line in ["let close_k = select(0.0, max(-form.x, 0.0), d_cap0 > 0.0);", "- close_k * lut.r, 1.0);", "let vapour = edge.vapour * smoothstep(0.0, ARCH_VAPOUR_FADE, d_prof);", "const ARCH_VAPOUR_FADE: f32 = 0.1;"] {
             assert!(march.contains(line) && field.contains(line), "march and shadow field in step: {line}");
         }
     }
