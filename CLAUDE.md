@@ -210,6 +210,29 @@ request that fixes it; find the cause among the commits the issue lists before a
 else. A check that failed for a reason outside the code (a lost runner) is run again with
 `gh run rerun --failed`, never with an empty commit.
 
+## GitHub API: never poll in a loop
+
+GitHub suspends accounts whose API use looks like a runaway bot. In December 2026 a
+contributor's new account was suspended after a session polled main's CI while it was red:
+about 5,000 calls in a few days (#7962). This holds for every session in this repo, on any
+account.
+
+- **No polling.** No `gh run watch`, `gh pr checks --watch`, no shell loop or `sleep`
+  around `gh`, `git fetch` or `api.github.com`, and no `/loop`, ScheduleWakeup, CronCreate,
+  Monitor or scheduled task that checks CI, a pull request or an issue. Check once, when the
+  next step needs the answer. If CI is still running, do other work or end the turn and say
+  what is waiting; the desktop app's own PR monitor (Auto-fix), where offered, wakes the
+  session itself.
+- **A red main is not a reason to poll**: `main_red.py status` once before a merge (above),
+  never on a timer.
+- **Read in bulk**: one `gh pr list --json …`, `gh issue list --json …` or `gh search` call,
+  not a `gh pr view` or `gh api` call per item.
+- **Stop point**: before a run of more than about 100 GitHub calls (a merge run, a triage
+  sweep), check `gh api rate_limit` (it costs nothing). If `core.used` is over 1,000 for the
+  hour, stop the GitHub work and tell the owner.
+- **Recurring jobs** that call GitHub (a scheduled task, a cron, a loop) start only on the
+  owner's word in chat, and run at most once an hour.
+
 ## Pull requests from other people
 
 The repo accepts pull requests from anyone (owner decision 2026-10-28; CONTRIBUTING.md).
