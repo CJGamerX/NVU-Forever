@@ -148,6 +148,7 @@ mod radio_data;
 mod itr_radio_track;
 mod remove_script_package_flee;
 mod respawn;
+mod save_extender_sections;
 mod save_pairs;
 mod save_repairs;
 mod save_unloaded_vars;
