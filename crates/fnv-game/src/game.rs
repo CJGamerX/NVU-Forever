@@ -2914,6 +2914,12 @@ pub struct GameSnapshot {
     /// persistent across game sessions"].
     #[serde(default, skip_serializing_if = "crate::nvse_nx::NxVars::is_empty")]
     pub nx: crate::nvse_nx::NxVars,
+    /// The extender sections ([`EXTENDER_SECTIONS`]) the save holds, by their field names:
+    /// a load tells "none was saved" (not listed) from "saved, but missing or unreadable"
+    /// (listed, and empty or unknown here; [`GameSnapshot::extender_gaps`], #7912). None in
+    /// a save made before the field, which cannot tell them apart.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extender_saved: Option<Vec<String>>,
     /// Explicit SetPersistent overrides, including clears of authored persistence.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub persistent_overrides: BTreeMap<FormId, bool>,
@@ -3126,7 +3132,68 @@ pub struct GameSnapshot {
     pub coop_checkpoint_gear: BTreeMap<FormId, Vec<(FormId, i32)>>,
 }
 
+/// The sections of `listed` that did not load: unknown, or `held` says empty or unreadable.
+fn extender_gaps<'n>(listed: impl Iterator<Item = &'n str>, held: impl Fn(&str) -> Result<bool, String>) -> Vec<String> {
+    listed.filter_map(|name| {
+        if !EXTENDER_SECTIONS.contains(&name) {
+            return Some(format!("{name} (not known to this build)"));
+        }
+        match held(name) {
+            Ok(true) => None,
+            Ok(false) => Some(format!("{name} (missing or unreadable)")),
+            Err(e) => Some(format!("{name} (unreadable: {e})")),
+        }
+    }).collect()
+}
+
+/// The script extenders' sections of [`GameSnapshot`], by their field names in the save:
+/// each is left out when empty, so only [`GameSnapshot::extender_saved`] says one was saved.
+pub const EXTENDER_SECTIONS: [&str; 5] = ["ext", "lambdas", "nx", "aux_timers", "jip10"];
+
 impl GameSnapshot {
+    /// The [`EXTENDER_SECTIONS`] this snapshot holds (not empty).
+    pub fn extender_held(&self) -> Vec<&'static str> {
+        let held = [!self.ext.is_empty(), !self.lambdas.is_empty(), !self.nx.is_empty(), !self.aux_timers.is_empty(), !self.jip10.is_empty()];
+        EXTENDER_SECTIONS.iter().zip(held).filter(|(_, h)| *h).map(|(n, _)| *n).collect()
+    }
+
+    /// Record [`GameSnapshot::extender_held`] as [`GameSnapshot::extender_saved`], as the
+    /// snapshot is taken and again just before it is written.
+    pub fn mark_extender_saved(&mut self) {
+        self.extender_saved = Some(self.extender_held().into_iter().map(str::to_string).collect());
+    }
+
+    /// The extender sections the save says it holds that did not load (#7912): one this
+    /// build knows that came back empty (missing, or written in a shape it does not read),
+    /// or one it does not know (a newer build's). Empty when every listed section loaded,
+    /// when none was saved, and for a save made before [`GameSnapshot::extender_saved`].
+    /// Ask it as the save is read, before a load order's remap drops entries.
+    pub fn extender_gaps(&self) -> Vec<String> {
+        let held = self.extender_held();
+        extender_gaps(self.extender_saved.iter().flatten().map(String::as_str), |name| Ok(held.contains(&name)))
+    }
+
+    /// [`GameSnapshot::extender_gaps`] of a snapshot not yet read into its type (a save
+    /// made with another load order, before the remap): each listed section is read on its
+    /// own, and one that cannot be read is named with why.
+    pub fn extender_gaps_in(game: &serde_json::Value) -> Vec<String> {
+        fn held<T: serde::de::DeserializeOwned>(v: Option<&serde_json::Value>, empty: impl Fn(&T) -> bool) -> Result<bool, String> {
+            v.map_or(Ok(false), |v| T::deserialize(v).map(|t| !empty(&t)).map_err(|e| e.to_string()))
+        }
+        let listed = game.get("extender_saved").and_then(|l| l.as_array());
+        extender_gaps(listed.into_iter().flatten().filter_map(|n| n.as_str()), |name| {
+            let v = game.get(name);
+            match name {
+                "ext" => held(v, fnv_script::vm::ExtStore::is_empty),
+                "lambdas" => held(v, Vec::<SavedLambda>::is_empty),
+                "nx" => held(v, crate::nvse_nx::NxVars::is_empty),
+                "aux_timers" => held(v, Vec::<crate::nvse_jip2::SavedAuxTimer>::is_empty),
+                "jip10" => held(v, crate::nvse_jip10::Jip10Saved::is_empty),
+                _ => Ok(false),
+            }
+        })
+    }
+
     /// Whether [`Game::restore`] and `World::restore` can take this snapshot: a load asks
     /// before it starts anything from the save (docs/design/save-load.md §6).
     pub fn check(&self) -> Result<(), String> {
@@ -10201,7 +10268,7 @@ impl<'a> Game<'a> {
         } else {
             (self.menu, self.menu_under.filter(|&m| m != menus::BOOK))
         };
-        GameSnapshot {
+        let mut snap = GameSnapshot {
             format: match (retired_scene_bases.is_empty(), self.lambdas.is_empty()) {
                 (true, true) => SNAPSHOT_FORMAT,
                 (true, false) => LAMBDA_SNAPSHOT_FORMAT,
@@ -10215,6 +10282,7 @@ impl<'a> Game<'a> {
             // A created reference deleted since keeps no variables: its FormID is not
             // used again, so they could never be read.
             nx: crate::nvse_nx::NxVars(self.nx.0.iter().filter(|(id, _)| !sim.deleted_created.contains_key(id) && !self.world.is_transient_reference(**id)).map(|(k, v)| (*k, v.clone())).collect()),
+            extender_saved: None,
             // Inventory handles are live-only. Save authored refs, the player, and
             // created refs that the simulation snapshot will restore.
             persistent_overrides: self.other.persistent_overrides.iter()
@@ -10296,7 +10364,9 @@ impl<'a> Game<'a> {
             coop_presence: self.coop_presence.clone(),
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
-        }
+        };
+        snap.mark_extender_saved();
+        snap
     }
 
     pub fn restore(data: &'a GameData, world: World<'a>, cfg: GameConfig, s: &GameSnapshot) -> Result<Game<'a>, String> {
