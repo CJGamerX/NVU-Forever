@@ -1057,6 +1057,46 @@ pub fn set_slider(world: &mut World, i: usize, v: f32) -> Option<f32> {
     Some(v)
 }
 
+/// The value of slider `s` that `text`, typed into its row, names (issue #6632) [design],
+/// fitted to the slider's range and steps ([`Slider::fit`]): a slider shown as a percentage
+/// takes the percent typed ("75" or "75%"); one showing words of its own ([`Slider::shown`]:
+/// degrees, "Off") goes by what its steps show, in English or as `page` draws them (the
+/// language shown): a step's words by name, else the step showing the number nearest the
+/// one typed (`nvf_settings_layout::menu::Step::parse`). `None`: nothing the slider takes.
+pub fn typed_slider(s: &Slider, text: &str, page: impl Fn(&str) -> String) -> Option<f32> {
+    use nvf_settings_layout::menu;
+    let v = match s.shown {
+        None => menu::typed_percent(text)?,
+        Some(_) => {
+            let mut steps: Vec<menu::Step> = Vec::new();
+            for value in slider_positions(s) {
+                let shown = s.text(value);
+                let drawn = page(&shown);
+                if drawn != shown {
+                    steps.push(menu::Step { value, label: drawn });
+                }
+                steps.push(menu::Step { value, label: shown });
+            }
+            menu::Step::parse(&steps, text)?
+        }
+    };
+    Some(s.fit(v))
+}
+
+/// Every value slider `s` reaches, from its least to 1 ([`Slider::fit`] of each step).
+pub fn slider_positions(s: &Slider) -> Vec<f32> {
+    let step = s.step.max(1e-3);
+    let (first, last) = ((s.min / step - 1e-4).ceil() as i64, (1.0 / step).round() as i64);
+    let mut out: Vec<f32> = Vec::new();
+    for k in first.min(last)..=last {
+        let value = s.fit(k as f32 * step);
+        if out.last() != Some(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
 /// Put row `i` back to `v` (the page's Defaults): flip a switch, set a slider, pick a
 /// list's choice of that index.
 pub fn restore(world: &mut World, i: usize, v: f32) {
@@ -1991,6 +2031,35 @@ reach=0.5
         revert(w);
         assert_eq!(w.resource::<Size>().0, "800x600");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #6632: what the player types into a slider's row, fitted to its range and steps.
+    #[test]
+    fn a_typed_value_is_held_to_the_sliders_range_and_steps() {
+        let same = |t: &str| t.to_string();
+        // A percentage from 10% in steps of 5%.
+        let pct = Slider { get: |_| 0.0, set: |_, _| {}, min: 0.1, step: 0.05, shown: None };
+        assert_eq!(typed_slider(&pct, "75", same), Some(0.75));
+        assert_eq!(typed_slider(&pct, "75%", same), Some(0.75));
+        assert_eq!(typed_slider(&pct, "72", same), Some(0.7), "onto the nearest step");
+        assert_eq!(typed_slider(&pct, "3", same), Some(0.1), "under the least: the least");
+        assert_eq!(typed_slider(&pct, "250", same), Some(1.0), "over the most: the most");
+        assert_eq!((typed_slider(&pct, "", same), typed_slider(&pct, "loud", same), typed_slider(&pct, "-", same)), (None, None, None));
+        // Degrees of its own: 60 to 120 every 5, kept as a part.
+        let fov = Slider { get: |_| 0.0, set: |_, _| {}, min: 0.0, step: 1.0 / 12.0, shown: Some(|v| format!("{:.0}°", 60.0 + v * 60.0)) };
+        assert_eq!(typed_slider(&fov, "90", same), Some(fov.fit(0.5)));
+        assert_eq!(typed_slider(&fov, "118", same), Some(1.0));
+        assert_eq!(typed_slider(&fov, "10", same), Some(0.0));
+        // A word step, in English or as the page draws it in the language shown.
+        let lock = Slider { get: |_| 0.0, set: |_, _| {}, min: 0.0, step: 0.05, shown: Some(|v| if v <= 0.0 { "Off".to_string() } else { format!("{:.0}%", v * 100.0) }) };
+        let german = |t: &str| if t == "Off" { "Aus".to_string() } else { t.to_string() };
+        assert_eq!(typed_slider(&lock, "off", german), Some(0.0));
+        assert_eq!(typed_slider(&lock, "AUS", german), Some(0.0));
+        assert_eq!(typed_slider(&lock, "33", german), Some(0.35));
+        // Every value a slider reaches, once each.
+        assert_eq!(slider_positions(&pct).len(), 19);
+        assert_eq!((slider_positions(&pct)[0], *slider_positions(&pct).last().unwrap()), (0.1, 1.0));
+        assert_eq!(slider_positions(&fov).len(), 13);
     }
 
     #[test]

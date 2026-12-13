@@ -2940,15 +2940,13 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 }
 
 /// The part of 0..1 that `text`, typed into a slider of the evenly spread `words`, stands
-/// for: one of the words (any case), else a number; `None`: neither.
+/// for, as the game's page reads it (`menu::Step::parse`, issue #6632): one of the words
+/// (any case), else the word showing the number nearest the one typed, else (no word shows
+/// a number) the number as the part; `None`: neither.
 fn word_part(words: &[String], text: &str) -> Option<f64> {
-    let t = text.trim();
     let n = words.len();
-    match words.iter().position(|w| w.trim().eq_ignore_ascii_case(t)) {
-        Some(i) if n > 1 => Some(i as f64 / (n - 1) as f64),
-        Some(_) => Some(0.0),
-        None => t.parse::<f64>().ok().filter(|v| v.is_finite()),
-    }
+    let steps: Vec<menu::Step> = words.iter().enumerate().map(|(i, w)| menu::Step { value: if n > 1 { i as f32 / (n - 1) as f32 } else { 0.0 }, label: w.clone() }).collect();
+    menu::Step::parse(&steps, text).map(f64::from)
 }
 
 /// Whether the INI's value `v` is one the game's row kind `kind` takes (else the page goes by
@@ -2978,7 +2976,7 @@ fn menu_control(ui: &mut egui::Ui, key: &str, kind: &menu::Kind, v: &str, contro
             // player moves is fitted as the game fits it; one drawn stays as the INI has it.
             let s = egui::Slider::new(&mut f, *min..=1.0).clamping(egui::SliderClamping::Edits);
             let s = if steps.is_empty() {
-                s.custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0))
+                s.custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| menu::typed_percent(s).map(f64::from))
             } else {
                 let (shown, typed) = (steps.clone(), steps.clone());
                 // Typed into it: a step's words (any case), else a number.
@@ -3440,9 +3438,7 @@ impl App {
                                         .custom_formatter(move |x, _| words[((x * (n - 1) as f64).round() as usize).min(n - 1)].clone())
                                         .custom_parser(move |t| word_part(&typed, t))
                                 }
-                                None => egui::Slider::new(&mut f, 0.0..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| {
-                                    s.trim().trim_end_matches('%').parse::<f64>().ok().map(|x| x / 100.0)
-                                }),
+                                None => egui::Slider::new(&mut f, 0.0..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)).custom_parser(|s| menu::typed_percent(s).map(f64::from)),
                             };
                             ui.add_sized([control_w, 20.0], s).changed().then(|| part_text(f))
                         }
@@ -10498,6 +10494,11 @@ mod tests {
         let words: Vec<String> = ["Low", "Medium", "High"].map(String::from).to_vec();
         assert_eq!((word_part(&words, " high "), word_part(&words, "medium"), word_part(&words, "0.25")), (Some(1.0), Some(0.5), Some(0.25)));
         assert_eq!((word_part(&words, "Ultra"), word_part(&["Only".to_string()], "only")), (None, Some(0.0)));
+        // Issue #6632: a number typed where the words show numbers is the word showing the
+        // nearest, held to the ends; a percentage slider takes "75" or "75%".
+        let grid: Vec<String> = ["Off", "5 x 5", "7 x 7", "9 x 9"].map(String::from).to_vec();
+        assert_eq!((word_part(&grid, "6"), word_part(&grid, "20"), word_part(&grid, "off")), (Some(1.0 / 3.0), Some(1.0), Some(0.0)));
+        assert_eq!((menu::typed_percent("75"), menu::typed_percent(" 75 % "), menu::typed_percent("lots")), (Some(0.75), Some(0.75), None));
     }
 
     #[test]

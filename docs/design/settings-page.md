@@ -149,7 +149,22 @@ question at the left, the answers (bold) at the right. The load page's band reac
 the saves' right side as past their left, with the same dark column; the sliders' meters and
 the scroll bar have the glow too (fourth build).
 
-The earlier tables (#1953):
+**Typing a slider's value** [design: #6632]: with the keyboard, Enter (or Space) on a
+slider's row, or a click on its number, puts the keys in the number; the Controls tab's
+Mouse, Vertical and Aim Sensitivity rows too. What is typed shows in the value cell with
+the search's mark after it; Backspace takes a character off, Enter or a click anywhere
+takes it, Esc leaves the row as it was (and goes no further). The value is what the row
+shows, held to its range and steps: a percentage row takes "75" or "75%"; a row with words
+of its own (degrees, "Off") takes a step's words by name or the number nearest one its steps
+show ("91" on 60°–120° every 5° is 90°); past an end, the end. A text the row cannot read
+changes nothing (`settings::typed_slider`; the parse is `nvf_settings_layout::menu::Step::parse`,
+shared with the launcher, whose egui sliders take a typed value the same way). While the
+number has the keys, they are its own, as the search's are. A controller types nothing: A
+on a slider only chooses it, as before. List rows (7 or fewer values, §0.5) take no typed
+value: the Frame rate limit is such a list (Off, 30 … 144), so a limit between its choices
+is not offered.
+
+The earlier tables (#1953):The earlier tables (#1953):
 
 Seven tabs, the original's four categories first: **Gameplay, Display, Audio, Controls,
 Graphics, Tweaks, Debug** [design: #1953; the original's Settings opens Gameplay, Display,
