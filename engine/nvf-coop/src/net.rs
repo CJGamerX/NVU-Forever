@@ -372,12 +372,22 @@ pub struct HitView {
     pub dealt: f32,
     pub weapon: u32,
     pub location: i32,
+    /// Critical hit (wire bit 0, `0x01`, of the hit-kind byte).
     pub critical: bool,
     /// A melee power attack (a block does not stop it: it breaks through, as against the
-    /// host's own NPCs' blocks). Sent in the second bit of the critical flag's byte.
+    /// host's own NPCs' blocks). Sent in wire bit 1 (`0x02`) of the hit-kind byte alongside
+    /// `critical` in bit 0 (`0x01`); unassigned bits `0xFC` are rejected on decode.
     pub power: bool,
     pub limb: Option<LimbView>,
 }
+
+/// Wire bits of the [`HitView`] hit-kind byte: bit 0 = `critical`, bit 1 = `power`;
+/// bits 2..=7 (`!HIT_BITS_KNOWN`) are unassigned and rejected on decode. Decoders must mask
+/// bit 0 (`& HIT_BIT_CRITICAL`) rather than testing `!= 0` so a power-only (`0x02`) hit is
+/// never misread as critical.
+const HIT_BIT_CRITICAL: u8 = 1 << 0;
+const HIT_BIT_POWER: u8 = 1 << 1;
+const HIT_BITS_KNOWN: u8 = HIT_BIT_CRITICAL | HIT_BIT_POWER;
 
 impl HitView {
     /// [`HitView::location`] of a shot on a placed object that is not an actor: its hit
@@ -612,9 +622,9 @@ pub mod more_flag {
     /// player's Energy Weapons kills (its stand-in actor holds no perks of its own).
     pub const MELTDOWN: u8 = 0x10;
     /// The player holds a block (Block held with fists or a melee weapon out): the others
-    /// draw the block idle, and the host's NPCs' blows meet the guard [design]. Not 0x20:
-    /// that bit is left to the "behind a loading screen" state proposed in #7760, so that
-    /// a held block is never read as a load, whichever of the two is merged first.
+    /// draw the block idle, and the host's NPCs' blows meet the guard [design]. Uses 0x40
+    /// rather than 0x20 so it stays distinct from the loading-screen bit (`0x20`), while
+    /// leaving `0x80` unassigned.
     pub const BLOCKING: u8 = 0x40;
 }
 
@@ -2740,7 +2750,15 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             b.extend_from_slice(&hit.dealt.to_le_bytes());
             b.extend_from_slice(&hit.weapon.to_le_bytes());
             b.extend_from_slice(&hit.location.to_le_bytes());
-            b.push(u8::from(hit.critical) | (u8::from(hit.power) << 1));
+            // Hit-kind byte: bit 0 = critical (0x01), bit 1 = power (0x02); bits 2..=7 unassigned.
+            let mut hit_bits = 0u8;
+            if hit.critical {
+                hit_bits |= HIT_BIT_CRITICAL;
+            }
+            if hit.power {
+                hit_bits |= HIT_BIT_POWER;
+            }
+            b.push(hit_bits);
             match hit.limb {
                 Some(l) => {
                     b.push(1);
@@ -2983,11 +3001,12 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         }
         10 => {
             let (id, by) = (r.u16()?, r.u32()?);
-            let (target, dealt, weapon, location, flags) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()?);
-            if flags > 3 {
+            // Hit-kind byte: bit 0 = critical (0x01), bit 1 = power (0x02); reject unknown bits (0xFC).
+            let (target, dealt, weapon, location, hit_bits) = (r.u32()?, r.finite()?, r.u32()?, r.i32()?, r.u8()?);
+            if hit_bits & !HIT_BITS_KNOWN != 0 {
                 return None;
             }
-            let (critical, power) = (flags & 1 != 0, flags & 2 != 0);
+            let (critical, power) = (hit_bits & HIT_BIT_CRITICAL != 0, hit_bits & HIT_BIT_POWER != 0);
             let limb = match r.u8()? {
                 0 => None,
                 1 => Some(LimbView { condition: r.u16()?, health_percent: r.finite64()?, damage: r.finite64()?, points: r.u8()? != 0 }),
@@ -3258,7 +3277,8 @@ mod tests {
             assert_eq!(seen & b, 0, "{b:#04x} is taken twice");
             seen |= b;
         }
-        assert_eq!(seen & 0x20, 0, "0x20 is left to the loading state");
+        assert_eq!(more_flag::BLOCKING, 0x40, "BLOCKING stays on 0x40, leaving 0x20 for LOADING");
+        assert_eq!(seen & 0x80, 0, "0x80 remains unassigned");
     }
 
     #[test]
@@ -3276,14 +3296,30 @@ mod tests {
 
     #[test]
     fn a_power_attack_goes_with_a_hit() {
-        for (critical, power) in [(false, false), (true, false), (false, true), (true, true)] {
+        // Magic (5), kind (1), id (2), by (4), target (4), dealt (4), weapon (4) and location (4) = 28.
+        const HIT_BITS_AT: usize = 28;
+        // Round-trip neither, critical-only, power-only and both, checking both the exact wire bit
+        // and the decoded fields (power-only 0x02 must never decode as critical).
+        for (critical, power, expected_byte) in [
+            (false, false, 0x00),
+            (true, false, HIT_BIT_CRITICAL),
+            (false, true, HIT_BIT_POWER),
+            (true, true, HIT_BIT_CRITICAL | HIT_BIT_POWER),
+        ] {
             let msg = Msg::Hit { id: 1, by: 0, hit: HitView { critical, power, ..hit(3) } };
-            assert_eq!(decode(&encode(&msg)), Some(msg));
+            let encoded = encode(&msg);
+            assert_eq!(encoded[HIT_BITS_AT], expected_byte, "wire byte for critical={critical} power={power}");
+            let Some(Msg::Hit { hit: got, .. }) = decode(&encoded) else { panic!("valid hit_bits {expected_byte:#04x} must decode") };
+            assert_eq!((got.critical, got.power), (critical, power));
+            assert_eq!(decode(&encoded), Some(msg));
         }
-        // Magic, version, kind, id, by, target, dealt, weapon and location come first.
-        let mut b = encode(&Msg::Hit { id: 1, by: 0, hit: hit(3) });
-        b[28] = 4;
-        assert_eq!(decode(&b), None, "a flag the protocol does not define");
+        // Reject every unassigned bit in the hit-kind byte (bits 2..=7) and combinations with them.
+        let base = encode(&Msg::Hit { id: 1, by: 0, hit: hit(3) });
+        for bad in [0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x05, 0x06, 0x07, 0xFF] {
+            let mut b = base.clone();
+            b[HIT_BITS_AT] = bad;
+            assert_eq!(decode(&b), None, "unassigned hit-kind bits {bad:#04x} must be rejected");
+        }
     }
 
     fn hit(target: u32) -> HitView {

@@ -5848,8 +5848,9 @@ fn hit_actor_inner(
     // host, whose world takes them; nothing is applied here.
     if target != FormId::PLAYER_REF {
         if let Some(out) = stats.relay.as_mut() {
+            let power = std::mem::take(&mut stats.relay_power);
             if mine {
-                out.push(RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, power: std::mem::take(&mut stats.relay_power), limb: info.limb });
+                out.push(RelayedHit { target, dealt, weapon: info.weapon, location: info.location, critical: info.critical, power, limb: info.limb });
             }
             return None;
         }
@@ -6607,6 +6608,7 @@ fn melee(
             // does not stop it (`remote_hits`).
             stats.relay_power = stats.relay.is_some() && power.is_some();
             let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, guard_broken, crit_effect(c, Some(id)), vats_mark.is_some());
+            stats.relay_power = false;
             armour_lines(script.as_deref_mut(), Some(FormId::PLAYER_REF), target, &d, c.tuning.dt_floor);
             spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
             if r.as_ref().is_some_and(|r| !r.died && !r.immune && !r.knocked_out) {

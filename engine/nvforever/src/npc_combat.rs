@@ -920,6 +920,13 @@ impl Fighters {
         self.block_hits.get(&actor).copied().unwrap_or(0)
     }
 
+    /// Drop block-hit counters for actors no longer loaded in the scene. Keeping counters while
+    /// an actor stays loaded avoids resetting `NpcState::blocks` to 0 when combat ends (which
+    /// would make a guest's `block_pulse` play a spurious block hit).
+    fn prune_block_hits(&mut self, mut is_loaded: impl FnMut(u32) -> bool) {
+        self.block_hits.retain(|&id, _| is_loaded(id));
+    }
+
     /// The flat distance from a fighting actor's feet to its target's, units.
     pub fn distance(&self, actor: u32) -> Option<f32> {
         self.poses.get(&actor).map(|p| p.distance)
@@ -3750,6 +3757,8 @@ pub(crate) fn fight(
             g.awareness.tactics.posts.remove(&FormId(id));
             g.awareness.crouching.remove(&FormId(id));
         }
+        // Drop block-hit counters once an actor is no longer loaded in the scene.
+        f.prune_block_hits(|id| rigs.contains_key(&id));
     });
     rt.game.end_faction_frame();
     // Who blocks now, for the blows dealt this frame (`nvf_play::combat`).
@@ -3954,6 +3963,20 @@ mod tests {
         f.set_puppet(5, Some(PuppetPose { blocking: true, ..PuppetPose::default() }));
         f.set_puppet(5, None);
         assert!(!f.blocking(5));
+    }
+
+    #[test]
+    fn block_hits_are_pruned_only_when_actor_unloads() {
+        let mut f = Fighters::default();
+        f.block_hits.insert(10, 3);
+        f.block_hits.insert(20, 7);
+        // Actor 10 stays loaded (even after leaving combat); actor 20 unloaded.
+        f.prune_block_hits(|id| id == 10);
+        assert_eq!(f.block_hits(10), 3);
+        assert_eq!(f.block_hits(20), 0);
+        // Once actor 10 unloads, its counter is dropped too.
+        f.prune_block_hits(|_| false);
+        assert_eq!(f.block_hits(10), 0);
     }
 
     /// A fleeing actor on its way is never locked on its attacker, whatever its flee spot
