@@ -2608,6 +2608,10 @@ pub struct Game<'a> {
     /// GetIsCurrentPackage answers meanwhile); each chooses again once it is over
     /// ([`Game::release_conversation_packages`]). Not saved.
     pub(crate) conversation_held: BTreeMap<FormId, Option<FormId>>,
+    /// Held actors whose package (the value), finished and taken up again while the
+    /// conversation held them, begins afresh once it is over ([`Game::restart_package`],
+    /// #7046). Not saved.
+    pub(crate) conversation_restarts: BTreeMap<FormId, FormId>,
     /// The last dialogue line said, for the log of a conversation that combat breaks off
     /// ([`Game::break_off_for_combat`]). Not saved.
     pub(crate) last_line_said: Option<FormId>,
@@ -3882,6 +3886,7 @@ impl<'a> Game<'a> {
             moving_talkers: BTreeSet::new(),
             coop_talking: BTreeSet::new(),
             conversation_held: BTreeMap::new(),
+            conversation_restarts: BTreeMap::new(),
             last_line_said: None,
             coop_talk_kill: true,
             idle_said: BTreeMap::new(),
@@ -8571,8 +8576,12 @@ impl<'a> Game<'a> {
             self.enable_event_active.remove(&r);
         }
         let still_enabled = self.world.get(r).is_ok_and(|s| s.enabled());
-        if self.world.set_enabled(r, false).is_ok() && still_enabled {
-            self.script_looks.disabled_after_fade.push(r);
+        if self.world.set_enabled(r, false).is_ok() {
+            // As a plain Disable: what scripts had it do is over (#7043).
+            crate::functions::refs::drop_orders(self, r);
+            if still_enabled {
+                self.script_looks.disabled_after_fade.push(r);
+            }
         }
     }
 

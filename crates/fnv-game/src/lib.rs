@@ -96,6 +96,7 @@ pub mod drivables;
 pub mod coverage;
 pub mod connections;
 pub mod crafting;
+pub mod creature_weapons;
 pub mod crime;
 pub mod data;
 pub mod yui_ini;

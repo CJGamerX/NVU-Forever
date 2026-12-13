@@ -8,7 +8,7 @@ use crate::common;
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::coop_party::{Refusal, Reply, Request, Then, Told};
+use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then, Told, GOODBYE_WAIT, MIN_GAP, WAIT};
 use fnv_game::data::{info_flag, topic_type};
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::trace::EventKind;
@@ -251,6 +251,32 @@ fn open(g: &mut Game, guest: FormId, carried: &[(u32, i32)]) -> Reply {
     g.party_open(1, Some(guest), &items(carried), clerk())
 }
 
+/// A moment later on the guest's real clock: past [`MIN_GAP`], so a new request may go out.
+fn later(g: &mut Game) {
+    g.party.clock += 1.0;
+}
+
+/// A guest's game in a talk with the clerk the host runs, its greeting said, choices shown.
+fn talking<'a>(f: &'a Fixture, host: &mut Game, stand_in: FormId) -> Game<'a> {
+    let mut guest = game(f, true);
+    guest.party.remote = true;
+    host.party.talks.clear();
+    guest.start_dialogue(clerk(), None).unwrap();
+    guest.party_reply(open(host, stand_in, &[]));
+    for _ in 0..8 {
+        if guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            guest.skip_response();
+        }
+    }
+    guest.party.out.clear();
+    later(&mut guest);
+    guest
+}
+
+fn shown(g: &Game) -> Vec<FormId> {
+    g.dialogue.as_ref().map(|c| c.choices.iter().map(|c| c.info).collect()).unwrap_or_default()
+}
+
 #[test]
 fn a_guest_talks_to_an_npc_the_host_runs_and_picks_what_the_host_offers() {
     let f = fixture();
@@ -394,6 +420,7 @@ fn the_guests_game_says_the_hosts_lines_asks_for_its_picks_and_takes_the_items()
     assert_eq!(shown, choices(&r), "the host's choices, not this game's own");
     // It picks the delivery: a request, the list is held until the answer.
     let at = shown.iter().position(|i| *i == FormId(I_DELIVER)).unwrap();
+    later(&mut guest);
     guest.choose(at).unwrap();
     assert_eq!(guest.party.out, vec![Request::Pick { index: at, info: FormId(I_DELIVER) }]);
     assert!(guest.dialogue.as_ref().unwrap().choices.is_empty());
@@ -426,14 +453,15 @@ fn a_pick_the_host_refuses_leaves_the_guests_choices_as_they_were() {
     let shown = |g: &Game| -> Vec<FormId> { g.dialogue.as_ref().unwrap().choices.iter().map(|c| c.info).collect() };
     let before = shown(&guest);
     let at = before.iter().position(|i| *i == FormId(I_CHAT)).unwrap();
-    for why in [Refusal::Busy, Refusal::NotAvailable] {
-        guest.choose(at).unwrap();
-        assert!(shown(&guest).is_empty(), "the list is held while the host answers");
-        guest.party_reply(Reply::refused(why));
-        assert_eq!(shown(&guest), before, "{why:?}: the guest is not left in a talk with no lines");
-        assert!(guest.party.guest.is_some(), "the talk is still open");
-    }
+    later(&mut guest);
+    guest.choose(at).unwrap();
+    assert!(shown(&guest).is_empty(), "the list is held while the host answers");
+    guest.party_reply(Reply::refused(Refusal::Busy));
+    assert_eq!(shown(&guest), before, "the guest is not left in a talk with no lines");
+    assert!(guest.party.guest.is_some(), "the talk is still open");
+    assert_eq!(guest.party.notice, Some(Notice::PickRefused(Refusal::Busy)), "the player is told why nothing happened");
     // A pick the host does take is answered as always.
+    later(&mut guest);
     guest.choose(at).unwrap();
     let r = host.party_pick(1, Some(stand_in), &items(&[]), at, FormId(I_CHAT));
     guest.party_reply(r);
@@ -465,7 +493,9 @@ fn a_refused_opening_leaves_the_guest_free_and_says_why() {
     guest.party_reply(Reply::refused(Refusal::Busy));
     assert!(guest.dialogue.is_none() && guest.party.guest.is_none());
     assert_eq!(guest.party.refused, Some(Refusal::Busy));
-    // Free to ask again.
+    // Free to ask again (a moment later: one request each MIN_GAP).
+    assert!(guest.start_dialogue(clerk(), None).is_err(), "asked again at once");
+    later(&mut guest);
     assert!(guest.start_dialogue(clerk(), None).is_ok());
 }
 
@@ -707,4 +737,120 @@ fn a_talking_activator_is_served_and_picked_through_where_the_guest_stands() {
     let r = host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_CHAT));
     assert_ne!(r.then, Then::Refused(Refusal::OutOfReach), "the clerk is far, the intercom is where the guest is");
     assert!(choices(&r).contains(&FormId(I_TRADE)), "the trade is still on offer after a pick");
+}
+
+#[test]
+fn a_line_the_host_cannot_say_now_leaves_the_list_and_the_rest_stays() {
+    let f = fixture();
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let mut guest = talking(&f, &mut host, stand_in);
+    let before = shown(&guest);
+    let at = before.iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    // A transient Busy refusal (e.g. incomplete item snapshot on the host) keeps every
+    // choice on screen so the guest can retry.
+    guest.choose(at).unwrap();
+    guest.party_reply(Reply::refused(Refusal::Busy));
+    assert_eq!(shown(&guest), before, "Busy keeps the picked line retryable");
+    assert!(guest.party.guest.is_some(), "the talk stays open");
+    assert_eq!(guest.party.notice, Some(Notice::PickRefused(Refusal::Busy)));
+    // An unsayable refusal removes only that line and keeps the rest.
+    later(&mut guest);
+    guest.party.notice = None;
+    guest.choose(at).unwrap();
+    guest.party_reply(Reply::refused(Refusal::NotAvailable));
+    let left: Vec<FormId> = before.iter().copied().filter(|i| *i != FormId(I_CHAT)).collect();
+    assert_eq!(shown(&guest), left, "not offered again and again");
+    assert!(guest.party.guest.is_some(), "the talk goes on");
+    assert_eq!(guest.party.notice, Some(Notice::PickRefused(Refusal::NotAvailable)));
+}
+
+#[test]
+fn a_guests_goodbye_closes_the_talk_whatever_the_host_does() {
+    let f = fixture();
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let bye_at = |g: &Game| g.dialogue.as_ref().unwrap().choices.iter().position(|c| c.goodbye).expect("a way out is offered");
+    // The host refuses it (busy loading, a menu open): the talk closes here, the host is told.
+    let mut guest = talking(&f, &mut host, stand_in);
+    let bye = bye_at(&guest);
+    let info = guest.dialogue.as_ref().unwrap().choices[bye].info;
+    guest.choose(bye).unwrap();
+    assert_eq!(guest.party.out, vec![Request::Pick { index: bye, info }], "the host still hears the Goodbye, for its line and scripts");
+    guest.party.out.clear();
+    guest.party_reply(Reply::refused(Refusal::Busy));
+    assert!(guest.dialogue.is_none() && guest.party.guest.is_none(), "closed");
+    assert_eq!(guest.party.out, vec![Request::Leave]);
+    assert_eq!(guest.party.notice, None, "nothing to explain: the player left");
+    // The host does not answer: closed after GOODBYE_WAIT on the real clock.
+    let mut guest = talking(&f, &mut host, stand_in);
+    let bye = bye_at(&guest);
+    guest.choose(bye).unwrap();
+    guest.party.out.clear();
+    guest.party.clock += GOODBYE_WAIT / 2.0;
+    guest.party_tick();
+    assert!(guest.dialogue.is_some(), "the host's farewell may still come");
+    guest.party.clock += GOODBYE_WAIT;
+    guest.party_tick();
+    assert!(guest.dialogue.is_none() && guest.party.guest.is_none(), "closed without the host");
+    assert_eq!(guest.party.out, vec![Request::Leave]);
+    // The host answers in time: its line is said, then the talk is over as always.
+    let mut guest = talking(&f, &mut host, stand_in);
+    let bye = bye_at(&guest);
+    let info = guest.dialogue.as_ref().unwrap().choices[bye].info;
+    guest.choose(bye).unwrap();
+    let r = host.party_pick(1, Some(stand_in), &items(&[]), bye, info);
+    guest.party_reply(r);
+    for _ in 0..8 {
+        if guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            guest.skip_response();
+        }
+    }
+    assert!(guest.dialogue.is_none(), "over after the farewell");
+}
+
+#[test]
+fn clicks_while_the_host_answers_are_not_taken_and_a_paused_world_does_not_hold_the_wait() {
+    let f = fixture();
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let mut guest = talking(&f, &mut host, stand_in);
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_CHAT)).unwrap();
+    guest.choose(at).unwrap();
+    // Fast clicks while the answer is out: none is taken or queued.
+    for _ in 0..10 {
+        assert!(guest.choose(0).is_err());
+    }
+    assert_eq!(guest.party.out.len(), 1, "one request, not eleven");
+    // A refusal puts the list back; a click at once is still too soon.
+    guest.party_reply(Reply::refused(Refusal::Busy));
+    guest.party.clock += MIN_GAP / 2.0;
+    assert!(guest.choose(at).is_err(), "within MIN_GAP");
+    guest.party.clock += MIN_GAP;
+    guest.party.out.clear();
+    guest.choose(at).unwrap();
+    // Every player is in a menu: the world (game time) stands still, the real clock does not.
+    let game_time = guest.time;
+    guest.party.clock += WAIT / 2.0;
+    guest.party_tick();
+    assert!(guest.dialogue.is_some(), "still waiting");
+    guest.party.clock += WAIT;
+    guest.party_tick();
+    assert_eq!(guest.time, game_time);
+    assert!(guest.dialogue.is_none() && guest.party.guest.is_none(), "given up, not held forever");
+    assert_eq!(guest.party.notice, Some(Notice::NoAnswer), "and the player is told");
+    assert_eq!(guest.party.out.last(), Some(&Request::Leave));
+    // The answer that comes late: its items are taken (the host's world made them), nothing opens.
+    guest.party_reply_late(&Reply { lines: vec![(FormId(T_CHAT), FormId(I_CHAT))], then: Then::Ended, items: vec![(FormId(CASH), 5)] });
+    assert_eq!(count(&mut guest, FormId::PLAYER_REF, CASH), 5);
+    assert!(guest.dialogue.is_none() && guest.party.guest.is_none());
+    // Free to talk again; an unanswered opening times out on the real clock too, and a
+    // stray refusal once no opening or talk is active raises no PickRefused notice.
+    later(&mut guest);
+    assert!(guest.start_dialogue(clerk(), None).is_ok());
+    guest.party.notice = None;
+    guest.party.clock += WAIT + 1.0;
+    guest.party_tick();
+    assert!(guest.party.opening.is_none());
+    assert_eq!(guest.party.notice, Some(Notice::NoAnswer));
+    guest.party.notice = None;
+    guest.party_reply(Reply::refused(Refusal::Busy));
+    assert_eq!(guest.party.notice, None);
 }
