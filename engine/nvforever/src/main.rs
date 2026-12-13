@@ -1373,6 +1373,47 @@ fn lodgen_job(args: &Args, world: &WorldData, game: &GameData) -> Result<lodgen:
     })
 }
 
+/// Read the NVSD string files of the mounted data (loose or in an archive) for the plugins
+/// of the load order and replace their records' text (`fnv_esm::nvsd`). Files are read in
+/// path order, a later file's text for a field winning; a file that is not valid JSON is
+/// skipped with a line. One line says what was applied.
+fn apply_nvsd_strings(vfs: &fnv_vfs::Vfs, plugins: &mut [fnv_esm::Plugin]) {
+    use fnv_esm::nvsd;
+    let loaded: std::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+    let files = vfs.paths(|p| nvsd::plugin_of_path(p).is_some_and(|pl| loaded.contains(pl)));
+    if files.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut tr = nvsd::Translations::default();
+    let mut bad = 0;
+    for path in &files {
+        let Some(plugin) = nvsd::plugin_of_path(path) else { continue };
+        let read = match vfs.read(path) {
+            Some(Ok(bytes)) => String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_owned()),
+            Some(Err(e)) => Err(e.to_string()),
+            None => continue,
+        };
+        if let Err(e) = read.and_then(|text| tr.add_file(plugin, &text)) {
+            eprintln!("warning: NVSD strings {path} skipped: {e}");
+            bad += 1;
+        }
+    }
+    let r = nvsd::apply(plugins, &tr);
+    eprintln!(
+        "NVSD strings: {} files ({bad} skipped), {} records, {} fields replaced, {} built-in settings added, {} not in their record, {} with no record, {} entries unread, {} with letters the code page lacks ({:.2} s)",
+        files.len(),
+        r.records,
+        r.fields,
+        r.added_settings,
+        r.missing,
+        r.no_record,
+        tr.skipped_entries,
+        r.unencodable,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
 /// The archives that stop the start ([`fnv_vfs::Vfs::broken_archives`]): the run log's
 /// one-line reason and the message box's text. None when every archive reads.
 fn damaged_archives(broken: &[(String, String)]) -> Option<(String, String)> {
@@ -1836,7 +1877,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if mo2.is_none() && !stock_benchmark {
         eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, !args.mod_layers.is_empty(), launcher_layers.len()));
     }
-    let opened = if stock_benchmark {
+    let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
     } else if mo2.is_some() {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n))
@@ -2023,6 +2064,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         },
         None => None,
     };
+    // NVSD string files (`Strings/<plugin>.<TYPE>.json`, a translation made for the String
+    // Distributor plugin): their text replaces the records' own before the world is built,
+    // in the code page chosen above (fnv_esm::nvsd, docs/spec-notes/nvsd-strings.md).
+    apply_nvsd_strings(&game.vfs, &mut opened.plugins);
     let bos_sources: Vec<(String, String)> = game
         .vfs
         .paths(|p| p.starts_with("baseobjectswapper\\") && p.ends_with(".ini"))
