@@ -6517,8 +6517,8 @@ encodes and decodes). Every value 0 means "no data".
   tenths of a millisecond at most at 1920x1080 on a mid-range desktop GPU, and the trace in
   proportion to the pixels under the reach (the developer view's count): each takes up to 28 + 4
   depth reads, up to 40 more for the leak guard, 4 for the geometric normal, one cube sample and
-  one pyramid sample; on a view without temporal anti-aliasing the filter's pass (about 33 reads
-  a traced pixel, "The filter"); on a multisampled view the sample mask's plane test (one depth
+  one pyramid sample; on a view without temporal anti-aliasing the filter's pass (36 reads at
+  most a traced pixel, "The filter"); on a multisampled view the sample mask's plane test (one depth
   read a sample and 5 more once a pixel). A higher reach traces more pixels.
   Smoke: `surface-reflections-off`, `surface-reflections-taa`, `surface-reflections-msaa`,
   `surface-reflections-self-test` (4x), `surface-reflections-self-test-taa`,
