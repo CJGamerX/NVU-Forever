@@ -3792,11 +3792,10 @@ fn presence_of(world: &fnv_sim::World, flag: Flag) -> Vec<(u32, bool)> {
     world.changed().filter(|(r, st)| flag.authored(world, *r).is_some_and(|a| a != flag.of(st))).map(|(r, st)| (r.0, flag.of(st))).collect()
 }
 
-/// `refs` and every reference that follows one of them as its enable parent, or follows
-/// one of those in turn: what an Enable or Disable of `refs` changes.
-/// The parents' children are read once from the game's table (it is the same all run);
-/// a test's own table is read each time.
-fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> Vec<FormId> {
+/// Each reference that is some placed reference's enable parent, with the references that
+/// follow it. Read once from the game's table (it is the same all run); a test's own table
+/// is read each time.
+fn enable_children(placed: &fnv_sim::refs::RefTable) -> std::borrow::Cow<'static, HashMap<FormId, Vec<FormId>>> {
     fn children_of(placed: &fnv_sim::refs::RefTable) -> HashMap<FormId, Vec<FormId>> {
         let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
         for (id, p) in &placed.refs {
@@ -3808,14 +3807,16 @@ fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> 
     }
     static GAME: std::sync::OnceLock<(usize, HashMap<FormId, Vec<FormId>>)> = std::sync::OnceLock::new();
     let key = placed as *const _ as usize;
-    let mine;
-    let children = match GAME.get_or_init(|| (key, children_of(placed))) {
-        (k, c) if *k == key => c,
-        _ => {
-            mine = children_of(placed);
-            &mine
-        }
-    };
+    match GAME.get_or_init(|| (key, children_of(placed))) {
+        (k, c) if *k == key => std::borrow::Cow::Borrowed(c),
+        _ => std::borrow::Cow::Owned(children_of(placed)),
+    }
+}
+
+/// `refs` and every reference that follows one of them as its enable parent, or follows
+/// one of those in turn: what an Enable or Disable of `refs` changes.
+fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> Vec<FormId> {
+    let children = enable_children(placed);
     let mut seen: HashSet<FormId> = refs.iter().copied().collect();
     let mut out = refs.clone();
     let mut todo = refs;
@@ -3828,6 +3829,27 @@ fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> 
         }
     }
     out
+}
+
+/// Whether a reference that follows `parent` as its enable parent, or follows one of
+/// those in turn, is `near` (`children`: [`enable_children`]). A parent placed far from
+/// what it enables decides whether that is there (Wild Wasteland's enabler, issue #7743).
+fn enables_near(children: &HashMap<FormId, Vec<FormId>>, parent: FormId, near: impl Fn(FormId) -> bool) -> bool {
+    let Some(first) = children.get(&parent) else { return false };
+    let mut seen: HashSet<FormId> = HashSet::from([parent]);
+    let mut todo: Vec<FormId> = first.clone();
+    while let Some(c) = todo.pop() {
+        if !seen.insert(c) {
+            continue;
+        }
+        if near(c) {
+            return true;
+        }
+        if let Some(more) = children.get(&c) {
+            todo.extend(more.iter().copied());
+        }
+    }
+    false
 }
 
 /// A guest takes the host's flags (`refs`), except for what `skip` holds; what it changes
@@ -5388,15 +5410,17 @@ mod tests {
         for p in [bottle, placed(PARENT, true), placed(CRATE, false), placed(SIGN, true), placed(GECKO, true)] {
             table.refs.insert(p.id, p);
         }
+        // Leaked: `enable_children` keeps the first table it reads by its address.
+        let table: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
         let forms = fnv_sim::FormStore::default();
-        let mut host = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut host = fnv_sim::World::new(&forms, table, Default::default());
         host.set_enabled(FormId(PARENT), true).unwrap();
         host.set_enabled(FormId(CRATE), false).unwrap();
         let _ = host.get(FormId(BOTTLE)).unwrap();
         let list = presence_of(&host, Flag::Enabled);
         assert_eq!(list, vec![(CRATE, false), (PARENT, true)]);
 
-        let mut guest = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut guest = fnv_sim::World::new(&forms, table, Default::default());
         guest.set_enabled(FormId(SIGN), true).unwrap();
         guest.set_enabled(FormId(GECKO), true).unwrap();
         assert!(!guest.is_enabled(FormId(BOTTLE)).unwrap());
@@ -5408,7 +5432,7 @@ mod tests {
         assert_eq!(flipped.len(), 2);
         assert!(guest.is_enabled(FormId(BOTTLE)).unwrap(), "the bottles come with their parent");
         // Their collision is asked for too [observed: buckallobill, in game: a guest's shots went through bottles drawn with no body].
-        let mut told = with_enable_children(&table, flipped);
+        let mut told = with_enable_children(table, flipped);
         told.sort();
         assert_eq!(told, vec![FormId(CRATE), FormId(BOTTLE), FormId(PARENT)]);
         assert!(!guest.is_enabled(FormId(CRATE)).unwrap());

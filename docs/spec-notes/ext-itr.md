@@ -410,6 +410,31 @@ itr-nvse.dll and plugin implementation source code were not consulted.
   such as falls and drowning stay silent. A nested hit during the callback
   applies ordinary damage without dispatching this event again.
 
+### ITR:OnPreStartCombat (#5775)
+
+itr-nvse.dll and plugin implementation source code were not consulted.
+
+- [documented] The Nexus #96922 changelog adds `ITR:OnPreStartCombat` in v2.2.0
+  with the other cancellable `ITR:OnPre*` events: `SetFunctionValue 0` vetoes the
+  action; a nonzero value or no handler lets it proceed.
+  [Nexus changelog](https://www.nexusmods.com/newvegas/mods/96922?tab=logs)
+- [hypothesis] No public parameter page was found. The arguments are (actor, target),
+  the actor also the calling reference, as issue #5775 states; the event filters
+  match them in that order.
+- [hypothesis] A zero return is sticky, as the OnPreFastTravel page documents for its
+  own veto: a later handler cannot allow the start again.
+- [design] `Game::begin_combat` asks before it records the order, so every entry that
+  goes through it is covered: the script's StartCombat (after its faction and space
+  checks), ForceCombatTarget (a veto returns 0 and forces no target), AI packages'
+  attack orders, ambushes and the engine's `Game::start_combat` callers. An actor that
+  cannot fight is refused first and asks no one.
+- [design] Not asked while the actor already fights that target (an AI package
+  repeats its attack order every tick), nor for a start a handler itself causes,
+  which goes ahead unasked. With no handler the check allocates nothing.
+- [design] Combat that grows out of detection (an actor that sees a hostile settles
+  into Combat on its own, `Game::settle_awareness`) is not asked yet: vetoing it
+  needs the awareness state held back each round. Follow-up.
+
 ### ITR health loss and death
 
 itr-nvse.dll and plugin implementation source code were not consulted.

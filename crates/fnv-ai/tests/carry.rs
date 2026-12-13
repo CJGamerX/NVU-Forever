@@ -1880,6 +1880,38 @@ fn always_run_packages_run() {
     assert!(dist(s.feet(R_RUN), START) > 3.0 * dist(s.feet(R_RADIUS), START));
 }
 
+/// A person running its package outside combat with a two-handed weapon drawn runs at
+/// 1 − fMove2HBigPenalty of its run, as a fighter does (#7377); a one-handed weapon, the
+/// weapon holstered, or a fight (the combat AI's pace) leave its run alone.
+#[test]
+fn a_run_with_a_two_handed_weapon_drawn_pays_the_two_handed_penalty() {
+    let f = with_arms(fixture());
+    let run = |weapon: Option<u32>, f: &Fixture| {
+        let mut s = sim(f, &[R_RUN]);
+        if let Some(w) = weapon {
+            draw(&mut s, R_RUN, w);
+        }
+        s.run(1.0);
+        assert!(matches!(s.events(R_RUN)[1], AiEvent::Trip { running: true, .. }));
+        (walk_speed(&s, R_RUN), fnv_ai::carry::drawn_run_share(&s.game, FormId(R_RUN)))
+    };
+    // The test's run is 400; the flamer is Rifle - Automatic (2 Hand).
+    let (speed, share) = run(Some(FLAMER), &f);
+    assert!((speed - 360.0).abs() < 1e-3, "{speed}");
+    assert!((share - 0.9).abs() < 1e-6);
+    assert_eq!(run(Some(PISTOL), &f).0, 400.0, "one-handed");
+    assert_eq!(run(None, &f).0, 400.0, "nothing drawn");
+    // Holstered: no penalty.
+    let mut s = sim(&f, &[R_RUN]);
+    draw(&mut s, R_RUN, FLAMER);
+    s.game.hud.forced_out.remove(&FormId(R_RUN));
+    assert_eq!(fnv_ai::carry::drawn_run_share(&s.game, FormId(R_RUN)), 1.0);
+    // The load order's fMove2HBigPenalty.
+    let mut g = with_arms(fixture());
+    g.forms.settings.insert("fmove2hbigpenalty".into(), fnv_sim::settings::Setting::Float(0.25));
+    assert!((run(Some(FLAMER), &g).0 - 300.0).abs() < 1e-3);
+}
+
 /// Speeds of `walk` and `run`, calm and alert alike, as the engine gives people
 /// (`creature_pace.rs`).
 fn speeds(walk: f32, run: f32) -> fnv_ai::ActorSpeeds {
@@ -2589,6 +2621,55 @@ fn a_patrol_waits_out_a_points_idle_time() {
     assert_eq!(s.game.world.placed.get(FormId(M2)).and_then(|p| p.patrol_topic), Some(FormId(PATROL_TOPIC)));
     let said = |k: &fnv_game::trace::EventKind| matches!(k, fnv_game::trace::EventKind::NoLine { speaker, topic } if speaker.0 == R_PATROL && topic.0 == PATROL_TOPIC);
     assert!(s.game.events.iter().any(|e| said(&e.kind)), "says M2's topic");
+}
+
+/// Taken off its patrol point during the point's idle time (a random conversation walks
+/// it to its partner and turns it to face him; a push), a patroller goes back to the point
+/// for the rest of the wait and faces the point's heading again, without arriving afresh
+/// (the point's script and topic ran on the first arrival). Before, it stood where it was
+/// left, turned round, for the whole wait: the NCR veteran ranger at the Legate's camp
+/// (LegateCampRangerOliverGuard02REF, 10,000 s at his point; #6519).
+#[test]
+fn a_patroller_taken_off_its_point_mid_wait_goes_back_and_faces_the_point() {
+    use std::f32::consts::PI;
+    let mut f = fixture();
+    let heading = 1.2;
+    {
+        let m2 = f.refs.refs.get_mut(&FormId(M2)).unwrap();
+        m2.patrol_idle = Some(600.0);
+        m2.rot[2] = heading;
+    }
+    let mut s = sim(&f, &[R_PATROL]);
+    let actor = FormId(R_PATROL);
+    let waits = |s: &Sim| s.events(R_PATROL).iter().filter(|e| matches!(e, AiEvent::PatrolWait { patrol_point, .. } if patrol_point.0 == M2)).count();
+    for _ in 0..120 {
+        if waits(&s) > 0 {
+            break;
+        }
+        s.run(0.5);
+    }
+    assert_eq!(waits(&s), 1, "waits at M2");
+    s.run(1.0);
+    // Moved 60 units off the point and turned the other way, as after the walk to a
+    // conversation partner.
+    assert!(s.ai.stands(&s.game, actor));
+    assert!(s.ai.push(&mut s.game, &s.nav, actor, [-60.0, 0.0]) > 59.0);
+    let away = heading + PI;
+    s.ai.agents.get_mut(&actor).unwrap().walker.heading = away;
+    let feet = s.feet(R_PATROL);
+    s.game.set_actor_place(actor, Some(FormId(CELL_A)), feet, away).unwrap();
+    s.run(20.0);
+    let events = s.events(R_PATROL);
+    assert!(events.iter().any(|e| matches!(e, AiEvent::PushedBack { .. })), "goes back: {events:?}");
+    assert!(dist(s.feet(R_PATROL), [350.0, 350.0, 0.0]) <= 10.0, "at M2: {:?}", s.feet(R_PATROL));
+    let turned = s.ai.agents[&actor].walker.heading;
+    let off = (turned - heading).rem_euclid(2.0 * PI);
+    assert!(off.min(2.0 * PI - off) < 0.05, "faces M2's heading {heading}, not {turned}");
+    assert!((s.game.world.peek(actor).unwrap().rot[2] - turned).abs() < 1e-4, "the game has the heading");
+    // Still the same wait: not begun again, and not on to M3 yet.
+    assert_eq!(waits(&s), 1, "{events:?}");
+    assert!(!events.iter().any(|e| matches!(e, AiEvent::Trip { patrol_point: Some(p), .. } if p.0 == M3)), "{events:?}");
+    assert_eq!(s.ai.agents[&actor].activity, Activity::There);
 }
 
 /// A patroller restrained on arriving at a point (its result script's `setrestrained 1`
