@@ -628,10 +628,20 @@ impl Game<'_> {
         e.died_day = day;
         e.killer = killer;
         e.killing_hit = fatal;
+        // Off the furniture it was on: GetSitting and its kin read 0 from now, and the seat
+        // is free; only ResurrectActor cleared it before (#7043). The player's own use is
+        // the engine's.
+        if r != FormId::PLAYER_REF {
+            e.furniture = None;
+        }
         self.deaths.push(r);
         // A dead actor immediately stops detecting on the same tick
         // [observed: w4g_05_isactordetected_and_setclass_invalid].
         self.detection.forget_detector(r);
+        // Its weapon use ends with it, as `drop_weapon_use` says (#7043), and so do its
+        // own script Look and a StartConversation walk-up it still owed, as on Disable:
+        // a body turns to nobody and walks up to nobody [design, #7043].
+        crate::functions::refs::drop_orders(self, r);
         // JIP's ragdoll handlers: any actor ragdolled on death [documented:
         // SetOnRagdollEventHandler].
         if !lying {
@@ -1401,7 +1411,11 @@ impl Game<'_> {
     /// FalloutNV.esm; hypothesis: the settings' role, from their names]. For the player
     /// and every other actor alike; a creature's legs are the parts that name the two
     /// mobility conditions (the hind legs of four-legged ones).
+    /// 1 while the actor ignores crippled limbs ([`Game::ignores_crippled_limbs`]).
     pub fn leg_speed_mult(&mut self, r: FormId) -> f64 {
+        if self.ignores_crippled_limbs(r) {
+            return 1.0;
+        }
         let crippled = [LEFT_MOBILITY, RIGHT_MOBILITY].into_iter().filter(|&c| self.is_crippled(r, c)).count();
         leg_speed(self, crippled)
     }
@@ -1441,6 +1455,14 @@ impl Game<'_> {
     /// Whether the actor's limb (condition actor value code) is crippled.
     pub fn is_crippled(&mut self, r: FormId, condition: u16) -> bool {
         actor::actor_value(self, r, condition).is_ok_and(|v| v <= 0.0)
+    }
+
+    /// Whether the actor's Ignore Crippled Limbs (72) is non-zero: its crippled legs do
+    /// not slow it or make it limp, its crippled arms and head add no gun spread
+    /// [documented: GECK wiki Stats List, `crate::actor_values::IGNORE_CRIPPLED_LIMBS`].
+    /// The limbs are still crippled: [`Game::is_crippled`] does not look at it.
+    pub fn ignores_crippled_limbs(&mut self, r: FormId) -> bool {
+        actor::actor_value(self, r, crate::actor_values::IGNORE_CRIPPLED_LIMBS).is_ok_and(|v| v != 0.0)
     }
 
     /// Whether the actor has Bloody Mess: its `Bloody Mess` actor value is above 0 (the

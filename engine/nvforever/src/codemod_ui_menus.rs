@@ -450,6 +450,7 @@ fn spawn_preview_stage(
     commands: &mut Commands,
     state: &mut CodemodUiMenusState,
     p2a: Option<&Phase2aBridge>,
+    asset_budget: Option<&crate::codemod_gltf::budget::AssetBudget>,
     mod_id: &str,
     widget_id: &str,
     spec: &UiPreview3dSpec,
@@ -464,7 +465,7 @@ fn spawn_preview_stage(
 
     // Load & normalize `.glb`/`.gltf` model onto the isolated preview layer.
     let model_root = if let Some(p2a) = p2a {
-        match crate::codemod_gltf::load_mod_gltf(p2a, mod_id, &spec.asset_path, None) {
+        match crate::codemod_gltf::load_mod_gltf(p2a, asset_budget, mod_id, &spec.asset_path, None) {
             Ok(asset) => {
                 let (min, max) = compute_gltf_bounds(&asset);
                 let (center, scale) = compute_preview_normalization(min, max);
@@ -1498,6 +1499,7 @@ fn apply_phase3f_ops_system(
     mut state: ResMut<CodemodUiMenusState>,
     bridge: Option<Res<Phase3fBridge>>,
     p2a: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut images: ResMut<Assets<Image>>,
@@ -1592,6 +1594,7 @@ fn apply_phase3f_ops_system(
                             &mut commands,
                             &mut state,
                             p2a.as_deref(),
+                            asset_budget.as_deref(),
                             &owner.mod_id,
                             &wid,
                             pspec,

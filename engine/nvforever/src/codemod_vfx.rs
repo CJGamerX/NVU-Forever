@@ -703,6 +703,7 @@ fn retire_vfx_handle(
 pub fn drive_vfx(
     mut commands: Commands,
     bridge: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut state: ResMut<CodemodVfxState>,
     time: Res<Time>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -1077,6 +1078,7 @@ pub fn drive_vfx(
                             if lower.ends_with(".glb") || lower.ends_with(".gltf") {
                                 match crate::codemod_gltf::load_mod_gltf(
                                     bridge,
+                                    asset_budget.as_deref(),
                                     &owner.mod_id,
                                     &spec.asset,
                                     spec.tint,

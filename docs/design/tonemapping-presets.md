@@ -164,6 +164,19 @@ Optional per-section sub-tables (`[grade.shadows]`, `[grade.midtones]`,
 | `warmth` | -1 … +1 | 0 | Post-grade warmth shift (`-1` cool blue to `+1` warm orange; `0` unchanged) |
 | `vignette` | 0 … 1 | 0 | Edge darkening towards the corners (`0` off) |
 | `film_grain` | 0 … 1 | 0 | Animated fine film grain (`0` off) |
+| `imagespace_tint` | 0 … 1 | 1 | Multiplier on the base `IMGS` image-space colour tint amount before gameplay `IMAD` modifiers compose on top (`1` unchanged; `0` strips base worldspace/weather tint while keeping hit flashes, chems, night vision and script modifiers) |
+
+### `[split_tone]` (optional luminance-preserving shadow/highlight RGB tinting, #7524)
+
+| Value | Range | Default | What it does |
+|---|---|---|---|
+| `shadows` | `[r, g, b]` (`0..=1`) or `"#RRGGBB"` | `[1, 1, 1]` | Shadow tint colour (centred around its own luminance so neutral grey/white is a no-op; pure black stays black) |
+| `shadows_strength` | 0 … 1 | 0 | Shadow tint blend strength (`0` off) |
+| `highlights` | `[r, g, b]` (`0..=1`) or `"#RRGGBB"` | `[1, 1, 1]` | Highlight tint colour (centred around its own luminance; pure white stays white; HDR headroom above `1.0` carries the highlight tint factor) |
+| `highlights_strength` | 0 … 1 | 0 | Highlight tint blend strength (`0` off) |
+| `balance` | -1 … +1 | 0 | Shifts the shadow/highlight split pivot (`0` = `0.5` mid-grey, negative expands highlights deeper, positive expands shadows higher) |
+
+Split-toning runs inside `imagespace.wesl` after `IMGS` grading and before VATS, `IMAD` fades, codemod night vision, and letterbox bars, skipping Pip-Boy screen pixels. Zero GPU work when both strengths are `0`.
 
 ### `[lighting]` (time-of-day & interior/exterior)
 
