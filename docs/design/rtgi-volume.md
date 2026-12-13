@@ -124,11 +124,11 @@ No value of b, g, pay, least, thin, pull or the offset is in this code: all come
 
 ## The look (#7082)
 
-[design, decided from stills on 13 Dec 2026; #7082 asks three questions] None of the three rows
-(Ray-traced bounce light, Bounce light outdoors, Bounce light look) carries an "(experimental)"
-mark in its label today (rt_settings.rs, docs/settings-reference.md); of the RT rows only
-Ray-traced lamp shadows does. #7082 asks for the mark to go or for the reason it stays; the look is
-not settled while question 3 and the frame times on a discrete and an integrated GPU are open.
+[design, decided from stills on 13 Dec 2026] #7082 asks three questions about the look, and all
+three are decided below. None of the three rows (Ray-traced bounce light, Bounce light outdoors,
+Bounce light look) carries an "(experimental)" mark in its label today (rt_settings.rs,
+docs/settings-reference.md); of the RT rows only Ray-traced lamp shadows does. What remains open
+on #7082 is only the frame times, on a discrete and on an integrated GPU.
 
 1. **The contrast curve and its amount: today's values, indoors and outdoors.** In a room, k's
    ramp as fitted (`least + (1 - least) min(pay v, 1)`, the knee 1: `pay` as the even fit makes
@@ -146,8 +146,11 @@ not settled while question 3 and the frame times on a discrete and an integrated
    line keeps the fit's own b (`fit b .. g ..`); F8's k view shows k, which b is not in. Under
    Physical lighting nothing changes: a Physical room's uniform is the fitted one, bit for bit
    (rtgi_volume.rs `factors`; the physical hook reads no b anyway).
-3. **A light split among spread lamps: open.** The source sums the lamps in sight before the 2.2
-   power ("Look development aids" below); nothing is decided or changed.
+3. **A light split among spread lamps: one light, as today.** The lamps in sight stay summed and
+   are then treated as one light: the display source is `lit(a, base + lamps) - lit(a, base)`, the
+   sum before the 2.2 power (the kernel and gather.rs). Decided from stills of a room lit by
+   several lamps placed apart: the bounce-only view (F8) is even, with no hot patch where the
+   lamps' light overlaps. No code changes for it; the lamp-by-lamp source stays unbuilt.
 
 What the halving costs in brightness [design, worked from the formula in "The light"; not
 measured]: it takes a further `(b / 2) k A` from the display sum, so with Faithful's b at most
@@ -189,7 +192,8 @@ sets a fit: the Softer or Pronounced row, or `NVF_PLAY_DEBUG_RTGI_LOOK=pronounce
 `_SUN_OPEN`) they are what a shoot of the look varies. Not built: an exponent on the window's
 sky shadowing (`removed` in `nvf_rtgi_sky_light`, a line held word for word by
 `nvf-shader-tests` rtgi_sky.rs) and a lamp-by-lamp source (the kernel's and gather.rs's display
-source sums the lamps in sight before the 2.2 power, `lit(a, base + lamps) - lit(a, base)`).
+source sums the lamps in sight before the 2.2 power, `lit(a, base + lamps) - lit(a, base)`; kept
+so by "The look", question 3).
 
 ## Who reads it
 
