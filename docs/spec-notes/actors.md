@@ -1328,6 +1328,16 @@ All rules here are engine choices unless tagged otherwise. Layer 6 replaces the 
   N counts 30 fps frames; every text key time in these files is a multiple of 1/30 s;
   `mtidle.kf` has no such key]. A change requested during a fade waits for the fade to
   end, so weights never jump.
+- **A set without an idle** (#2980): when the unarmed stance finds no `mtidle.kf`, or one
+  that does not load, the set takes as its idle the first that loads of the fists'
+  `h2hidle.kf`, the crouched `sneakmtidle.kf`, then the swimming `swimmtidle.kf` and
+  `swimidle.kf`, each looked for where §8.3's lookup looks
+  (`fnv_actor::locomotion::idle_fallbacks`, `locomotion::ClipSet::fill_missing_idle`)
+  [design: a standing pose before a floating one]. Before, such a set was dropped and the
+  creature got no clips at all: its bind pose, a T-pose, until an attack or aim clip covered
+  it. The log line `actor locomotion: <folder> … Idle stood in for by <path>` names it.
+  Whether this is the lakelurk's T-pose is not known [hypothesis; observer check
+  2980-lakelurk-idle-on-the-shore].
 - **Pose blend**: per skeleton node, translation and scale are lerped and rotations
   nlerped along the shorter arc by weight; a node that only one clip drives blends
   towards its bind pose by the missing weight.

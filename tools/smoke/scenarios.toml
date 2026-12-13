@@ -10152,6 +10152,24 @@ order = [[
 ]]
 
 [[scenario]]
+name = "birds-of-a-feather-guard-post"
+source = "#7354 player report: Simon kept saying he was getting the player's stuff ready (INFO 0x0012588B, said while VMS29a objective 15 is open). Objective 15 is done only by stage 20, whose path starts in VFSSilverRushPlayerGuardScript (SCPT 0x001251C0, OnTriggerEnter player) on VFSSilverRushPlayerGuardTriggerREF (0x001251F5, a 101 x 93 x 220 box around the objective's marker VFSPlayerGuardPositionMarkerREF) [documented: FalloutNV.esm, fnvtool]"
+note = "Outside the Silver Rush at 21:00. The console sets VMS29a 10; the player talks to Simon (choice 0 opens objective 15), is put 220 units north of the marker, turns south and walks onto it; the trigger runs, Simon walks over and talks, and the talk's first choice each time brings stage 20. On main 2026-12-12 the whole chain runs: the report's player was about 430 units from the box, so most likely never stood in it"
+areas = ["scripts", "dialogue"]
+paths = ["engine/nvf-play/src/script_trigger.rs"]
+env = { NVFOREVER_HOME = "simon-guard-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_TALK = "8:VFSSimonREF=0|0|0|0;40:*=0|0|0|0", NVF_PLAY_TEST_CONSOLE = "6:setstage 00124123 10;6.6:close;130:getstage 00124123;130.5:close", NVF_PLAY_TEST_SCRIPT = "30:moveto:player:VFSPlayerGuardPositionMarkerREF:0:220:0", NVF_PLAY_TEST_LOOK = "31:180:0", NVF_PLAY_TEST_MOVE = "32:1:0:walk,35.6:0:0" }
+args = ["--world", "FreesideWorld", "--pos=-2100,1800,1100", "--play", "--hour", "21", "--no-voice", "--no-messages"]
+run_seconds = 150
+order = [[
+  { text = "VMS29a objective 15 displayed true", label = "talking to Simon opens objective 15 (take up position)" },
+  { text = "script: player entered trigger VFSSilverRushPlayerGuardTriggerREF", label = "the player walks onto the marked spot and into the trigger" },
+  { text = "OnTriggerEnter of FalloutNV.esm|SCPT 0x001251C0 ran on Some(0x001251F5)", label = "the guard script runs" },
+  { re = 'VFSSimonREF: walks to \(-2349, 15\d\d, ', label = "Simon walks over to the player" },
+  { text = "VMS29a stage 20 set", label = "his talk brings stage 20" },
+  { text = "VMS29a objective 15 completed true", label = "objective 15 is done, so his 'getting your stuff ready' line stops" },
+]]
+
+[[scenario]]
 name = "corpse-stays-down-after-travel"
 source = "#2753: player report ed1c6222 (build 0.9.2): three Van Graff thugs killed in the Silver Rush were logged 'fell through, back above the ground' the moment the player stepped out into Freeside (their x and y lie under Freeside's land, z 1000, 290 units over them) and lay at z 1024, under the ceiling, when the player came back in"
 note = "VFSVanGraffThug05REF is killed in FreesideSilverRush and left to rest; the player goes out through the Silver Rush door (0x00111510 outside) and back to the body. Its ragdoll is set aside while the player is outside, not lifted, and the body is still on the floor (z under 800) after the return"
@@ -19138,7 +19156,7 @@ forbid = [{ text = "death recovery:", label = "camera-only fixture does not disp
 [[scenario]]
 name = "ragdoll-probe-battle-50"
 source = "#2083 probe (round 1): in the 50-a-side battle most corpses were held at rest still moving instead of settling by themselves, while a lone test drop settles in about 1.2 s; one `ragdoll probe:` line per ragdoll set at rest says what woke it, the hits it took while awake, its moving bones and what it touched (another corpse, a loose object, the ground) as its settle began and when it was held (engine/nvforever/src/ragdoll.rs probe, fnv_phys PhysWorld::ragdoll_contacts)"
-note = "the profile campaign's battle-50 layout (tools/profile/campaign.toml, tools/stress battle.py layout): 50 NCR troopers west and 50 Legion raiders east of the Goodsprings road spot, the god-mode, unseen player 1,800 units south looking north, the stress launch's aids; a findings probe: the checks only show the lines are there, the main session reads them"
+note = "the profile campaign's battle-50 layout (tools/profile/campaign.toml, tools/stress battle.py layout): 50 NCR troopers west and 50 Legion raiders east of the Goodsprings road spot, the god-mode, unseen player 1,800 units south looking north, the stress launch's aids; a findings probe: the checks show the lines are there, the main session reads them; one check holds #2083's fix (fresh corpses settle by themselves)"
 areas = ["ragdoll", "physics"]
 paths = ["engine/nvforever/src/ragdoll.rs", "crates/fnv-phys/src/ragdoll.rs"]
 env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_STRESS = "1", NVF_PLAY_TEST_RAGDOLL_PROBE = "1", NVF_PLAY_TEST_BATTLE = "5;LvlNCRTrooper:50:-69875:4800;LvlLegionRaiderMelee:50:-66875:4800" }
@@ -19149,6 +19167,7 @@ expect = [
   { re = 'ragdoll probe: actor [0-9A-F]{8} (slept|held still|held calm after settling|held moving at its time limit|held calm at its time limit|held calm in slow motion) \(', min = 10, label = "a probe line for each ragdoll set at rest" },
   { re = 'ragdoll probe summary: ', label = "the probe's totals at exit" },
   { re = 'ragdolls: .* held at their time limit after settling: \d+ still moving, \d+ of them crowded to 3 s, and \d+ calm by then;', label = "the exit report splits the holds at the time limit into still moving and calm by then (#2083)" },
+  { re = 'ragdoll probe: actor [0-9A-F]{8} [^(]+\(fresh[^,]*, [0-2]\.\d s awake of', min = 12, label = "fresh corpses come to rest within 3 s, their joints holding their stored friction (#2083: 1-6 a run before, 18-20 after)" },
 ]
 
 [[scenario]]
@@ -25231,21 +25250,25 @@ order = [
 
 [[scenario]]
 name = "hotkey-weapon-holstered"
-source = "#1106 (the owner 2026-10-31): a weapon from a hotkey is equipped holstered, a drawn one is put away, Ready Item draws the new one"
-note = "Written 2026-10-31 by the hotkey-equip-only session. As weapon-wheel's setup: the revolver in slot 1, the rifle in slot 3. Real keys (NVF_PLAY_TEST_KEYS): 1 at 18 s with nothing drawn (the revolver comes in holstered), R at 20 s draws it, 3 at 23 s swaps to the rifle (the revolver is put away, and only once its holster clip has run is the rifle equipped, holstered: the #1258 review), R at 26 s draws the rifle"
+source = "#1106 (the owner 2026-10-31): a weapon from a hotkey with nothing drawn is equipped holstered and Ready Item draws it; #5297 (the owner, 2026-12-13): a swap from a drawn weapon puts it away and draws the new one, no Ready Item needed"
+note = "Written 2026-10-31 by the hotkey-equip-only session; the swap's draw since #5297 (2026-12-13). As weapon-wheel's setup: the revolver in slot 1, the rifle in slot 3. Real keys (NVF_PLAY_TEST_KEYS): 1 at 18 s with nothing drawn (the revolver comes in holstered), R at 20 s draws it, 3 at 23 s swaps to the rifle (the revolver is put away, and only once its holster clip has run is the rifle equipped, the #1258 review, and then drawn, as the revolver was). Until #5297 the rifle came in holstered and R at 26 s drew it; that press is gone (with the rifle out it would reload)"
 areas = ["hotkeys"]
 paths = ["engine/nvf-play/src/weapon_wheel.rs", "engine/nvf-play/src/hotkeys.rs", "engine/nvf-play/src/control.rs"]
-env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GIVE = "0008F216:1,0008ED02:24,0007EA24:1,00004240:40", NVF_PLAY_TEST_HOTKEYS = "16:assign:1:WeapNV357Revolver,16.1:assign:3:WeapNVVarmintRifle", NVF_PLAY_TEST_KEYS = "18:1,20:r,23:3,26:r" }
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GIVE = "0008F216:1,0008ED02:24,0007EA24:1,00004240:40", NVF_PLAY_TEST_HOTKEYS = "16:assign:1:WeapNV357Revolver,16.1:assign:3:WeapNVVarmintRifle", NVF_PLAY_TEST_KEYS = "18:1,20:r,23:3" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "14", "--no-voice", "--no-messages"]
 run_seconds = 40
 expect = [
   { re = 'hotkeys: slot 1: \.357 Magnum Revolver equipped holstered \(nothing was drawn\)', label = "holstered + key 1: the revolver comes in holstered" },
   { re = 'hotkeys: slot 3: putting the weapon in hand away for Varmint Rifle', label = "drawn + key 3: the revolver goes away first, the rifle waits for its holster clip" },
-  { re = 'hotkeys: slot 3: Varmint Rifle equipped holstered \(the weapon in hand put away\)', label = "drawn + key 3: the revolver is put away, the rifle comes in holstered" },
-  { re = 'Ready Item pressed: the weapon drawn', count = 2, label = "R draws each new weapon, and only R draws" },
+  { re = 'hotkeys: slot 3: Varmint Rifle equipped \(the weapon in hand put away\)', label = "drawn + key 3: the revolver is put away, then the rifle is equipped" },
+  { re = 'hotkeys: slot 3: the weapon in hand drawn, as before the swap', label = "drawn + key 3: the rifle comes out drawn, as the revolver was (#5297)" },
+  { re = 'Ready Item pressed: the weapon drawn', count = 1, label = "R draws the holstered revolver; the swap draws the rifle without it" },
+]
+forbid = [
+  { re = 'the swap called off', label = "the swap is not dropped (#5419)" },
 ]
 order = [
-  ["hotkeys: slot 1: .357 Magnum Revolver equipped holstered", "Ready Item pressed: the weapon drawn", "hotkeys: slot 3: putting the weapon in hand away for Varmint Rifle", "hotkeys: slot 3: Varmint Rifle equipped holstered (the weapon in hand put away)", "Ready Item pressed: the weapon drawn"],
+  ["hotkeys: slot 1: .357 Magnum Revolver equipped holstered", "Ready Item pressed: the weapon drawn", "hotkeys: slot 3: putting the weapon in hand away for Varmint Rifle", "hotkeys: slot 3: Varmint Rifle equipped (the weapon in hand put away)", "hotkeys: slot 3: the weapon in hand drawn, as before the swap"],
 ]
 
 [[scenario]]
@@ -43046,6 +43069,42 @@ forbid = [
 ]
 
 [[scenario]]
+name = "visual-preset-periods"
+source = "#7524 slice 2 (docs/design/tonemapping-presets.md): a user preset with per-period and interior overrides for [tonemapping] exposure, [bloom], [adaptation], [atmosphere] and [lighting] point_lights loads cleanly in an interior with placed lamps, applies live, and toggles cleanly against Default"
+areas = ["graphics", "ui"]
+paths = ["engine/nvforever/src/tone_presets.rs", "engine/nvforever/src/lights.rs", "engine/nvforever/src/post.rs", "engine/nvforever/src/eye_adapt.rs", "engine/nvforever/src/sky.rs"]
+note = "NVF_PLAY_TEST_TONE_PRESET=5 writes smoke-stage4-s2.toml into the scenario's own home. Picks Default first in case the home kept an earlier pick, then Smoke Stage 4 Periods inside Prospector Saloon (placed lamps + interior adaptation/bloom/fog), then toggles A/B bypass off and back."
+env = { NVFOREVER_HOME = "visual-preset-periods-home", NVF_PLAY_TEST_TONE_PRESET = "5", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "8:12", NVF_PLAY_TEST_SETTINGS = "9:page,10:tonemap-preset=Default,11:tonemap-preset=Smoke Stage 4 Periods,11.5:bind:Toggle Visual Preset=F11", NVF_PLAY_TEST_KEYS = "14:f11,16:f11" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--size", "1280x720", "--graphics-only", "physical-pbr,glow,bloom,eye-adaptation", "--no-voice", "--no-lodgen", "--no-messages"]
+run_seconds = 19
+expect = [
+  { text = "eye adaptation: Target LUM", label = "interior eye adaptation runs with the per-period EV bias" },
+]
+order = [
+  [
+    { text = "NVF_PLAY_TEST_TONE_PRESET: wrote", label = "the stage 4 slice 2 test preset is written into the run's home" },
+    { text = "settings: tonemap-preset Smoke Stage 4 Periods", label = "the settings row picks Smoke Stage 4 Periods" },
+    { text = "tonemapping presets: Smoke Stage 4 Periods (exposure +0.00 EV, exposure overrides", label = "the preset with per-period overrides applies live" },
+    { text = "tonemapping presets: Smoke Stage 4 Periods bypassed (showing Default)", label = "Toggle Visual Preset bypasses to Default" },
+    { text = "tonemapping presets: Smoke Stage 4 Periods restored", label = "the second press restores the preset" },
+  ],
+  [
+    { text = "settings: tonemap-preset Smoke Stage 4 Periods", label = "the settings row picks Smoke Stage 4 Periods" },
+    { text = "preset +0.25 EV", label = "the [adaptation.interior] EV bias applies live indoors" },
+    { text = "eye adaptation: speed 4.20 EV/s", label = "the [adaptation.interior] speed multiplier (1.4x) applies live indoors" },
+    { text = "tonemapping presets: Smoke Stage 4 Periods bypassed (showing Default)", label = "Toggle Visual Preset bypasses to Default" },
+    { text = "eye adaptation: speed 3.00 EV/s", label = "bypass restores base interior adaptation speed" },
+    { text = "tonemapping presets: Smoke Stage 4 Periods restored", label = "the second press restores the preset" },
+    { text = "preset +0.25 EV", label = "restore re-applies the [adaptation.interior] EV bias" },
+  ],
+]
+forbid = [
+  { re = 'tonemapping presets: .* left out: ', label = "the stage 4 slice 2 preset file refused" },
+  { re = 'tonemapping presets: .* has keys this build does not read', label = "per-period tables or point_lights flagged as unknown keys" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]
+
+[[scenario]]
 name = "occlusion-culling-row-pick"
 source = "#3783, docs/settings-reference.md occlusion-culling: the Graphics row Occlusion culling is off by default and is read once at the start; turning it on in the page keeps this run as it was (off) and writes the next start's choice. occlusion-culling-row starts in the same home"
 areas = ["graphics", "ui"]
@@ -46316,3 +46375,17 @@ forbid = [
   { re = '(?i)failed to process shader|failed to create shader module|wgpu error|validation error' },
 ]
 note = "Written 2026-12-11 for #6467 slice S0, first run 2026-12-12 (passes); needs a build with the developer aids (cargo build --release -p nvforever --features dev-aids, NVF_SMOKE_DEV_AIDS set). One line per change of the sources, never during a fade of the synthetic cube; the values are the main session's to read (the ratio over the hours is what the later slices are decided from). The first lines may come before the synthetic cube is on the GPU (specular map sky, synthetic level 0: none), so only the paired line is expected."
+
+[[scenario]]
+name = "vm-route-jip-and-string-maps"
+source = "PR 7595: named extender calls routed by table (crates/fnv-script/src/vm/route.rs). SetOnKeyDownEventHandler (a SetOn<event>EventHandler name, routed to the JIP stage by its dynamic rule) registers (1) and removes (1) its handler [jip_events.rs jip_set: true on add, true when one is removed]. A string map's foreach visits its keys in case-insensitive order and a lookup ignores the key's case (cmp_lowercase) [observed in the unit tests: tests/jip10.rs variable_writes_and_string_map_foreach_through_the_game_host, 'Abc']"
+note = "Self-contained: no mod data, unlike jam-sprint-off/-stops, which also cover the SetOn...EventHandler route but need JustAssortedMods. A lambda kept in a ref as the handler, and the snippet's string-map lookup aM[\"B\"] finding key \"b\", are [hypothesis] for the game build; the removal uses the same ref so that jip_set's 'same func' test can match"
+areas = ["scripts", "extender"]
+paths = ["crates/fnv-script/src/vm.rs", "crates/fnv-script/src/vm/route.rs", "crates/fnv-game/src/game.rs"]
+env = { NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_CONSOLE = "9:RunScriptSnippet 0 \"ref rF%rlet rF := ({int iK} => 0)%rPrintC %qnvf jip keydown on %%g off %%g%q, (SetOnKeyDownEventHandler rF 1 48), (SetOnKeyDownEventHandler rF 0 48)\";9.5:RunScriptSnippet 0 \"array_var aM%rarray_var aE%rstring_var sK%rlet aM := ar_Map %qb%q::2, %qA%q::1, %qc%q::3%rlet sK := %q%q%rforeach aE <- aM%rlet sK := sK + aE[%qkey%q]%rloop%rPrintC %qnvf smap %%z %%g%q, sK, aM[%qB%q]\";10:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice"]
+run_seconds = 12
+expect = [
+  { re = 'script: print "nvf jip keydown on 1 off 1"', label = "SetOnKeyDownEventHandler reaches the JIP stage: registered, then removed" },
+  { re = 'script: print "nvf smap Abc 2"', label = "string-map foreach in case-insensitive key order; a lookup in another case finds the key" },
+]
