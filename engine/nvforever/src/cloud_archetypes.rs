@@ -949,7 +949,7 @@ pub struct CloudArchetypeUniform {
     pub lab20: Vec4,
     /// LAB: x the high layer's form centre for the day ([`high_day_terms`]: 0 cirrocumulus cells
     /// .. 0.5 mixed cells dissolving downwind into fibres .. 1 cirrus fibres; 0 with the layer
-    /// off); y `underlight` ([`EdgeLab::uniform_under_light`]); zw unused (0).
+    /// off); y `underlight` by the storm weight ([`EdgeLab::uniform_under_light`]); zw unused (0).
     pub lab21: Vec4,
 }
 
@@ -964,7 +964,7 @@ pub struct CloudArchetypeUniform {
 /// `varmix`, the day keys `dayvar`, `daylayout`, `thinfade`, `thinstart`, `varsize`, `tufts`,
 /// `varflat`, `fragments`, and the deck's `relief`, `deckshade`, `storm`, `rainstorm` and
 /// `lidcap`, `varheight`, the high layer's `high`, `highscale` and `highwisp`, `deckfog`,
-/// `underlight`) replace a value; at their off values
+/// `underlight`, the gain on [`under_light_rule`]) replace a value; at their off values
 /// ([`EdgeLab::OFF`]) the clouds are drawn as without them, at the shipped ones
 /// ([`EdgeLab::SHIPPED`], the defaults) with the look that ships.
 ///
@@ -1249,8 +1249,9 @@ impl EdgeLab {
 
     /// The look that ships [design: the values the user approved from stills on 13 Dec 2026, set
     /// with `NVF_CLOUD_LAB` on the lab branch]: the fair and broken skies' edges, per-cloud and
-    /// per-day variety, thin fade, forms, raised bases and the high layer. The keys not named here
-    /// keep their off values (the overcast and storm deck's among them: the deck as before).
+    /// per-day variety, thin fade, forms, raised bases and the high layer; the overcast and storm
+    /// deck's relief, shade, storm, rainy storm, lid, fog and underside light (`underlight` the gain
+    /// on [`under_light_rule`]). The keys not named here keep their off values.
     pub const SHIPPED: EdgeLab = EdgeLab {
         carvevar: -0.45,
         shapewarp: 6000.0,
@@ -1274,6 +1275,13 @@ impl EdgeLab {
         fragments: 0.5,
         varheight: 1.0,
         high: 1.0,
+        relief: 1.0,
+        deckshade: 1.0,
+        storm: 1.0,
+        rainstorm: 1.0,
+        lidcap: 1.0,
+        deckfog: 1.0,
+        underlight: 1.0,
         ..EdgeLab::OFF
     };
 
@@ -1361,10 +1369,11 @@ impl EdgeLab {
         self.deckfog.clamp(0.0, 1.0)
     }
 
-    /// `lab21.y` of the uniform: `underlight` held to 0..2. 0 at the off value (the deck's
-    /// light as the light model gives it, nothing added).
-    pub fn uniform_under_light(&self) -> f32 {
-        self.underlight.clamp(0.0, 2.0)
+    /// `lab21.y` of the uniform: `underlight` times [`under_light_rule`] of the sky's storm weight
+    /// `w_storm`, held to 0..2. 0 at the off value (the deck's light as the light model gives it,
+    /// nothing added).
+    pub fn uniform_under_light(&self, w_storm: f32) -> f32 {
+        (self.underlight * under_light_rule(w_storm)).clamp(0.0, 2.0)
     }
 
     /// This lab on the game day `t` ([`cloud_day_clock`]) and the global density `dens` moved with
@@ -1404,6 +1413,21 @@ impl EdgeLab {
         (e, dens_out)
     }
 }
+
+/// The underside light's strength under the sky's storm weight `w_storm` (the fourth of the
+/// archetype weights, which [`archetype_weights_rain`] derives from the weather record's cloud
+/// amount and its rainy bit, eased over a weather change as the weights are) [design: the user's
+/// stills, 13 Dec 2026, liked about 0.4 under a plain overcast and 1.0 under a full storm or rain
+/// deck]: [`UNDER_LIGHT_OVERCAST`] at no storm weight, rising in a straight line to
+/// [`UNDER_LIGHT_STORM`] at all of it. `underlight` is the gain on it.
+pub fn under_light_rule(w_storm: f32) -> f32 {
+    UNDER_LIGHT_OVERCAST + (UNDER_LIGHT_STORM - UNDER_LIGHT_OVERCAST) * w_storm.clamp(0.0, 1.0)
+}
+
+/// [`under_light_rule`] with no storm weight (a plain overcast deck).
+pub const UNDER_LIGHT_OVERCAST: f32 = 0.4;
+/// [`under_light_rule`] with all of the sky's weight on the storm (a full storm or rain deck).
+pub const UNDER_LIGHT_STORM: f32 = 1.0;
 
 /// The game clock the day keys follow, in days: the whole day count `day` (from the sky's
 /// [`crate::sky::SkyState::cloud_day_clock`], which turns exactly when the hour wraps past
@@ -3608,9 +3632,10 @@ fn update_cloud_archetype_uniform(
     let lab19 = day_edges.uniform_height() + Vec4::new(0.0, high_terms.x, high_terms.y, high_terms.z);
     // LAB deckfog in lab20.w (0 at the off value).
     let lab20 = high_l20 + Vec4::new(0.0, 0.0, 0.0, day_edges.uniform_deck_fog());
-    // LAB high: the day's form (0 with the layer off); LAB underlight in y (0 at the off value).
+    // LAB high: the day's form (0 with the layer off); underlight in y by the storm weight
+    // ([`EdgeLab::uniform_under_light`], 0 with the key at 0).
     let high_form = if high_terms.x > 0.0 { high_day_terms(lab15)[1] } else { 0.0 };
-    let lab21 = Vec4::new(high_form, day_edges.uniform_under_light(), 0.0, 0.0);
+    let lab21 = Vec4::new(high_form, day_edges.uniform_under_light(weights.w), 0.0, 0.0);
 
     out.active = true;
     out.archetype_array = Some(assets.archetype_array.clone());
@@ -4167,14 +4192,14 @@ mod tests {
             high: 1.0,
             highscale: 1.0,
             highwisp: 0.5,
-            // The rain and overcast deck: as before (off).
-            relief: 0.0,
-            deckshade: 0.0,
-            storm: 0.0,
-            rainstorm: 0.0,
-            lidcap: 0.0,
-            deckfog: 0.0,
-            underlight: 0.0,
+            // The rain and overcast deck.
+            relief: 1.0,
+            deckshade: 1.0,
+            storm: 1.0,
+            rainstorm: 1.0,
+            lidcap: 1.0,
+            deckfog: 1.0,
+            underlight: 1.0,
             // Not in the look: off.
             edgewisp: 0.0,
             edgeero: 0.0,
@@ -4189,6 +4214,27 @@ mod tests {
         assert_eq!((o.highscale, o.highwisp, o.varcell, o.thinstart), (approved.highscale, approved.highwisp, approved.varcell, approved.thinstart));
         assert_eq!(CloudLab::shipped().edges, approved);
         assert_eq!(CloudLab::shipped().dens, 1.0);
+    }
+
+    /// The underside light by the sky's storm weight: 0.4 under a plain overcast (no rainy bit, no
+    /// storm weight), 1.0 under a full storm or rain deck (the rainy bit at high cover, where
+    /// `rainstorm` gives the storm all the weight), a straight line between; nothing with the key off.
+    #[test]
+    fn underlight_rule_runs_from_overcast_to_storm() {
+        assert_eq!(under_light_rule(0.0), UNDER_LIGHT_OVERCAST);
+        assert_eq!((UNDER_LIGHT_OVERCAST, UNDER_LIGHT_STORM), (0.4, 1.0));
+        assert!((under_light_rule(1.0) - 1.0).abs() < 1e-6);
+        assert!((under_light_rule(0.5) - 0.7).abs() < 1e-6);
+        assert_eq!(under_light_rule(-1.0), under_light_rule(0.0));
+        assert_eq!(under_light_rule(3.0), under_light_rule(1.0));
+        let s = EdgeLab::SHIPPED;
+        let overcast = archetype_weights_rain(0.95, 2, s.rainstorm);
+        assert_eq!(overcast[3], 0.0, "{overcast:?}");
+        assert_eq!(s.uniform_under_light(overcast[3]), 0.4);
+        let rain = archetype_weights_rain(0.9, 4, s.rainstorm);
+        assert!(rain[3] > 1.0 - 1e-5, "{rain:?}");
+        assert!((s.uniform_under_light(rain[3]) - 1.0).abs() < 1e-5);
+        assert!((0..=20).all(|i| EdgeLab::OFF.uniform_under_light(i as f32 / 20.0) == 0.0));
     }
 
     /// A build without the developer aids draws the shipped look whatever `NVF_CLOUD_LAB` says:
@@ -4275,13 +4321,15 @@ mod tests {
             assert!(deck_share(deg) < 0.35 && land >= 0.85, "{deg}: {} {land}", deck_share(deg));
         }
         assert!(deck_share(5.0) > 0.65 && deck_share(1.0) > 0.99);
-        // underlight: read, held to 0..2 in the uniform.
+        // underlight: read as the gain on the storm-weight rule, held to 0..2 in the uniform.
         let mut under = CloudLab::shipped();
-        assert_eq!(under.edges.uniform_under_light(), 0.0);
         under.apply("underlight=1.5");
-        assert_eq!(under.edges.uniform_under_light(), 1.5);
+        assert!((under.edges.uniform_under_light(1.0) - 1.5).abs() < 1e-6);
+        assert!((under.edges.uniform_under_light(0.0) - 0.6).abs() < 1e-6);
         under.apply("underlight=9");
-        assert_eq!(under.edges.uniform_under_light(), 2.0);
+        assert_eq!(under.edges.uniform_under_light(1.0), 2.0);
+        under.apply("underlight=0");
+        assert_eq!(under.edges.uniform_under_light(1.0), 0.0);
     }
 
     /// The arithmetic of steps 3 to 5 of `arch_density_cells` as it was before the edge lab, for
@@ -4452,8 +4500,9 @@ mod tests {
         let trace = include_str!("medium_trace.wesl");
         assert!(trace.contains("if deck_fog > 0.0 && dir.y > 0.0 {") && trace.contains("var d_air = s.hit_distance;"));
         assert_eq!(trace.matches("select(0.0, nvf_archetype_deck_fog(), used_arch)").count(), 2, "both entries, archetype clouds only");
-        // underlight at 0: the deck's light as the model gives it, behind its switch.
-        assert_eq!(s.uniform_under_light(), 0.0);
+        // underlight at 0: the deck's light as the model gives it, behind its switch, at any
+        // storm weight.
+        assert!([0.0f32, 0.5, 1.0].iter().all(|&w| s.uniform_under_light(w) == 0.0));
         assert!(march.contains("if vc_arch.lab21.y > 0.0 {"));
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
         // march, the uniform's lab21.zw unused and no lab22.

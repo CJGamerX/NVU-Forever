@@ -5173,11 +5173,28 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     every save [design]; the high layer costs about a dozen texture reads per sky pixel that sees it
     (`arch_eval_high`), and the variety keys a few more reads and hashes per density sample; neither is
     measured [hypothesis: affordable on the reference machines, not profiled].
-    The rain and overcast deck keeps its look from before: the deck's keys (`relief`, `deckshade`,
-    `storm`, `rainstorm`, `lidcap`, `deckfog`, `underlight`) are in the code at their off values, for
-    tuning with the developer aid below [design]. Not shipped and removed from the code: rain shafts
-    under the deck, a pale band low on the sky under a high-cover deck and a glow of the deck around a
-    lightning strike (the scene's lightning flash and the clouds' broad flash light are as before).
+    The rain and overcast deck (the overcast and storm archetypes' share of the sky):
+
+    | Key | Shipped | What it does [design] |
+    |---|---|---|
+    | `relief` | 1 | the deck's underside rolls by a smooth field a few kilometres across that moves with the deck: thick parts come down by up to 2,600 units, reach 40 % higher and hold more cover, thin parts the reverse; the shadow field, the cloud IBL and the ground shadows take it |
+    | `deckshade` | 1 | the deck's light follows the column above the point against four columns 18,000 units around (0.4..1.6 of it): dark rolls and lighter thin places, the mean light about as before; the cloud IBL takes it |
+    | `storm` | 1 | the storm weight brings the slab down by up to 2,500 units (the ground shadows' plane with it), darkens the storm deck's light by up to 30 % and its floor by up to 40 % more, and hangs torn low pieces (scud) in its lowest 2,700 units under thick deck (one more read of the shape volume there) |
+    | `rainstorm` | 1 | with the weather's rainy bit the storm archetype takes at least 0.7 of the weights at any cloud amount and all of them from 0.6 (`archetype_weights_rain`) |
+    | `lidcap` | 1 | above cloud amount 0.85 the deck's thinnest few percent keep 0.6 of their cover: brighter patches, not blue gaps |
+    | `deckfog` | 1 | the clouds take the weather's distance fog of only the stretch of their ray in a low layer a twentieth of the fog's range deep, so the deck keeps its contrast overhead and still fades into the fog toward the horizon (medium_trace.wesl `medium_apply_aerial`); land, the cloud IBL and the reflections keep their fog |
+    | `underlight` | 1 (the rule's gain) | the deck's underside gets the diffuse light that comes through it: the sky's colour times what a thick layer lets through by the column above (held to 0.3..1.6 against a column of 20), plus a tenth of the horizon's colour; the deck's share takes the larger of it and its own light |
+
+    The underside light's strength is one rule by the sky's storm weight (the fourth archetype weight,
+    which `archetype_weights_rain` derives from the weather record's cloud amount and rainy bit, eased
+    over a weather change as the weights are), never by a weather's name: `underlight` times
+    0.4 + 0.6 w_storm, so 0.4 under a plain overcast and 1.0 under a full storm or rain deck
+    (`under_light_rule`, test `underlight_rule_runs_from_overcast_to_storm`) [design: the user's stills
+    liked about those two values]. Known limit: the cloud image-based light (cloud_ibl.wesl) does not get
+    the underside light, so the light the deck gives the scene does not brighten with it [design]. Not
+    shipped and removed from the code: rain shafts under the deck, a pale band low on the sky under a
+    high-cover deck and a glow of the deck around a lightning strike (the scene's lightning flash and the
+    clouds' broad flash light are as before).
   - *Developer aid*: `NVF_CLOUD_LAB="key=value,..."` sets the look's values without a rebuild (`dens`,
     `light`, `shadow`, `phase`, the lobes and gains, and every key of the table above and those left off;
     cloud_archetypes.rs `CloudLab`, `EdgeLab`). Unset keys keep the shipped values. It is read only
