@@ -597,6 +597,9 @@ impl TargetPicker<'_,'_,'_>{
             .collect(),
         _ => HashMap::new(),
     };
+    // The placed doors, read through the run's tables (`pick::to_load_twin`, #2528).
+    let (refs, forms) = (sim.refs, sim.forms);
+    let is_door = move |id: u32| refs.get(FormId(id)).and_then(|p| forms.get(p.base)).is_some_and(|f| matches!(f.data, BaseData::Door(_)));
     let mut described: HashMap<u32, Option<(String, Action)>> = HashMap::new();
     // A dead actor is searched rather than talked to (combat C5); a living one is talked
     // to only when it may be ([`actor_action`]). Actors are named by their template's
@@ -705,8 +708,6 @@ impl TargetPicker<'_,'_,'_>{
     let picked = pick::to_occupant(picked, |id| sleepers.get(&id).and_then(|&a| Some((a, body_distance(a)?))), REACH, |id| describe_once(id).is_some());
     // A door leading nowhere yields to a load door standing in its place: the Hoover Dam
     // helipad's ladder pair (`pick::to_load_twin`, #2528).
-    let refs = sim.refs;
-    let is_door = |id: u32| sim.base_of(id).and_then(|b| sim.world.activation_base(b)).is_some_and(|f| matches!(f.data, BaseData::Door(_)));
     let plain = |id: u32| is_door(id) && refs.get(FormId(id)).is_some_and(|p| p.teleport.is_none());
     let twin = |id: u32| {
         let p = refs.get(FormId(id))?;
