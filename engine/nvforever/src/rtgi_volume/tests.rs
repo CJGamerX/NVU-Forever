@@ -204,6 +204,16 @@ fn the_light_is_the_approved_one() {
     }
 }
 
+/// The look's aids after the fit (#7082, rt_settings.rs `room_scales`): at 1 and 1 a room's constants to
+/// the bit; else g and b scaled and the rest as fitted.
+#[test]
+fn the_room_scales_leave_the_fit_at_one() {
+    let fit = Fit { b: 0.3, g: 2.7, pay: 11.0, least: 0.25, pull: 0.7, direction: 0.1 };
+    assert_eq!(scaled(fit, (1.0, 1.0)), fit);
+    let s = scaled(fit, (0.5, 0.0));
+    assert_eq!(s, Fit { g: fit.g * 0.5, b: 0.0, ..fit });
+}
+
 /// The light under Physical lighting as designed (docs/design/rtgi-volume.md "Under Physical
 /// lighting"), statement by statement: the cube's light as the stock, the volume's support up to
 /// the thin support times the share, the bounce with the gain alone, the cube's light exactly at

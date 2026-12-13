@@ -122,6 +122,31 @@ being 94/255 or 122/255. See [the lamp shadow settings](rt-shadows.md#the-settin
 
 No value of b, g, pay, least, thin, pull or the offset is in this code: all come with the uniform.
 
+## Look development aids
+
+[design, for #7082, which settles the look in pictures] Three developer aids (builds with the
+developer aids only, `rt_settings.rs`), each unset by default, which leaves the light as it is
+to the bit. Display lighting only: the physical hook reads none of the display fit.
+
+- `NVF_PLAY_DEBUG_RTGI_FIT_KNEE` (1/16..16): a factor on the fitted `pay` (nvf_rtgi
+  `FitConfig::knee`), so the shape of k's ramp: above 1 a dimmer bounce around a surface already
+  takes the whole share, below 1 only a strong one does. The mean is kept as with any fit
+  (g fitted again). On the look's fit where a look sets one, else on the default (Faithful) fit;
+  the entry says it once (`rtgi entry: test aid NVF_PLAY_DEBUG_RTGI_FIT_KNEE: the fit's pay x ...`).
+- `NVF_PLAY_DEBUG_RTGI_BOUNCE_SCALE` (0..4) and `NVF_PLAY_DEBUG_RTGI_KEPT_SCALE` (0..1): after
+  the fit, factors on a room's g and on its b (the share of the flat ambient that stays where k
+  is 1) as the uniform takes them (`rtgi_volume.rs` `scaled`): the bounce steps back while the
+  ambient it was fitted against stays, or the other way round. The room's mean is not kept. The
+  exterior window's constants are left alone. Said once (`rtgi: test aids after the fit: ...`).
+
+With the look's own aids (`NVF_PLAY_DEBUG_RTGI_FIT_SHARE`, `_LEAST`, `_PULL`, read only where a look
+sets a fit: the Softer or Pronounced row, or `NVF_PLAY_DEBUG_RTGI_LOOK=pronounced`, whose cap is
+20 where the default fit's is 10) and the window's (`NVF_PLAY_DEBUG_RTGI_SKY_STRENGTH`, `_SUN_GAIN`,
+`_SUN_OPEN`) they are what a shoot of the look varies. Not built: an exponent on the window's
+sky shadowing (`removed` in `nvf_rtgi_sky_light`, a line held word for word by
+`nvf-shader-tests` rtgi_sky.rs) and a lamp-by-lamp source (the kernel's and gather.rs's display
+source sums the lamps in sight before the 2.2 power, `lit(a, base + lamps) - lit(a, base)`).
+
 ## Who reads it
 
 A NIF surface's main-pass pipeline in a view with the bit (`nif_material.rs` `reads_rtgi_volume`),
