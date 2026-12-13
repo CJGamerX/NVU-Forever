@@ -2464,8 +2464,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      reference flags. [observed: supplied main-session run 2026-11-14 23:14,
      `ov15/smoke-2528b/*.log`] Ours at spot 3, feet near (67950,19440,4802),
      selected plain `00164C65` at yaw 236, pitches 0/-30/-60, drawing Open / Ladder.
-     [hypothesis, #2528] Ours retains ordinary non-teleport Open/Close toggling for
-     that member; whether the original offers it at all is unknown. To check:
+     [design, #2528, 2026-12-13] Ours now hands the crosshair from that plain member
+     to the teleporting one in its place (`pick::to_load_twin`, cells-refs.md §5), so
+     the landing offers the travel; whether the original offers the plain member at
+     all is unknown. To check:
      approach this face from that landing and the opposite face from the south
      (the separate lower smoke approach is near (67942.7,19320.5,4806)). Record
      actual feet/view, targeted reference (distinguish the two IDs), prompt or its

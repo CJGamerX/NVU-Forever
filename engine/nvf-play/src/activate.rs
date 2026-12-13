@@ -703,6 +703,20 @@ impl TargetPicker<'_,'_,'_>{
             .reduce(f32::min)
     };
     let picked = pick::to_occupant(picked, |id| sleepers.get(&id).and_then(|&a| Some((a, body_distance(a)?))), REACH, |id| describe_once(id).is_some());
+    // A door leading nowhere yields to a load door standing in its place: the Hoover Dam
+    // helipad's ladder pair (`pick::to_load_twin`, #2528).
+    let refs = sim.refs;
+    let is_door = |id: u32| sim.base_of(id).and_then(|b| sim.world.activation_base(b)).is_some_and(|f| matches!(f.data, BaseData::Door(_)));
+    let plain = |id: u32| is_door(id) && refs.get(FormId(id)).is_some_and(|p| p.teleport.is_none());
+    let twin = |id: u32| {
+        let p = refs.get(FormId(id))?;
+        let doors = refs.by_cell.get(&p.cell?)?.iter().filter_map(|&d| {
+            let q = refs.get(d)?;
+            Some((d.0, Vec3::from_array(q.pos), q.teleport.is_some() && is_door(d.0)))
+        });
+        pick::load_twin(id, Vec3::from_array(p.pos), doors)
+    };
+    let picked = pick::to_load_twin(picked, plain, twin, |id| describe_once(id).is_some());
     // Nothing offered and the ray stopped on bars: talk to whoever stands behind them
     // (#3233). Only Talk passes; GetCrosshairRef (above) stays the first collision hit.
     let (picked, through) = see_through::talk_through(picked, through, REACH, |id| matches!(describe_once(id), Some((_, Action::Talk))));
