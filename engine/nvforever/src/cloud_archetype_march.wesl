@@ -283,6 +283,10 @@ fn arch_sample_shape(world_xz: vec2<f32>, mip: f32) -> vec3<f32> {
 // is whole) and ARCH_SCUD_AMB, so the torn pieces under the deck, lit only by what comes through
 // it, read darker than the underside behind them. With no scud exactly (sigma, h, amb).
 const ARCH_SCUD_AMB: f32 = 0.15;
+// The deck's billow and detail lookups' domain warp: the field's repeat in world units and its
+// reach in world units across the ground [design].
+const ARCH_DECK_WARP: f32 = 230000.0;
+const ARCH_DECK_WARP_AMP: f32 = 6000.0;
 // The scud lookup's domain warp: the field's repeat in world units (no whole multiple of the
 // scud's 14,250-unit repeat) and its reach in units of the shape volume [design].
 const ARCH_SCUD_WARP: f32 = 91500.0;
@@ -396,7 +400,16 @@ fn arch_density_deck(
 
     // Broad undulating storm/overcast billows from the 128^3 shape volume.
     let ov_k = clamp(vc_arch.flash.w, 0.25, 2.5);
-    let adv = vec3<f32>(vc_arch.wind.x + lean.x, -vc_arch.sun_color.w * 16.0, vc_arch.wind.y + lean.y);
+    let adv0 = vec3<f32>(vc_arch.wind.x + lean.x, -vc_arch.sun_color.w * 16.0, vc_arch.wind.y + lean.y);
+    // The deck's billows and base undulation come from the shape volume read at 0.82 of its
+    // frequency (a repeat of 39,960 units across the ground) and its detail at 0.82 (19,980): near
+    // the horizon, where many repeats stand side by side, the deck's lower edge showed the same
+    // scalloped lumps at an even spacing. A slow field (the curl map over ARCH_DECK_WARP units, no
+    // whole multiple of either repeat or of the maps' 280,000) moves both lookups by up to
+    // ARCH_DECK_WARP_AMP units across the ground, more than a lump is wide, so neighbours a repeat
+    // apart differ; the noise and its cuts are the same, so the deck's look and darkness are kept.
+    let deck_warp = (textureSampleLevel(vc_curl_map, vc_repeat_sampler, (pos.xz + adv0.xz) * (1.0 / ARCH_DECK_WARP) + vec2<f32>(0.23, 0.71), 4.0).rg * 2.0 - 1.0) * ARCH_DECK_WARP_AMP;
+    let adv = adv0 + vec3<f32>(deck_warp.x, 0.0, deck_warp.y);
     let foot = max(dist * ARCH_FOOT_PER_UNIT, 1.0);
     let shape_mip = clamp(log2(foot / ARCH_SHAPE_TEXEL), 0.0, 5.0);
     let n_s = textureSampleLevel(

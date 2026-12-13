@@ -5198,6 +5198,10 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     | `deckfog` | 1 | the clouds take the weather's distance fog of only the stretch of their ray in a low layer a twentieth of the fog's range deep, so the deck keeps its contrast overhead and still fades into the fog toward the horizon (medium_trace.wesl `medium_apply_aerial`); weighted by the deck's share of the sky, so a fair sky takes its fog as before, and faded in over the lowest 0.02 of the ray's rise (about 1.1 degrees) so the horizon line seen from high ground shows no step; land, the cloud IBL and the reflections keep their fog |
     | `underlight` | 1 (the rule's gain) | the deck's underside gets the diffuse light that comes through it: the sky's colour times what a thick layer lets through by the column above (held to 0.3..1.6 against a column of 20), plus a tenth of the horizon's colour; the deck's share takes the larger of it and its own light |
 
+    The deck's billows and base undulation (the shape volume read at 0.82 of its frequency, a
+    39,960-unit repeat) and its detail carving (19,980) are read through a slow domain warp, the curl
+    map over 230,000 units moving both lookups by up to 6,000 units, so the deck's lower edge near the
+    horizon shows no evenly spaced lumps [design]; the noise and its cuts are unchanged.
     The underside light's strength is one rule by the sky's storm weight (the fourth archetype weight,
     which `archetype_weights_rain` derives from the weather record's cloud amount and rainy bit, eased
     over a weather change as the weights are), never by a weather's name: `underlight` times
