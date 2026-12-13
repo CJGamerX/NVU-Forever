@@ -323,8 +323,9 @@ pub fn skill_bonus(r: &Rules, skill: f32) -> f32 {
 pub use fnv_sim::inventory::{condition_mult, CONDITION_DAMAGE_PENALTY, CONDITION_DAMAGE_THRESHOLD};
 
 /// The MeleeDamage actor value's base: Strength × mult + offset [documented].
+/// Rounded down [observed: o43a, 2026-12-13, #4363: Strength 3 reads 1, Strength 10 reads 5].
 pub fn melee_damage_av(r: &Rules, strength: f32) -> f32 {
-    r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)
+    (r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)).floor()
 }
 
 /// The UnarmedDamage actor value's base [documented].

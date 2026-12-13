@@ -346,6 +346,15 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **A save made inside a trigger does not enter the trigger again on load (#7353).**
+  [design] Ours keeps who is inside each trigger with the save
+  ([script_trigger.rs](../engine/nvf-play/src/script_trigger.rs) `SAVE_HOOK`). The
+  original does not: a player saved inside the Boomers' artillery field before Volare!
+  read the field's ActorCount 1 before the save and 2 after the load [observed: o43g,
+  2026-12-13], which is how ours left the barrage aimed at the player for good before
+  #7353. If you rule for the original's way, saves stop keeping trigger occupancy and
+  the Nellis barrage bug can come back.
+
 - **A companion's stray shots are forgiven like your own in a fight, Neutrals included
   (#6310).** [design] A companion's hit on someone it is not fighting counts as your
   friendly fire, judged by how that actor stands to you, always with the in-combat
