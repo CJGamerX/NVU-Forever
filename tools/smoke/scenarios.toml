@@ -41645,3 +41645,17 @@ expect = [
   { re = 'anim object: 00104C80 holds meshes\\animobjects\\aoeatingtablespork\.nif on Bip01 R Hand', label = "the spork in his right hand" },
 ]
 
+
+[[scenario]]
+name = "package-flee-inside-its-cell"
+source = "#7049 (PR 7181; docs/spec-notes/packages.md Flee Not Combat; fnv-ai errand.rs flee_look): an actor already inside its Flee Not Combat package's location area, with an enemy within the flee distance, runs away within that area instead of standing there with its goal met"
+note = "Easy Pete in the Prospector Saloon at 13:00 (EasyPeteHideInSaloonPackage: location the saloon's cell, no target [observed: packages.md §4]); a gecko placed 200 units from him (the first created reference, 0xFF000000) is restrained and StartCombat-ed on him (an enemy without a fight [hypothesis]), then Pete is given the package. Before #7049 he logged 'is safe from' at once (there already); now 'flees from ... runs N units'. Unrun: the setup's hypotheses (the gecko counts as his threat, Pete stays on his package rather than fighting, 200 within the flee distance) are for the first run to confirm"
+areas = ["ai", "packages"]
+paths = ["crates/fnv-ai/src/errand.rs", "crates/fnv-ai/src/carry.rs", "crates/fnv-ai/tests/errands.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "3:moveto:EasyPeteRef:player:300:0:0,4:call:EasyPeteRef:PlaceAtMe:NVCrGecko:1:200:0,4.5:call:0xFF000000:SetRestrained:1,5:combat:0xFF000000:EasyPeteRef,6:call:EasyPeteRef:AddScriptPackage:EasyPeteHideInSaloonPackage" }
+args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "13", "--no-voice", "--no-messages", "--npc-packages", "EasyPeteRef"]
+run_seconds = 30
+order = [[
+  { text = "EasyPeteRef: package EasyPeteHideInSaloonPackage", label = "the flee package is his" },
+  { re = 'EasyPeteRef: flees from .+: runs \d+ units \(EasyPeteHideInSaloonPackage\)', label = "inside the package's cell with an enemy near, he runs away within it (#7049)" },
+]]
