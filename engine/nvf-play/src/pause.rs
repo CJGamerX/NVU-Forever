@@ -4491,14 +4491,14 @@ pub(crate) struct CaptureText;
 /// the keyboard's messages read, the search's keys kept for the pause menu while the
 /// search is open, and the keyboard held for it then ([`crate::bindings::KeyboardCapture`])
 /// [design: #1953].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn collect_search_keys(
     (mut typed, switching): (MessageReader<KeyboardInput>, Option<Res<crate::pad::SwitchingInput>>),
     keys: crate::pad::ActionButtons<KeyCode>,
     paused: Option<Res<Paused>>,
     page: Option<Res<Page>>,
     view: Option<Res<PauseView>>,
-    (form, live_tool): (Option<Res<FormOver>>, Option<Res<crate::live_tool::LiveTool>>),
+    (form, live_tool, creator): (Option<Res<FormOver>>, Option<Res<crate::live_tool::LiveTool>>, Option<Res<crate::creator::CreatorMenu>>),
     mut out: ResMut<SearchKeys>,
     mut capture: ResMut<crate::bindings::KeyboardCapture>,
 ) {
@@ -4509,8 +4509,9 @@ fn collect_search_keys(
     );
     let modifiers = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
     out.0 = if open { search_keys(&events, modifiers) } else { Vec::new() };
-    // A live tool's text field (nvforever's visual preset editor) holds the keys too.
-    let typing = live_tool.is_some_and(|t| t.typing());
+    // A live tool's text field (nvforever's visual preset editor) or the character creator's
+    // preset name box holds the keys too.
+    let typing = live_tool.is_some_and(|t| t.typing()) || creator.is_some_and(|c| c.is_typing());
     capture.set_if_neq(crate::bindings::KeyboardCapture(open || form.is_some_and(|f| f.0) || typing));
 }
 
