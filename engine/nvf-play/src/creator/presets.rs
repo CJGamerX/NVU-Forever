@@ -373,42 +373,53 @@ fn has_parent_component(path: &Path) -> bool {
     path.components().any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-fn reject_symlink_ancestors(path: &Path) -> Result<(), PresetError> {
-    let mut cur = path;
-    loop {
-        match std::fs::symlink_metadata(cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(PresetError::SymlinkRejected);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(PresetError::Io(e.to_string())),
-        }
-        let Some(parent) = cur.parent() else { break };
+fn path_eq(a: &Path, b: &Path) -> bool {
+    a.components().eq(b.components())
+}
+
+/// Collect path prefixes strictly below `home_root` (or `canon_home`), from shallowest to
+/// deepest, returning `Err(PresetError::OutsideHome)` if `target` is not lexically under
+/// either anchor.
+fn components_below_home<'a>(home_root: &Path, canon_home: &Path, target: &'a Path) -> Result<Vec<&'a Path>, PresetError> {
+    let mut below: Vec<&'a Path> = Vec::new();
+    let mut cur = target;
+    while !path_eq(cur, home_root) && !path_eq(cur, canon_home) {
+        below.push(cur);
+        let Some(parent) = cur.parent() else {
+            return Err(PresetError::OutsideHome);
+        };
         if parent.as_os_str().is_empty() {
-            break;
+            return Err(PresetError::OutsideHome);
         }
         cur = parent;
     }
-    Ok(())
+    below.reverse();
+    Ok(below)
 }
 
 /// Verify that `dir` resolves strictly inside `home_root` without traversing symlinks
-/// or `..` segments. When `create` is `true`, creates `dir` only after validating its
-/// existing ancestor stays inside canonical `home_root`.
+/// or `..` segments inside `home_root`. Ancestors of `home_root` (e.g. `/home -> /var/home`
+/// or a junctioned parent) are allowed; symlinks strictly inside `home_root` are rejected.
+/// When `create` is `true`, creates `home_root` and `dir` only after validating each
+/// existing component below `home_root` stays inside canonical `home_root`.
 pub fn verified_presets_dir(home_root: &Path, dir: &Path, create: bool) -> Result<(PathBuf, PathBuf), PresetError> {
     if has_parent_component(home_root) || has_parent_component(dir) {
         return Err(PresetError::OutsideHome);
     }
-    reject_symlink_ancestors(home_root)?;
-    reject_symlink_ancestors(dir)?;
 
     let canon_home = match std::fs::symlink_metadata(home_root) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(PresetError::SymlinkRejected);
-            }
+        Ok(link_meta) => {
+            let meta = if link_meta.file_type().is_symlink() {
+                match std::fs::metadata(home_root) {
+                    Ok(target_meta) => target_meta,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(PresetError::SymlinkRejected);
+                    }
+                    Err(e) => return Err(PresetError::Io(e.to_string())),
+                }
+            } else {
+                link_meta
+            };
             if !meta.file_type().is_dir() {
                 return Err(PresetError::OutsideHome);
             }
@@ -417,20 +428,20 @@ pub fn verified_presets_dir(home_root: &Path, dir: &Path, create: bool) -> Resul
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
             fnv_install::guard_write(home_root, None).map_err(|e| PresetError::WriteDenied(e.to_string()))?;
             std::fs::create_dir_all(home_root).map_err(|e| PresetError::Io(e.to_string()))?;
-            let meta = std::fs::symlink_metadata(home_root).map_err(|e| PresetError::Io(e.to_string()))?;
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(PresetError::SymlinkRejected);
+            let meta = std::fs::metadata(home_root).map_err(|e| PresetError::Io(e.to_string()))?;
+            if !meta.file_type().is_dir() {
+                return Err(PresetError::OutsideHome);
             }
             std::fs::canonicalize(home_root).map_err(|e| PresetError::Io(e.to_string()))?
         }
         Err(e) => return Err(PresetError::Io(e.to_string())),
     };
 
-    // Walk up from `dir` to the nearest existing ancestor and verify it is inside `canon_home`
-    // before allowing any `create_dir_all`.
-    let mut probe = dir;
-    let canon_dir = loop {
-        match std::fs::symlink_metadata(probe) {
+    // Walk up from `dir` only to `home_root` (or `canon_home`), checking every
+    // component strictly inside `home_root` so symlinks above `home_root` are not
+    // rejected while symlinks inside `home_root` always are.
+    for component in components_below_home(home_root, &canon_home, dir)? {
+        match std::fs::symlink_metadata(component) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
                     return Err(PresetError::SymlinkRejected);
@@ -438,40 +449,33 @@ pub fn verified_presets_dir(home_root: &Path, dir: &Path, create: bool) -> Resul
                 if !meta.file_type().is_dir() {
                     return Err(PresetError::OutsideHome);
                 }
-                let c = std::fs::canonicalize(probe).map_err(|e| PresetError::Io(e.to_string()))?;
-                if !c.starts_with(&canon_home) {
-                    return Err(PresetError::OutsideHome);
-                }
-                if probe == dir {
-                    break c;
-                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if !create {
                     return Err(PresetError::Io("preset folder does not exist".into()));
                 }
-                fnv_install::guard_write(dir, None).map_err(|e| PresetError::WriteDenied(e.to_string()))?;
-                std::fs::create_dir_all(dir).map_err(|e| PresetError::Io(e.to_string()))?;
-                let created_meta = std::fs::symlink_metadata(dir).map_err(|e| PresetError::Io(e.to_string()))?;
-                if created_meta.file_type().is_symlink() || !created_meta.file_type().is_dir() {
+                fnv_install::guard_write(component, None).map_err(|e| PresetError::WriteDenied(e.to_string()))?;
+                match std::fs::create_dir(component) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(PresetError::Io(e.to_string())),
+                }
+                let created_meta = std::fs::symlink_metadata(component).map_err(|e| PresetError::Io(e.to_string()))?;
+                if created_meta.file_type().is_symlink() {
                     return Err(PresetError::SymlinkRejected);
                 }
-                let created_canon = std::fs::canonicalize(dir).map_err(|e| PresetError::Io(e.to_string()))?;
-                if !created_canon.starts_with(&canon_home) {
+                if !created_meta.file_type().is_dir() {
                     return Err(PresetError::OutsideHome);
                 }
-                break created_canon;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Some(parent) = probe.parent() else {
-                    return Err(PresetError::OutsideHome);
-                };
-                if parent.as_os_str().is_empty() {
-                    return Err(PresetError::OutsideHome);
-                }
-                probe = parent;
             }
             Err(e) => return Err(PresetError::Io(e.to_string())),
         }
-    };
+    }
+
+    let canon_dir = std::fs::canonicalize(dir).map_err(|e| PresetError::Io(e.to_string()))?;
+    if !canon_dir.starts_with(&canon_home) {
+        return Err(PresetError::OutsideHome);
+    }
 
     Ok((canon_home, canon_dir))
 }
@@ -526,8 +530,24 @@ fn ensure_safe_child(home_root: &Path, dir: &Path, path: &Path, must_exist: bool
     if has_parent_component(path) {
         return Err(PresetError::OutsideHome);
     }
-    let (_, canon_dir) = verified_presets_dir(home_root, dir, !must_exist)?;
-    let same_lexical_parent = path.parent().is_some_and(|p| p == dir || std::fs::canonicalize(p).ok().as_ref() == Some(&canon_dir));
+    let (canon_home, canon_dir) = verified_presets_dir(home_root, dir, !must_exist)?;
+    let Some(parent) = path.parent() else {
+        return Err(PresetError::InvalidName);
+    };
+    let same_lexical_parent = if path_eq(parent, dir) || path_eq(parent, &canon_dir) {
+        true
+    } else {
+        for component in components_below_home(home_root, &canon_home, parent)? {
+            let meta = std::fs::symlink_metadata(component).map_err(|e| PresetError::Io(e.to_string()))?;
+            if meta.file_type().is_symlink() {
+                return Err(PresetError::SymlinkRejected);
+            }
+            if !meta.file_type().is_dir() {
+                return Err(PresetError::InvalidName);
+            }
+        }
+        std::fs::canonicalize(parent).ok().as_ref() == Some(&canon_dir)
+    };
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return Err(PresetError::InvalidName);
     };
@@ -1040,6 +1060,124 @@ mod tests {
             ));
             assert!(list_presets_in(symlink_home.path(), &symlink_dir).is_empty());
         }
+    }
+
+    fn link_directory_for_test(target: &Path, link: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+        #[cfg(windows)]
+        {
+            match std::os::windows::fs::symlink_dir(target, link) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    let status = std::process::Command::new("cmd")
+                        .arg("/C")
+                        .arg("mklink")
+                        .arg("/J")
+                        .arg(link)
+                        .arg(target)
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status()?;
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(std::io::Error::other("mklink /J failed"))
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn symlinked_parent_of_home_allows_presets_while_inner_symlinks_stay_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        let real_parent = root.path().join("real-parent");
+        let outside_dir = root.path().join("outside-presets");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Simulate a symlinked/junctioned parent above NVFOREVER_HOME (e.g. /home -> /var/home).
+        let linked_parent = root.path().join("linked-parent");
+        link_directory_for_test(&real_parent, &linked_parent).expect("create symlinked/junctioned parent");
+
+        // Keep `home_root` itself absent before the first save so `create_dir_all` under
+        // a symlinked parent is also exercised.
+        let home_root = linked_parent.join("nvforever-home");
+        let dir = presets_dir(&home_root);
+        let plugins = test_plugins();
+        let look = sample_look();
+
+        assert!(list_presets_in(&home_root, &dir).is_empty());
+
+        let saved = save_preset_in(&home_root, &dir, "Silverblue", &look, &plugins).unwrap();
+        assert!(!saved.overwrote);
+        assert!(saved.entry.path.exists());
+
+        let listed = list_presets_in(&home_root, &dir);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Silverblue");
+
+        let loaded_canon = load_preset_in(&home_root, &dir, &saved.entry.path).unwrap();
+        assert_eq!(loaded_canon.name, "Silverblue");
+        let lexical_path = dir.join(saved.entry.path.file_name().unwrap());
+        let loaded_lexical = load_preset_in(&home_root, &dir, &lexical_path).unwrap();
+        assert_eq!(loaded_lexical.name, "Silverblue");
+
+        let mut modified = look.clone();
+        modified.hair_color = Some([40, 50, 60]);
+        let overwritten = save_preset_in(&home_root, &dir, "silverblue", &modified, &plugins).unwrap();
+        assert!(overwritten.overwrote);
+        assert_eq!(overwritten.entry.path, saved.entry.path);
+
+        // A symlinked/junctioned `face-presets` directory inside `home_root` must still be rejected.
+        let nested_home = linked_parent.join("nested-home");
+        std::fs::create_dir_all(&nested_home).unwrap();
+        let nested_dir = presets_dir(&nested_home);
+        link_directory_for_test(&outside_dir, &nested_dir).expect("create symlinked/junctioned face-presets");
+        assert!(matches!(
+            save_preset_in(&nested_home, &nested_dir, "Escape", &look, &plugins),
+            Err(PresetError::SymlinkRejected)
+        ));
+        assert!(list_presets_in(&nested_home, &nested_dir).is_empty());
+
+        // A symlinked preset `.json` file inside `dir` must still be rejected when OS permits file symlinks.
+        let outside_saved = save_preset_in(&outside_dir, &presets_dir(&outside_dir), "Outside", &look, &plugins).unwrap();
+        let linked_file = dir.join("linked.json");
+        #[cfg(windows)]
+        let file_link_res = std::os::windows::fs::symlink_file(&outside_saved.entry.path, &linked_file);
+        #[cfg(unix)]
+        let file_link_res = std::os::unix::fs::symlink(&outside_saved.entry.path, &linked_file);
+        if file_link_res.is_ok() {
+            assert!(matches!(load_preset_in(&home_root, &dir, &linked_file), Err(PresetError::SymlinkRejected)));
+            assert!(matches!(
+                delete_preset_in(&home_root, &dir, &linked_file, "Outside"),
+                Err(PresetError::SymlinkRejected)
+            ));
+            assert_eq!(list_presets_in(&home_root, &dir).len(), 1);
+            let _ = std::fs::remove_file(&linked_file);
+        }
+
+        // An intermediate symlink/junction alias strictly below `home_root` resolving back
+        // to `face-presets` (so the immediate parent component itself is not a symlink) must
+        // also be rejected by `load_preset_in` and `delete_preset_in`.
+        let alias_home = home_root.join("alias");
+        link_directory_for_test(&home_root, &alias_home).expect("create inner symlink/junction alias");
+        let alias_file = alias_home.join(PRESETS_SUBDIR).join(overwritten.entry.path.file_name().unwrap());
+        assert!(matches!(load_preset_in(&home_root, &dir, &alias_file), Err(PresetError::SymlinkRejected)));
+        assert!(matches!(
+            delete_preset_in(&home_root, &dir, &alias_file, "silverblue"),
+            Err(PresetError::SymlinkRejected)
+        ));
+        let _ = std::fs::remove_dir(&alias_home);
+
+        delete_preset_in(&home_root, &dir, &overwritten.entry.path, "silverblue").unwrap();
+        assert!(list_presets_in(&home_root, &dir).is_empty());
+
+        let _ = std::fs::remove_dir(&nested_dir);
+        let _ = std::fs::remove_dir(&linked_parent);
     }
 
     #[test]
