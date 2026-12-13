@@ -11,6 +11,15 @@ To see live output, start the game with `--console`. It uses the parent terminal
 is available and opens a console otherwise. Run logs are still written to the NVForever
 home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch-console.md).
 
+On a Windows laptop with an NVIDIA GPU beside the integrated one (Optimus), the launcher
+asks to run on the NVIDIA GPU, as the game does (#7986): `nvforever-launcher.exe` exports
+`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`) [documented: NVIDIA
+GameWorks, "NVIDIA Optimus", driver release 302 and later]. Its window is OpenGL, and an
+integrated GPU's OpenGL driver can draw nothing: on a Radeon 780M with AMD Software 26.11.2
+the window stayed white, and so did a bare WGL window [observed: 2026-12-13]. With a second
+GPU that is not NVIDIA's the workaround is the player's: Windows Settings → Display →
+Graphics, the launcher on High performance [design].
+
 ## Pages
 
 - **Home**: news posts. First the site's `https://nv-forever.com/news.json`
