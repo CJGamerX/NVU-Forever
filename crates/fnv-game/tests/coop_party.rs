@@ -424,8 +424,7 @@ fn without_party_mode_a_guest_gets_no_talk_where_only_a_way_out_is_left() {
     assert!(!guest.guest_can_talk(clerk()));
     assert!(guest.start_dialogue(clerk(), None).is_err());
     assert!(guest.dialogue.is_none());
-    // Its own farewell is a way out, not something to say: still no Talk, no conversation
-    // of that farewell alone (https://github.com/LootJunkieAzza/NVForever/pull/7512#issuecomment-7658251462).
+    // A farewell alone must not open a guest conversation [design, #7757].
     let f = fixture_opts(Opts { farewell: true, ..Opts::default() });
     let mut guest = game(&f, true);
     assert!(!guest.guest_can_talk(clerk()));
