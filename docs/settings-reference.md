@@ -219,10 +219,11 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   back as you stop, and into your turns, with your weapon away.
 - In full: On by default: while the Detached camera turns you to the way you go and your
   weapon is away, your body leans about your feet with how your movement changes: forward as
-  you set off at a run and back as you stop (by how quickly your speed changes, at most 50
-  degrees forward and 35 back; a start shows about 29 and a stop about 21), and into a turn
-  at any pace (by your speed and how quickly you turn, at most 25 degrees: about 6 for an
-  eighth of a turn at a run, 13 for a quarter turn, 24 for a half turn). Walking leans only
+  you set off at a run and back as you stop (by how quickly your speed changes, at most 25
+  degrees forward and 17.5 back; a start shows about 12 and a stop about 8), and into a turn
+  at any pace (by your speed and how quickly you turn, at most 12.5 degrees, a quick half
+  turn at a run near that). With Third-person body motion on too, the two leans add up to
+  at most 24 degrees. Walking leans only
   into turns. It works with Third-person body motion off too. Not in the original. Greyed
   while Detached third-person camera is off.
 - Registered in `engine/nvforever/src/settings.rs`
@@ -774,6 +775,34 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   run, the row shows "Set by --physics-hz for this run".
 - Command-line switches: `--physics-hz`
 - Registered in `engine/nvf-play/src/phys_rate.rs`
+
+### `adaptive-quality`: Adaptive quality
+
+- On the page: While the frame rate stays under target, lowers sun shadows, cloud quality and
+  upscaling mode, then raises them when there is room. Aggressive lowers further. Saved
+  choices stay.
+- In full: [design] A list: Off (the default), Balanced,
+  Aggressive. On, a governor watches the mean frame time over 2 s of play (less what the
+  frame limiter waited) against a target: the frame cap, else the display's refresh rate
+  with vertical sync, else 60 fps (held to 30-144). A reading needs at least 30 frames and
+  one frame counts as at most three target frames, so a single long hitch is not a load.
+  Loading screens, the pause menu, other menus, conversations, cells loading around you,
+  the game's window not in front and the 3 s after any of those do not count, nor frames
+  while DLSS frame generation runs. After 5 s at 10 % or more over the target it takes one
+  step: sun shadows in Performance mode (with sun shadows off, nothing until they are turned
+  on), volumetric clouds a level lower and the upscaling mode a step lower (never past
+  Performance, never turning an upscaler on). With the Android thermal adjustment also
+  lowering FSR, each lowers your chosen mode and the lower of the two wins; they do not add
+  up. At 50 % over, Aggressive takes two steps at once (clouds and upscaling two lower);
+  Balanced never takes the second, and switching to it from Aggressive's second step goes
+  back to the first. Each minute of continuous room (15 % under the target, or
+  on it while vertical sync holds the frames) gives one step back; a step back that has to
+  be undone within 30 s holds the next one back by 2 minutes, doubling to 10 at most. The
+  rows themselves, the page and NVForever.ini keep your choices: the steps are only in force
+  while needed, and Off restores everything at once. Each step is one line in the log.
+  The hysteresis is the Android thermal policy's (`mobile_performance_policy.rs`). A
+  benchmark run does not read this row.
+- Registered in `engine/nvforever/src/quality_governor.rs`
 
 ## Display › Upscaling and Anti-Aliasing
 

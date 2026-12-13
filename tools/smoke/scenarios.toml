@@ -438,6 +438,31 @@ order = [[
 forbid = ["Caught rendering error", "Mismatched pop_error_scope", "lowered to 1024"]
 
 [[scenario]]
+name = "adaptive-quality-steps-down"
+source = "[design] engine/nvforever/src/quality_governor.rs, docs/settings-reference.md (Display › Frame Rate, Adaptive quality): with the test aids NVF_PLAY_TEST_ADAPTIVE_QUALITY=aggressive (the governor runs whatever the row says) and NVF_PLAY_TEST_ADAPTIVE_QUALITY_TARGET=1000 (a 1 ms target no frame meets, frames counted while the window is not in front), the first reading after play settles (3 s, then a 2 s window of at least 30 frames) is heavy load, so the governor takes both steps at once: sun shadows Performance (the mode switched live, its log line), clouds and upscaling mode two lower, without a rendering error; under that target no step is undone"
+note = "A window counts only frames in play with no cells loading or unloading around the player, so a run that keeps streaming cells reads late or never"
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/quality_governor.rs", "engine/nvforever/src/mobile_performance_policy.rs", "engine/nvforever/src/shadow_rate.rs", "engine/nvforever/src/volumetric_clouds.rs", "engine/nvforever/src/upscaler.rs"]
+env = { NVF_PLAY_TEST_ADAPTIVE_QUALITY = "aggressive", NVF_PLAY_TEST_ADAPTIVE_QUALITY_TARGET = "1000", NVF_PLAY_TEST_GOD = "1" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--sun-shadows=quality", "--fsr", "quality"]
+run_seconds = 40
+expect = [
+  { text = "test aid NVF_PLAY_TEST_ADAPTIVE_QUALITY: adaptive quality Aggressive whatever the row says", count = 1, label = "the mode test aid is read" },
+  { text = "test aid NVF_PLAY_TEST_ADAPTIVE_QUALITY_TARGET: adaptive quality target 1000 fps", count = 1, label = "the target test aid is read" },
+  { re = 'adaptive quality: lowered to sun shadows Performance, volumetric clouds 2 level\(s\) lower, upscaling mode 2 step\(s\) lower \(\d+\.\d ms of work a frame .* against a 1\.0 ms target, 1000 fps\)', count = 1, label = "heavy load: both steps at once, with the frame time that caused them" },
+]
+order = [[
+  { re = 'adaptive quality: lowered to sun shadows Performance', label = "the governor's step" },
+  { text = "sun shadows: performance (", label = "the sun's shadows switched to Performance live" },
+]]
+forbid = [
+  { text = "Caught rendering error", label = "a rendering (validation) error while the governor lowers the settings" },
+  { text = "Mismatched pop_error_scope", label = "an unbalanced error scope while the settings change" },
+  { text = "panicked", label = "a panic while the governor lowers the settings" },
+  { text = "adaptive quality: raised to", label = "no step back up under a target no frame meets" },
+]
+
+[[scenario]]
 name = "memory-budget-capped"
 source = "#1170: the asset caches' keep limits follow the machine's RAM and the GPU's memory budget (VK_EXT_memory_budget); with the test aids capping the GPU budget at 512 MB, the limits go to their least (30 s, 128 per cache) and the flight over Goodsprings uses over 85 % of it (this process's use of the device-local heaps, VK_EXT_memory_budget), which presses the caches (they keep the least, 30 s and 128)"
 areas = ["renderer"]
@@ -3710,6 +3735,17 @@ args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hou
 run_seconds = 12
 expect = ["hdr: this surface offers no Rgba16Float; staying SDR", { re = 'hdr: HDR asked for, but (this screen|an X11 window) offers no HDR', label = "the corner text says HDR was asked for and the screen offers none (its reason by window system, #6667)" }]
 forbid = ["hdr: window surface Rgba16Float (scRGB)", "hdr: output on (scRGB)", "Caught rendering error"]
+
+[[scenario]]
+name = "hdr-fp16-no-scrgb"
+source = "#6256, docs/design/hdr-output.md Requirements: HDR asked for (NVF_HDR=1) on a surface that offers Rgba16Float in plain sRGB only (forced by the test aid NVF_PLAY_TEST_NO_SCRGB=1, so on any machine) stays SDR: the log names the colour spaces and the configured one, the corner text says the screen offers no HDR, and no HDR surface is made"
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/hdr.rs", "engine/vendor/bevy_render/src/view/window/**"]
+env = { NVF_HDR = "1", NVF_PLAY_TEST_NO_SCRGB = "1" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 12
+expect = [{ re = 'hdr: this surface offers Rgba16Float only in .*not extended linear sRGB \(scRGB\); staying SDR', label = "fp16 without scRGB is no HDR (#6256)" }, { re = 'hdr: window surface configured as \w+ in colour space Auto', label = "the configured format and colour space are logged (an SDR format, Auto)" }, { re = 'hdr: HDR asked for, but (this screen|an X11 window) offers no HDR', label = "the corner text says the screen offers no HDR" }]
+forbid = ["hdr: window surface Rgba16Float (scRGB)", "ExtendedSrgbLinear", "Caught rendering error"]
 
 [[scenario]]
 name = "distant-lights"
@@ -7269,6 +7305,26 @@ expect = [
 ]
 
 [[scenario]]
+name = "novac-boone-shoots-jeannie-may"
+source = "issue #5175 (quest pilot: Jeannie May never reached the dinosaur): One for My Baby's shot. Her line INFO 0x0008E1D1's end script gives her VFreeformNovacMoveToSniperTarget (0x000B8340: Travel to VNovacSniperTargetREF, Must Complete, 2 h duration) and sets nAccusedIndex 1; the package's end script sets bTargetIsWaiting; her own script (SCPT 0x0008E236) counts 10 s, then Boone kills her if the player stands in SniperVictimTriggerREF (0x000CD08D) wearing his beret (0x000B7F53) with her and Boone is in his nest; otherwise it takes the package off and she goes home [documented: FalloutNV.esm]"
+note = "Novac at 22:00 (Boone in the dinosaur's mouth), base game only, god mode. Stand-ins for Boone's talk: VMS53 started with objective 30 shown, VFreeformNovac.nSnipersRevengeStage 10 (the package's conditions want 10 to 19), the beret added and worn. At 4 s her line's end script runs (the info aid) and the player is put in the victim's trigger; she walks out of the motel (Speed Mult 175, her line's) towards the marker and, as she steps into the trigger, its script gives Boone VNovacBooneRevengeJeannieMay (Use Weapon); his shot kills her and her OnHit block completes VMS53 objective 30 and shows 40 (about 28 s after her line on the owner's machine)"
+areas = ["quests", "ai"]
+paths = ["crates/fnv-game/src/ai.rs", "crates/fnv-game/src/functions/misc.rs", "crates/fnv-ai/src/process.rs", "crates/fnv-game/walkthrough/companion-boone.actions.json"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "2:start:VMS53,2:objective:VMS53:30,2:var:VFreeformNovac:nSnipersRevengeStage:10,4:info:0x0008E1D1:JeannieMayCrawfordREF,4:walk:SniperVictimTriggerREF", NVF_PLAY_TEST_CONSOLE = "3:player.additem 000B7F53 1;3.2:player.equipitem 000B7F53;3.5:close;100:JeannieMayCrawfordREF.getdead;100.5:close" }
+args = ["--play", "--plugins", "FalloutNV.esm", "--world", "WastelandNV", "--pos=26560,-33488,7200", "--hour", "22", "--no-voice", "--no-messages"]
+run_seconds = 110
+order = [[
+  { text = "script: VMS53 objective 30 displayed true", label = "One for My Baby shows its objective" },
+  { re = 'test aid: script Walk\("SniperVictimTriggerREF"\)', label = "the player stands in the victim's zone with the beret on" },
+  { text = "script: VMS53 objective 30 completed true", label = "Boone takes his shot: objective 30 done" },
+  { text = "script: VMS53 objective 40 displayed true", label = "and the return to Boone shown" },
+  { re = 'console: GetDead on .*>> 1\.00', label = "Jeannie May is dead" },
+]]
+expect = [
+  { text = "script: VMS53 objective 30 completed true", count = 1, label = "the shot is taken once" },
+]
+
+[[scenario]]
 name = "new-game-walk-off"
 source = "#3046 (players' reports 0.8.0: player_stuck at the bed (2229, 2314) and the Vigor Tester (1857, 1858) in Doc Mitchell's house, 3 installs): a full new game, the opening's menus answered; VCG01 stage 55 gives back movement, the wake-up idle lets the player go beside the bed, and the movement keys walk the player off it (a --cell start runs the opening differently, PR #3195)"
 note = "the keys are held from 100 s, after stage 55 (about 70 s into the run on the owner's machine): forward 4 s, right 4 s, back 6 s; the player ends near (1703, 1977), about 620 units from the bed spot. Stage 55 and the let-go are timed independently: Doc's line takes about 9 s and the stand clip ends about 1.3 s after stage 50 (#5138)"
@@ -8763,7 +8819,7 @@ forbid = [
 
 [[scenario]]
 name = "free-turn-lean"
-source = "owner 2026-12-08, #6536 (engine/nvforever/src/third_motion.rs accel lean; player_body.rs; settings.rs detached-camera-lean; docs/design/player-body.md §1.4; Gameplay › Camera): with Detached third-person camera on and Lean into starts, stops and turns on (its default), Third-person body motion left off, the third-person body running with the weapon away leans forward into a start (at most 50 degrees, about 29 shown), back against a stop (at most 35, about 21 shown), and into the half turn of a reversal (at most 25, about 24 shown)"
+source = "owner 2026-12-08, #6536 (engine/nvforever/src/third_motion.rs accel lean; player_body.rs; settings.rs detached-camera-lean; docs/design/player-body.md §1.4; Gameplay › Camera): with Detached third-person camera on and Lean into starts, stops and turns on (its default), Third-person body motion left off, the third-person body running with the weapon away leans forward into a start (at most 25 degrees, about 12 shown; 50 and 29 before #7657), back against a stop (at most 17.5, about 8 shown), and into the half turn of a reversal (at most 12.5, about 12 shown)"
 note = "In a home of its own (the start's switches are kept in the INI). Detached third-person camera on from the start; third person at 3 s, the camera zoomed to 250 at 3.2 s; a run to the camera's right from 5 s (the body turns a quarter turn to it, so the camera sees its side), a stop at 7 s, the run to the right again from 8.5 s, reversed to the left at 10 s (a half turn), a stop at 12 s. Shots mid-lean: free_turn_lean_start.png at 5.25 s, free_turn_lean_stop.png at 7.2 s, free_turn_lean_turn.png at 10.3 s"
 areas = ["player-body", "controls", "settings"]
 paths = ["engine/nvforever/src/third_motion.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/control.rs"]
@@ -8773,12 +8829,30 @@ run_seconds = 13.5
 expect = [
   { text = "detached camera: 360-degree movement, the body turns to the way it moves (standing, weapon away)", label = "the body turns to travel with the weapon away" },
   { re = 'detached camera lean summary: (?P<n>\d+) frames', range = [100, 1e9], label = "the lean showed with Third-person body motion off" },
-  { re = 'detached camera lean summary: .*most lean ahead (?P<n>[\d.]+) degrees', range = [20, 40], label = "a start at a run leans the body forward, within the 50 degree most" },
-  { re = 'detached camera lean summary: .*back (?P<n>[\d.]+) degrees', range = [12, 30], label = "a stop leans it back, within the 35 degree most" },
-  { re = 'detached camera lean summary: .*to the side (?P<n>[\d.]+) degrees', range = [15, 25.01], label = "the half turn of the reversal leans it into the turn, within the 25 degree most" },
+  { re = 'detached camera lean summary: .*most lean ahead (?P<n>[\d.]+) degrees', range = [8, 16], label = "a start at a run leans the body forward, within the 25 degree most (#7657)" },
+  { re = 'detached camera lean summary: .*back (?P<n>[\d.]+) degrees', range = [5, 12], label = "a stop leans it back, within the 17.5 degree most (#7657)" },
+  { re = 'detached camera lean summary: .*to the side (?P<n>[\d.]+) degrees', range = [8, 12.51], label = "the half turn of the reversal leans it into the turn, within the 12.5 degree most (#7657)" },
 ]
 forbid = [
   { re = 'third-person motion summary', label = "Third-person body motion stays off: the lean needs no main switch" },
+  { re = 'panicked', label = "nothing panics" },
+]
+
+[[scenario]]
+name = "free-turn-lean-with-motion"
+source = "issue #7657 (engine/nvforever/src/third_motion.rs MAX_TOTAL_LEAN; player_body.rs; docs/design/player-body.md §1.4): with Detached third-person camera, Lean into starts, stops and turns and Third-person body motion all on, the two leans add but the body leans no more than 24 degrees in all (it passed 35 at a start before the fix)"
+note = "free-turn-lean's run (Goodsprings, third person at 3 s, zoom 250, a run to the right from 5 s, a stop at 7 s, the run again from 8.5 s, reversed at 10 s, a stop at 12 s) with Third-person body motion on as well, in a home of its own. Shots: free_turn_lean_both_start.png at 5.25 s, free_turn_lean_both_turn.png at 10.3 s"
+areas = ["player-body", "controls", "settings"]
+paths = ["engine/nvforever/src/third_motion.rs", "engine/nvforever/src/player_body.rs", "engine/nvforever/src/settings.rs", "engine/nvf-play/src/control.rs"]
+env = { NVFOREVER_HOME = "free-turn-lean-both-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_START_SETTINGS = "detached-camera,detached-camera-lean,third-person-motion", RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_CONTROL = "3:view,3.2:zoom=250", NVF_PLAY_TEST_MOVE = "5:0:1,7:0:0,8.5:0:1,10:0:-1,12:0:0", NVF_PLAY_TEST_SHOTS = "5.25:free_turn_lean_both_start.png,10.3:free_turn_lean_both_turn.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 13.5
+expect = [
+  { re = 'third-person motion summary: (?P<n>\d+) frames', range = [100, 1e9], label = "Third-person body motion ran" },
+  { re = 'detached camera lean summary: .*most lean ahead (?P<n>[\d.]+) degrees', range = [8, 16], label = "the start leans the body forward as with the motion off" },
+  { re = 'detached camera lean summary: .*in all (?P<n>[\d.]+) degrees', range = [8, 24], label = "both leans together stay within the 24 degree most (#7657)" },
+]
+forbid = [
   { re = 'panicked', label = "nothing panics" },
 ]
 
@@ -10035,6 +10109,23 @@ expect = [
 order = [[
   { re = 'VMS18TedGundersonREF: put at .+ in ULCasino with the player \(follower\)', label = "Ted comes along to the casino floor with the player" },
   { text = "VMS18TedGundersonREF says 0x00119500", label = "he goes to his father and says his returned line" },
+]]
+
+[[scenario]]
+name = "hoover-dam-oliver-frees-controls"
+source = "#2621: a tester reached Oliver's room by coc (the Power Plant elevator was broken, #2617, fixed in #2640) and was held: VHDOliverCombatDialogTrigger (SCPT 0x00140C94) calls DisablePlayerControls every frame until oliverspeechdone, which only Oliver's conversation sets; a coc skips the compound door's script (SCPT 0x00140C92) that brings Oliver to the player"
+note = "The door's statements are run as the door does with vHDBattleController.iBattleState 2: Oliver to VHDOliverFightStartMarker, oliverbattlestate 1, packages evaluated. On main 2026-12-12 Oliver starts his conversation (VHDOliverTalkToPlayerPackage), and when it ends the controls come back"
+areas = ["dialogue", "scripts", "quests"]
+paths = ["crates/fnv-game/src/functions/player.rs"]
+env = { NVFOREVER_HOME = "oliver-controls-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_TALK = "10:*=0|0|0|0|0|0|0|0", NVF_PLAY_TEST_CONSOLE = "5:set 00133075.ibattlestate to 2;00134DB4.moveto 00140CB8;00134DB4.setghost 1;set 00137AB9.oliverbattlestate to 1;00134DB4.evaluatepackage;00140CB7.enable;00140CB6.enable;5.8:close" }
+args = ["--cell", "HooverDamIntOliverArea", "--pos=500,-20600,11760", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 45
+order = [[
+  { text = "script: player entered trigger VHDOliverCombatDialogTriggerREF", label = "the player stands in Oliver's dialogue trigger" },
+  { text = "player controls: movement, Pip-Boy, fighting, POV disabled by scripts", label = "its script holds the player" },
+  { re = 'VHDGeneralOliverRef: starts a conversation with 0x00000014 .*\(VHDOliverTalkToPlayerPackage\)', label = "Oliver comes to talk (the door's state)" },
+  { text = "dialogue: conversation with VHDGeneralOliverRef ended", label = "his speech ends" },
+  { text = "player controls: all enabled", label = "the trigger gives the controls back" },
 ]]
 
 [[scenario]]

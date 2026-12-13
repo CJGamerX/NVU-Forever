@@ -6471,3 +6471,42 @@ set TestGlobal to TestNpcREF.GetItemCount r * 10 + TestNpcREF.GetItemCount TestW
 
 #[path = "common/jip_callback_clock.rs"]
 mod jip_callback_clock_tests;
+
+/// The Energy level a sandbox reads (`Game::energy_level`, #7378): GetAV Energy's value,
+/// from the AI data of the definition supplying it ("Use AI Data" templates followed), a
+/// spawned actor's base too, with SetAV's base and ModAV's modifier; `None` when neither
+/// the records nor a script gives one.
+#[test]
+fn energy_level_follows_ai_data_templates_spawns_and_scripts() {
+    use fnv_game::actor_values::ENERGY;
+    let me = FormId(NPC_REF);
+    let with = |own: Option<u8>, template: Option<u8>, ai: bool| {
+        let mut f = fixture();
+        f.data.actors.get_mut(&FormId(NPC_AUTO)).unwrap().energy = template;
+        let npc = f.data.actors.get_mut(&FormId(NPC)).unwrap();
+        npc.energy = own;
+        npc.template = Some(FormId(NPC_AUTO));
+        npc.template_ai = ai;
+        f
+    };
+    let f = with(None, None, false);
+    assert_eq!(game(&f).energy_level(me), None, "nothing gives one");
+    let f = with(Some(30), Some(80), false);
+    assert_eq!(game(&f).energy_level(me), Some(30.0), "its own AI data");
+    let f = with(Some(30), Some(80), true);
+    let mut g = game(&f);
+    assert_eq!(g.energy_level(me), Some(80.0), "Use AI Data: the template's");
+    // A spawned actor (PlaceAtMe) has no placed reference: its base answers.
+    let spawned = g.world.place(FormId(NPC), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    assert_eq!(g.energy_level(spawned), Some(80.0), "a spawned actor's");
+    // SetAV's base, then ModAV's modifier on top.
+    g.extra.entry(me).or_default().actor_values.insert(ENERGY, 10.0);
+    assert_eq!(g.energy_level(me), Some(10.0), "SetAV Energy");
+    g.extra.entry(me).or_default().av_permanent.insert(ENERGY, 5.0);
+    assert_eq!(g.energy_level(me), Some(15.0), "ModAV Energy");
+    // A script alone gives one where the records do not.
+    let f = with(None, None, false);
+    let mut g = game(&f);
+    g.extra.entry(me).or_default().actor_values.insert(ENERGY, 70.0);
+    assert_eq!(g.energy_level(me), Some(70.0));
+}

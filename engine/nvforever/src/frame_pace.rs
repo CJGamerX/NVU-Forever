@@ -219,6 +219,11 @@ pub(crate) static PRESENTER_LAG_NANOS: AtomicU64 = AtomicU64::new(0);
 /// reached before, the wait in the presenter still 3 ms over the GPU's].
 pub(crate) static HELD_FOR_PRESENTER_NANOS: AtomicU64 = AtomicU64::new(0);
 
+/// What the limiter here waited ([`wait_for_cap`]), nanoseconds, summed since the adaptive
+/// quality governor last took it (quality_governor.rs): it judges a frame by its time less
+/// this, so a capped frame that was done early counts as the room it had.
+pub(crate) static LIMITER_WAITED_NANOS: AtomicU64 = AtomicU64::new(0);
+
 /// `NVF_FG_LAG_FEEDBACK=0`: the limiter ignores the presenter's lag, for comparisons.
 static LAG_FEEDBACK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("NVF_FG_LAG_FEEDBACK").is_ok_and(|v| v.trim() == "0"));
 
@@ -520,6 +525,7 @@ fn wait_for_cap(world: &mut World) {
     }
     clock.0 = Some(next);
     let Some(left) = start.checked_duration_since(now).filter(|d| !d.is_zero()) else { return };
+    LIMITER_WAITED_NANOS.fetch_add(u64::try_from(left.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
     if let Some(sleep) = left.checked_sub(Duration::from_millis(1)) {
         std::thread::sleep(sleep);
     }

@@ -860,6 +860,8 @@ pub struct Ai {
     /// The world's epoch and presence serial last brought into the graph's load doors
     /// ([`Ai::apply_door_presence`]).
     applied_presence: Option<(u64, u64)>,
+    /// The game's `minimal_use_serial` last brought into the graph ([`Ai::apply_minimal_use`]).
+    applied_minimal_use: Option<u64>,
     /// Lazily-built reverse index of doors and obstacles by FormID and enable-parent
     /// ancestors so presence ticks stay O(changed) instead of scanning every door/obstacle
     /// in the world on dynamic or unrelated presence changes [design].
@@ -1062,7 +1064,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1280,6 +1282,19 @@ impl Ai {
             }
         }
         Some(again)
+    }
+
+    /// Bring the graph's Minimal Use doors in line with the game's: the authored flag with
+    /// a script's SetMinimalUse over it (`fnv_nav::NavGraph::sync_minimal_use`), when the
+    /// game's `minimal_use_serial` moved since the last call. Paths planned from then on
+    /// leave such a door out while another way leads there; a walk under way goes on
+    /// [design]. Returns whether any door changed.
+    pub fn apply_minimal_use(&mut self, game: &Game, nav: &mut NavGraph) -> bool {
+        if self.applied_minimal_use == Some(game.minimal_use_serial) {
+            return false;
+        }
+        self.applied_minimal_use = Some(game.minimal_use_serial);
+        nav.sync_minimal_use(game.minimal_use_overrides())
     }
 
     /// Bring the graph's load doors in line with whether the game has them in the world

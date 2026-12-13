@@ -1355,6 +1355,15 @@ pub struct IdleDef {
     /// wbIdleAnam]: an idle for scripts to play by name (`LooseNVPHMCYesMan`), not one the
     /// tree's walk gives [hypothesis].
     pub loose: bool,
+    /// DATA byte 0 bit 0x80 set: "Must Return a File" is *not* checked. xEdit prints
+    /// "Must return a file" when the bit is clear [documented: xEdit wbIdleAnam;
+    /// animation.md §1.1], so a record leaves it checked by default (98 of 1,742 records
+    /// set the bit [observed: animation.md §1.1]). An idle the tree's walk picks (its
+    /// conditions pass, none of its children's do) that names no file is passed over for
+    /// its next sibling when the flag is checked; when it is not, nothing is played
+    /// [documented: GECK wiki Idle Animations; idles.md §9]. Kept inverted so a
+    /// default-built record has the flag checked.
+    pub no_file_stops: bool,
 }
 
 /// The "Upper Body" animation group section ([`IdleDef::section`]) [documented: xEdit
@@ -1369,12 +1378,18 @@ impl IdleDef {
         let model = model.map(|m| m.trim().to_string()).filter(|s| !s.is_empty());
         let n = |k: &str| data.and_then(|d| d.get(k)).and_then(Json::as_i64).unwrap_or(0);
         let no_attacking = flag_bits(data.and_then(|d| d.get("flags"))) & 1 != 0;
-        IdleDef { model, loop_min: n("loop_min") as u8, loop_max: n("loop_max") as u8, conditions: Some(Vec::new()), parent: None, previous: None, replay_delay: n("replay_delay") as i16, no_attacking, section: n("animation_group_section") as u8 & 0x3F, loose: n("animation_group_section") as u8 & 0x40 != 0 }
+        IdleDef { model, loop_min: n("loop_min") as u8, loop_max: n("loop_max") as u8, conditions: Some(Vec::new()), parent: None, previous: None, replay_delay: n("replay_delay") as i16, no_attacking, section: n("animation_group_section") as u8 & 0x3F, loose: n("animation_group_section") as u8 & 0x40 != 0, no_file_stops: n("animation_group_section") as u8 & 0x80 != 0 }
     }
 
     /// Whether the record names an animation file.
     pub fn has_file(&self) -> bool {
         self.model.as_deref().is_some_and(|m| m.to_ascii_lowercase().ends_with(".kf"))
+    }
+
+    /// Whether "Must Return a File" is checked (DATA byte 0 bit 0x80 clear,
+    /// [`IdleDef::no_file_stops`]).
+    pub fn must_return_file(&self) -> bool {
+        !self.no_file_stops
     }
 }
 
