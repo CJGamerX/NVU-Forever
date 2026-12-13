@@ -1111,8 +1111,8 @@ pub fn is_child(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
 pub fn get_is_creature_type(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let t = a.code(0)? as i64;
-    // The type sits in CREA DATA with the stats [hypothesis: it follows the "Stats" flag].
-    yes(g.stats_def(r).and_then(|d| d.creature_type) == Some(t))
+    // The Traits source's type (`Game::creature_type`, #7380).
+    yes(g.creature_type(r) == Some(t))
 }
 
 /// Whether `r` is spared death: knocked out at zero health instead of killed (combat,
@@ -1847,14 +1847,23 @@ pub fn get_is_object_type(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     yes(g.world.forms.sig(form).and_then(|s| fnv_script::vm::form_type_code(&s)) == Some(code))
 }
 
-/// IsFacingUp (bipeds) and IsLeftUp (quadrupeds), the idle manager's checks of a knocked
-/// down actor's side [documented: GECK wiki]: 1 for a standing actor [observed, function
-/// probes `fp1_queries` 2026-10-17: both read 1 on Ringo standing in the gas station];
-/// for a knocked-out one the side the engine saw its body come to rest on, 1 until then
-/// (docs/spec-notes/unconscious.md §2.8) [hypothesis: IsLeftUp reads the same side].
-pub fn knocked_side_up(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+/// IsFacingUp, the bipeds' idle manager check of a knocked down actor's side
+/// [documented: GECK wiki IsFacingUp]: 1 for a standing actor [observed, function probes
+/// `fp1_queries` 2026-10-17: it read 1 on Ringo standing in the gas station]; for a
+/// knocked-out one whether the engine saw its front come to rest facing up, 1 until then
+/// (docs/spec-notes/unconscious.md §2.8).
+pub fn is_facing_up(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     yes(g.knockout(r).and_then(|k| k.facing_up).unwrap_or(true))
+}
+
+/// IsLeftUp, the quadrupeds' check: 1 when the knocked down actor lies with its left side
+/// facing up [documented: GECK wiki IsLeftUp, "Bipeds should use IsFacingUp instead"],
+/// a different side from IsFacingUp's front (#7380). 1 for a standing actor [observed,
+/// `fp1_queries`, as IsFacingUp] and until the engine saw the body come to rest.
+pub fn is_left_up(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    yes(g.knockout(r).and_then(|k| k.left_up).unwrap_or(true))
 }
 
 /// `GetOwnerLastTarget`: "the most recent target of whoever owns the calling reference"

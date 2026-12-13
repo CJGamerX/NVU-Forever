@@ -784,7 +784,7 @@ mod tests {
                         ("procedural", ProjectileVisual::Asset("procedural:sphere".into())),
                     ];
                     for (name, visual) in cases {
-                        let e = spawn_projectile_visual(&mut commands, &mut meshes, &mut materials, &mut images, None, "test.mod", &spec(visual), forms);
+                        let e = spawn_projectile_visual(&mut commands, &mut meshes, &mut materials, &mut images, None, None, "test.mod", &spec(visual), forms);
                         spawned.0.push((name, e));
                     }
                 },
