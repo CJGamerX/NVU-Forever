@@ -198,10 +198,13 @@ A travel asked for under it goes out behind it and is waited for too.
   read pool`, and once the cells are all in `world: the start's cells drawn: <n> with
   their models prepared on the read pool, <n> before (the rest prepared on the main
   thread); <n> cells read ahead under the picture hold, <s> s from the first cell to the
-  last`. Test aid `NVF_START_POOL_PREP=0`: as before (logged). A travel's screen is
-  unchanged: no hold comes before it, and its cells are drawn at once. So are those of a
-  travel asked for under the start's screen, and they are not counted in the start's line
-  (`world::start_pool_cells`).
+  last`. Test aid `NVF_START_POOL_PREP=0`: as before (logged). Travel adds no picture
+  hold. Exterior cells follow the covered loading budget. For an interior destination,
+  references and waiting actors share a 33 ms admission slice each frame. If the
+  slice is spent, the actor pass still admits its first ready actor. The screen
+  stays up until the destination cell is loaded and its placed actors are admitted.
+  This also applies to an interior travel requested under the start's screen. Travel
+  cells are excluded from the start's read-ahead log (`world::start_pool_cells`).
 
 [design: `engine/nvforever/src/pipboy_arm.rs`, `player_body.rs`,
 `engine/nvf-play/src/pipboy.rs`, `loading.rs`; #1803] Once the start's picture hold is

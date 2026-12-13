@@ -2249,6 +2249,7 @@ pub struct ScriptPlugin;
 
 impl Plugin for ScriptPlugin {
     fn build(&self, app: &mut App) {
+        crate::save::add_save_hook(app, crate::script_trigger::SAVE_HOOK);
         let d = app.world().resource::<PlayWorld>().0;
         let refs = app.world().resource::<SimState>().refs;
         let new_game = app.world().contains_resource::<NewGame>();
@@ -2702,6 +2703,8 @@ pub(crate) fn run_scripts(
     // Co-op: another player in play keeps game time and the GameMode blocks going under this
     // player's menu (`crate::coop_hold`).
     if let Some(rt) = st.rt.as_mut() {
+        // The script profiler's frame mark (`NVF_SCRIPT_PROFILE`; nothing when off).
+        rt.game.script_profile_frame();
         rt.pause_message_input = false;
         rt.game.world_runs_in_menu = hold.as_deref().is_some_and(|h| h.world_runs());
     }

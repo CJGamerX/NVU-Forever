@@ -1874,7 +1874,9 @@ stopped and started, as Victor's walk had before #258). Code:
     looked at again every second so that changes of armour count (`person pace:` log
     lines, the count in the `creature pace summary`). The
     two-handed run penalty was built before (`npc_combat::pace`, item 61) for every
-    two-handed weapon drawn in combat; whether rifles count as "big" is not measured
+    two-handed weapon drawn in combat; outside combat a person's package run pays it too
+    (`fnv_ai::carry::drawn_run_share`, #7377) [documented: GECK wiki Movement Settings,
+    "apply to all actors unless otherwise noted"]; whether rifles count as "big" is not measured
     (the paladins walked holstered with Gauss rifles at about the heavy armour's pace).
   - **The walk with a pistol drawn** (issue #2124; `fnv_ai::carry::drawn_walk_share`)
     [design, the fit chosen: docs/owner-review.md]: a person, not a creature, in light
@@ -2526,6 +2528,15 @@ Per prefix (length of equip / unequip in seconds; where the weapon hangs, §9.2)
 
 No NPC's own choice takes a weapon flagged Player Only or Not Used In Normal Combat
 (2026-10-21, [weapon-data-fields](weapon-data-fields.md) §1).
+Nor does it take one that can hurt nothing: base damage 0 and no projectile
+(`fnv_sim::forms::weapon_can_hurt`, issue #7803). The binoculars are one
+[observed: fnvtool esm decode, FalloutNV.esm WEAP 0x000E6346 `WeapNVBinoculars`: equip type Melee Weapons,
+base damage 0, no projectile, animation type Pistol - Ballistic (1 Hand)]; Arcade held
+them and struck for 0 [observed: player report R-EVKFDCCR, 0.9.2 run log]. An actor
+carrying only such weapons draws none and fights unarmed [hypothesis: the original never
+has an NPC fight with them]. A weapon of base damage 0 that fires a projectile is kept:
+the projectile (and the explosion it may set off) is the other way the record gives a
+weapon damage [hypothesis].
 
 - **The model held in third person** (owner's playtest list 7 item 28, 2026-10-23,
   `fnv_actor::records::held_world_model`): `MODL`, unless `MOD4` "World Model" differs

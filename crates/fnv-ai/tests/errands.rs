@@ -119,6 +119,7 @@ const P_USE_NAMED: u32 = 0x82C;
 const P_FIND_CHAIR: u32 = 0x82D;
 const P_FIND_NPCS: u32 = 0x82E;
 const P_FIND_ACTORS: u32 = 0x82F;
+const P_ESCORT_PLAYER: u32 = 0x830;
 // Bases.
 const N_LEADER: u32 = 0x840;
 const N_GUEST: u32 = 0x841;
@@ -187,6 +188,8 @@ fn plugin_bytes() -> Vec<u8> {
     let packs = [
         // Lead the guest to the far marker, waiting when it is more than 200 behind.
         pack(P_ESCORT, "EscortGuest", 0, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, R_GUEST, 0)), Some(200)),
+        // The same, leading the player (given as a script package, #7047).
+        pack(P_ESCORT_PLAYER, "EscortPlayer", flags::MUST_COMPLETE, ESCORT, 0, Some((0, MARK_FAR, 0)), None, Some((0, 0x14, 0)), Some(200)),
         // Find one bottle within 1500 of where it stands.
         pack(P_FIND, "FindBottle", flags::MUST_COMPLETE, FIND, 0, Some((2, 0, 1500)), None, Some((1, BOTTLE, 1)), None),
         // Find meat, which only an owned stack is: left alone without Allow Stealing,
@@ -448,6 +451,69 @@ fn an_escort_waits_for_the_one_it_leads_and_goes_on_when_it_comes_up() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::EscortOn { .. })), "{ev:?}");
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{ev:?}");
     assert!(dist(s.feet(R_LEADER), [1850.0, 150.0, 0.0]) < 40.0);
+    assert!(s.goal_met(R_LEADER));
+}
+
+/// Put the player at `at` in the cell.
+fn put_player(s: &mut Sim<'_>, at: [f32; 3]) {
+    let p = s.game.world.get(FormId::PLAYER_REF).unwrap();
+    (p.cell, p.pos, p.rot) = (Some(FormId(CELL)), at, [0.0; 3]);
+}
+
+/// The leader on an Escort package that leads the player to the far marker (a script
+/// package, so the fixture's own lists stay as they are), the player at `at`.
+fn escorting_the_player(f: &Fixture, at: [f32; 3]) -> Sim<'_> {
+    let mut s = sim(f, &[R_LEADER]);
+    put_player(&mut s, at);
+    let leader = FormId(R_LEADER);
+    s.game.extra.entry(leader).or_default().script_package = Some(FormId(P_ESCORT_PLAYER));
+    s.game.evaluate_package(leader);
+    s
+}
+
+/// The player it leads is already near the destination, far more than the escort
+/// distance from the escort: it does not stand to wait, it walks there (#7047).
+#[test]
+fn an_escort_goes_on_when_the_player_it_leads_is_ahead() {
+    let f = fixture();
+    let mut s = escorting_the_player(&f, [1700.0, 250.0, 0.0]);
+    s.run(25.0);
+    let ev = s.events(R_LEADER);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Package { package: Some(p) } if p.0 == P_ESCORT_PLAYER)), "{ev:?}");
+    // (Arrived, its script package is over and its own list's escort takes over: only
+    // this package's waits count.)
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::EscortWaits { package, .. } if package.0 == P_ESCORT_PLAYER)), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Arrived { package, .. } if package.0 == P_ESCORT_PLAYER)), "{ev:?}");
+    assert!(dist(s.feet(R_LEADER), [1850.0, 150.0, 0.0]) < 40.0, "{:?}", s.feet(R_LEADER));
+}
+
+/// The player ahead of the escort, then behind it once it has passed: it goes on while
+/// the player is nearer the destination, waits as before once the player lags more than
+/// the escort distance behind (packages.md §3.1), and goes on again when the player runs
+/// ahead of it (#7047).
+#[test]
+fn an_escort_waits_for_the_player_only_when_the_player_lags_behind() {
+    let f = fixture();
+    let mut s = escorting_the_player(&f, [1000.0, 250.0, 0.0]);
+    s.run(2.0);
+    // Ahead of it at the start: it sets off at once.
+    let ev = s.events(R_LEADER);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Trip { .. })), "{ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::EscortWaits { .. })), "{ev:?}");
+    // It passes the player, who stands: once more than 200 behind, it waits.
+    s.run(20.0);
+    let ev = s.events(R_LEADER);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::EscortWaits { target, away: Some(a), .. } if *target == FormId::PLAYER_REF && *a > 199.0 && *a < 260.0)), "{ev:?}");
+    let waited_at = s.feet(R_LEADER);
+    assert!(waited_at[0] > 1100.0, "{waited_at:?}");
+    assert_eq!(s.ai.agents[&FormId(R_LEADER)].errand, Some(Errand::Escort { waiting: true }));
+    assert!(!s.goal_met(R_LEADER));
+    // The player goes past it towards the destination: it goes on and arrives.
+    put_player(&mut s, [1700.0, 250.0, 0.0]);
+    s.run(15.0);
+    let ev = s.events(R_LEADER);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::EscortOn { .. })), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{ev:?}");
     assert!(s.goal_met(R_LEADER));
 }
 

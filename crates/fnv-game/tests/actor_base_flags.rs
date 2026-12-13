@@ -29,6 +29,7 @@ const CREA_MUTANT: u32 = 0x80A;
 const CREA_TRAITS_CHILD: u32 = 0x80B;
 const CREA_STATS_CHILD: u32 = 0x80C;
 const CREA_MUTANT_LVLC: u32 = 0x80D;
+const CREA_GRANDCHILD: u32 = 0x80E;
 
 const NPC_REF: FormId = FormId(0x300);
 const CREA_REF: FormId = FormId(0x301);
@@ -40,6 +41,7 @@ const BASE_CHILD_REF: FormId = FormId(0x306);
 const TRAITS_CHILD_REF: FormId = FormId(0x307);
 const STATS_CHILD_REF: FormId = FormId(0x308);
 const MUTANT_LEVELED_REF: FormId = FormId(0x309);
+const CREA_GRANDCHILD_REF: FormId = FormId(0x30A);
 
 /// ACBS "Flies" (bit 5) and "Immobile" (bit 23) as authored in the record.
 const FLIES: u32 = 1 << 5;
@@ -143,6 +145,7 @@ fn plugin_bytes() -> Vec<u8> {
         crea_typed(CREA_MUTANT, "TestCreaMutant", 4, None),
         crea_typed(CREA_TRAITS_CHILD, "TestCreaTraitsChild", 0, Some((CREA_MUTANT, TMPL_TRAITS))),
         crea_typed(CREA_STATS_CHILD, "TestCreaStatsChild", 0, Some((CREA_MUTANT, TMPL_STATS | TMPL_BASE | TMPL_MODEL))),
+        crea(CREA_GRANDCHILD, "TestCreaGrandchild", 0, 5, Some((CREA_CHILD, TMPL_BASE))),
     ]
     .concat();
     let lvlo = [1i16.to_le_bytes().to_vec(), vec![0; 2], CREA_LEVELED_MEMBER.to_le_bytes().to_vec(), 1i16.to_le_bytes().to_vec(), vec![0; 2]].concat();
@@ -163,6 +166,7 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACRE", TRAITS_CHILD_REF, CREA_TRAITS_CHILD, 800.0),
         placed(b"ACRE", STATS_CHILD_REF, CREA_STATS_CHILD, 900.0),
         placed(b"ACRE", MUTANT_LEVELED_REF, CREA_MUTANT_LVLC, 1000.0),
+        placed(b"ACRE", CREA_GRANDCHILD_REF, CREA_GRANDCHILD, 1100.0),
     ]
     .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestFlagsCell"))]);
@@ -398,6 +402,61 @@ fn template_inheritance_and_leveled_actor_resolution() {
     assert_eq!(q_on(&mut g, CREA_LEVELED_REF, "SetFunctionValue (GetActorBaseFlagsHigh)"), XVal::Num(1024.0));
     assert_eq!(q(&mut g, "SetFunctionValue (GetActorBaseFlagsHigh TestCreaLeveledMember)"), XVal::Num(1024.0));
     assert!(!g.can_knock_down(CREA_LEVELED_REF));
+}
+
+#[test]
+fn set_essential_on_a_base_data_template_reaches_its_children() {
+    // Child -> Template and Grandchild -> Child -> Template, each link Use Base Data (#7072).
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(!is_essential(&mut g, CREA_CHILD_REF));
+    assert!(!is_essential(&mut g, CREA_GRANDCHILD_REF));
+
+    // 0 -> 1 on the template: both children read it.
+    q(&mut g, "SetEssential TestCreaTemplate 1");
+    assert!(is_essential(&mut g, CREA_CHILD_REF), "SetEssential on the Base Data template reaches the child");
+    assert!(is_essential(&mut g, CREA_GRANDCHILD_REF), "and a two-link chain");
+    // 1 -> 0 on the template.
+    q(&mut g, "SetEssential TestCreaTemplate 0");
+    assert!(!is_essential(&mut g, CREA_CHILD_REF));
+    assert!(!is_essential(&mut g, CREA_GRANDCHILD_REF));
+
+    // A write on the child, or on the middle link, is hidden by the template, as the
+    // child's own ACBS bit is.
+    q(&mut g, "SetEssential TestCreaChild 1");
+    q(&mut g, "SetEssential TestCreaGrandchild 1");
+    assert!(!is_essential(&mut g, CREA_CHILD_REF), "the child's own SetEssential is hidden by its Base Data template");
+    assert!(!is_essential(&mut g, CREA_GRANDCHILD_REF), "neither link's SetEssential reaches past the template");
+
+    // An actor without a Base Data template still reads its own base.
+    q(&mut g, "SetEssential TestCreaBase 1");
+    assert!(is_essential(&mut g, CREA_REF));
+}
+
+#[test]
+fn set_essential_0_on_a_template_clears_its_acbs_essential_for_children() {
+    let f = fixture();
+    let mut g = game(&f);
+    // Essential (bit 1) on the template's ACBS reaches the child through Base Data.
+    q(&mut g, "SetActorBaseFlagsLow 2 TestCreaTemplate");
+    assert!(is_essential(&mut g, CREA_CHILD_REF));
+    assert!(is_essential(&mut g, CREA_GRANDCHILD_REF));
+    q(&mut g, "SetEssential TestCreaTemplate 0");
+    assert!(!is_essential(&mut g, CREA_CHILD_REF), "SetEssential 0 on the template clears the child (#7072)");
+    assert!(!is_essential(&mut g, CREA_GRANDCHILD_REF));
+}
+
+#[test]
+fn a_placed_leveled_creature_still_reads_its_placed_base_essential_write() {
+    // A reference placed with a leveled list reads SetEssential's write on the list it
+    // was placed with, not on the actor the list picked (unchanged by #7072).
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetEssential TestCreaLeveledMember 1");
+    assert!(!is_essential(&mut g, CREA_LEVELED_REF), "the picked actor's write is not read");
+    // What `SetEssential` stores for a base form named directly (`set_essential`).
+    g.forms.essential.insert(FormId(CREA_LVLC), true);
+    assert!(is_essential(&mut g, CREA_LEVELED_REF), "the placed list's write is read");
 }
 
 /// A creature placed through a leveled list is Immobile and Flies when its pick is: the

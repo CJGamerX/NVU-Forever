@@ -5,6 +5,7 @@ use crate::catalog::{self, Catalog, Kind, Row};
 use crate::catalog::rule_holds;
 use crate::channel::{self as chan, shown_version, Channel};
 use crate::home_folder;
+use crate::intro;
 use crate::launch::{self, Start};
 use crate::news::{self, Post, Source};
 use crate::path_box::{self, PathBox, PathKind};
@@ -518,7 +519,8 @@ pub struct App {
     /// The INI's `[Launcher] Exe` is inside the game folder and so not used
     /// ([`launch::find_game`]).
     exe_in_game_folder: bool,
-    child: Option<Child>,
+    /// The game started with Play, watched off the window's thread (src/watch.rs, #6520).
+    child: Option<crate::watch::Watch>,
     // The Benchmark page (#5085, src/bench.rs).
     /// A press of Run while its runs go; `None` when no benchmark runs.
     bench: Option<BenchPress>,
@@ -542,10 +544,12 @@ pub struct App {
     /// for the result card.
     bench_uploads: HashMap<PathBuf, String>,
     /// Test aid: `NVF_LAUNCHER_SHOT=<file.png>[;page]` saves the window once the news has
-    /// settled and closes (`NVF_LAUNCHER_PAGE`: home, settings, mods, game, coop, benchmark).
+    /// settled and closes (`NVF_LAUNCHER_PAGE`: home, settings, mods, game, coop, benchmark, intro).
     shot: Option<(PathBuf, u32)>,
     /// Frames the shot waited for a background picture.
     shot_wait: u32,
+    /// The first-launch introduction while it is open (src/intro.rs, #6624).
+    intro: Option<intro::Tour>,
 }
 
 /// One press of the Benchmark page's Run: what every run of it starts with, its runs and the
@@ -1130,6 +1134,7 @@ impl App {
             bench_uploads: HashMap::new(),
             shot: std::env::var_os("NVF_LAUNCHER_SHOT").map(|p| (PathBuf::from(p), 0)),
             shot_wait: 0,
+            intro: None,
         };
         app.page = match std::env::var("NVF_LAUNCHER_PAGE").as_deref() {
             Ok("settings") => Page::Settings,
@@ -1178,6 +1183,13 @@ impl App {
             app.message = Some((NEEDS_FOLDER.into(), false));
         }
         app.find_newest_save();
+        // The introduction over the first window of a home that has not closed it yet; a test
+        // aid that chose a page or a screenshot sees it only when it asks (`NVF_LAUNCHER_PAGE=intro`).
+        let page_aid = std::env::var("NVF_LAUNCHER_PAGE").ok();
+        let asked = page_aid.as_deref() == Some("intro");
+        if asked || (page_aid.is_none() && app.shot.is_none() && intro::show_at_start(&app.ini_text)) {
+            app.open_intro();
+        }
         if let Some(h) = &app.home {
             app.news = news::load_cache(&h.cache()).into_iter().map(|p| (p, None)).collect();
             if !app.news.is_empty() {
@@ -1449,16 +1461,18 @@ impl App {
     }
 
     fn game_running(&mut self) -> bool {
-        match &mut self.child {
-            Some(c) => match c.try_wait() {
-                Ok(None) => true,
-                ended => {
+        match &self.child {
+            // Never waits: the watch's own threads wait for the game and read its output
+            // (#6520: the window answered no more after the game ended for a lost device).
+            Some(w) => match w.poll() {
+                crate::watch::Poll::Running => true,
+                crate::watch::Poll::Ended(ended) => {
                     self.child = None;
                     self.reload_ini();
                     self.find_newest_save();
-                    // An error is said, with where the logs are; a clean exit only clears
-                    // "The game is starting…" (#2938).
-                    let said = ended.ok().flatten().and_then(|s| launch::exit_message(s.code(), s.success(), self.home.as_ref().map(EngineHome::logs).as_deref()));
+                    // An error is said, with where the logs are (a lost graphics device in
+                    // its own words); a clean exit only clears "The game is starting…" (#2938).
+                    let said = ended.message(self.home.as_ref().map(EngineHome::logs).as_deref());
                     match said {
                         Some(m) => self.message = Some((m, true)),
                         None if self.message.as_ref().is_some_and(|(m, _)| m == STARTING) => self.message = None,
@@ -1537,9 +1551,12 @@ impl App {
             }
         }
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
-        match launch::spawn(&exe, &start, &layers) {
-            Ok(c) => {
-                self.child = Some(c);
+        let logs = self.home.as_ref().map(EngineHome::logs);
+        let repaint = ctx.clone();
+        let started = launch::spawn(&exe, &start, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
+        match started {
+            Ok(w) => {
+                self.child = Some(w);
                 // The game started: a picture decode cut short from here on is not the picture's
                 // fault (docs/design/install-layout.md, picture-loading).
                 if let Some(h) = &self.home {
@@ -1929,9 +1946,13 @@ impl eframe::App for App {
         }
         if self.bench.as_ref().is_some_and(|b| b.run.ended.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if running {
+        } else if self.bench.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        // While only the game runs the window is not woken: the game's watch asks for a
+        // repaint when it ends (src/watch.rs). A window drawing every second through a
+        // graphics driver being reset for the game's lost device may stop answering
+        // (#6520 [hypothesis]).
         self.top_bar(ui);
         self.bottom_bar(ui, ctx, running);
         self.nav(ui);
@@ -1976,6 +1997,7 @@ impl eframe::App for App {
         self.master_ask_window(ctx);
         self.tool_edit_window(ctx);
         self.path_box_window(ctx);
+        self.intro_window(ctx);
         // Last, after everything that can draw a link (a post's Markdown is in the central
         // panel): egui's own link opening would skip the https rule.
         for url in take_links(ctx) {
@@ -2108,6 +2130,105 @@ impl App {
         }));
     }
 
+    fn open_intro(&mut self) {
+        self.intro = Some(intro::Tour::new(intro::pages(code_mods_tab_enabled()).len()));
+    }
+
+    /// The first-launch introduction (src/intro.rs, #6624): one page at a time, Back and Next,
+    /// Skip, and the page's buttons to the launcher's pages and the home's folders. Closing it
+    /// remembers it as seen, or as shown again at the next start with that box ticked.
+    fn intro_window(&mut self, ctx: &egui::Context) {
+        let Some(tour) = self.intro.as_mut() else { return };
+        let pages = intro::pages(code_mods_tab_enabled());
+        let Some(page) = pages.get(tour.page) else {
+            self.intro = None;
+            return;
+        };
+        let mut step = None;
+        let mut go = None;
+        let modal = egui::Modal::new(egui::Id::unique("intro")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
+            ui.set_width(520.0f32.min(fit_to_screen(ctx).x));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(page.title).size(20.0).strong().color(theme::p().accent_text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{} of {}", tour.page + 1, tour.count)).small().color(theme::p().weak));
+                });
+            });
+            ui.add_space(8.0);
+            for para in &page.body {
+                ui.label(*para);
+                ui.add_space(4.0);
+            }
+            if !page.goto.is_empty() || !page.folders.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (to, label) in &page.goto {
+                        if ui.button(*label).clicked() {
+                            go = Some(*to);
+                        }
+                    }
+                    if let Some(h) = &self.home {
+                        for (folder, label) in &page.folders {
+                            let dir = match folder {
+                                intro::Folder::Logs => h.logs(),
+                                intro::Folder::Screenshots => h.screenshots(),
+                                intro::Folder::Photos => h.root.join("Photos"),
+                            };
+                            if ui.button(format!("Open {label}")).on_hover_text(dir.display().to_string()).clicked() {
+                                let _ = std::fs::create_dir_all(&dir);
+                                launch::open_folder(&dir);
+                            }
+                        }
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut tour.again, "Show this again at the next start");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let next = egui::Button::new(RichText::new(if tour.is_last() { "Done" } else { "Next" }).strong().color(theme::p().on_gold)).fill(theme::p().gold);
+                    if ui.add(next).clicked() {
+                        step = Some(intro::Step::Next);
+                    }
+                    if ui.add_enabled(tour.page > 0, egui::Button::new("Back")).clicked() {
+                        step = Some(intro::Step::Back);
+                    }
+                    if !tour.is_last() && ui.button("Skip").clicked() {
+                        step = Some(intro::Step::Close);
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            step = Some(intro::Step::Close);
+        }
+        let again = tour.again;
+        let closed = go.is_some() || step.is_some_and(|s| tour.step(s));
+        if !closed {
+            return;
+        }
+        self.intro = None;
+        match self.write_ini(|t| intro::remember(&t, again)) {
+            Ok(()) => self.ini_text = intro::remember(&self.ini_text, again),
+            Err(e) => self.message = Some((format!("The launcher could not remember that the introduction was shown: {e}"), true)),
+        }
+        if let Some(to) = go {
+            self.page = match to {
+                intro::Goto::Settings => Page::Settings,
+                intro::Goto::Mods => Page::Mods,
+                intro::Goto::GameFolder => Page::Game,
+                intro::Goto::Benchmark => Page::Benchmark,
+            };
+            self.message = None;
+            match self.page {
+                Page::Mods => self.enter_mods(),
+                Page::Settings => self.reload_settings_menu(),
+                _ => {}
+            }
+        }
+    }
+
     /// Writes one theme key without [`App::after_write`]'s reload, which would drop the
     /// settings page's unsaved edits; the INI text in memory follows the file.
     fn save_theme_key(&mut self, key: &str, value: &str) {
@@ -2175,6 +2296,9 @@ impl App {
             }
             if nav_button(ui, "GITHUB", false).on_hover_text(REPO).clicked() {
                 launch::open_url(REPO);
+            }
+            if nav_button(ui, "INTRODUCTION", self.intro.is_some()).on_hover_text("What NVForever adds and where to find it").clicked() {
+                self.open_intro();
             }
             });
         }));

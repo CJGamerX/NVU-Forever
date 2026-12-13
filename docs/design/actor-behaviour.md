@@ -92,7 +92,10 @@ after being completed" [documented: Category:Packages]), so the next valid packa
 list takes over; any other package may be chosen again at once and starts afresh. A held
 package (Must Complete or Must Reach Location before its goal, Continue If PC Near with
 the player in the cell) does not end by its duration [documented]. With nothing else
-valid the ended package goes on [hypothesis]. Packages with a starting hour end with
+valid the ended package goes on [hypothesis], as one it never left: no end doors, change
+script or OnPackageChange (#7046). Its goal is forgotten and the AI works it again from
+the start (no begin script), so a Travel walks to (or finds itself at) its place and meets
+its goal again, and a Must Complete package does not hold for good [design]. Packages with a starting hour end with
 their window, as before; script packages are left alone [our choice]. The game data is
 built for this [observed]: the Goodsprings geckos' list is VCrGeckoFindFood (Once Per Day,
 2 h), VCrGeckoPatrolRunningLinkedRef (3 h), VCrGeckoFindFood02 (2 h),
@@ -147,7 +150,8 @@ package he then ran, and whether he sat down again, it does not. What NVForever 
 - An actor's package begins again (`Ai::step_actor`: goal, walk, sandbox, errand and
   furniture dropped, then begun) when the package chosen changes, after a restraint is
   lifted or a player-woken sleeper's time up is over, and after ResetAI even when the same
-  package is chosen again.
+  package is chosen again. Only a package whose goal was met before ResetAI also gets its
+  duration, start doors and begin script again (#7046, packages.md §3).
 - ResetAI leaves a request (`RefExtra::ai_reset`, saved with the game) that the actor's
   next update takes, once however many calls came before it; while its AI does not run
   (SetActorsAI 0, dead, unconscious, rooted) the request waits. It also forgets what a
@@ -224,7 +228,16 @@ plan for a second, or slower than 20 units/s), else 64 units inside it; so do th
 a column (below). Before #2122 every follower used that rule, and a run of main
 (bdd4cb8ba) had GoodspringsSettler01Ref on DefaultFollowPlayerFar stop at 404 of 512
 [observed: issue #2122]. A target that is gone or dead
-is not followed. The goal counts as met at once (`package_goal_met`), so the periodic
+is not followed. With no way after the target (it stands on a separate navmesh island,
+more than 512 units off the navmesh, or behind a locked door) the follower stands and
+keeps the package, trying again after 2 seconds, doubled at each failure in a row up to
+16 (`Ai::follow_no_way`, the waits of `alert::NO_WAY_RETRY_SECONDS`); before #7047 one
+failed way set the package aside for a game hour (§5.2) [hypothesis, as §5.2's]. After
+three minutes of failures in a row (`carry::FOLLOW_NO_WAY_GIVE_UP`; a way found starts
+the count again) it gives up and the package is set aside as before, so a target that
+stays out of reach (a rooftop, another island) does not hold the actor for good while
+its next package waits [design: review of #7182]. A
+creature that cannot open doors, the way needing one, still has it set aside. The goal counts as met at once (`package_goal_met`), so the periodic
 choice may replace the package as it may any other. The target being attacked and the
 Wait/StopWaiting functions (used by no script of the masters) are not built. The
 player's companions (teammates) are docs/design/followers.md: brought along on a change
@@ -291,7 +304,12 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   the key, or a location that names nothing): the package is set aside for one game
   hour (`Game::block_package`, `PackageCheck::Unreachable`) and the actor chooses again:
   the next valid package of its list [hypothesis: the game's behaviour is not
-  documented].
+  documented]. Not a Follow or Accompany package's walk after its moving target: that
+  one is tried again within seconds (§5.1, #7047). So is a Dialogue package's walk up
+  to an actor (it waits where it stands meanwhile) and a Find package's walk after one
+  [design: the same rule on the sibling walks]; a target that is not an actor keeps the
+  set-aside. All three give up and set the package aside after three minutes of
+  failures in a row (§5.1, `FOLLOW_NO_WAY_GIVE_UP`).
 - **Arrival** is reported to the game (`package_goal_met`), which lets a Must Complete
   or Must Reach Location package be replaced and runs the end script. It is reported for
   every type that goes somewhere, not only Travel [hypothesis]. A patrol reports it at
@@ -1024,8 +1042,51 @@ in `crates/fnv-ai/tests/carry.rs` ("process levels") and `cell_buffer.rs`.
   and the package is set aside (§5.2); Holmes's own package also needs the player in
   WastelandNV.
 
-Not done: actors of cells never loaded are not handed to the AI at all, as before (an
-actor a script moves with MoveTo is: `take_moved`, §5.2).
+- **Persistent actors behind child-worldspace doors (#3052)**
+  [design, #3052]:
+  - Behind a setting, off by default [design, maintainer decision 2026-12-13 on #4286]:
+    the Gameplay › Game row `child-world-door-handoff` ("Actors behind
+    world doors", `docs/settings-reference.md`). Off, nothing below happens: no persistent
+    actor of a child worldspace is handed to the AI because a door leads there, and the
+    buffer ignores such doors, as before #4286. The row stays off until the original is
+    observed to hand such actors to its Low process level at those doors. Everything
+    below, the evidence included, describes the row on.
+  - Load doors from loaded cells into a child worldspace (one with a parent worldspace,
+    such as Oasis behind `WastelandDoorToOasis`, Freeside, or the Strip) hand over that
+    child worldspace's persistent actors to the AI (`Core::take_cells`), and the child
+    worldspace counts as buffered at Mid-Low while a door into it is in a currently
+    loaded cell (exterior or interior, `CellBuffer::note_doors`). The corresponding
+    original-game crossing and generalized handover rule are [hypothesis]. The
+    [Birch observer check](../handoff/observer-checks/3052-birch-oasis-gate.md)
+    [observed] on 2026-11-30 that Birch was on his greeting package in Low process
+    while the player was indoors, with gate-area coordinates and no reported cell.
+    He was in the loaded exterior cell at High process when the player reached the gate.
+    The probe measured player-to-marker distance. Birch's exact marker arrival is open.
+    Root worldspaces (`parent == None`, such as `WastelandNV` or
+    `Wasteland`) are excluded in both places so exit doors from child worldspaces never
+    dump the entire wasteland's persistent cell into AI or pin the whole wasteland
+    buffered against `EXTERIOR_CELLS`.
+  - The [Freeside check](../handoff/observer-checks/3052-freeside-north-schedule.md)
+    records a package and position change at level 3 while the player stayed outside.
+    The same resident moved during a distant run. Door proximity as the trigger and
+    the choice of processing tier in the original remain [hypothesis].
+  - Newly admitted offscreen child residents enter low processing before their first
+    update. The first interval is spread over 18 seconds by reference ID [design].
+    Far actors subsequently use the ordinary 120-second interval. The flag belongs
+    to the agent and clears on update or promotion to High. Arrival placement still
+    precedes the frame's script navmesh switches. The [TTW Strip gate retest](https://github.com/LootJunkieAzza/NVForever/pull/4286#issuecomment-7654763786)
+    on 2026-12-12 compared `06957e2724ce` with `c16df47c0bf` in two release pairs
+    per workload with 255 plugins. With 230 more offscreen residents, stationary
+    p95 of one-second mean frame times rose from 17.98 to 18.28 ms (+1.68%).
+    During a camera pan, per-frame p95 rose from 5.22 to 5.51 ms (+5.48%).
+    The comparison does not isolate the effect of staggering.
+  - A package targeting an already loaded area adds no new admission path here.
+    The existing check for an active package leading into a newly loaded cell
+    (#5452), ordinary source loading and script moves (§5.2) still apply.
+    The [Nellis check](../handoff/observer-checks/3052-nellis-school-schedule.md)
+    recorded no teacher arrival in two runs without a school visit or in the
+    prior-visit control. Only player visits were tracked. Internal loading and
+    the original rule for Shorty's never-loaded interior remain [hypothesis].
 
 ### 5.10 Escort, Find, Use Item At, Ambush, Flee Not Combat (2026-10-17)
 

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Luau API 0.3 modules, installed strictly
-//! when `codemod.api-version() == "0.3"`.
+//! Luau API 0.3 modules, installed for manifests targeting API 0.3 or 0.3.1.
 //!
 //! Host errors return `nil, { code = "...", message = "..." }` with the WIT
 //! error-code spelling. Wrong Luau argument types raise a Luau error.
