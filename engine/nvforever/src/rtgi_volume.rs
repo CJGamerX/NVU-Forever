@@ -7,8 +7,9 @@
 //!
 //! The parts, built the way the ambient occlusion's are (ssao_lighting.rs): bevy_pbr's view
 //! component `NvfRtgiVolumeBindings` (vendored, engine/vendor/README.md), the NIF surfaces that
-//! read it (nvf_assets nif_material.rs `reads_rtgi_volume`), rtgi_volume.wesl, and the text hook
-//! that lights.rs patches into `pbr_functions` ([`hook`]).
+//! read it (nvf_assets nif_material.rs `reads_rtgi_volume`), rtgi_volume.wesl, and the hook in
+//! the vendored `pbr_functions.wesl` under `NVF_RTGI_VOLUME`, which the run's light loop def
+//! turns on (lights.rs; #6219).
 //!
 //! The way of a volume: the main world's [`RtgiRequest`], for one [`Place`]; what each extraction
 //! makes of it ([`plan`], a pure function), asked of the device first ([`admit`]) and carried out
@@ -29,11 +30,9 @@ mod admit;
 pub(crate) mod budget;
 pub(crate) mod entry;
 mod gpu;
-pub mod hook;
 mod made;
 mod plan;
 pub(crate) use gpu::{Held, RtgiGpu};
-pub(crate) use hook::{hook_patched, physical_hook_patched};
 
 /// rtgi_volume.wesl, imported by the patched `apply_pbr_lighting` and by nvf_assets
 /// nif_material.wesl as `nvforever::rtgi_volume`.
@@ -497,7 +496,7 @@ struct RtgiVolumeUniform {
 /// volume's bounce, the Bounce light look's physical column (rt_settings.rs `LOOKS`: 0.1, and the
 /// gain 1, 2 or 4) or each one's developer aid where set (`NVF_PLAY_DEBUG_RTGI_PHYSICAL_FLOOR`
 /// 0..1, `NVF_PLAY_DEBUG_RTGI_PHYSICAL_GAIN` 0..8; rt_settings.rs `physical`). Only the physical
-/// light loop reads them (lights.rs, rtgi_volume/hook.rs `PHYSICAL_HOOK_EDITS`); under Physical
+/// light loop reads them (pbr_functions.wesl, `NVF_LIGHTS_PHYSICAL && NVF_RTGI_VOLUME`); under Physical
 /// lighting the run says them once (the entry's start asks first).
 fn physical_look() -> Vec4 {
     static LOOK: std::sync::OnceLock<Vec4> = std::sync::OnceLock::new();

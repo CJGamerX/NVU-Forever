@@ -565,7 +565,7 @@ shadows, nvforever light_shadows.rs, docs/design/graphics-enhanced.md §3.17), m
   past 1 a place the map shades in full gets less than none of the light, which nvforever's
   display sum takes off the other light there (its edits make Bevy's own sum take
   `max(shadow, 0)`). The weight is applied here, not in `pbr_functions.wesl`, whose
-  `apply_pbr_lighting` nvforever's lights/display_shader.rs patches by text anchors.
+  `apply_pbr_lighting` holds nvforever's light loop hooks (below, #6219).
   `pbr_functions.wesl` does fade the contact shadows of point and spot lights
   (2026-11-24), since 2026-11-25 with the map's shadow in one:
   `mix(1 - fade, shadow, contact)`, and only where the map leaves light
@@ -821,8 +821,8 @@ marked `NVForever sun visibility`, for nvforever's `sun_visibility.rs`:
   so they cannot disagree; the component is inserted, changed and removed only during
   extraction.
 
-The shaders that use the bindings are nvforever's (`sun_visibility.wesl`, patched into
-`apply_pbr_lighting` at run time like lights.rs's edits). Bevy inserts neither component;
+The shaders that use the bindings are nvforever's (`sun_visibility.wesl`, imported by its
+hook in `apply_pbr_lighting`, "Light loop hooks" below). Bevy inserts neither component;
 without them the flags, layouts and shader defs are upstream's, and so is every view while
 the game's switches are off; the pipeline keys are the same keys numbered differently (the
 packed fields above the new bits moved up by three). The meshlet path (feature off here) builds its
@@ -854,8 +854,8 @@ nvforever's `ssao_lighting.rs`, built the same way as the sun visibility's:
   `MeshPipelineKey::NVF_AMBIENT_OCCLUSION`, since forward decals project onto the prepass
   depth surface without writing depth (#5169).
 
-The shader that reads the bindings is nvforever's (`ssao_lighting.wesl`, patched into
-`apply_pbr_lighting` at run time after the sun visibility's hook). Bevy inserts no such
+The shader that reads the bindings is nvforever's (`ssao_lighting.wesl`, imported by its
+hook in `apply_pbr_lighting`, "Light loop hooks" below). Bevy inserts no such
 component; without it the layouts and shader defs are upstream's, and the pipeline keys are
 the same keys numbered differently (the packed fields above the new bit moved up by one).
 As for the sun visibility, a meshlet view must not get the component.
@@ -1199,6 +1199,41 @@ groups. `src/cluster/mod.rs` reuses `ViewClusterBindings` and power-of-two `RawB
 storage capacities (`storage_buffer_capacity`), and `src/cluster/gpu.rs` uses
 `StoreOp::Store` on desktop GPUs for the tiny dummy cluster color attachment (keeping
 `StoreOp::Discard` on Android) so `wgpu_core`'s encoder `discards` list stays empty.
+
+### Light loop hooks in `src/render/pbr_functions.wesl` (#6219)
+
+nvforever's light loop is written in this file, each part under `@if` with a run-wide
+shader def that nvforever lights.rs (`patch_display_sum`, `pbr_functions_defs`) sets on
+this one shader once its run's choices are known. Bevy's shader cache adds an imported
+shader's own defs to every composition that imports it (bevy_shader `ShaderCache`), so
+every lit shader gets them with no change to any pipeline key. Until #6219 six text
+patchers made the same text at run time, in turn, by string anchors; they are retired:
+
+| Stage (until #6219, in this order) | Now |
+| --- | --- |
+| The display-value sum, lights/display_shader.rs `display_patched` (`DISPLAY_HELPERS`, `DISPLAY_EDITS`) | `NVF_LIGHTS_DISPLAY`: the helpers (`nvf_linear_to_display` ...) and the sum's lines |
+| Physical lighting's light loop, `physical_patched` (`PHYSICAL_HELPERS`, `PHYSICAL_EDITS`) | `NVF_LIGHTS_PHYSICAL`, in its place |
+| The sun visibility, sun_visibility.rs `hook_patched` (`HOOK_EDITS`) | unconditional: its own `NVF_SUN_VISIBILITY` |
+| The ambient occlusion, ssao_lighting/hook.rs `hook_patched` / `physical_hook_patched` | `NVF_LIGHTS_DISPLAY` / `NVF_LIGHTS_PHYSICAL`, then its own `NVF_AMBIENT_OCCLUSION` |
+| Subsurface scattering, sss/hook.rs `hook_patched` | `NVF_LIGHTS_SSS` (where the run has it), then `NVF_SKIN_SSS`, `NVF_FOLIAGE_SSS`, `NVF_HAIR`, `NVF_OUTFIT` |
+| The bounce light, rtgi_volume/hook.rs `hook_patched` / `physical_hook_patched` | `NVF_LIGHTS_DISPLAY` / `NVF_LIGHTS_PHYSICAL`, then its own `NVF_RTGI_VOLUME` |
+| The RT lamp shadows, rt_shadows/hook.rs `hook_patched` (their aid's hard arm) | `NVF_LIGHTS_RT_SHADOWS` (display-value only), then `NVF_RT_SHADOWS` |
+| The reflection gate, lights/reflection_gate.rs `gate_patched` | `NVF_LIGHTS_DISPLAY`: both environment blocks under `NVF_PBR_REFLECT` |
+| The reflection pairing, lights/reflection_gate.rs `physical_pair_patched` | `NVF_LIGHTS_PAIRING` (Physical lighting with the reflection cube) |
+
+Without any `NVF_LIGHTS_*` def the lighting is Bevy's: `apply_pbr_lighting` calls
+`nvf_apply_pbr_lighting` with weights of 1, which only the hooks read (a test aid's or
+another application's use; the game always sets one of the two light loops). The display
+sum's sRGB decode is also copied into pbr_lighting.wesl by `lighting_patched`
+(lights/display_shader.rs `DISPLAY_TO_LINEAR_FN`, held to this file's by a test), which is
+a text patch still, as are haze.rs's, aerial.rs's and physical_aerial_hook.rs's fog edits.
+nvf-shader-tests `pbr_hooks.rs` holds the hooks to what the patchers made: for every run it
+compares this file's conditional translation with the frozen patchers' output
+(`tests/legacy_pbr_hooks/`), as WESL syntax trees, once with every other condition kept and
+for 64 seeded assignments of all the flags; nvforever's tests read the hooks through
+lights/hook_resolve.rs, which that test holds to WESL's own translation. When rebasing on a
+later Bevy, port the hooks with the rest of the file and delete that one comparison test
+(it is pinned to this file as vendored).
 
 ## Slots NVForever takes
 
