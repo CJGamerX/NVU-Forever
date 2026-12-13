@@ -67,6 +67,17 @@ fn talk_pack(id: u32, edid: &str, general: u32, wait: Option<Triple>, trigger: O
     talk_pack_flags(id, edid, general, wait, trigger, target, topic, say_to, 0)
 }
 
+/// A package record with an end section (POEA) appended: an empty result script and
+/// `topic`, said when the package is done.
+fn with_end_topic(pack: Vec<u8>, topic: u32) -> Vec<u8> {
+    let end = write_subrecords(&[sub(b"POEA", vec![]), sub(b"SCHR", vec![0; 20]), sub(b"TNAM", u32b(topic))]);
+    let mut pack = pack;
+    let size = u32::from_le_bytes(pack[4..8].try_into().unwrap()) + end.len() as u32;
+    pack[4..8].copy_from_slice(&size.to_le_bytes());
+    pack.extend(end);
+    pack
+}
+
 /// PKDD flag "Don't Control Target Movement" (schemas/fnv/ai.json).
 const DONT_CONTROL_TARGET: u32 = 0x100;
 
@@ -166,6 +177,7 @@ const P_SEATED: u32 = 0x837;
 const P_STAND: u32 = 0x838;
 const P_FIND_PLAYER: u32 = 0x839;
 const P_HOLD: u32 = 0x83A;
+const P_SAY_END: u32 = 0x83B;
 // Bases.
 const N_GREET: u32 = 0x840;
 const N_COME: u32 = 0x841;
@@ -178,6 +190,7 @@ const N_SEATED: u32 = 0x847;
 const N_STAND: u32 = 0x848;
 const N_FINDER: u32 = 0x849;
 const N_HOLD: u32 = 0x84A;
+const N_SAY_END: u32 = 0x84B;
 // The cell and its references.
 const CELL: u32 = 0x860;
 const TRIGGER: u32 = 0x870;
@@ -195,6 +208,7 @@ const R_SEATED: u32 = 0x887;
 const R_STAND: u32 = 0x888;
 const R_FINDER: u32 = 0x889;
 const R_HOLD: u32 = 0x88A;
+const R_SAY_END: u32 = 0x88B;
 
 const PLAYER: u32 = 0x14;
 const GOODBYE: u16 = 0x0001;
@@ -230,6 +244,9 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         // A wait location with a radius and a trigger location with one.
         talk_pack(P_WAIT, "WaitThenTalk", 0, Some((0, MARK_WAIT, 100)), Some((0, MARK_TRIGGER, 200)), (0, PLAYER, 200), 0, false),
         talk_pack(P_SAY, "SayALine", 0, None, None, (0, PLAYER, 200), T_SAY, true),
+        // The same, Must Complete, its end (POEA) saying the chatter topic: Sarah
+        // Weintraub's VVault21SarahStartTour shape (issue #7416).
+        with_end_topic(talk_pack(P_SAY_END, "SayALineThenEnd", flags::MUST_COMPLETE, None, None, (0, PLAYER, 200), T_SAY, true), T_CHATTER),
         talk_pack(P_TO_NPC, "TalkToAnActor", 0, None, None, (0, R_GREET, 200), T_TALK, false),
         talk_pack(P_MUTE, "NothingToSay", flags::MUST_COMPLETE, None, None, (0, PLAYER, 200), T_EMPTY, false),
         // Benny's shape in the Tops' suite: wait at a stool (radius 128), no trigger
@@ -258,6 +275,7 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         npc(N_STAND, "Stander", &[P_STAND]),
         npc(N_FINDER, "Finder", &[P_FIND_PLAYER]),
         npc(N_HOLD, "Holder", &[P_HOLD]),
+        npc(N_SAY_END, "SayerToo", &[P_SAY_END]),
     ]
     .concat();
     let quest = record(b"QUST", QUEST, &[sub(b"EDID", z("TalkQuest")), sub(b"DATA", [vec![1, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
@@ -285,6 +303,7 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         placed(b"ACHR", R_STAND, "StanderRef", N_STAND, CORNER, None),
         placed(b"ACHR", R_FINDER, "FinderRef", N_FINDER, CORNER, None),
         placed(b"ACHR", R_HOLD, "HolderRef", N_HOLD, GREETER, None),
+        placed(b"ACHR", R_SAY_END, "SayerTooRef", N_SAY_END, CORNER, None),
     ]
     .concat();
     let cell = [record(b"CELL", CELL, &[sub(b"EDID", z("Room"))]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
@@ -790,8 +809,60 @@ fn a_say_to_package_says_its_line_without_a_conversation() {
     assert!(matches!(ev[1], AiEvent::Talk { line, say_to: true, .. } if line.0 == I_SAY), "{ev:?}");
     assert!(s.game.dialogue.is_none());
     assert!(s.game.is_talking(FormId(R_SAY)));
+    // Still saying it: the package lasts as long as the line (issue #7416).
+    assert_eq!(s.agent(R_SAY).talk, Some(Talking::Speaking));
+    assert!(!s.game.extra[&FormId(R_SAY)].package_goal_met);
+    s.run(20.0);
+    assert_eq!(s.talks(), 1);
+    assert!(!s.game.is_talking(FormId(R_SAY)));
     assert_eq!(s.agent(R_SAY).talk, Some(Talking::Done));
     assert!(s.game.extra[&FormId(R_SAY)].package_goal_met);
+}
+
+/// A Must Complete Say To package stays the actor's package, held, while its line is
+/// said (a line with no voice file: its timed length), and meets its goal, lets go and
+/// runs its end (POEA) on the update the line ends, not when it starts [observed: issue
+/// #7416, the original: Sarah Weintraub's VVault21SarahStartTour stayed her package for
+/// the whole line, IsTalking 1, and its POEA ran on the sample IsTalking fell to 0].
+#[test]
+fn a_say_to_package_is_done_when_its_line_ends() {
+    let f = fixture();
+    let actor = FormId(R_SAY_END);
+    let mut s = sim(&f, R_SAY_END, [300.0, 100.0, 0.0]);
+    let ends = |s: &Sim| s.game.speech.iter().any(|l| l.speaker == actor && l.topic == FormId(T_CHATTER));
+    // Up to the update the line starts on.
+    let mut frames = 0;
+    while s.talks() == 0 {
+        s.run(0.25);
+        frames += 1;
+        assert!(frames < 20, "{:?}", s.events());
+    }
+    let line = s.game.speech.iter().find(|l| l.speaker == actor && l.say_to).expect("the Say To line");
+    assert_eq!(line.info, FormId(I_SAY));
+    let length = line.remaining;
+    // "Mind the step.": no voice file, so its timed length (`Game::line_seconds`).
+    assert!(length > 1.0, "{length}");
+    let started = s.game.time;
+    assert_eq!(s.agent(R_SAY_END).talk, Some(Talking::Speaking));
+    // While it is said: not done, still held by Must Complete, no end.
+    let says_it = |s: &Sim| s.game.speech.iter().any(|l| l.speaker == actor && l.say_to && l.info == FormId(I_SAY));
+    while says_it(&s) {
+        assert!(s.game.is_talking(actor));
+        assert!(!s.game.extra[&actor].package_goal_met, "at {}", s.game.time - started);
+        assert_eq!(s.game.package_held(actor), Some("must complete"));
+        assert_eq!(s.game.extra[&actor].current_package, Some(FormId(P_SAY_END)));
+        assert!(!ends(&s));
+        s.run(0.25);
+        assert!(s.game.time - started < length + 1.0, "the line outlasts its length");
+    }
+    // The update the line ended on: the goal is met, Must Complete lets go, and the
+    // end said its topic.
+    assert!(s.game.time - started >= length - 0.25, "done after {} of {length} s", s.game.time - started);
+    assert_eq!(s.agent(R_SAY_END).talk, Some(Talking::Done));
+    assert!(s.game.extra[&actor].package_goal_met);
+    assert_eq!(s.game.package_held(actor), None);
+    assert!(ends(&s), "the end (POEA) ran when the line ended");
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::TalkOver { package } if package.0 == P_SAY_END)), "{:?}", s.events());
     s.run(20.0);
     assert_eq!(s.talks(), 1);
 }
@@ -1055,7 +1126,8 @@ fn a_speaker_does_not_turn_to_a_listener_in_another_space() {
     const OTHER_ROOM: u32 = 0x861;
     let f = fixture();
     let mut s = sim(&f, R_SAY, [300.0, 100.0, 0.0]);
-    s.run(1.0);
+    // Its line (about 2 s, `fnv_game::game::fitted_seconds`) is said through the test.
+    s.run(0.5);
     assert!(s.game.is_talking(FormId(R_SAY)));
     assert!(s.game.facings().iter().any(|x| x.who == FormId(R_SAY) && x.to == FormId(PLAYER) && x.body));
     let before = s.agent(R_SAY).walker.heading;
@@ -1064,16 +1136,16 @@ fn a_speaker_does_not_turn_to_a_listener_in_another_space() {
     let back = fnv_nav::follow::dir_of(before);
     let behind = [feet[0] - 300.0 * back[0], feet[1] - 300.0 * back[1], feet[2]];
     s.game.set_actor_place(FormId(PLAYER), Some(FormId(OTHER_ROOM)), behind, 0.0).unwrap();
-    for _ in 0..8 {
-        s.ai.social(&mut s.game, &s.nav, 0.25);
-    }
+    // Its Say To package turns it while it says the line (`talk_step`, issue #7416), so
+    // the package update runs with the social one.
+    s.run_social(0.5);
+    assert_eq!(s.agent(R_SAY).talk, Some(Talking::Speaking));
     assert_eq!(s.agent(R_SAY).walker.heading, before, "not turned to another space's coordinates");
 
-    // The same coordinates in its own room: it turns to them.
+    // The same coordinates in its own room: it turns to them, still saying the line.
     s.player_to(behind);
-    for _ in 0..8 {
-        s.ai.social(&mut s.game, &s.nav, 0.25);
-    }
+    s.run_social(0.5);
+    assert_eq!(s.agent(R_SAY).talk, Some(Talking::Speaking), "the turn is the Say To package's");
     let heading = s.agent(R_SAY).walker.heading;
     assert!(fnv_nav::follow::heading_delta(before, heading).abs() > 0.1, "{heading} against {before}");
 }
