@@ -1570,6 +1570,7 @@ name = "fnv-install"
 version = "0.9.2"
 dependencies = [
  "directories",
+ "nvf-build",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
