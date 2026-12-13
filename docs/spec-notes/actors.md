@@ -2528,6 +2528,15 @@ Per prefix (length of equip / unequip in seconds; where the weapon hangs, §9.2)
 
 No NPC's own choice takes a weapon flagged Player Only or Not Used In Normal Combat
 (2026-10-21, [weapon-data-fields](weapon-data-fields.md) §1).
+Nor does it take one that can hurt nothing: base damage 0 and no projectile
+(`fnv_sim::forms::weapon_can_hurt`, issue #7803). The binoculars are one
+[observed: fnvtool esm decode, FalloutNV.esm WEAP 0x000E6346 `WeapNVBinoculars`: equip type Melee Weapons,
+base damage 0, no projectile, animation type Pistol - Ballistic (1 Hand)]; Arcade held
+them and struck for 0 [observed: player report R-EVKFDCCR, 0.9.2 run log]. An actor
+carrying only such weapons draws none and fights unarmed [hypothesis: the original never
+has an NPC fight with them]. A weapon of base damage 0 that fires a projectile is kept:
+the projectile (and the explosion it may set off) is the other way the record gives a
+weapon damage [hypothesis].
 
 - **The model held in third person** (owner's playtest list 7 item 28, 2026-10-23,
   `fnv_actor::records::held_world_model`): `MODL`, unless `MOD4` "World Model" differs
