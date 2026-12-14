@@ -1,0 +1,18 @@
+[[scenario]]
+name = "physical-no-pack-read"
+source = "[design, #7711] docs/design/graphics-enhanced.md §3.25 (engine/nvforever/src/settings.rs `physical_pbr_start`, `physical_pbr_status`): the second half: a start in physical-no-pack-write's home reads Physical lighting on from NVForever.ini, but the data has no material pack, so the run starts with it off and says why in one line; the page's row is greyed with the reason and the test aid cannot flip it"
+note = "Needs a Data folder with no file under textures\\pbr\\ (the game's own data); physical-no-pack-write runs first and leaves the row on in the home's INI."
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-assets/src/data.rs"]
+env = { NVFOREVER_HOME = "physical-no-pack-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:page,13:physical-pbr" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 17
+expect = [
+  { text = 'physical PBR: off (no material pack under textures\pbr\)', count = 1, label = "the INI's on is held off without a pack, the reason in one line" },
+  { text = 'test aid NVF_PLAY_TEST_SETTINGS: physical-pbr is greyed now (Needs a material pack (textures\pbr\).): not changed', label = "the row is greyed with the reason; the stored choice is kept" },
+]
+forbid = [
+  { text = "lights: physical PBR linear lighting installed", label = "the physical light loop installed although the run holds it off" },
+  { text = "subsurface scattering: on", label = "skin scattering, which needs Physical lighting" },
+  { text = "Caught rendering error", label = "a rendering (validation) error" },
+]

@@ -572,7 +572,7 @@ record order; `GetRandomPercent` in percent):
   1,000 times; with a varmint rifle about 15% of checks give a fidget, split between
   the three rifle idles, with a service rifle about 5% the scan, with a 9mm pistol
   none, for an NPC and the player alike [observed]); smoke tests `weapon-fidgets-tree`
-  and `weapon-fidgets` (tools/smoke/scenarios.toml).
+  and `weapon-fidgets` (tools/smoke/scenarios/).
 - In a game where nothing has happened, Sunny Smiles is in the dialogue procedure
   (`GetCurrentAIProcedure` 4, she is to greet the player) and the walk enters
   `DialogueIdles` for her: no fidget [observed with `fnvtool actor fidgets`].
@@ -657,7 +657,7 @@ nails) and never smoked, a Goodsprings settler (neither) none.
 - Checks: unit tests (`crates/fnv-game/tests/idles_holstered.rs`, written fixtures;
   the engine's `idles::tests`), `fnvtool actor fidgets --weapon-away` (headless), smoke
   tests `holstered-fidgets-tree`, `holstered-fidgets` and `holstered-fidgets-playback`
-  (tools/smoke/scenarios.toml); the run summary names each NPC looked at and the
+  (tools/smoke/scenarios/); the run summary names each NPC looked at and the
   fidgets it began (`holstered fidgets: …`), counted once the clip has started.
 - Test aid `NVF_PLAY_TEST_HOLSTERED_ROLL=N` (0 to 99): every `GetRandomPercent` in the
   weapon-away walks reads N (`Game::fixed_random_percent`, set around those walks only),
@@ -822,7 +822,7 @@ menu (`MenuMode 1009 == 1`). Below it, in order (conditions abridged):
 - Checks: `fnvtool actor gestures` (headless: the actor put in a conversation with the
   player, the tree asked many times while it talks and while it listens; `--line` sets
   the mood from a line); smoke tests `talk-gestures-menu`, `talk-gestures-npcs` and
-  `talk-gestures-tree` (tools/smoke/scenarios.toml).
+  `talk-gestures-tree` (tools/smoke/scenarios/).
 - Seen in NVForever, 2026-10-16 [observed in ours, from the logs]: Chet (GSChetRef) in
   the dialogue screen got a talk clip at each of his greeting's three responses and
   another when one ended mid-response (`TalkToPlayerLHCasualG090`,

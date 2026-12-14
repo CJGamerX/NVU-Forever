@@ -521,7 +521,7 @@ mod tests {
     /// code that does not exist, past the rate limit (10 in 10 s): the ones past it wait the
     /// 429's Retry-After inside [`tries`] and then get their 404.
     #[test]
-    #[ignore]
+    #[ignore = "against the live signalling service, run by hand"]
     fn live_rate_limit_waits() {
         let agent = agent();
         let service = nvf_signal::DEFAULT_SERVICE;
@@ -549,7 +549,7 @@ mod tests {
     /// Against the live service (run by hand: `--ignored --nocapture`): opens the lobby
     /// socket of a code that does not exist ten times and prints how each attempt ended.
     #[test]
-    #[ignore]
+    #[ignore = "against the live signalling service, run by hand"]
     fn live_socket_attempts() {
         for i in 0..10 {
             let r = tungstenite::connect(ws_url(nvf_signal::DEFAULT_SERVICE, "AAAAAA"));
@@ -565,7 +565,7 @@ mod tests {
     /// Against the live service (run by hand): makes a lobby, then opens its socket as the
     /// host and as a guest, five times, printing how each ended.
     #[test]
-    #[ignore]
+    #[ignore = "against the live signalling service, run by hand"]
     fn live_lobby_attempts() {
         let svc = nvf_signal::DEFAULT_SERVICE;
         for i in 0..5 {

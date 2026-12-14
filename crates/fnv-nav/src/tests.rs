@@ -9,6 +9,8 @@ use std::collections::HashSet;
 
 const W: Space = Space::World(0x3C);
 
+mod reach;
+
 /// A navmesh over a grid of `nx` × `ny` squares of side `size` from `origin`, each
 /// square two counter-clockwise triangles (south-east and north-west of its diagonal),
 /// except the squares in `holes`. Heights follow `z(x, y)`.
@@ -2122,4 +2124,123 @@ fn a_skip_onto_a_navmesh_since_disabled_finds_no_surface() {
     assert!(g.skip_surface(&leg, &c).is_some());
     assert!(g.set_enabled(1, false));
     assert_eq!(g.skip_surface(&leg, &c), None);
+}
+
+/// #5547: an actor without ALLOW_FALLS retries an unreachable goal with safe drops. That
+/// retry was one A* over every space, heuristic 0 outside the goal's, and walked the
+/// start's worldspace and every interior its load doors lead to before giving up on a
+/// goal island larger than the backwards check's cap. It keeps to the door routing now:
+/// no chain of doors or drops reaches the island, so nothing is searched.
+#[test]
+fn a_safe_drop_retry_does_not_flood_spaces_for_an_unreachable_goal() {
+    let (inside, island) = (Space::Interior(0xA), Space::Interior(0xB));
+    let mut outside = grid(1, [0.0, 0.0], 60, 60, 100.0, &[], flat);
+    let mut room = grid(2, [10_000.0, 0.0], 60, 60, 100.0, &[], flat);
+    // Larger than the backwards check's 4,096-triangle cap.
+    let far = grid(3, [20_000.0, 0.0], 50, 50, 100.0, &[], flat);
+    outside.door_links.push(DoorLink { door: 0xD1, triangle: 0 });
+    room.door_links.push(DoorLink { door: 0xD2, triangle: 0 });
+    let meshes = [(outside, W), (room, inside), (far, island)];
+    let input: Vec<_> = meshes.iter().map(|(m, s)| (m, Some(0), Some(*s))).collect();
+    let mut g = NavGraph::assemble(&input);
+    g.join_doors(&input, |door| match door {
+        0xD1 => Some((0xD2, [10_050.0, 50.0, 0.0], 0.0, inside)),
+        0xD2 => Some((0xD1, [50.0, 50.0, 0.0], 0.0, W)),
+        _ => None,
+    });
+    let from = Place { space: W, pos: [3_050.0, 3_050.0, 0.0] };
+    let to = Place { space: island, pos: [22_550.0, 2_550.0, 0.0] };
+    let safe = PathParams { safe_drop_max: Some(600.0), ..Default::default() };
+    match g.find_path(from, to, &safe) {
+        Err(PathError::Unreachable { expanded }) => assert!(expanded < 64, "{expanded} triangles searched"),
+        other => panic!("an island no door reaches: {other:?}"),
+    }
+    // The room the door leads to is still reached, through the door.
+    let room_goal = Place { space: inside, pos: [13_050.0, 3_050.0, 0.0] };
+    let path = g.find_path(from, room_goal, &safe).unwrap();
+    assert_eq!(path.legs.len(), 2);
+    assert_eq!(path.legs[0].door.map(|d| d.door), Some(0xD1));
+}
+
+/// #5547: the safe-drop retry routes by doors, with a drop joining two areas of the
+/// space the door leads to: through the door, then off the drop within that leg.
+#[test]
+fn a_safe_drop_retry_routes_through_a_door_then_drops() {
+    let inside = Space::Interior(0xA);
+    let mut outside = grid(1, [0.0, 0.0], 4, 4, 100.0, &[], flat);
+    let mut upper = grid(2, [10_000.0, 0.0], 2, 2, 100.0, &[], flat);
+    let lower = grid(3, [10_200.0, 0.0], 2, 2, 100.0, &[], |_, _| -300.0);
+    let (eu, el) = (edges_at(&upper, 10_200.0), edges_at(&lower, 10_200.0));
+    for &(ut, ue, ..) in &eu {
+        link(&mut upper, ut, ue, 3, el[0].0, link_kind::LEDGE_DOWN);
+    }
+    outside.door_links.push(DoorLink { door: 0xD1, triangle: 0 });
+    upper.door_links.push(DoorLink { door: 0xD2, triangle: 0 });
+    let meshes = [(outside, W), (upper, inside), (lower, inside)];
+    let input: Vec<_> = meshes.iter().map(|(m, s)| (m, Some(0), Some(*s))).collect();
+    let mut g = NavGraph::assemble(&input);
+    g.join_doors(&input, |door| match door {
+        0xD1 => Some((0xD2, [10_050.0, 50.0, 0.0], 0.0, inside)),
+        0xD2 => Some((0xD1, [50.0, 50.0, 0.0], 0.0, W)),
+        _ => None,
+    });
+    let from = Place { space: W, pos: [350.0, 350.0, 0.0] };
+    let to = Place { space: inside, pos: [10_350.0, 50.0, -300.0] };
+    assert!(matches!(g.find_path(from, to, &PathParams::default()), Err(PathError::Unreachable { .. })));
+    let safe = PathParams { safe_drop_max: Some(300.0), ..Default::default() };
+    let path = g.find_path(from, to, &safe).unwrap();
+    assert_eq!(path.legs.len(), 2);
+    assert_eq!(path.legs[0].door.map(|d| d.door), Some(0xD1));
+    assert!(path.legs[0].hops.is_empty());
+    assert_eq!(path.legs[1].hops.len(), 1);
+    assert!(!path.legs[1].hops[0].up);
+    // A drop too high for the actor: no way down, and no search beyond the door route.
+    match g.find_path(from, to, &PathParams { safe_drop_max: Some(299.0), ..safe }) {
+        Err(PathError::Unreachable { expanded }) => assert!(expanded < 64, "{expanded}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// #5547: a large creature keeps off "No Large Creatures" triangles and walks round them
+/// where another way exists; anyone else goes straight across.
+#[test]
+fn a_large_creature_walks_round_no_large_creatures_triangles() {
+    let mut g = graph(&[(grid(1, [0.0, 0.0], 5, 5, 100.0, &[], flat), W)]);
+    let marked: Vec<u32> = (0..g.tris.len() as u32).filter(|&t| {
+        let c = g.centre(t);
+        (200.0..300.0).contains(&c[0]) && c[1] < 400.0
+    }).collect();
+    assert!(!marked.is_empty());
+    for &t in &marked {
+        g.tris[t as usize].flags |= tri_flags::NO_LARGE_CREATURES;
+    }
+    let from = Place { space: W, pos: [50.0, 50.0, 0.0] };
+    let to = Place { space: W, pos: [450.0, 50.0, 0.0] };
+    let small = g.find_path(from, to, &PathParams::default()).unwrap();
+    assert!((small.length - 400.0).abs() < 1.0, "{}", small.length);
+    let large = g.find_path(from, to, &PathParams { large: true, ..Default::default() }).unwrap();
+    assert!(large.length > 700.0, "{}", large.length);
+    assert!(large.legs[0].corridor.iter().all(|t| !marked.contains(t)));
+    assert!(large.legs[0].points.iter().any(|q| q[1] >= 399.0), "{:?}", large.legs[0].points);
+}
+
+/// #5547: an actor's own slope limit closes a ramp steeper than it climbs; with a
+/// fallback (the default limits) the ramp is still its way when there is no other, and
+/// both searches' triangles are counted.
+#[test]
+fn a_slope_limit_gives_way_to_the_fallback_when_nothing_else_reaches() {
+    let g = floor_with_deck_above();
+    let from = Place { space: W, pos: [50.0, 50.0, 0.0] };
+    let to = Place { space: W, pos: [150.0, 350.0, 200.0] };
+    // The ramp rises 1 in 2, about 26.6 degrees.
+    let strict = PathParams { max_slope_deg: Some(20.0), ..Default::default() };
+    assert!(matches!(g.find_path(from, to, &strict), Err(PathError::Unreachable { .. })));
+    let ordinary = g.find_path(from, to, &PathParams::default()).unwrap();
+    let soft = PathParams { fallback: Some(Box::new(PathParams::default())), ..strict.clone() };
+    let path = g.find_path(from, to, &soft).unwrap();
+    assert_eq!(path.legs, ordinary.legs);
+    assert!(path.expanded >= ordinary.expanded);
+    // A limit the ramp is within takes it at once, the fallback unasked.
+    let within = PathParams { max_slope_deg: Some(30.0), fallback: Some(Box::new(strict)), ..Default::default() };
+    assert_eq!(g.find_path(from, to, &within).unwrap(), ordinary);
 }
