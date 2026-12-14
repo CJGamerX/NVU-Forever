@@ -297,6 +297,7 @@ pub fn register(app: &mut App) {
         );
     }
     register_terrain_wireframe(app);
+    register_phys_step_off_chain(app);
     if app.world().contains_resource::<nvf_play::codemods::Launch>() {
         crate::codemod_gltf::budget::register(app);
         shader_budget::register(app);
@@ -790,6 +791,28 @@ fn register_terrain_wireframe(app: &mut App) {
             switches: crate::terrain_wireframe::SWITCHES,
             get: |w| w.resource::<TerrainWireframe>().on,
             set: |w, on| w.resource_mut::<TerrainWireframe>().on = on,
+            slider: None,
+        },
+    );
+}
+
+/// The Debug row Physics step off the frame (#2081, `nvf_play::phys::deferred`): live, off
+/// by default, for parity and timing checks; the step's results are the same either way.
+fn register_phys_step_off_chain(app: &mut App) {
+    use nvf_play::phys::deferred::{PhysStepOffChain, KEY, NOTE};
+    if !app.world().contains_resource::<PhysStepOffChain>() {
+        return;
+    }
+    add_setting(
+        app,
+        Setting {
+            key: KEY,
+            group: GROUP_DEVELOPER,
+            label: "Physics step off the frame (experimental)",
+            note: NOTE,
+            switches: "",
+            get: |w| w.resource::<PhysStepOffChain>().0,
+            set: |w, on| w.resource_mut::<PhysStepOffChain>().0 = on,
             slider: None,
         },
     );
@@ -1468,7 +1491,7 @@ pub(crate) const MESH_BLEND_NOTE: &str = "On: softens where outdoor roads, rocks
 
 /// The engine-level improvements of `graphics.rs` (`--graphics enhanced` starts with all
 /// of them on, `vanilla` with none).
-fn register_graphics(app: &mut App) {
+pub(crate) fn register_graphics(app: &mut App) {
     register_graphics_rows(app, true);
 }
 
@@ -5132,6 +5155,35 @@ mod terrain_wireframe_tests {
 
     fn row_of(app: &App, key: &str) -> usize {
         app.world().resource::<Settings>().index(key).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod phys_step_off_chain_tests {
+    use super::*;
+    use nvf_play::phys::deferred::{PhysStepOffChain, KEY, NOTE};
+    use nvf_play::settings::Settings;
+
+    /// The Debug row (#2081): a note within the page's budget, off by default, a click
+    /// switches it live and Defaults puts it back off. No row without the resource.
+    #[test]
+    fn the_row_switches_the_step_off_the_chain_live() {
+        let mut app = App::new();
+        app.init_resource::<PhysStepOffChain>();
+        register_phys_step_off_chain(&mut app);
+        let i = app.world().resource::<Settings>().index(KEY).unwrap();
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label), (GROUP_DEVELOPER, "Physics step off the frame (experimental)"));
+        assert_eq!(nvf_play::settings::note_over_budget(NOTE), None);
+        assert!(NOTE.len() < 200);
+        assert!(!(s.get)(app.world()));
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), i), Some(true));
+        assert!(app.world().resource::<PhysStepOffChain>().0);
+        nvf_play::settings::restore(app.world_mut(), i, 0.0);
+        assert!(!app.world().resource::<PhysStepOffChain>().0);
+        let mut none = App::new();
+        register_phys_step_off_chain(&mut none);
+        assert!(none.world().get_resource::<Settings>().is_none_or(|s| s.index(KEY).is_none()));
     }
 }
 

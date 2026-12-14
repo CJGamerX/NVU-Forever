@@ -717,7 +717,13 @@ a way that stops short.
   (which counts as that cornering: one hit, one boost) or the target leaving the radius
   and coming back (`Game::cornered_anew`, `Flight::cornered`) [design, #7053: before, a
   coward boosted every update turned to fight within four, and a child searched for a
-  way out every update].
+  way out every update]. **Leaving is distance, not sight** [design, #7930]: a target
+  still within the radius that the actor briefly cannot see (a pillar, a doorway)
+  corners it on none of those updates, and the last cornering stands, so sight coming
+  back is no new cornering; only the target out of the radius, or the fight gone Lost
+  (its detection's memory over) or the target gone from the drawn area
+  (`Game::threat_gone`), ends it. Before, one unseen update ended the cornering and the
+  next seen one boosted it again at once.
 - It does not attack while it flees.
 - **Children never fight** [owner decision 2026-11-13, #2438]: an actor whose race has
   the Child flag (`Game::never_fights`) fails every flee check, whatever its confidence,

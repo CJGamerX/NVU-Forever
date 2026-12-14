@@ -162,6 +162,7 @@ mod dlss;
 mod dlss_download;
 mod nv_low_latency;
 mod frame_pace;
+mod menu_pace;
 mod frame_telemetry;
 mod blit_warm;
 mod benchmark;
@@ -177,6 +178,7 @@ mod head_look;
 mod rigid_head_probe;
 mod idles;
 mod light_shadow_casters;
+mod lamp_probe;
 mod light_shadow_detail;
 mod light_shadows;
 mod lights;
@@ -222,6 +224,12 @@ mod darts_arm;
 mod darts_world;
 mod pool_world;
 mod slots_seat;
+mod armwrestle_arm;
+mod armwrestle_end;
+mod armwrestle_free_arm;
+mod armwrestle_view;
+// The drinking contest's win shot: one camera on the dancing winner, lit (drink_stage.rs).
+mod drink_stage;
 mod lod;
 mod locomotion;
 mod combat_face;
@@ -304,6 +312,7 @@ mod weather_fx;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod weather_preview;
 mod limping;
+mod nav_bodies;
 mod sneaking;
 mod swimming;
 mod ssao;
@@ -1116,6 +1125,14 @@ struct Args {
     /// the log still names each file).
     #[arg(long)]
     no_voice: bool,
+    /// With --play: no talk subtitles: the dialogue menu leaves out the response being
+    /// said (the settings page's row `dialogue-subtitles`, #7519).
+    #[arg(long)]
+    no_dialogue_subtitles: bool,
+    /// With --play: no overheard subtitles: lines said outside the player's conversation
+    /// are heard, not drawn (the row `general-subtitles`, on by default, #7519, #7527).
+    #[arg(long)]
+    no_general_subtitles: bool,
     /// With --play: do not play sound effects (weapons, impacts, explosions, placed
     /// sounds and the cells' background loops).
     #[arg(long)]
@@ -1373,6 +1390,47 @@ fn lodgen_job(args: &Args, world: &WorldData, game: &GameData) -> Result<lodgen:
     })
 }
 
+/// Read the NVSD string files of the mounted data (loose or in an archive) for the plugins
+/// of the load order and replace their records' text (`fnv_esm::nvsd`). Files are read in
+/// path order, a later file's text for a field winning; a file that is not valid JSON is
+/// skipped with a line. One line says what was applied.
+fn apply_nvsd_strings(vfs: &fnv_vfs::Vfs, plugins: &mut [fnv_esm::Plugin]) {
+    use fnv_esm::nvsd;
+    let loaded: std::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+    let files = vfs.paths(|p| nvsd::plugin_of_path(p).is_some_and(|pl| loaded.contains(pl)));
+    if files.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut tr = nvsd::Translations::default();
+    let mut bad = 0;
+    for path in &files {
+        let Some(plugin) = nvsd::plugin_of_path(path) else { continue };
+        let read = match vfs.read(path) {
+            Some(Ok(bytes)) => String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_owned()),
+            Some(Err(e)) => Err(e.to_string()),
+            None => continue,
+        };
+        if let Err(e) = read.and_then(|text| tr.add_file(plugin, &text)) {
+            eprintln!("warning: NVSD strings {path} skipped: {e}");
+            bad += 1;
+        }
+    }
+    let r = nvsd::apply(plugins, &tr);
+    eprintln!(
+        "NVSD strings: {} files ({bad} skipped), {} records, {} fields replaced, {} built-in settings added, {} not in their record, {} with no record, {} entries unread, {} with letters the code page lacks ({:.2} s)",
+        files.len(),
+        r.records,
+        r.fields,
+        r.added_settings,
+        r.missing,
+        r.no_record,
+        tr.skipped_entries,
+        r.unencodable,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
 /// The archives that stop the start ([`fnv_vfs::Vfs::broken_archives`]): the run log's
 /// one-line reason and the message box's text. None when every archive reads.
 fn damaged_archives(broken: &[(String, String)]) -> Option<(String, String)> {
@@ -1409,6 +1467,9 @@ fn forget_missing_mod_models(data: Res<GameData>, world: Option<ResMut<actors::A
 
 fn report_archives(data: Res<GameData>, world: Res<WorldData>) {
     info!("archives: {}", data.vfs.archives().collect::<Vec<_>>().join(", "));
+    // How many files each base archive lists, so a log shows a rewritten one (#7951).
+    let counts: Vec<String> = fnv_vfs::archive_list().iter().filter_map(|n| Some(format!("{n} {}", data.vfs.archive_file_count(n)?))).collect();
+    info!("base archive files: {}", counts.join(", "));
     // Read before the log was up: said now. A broken mod's files are skipped, not fatal.
     for (name, why) in data.vfs.skipped() {
         warn!("skipped {name}: cannot be read: {why}");
@@ -1833,7 +1894,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if mo2.is_none() && !stock_benchmark {
         eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, !args.mod_layers.is_empty(), launcher_layers.len()));
     }
-    let opened = if stock_benchmark {
+    let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
     } else if mo2.is_some() {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n))
@@ -1995,6 +2056,15 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
+    // What a mod manager (Vortex) left in Data that changes what loads, in plain words
+    // (#7951): a base archive replaced by a mod's copy, a linked one, plugins Vortex
+    // deployed that NVForever's own load order has off. Read only.
+    if !stock_benchmark {
+        let setup = fnv_vfs::data_setup::DataSetup::inspect(args.data(), &fnv_vfs::archive_list(), &args.plugins);
+        for (warning, line) in setup.report() {
+            eprintln!("vfs: {}{line}", if warning { "warning: " } else { "" });
+        }
+    }
     // A damaged archive stops the start (owner 2026-10-25): the player is told which one
     // and why, and no save or world loads with its assets missing. A file inside a
     // readable archive that fails later is only that file's error.
@@ -2011,6 +2081,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         },
         None => None,
     };
+    // NVSD string files (`Strings/<plugin>.<TYPE>.json`, a translation made for the String
+    // Distributor plugin): their text replaces the records' own before the world is built,
+    // in the code page chosen above (fnv_esm::nvsd, docs/spec-notes/nvsd-strings.md).
+    apply_nvsd_strings(&game.vfs, &mut opened.plugins);
     let bos_sources: Vec<(String, String)> = game
         .vfs
         .paths(|p| p.starts_with("baseobjectswapper\\") && p.ends_with(".ini"))
@@ -2935,6 +3009,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if args.no_messages {
         app.insert_resource(nvf_play::script::NoMessages);
     }
+    nvf_play::voice::set_dialogue_subtitles(!args.no_dialogue_subtitles);
+    nvf_play::voice::set_general_subtitles(!args.no_general_subtitles);
     app.insert_resource(nvf_play::voice::VoiceSettings { play: !args.no_voice, volume: args.voice_volume, fast_silent: args.pilot_fast_voice, ..Default::default() });
     app.insert_resource(nvf_play::sfx::SfxSettings { play: !args.no_sound, reverb: !args.no_reverb, occlusion: args.sound_occlusion, ..Default::default() });
     app.insert_resource(nvf_play::combat::HitMarks { show: args.hit_markers });
@@ -3142,6 +3218,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(swimming::SwimmingPlugin);
             // Actors limping on a crippled leg (limping.rs).
             app.add_plugins(limping::LimpingPlugin);
+            // Actors' sizes and slope limits for their paths (nav_bodies.rs, #5547).
+            app.add_plugins(nav_bodies::NavBodiesPlugin);
             // Actors drawn at a script's scale (actor_scale.rs).
             app.add_plugins(actor_scale::ActorScalePlugin);
             // Creatures' own speeds and alert stance (creature_pace.rs).
@@ -3163,6 +3241,18 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // A slot machine played in the world: the body's idles and win celebration
             // (slots_seat.rs).
             app.add_plugins(slots_seat::SlotsSeatPlugin);
+            // The drinking contest's win shot: the stage camera and its fill light (drink_stage.rs).
+            app.add_plugins(drink_stage::DrinkStagePlugin);
+            // Arm wrestling: the wrestlers' right arms posed from the bout (armwrestle_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_arm::arms.before(bevy::transform::TransformSystems::Propagate));
+            // Seated at the arm-wrestling table: forearms rested on the top, under the match's
+            // pose (armwrestle_free_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_free_arm::rest.before(armwrestle_arm::arms));
+            // The match's camera, close over the shoulder onto the clasp (armwrestle_view.rs).
+            app.add_systems(PostUpdate, armwrestle_view::camera.before(bevy::transform::TransformSystems::Propagate));
+            // The end of a bout: the winner cheers, the loser looks beaten, the camera in front of the
+            // pair, then a fade back (armwrestle_end.rs).
+            app.add_plugins(armwrestle_end::ArmEndPlugin);
             // Creatures fight with their body weapons and switch between them (body_weapons.rs).
             app.add_plugins(body_weapons::BodyWeaponsPlugin);
             // Scripted weapon use: UseWeapon, Use Weapon packages (use_weapon.rs).

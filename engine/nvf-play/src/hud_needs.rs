@@ -188,6 +188,8 @@ impl Plugin for HudNeedsPlugin {
 /// changes.
 fn watch(mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>, limbs: Option<Res<PlayerLimbs>>, mut words: ResMut<NeedWords>, tweaks: Option<Res<crate::tweaks::TweakSettings>>) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    let t0 = crate::hud_probe::start();
+    crate::hud_probe::add(crate::hud_probe::K::NeedPasses, 1);
     let hardcore = with_world(rt, &mut sim, |rt| rt.game.hardcore());
     let mut looks = [Look::Hidden; N];
     let mut why: [String; N] = Default::default();
@@ -236,8 +238,15 @@ fn watch(mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>, lim
     if fatigue != words.fatigue {
         info!("hud needs: {FATIGUE_WORD} {} (Fatigue Indicator)", fatigue.name());
     }
+    if crate::hud_probe::on() {
+        crate::hud_probe::add(crate::hud_probe::K::NeedWhyStrings, N as u64);
+        crate::hud_probe::add(crate::hud_probe::K::NeedWhyBytes, why.iter().map(String::len).sum::<usize>() as u64);
+    }
     let now = NeedWords { looks, why, hardcore, fatigue };
-    words.set_if_neq(now);
+    if words.set_if_neq(now) {
+        crate::hud_probe::add(crate::hud_probe::K::NeedChanged, 1);
+    }
+    crate::hud_probe::time(crate::hud_probe::K::NeedNs, t0);
 }
 
 /// A word's line in its node, which stands at the word's x: right-justified, as the file
