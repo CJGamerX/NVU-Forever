@@ -479,7 +479,11 @@ anomaly, a hand report). Breadcrumbs, recorded cheaply each time they happen:
 
 On a panic, an anomaly or a hand report, a JSON snapshot (cap 256 KiB) of the state most
 bugs need: the player (position, cell, health, AP, limb states, active effects,
-equipped items, level, SPECIAL, karma, faction reputations), quests (running quests with
+equipped items, level, SPECIAL, the 14 skills by name, the perks and traits held (form ID,
+name, rank, trait and hidden flags), the DT the Pip-Boy shows, carry and
+inventory weight, rad and poison resistance, critical chance, rads, whether Hardcore is on
+and its dehydration, hunger and sleep deprivation, karma, faction reputations;
+#7995), quests (running quests with
 stage and objectives), global variables changed from their default, the 30 nearest
 actors (form ID, base, editor ID, position, AI package and procedure, combat target,
 health, dead/unconscious, current animation), the active script count and the 20 most

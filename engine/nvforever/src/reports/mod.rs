@@ -888,6 +888,7 @@ fn refresh_snapshot(
     sim: Option<ResMut<nvf_play::sim::SimState>>,
     streamer: Option<Res<crate::world::Streamer>>,
     memory: Option<Res<crate::memory_budget::MemoryBudget>>,
+    combat: Option<Res<nvf_play::combat::Combat>>,
 ) {
     let now = real.elapsed_secs_f64();
     if now - *last < snapshot::EVERY_SECS && !form::snapshot_now() {
@@ -905,8 +906,10 @@ fn refresh_snapshot(
         "vram_use_mb": memory.as_ref().and_then(|m| m.vram_use_mb),
         "ram_share": memory.as_ref().and_then(|m| m.ram_share),
     });
+    // The DT the Pip-Boy shows (#7995), worked out before the world is lent to the snapshot.
+    let dt = combat.as_deref().map(|c| nvf_play::combat::shown_dt(c, Some(&mut *script), &mut sim, fnv_sim::FormId::PLAYER_REF));
     let Some(rt) = script.rt.as_mut() else { return };
-    let v = nvf_play::script::with_world(rt, &mut sim, |rt| snapshot::build(&mut rt.game, &defaults, cells, memory));
+    let v = nvf_play::script::with_world(rt, &mut sim, |rt| snapshot::build(&mut rt.game, &defaults, dt, cells, memory));
     snapshot::keep(v);
 }
 
