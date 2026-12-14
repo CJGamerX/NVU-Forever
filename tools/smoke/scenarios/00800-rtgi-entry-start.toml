@@ -26,6 +26,7 @@ expect = [
   { re = 'rtgi entry: .*visit 0: admitted.*published (?P<n>\d+) ms after arming', range = [0, 1500], label = "published within the limit" },
   { re = 'rtgi entry: .*visit 0: admitted, bound before the screen lifts: (?P<n>\d+) points, ', range = [1, 65536], label = "points reached" },
   { re = 'loading screen phases: .*the bounce light [\d.]+ s', label = "the screen waited for it" },
+  { re = 'rtgi entry: [0-9A-F]{8} visit 0: its volume drawn in \d+ frames in a row; the lost-room guard let go', after = 'visit 0: admitted, bound before the screen lifts', count = 1, label = "the house's lost-room guard let go once its volume was drawn (#8069)" },
 ]
 forbid = [
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: refused', label = "the house falls back to the stock light" },

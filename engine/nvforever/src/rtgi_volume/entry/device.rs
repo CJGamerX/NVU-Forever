@@ -1,10 +1,12 @@
 //! The render world's side of the entry (docs/design/rtgi-entry.md "The device"): stage one's
 //! answer, once a device, with its handles for the entry's thread; the kernels, made once on a
 //! thread of their own; and the word back, from an issued draw of a pipeline that reads the volume
-//! with the solved request's texture (bevy_pbr's `NvfRtgiDrawn`).
+//! with the solved request's texture (bevy_pbr's `NvfRtgiDrawn`): its first draw, and the frames in a
+//! row drawn with it after that, up to lost.rs `SHOWN` (#8069).
 
 use super::super::admit::{stage_one, FORMAT, LIVE_USAGE};
 use super::live::{LiveCounts, Owned, RoomShown};
+use super::lost::Run;
 use super::super::gpu::{reads, RtgiGpu};
 use super::super::plan::Key;
 use super::super::{hook_state, HookState, Place};
@@ -35,6 +37,9 @@ pub(super) struct Shared {
     pub(super) kernels: Option<Result<[Arc<Kernel>; 2], String>>,
     /// The last solved request an issued reader's draw was bound with.
     pub(super) acked: Option<(Place, u64)>,
+    /// The frames in a row the held solved request was drawn in ([`heard`]), for the admitted
+    /// room's lost-room guard (lost.rs `UntilShown`, #8069).
+    pub(super) run: Run,
     /// The visit whose light the render world ended, and why (plan.rs `Why`).
     pub(super) ended: Option<(Place, String)>,
     /// The visit whose admitted line the main world has said (entry.rs `conclude`), for the RT
@@ -225,10 +230,18 @@ fn waiting(link: &Link, state: Option<&RtgiGpu>) -> Option<(Place, u64)> {
     word(Some(key), true).filter(|w| link.lock().acked != Some(*w))
 }
 
+/// The visit of the solved request held, while its frames in a row are counted, up to lost.rs
+/// `SHOWN` ([`Shared::run`]): its draws are watched on after the first [design, #8069].
+fn counting(link: &Link, state: Option<&RtgiGpu>) -> Option<Place> {
+    let (place, _) = word(Some(state?.held.as_ref()?.key), true)?;
+    (!link.lock().run.shown(place)).then_some(place)
+}
+
 /// Before the frame is drawn: the pipelines to watch, those ready that read the volume, while a
-/// solved request waits for its first draw; none otherwise, and nothing is watched.
+/// solved request waits for its first draw, and after it while its frames in a row are counted;
+/// none otherwise, and nothing is watched.
 fn watch(link: Res<Link>, state: Option<Res<RtgiGpu>>, cache: Res<PipelineCache>, mut watch: ResMut<NvfRtgiDrawWatch>) {
-    if waiting(&link, state.as_deref()).is_none() {
+    if waiting(&link, state.as_deref()).is_none() && counting(&link, state.as_deref()).is_none() {
         if !watch.readers.is_empty() {
             watch.readers.clear();
         }
@@ -239,13 +252,16 @@ fn watch(link: Res<Link>, state: Option<Res<RtgiGpu>>, cache: Res<PipelineCache>
 }
 
 /// After the frame was drawn: the word, where a watched reader's issued draw was bound with the
-/// held texture. A frame that drew none (no view, every reader's draw skipped) says nothing.
+/// held texture. A frame that drew none (no view, every reader's draw skipped) says nothing. Every
+/// frame, the frames in a row drawn with it ([`Shared::run`]; a frame that drew none starts again).
 fn heard(link: Res<Link>, state: Option<Res<RtgiGpu>>, watch: Res<NvfRtgiDrawWatch>) {
     let drawn = watch.drawn.lock().unwrap_or_else(PoisonError::into_inner).take();
-    let Some(wanted) = waiting(&link, state.as_deref()) else { return };
-    let held = state.as_ref().and_then(|s| s.held.as_ref()).expect("waiting holds one");
-    if word(Some(held.key), drawn == Some(held.texture().id())) == Some(wanted) {
-        link.lock().acked = Some(wanted);
+    let held = state.as_deref().and_then(|s| s.held.as_ref());
+    let said = held.and_then(|h| word(Some(h.key), drawn == Some(h.texture().id())));
+    let mut s = link.lock();
+    s.run = s.run.after(said.map(|(place, _)| place));
+    if said.is_some() && s.acked != said {
+        s.acked = said;
     }
 }
 

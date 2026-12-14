@@ -122,7 +122,7 @@ fn a_volume_not_drawn_before_the_screen_comes_down_keeps_an_empty_texture_bound(
 
 /// The entry's resource around `visits`, as `add` makes it, with no worker, device word or aid.
 fn entry_of(visits: Visits) -> Entry {
-    Entry { visits, worker: Worker::default(), link: Default::default(), budget: Default::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None }
+    Entry { visits, worker: Worker::default(), link: Default::default(), budget: Default::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None }
 }
 
 /// A solved volume of `p`, as the worker publishes it.
@@ -979,7 +979,7 @@ fn the_debug_line() {
 #[test]
 fn the_admitted_word_is_shared_with_the_lit_line_alone() {
     use bevy::ecs::world::CommandQueue;
-    let entry = || super::Entry { visits: visits(), worker: Worker::default(), link: super::Link::default(), budget: nvf_rtgi_live::Budget::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None };
+    let entry = || super::Entry { visits: visits(), worker: Worker::default(), link: super::Link::default(), budget: nvf_rtgi_live::Budget::default(), taken: None, again: None, travelled: None, mode: Mode::default(), fading: None, remove: None, shown: None };
     let (world, mut queue) = (World::new(), CommandQueue::default());
     let mut commands = Commands::new(&mut queue, &world);
     let (t0, p, q) = (Instant::now(), doc(0), doc(1));
@@ -1001,4 +1001,47 @@ fn the_admitted_word_is_shared_with_the_lit_line_alone() {
     assert_eq!(lit, [Do::Lit(q)]);
     e.conclude(&lit[0], true, &mut commands);
     assert_eq!(e.link.admitted(), Some(q), "said with the admitted line");
+}
+
+/// #8069: the admitted room's lost-room guard, held by the entry from the worker's result, goes
+/// once the render world drew its visit's volume in `SHOWN` frames in a row, and before that with
+/// the visit's stock light, its end (`Do::Forget`) or the render world's end of its light; another
+/// visit's frames do not let it go.
+#[test]
+fn the_admitted_rooms_guard_goes_with_its_frames_or_its_visit() {
+    use super::lost::{until_shown, Run, SHOWN};
+    use bevy::ecs::world::CommandQueue;
+    let (world, mut queue) = (World::new(), CommandQueue::default());
+    let mut commands = Commands::new(&mut queue, &world);
+    let (t0, p, q) = (Instant::now(), doc(0), doc(1));
+    let frames = |run: Run, place: Place, n: u32| (0..n).fold(run, |r, _| r.after(Some(place)));
+    // The frames: one short, another visit's, then the last one.
+    let mut e = entry_of(visits());
+    e.shown = Some(until_shown(p));
+    let run = frames(Run::default(), p, SHOWN - 1);
+    e.presented(run, None);
+    assert!(e.shown.is_some(), "one frame short: held");
+    e.presented(frames(Run::default(), q, SHOWN), None);
+    assert!(e.shown.is_some(), "another visit's frames");
+    e.presented(run.after(Some(p)), None);
+    assert!(e.shown.is_none(), "the {SHOWN}th frame in a row: let go");
+    // The render world ended the visit's light: drawn no more, let go.
+    let mut e = entry_of(visits());
+    e.shown = Some(until_shown(p));
+    e.presented(Run::default(), Some(q));
+    assert!(e.shown.is_some(), "another visit's end");
+    e.presented(Run::default(), Some(p));
+    assert!(e.shown.is_none(), "its own end");
+    // Left before the count.
+    let mut e = entry_of(visits());
+    e.shown = Some(until_shown(p));
+    e.forgot();
+    assert!(e.shown.is_none(), "the visit left");
+    // The stock light for the visit.
+    let mut e = entry_of(visits());
+    e.visits.frame(&at(t0, 0, Some(p)));
+    e.shown = Some(until_shown(p));
+    let refused = e.visits.refused(p, ms(t0, 100), "a test's refusal").expect("the stock light");
+    e.conclude(&refused, true, &mut commands);
+    assert!(e.shown.is_none(), "refused");
 }

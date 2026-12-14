@@ -253,6 +253,20 @@ therefore stays noted for 5 s (`GRACE` in `entry/lost.rs`) [design, #8134 review
 Radeon 780M one of three starts lost the device with the room's work queued, and the room was
 marked [observed, 14 Dec 2026, driver 26.11.2, before the grace].
 
+An admitted room stays noted after its work too, until its volume has been drawn (#8069) [design]:
+on a Radeon 780M (AMD driver 26.11.2, Prospector Saloon) the room's work finished and the room was
+admitted, then the hang began with the finished volume's first draws: frames of 5 to 8 s, then "Couldn't
+get swap chain texture: Timeout" each second, and the driver ended the device about 20 s later, with
+no room noted [observed, 14 Dec 2026]. The worker arms a second note as it hands on its result (while
+its own is still held, so there is no gap); the entry keeps it until the render world has drawn the
+visit's volume in 30 frames in a row (`lost::SHOWN`; the draws are watched as the first one is, and a
+frame without such a draw, as one with no swap chain texture, counts again from none), then lets it go
+with a line (`its volume drawn in 30 frames in a row; the lost-room guard let go`). Frames, not
+seconds: a slow machine lets go in the end too, and the hang drew at most about 4 frames. Left,
+refused, its light ended by the render world, or a result not published: the note goes at once, so a
+later loss elsewhere never marks a room the player left. If the frames stop coming the note stays:
+that is the point.
+
 ## What the player sees
 
 Lit in time: the room as it will stay, from the first frame after the screen. Late: the stock light
