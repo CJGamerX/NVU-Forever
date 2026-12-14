@@ -1707,8 +1707,13 @@ below cover them all.
   the first start): the preset is not taken when it holds Quality or a row the preset
   sets. Custom: those rows match none of
   them. A preset whose file is missing is not offered. Elsewhere a fresh install's default
-  stays 4 x 4 whatever the Quality row reads. The effects, anti-aliasing and the upscaler
-  keep their own rows (the Enhanced effects row is gone since the menu overhaul).
+  stays 4 x 4 whatever the Quality row reads. Every other Graphics row is in the Look by
+  Quality table (`quality::TABLE`, #6473) or left out with its reason. In this first slice
+  no tier lowers any of them (owner decision 2026-12-13): no tier sets a most in the
+  Enhanced look, and in the Vanilla look every effect's most is Off, where the effects
+  already are. The table's second slice sets the caps for Low, Medium and Steam Deck.
+  Anti-aliasing and the upscaler keep their own rows (Display); the Enhanced effects row is
+  gone since the menu overhaul.
 - More: docs/spec-notes/quality-presets.md
 - Registered in `engine/nvforever/src/quality.rs`
 
