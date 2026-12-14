@@ -1204,12 +1204,13 @@ pub struct EdgeLab {
     /// whose own relief (`deckfog` times the deck's share of the sky) is at least `over_w`; a
     /// partial deck's rays above 0.22 take the overhaze's relief where it is the larger. 0 off.
     pub overhaze: f32,
-    /// `highbreak`, 0..1: softens the margin of the high layer's cell patches, where seen from
-    /// below each fine cell stood as a separate round disc of one size (a printed look)
-    /// (cloud_archetype_march.wesl `arch_eval_high`, `arch_high_cell_density_soft`): the tufts at
-    /// a patch's margin come in mixed sizes, join and thin out instead of ending at a rim. A
-    /// patch's interior and cells too far to resolve (the horizon) are unchanged; no extra read.
-    /// 0 off.
+    /// `highbreak`, 0..1: makes the high layer's cell patches airy, where seen from below they
+    /// were overlapping round discs of one size on a continuous pale haze (a procedural look)
+    /// (cloud_archetype_march.wesl `arch_eval_high`, `arch_high_cell_density_soft`). At a patch's
+    /// margin the tufts come in mixed sizes, join and thin out instead of ending at a rim; in its
+    /// interior the cells become smaller irregular flakes (where both fine layers are high) with
+    /// sky between them (a wider gap, less haze). Cells too far to resolve (the horizon) are
+    /// unchanged; no extra read. 0 off.
     pub highbreak: f32,
 }
 
@@ -4969,12 +4970,14 @@ mod tests {
     }
 
     /// highbreak: off at 0 (the old function, matching OFF's uniform packing in `pad13.w`); at 1
-    /// a patch's interior and cells too far to resolve are the old function's exactly; at a
-    /// resolved margin a lone fine cell is fainter and a fine gap inside a coarse clump is filled.
-    /// The soft function is the old one but for its `square`, `erode_src`, `erode_raw` and
-    /// `margin_erode` lines (checked on the shader text), and the mirror below carries those lines.
+    /// cells too far to resolve are the old function's exactly, at a margin and in the interior;
+    /// in a resolved interior a flake stands where both fine layers are high, a disc of one layer
+    /// alone fades and the haze between flakes thins; at a resolved margin a lone fine cell is
+    /// fainter and the discs' contrast drops. The soft function is the old one but for its
+    /// `flake`, `fine_use`, `raw_cell`, `c_soft`, `square`, `c_puff`, `erode_*`, `margin_erode` and
+    /// `veil_base` lines (checked on the shader text), and the mirror below carries those lines.
     #[test]
-    fn highbreak_softens_the_margin_of_the_high_cells_and_nothing_else() {
+    fn highbreak_makes_the_high_cells_airy_when_resolved_and_nothing_when_not() {
         let mut lab = CloudLab::shipped();
         assert_eq!(lab.edges.highbreak, 0.0);
         assert_eq!(lab.edges.uniform_high_break(), EdgeLab::OFF.uniform_high_break());
@@ -5001,6 +5004,9 @@ mod tests {
             "const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;",
             "const ARCH_HIGH_SOFT_ERODE_HI: f32 = 0.94;",
             "const ARCH_HIGH_SOFT_SQUARE: f32 = 0.15;",
+            "const ARCH_HIGH_SOFT_FLAKE: f32 = 0.8;",
+            "const ARCH_HIGH_SOFT_GAP: f32 = 0.08;",
+            "const ARCH_HIGH_SOFT_VEIL: f32 = 0.45;",
             "fn arch_high_cell_density_soft(",
             "let high_break: f32 = clamp(vc_arch.pad13.w, 0.0, 1.0);",
             "if high_break > 0.0 {",
@@ -5012,7 +5018,7 @@ mod tests {
             assert!(!src.contains("pad13.w"));
         }
         // The two functions' bodies, line by line with the soft one's type annotations dropped:
-        // the same lines in the same order but for the margin's softening.
+        // the same lines in the same order but for the margin's softening and the interior's flakes.
         let body = |name: &str| -> Vec<String> {
             let rest = &march[march.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"))..];
             let open = rest.find(") -> f32 {\n").expect("its body") + ") -> f32 {\n".len();
@@ -5024,20 +5030,28 @@ mod tests {
         assert_eq!(
             only(&old_fn, &soft_fn),
             [
+                "let raw_cell = mix(coarse_c, fine_c, 0.22 + 0.56 * size_mod);",
+                "let c_soft = smoothstep(0.16, 0.84, raw_cell + fill_shift);",
                 "let c_puff = mix(c_soft, c_soft * c_soft, 0.30 + 0.55 * margin);",
                 "let fine_erode_raw = smoothstep(0.16, 0.80, 0.55 * c_fine + 0.45 * c_mid);",
                 "let margin_erode = mix(1.0, fine_erode_raw, margin * 0.82 * keep_fine);",
+                "let veil_base = env * env * mix(0.52, 0.12, tex_contrast);",
             ]
         );
         assert_eq!(
             only(&soft_fn, &old_fn),
             [
+                "let flake = min(c_mid, c_fine);",
+                "let fine_use = mix(fine_c, flake, ARCH_HIGH_SOFT_FLAKE * keep_fine);",
+                "let raw_cell = mix(coarse_c, fine_use, 0.22 + 0.56 * size_mod);",
+                "let c_soft = smoothstep(0.16 + ARCH_HIGH_SOFT_GAP * keep_fine, 0.84, raw_cell + fill_shift);",
                 "let square = 0.30 + margin * mix(0.55, ARCH_HIGH_SOFT_SQUARE, keep_fine);",
                 "let c_puff = mix(c_soft, c_soft * c_soft, square);",
                 "let erode_fine = 0.55 * c_fine + 0.45 * c_mid;",
                 "let erode_src = mix(erode_fine, coarse_c, ARCH_HIGH_SOFT_ERODE_COARSE);",
                 "let erode_raw = smoothstep(ARCH_HIGH_SOFT_ERODE_LO, ARCH_HIGH_SOFT_ERODE_HI, erode_src);",
                 "let margin_erode = mix(1.0, erode_raw, margin * 0.82 * keep_fine);",
+                "let veil_base = env * env * mix(0.52, 0.12, tex_contrast) * mix(1.0, ARCH_HIGH_SOFT_VEIL, keep_fine);",
             ]
         );
         assert_eq!(only(&old_fn, &only(&old_fn, &soft_fn)), only(&soft_fn, &only(&soft_fn, &old_fn)), "the shared lines in order");
@@ -5055,9 +5069,11 @@ mod tests {
             let group_mix = 0.35 + 0.35 * smoothstep(0.20, 0.80, cluster_n);
             let coarse_c = lerp(c_med2, c_big, group_mix);
             let fine_c = lerp(c_fine, c_mid, group_mix);
-            let raw_cell = lerp(coarse_c, fine_c, 0.22 + 0.56 * size_mod);
+            let fine_use = if soft { lerp(fine_c, c_mid.min(c_fine), 0.8 * keep_fine) } else { fine_c };
+            let raw_cell = lerp(coarse_c, fine_use, 0.22 + 0.56 * size_mod);
             let fill_shift = (cluster_n - 0.5) * 0.14;
-            let c_soft = smoothstep(0.16, 0.84, raw_cell + fill_shift);
+            let gap_lo = if soft { 0.16 + 0.08 * keep_fine } else { 0.16 };
+            let c_soft = smoothstep(gap_lo, 0.84, raw_cell + fill_shift);
             let margin = 1.0 - smoothstep(0.14, 0.72, env);
             let square = if soft { 0.30 + margin * lerp(0.55, 0.15, keep_fine) } else { 0.30 + 0.55 * margin };
             let c_puff = lerp(c_soft, c_soft * c_soft, square);
@@ -5066,29 +5082,51 @@ mod tests {
             let margin_erode = lerp(1.0, erode_raw, margin * 0.82 * keep_fine);
             let tufts = c_puff * margin_erode;
             let tex_contrast = lerp(0.28, 0.94, smoothstep(0.18, 0.82, contrast_n)) * (0.25 + 0.75 * keep_coarse);
-            let veil_base = env * env * lerp(0.52, 0.12, tex_contrast);
+            let veil_keep = if soft { lerp(1.0, 0.45, keep_fine) } else { 1.0 };
+            let veil_base = env * env * lerp(0.52, 0.12, tex_contrast) * veil_keep;
             let clump_gain = lerp(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_n);
             (veil_base + env * clump_gain * tufts).clamp(0.0, 1.0)
         };
         // [big, mid, med2, fine]
         let lone_fine = [0.20f32, 0.90, 0.20, 0.90]; // a fine cell with no coarse cell under it
         let fine_gap = [0.85f32, 0.12, 0.85, 0.12]; // a fine gap inside a coarse clump
-        // A patch's interior (env 1: margin 0): the old function's value, at any cells.
-        for cells in [lone_fine, fine_gap, [0.5, 0.5, 0.5, 0.5]] {
-            let (old, new) = (eval(false, 1.0, cells, 0.6, 0.5, 0.7, 200.0, 1.0), eval(true, 1.0, cells, 0.6, 0.5, 0.7, 200.0, 1.0));
-            assert!((old - new).abs() < 1e-6, "interior: {old} {new}");
+        let both_fine = [0.5f32, 0.9, 0.5, 0.9]; // both fine layers high: a flake
+        let mid_only = [0.5f32, 0.9, 0.5, 0.15]; // one fine layer high, the other low: a disc of one
+        let fine_only = [0.5f32, 0.15, 0.5, 0.9];
+        let haze = [0.2f32, 0.15, 0.2, 0.15]; // all four low: between the flakes
+        let pair = |env: f32, cells: [f32; 4], foot_h: f32| {
+            (eval(false, env, cells, 0.6, 0.5, 0.7, foot_h, 1.0), eval(true, env, cells, 0.6, 0.5, 0.7, foot_h, 1.0))
+        };
+        // Cells too far to resolve (footprint 1,100: keep_fine 0): the old value, at a margin
+        // (env 0.3) and in a patch's interior (env 1).
+        for cells in [lone_fine, fine_gap, both_fine, mid_only, fine_only, haze, [0.5; 4]] {
+            for env in [0.3f32, 1.0] {
+                let (old, new) = pair(env, cells, 1100.0);
+                assert!((old - new).abs() < 1e-6, "unresolved, env {env}: {old} {new}");
+            }
         }
-        // Cells too far to resolve (footprint 1,100: keep_fine 0), at a margin: the old value.
-        for cells in [lone_fine, fine_gap] {
-            let (old, new) = (eval(false, 0.3, cells, 0.6, 0.5, 0.7, 1100.0, 1.0), eval(true, 0.3, cells, 0.6, 0.5, 0.7, 1100.0, 1.0));
-            assert!((old - new).abs() < 1e-6, "unresolved: {old} {new}");
+        // A resolved interior (env 1, footprint 200). Where both fine layers are high the flake
+        // stands (within 0.15 of the old value: about 0.96 -> 0.86).
+        let (old_both, new_both) = pair(1.0, both_fine, 200.0);
+        assert!(new_both > old_both - 0.15, "the flake stays: {old_both} {new_both}");
+        // A disc of one fine layer alone no longer stands: under half its old value (about
+        // 0.58 -> 0.11 and 0.53 -> 0.11), and far under the flake.
+        for cells in [mid_only, fine_only] {
+            let (old, new) = pair(1.0, cells, 200.0);
+            assert!(new < 0.5 * old, "a disc of one layer fades: {old} {new}");
+            assert!(new_both > 4.0 * new, "the flake stands over it: {new_both} {new}");
         }
-        // A resolved margin (env 0.3, footprint 200): the lone fine cell is fainter, the fine gap
-        // inside a coarse clump is filled, so the margin is no row of equal discs.
-        let (old_lone, new_lone) = (eval(false, 0.3, lone_fine, 0.6, 0.5, 0.7, 200.0, 1.0), eval(true, 0.3, lone_fine, 0.6, 0.5, 0.7, 200.0, 1.0));
+        // The haze between flakes thins, so sky shows (about 0.17 -> 0.08).
+        let (old_haze, new_haze) = pair(1.0, haze, 200.0);
+        assert!(new_haze < 0.6 * old_haze, "sky between the flakes: {old_haze} {new_haze}");
+        // A resolved margin (env 0.3, footprint 200): the lone fine cell is fainter (about
+        // 0.18 -> 0.11). The fine gap inside a coarse clump is no emptier (about 0.0255 ->
+        // 0.0260): the margin's erosion still fills it a little more than the wider gap and the
+        // thinner haze take away. (With the margin's change alone it rose by over 0.01.)
+        let (old_lone, new_lone) = pair(0.3, lone_fine, 200.0);
         assert!(new_lone < old_lone - 0.01, "a lone fine cell fades: {old_lone} {new_lone}");
-        let (old_gap, new_gap) = (eval(false, 0.3, fine_gap, 0.6, 0.5, 0.7, 200.0, 1.0), eval(true, 0.3, fine_gap, 0.6, 0.5, 0.7, 200.0, 1.0));
-        assert!(new_gap > old_gap + 0.01, "a fine gap in a coarse clump fills: {old_gap} {new_gap}");
+        let (old_gap, new_gap) = pair(0.3, fine_gap, 200.0);
+        assert!(new_gap >= old_gap, "a fine gap in a coarse clump is no emptier: {old_gap} {new_gap}");
         // The contrast between the two cases drops: the discs' rim against their gaps.
         assert!((new_lone - new_gap).abs() < (old_lone - old_gap).abs(), "less disc contrast at the margin");
     }

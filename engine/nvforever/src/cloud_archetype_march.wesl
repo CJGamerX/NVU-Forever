@@ -1674,18 +1674,27 @@ const ARCH_HIGH_CELL_ROUND_COARSE: f32 = 1.10;
 const ARCH_HIGH_CELL_ROUND_FINE: f32 = 1.05;
 const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;
 // LAB highbreak (pad13.w; 0 off, the old path bit for bit, no extra read at any value) [design]:
-// seen from below, the patches of the high layer's cells ended in separate round discs of one
-// size (each fine Worley cell eroded into a tuft of its own and squared to a firm rim), which
-// read as a printed pattern. `arch_high_cell_density_soft` changes only that edge treatment:
-// the erosion field takes `ARCH_HIGH_SOFT_ERODE_COARSE` of the coarser cells, so the tufts at a
-// patch's margin come in mixed sizes and join; its window is wider (`ARCH_HIGH_SOFT_ERODE_LO`..
-// `HI`), so a tuft thins out instead of ending at a rim; and the squaring at the margin drops to
-// `ARCH_HIGH_SOFT_SQUARE`. A patch's interior (margin 0) and cells too far to resolve
-// (`keep_fine` 0, the horizon) are the shipped function's exactly.
+// seen from below, the patches of the high layer's cells were overlapping round discs of one size
+// (each from one fine cell layer, eroded at the margin into a tuft of its own and squared to a
+// firm rim) on a continuous pale haze, which read as procedural noise. `arch_high_cell_density_soft`
+// changes two things. The margin: the erosion field takes `ARCH_HIGH_SOFT_ERODE_COARSE` of the
+// coarser cells, so the tufts at a patch's margin come in mixed sizes and join; its window is
+// wider (`ARCH_HIGH_SOFT_ERODE_LO`..`HI`), so a tuft thins out instead of ending at a rim; and the
+// squaring at the margin drops to `ARCH_HIGH_SOFT_SQUARE`. The interior: the fine term moves
+// `ARCH_HIGH_SOFT_FLAKE` of the way to the overlap of the two fine layers (`min(c_mid, c_fine)`:
+// two inverted Worley reads at non-harmonic scales, rotated against each other), so a flake
+// stands where both are high, smaller and irregular, and a disc of one layer alone no longer
+// does; the fill threshold's lower edge rises by `ARCH_HIGH_SOFT_GAP`, so sky shows between the
+// flakes; and the haze under them keeps `ARCH_HIGH_SOFT_VEIL` of its density. Every term is
+// scaled by `keep_fine`: with `keep_fine` 0 (cells too far to resolve, the horizon) the function
+// equals the shipped one, at the margin and in the interior alike. No texture read is added.
 const ARCH_HIGH_SOFT_ERODE_COARSE: f32 = 0.6;
 const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;
 const ARCH_HIGH_SOFT_ERODE_HI: f32 = 0.94;
 const ARCH_HIGH_SOFT_SQUARE: f32 = 0.15;
+const ARCH_HIGH_SOFT_FLAKE: f32 = 0.8;
+const ARCH_HIGH_SOFT_GAP: f32 = 0.08;
+const ARCH_HIGH_SOFT_VEIL: f32 = 0.45;
 
 // The high layer's shell hit along the ray, or -1 (looking down, or beyond 420,000 units).
 fn arch_high_hit(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
@@ -1766,9 +1775,10 @@ fn arch_high_cell_density(
     return clamp(veil_base + env * clump_gain * tufts, 0.0, 1.0);
 }
 
-// The cells' density with the margin softened (`highbreak`, pad13.w): `arch_high_cell_density`
-// with three changes, all scaled by the margin and by `keep_fine` (see ARCH_HIGH_SOFT_* above).
-// Where the margin is 0 or the cells are not resolved it returns the shipped value [design].
+// The cells' density made airy (`highbreak`, pad13.w): `arch_high_cell_density` with the margin
+// softened (scaled by the margin) and the interior broken into flakes with sky between them, all
+// scaled by `keep_fine` (see ARCH_HIGH_SOFT_* above). Where the cells are not resolved it returns
+// the shipped value [design].
 fn arch_high_cell_density_soft(
     env: f32,
     cell_big: f32,
@@ -1792,10 +1802,12 @@ fn arch_high_cell_density_soft(
     let group_mix: f32 = 0.35 + 0.35 * smoothstep(0.20, 0.80, cluster_noise);
     let coarse_c: f32 = mix(c_med2, c_big, group_mix);
     let fine_c: f32 = mix(c_fine, c_mid, group_mix);
-    let raw_cell: f32 = mix(coarse_c, fine_c, 0.22 + 0.56 * size_mod);
+    let flake: f32 = min(c_mid, c_fine);
+    let fine_use: f32 = mix(fine_c, flake, ARCH_HIGH_SOFT_FLAKE * keep_fine);
+    let raw_cell: f32 = mix(coarse_c, fine_use, 0.22 + 0.56 * size_mod);
 
     let fill_shift: f32 = (cluster_noise - 0.5) * 0.14;
-    let c_soft: f32 = smoothstep(0.16, 0.84, raw_cell + fill_shift);
+    let c_soft: f32 = smoothstep(0.16 + ARCH_HIGH_SOFT_GAP * keep_fine, 0.84, raw_cell + fill_shift);
     let margin: f32 = 1.0 - smoothstep(0.14, 0.72, env);
     let square: f32 = 0.30 + margin * mix(0.55, ARCH_HIGH_SOFT_SQUARE, keep_fine);
     let c_puff: f32 = mix(c_soft, c_soft * c_soft, square);
@@ -1807,7 +1819,7 @@ fn arch_high_cell_density_soft(
     let tufts: f32 = c_puff * margin_erode;
 
     let tex_contrast: f32 = mix(0.28, 0.94, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_coarse);
-    let veil_base: f32 = env * env * mix(0.52, 0.12, tex_contrast);
+    let veil_base: f32 = env * env * mix(0.52, 0.12, tex_contrast) * mix(1.0, ARCH_HIGH_SOFT_VEIL, keep_fine);
     let clump_gain: f32 = mix(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_noise);
     return clamp(veil_base + env * clump_gain * tufts, 0.0, 1.0);
 }
