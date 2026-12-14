@@ -811,13 +811,14 @@ mod tests {
     /// flashlight's near ramp (`nvf_flashlight_near`, #5647): the display-value
     /// diffuse light of the flashlight `look` at `light` on a surface at `target` (Bevy world
     /// space) facing `normal`. The scale is read off the light `sync` makes, so it is the
-    /// flashlight's mark that the first-person shapes go by.
-    fn diffuse_display(look: FlashlightLook, light: &Transform, target: Vec3, normal: Vec3, first_person: bool) -> [f32; 3] {
+    /// flashlight's mark that the first-person shapes go by. `ramp`: the near ramp, which the
+    /// shader gives world and third-person shapes and not first-person ones.
+    fn diffuse_display(look: FlashlightLook, light: &Transform, target: Vec3, normal: Vec3, first_person: bool, ramp: bool) -> [f32; 3] {
         let beam = look.beam(AMBER);
         let to_light = light.translation - target;
         let d2 = to_light.length_squared();
         let distance = d2.sqrt();
-        let attenuation = crate::lights::display_shader::display_attenuation(distance, beam.range, !first_person);
+        let attenuation = crate::lights::display_shader::display_attenuation(distance, beam.range, ramp);
         let dir_to_light = to_light * d2.max(0.0001).sqrt().recip();
         let n_dot_l = normal.normalize().dot(dir_to_light).clamp(0.0, 1.0);
         let cone = match beam.kind {
@@ -881,10 +882,12 @@ mod tests {
         // Every Type and Shadows setting (#3280 review): a point light, or a light without
         // shadows, is the flashlight as much as the default shadow-casting spot.
         for look in every_kind_and_shadows() {
-            let unscaled_direct = diffuse_display(look, &light, aimed_pos, facing_light, false);
-            let fp_direct = diffuse_display(look, &light, aimed_pos, facing_light, true);
-            let wall_near_direct = diffuse_display(look, &light, near_wall, facing_light, false);
-            let wall_far_direct = diffuse_display(look, &light, far_wall, facing_light, false);
+            // A first-person shape without its scale (and, as every first-person shape, without
+            // the near ramp).
+            let unscaled_direct = diffuse_display(look, &light, aimed_pos, facing_light, false, false);
+            let fp_direct = diffuse_display(look, &light, aimed_pos, facing_light, true, false);
+            let wall_near_direct = diffuse_display(look, &light, near_wall, facing_light, false, true);
+            let wall_far_direct = diffuse_display(look, &light, far_wall, facing_light, false, true);
 
             // Reproduce the #3121 failing boundary: without the first-person scale, a bright
             // revolver (Ranger Sequoia silver, albedo 0.55) and gloved hand (0.35) blow out to white.
@@ -921,8 +924,8 @@ mod tests {
         // Non-aimed hip-held weapon sits off to the right and below the beam axis: weaker than aimed-in.
         let aimed_pos = light.translation + light.forward().as_vec3() * 25.0;
         let hip_pos = light.translation + light.forward().as_vec3() * 25.0 + light.right().as_vec3() * 11.0 - light.up().as_vec3() * 6.0;
-        let aimed = diffuse_display(look, &light, aimed_pos, facing_light, true);
-        let hip = diffuse_display(look, &light, hip_pos, facing_light, true);
+        let aimed = diffuse_display(look, &light, aimed_pos, facing_light, true, false);
+        let hip = diffuse_display(look, &light, hip_pos, facing_light, true, false);
         assert!(hip[0] < aimed[0] && hip[0] >= 0.0, "hip {hip:?} weaker than aimed {aimed:?}");
 
         // Third-person body/weapon (BODY_LAYER) and world surfaces (!FIRST_PERSON_DEPTH)
@@ -931,7 +934,7 @@ mod tests {
         assert_eq!(crate::lights::flashlight_display_scale(false, true), 1.0);
         assert_eq!(crate::lights::flashlight_specular_scale(false, true), 1.0);
         let full = crate::lights::display_shader::FLASHLIGHT_NEAR_FULL;
-        let world_wall = diffuse_display(look, &light, light.translation + light.forward().as_vec3() * full, facing_light, false);
+        let world_wall = diffuse_display(look, &light, light.translation + light.forward().as_vec3() * full, facing_light, false, true);
         assert!(world_wall[0] > BRIGHTNESS * 0.97, "world illumination unchanged: {world_wall:?}");
 
         // The world's own lights (LIGH records, with shadows or not) still light first-person

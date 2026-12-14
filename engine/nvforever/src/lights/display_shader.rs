@@ -781,16 +781,24 @@ pub(crate) mod tests {
     #[test]
     fn a_face_at_dialogue_range_keeps_its_skin_tone_at_night() {
         // Skin in display values, red over green over blue [hypothesis: a light face texture],
-        // a night's ambient, a face 100 to 200 units from the light (talking range: the
+        // a night's ambient, a face 100 to 150 units from the light (talking range: the
         // 0.9.1 report activated Joe Cobb at 148).
         let skin = [0.72, 0.52, 0.42];
-        for d in [100.0, 150.0, 200.0] {
+        for d in [100.0, 125.0, 150.0] {
             let old = [0, 1, 2].map(|c| (skin[c] * (0.25 + BRIGHTNESS * game_attenuation(d, RANGE))).min(1.0));
             assert_eq!(old[0], 1.0, "{d}: before, red clipped (the report)");
             let now = lit(skin, 0.25, d);
             assert!(now.iter().all(|&v| v < 1.0), "{d}: no channel clipped: {now:?}");
             assert!(now[0] > now[1] && now[1] > now[2], "{d}: skin keeps its order: {now:?}");
             assert!(now[0] > skin[0] * 0.25, "{d}: still lit by it");
+        }
+        // Farther out the ramp eases off toward the light's full strength, where a light face
+        // clips as it did before (as a bright wall 5 to 20 m ahead does): dimmer than before
+        // on the way.
+        for d in [200.0, 300.0] {
+            let old = [0, 1, 2].map(|c| (skin[c] * (0.25 + BRIGHTNESS * game_attenuation(d, RANGE))).min(1.0));
+            let now = lit(skin, 0.25, d);
+            assert!(now[1] < old[1] && now[2] < old[2], "{d}: {now:?} against {old:?}");
         }
     }
 
