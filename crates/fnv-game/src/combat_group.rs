@@ -178,7 +178,8 @@ pub struct Flight {
     pub arrived: Option<f64>,
     /// When it was last cornered at its spot and its confidence went up for that
     /// ([`Game::cornered_anew`], #7053): kept when it flees on from the same foe, forgotten
-    /// when that foe leaves the boost radius.
+    /// when that foe leaves the boost radius or the fight loses it (not when it is
+    /// briefly out of sight within the radius, #7930).
     pub cornered: Option<f64>,
     /// Whether a function started it (`ForceFlee`) rather than the combat AI's own morale
     /// check; only such a flight ends with `RemoveScriptPackage` [documented:
@@ -596,8 +597,9 @@ impl Game<'_> {
 
     /// Whether fleeing `actor`, at its flee spot (or cornered where it stands), is cornered
     /// anew there, so its confidence goes up and it checks again ([`Game::boost_confidence`]).
-    /// `near`: the foe it flees, seen, is within fCombatFleeBoostConfidenceTargetRadius of
-    /// it; `hurt`: it took a fresh hit there. Being cornered is an event, the foe coming
+    /// `in_radius`: the foe it flees, still tracked (its fight not Lost), is within
+    /// fCombatFleeBoostConfidenceTargetRadius of it; `seen`: it sees that foe now; `hurt`: it
+    /// took a fresh hit there. Being cornered is an event, the foe coming
     /// near [documented: GECK wiki Confidence, Flee Behavior: "An enemy comes within
     /// (gamesetting) distance"], not a state checked again every update: an actor that
     /// stays cornered (no way out, `fnv_ai` `flee_from`) is cornered again only once
@@ -606,15 +608,22 @@ impl Game<'_> {
     /// turned to fight within four updates and a child (#2438) searched for a way out every
     /// update]. A hit while near counts as this cornering (true) and restarts the wait, so
     /// one hit is one boost. Running to its spot (not arrived) it is not cornered.
-    pub fn cornered_anew(&mut self, actor: FormId, near: bool, hurt: bool) -> bool {
+    ///
+    /// Leaving the radius is the foe's distance, not its sight: a foe still within the
+    /// radius that it briefly cannot see (a pillar, a doorway) corners it anew on none of
+    /// those updates, and the last cornering stands, so sight coming back is no new
+    /// cornering [design, #7930: before, one unseen update ended the cornering and the
+    /// next seen one boosted it again at once]. Only the foe out of the radius (or the
+    /// fight gone Lost, [`Game::threat_gone`]) ends it.
+    pub fn cornered_anew(&mut self, actor: FormId, in_radius: bool, seen: bool, hurt: bool) -> bool {
         let now = self.time;
         let wait = self.group_settings().flee_wait;
         let Some(f) = self.awareness.tactics.flights.get_mut(&actor) else { return false };
-        if !near {
+        if !in_radius {
             f.cornered = None;
             return false;
         }
-        if f.arrived.is_none() {
+        if !seen || f.arrived.is_none() {
             return false;
         }
         let anew = hurt || f.cornered.is_none_or(|t| now - t >= wait);
@@ -622,6 +631,16 @@ impl Game<'_> {
             f.cornered = Some(now);
         }
         anew
+    }
+
+    /// The foe fleeing `actor` flees from has truly gone for now: out of reach of its
+    /// fight (Lost, its detection's memory over, or not in the loaded area), so its last
+    /// cornering ends and the foe coming back corners it anew ([`Game::cornered_anew`],
+    /// #7930) [design].
+    pub fn threat_gone(&mut self, actor: FormId) {
+        if let Some(f) = self.awareness.tactics.flights.get_mut(&actor) {
+            f.cornered = None;
+        }
     }
 
     /// Whether `actor`, in a combat state, flees and has reached its flee spot (or is

@@ -831,6 +831,11 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
+            // NVForever (2026-12-13, #7875): which present mode a change of the window's
+            // present mode took, of the ones the surface offers.
+            if window.present_mode_changed {
+                bevy_log::info!("window surface present mode: {:?} asked, {:?} taken (the surface offers {:?})", window.present_mode, data.configuration.present_mode, caps.present_modes);
+            }
             // NVForever HDR output: the HDR row changed: the surface takes fp16 scRGB or its SDR
             // format again, with no restart (nvforever hdr.rs).
             if nvf_hdr_changed {
@@ -883,12 +888,15 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
         .iter()
         .copied()
         .find(|fallback| caps.present_modes.contains(fallback))
+        // NVForever (2026-12-13, #7875): a surface that reports no present modes (its
+        // capabilities not read, e.g. a lost surface) gets FIFO, which every Vulkan surface must
+        // offer, with a warning; upstream panics (`unreachable!`).
         .unwrap_or_else(|| {
-            unreachable!(
-                "Fallback system failed to choose present mode. \
-                            This is a bug. Mode: {:?}, Options: {:?}",
+            bevy_log::warn!(
+                "window surface offers none of {fallbacks:?} for {:?} (it offers {:?}): FIFO",
                 window.present_mode, &caps.present_modes
             );
+            wgpu::PresentMode::Fifo
         });
     if new_present_mode != present_mode && fallbacks.contains(&present_mode) {
         info!("PresentMode {present_mode:?} requested but not available. Falling back to {new_present_mode:?}");
