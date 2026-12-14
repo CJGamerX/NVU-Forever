@@ -365,8 +365,8 @@ on the player as soon as the player attacks one. Built as `Game::evil_area_alert
 - **The area**: the loaded cells. Indoors the victim's own cell (Vault 3 is three
   interior cells, Vault3a Recreation Area, Vault3b Living Quarters, Vault3c Maintenance
   Wing [observed: `fnvtool world cells`], and only the one the player is in is loaded);
-  outdoors the exterior within the alarm radius (9,216 units, combat-groups.md §1) of
-  the victim.
+  outdoors the exterior within `FAR_ALARM_RADIUS` (9,216 units, the combat alarm's reach
+  before #8021, combat-groups.md §1) of the victim.
 - **What they do**: each holds a grudge against the player (`Assist`) and gets an alarm
   at the player's position (`Cause::Ally`), as an assisting ally does (§10.3), so it is
   Alert at once and fights when it detects the player:
@@ -792,10 +792,13 @@ After each round of measurements (`detection.rs`), an actor that **started fight
 ratio at or above (confidence threshold + 0.5) × the alarm confidence multiplier (the
 wiki's example, 3: no game setting of FalloutNV.esm names it) [documented]. An actor that
 **noticed** a hostile (Normal → Alert) alarms them too [design: the owner's "alerting
-their friends when they sense an enemy presence"]. Who hears it: the actors measured in
+their friends when they sense an enemy presence"], but only within `NOTICE_ALARM_RADIUS`
+(1,024 units, our own value, #8021). Who hears it: the actors measured in
 that round (drawn, near the player) and the other actors of the loaded cells, within
-`ALARM_RADIUS` (9,216 units [design on the original's farthest combat allies, 9,026];
-2,048 until the owner's playtest list 5 item 31, 4,096 until #972), that are
+the sender's detection reach (`Game::alarm_reach`: fSneakMaxDistance, 2,500 indoors, and
+× fSneakExteriorDistanceMult, 5,000 outdoors [design on the documented settings, #8021];
+9,216 units until #8021, 2,048 until the owner's playtest list 5 item 31, 4,096 until
+#972; combat-groups.md §1), that are
 its own kind (§12.4) or an ally or friend whose Assistance helps it; never against their
 own ally or friend. Its own kind that never starts a fight and helps nobody (Aggression
 Unaggressive, Assistance Helps Nobody) does not hear it: it fights only for itself

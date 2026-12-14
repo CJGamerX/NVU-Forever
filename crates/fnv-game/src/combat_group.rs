@@ -27,7 +27,9 @@
 //! On top, NVForever's own design [design]:
 //! - an actor that **notices** a hostile (Normal → Alert) alarms its allies near it too,
 //!   so a camp wakes as one (the owner's list 2: "alerting their friends when they sense
-//!   an enemy presence");
+//!   an enemy presence"), but only those within [`NOTICE_ALARM_RADIUS`] (#8021);
+//! - an alarm reaches as far as an actor can perceive anything, fSneakMaxDistance (times
+//!   fSneakExteriorDistanceMult outdoors): [`Game::alarm_reach`] (#8021);
 //! - an actor whose current package skips Fallout behaviour without Observe Combat
 //!   Behavior takes no alarm [observed: HELIOS One's stasis protectrons on
 //!   ProtectronNotActive stay on their pods while one of them fights, #1977];
@@ -220,6 +222,11 @@ pub struct GroupSettings {
     /// The alarm confidence multiplier [documented: Confidence, "say it is 3"; no game
     /// setting found].
     pub alarm_confidence_mult: f64,
+    /// How far a combat alarm reaches in an interior and in an exterior, game units: the
+    /// detection reach, fSneakMaxDistance and that times fSneakExteriorDistanceMult
+    /// (`crate::detection::Settings::max_distance`) [documented: the settings, GECK wiki
+    /// Category:Detection; design: using them as the alarm's reach, #8021].
+    pub alarm_reach: [f32; 2],
 }
 
 impl Default for GroupSettings {
@@ -236,11 +243,20 @@ impl Default for GroupSettings {
             search_exterior: [512.0, 1024.0, 2048.0],
             remove_search_count: 1,
             alarm_confidence_mult: 3.0,
+            // The detection settings' documented defaults (`crate::detection::Settings`).
+            alarm_reach: [2500.0, 5000.0],
         }
     }
 }
 
 impl GroupSettings {
+    /// How far an alarm reaches (`Game::alarm_reach`): [`GroupSettings::alarm_reach`] for
+    /// an interior or an exterior, no farther than [`NOTICE_ALARM_RADIUS`] for a `notice`.
+    pub fn reach(&self, exterior: bool, notice: bool) -> f32 {
+        let reach = self.alarm_reach[usize::from(exterior)];
+        if notice { reach.min(NOTICE_ALARM_RADIUS) } else { reach }
+    }
+
     pub fn read(g: &Game) -> GroupSettings {
         let d = GroupSettings::default();
         let s = |name: &str, v: f32| crate::combat::setting(g, name, v as f64) as f32;
@@ -263,17 +279,31 @@ impl GroupSettings {
             ],
             remove_search_count: s("iCombatTargetLostRemoveSearchCount", d.remove_search_count as f32).max(1.0) as u32,
             alarm_confidence_mult: d.alarm_confidence_mult,
+            alarm_reach: {
+                let detection = crate::detection::Settings::read(g);
+                [detection.max_distance(false) as f32, detection.max_distance(true) as f32]
+            },
         }
     }
 }
 
-/// Allies within this distance of an actor that starts fighting or notices a hostile hear
-/// its alarm, game units [design: the wiki gives none. Half a cell (2,048) until the
-/// owner's playtest list 5 item 31, a whole cell (4,096) until #972; now the farthest
-/// pair of combat allies the original listed in the Goodsprings gunfight, 9,026 units
-/// (median 1,044, 95th percentile 4,864) [observed: observer-jip-audit-2026-10-25.md
-/// §3.5], rounded up to a quarter cell; docs/spec-notes/combat-groups.md §1].
-pub const ALARM_RADIUS: f32 = 9216.0;
+/// The reach the combat alarm had until #8021, game units, kept for the two wider calls
+/// that are not the combat alarm: the foes a teammate takes up against
+/// (`Game::teammates_assist`, #3456) and an Evil faction's area (`crate::provocation`,
+/// the owner's decision on #1538). [design: the farthest pair of combat allies the
+/// original listed in the Goodsprings gunfight, 9,026 units (median 1,044, 95th
+/// percentile 4,864) [observed: observer-jip-audit-2026-10-25.md §3.5], rounded up to a
+/// quarter cell. That measures who was in one combat group, not how far one alarm
+/// carries; docs/spec-notes/combat-groups.md §1]
+pub const FAR_ALARM_RADIUS: f32 = 9216.0;
+
+/// How far the alarm of an actor that only **notices** a hostile (Normal → Alert)
+/// reaches, game units; never past [`Game::alarm_reach`] [design, #8021: our own value,
+/// not the original's. A quarter cell, about the median distance between an actor and
+/// its combat allies in the original's Goodsprings gunfight, 1,044 units [observed:
+/// observer-jip-audit-2026-10-25.md §3.5], so the actors of one camp or group wake
+/// together and the next group stays at its post; docs/owner-review.md].
+pub const NOTICE_ALARM_RADIUS: f32 = 1024.0;
 
 /// The groups' state: strengths, posts, flights, boosts, searches done. Not saved
 /// (fights are not saved).
@@ -437,6 +467,22 @@ impl Game<'_> {
                 s
             }
         }
+    }
+
+    /// How far `actor`'s alarm reaches, game units (#8021): an actor that starts fighting
+    /// reaches the allies within its detection reach, fSneakMaxDistance (2,500 units in
+    /// FalloutNV.esm [observed]) in an interior and that times fSneakExteriorDistanceMult
+    /// (2, so 5,000) outdoors or where its cell is not known [design: the alarm goes as far
+    /// as an actor perceives anything, so allies that could see or hear the fight join and
+    /// the next camp does not. It covers the 95th percentile of the original's combat
+    /// allies in the Goodsprings gunfight, 4,864 units, and none of the Legion miners at
+    /// 2,038 units and more joined in Techatticup's interior (observer check 241)
+    /// [observed]; whether the original's alarm is this distance is a hypothesis].
+    /// `notice`: the actor only noticed a hostile (Normal → Alert); then no farther than
+    /// [`NOTICE_ALARM_RADIUS`] [design].
+    pub fn alarm_reach(&mut self, actor: FormId, notice: bool) -> f32 {
+        let exterior = self.cell_of(actor).is_none_or(|c| crate::functions::fo3::exterior(self, c));
+        self.group_settings().reach(exterior, notice)
     }
 
     /// A name for the side `actor` fights on, for logs: the Editor ID of its faction
@@ -760,8 +806,8 @@ impl Game<'_> {
 
     /// After a round of measurements and [`Game::settle_awareness`]: every actor that
     /// started fighting (→ Combat) or noticed a hostile (Normal → Alert) since the
-    /// engine last took the changes alarms its comrades within [`ALARM_RADIUS`] (module
-    /// notes): those measured in this round (`near`: drawn, in the high process) and the
+    /// engine last took the changes alarms its comrades within [`Game::alarm_reach`]
+    /// (module notes): those measured in this round (`near`: drawn, in the high process) and the
     /// other actors of the loaded cells (`alarm_hearers`). The alarm names the
     /// first of the foe's side to start ([`Game::first_starter`]). An alarm passed on by
     /// an ally is not passed on again. Returns how many were alarmed.
@@ -805,8 +851,9 @@ impl Game<'_> {
                     continue;
                 }
             }
+            let reach = self.alarm_reach(c.actor, !combat);
             for (&receiver, &where_) in &hearers {
-                if receiver == c.actor || receiver == about || receiver == FormId::PLAYER_REF || (where_[0] - from[0]).hypot(where_[1] - from[1]) > ALARM_RADIUS {
+                if receiver == c.actor || receiver == about || receiver == FormId::PLAYER_REF || (where_[0] - from[0]).hypot(where_[1] - from[1]) > reach {
                     continue;
                 }
                 if self.is_dead(receiver) || !self.present(receiver) || self.awareness.state(receiver) == State::Combat || self.combat_disabled(receiver) || self.is_frenzied(receiver) {
@@ -1042,6 +1089,26 @@ mod tests {
         assert!((p - 0.2).abs() < 1e-9);
         let g = group_threat_ratio(&mine, &theirs).unwrap();
         assert!(!flees(g, 0.375, 0.0) && flees(p, 0.375, 0.0));
+    }
+
+    #[test]
+    fn the_alarm_reach_defaults_to_the_detection_reach() {
+        // #8021: the documented defaults of fSneakMaxDistance and fSneakExteriorDistanceMult.
+        let d = crate::detection::Settings::default();
+        assert_eq!(GroupSettings::default().alarm_reach, [d.max_distance(false) as f32, d.max_distance(true) as f32]);
+        assert!(NOTICE_ALARM_RADIUS < GroupSettings::default().alarm_reach[0]);
+        assert!(GroupSettings::default().alarm_reach[1] < FAR_ALARM_RADIUS);
+    }
+
+    #[test]
+    fn the_alarm_reaches_twice_as_far_outdoors_and_a_notice_less_far() {
+        // #8021: fSneakMaxDistance in an interior, × fSneakExteriorDistanceMult outdoors;
+        // the notice alarm no farther than NOTICE_ALARM_RADIUS, nor than the combat reach.
+        let s = GroupSettings::default();
+        assert_eq!((s.reach(false, false), s.reach(true, false)), (2500.0, 5000.0));
+        assert_eq!((s.reach(false, true), s.reach(true, true)), (NOTICE_ALARM_RADIUS, NOTICE_ALARM_RADIUS));
+        let short = GroupSettings { alarm_reach: [600.0, 1200.0], ..s };
+        assert_eq!((short.reach(false, true), short.reach(true, true)), (600.0, NOTICE_ALARM_RADIUS));
     }
 
     #[test]

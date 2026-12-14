@@ -24,6 +24,18 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 1: felt in every fight or every session
 
+- **How far an enemy's alarm reaches (#8021).** One enemy noticing or fighting the player
+  pulled every one of its kind within 9,216 units to the player, so a camp or a whole area
+  came at once. Now an enemy that starts fighting alarms its allies within its detection
+  reach (2,500 units indoors, 5,000 outdoors: fSneakMaxDistance and its exterior
+  multiplier, the game's own settings), and one that only notices the player alarms those
+  within 1,024 units, our own value (about the median distance between allies in the
+  original's Goodsprings gunfight), so one group wakes and the next stays at its post. If
+  you rule otherwise: a longer notice reach (2,048, as before your list 5 item 31) wakes
+  bigger camps at once; no notice alarm at all leaves only the combat alarm the GECK wiki
+  documents; and the old 9,216 could come back as an option ("Wider enemy alarm", off by
+  default), as the reporter suggested. Teammates' foes and the Evil-faction area (#1538)
+  keep 9,216 ([combat groups](spec-notes/combat-groups.md) §1).
 - **A melee creature barely faster than you cannot keep hitting you when you back away
   (#3256).** [observed: runs on the Searchlight Airport runway, main 069ef9bde,
   2026-11-21, the player backing away at a run for 12 s, 20,000 health, no god mode]

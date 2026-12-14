@@ -18,9 +18,33 @@ town's side.
 - **The original** [observed: §3.5]: in the Goodsprings gunfight an actor's combat allies
   stood a median 1,044 units from it, 4,864 at the 95th percentile and up to 9,026
   (19,752 pairs).
-- **NVForever** [design]: an actor that starts fighting or notices a hostile alarms
-  comrades within `ALARM_RADIUS`, **9,216 units** (the farthest observed pair rounded up
-  to a quarter cell; 2,048 until playtest list 5 item 31, 4,096 until #972).
+- **The original, indirectly** [observed: observer check 241, TechatticupMineInterior]:
+  after `SendAssaultAlarm`, the 9 Legion members 145-1,872 units from the player fought
+  for the rest of the 10 s and none of the 8 at 2,038 units and more joined, so their
+  combat alarms did not carry that far in that interior. No alarm distance is documented
+  [documented: GECK wiki Confidence, Combat pages]; `fAIRadiusToRunDetectionExterior` /
+  `Interior` and `fCombatCollectAlliesTimer` are not in FalloutNV.esm and not read (#2341).
+- **NVForever** (#8021; [design] unless tagged):
+  - An actor that **starts fighting** alarms comrades within its detection reach
+    (`Game::alarm_reach`): fSneakMaxDistance, 2,500 units in FalloutNV.esm, in an interior,
+    and that times fSneakExteriorDistanceMult (2, so 5,000) outdoors or where its cell is
+    not known [documented: the settings, GECK wiki Category:Detection; observed: the
+    FalloutNV.esm values, #2341; design: that the alarm reaches as far as an actor
+    perceives anything]. That covers the 95th percentile of the Goodsprings pairs above
+    (4,864) and fits check 241; that the original's alarm is this distance is a
+    hypothesis.
+  - An actor that only **notices** a hostile (Normal → Alert) alarms comrades within
+    `NOTICE_ALARM_RADIUS`, **1,024 units**, never past its combat reach [design: our own
+    value, a quarter cell, about the median Goodsprings pair (1,044): one camp or group
+    wakes together, the next stays at its post; owner-review.md].
+  - Before #8021 both reached `ALARM_RADIUS` = 9,216 units (the farthest observed pair
+    rounded up to a quarter cell; 2,048 until playtest list 5 item 31, 4,096 until #972):
+    one coyote, gecko or Fiend noticing the player sent every one of its kind in a camp
+    or area walking to the player (#8021, #2341). That value stays, as
+    `FAR_ALARM_RADIUS`, only for the foes a teammate takes up against (#3456) and an
+    Evil faction's area (#1538, the owner's decision); both are unchanged.
+  - A receiver that later detects the foe itself goes to Combat and sends its own alarm,
+    so a fight still spreads group by group as its members see the player.
 - Hearers are the actors measured in that detection round (drawn, in the high process)
   **and** the other actors of the loaded cells, at the position the world keeps for them
   [design: the original's allies reached past the actors near the player; our engine

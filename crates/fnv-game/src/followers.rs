@@ -25,7 +25,7 @@ use fnv_script::vm::Value;
 use fnv_sim::FormId;
 
 use crate::awareness::Cause;
-use crate::combat_group::ALARM_RADIUS;
+use crate::combat_group::FAR_ALARM_RADIUS;
 use crate::detection::Band;
 use crate::functions::{Args, Ctx};
 use crate::game::Game;
@@ -353,10 +353,10 @@ impl Game<'_> {
     /// in the player faction for the purposes of combat"; design: the alarm, as for an
     /// ally's assistance, without the Assistance check]. Called with
     /// `Game::call_allies`. Only foes it could know of count: in the teammate's own space
-    /// (worldspace, or interior cell) and within [`ALARM_RADIUS`] of the teammate or of
-    /// the player [design, #3456: the wiki gives no reach for a teammate's help; this is
-    /// the reach within which comrades hear an actor's alarm, the one radius the code
-    /// already has for allies taking up a fight. Without it ED-E went Alert for a coyote
+    /// (worldspace, or interior cell) and within [`FAR_ALARM_RADIUS`] of the teammate or of
+    /// the player [design, #3456: the wiki gives no reach for a teammate's help; this was
+    /// the reach within which comrades heard an actor's alarm until #8021 narrowed that
+    /// one, kept here unchanged. Without it ED-E went Alert for a coyote
     /// left 89,686 units away in another worldspace and never walked to her Lonesome Road
     /// marker (observed: quest pilot, TTW sweep)]. Returns how many alarms were given.
     pub fn teammates_assist(&mut self) -> usize {
@@ -400,7 +400,7 @@ impl Game<'_> {
             })
             .collect();
         let pos = |g: &Self, r: FormId| g.world.peek(r).map(|s| s.pos).or_else(|| g.world.placed.get(r).map(|p| p.pos));
-        let within = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= ALARM_RADIUS;
+        let within = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= FAR_ALARM_RADIUS;
         let player_at = self.space_of(FormId::PLAYER_REF).zip(pos(self, FormId::PLAYER_REF));
         let mut given = 0;
         for t in mates {
