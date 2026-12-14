@@ -738,33 +738,44 @@ pub(super) enum WindowPublish {
     AtlasRefused,
 }
 
+#[cfg(test)]
+pub(super) struct PublishedTestSeed {
+    pub(super) here: Place,
+    pub(super) gen: u64,
+    pub(super) low: Point,
+    pub(super) revision: u64,
+    pub(super) budget: Budget,
+    pub(super) scene: Arc<PreparedScene>,
+    pub(super) tables: Arc<Tables>,
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct DriverTestState {
+    pub(super) handed: Option<(u64, Point)>,
+    pub(super) published: Option<Point>,
+    pub(super) revision: u64,
+    pub(super) want: Option<Point>,
+}
+
 impl Driver {
     #[cfg(test)]
-    pub(super) fn seed_published_for_test(
-        &mut self,
-        here: Place,
-        gen: u64,
-        low: Point,
-        revision: u64,
-        budget: Budget,
-        scene: Arc<PreparedScene>,
-        tables: Arc<Tables>,
-    ) {
-        self.budget = budget;
-        self.place = Some(here);
-        self.gen = gen;
-        self.revision = revision;
-        self.asked = revision;
-        self.published = Some(low);
-        self.want = Some(low);
-        self.handed = Some((gen, low));
+    pub(super) fn seed_published_for_test(&mut self, seed: PublishedTestSeed) {
+        self.budget = seed.budget;
+        self.place = Some(seed.here);
+        self.gen = seed.gen;
+        self.revision = seed.revision;
+        self.asked = seed.revision;
+        self.published = Some(seed.low);
+        self.want = Some(seed.low);
+        self.handed = Some((seed.gen, seed.low));
         let bounds = crate::rtgi_collect::capture::Bounds { min: Vec3::ZERO, max: Vec3::ZERO };
         self.scene = Some(SceneCpu {
-            gen,
+            gen: seed.gen,
             centre: Vec3::ZERO,
-            scene,
-            origin: low,
-            tables,
+            scene: seed.scene,
+            origin: seed.low,
+            tables: seed.tables,
             gathered: bounds,
             lamps: LampScan::new(Vec::new()),
             sources: None,
@@ -772,8 +783,13 @@ impl Driver {
     }
 
     #[cfg(test)]
-    pub(super) fn test_state(&self) -> (Option<(u64, Point)>, Option<Point>, u64, Option<Point>) {
-        (self.handed, self.published, self.revision, self.want)
+    pub(super) fn test_state(&self) -> DriverTestState {
+        DriverTestState {
+            handed: self.handed,
+            published: self.published,
+            revision: self.revision,
+            want: self.want,
+        }
     }
 
     pub(super) fn update_want(&mut self, camera: Vec3) -> Point {

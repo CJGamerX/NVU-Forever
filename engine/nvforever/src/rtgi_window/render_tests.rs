@@ -70,7 +70,7 @@ fn a_moving_sky_uses_the_latest_grid_including_an_empty_grid() {
 #[test]
 fn rebuilt_live_after_adjacent_atlas_refusal_reuploads_retained_non_identity_schedule_order() {
     use crate::rtgi_window::collect::WindowShape;
-    use crate::rtgi_window::driver::{atlas_bytes, Driver, WindowPublish, FIRST};
+    use crate::rtgi_window::driver::{atlas_bytes, Driver, DriverTestState, PublishedTestSeed, WindowPublish, FIRST};
     use crate::rtgi_window::schedule::places;
     use nvf_rtgi::{directions, prepare, Instance, Material, Mesh, SceneInput, SceneLimits};
     use nvf_rtgi_live::{Budget, Points, Tables};
@@ -111,7 +111,15 @@ fn rebuilt_live_after_adjacent_atlas_refusal_reuploads_retained_non_identity_sch
     let budget = Budget::new(atlas_bytes(&shape) + 4 * n as u64);
     let _held_atlas = budget.reserve("existing window atlas", atlas_bytes(&shape)).unwrap();
     let mut driver = Driver::new(Link::default(), aids);
-    driver.seed_published_for_test(HERE, 1, low_a, FIRST, budget.clone(), prepared.clone(), tables.clone());
+    driver.seed_published_for_test(PublishedTestSeed {
+        here: HERE,
+        gen: 1,
+        low: low_a,
+        revision: FIRST,
+        budget: budget.clone(),
+        scene: prepared.clone(),
+        tables: tables.clone(),
+    });
 
     let eye = Vec3::new(3.0, 0.0, 3.0);
     let mut schedule_gen = 0u64;
@@ -136,7 +144,15 @@ fn rebuilt_live_after_adjacent_atlas_refusal_reuploads_retained_non_identity_sch
     assert_eq!(low_b, [8, 0, 0]);
     assert_eq!(driver.wants_points(1, low_b), Some(1));
     assert!(matches!(driver.admit_points(HERE, 1, low_b, true), WindowPublish::AtlasRefused));
-    assert_eq!(driver.test_state(), (None, Some(low_a), FIRST, Some(low_b)));
+    assert_eq!(
+        driver.test_state(),
+        DriverTestState {
+            handed: None,
+            published: Some(low_a),
+            revision: FIRST,
+            want: Some(low_b),
+        }
+    );
 
     // 3) Return camera to the published window (low_a) before retry -> discards pending low_b and
     //    permits a same-generation rebuild at the existing revision FIRST.
