@@ -328,8 +328,15 @@ pub fn melee_attack_chance(cs: &CombatStyleDef, skill: f32, hand_to_hand: bool, 
 /// (module notes): Power Attack % Chance, plus Recoil/Stagger Bonus to Power Attack while
 /// the opponent recoils, plus Unconscious Bonus to Power Attack while it is unconscious,
 /// plus the Power Attack Fatigue Modifier at `fatigue` (0–1) [documented: GECK wiki
-/// Combat Style].
+/// Combat Style]. A Power Attack % Chance of 0 is never: neither the bonuses nor the
+/// modifier are added to it [hypothesis: the styles that set 0 are those of fighters that
+/// make no power attacks (fire ants, Protectrons, turrets), yet most of them carry the
+/// masters' usual modifier and bonuses, which would otherwise give them about 5 %;
+/// combat-ai.md §17.3, #7371].
 pub fn power_attack_chance(cs: &CombatStyleDef, opp: Opponent, fatigue: f32) -> f32 {
+    if cs.power_attack_chance <= 0.0 {
+        return 0.0;
+    }
     (cs.power_attack_chance + if opp.recoiling { cs.recoil_stagger_power_bonus } else { 0.0 } + if opp.unconscious { cs.unconscious_power_bonus } else { 0.0 } + power_attack_fatigue(cs, fatigue)).clamp(0.0, 100.0)
 }
 
@@ -494,6 +501,16 @@ mod tests {
         assert_eq!(power_attack_chance(&all, Opponent { recoiling: true, ..calm }, 0.0), 100.0);
         // The attack chance's own unconscious bonus.
         assert_eq!(melee_attack_chance(&cs, 0.0, false, Opponent { unconscious: true, ..calm }), 5.0);
+        // A chance of 0 stays 0 with a non-zero fatigue modifier and bonuses (#7371): rested,
+        // tired, recoiling or unconscious. Made-up values.
+        let zero = CombatStyleDef { power_attack_chance: 0.0, power_attack_fatigue_mod: (7.0, -12.0), recoil_stagger_power_bonus: 9.0, unconscious_power_bonus: 11.0, ..Default::default() };
+        for fatigue in [0.0, 0.5, 1.0] {
+            for opp in [calm, Opponent { recoiling: true, ..calm }, Opponent { unconscious: true, ..calm }] {
+                assert_eq!(power_attack_chance(&zero, opp, fatigue), 0.0, "fatigue {fatigue} {opp:?}");
+            }
+        }
+        // The same style at 1 % takes them all.
+        assert_eq!(power_attack_chance(&CombatStyleDef { power_attack_chance: 1.0, ..zero.clone() }, Opponent { recoiling: true, ..calm }, 0.0), 17.0);
     }
 
     #[test]

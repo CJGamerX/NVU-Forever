@@ -96,9 +96,11 @@
 //!   creature keeps its own reach and body from its target's centre instead
 //!   ([`creature_spacing`], [`creature_reach`]).
 //! - **Creatures' power attacks** (a radscorpion's sting): a creature's blow is a power
-//!   attack by its combat style's Power Attack % Chance [documented: GECK wiki Combat
-//!   Style], or [`FALLBACK_POWER_CHANCE`] where the style gives none [design: owner
-//!   2026-10-16, random power attacks where the rule is not found]; which one by the
+//!   attack by its combat style's Power Attack % Chance, with the recoil/stagger and
+//!   unconscious bonuses as people's [documented: GECK wiki Combat Style], or
+//!   [`FALLBACK_POWER_CHANCE`] where it has no style [design: owner 2026-10-16, random
+//!   power attacks where the rule is not found]; a style's 0 % is never (#7371: fire
+//!   ants, Protectrons, Mister Gutsies, turrets); which one by the
 //!   style's normal and forward shares, evenly where both are 0 [design], among those it
 //!   has clips for ([`AttackTimes::powers`]). It lands at its own clip's `Hit` key, deals
 //!   the creature's usual damage [design: no power damage rule is sourced] and carries
@@ -1076,8 +1078,8 @@ pub(crate) fn teammate_attack_rate(g: &mut fnv_game::game::Game, me: FormId, wea
     v
 }
 
-fn pick_power(style: Option<&fnv_game::data::CombatStyleDef>, have: &[(Power, f32)], fatigue: f32, u: f32, v: f32) -> (Option<(Power, f32)>, bool) {
-    let own = style.filter(|s| s.power_attack_chance > 0.0).map(|s| creature_power_chance(s, fatigue));
+fn pick_power(style: Option<&fnv_game::data::CombatStyleDef>, opp: Opponent, have: &[(Power, f32)], fatigue: f32, u: f32, v: f32) -> (Option<(Power, f32)>, bool) {
+    let own = style.map(|s| creature_power_chance(s, opp, fatigue));
     if have.is_empty() || u * 100.0 >= own.unwrap_or(FALLBACK_POWER_CHANCE) {
         return (None, own.is_none());
     }
@@ -1096,10 +1098,14 @@ fn pick_power(style: Option<&fnv_game::data::CombatStyleDef>, have: &[(Power, f3
     (have.last().copied(), own.is_none())
 }
 
-/// A creature's power attack chance: its style's, plus the Power Attack Fatigue Modifier
-/// at `fatigue` (docs/design/combat-ai.md §17.3).
-fn creature_power_chance(s: &fnv_game::data::CombatStyleDef, fatigue: f32) -> f32 {
-    (s.power_attack_chance + fnv_game::combat_style::power_attack_fatigue(s, fatigue)).clamp(0.0, 100.0)
+/// A creature's power attack chance: its style's, as a person's
+/// (`combat_style::power_attack_chance`: the recoil/stagger and unconscious bonuses for
+/// `opp`, the Power Attack Fatigue Modifier at `fatigue`, docs/design/combat-ai.md §17.3;
+/// #7371). A style's 0 % stays 0 %, its bonuses and modifier left out (§17.3
+/// [hypothesis]): only a creature with no style takes
+/// [`FALLBACK_POWER_CHANCE`].
+fn creature_power_chance(s: &fnv_game::data::CombatStyleDef, opp: Opponent, fatigue: f32) -> f32 {
+    fnv_game::combat_style::power_attack_chance(s, opp, fatigue)
 }
 
 /// The speed (units/s) above which a person moves for a power attack chosen by movement;
@@ -1991,6 +1997,10 @@ pub(crate) fn fight(
                         still.push(id);
                     }
                 }
+                // Lost (its detection's memory over) or its foe gone from the drawn
+                // area, a flight's last cornering ends: the foe coming back corners it
+                // anew (`Game::threat_gone`, #7930).
+                g.threat_gone(me);
                 continue;
             };
             if let Some(x) = f.fighters.get_mut(&id) {
@@ -2223,12 +2233,15 @@ pub(crate) fn fight(
                 Some(fl) => {
                     // Its foe, seen, within the boost radius corners it once, not on every
                     // update it stays there: again after the flee wait, a fresh hit or the
-                    // foe leaving the radius (`Game::cornered_anew`, #7053).
-                    let near = sees_now && away <= gs.flee_boost_radius;
+                    // foe leaving the radius (`Game::cornered_anew`, #7053). Out of sight
+                    // but still within the radius it is not cornered anew, and the last
+                    // cornering stands (#7930): the radius is the foe's distance, sight
+                    // only whether it corners now.
+                    let in_radius = away <= gs.flee_boost_radius;
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
                         let hurt = health < at_spot - 0.5;
-                        let cornered = g.cornered_anew(me, near, hurt);
+                        let cornered = g.cornered_anew(me, in_radius, sees_now, hurt);
                         let waited = g.time - arrived >= gs.flee_wait;
                         // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
                         // checks again; only hurt or cornered raise its confidence first
@@ -2255,7 +2268,7 @@ pub(crate) fn fight(
                     } else {
                         // On its way: never cornered, but the foe out of the radius ends
                         // the last cornering.
-                        g.cornered_anew(me, near, false);
+                        g.cornered_anew(me, in_radius, sees_now, false);
                     }
                 }
                 // A coward or a child checks at once, hurt or not (`Game::always_flees`,
@@ -3529,6 +3542,7 @@ pub(crate) fn fight(
                     // (`lunge_band`). Rolled once a band, by its style's chances.
                     let lame = g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) || g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY);
                     // (the lunges it may make, whether only a lunge goes)
+                    let opponent = Opponent { attacking: under_attack, recoiling: opp_recoiling, blocking: opp_blocking, unconscious: g.is_out_cold(target) };
                     let mut early: Option<(Vec<(Power, f32)>, bool)> = None;
                     // Whether a lunge would still find the target within reach at its
                     // `Hit` key (`lunge_reaches`); within reach as on the run.
@@ -3577,7 +3591,7 @@ pub(crate) fn fight(
                             // attack chance is rolled now.
                             let lunge_only = !ordinary_ok;
                             let power_ok = !lunge_only || {
-                                let chance = style.filter(|s| s.power_attack_chance > 0.0).map_or(FALLBACK_POWER_CHANCE, |s| creature_power_chance(s, fatigue));
+                                let chance = style.map_or(FALLBACK_POWER_CHANCE, |s| creature_power_chance(s, opponent, fatigue));
                                 next_unit(&mut f.lunge_rng) * 100.0 < chance
                             };
                             if wants && power_ok && (ordinary_ok || !lunge.is_empty()) {
@@ -3605,7 +3619,6 @@ pub(crate) fn fight(
                             guarding.insert(me, heading(global));
                         }
                     }
-                    let opponent = Opponent { attacking: under_attack, recoiling: opp_recoiling, blocking: opp_blocking, unconscious: g.is_out_cold(target) };
                     let attack = decide
                         && !blocks
                         && (early.is_some() || rushing || style.is_none_or(|s| {
@@ -3681,15 +3694,15 @@ pub(crate) fn fight(
                                 // alone was rolled already.
                                 let (p, fallback) = match &early {
                                     Some((lunge, true)) => (lunge.first().copied(), false),
-                                    Some((lunge, false)) => pick_power(style, lunge, fatigue, u, v),
-                                    None => pick_power(style, &no_leaps(have, lame || !lunge_lands), fatigue, u, v),
+                                    Some((lunge, false)) => pick_power(style, opponent, lunge, fatigue, u, v),
+                                    None => pick_power(style, opponent, &no_leaps(have, lame || !lunge_lands), fatigue, u, v),
                                 };
                                 if p.is_some_and(|p| p.0 == Power::Forward) && early.is_some() {
                                     f.stats.lunges += 1;
                                 }
                                 if let Some((p, _)) = p {
                                     *f.stats.powers.entry(p.group()).or_default() += 1;
-                                    let chance = style.map(|s| creature_power_chance(s, fatigue)).filter(|_| !fallback).unwrap_or(FALLBACK_POWER_CHANCE);
+                                    let chance = style.map(|s| creature_power_chance(s, opponent, fatigue)).filter(|_| !fallback).unwrap_or(FALLBACK_POWER_CHANCE);
                                     info!("npc combat: {me_name} power attack {} at {target_name} ({chance:.0} %, {})", p.group(), if fallback { "fallback: its combat style gives none" } else { "from its combat style" });
                                 }
                                 p
@@ -4380,15 +4393,31 @@ mod tests {
     fn a_creatures_power_attack() {
         let both = [(Power::Normal, 0.4), (Power::Forward, 0.6)];
         // No style: the fallback chance, then evenly.
-        assert_eq!(pick_power(None, &both, 0.0, 0.1, 0.2), (Some((Power::Normal, 0.4)), true));
-        assert_eq!(pick_power(None, &both, 0.0, 0.1, 0.7), (Some((Power::Forward, 0.6)), true));
-        assert_eq!(pick_power(None, &both, 0.0, FALLBACK_POWER_CHANCE / 100.0, 0.7).0, None);
-        assert_eq!(pick_power(None, &[], 0.0, 0.0, 0.0).0, None);
+        assert_eq!(pick_power(None, Opponent::default(), &both, 0.0, 0.1, 0.2), (Some((Power::Normal, 0.4)), true));
+        assert_eq!(pick_power(None, Opponent::default(), &both, 0.0, 0.1, 0.7), (Some((Power::Forward, 0.6)), true));
+        assert_eq!(pick_power(None, Opponent::default(), &both, 0.0, FALLBACK_POWER_CHANCE / 100.0, 0.7).0, None);
+        assert_eq!(pick_power(None, Opponent::default(), &[], 0.0, 0.0, 0.0).0, None);
         // The style's chance and shares.
         let s = fnv_game::data::CombatStyleDef { power_attack_chance: 50.0, power_attack_dirs: [0.0, 100.0, 0.0, 0.0, 0.0], ..Default::default() };
-        assert_eq!(pick_power(Some(&s), &both, 0.0, 0.45, 0.1), (Some((Power::Forward, 0.6)), false));
-        assert_eq!(pick_power(Some(&s), &both, 0.0, 0.55, 0.1).0, None);
-        assert_eq!(pick_power(Some(&s), &both[..1], 0.0, 0.1, 0.9).0, Some((Power::Normal, 0.4)));
+        assert_eq!(pick_power(Some(&s), Opponent::default(), &both, 0.0, 0.45, 0.1), (Some((Power::Forward, 0.6)), false));
+        assert_eq!(pick_power(Some(&s), Opponent::default(), &both, 0.0, 0.55, 0.1).0, None);
+        assert_eq!(pick_power(Some(&s), Opponent::default(), &both[..1], 0.0, 0.1, 0.9).0, Some((Power::Normal, 0.4)));
+        // #7371: a style's 0 % is never, not the fallback (fire ants, Protectrons, turrets),
+        // even with a fatigue modifier and bonuses (made-up values; §17.3 [hypothesis]).
+        let never = fnv_game::data::CombatStyleDef { power_attack_chance: 0.0, ..Default::default() };
+        assert_eq!(pick_power(Some(&never), Opponent::default(), &both, 0.0, 0.0, 0.1), (None, false));
+        let recoiling = Opponent { recoiling: true, ..Opponent::default() };
+        let out = Opponent { unconscious: true, ..Opponent::default() };
+        let modded = fnv_game::data::CombatStyleDef { power_attack_chance: 0.0, power_attack_fatigue_mod: (7.0, -12.0), recoil_stagger_power_bonus: 40.0, unconscious_power_bonus: 60.0, ..Default::default() };
+        for opp in [Opponent::default(), recoiling, out] {
+            assert_eq!(pick_power(Some(&modded), opp, &both, 0.0, 0.0, 0.1), (None, false), "{opp:?}");
+        }
+        // A style above 0 takes the opponent's bonuses as people do.
+        let bonus = fnv_game::data::CombatStyleDef { power_attack_chance: 1.0, recoil_stagger_power_bonus: 40.0, unconscious_power_bonus: 60.0, ..Default::default() };
+        assert_eq!(pick_power(Some(&bonus), Opponent::default(), &both, 0.0, 0.1, 0.1).0, None);
+        assert!(pick_power(Some(&bonus), recoiling, &both, 0.0, 0.35, 0.1).0.is_some());
+        assert_eq!(pick_power(Some(&bonus), recoiling, &both, 0.0, 0.45, 0.1).0, None);
+        assert!(pick_power(Some(&bonus), out, &both, 0.0, 0.55, 0.1).0.is_some());
     }
 
     /// The `_male` 1hm power clips' lengths [observed: combat-rules.md §10.1]; hit times
@@ -4455,7 +4484,7 @@ mod tests {
         assert_eq!(no_leaps(&both, false), both.to_vec());
         assert_eq!(no_leaps(&both, true), vec![(Power::Normal, 0.4)]);
         // A creature whose only power attack is the leap makes a plain blow.
-        assert_eq!(pick_power(None, &no_leaps(&both[1..], true), 0.0, 0.0, 0.0).0, None);
+        assert_eq!(pick_power(None, Opponent::default(), &no_leaps(&both[1..], true), 0.0, 0.0, 0.0).0, None);
     }
 
     #[test]
