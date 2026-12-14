@@ -437,7 +437,7 @@ Doc's house and the Saloon (counted in the structure's line).
 ## What the main session measures (S1a, S1b)
 
 - Smoke: `rt-shadows-off`, `rt-shadows-plumb`, `rt-shadows-spike`, `rt-shadows-refused-rays`,
-  `rt-shadows-refused-limit`, `rt-shadows-refused-room`, `rt-shadows-travel` (tools/smoke/scenarios.toml).
+  `rt-shadows-refused-limit`, `rt-shadows-refused-room`, `rt-shadows-travel` (tools/smoke/scenarios/).
 - Warm restart with the pipeline list on (`NVF_PIPELINE_MANIFEST=1`): a spike run, then a spike
   run again (the complete summary of its RT recipes after the admission: at least one replayed,
   none failed or given up; no failure in the list; no validation error), then a run without the aid (the `held back` line, no

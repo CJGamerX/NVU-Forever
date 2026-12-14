@@ -193,7 +193,7 @@ The light level decides most of the visual term, and its measure is a hypothesis
   observer check 200]. Still open here: GetDetected at night with the Pip-Boy light
   on and off.
 
-  [design, #2573; tools/smoke/scenarios.toml] `detection-combat-target-sneak` uses
+  [design, #2573; tools/smoke/scenarios/] `detection-combat-target-sneak` uses
   the cleared Searchlight Airport runway at hour 12 with god mode. The player sneaks
   from 2 s and stands still. Fighter GoodspringsSettler01Ref (00104F03) and watcher
   GoodspringsSettler03Ref (00104F0A) have Perception 5 and Assistance 0; the watcher
