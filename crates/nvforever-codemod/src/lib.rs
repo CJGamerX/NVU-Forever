@@ -11,6 +11,8 @@ pub mod v02;
 pub mod v03;
 #[cfg(feature = "v031")]
 pub mod v031;
+#[cfg(feature = "v04")]
+pub mod v04;
 
 #[doc(hidden)]
 #[allow(

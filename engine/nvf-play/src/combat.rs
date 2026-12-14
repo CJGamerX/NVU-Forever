@@ -1072,6 +1072,9 @@ pub struct HitFeedback {
     pub target: Option<(String, f32, f32, f32)>,
     /// Hits the player took since [`player_flinch`] last looked.
     pub player_hits: Vec<PlayerHit>,
+    /// Hits the player took since the code mods were last told (`hit-taken`,
+    /// `codemod_p4a`), at most [`PLAYER_HITS_KEPT`].
+    pub player_hits_for_mods: Vec<PlayerHitAt>,
     /// Actors whose arm a hit crippled since [`disarm`] last looked.
     pub disarms: Vec<FormId>,
     /// Health the player lost to hits since the screen's blood last looked, each with
@@ -1085,6 +1088,45 @@ pub struct PlayerHit {
     pub crippled: bool,
     pub part_crippled: bool,
     pub torso_crippled: bool,
+}
+
+/// A hit the player took, as the code mods are told it (`hit-taken`): where it
+/// struck and the way it travelled (world, a unit vector; zeros when unknown),
+/// the body location (`GetHitLocation`'s index) and whether it crippled that part.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerHitAt {
+    pub point: [f32; 3],
+    pub direction: [f32; 3],
+    pub location: i32,
+    pub part_crippled: bool,
+}
+
+/// At most this many of the player's hits wait for the code mods; none read them
+/// without a mod, and the oldest go first.
+pub const PLAYER_HITS_KEPT: usize = 16;
+
+/// The player's hit for the code mods: the shot's own place and way when it has them
+/// (`GetHit3DData`), else from the attacker toward the player.
+fn player_hit_at(sim: &SimState, info: &HitInfo, part_crippled: bool) -> PlayerHitAt {
+    let player = ref_pos(sim, FormId::PLAYER_REF);
+    let direction = info
+        .hit_dir
+        .and_then(fnv_game::combat::unit_hit_dir)
+        .or_else(|| {
+            let (from, to) = (ref_pos(sim, info.attacker?)?, player?);
+            fnv_game::combat::unit_hit_dir([to[0] - from[0], to[1] - from[1], to[2] - from[2]])
+        })
+        .unwrap_or([0.0; 3]);
+    let point = info.hit_pos.or(player).unwrap_or([0.0; 3]);
+    PlayerHitAt { point, direction, location: info.location, part_crippled }
+}
+
+/// Keeps `hit` for the code mods, the oldest dropped past [`PLAYER_HITS_KEPT`].
+fn keep_for_mods(feedback: &mut HitFeedback, hit: PlayerHitAt) {
+    if feedback.player_hits_for_mods.len() >= PLAYER_HITS_KEPT {
+        feedback.player_hits_for_mods.remove(0);
+    }
+    feedback.player_hits_for_mods.push(hit);
 }
 
 /// Height above a destructible's position its stage explosions go off [design].
@@ -3928,6 +3970,9 @@ impl CombatWorld for PhysView<'_> {
         // and swings pass it, or one held (or left held) there stops every shot (#6943).
         if ignore.contains(&PLAYER) {
             f.exclude.extend(self.held);
+            // The player's own living bodies (a code mod's physical rig, under the player's
+            // reference): its shots and swings start inside them [design, owner 2026-12-12].
+            f.exclude.push(Key::Actor(FormId::PLAYER_REF.0));
         }
         // The shooter's own hit volume and character.
         f.exclude.extend(ignore.iter().filter(|&&a| a != PLAYER).flat_map(|&a| [Key::Actor(a as u32), Key::Character(a as u32)]));
@@ -3959,6 +4004,8 @@ impl CombatWorld for PhysView<'_> {
             normal: h.normal,
             distance: h.distance,
             actor: match h.owner {
+                // The player's own living bodies (a code mod's physical rig) are the player.
+                Owner::Actor { form_id, .. } if form_id == FormId::PLAYER_REF.0 => Some(PLAYER),
                 Owner::Actor { form_id, .. } => Some(form_id as ActorId),
                 _ if player_hit => Some(PLAYER),
                 _ => None,
@@ -6165,6 +6212,7 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
         // Still a hit: a crippled torso flinches (`player_flinch`).
         let torso_crippled = with_world(rt, sim, |rt| rt.game.is_crippled(FormId::PLAYER_REF, fnv_game::combat::TORSO));
         feedback.player_hits.push(PlayerHit { crippled: false, part_crippled: false, torso_crippled });
+        keep_for_mods(feedback, player_hit_at(sim, &info, false));
         let health = with_world(rt, sim, |rt| fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::HEALTH).unwrap_or(0.0));
         return Some(HitResult { health, immune: true, ..HitResult::default() });
     }
@@ -6185,7 +6233,9 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
     }
     if !r.died {
         let torso_crippled = with_world(rt, sim, |rt| rt.game.is_crippled(FormId::PLAYER_REF, fnv_game::combat::TORSO));
-        feedback.player_hits.push(PlayerHit { crippled: r.crippled, part_crippled: r.limb.is_some_and(|(_, c)| c <= 0.0), torso_crippled });
+        let part_crippled = r.limb.is_some_and(|(_, c)| c <= 0.0);
+        feedback.player_hits.push(PlayerHit { crippled: r.crippled, part_crippled, torso_crippled });
+        keep_for_mods(feedback, player_hit_at(sim, &info, part_crippled));
     }
     if r.died {
         stats.player_died = true;
@@ -9585,6 +9635,12 @@ mod tests {
     /// body part 0, centred at (100, 0, 10), and a head, part 1, at (140, 0, 10); with
     /// `stale`, the hit volume its ragdoll has not yet taken over from this frame.
     fn corpse_world(id: u32, stale: bool) -> PhysState {
+        bodies_world(id, stale, false)
+    }
+
+    /// [`corpse_world`]'s bodies, or with `living` a code mod's physical rig on a living
+    /// actor (`PhysWorld::add_living_ragdoll`), the same bodies on the living hit layer.
+    fn bodies_world(id: u32, stale: bool, living: bool) -> PhysState {
         use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
         use fnv_collide::{CollisionObject, Iso, Motion, Shape};
         let body = |shape: Shape, mass: f32| {
@@ -9609,7 +9665,12 @@ mod tests {
         let at = |p: [f32; 3]| Iso { translation: p, rotation: Iso::IDENTITY.rotation };
         let nodes = [at([100.0, 0.0, 10.0]), at([140.0, 0.0, 10.0])];
         let mut phys = PhysState::default();
-        phys.world.add_ragdoll(&fnv_phys::RagdollStart { form_id: id, ragdoll: &ragdoll, scale: 1.0, nodes: &nodes, velocity: [0.0; 3], parts: &[0, 1], asleep: true });
+        let start = fnv_phys::RagdollStart { form_id: id, ragdoll: &ragdoll, scale: 1.0, nodes: &nodes, velocity: [0.0; 3], parts: &[0, 1], asleep: true };
+        if living {
+            phys.world.add_living_ragdoll(&start);
+        } else {
+            phys.world.add_ragdoll(&start);
+        }
         // A trap's jointed bodies beside it: a placed object's, not a corpse.
         let trap = [at([100.0, 100.0, 10.0]), at([140.0, 100.0, 10.0])];
         phys.world.add_object_ragdoll(&fnv_phys::RagdollStart { form_id: id + 1, ragdoll: &ragdoll, scale: 1.0, nodes: &trap, velocity: [0.0; 3], parts: &[], asleep: true });
@@ -9617,6 +9678,19 @@ mod tests {
             phys.world.set_actor_volume(id, fnv_phys::HitVolume { feet: [100.0, 0.0, 2.0], radius: 20.0, height: 16.0, dead: true });
         }
         phys
+    }
+
+    #[test]
+    fn the_players_shots_pass_the_players_own_physical_rig() {
+        // A code mod's physical rig gives the player living hit bodies under the player's
+        // reference; the player's own shots struck them and hurt the player (owner,
+        // 2026-12-12: "the player ... take damage from their own fire arms").
+        let id = FormId::PLAYER_REF.0;
+        let mut phys = bodies_world(id, false, true);
+        let (from, to) = ([-300.0, 0.0, 10.0], [300.0, 0.0, 10.0]);
+        let struck = |phys: &mut PhysState, ignore: &[ActorId]| view(phys, None, None).ray(from, to, ignore).and_then(|h| h.actor);
+        assert_eq!(struck(&mut phys, &[PLAYER]), None, "the player's own shot passes its rig");
+        assert_eq!(struck(&mut phys, &[0x1234]), Some(PLAYER), "another's shot still strikes it, as the player");
     }
 
     #[test]

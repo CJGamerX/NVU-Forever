@@ -127,8 +127,11 @@ impl From<owned_handles::HandleKind> for modifier_types::HandleKind {
             | H::HudRtt
             | H::SkinnedRig
             | H::UiPanel
-            | H::SimAgent => {
-                unreachable!("API 0.3 handle is not part of API 0.2 modifier-types")
+            | H::SimAgent
+            | H::PoseClaim
+            | H::MovementClaim
+            | H::PhysicalRig => {
+                unreachable!("API 0.3/0.4 handle is not part of API 0.2 modifier-types")
             }
         }
     }
