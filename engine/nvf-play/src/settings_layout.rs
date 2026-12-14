@@ -356,7 +356,7 @@ mod shared_table_tests {
     /// #3032's volumetric light row and its strength; #3776's world decal limit row; #3780's texture size row;
     /// #3843's localized armor DT/DR row; the casino screens' poker tables and Caravan tips
     /// rows; the physical lighting, subsurface scattering and screen-space bounce light rows; the Light campfires row;
-    /// #4690's tonemapping preset row; the Pip-Boy glance row; the third-person body motion
+    /// #4690's tonemapping preset row; the Pip-Boy glance row and #6621's two glance size rows; the third-person body motion
     /// rows, owner 2026-12-07, #6536; #5771's Seamless doors row), by the group it registers with.
     pub(super) const KNOWN: &[(&str, &str)] = &[
         ("detached-camera", "Gameplay"),
@@ -397,6 +397,8 @@ mod shared_table_tests {
         ("sneak-bounding-box", "Gameplay"),
         ("light-campfires", "Gameplay"),
         ("seamless-doors", "Gameplay"),
+        // Persistent actors behind child-worldspace doors handed to the AI, off by default (#3052, #4286).
+        ("child-world-door-handoff", "Gameplay"),
         ("menu-pause", "Gameplay"),
         ("dialogue-goodbye-hint", "Gameplay"),
         ("reload-slows", "Gameplay"),
@@ -413,6 +415,7 @@ mod shared_table_tests {
         ("dialogue-look", "Gameplay"),
         ("dialogue-recentre", "Gameplay"),
         ("dialogue-zoom", "Gameplay"),
+        ("dialogue-free-camera", "Gameplay"),
         ("dynamic-crosshair", "Gameplay"),
         ("crosshair-style", "Gameplay"),
         ("crosshair-size", "Gameplay"),
@@ -438,6 +441,9 @@ mod shared_table_tests {
         ("sneak-gauges", "Gameplay"),
         ("UsePipBoy", "Gameplay"),
         ("PipBoyGlance", "Gameplay"),
+        // The glance's two size rows (#6621).
+        ("pipboy-glance-size-first-person", "Gameplay"),
+        ("pipboy-glance-size-third-person", "Gameplay"),
         ("kill-camera", "Gameplay"),
         ("vats-style", "Gameplay"),
         ("vats-slowdown", "Gameplay"),
@@ -734,8 +740,8 @@ mod shared_table_tests {
         hack-no-repeat-words hack-dud-when-full hack-spare-guessed hack-mark-guesses-as-duds \
         hack-keep-matching-chars hack-compact-guesses hack-replenish-bonus run-overencumbered over-run-ap over-jump-ap \
         npc-melee-part-damage disarm-needs-skill disarm-mult disarm-explode-mult cap-skills-by-special skill-cap-base \
-        skill-cap-per-special skill-cap-per-luck skill-cap-most cap-skills-spare-tagged hold-breath breath-activate breath-sway \
-        breath-ap scope-wheel-zoom wheel-cycles-hotkeys dpad-cycles-hotkeys keys-with-pad double-tap-ammo \
+        skill-cap-per-special skill-cap-per-luck skill-cap-most cap-skills-spare-tagged hold-breath breath-activate breath-sights breath-sway \
+        breath-ap scope-wheel-zoom wheel-cycles-hotkeys dpad-cycles-hotkeys keys-with-pad double-tap-ammo hotkey-two \
         improved-weather vats-stop-following-dead night-vision-toggle night-vision-off-first night-vision-by-day \
         kill-cam-outside-vats kill-cam-hit-location weather-trip-distance compass-pips-fade compass-places-fade \
         buffed-health-bars recent-dead-secs armor-sounds-3d mine-blasts-heard blasts-spare-items grabbed-weighs \
@@ -893,7 +899,7 @@ mod shared_table_tests {
         assert_eq!(all.len(), list.len());
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
-        assert_eq!(keys(&list, &l, "Gameplay")[..16], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
+        assert_eq!(keys(&list, &l, "Gameplay")[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-occlusion"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
@@ -989,7 +995,7 @@ mod shared_table_tests {
         let l = resolve_layout(&list);
         let closed = |p: &Placement| p.heading != Some("V.A.T.S.") && p.heading != Some("Camera");
         let g = lines(&list, &l, "Gameplay", closed);
-        assert_eq!(g[..15], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
+        assert_eq!(g[..18], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
         let p = l.placement_of(list.iter().position(|s| s.key == "vats-style").unwrap()).unwrap();
         assert_eq!(l.shown_count(&p, |_| true), 3);
         assert_eq!(l.shown_count(&p, |i| i != LayoutItem::Setting(list.iter().position(|s| s.key == "vats-slowdown").unwrap())), 2);
@@ -1086,6 +1092,12 @@ mod shared_table_tests {
         assert_eq!(next("tweak-revive-down-seconds"), "tweak-revive-on-cell-change");
         assert_eq!(next("tweak-hack-mark-guesses-as-duds"), "tweak-hack-keep-matching-chars");
         assert_eq!(next("tweak-hold-breath"), "tweak-breath-activate");
+        // #6527: the sights' held breath under Hold Breath, greyed without it; Hotkey 2 by
+        // Double-Tap Reload Changes Ammo, which frees key 2.
+        assert_eq!(next("tweak-breath-activate"), "tweak-breath-sights");
+        assert_eq!(next("tweak-double-tap-ammo"), "tweak-hotkey-two");
+        assert_eq!(at("tweak-breath-sights"), "Tweaks > Gameplay > Weapons and Reloading");
+        assert_eq!(at("tweak-hotkey-two"), "Tweaks > Quality of Life > Weapons and Aiming");
         assert_eq!(next("tweak-sync-categories"), "tweak-sync-categories-keep-empty");
         assert_eq!(next("tweak-jump-ap-cost"), "tweak-jump-ap-danger-only");
         assert_eq!(next("tweak-jump-ap-danger-only"), "tweak-jump-without-enough-ap");
@@ -1094,6 +1106,9 @@ mod shared_table_tests {
         assert_eq!(next("tweak-no-self-explosion-damage"), "tweak-no-self-explosion-non-hostiles");
         assert_eq!(needs("tweak-breath-activate").len(), 1);
         assert_eq!(needs("tweak-breath-activate")[0].parent, "tweak-hold-breath");
+        assert_eq!(needs("tweak-breath-sights").len(), 1);
+        assert_eq!(needs("tweak-breath-sights")[0].parent, "tweak-hold-breath");
+        assert!(needs("tweak-hotkey-two").is_empty());
         assert_eq!(needs("tweak-sync-categories-keep-empty").len(), 1);
         assert_eq!(needs("tweak-sync-categories-keep-empty")[0].parent, "tweak-sync-categories");
         assert_eq!(needs("tweak-revive-on-cell-change")[0].parent, "tweak-revive-companions");
@@ -1308,7 +1323,7 @@ mod android_profile_tests {
         assert_eq!(all.len(), list.len());
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
-        assert_eq!(keys(&list, &l, "Gameplay")[..16], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
+        assert_eq!(keys(&list, &l, "Gameplay")[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-occlusion"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
@@ -1345,7 +1360,7 @@ mod android_profile_tests {
         let l = resolve_layout(&list);
         let closed = |p: &Placement| p.heading != Some("V.A.T.S.") && p.heading != Some("Camera");
         let g = lines(&list, &l, "Gameplay", closed);
-        assert_eq!(g[..15], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
+        assert_eq!(g[..18], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
         let p = l.placement_of(list.iter().position(|s| s.key == "vats-style").unwrap()).unwrap();
         assert_eq!(l.shown_count(&p, |_| true), 3);
         assert_eq!(l.shown_count(&p, |i| i != LayoutItem::Setting(list.iter().position(|s| s.key == "vats-slowdown").unwrap())), 2);

@@ -519,7 +519,8 @@ pub struct App {
     /// The INI's `[Launcher] Exe` is inside the game folder and so not used
     /// ([`launch::find_game`]).
     exe_in_game_folder: bool,
-    child: Option<Child>,
+    /// The game started with Play, watched off the window's thread (src/watch.rs, #6520).
+    child: Option<crate::watch::Watch>,
     // The Benchmark page (#5085, src/bench.rs).
     /// A press of Run while its runs go; `None` when no benchmark runs.
     bench: Option<BenchPress>,
@@ -1460,16 +1461,18 @@ impl App {
     }
 
     fn game_running(&mut self) -> bool {
-        match &mut self.child {
-            Some(c) => match c.try_wait() {
-                Ok(None) => true,
-                ended => {
+        match &self.child {
+            // Never waits: the watch's own threads wait for the game and read its output
+            // (#6520: the window answered no more after the game ended for a lost device).
+            Some(w) => match w.poll() {
+                crate::watch::Poll::Running => true,
+                crate::watch::Poll::Ended(ended) => {
                     self.child = None;
                     self.reload_ini();
                     self.find_newest_save();
-                    // An error is said, with where the logs are; a clean exit only clears
-                    // "The game is starting…" (#2938).
-                    let said = ended.ok().flatten().and_then(|s| launch::exit_message(s.code(), s.success(), self.home.as_ref().map(EngineHome::logs).as_deref()));
+                    // An error is said, with where the logs are (a lost graphics device in
+                    // its own words); a clean exit only clears "The game is starting…" (#2938).
+                    let said = ended.message(self.home.as_ref().map(EngineHome::logs).as_deref());
                     match said {
                         Some(m) => self.message = Some((m, true)),
                         None if self.message.as_ref().is_some_and(|(m, _)| m == STARTING) => self.message = None,
@@ -1548,9 +1551,12 @@ impl App {
             }
         }
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
-        match launch::spawn(&exe, &start, &layers) {
-            Ok(c) => {
-                self.child = Some(c);
+        let logs = self.home.as_ref().map(EngineHome::logs);
+        let repaint = ctx.clone();
+        let started = launch::spawn(&exe, &start, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
+        match started {
+            Ok(w) => {
+                self.child = Some(w);
                 // The game started: a picture decode cut short from here on is not the picture's
                 // fault (docs/design/install-layout.md, picture-loading).
                 if let Some(h) = &self.home {
@@ -1940,9 +1946,13 @@ impl eframe::App for App {
         }
         if self.bench.as_ref().is_some_and(|b| b.run.ended.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if running {
+        } else if self.bench.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        // While only the game runs the window is not woken: the game's watch asks for a
+        // repaint when it ends (src/watch.rs). A window drawing every second through a
+        // graphics driver being reset for the game's lost device may stop answering
+        // (#6520 [hypothesis]).
         self.top_bar(ui);
         self.bottom_bar(ui, ctx, running);
         self.nav(ui);
