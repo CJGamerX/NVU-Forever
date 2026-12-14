@@ -113,6 +113,29 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   always full screen.
 - Registered in `engine/nvf-play/src/pipboy.rs`
 
+### `pipboy-glance-size-first-person`: Pip-Boy glance size, first person
+
+- On the page: How big the Pip-Boy glance's screen is drawn on the arm in first person. It keeps its place at any field of view.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: the screen held on the arm while the Pip-Boy Glance is up in first person is drawn
+  that much bigger or smaller. The glance's screen takes the same share of the window at any
+  Field of view setting; its place in the lower left is also kept at any field of view
+  (before this row it slid towards the middle of a wide view and off the edge of a narrow one).
+  The full Pip-Boy (Tab) is not changed. Not in the original (#6621).
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
+### `pipboy-glance-size-third-person`: Pip-Boy glance size, third person
+
+- On the page: How big the Pip-Boy glance's screen is drawn in the lower left in third person.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: in third person (and the free camera) the Pip-Boy Glance shows its screen flat in
+  the lower left of the window, over the world; this sizes it against the window's height,
+  so it is the same size at any field of view and aspect. The pointer follows the resized
+  screen. Not in the original (#6621).
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
 ### `sound-cover`: Sounds of the world cover your noise
 
 - On the page: On: while a louder sound plays near you (machines, voices, shots, creatures),
@@ -1367,8 +1390,10 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - On the page: Machine and game CPU use, read once a second. Game use is cores kept busy:
   1.0 is one full core.
 - In full: Machine and game CPU use, read once a second while shown. Windows uses
-  performance counters; Linux uses /proc; macOS uses Mach host statistics and getrusage. Missing machine readings say Not available. Game
-  use is cores kept busy: 1.0 is one full core.
+  performance counters; Linux and Android read machine use from /proc where available, and
+  Android reads game use from its process CPU clock; macOS uses Mach host statistics and
+  getrusage. Missing machine readings say Not available. Game use is cores kept busy: 1.0 is
+  one full core.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -1379,7 +1404,8 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - In full: GPU use, read once a second while shown. Windows: busiest engine across programs.
   Linux: NVIDIA NVML, then amdgpu, then DRM client time. DRM reads game use and says game;
   the other Linux sources read whole-device use. macOS: the GPU driver's whole-GPU utilisation
-  (IORegistry `PerformanceStatistics`). Missing readings say Not available.
+  (IORegistry `PerformanceStatistics`). Android uses readable mobile GPU counters for
+  whole-device use. Missing readings say Not available.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -1390,20 +1416,20 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - In full: The graphics memory the game holds against the budget the driver gives it
   (Vulkan's memory budget, read every 2 seconds). It is the driver's figure: it counts the
   blocks kept empty for reuse, so it is what the game holds, not the size of what is drawn.
-  Left out on a graphics chip that shares the machine's RAM, which has no budget of its own.
-  Marked ! while the game keeps fewer unused models and textures because it is near the
-  budget.
+  Desktop integrated GPUs leave out this row. Android includes unified device-local
+  heaps and shows only their capacity if the driver exposes no process budget. On desktop,
+  ! marks a budget that is keeping fewer unused models and textures.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-ram`: Counter: RAM
 
 - On the page: The game's RAM and the machine's RAM in use. Marked ! while under a tenth is
-  free and the game keeps fewer unused assets. Windows, Linux and macOS.
+  free and the game keeps fewer unused assets. Windows, Linux, macOS and Android.
 - In full: The game's memory in RAM (once a second while the counter shows: its working set
-  on Windows, resident set on Linux, memory footprint on macOS) and the share of the
-  machine's RAM in use (read every 2 seconds; on macOS the kernel's available-memory level).
-  Marked ! while the game keeps fewer unused models and textures because the machine has
-  under a tenth of its RAM free.
+  on Windows, resident set on Linux and Android, memory footprint on macOS) and the share of
+  the machine's RAM in use (read every 2 seconds; on macOS the kernel's available-memory
+  level). Marked ! while the game keeps fewer unused models and textures because the machine
+  has under a tenth of its RAM free.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-loaded`: Counter: loaded
@@ -1686,6 +1712,23 @@ below cover them all.
   it gets the old one). X or Delete clears it.
 - In full: kept under the control's name in [Controller] of NVForever.ini.
 
+## Controls › Movement
+
+The movement controls are the tab's own rows (above); after Sprint's stands its mode.
+
+### `sprint-mode`: Sprint mode
+
+- On the page: Hold: sprint while the Sprint control is held. Toggle: a press sprints until
+  you press it again, stop going forward, aim, attack, reload, sneak or run out of AP.
+- In full: Hold (the default) sprints while the Sprint control (its key, or its controller
+  button) is held, as before. Toggle: one press starts the sprint and it keeps going with
+  the control let go, until the control is pressed again or anything that stops a sprint
+  ends it (the keys not going ahead, aiming, attacking, reloading, sneaking, no AP left,
+  a hotkey swap, over-encumbered, in water); then it waits for a new press and never comes
+  back by itself. A press while one of those holds does nothing. Greyed while Sprint
+  (`sprint`, NVF Features › Gameplay) or its Global Toggle is off (#6634).
+- Registered in `engine/nvf-play/src/sprint.rs`
+
 ## Graphics › Quality
 
 ### `quality`: Quality preset
@@ -1707,8 +1750,13 @@ below cover them all.
   the first start): the preset is not taken when it holds Quality or a row the preset
   sets. Custom: those rows match none of
   them. A preset whose file is missing is not offered. Elsewhere a fresh install's default
-  stays 4 x 4 whatever the Quality row reads. The effects, anti-aliasing and the upscaler
-  keep their own rows (the Enhanced effects row is gone since the menu overhaul).
+  stays 4 x 4 whatever the Quality row reads. Every other Graphics row is in the Look by
+  Quality table (`quality::TABLE`, #6473) or left out with its reason. In this first slice
+  no tier lowers any of them (owner decision 2026-12-13): no tier sets a most in the
+  Enhanced look, and in the Vanilla look every effect's most is Off, where the effects
+  already are. The table's second slice sets the caps for Low, Medium and Steam Deck.
+  Anti-aliasing and the upscaler keep their own rows (Display); the Enhanced effects row is
+  gone since the menu overhaul.
 - More: docs/spec-notes/quality-presets.md
 - Registered in `engine/nvforever/src/quality.rs`
 

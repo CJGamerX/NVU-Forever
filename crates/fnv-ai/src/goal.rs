@@ -626,7 +626,11 @@ fn follow(game: &Game, actor: FormId, def: &PackageDef) -> Goal {
         Some(TargetKind::Reference(Some(r))) => r,
         Some(TargetKind::LinkedReference) => match linked {
             Some(l) => l,
-            None => return Goal::Missing("the actor has no linked reference to follow"),
+            // Chosen all the same (`PackageDef::needs_linked_ref`), the package leaves the
+            // actor where it stands [observed: the Primm NCR trooper 0x00156FF5, no XLKR,
+            // stayed on its editor position on DefaultFollowLinkedClose in all four census
+            // samples, issue #6030].
+            None => return Goal::Here,
         },
         Some(TargetKind::Reference(None)) => {
             return Goal::Missing("the reference to follow is not in the load order")

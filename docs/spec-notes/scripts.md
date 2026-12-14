@@ -283,7 +283,9 @@ unknown opcode and value parameters.
 `unmatched_elseif`, `unmatched_endif`, `unknown_opcode`, `raw_params`, `raw_token`,
 `raw_statement`, `misplaced_scriptname`, `begin_inside_block`, `if_open_at_begin`,
 `if_open_at_end`, `end_without_begin`, `statements_outside_blocks`, `unterminated_block`,
-`unterminated_if`. `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
+`unterminated_if`, `nested_too_deep` (a block opened inside `fnv_script::MAX_NESTING` = 128
+open ones: kept as one Raw statement and what it holds left out, so the tree stays shallow
+enough to walk [decision: #7909]). `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
 `duplicate_variable_index`, `undeclared_variable`, `variable_letter_mismatch`,
 `ref_index_out_of_range`, `scrv_undeclared_variable`; `fnvtool script decode` adds
 `remote_variable_unresolved`, `remote_variable_on_local_ref`,
