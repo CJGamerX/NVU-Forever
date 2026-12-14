@@ -109,8 +109,9 @@ clippy. A pull request that changes only docs skips those steps and passes at on
 push to the same branch or pull request cancels the run still in progress. The repository
 is public, so runner minutes are free. Since #3143 (2026-11-21) one Windows job,
 `windows-clippy`, lints both workspaces, so the `cfg(windows)` code is compiled and
-checked on every pull request; the tests on Windows and all of macOS are not run in CI:
-the local checks in CLAUDE.md cover them before each push. (The "one Linux job" above
+checked on every pull request. Since #7904 a second, `windows-play-tests`, runs the
+nvf-play library tests that reach Windows-only code (the rest of the tests on Windows and
+all of macOS are not run in CI: the local checks in CLAUDE.md cover them before each push). (The "one Linux job" above
 has been several parallel jobs with one `ci` result since #1956.) The parity job that needs game data
 stays in `parity-lab/ci/github-actions.yml`, a template for a self-hosted runner only.
 

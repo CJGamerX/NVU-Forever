@@ -3655,7 +3655,7 @@ pub fn update_sky(
     let in_studio = volume.3.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset_vals = volume.2.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let preset_light = preset_vals.lighting.resolve(sky.interior.is_some(), sky.sun_elevation());
-    let preset_atmo = preset_vals.atmosphere;
+    let preset_atmo = preset_vals.atmosphere.resolve(sky.interior.is_some(), sky.sun_elevation());
     let active_curve = crate::lights::active_tone_curve(volume.2.as_deref(), in_studio);
     // What the refresh below applies from the preset: sun (scales the exterior sun disc/glare
     // and the interior directional light), sky, ambient, fog_density, sky_saturation, and the

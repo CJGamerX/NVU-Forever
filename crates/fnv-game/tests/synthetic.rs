@@ -3230,6 +3230,82 @@ fn a_level_is_earned_by_experience_and_waits_for_no_one_hunting_the_player() {
     assert!(!experience::level_up_due(&g));
 }
 
+/// #3139: who counts as searching for the player (the sneak word's [CAUTION], the level-up
+/// gate) and as fighting it ([DANGER]): not a disabled actor, nor one with its AI off, nor
+/// one searching for a player it would not attack; a fight is still a fight.
+#[test]
+fn only_a_hostile_present_actor_with_its_ai_on_searches_for_the_player() {
+    use fnv_game::awareness::{Awareness, Cause, State, Target, Timers};
+    use fnv_game::detection::Band;
+    use fnv_game::experience;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let (npc, player) = (FormId(NPC_REF), FormId::PLAYER_REF);
+    let target = Target { band: Band::Noticed, value: -10.0, at: [0.0; 3], detected: Some(0.0), hidden_since: None };
+    let mut searching = Awareness { state: State::Alert, ..Default::default() };
+    searching.targets.insert(player, target);
+    g.awareness.actors.insert(npc, searching.clone());
+    assert!(g.searches_for_player(npc) && g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 1);
+
+    // Disabled: out of the game, it searches for nobody.
+    g.world.set_enabled(npc, false).unwrap();
+    assert!(!g.searches_for_player(npc) && !g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    g.world.set_enabled(npc, true).unwrap();
+    assert!(g.searches_for_player(npc));
+
+    // Its AI off (SetActorsAI 0), or every actor's (`tai`).
+    g.extra.entry(npc).or_default().ai_off = true;
+    assert!(!g.searches_for_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    g.extra.entry(npc).or_default().ai_off = false;
+    g.toggles.actors_ai_off = true;
+    assert!(!g.searches_for_player(npc));
+    g.toggles.actors_ai_off = false;
+    assert!(g.searches_for_player(npc));
+
+    // One that would not attack the player at its last settle: no [CAUTION], no gate.
+    g.awareness.calm_to_player.insert(npc);
+    assert!(!g.searches_for_player(npc) && !g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    // In Combat with the player it still fights it ([DANGER]) and holds the gate.
+    let mut fighting = Awareness { state: State::Combat, ..searching.clone() };
+    fighting.targets.insert(player, Target { band: Band::Detected, value: 10.0, ..target });
+    g.awareness.actors.insert(npc, fighting);
+    assert!(g.fights_player(npc) && g.hunts_player(npc));
+    assert!(!g.searches_for_player(npc));
+    g.world.set_enabled(npc, false).unwrap();
+    assert!(!g.fights_player(npc) && !g.hunts_player(npc), "a disabled actor fights nobody");
+    g.world.set_enabled(npc, true).unwrap();
+    g.awareness.calm_to_player.clear();
+
+    // The settle works the set out: calm exactly when it would not attack the player; a
+    // StartCombat order is hostility.
+    // (An alarm about the player keeps it Alert through the settle.)
+    let mut alarmed = searching.clone();
+    alarmed.alarm(player, [0.0; 3], 10.0, Cause::LostTarget, g.time, &Timers::default());
+    g.awareness.actors.insert(npc, alarmed.clone());
+    assert!(!g.would_attack(npc, player), "the fixture's NPC is no enemy of the player");
+    g.settle_awareness();
+    assert_eq!(g.awareness.get(npc).map(|a| a.state), Some(State::Alert));
+    assert!(g.awareness.calm_to_player.contains(&npc));
+    assert!(!g.searches_for_player(npc) && !g.hunts_player(npc));
+    assert_eq!(experience::hunters(&g), 0);
+    g.awareness.forced.insert((npc, player));
+    assert!(g.would_attack(npc, player), "an order to fight the player is hostility");
+    g.settle_awareness();
+    assert!(!g.awareness.calm_to_player.contains(&npc));
+    assert_eq!(g.searches_for_player(npc), g.awareness.get(npc).is_some_and(|a| a.state.searching()));
+    // Gone from the table: gone from the set.
+    g.awareness.actors.clear();
+    g.awareness.forced.clear();
+    g.awareness.calm_to_player.insert(npc);
+    g.settle_awareness();
+    assert!(g.awareness.calm_to_player.is_empty());
+}
+
 /// `Begin MenuMode 1` runs for any of the Pip-Boy's menus; `Begin MenuMode 1007` under a
 /// loading screen and `1056` while VATS marks, with nothing else running then
 /// (`game::menus`).
@@ -5685,7 +5761,7 @@ SetFunctionValue (Ar_DeepEquals aC aA)")), Ok(XVal::Num(0.0)));
 /// lists; the statements (`let`, `while`, …) are syntax and skipped. A name the compiler
 /// does not know at all is listed apart, with what the compiler said.
 #[test]
-#[ignore]
+#[ignore = "census report, run by hand: writes target/tmp/extender-census.txt"]
 fn extender_census() {
     const STATEMENTS: [&str; 8] = ["let", "while", "loop", "foreach", "break", "continue", "eval", "search"];
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
