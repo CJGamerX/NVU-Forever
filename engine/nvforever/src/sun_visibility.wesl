@@ -192,11 +192,11 @@ fn nvf_terrain_visibility(P: vec3<f32>, L: vec3<f32>) -> f32 {
     if (nvf_sun.mode.x & 2u) == 0u {
         return 1.0;
     }
-    let near = nvf_terrain_near(P, L);
+    let near_t = nvf_terrain_near(P, L);
     if (nvf_sun.mode.x & 64u) == 0u {
-        return near.x;
+        return near_t.x;
     }
-    return min(near.x, nvf_terrain_far(P, L, near.y));
+    return min(near_t.x, nvf_terrain_far(P, L, near_t.y));
 }
 
 // The near map's T at P (x) and its edge weight there (y: 1 inside, falling to 0 over the

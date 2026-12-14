@@ -1108,9 +1108,9 @@ fn follow_wanted(wanted: Res<TerrainShadowsProducerWanted>, mut heightfield: Res
 
 /// The far map's heightfield follows the switch (the row or its override), never the light in
 /// the air alone, and the developer aid can keep it off (docs/design/far-shadows.md §8).
-fn follow_far(wanted: Res<TerrainShadowsWanted>, aid: Option<Res<FarAid>>, mut far: ResMut<FarHeightfieldWanted>) {
+fn follow_far(wanted: Res<TerrainShadowsWanted>, aid: Option<Res<FarAid>>, far: Option<ResMut<FarHeightfieldWanted>>) {
     let want = wanted.0 && aid.is_none_or(|a| a.0);
-    if far.0 != want {
+    if let Some(mut far) = far.filter(|f| f.0 != want) {
         far.0 = want;
     }
 }

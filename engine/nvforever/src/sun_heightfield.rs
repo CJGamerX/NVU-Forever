@@ -943,6 +943,7 @@ pub struct HeightTracker {
 }
 
 impl HeightTracker {
+    #[cfg_attr(not(test), allow(dead_code))] // the game makes its trackers with `with_recentre`
     pub fn new(texel: f32, side: usize) -> HeightTracker {
         HeightTracker { generation: 0, world: None, grid: HeightGrid::new(texel, side) }
     }
