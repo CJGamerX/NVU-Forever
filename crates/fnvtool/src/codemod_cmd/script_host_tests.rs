@@ -307,8 +307,13 @@ fn scaffold_defaults_to_latest_supported_api_and_honors_explicit_api() {
     assert_eq!(luau_manifest.api, "0.3.1");
     assert_eq!(luau_manifest.runtime, fnv_codemod::Runtime::Luau);
 
-    // Explicit --api across every supported version for both Wasm and Luau.
-    for api in fnv_codemod::API_VERSIONS {
+    // Explicit --api across every version `codemod new` scaffolds, for both Wasm and Luau.
+    assert_eq!(ScaffoldRuntime::Wasm.supported_apis(), ScaffoldRuntime::Luau.supported_apis());
+    let apis: Vec<&str> = ScaffoldRuntime::Wasm.supported_apis().iter().map(|v| v.as_str()).collect();
+    // API 0.4 (the motion tier) is in the manifest's versions but not scaffolded: refused.
+    assert!(fnv_codemod::API_VERSIONS.contains(&"0.4") && !apis.contains(&"0.4"));
+    assert!(scaffold_in(temp.path(), "wasm-0-4", ScaffoldRuntime::Wasm, Some("0.4")).is_err());
+    for api in &apis {
         let wasm_id = format!("wasm-{}", api.replace('.', "-"));
         let wasm_out =
             scaffold_in(temp.path(), &wasm_id, ScaffoldRuntime::Wasm, Some(api)).unwrap();

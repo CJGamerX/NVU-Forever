@@ -1045,6 +1045,27 @@ with the pistol drawn and three quick shots. Names from `hudtemplates.xml` and
   original's crosshair does not spread** with the 9mm pistol [observed]. NVForever's
   spreading crosshair is the owner's design, on by default, with the original's look
   when "Dynamic crosshair" is off (reticle.md §6).
+- **The crosshair copy's `alpha`** is not in the template (vanilla's
+  `template_reticle_center` and the HUD mods' copies of it leave it out) and was not
+  among the traits read in the captures above. Three mods' scripts use
+  `HUDMainMenu\ReticleCenter\reticle_center\alpha` [documented: each script's source text
+  in its plugin, read with a plugin reader, not quoted]:
+  - Just Assorted Mods (JAM), Nexus `#66666`, version 4.6, `JustAssortedMods.esp`, script
+    `JDCMainLoopEventHandler`: its crosshair reads the number every frame, copies it to its
+    own tiles' alpha and sets the copy's `visible` 0.
+  - Quick Select (the Nuclear Sunset merge, version d2026.1.24, no Nexus page of its own),
+    `NS QuickSelect.esp`, scripts `QuickSelectShowMenu` and `QuickSelectCloseMenu`: opening
+    its menu stores the number and sets it 0, and closing it puts the number back.
+  - Nuclear Sunset Hardercore (part of the Nuclear Sunset list, version d2026.1.24),
+    `NS Hardercore.esp`, script `JWHMainLoopEventHandler`: its weapon wheel puts a stored
+    number back when it closes.
+
+  So the original must give a usable number there, or JAM's crosshair would never show and
+  the other two would put an unusable number back [hypothesis: 255 while the
+  crosshair shows; whether the original fades it, with the HUD opacity or otherwise, is
+  not captured]. NVForever gives the copy an `alpha` of 255 when it is built and the
+  template has none [design]; before that the read gave -999 and, with such a mod, no
+  crosshair was drawn at all.
 
 
 ### 14.5 The compass's scale and centre (2026-10-29)
@@ -1124,6 +1145,16 @@ every mark's `x` and `visible` under `compass_window/*:k/*:m`.]
   prompt heights in one run is untested. [design] Hold until another prompt or rebuild.
   One explicit name line uses 42, more use 80 [hypothesis]; automatic wrapping and
   further lines await font layout [design].
+- [design, #6229] With the game's font read, the tile HUD writes the name's height as
+  the name tile (`Info/*:7`) draws it: measured at the tile's own `font` (7 when it sets
+  none) and `wrapwidth`, the font's tallest glyph and a line pitch for each line after
+  the first (42 and 80 for one and two lines of font 7, menu-xml.md §3.1.2 [observed]).
+  A long name the tile wraps ("Sunset Sarsaparilla Crate") is so two lines high, and
+  what stands under it by that height (`[EMPTY]`, a mod's weight row, the subtitles)
+  is clear of its second line; the rule above stays the fallback without the tile or
+  the font (`tiles::draw::FontKit::prompt_name_height`). [hypothesis: that the original
+  wraps the name at the tile's `wrapwidth` and writes that height; observer check
+  6229-long-prompt-name-height]
 - [design] `engine/nvf-play/src/tiles.rs` supplies the latest `HudView` shares and
   `CompassView` marks, current weapon/ammo, accumulated radiation actor value and
   existing activation prompt. Drawing systems are unchanged; snapshots gathered

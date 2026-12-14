@@ -786,7 +786,7 @@ fn with_ray_and_p2b<R>(
                 w.queries_for_ray(a, d, len, &filter).ray(a, d, len, &filter)
             }
             fnv_game::ray::CastKind::CameraClearance => w.queries_no_hitvol().ray(a, d, len, &fnv_phys::world::Filter {
-                exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+                exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
                 no_dynamic: true,
                 no_actors: true,
                 ..Default::default()

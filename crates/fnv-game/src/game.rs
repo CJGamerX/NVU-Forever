@@ -1893,6 +1893,9 @@ pub struct Game<'a> {
     pub(crate) clone_seq: u32,
     /// Saved retired identities only; these do not participate in clone lookup.
     pub(crate) retired_scene_bases: BTreeMap<FormId, RetiredSceneBase>,
+    /// The placed corpses (Base Health 0) this game has laid out, or found laid out in the
+    /// save it loaded ([`Game::lay_out_corpses`], issue #7984). Saved.
+    pub(crate) corpses_laid_out: BTreeSet<FormId>,
     /// Lines for the console: what scripts print (PrintC, Print …) and script errors;
     /// the engine's console takes them each frame.
     pub console_out: Vec<String>,
@@ -2651,6 +2654,11 @@ pub struct Game<'a> {
     /// frame, nvf-play `coop_talk`; empty outside a session). Only the players' hits
     /// hurt them meanwhile, or nobody's ([`Game::coop_talk_kill`]; `combat::talk_guard`).
     pub coop_talking: BTreeSet<FormId>,
+    /// A co-op guest without Party mode: the actors whose StartConversation with this
+    /// player was refused (the talk is the host's, [`Game::open_dialogue`]), with when
+    /// (game seconds); E on one of them says to wait for the host
+    /// ([`Game::host_holds_talk`]). Not saved.
+    pub coop_host_talks: BTreeMap<FormId, f64>,
     /// Actors whose package change was held back because they were in a conversation with a
     /// player ([`Game::in_player_conversation`]), with the package asked for (what
     /// GetIsCurrentPackage answers meanwhile); each chooses again once it is over
@@ -2794,9 +2802,14 @@ pub struct Game<'a> {
     pub unhandled: BTreeMap<u16, u64>,
     /// Calls per opcode that reached a Layer 6 stub.
     pub stubbed: BTreeMap<u16, u64>,
-    unhandled_seen: BTreeSet<(u16, String)>,
-    arg_unread_seen: BTreeSet<(u16, String, usize)>,
-    stubs_seen: BTreeSet<(u16, String, String)>,
+    /// Which unit's calls of an unimplemented function were traced (the unit by its key,
+    /// shared with the unit: an `Arc<str>` orders as its text does, and checking a call
+    /// against the set copies no text, where a `String` key was one copy per call of such
+    /// a function, every frame [observed: 2026-12-12, the script profiler, 244-plugin load
+    /// order: scripts average 2.1 ms a frame]).
+    unhandled_seen: BTreeSet<(u16, std::sync::Arc<str>)>,
+    arg_unread_seen: BTreeSet<(u16, std::sync::Arc<str>, usize)>,
+    stubs_seen: BTreeSet<(u16, std::sync::Arc<str>, String)>,
     pub rng: ChaCha8Rng,
     /// The random numbers of the idle tree's talking gestures (`crate::idles`), kept
     /// apart so that picking them does not move the scripts' `rng`. Not saved.
@@ -2841,6 +2854,10 @@ pub struct Game<'a> {
     /// of [`GameConfig::max_steps`] for the whole call tree ([`Game::open_run`], #1991).
     runs_open: u32,
     run_steps: u64,
+    /// GetGameRestarted or GetGameLoaded answered true inside the open call tree: its
+    /// once-per-start setup may loop over every loaded form, so it gets the Script
+    /// Runner's budget ([`Game::opts`]); cleared when the next outermost run opens.
+    init_run: bool,
     /// Where the stack stood when the outermost run (or this thread's part of the nesting)
     /// began ([`Game::nested`]).
     stack_base: usize,
@@ -3146,6 +3163,11 @@ pub struct GameSnapshot {
     /// with the above so it still leaves at the way out after a load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coop_checkpoint_gear: BTreeMap<FormId, Vec<(FormId, i32)>>,
+    /// The placed corpses laid out so far ([`Game::corpses_laid_out`]): a load lays out
+    /// those of plugins added since (issue #7984); absent in older saves, whose new game's
+    /// corpses are known by their `extra` entries.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub corpses_laid_out: BTreeSet<FormId>,
 }
 
 /// The sections of `listed` that did not load: unknown, or `held` says empty or unreadable.
@@ -3757,6 +3779,7 @@ impl<'a> Game<'a> {
             clones: std::collections::HashMap::new(),
             clone_seq: 0,
             retired_scene_bases: BTreeMap::new(),
+            corpses_laid_out: BTreeSet::new(),
             playable_overrides: std::collections::HashMap::new(),
             player_magazine: None,
             console_out: Vec::new(),
@@ -4013,6 +4036,7 @@ impl<'a> Game<'a> {
             say_to_unsaid: Vec::new(),
             moving_talkers: BTreeSet::new(),
             coop_talking: BTreeSet::new(),
+            coop_host_talks: BTreeMap::new(),
             conversation_held: BTreeMap::new(),
             conversation_restarts: BTreeMap::new(),
             last_line_said: None,
@@ -4075,6 +4099,7 @@ impl<'a> Game<'a> {
             depth: 0,
             runs_open: 0,
             run_steps: 0,
+            init_run: false,
             stack_base: 0,
             stack_hop: STACK_HOP,
             stop_run: false,
@@ -4617,11 +4642,14 @@ impl<'a> Game<'a> {
 
     /// VM run options: one-shot Script Runner files (`gr_`/`gl_`/`gn_`/`ln_`/`gx_`) get
     /// [`crate::script_runner::SCRIPT_RUNNER_MAX_STEPS`] so large finite init loops over
-    /// all loaded forms complete cleanly, while regular per-frame scripts, delayed calls,
-    /// queries, and console runs keep [`GameConfig::max_steps`] (`100_000` by default)
-    /// [design].
+    /// all loaded forms complete cleanly, as does a plugin script's run once
+    /// GetGameRestarted or GetGameLoaded answered true in it ([`Game::init_run`]: Vanilla
+    /// SWEEP's startup quest walks every NPC, creature and container, ~150k statements on
+    /// a 244-plugin load order, and stopping at 100k left its last handlers unset), while
+    /// regular per-frame scripts, delayed calls, queries, and console runs keep
+    /// [`GameConfig::max_steps`] (`100_000` by default) [design].
     fn opts(&self) -> RunOpts {
-        let max_steps = if self.sr.is_running() {
+        let max_steps = if self.sr.is_running() || self.init_run {
             self.cfg.max_steps.max(crate::script_runner::SCRIPT_RUNNER_MAX_STEPS)
         } else {
             self.cfg.max_steps
@@ -4637,6 +4665,7 @@ impl<'a> Game<'a> {
     fn open_run(&mut self) {
         if self.runs_open == 0 {
             self.run_steps = 0;
+            self.init_run = false;
             self.stack_base = stack_here();
         }
         self.runs_open += 1;
@@ -4650,6 +4679,9 @@ impl<'a> Game<'a> {
     fn close_run(&mut self) {
         self.runs_open = self.runs_open.saturating_sub(1);
         if self.runs_open == 0 {
+            // The raised budget ends with the run that raised it: the query, console and
+            // function paths read [`Game::opts`] before they open the next run.
+            self.init_run = false;
             self.settle_actor_sources();
         }
     }
@@ -10214,7 +10246,7 @@ impl<'a> Game<'a> {
             }
             None => {
                 *self.unhandled.entry(ctx.opcode).or_default() += 1;
-                if self.unhandled_seen.insert((ctx.opcode, ctx.unit.to_string())) {
+                if self.unhandled_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit))) {
                     let n = name();
                     tracing::debug!(opcode = ctx.opcode, name = %n, unit = %ctx.unit, "unhandled script function");
                     self.emit(EventKind::Unhandled { opcode: format!("0x{:04X}", ctx.opcode), name: n, unit: ctx.unit.to_string() });
@@ -10233,7 +10265,7 @@ impl<'a> Game<'a> {
             Ok(v) => {
                 // Read wrong without failing: the call went on with a default.
                 for u in unread {
-                    if self.arg_unread_seen.insert((ctx.opcode, ctx.unit.to_string(), u.param)) {
+                    if self.arg_unread_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit), u.param)) {
                         let n = name();
                         self.emit(EventKind::ArgUnread {
                             opcode: format!("0x{:04X}", ctx.opcode),
@@ -10257,15 +10289,20 @@ impl<'a> Game<'a> {
 
     /// Trace a call to a function that is implemented for its Layer 5 part but whose
     /// effect belongs to Layer 6 (e.g. AddScriptPackage).
+    ///
+    /// A script calls a stub every frame; the function's name is copied only for a trace
+    /// line that is new, and the unit's key goes into the seen-set shared, not copied
+    /// (the note on `unhandled_seen`). The signature text is still built per call, as
+    /// the seen-set is keyed by it.
     pub fn stub_note(&mut self, ctx: &Ctx, args: &[ArgValue]) {
         let data = self.data;
-        let name = data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_default();
         let args: Vec<serde_json::Value> = args.iter().map(|a| arg_json(data, a)).collect();
         let on = ctx.on.or(ctx.self_ref);
         let sig = format!("{on:?}{args:?}");
-        if !self.stubs_seen.insert((ctx.opcode, ctx.unit.to_string(), sig)) {
+        if !self.stubs_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit), sig)) {
             return;
         }
+        let name = data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_default();
         self.emit(EventKind::Stub { opcode: format!("0x{:04X}", ctx.opcode), name, unit: ctx.unit.to_string(), on, args });
     }
 
@@ -10436,6 +10473,7 @@ impl<'a> Game<'a> {
             coop_presence: self.coop_presence.clone(),
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
+            corpses_laid_out: self.corpses_laid_out.clone(),
         };
         snap.mark_extender_saved();
         snap
@@ -10485,6 +10523,13 @@ impl<'a> Game<'a> {
             g.start_quest(q);
         }
         g.extra = ExtraState { refs: s.extra.clone(), ..ExtraState::default() };
+        // Placed corpses the save does not know (a plugin added since) are laid out now,
+        // as a new game lays out its own (issue #7984).
+        let known: BTreeSet<FormId> = s.extra.keys().copied().collect();
+        let added = g.lay_out_corpses_except(&s.corpses_laid_out, &known);
+        if added > 0 {
+            tracing::info!("load: laid out {added} placed corpses the save did not know (dead-on-spawn.md §3.1)");
+        }
         g.stand_everyone_up();
         g.player = s.player.clone();
         // The world does not save the level it rolls at.
@@ -11072,6 +11117,10 @@ impl Host for Exec<'_, '_> {
     fn shared_steps(&mut self) -> Option<&mut u64> {
         Some(&mut self.game.run_steps)
     }
+    fn raised_step_budget(&mut self) -> Option<u64> {
+        self.game.init_run.then(|| self.game.opts().max_steps)
+    }
+
     /// The declared type is borrowed, not cloned: the VM asks this on every read and write
     /// of a variable in an extended expression (`let`, `eval`, `if eval`, foreach), and a
     /// `string_var`/`array_var` type is a `String`, so each ask copied one [observed:
@@ -11848,7 +11897,9 @@ impl Host for Exec<'_, '_> {
     fn game_loaded(&mut self, restarted: bool) -> bool {
         let key = self.unit.key();
         let seen = if restarted { &mut self.game.restarted_seen } else { &mut self.game.loaded_seen };
-        seen.insert(key)
+        let first = seen.insert(key);
+        self.game.init_run |= first;
+        first
     }
 }
 

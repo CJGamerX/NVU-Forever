@@ -11,6 +11,15 @@ To see live output, start the game with `--console`. It uses the parent terminal
 is available and opens a console otherwise. Run logs are still written to the NVForever
 home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch-console.md).
 
+On a Windows laptop with an NVIDIA GPU beside the integrated one (Optimus), the launcher
+asks to run on the NVIDIA GPU, as the game does (#7986): `nvforever-launcher.exe` exports
+`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`) [documented: NVIDIA
+GameWorks, "NVIDIA Optimus", driver release 302 and later]. Its window is OpenGL, and an
+integrated GPU's OpenGL driver can draw nothing: on a Radeon 780M with AMD Software 26.11.2
+the window stayed white, and so did a bare WGL window [observed: 2026-12-13]. With a second
+GPU that is not NVIDIA's the workaround is the player's: Windows Settings → Display →
+Graphics, the launcher on High performance [design].
+
 ## Pages
 
 - **Home**: news posts. First the site's `https://nv-forever.com/news.json`
@@ -407,7 +416,11 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   installed (`hand_over_to_wanted_channel`; never after `--channel`, `--updated` or
   `--rolled-back`). On Nightly the version is the build id (`20261212.1`), shown as
   "Nightly 12 Dec 2026" with a NIGHTLY mark; its updater compares build ids and keeps one
-  previous nightly as `update/previous/v<build id>/`. Remove Nightly (Stable's Version card,
+  previous nightly as `update/previous/v<build id>/`. The nightly's Version card also has
+  **Choose a nightly…** (#8081): every nightly still published on NVForever-Nightly (the
+  newest 7), newest first, the running one marked; the kept one rolls back at once, any other
+  goes through the update dialog ("Run Nightly 12 Dec 2026 in place of …", Install it), so the
+  one it replaces is kept and the next start offers the newest again. Remove Nightly (Stable's Version card,
   after a question) deletes `nightly/` and the nightly cache; its saves stay in
   `saves/Nightly`.
 - **Crates.** `zip` 9 (MIT; deflate only, no AES/bzip2/lzma/zstd), `tar` 0.4 (MIT/Apache-2.0,
