@@ -405,6 +405,11 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
     return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
 }
 
+// A layer of the deck is read while its share of the deck's weight is over ARCH_DECK_LAYER_CUT:
+// cloud_archetype_march.wesl's gate, the same value (a layer a weather change leaves behind is no
+// longer read once it cannot matter; the cover moves by less than the gate when it goes).
+const ARCH_DECK_LAYER_CUT: f32 = 0.005;
+
 // Fast macro cloud density + height fraction matching `cloud_shadow_field.wesl::shadow_macro_sigma`
 // (2D archetype maps + height LUT only — exact at 32x32 cubemap angular resolution).
 fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
@@ -490,11 +495,11 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
         let uv_d = base_uv + lean_uv;
         let cov_gain = mix(0.76, 1.18, smoothstep(0.08, 0.90, vc_arch.map_xform.w));
         var m = vec3<f32>(0.0);
-        if w.z > 0.0 {
+        if w.z > ARCH_DECK_LAYER_CUT * w_deck {
             let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_d, 2, 2.0).rgb;
             m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
         }
-        if w.w > 0.0 {
+        if w.w > ARCH_DECK_LAYER_CUT * w_deck {
             let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_d, 3, 2.0).rgb;
             m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
         }

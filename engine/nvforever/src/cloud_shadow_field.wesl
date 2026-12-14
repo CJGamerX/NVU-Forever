@@ -394,6 +394,11 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
     return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
 }
 
+// A layer of the deck is read while its share of the deck's weight is over ARCH_DECK_LAYER_CUT:
+// cloud_archetype_march.wesl's gate, the same value (a layer a weather change leaves behind is no
+// longer read once it cannot matter; the cover moves by less than the gate when it goes).
+const ARCH_DECK_LAYER_CUT: f32 = 0.005;
+
 fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
     if h_norm <= 0.0 || h_norm >= 1.0 {
         return 0.0;
@@ -494,11 +499,11 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
         let lean_uv = vec2<f32>(1.0, 0.55) * (2400.0 * h_norm * inv_span);
         let d_uv = uv + lean_uv;
         var m = vec3<f32>(0.0);
-        if w.z > 0.0 {
+        if w.z > ARCH_DECK_LAYER_CUT * w_deck {
             let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, d_uv, 2, 1.0).rgb;
             m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
         }
-        if w.w > 0.0 {
+        if w.w > ARCH_DECK_LAYER_CUT * w_deck {
             let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, d_uv, 3, 1.0).rgb;
             m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
         }

@@ -6325,8 +6325,11 @@ mod tests {
     /// ([`CloudAtmosphereState::step`], a 30 s fade from rainy to pleasant at 60 frames a second and
     /// the clear sky after it), the share moves by next to nothing per frame where the weight
     /// passes the cut while the old share stepped by the cut; the three shaders hold the same
-    /// function and read the deck's maps at any weight above 0 (a cut per layer let the deck's
-    /// normalised cover drop to nothing while the deck's weight was still above the cut).
+    /// function and read each of the deck's layers while its share of the deck is over
+    /// ARCH_DECK_LAYER_CUT (an absolute cut per layer let the deck's normalised cover drop to
+    /// nothing while the deck's weight was still above the cut; a gate at `> 0.0` read a layer a
+    /// weather change left behind for good, the eased weights never reaching 0). After a 30 s
+    /// change from storm to overcast the storm layer's gate closes within 70 s of its start.
     #[test]
     fn the_deck_fades_out_at_its_cut() {
         const CUT: f32 = 0.005;
@@ -6403,8 +6406,39 @@ mod tests {
         assert!(at > 1.0, "not at the start: {at}");
         assert!(max_old > CUT, "the old share stepped there: {max_old}");
         assert!(max_new < 1e-3, "the share glides: {max_new}");
-        // The three shaders: the same function and cut, the deck's share through it, and the deck's
-        // layers read at any weight above 0.
+        // A layer a weather change leaves behind: a storm (rainy, 0.88: the storm layer alone at
+        // the shipped rainstorm) turning overcast (cloudy, 0.88) over 30 s. The deck stays whole;
+        // the storm's weight, eased, never reaches 0, so a gate at `> 0.0` read its map on every
+        // deck sample for good. Gated on its share of the deck it closes some 35 s after the fade
+        // ends (65 s in the f64 model of `step`); dropping it then moves the deck's normalised cover
+        // by its share times a map value in 0..1, so by less than the gate.
+        const LAYER_CUT: f32 = 0.005;
+        let mut s = CloudAtmosphereState::default();
+        s.step(rain);
+        assert!(s.weights[3] > 0.9, "a storm deck: {:?}", s.weights);
+        let mut closed = None;
+        for frame in 1..=(240 * 60) {
+            let t = frame as f32 * dt;
+            let fade = (t / 30.0).min(1.0);
+            s.step(AtmosphereInput {
+                real_secs: f64::from(t),
+                weather_id: 30,
+                prev_id: if fade < 1.0 { Some(10) } else { None },
+                fade,
+                cur_classification: 2,
+                prev_classification: if fade < 1.0 { Some(4) } else { None },
+                ..rain
+            });
+            assert!(deck(&s) > 0.9, "the deck stays at {t}: {:?}", s.weights);
+            if closed.is_none() && s.weights[3] <= LAYER_CUT * deck(&s) {
+                closed = Some(t);
+            }
+        }
+        let closed = closed.expect("the storm layer's gate closes");
+        assert!(closed > 30.0 && closed < 70.0, "the storm layer's gate closes at {closed} s");
+        assert!(s.weights[3] > 0.0, "the eased storm weight is not 0 after 240 s: {:?}", s.weights);
+        // The three shaders: the same function and cut, the deck's share through it, and each of the
+        // deck's layers read while its share of the deck is over the layer cut.
         let clean = |src: &'static str| src.replace('\r', "");
         let fn_text = "const ARCH_DECK_CUT: f32 = 0.005;\nconst ARCH_DECK_FULL: f32 = 0.02;\n\nfn arch_deck_gain(w_deck: f32) -> f32 {\n    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);\n}\n";
         let (march, field, ibl) =
@@ -6415,14 +6449,15 @@ mod tests {
             ("ibl", &ibl, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck, h_norm);", "if w_deck > ARCH_DECK_CUT {", "uv_d, 2, 2.0"),
         ] {
             assert!(src.contains(fn_text) && src.contains(share) && src.contains(cut), "{name}");
+            assert!(src.contains("const ARCH_DECK_LAYER_CUT: f32 = 0.005;"), "{name}: the layer cut");
             let at = src.find(layers).unwrap_or_else(|| panic!("{name}: {layers}"));
             let before = &src[..at];
             assert!(before.trim_end().ends_with("let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler,"), "{name}");
             let gate = &before[before.rfind("if w.z").unwrap_or_else(|| panic!("{name}: the overcast gate"))..];
-            assert!(gate.starts_with("if w.z > 0.0 {"), "{name}: {gate}");
+            assert!(gate.starts_with("if w.z > ARCH_DECK_LAYER_CUT * w_deck {"), "{name}: {gate}");
             let storm = &src[at..];
             let gate = &storm[storm.find("if w.w").unwrap_or_else(|| panic!("{name}: the storm gate"))..];
-            assert!(gate.starts_with("if w.w > 0.0 {"), "{name}: {gate}");
+            assert!(gate.starts_with("if w.w > ARCH_DECK_LAYER_CUT * w_deck {"), "{name}: {gate}");
         }
     }
 

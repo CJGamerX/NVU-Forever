@@ -343,11 +343,11 @@ fn arch_density_deck(
     let uv = (pos.xz + lean + bulge * (2200.0 * smoothstep(0.0, 0.25, h_norm))) * vc_arch.map_xform.z + vc_arch.map_xform.xy;
     let cov_gain = mix(0.76, 1.18, smoothstep(0.08, 0.90, vc_arch.map_xform.w));
     var m = vec3<f32>(0.0);
-    if w.z > 0.0 {
+    if w.z > ARCH_DECK_LAYER_CUT * w_deck {
         let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv, 2, map_mip).rgb;
         m += (w.z / w_deck) * vec3<f32>(clamp(d.r * cov_gain, 0.0, 1.0), d.g, d.b);
     }
-    if w.w > 0.0 {
+    if w.w > ARCH_DECK_LAYER_CUT * w_deck {
         let a = textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv, 3, map_mip).rgb;
         m += (w.w / w_deck) * vec3<f32>(clamp(a.r * cov_gain, 0.0, 1.0), a.g, a.b);
     }
@@ -1113,6 +1113,18 @@ const ARCH_DECK_FULL: f32 = 0.02;
 fn arch_deck_gain(w_deck: f32) -> f32 {
     return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);
 }
+
+// A layer of the deck (overcast `w.z`, storm `w.w`) is read while its share of the deck's weight
+// is over ARCH_DECK_LAYER_CUT. The CPU eases the weights exponentially (`slew_toward`), so a layer a
+// weather change leaves behind never reaches exactly 0: gated at `> 0.0` it was read on every deck
+// sample for good. The deck's cover is the layers' maps weighted by their shares (`w.z / w_deck`,
+// `w.w / w_deck`) and each map value is in 0..1, so dropping a layer under the gate moves the
+// normalised cover (and its other two channels) by less than the gate: no visible step [hypothesis].
+// Anything the old absolute gate (`w.z > 0.005`) read is still read (`w_deck <= 1`). After a 30 s
+// change from storm to overcast the storm layer's gate closes about 65 s after it began
+// (cloud_archetypes.rs `the_deck_fades_out_at_its_cut`) [design]. The same gate in
+// cloud_shadow_field.wesl and cloud_ibl.wesl.
+const ARCH_DECK_LAYER_CUT: f32 = 0.005;
 
 // Returns vec3(extinction_density, local_h_norm, ambient_height_lift): the cell path and the
 // deck path mixed by the deck's share of the weights; the height and the lift are those of
