@@ -239,3 +239,83 @@ variant or behind `params.far`, which only the far march sets.
 `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off` (dev-aids builds only, `crate::dev_aids::var`): the
 row works as before this note, with no far map (no far heightfield, no far half, the targets
 `side × side`). For before/after stills of the same build.
+
+## 9. Placed statics as casters (stage F2)
+
+**What exists per distance band** [documented: world.rs, full_detail.rs, distant_objects.rs,
+lod.rs]: the loaded 5 × 5 cells draw every reference; the full-detail ring (off, 7 × 7 or 9 × 9:
+3 or 4 rings) draws the statics' full models; the Distant objects row (off, 8 or 12 rings) draws
+statics by size, from their `_lod` model or their full model; beyond, only the Level-4 object
+LOD blocks, which hold the "visible when distant" references' LOD stand-ins. All of them are
+placed references in the records: a cell's references and the persistent ones standing in it.
+
+**The source chosen** [design]: the records themselves, on the near map's loader threads, the
+same for every band, never the drawn entities (no ECS reads, nothing on the main thread). For
+each cell, its references and those of its eight neighbours (a static standing in the next cell
+reaches into this one) that pass the filters below are placed in game space (world.rs
+`ref_affine`: position, rotation, scale) and their full model's triangles are rasterised by the
+block rasteriser (`rasterize_triangle_max`: per-texel maximum, nearly vertical and tiny
+triangles skipped, each vertex's own texel stamped), at the near map's texel (128 or 256 units).
+No oriented boxes are used: every caster is a mesh.
+
+**Two kinds, two reaches** [design: no shadow without its caster]:
+- "Visible when distant" statics (their own flag or their base's): drawn at every distance (as
+  their LOD stand-in beyond the loaded cells), so they cast wherever the object occluders do. In
+  Physical lighting their block stand-in is in the map too; the maximum of the two heights counts
+  the higher once (`statics_and_blocks_do_not_double`), never twice: the max of heights is what
+  makes the overlap harmless, and the design relies on it.
+- The others: drawn only within `max(2, ring, distant objects)` rings of the camera's cell
+  (`statics_drawn_rings`, read from the settings at every publication), so they cast only there.
+  The grid keeps, per cell, the heights without them beside the full ones (`Layer::Objects`).
+
+Both kinds are cut out of the cells the cascades reach exactly as the blocks are (#6482's
+`ObjectCut`): the cascades shade them there, and `min(C, T)` would shade them again coarsely.
+With the default reach (sun shadows' 8,000 units: 2 rings) and the full-detail ring off, the
+loaded cells are all inside the cut, so near-only statics then cast nowhere.
+
+**Excluded** [design]: everything that is not a STAT or SCOL record (actors, creatures, items,
+doors, activators, moveable statics, havok clutter, containers, lights, grass, trees: the
+vista's Joshua trees are TREE records and their shadows stay the cascades' near the camera; at
+128- to 1,024-unit texels they would be one-texel columns); SpeedTree models; deleted,
+imposter and primitive references (`drawn_with_cell`); references not enabled at the start of a
+game (`world::enabled`); markers (`is_drawn_marker`); models under `meshes\effects\`
+[hypothesis: the effect meshes live there]; statics less than 256 units tall or less than 256
+units wide on both horizontal axes (`STATICS_MIN_HEIGHT`, `STATICS_MIN_WIDTH`: poles, posts,
+signs, fences, clutter). No "casts no shadow" flag of a reference or base is read: none is known
+to the code.
+
+**Which maps** [design, a scope choice]: the near map only, in both lighting modes. The far
+map's object casters stay the Level-4 blocks: they hold every "visible when distant" static,
+and at the far map's 512- or 1,024-unit texels a block stand-in and its full model give the same
+heights. Near-only statics (drawn within 12 rings at most) lie inside the near window (at least
+11 rings each way), so the far map adds nothing for receivers inside it; what is lost is the
+part of such a static's shadow that runs out past the near window's edge (it fades out over the
+edge band). In display-value lighting the near map gains the statics but still reads no blocks:
+the statics' full models stand for the blocks' stand-ins there.
+
+**Building it** [design]: per cell, its caster list (placements read once, kept for at most
+`STATICS_LIST_CELLS` = 2,048 cells), the bases' models (kept), the models' triangles (parsed
+once, at most `STATICS_MODEL_CACHE_TRIS` = 1,000,000 triangles, 36 MiB, before the cache starts
+over). All on the near map's loader threads at the lowest priority, nearest cells first, taken
+by the main thread at the near map's rate (64 cells a frame, a publication at most every 0.5 s).
+One line once per build: `sun heightfield: statics: <n> references rasterised (<m> visible when
+distant) from <k> models in <ms> ms of the loader threads, <ms> ms since the footprint was
+placed; near-only statics within <r> cells`.
+
+**Memory and cost** [derived; unmeasured]: the model cache up to 36 MiB; the caster lists
+(about 100 bytes a caster); a third height layer of the near grid only once a cell has
+near-only statics (4 MiB Physical, 1 MiB display value); the near map's texture, its targets
+and every pass unchanged in size. The loader's time per cell grows by its nine neighbours'
+lists (each read once) and the rasterising of the casters that reach it; the near map's build
+takes longer by that [hypothesis: not measured]. The receivers and the producer are unchanged.
+
+**Switching**: only with the Terrain shadows row (never the light in the air alone);
+`NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS=off` (dev-aids builds) leaves them out. Switching
+them on or off starts the near map over (`sun heightfield: placed statics on, starting over`).
+
+**Failure cases**: a static's mesh is its drawn full model, so a rock with an overhang casts as
+solid to the ground (§6); a building's walls are vertical and skipped, its roof and corners cast;
+a static only enabled by a script later in a game casts nothing; a reference moved or destroyed
+in play keeps its placed shadow until the cell is loaded again [design: the records, not the
+simulation].
+

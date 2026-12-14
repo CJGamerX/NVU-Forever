@@ -12,7 +12,9 @@ over with the row on, in both lighting modes: the far map of [far-shadows.md](fa
 their drawn reach; marched by the same pass into rows `side..2·side` of the same target, and
 read by the same receivers as `T = min(T_near, T_far)`). This page describes the near map; what
 it says of the map's edge is the near map's edge. `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off`
-(dev-aids builds) leaves the far map out.
+(dev-aids builds) leaves the far map out. With the row on the near map's cells are also raised by
+the placed statics' full models, in both lighting modes (far-shadows.md §9, with the same cut
+out of the cascades' cells); `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS=off` leaves them out.
 
 Stages: T0 the height source (`engine/nvforever/src/sun_heightfield.rs`), T1 the
 shadow-height producer (`engine/nvforever/src/terrain_shadows.rs`, `terrain_shadows.wesl`),

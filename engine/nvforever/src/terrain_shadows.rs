@@ -157,7 +157,9 @@
 //! [`FAR_MIN_INTERVAL_SECS`]. A far half is published ([`TerrainShadows::far`], [`FarMap`])
 //! only when the render world recorded it (`FarJobsDone`) and its heights are current; one
 //! line at most a second, `terrain shadows (far): marched v<n> …`. Developer aid
-//! `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off` (dev-aids builds): no far map.
+//! `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off` (dev-aids builds): no far map. The row also sets
+//! `sun_heightfield::StaticsWanted` (the placed statics in the near map, far-shadows.md §9)
+//! unless `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS=off` says no ([`follow_far`]).
 //!
 //! **Debug aids** (`NVF_PLAY_DEBUG_*`): `NVF_PLAY_DEBUG_TERRAIN_SHADOW_DUMP=<path.png>`
 //! reads back the first map published at least [`DUMP_AFTER_SECS`] into the run and writes
@@ -167,7 +169,7 @@
 //! `terrain shadows: published v<n> for sun elevation <deg> azimuth <deg>, heightfield v<m>,
 //! <steps> steps, <reason>`, at most one a second; azimuth in degrees clockwise from north.
 
-use crate::sun_heightfield::{FarHeightfieldWanted, FarSunHeightfield, SunHeightfield, SunHeightfieldWanted, FAR_TEXEL_RATIO, INVALID_HEIGHT};
+use crate::sun_heightfield::{FarHeightfieldWanted, FarSunHeightfield, StaticsWanted, SunHeightfield, SunHeightfieldWanted, FAR_TEXEL_RATIO, INVALID_HEIGHT};
 use crate::world::bevy_to_game;
 use bevy::asset::RenderAssetUsages;
 use bevy::image::ImageSampler;
@@ -972,6 +974,11 @@ struct FarJobsDone(Arc<AtomicU64>);
 #[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
 struct FarAid(bool);
 
+/// `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS` (read as [`far_aid_allows`] reads its aid): whether
+/// the placed statics may cast (docs/design/far-shadows.md §9).
+#[derive(Resource, Clone, Copy, Debug, PartialEq, Eq)]
+struct StaticsAid(bool);
+
 /// The job in flight and what it was asked for.
 #[derive(Clone, Debug)]
 struct Pending {
@@ -1044,6 +1051,11 @@ impl Plugin for TerrainShadowsPlugin {
             info!("terrain shadows: no far map (NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR)");
         }
         app.insert_resource(FarAid(far_aid));
+        let statics_aid = far_aid_allows(crate::dev_aids::var("NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS").as_deref());
+        if !statics_aid {
+            info!("terrain shadows: no placed statics (NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS)");
+        }
+        app.insert_resource(StaticsAid(statics_aid));
         let path = std::env::var_os("NVF_PLAY_DEBUG_TERRAIN_SHADOW_DUMP").filter(|v| !v.is_empty()).map(PathBuf::from);
         let done = JobsDone::default();
         let far_done = FarJobsDone::default();
@@ -1105,10 +1117,20 @@ fn follow_wanted(wanted: Res<TerrainShadowsProducerWanted>, mut heightfield: Res
 
 /// The far map's heightfield follows the switch (the row or its override), never the light in
 /// the air alone, and the developer aid can keep it off (docs/design/far-shadows.md §8).
-fn follow_far(wanted: Res<TerrainShadowsWanted>, aid: Option<Res<FarAid>>, far: Option<ResMut<FarHeightfieldWanted>>) {
+fn follow_far(
+    wanted: Res<TerrainShadowsWanted>,
+    (aid, statics_aid): (Option<Res<FarAid>>, Option<Res<StaticsAid>>),
+    far: Option<ResMut<FarHeightfieldWanted>>,
+    statics: Option<ResMut<StaticsWanted>>,
+) {
     let want = wanted.0 && aid.is_none_or(|a| a.0);
     if let Some(mut far) = far.filter(|f| f.0 != want) {
         far.0 = want;
+    }
+    // The placed statics follow the row too (§9), whatever the far map's aid says.
+    let want_statics = wanted.0 && statics_aid.is_none_or(|a| a.0);
+    if let Some(mut statics) = statics.filter(|s| s.0 != want_statics) {
+        statics.0 = want_statics;
     }
 }
 
