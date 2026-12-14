@@ -478,14 +478,14 @@ fn snapshot_dynamic_input(
     // `player::read_input` zeroes `MoveIntent` to hold the on-foot avatar still
     // [design, #6715].
     let (raw_x, raw_y) = {
-        let digital_x = control_input.digital_movement_pressed(crate::bindings::Control::SlideRight)
+        let digital_x = control_input.digital_movement_for_mods(crate::bindings::Control::SlideRight)
             as i32 as f32
-            - control_input.digital_movement_pressed(crate::bindings::Control::SlideLeft) as i32
+            - control_input.digital_movement_for_mods(crate::bindings::Control::SlideLeft) as i32
                 as f32;
-        let digital_y = control_input.digital_movement_pressed(crate::bindings::Control::Forward)
+        let digital_y = control_input.digital_movement_for_mods(crate::bindings::Control::Forward)
             as i32 as f32
-            - control_input.digital_movement_pressed(crate::bindings::Control::Back) as i32 as f32;
-        if let Some(stick) = control_input.move_stick().filter(|v| *v != Vec2::ZERO) {
+            - control_input.digital_movement_for_mods(crate::bindings::Control::Back) as i32 as f32;
+        if let Some(stick) = control_input.move_stick_for_mods().filter(|v| *v != Vec2::ZERO) {
             (stick.x, stick.y)
         } else {
             (digital_x, digital_y)
@@ -3650,6 +3650,47 @@ mod tests {
         assert!(cam.clear_layer("bullet_cam", "shot_follow"));
         assert!(!cam.locks_player_movement());
         assert!(cam.is_empty());
+    }
+
+    #[test]
+    fn a_consumed_movement_key_stops_walking_but_not_the_mods_own_axis() {
+        #[derive(Resource, Default)]
+        struct Seen(Vec<(bool, bool)>);
+
+        fn read(input: ControlInput, mut seen: ResMut<Seen>) {
+            seen.0.push((input.pressed(Control::Forward), input.digital_movement_for_mods(Control::Forward)));
+        }
+
+        fn consume(mut consumed: ResMut<ControlConsumeState>) {
+            assert!(consumed.consume_control("skate", "Forward"));
+        }
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .init_state::<PlayState>()
+            .configure_sets(
+                Update,
+                (PlaySet::Input, PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui, PlaySet::Sync).chain(),
+            )
+            .init_resource::<Bindings>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<Seen>()
+            .add_message::<WindowFocused>()
+            .add_message::<crate::combat::ShotFired>()
+            .add_plugins(CodemodPhase2bPlugin)
+            .add_systems(Update, read.in_set(PlaySet::Input))
+            .add_systems(Update, consume.in_set(PlaySet::Scripts));
+        let forward = app.world().resource::<Bindings>().get(Control::Forward).key.expect("vanilla Forward key");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(forward);
+        app.update();
+        app.update();
+        app.update();
+        // Frame 1 before any consumption; frames 2-3 consumed: the game's walking
+        // sees nothing, the mod's axis still sees the key.
+        assert_eq!(app.world().resource::<Seen>().0, vec![(true, true), (false, true), (false, true)]);
     }
 
     #[test]
