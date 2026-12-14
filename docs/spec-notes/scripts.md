@@ -507,19 +507,26 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   SetStage / SetObjectiveDisplayed never run in the original either. That the in-game
   compiler makes the same bytes as the GECK for this text is a [hypothesis].
   Mods ship more of the same, and the VM stopping there is that rule, not a decoding fault
-  [observed 2026-12-12: a 244-plugin Nuclear Sunset list logged two units at it, the
-  bytes read with a script of our own, outside the repo]: a quest script of NS.esm whose
-  `if` tests a one-parameter stage function twice, each time given a surplus number, joined
-  by `||` (bytes: call, number, call, number, `||`; three values left), and an effect
-  script of NS.esp whose `if` gives a one-parameter list test a surplus argument after a
-  comma (two values left). In the second the editor wrote the comma itself into the
-  expression as a token of its own (` ,`), between the call and the surplus operand
-  [observed: the same unit's bytes; not a form of the §2.3 table]. The decoder keeps it
-  as a `raw_token` (§2.7; the VM reads such an expression as 0 and the script goes on),
-  so that unit runs from its source
-  (script-compiler.md §7), whose compile drops the comma and stops at the `if` as with
-  the first. What the original does with a ` ,` token is not observed; that it is passed
-  over, so the expression stops with two values left, is a [hypothesis].
+  [observed 2026-12-12: a 244-plugin Nuclear Sunset list logged two units at it]. Both
+  are in Nuclear Sunset's master patches (Nexus `#87798`, version d2025.9.19), as overrides
+  of other mods' scripts. The bytes were read with `fnvtool script decode --unit`: NS.esp
+  and its masters (158 plugins) in load order, each unit's key taken from `fnvtool script
+  units`.
+  - `aaDCNPCsQuestSCRIPT`, a quest script, NS.esm's override of D.C NPCs.esm's
+    `00007E28`: an `if` tests GetStage (one parameter) twice, each time given a surplus
+    number, joined by `||`. Its bytes are call, number, call, number, `||`, leaving three
+    values.
+  - `SOACommonSCRIPT`, an effect script, NS.esp's override of Securitrons On Alert.esm's
+    `000142CF`: an `if` gives IsInList (one parameter) a surplus argument after a comma,
+    leaving two values. Here the editor wrote the comma itself into the expression as a
+    token of its own (` ,`), between the call and the surplus operand [observed: the
+    decode shows one raw token after the call whose bytes start with space, comma,
+    space; not a form of the §2.3 table]. The decoder keeps it as a `raw_token` (§2.7;
+    the VM reads such an expression as 0 and the script goes on), so that unit runs from
+    its source (script-compiler.md §7), whose compile drops the comma and stops at the
+    `if` as with the first. What the original does with a ` ,` token is not observed;
+    that it is passed over, so the expression stops with two values left, is a
+    [hypothesis].
 - Comparisons give 1 or 0; `&&` and `||` test for non-zero; arithmetic is in double
   precision [hypothesis]; vanilla `/` by 0 and `%` by 0 return the left-hand dividend
   (`10 / 0 -> 10.0`, `10 % 0 -> 10.0`) and `%` truncates operands to integers
