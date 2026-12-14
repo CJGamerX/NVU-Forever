@@ -3337,6 +3337,60 @@ The parity-checked walks do not set it, so their rules are unchanged. Smoke
 `boulder-hollow-walk-out`; tests `a_player_pinned_in_a_slot_is_freed`,
 `a_player_against_a_wall_or_under_a_low_ceiling_is_left_where_it_is`.
 
+### 6.9.5 The Bison Steve Hotel's stuck spots (issue #7876, 2026-12-13)
+
+**Reports** [observed: player reports store, `player_stuck` anomalies, builds 0.9.1-0.9.2]: 13
+on 6 installs, all in `BisonSteve02`, the feet rounded to 50 units: (1050, −3150, 550) 5 times
+on 2 installs, (1600, −2750, 350) 3, (−750, −1550, 250) 3, (50, −3150, 250) 1, (1050, −1950, 650) 1.
+The anomaly fires when a movement key is held 5 s and the feet move under 10 units: it
+cannot tell a trap from a player pressing against a wall.
+
+**How it was checked** [observed: `fnvtool phys walk`, 2026-12-13]: around each spot, walks
+from a grid of starts 30 apart (±120) in 16 directions at run (344) and walk (86.8) pace,
+1.5 s each and started 60 above the floor (so some land on the way, as after a jump). From
+each end within 60 units of the spot, 8 tries to walk away for 1 s. An end is trapped if
+none moves 10 units. Then in game, at each spot, a 2 s run and a 2 s walk in 8 headings
+(test aids `GOTO`, `LOOK`, `MOVE`; the move aid's log line gives the feet).
+
+- **(1050, −3150, 550): a trap, fixed by #7815** (§6.9.4, the head give). The rubble pile
+  0x000D7145 has a dip under the fallen floor slab 0x000D7141 (`HtlRmFloorHolePlatform01`).
+  The slab's underside slopes down southwards, from about 709 at y −3114 to 687 at y −3140
+  (x 1071). The rubble chunk 0x000E4500, a block about 9 high (top 561.3, y −3111…−3091),
+  closes the dip to the north under the slab's lower edge. A character that lands in the
+  dip, for example running south off the chunk, stops at about (1071, −3130, 559). Before
+  #7815 every way out failed: north the step onto the chunk held the head under the slab;
+  west is the hallway wall; east and south the slab comes lower. Running out moved 6 units
+  and walking out 173 (fnvtool built before #7815). On main, the step-up with the head
+  tucked climbs the chunk: running north from the same spot goes 686 units, walking 173,
+  in game too, and the search finds no trapped end at either pace. Smoke
+  `bison-steve-rubble-dip-run-out`, `bison-steve-rubble-dip-walk-out`.
+- **(1600, −2750, 350): climbing a bookshelf.** `ShelvesWooden01` 0x000D72C5 and its top
+  0x000D72C4 collide board by board, with tops about 26 apart (266.6, 292.8, 318.8, 348.0,
+  374.8, 400, 430). Jumping repeatedly into the shelf from the south climbs the boards' front
+  edges to feet 322-382, and pressing on stays there. Walking away always works. Behind the
+  shelf, the slot to the wall `HtlRmCorInExSmR01` 0x000D7300 is 26-38 wide, too narrow for
+  the capsule (44). Whether the original's player climbs the shelf so is not known
+  [hypothesis].
+- **(1050, −1950, 650): climbing the fire hose box.** Jumping west into the hallway wall
+  perches the feet at 586-660, on a walkable sloped ledge along the wall (top 613, 27°) and
+  the fire hose box 0x000AFACB (top 680, a steep face at its south end). Walking away always
+  works.
+- **(−750, −1550, 250): a room corner.** In game, west and south-west move 1-3 units, into
+  the corner of `HtlRmCorIn01` 0x000D717E. Every other heading moves 49-378 units.
+- **(50, −3150, 250): a pit left by a jump.** `CollisionMarker` 0x000D7199 is a plane,
+  XPRM bounds (128, 1, 128) at (128, −3168, 384), across the corridor from x 0 to 256 and
+  z 256 to 512. In front of it the rubble 0x000D7127 (floor 258-264) lies in a basin
+  about 35 deep: to the north and east is the face of the fallen floor slab 0x000D70EB
+  (`HtlRmFloorHolePlatform02`), rising from 270 to 298 at 61° (steeper than the player's
+  47°, and higher than a 24 step); to the west is the hallway wall 0x000D711B's 48° foot;
+  to the south is the plane. Running south over the rubble with jumps lands the player in
+  it, at about (45, −3144, 263) (3 of 24 runs). From there every walk moves 15 units or
+  less, in game too. A jump north leaves it: from (42, −3135) it goes 594 units, and from
+  (45, −3144) the first jump lands at (42, −3135). Not changed: the slab is too steep to
+  walk by the slope rule, and the marker is in the data, so the original stops the player
+  at the plane too [hypothesis: §4.1, what a CollisionMarker plane does; whether the
+  original's player can land in the pit is not known].
+
 ### 6.10 Heavy bodies do not give way to characters (playtest list 7 item 37, 2026-10-23)
 
 The cars could be pushed by running into them; the owner reports that in the game they
@@ -3797,7 +3851,7 @@ on by default), `engine/nvf-play/src/collision_view.rs` (drawing, Bevy gizmos).
   a collider came or went, or every 2 s; the rest are gathered after each physics step and
   drawn each frame. The log line `collision view: <n> segments within <r> units …` (at the first
   draw, then every 10 s) gives the counts per kind and the mean gather time.
-- Smoke: `collision-view` in `tools/smoke/scenarios.toml`.
+- Smoke: `collision-view` in `tools/smoke/scenarios/`.
 
 
 ### Code mod fall damage hook

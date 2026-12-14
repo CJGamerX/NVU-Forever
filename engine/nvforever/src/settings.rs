@@ -297,6 +297,7 @@ pub fn register(app: &mut App) {
         );
     }
     register_terrain_wireframe(app);
+    register_phys_step_off_chain(app);
     if app.world().contains_resource::<nvf_play::codemods::Launch>() {
         crate::codemod_gltf::budget::register(app);
         shader_budget::register(app);
@@ -790,6 +791,28 @@ fn register_terrain_wireframe(app: &mut App) {
             switches: crate::terrain_wireframe::SWITCHES,
             get: |w| w.resource::<TerrainWireframe>().on,
             set: |w, on| w.resource_mut::<TerrainWireframe>().on = on,
+            slider: None,
+        },
+    );
+}
+
+/// The Debug row Physics step off the frame (#2081, `nvf_play::phys::deferred`): live, off
+/// by default, for parity and timing checks; the step's results are the same either way.
+fn register_phys_step_off_chain(app: &mut App) {
+    use nvf_play::phys::deferred::{PhysStepOffChain, KEY, NOTE};
+    if !app.world().contains_resource::<PhysStepOffChain>() {
+        return;
+    }
+    add_setting(
+        app,
+        Setting {
+            key: KEY,
+            group: GROUP_DEVELOPER,
+            label: "Physics step off the frame (experimental)",
+            note: NOTE,
+            switches: "",
+            get: |w| w.resource::<PhysStepOffChain>().0,
+            set: |w, on| w.resource_mut::<PhysStepOffChain>().0 = on,
             slider: None,
         },
     );
@@ -1438,7 +1461,7 @@ pub(crate) const QUALITY_KEY: &str = "upscaler-quality";
 pub(crate) const LEGACY_KEY: &str = "fsr-upscaling";
 
 /// The two rows' notes.
-pub(crate) const UPSCALER_NOTE: &str = "SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution. DLSS needs an NVIDIA RTX card and its files in the dlss folder.";
+pub(crate) const UPSCALER_NOTE: &str = "SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution; Bilinear only stretches it, for weak GPUs. DLSS needs an RTX card and the dlss folder.";
 pub(crate) const QUALITY_NOTE: &str = "The share of the screen the world is drawn at; the upscaler rebuilds the rest. Native AA: full size. Quality to Ultra Performance: ever faster.";
 
 /// The two rows' command-line switches: each row names all three, so a test run that gives
@@ -1468,7 +1491,7 @@ pub(crate) const MESH_BLEND_NOTE: &str = "On: softens where outdoor roads, rocks
 
 /// The engine-level improvements of `graphics.rs` (`--graphics enhanced` starts with all
 /// of them on, `vanilla` with none).
-fn register_graphics(app: &mut App) {
+pub(crate) fn register_graphics(app: &mut App) {
     register_graphics_rows(app, true);
 }
 
@@ -1563,7 +1586,7 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
             key: "anti-aliasing",
             group: GROUP_GRAPHICS,
             label: "Anti-aliasing",
-            note: "How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or FXAA, SMAA or TAA afterwards. Shown while no upscaler is chosen.",
+            note: "How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).",
             switches: "--msaa, --graphics-only",
             get: |_| false,
             set: |_, _| {},
@@ -2589,9 +2612,10 @@ fn model_dimmed(world: &World) -> Option<&'static str> {
 
 /// The Upscaler row's choices by the names the INI, the log and the test aids use (the page
 /// shows them by [`upscaler_label`]).
-/// MetalFX is listed last on every platform; off macOS or off the Metal renderer it is held out of
-/// reach with its reason ([`upscaler_unavailable`]), as DLSS and SGSR 2 are, and a Mac's INI still loads.
-const UPSCALERS: [(&str, Upscaler); 5] = [("Off", Upscaler::Off), ("FSR 3.1", Upscaler::Fsr), ("DLSS", Upscaler::Dlss), ("SGSR 2", Upscaler::Sgsr2), ("MetalFX", Upscaler::MetalFx)];
+/// Bilinear (#2414, `upscaler/scale.rs`) is in reach on every GPU. MetalFX is listed last on every
+/// platform; off macOS or off the Metal renderer it is held out of reach with its reason
+/// ([`upscaler_unavailable`]), as DLSS and SGSR 2 are, and a Mac's INI still loads.
+const UPSCALERS: [(&str, Upscaler); 6] = [("Off", Upscaler::Off), ("FSR 3.1", Upscaler::Fsr), ("DLSS", Upscaler::Dlss), ("SGSR 2", Upscaler::Sgsr2), ("Bilinear", Upscaler::Bilinear), ("MetalFX", Upscaler::MetalFx)];
 
 /// The quality the Upscaling mode row holds while the upscaler is Off, when the request
 /// (`Graphics::upscaler`) has none: an upscaler chosen again takes it up.
@@ -2669,7 +2693,7 @@ fn split_legacy(value: &str) -> Vec<(&'static str, String)> {
 }
 
 /// The Upscaler row's INI text applied to `state`: one of its own names (`Off`, `FSR 3.1`,
-/// `DLSS`, `SGSR 2`) at the quality shown, or the older `fsr-upscaling` row's text, a whole choice (the
+/// `DLSS`, `SGSR 2`, `Bilinear`, `MetalFX`) at the quality shown, or the older `fsr-upscaling` row's text, a whole choice (the
 /// row reads that key while the INI lacks its own). The start reads the INI with it too
 /// ([`upscaler_after_ini`]), so the two cannot disagree.
 fn upscaler_text(state: RowsState, text: &str) -> Option<RowsState> {
@@ -2827,7 +2851,7 @@ fn upscaler_chosen(world: &World) -> String {
     UPSCALERS.iter().find(|(_, u)| *u == upscaler).map_or("Off", |(name, _)| *name).to_string()
 }
 
-/// The Upscaler row's choices: Off, FSR 3.1, DLSS, SGSR 2, MetalFX, and Download DLSS… while DLSS's
+/// The Upscaler row's choices: Off, FSR 3.1, DLSS, SGSR 2, Bilinear, MetalFX, and Download DLSS… while DLSS's
 /// files are missing (`dlss_download`: picking it opens its dialog; #2250).
 fn upscaler_names(world: &World) -> Vec<String> {
     let mut names: Vec<String> = UPSCALERS
@@ -2884,8 +2908,9 @@ fn load_quality(world: &mut World, value: &str) -> bool {
 fn render_share(upscaler: Upscaler, mode: UpscaleQuality) -> Option<u32> {
     match upscaler {
         Upscaler::Off => None,
-        // MetalFX draws at FSR's render sizes (it shares FSR's preparation).
-        Upscaler::Fsr | Upscaler::Sgsr2 | Upscaler::MetalFx => Some((100.0 / mode.ratio()).round() as u32),
+        // MetalFX draws at FSR's render sizes (it shares FSR's preparation); Bilinear stretches
+        // from them (`upscaler::scale::bilinear_policy`).
+        Upscaler::Fsr | Upscaler::Sgsr2 | Upscaler::Bilinear | Upscaler::MetalFx => Some((100.0 / mode.ratio()).round() as u32),
         Upscaler::Dlss => Some(match mode {
             UpscaleQuality::NativeAa => 100,
             UpscaleQuality::Quality => 67,
@@ -2920,6 +2945,7 @@ fn upscaler_label(world: &World, name: &str) -> String {
     }
     match upscaler_named(name) {
         Some(Upscaler::Off) => tr_str("Off").to_string(),
+        Some(Upscaler::Bilinear) => tr_str("Bilinear").to_string(),
         Some(Upscaler::Dlss) => {
             let pending = world.get_resource::<crate::upscaler::UpscalerStatus>().is_some_and(|s| s.restart_pending());
             if pending && world.get_resource::<Graphics>().is_some_and(|g| g.upscaler.is_dlss()) {
@@ -3493,7 +3519,7 @@ mod fsr_settings_tests {
         assert!(settings.index(LEGACY_KEY).is_none(), "the older row is no row of its own");
         let upscalers = settings.choices(u).expect("a native dropdown");
         let qualities = settings.choices(q).expect("a native dropdown");
-        assert_eq!((upscalers.names)(app.world()), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"]);
+        assert_eq!((upscalers.names)(app.world()), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"]);
         assert_eq!((qualities.names)(app.world()), ["Native AA", "Quality", "Balanced", "Performance", "Ultra Performance"]);
         assert_eq!(settings.older_key(u), Some(LEGACY_KEY));
         assert_eq!(chosen(&app), ("Off".to_string(), "Quality".to_string()), "off, the quality kept at Quality");
@@ -3527,6 +3553,45 @@ mod fsr_settings_tests {
         assert_eq!(requested(&app), UpscalerChoice::Fsr(UltraPerformance), "nothing taken");
         assert!(nvf_play::settings::pick(app.world_mut(), u, "Off"));
         assert!(!aa_hidden(&app), "AA is shown again");
+    }
+
+    /// Bilinear (#2414) is in reach on a GPU where nothing temporal runs, takes the Upscaling
+    /// mode row's qualities (shown with FSR's shares), keeps the Anti-aliasing row (FXAA and
+    /// SMAA stay under it) and round-trips through the INI by its name.
+    #[test]
+    fn bilinear_is_in_reach_on_every_gpu_and_keeps_the_mode_and_aa_rows() {
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let none = Session {
+            streamline_loaded: false,
+            dlss: DlssState::Unavailable(Unavailable::NotWindows),
+            fsr: Some(Unavailable::FsrUnsupported),
+            sgsr2: Some(Unavailable::Sgsr2Unsupported),
+            metalfx: Some(Unavailable::MetalFxUnsupported),
+        };
+        app.insert_resource(UpscalerStatus::new(none));
+        let (u, q, aa) = (row(&app, UPSCALER_KEY), row(&app, QUALITY_KEY), row(&app, "anti-aliasing"));
+        let hidden = |app: &App, i: usize| app.world().resource::<Settings>().hidden(app.world()).iter().any(|(row, _)| *row == i);
+        assert!(hidden(&app, q), "the mode row is hidden while Off");
+        assert_eq!(app.world().resource::<Settings>().choice_unavailable(app.world(), u, "Bilinear"), None, "in reach");
+        assert!(nvf_play::settings::pick(app.world_mut(), u, "Bilinear"));
+        assert!(nvf_play::settings::pick(app.world_mut(), q, "Performance"));
+        assert_eq!(requested(&app), UpscalerChoice::Bilinear(Performance));
+        assert!(!hidden(&app, q), "the mode row is shown with Bilinear");
+        assert!(!hidden(&app, aa), "the AA row is shown with Bilinear");
+        let label = app.world().resource::<Settings>().choice_label(app.world(), q, "Quality");
+        assert_eq!(label, "Quality (67%)", "FSR's share");
+        let upscalers = app.world().resource::<Settings>().choices(u).unwrap();
+        let qualities = app.world().resource::<Settings>().choices(q).unwrap();
+        let saved = ((upscalers.save)(app.world()), (qualities.save)(app.world()));
+        assert_eq!(saved, ("Bilinear".to_string(), "Performance".to_string()));
+        app.world_mut().resource_mut::<Graphics>().upscaler = UpscalerChoice::Off;
+        assert!((upscalers.load)(app.world_mut(), "bilinear") && (qualities.load)(app.world_mut(), &saved.1));
+        assert_eq!(requested(&app), UpscalerChoice::Bilinear(Performance));
+        // The status draws it; the native anti-aliasing row is not greyed by it.
+        app.world_mut().resource_mut::<UpscalerStatus>().update(UpscalerChoice::Bilinear(Performance));
+        assert_eq!(app.world().resource::<UpscalerStatus>().effective(), UpscalerChoice::Bilinear(Performance));
+        assert_eq!(app.world().resource::<Settings>().disabled_status(app.world(), aa), None);
     }
 
     /// The Upscaling mode row's words follow the upscaler asked for: FSR's shares from its
@@ -3597,7 +3662,7 @@ mod fsr_settings_tests {
         let mut app = rows_app();
         let (u, q) = (row(&app, UPSCALER_KEY), row(&app, QUALITY_KEY));
         let label = |app: &App, i: usize, name: &str| app.world().resource::<Settings>().choice_label(app.world(), i, name);
-        assert_eq!([label(&app, u, "Off"), label(&app, u, "FSR 3.1"), label(&app, u, "DLSS"), label(&app, u, "SGSR 2")], ["Off", "FSR 3.1", "DLSS", "SGSR 2"]);
+        assert_eq!([label(&app, u, "Off"), label(&app, u, "FSR 3.1"), label(&app, u, "DLSS"), label(&app, u, "SGSR 2"), label(&app, u, "Bilinear")], ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear"]);
         for quality in UpscaleQuality::ALL {
             assert_eq!(label(&app, q, quality.name()), quality.name(), "Off: the plain names");
         }
@@ -3677,11 +3742,11 @@ mod fsr_settings_tests {
         let u = row(&app, UPSCALER_KEY);
         let names = |app: &App| (app.world().resource::<Settings>().choices(u).unwrap().names)(app.world());
         if !cfg!(windows) {
-            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"], "DLSS, and its download, are Windows only");
+            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"], "DLSS, and its download, are Windows only");
             assert!(!pick_upscaler(app.world_mut(), CHOICE));
             return;
         }
-        assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX", CHOICE]);
+        assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX", CHOICE]);
         let settings = app.world().resource::<Settings>();
         assert_eq!(settings.choice_unavailable(app.world(), u, CHOICE), None, "in reach while DLSS is not");
         assert_eq!(settings.choice_unavailable(app.world(), u, "DLSS").as_deref(), Some(Unavailable::FilesMissing.words()));
@@ -3698,7 +3763,7 @@ mod fsr_settings_tests {
         ] {
             let mut app = rows_app();
             app.insert_resource(UpscalerStatus::new(session));
-            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "MetalFX"], "{session:?}");
+            assert_eq!(names(&app), ["Off", "FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"], "{session:?}");
             assert!(!pick_upscaler(app.world_mut(), CHOICE), "{session:?}");
             assert!(!app.world().contains_resource::<Asked>());
         }
@@ -5090,6 +5155,35 @@ mod terrain_wireframe_tests {
 
     fn row_of(app: &App, key: &str) -> usize {
         app.world().resource::<Settings>().index(key).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod phys_step_off_chain_tests {
+    use super::*;
+    use nvf_play::phys::deferred::{PhysStepOffChain, KEY, NOTE};
+    use nvf_play::settings::Settings;
+
+    /// The Debug row (#2081): a note within the page's budget, off by default, a click
+    /// switches it live and Defaults puts it back off. No row without the resource.
+    #[test]
+    fn the_row_switches_the_step_off_the_chain_live() {
+        let mut app = App::new();
+        app.init_resource::<PhysStepOffChain>();
+        register_phys_step_off_chain(&mut app);
+        let i = app.world().resource::<Settings>().index(KEY).unwrap();
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label), (GROUP_DEVELOPER, "Physics step off the frame (experimental)"));
+        assert_eq!(nvf_play::settings::note_over_budget(NOTE), None);
+        assert!(NOTE.len() < 200);
+        assert!(!(s.get)(app.world()));
+        assert_eq!(nvf_play::settings::flip(app.world_mut(), i), Some(true));
+        assert!(app.world().resource::<PhysStepOffChain>().0);
+        nvf_play::settings::restore(app.world_mut(), i, 0.0);
+        assert!(!app.world().resource::<PhysStepOffChain>().0);
+        let mut none = App::new();
+        register_phys_step_off_chain(&mut none);
+        assert!(none.world().get_resource::<Settings>().is_none_or(|s| s.index(KEY).is_none()));
     }
 }
 

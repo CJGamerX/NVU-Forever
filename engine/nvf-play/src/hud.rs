@@ -36,7 +36,6 @@ use bevy::window::PrimaryWindow;
 use fnv_sim::FormId;
 use fnv_font::Font;
 use fnv_game::actor_values::ACTION_POINTS;
-use fnv_game::awareness::State as Awake;
 use nvf_assets::GameData;
 
 // ---- the interface files' numbers [documented: hud.md §2, §3] -------------------------
@@ -380,18 +379,11 @@ pub(crate) fn sneak_now(g: &fnv_game::Game) -> Sneak {
 /// for `[HIDDEN]` (the HUD's log names it, #6106: a report's `[DANGER]` (then `[COMBAT]`)
 /// with no enemy about, which the log could not explain).
 pub(crate) fn sneak_why(g: &fnv_game::Game) -> (Sneak, Option<FormId>) {
-    let me = FormId::PLAYER_REF;
-    let (mut fighting, mut searching) = (None, None);
-    for (id, a) in &g.awareness.actors {
-        if g.is_dead(*id) {
-            continue;
-        }
-        match a.state {
-            Awake::Combat if a.combat_target().is_some_and(|(t, _)| t == me) => fighting = fighting.min(Some(*id)).or(Some(*id)),
-            Awake::Alert | Awake::Lost if !g.with_player(*id) && (a.targets.contains_key(&me) || a.alarms.iter().any(|x| x.owner == me)) => searching = searching.min(Some(*id)).or(Some(*id)),
-            _ => {}
-        }
-    }
+    // Who fights and who searches: `Game::fights_player` and `Game::searches_for_player`
+    // (alive, enabled, AI on, no fixture; a searcher would attack the player, #3139).
+    // The table is ordered by FormID: the first of each is the lowest.
+    let fighting = g.awareness.actors.keys().copied().find(|&id| g.fights_player(id));
+    let searching = g.awareness.actors.keys().copied().find(|&id| g.searches_for_player(id));
     let detector = g.player_detectors_for_sneak().first().copied();
     let word = Sneak::of(fighting.is_some(), searching.is_some(), detector.is_some());
     let who = match word {
@@ -579,6 +571,7 @@ fn gather(
     driven: Option<Res<crate::player::ViewDriven>>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    arm: Option<Res<crate::armwrestle_coop::ArmSeat>>,
 ) {
     // [documented: GECK wiki DisablePlayerControls, the movement flag: "HUD is partially
     // disabled: Action Points, Health, Crosshair".]
@@ -598,6 +591,10 @@ fn gather(
     let camera = kill_cam.as_deref().is_some_and(|k| k.active());
     let kill_playing = kill_cam.as_deref().is_some_and(|k| k.kill_playing());
     let killcam = camera || playback;
+    // Nor over an arm-wrestling bout and its result, which the table's own HUD draws
+    // (`ArmSeat::hud`): play runs under the match, and Health, AP and the compass sat under
+    // the meter [design].
+    let wrestling = arm.is_some_and(|a| a.hud);
     if killcam != view.kill_cam {
         let why = if camera { "the kill camera has the view" } else { "the VATS attacks play" };
         info!("hud: {}", if killcam { format!("hidden: {why}") } else { "back after the kill camera".to_string() });
@@ -614,6 +611,8 @@ fn gather(
         Some("the weapon wheel is open")
     } else if killcam {
         Some("a kill camera or VATS playback has the view")
+    } else if wrestling {
+        Some("an arm-wrestling bout's own HUD is up")
     } else {
         None
     };

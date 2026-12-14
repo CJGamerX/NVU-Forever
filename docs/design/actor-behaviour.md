@@ -537,7 +537,7 @@ Wander packages in the masters):
 | No Idle Anims | general bit 24 | 7 | the package's idle collection is not played |
 | Package idles | IDLA on the package | 8 | played while the actor stands with nothing else to do, each idle only if its own conditions pass (idles.md §5) |
 | Must Complete | general bit 2 | 0 | "invalid" for a sandbox [documented]; none has it |
-| Always Run / Always Sneak / Weapon Drawn | general bits | 31 / 6 / 36 | sandbox walks are walked; the three are not acted on |
+| Always Run / Always Sneak / Weapon Drawn | general bits | 31 / 6 / 36 | sandbox walks are run with Always Run (#4487) and at the package's walking pace otherwise (`Ai::pace`: Always Sneak's fMoveSneakMult, the drawn walk, #5543); Weapon Drawn is not acted on |
 | Location radius | PLDT | median 512, 71 "in cell" | objects and wander spots come from within it; the whole cell for "in cell"; 512 when it is 0 |
 
 The six behaviour flags are the record's type-specific bits, read only for Sandbox and
@@ -579,9 +579,21 @@ in a headless run without a player) [observed: the sandboxers of unloaded cells 
 owner's captures stood on one spot for hours]; package changes and the walks they bring
 still happen elsewhere.
 
-Objects are references of the area's cell, present, at about the actor's height, not
-given to another actor (a seat is kept for an actor from the moment it chooses it), and
-not waiting out a failed way to them. Random numbers are the sandbox's own (seeded by
+Objects are references of the area's cells (the cell in an interior; outdoors every
+exterior cell the circle reaches, at most two each way, references created at run time
+included, so an area across a cell border sees both sides [design, #5543]), present, at
+about the actor's height, not given to another actor (a seat is kept for an actor from
+the moment it chooses it), and not waiting out a failed way to them.
+
+**Off the area** [design, #5543; #2027 for a guard's wander]: a sandboxer found off its
+area when a search, flight, push or conversation ends (in another space after fleeing
+through a door or chasing a target into another cell; with a radius, outside the circle
+or more than 512 units (`OFF_AREA_HEIGHT`) above or below its centre) gives the sandbox
+up, with any seat or marker kept for its next choice, and walks back to the area (its
+goal from then on: near the centre within the radius, or into the cell for "in cell");
+there it sandboxes again. While it is in another space the sandbox chooses no object and
+no wander spot, so it never pairs the area's coordinates with another cell. A walk-up or
+a script's weapon use that ends a sandbox gives up its kept seat or marker too. Random numbers are the sandbox's own (seeded by
 actor and package), so runs repeat and the script runtime's are not disturbed.
 
 **An object with no way to it** [design; issue #1504; the numbers are ours, neither the
@@ -729,8 +741,8 @@ wait location, the trigger location, the topic, Say To or conversation) and
 | `Waiting` | stands, or sits when the wait location is furniture (`settle`, as at the end of a Travel package; since 2026-11-03). Seated it never sets off: it talks from its seat once the target is within the activate distance, and only its head turns while it speaks. Standing: without a trigger location it sets off at once (case 3). With one, it sets off when the target is in it (case 1). With one and a wait radius of 0 it talks as soon as the target is within the activate distance (case 2), and also sets off when the target is in the trigger location | [documented: cases 1 to 3; **hypothesis**: setting off in case 2]; the seated wait: [observed: Benny on his bar stool in the Tops' suite, owner's frame 2026-11-03, packages.md §3; **hypothesis** for other seated waiters] |
 | `Approaching` | walks (runs with Always Run) to where the target is, through doors if need be; the way is planned again when the target has moved 64 units, at most twice a second | [documented: "begin moving towards the target"; the numbers are ours] |
 | (start) | within the activate distance it stops: a conversation with the player starts (`Game::force_greet`, the package's topic or GREETING), or the Say To line is said (`Game::say`). A GREETING line with the Goodbye flag opens a conversation too: the force greet holds the player until the line is over (since 2026-10-11; before, it was said without one) | [documented]; the Goodbye greeting: [owner statement 2026-10-11, docs/spec-notes/dialogue.md §5] |
-| `Speaking` | for as long as the conversation lasts, or the greeting said without one: turns to the target at the standing turn rate (120° a second), unless "No Headtracking" | [documented: they are "forced to look at each other"; observed: Sunny turned from 90° to 178° towards the player; the rate is ours; **hypothesis**: a greeting said without a conversation holds the package for the length of the line] |
-| `Done` | the conversation is over, or the greeting is said: the package's goal is met (`package_goal_met`), so a Must Complete package can be replaced and the end script runs. The actor does not start over while it keeps the package | [documented: Must Complete; ours: no starting over] |
+| `Speaking` | for as long as the conversation lasts, the greeting said without one, or the Say To line (since #7416; before, a Say To package was done as its line started): turns to the target at the standing turn rate (120° a second), unless "No Headtracking" | [documented: they are "forced to look at each other"; observed: Sunny turned from 90° to 178° towards the player; the rate is ours; **hypothesis**: a greeting said without a conversation holds the package for the length of the line; observed: a Say To line holds it, issue #7416, spec-notes/packages.md §3] |
+| `Done` | the conversation is over, or the greeting or Say To line is said: the package's goal is met (`package_goal_met`), so a Must Complete package can be replaced and the end script runs. The actor does not start over while it keeps the package | [documented: Must Complete; ours: no starting over] |
 
 - **The trigger location** (`goal::Trigger::holds`): within the radius of the
   reference, the editor location or the actor; in the cell; and **inside the
@@ -1015,7 +1027,7 @@ Now (`fnv_ai::process`, the residents' `process_levels`):
 
 Checked by the `far-actors` (camera flying north at 400 units/s: Mid-High updates) and
 `far-actors-low` (1500 units/s for 150 s: actors falling out of the buffer, updates every
-120 s) smoke scenarios (tools/smoke/scenarios.toml); the "process summary" line counts
+120 s) smoke scenarios (tools/smoke/scenarios/); the "process summary" line counts
 who left the loaded area, who fell out of the buffer and the updates at each rate. Tests
 in `crates/fnv-ai/tests/carry.rs` ("process levels") and `cell_buffer.rs`.
 

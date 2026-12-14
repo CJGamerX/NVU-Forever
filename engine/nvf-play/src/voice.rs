@@ -51,6 +51,20 @@
 //!   conversation with the player stays at full volume and unpanned. Lip sync follows
 //!   [`VoiceState::spoken`] from `nvforever`'s `lips.rs` (docs/spec-notes/lipsync.md).
 //!
+//! - **The two subtitle switches** (issue #7519, a player's report "No subtitles
+//!   options??"): Talk subtitles ([`dialogue_subtitles`], on by default) and Overheard
+//!   subtitles ([`general_subtitles`], on by default too, until observer check
+//!   7519-subtitle-defaults is answered whole [design: owner decision 2026-12-13, #7527]), the settings page's
+//!   rows `dialogue-subtitles` and `general-subtitles`. The original keeps them as
+//!   `bDialogueSubtitles` and `bGeneralSubtitles` under [Interface], its shipped default
+//!   file with the first on and the second off
+//!   [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739]. Off, the dialogue menu's response text
+//!   (`crate::dialogue::view_named`) or an overheard line's subtitle (`crate::script_hud`)
+//!   is not drawn; the voice plays as before and the log's `subtitle:` line still names it,
+//!   marked `(not drawn: … subtitles off)`. A line a script forces (Say's ForceSubtitles,
+//!   AlwaysShowActorSubtitles) is drawn with Overheard subtitles off [hypothesis: what the
+//!   flags' names say]. Kept for the process, as the difficulty is (`crate::difficulty`).
+//!
 //! - **Through a helmet or a speaker** ([`crate::voice_filter`]): a speaker wearing an
 //!   armour that "modulates voice" (power armour helmets) is heard through the voice
 //!   filter (`voice: playing … through the voice filter`). A talking activator's lines play
@@ -93,6 +107,7 @@ use fnv_voice::cry::{self, Cut};
 use fnv_voice::VoiceBank;
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -115,6 +130,48 @@ impl Default for VoiceSettings {
     fn default() -> Self {
         VoiceSettings { play: true, volume: 1.0, lengths: std::env::var("NVF_PLAY_VOICE_LENGTHS").map_or(true, |v| v != "0"), reverb: true, fast_silent: false }
     }
+}
+
+/// Talk subtitles: the dialogue menu shows the response being said (module notes).
+static DIALOGUE_SUBTITLES: AtomicBool = AtomicBool::new(DIALOGUE_SUBTITLES_DEFAULT);
+/// Overheard subtitles: lines said outside the player's conversation show at the bottom of
+/// the screen (module notes).
+static GENERAL_SUBTITLES: AtomicBool = AtomicBool::new(GENERAL_SUBTITLES_DEFAULT);
+/// Talk subtitles before the INI is read: on (module notes).
+pub const DIALOGUE_SUBTITLES_DEFAULT: bool = true;
+/// Overheard subtitles before the INI is read: on (module notes) [design: owner decision 2026-12-13, #7527].
+pub const GENERAL_SUBTITLES_DEFAULT: bool = true;
+
+/// Whether talk subtitles are on (the `dialogue-subtitles` row).
+pub fn dialogue_subtitles() -> bool {
+    DIALOGUE_SUBTITLES.load(Ordering::Relaxed)
+}
+
+/// Whether overheard subtitles are on (the `general-subtitles` row).
+pub fn general_subtitles() -> bool {
+    GENERAL_SUBTITLES.load(Ordering::Relaxed)
+}
+
+/// Turn talk subtitles on or off (the settings row, `--no-dialogue-subtitles`).
+pub fn set_dialogue_subtitles(on: bool) {
+    DIALOGUE_SUBTITLES.store(on, Ordering::Relaxed);
+}
+
+/// Turn overheard subtitles on or off (the settings row, `--no-general-subtitles`).
+pub fn set_general_subtitles(on: bool) {
+    GENERAL_SUBTITLES.store(on, Ordering::Relaxed);
+}
+
+/// Whether an overheard line the player hears has its subtitle drawn: with Overheard
+/// subtitles on, or when a script forces it (`forced`: Say's ForceSubtitles or
+/// AlwaysShowActorSubtitles) [hypothesis: the flags show it whatever the switch].
+pub fn overheard_drawn(general: bool, forced: bool) -> bool {
+    general || forced
+}
+
+/// The response text the dialogue menu shows: none with Talk subtitles off.
+pub fn talk_line(text: Option<String>, dialogue: bool) -> Option<String> {
+    text.filter(|_| dialogue)
 }
 
 /// Dialogue said by an actor is heard at full volume within this many units of the
@@ -910,6 +967,32 @@ impl Plugin for VoicePlugin {
                 slider: None,
             },
         );
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting {
+                key: "dialogue-subtitles",
+                group: crate::pause::GROUP_MENUS,
+                label: "Talk subtitles",
+                note: "On: in a conversation the dialogue box shows what is said to you. Off: the line is only heard; your choices still show.",
+                switches: "--no-dialogue-subtitles",
+                get: |_| dialogue_subtitles(),
+                set: |_, on| set_dialogue_subtitles(on),
+                slider: None,
+            },
+        );
+        crate::settings::add_setting(
+            app,
+            crate::settings::Setting {
+                key: "general-subtitles",
+                group: crate::pause::GROUP_MENUS,
+                label: "Overheard subtitles",
+                note: "On: lines said near you outside your conversation show at the bottom of the screen. Off: they are only heard.",
+                switches: "--no-general-subtitles",
+                get: |_| general_subtitles(),
+                set: |_, on| set_general_subtitles(on),
+                slider: None,
+            },
+        );
     }
 }
 
@@ -990,6 +1073,29 @@ mod tests {
             assert!(subtitle_in_reach(d, true, None), "{d}");
         }
         assert!(subtitle_in_reach(1900.0, false, Some(2500.0)) && !subtitle_in_reach(600.0, false, Some(500.0)));
+    }
+
+    /// The two subtitle switches (#7519): an overheard line's subtitle is drawn with
+    /// Overheard subtitles on or when a script forces it; the dialogue menu's response
+    /// text only with Talk subtitles on.
+    #[test]
+    fn each_kind_of_subtitle_follows_its_switch() {
+        assert!(overheard_drawn(true, false) && overheard_drawn(true, true));
+        assert!(!overheard_drawn(false, false), "off: an overheard line is only heard");
+        assert!(overheard_drawn(false, true), "a forced subtitle shows with the switch off");
+        assert_eq!(talk_line(Some("Hello.".into()), true).as_deref(), Some("Hello."));
+        assert_eq!(talk_line(Some("Hello.".into()), false), None);
+        assert_eq!(talk_line(None, true), None);
+    }
+
+    /// The defaults: talk subtitles and overheard subtitles both on (#7519; overheard on by
+    /// the owner's decision of 2026-12-13, #7527). The constants, not the process's
+    /// switches, which another test may have set.
+    #[test]
+    #[allow(clippy::assertions_on_constants)]
+    fn talk_and_overheard_subtitles_start_on() {
+        assert!(DIALOGUE_SUBTITLES_DEFAULT);
+        assert!(GENERAL_SUBTITLES_DEFAULT);
     }
 
     #[test]

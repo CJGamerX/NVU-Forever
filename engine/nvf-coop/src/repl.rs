@@ -695,8 +695,9 @@ pub enum Effect {
     /// guest its whole area again and then answers (`done` true) with the same
     /// `serial`, after those changes on the same ordered stream.
     Sync { serial: u32, done: bool },
-    /// The host's "Extra co-op games" choice for the whole party (the Lobby menu): whether
-    /// the games NVForever adds are on. No game reads it yet [design]. Sent when it changes and when a guest's stream starts.
+    /// The host's "Extra co-op games" choice for the whole party (the Lobby page): whether
+    /// the games NVForever adds (player against player Caravan, arm wrestling, drinking)
+    /// are on. Sent when it changes and when a guest's stream starts.
     Games { extra: bool },
     /// The host's lobby settings (`nvf_play::lobby_settings`), every row by key with its
     /// kept text (a switch's 1 or 0, a choice's name): sent when one changes and when a
@@ -1040,7 +1041,7 @@ mod tests {
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte
         // (the shot and the mines once did) would read each other's items.
-        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::SHOT];
+        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::SHOT, kind::IMPACT];
         for (i, a) in kinds.iter().enumerate() {
             assert!(!kinds[i + 1..].contains(a), "item kind {a:#x} is used twice");
         }
