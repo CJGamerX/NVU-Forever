@@ -4,8 +4,8 @@
 //! A lost device cannot be given back to the game: the run ends (crash.rs). What can be done is not
 //! to lose it again. While the entry's worker has GPU work of a room on the queue ([`on_gpu`], from
 //! the structures' build until the queue has done the last of it: [`OnGpu::until`], #8069), the
-//! room is noted here; if the device is lost meanwhile, crash.rs calls [`device_lost`], which adds
-//! the room's cell to [`FILE`] in this build's cache folder, with the build that wrote it. A later start of the same build refuses the entry in
+//! room is noted here, and for [`GRACE`] after the queue's done notice; if the device is lost
+//! meanwhile, crash.rs calls [`device_lost`], which adds the room's cell to [`FILE`] in this build's cache folder, with the build that wrote it. A later start of the same build refuses the entry in
 //! those rooms before anything of them is taken ([`marked`]), one line a visit, the stock light
 //! there; every other room keeps the bounce light. A new build (an update) reads none of the old
 //! lines: it may carry the fix, so it tries the room again.
@@ -16,6 +16,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// The file of rooms whose bounce light lost the device, in the cache folder.
 pub(crate) const FILE: &str = "rtgi-lost-rooms.txt";
@@ -24,6 +25,12 @@ pub(crate) const AID: &str = "NVF_PLAY_DEBUG_RTGI_LOST_ROOMS";
 
 /// The cells whose entry has GPU work on the queue now: one for each [`OnGpu`] not yet dropped.
 static ON_GPU: Mutex<Queued> = Mutex::new(Queued::new());
+/// How long a room stays noted after the queue said its work was done ([`OnGpu::done`]) [design,
+/// #8134 review]. wgpu-core runs the done notices whenever the fence reads past their submission,
+/// and on DX12 a removed device's fence reads `UINT64_MAX`, so the notices of a room whose work the
+/// loss interrupted can run before the loss is reported (rtgi-entry.md). A loss this soon after is
+/// counted as the room's; one later is not.
+const GRACE: Duration = Duration::from_secs(5);
 /// The cells marked for this build, read once: the file's, and the aid's.
 static MARKED: LazyLock<Vec<u32>> = LazyLock::new(|| {
     let mut cells = folder().map(|f| read(&f.join(FILE), &this_build())).unwrap_or_default();
@@ -33,36 +40,58 @@ static MARKED: LazyLock<Vec<u32>> = LazyLock::new(|| {
 
 /// The cells with entry work on the queue, one for each guard held [design]. Mostly one; a second
 /// room's worker may start while the first room's last work is still queued (#8069: a worker that
-/// gave up leaves its submitted work behind), and a loss then marks both.
-struct Queued(Vec<u32>);
+/// gave up leaves its submitted work behind), and a loss then marks both. Beside them, the cells the
+/// queue said were done, with when, kept for [`GRACE`].
+struct Queued {
+    held: Vec<u32>,
+    done: Vec<(u32, Instant)>,
+}
 
 impl Queued {
     const fn new() -> Self {
-        Queued(Vec::new())
+        Queued { held: Vec::new(), done: Vec::new() }
     }
 
     fn armed(&mut self, cell: u32) {
-        self.0.push(cell);
+        self.held.push(cell);
     }
 
     /// One guard of the cell let go; the cell's other guards, and other cells, stay.
     fn retired(&mut self, cell: u32) {
-        if let Some(i) = self.0.iter().position(|c| *c == cell) {
-            self.0.remove(i);
+        if let Some(i) = self.held.iter().position(|c| *c == cell) {
+            self.held.remove(i);
         }
+    }
+
+    /// One guard of the cell let go by the queue's done notice at `at`: kept as done for [`GRACE`].
+    fn finished(&mut self, cell: u32, at: Instant) {
+        self.retired(cell);
+        self.done.retain(|(_, t)| at.saturating_duration_since(*t) < GRACE);
+        self.done.push((cell, at));
     }
 
     /// The cells on the queue, each once, in the order they were armed.
     fn cells(&self) -> Vec<u32> {
-        let mut cells = self.0.clone();
-        let mut seen = Vec::with_capacity(cells.len());
-        cells.retain(|c| {
-            let new = !seen.contains(c);
-            seen.push(*c);
-            new
-        });
-        cells
+        once_each(self.held.clone())
     }
+
+    /// The cells a loss at `now` marks: those on the queue, then those done less than [`GRACE`]
+    /// before; each once.
+    fn lost_at(&self, now: Instant) -> Vec<u32> {
+        let recent = self.done.iter().filter(|(_, t)| now.saturating_duration_since(*t) < GRACE).map(|(c, _)| *c);
+        once_each(self.cells().into_iter().chain(recent).collect())
+    }
+}
+
+/// The cells, each once, in their order.
+fn once_each(mut cells: Vec<u32>) -> Vec<u32> {
+    let mut seen = Vec::with_capacity(cells.len());
+    cells.retain(|c| {
+        let new = !seen.contains(c);
+        seen.push(*c);
+        new
+    });
+    cells
 }
 
 /// While held, the cell's entry has GPU work on the queue.
@@ -85,6 +114,17 @@ impl OnGpu {
     /// lost behind them is still this room's.
     pub(super) fn until<H: FnOnce(OnGpu)>(self, hand: H) -> UntilDone<H> {
         UntilDone { guard: Some(self), hand: Some(hand) }
+    }
+
+    /// Let go by the queue's done notice (entry.rs, in `on_submitted_work_done`): the cell stays
+    /// noted for [`GRACE`], since the notice may come from a lost device's fence (rtgi-entry.md).
+    pub(super) fn done(self) {
+        self.done_at(Instant::now());
+    }
+
+    fn done_at(self, at: Instant) {
+        let guard = std::mem::ManuallyDrop::new(self);
+        guard.queued.lock().unwrap_or_else(PoisonError::into_inner).finished(guard.cell, at);
     }
 }
 
@@ -132,8 +172,12 @@ pub(crate) fn device_lost() {
 
 /// The cells with work on `queued` marked in the file at `path` for `build`, a line each; the cells.
 fn lost_in(queued: &Mutex<Queued>, path: &Path, build: &str) -> Vec<u32> {
+    lost_in_at(queued, path, build, Instant::now())
+}
+
+fn lost_in_at(queued: &Mutex<Queued>, path: &Path, build: &str, now: Instant) -> Vec<u32> {
     // Copied out first: the lock is not held while the file is written.
-    let Some(cells) = queued.try_lock().ok().map(|q| q.cells()) else { return Vec::new() };
+    let Some(cells) = queued.try_lock().ok().map(|q| q.lost_at(now)) else { return Vec::new() };
     for &cell in &cells {
         match mark(path, build, cell) {
             Ok(true) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light on the queue; the next start of this build gives that room the stock light ({FILE} in the cache folder)"),
@@ -263,7 +307,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The queue done with the room's work, a loss afterwards is not the room's.
+    /// The queue done with the room's work, a loss afterwards is not the room's (here the guard
+    /// dropped outright; the done notice's grace is the test below).
     #[test]
     fn the_queue_done_releases_the_room() {
         static Q: Mutex<Queued> = Mutex::new(Queued::new());
@@ -312,6 +357,29 @@ mod tests {
         assert_eq!(Q.lock().unwrap().cells(), vec![2], "the first room's queue done: the second still held");
         drop(second);
         assert!(Q.lock().unwrap().cells().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The review of #8134, finding 3: on DX12 a removed device's fence reads `UINT64_MAX`, so the
+    /// queue's done notice may let a room go just before the loss is reported. A loss within the
+    /// grace still marks the room; one after it does not, and old done notes are dropped.
+    #[test]
+    fn a_done_notice_just_before_the_loss_still_marks_the_room() {
+        static Q: Mutex<Queued> = Mutex::new(Queued::new());
+        let dir = scratch("grace");
+        let path = dir.join(FILE);
+        let t0 = Instant::now();
+        let mut queue: Vec<OnGpu> = Vec::new();
+        drop(on_gpu_in(&Q, 0x0010_6185).until(|g| queue.push(g)));
+        queue.pop().unwrap().done_at(t0); // the notice runs (the fence read past the work)
+        assert!(Q.lock().unwrap().cells().is_empty(), "off the queue");
+        assert_eq!(lost_in_at(&Q, &path, "b", t0 + GRACE + Duration::from_secs(1)), Vec::<u32>::new(), "a loss long after: not the room's");
+        assert!(!path.exists());
+        assert_eq!(lost_in_at(&Q, &path, "b", t0 + Duration::from_millis(20)), vec![0x0010_6185], "the loss reported just after: the room's");
+        assert_eq!(read(&path, "b"), vec![0x0010_6185], "and the room marked");
+        // A second room done later drops the first's note once the grace is past.
+        on_gpu_in(&Q, 0x0000_0002).done_at(t0 + GRACE);
+        assert_eq!(Q.lock().unwrap().done.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -777,7 +777,8 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
     let retire = queue.clone();
     let _on_gpu = lost::on_gpu(here.cell).until(move |guard| {
         let _gate = device::gate();
-        retire.on_submitted_work_done(move || drop(guard));
+        // Let go with a grace (lost.rs `GRACE`): a lost device's fence may read as done (#8134 review).
+        retire.on_submitted_work_done(move || guard.done());
     });
     let waves = WgpuWaves::new(gpu.device, gpu.queue, reach, moments, Poll::External).map_err(|r| r.to_string())?;
     let mut waves = if live { waves.keeping() } else { waves }.with_gate(device::gate);

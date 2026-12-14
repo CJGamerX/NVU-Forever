@@ -240,6 +240,18 @@ then; a loss in between still marks the room. A loss with a second room's work q
 first marks both. On a Radeon 780M the device was lost about 4 s after the give-up with no
 "lost with …'s bounce light on the queue" line [observed, #8069's log]; that the note had gone with the worker is read from the code, not
 reproduced [hypothesis].
+When a loss is found by a driver call, wgpu-core calls the device-lost callback at once on that
+thread and runs no done notice; they run only in a poll of the device (after each submit, and on
+gpu_poll.rs's thread every millisecond) for the submissions the fence reads as finished, with no
+check for a loss [documented: wgpu-core 30.0.1 `device/resource.rs` `Device::lose`,
+`Device::maintain`; `device/life.rs` `triage_submissions`], and Bevy's callback logs the line that
+crash.rs turns into the read of the notes. But a removed DX12 device's fence reads `UINT64_MAX`
+[documented: Microsoft Learn, `ID3D12Fence::GetCompletedValue`], which wgpu-hal passes on as
+finished (`dx12/device.rs` `get_fence_value`), so there the notice can let the room go before the
+loss is reported (on Vulkan that is the driver's [hypothesis]); a room let go by the notice
+therefore stays noted for 5 s (`GRACE` in `entry/lost.rs`) [design, #8134 review, finding 3]. On a
+Radeon 780M one of three starts lost the device with the room's work queued, and the room was
+marked [observed, 14 Dec 2026, driver 26.11.2, before the grace].
 
 ## What the player sees
 
