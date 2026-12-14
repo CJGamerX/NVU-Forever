@@ -25,6 +25,9 @@ mod nav_presence;
 #[path = "carry/use_weapon_heading.rs"]
 mod use_weapon_heading;
 
+#[path = "carry/door_swing_goal.rs"]
+mod door_swing_goal;
+
 // ---- plugin builders ---------------------------------------------------------------
 
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
