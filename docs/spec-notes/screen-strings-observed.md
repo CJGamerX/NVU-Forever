@@ -135,6 +135,12 @@ word:
   `CloseAllMenus`, or during the gecko's attack, did nothing.
 - **"Quest added", a second time.** In run o39k, `StartQuest VMS44` showed no message in
   40 s, so the console route is not reliable.
+- **Key hints in the barter menu and a message box.** Not seen: `ShowBarterMenu` did not
+  compile in the capture's console step, and `HelpBlackjack` (a message box) crashed the
+  game. NVForever gives these menus the same "X)" shape as the menus seen above
+  [hypothesis: the original writes every menu's keyboard hints alike].
+- **The blackjack and lockpick help labels (#4761).** Not tried: the blackjack route
+  crashed (above), and no lockpick run was made.
 
 The desktop's own notifications (a chat app's pop-ups) appear in some shots, because the
 picture is copied from the screen. Those shots are not cited.
