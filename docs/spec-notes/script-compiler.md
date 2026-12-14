@@ -206,7 +206,10 @@ reference and variable lists, and the compiler's diagnostics.
 `Compiled::diags` holds each problem with its line, kind and whether it is an error.
 Errors: `syntax`, `unknown_block`, `unknown_function`, `unresolved_name`,
 `unresolved_remote_variable`, `remote_variable_on_local_ref`, `bad_set_target`,
-`unknown_enum_name`, `bad_axis`, `end_without_begin`. Warnings: `line_too_long`,
+`unknown_enum_name`, `bad_axis`, `end_without_begin`, `nested_too_deep` (an expression
+whose tree reaches `fnv_script::MAX_NESTING` = 128 levels, or a block opened inside 128
+open ones; NVForever's own limit so a mod's script cannot overflow the stack, not the
+editor's [decision: #7909]). Warnings: `line_too_long`,
 `variable_added`, `reference_added`, `variable_type_differs`, `unmatched_marker`,
 `stray_punctuation`. Which of these the editor really refuses is to be checked with the
 GECK compile cases (extender-core-tasks.md G2) [hypothesis].

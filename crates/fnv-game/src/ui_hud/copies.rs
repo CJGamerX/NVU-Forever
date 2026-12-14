@@ -27,6 +27,12 @@ pub struct CompassMark {
 /// Prompt details shared with the drawing [design]. Height 42/80 gives the two
 /// captured subtitle positions; other heights follow the same rule [hypothesis:
 /// hud.md §14.3]. Text widths use the game's fonts [design: hud.md §14.8].
+/// `height` is the name's measured height at the name tile's font and `wrapwidth`
+/// ([`super::prompt_name_tile`]): a text tile's height is its font's tallest glyph and
+/// a line pitch for each line after the first, 42 and 80 for one and two lines of font
+/// 7 [observed: menu-xml.md §3.1.2], so a long name that wraps is two lines high and
+/// what stands under it (the `[EMPTY]` line, a mod's weight row) stays clear of its
+/// second line (#6229).
 #[derive(Clone, Debug)]
 pub struct Prompt {
     pub name: String,
@@ -260,6 +266,16 @@ pub fn build(ui: &mut Ui) {
     }
     if let Some(tile) = find(ui, "ReticleCenter/reticle_center") {
         num(ui, tile, "depth", 1.0);
+        // [design] The crosshair's own alpha, there to be read when the template leaves it
+        // out, as the ammo copy's below: the renderer already draws the picture at 255,
+        // and an absent trait otherwise reads -999. A mod crosshair that hides this
+        // picture and draws its own copies this alpha to its tiles every frame, so at
+        // -999 no crosshair showed at all [hypothesis: the original keeps a readable
+        // alpha here, 255 while the crosshair shows; hud.md §14.4]. A template's own
+        // alpha wins, and later script writes stay: this runs only when copies are built.
+        if ui.tile(tile).trait_index("alpha").is_none() {
+            num(ui, tile, "alpha", 255.0);
+        }
     }
     for (path, text) in [
         ("HitPoints/justify_left_text", "HP"),

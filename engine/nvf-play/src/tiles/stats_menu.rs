@@ -2676,7 +2676,7 @@ mod tests {
     fn general_snap() -> Snapshot {
         Snapshot {
             general: (0..20).map(|i| Row { key: RowKey::Stat(i), name: format!("Count {i}"), value: Some(i.to_string()), ..Row::default() }).collect(),
-            standings: vec![crate::pipboy::stats::model::Standing { form: fnv_sim::FormId(0x40), name: "Town".into(), title: "A title", fame: 1.0, infamy: 0.0, icon: Some("pics\\town.dds".into()) }],
+            standings: vec![crate::pipboy::stats::model::Standing { form: fnv_sim::FormId(0x40), name: "Town".into(), title: "A title".into(), fame: 1.0, infamy: 0.0, icon: Some("pics\\town.dds".into()) }],
             karma: Some((5.0, "A word", "a_picture")),
             karma_title: Some("From the table".into()),
             karma_setting_title: Some("From a setting".into()),

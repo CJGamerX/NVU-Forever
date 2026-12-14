@@ -1809,6 +1809,24 @@ animation.md §9.9.
 - A model is not shown until it has flown the length it reaches behind its origin
   [design]: the minigun round's streak (220 units behind the bullet) ran back through
   the gun and the shooter in its first frame [observed].
+- **Co-op: another player's game's shots** [design, issue #7764]. A projectile exists only
+  in the game that simulates it, so a guest drew an NPC's flame breath, beam or bolt as a
+  muzzle flash alone. The host sends each shot that leaves its game whose flight is worth
+  the bytes (a flame, a beam, a missile that is not found at once; not a hitscan bullet, a
+  lobbed grenade or a mine) to the guests in its place and within 9000 units: the PROJ,
+  the weapon, the shooter, where it left and which way (`nvf_coop::repl::Shot`, item
+  0x16, required feature 7764 revision 1), no more than 10 a second for one shooter and projectile. The
+  guest steps a copy of the flight through its own world by the same projectile rules
+  (`nvf_play::remote_shot`), draws it as its own shots are, and shows the weapon's impact
+  and its sound where it lands. The copy has no explosion and writes no hit, push or
+  damage: the blast, the damage and the burning are the host's world's. [hypothesis: ten
+  a second reads as the whole stream of a flamer; not compared with the original.]
+  [design] The host measures time from launch to collection, capped at 250 ms.
+  The reliable stream does not refresh this age on resend, so a lost packet
+  can still make a flight appear late. Audience selection uses the host
+  player's place. Guests in another interior receive no flights there.
+  Remote visuals do not contribute local detection sounds. A beam without
+  a fade is visible for its arrival frame only.
 - **Open:** whether the game draws a hitscan bullet at all outside its tracer chance,
   and at what speed; whether a billboard shows +z or −z (the flash glows and the beam
   show with +z); the flame's model has no shape of its own (add-on nodes only): its
@@ -1942,7 +1960,7 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   | Setting | Value | Used |
   |---|---|---|
   | `fDamageToWeaponValue` | 0.2 | health a weapon loses per attack |
-  | `fDamageToArmorPercentage` | 0.35 | share of a hit's damage the armour loses |
+  | `fDamageToArmorPercentage` | 0.35 | share of a hit's damage through armour (up to the total DT) the armour loses |
   | `fDamageToWeaponGunMult`, `…EnergyMult`, `…LauncherMult`, `…MeleeMult` | 0.03, 0.04, 0.06, 0.05 | no |
   | `fVATSDamageToWeaponMult` | 1.0 | no |
   | `fDamageGunWeapCondBase`, `fDamageGunWeapCondMult` | 0.66, 0.34 | no |
@@ -1982,9 +2000,12 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     spent, not worn. The Fists are not an item and do not wear.
   - The per-class multipliers (gun, energy, launcher, melee) and the weapon's damage
     play no part [hypothesis: with them the 10mm Pistol would not come out near 395].
-- **Armour wear.** Ours: a hit takes `fDamageToArmorPercentage` of its damage before
-  armour from the armour it lands on, as health points (`condition::armor_wear`)
-  [hypothesis: the setting's role, from its name]. Players report a full-condition
+- **Armour wear.** A hit takes `fDamageToArmorPercentage` × min(D, DT) from the armour
+  it lands on, as health points (`condition::armor_wear`, since #6157): D is the hit's
+  damage after DT and DR and before the body part's multiplier
+  (`damage::Damage::through_armour`; a blast's damage dealt), DT the player's total DT
+  over every worn piece, at their condition (`nvf_play::combat::target_armor`). Until
+  then ours took 0.35 of the damage before armour, and players saw a full-condition
   armour worn to nothing within one fight (#6157).
   - **The original** loses `fDamageToArmorPercentage` (0.35) × min(D, DT) per hit,
     where D is the hit's damage after DT and DR and before the body part multiplier,
@@ -1995,10 +2016,51 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     armour (total DT 18, D 3.21); larger hits on combat armour, a critical and a C4
     blast, took 6.30 (0.35 × 18). Head hits took what body hits took, although their
     Health damage was doubled. So ours wears about 3 times (settler's outfit) to 5
-    times (combat armour) faster. Building the rule into `condition::armor_wear` is
-    still to do (#6157).
-  - Open: a frag mine's blast took 0.37 off the body (0.35 × 1.06), which the rule
-    does not explain [observed: the same run]. Armour with DR was not tried.
+    times (combat armour) faster. Built 2026-12-13 (#6157): ours now takes the same
+    1.75, 1.12 and 6.30 (`tests/condition.rs`,
+    `armour_wears_by_the_damage_through_it_up_to_the_total_dt`).
+  - [hypothesis, not observed] Which DT: the player's DT as `GetAV DamageThreshold`
+    reads it (the worn armour at its condition plus the DamageThreshold actor value),
+    not the DT the hit met, so ammunition that lowers DT (armour piercing) and the
+    attacker's perks do not change the wear. The run used plain 10mm rounds, where both
+    are the same. With JIP's localized DT and DR on, the total is still every piece's.
+  - **What is built** is the gunshot rule for armour without DR, as o41 measured it.
+    Two cases wear otherwise in the original (batch o44 below) and are **open, not
+    built**: ours still takes 0.35 × min(D, DT) for them.
+  - **Open: armour with DR** [observed: batch o44, 2026-12-13, #7739, observer check
+    6157-armour-wear-rate rerun, posted on #7947]. Settler outfit and combat helmet
+    (total DT 5) with `player.ModAV DamageResist 40`, the same NCR trooper's 10mm
+    Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6) and **1.50** body
+    condition in 29 of 29 plain hits; head hits took 13.27 Health and 1.50 off the
+    helmet; a larger hit (19.84 Health) took 2.116. So DR lowers the wear, and with DR
+    the larger hit was not held to a ceiling of 0.35 × DT as in o41. The rule is not
+    found. Ruled out against these figures: 0.35 × min(D, DT) (1.75), 0.35 × D (2.32),
+    0.35 × min(D before DR, DT) (1.75), 0.35 × min(D, DT) × (1 − DR) (1.05); and any
+    rule capped at 0.35 × DT, which the 2.116 exceeds. Ours takes 1.75.
+  - **Open: blasts** [observed: batch o44, same run; `player.PlaceAtMe` of an explosion
+    on the player, Health raised by 3000 and healed between]. Body condition lost; the
+    helmet lost nothing in any blast (ours shares a blast's wear between head and body,
+    `Zone::All`):
+
+    | explosion | settler outfit (DT 5): Health / body | combat armour (DT 18): Health / body |
+    |---|---|---|
+    | MineFragExplosion | 57.0 / 3.85 | 59.92 / 2.83 |
+    | MineFragExplosion | 57.0 / 3.85 | 49.2 / 6.58 |
+    | GrenadeFragExplosion | 74.99 / 3.51 | 74.93 / 3.53 |
+    | GrenadeFragExplosion | 72.0 / 4.55 | 74.85 / 3.55 |
+    | 25mmGrenadeExplosion | 29.96 / 1.41 | 19.2 / 5.18 |
+    | C4Explosion | (session ended first) | 139.2 / 10.78 |
+
+    Blasts wear more than the gunshot ceiling of 0.35 × DT: 3.85 off the settler
+    outfit against 1.75, 10.78 off combat armour against 6.30. In o41 a C4 blast took
+    6.30 and a frag mine 0.37 (0.35 × 1.06). Ruled out against these figures: 0.35 ×
+    min(Health lost, DT) (every settler-outfit blast is over 1.75, and three
+    combat-armour ones over 6.30); a fixed share of the Health lost (about 4.7 % in
+    five blasts, 3.51/74.99 to 3.55/74.85 and 1.41/29.96, 2.83/59.92, but 6.8 % for
+    3.85/57.0, 6.3 % for 4.55/72.0, 13.4 % for 6.58/49.2, 27 % for 5.18/19.2 and 7.7 %
+    for 10.78/139.2). [hypothesis] The blast's damage reaches several body parts and
+    only the upper body's piece was read; the run does not settle it. Both open cases
+    need a new observer check (#6157).
   - **The JIP cap** [documented: GECK wiki SetDamageToArmorMaxPercent, "the maximum
     condition damage a single attack hit can inflict to any worn armor item, as a
     percentage of the armor base health"]. Each piece struck loses at most that share of
@@ -2013,7 +2075,8 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     Mask; "on the upper body" is the Upper Body slot [documented: xEdit's slot names;
     observed: a power armour helmet sets exactly those six, body armour sets Upper
     Body].
-  - Pieces struck together share the loss evenly. A head hit on a bare head, or a body
+  - Pieces struck together share the loss evenly [design; the original's runs read
+    only the piece a shot hit, and its blasts wore only the body, batch o44 above]. A head hit on a bare head, or a body
     hit on an actor with no body armour, wears nothing.
   - A target that takes no damage (dead, a child, invulnerable) does not wear.
   - **Only the player's armour wears.** In the original an NPC's armour kept its
@@ -2090,7 +2153,8 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     The settler's health did not change. Seen in the log only: the settler was too far
     off in the screenshot to see the empty hand.
   - Torso hits on a settler: its Field Hand Outfit lost 4.4 points per hit (0.35 of
-    12.5), 100 → 95.6 → 91.3 → 86.9 → 82.6 %.
+    12.5), 100 → 95.6 → 91.3 → 86.9 → 82.6 % (the rule of 2026-10-11, before #6157;
+    NPCs' armour no longer wears).
 - **Not built:** repair (the owner: later); NPCs' own shots wearing their weapons and
   hits on the player's armour and weapon (NPCs do not attack yet; the code paths take
   any actor); jamming, slower fire and wider spread of a worn weapon; a worn item's

@@ -1848,6 +1848,7 @@ pub fn report(mut exit: MessageReader<AppExit>, streamer: Res<Streamer>, models:
         pool.class_summary()
     );
     info!("{}", nvf_assets::tangents::summary());
+    info!("{}", nvf_assets::tangents::actor_summary());
     // Shapes that asked to be blended and are drawn opaque (#3230).
     info!("{}", nvf_assets::nif_spawn::blend_opaque_summary());
     // Unlit shapes without a NiAlphaProperty that are blended all the same (#3443).
@@ -3127,7 +3128,7 @@ pub fn spawn_model(
             commands.entity(root).insert(crate::swing_traps::TrapRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
         }
         if wreck {
-            commands.entity(root).insert(crate::wrecks::WreckRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
+            commands.entity(root).insert(crate::wrecks::WreckRig { form_id: r, path: path.clone(), nodes: nodes.clone(), kind: crate::wrecks::LooseKind::Destroyed });
         }
         if !rig.groups.is_empty() {
             commands.entity(root).insert(crate::object_anims::GroupRig::new(r, model.clone(), &path, nodes.clone()));
@@ -3684,6 +3685,9 @@ pub(crate) mod tests {
             .init_resource::<Assets<crate::tree::BarkMaterial>>()
             .init_resource::<crate::grass::GrassCache>()
             .init_resource::<Assets<crate::grass::GrassMaterial>>()
+            .init_resource::<Assets<crate::grass::GrassInstancedMaterial>>()
+            .init_resource::<crate::grass::GrassBuffers>()
+            .init_resource::<crate::grass::GrassPath>()
             .init_resource::<crate::grass::GrassBurn>()
             .init_resource::<crate::emittance::EmittanceState>()
             .init_resource::<crate::readahead::ReadAhead>()

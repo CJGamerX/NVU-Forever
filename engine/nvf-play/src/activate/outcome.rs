@@ -6,7 +6,7 @@
 
 use fnv_sim::world::{Activation, Outcome};
 use fnv_sim::FormId;
-use fnv_util::words::trf;
+use fnv_util::words::{tr, trf};
 use fnv_world::WorldIndex;
 
 /// Lock level meaning "requires a key" [hypothesis, simulation.md §5].
@@ -105,36 +105,36 @@ impl Action {
     /// documentation names it ([`lock_text`]).
     pub fn label(&self) -> String {
         match self {
-            Action::Take { .. } => "Take".into(),
-            Action::Open => "Open".into(),
-            Action::Close => "Close".into(),
-            Action::Travel { to: Some(to) } => format!("Open: {to}"),
-            Action::Travel { to: None } => "Open".into(),
-            Action::Unlock => "Unlock (key)".into(),
-            Action::Locked { level } => format!("Locked ({})", lock_text(*level)),
+            Action::Take { .. } => tr("Take").into(),
+            Action::Open => tr("Open").into(),
+            Action::Close => tr("Close").into(),
+            Action::Travel { to: Some(to) } => trf("Open: {to}", &[("to", to)]),
+            Action::Travel { to: None } => tr("Open").into(),
+            Action::Unlock => tr("Unlock (key)").into(),
+            Action::Locked { level } => trf("Locked ({level})", &[("level", &fnv_util::words::tr_str(&lock_text(*level)))]),
             // Our words for the tweak's prompt.
-            Action::UsePassword => "Locked (Use Password)".into(),
-            Action::Talk => "Talk".into(),
+            Action::UsePassword => tr("Locked (Use Password)").into(),
+            Action::Talk => tr("Talk").into(),
             // [hypothesis: the original's word for picking a pocket]
-            Action::Steal => "Steal".into(),
-            Action::Search => "Search".into(),
-            Action::Activate => "Activate".into(),
+            Action::Steal => tr("Steal").into(),
+            Action::Search => tr("Search").into(),
+            Action::Activate => tr("Activate").into(),
             // [hypothesis, hacking.md §8: the original's word for a terminal]
-            Action::Access => "Access".into(),
+            Action::Access => tr("Access").into(),
             // [hypothesis: the original's word; activators.md §9]
-            Action::Drink => "Drink".into(),
-            Action::Disarm => "Disarm".into(),
+            Action::Drink => tr("Drink").into(),
+            Action::Disarm => tr("Disarm").into(),
             Action::Name | Action::Hostile => String::new(),
             // [hypothesis: the flag's name, cells-refs.md §2]
-            Action::Inaccessible => "Inaccessible".into(),
+            Action::Inaccessible => tr("Inaccessible").into(),
             // [design: the game's own rollover with the verb]
-            Action::Revive { .. } => "Revive".into(),
+            Action::Revive { .. } => tr("Revive").into(),
             // [design: an interact prompt, as Talk is on NPCs]
-            Action::Player => "Interact".into(),
+            Action::Player => tr("Interact").into(),
             // [design: "Wait for <name>"]
             Action::HostOnly { host } => trf("Wait for {host}", &[("host", host)]),
             // Our word for the tweak's prompt.
-            Action::ReviveCompanion => "Revive".into(),
+            Action::ReviveCompanion => tr("Revive").into(),
             Action::Custom(verb) => verb.clone(),
         }
     }
@@ -147,7 +147,7 @@ impl Action {
 pub fn prompt(name: &str, action: &Action) -> (String, String) {
     match action {
         Action::Take { count } if *count > 1 => (action.label(), format!("{name} ({count})")),
-        Action::Travel { to: Some(to) } => ("Open".into(), to.clone()),
+        Action::Travel { to: Some(to) } => (tr("Open").into(), to.clone()),
         // [design: "E) Revive <name> (Stimpak)"]
         Action::Revive { with: Some(with) } => (action.label(), format!("{name} ({with})")),
         _ => (action.label(), name.to_string()),

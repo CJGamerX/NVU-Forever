@@ -123,6 +123,7 @@ impl IniForm {
 type NewsResult = Result<(Vec<Post>, Source), String>;
 type NextResult = Result<Option<news::NextRelease>, String>;
 type LatestResult = Result<Option<news::Latest>, String>;
+type NightlyList = Result<Vec<news::Latest>, String>;
 
 /// Where the updater is (docs/design/launcher.md "Updater").
 enum Upd {
@@ -466,6 +467,8 @@ pub struct App {
     bar_h: f32,
     /// The displays, for the Resolution and Monitor lists (asked once at start).
     monitors: Vec<crate::display::Monitor>,
+    /// This PC's graphics cards, for the GPU row (asked once at start, src/gpu.rs, #6636).
+    gpus: Vec<nvf_settings_layout::gpu::Gpu>,
     /// The Language list (the language files found at start).
     languages: Vec<crate::display::Choice>,
     /// "Delete them now": asking first, then the request's answer.
@@ -511,6 +514,13 @@ pub struct App {
     upd_new_nightly: bool,
     /// Remove Nightly's question.
     remove_nightly_ask: bool,
+    /// On a nightly: the picker of every published nightly (#8081), its list (fetched when it
+    /// opens) and the one picked to install in place of this one, which the update dialog shows
+    /// instead of the newest.
+    pick_open: bool,
+    pick_rx: Option<Receiver<NightlyList>>,
+    pick_list: Option<NightlyList>,
+    upd_pick: Option<news::Latest>,
     // Starting the game.
     newest: Option<NewestSave>,
     /// Saves in the home, newest first. Continue loads `newest`.
@@ -544,7 +554,8 @@ pub struct App {
     /// for the result card.
     bench_uploads: HashMap<PathBuf, String>,
     /// Test aid: `NVF_LAUNCHER_SHOT=<file.png>[;page]` saves the window once the news has
-    /// settled and closes (`NVF_LAUNCHER_PAGE`: home, settings, mods, game, coop, benchmark, intro).
+    /// settled and closes (`NVF_LAUNCHER_PAGE`: home, settings, mods, game, coop, benchmark, intro,
+    /// nightly-pick).
     shot: Option<(PathBuf, u32)>,
     /// Frames the shot waited for a background picture.
     shot_wait: u32,
@@ -1084,6 +1095,7 @@ impl App {
             wizard: None,
             bar_h: 56.0,
             monitors: crate::display::monitors(),
+            gpus: crate::gpu::adapters(),
             languages: crate::display::language_choices(&fnv_util::words::dirs(
                 std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).as_deref(),
                 EngineHome::user().map(|h| h.root).as_deref(),
@@ -1118,6 +1130,10 @@ impl App {
             switch_copy_saves: true,
             upd_new_nightly: false,
             remove_nightly_ask: false,
+            pick_open: false,
+            pick_rx: None,
+            pick_list: None,
+            upd_pick: None,
             newest: None,
             saves: Vec::new(),
             exe: None,
@@ -1146,6 +1162,11 @@ impl App {
             Ok("update") => {
                 app.upd_open = true;
                 Page::Home
+            }
+            // The nightly picker, open (#8081; it fetches the list, installs nothing unasked).
+            Ok("nightly-pick") => {
+                app.open_pick();
+                Page::Game
             }
             // The "Delete them now" question, open (nothing is sent without its button).
             Ok("delete-reports") => {
@@ -1960,6 +1981,7 @@ impl eframe::App for App {
         self.update_window(ctx, running);
         self.switch_window(ctx);
         self.remove_nightly_window(ctx);
+        self.pick_window(ctx);
         self.reports_window(ctx, running);
         self.dlss_licence_window(ctx);
         #[cfg(windows)]
@@ -3295,6 +3317,11 @@ impl App {
                     if r.shown_with.as_ref().is_some_and(|rule| !self.holds(rule)) {
                         continue;
                     }
+                    // The GPU row only with two or more cards to choose between (#6636), as the
+                    // game hides it (a test of the PC, not of the INI's values).
+                    if r.key == nvf_settings_layout::gpu::KEY && !nvf_settings_layout::gpu::shown(&self.gpus) {
+                        continue;
+                    }
                     let greyed = r.needs.iter().find(|rule| !self.holds(rule)).map(|rule| rule.why.clone());
                     if let Some(colour) = crate::display::colour_of_part(&r.key) {
                         if !self.current(colour).is_some_and(|c| c.eq_ignore_ascii_case(crate::display::CUSTOM)) {
@@ -3513,6 +3540,9 @@ impl App {
                     }
                     let new = if key == "resolution" {
                         self.resolution_control(ui, &v, control_w)
+                    } else if key == nvf_settings_layout::gpu::KEY {
+                        // This PC's cards, not the game's menu file's (those of its last start).
+                        self.gpu_control(ui, &v, control_w)
                     } else if let Some(kind) = kind.filter(|k| menu_fits(k, &v)) {
                         // The game's own row (its menu file) whenever the INI's value is one it
                         // takes: before the launcher's lists below, which are copies that can
@@ -3930,6 +3960,23 @@ impl App {
             "language" => Some(self.languages.clone()),
             k => display::common_choices(k),
         }
+    }
+
+    /// GPU (#6636): Auto, then this PC's cards (src/gpu.rs); a saved card that is not here is
+    /// shown by its name, as the game then starts on Auto. The new value when it changed.
+    fn gpu_control(&self, ui: &mut egui::Ui, v: &str, control_w: f32) -> Option<String> {
+        let choices = crate::gpu::choices(&self.gpus);
+        let at = crate::gpu::chosen(&self.gpus, v);
+        let shown = at.map_or_else(|| crate::gpu::missing_label(v), |i| choices[i].label.clone());
+        let mut picked = None;
+        egui::ComboBox::from_id_salt(nvf_settings_layout::gpu::KEY).width(control_w - 8.0).selected_text(shown).show_ui(ui, |ui| {
+            for (i, c) in choices.iter().enumerate() {
+                if ui.selectable_label(at == Some(i), &c.label).clicked() {
+                    picked = Some(c.stored.clone());
+                }
+            }
+        });
+        picked.filter(|p| at.is_none_or(|i| &choices[i].stored != p))
     }
 
     /// Resolution: the window's size and full screen's, as two lists (the INI keeps both in
@@ -9304,6 +9351,13 @@ impl App {
                     ui.label(RichText::new(format!("Updates: {e}")).small().color(theme::p().weak));
                 }
             }
+            if Channel::this() == Channel::Nightly && install.is_ok() {
+                let busy = !matches!(self.upd, Upd::Idle | Upd::Failed(_));
+                let b = ui.add_enabled(!busy, egui::Button::new("Choose a nightly…"));
+                if b.on_hover_text("Any nightly still published (the newest 7): download it and run it in place of this one.").clicked() {
+                    self.open_pick();
+                }
+            }
         });
         ui.add_space(12.0);
         ui.label(RichText::new("HOME FOLDER").small().strong().color(theme::p().gold_text));
@@ -9580,17 +9634,12 @@ impl App {
             return;
         }
         let mut open = true;
-        let width = (ctx.content_rect().width() - 160.0).clamp(320.0, 640.0);
-        egui::Window::new("Nightly build")
-            .collapsible(false)
-            .resizable(false)
-            .min_width(width)
-            .max_width(width)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20)))
-            .open(&mut open)
-            .show(ctx, |ui| {
+        let width = (ctx.content_rect().width() - 160.0).clamp(320.0, 560.0);
+        let modal = egui::Modal::new(egui::Id::unique("nightly-switch")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
                 ui.set_width(width);
+                ui.label(RichText::new("Nightly build").size(20.0).strong().color(theme::p().accent_text));
+                ui.label(RichText::new("Experimental: built every day from the newest code.").small().color(theme::p().weak));
+                ui.add_space(8.0);
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 ui.label("Nightly builds are made every day from the newest code. They are checked only by the automatic tests, not played through, so they may crash or break saves.");
                 ui.label("The nightly is installed beside this one, in its own folder; Stable stays as it is, and you can switch back on this page at any time. Its saves are kept apart from Stable's. Settings and mods are shared.");
@@ -9611,7 +9660,8 @@ impl App {
                     Upd::Idle => {
                         ui.checkbox(&mut self.switch_copy_saves, "Copy my saves to Nightly (the originals stay where they are)");
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(latest.is_some() && size.is_some(), egui::Button::new(RichText::new("Install").strong())).clicked() {
+                            let ready = latest.is_some() && size.is_some();
+                            if ui.add_enabled(ready, gold_button("Install", ready)).clicked() {
                                 self.upd_new_nightly = true;
                                 self.start_update(ui.ctx());
                             }
@@ -9646,6 +9696,9 @@ impl App {
                     }
                 }
             });
+        if modal.should_close() {
+            open = false;
+        }
         if !open {
             self.switch_open = false;
         }
@@ -9666,15 +9719,15 @@ impl App {
             return;
         }
         let mut answer = None;
-        egui::Window::new("Remove Nightly")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20)))
-            .show(ctx, |ui| {
-                ui.label("Delete the nightly build and its cache? Its saves stay in the saves folder's Nightly folder.");
+        let modal = egui::Modal::new(egui::Id::unique("nightly-remove")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Remove Nightly").size(20.0).strong().color(theme::p().accent_text));
+                ui.label(RichText::new("Its saves stay in the saves folder's Nightly folder.").small().color(theme::p().weak));
+                ui.add_space(8.0);
+                ui.label("Delete the nightly build and its cache?");
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Remove").strong()).clicked() {
+                    if ui.add(gold_button("Remove", true)).clicked() {
                         answer = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -9682,6 +9735,9 @@ impl App {
                     }
                 });
             });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
         match answer {
             Some(true) => {
                 self.remove_nightly_ask = false;
@@ -9689,6 +9745,98 @@ impl App {
             }
             Some(false) => self.remove_nightly_ask = false,
             None => {}
+        }
+    }
+
+    /// The nightly picker (#8081): fetch the published nightlies and open the window.
+    fn open_pick(&mut self) {
+        self.pick_open = true;
+        if self.pick_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(news::fetch_nightly_list());
+        });
+        self.pick_rx = Some(rx);
+        self.pick_list = None;
+    }
+
+    /// Every nightly still published, newest first: this one marked, the one kept on disk rolled
+    /// back to at once, any other downloaded and installed through the update dialog (the
+    /// version it replaces is kept, as an update keeps it).
+    fn pick_window(&mut self, ctx: &egui::Context) {
+        if !self.pick_open {
+            return;
+        }
+        if let Some(r) = self.pick_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.pick_rx = None;
+            self.pick_list = Some(r);
+        }
+        let install = install_dir(self.game().as_ref());
+        let kept = install.as_ref().ok().and_then(|d| update::previous_version(d)).map(|(v, _)| v);
+        let mut open = true;
+        let mut chosen: Option<news::Latest> = None;
+        let mut back = false;
+        let modal = egui::Modal::new(egui::Id::unique("nightly-pick")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new("Choose a nightly").size(20.0).strong().color(theme::p().accent_text));
+                ui.label(RichText::new("The nightlies still published, newest first.").small().color(theme::p().weak));
+                ui.add_space(8.0);
+                ui.label("Your saves, settings and mods are not touched, and the one you run now is kept, to roll back to.");
+                ui.add_space(8.0);
+                match &self.pick_list {
+                    None => {
+                        ui.add(egui::Spinner::new());
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("The list could not be fetched: {e}")).color(theme::p().bad));
+                    }
+                    Some(Ok(list)) if list.is_empty() => {
+                        ui.label(RichText::new("No nightly is published yet.").color(theme::p().weak));
+                    }
+                    Some(Ok(list)) => {
+                        egui::Grid::new("nightly-pick").num_columns(3).spacing([16.0, 8.0]).show(ui, |ui| {
+                            for l in list {
+                                ui.label(shown_version(&l.version));
+                                ui.label(RichText::new(&l.version).small().monospace().color(theme::p().weak));
+                                if l.version == version() {
+                                    ui.label(RichText::new("Running now").small().color(theme::p().good));
+                                } else if kept.as_deref() == Some(l.version.as_str()) {
+                                    if ui.button("Roll back").on_hover_text("Kept on this computer: no download.").clicked() {
+                                        back = true;
+                                    }
+                                } else if ui.button("Install").clicked() {
+                                    chosen = Some(l.clone());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    }
+                }
+                ui.add_space(12.0);
+                if ui.button("Close").clicked() {
+                    open = false;
+                }
+            });
+        if modal.should_close() {
+            open = false;
+        }
+        if back {
+            open = false;
+            if let Ok(dir) = install.clone() {
+                self.roll_back(dir, ctx);
+            }
+        }
+        if let Some(l) = chosen {
+            open = false;
+            self.upd_pick = Some(l);
+            self.upd = Upd::Idle;
+            self.upd_open = true;
+        }
+        if !open {
+            self.pick_open = false;
         }
     }
 
@@ -9727,7 +9875,7 @@ impl App {
     /// Download, check and unpack the newest release in the background.
     fn start_update(&mut self, ctx: &egui::Context) {
         // The first nightly downloads into the nightly's cache (§6), from the nightly repository.
-        let latest = if self.upd_new_nightly { self.nightly_latest.clone() } else { self.latest.clone() };
+        let latest = if self.upd_new_nightly { self.nightly_latest.clone() } else { self.upd_pick.clone().or_else(|| self.latest.clone()) };
         let home = self.home.as_ref().map(|h| if self.upd_new_nightly { h.for_channel(true) } else { h.clone() });
         let (Some(latest), Some(home)) = (latest, home) else { return };
         let game = self.game();
@@ -9847,7 +9995,8 @@ impl App {
         if !self.upd_open {
             return;
         }
-        let Some(l) = self.latest.clone() else { return };
+        let picked = self.upd_pick.is_some();
+        let Some(l) = self.upd_pick.clone().or_else(|| self.latest.clone()) else { return };
         let size = update::target().and_then(|t| update::choose_asset(&l.assets, &l.tag, t)).map(|(a, _)| a.size);
         let mut open = true;
         // A set width (most of the launcher's, at most 760): a window left to size itself
@@ -9881,7 +10030,12 @@ impl App {
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
-                ui.label(format!("{} is out; this is {}.{}", shown_version(&l.version), shown_version(version()), size.map_or(String::new(), |s| format!(" Download: {}.", megabytes(s)))));
+                let download = size.map_or(String::new(), |s| format!(" Download: {}.", megabytes(s)));
+                if picked {
+                    ui.label(format!("Run {} in place of {}.{download}", shown_version(&l.version), shown_version(version())));
+                } else {
+                    ui.label(format!("{} is out; this is {}.{download}", shown_version(&l.version), shown_version(version())));
+                }
                 if !l.notes.trim().is_empty() {
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(notes_h).auto_shrink([false, true]).show(ui, |ui| {
@@ -9898,7 +10052,8 @@ impl App {
                         };
                         ui.label(RichText::new(note).small().color(theme::p().weak));
                         ui.horizontal(|ui| {
-                            if install.is_ok() && (ui.button(RichText::new("Update now").strong()).clicked() || std::mem::take(&mut self.upd_auto)) {
+                            let go = if picked { "Install it" } else { "Update now" };
+                            if install.is_ok() && (ui.button(RichText::new(go).strong()).clicked() || (!picked && std::mem::take(&mut self.upd_auto))) {
                                 self.start_update(ui.ctx());
                             }
                             if ui.button("Later").clicked() {
@@ -9952,6 +10107,10 @@ impl App {
             if matches!(self.upd, Upd::Failed(_)) {
                 self.upd = Upd::Idle;
             }
+        }
+        // A picked nightly not yet under way goes back to being the newest's dialog.
+        if !self.upd_open && picked && matches!(self.upd, Upd::Idle) {
+            self.upd_pick = None;
         }
     }
 }
