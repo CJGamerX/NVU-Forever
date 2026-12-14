@@ -285,7 +285,7 @@ fn started(
             Some(p) => crate::slots::seat::stand_player(p, &mut player, [feet[0], feet[1]], feet[2], heading),
             None => warn!("drink world: no physics: the player is not moved to the mark"),
         }
-        let pov = control.pov;
+        let pov = world.at.map_or(control.pov, |a| a.pov);
         control.weapon_out = false;
         control.pov = Pov::Third;
         let players = s.drinkers.iter().enumerate().filter(|(_, d)| matches!(d.who, Who::Player(_))).fold(0u8, |m, (i, _)| m | 1 << i);
