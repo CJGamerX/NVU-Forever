@@ -2334,10 +2334,7 @@ pub(crate) fn cloud_height_status(clouds: bool, physical_row: bool, pack: bool, 
     if physical_run {
         return None;
     }
-    if let Some(why) = sss_status(physical_row, pack) {
-        return Some(why);
-    }
-    (!physical_run).then_some(CLOUD_HEIGHT_RESTART)
+    Some(sss_status(physical_row, pack).unwrap_or(CLOUD_HEIGHT_RESTART))
 }
 
 /// Where a run's asked-for Physical lighting came from ([`physical_pbr_asked`]).
@@ -4528,6 +4525,28 @@ dlss-model=Preset K
         let rules = nvf_play::settings_layout::needs(crate::cloud_height::KEY);
         let words: Vec<(&str, &str)> = rules.iter().map(|r| (r.parent, r.why)).collect();
         assert_eq!(words, [("volumetric-clouds", CLOUD_HEIGHT_NEEDS_CLOUDS), ("physical-pbr", SSS_NEEDS)]);
+        // The page's own rule as registered, as the Terrain parallax row's test reads it. The
+        // tests' run has no Physical lighting (nothing sets it), so the row is greyed throughout.
+        assert!(!nvf_assets::authored::physical_pbr(), "the tests' run started without Physical lighting");
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, crate::cloud_height::KEY);
+        let status = |app: &App| app.world().resource::<Settings>().disabled_status(app.world(), i);
+        let set = |app: &mut App, clouds: bool, physical: bool| {
+            let mut g = app.world_mut().resource_mut::<Graphics>();
+            g.volumetric_clouds = clouds;
+            g.physical_pbr = physical;
+        };
+        set(&mut app, false, true);
+        assert_eq!(status(&app), Some(CLOUD_HEIGHT_NEEDS_CLOUDS));
+        set(&mut app, true, false);
+        assert_eq!(status(&app), Some(SSS_NEEDS));
+        set(&mut app, true, true);
+        assert_eq!(status(&app), Some(CLOUD_HEIGHT_RESTART), "no answer from the mount: taken as a pack");
+        app.insert_resource(MaterialPack(false));
+        assert_eq!(status(&app), Some(PHYSICAL_PBR_NEEDS));
+        app.insert_resource(MaterialPack(true));
+        assert_eq!(status(&app), Some(CLOUD_HEIGHT_RESTART));
     }
 
     /// #3322 review: in the game the Terrain parallax row follows the run's Authored

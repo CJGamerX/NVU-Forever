@@ -1952,9 +1952,15 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   (Default is the picture as before). The clouds keep their size, so higher ones look smaller
   from the ground and more of them are in view; their shadows on the ground, their light,
   the lightning in them and their reflection in water move with them. A change eases in over
-  a second and a half while the clouds are drawn. Greyed while Volumetric clouds is Off or
-  Physical lighting is off (it does not move the clouds drawn without Physical lighting). The
-  steps are a first proposal, to be chosen from pictures. Not in the original.
+  a second and a half while the clouds are drawn. It does not move the clouds drawn without
+  Physical lighting, so it is greyed while they are not drawn: "Needs Volumetric Clouds."
+  while Volumetric clouds is Off. In the game Physical lighting counts as this run has it: a
+  run started with it keeps the row free, even with no material pack (Physical lighting asked
+  on the command line) or with the Physical lighting row turned off since. A run started
+  without it: "Needs Physical Lighting." while that row is off, "Needs a material pack
+  (textures\pbr\)." while the mount has none, otherwise "After a restart (Physical
+  Lighting)". The launcher greys it while either row is off. The steps were chosen from
+  stills at a plain and on a peak (14 Dec 2026) [design]. Not in the original.
 - Kept in the INI by name (`cloud-height=Higher`); no command-line switch.
 - More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
 - Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/cloud_height.rs)
