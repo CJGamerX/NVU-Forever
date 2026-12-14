@@ -2288,9 +2288,12 @@ pub(crate) fn physical_pbr_asked(command_line: bool, given: Option<&nvf_play::se
 /// nif_material.wesl `NVF_OUTFIT`, on under Physical lighting) and the roughness and
 /// reflectance its NIF gives (nvf_assets nif_spawn.rs: rough on most surfaces), and the
 /// physical sky, clouds, air and exposure draw all the same
-/// [design]. #7711 held the stored choice off without a pack; that is undone, as the clouds,
-/// sky and air that draw only under Physical lighting were then out of reach for players
-/// without one, and the issue's blow-out shows only in the picture taken under a visual
+/// [design]. #7711 held the stored choice off without a pack; that is undone, as what draws
+/// only under Physical lighting (the physical atmosphere, atmo_luts.rs and physical_aerial.rs;
+/// the archetype clouds, cloud_archetypes.rs, and their ground shadows, cloud_shadows.rs; the
+/// air's local lights, medium_air_local.rs) was then out of reach for players without one (the
+/// plain volumetric clouds, cloud shadows and aerial perspective run under display-value
+/// lighting too), and the issue's blow-out shows only in the picture taken under a visual
 /// preset [observed, #7711: the player's two pictures] [design].
 pub(crate) fn physical_pbr_start(ask: PhysicalAsk, pack: impl FnOnce() -> bool) -> (bool, &'static str) {
     let pack = matches!(ask, PhysicalAsk::Forced(true) | PhysicalAsk::Asked(true)) && pack();

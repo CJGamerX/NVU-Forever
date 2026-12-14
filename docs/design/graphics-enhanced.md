@@ -5312,9 +5312,18 @@ for both cubes, so a preset's `sky` and `ambient` reach neither cube on that vie
 (physical_ibl.rs `view_ibl_intensity`; docs/design/tonemapping-presets.md). A view without a
 paired cube (every view without a pack) takes a preset's `sky × ambient` scale only where it
 dims: above 1 it is held at 1, the paired view's unit, so no view is lit brighter by the sky
-without a pack than with one (`UNPAIRED_IBL_SCALE_MAX`) [design; #7711's blow-out appears
-only under a visual preset, and this scale, up to 4, is the one place pack presence changes
-the light on every surface: the likely amplifier, hypothesis]. The reflection pairing goes in after the physical light
+without a pack than with one (`UNPAIRED_IBL_SCALE_MAX`). The hold is on every view without
+a paired cube: also with a pack whose Reflections or Authored materials row is off or which
+has no `_orm` set, and always on the water mirror and the scope's lens (ReflectionCamera,
+LensCamera), which carry no cube [design]. This scale is the one place pack presence
+changes the diffuse fill on every surface (before the hold, up to 4 times the paired unit
+without a pack; since, only a dimming preset's darker fill, which a paired view does not
+take); the pairing below (`PHYSICAL_PAIR_EDITS`)
+changes, in a run whose world camera pairs a cube, the specular of every surface that is
+not authored, on every view (the sky's diffuse cube read along the reflection instead of the
+sky's specular cube) [design, from the
+code; #7711's blow-out appears only under a visual preset, so the scale is the likely
+amplifier, hypothesis]. The reflection pairing goes in after the physical light
 loop and its hooks (lights/reflection_gate.rs `PHYSICAL_PAIR_EDITS`), and only then is the
 cube paired; if its anchor is missing no cube is paired and the sky's light reaches every
 surface as without a pack. With the pairing:
@@ -5379,14 +5388,20 @@ env-masked or metal armour plates on un-authored outfits, metallic up to 0.85, n
 nif_material.wesl `NVF_OUTFIT`, which Physical lighting alone turns on) and the roughness and
 reflectance derived from its NIF
 (nvf-assets nif_spawn.rs: rough on most surfaces, `physical_unauthored_roughness`), and the physical
-sky, the volumetric clouds and their ground shadows, the air and the exposure draw as they do
-with one. The start line says which: `physical PBR: on (material pack under textures\pbr\)`
+sky, the clouds, the air and the exposure draw as they do with one. What draws only under
+Physical lighting, and so was out of reach without a pack under #7711's rule, is the
+physical atmosphere (the sky's transmittance and scattering tables, atmo_luts.rs, and the
+physical aerial perspective drawn from them, physical_aerial.rs), the archetype clouds
+(cloud_archetypes.rs) and their ground shadows (cloud_shadows.rs), and the volumetric air's
+local lights (medium_air_local.rs); the plain volumetric clouds, their cloud shadows and
+the display-value aerial perspective (aerial.rs) run under display-value lighting as well
+[design, from each plugin's start]. The start line says whether there is a pack: `physical PBR: on (material pack under textures\pbr\)`
 or `physical PBR: on (no material pack: the game's own textures)` (any file under
 `textures\pbr\`, loose or in an archive, nvf-assets `GameData::has_material_pack`). #7711
 held the row's stored choice off without a pack and greyed it on the game's page, after a
 player's run where the sky went white and the ground a flat sepia [observed, #7711, a
-player's run]; that rule is undone, because the effects above draw only under Physical
-lighting and most players have no pack, and because the blow-out shows in the picture the
+player's run]; that rule is undone, because the effects above that draw only under Physical
+lighting were then out of reach for every player without a pack, and because the blow-out shows in the picture the
 player took under their own visual preset, not in the one taken with the preset bypassed
 [observed, #7711, the issue's two pictures].
 The display-value lighting sum (world.md §8) is replaced by linear lighting:
