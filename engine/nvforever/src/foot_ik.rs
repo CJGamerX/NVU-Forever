@@ -445,7 +445,7 @@ pub(crate) fn place(
                 let ankle = Vec3::from(joints[s][2].translation);
                 let g = space::to_game(to_world.transform_point3(ankle));
                 let ground: Ground = if let Some(p) = phys.as_deref_mut() {
-                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() };
+                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
                     // On a model's drawn floor, not its collision when that lies lower
                     // (`PhysState::drawn_over`, floating-actors.md §7).
                     let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);

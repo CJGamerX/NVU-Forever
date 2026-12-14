@@ -29,7 +29,7 @@
 //! food (an eating actor sits down, as an Eat package's does), and the idles an idle
 //! marker lists (the actor goes there and faces its way).
 
-use crate::furniture::Eligibility;
+use crate::furniture::{Eligibility, Held};
 use crate::goal::{self, Goal};
 use fnv_game::ai::SandboxPhase;
 use fnv_game::game::Game;
@@ -478,11 +478,12 @@ impl Sandbox {
     /// border sees both sides, and references created at run time there too:
     /// `errand::cells_around`), at about the actor's height unless the area is the whole
     /// cell (every floor of it, #7367), present, not waiting out a failed way to them, not
-    /// given to another actor, and not flagged Ignored By Sandbox (XIBS: Nipton's captives'
-    /// restraint markers, #7351; `fnv_sim::refs::PlacedRef::ignored_by_sandbox`). None
-    /// while the actor is in another space than the area's: the area's coordinates mean
-    /// nothing there (#5543).
-    fn objects(&self, game: &Game, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
+    /// held by as many others as can have it ([`Held`]: an idle marker or a chair another
+    /// actor, the player too, has or is on; a bench with no seat left; #5544), and not
+    /// flagged Ignored By Sandbox (XIBS: Nipton's captives' restraint markers, #7351;
+    /// `fnv_sim::refs::PlacedRef::ignored_by_sandbox`). None while the actor is in another
+    /// space than the area's: the area's coordinates mean nothing there (#5543).
+    fn objects(&self, game: &Game, held: &Held, eligibility: &Eligibility, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
         if at.space != self.centre.space {
             return Vec::new();
         }
@@ -496,7 +497,7 @@ impl Sandbox {
         };
         cells
             .into_iter()
-            .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
+            .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && held.open(game, eligibility, *r))
             .filter_map(|r| {
                 let p = refs.get(r)?;
                 if p.ignored_by_sandbox {
@@ -575,7 +576,8 @@ impl Sandbox {
     }
 
     /// Choose what to do next, standing at `at`.
-    pub fn next(&mut self, game: &Game, nav: &NavGraph, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place, eligibility: &mut Eligibility) -> Choice {
+    /// `held`: what others hold ([`crate::Ai::held`]).
+    pub fn next(&mut self, game: &Game, nav: &NavGraph, held: &Held, actor: FormId, at: Place, eligibility: &mut Eligibility) -> Choice {
         self.interrupted = false;
         self.roll(game);
         self.chosen_at = game.time;
@@ -583,7 +585,7 @@ impl Sandbox {
         let (hour, days) = cal.map_or((12.0, 0.0), |c| (c.hour, c.days_passed));
         let data = game.data;
         let refs = game.world.placed;
-        let objects = self.objects(game, taken, actor, at);
+        let objects = self.objects(game, held, eligibility, at);
         // Of the seats and beds only: the idle markers are in the same list.
         let excluded = eligibility.excluded_casual(game, actor, objects.iter().map(|o| o.0));
         let flags = |r: FormId| refs.get(r).filter(|_| !excluded.contains(&r)).and_then(|p| data.furniture.get(&p.base)).copied();
@@ -918,7 +920,7 @@ mod game_settings_tests {
         with_game(|game, sandbox| {
             let elsewhere = Place { space: Space::Interior(0x900), pos: [0.0; 3] };
             for _ in 0..8 {
-                let next = sandbox.next(game, &NavGraph::default(), &BTreeMap::new(), ACTOR, elsewhere, &mut Eligibility::default());
+                let next = sandbox.next(game, &NavGraph::default(), &Held::default(), ACTOR, elsewhere, &mut Eligibility::default());
                 assert_eq!((next.doing, next.target), (Doing::Standing, None));
             }
         });
@@ -988,7 +990,7 @@ mod game_settings_tests {
     fn nothing_open_rescans_within_live_integer_bounds() {
         with_game(|game, sandbox| {
             let delays = |sandbox: &mut Sandbox, game: &Game| {
-                let next = sandbox.next(game, &NavGraph::default(), &BTreeMap::new(), ACTOR, AT, &mut Eligibility::default());
+                let next = sandbox.next(game, &NavGraph::default(), &Held::default(), ACTOR, AT, &mut Eligibility::default());
                 assert_eq!(next.doing, Doing::Standing);
                 let Until::Time(at) = next.until else { panic!("expected a timed rescan") };
                 (at - game.time) as i32

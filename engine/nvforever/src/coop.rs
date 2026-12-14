@@ -171,6 +171,7 @@ use std::sync::Arc;
 
 mod browse;
 mod connect;
+mod edition;
 mod games;
 pub(crate) mod net_settings;
 mod test_service;
@@ -193,6 +194,7 @@ mod matches;
 pub(crate) mod voice;
 
 pub use connect::set_load_order;
+pub use edition::LoadOrderEntry;
 pub use leave::HoldLeave;
 
 /// How far behind the newest state the others are drawn, so there are two to blend.

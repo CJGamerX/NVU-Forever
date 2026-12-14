@@ -518,6 +518,15 @@ The follow-ups §16 listed, ported onto main's seam and Co-op screens [design]:
   (`coop/connect.rs` `set_load_order`, FNV-1a of the plugins' names in order); a guest's
   join by online code sends its own hash and the password typed, and the service and the
   checks refuse a mismatch before the host hears of it.
+- **Store editions (#8026)**: the hash leaves out a store edition's own record-less plugin at
+  the end of the load order (`coop/edition.rs` `STORE_ONLY`, first GOG's
+  `FalloutNV_lang.esp`; a file counts only when its name is listed and it holds no records),
+  so a Steam game and a GOG game with the same plugins otherwise join each other. Such a
+  file in the middle of the load order stays in the hash: it moves the plugins after it by
+  one slot, and their form IDs with them. Each side sends its edition (the wire's
+  `edition`); a different one shows both players a notice before joining (the guest at the
+  lobby's lookup, the host when the guest asks), in our own words. Any other difference is
+  refused as before.
 - **The per-guest path and ping line**: `Session::paths` gives each guest's address and the
   reliable stream's round trip (`rel.rs` measures it on items sent once, RFC 6298's
   smoothing); the host's lobby list says "(direct, 25 ms)" and the like
