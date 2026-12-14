@@ -1169,7 +1169,14 @@ mod tests {
 
     #[test]
     fn the_smoke_scenarios_steps_parse() {
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/smoke/scenarios.toml")).unwrap();
+        // Every NVF_PLAY_TEST_HOTKEYS value in tools/smoke/scenarios/.
+        let mut text = String::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/smoke/scenarios")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                text += &std::fs::read_to_string(path).unwrap();
+            }
+        }
         let mut n = 0;
         for part in text.split("NVF_PLAY_TEST_HOTKEYS = \"").skip(1) {
             let value = part.split('"').next().unwrap();

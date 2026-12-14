@@ -174,7 +174,9 @@ pub const NVF_FEATURES_KEYS: [&str; 28] = [
 pub const SECTIONS: &[Section] = &[
     // #2688's sound cover with the game's own rules (a bigger gameplay change: NVF Features is the
     // owner's call, recommended to them, not moved there).
-    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
+    // The Pip-Boy glance's two size rows right after Use Pip-Boy, the glance's own switch being the NVF
+    // Features tab's (#6621).
+    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
     // "V.A.T.S." as the data spells it (MESG `HelpVATS`).
     section("Gameplay", Some("V.A.T.S."), &["vats-style", "vats-slowdown", "kill-camera"]),
     // The detached camera's 360-degree movement rows right after its switch: the list, the
@@ -1194,6 +1196,8 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("crosshair-aim-third-person", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-scoped", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-aim-no-sights", "dynamic-crosshair", "Needs Dynamic Crosshair."),
+    ("pipboy-glance-size-first-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
+    ("pipboy-glance-size-third-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
     ("quick-loot-scale", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-background", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-weight", "quick-loot", "Needs Quick Loot."),
