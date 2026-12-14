@@ -422,6 +422,11 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
 // longer read once it cannot matter; the cover moves by less than the gate when it goes).
 const ARCH_DECK_LAYER_CUT: f32 = 0.005;
 
+// Symmetric upper cutoff for the cell path under a heavy overcast/storm deck (matching
+// cloud_archetype_march.wesl and cloud_shadow_field.wesl).
+const ARCH_CELLS_FULL: f32 = 0.88;
+const ARCH_CELLS_CUT: f32 = 0.95;
+
 // Fast macro cloud density + height fraction matching `cloud_shadow_field.wesl::shadow_macro_sigma`
 // (2D archetype maps + height LUT only — exact at 32x32 cubemap angular resolution).
 fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
@@ -437,7 +442,7 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
     let w_deck = clamp(w.z + w.w, 0.0, 1.0);
 
     var sigma_cells = 0.0;
-    if w_deck < 0.995 {
+    if w_deck < ARCH_CELLS_CUT {
         let lean_uv = vec2<f32>(1.0, 0.55) * (4200.0 * h_norm * inv_span);
         let uv_c = base_uv + lean_uv;
         var pvr = vec3<f32>(0.0);
@@ -499,6 +504,7 @@ fn ibl_macro_density(pos: vec3<f32>, cam_xz: vec2<f32>) -> vec2<f32> {
                 }
             }
         }
+        sigma_cells *= (1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck));
     }
 
     var sigma_deck = 0.0;

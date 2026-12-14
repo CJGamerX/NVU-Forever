@@ -394,8 +394,14 @@ fn dither_byte(x: f32, px: usize, py: usize, salt: u32) -> u8 {
 
 /// Fill `buf` row by row (`row_len` items a row) on up to `workers` threads: `fill(y, row)`.
 fn par_rows<T: Send>(buf: &mut [T], row_len: usize, workers: usize, fill: impl Fn(usize, &mut [T]) + Sync) {
+    if workers <= 1 {
+        for (y, row) in buf.chunks_mut(row_len).enumerate() {
+            fill(y, row);
+        }
+        return;
+    }
     let rows = buf.len() / row_len;
-    let rows_per_chunk = rows.div_ceil(workers.max(1)).max(1);
+    let rows_per_chunk = rows.div_ceil(workers).max(1);
     let fill = &fill;
     std::thread::scope(|scope| {
         for (chunk_idx, chunk) in buf.chunks_mut(rows_per_chunk * row_len).enumerate() {
@@ -2482,8 +2488,8 @@ type ArchetypeBindKey = (
 
 type ShadowMarchBindKey = (
     bevy::render::render_resource::BufferId,
-    AssetId<Image>,
-    AssetId<Image>,
+    bevy::render::render_resource::TextureViewId,
+    bevy::render::render_resource::TextureViewId,
 );
 
 /// Quantized input key for `cloud_shadow_field.wesl` (`shadow_march` + separable blur).
@@ -3951,7 +3957,7 @@ pub(crate) fn prepare_cloud_archetype(
                 gpu.bind_group = Some((key, bg));
             }
         }
-        let shadow_key = (buf.id(), arr_h.id(), lut_h.id());
+        let shadow_key = (buf.id(), arr_gpu.texture_view.id(), lut_gpu.texture_view.id());
         if gpu.shadow_march_bg.as_ref().is_none_or(|(k, _)| *k != shadow_key) {
             let march_layout = cache.get_bind_group_layout(&gpu.shadow_march_layout);
             if let Some(binding) = gpu.uniform.binding() {
@@ -6939,8 +6945,9 @@ mod tests {
 
     #[test]
     fn heavy_overcast_cell_cutoff_and_thin_veil_gates_are_continuous() {
-        // Mirror of arch_cells_gain: matches (1 - w_deck) up to 0.88, eases smoothly to 0 at 0.95.
-        let cells_gain = |w_deck: f32| (1.0 - w_deck) * smoothstep(0.95, 0.88, w_deck);
+        // Mirror of arch_cells_gain: matches (1 - w_deck) up to 0.88, eases smoothly to 0 at 0.95
+        // using ascending smoothstep edges (SPIR-V GLSL.std.450 requires edge0 < edge1).
+        let cells_gain = |w_deck: f32| (1.0 - w_deck) * (1.0 - smoothstep(0.88, 0.95, w_deck));
         assert!((cells_gain(0.0) - 1.0).abs() < 1e-6);
         assert!((cells_gain(0.88) - 0.12).abs() < 1e-6);
         assert_eq!(cells_gain(0.95), 0.0);
@@ -6953,9 +6960,18 @@ mod tests {
             prev = g;
         }
         let march = include_str!("cloud_archetype_march.wesl");
-        assert!(march.contains("const ARCH_CELLS_FULL: f32 = 0.88;"));
-        assert!(march.contains("const ARCH_CELLS_CUT: f32 = 0.95;"));
+        let field = include_str!("cloud_shadow_field.wesl");
+        let ibl = include_str!("cloud_ibl.wesl");
+        for (name, src) in [("march", march), ("field", field), ("ibl", ibl)] {
+            assert!(src.contains("const ARCH_CELLS_FULL: f32 = 0.88;"), "{name}");
+            assert!(src.contains("const ARCH_CELLS_CUT: f32 = 0.95;"), "{name}");
+            assert!(src.contains("1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck)"), "{name}");
+        }
+        assert!(march.contains("if cell_w > 1e-4 {"));
+        assert!(march.contains("if rl.overcast_w > 1e-4 {"));
         assert!(march.contains("let dense_hit = sigma * base_dt > 0.08;"));
+        assert!(march.contains("empty_streak = 0u;\n                in_cloud = dense_hit;")
+            || march.contains("empty_streak = 0u;\r\n                in_cloud = dense_hit;"));
         assert!(march.contains("taken >= 0.003"));
     }
 }

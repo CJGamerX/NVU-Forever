@@ -1119,7 +1119,7 @@ const ARCH_CELLS_FULL: f32 = 0.88;
 const ARCH_CELLS_CUT: f32 = 0.95;
 
 fn arch_cells_gain(w_deck: f32) -> f32 {
-    return (1.0 - w_deck) * smoothstep(ARCH_CELLS_CUT, ARCH_CELLS_FULL, w_deck);
+    return (1.0 - w_deck) * (1.0 - smoothstep(ARCH_CELLS_FULL, ARCH_CELLS_CUT, w_deck));
 }
 
 // Returns vec3(extinction_density, local_h_norm, ambient_height_lift): the cell path and the
@@ -1148,7 +1148,7 @@ fn arch_sample_density(
     let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above_mix), smoothstep(0.20, 0.55, w_deck));
     let cell_w = arch_cells_gain(w_deck) * cell_base_blend;
     var cells = vec3<f32>(0.0, 0.0, 1.0);
-    if cell_w > ARCH_DECK_CUT {
+    if cell_w > 1e-4 {
         cells = arch_density_cells(pos, cam_xz, dist, detailed, noise_sampler);
     }
     let deck = arch_density_deck(pos, cam_xz, dist, detailed, noise_sampler);
@@ -1242,7 +1242,6 @@ fn arch_light_tap_dist(dist: f32, sd: f32) -> f32 {
 struct ArchRayLight {
     day: f32,
     night_w: f32,
-    sunup: f32,
     w_deck: f32,
     ao_floor: f32,
     overcast_w: f32,
@@ -1301,7 +1300,6 @@ fn arch_prepare_ray_light(cos_t: f32) -> ArchRayLight {
 
     rl.day = day;
     rl.night_w = night_w;
-    rl.sunup = sunup;
     rl.w_deck = w_deck;
     rl.ao_floor = select(mix(mix(mix(0.50, 0.22, sunup), 0.42, night_w), 0.20, w_deck), vc_arch.lab2.w, vc_arch.lab2.w >= 0.0);
     rl.overcast_w = overcast_w;
@@ -1462,7 +1460,7 @@ fn arch_eval_light(
             let cell_amb = (zenith_amb * rl.zen_k + ring_cells * vc_arch.lab4.y + ground_amb * rl.gnd_k) * exp(-vc_arch.lab5.y * tau_eff);
             cells_out = vc_arch.sun_color.rgb * (0.2875 * two * vc_arch.lab1.z) + cell_amb * rl.amb_gain + veil;
         }
-        if rl.overcast_w > 0.0 {
+        if rl.overcast_w > 1e-4 {
             // Overcast & storm deck lighting unified on the same blurred Cloud Shadow Field + 3-octave
             // Draine scattering: heavy cool slate-grey rain bellies with 3D underside billow relief
             // contrasted against luminous silver sun-breaks (ground bounce restrained to prevent beige wash).
@@ -2200,7 +2198,9 @@ fn nvf_trace_archetype_clouds(
                 // Only drop from coarse skip to fine in-cloud stride when optical depth per base
                 // step is non-trivial (`sigma * base_dt > 0.08`): optically thin transition veils
                 // (e.g. w_deck = 0.01..0.15) have a mean free path >12x base_dt and integrate
-                // smoothly without burning 160 fine steps across the whole sky.
+                // smoothly without burning 160 fine steps across the whole sky. Always reset
+                // `empty_streak` on any non-empty hit so `skipping` only back-steps across
+                // genuinely empty air (never rewinding across an already-integrated thin fringe).
                 let dense_hit = sigma * base_dt > 0.08;
                 if skipping && dense_hit {
                     empty_streak = 0u;
@@ -2209,12 +2209,8 @@ fn nvf_trace_archetype_clouds(
                     last_step = fine_dt;
                     continue;
                 }
-                if dense_hit {
-                    empty_streak = 0u;
-                    in_cloud = true;
-                } else {
-                    in_cloud = false;
-                }
+                empty_streak = 0u;
+                in_cloud = dense_hit;
                 let h_fade = smoothstep(max_dist, max_dist * 0.76, t);
                 let eff_sigma = sigma * h_fade;
                 if eff_sigma > 1e-6 {
