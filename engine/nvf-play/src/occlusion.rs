@@ -358,7 +358,7 @@ mod tests {
         let owner = OwnerScope::new(SessionEpoch(1), "audio", InstanceGeneration(1), TierKind::Gameplay);
         let mut app = App::new();
         let mut phys = PhysState::default();
-        phys.world = walled();
+        *phys.world = walled();
         app.insert_resource(phys)
             .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 64.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
             .init_resource::<Time<Real>>()

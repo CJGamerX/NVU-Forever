@@ -471,6 +471,8 @@ pub struct Host {
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
     #[cfg(test)]
+    audio_epochs: u64,
+    #[cfg(test)]
     audio_epoch_gate: Option<Arc<AtomicBool>>,
     ticker: Option<TickerLease<'static>>,
     visual_host: Option<Arc<dyn VisualHost>>,
@@ -646,6 +648,8 @@ impl Host {
             visual_start: 0,
             visual_epochs: VISUAL_EPOCHS,
             #[cfg(test)]
+            audio_epochs: AUDIO_EPOCHS,
+            #[cfg(test)]
             audio_epoch_gate: None,
             ticker: None,
             visual_host: None,
@@ -664,6 +668,15 @@ impl Host {
 
     pub fn dev_mode(&self) -> bool {
         self.dev_mode
+    }
+
+    /// Tests only: the visual tick's interrupt deadline, in epochs of
+    /// [`EPOCH_PERIOD`] (2 in play, about 1 ms of wall clock). A test that checks
+    /// scheduling rather than the deadline lifts it, so a loaded CI runner that
+    /// pauses the thread for a millisecond does not stop the tier mid-test (#7461).
+    #[doc(hidden)]
+    pub fn set_visual_epochs(&mut self, epochs: u64) {
+        self.visual_epochs = epochs;
     }
 
     /// Install the API 0.2 scope adapter before loading any guest instances.
@@ -2399,6 +2412,11 @@ impl Host {
     }
 
     #[cfg(test)]
+    pub(crate) fn disable_audio_epoch_limit(&mut self) {
+        self.audio_epochs = u64::MAX / 2;
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_audio_epoch_gate(&mut self, gate: Option<Arc<AtomicBool>>) {
         self.audio_epoch_gate = gate;
     }
@@ -2995,6 +3013,8 @@ impl Host {
             }
 
             #[cfg(test)]
+            let audio_epochs = self.audio_epochs;
+            #[cfg(test)]
             let epoch_gate = self.audio_epoch_gate.clone();
             let run_on_tier = |tier: &mut Tier| -> Result<_> {
                 let prev_fuel = tier.store.get_fuel().unwrap_or(CALL_FUEL);
@@ -3011,7 +3031,7 @@ impl Host {
                         }
                     });
                 } else {
-                    tier.store.set_epoch_deadline(AUDIO_EPOCHS);
+                    tier.store.set_epoch_deadline(audio_epochs);
                 }
                 #[cfg(not(test))]
                 tier.store.set_epoch_deadline(AUDIO_EPOCHS);

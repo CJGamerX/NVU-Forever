@@ -556,6 +556,33 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Command-line switches: `--no-lip`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `dialogue-subtitles`: Talk subtitles
+
+- On the page: On: in a conversation the dialogue box shows what is said to you. Off: the
+  line is only heard; your choices still show.
+- In full: On by default. Off: the dialogue menu leaves out the response being said; its
+  voice plays and the log's `subtitle:` line ends `(not drawn: talk subtitles off)`
+  (#7519). The original keeps the same switch as `bDialogueSubtitles` under [Interface],
+  on in its shipped default file
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+- Command-line switches: `--no-dialogue-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
+### `general-subtitles`: Overheard subtitles
+
+- On the page: On: lines said near you outside your conversation show at the bottom of the
+  screen. Off: they are only heard.
+- In full: On by default [design: owner decision 2026-12-13, #7527], until observer check 7519-subtitle-defaults is
+  answered whole; the original's shipped default file has it off
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+  Off: a line said outside the player's conversation is heard but not drawn, and the log's
+  `subtitle:` line ends `(not drawn: overheard subtitles off)`; a line a script forces
+  (Say's ForceSubtitles, AlwaysShowActorSubtitles) still shows [hypothesis]. Stewie's
+  Tweaks' subtitle rows are greyed while it is off. The original keeps the same switch as
+  `bGeneralSubtitles` under [Interface] [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739] (#7519).
+- Command-line switches: `--no-general-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
 ## Gameplay › Saving
 
 ### `autosave-travel`: Autosave after travel
@@ -651,7 +678,8 @@ The name-tag rows are what only a co-op game uses; each is greyed while the
 Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.", the shared `NEEDS`
 table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
 
-The host's choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
+Who can skip scenes (`coop-skip-scenes`, below) is the one host's choice on this page: the host's row decides
+for its session. The host's other choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
 players join, the difficulty lock, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
 Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-op and Photo Mode, with Co-op on), and are kept in `coop-lobby.ini` beside
 `NVForever.ini` (module notes of `engine/nvf-play/src/lobby_settings.rs`).
@@ -751,6 +779,23 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   game (at most 2, about 15 KB/s each). Their traffic stays encrypted.
 - Greyed with LAN only.
 - Registered in `engine/nvforever/src/coop/net_settings.rs`
+
+### `coop-skip-scenes`: Who can skip scenes
+
+- On the page: In co-op, Jump skips a scene or film for everyone. Anyone: any player. Vote:
+  most players. Host only: the host. The host's choice is the lobby's.
+- Its choices: Anyone, Vote, Host only (the default). A list of three.
+- In full: what can be skipped is the host's: a film (a script's PlayBink, or the intro) or a
+  script scene that holds the host's movement (an add-on's opening slideshow, the endings'
+  slides). Anyone: the first player's press skips it for the whole party. Vote: each press is
+  a vote and it is skipped once more than half the players in the session have pressed; every
+  player sees the count ("Skip: 1 of 2"), and a player who leaves takes its vote with it.
+  Host only: only the host's press. The press is Jump while the scene holds the player (Esc
+  too, on the host's own film). A film ends at once; a script scene is not cut but runs ten
+  times as fast until it lets the players go, so the game ends up where the scene would have
+  left it. The host's row decides for its session; a guest's row is kept for when it hosts.
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/coop_skip.rs`
 
 ## Display › Screen
 
@@ -1390,8 +1435,10 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - On the page: Machine and game CPU use, read once a second. Game use is cores kept busy:
   1.0 is one full core.
 - In full: Machine and game CPU use, read once a second while shown. Windows uses
-  performance counters; Linux uses /proc; macOS uses Mach host statistics and getrusage. Missing machine readings say Not available. Game
-  use is cores kept busy: 1.0 is one full core.
+  performance counters; Linux and Android read machine use from /proc where available, and
+  Android reads game use from its process CPU clock; macOS uses Mach host statistics and
+  getrusage. Missing machine readings say Not available. Game use is cores kept busy: 1.0 is
+  one full core.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -1402,7 +1449,8 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - In full: GPU use, read once a second while shown. Windows: busiest engine across programs.
   Linux: NVIDIA NVML, then amdgpu, then DRM client time. DRM reads game use and says game;
   the other Linux sources read whole-device use. macOS: the GPU driver's whole-GPU utilisation
-  (IORegistry `PerformanceStatistics`). Missing readings say Not available.
+  (IORegistry `PerformanceStatistics`). Android uses readable mobile GPU counters for
+  whole-device use. Missing readings say Not available.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -1413,20 +1461,20 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - In full: The graphics memory the game holds against the budget the driver gives it
   (Vulkan's memory budget, read every 2 seconds). It is the driver's figure: it counts the
   blocks kept empty for reuse, so it is what the game holds, not the size of what is drawn.
-  Left out on a graphics chip that shares the machine's RAM, which has no budget of its own.
-  Marked ! while the game keeps fewer unused models and textures because it is near the
-  budget.
+  Desktop integrated GPUs leave out this row. Android includes unified device-local
+  heaps and shows only their capacity if the driver exposes no process budget. On desktop,
+  ! marks a budget that is keeping fewer unused models and textures.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-ram`: Counter: RAM
 
 - On the page: The game's RAM and the machine's RAM in use. Marked ! while under a tenth is
-  free and the game keeps fewer unused assets. Windows, Linux and macOS.
+  free and the game keeps fewer unused assets. Windows, Linux, macOS and Android.
 - In full: The game's memory in RAM (once a second while the counter shows: its working set
-  on Windows, resident set on Linux, memory footprint on macOS) and the share of the
-  machine's RAM in use (read every 2 seconds; on macOS the kernel's available-memory level).
-  Marked ! while the game keeps fewer unused models and textures because the machine has
-  under a tenth of its RAM free.
+  on Windows, resident set on Linux and Android, memory footprint on macOS) and the share of
+  the machine's RAM in use (read every 2 seconds; on macOS the kernel's available-memory
+  level). Marked ! while the game keeps fewer unused models and textures because the machine
+  has under a tenth of its RAM free.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-loaded`: Counter: loaded
@@ -1645,12 +1693,17 @@ in `engine/nvf-play/src/pause.rs` (`row_note`, `AUTOMATIC_INPUT_NOTE`) and
   Sensitivity" in [Controls] and "Stick Vertical Sensitivity" in [Controller] of
   NVForever.ini.
 
+### Match Hip-Fire Speed
+
+- On the page: Enter or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.
+- In full: each device's own On/Off switch above Aim Sensitivity. When on, angular look while aiming scales by `tan(current_vfov / 2) / tan(base_vfov / 2)` (tracking iron sights, scopes, and `Wheel Zooms Scopes` notches) and greys out the Aim Sensitivity slider while preserving its percentage. Kept as "Mouse Aim Pixel Velocity Match" in [Controls] and "Stick Aim Pixel Velocity Match" in [Controller] of NVForever.ini.
+
 ### Aim Sensitivity
 
 - On the page: Left/Right or a click on the meter: how far the view turns as the mouse moves
   (how fast the right stick turns it) while you aim down the sights or through a scope,
   between the least and the most. 100%: as without aiming.
-- In full: each device's own, on the same steps as the sensitivities (5% to 300%). It
+- In full: each device's own, on the same steps as the sensitivities (5% to 300%), disabled while Match Hip-Fire Speed is on. It
   follows the aim's zoom: the chosen speed once the view is zoomed in (down the sights, or a
   scope up), the unzoomed look with no zoom, in step while the view zooms in or out. Aiming
   with a gun that does not zoom (no Sight FOV), blocking with a melee weapon, and the hip look
@@ -1708,6 +1761,23 @@ below cover them all.
 - On the page: A or a click: bind a new controller button to the control (a control that had
   it gets the old one). X or Delete clears it.
 - In full: kept under the control's name in [Controller] of NVForever.ini.
+
+## Controls › Movement
+
+The movement controls are the tab's own rows (above); after Sprint's stands its mode.
+
+### `sprint-mode`: Sprint mode
+
+- On the page: Hold: sprint while the Sprint control is held. Toggle: a press sprints until
+  you press it again, stop going forward, aim, attack, reload, sneak or run out of AP.
+- In full: Hold (the default) sprints while the Sprint control (its key, or its controller
+  button) is held, as before. Toggle: one press starts the sprint and it keeps going with
+  the control let go, until the control is pressed again or anything that stops a sprint
+  ends it (the keys not going ahead, aiming, attacking, reloading, sneaking, no AP left,
+  a hotkey swap, over-encumbered, in water); then it waits for a new press and never comes
+  back by itself. A press while one of those holds does nothing. Greyed while Sprint
+  (`sprint`, NVF Features › Gameplay) or its Global Toggle is off (#6634).
+- Registered in `engine/nvf-play/src/sprint.rs`
 
 ## Graphics › Quality
 
@@ -3043,6 +3113,19 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - Command-line switches: `--terrain-wireframe`
 - More: docs/spec-notes/world.md §3 "Smoothing"
 - Registered in `engine/nvforever/src/settings.rs` (drawn by `engine/nvforever/src/terrain_wireframe.rs`)
+
+### `phys-step-off-chain`: Physics step off the frame (experimental)
+
+- On the page: Experimental, for testing: the frame's last physics step runs on its own
+  thread. Results stay the same; logs what waits for it. Changes immediately.
+- In full: Off by default. On: the last fixed physics step of each frame starts on a thread
+  of its own and the frame goes on; anything that reads or changes the physics world waits
+  for it first, so the steps and their results are the same as with it off, and only when
+  the step is waited for changes. Every 10 seconds of steps the log says how long the step
+  took, how long the frame went on beside it, how long the wait was and which code waited
+  first (`physics: step off the chain: …`). For checking parity and measuring #2081; it
+  saves frame time only once the first readers run later. Not in the original.
+- Registered in `engine/nvforever/src/settings.rs` (the step: `engine/nvf-play/src/phys/deferred.rs`)
 
 ## Code Mods › Asset budget
 

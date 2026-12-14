@@ -702,6 +702,12 @@ impl Game<'_> {
         // read against the clock of the game's world (the engine's round runs on the
         // played world, `with_world`).
         self.expire_crimes();
+        // GetActorLightAmount serves what this round measures: an actor no pair measures
+        // now (out of reach, or left behind in another cell) reads 0 as one never
+        // measured, not its last value. The player's is told every round before this
+        // (`Game::set_player_light`) and stays [design: as the sibling IsMoving and
+        // IsSneaking forget the actors no longer measured, #7045].
+        self.other.jip11.light.retain(|r, _| *r == FormId::PLAYER_REF);
         self.detection_round = Some(Round { hostile: Some(HashMap::new()), ..Default::default() });
     }
 

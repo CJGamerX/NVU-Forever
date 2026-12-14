@@ -144,6 +144,7 @@ fn api_031_audio_non_leak_in_02_and_03_luau() {
             let fixture = WorldFixture::new();
             let mut game = fixture.game();
             let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+            host.disable_audio_epoch_limit();
             host.load_package_in_game(&pkg, dir.path(), None, &mut game)
                 .unwrap();
         }
@@ -279,6 +280,7 @@ fn api_031_luau_audio_live_raycast_reverb_and_retire() {
         }]);
 
         let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        host.disable_audio_epoch_limit();
         host.set_phase2a_host(Arc::clone(&p2a) as Arc<dyn crate::phase2a::Phase2aHost>)
             .unwrap();
         host.set_phase2b_host(Arc::clone(&p2b) as Arc<dyn crate::phase2b::Phase2bHost>)
@@ -564,6 +566,7 @@ fn stop_sound_fade_queues_fade_before_release_and_rejects_disallowed_stages() {
     let mut game = fixture.game();
     let p2a = Arc::new(RecordingPhase2aHost::default());
     let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.disable_audio_epoch_limit();
     host.set_phase2a_host(Arc::clone(&p2a) as Arc<dyn crate::phase2a::Phase2aHost>)
         .unwrap();
     host.load_package_in_game(&pkg, dir.path(), None, &mut game)
@@ -659,6 +662,7 @@ fn stop_sound_fade_queues_fade_before_release_and_rejects_disallowed_stages() {
         let p2a_s = Arc::new(RecordingPhase2aHost::default());
         let alive_s = Arc::new(RecordingAudioLiveHost::default());
         let mut h = Host::new(None, 7, Duration::ZERO).unwrap();
+        h.disable_audio_epoch_limit();
         h.set_phase2a_host(Arc::clone(&p2a_s) as Arc<dyn crate::phase2a::Phase2aHost>)
             .unwrap();
         h.set_audio_live_host(Arc::clone(&alive_s) as Arc<dyn crate::phase3_1_audio::AudioLiveHost>)
@@ -750,6 +754,7 @@ fn clear_category_rule_tracks_ownership_and_preserves_across_rollback() {
     let mut game = fixture.game();
     let alive = Arc::new(RecordingAudioLiveHost::default());
     let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.disable_audio_epoch_limit();
     host.set_audio_live_host(Arc::clone(&alive) as Arc<dyn crate::phase3_1_audio::AudioLiveHost>)
         .unwrap();
     host.load_package_in_game(&pkg, dir.path(), None, &mut game)
@@ -834,6 +839,7 @@ fn on_sounds_start_unchanged_built_in_is_omitted_from_decisions() {
     let mut game = fixture.game();
     let alive = Arc::new(RecordingAudioLiveHost::default());
     let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.disable_audio_epoch_limit();
     host.set_audio_live_host(alive).unwrap();
     host.load_package_in_game(&pkg, dir.path(), None, &mut game)
         .unwrap();
@@ -1019,6 +1025,7 @@ function-prefix = "Dual_"
     .unwrap();
     let alive = Arc::new(RecordingAudioLiveHost::default());
     let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.disable_audio_epoch_limit();
     host.set_audio_live_host(Arc::clone(&alive) as Arc<dyn crate::phase3_1_audio::AudioLiveHost>)
         .unwrap();
     host.load(&manifest, &wasm).unwrap();

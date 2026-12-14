@@ -34,9 +34,13 @@ pub enum NvfSurfaceResolve {
     /// The pass's own attachment resolve (`resolve_target`): the average of a pixel's samples.
     /// Right for a colour; wrong for an encoded value (an octahedral normal, packed fields),
     /// which an average across an edge turns into a value no surface had. The samples are not
-    /// stored. A value of that kind needs another variant: the samples stored and a pass of its
-    /// own that keeps one of them (sample 0, say), which this slice does not have yet.
+    /// stored.
     Average,
+    /// Sample 0 of each pixel, one surface's value whole: for an encoded value. The pass stores
+    /// the samples (no `resolve_target`) and nvforever (surface_buffer/resolve.rs) copies sample 0
+    /// into the single-sample texture in a pass of its own right after the opaque pass, so the
+    /// multisampled texture is also a texture binding.
+    FirstSample,
 }
 
 /// One extra colour target of the surface buffer: its texture's label and format, and how it is
@@ -54,14 +58,24 @@ pub struct NvfSurfaceTarget {
 /// view's), `forward_io.wesl`'s `FragmentOutput` has one `nvf_surface_<n>` member an entry under
 /// the def `NVF_SURFACE_BUFFER` (nvforever surface_buffer.rs tests that the two agree) and
 /// nvforever allocates the textures of an entry.
-pub const NVF_SURFACE_BUFFER_TARGETS: &[NvfSurfaceTarget] = &[NvfSurfaceTarget {
-    // Reserved for the first reader's surface normal and roughness; the slice that adds the
-    // writers sets the encoding (and with it a resolve that keeps one sample). Nothing writes it
-    // yet: every shader writes zero (no data).
-    label: "nvf_surface_0",
-    format: TextureFormat::Rgb10a2Unorm,
-    resolve: NvfSurfaceResolve::Average,
-}];
+pub const NVF_SURFACE_BUFFER_TARGETS: &[NvfSurfaceTarget] = &[
+    // The reflection pass's surface (nvf_assets surface_buffer.wesl has the encoding): the
+    // world-space normal (octahedral, 10 + 10 bits), the perceptual roughness (10 bits) and a
+    // 2-bit mark, 0 for "no data". Encoded, so sample 0 is kept.
+    NvfSurfaceTarget {
+        label: "nvf_surface_0",
+        format: TextureFormat::Rgb10a2Unorm,
+        resolve: NvfSurfaceResolve::FirstSample,
+    },
+    // The weight the forward shading gave the view's reflection cube there (its square root, per
+    // channel). Sample 0 as well, so that a pixel's weight is always the same surface's as its
+    // normal and mark, at an edge too.
+    NvfSurfaceTarget {
+        label: "nvf_surface_1",
+        format: TextureFormat::Rgba8Unorm,
+        resolve: NvfSurfaceResolve::FirstSample,
+    },
+];
 
 /// One target's textures.
 #[derive(Clone)]
@@ -134,6 +148,12 @@ impl NvfSurfaceBuffer {
                         depth_slice: None,
                         resolve_target: Some(&texture.resolved.default_view),
                         ops: Operations { load: clear, store: StoreOp::Discard },
+                    },
+                    (Some(multisampled), NvfSurfaceResolve::FirstSample) => RenderPassColorAttachment {
+                        view: &multisampled.default_view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: Operations { load: clear, store: StoreOp::Store },
                     },
                 })
             })

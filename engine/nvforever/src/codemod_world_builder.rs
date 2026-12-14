@@ -442,7 +442,7 @@ fn sync_world_builder_visuals(
         cell.spec.shell_asset.map(|s| (id, s))
     });
     reconcile_interior_shell_collider(
-        phys.as_deref_mut().map(|p| &mut p.world),
+        phys.as_deref_mut().map(|p| &mut *p.world),
         &mut state,
         prev_interior,
         current_interior,

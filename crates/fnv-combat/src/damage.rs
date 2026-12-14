@@ -298,8 +298,16 @@ impl Damage {
     /// and GetHitHealthDamage, docs/handoff/observer-jip-audit-2026-10-25.md §3.6, guns;
     /// melee: two machete hits did not fit]. A Limb Dmg Mult of 0 deals none.
     pub fn limb_damage(&self, limb_dmg_mult: f32) -> f32 {
-        let unscaled = if self.part_mult > 0.0 { self.dealt / self.part_mult } else { self.dealt };
-        (unscaled * limb_dmg_mult.max(0.0)).max(0.0)
+        (self.through_armour() * limb_dmg_mult.max(0.0)).max(0.0)
+    }
+
+    /// The health damage dealt without the body part's damage multiplier: the hit's
+    /// damage after DT and DR (and the armour floor). The armour's wear is taken from it
+    /// (`condition::armor_wear`): a head hit wore the helmet as much as a body hit wore
+    /// the body armour, although it dealt twice the Health damage [observed: batch o41,
+    /// #7739, campaign o41_armor_wear].
+    pub fn through_armour(&self) -> f32 {
+        if self.part_mult > 0.0 { self.dealt / self.part_mult } else { self.dealt }
     }
 }
 
