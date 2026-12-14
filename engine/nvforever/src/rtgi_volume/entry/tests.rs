@@ -1010,30 +1010,31 @@ fn own(cell: u32) -> Place {
 }
 
 /// #8069: the admitted room's lost-room guard, held by the entry from the worker's result, goes
-/// once the render world drew its visit's volume in `SHOWN` frames in a row, and before that with
+/// once the render world drew its visit's volume steadily for `SHOWN_SECS`, and before that with
 /// the visit's stock light, its end (`Do::Forget`) or the render world's end of its light; another
 /// visit's frames do not let it go. Each case checks the global note itself.
 #[test]
 fn the_admitted_rooms_guard_goes_with_its_frames_or_its_visit() {
-    use super::lost::{held, until_shown, Present, Run, SHOWN};
+    use super::lost::{held, until_shown, Present, Run, SHOWN_SECS};
     use bevy::ecs::world::CommandQueue;
     let (world, mut queue) = (World::new(), CommandQueue::default());
     let mut commands = Commands::new(&mut queue, &world);
     let t0 = Instant::now();
-    let frames = |run: Run, place: Place, n: u32| (0..n).fold(run, |r, _| r.after(Some(place), Present::Own));
+    // `n` frames, 10 a second from t0.
+    let frames = |run: Run, place: Place, n: u64| (0..n).fold(run, |r, i| r.after(Some(place), Present::Own, t0 + Duration::from_millis(100 * i)));
     // The frames: one short, another visit's, then the last one.
     let (p, q) = (own(0x00EE_0001), own(0x00EE_0002));
     let mut e = entry_of(visits());
     e.shown = Some(until_shown(p));
     assert_eq!(held(p.cell), 1);
-    let run = frames(Run::default(), p, SHOWN - 1);
+    let run = frames(Run::default(), p, 150);
     e.presented(run, None);
-    assert_eq!(held(p.cell), 1, "one frame short: held");
-    e.presented(frames(Run::default(), q, SHOWN), None);
+    assert_eq!(held(p.cell), 1, "14.9 s steady: held");
+    e.presented(frames(Run::default(), q, 200), None);
     assert_eq!(held(p.cell), 1, "another visit's frames");
-    e.presented(run.after(Some(p), Present::Own), None);
+    e.presented(run.after(Some(p), Present::Own, t0 + SHOWN_SECS), None);
     assert!(e.shown.is_none());
-    assert_eq!(held(p.cell), 0, "the {SHOWN}th frame in a row: let go");
+    assert_eq!(held(p.cell), 0, "15 s steady: let go");
     // The render world ended the visit's light: drawn no more, let go.
     let p = own(0x00EE_0003);
     let mut e = entry_of(visits());
@@ -1096,20 +1097,21 @@ fn a_result_keeps_its_guard_only_when_admitted() {
 }
 
 /// #8069, the watch's cost: the readers are watched only while the held solved request waits for
-/// its first draw or its frames are counted, and the set is built again only when the pipeline
+/// its first draw or its steady stretch is followed, and the set is built again only when the pipeline
 /// cache may have changed (another size, or a pipeline waiting when it was built or now).
 #[test]
 fn the_watch_ends_with_the_count_and_keeps_its_set() {
     use super::device::{readers_current, watched};
-    use super::lost::{Present, Run, SHOWN};
+    use super::lost::{Present, Run, SHOWN_SECS};
     let p = doc(0);
     let held = Some((p, SOLVED));
+    let t0 = Instant::now();
     assert!(!watched(None, None, Run::default()), "nothing held: nothing watched");
     assert!(watched(held, None, Run::default()), "its first draw waited for");
-    let counted = (0..SHOWN - 1).fold(Run::default(), |r, _| r.after(Some(p), Present::Own));
-    assert!(watched(held, held, counted), "said, still counted");
-    let done = counted.after(Some(p), Present::Own);
-    assert!(!watched(held, held, done), "the count reached: watched no more");
+    let counted = (0..150).fold(Run::default(), |r, i| r.after(Some(p), Present::Own, t0 + Duration::from_millis(100 * i)));
+    assert!(watched(held, held, counted), "said, still followed");
+    let done = counted.after(Some(p), Present::Own, t0 + SHOWN_SECS);
+    assert!(!watched(held, held, done), "long enough: watched no more");
     assert!(!readers_current(None, (10, false)), "never built");
     assert!(readers_current(Some((10, false)), (10, false)), "the same cache: kept");
     assert!(!readers_current(Some((10, false)), (11, false)), "a pipeline added");

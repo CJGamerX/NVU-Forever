@@ -885,7 +885,7 @@ the component only where something asks for a volume, which a developer aid alon
   group bound, not the component, which a view whose group was not made again could disagree
   with). nvforever's bounce light on entry (`rtgi_volume/entry`, behind its row or developer aid) inserts
   the resource once and fills its pipelines only while a volume waits for its first draw and for
-  its first frames in a row after it (`entry/lost.rs` `SHOWN`, #8069); without
+  its first seconds of steady frames after it (`entry/lost.rs` `SHOWN_SECS`, #8069); without
   the resource the command does nothing and draws are upstream's.
 
 Bevy inserts no such component; without it the layouts and shader defs are upstream's, and the

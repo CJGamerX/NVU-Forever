@@ -1,8 +1,8 @@
 //! The render world's side of the entry (docs/design/rtgi-entry.md "The device"): stage one's
 //! answer, once a device, with its handles for the entry's thread; the kernels, made once on a
 //! thread of their own; and the word back, from an issued draw of a pipeline that reads the volume
-//! with the solved request's texture (bevy_pbr's `NvfRtgiDrawn`): its first draw, and the frames in a
-//! row drawn with it after that, up to lost.rs `SHOWN` (#8069).
+//! with the solved request's texture (bevy_pbr's `NvfRtgiDrawn`): its first draw, and the steady
+//! stretch of frames drawn with it after that, up to lost.rs `SHOWN_SECS` (#8069).
 
 use super::super::admit::{stage_one, FORMAT, LIVE_USAGE};
 use super::live::{LiveCounts, Owned, RoomShown};
@@ -38,8 +38,9 @@ pub(super) struct Shared {
     pub(super) kernels: Option<Result<[Arc<Kernel>; 2], String>>,
     /// The last solved request an issued reader's draw was bound with.
     pub(super) acked: Option<(Place, u64)>,
-    /// The frames in a row the held solved request was drawn in ([`heard`]), for the admitted
-    /// room's lost-room guard (lost.rs `UntilShown`, #8069).
+    /// The steady stretch the held solved request was drawn in ([`heard`]), for the admitted room's
+    /// lost-room guard (lost.rs `UntilShown`, #8069). Written only when the visit whose stretch is
+    /// long enough changes (`Run::finished`): what the main world reads of it.
     pub(super) run: Run,
     /// The visit whose light the render world ended, and why (plan.rs `Why`).
     pub(super) ended: Option<(Place, String)>,
@@ -228,8 +229,8 @@ pub(super) fn word(held: Option<Key>, drawn_with_it: bool) -> Option<(Place, u64
 
 /// The render world's own copy of what [`heard`] last told the main world, and of the reader set
 /// [`watch`] last built [design, #8069]: read every frame without the link's lock, which is taken
-/// only in a frame whose word or count changes. [`heard`] is the only writer of
-/// [`Shared::acked`] and [`Shared::run`], so the copy is theirs exactly.
+/// only in a frame whose word changes or whose stretch becomes long enough (or another visit's).
+/// [`heard`] is the only writer of [`Shared::acked`] and [`Shared::run`].
 #[derive(Resource, Default)]
 struct Heard {
     acked: Option<(Place, u64)>,
@@ -244,7 +245,7 @@ struct Heard {
 }
 
 /// Whether the held solved request's draws are watched: until its first draw is said, and then
-/// while its frames in a row are counted, up to lost.rs `SHOWN` (#8069). `held`, its word as
+/// while its steady stretch is followed, up to lost.rs `SHOWN_SECS` (#8069). `held`, its word as
 /// [`word`] gives it with a draw (none: no solved request held).
 pub(super) fn watched(held: Option<(Place, u64)>, acked: Option<(Place, u64)>, run: Run) -> bool {
     held.is_some_and(|w| acked != Some(w) || !run.shown(w.0))
@@ -280,11 +281,12 @@ fn watch(state: Option<Res<RtgiGpu>>, cache: Res<PipelineCache>, mut watch: ResM
 
 /// After the frame was drawn: the word, where a watched reader's issued draw was bound with the
 /// held texture. A frame that drew none (no view, every reader's draw skipped) says nothing. The
-/// frames in a row drawn with it and handed to the surface ([`Shared::run`], lost.rs `Run`): on a
+/// steady stretch of frames drawn with it and handed to the surface ([`Shared::run`], lost.rs `Run`,
+/// with the time read here): on a
 /// window whose images a presenter thread takes (`DeferredSwapchain`: deferred present, frame
 /// generation) the frame is drawn into a stand-in whatever the surface does, so what that thread
 /// presented and failed to take since the last frame is read too ([`Present`]). The link is locked
-/// only in a frame whose word or count changed.
+/// only in a frame whose word changed or whose stretch became long enough.
 fn heard(link: Res<Link>, state: Option<Res<RtgiGpu>>, watch: Res<NvfRtgiDrawWatch>, deferred: Query<(), (With<ExtractedWindow>, With<DeferredSwapchain>)>, mut mine: ResMut<Heard>) {
     let drawn = watch.drawn.lock().unwrap_or_else(PoisonError::into_inner).take();
     let held = state.as_deref().and_then(|s| s.held.as_ref());
@@ -296,12 +298,13 @@ fn heard(link: Res<Link>, state: Option<Res<RtgiGpu>>, watch: Res<NvfRtgiDrawWat
         Present::Deferred { presented: presents.saturating_sub(mine.presents), missed: misses.saturating_sub(mine.misses) }
     };
     (mine.presents, mine.misses) = (presents, misses);
-    let run = mine.run.after(said.map(|(place, _)| place), present);
+    let run = mine.run.after(said.map(|(place, _)| place), present, Instant::now());
     let acked = said.filter(|w| mine.acked != Some(*w));
-    if run == mine.run && acked.is_none() {
+    let finished = run.finished() != mine.run.finished();
+    mine.run = run;
+    if !finished && acked.is_none() {
         return;
     }
-    mine.run = run;
     let mut s = link.lock();
     s.run = run;
     if let Some(w) = acked {

@@ -253,29 +253,41 @@ therefore stays noted for 5 s (`GRACE` in `entry/lost.rs`) [design, #8134 review
 Radeon 780M one of three starts lost the device with the room's work queued, and the room was
 marked [observed, 14 Dec 2026, driver 26.11.2, before the grace].
 
-An admitted room stays noted after its work too, until its volume has been drawn (#8069) [design]:
-on a Radeon 780M (AMD driver 26.11.2, Prospector Saloon) the room's work finished and the room was
-admitted, then the hang began with the finished volume's first draws: frames of 5 to 8 s, then "Couldn't
-get swap chain texture: Timeout" each second, and the driver ended the device about 20 s later, with
-no room noted [observed, 14 Dec 2026]. The worker arms a second note as it hands on its result (while
-its own is still held, so there is no gap; not for a worker stopped by then); the entry keeps it until
-the render world has drawn the visit's volume in 30 frames in a row, each handed to the surface
-(`lost::SHOWN`, `lost::Run`; the draws are watched as the first one is), then lets it go with a line
-(`its volume drawn in 30 frames in a row; the lost-room guard let go`). What counts again from none:
-on Bevy's own present path a frame without such a draw (a frame with no swap chain texture draws no
-view); on a presenter thread's path (deferred present, frame generation), where Bevy draws into a
-stand-in whatever the surface does, that too and any take of an image that gave none (a timeout,
-occluded, lost: bevy_render `SWAPCHAIN_WAITS.misses()`), and there a drawn frame counts only once an
-image was presented since the last frame. Frames, not seconds: a slow machine lets go in the end
-too, and the hang drew at most about 4 frames. Left, refused, its light ended by the render world, or
-a result not published: the note goes at once, so a later loss elsewhere never marks a room the
-player left. If the frames stop coming the note stays: that is the point. The loss's line says
-which kind held the room (`… bounce light on the queue`, `… admitted and not yet drawn in 30
-frames in a row`, or, for a room the queue's done notice let go within the grace above, `… done on
-the queue within the last 5 s`). The admitted room's note has no grace: the presented frames are the
-sign the room is fine, and a visit left or refused is not the room's any more. The watch costs nothing once the count is reached or the request is gone: no lock
-of the link in a frame where nothing changes, and the reader set built again only when the pipeline
-cache may have changed.
+An admitted room stays noted after its work too, until its volume has been drawn steadily for a
+while (#8069) [design]: on a Radeon 780M (AMD driver 26.11.2, Prospector Saloon) the room's work
+finished and the room was admitted, then the hang began with the finished volume's first draws:
+frames of 5 to 8 s, then "Couldn't get swap chain texture: Timeout" each second, and the driver ended
+the device about 20 s later, with no room noted [observed, 14 Dec 2026]. The worker arms a second
+note as it hands on its result (while its own is still held, so there is no gap; not for a worker
+stopped by then); the entry keeps it until the render world has drawn the visit's volume, each frame
+handed to the surface, for 15 s with no two frames more than 2 s apart and at least 30 frames
+(`lost::SHOWN_SECS`, `STALL`, `SHOWN`, `lost::Run`; the draws are watched as the first one is), then
+lets it go with a line (`its volume drawn in … frames in a row; the lost-room guard let go (… s
+steady, …)`). The first form of the rule, 30 frames in a row, was too short [observed, 14 Dec 2026
+22:44 UTC, the same machine, Vulkan, default present]: admitted late at 13.02 s, let go at 13.29 s,
+the fade-in done at 14.52 s, a slowest frame of 5128.6 ms in the 5 s ending at 20.90 s (the hang began
+about 2 to 3 s after admission), the timeouts from 21.9 s, the device lost at 36.13 s, the room not
+marked; that driver drew a few hundred good frames first. 15 s is five times that wait. A hang never
+lets go: its frames come more than 2 s apart, and each such gap starts the stretch again. Real time,
+measured between presented frames only: a slow machine lets go too (10 frames a second: at 15 s). A
+pause neither lets go early nor holds for ever: frames that do not draw the room (the world hidden,
+the window minimised: no swap chain texture) end the stretch, frames not coming at all leave a gap
+over 2 s, and 15 s of steady frames after it let go; a loading screen in between is another visit,
+which lets go at once. What ends the stretch besides: on a presenter thread's path (deferred present,
+frame generation), where Bevy draws into a stand-in whatever the surface does, any take of an image
+that gave none (a timeout, occluded, lost: bevy_render `SWAPCHAIN_WAITS.misses()`), and there a drawn
+frame counts only once an image was presented since the last frame. Left, refused, its light ended by
+the render world, or a result not published: the note goes at once, so a later loss elsewhere never
+marks a room the player left. If the frames stop coming the note stays: that is the point. The
+loss's line says which kind held the room (`… bounce light on the queue`, `… admitted and not yet
+drawn steadily for 15 s`, or, for a room the queue's done notice let go within the grace above, `…
+done on the queue within the last 5 s`). The admitted room's note has no grace: the steady frames are
+the sign the room is fine, and a visit left or refused is not the room's any more. The watch's cost
+while a room is followed (about 15 s a visit): each frame a few checks of the pipeline cache's size
+and waiting list and of three counters, the clock read once, and each watched draw's note (bevy_pbr
+`NvfRtgiDrawn`); no lock of the link but where the stretch becomes long enough or the word changes,
+no scan of the pipelines but where the cache may have changed; nothing once it is let go or the
+request is gone.
 
 ## What the player sees
 

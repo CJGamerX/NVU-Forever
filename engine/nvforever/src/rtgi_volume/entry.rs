@@ -213,7 +213,7 @@ struct Entry {
     /// whether the screen came down in this very frame ([`Entry::removal`]).
     remove: Option<Place>,
     /// The admitted room's lost-room guard, from the worker's result until its volume was drawn in
-    /// [`lost::SHOWN`] frames in a row ([`Entry::presented`]); dropped with the visit's stock light
+    /// steadily for [`lost::SHOWN_SECS`] ([`Entry::presented`]); dropped with the visit's stock light
     /// or its end (#8069).
     shown: Option<lost::UntilShown>,
 }
@@ -650,7 +650,7 @@ impl Entry {
     }
 
     /// [design, #8069] The admitted room's lost-room guard ([`lost::UntilShown`]) let go once the
-    /// render world drew its visit's volume in [`lost::SHOWN`] frames in a row (`run`), with one
+    /// render world drew its visit's volume steadily for [`lost::SHOWN_SECS`] (`run`), with one
     /// line; without one once the render world ended that visit's light (`ended`), which draws it no
     /// more. Frames that stop coming keep it held: that is the point.
     fn presented(&mut self, run: lost::Run, ended: Option<Place>) {
@@ -660,7 +660,13 @@ impl Entry {
         }
         let Some(shown) = self.shown.take_if(|s| s.shown(run)) else { return };
         let place = shown.place();
-        info!("rtgi entry: {:08X} visit {}: its volume drawn in {} frames in a row; the lost-room guard let go", place.cell, place.travels, lost::SHOWN);
+        let (frames, secs) = run.stretch(place).map_or((0, 0.0), |(n, d)| (n, d.as_secs_f64()));
+        info!(
+            "rtgi entry: {:08X} visit {}: its volume drawn in {frames} frames in a row; the lost-room guard let go ({secs:.1} s steady, no two frames more than {} s apart)",
+            place.cell,
+            place.travels,
+            lost::STALL.as_secs()
+        );
     }
 
     /// The screen let go while the room is still being solved: one line, with the worker's way so far.
