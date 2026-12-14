@@ -37,6 +37,7 @@
 //! `NVF_PLAY_TEST_PHYS_TRACE`, `phys/trace.rs`, logs what moves after a cell loads).
 
 pub mod cells;
+pub mod deferred;
 pub mod drawn;
 mod loader;
 pub mod prepare;
@@ -80,7 +81,9 @@ pub const CELLS_BEHIND_LOADING_SCREEN: usize = 8;
 pub struct PhysState {
     /// Increments after physics applies a player travel, including within one space.
     pub travel_serial: u64,
-    pub world: PhysWorld,
+    /// The world; its frame's last step may run on a thread of its own, and every way in
+    /// waits for it ([`deferred::DeferredWorld`], the Debug row `phys-step-off-chain`).
+    pub world: deferred::DeferredWorld,
     pub stepper: Stepper,
     /// The player's character, once placed.
     pub player: Option<Character>,
@@ -164,6 +167,10 @@ pub struct PhysState {
     /// How far below the player character's feet its body is drawn ([`drawn_sink`]),
     /// as of its last physics step.
     player_sink: f32,
+    /// The frame's steps ran with the last one off the chain ([`deferred`]):
+    /// [`PhysState::update_drawn_sinks`] is owed, and done by the next system in the chain
+    /// (`settle_created`) instead of by the player's step, which would wait for it there.
+    pub(crate) sinks_owed: bool,
     /// How far the player's body and view are drawn above where its feet and drawn
     /// ground put them, after a step or a bump ([`step_lift::StepLift`]).
     pub player_lift: step_lift::StepLift,
@@ -269,7 +276,8 @@ impl PhysState {
         PhysState {
             travel_serial: 0,
             placed_at: None,
-            world,
+            world: world.into(),
+            sinks_owed: false,
             stepper: Stepper::default(),
             player: None,
             npcs: BTreeMap::new(),
@@ -3003,6 +3011,7 @@ impl PhysState {
         std::mem::swap(self, staged);
         std::mem::swap(&mut self.stepper, &mut staged.stepper);
         std::mem::swap(&mut self.player_sink, &mut staged.player_sink);
+        std::mem::swap(&mut self.sinks_owed, &mut staged.sinks_owed);
         std::mem::swap(&mut self.player_lift, &mut staged.player_lift);
         std::mem::swap(&mut self.actor_heights, &mut staged.actor_heights);
         std::mem::swap(&mut self.actor_block_radii, &mut staged.actor_block_radii);
@@ -3391,7 +3400,18 @@ pub(crate) fn piles_pass_their_corpses(mut phys: ResMut<PhysState>, script: Opti
 
 /// The settle write-back for dropped items ([`PhysState::settle_created`]) after the
 /// frame's fixed steps (in the player's chain, after its step).
-pub(crate) fn settle_created(d: Res<PlayWorld>, mut sim: ResMut<SimState>, mut phys: ResMut<PhysState>) {
+pub(crate) fn settle_created(d: Res<PlayWorld>, mut sim: ResMut<SimState>, mut phys: ResMut<PhysState>, mut rate: Option<ResMut<crate::phys_rate::PhysRate>>) {
+    // Owed by a step whose last step ran off the chain (`deferred`): first, as it would
+    // have been done at the end of the player's step, right before this system.
+    if std::mem::take(&mut phys.sinks_owed) {
+        phys.update_drawn_sinks();
+    }
+    // That step's own time, which the player's step did not take: the physics rate's guard
+    // counts it as it counts a step in place (`crate::phys_load::Meter`), before the next
+    // frame's `crate::phys_rate` pace reads it.
+    if let (Some(secs), Some(r)) = (phys.world.take_step_secs(), rate.as_deref_mut()) {
+        r.frame_secs = Some(r.frame_secs.unwrap_or(0.0) + secs);
+    }
     phys.moved_now = if phys.placed_dynamic.is_empty() { Vec::new() } else { phys.settle_placed(&mut sim.world) };
     // What is drawn between the steps this frame (after `settle_placed`, which marks
     // clutter moved).
@@ -3562,7 +3582,7 @@ fn step_staged(
 fn move_staged_characters(p: &mut PhysState) {
     let dt = p.world.params.dt;
     p.world.update_queries_for(fnv_phys::QueryConsumer::Npc);
-    let (world, npcs) = (&mut p.world, &mut p.npcs);
+    let (world, npcs) = (&mut *p.world, &mut p.npcs);
     for b in npcs.values_mut() {
         b.prev_feet = b.ch.feet;
         let footing = step_lift::footing(&b.ch);
