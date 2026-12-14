@@ -8,7 +8,7 @@ it is tagged otherwise.
 
 Code: `engine/nvf-play/src/console.rs`, the toggles also in
 `crates/fnv-game/src/functions/toggles.rs` and `engine/nvforever/src/console_toggles.rs`.
-Smoke tests: `console` and `console-toggles` in `tools/smoke/scenarios.toml`.
+Smoke tests: `console` and `console-toggles` in `tools/smoke/scenarios/`.
 
 ## Opening and closing
 
