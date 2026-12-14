@@ -1163,7 +1163,8 @@ pub struct EdgeLab {
     /// reads the clouds at: 0 a point at the view's level of detail, as before, whose crossing of a
     /// smooth lobe drew a crisp lit-to-shaded curve inside a cloud seen from below; 1 a footprint
     /// as wide as the tap's distance (cloud_archetype_march.wesl `arch_light_tap_dist`), so the
-    /// light turns over about that distance [design]. 0 off.
+    /// light turns over about that distance [design]. 0 off. Kept as a lab key; shipped 0: no
+    /// visible difference in from-below sweeps, 13 Dec 2026 [design].
     pub softshade: f32,
     /// `deckfog`, 0..1: how much less of the weather's distance fog the clouds take. The weather's
     /// fog stands for the low air: at 1 a cloud takes the fog of only the stretch of its ray that
@@ -1278,7 +1279,6 @@ impl EdgeLab {
         fragments: 0.5,
         varheight: 1.0,
         high: 1.0,
-        softshade: 1.0,
         relief: 1.0,
         deckshade: 1.0,
         storm: 1.0,
@@ -4054,7 +4054,8 @@ mod tests {
             high: 1.0,
             highscale: 1.0,
             highwisp: 0.5,
-            softshade: 1.0,
+            // A lab key only: no visible difference in from-below sweeps, 13 Dec 2026.
+            softshade: 0.0,
             // The rain and overcast deck.
             relief: 1.0,
             deckshade: 1.0,
@@ -4630,9 +4631,10 @@ mod tests {
     }
 
     /// softshade: the medium-scale sun-ward light tap (1,400 units) reads the clouds at a footprint
-    /// at least as wide as its own distance at the shipped value, so its density, and the light it
-    /// gives, cannot step within a few hundred units (the crisp lit-to-shaded curves inside a cloud
-    /// seen from below); at 0 it is the point tap it was. The near detailed tap is untouched, and so
+    /// at least as wide as its own distance at 1, so its density, and the light it gives, cannot
+    /// step within a few hundred units (the crisp lit-to-shaded curves inside a cloud seen from
+    /// below); at 0, the shipped value (a lab key: no visible difference in from-below sweeps, 13
+    /// Dec 2026), it is the point tap it was. The near detailed tap is untouched, and so
     /// is a full overcast or storm deck (the footprint goes by the fair and broken share).
     #[test]
     fn soft_shade_reads_the_light_tap_wide() {
@@ -4655,12 +4657,12 @@ mod tests {
         ] {
             assert!(march.contains(line), "{line}");
         }
-        assert_eq!(EdgeLab::SHIPPED.uniform_soft_shade(), 1.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_soft_shade(), 0.0);
         assert_eq!(EdgeLab::OFF.uniform_soft_shade(), 0.0);
         for dist in [0.0f32, 2_000.0, 20_000.0, 80_000.0, 300_000.0, 600_000.0] {
             // Off: the point tap at the view's own level, exactly as before.
             assert_eq!(tap_dist(dist, 1_400.0, 0.0), dist + 1_400.0);
-            // Shipped: a footprint at least the tap's distance, so the shape volume is read at
+            // At 1: a footprint at least the tap's distance, so the shape volume is read at
             // texels of 1,400 units or more and the maps a level coarser, near or far.
             let foot = tap_dist(dist, 1_400.0, 1.0) * foot_per_unit;
             assert!(foot >= 1_400.0 - 1e-2, "{dist}: {foot}");
