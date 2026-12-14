@@ -16,8 +16,12 @@ name: ci
 #   reads the script-function audit) and their tests catch a rename (#2000). A *.md
 #   under tools/ is a tool's input (release notes, probe READMEs) and counts as code.
 #   Docs-only pushes to main do not run at all (a *.md under tools/ does).
-# - a newer push to the same pull request cancels its run still in progress; on main every
-#   push's run completes, so a red main can be traced to the merge that caused it (#2000).
+# - a newer push to the same pull request cancels its run still in progress. On main a run
+#   in progress is never cancelled, but GitHub keeps only one run waiting behind it, so a
+#   newer push replaces the waiting one: most pushes to main get no verdict of their own
+#   (832 of 1000 runs cancelled, 2026-12-02 to 12-13, #7890), and a run that completes
+#   judges every merge since the last one that did. main-red.yml names those merges when
+#   it fails (#7891).
 # - one Windows job, `windows-clippy`, lints both workspaces (#3143): about 35 source
 #   files carry `cfg(windows)` code (DLSS, the crash handler, the exit watch, CPU
 #   placement, the launcher) that the Linux jobs never compile, and a Windows-only clippy
@@ -185,6 +189,13 @@ jobs:
       # tests alone held about 7 GB beside nvforever's (in a sandbox with less memory than the
       # runner's 16 GB, where it was killed), so memory may explain the runner losses as well
       # as a hang [hypothesis].
+      # By 2026-12-13 (#7906), across the 40 latest green runs, this step took 18-29 minutes,
+      # the game library's 19-32 and the play library's 13-24, and no failed or cancelled
+      # job of the week ran past 40 minutes [observed: the Actions API's step times]. The
+      # 55-minute limit still fits. A whole run takes longer (73 minutes at p90) because
+      # jobs wait 0-60 minutes for a free runner before they start, and `timeout-minutes`
+      # does not count that wait. No re-run commit after 2026-12-08 (the split of #6725)
+      # names a lost runner.
       - name: Engine tests
         run: cargo test --release --locked --timings
         working-directory: engine
@@ -342,6 +353,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
+      # The smoke scenarios after the merge (#7908, #7965; on a pull request HEAD is its merge
+      # with its base): each file of tools/smoke/scenarios/ holds one scenario named as the
+      # file is, no name twice, the rules every healthy file keeps, no old scenarios.toml.
+      - name: Scenario files after the merge (smoke verify)
+        run: python tools/smoke verify
       - name: Licences and advisories
         if: needs.changes.outputs.code == 'true'
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2

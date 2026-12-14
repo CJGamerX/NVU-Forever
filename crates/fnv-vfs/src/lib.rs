@@ -12,6 +12,7 @@
 
 #[cfg(feature = "contained-fs")]
 pub mod anchored;
+pub mod data_setup;
 
 use fnv_bsa::{Archive, ArchiveFile, BsaError, FileRecord, FolderRecord, Header, StoredBlock};
 use std::collections::HashMap;
@@ -753,6 +754,13 @@ impl Vfs {
     /// The file the archive `name` was opened from: `Data`'s folder, or a mod's (#1526).
     pub fn archive_path(&self, name: &str) -> Option<&Path> {
         self.archives.iter().find(|archive| archive.name.eq_ignore_ascii_case(name)).map(|archive| archive.path.as_path())
+    }
+
+    /// How many files the mounted archive `name` lists (matched without case); `None` when
+    /// it is not mounted. A run logs it for the base archives, so a log shows an archive
+    /// that a tool rewrote with fewer files than the game's own (#7951).
+    pub fn archive_file_count(&self, name: &str) -> Option<usize> {
+        self.archives.iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.folders.iter().map(|f| f.files.len()).sum())
     }
 
     /// The game's `Data` folder (its top-level files, `Credits.txt`, are not in the asset
