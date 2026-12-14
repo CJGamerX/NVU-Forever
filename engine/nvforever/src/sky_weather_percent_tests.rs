@@ -589,7 +589,7 @@ fn climate_hour_and_weather_tick_step_once_an_hour_through_noon_and_midnight() {
         tick = t;
         c = next;
     }
-    assert_eq!(turns, (1, 1), "the walk crosses GameDaysPassed's turn and a midnight");
+    assert_eq!(turns, (2, 1), "the walk crosses GameDaysPassed's turn twice (two noons) and a midnight");
     assert_eq!(s.hour_index.unwrap().1 - start_idx, 26, "26 hours, one index each");
     assert_eq!(s.rolls - start_rolls, 26);
 }
