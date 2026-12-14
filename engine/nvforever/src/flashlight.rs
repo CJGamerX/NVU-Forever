@@ -785,6 +785,14 @@ mod tests {
         }
     }
 
+    /// The display shader's tests name the flashlight's reach, brightness and colour
+    /// themselves (that file is compiled alone too): they are these.
+    #[test]
+    fn the_display_shaders_tests_use_this_light() {
+        use crate::lights::display_shader::tests as shader;
+        assert_eq!((shader::RANGE, shader::BRIGHTNESS, shader::COLOUR_RGB), (RANGE, BRIGHTNESS, COLOUR_RGB));
+    }
+
     #[test]
     fn the_types_are_named_as_the_list_shows_them() {
         assert_eq!(LightKind::ALL.map(LightKind::name), ["Spot", "Point"]);
@@ -799,7 +807,8 @@ mod tests {
     }
 
     /// CPU mirror of `nvf_point_display`/`nvf_spot_display` with `nvf_first_person_diffuse`
-    /// (`lights/display_shader.rs`) and `GAME_ATTENUATION` (`lights.rs`): the display-value
+    /// (`lights/display_shader.rs`), `GAME_ATTENUATION` (`lights.rs`) and, on world shapes, the
+    /// flashlight's near ramp (`nvf_flashlight_near`, #5647): the display-value
     /// diffuse light of the flashlight `look` at `light` on a surface at `target` (Bevy world
     /// space) facing `normal`. The scale is read off the light `sync` makes, so it is the
     /// flashlight's mark that the first-person shapes go by.
@@ -807,7 +816,8 @@ mod tests {
         let beam = look.beam(AMBER);
         let to_light = light.translation - target;
         let d2 = to_light.length_squared();
-        let attenuation = (1.0 - d2 / (beam.range * beam.range)).clamp(0.0, 1.0);
+        let distance = d2.sqrt();
+        let attenuation = crate::lights::display_shader::display_attenuation(distance, beam.range, !first_person);
         let dir_to_light = to_light * d2.max(0.0001).sqrt().recip();
         let n_dot_l = normal.normalize().dot(dir_to_light).clamp(0.0, 1.0);
         let cone = match beam.kind {
@@ -916,11 +926,13 @@ mod tests {
         assert!(hip[0] < aimed[0] && hip[0] >= 0.0, "hip {hip:?} weaker than aimed {aimed:?}");
 
         // Third-person body/weapon (BODY_LAYER) and world surfaces (!FIRST_PERSON_DEPTH)
-        // keep full flashlight diffuse and specular strength.
+        // keep full flashlight diffuse and specular strength from the near ramp's end out
+        // (#5647: nearer, the ramp takes it down so faces at talking range do not clip).
         assert_eq!(crate::lights::flashlight_display_scale(false, true), 1.0);
         assert_eq!(crate::lights::flashlight_specular_scale(false, true), 1.0);
-        let world_wall = diffuse_display(look, &light, light.translation + light.forward().as_vec3() * 200.0, facing_light, false);
-        assert!(world_wall[0] > BRIGHTNESS * 0.98, "world illumination unchanged: {world_wall:?}");
+        let full = crate::lights::display_shader::FLASHLIGHT_NEAR_FULL;
+        let world_wall = diffuse_display(look, &light, light.translation + light.forward().as_vec3() * full, facing_light, false);
+        assert!(world_wall[0] > BRIGHTNESS * 0.97, "world illumination unchanged: {world_wall:?}");
 
         // The world's own lights (LIGH records, with shadows or not) still light first-person
         // weapons and hands at full strength.
