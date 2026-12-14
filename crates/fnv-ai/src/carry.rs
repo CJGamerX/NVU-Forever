@@ -70,6 +70,30 @@ pub const NO_SWIM_WATER_COST: f32 = 50.0;
 /// engine/nvf-play/src/falls.rs use 600 when fJumpFallHeightMin is absent].
 const SAFE_DROP_HEIGHT: f32 = 600.0;
 
+/// Fallback for the game setting `fPathingLargeActorRadius` when the load order carries
+/// none: an actor at least this wide counts as large and keeps off "No Large Creatures"
+/// navmesh triangles [hypothesis: #5547 cites the GECK wiki for the setting and this
+/// default; not checked by that session, the wiki was not reachable from it].
+const LARGE_ACTOR_RADIUS: f32 = 80.0;
+
+/// The clearance a path keeps from the navmesh's outline for an actor of its own size
+/// ([`NavBody`]) is held within these, game units [design, #5547: at the top, a doorway
+/// still passes a creature whose drawn bounds are wider than the opening it walks
+/// through in the game; at the bottom, the smallest blocking radius of
+/// `nvf_play::blocking`].
+pub const NAV_RADIUS_MIN: f32 = 10.0;
+pub const NAV_RADIUS_MAX: f32 = 40.0;
+
+/// What the engine measured of an actor's body, for the ways planned for it
+/// ([`Ai::set_nav_body`], [`Ai::path_params`]) [design, #5547].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavBody {
+    /// How wide it is: the radius it blocks others with, game units.
+    pub radius: f32,
+    /// The steepest slope its character climbs, degrees (`None`: any the navmesh has).
+    pub max_slope_deg: Option<f32>,
+}
+
 /// A way through a radiation marker's radius costs this many times as much for an actor
 /// that avoids radiation [design: kept off where a way round is not far longer, still
 /// taken when there is none].
@@ -796,6 +820,12 @@ pub struct Agent {
     /// where the player was when the way was planned, and from when it may be planned
     /// again.
     pub(crate) walk_up: Option<(Place, f64)>,
+    /// The seat it was last sent to over its package (`fnv_game::game::RefExtra::seat_override`):
+    /// a change begins its package again ([`Ai::step`]).
+    pub(crate) seat: Option<FormId>,
+    /// Let go of that seat: it stays where getting up leaves it until this `Game::time`
+    /// ([`SEAT_LINGER`]), then walks on its package.
+    pub(crate) linger: Option<f64>,
     /// An ordinary walk's drawn-weapon share ([`drawn_walk_share`]) as last applied and
     /// the walker speed it gave: set where a package's walk is planned at the walk, kept
     /// up by [`Ai::repace_walk`] and by [`Ai::set_speeds`] (new speeds on the way, the
@@ -815,6 +845,13 @@ pub struct Agent {
     /// state (`crate::alert`): a change is logged.
     pub(crate) held: bool,
 }
+
+/// How long an actor let go of the seat it was sent to (the arm-wrestling opponent,
+/// `fnv_game::armwrestle_table`) stays where it stands up before its package walks it off,
+/// seconds of `Game::time` [design: its getting-off clip (about 3.3 s) and its reaction to
+/// the match play where it stood up; walked off at once, the beaten idle played as it
+/// strode past the cheering winner].
+pub const SEAT_LINGER: f64 = 9.0;
 
 /// Movement pace for a Code Mods 0.2 `ai-patrols` directive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -905,6 +942,9 @@ pub struct Ai {
     /// Actors slowed by crippled legs: the share of their speed they keep
     /// ([`Ai::set_pace`]; `fnv_game::Game::leg_speed_mult`).
     pub paces: BTreeMap<FormId, f32>,
+    /// Actors whose body the engine measured ([`Ai::set_nav_body`]); the others' ways
+    /// keep [`AiConfig::params`]' clearance and no slope limit.
+    pub nav_bodies: BTreeMap<FormId, NavBody>,
     /// The scripts' navmesh switches last applied to the graph
     /// ([`Ai::apply_navmesh_switches`]).
     applied_switches: Option<BTreeMap<u32, bool>>,
@@ -1128,7 +1168,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1595,6 +1635,20 @@ impl Ai {
         }
     }
 
+    /// `actor`'s body as the engine measured it (`None`: not known, or gone), for the
+    /// ways planned for it from now on ([`Ai::path_params`]). A walk under way keeps the
+    /// way it has until its next plan.
+    pub fn set_nav_body(&mut self, actor: FormId, body: Option<NavBody>) {
+        match body.filter(|b| b.radius.is_finite() && b.radius > 0.0) {
+            Some(b) => {
+                self.nav_bodies.insert(actor, b);
+            }
+            None => {
+                self.nav_bodies.remove(&actor);
+            }
+        }
+    }
+
     /// The share of its speed `actor` moves at from now on, whatever it does (crippled
     /// legs; 1 for all of it).
     pub fn set_pace(&mut self, actor: FormId, pace: f32) {
@@ -1628,7 +1682,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None });
         Ok(())
     }
 
@@ -1798,15 +1852,16 @@ impl Ai {
 
     /// Left alone after a push: back to the place of its package when the push took it
     /// out of it [hypothesis: the game's package has the actor at its location again;
-    /// not captured]. A sandboxing actor goes on from where it is, a patrol from its
-    /// next point.
+    /// not captured]. A sandboxing actor goes on from where it is while it is within its
+    /// area (one pushed off it walks back first, #5543), a patrol from its next point.
     fn back_after_push(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         self.agents.get_mut(&actor).expect("listed").pushed_at = None;
         self.back_to_package(game, nav, actor, |package, away| AiEvent::PushedBack { package, away });
     }
 
-    /// An actor taken out of its package's place (a push, a random conversation) goes back
-    /// there, unless it sandboxes (it goes on from where it is), waits at a patrol point
+    /// An actor taken out of its package's place (a push, a random conversation, a search
+    /// or flight) goes back there, unless it sandboxes within its area (it goes on from
+    /// where it is; one off the area walks back first), waits at a patrol point
     /// or carries out a Dialogue package. `why` is logged before the trip, with the
     /// package and how far away its place is.
     pub(crate) fn back_to_package(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, why: impl FnOnce(FormId, f32) -> AiEvent) {
@@ -1815,15 +1870,24 @@ impl Ai {
             self.back_home(game, nav, actor);
             return;
         }
-        // A guard's wander off its area (in another cell after a flight through a door,
-        // or outside its circle) is given up: the guard goes back to the wander's area,
-        // its goal from now, and wanders again from there (`settle`). A "near current
-        // location" guard (`Goal::Here`) so keeps the area it began in [design, #2027].
+        // A sandbox off its area (in another cell after a flight through a door or a
+        // chase, or outside its circle or height band: `Sandbox::off_area`) is given up,
+        // with any furniture or marker kept for its next choice: the actor goes back to
+        // the area, its goal from now, and sandboxes again from there (`settle`). Left
+        // as it was, it chose among the area's objects and spots from where it stood,
+        // pairing the area's coordinates with another cell (#5543). A "near current
+        // location" sandbox or guard (`Goal::Here`) so keeps the area it began in
+        // [design, #2027 for a guard's wander, #5543 for every Sandbox and Wander].
         let here = Place { space: a.walker.space, pos: a.walker.feet };
-        if let Some((place, radius)) = a.sandbox.as_ref().filter(|s| s.off_guard_area(here)).map(Sandbox::area) {
+        if let Some((place, radius)) = a.sandbox.as_ref().filter(|s| s.off_area(here)).map(Sandbox::area) {
+            if self.agents[&actor].using.is_some() {
+                self.set_using(game, actor, None);
+            }
+            self.release(actor);
             let a = self.agents.get_mut(&actor).expect("listed");
             a.sandbox = None;
-            a.goal = Some(Goal::Near { place, radius, reference: None });
+            // An "in cell" area (no radius) is the cell itself, anywhere in it.
+            a.goal = Some(if radius.is_finite() { Goal::Near { place, radius, reference: None } } else { Goal::Inside { space: place.space, at: place } });
         }
         let a = &self.agents[&actor];
         // A patroller taken off its point during the point's idle time (a random
@@ -2195,7 +2259,18 @@ impl Ai {
         // [design]. Its combat AI does not run meanwhile (`alert_step` is skipped) though its
         // combat state starts as usual; that state breaks the conversation off after the line
         // (`Game::break_off_for_combat`), which releases it to fight.
-        let restrained = game.extra.get(&actor).is_some_and(|e| e.restrained) || game.in_player_conversation(actor);
+        let mut restrained = game.extra.get(&actor).is_some_and(|e| e.restrained) || game.in_player_conversation(actor);
+        // Let go of the seat it was sent to: held where it stood up a while ([`SEAT_LINGER`]),
+        // as if restrained (here only: not for detection or a fight).
+        let let_go = game.extra.get(&actor).is_some_and(|e| e.seat_override.is_none()) && self.agents[&actor].seat.is_some();
+        if let_go {
+            self.agents.get_mut(&actor).expect("listed").linger = Some(game.time + SEAT_LINGER);
+        }
+        match self.agents[&actor].linger {
+            Some(t) if game.time < t => restrained = true,
+            Some(_) => self.agents.get_mut(&actor).expect("listed").linger = None,
+            None => {}
+        }
         // Released: its package begins again, now with the walk to its place. Not a
         // Dialogue package that has already started its conversation in place: it would
         // greet a second time (the line that releases the actor is said in that
@@ -2235,6 +2310,15 @@ impl Ai {
             }
         } else if self.woken.remove(&actor) {
             self.agents.get_mut(&actor).expect("listed").package = None;
+        }
+        // Sent to a seat over its package, or let go of one (the arm-wrestling opponent,
+        // `fnv_game::armwrestle_table`): its package begins again, the goal and the
+        // furniture now the seat's (`goal::resolve`, `Ai::settle`) [design].
+        let seat = game.extra.get(&actor).and_then(|e| e.seat_override);
+        if self.agents[&actor].seat != seat {
+            let a = self.agents.get_mut(&actor).expect("listed");
+            a.seat = seat;
+            a.package = None;
         }
         // ResetAI or reevaluation of an invalidated errand (`Game::take_ai_reset`):
         // the package is taken up afresh even when the
@@ -3159,6 +3243,13 @@ impl Ai {
         let Some(package) = a.package else { return };
         let Some(def) = game.package_def(&package) else { return };
         let at = Place { space: a.walker.space, pos: a.walker.feet };
+        // A seat it was sent to is the furniture, whatever the package is.
+        if let Some(seat) = a.seat {
+            if self.taken.get(&seat).is_none_or(|u| *u == actor) {
+                self.set_using(game, actor, Some(seat));
+            }
+            return;
+        }
         // A guard wanders round its location's place; "near current location" and the
         // other places without one, round where it settled [design, #2027].
         let guard = guard_wander_radius(def).map(|radius| (if let Some(Goal::Near { place, .. }) = &a.goal { *place } else { at }, radius));
@@ -3260,7 +3351,32 @@ impl Ai {
         }
         // Scripted doors that did not let it through lately (`fnv_game::npc_doors`).
         params.refused_doors = game.refused_doors(actor);
+        if let Some(body) = self.nav_bodies.get(&actor) {
+            self.fit_to_body(game, actor, body, &mut params);
+        }
         params
+    }
+
+    /// `params` for an actor of `body`'s size [design, #5547]. Large (as wide as
+    /// `fPathingLargeActorRadius` or wider): "No Large Creatures" triangles are closed to
+    /// it, always. Its own clearance (within [`NAV_RADIUS_MIN`]..[`NAV_RADIUS_MAX`]) and,
+    /// unless it flies, its character's slope limit are a preference: where they find no
+    /// way, the way the default clearance and no slope limit find is taken
+    /// ([`PathParams::fallback`]), as before these were read.
+    fn fit_to_body(&self, game: &Game, actor: FormId, body: &NavBody, params: &mut PathParams) {
+        let large_at = game.world.forms.setting_f32("fPathingLargeActorRadius").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(LARGE_ACTOR_RADIUS);
+        if body.radius >= large_at {
+            params.large = true;
+        }
+        let radius = body.radius.clamp(NAV_RADIUS_MIN, NAV_RADIUS_MAX);
+        let slope = body.max_slope_deg.filter(|s| s.is_finite() && *s > 0.0 && *s < 90.0 && !game.flies(actor));
+        if radius == params.radius && (slope.is_none() || slope == params.max_slope_deg) {
+            return;
+        }
+        let fallback = params.clone();
+        params.radius = radius;
+        params.max_slope_deg = slope.or(params.max_slope_deg);
+        params.fallback = Some(Box::new(fallback));
     }
 
     /// Before `actor` reaches the next door of its way, the door's OnActivate block runs
@@ -3382,10 +3498,13 @@ impl Ai {
         // do (`Ai::plan`): Freeside's chased rat (VFSChasedRatEscapingPackage, Sandbox,
         // Always Run) walked at 56 units/s with the child running after it (#4487).
         let running = self.agents[&actor].package.and_then(|p| game.package_def(&p)).is_some_and(|d| d.has(flags::ALWAYS_RUN));
-        let speed = if running { self.pace(game, actor, true) } else { self.calm_speeds(actor).walk };
+        // Its walk at the package's pace (`Ai::pace`): Always Sneak's fMoveSneakMult and
+        // the drawn walk share, as the package's other walks (#5543).
+        let speed = self.pace(game, actor, running);
+        let own = Ai::walk_pace_of(game, actor, running, speed);
         let a = self.agents.get_mut(&actor).expect("listed");
-        // A package's walk: [`Ai::repace_walk`] gives it the drawn walk; a run is not one.
-        (a.walker.speed, a.walk_pace) = (speed, (!running).then_some((1.0, speed)));
+        // A package's walk: [`Ai::repace_walk`] keeps it at the drawn walk; a run is not one.
+        (a.walker.speed, a.walk_pace) = (speed, own);
         match a.walker.go_to(nav, to, &params) {
             Ok(path) => {
                 let walk = path.length;
@@ -3562,7 +3681,7 @@ impl Ai {
         }
     }
 
-    fn within(&self, feet: Place, place: Place, radius: f32) -> bool {
+    pub(crate) fn within(&self, feet: Place, place: Place, radius: f32) -> bool {
         feet.space == place.space && hdist(feet.pos, place.pos) <= radius.max(self.cfg.arrive) && (feet.pos[2] - place.pos[2]).abs() <= 256.0
     }
 
@@ -3813,6 +3932,10 @@ impl Ai {
             return true;
         }
         self.set_using(game, actor, None);
+        // The sandbox goes, and with it what was kept for its next choice (#5543).
+        if self.agents[&actor].sandbox.is_some() {
+            self.release(actor);
+        }
         let params = self.path_params(game, actor);
         let speed = self.pace(game, actor, false);
         let a = self.agents.get_mut(&actor).expect("listed");
@@ -3878,6 +4001,10 @@ impl Ai {
             }
             (Some((seq, stand, target)), order) if order != Some(seq) => {
                 self.set_using(game, actor, None);
+                // The sandbox goes, and with it what was kept for its next choice (#5543).
+                if self.agents[&actor].sandbox.is_some() {
+                    self.release(actor);
+                }
                 let params = self.path_params(game, actor);
                 let speed = self.pace(game, actor, false);
                 let arrive = self.cfg.arrive;
@@ -4601,6 +4728,66 @@ mod tests {
     }
 
     use super::*;
+
+    /// A bare game with `forms` (no load order) for `test`.
+    fn with_forms(forms: fnv_sim::FormStore, test: impl FnOnce(&mut Game)) {
+        use fnv_esm::{LoadOrder, Schema};
+        use fnv_game::{game::GameConfig, GameData};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{RefTable, World};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let functions = root.join("schemas/script/functions.json");
+        let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();
+        let order = LoadOrder::new(&[]).unwrap();
+        let refs = RefTable::default();
+        let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap(), &refs);
+        let mut game = Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig::default());
+        test(&mut game);
+    }
+
+    /// #5547: the body the engine measured sets an actor's clearance, its slope limit
+    /// and whether it is large; the default clearance and no slope limit stay as the
+    /// fallback, and an actor without a body keeps the configured parameters.
+    #[test]
+    fn an_actors_body_sets_its_clearance_slope_limit_and_largeness() {
+        const ACTOR: FormId = FormId(0x801);
+        with_forms(fnv_sim::FormStore::default(), |game| {
+            let mut ai = Ai::new(AiConfig::default());
+            let plain = ai.path_params(game, ACTOR);
+            assert_eq!((plain.radius, plain.large, plain.max_slope_deg, plain.fallback.is_some()), (24.0, false, None, false));
+            assert!(plain.safe_drop_max.is_some());
+
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 60.0, max_slope_deg: Some(56.0) }));
+            let wide = ai.path_params(game, ACTOR);
+            assert_eq!(wide.radius, NAV_RADIUS_MAX);
+            assert_eq!(wide.max_slope_deg, Some(56.0));
+            assert!(!wide.large, "narrower than the large-actor radius");
+            let fallback = wide.fallback.as_deref().expect("a fallback");
+            assert_eq!((fallback.radius, fallback.max_slope_deg, fallback.fallback.is_some()), (24.0, None, false));
+            assert_eq!(fallback.safe_drop_max, wide.safe_drop_max);
+
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: LARGE_ACTOR_RADIUS, max_slope_deg: None }));
+            let large = ai.path_params(game, ACTOR);
+            assert!(large.large);
+            assert!(large.fallback.as_deref().expect("a fallback").large, "No Large Creatures triangles stay closed");
+
+            // A body the size of the defaults changes nothing; none, nothing.
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 24.0, max_slope_deg: None }));
+            assert_eq!(ai.path_params(game, ACTOR), plain);
+            ai.set_nav_body(ACTOR, None);
+            assert_eq!(ai.path_params(game, ACTOR), plain);
+        });
+        // The load order's fPathingLargeActorRadius wins over the fallback.
+        let mut forms = fnv_sim::FormStore::default();
+        forms.settings.insert("fpathinglargeactorradius".into(), fnv_sim::settings::Setting::Float(50.0));
+        with_forms(forms, |game| {
+            let mut ai = Ai::new(AiConfig::default());
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 60.0, max_slope_deg: None }));
+            assert!(ai.path_params(game, ACTOR).large);
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 40.0, max_slope_deg: None }));
+            assert!(!ai.path_params(game, ACTOR).large);
+        });
+    }
 
     /// In step: at its distance a follower goes at its target's pace, a little faster
     /// the farther behind, and its run only when well behind.

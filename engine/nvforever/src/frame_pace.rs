@@ -29,6 +29,10 @@
 //! `maxFPS` 0). Variable refresh keeps vsync as a backstop only: the cap stays under the refresh
 //! rate, so vsync never holds a frame that came on time.
 //!
+//! **In menus** (#7873, `menu_pace.rs`) the limiter also keeps the menu's cap, the lower of the
+//! two: while a menu holds the game, frames come no faster than play's did just before it (at
+//! least 30 fps, at most the refresh rate; left to vsync at or above it).
+//!
 //! The cap waits once a frame until a frame's time (1/cap s) has passed since the last one,
 //! sleeping and then spinning the last millisecond (a sleep alone can wake a millisecond
 //! late). Bevy's renderer runs a frame behind the main world, so it is held to the same rate.
@@ -314,7 +318,8 @@ impl Plugin for FramePacePlugin {
             .init_resource::<Refresh>()
             .init_resource::<CapClock>()
             .add_systems(Update, (apply_vsync, watch_refresh, tell_physics).chain().in_set(ApplyFramePace))
-            .add_systems(Last, cap_rate);
+            .add_systems(Last, cap_rate)
+            .add_plugins(crate::menu_pace::MenuPacePlugin);
         if *PACE_LOG {
             app.init_resource::<PaceLog>().add_systems(First, pace_log_frame_start.before(bevy::time::TimeSystems));
         }
@@ -626,8 +631,10 @@ pub fn reflex_frame_limit_us(cap: u32) -> u32 {
 /// divisor), which held the real frames at half the intended rate at 2x.
 fn wait_for_cap(world: &mut World) {
     let Some(pace) = world.get_resource::<FramePace>() else { return };
+    // A menu's cap while one holds the game (`menu_pace.rs`, #7873): the lower holds.
+    let menu = world.get_resource::<crate::menu_pace::MenuCap>().map_or(0, |c| c.0);
     if crate::dlss::frame_generation_running() {
-        let cap = effective_cap(crate::mobile_performance::runtime_cap(world, pace.cap), world.get_resource::<Refresh>().map_or(0, |r| r.vrr_cap));
+        let cap = effective_cap(effective_cap(crate::mobile_performance::runtime_cap(world, pace.cap), world.get_resource::<Refresh>().map_or(0, |r| r.vrr_cap)), menu);
         crate::dlss::set_reflex_frame_limit(reflex_frame_limit_us(cap));
         if let Some(mut clock) = world.get_resource_mut::<CapClock>() {
             clock.0 = None;
@@ -641,7 +648,7 @@ fn wait_for_cap(world: &mut World) {
     // FSR frame generation shows each real frame twice: at most half the refresh rate of them.
     // The thermal policy's cap (`mobile_performance::runtime_cap`) stands in for the page's.
     let runtime = FramePace { cap: crate::mobile_performance::runtime_cap(world, pace.cap), ..*pace };
-    let cap = own_cap(&runtime, world.get_resource::<Refresh>().unwrap_or(&Refresh::default()), world.get_resource::<crate::frame_gen::FrameGenCap>().map_or(0, |c| c.0));
+    let cap = effective_cap(own_cap(&runtime, world.get_resource::<Refresh>().unwrap_or(&Refresh::default()), world.get_resource::<crate::frame_gen::FrameGenCap>().map_or(0, |c| c.0)), menu);
     let lag = Duration::from_nanos(PRESENTER_LAG_NANOS.swap(0, Ordering::Relaxed));
     let Some(mut clock) = world.get_resource_mut::<CapClock>() else { return };
     if cap == 0 {

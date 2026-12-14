@@ -198,19 +198,22 @@ the vendored crate is upgraded to a release that has it. The test
 `sectional_color_grading_blends_shadows_into_midtones` (nvforever `tone_presets.rs`) guards
 the line.
 
-The thin surface buffer, slice S1 (#6151; docs/design/graphics-enhanced.md §3.28), marked
-`NVForever surface buffer`, in `src/core_3d/main_opaque_pass_3d_node.rs` [design]:
+The thin surface buffer, slices S1 and S2 (#6151; docs/design/graphics-enhanced.md §3.28),
+marked `NVForever surface buffer`, in `src/core_3d/main_opaque_pass_3d_node.rs` [design]:
 `NVF_SURFACE_BUFFER_TARGETS` (the one list of the buffer's extra colour targets, a label, a
-format and a resolve method `NvfSurfaceResolve` each, at fragment locations 1, 2, ...; today
-one, `Rgb10a2Unorm`, resolved by `Average`) and the render-world view component
+format and a resolve method `NvfSurfaceResolve` each, at fragment locations 1, 2, ...; since S2
+two, `nvf_surface_0` `Rgb10a2Unorm` and `nvf_surface_1` `Rgba8Unorm`, both resolved by
+`FirstSample`; nvf-assets `surface_buffer.wesl` has their encoding) and the render-world view component
 `NvfSurfaceBuffer` (a target's `NvfSurfaceTexture`: on a multisampled view an attachment with
 the view's sample count, and on any view the single-sample texture readers bind,
 `reader_view`). The main opaque pass attaches them after the main target, cleared to 0, when
 the view has the component: on a single-sample view the texture itself, stored; on a
-multisampled one the multisampled texture with the single-sample one as its `resolve_target`,
-its samples discarded (`Average`, the one method today: the hardware's average, right for a
-colour, not for encoded values, for which a later slice adds a method that stores the samples
-and keeps one in a pass of its own). When they do not fit this frame (another sample count,
+multisampled one, by the target's method, either the multisampled texture with the
+single-sample one as its `resolve_target`, its samples discarded (`Average`: the hardware's
+average, right for a colour, not for encoded values), or the multisampled texture alone, its
+samples stored, and nvforever `surface_buffer/resolve.rs` copies sample 0 of each pixel into the
+single-sample texture in a pass of its own right after this one (`FirstSample`, for encoded
+values; the enum's arm is all this crate has of it). When they do not fit this frame (another sample count,
 textures missing or of another size or format) it draws no opaque or alpha-mask phase that
 frame and says so once, rather than run pipelines that name the targets in a pass without
 them. The main target's resolve (NVForever's one resolve, `bevy_render`) is not touched. A Bevy skybox (one target)
@@ -910,8 +913,8 @@ Why vendored: the mesh view layout is bevy_pbr's own and has no extension point;
 component has to drive the key, the layout and the bind group in one frame (review of the plan,
 R1.2.2).
 
-The thin surface buffer, slice S1 (#6151; docs/design/graphics-enhanced.md §3.28), each part
-marked `NVForever surface buffer` [design]; it takes no view binding and no texture of the
+The thin surface buffer, slices S1 and S2 (#6151; docs/design/graphics-enhanced.md §3.28), each
+part marked `NVForever surface buffer` [design]; it takes no view binding and no texture of the
 budget:
 
 - `src/render/mesh.rs`: `MeshPipelineKey::NVF_SURFACE_BUFFER` (bit 35; the packed fields move
@@ -921,12 +924,14 @@ budget:
   `nvf_surface_buffer_fragment`: with the bit, the fragment stage alone gets the def
   `NVF_SURFACE_BUFFER` (`NVF_SURFACE_BUFFER_DEF`) and one colour target an entry of
   `NVF_SURFACE_BUFFER_TARGETS` after the main one (no blend, all channels written); without it,
-  nothing. One bit for any number of targets: a later slice grows the list, not the key. The
+  nothing. One bit for any number of targets: S2 grew the list to two, not the key. The
   public `nvf_surface_buffer_writes_off` keeps the targets but writes none of them, for a
-  material whose fragment entry point returns no `nvf_surface_<n>` (nvf-assets' first-person
-  shapes).
-- `src/render/forward_io.wesl`: `FragmentOutput` has `@location(1) nvf_surface_0` under the def,
-  one member an entry of the list. A shader that sets none of them writes zero, "no data": a
+  material whose fragment entry point returns no `nvf_surface_<n>`; no caller since S2 (nvf-assets'
+  first-person shapes write "no data" from their own output struct, so the arms and weapon mask
+  what the world wrote under them).
+- `src/render/forward_io.wesl`: `FragmentOutput` has `@location(1) nvf_surface_0` and
+  `@location(2) nvf_surface_1` under the def, one member an entry of the list. A shader that
+  sets none of them writes zero, "no data": a
   `var` is zero-initialised (nvf-shader-tests `surface_buffer` checks what Naga writes on
   SPIR-V, HLSL and MSL).
 - `src/material.rs`: `queue_material_meshes`' phase rule moved, unchanged, into the public
@@ -939,7 +944,8 @@ budget:
 Prepass and shadow pipelines have keys of their own and never see the bit. Tests: nvforever
 `surface_buffer.rs` (the key, the targets, the phase rule, the list against `FragmentOutput`)
 and nvf-shader-tests `surface_buffer.rs` (without the def every world material composes to the
-text it had before; with it each validates with an output at location 1).
+text it had before; with it each validates with outputs at locations 1 and 2; the NIF writer is
+compiled only where the reflection gate lets the fragment read the view's cube).
 Two more for the ALCS row (the ALC shadows' rewrite, 2026-11-24;
 docs/design/graphics-enhanced.md §3.17 "Rewrite of 2026-11-24"):
 
