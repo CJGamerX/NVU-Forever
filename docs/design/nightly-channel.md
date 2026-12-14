@@ -154,7 +154,9 @@ C:\Games\NVForever\                 ← Stable install (unchanged, updater as to
   files in place. One previous nightly is kept under `nightly\update\previous\` for Roll back
   (the updater already keeps only one); when the next update lands the older one is deleted.
   Exactly one, never more: about one extra install's size, so a broken nightly can be left
-  without waiting for the next day's build [design: owner 2026-12-10, #7279].
+  without waiting for the next day's build [design: owner 2026-12-10, #7279]. Any older
+  nightly still published can be installed from the launcher's **Choose a nightly…** list
+  (§7, #8081): a download like an update, which keeps the one it replaces as that one.
 - The previous-version folder is named by build id, not version (all nightlies after 0.9.2
   are "0.9.2" to Cargo, so `previous\v0.9.2` would collide).
 - The download staging folder (`<cache>\updates\nightly\`) is deleted after each install;
@@ -223,6 +225,10 @@ who finds it can still download a nightly zip by hand and unpack it into its own
   build id is newer. It compares build ids, not versions. A new nightly installs only when
   the player clicks Update now, as on stable; nothing installs by itself at the launcher's
   start [design: owner 2026-12-10, #7279].
+- **Choose a nightly.** The Version card's **Choose a nightly…** lists the published nightlies
+  (`releases?per_page=30`; the repository keeps 7), newest first; the player can run any of
+  them in place of the current one, through the update dialog (#8081, owner request
+  2026-12-14).
 - **News on Nightly.** The same stable news (the main repository's release list and the
   site), plus a short "What changed since your nightly" list from the nightly's notes (§9).
 - **Stable is untouched.** On Stable the launcher reads only the main repository, as today.

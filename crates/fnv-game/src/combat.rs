@@ -57,6 +57,7 @@ use crate::game::{event, Game};
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use serde::Serialize;
+use std::collections::BTreeSet;
 
 pub use crate::actor_values::{HEALTH, LIMB_CONDITIONS};
 
@@ -429,14 +430,40 @@ impl Game<'_> {
     /// ([`Game::starts_dead`]) is dead from the start, without a killer, an OnDeath or a
     /// count in GetDeadCount [hypothesis: nobody killed it]. Returns how many.
     pub fn lay_out_corpses(&mut self) -> usize {
+        self.lay_out_corpses_except(&BTreeSet::new(), &BTreeSet::new())
+    }
+
+    /// The placed actors that start dead, in FormID order.
+    fn placed_corpses(&self) -> Vec<FormId> {
         let placed = self.world.placed;
-        let dead: Vec<FormId> = placed.refs.keys().copied().filter(|&r| self.starts_dead(r)).collect();
-        for &r in &dead {
+        placed.refs.keys().copied().filter(|&r| self.starts_dead(r)).collect()
+    }
+
+    /// [`Game::lay_out_corpses`] for the placed corpses a loaded save does not know
+    /// (issue #7984): neither among the corpses it records as laid out (`laid_out`, the
+    /// save's [`Game::corpses_laid_out`]) nor with run-time state of their own (`known`,
+    /// the save's `RefExtra` entries; a save from before the record keeps its new game's
+    /// corpses only there). Those are the corpses of plugins added since the game began,
+    /// which the original spawns as corpses whenever they are first built [hypothesis:
+    /// GECK wiki Category:NPC, "If Base Health is set to 0 the actor will spawn as a
+    /// corpse", read for an add-on added mid-game too; docs/spec-notes/dead-on-spawn.md
+    /// §3.1]. Every placed corpse counts as laid out afterwards, so none is laid out twice:
+    /// one that a cell reset brought back alive (`crate::respawn`) stays alive across
+    /// loads. Returns how many were laid out now.
+    pub(crate) fn lay_out_corpses_except(&mut self, laid_out: &BTreeSet<FormId>, known: &BTreeSet<FormId>) -> usize {
+        let corpses = self.placed_corpses();
+        let mut n = 0;
+        for &r in &corpses {
+            if laid_out.contains(&r) || known.contains(&r) {
+                continue;
+            }
             self.extra.entry(r).or_default().dead = true;
             // Its death item, read when its inventory is first made (`crate::death_items`).
             self.owe_death_item(r);
+            n += 1;
         }
-        dead.len()
+        self.corpses_laid_out.extend(corpses);
+        n
     }
 
     fn is_essential(&self, r: FormId) -> bool {

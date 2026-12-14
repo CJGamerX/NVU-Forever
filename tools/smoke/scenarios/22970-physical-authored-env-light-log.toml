@@ -10,7 +10,7 @@ run_seconds = 20
 timeout = 180
 expect = [
   { text = "env light log: on (NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1): one line per change of the world camera's environment sources", count = 1, label = "the aid is added with its variable 1" },
-  { re = 'env light: outdoors, hour 12\.\d\d; world camera: diffuse map sky, specular map synthetic, intensity [\d.]+ \(light_unit [\d.]+, sky preset scale [\d.]+\); irradiance / pi ', label = "once the synthetic cube is on the GPU: the sky's diffuse map beside the synthetic cube's specular" },
+  { re = 'env light: outdoors, hour 12\.\d\d; world camera: diffuse map sky, specular map synthetic, intensity [\d.]+ \(light_unit [\d.]+, raw sky preset scale [\d.]+\); irradiance / pi ', label = "once the synthetic cube is on the GPU: the sky's diffuse map beside the synthetic cube's specular" },
   { re = 'env light: outdoors, .* sky diffuse \(physical, the rebuild.s convolution before the GPU cloud pass, rebuild [1-9]\d*\) up \[[^\]]+\] L [\d.]+ horizon \[[^\]]+\] L [\d.]+ down \[[^\]]+\] L [\d.]+; sky specular level 0 \(physical, cosine mean of the texels\) up .* synthetic level 0 \(display units, cosine mean of the texels, generation [1-9]\d*\) up .*; synthetic / sky diffuse by L: up [\d.]+, horizon [\d.]+, down [\d.]+; synthetic / sky specular level 0 by L: up [\d.]+, horizon [\d.]+, down [\d.]+; scene capture: none in this run$', label = "each source's three values and the ratios, the capture absent under Physical lighting" },
 ]
 forbid = [
