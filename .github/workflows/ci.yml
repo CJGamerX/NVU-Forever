@@ -26,8 +26,10 @@ name: ci
 #   files carry `cfg(windows)` code (DLSS, the crash handler, the exit watch, CPU
 #   placement, the launcher) that the Linux jobs never compile, and a Windows-only clippy
 #   failure reached main that way (#3059). Clippy only, no build and no tests: it checks
-#   every Windows item at a fraction of a build's time. The tests on Windows and all of
-#   macOS are still covered by the local checks in CLAUDE.md before each push.
+#   every Windows item at a fraction of a build's time. A second, `windows-play-tests`,
+#   builds nvf-play's library tests and runs only the ones that reach Windows-only code
+#   (#7904). The rest of the tests on Windows and all of macOS are still covered by the
+#   local checks in CLAUDE.md before each push.
 on:
   push:
     branches: [main]
@@ -344,6 +346,32 @@ jobs:
         run: cargo clippy --release --locked --all-targets -- -D warnings
         working-directory: engine
 
+  # The Windows-only code paths that have tests, run on a Windows runner (#7904): the
+  # pointer warps MCM pages ask for (`script_cursor`, the Windows branches of the MCM
+  # page tests), the console's key layout, memory figures, the clipboard, the system
+  # font lookup, the FOS import's folder picker, the full-screen key, the codemod UI
+  # loader's junctions, and the Stewie profile controls (each run in a fresh process,
+  # so the path handling is checked on Windows too). Only these tests run: the same
+  # command as engine-play-tests with test names after `--`, so the build is the one
+  # cost (it is most of the Linux job too); the rest of the suite is platform-neutral
+  # and runs on Linux.
+  windows-play-tests:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: engine -> target
+      - name: Play library tests (Windows-only paths)
+        run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support -- script_cursor script_input::mcm_page_tests script_switches os_key_layout mem_status clipboard cjk_font full_screen_key pause::fos_import codemods::m3b_tests::codemod_ui_xml stewie_profile_controls
+        working-directory: engine
+        timeout-minutes: 75
+
   # Runs on docs-only pull requests too: the Python suites catch a renamed doc (#2000).
   tools:
     needs: changes
@@ -439,13 +467,13 @@ jobs:
   # (a docs-only pull request skips core, engine and the Windows lint), fails when any failed or was
   # cancelled. The optional codemod-wasm byte check is deliberately not included.
   ci:
-    needs: [changes, core, engine, engine-game-tests, engine-play-tests, engine-clippy, windows-clippy, tools]
+    needs: [changes, core, engine, engine-game-tests, engine-play-tests, engine-clippy, windows-clippy, windows-play-tests, tools]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Every check passed
         run: |
-          echo 'changes=${{ needs.changes.result }} core=${{ needs.core.result }} engine=${{ needs.engine.result }} engine-game-tests=${{ needs.engine-game-tests.result }} engine-play-tests=${{ needs.engine-play-tests.result }} engine-clippy=${{ needs.engine-clippy.result }} windows-clippy=${{ needs.windows-clippy.result }} tools=${{ needs.tools.result }}'
+          echo 'changes=${{ needs.changes.result }} core=${{ needs.core.result }} engine=${{ needs.engine.result }} engine-game-tests=${{ needs.engine-game-tests.result }} engine-play-tests=${{ needs.engine-play-tests.result }} engine-clippy=${{ needs.engine-clippy.result }} windows-clippy=${{ needs.windows-clippy.result }} windows-play-tests=${{ needs.windows-play-tests.result }} tools=${{ needs.tools.result }}'
           case '${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}' in
             true) exit 1 ;;
           esac

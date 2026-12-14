@@ -202,13 +202,16 @@ impl GameData {
         self.template_source_at(base, reference, at, |_| false).is_some_and(|(_, d)| d.no_vats_melee)
     }
 
-    /// The base data source's (template flag "Base Data") ACBS flags of `reference`,
-    /// placed with `base`, for pushing, head tracking and dismemberment (actor-fields.md
-    /// §1) [documented: GECK wiki Category:NPC, Template Data: Base Data supplies the
-    /// flags but No Knockdowns, No VATS Melee and a few others]. All clear without a
-    /// definition. Leveled lists are read at `at` (the reference's level).
+    /// The Model/Animation source's (template flag "Model/Animation") ACBS flags of
+    /// `reference`, placed with `base`, for pushing, head tracking and dismemberment
+    /// (actor-fields.md §1): Not Pushable and No Rotating To Head-track sit on the
+    /// Animation tab, No Head and No Left/Right Arm on the creatures' Model List tab, and
+    /// "Use Model/Animation" supplies those tabs as it does Flies and the Blood flags
+    /// [documented: GECK wiki Category:NPC and Category:Creatures, Template Data, "Each
+    /// checkbox corresponds to a tab"; Animation Tab; Model List Tab; issue #7380]. All
+    /// clear without a definition. Leveled lists are read at `at` (the reference's level).
     pub fn minor_flags(&self, base: FormId, reference: FormId, at: LevelAt) -> MinorFlags {
-        self.template_source_at(base, reference, at, |d| d.template_base).map_or(MinorFlags::default(), |(_, d)| MinorFlags {
+        self.template_source_at(base, reference, at, |d| d.template_model).map_or(MinorFlags::default(), |(_, d)| MinorFlags {
             not_pushable: d.not_pushable,
             no_head_track: d.no_head_track,
             no_head: d.no_head,
