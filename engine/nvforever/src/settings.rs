@@ -1135,6 +1135,7 @@ pub(crate) const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("npc-diagonal-movement", "actors' animation, not the picture"),
     ("sky-clock", "a benchmark's clock stands still"),
     ("monitor", "the window is the benchmark's own (--size)"),
+    (nvf_play::settings_layout::gpu::KEY, "not a row there: the start reads the saved GPU itself (gpu_choice.rs), as a play run does"),
     ("resolution", "the window is the benchmark's own (--size)"),
     ("borderless", "the window is the benchmark's own (--size)"),
     ("split-layout", "the window is the benchmark's own (--size)"),
@@ -5322,7 +5323,8 @@ fn register_window_display(app: &mut App) {
             load: window_mode::monitor_load,
             ask_keep: false,
         },
-    );
+    );    // The GPU (#6636): after Monitor, shown with two or more GPUs (gpu_choice.rs).
+    crate::gpu_choice::add_row(app, GROUP_PICTURE);
 }
 
 #[cfg(test)]

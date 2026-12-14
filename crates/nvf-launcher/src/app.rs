@@ -467,6 +467,8 @@ pub struct App {
     bar_h: f32,
     /// The displays, for the Resolution and Monitor lists (asked once at start).
     monitors: Vec<crate::display::Monitor>,
+    /// This PC's graphics cards, for the GPU row (asked once at start, src/gpu.rs, #6636).
+    gpus: Vec<nvf_settings_layout::gpu::Gpu>,
     /// The Language list (the language files found at start).
     languages: Vec<crate::display::Choice>,
     /// "Delete them now": asking first, then the request's answer.
@@ -1093,6 +1095,7 @@ impl App {
             wizard: None,
             bar_h: 56.0,
             monitors: crate::display::monitors(),
+            gpus: crate::gpu::adapters(),
             languages: crate::display::language_choices(&fnv_util::words::dirs(
                 std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).as_deref(),
                 EngineHome::user().map(|h| h.root).as_deref(),
@@ -3314,6 +3317,11 @@ impl App {
                     if r.shown_with.as_ref().is_some_and(|rule| !self.holds(rule)) {
                         continue;
                     }
+                    // The GPU row only with two or more cards to choose between (#6636), as the
+                    // game hides it (a test of the PC, not of the INI's values).
+                    if r.key == nvf_settings_layout::gpu::KEY && !nvf_settings_layout::gpu::shown(&self.gpus) {
+                        continue;
+                    }
                     let greyed = r.needs.iter().find(|rule| !self.holds(rule)).map(|rule| rule.why.clone());
                     if let Some(colour) = crate::display::colour_of_part(&r.key) {
                         if !self.current(colour).is_some_and(|c| c.eq_ignore_ascii_case(crate::display::CUSTOM)) {
@@ -3532,6 +3540,9 @@ impl App {
                     }
                     let new = if key == "resolution" {
                         self.resolution_control(ui, &v, control_w)
+                    } else if key == nvf_settings_layout::gpu::KEY {
+                        // This PC's cards, not the game's menu file's (those of its last start).
+                        self.gpu_control(ui, &v, control_w)
                     } else if let Some(kind) = kind.filter(|k| menu_fits(k, &v)) {
                         // The game's own row (its menu file) whenever the INI's value is one it
                         // takes: before the launcher's lists below, which are copies that can
@@ -3949,6 +3960,23 @@ impl App {
             "language" => Some(self.languages.clone()),
             k => display::common_choices(k),
         }
+    }
+
+    /// GPU (#6636): Auto, then this PC's cards (src/gpu.rs); a saved card that is not here is
+    /// shown by its name, as the game then starts on Auto. The new value when it changed.
+    fn gpu_control(&self, ui: &mut egui::Ui, v: &str, control_w: f32) -> Option<String> {
+        let choices = crate::gpu::choices(&self.gpus);
+        let at = crate::gpu::chosen(&self.gpus, v);
+        let shown = at.map_or_else(|| crate::gpu::missing_label(v), |i| choices[i].label.clone());
+        let mut picked = None;
+        egui::ComboBox::from_id_salt(nvf_settings_layout::gpu::KEY).width(control_w - 8.0).selected_text(shown).show_ui(ui, |ui| {
+            for (i, c) in choices.iter().enumerate() {
+                if ui.selectable_label(at == Some(i), &c.label).clicked() {
+                    picked = Some(c.stored.clone());
+                }
+            }
+        });
+        picked.filter(|p| at.is_none_or(|i| &choices[i].stored != p))
     }
 
     /// Resolution: the window's size and full screen's, as two lists (the INI keeps both in

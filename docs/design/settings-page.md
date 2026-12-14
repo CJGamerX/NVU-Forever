@@ -57,7 +57,10 @@ one is broken. Read §1–§4 for how the page works.
    (the GPU, missing files, a run's command line); the launcher cannot follow those. The
    rows hidden so far, where the owner asked: the upscaler's own rows (Upscaling Mode, DLSS
    Model, FSR Library, Anti-Aliasing), Generated Frames, the colour channels unless Custom,
-   the controller rows, and Advanced Movement's categories while its Global Toggle is off.
+   the controller rows, Advanced Movement's categories while its Global Toggle is off, and
+   GPU with fewer than two graphics cards to choose between (#6636: `set_shown_when` in the
+   game, `nvf_settings_layout::gpu::shown`; the launcher lists the cards itself and hides it
+   by the same rule).
    The host's co-op choices (friendly fire, extra co-op games, killing NPCs in conversation,
    asking before players join, sharing quest progress) are not rows of this page or of the launcher:
    they are rows of the Lobby menu (`lobby_settings.rs`: a table, three tabs, a file of its own,
