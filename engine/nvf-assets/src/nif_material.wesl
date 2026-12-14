@@ -466,12 +466,25 @@ fn fogged_addition(fogged: vec3<f32>, fogged_black: vec3<f32>) -> vec3<f32> {
     return max(fogged - fogged_black, vec3(0.0));
 }
 
+// [design, #6248] Which channels are numbers: not NaN or ±infinity (every exponent bit set).
+// Told by the bits, which no driver's fast floating-point rules take away (a `v != v` test
+// may be folded to false).
+fn finite3(v: vec3<f32>) -> vec3<bool> {
+    return (bitcast<vec3<u32>>(v) & vec3(0x7f800000u)) != vec3(0x7f800000u);
+}
+
+// Values that are no numbers add nothing (nif_material.rs `add_display`, #6248): a channel of
+// the frame behind that is not finite gets nothing, a colour channel or an alpha that is not
+// finite counts as 0. Finite inputs give what they gave before.
 fn add_display(colour: vec3<f32>, a: f32, behind: vec3<f32>) -> vec3<f32> {
-    let b = max(behind, vec3(0.0));
+    let finite = finite3(behind);
+    let b = max(select(vec3(0.0), behind, finite), vec3(0.0));
+    let c = select(vec3(0.0), colour, finite3(colour));
+    let alpha = select(0.0, a, finite3(vec3(a)).x);
     let shown = pow(b, vec3(1.0 / 2.2));
-    let added = pow(max(colour, vec3(0.0)), vec3(1.0 / 2.2)) * saturate(a);
+    let added = pow(max(c, vec3(0.0)), vec3(1.0 / 2.2)) * saturate(alpha);
     let sum = min(shown + added, max(shown, vec3(2.0)));
-    return max(pow(sum, vec3(2.2)) - b, vec3(0.0));
+    return select(vec3(0.0), max(pow(sum, vec3(2.2)) - b, vec3(0.0)), finite);
 }
 
 // The factor on the colour of an unlit alpha-blended shape of alpha `a` (CPU mirror and
@@ -1758,7 +1771,12 @@ fn nif_fragment(
             fogged = max(fogged, vec3(0.0));
         }
         @if(!ADD_LINEAR) let behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
-        @if(!ADD_LINEAR) out.color = vec4(add_display(fogged, add_a, behind), 0.0);
+        @if(!ADD_LINEAR && !NVF_ADD_SHOW_COPY) out.color = vec4(add_display(fogged, add_a, behind), 0.0);
+        // The developer aid NVF_ADD_DISPLAY=copy (nif_material.rs `AddDisplayAid`, #6248): the
+        // copy of the frame read above in place of the frame, at alpha 1 (the premultiplied
+        // blend then keeps none of the frame). A copy that matches the frame leaves the shape
+        // unseen; one that does not shows what it holds.
+        @if(!ADD_LINEAR && NVF_ADD_SHOW_COPY) out.color = vec4(behind, 1.0);
         // NifSurface::add_linear: the colour added as it is, in linear light.
         @if(ADD_LINEAR) out.color = vec4(fogged * saturate(add_a), 0.0);
     } else {

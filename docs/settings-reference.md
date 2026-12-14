@@ -3325,6 +3325,12 @@ not permissions. Choose a number in `[Settings]`. Asset presets never change the
 - Choices: 2, 3, 4, 6, 8; 4 by default.
 - Registered in `engine/nvforever/src/settings/motion_budget.rs`
 
+### `codemod-motion-instances`: Motion instances
+
+- On the page: Most copies a motion mod that asks for them runs, to pose many actors at once on more cores. Applies to mods loaded after the change.
+- Choices: 1, 2, 3, 4; 2 by default. A mod asks with `motion-workers` in its `codemod.toml`.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
 ### `codemod-motion-cache-mb`: Cache per mod (MiB)
 
 - On the page: Most disk space each motion mod's cache folder may use for data it builds once and keeps. Applies to new cache writes.
