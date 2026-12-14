@@ -58,6 +58,9 @@ pub struct GapsState {
     /// and 0 in the next; on reads 1 at once].
     pub pipboy_light: bool,
     pub light_off_at: Option<f64>,
+    /// What a script's TogglePipBoyLight asked of the engine's light since the engine last
+    /// took it ([`Game::sync_pipboy_light`], #7045).
+    pub pipboy_light_asked: Option<bool>,
     /// SetRefName's names, by reference; GetName does not read them [observed: gaps4].
     pub ref_names: HashMap<FormId, String>,
     /// SetActorGravityMult's multipliers.
@@ -351,6 +354,26 @@ impl Game<'_> {
             self.gaps.light_off_at = None;
         }
         self.gaps.pipboy_light
+    }
+
+    /// The Pip-Boy light is one light: the engine's (its flashlight, which the player
+    /// switches and detection counts) and the one TogglePipBoyLight reads and switches
+    /// (#7045). The engine tells its state once a frame, after the scripts; it gets back
+    /// what a script asked since, if anything, to switch its light to. Otherwise a light
+    /// the player (or a load) switched becomes what scripts read, from their next run. A
+    /// script's off keeps its own timing (`GapsState::light_off_at`): the engine's light is
+    /// off at once, scripts read it off from the next frame, and the engine's word does not
+    /// cut that short.
+    pub fn sync_pipboy_light(&mut self, on: bool) -> Option<bool> {
+        if let Some(asked) = self.gaps.pipboy_light_asked.take() {
+            return Some(asked);
+        }
+        let shown = self.gaps.pipboy_light && self.gaps.light_off_at.is_none();
+        if shown != on {
+            self.gaps.pipboy_light = on;
+            self.gaps.light_off_at = None;
+        }
+        None
     }
 }
 
@@ -1890,15 +1913,22 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // [observed: gaps2, off at the start; on at once, off from the next frame;
         // observed: w6d13_09_menumode_active_menu_paused_button_and_pipboy_light,
-        // returns previous light state lgt(0,0,1,1)]
+        // returns previous light state lgt(0,0,1,1)]. An explicit on or off also switches
+        // the engine's light (`Game::sync_pipboy_light`, #7045).
         "togglepipboylight" => {
             let was = g.pipboy_light();
             match args.first() {
                 Some(XVal::Num(x)) if *x != 0.0 => {
                     g.gaps.pipboy_light = true;
                     g.gaps.light_off_at = None;
+                    g.gaps.pipboy_light_asked = Some(true);
                 }
-                Some(XVal::Num(_)) if g.gaps.pipboy_light && g.gaps.light_off_at.is_none() => g.gaps.light_off_at = Some(g.time),
+                Some(XVal::Num(_)) => {
+                    if g.gaps.pipboy_light && g.gaps.light_off_at.is_none() {
+                        g.gaps.light_off_at = Some(g.time);
+                    }
+                    g.gaps.pipboy_light_asked = Some(false);
+                }
                 _ => {}
             }
             yes(was)
