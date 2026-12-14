@@ -1701,6 +1701,22 @@ impl Combat {
         c.melee = false;
         c
     }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_scoped_gun(weapon: FormId, sight_fov: f32) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(weapon, WeaponStats {
+            sight_fov,
+            scope_nif: Some("fixture-scope.nif".into()),
+            flags: vec!["Has Scope".into()],
+            ..Default::default()
+        });
+        let mut c = Self::from_forms(forms);
+        c.weapon = Some(weapon);
+        c.equipped = Some(Some(weapon));
+        c.melee = false;
+        c
+    }
 }
 
 impl Combat {
@@ -5401,21 +5417,24 @@ fn hit_on_corpse(r: Option<&HitResult>) -> bool {
     r.is_some_and(|r| r.corpse && r.overkill > 0.0)
 }
 
-/// A hit of `damage` (before armour) wears the armour `target` wears in `zone` (§17):
-/// the player's only. Another actor's armour keeps its condition [observed: Cook-Cook's
+/// A hit that deals `through` after DT and DR (before the body part's multiplier) wears
+/// the armour `target` wears in `zone` (§17): `condition::armor_wear` of it and the
+/// target's total DT (every worn piece, `target_armor`) [observed: batch o41, #7739]; the
+/// player's only. Another actor's armour keeps its condition [observed: Cook-Cook's
 /// armour stayed at health 85 and his DT at 13 through 60 hits, and the troopers' and
 /// Fiends' through theirs, AI observer campaign fight_stats_round 2026-10-19,
 /// npc-behaviour-compare.md §9].
-fn wear_armor(c: &Combat, sim: &mut SimState, stats: &mut CombatStats, target: FormId, zone: Zone, damage: f32) {
+fn wear_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, stats: &mut CombatStats, target: FormId, zone: Zone, through: f32) {
     if target != FormId::PLAYER_REF || keeps_condition(target, god_mode()) {
         return;
     }
     let worn: Vec<FormId> = worn_armor(&c.forms, sim, target).into_iter().map(|w| w.0).collect();
     let struck = c.forms.armor_struck(&worn, zone);
-    if struck.is_empty() || damage <= 0.0 {
+    if struck.is_empty() || through <= 0.0 {
         return;
     }
-    let points = condition::armor_wear(&c.rules, damage) / struck.len() as f32;
+    let total_dt = target_armor(c, script, sim, target).0;
+    let points = condition::armor_wear(&c.rules, through, total_dt) / struck.len() as f32;
     for item in struck {
         let health = c.forms.item_health(item);
         let points = condition::armor_wear_capped(&c.rules, points, health);
@@ -6611,7 +6630,7 @@ fn melee(
                 dm.checks.push(check);
             }
             if hit_deals_damage(r.as_ref(), d.dealt) {
-                wear_armor(c, &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.raw);
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour());
             }
             match r {
                 Some(r) => info!(
@@ -7107,7 +7126,7 @@ fn actor_attacks(
         }
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, b.target, &items, info.attacker);
         if hit_deals_damage(r.as_ref(), d.dealt) {
-            wear_armor(c, &mut sim, &mut stats, b.target, Zone::Body, d.raw);
+            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, b.target, Zone::Body, d.through_armour());
         }
         // A living actor struck (the player too) is pushed back by the knockback; not the
         // player in god mode (`tgm`), which captures and smoke tests keep in place.
@@ -7956,7 +7975,7 @@ fn fly(
             }
             let mut hit = hit.flatten();
             if hit_deals_damage(r.as_ref(), dealt) {
-                wear_armor(c, &mut sim, &mut stats, target, Zone::All, b.damage);
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::All, dealt);
             }
             // A blast that kills (or hits a corpse) may dismember the part facing it, by
             // its weapon's On Hit (dismemberment.md §4, §7): most grenades and every mine are
@@ -8402,7 +8421,7 @@ fn fly(
             }
         }
         if deals {
-            wear_armor(c, &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.raw);
+            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour());
         }
         match r {
             Some(r) => info!(

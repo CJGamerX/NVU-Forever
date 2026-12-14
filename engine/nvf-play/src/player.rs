@@ -1372,9 +1372,15 @@ pub(crate) fn mouse_look(
     } else {
         Vec2::ZERO
     };
-    // Main's device Aim Sensitivity follows the actual zoom share. Apply it
-    // before mixing sensor radians, which already have their own ADS gain/signs.
-    let s = s * aim_scale(bindings.aim_sensitivity(), ads.as_deref().map_or(0.0, crate::aim_zoom::AimZoom::share));
+    // Main's device Aim Sensitivity (or Monitor Distance 0% Pixel Velocity Match when
+    // enabled) follows the actual zoom. Apply it before mixing sensor radians, which already
+    // have their own ADS gain/signs.
+    let aim_mult = if bindings.aim_pixel_velocity() {
+        ads.as_deref().map_or(1.0, crate::aim_zoom::AimZoom::pixel_velocity_scale)
+    } else {
+        aim_scale(bindings.aim_sensitivity(), ads.as_deref().map_or(0.0, crate::aim_zoom::AimZoom::share))
+    };
+    let s = s * aim_mult;
     let (delta, s, inv) = if gyro_radians != Vec2::ZERO {
         // Invert device counts before mixing: gyro has its own independent signs.
         let device = Vec2::new(delta.x, if bindings.invert_y { -delta.y } else { delta.y });
@@ -2930,6 +2936,57 @@ mod tests {
         assert_eq!(turned(1.0, 1.0), hip, "at 100% the zoomed look is as before");
         let half = turned(0.5, 1.0);
         assert!((half.0 - hip.0 / 2.0).abs() < 1e-6 && (half.1 - hip.1 / 2.0).abs() < 1e-6, "both axes half as far: {half:?} {hip:?}");
+    }
+
+    #[test]
+    fn pixel_velocity_match_scales_mouse_look_with_zoom_and_overrides_aim_slider() {
+        use bevy::input::mouse::AccumulatedMouseMotion;
+        use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+        use crate::free_cam::vertical_fov;
+
+        let turned = |pixel_vel: bool, aim_slider: f32, zoom: crate::aim_zoom::AimZoom| {
+            let mut app = App::new();
+            let mut b = Bindings::game_defaults();
+            b.aim = [aim_slider, 1.0];
+            b.aim_pixel_velocity = [pixel_vel, false];
+            app.insert_resource(State::new(PlayState::Playing))
+                .insert_resource(Time::<()>::default())
+                .insert_resource(b)
+                .insert_resource(zoom)
+                .init_resource::<crate::control::ControlLocks>()
+                .init_resource::<PlayerControl>()
+                .init_resource::<crate::furniture::PlayerSeat>()
+                .insert_resource(AccumulatedMouseMotion { delta: Vec2::new(80.0, 20.0) })
+                .insert_resource(Player { heading: 1.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+                .add_systems(Update, mouse_look);
+            app.world_mut().spawn((PrimaryWindow, CursorOptions { grab_mode: CursorGrabMode::Confined, ..default() }));
+            app.update();
+            let p = app.world().resource::<Player>();
+            (p.heading - 1.0, p.pitch)
+        };
+
+        let base = vertical_fov(75.0);
+        let hip = turned(true, 2.5, crate::aim_zoom::AimZoom::default());
+        let hip_vel_x = hip.0 / (base * 0.5).tan();
+        let hip_vel_y = hip.1 / (base * 0.5).tan();
+
+        // Across iron sights (55°), scope (20°), and wheel-zoomed scopes (10°, 40°),
+        // dead-center pixel velocity stays equal to hipfire and ignores Aim Sensitivity (2.5x).
+        for sight_deg in [55.0_f32, 20.0, 10.0, 40.0] {
+            let sight = vertical_fov(sight_deg);
+            let turn = turned(true, 2.5, crate::aim_zoom::AimZoom::down_the_sights(base, sight));
+            let ratio = (sight * 0.5).tan() / (base * 0.5).tan();
+            assert!((turn.0 - hip.0 * ratio).abs() < 1e-6, "sight {sight_deg}: {:?} vs {:?}", turn.0, hip.0 * ratio);
+            assert!((turn.1 - hip.1 * ratio).abs() < 1e-6, "sight {sight_deg}: {:?} vs {:?}", turn.1, hip.1 * ratio);
+            assert!((turn.0 / (sight * 0.5).tan() - hip_vel_x).abs() < 1e-5);
+            assert!((turn.1 / (sight * 0.5).tan() - hip_vel_y).abs() < 1e-5);
+        }
+
+        // Turning Pixel Velocity Match off reverts to manual Aim Sensitivity (2.5x).
+        let sight = vertical_fov(20.0);
+        let manual = turned(false, 2.5, crate::aim_zoom::AimZoom::down_the_sights(base, sight));
+        assert!((manual.0 - hip.0 * 2.5).abs() < 1e-6);
+        assert!((manual.1 - hip.1 * 2.5).abs() < 1e-6);
     }
 
     fn close(a: [f32; 2], b: [f32; 2]) -> bool {

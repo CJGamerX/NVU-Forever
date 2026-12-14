@@ -260,6 +260,8 @@ fn limb_damage_leaves_out_the_part_multiplier() {
     // Armour first, then the part multiplier: DT 10 off the hit, then the head's ×2.
     let armoured = hit(&w, 1, &skilled(), &Target { dt: 10.0, ..Target::default() }, &[], HitPart { damage_mult: 2.0, head: true }, 0.99);
     assert!(close(armoured.dealt, 20.0) && close(armoured.limb_damage(1.0), 10.0), "{armoured:?}");
+    // The armour's wear takes the same damage: through the armour, before the head's ×2.
+    assert!(close(armoured.through_armour(), 10.0) && close(head.through_armour(), 20.0));
     // A part of multiplier 0 deals no health damage and so no limb damage.
     let none = hit(&w, 1, &skilled(), &Target::default(), &[], HitPart { damage_mult: 0.0, head: false }, 0.99);
     assert!(close(none.limb_damage(1.0), 0.0));

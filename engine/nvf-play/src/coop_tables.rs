@@ -43,6 +43,9 @@ pub mod game {
     /// A guest's conversation run by the host, in party mode (`crate::coop_party`): the
     /// guest's requests (table 0) and the host's answers (table the guest's id).
     pub const PARTY: u8 = 41;
+    /// Skipping the host's scenes and films together (`crate::coop_skip`): the host's
+    /// offers to everyone ([`EVERYONE`]), a guest's presses to the host (table 0).
+    pub const SKIP: u8 = 42;
     /// A co-op companion's lines and commands to the host and the host's party, offers and
     /// answers back (`crate::coop_companions`; table 0 to the host, a guest's id or
     /// [`EVERYONE`] from it).
