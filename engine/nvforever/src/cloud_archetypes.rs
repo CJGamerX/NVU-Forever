@@ -1803,6 +1803,37 @@ pub fn deck_relief(l18: Vec4, uv: Vec2) -> f32 {
     0.65 * value2(r, Vec2::new(6.0, 15.0), 5) + 0.35 * value2(r2, Vec2::new(14.0, 33.0), 6)
 }
 
+/// The overcast and storm deck's cut and full weights and its layers' cut (the shaders'
+/// ARCH_DECK_CUT, ARCH_DECK_FULL and ARCH_DECK_LAYER_CUT): under the cut the deck is not traced,
+/// from the full weight up its share is its weight, and a layer is read while its share of the
+/// deck's weight is over the layer cut.
+const DECK_CUT: f32 = 0.005;
+const DECK_FULL: f32 = 0.02;
+const DECK_LAYER_CUT: f32 = 0.005;
+
+/// The deck's share of the clouds' extinction at its weight `w_deck` (cloud_archetype_march.wesl,
+/// cloud_shadow_field.wesl and cloud_ibl.wesl `arch_deck_gain`): the weight eased to 0 over
+/// DECK_CUT..DECK_FULL, the weight itself from DECK_FULL up [design, #5492].
+fn deck_gain(w_deck: f32) -> f32 {
+    w_deck * smoothstep(DECK_CUT, DECK_FULL, w_deck)
+}
+
+/// The overcast and storm layers' weights the CPU ground shadow map takes, by the rule the shaders
+/// take the deck with (cloud_shadow_field.wesl `shadow_macro_sigma`): none at or under DECK_CUT,
+/// the deck's share [`deck_gain`] of its weight above it, and a layer only while its share of the
+/// deck is over DECK_LAYER_CUT. From DECK_FULL up the weights themselves, bit for bit (the scale is
+/// `w_deck / w_deck`, exactly 1), so a steady deck's ground shade is as before; under it the ground
+/// loses the deck as the sky does instead of keeping it down to a weight of 1e-4.
+fn ground_deck_weights(weights: [f32; 4]) -> [f32; 2] {
+    let w_deck = (weights[2] + weights[3]).clamp(0.0, 1.0);
+    if w_deck <= DECK_CUT {
+        return [0.0; 2];
+    }
+    let scale = deck_gain(w_deck) / w_deck;
+    let layer = |w: f32| if w > DECK_LAYER_CUT * w_deck { w * scale } else { 0.0 };
+    [layer(weights[2]), layer(weights[3])]
+}
+
 /// LAB deck terms at the relief `rel` and the cloud amount `amount` (cloud_archetype_march.wesl
 /// `arch_deck_terms`): how far the deck's profile is read higher (world units), its top's factor,
 /// its cover's factor. 0, 1 and 1 with `relief` and `lidcap` at 0.
@@ -2572,6 +2603,7 @@ impl CloudArchetypeCpuMaps {
         let tau = 3.55 - 0.90 * overcast;
         let shape = shape_params(weights, mean_cover);
         let cells_w: f32 = weights[..2].iter().filter(|w| **w > 1e-4).sum();
+        let deck_w = ground_deck_weights(weights);
         let mut raw = vec![1.0f32; n];
         let mut hist = [0u32; 256];
         for (i, slot) in raw.iter_mut().enumerate() {
@@ -2672,9 +2704,10 @@ impl CloudArchetypeCpuMaps {
             } else {
                 [1.0, 1.0]
             };
-            // Overcast and storm: the baked optical thickness `cov * (0.35 + 0.65 * height)`.
-            for (k, &w) in weights.iter().enumerate().skip(2) {
-                if w > 1e-4 {
+            // Overcast and storm: the baked optical thickness `cov * (0.35 + 0.65 * height)`, each
+            // by its weight as the shaders take the deck ([`ground_deck_weights`]).
+            for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {
+                if w > 0.0 {
                     let [r, g] = self.rg[k][i];
                     let mut cov = f32::from(r) * (1.0 / 255.0);
                     let mut h = f32::from(g) * (1.0 / 255.0);
@@ -6329,12 +6362,14 @@ mod tests {
     /// ARCH_DECK_LAYER_CUT (an absolute cut per layer let the deck's normalised cover drop to
     /// nothing while the deck's weight was still above the cut; a gate at `> 0.0` read a layer a
     /// weather change left behind for good, the eased weights never reaching 0). After a 30 s
-    /// change from storm to overcast the storm layer's gate closes within 70 s of its start.
+    /// change from storm to overcast the storm layer's gate closes within 70 s of its start. The
+    /// CPU ground shadow map, the fourth consumer, takes the deck by the same function and gates
+    /// ([`deck_gain`], [`ground_deck_weights`]).
     #[test]
     fn the_deck_fades_out_at_its_cut() {
-        const CUT: f32 = 0.005;
-        const FULL: f32 = 0.02;
-        let gain = |w: f32| w * smoothstep(CUT, FULL, w);
+        const CUT: f32 = DECK_CUT;
+        const FULL: f32 = DECK_FULL;
+        let gain = deck_gain;
         let old = |w: f32| if w > CUT { w } else { 0.0 };
         assert_eq!(gain(0.0), 0.0);
         assert_eq!(gain(CUT), 0.0);
@@ -6440,7 +6475,12 @@ mod tests {
         // The three shaders: the same function and cut, the deck's share through it, and each of the
         // deck's layers read while its share of the deck is over the layer cut.
         let clean = |src: &'static str| src.replace('\r', "");
-        let fn_text = "const ARCH_DECK_CUT: f32 = 0.005;\nconst ARCH_DECK_FULL: f32 = 0.02;\n\nfn arch_deck_gain(w_deck: f32) -> f32 {\n    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);\n}\n";
+        // The shaders' constants are the CPU's (`deck_gain`, `ground_deck_weights`): `{:?}` of an
+        // f32 is its shortest exact form, 0.005 and 0.02.
+        let fn_text = format!(
+            "const ARCH_DECK_CUT: f32 = {DECK_CUT:?};\nconst ARCH_DECK_FULL: f32 = {DECK_FULL:?};\n\nfn arch_deck_gain(w_deck: f32) -> f32 {{\n    return w_deck * smoothstep(ARCH_DECK_CUT, ARCH_DECK_FULL, w_deck);\n}}\n"
+        );
+        let layer_cut = format!("const ARCH_DECK_LAYER_CUT: f32 = {DECK_LAYER_CUT:?};");
         let (march, field, ibl) =
             (clean(include_str!("cloud_archetype_march.wesl")), clean(include_str!("cloud_shadow_field.wesl")), clean(include_str!("cloud_ibl.wesl")));
         for (name, src, share, cut, layers) in [
@@ -6448,8 +6488,8 @@ mod tests {
             ("field", &field, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck;", "if w_deck > ARCH_DECK_CUT {", "d_uv, 2, 1.0"),
             ("ibl", &ibl, "(1.0 - w_deck) * sigma_cells + arch_deck_gain(w_deck) * sigma_deck, h_norm);", "if w_deck > ARCH_DECK_CUT {", "uv_d, 2, 2.0"),
         ] {
-            assert!(src.contains(fn_text) && src.contains(share) && src.contains(cut), "{name}");
-            assert!(src.contains("const ARCH_DECK_LAYER_CUT: f32 = 0.005;"), "{name}: the layer cut");
+            assert!(src.contains(&fn_text) && src.contains(share) && src.contains(cut), "{name}");
+            assert!(src.contains(&layer_cut), "{name}: the layer cut");
             let at = src.find(layers).unwrap_or_else(|| panic!("{name}: {layers}"));
             let before = &src[..at];
             assert!(before.trim_end().ends_with("let d = textureSampleLevel(vc_archetypes, vc_repeat_sampler,"), "{name}");
@@ -6459,6 +6499,36 @@ mod tests {
             let gate = &storm[storm.find("if w.w").unwrap_or_else(|| panic!("{name}: the storm gate"))..];
             assert!(gate.starts_with("if w.w > ARCH_DECK_LAYER_CUT * w_deck {"), "{name}: {gate}");
         }
+        // The fourth consumer, the CPU ground shadow map: its deck layers' weights by the same rule.
+        // None at or under the cut (before, a layer kept its shade down to a weight of 1e-4).
+        for w in [[0.996f32, 0.0, 0.004, 0.0], [0.996, 0.0, 0.002, 0.002], [0.99, 0.006, 0.0, 0.004]] {
+            assert_eq!(ground_deck_weights(w), [0.0; 2], "{w:?}");
+        }
+        for i in 0..=200 {
+            let w_deck = 0.005 + 0.995 * i as f32 / 200.0;
+            for storm in [0.0f32, 0.3, 1.0] {
+                let w = [1.0 - w_deck, 0.0, w_deck * (1.0 - storm), w_deck * storm];
+                let g = ground_deck_weights(w);
+                // The deck's share as the shaders take it (`arch_deck_gain`), across both layers.
+                assert!((g[0] + g[1] - gain(w[2] + w[3])).abs() <= 1e-6, "{w:?}: {g:?}");
+                // From the full weight up, the weights themselves bit for bit: a steady deck's
+                // ground shade as before.
+                if w[2] + w[3] >= FULL {
+                    assert_eq!(g, [w[2], w[3]], "{w:?}");
+                }
+            }
+        }
+        // A layer under its share of the deck is dropped, the other kept, as the shaders' gates.
+        assert_eq!(ground_deck_weights([0.0, 0.0, 0.004, 0.996]), [0.0, 0.996]);
+        assert_eq!(ground_deck_weights([0.0, 0.0, 0.996, 0.004]), [0.996, 0.0]);
+        assert_eq!(ground_deck_weights([0.0, 0.0, 0.006, 0.994]), [0.006, 0.994]);
+        // The ground map's deck loop takes those weights, not the raw ones.
+        let rs = clean(include_str!("cloud_archetypes.rs"));
+        let body = &rs[rs.find("pub fn compose_shadow_map_lab(").expect("compose_shadow_map_lab")..];
+        let body = &body[..body.find("\n    }\n").expect("its end")];
+        assert!(body.contains("let deck_w = ground_deck_weights(weights);"), "the ground map's deck weights");
+        assert!(body.contains("for (k, &w) in deck_w.iter().enumerate().map(|(j, w)| (j + 2, w)) {"), "its deck loop");
+        assert!(!body.contains(".skip(2)"), "no raw deck weights");
     }
 
     #[test]
