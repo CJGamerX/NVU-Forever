@@ -1240,10 +1240,13 @@ fn update_terrain_shadows(
         Ok(p) => p,
         Err(why) => return go_dark(why, producer, &mut job, &mut out),
     };
-    // One job at a time; one asked for older heights is asked again with the new ones (its
-    // far half as it was asked for).
+    // One job at a time; one asked for older heights is asked again with the new ones. Its far
+    // half stays as it was asked for while the near window stands; when the near window moved,
+    // the far half's skip rectangle (or the copied half's) is of the old window, so it is
+    // marched again for the new one, or dropped when the far map cannot be marched now.
     if let Some(p) = producer.pending.as_mut() {
         if p.heightfield_version != field.version {
+            let moved = p.origin != field.origin;
             producer.last_id += 1;
             p.id = producer.last_id;
             p.params = params;
@@ -1253,8 +1256,34 @@ fn update_terrain_shadows(
             p.toward_game = toward_game;
             p.requested_at = now;
             p.reason = "heightfield changed while computing".into();
+            let mut far = job.0.as_ref().and_then(|j| j.far.clone());
+            if moved && far.is_some() {
+                let plan = far_field.and_then(|ff| far_march(ff, &field, toward_game).map(|plan| (ff, plan)));
+                match plan {
+                    Some((ff, (far_params, part))) if ff.image.is_some() => {
+                        p.far = Some(FarBasis {
+                            toward_game,
+                            toward_bevy,
+                            heightfield_version: ff.version,
+                            generation: ff.generation,
+                            origin: ff.origin,
+                            near_origin: field.origin,
+                            requested_at: now,
+                            params: far_params,
+                            part,
+                        });
+                        p.far_reason = Some(Reason::NearMoved.to_string());
+                        far = Some(FarJob::March { heights: ff.image.clone().unwrap_or_default(), params: far_params, part });
+                        producer.last_far_request = Some(now);
+                    }
+                    _ => {
+                        p.far = None;
+                        p.far_reason = None;
+                        far = None;
+                    }
+                }
+            }
             if let Some(targets) = producer.targets.as_ref() {
-                let far = job.0.as_ref().and_then(|j| j.far.clone());
                 job.0 = Some(Job { id: p.id, heights, target: targets[p.target].clone(), params, far });
             }
         }
@@ -2703,4 +2732,48 @@ mod tests {
             assert!(!far_aid_allows(Some(off)), "{off:?}");
         }
     }
+
+    /// Review of the far map, finding 4: a job pending while the near window moves is asked
+    /// again with the new heights; its far half is marched again for the new window's skip
+    /// rectangle, never published with the old one.
+    #[test]
+    fn a_moved_near_window_remarches_the_far_half() {
+        let mut app = producer_app();
+        app.insert_resource(FarHeightfieldWanted(true));
+        let side = 16usize;
+        let image = app.world_mut().resource_mut::<Assets<Image>>().add(Image::default());
+        app.insert_resource(FarSunHeightfield(SunHeightfield {
+            heights: vec![0.0; side * side],
+            valid: vec![1; side * side],
+            origin: Vec2::splat(-6_144.0),
+            texel: TEXEL * FAR_TEXEL_RATIO as f32,
+            side,
+            version: 1,
+            generation: 1,
+            min: 0.0,
+            max: 500.0,
+            valid_texels: side * side,
+            image: Some(image),
+        }));
+        publish_heights(&mut app, 1, 1, 500.0);
+        app.update();
+        let skip = |app: &App| match app.world().resource::<ShadowJob>().0.as_ref().and_then(|j| j.far.clone()) {
+            Some(FarJob::March { part, .. }) => Some(part.skip_min),
+            _ => None,
+        };
+        assert_eq!(skip(&app), Some(Vec2::splat(6.0)), "the first job marches the far half");
+        // New near heights at a new origin while the job is pending.
+        publish_heights(&mut app, 1, 2, 500.0);
+        app.world_mut().resource_mut::<SunHeightfield>().origin = Vec2::new(4_096.0, 0.0);
+        app.update();
+        assert_eq!(skip(&app), Some(Vec2::new(10.0, 6.0)), "the far half follows the moved window");
+        let near_origin = app.world().resource::<Producer>().pending.as_ref().and_then(|p| p.far).map(|b| b.near_origin);
+        assert_eq!(near_origin, Some(Vec2::new(4_096.0, 0.0)));
+        // New heights at the same origin keep the far half as asked.
+        publish_heights(&mut app, 1, 3, 500.0);
+        app.world_mut().resource_mut::<SunHeightfield>().origin = Vec2::new(4_096.0, 0.0);
+        app.update();
+        assert_eq!(skip(&app), Some(Vec2::new(10.0, 6.0)));
+    }
 }
+
