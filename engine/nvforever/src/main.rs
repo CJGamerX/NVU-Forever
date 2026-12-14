@@ -38,6 +38,7 @@ mod android_render_diagnostics;
 mod android_render_admission;
 mod mobile_performance;
 mod quality_governor;
+mod gpu_choice;
 mod gpu_occlusion;
 mod texture_size;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
@@ -2640,6 +2641,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         settings::frame_generation_after_ini(args.frame_generation.unwrap_or_default(), ini.as_deref(), given.as_ref())
     };
     dlss::set_frame_generation_at_start(start_frame_generation == frame_gen::FrameGenKind::Dlss);
+    // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
+    // player's) and the renderer (which is asked for it, gpu_choice.rs).
+    gpu_choice::at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }

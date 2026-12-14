@@ -491,6 +491,8 @@ mod shared_table_tests {
         ("split-layout", "Display"),
         ("hdr-output", "Display"),
         ("monitor", "Display"),
+        // The GPU (#6636, nvforever gpu_choice.rs).
+        ("gpu", "Display"),
         ("first-person-body", "Display"),
         ("weapon-inertia", "Display"),
         ("camera-motion", "Display"),

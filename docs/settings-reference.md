@@ -806,6 +806,16 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - Command-line switches: `--window`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `gpu`: GPU
+
+- On the page: The graphics card the game runs on. Auto: the game picks, as before. Takes
+  effect at the next start.
+- In full: Shown only with two or more graphics cards to choose between (#6636). Auto leaves
+  the pick to the renderer, as before the row. A chosen card is kept by its vendor and device
+  ID and name (`gpu=10de:2786:NVIDIA GeForce RTX 4070`); when it is gone at a start, the game
+  logs it and starts on Auto, keeping the choice. `WGPU_ADAPTER_NAME`, when set, wins.
+- Registered in `engine/nvforever/src/gpu_choice.rs`
+
 ### `resolution`: Resolution
 
 - On the page: The window's size, or in full screen the monitor's (its own size:
