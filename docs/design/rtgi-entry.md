@@ -39,6 +39,24 @@ same cell is another visit, and so is a load.
    one for each visit. The two kernels are begun as soon as the device has ray queries, before the
    rest of stage one: [observed 2026-11-26, smoke with three games loading] made cold they took
    2.6 s, and a first visit ran out of its limit waiting for them.
+
+   **The known-crash rule (#8069).** [design: the project user's decision, 14 Dec 2026, a
+   stopgap] Before stage one, and before the kernels are begun, the adapter is asked whether it is
+   AMD's (PCI vendor 0x1002), integrated, and driven by AMD's own Windows driver, recognised as a
+   Windows build not running under Wine or Proton (`admit.rs` `driver_rule`; no driver name is
+   matched). Such an adapter refuses the bounce light, this entry and the exterior window alike
+   (rtgi_window/render.rs asks the same rule): nothing is made, one line for the run, `rtgi entry:
+   the device: refused, off on this graphics driver for a known crash (... issue #8069); stock light
+   in every interior, nothing taken` (and the window's), and the rows say `Off on this graphics
+   driver (known crash)` (rt_settings.rs `Answer::KnownCrash`): greyed while off, and while stored
+   on kept on, with the reason in the note, so the player can turn them off. [observed, 14 Dec
+   2026, Radeon 780M, AMD Windows driver 26.11.2, three builds including main with #7985] With the
+   rows on the device was lost about 20 to 28 s into the Prospector Saloon and about 55 s outdoors
+   at Goodsprings; with them off the same runs completed. The lost-room guard ([Refusals](#refusals), #7974)
+   cannot prevent a room's first crash, and the outdoor window has no such mark. Linux (Mesa's
+   RADV, the Steam Deck), discrete AMD cards and other vendors are admitted as before. Developer
+   aid: `NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH=1` admits such an adapter anyway (a line says so), to
+   study the crash; a build without the aids has no such override.
 3. **Warm.** The empty texture is asked for at once (5b's `RtgiRequest::empty`, revision 1), so the
    pipelines that read a volume are made under the screen while the room is solved.
 4. **Taken.** In the first `Last` frame with the destination's root there, its streaming settled and
@@ -238,7 +256,8 @@ was in the waves and one before it in the build.
 Lit in time: the room as it will stay, from the first frame after the screen. Late: the stock light
 after the screen, then the bounce light fading in over 1.5 s once solved (the one change in front of
 the player, smoothed). Refused: the stock light, as without the switch, for the whole visit. Without
-ray queries: the stock light everywhere.
+ray queries: the stock light everywhere. On AMD integrated graphics under Windows (the known-crash
+rule, #8069): the stock light everywhere, indoors and out, and the rows say why.
 
 ## The line
 

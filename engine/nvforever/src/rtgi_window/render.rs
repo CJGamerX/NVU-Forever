@@ -12,7 +12,7 @@
 use super::link::{gate, Install, LampLight, Link, SceneGpu, SkyLight};
 use super::schedule::{self, overlap, slab_copies, Schedule};
 use super::Aids;
-use crate::rtgi_volume::{hook_state, window_device, HookState, Place, RtgiGpu};
+use crate::rtgi_volume::{driver_rule, hook_state, window_device, DriverRule, HookState, Place, RtgiGpu, KNOWN_CRASH_AID, KNOWN_CRASH_WHY};
 use bevy::core_pipeline::schedule::camera_driver;
 use bevy::pbr::MeshPipelineViewLayouts;
 use bevy::prelude::*;
@@ -63,10 +63,29 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>) {
     }
     let (Some(device), Some(queue), Some(adapter), Some(layouts)) = (&gpu.device, &gpu.queue, &gpu.adapter, &gpu.layouts) else { return };
     let hook_failed = hook_state() == HookState::Failed;
-    let answer = if hook_failed { Err("the lighting hook is not installed".to_string()) } else { window_device(device, adapter, layouts) };
-    // For the settings page (rt_settings.rs): the device's answer; a hook that failed is none.
+    // The known-crash rule (#8069, rtgi_volume/admit.rs `driver_rule`), as the entry's stage one
+    // asks it: both rows refused alike.
+    let rule = driver_rule(adapter);
+    let known_crash = !hook_failed && rule == DriverRule::KnownCrash;
+    let answer = if hook_failed {
+        Err("the lighting hook is not installed".to_string())
+    } else if known_crash {
+        Err(KNOWN_CRASH_WHY.to_string())
+    } else {
+        if rule == DriverRule::Overridden {
+            info!("rtgi window: the device: the known-crash rule (#8069) admitted anyway by test aid {KNOWN_CRASH_AID}");
+        }
+        window_device(device, adapter, layouts)
+    };
+    // For the settings page (rt_settings.rs): the device's answer (the known-crash rule's as its
+    // own); a hook that failed is none.
     if !hook_failed {
-        crate::rt_settings::heard(crate::rt_settings::Feature::Outdoors, crate::rt_settings::Answer::of_result(&answer, crate::rt_settings::has_ray_queries(device.wgpu_device())));
+        let page = if known_crash {
+            crate::rt_settings::Answer::KnownCrash
+        } else {
+            crate::rt_settings::Answer::of_result(&answer, crate::rt_settings::has_ray_queries(device.wgpu_device()))
+        };
+        crate::rt_settings::heard(crate::rt_settings::Feature::Outdoors, page);
     }
     match &answer {
         Ok(()) => {

@@ -230,7 +230,9 @@ decision 2026-12-11 on #4992).
 The last three rows are greyed while the bounce light is off. The outdoors row and lamp shadows
 also require Physical lighting to be `Off`. Under Physical lighting the look sets the bounce gain.
 If the device refuses a feature, its row explains why for the rest of the run. A switch that is
-on can still be turned off. Once off, it is greyed. See `engine/nvforever/src/rt_settings.rs`.
+on can still be turned off. Once off, it is greyed. On AMD integrated graphics under Windows the two
+bounce light rows (and the look) say `Off on this graphics driver (known crash)` (#8069,
+docs/design/rtgi-entry.md "The device"). See `engine/nvforever/src/rt_settings.rs`.
 Other additions include #4690's `tonemap-preset` (after `rt-lamp-shadows`, a list of the presets found at the start), split screen's `split-layout`
 (Display › Screen, after `borderless`; greyed while Co-op is off), and the Pip-Boy glance's
 `PipBoyGlance` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27). The

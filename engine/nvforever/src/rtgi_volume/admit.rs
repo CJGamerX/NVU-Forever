@@ -105,6 +105,60 @@ pub(super) fn stage_one(device: &RenderDevice, adapter: &RenderAdapter, layouts:
     admit(&Limits::of(device, adapter), counts(device, layouts, true), super::EMPTY)
 }
 
+/// AMD's PCI vendor id, as wgpu's `AdapterInfo::vendor` gives it [documented: the PCI ID
+/// repository, pci-ids.ucw.cz, vendor 1002 "Advanced Micro Devices, Inc. [AMD/ATI]"].
+pub(crate) const AMD: u32 = 0x1002;
+
+/// Developer aid: `1` admits an adapter the known-crash rule refuses ([`driver_rule`]), so that
+/// the crash can still be studied on such a machine. Read through dev_aids.rs, so a build without
+/// the aids never admits it.
+pub(crate) const KNOWN_CRASH_AID: &str = "NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH";
+
+/// Why the known-crash rule refuses, for the log lines (the entry's and the window's) [design]:
+/// our words, with the issue to follow.
+pub(crate) const KNOWN_CRASH_WHY: &str = "off on this graphics driver for a known crash (AMD integrated graphics on Windows lose the device with it, issue #8069)";
+
+/// The known-crash rule's answer for an adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DriverRule {
+    /// Not an adapter the rule names: stage one decides, as before.
+    Clear,
+    /// The rule names it: the bounce light is refused, indoors and outdoors.
+    KnownCrash,
+    /// The rule names it, but the developer aid [`KNOWN_CRASH_AID`] admits it anyway: stage one
+    /// decides, and the log says so.
+    Overridden,
+}
+
+/// The known-crash rule (#8069), a stopgap [design: the project user's decision, 14 Dec 2026]:
+/// the bounce light (both rows, the entry's stage one and the exterior window's) is refused where
+/// the adapter is AMD's (`vendor` [`AMD`]), integrated (`device_type`), and the driver is AMD's own
+/// Windows driver, until the crash itself is understood.
+///
+/// [observed, 14 Dec 2026, Radeon 780M, AMD Windows driver 26.11.2, three builds including main
+/// with #7985] With the rows on the graphics device was lost about 20 to 28 s into the Prospector
+/// Saloon and about 55 s outdoors at Goodsprings; the same runs completed with the rows off. The
+/// loss follows a driver hang, during the room's GPU work or when the finished volume is first
+/// drawn. The lost-room guard (entry/lost.rs) marks a room only after its crash, and the outdoor
+/// window has no such mark; this rule keeps the first crash from happening at all.
+///
+/// [design] "AMD's own Windows driver" is recognised by the build, not by a driver string: a
+/// Windows build (`windows`) not running under Wine or Proton (`wine`, wine.rs: such a run reports
+/// itself as Windows while the driver beneath is Linux's, Mesa's RADV on the Steam Deck). On
+/// Windows itself an AMD adapter is driven by AMD's driver, so no driver name needs matching and
+/// no name was invented. Linux (RADV on the Steam Deck and elsewhere), discrete AMD cards and every
+/// other vendor are admitted exactly as before. [hypothesis] The 780M reports itself as
+/// `IntegratedGpu` through wgpu (it shares the system's memory); the laptop's log of the adapter
+/// would confirm it. `aid`: the developer aid [`KNOWN_CRASH_AID`] is set to `1`.
+pub(crate) fn driver_rule(vendor: u32, device_type: wgpu::DeviceType, windows: bool, wine: bool, aid: bool) -> DriverRule {
+    let named = windows && !wine && vendor == AMD && device_type == wgpu::DeviceType::IntegratedGpu;
+    match (named, aid) {
+        (false, _) => DriverRule::Clear,
+        (true, false) => DriverRule::KnownCrash,
+        (true, true) => DriverRule::Overridden,
+    }
+}
+
 /// What was asked last, and the answer.
 pub(super) struct Asked {
     pub(super) clouds: bool,
@@ -120,5 +174,48 @@ impl Asked {
     /// Whether the answer still is.
     pub(super) fn is_of(&self, clouds: bool, atlas: [u32; 3]) -> bool {
         (self.clouds, self.atlas) == (clouds, atlas)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{driver_rule, DriverRule, AMD, KNOWN_CRASH_AID, KNOWN_CRASH_WHY};
+    use wgpu::DeviceType::{Cpu, DiscreteGpu, IntegratedGpu, Other, VirtualGpu};
+
+    const NVIDIA: u32 = 0x10DE;
+    const INTEL: u32 = 0x8086;
+
+    /// #8069's laptop (a Radeon 780M on AMD's Windows driver) is refused; the same adapter under
+    /// Linux (RADV: the Steam Deck), under Wine or Proton, a discrete AMD card and other vendors'
+    /// integrated graphics are admitted as before.
+    #[test]
+    fn the_known_crash_rule_names_amd_integrated_on_windows_alone() {
+        // (vendor, device type, Windows build, under Wine).
+        assert_eq!(driver_rule(AMD, IntegratedGpu, true, false, false), DriverRule::KnownCrash, "the 780M on Windows");
+        assert_eq!(driver_rule(AMD, IntegratedGpu, false, false, false), DriverRule::Clear, "the same on Linux (RADV, the Steam Deck)");
+        assert_eq!(driver_rule(AMD, IntegratedGpu, true, true, false), DriverRule::Clear, "the Windows build under Wine or Proton: Linux's driver beneath");
+        assert_eq!(driver_rule(AMD, DiscreteGpu, true, false, false), DriverRule::Clear, "a discrete AMD card on Windows");
+        assert_eq!(driver_rule(INTEL, IntegratedGpu, true, false, false), DriverRule::Clear, "Intel integrated on Windows");
+        assert_eq!(driver_rule(NVIDIA, IntegratedGpu, true, false, false), DriverRule::Clear, "NVIDIA integrated on Windows");
+        assert_eq!(driver_rule(NVIDIA, DiscreteGpu, true, false, false), DriverRule::Clear);
+        for kind in [DiscreteGpu, VirtualGpu, Cpu, Other] {
+            assert_eq!(driver_rule(AMD, kind, true, false, false), DriverRule::Clear, "{kind:?}: only integrated");
+        }
+        for vendor in [0, 0x1022, INTEL, NVIDIA] {
+            for windows in [false, true] {
+                assert_eq!(driver_rule(vendor, IntegratedGpu, windows, false, false), DriverRule::Clear, "{vendor:#06X} windows {windows}");
+            }
+        }
+    }
+
+    /// The developer aid admits the named adapter anyway (said apart, `Overridden`), and changes
+    /// nothing elsewhere.
+    #[test]
+    fn the_aid_admits_the_known_crash_anyway() {
+        assert_eq!(driver_rule(AMD, IntegratedGpu, true, false, true), DriverRule::Overridden);
+        assert_eq!(driver_rule(AMD, IntegratedGpu, false, false, true), DriverRule::Clear);
+        assert_eq!(driver_rule(NVIDIA, DiscreteGpu, true, false, true), DriverRule::Clear);
+        assert!(KNOWN_CRASH_AID.starts_with("NVF_PLAY_DEBUG_RTGI_"));
+        assert!(KNOWN_CRASH_WHY.contains("#8069") && KNOWN_CRASH_WHY.contains("known crash"), "{KNOWN_CRASH_WHY}");
     }
 }

@@ -485,6 +485,9 @@ pub(crate) enum Answer {
     NoRayTracing = 2,
     /// A limit, the layout or a format short (or a test aid's refusal).
     Short = 3,
+    /// The known-crash rule (#8069, rtgi_volume/admit.rs `driver_rule`): the adapter has what the
+    /// feature needs, but its driver is known to lose the device with it.
+    KnownCrash = 4,
 }
 
 impl Answer {
@@ -493,6 +496,7 @@ impl Answer {
             1 => Answer::Admitted,
             2 => Answer::NoRayTracing,
             3 => Answer::Short,
+            4 => Answer::KnownCrash,
             _ => Answer::Unknown,
         }
     }
@@ -535,6 +539,7 @@ pub(crate) fn status_of(answer: Answer) -> Option<&'static str> {
     match answer {
         Answer::NoRayTracing => Some("No ray tracing on this GPU"),
         Answer::Short => Some("Not supported on this GPU"),
+        Answer::KnownCrash => Some("Off on this graphics driver (known crash)"),
         Answer::Unknown | Answer::Admitted => None,
     }
 }
@@ -904,7 +909,8 @@ mod tests {
         assert_eq!(status_of(Answer::of_result(&Err::<(), _>("no"), false)), Some("No ray tracing on this GPU"));
         assert_eq!(status_of(Answer::of_result(&Err::<(), _>("no"), true)), Some("Not supported on this GPU"));
         assert_eq!(Answer::of_result(&Ok::<(), ()>(()), false), Answer::Admitted);
-        for a in [Answer::Unknown, Answer::Admitted, Answer::NoRayTracing, Answer::Short] {
+        assert_eq!(status_of(Answer::KnownCrash), Some("Off on this graphics driver (known crash)"), "#8069: the driver, not the GPU");
+        for a in [Answer::Unknown, Answer::Admitted, Answer::NoRayTracing, Answer::Short, Answer::KnownCrash] {
             assert_eq!(Answer::of(a as u8), a);
         }
     }
@@ -917,7 +923,7 @@ mod tests {
     /// note, so it can be turned off and then not on again.
     #[test]
     fn a_refused_row_can_always_be_turned_off() {
-        for a in [Answer::NoRayTracing, Answer::Short] {
+        for a in [Answer::NoRayTracing, Answer::Short, Answer::KnownCrash] {
             assert_eq!(refused_status(a, false), status_of(a), "{a:?}: off, greyed with the reason");
             assert_eq!(refused_status(a, true), None, "{a:?}: on, live");
             let note = refused_note(a, true).expect("a note while on");
@@ -930,6 +936,10 @@ mod tests {
             }
         }
         assert_eq!(refused_note(Answer::NoRayTracing, true).as_deref(), Some("No ray tracing on this GPU, so this does nothing. It can be turned off, not on again."));
+        assert_eq!(
+            refused_note(Answer::KnownCrash, true).as_deref(),
+            Some("Off on this graphics driver (known crash), so this does nothing. It can be turned off, not on again.")
+        );
 
         // The page on a GPU without ray queries, every row stored on.
         let _held = ANSWERS_HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -964,6 +974,42 @@ mod tests {
         assert!(nvf_play::settings::pick(world, i, "Faithful"), "the look back to Faithful");
         assert_eq!(status(world, LOOK_KEY), Some("No ray tracing on this GPU"));
         assert!(!nvf_play::settings::pick(world, i, "Pronounced"), "not past Faithful again");
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::Unknown);
+        }
+    }
+
+    /// #8069: on an adapter the known-crash rule refuses (both bounce rows, the entry's and the
+    /// window's answers), a player's stored rows are kept; the rows say why while on, can be
+    /// turned off and then grey with the reason. The lamp shadows row, whose answer is the RT
+    /// effects' own, is not touched by it.
+    #[test]
+    fn a_known_crash_keeps_the_stored_rows_and_says_why() {
+        let _held = ANSWERS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = App::new();
+        let mut g = Graphics::preset(Preset::Vanilla);
+        (g.rt_bounce_light, g.rt_bounce_outdoors, g.rt_bounce_look, g.rt_lamp_shadows) = (true, true, Look::Pronounced, true);
+        app.insert_resource(g);
+        add_rows(&mut app, "Graphics");
+        heard(Feature::Bounce, Answer::KnownCrash);
+        heard(Feature::Outdoors, Answer::KnownCrash);
+        heard(Feature::Effects, Answer::Unknown);
+        let world = app.world_mut();
+        let row = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().index(key).expect(key);
+        let status = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().disabled_status(w, row(w, key));
+        let note = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().note_now(w, row(w, key));
+        let why = "Off on this graphics driver (known crash)";
+        for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY] {
+            assert_eq!(status(world, key), None, "{key}: stored on, so live");
+            assert!(note(world, key).is_some_and(|n| n.starts_with(why)), "{key}: the reason in the note");
+        }
+        assert_eq!((status(world, LAMP_SHADOWS_KEY), note(world, LAMP_SHADOWS_KEY)), (None, None), "the RT effects' row: its own answer");
+        let g = world.resource::<Graphics>();
+        assert!(g.rt_bounce_light && g.rt_bounce_outdoors, "the stored values are kept");
+        let i = row(world, OUTDOORS_KEY);
+        assert_eq!(nvf_play::settings::flip(world, i), Some(false), "turned off");
+        assert_eq!(status(world, OUTDOORS_KEY), Some(why), "off, greyed with the reason");
+        assert_eq!(nvf_play::settings::flip(world, i), None, "not on again");
         for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
             heard(f, Answer::Unknown);
         }

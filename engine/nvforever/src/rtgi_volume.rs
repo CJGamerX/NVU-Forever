@@ -33,6 +33,7 @@ pub mod hook;
 mod made;
 mod plan;
 pub(crate) use gpu::{Held, RtgiGpu};
+pub(crate) use admit::{DriverRule, KNOWN_CRASH_AID, KNOWN_CRASH_WHY};
 pub(crate) use hook::{hook_patched, physical_hook_patched};
 
 /// rtgi_volume.wesl, imported by the patched `apply_pbr_lighting` and by nvf_assets
@@ -115,6 +116,17 @@ pub(crate) fn here(streamer: Option<&crate::world::Streamer>, script: Option<&nv
 pub(crate) fn shared_budget() -> nvf_rtgi_live::Budget {
     static BUDGET: std::sync::OnceLock<nvf_rtgi_live::Budget> = std::sync::OnceLock::new();
     BUDGET.get_or_init(nvf_rtgi_live::Budget::default).clone()
+}
+
+/// The known-crash rule (#8069, admit.rs [`admit::driver_rule`]) for `adapter` in this build: a
+/// Windows build, under Wine or not (wine.rs), and the developer aid [`KNOWN_CRASH_AID`]. Asked by
+/// the entry's stage one (entry/device.rs) and the exterior window's (rtgi_window/render.rs)
+/// before their own, so that both rows are refused alike.
+pub(crate) fn driver_rule(adapter: &bevy::render::renderer::RenderAdapter) -> DriverRule {
+    let info = adapter.get_info();
+    let windows = cfg!(windows);
+    let wine = windows && crate::wine::version().is_some();
+    admit::driver_rule(info.vendor, info.device_type, windows, wine, crate::dev_aids::var(KNOWN_CRASH_AID).as_deref() == Some("1"))
 }
 
 /// Whether the exterior window's driver (#3009 exterior S4) may work on this device: the entry's
