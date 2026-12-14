@@ -250,7 +250,7 @@ fn medium_trace_refined(in: FullscreenVertexOutput) -> TraceOutput {
         if nvf_aerial.weather_range.w > 0.5 {
             vol.air_low.w = 0.0;
             if nvf_archetype_active() {
-                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, dither, noise_base, noise_sampler, noise_erosion, nvf_aerial.preset.xy);
+                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, dither, noise_sampler, nvf_aerial.preset.xy);
                 s = MediumSample(a_s.colour, a_s.transmittance, a_s.hit_distance);
                 used_arch = true;
             }
@@ -294,7 +294,7 @@ fn medium_trace_tiles_refined(in: FullscreenVertexOutput) -> TraceOutput {
         if nvf_aerial.weather_range.w > 0.5 {
             vol.air_low.w = 0.0;
             if nvf_archetype_active() {
-                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, tile_dither, noise_base, noise_sampler, noise_erosion, nvf_aerial.preset.xy);
+                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, tile_dither, noise_sampler, nvf_aerial.preset.xy);
                 s = MediumSample(a_s.colour, a_s.transmittance, a_s.hit_distance);
                 used_arch = true;
             }

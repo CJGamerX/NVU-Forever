@@ -416,6 +416,9 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
         let p_b = clamp(0.5 + (pv.x - 0.5) * vc_arch.shape.x, 0.0, 1.0);
         let thr = vc_arch.shape.y;
         let inv_w = 1.0 / max(vc_arch.shape.z, 0.01);
+        // Exact early-out before `arch_cloud_form`'s hashes (matching cloud_archetype_march.wesl).
+        let d_hi = (p_b - thr) * inv_w + 0.35 * clamp(vc_arch.lab17.x, 0.0, 1.0) + 0.55 * clamp(vc_arch.lab17.y, 0.0, 1.0) + 1e-3;
+        if d_hi > select(0.0, -0.5, vc_arch.lab17.w > 0.0) {
         let form = arch_cloud_form(uv + lean_uv);
         // LAB fragments: the pieces read at the cells' own level here (1), as the march reads them
         // one level above its map's.
@@ -489,6 +492,7 @@ fn shadow_macro_sigma(uv: vec2<f32>, h_norm: f32) -> f32 {
                     }
                 }
             }
+        }
         }
     }
 

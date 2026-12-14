@@ -663,7 +663,7 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                 // deck (the storm share's light, and its floor by the height in the slab here, the
                 // lowest 12 %; the scud is in the density's mean only). Without a deck the mix
                 // below takes `cell_lit` alone: skipped.
-                if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && overcast_w > 0.0 {
+                if (vc_arch.lab18.y > 0.0 || vc_arch.lab18.z > 0.0) && overcast_w > ARCH_DECK_CUT {
                     let w_storm_l = clamp(vc_arch.weights.w / max(vc_arch.weights.z + vc_arch.weights.w, 1e-5), 0.0, 1.0);
                     let floor_k = 1.0 - 0.40 * vc_arch.lab18.z * w_storm_l * (1.0 - smoothstep(0.0, 0.12, h_norm));
                     let storm_k = 1.0 - 0.30 * vc_arch.lab18.z * w_storm_l;
@@ -695,10 +695,11 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                 let hit_xz = (origin + dir * tc).xz;
                 let uv_c = hit_xz * 0.68 * inv_span + vc_arch.map_xform.xy;
                 let w = vc_arch.weights;
-                let c_a = w.x * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 0, 2.0).a
-                    + w.y * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 1, 2.0).a
-                    + w.z * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 2, 2.0).a
-                    + w.w * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 3, 2.0).a;
+                var c_a = 0.0;
+                if w.x > 0.005 { c_a += w.x * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 0, 2.0).a; }
+                if w.y > 0.005 { c_a += w.y * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 1, 2.0).a; }
+                if w.z > 0.005 { c_a += w.z * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 2, 2.0).a; }
+                if w.w > 0.005 { c_a += w.w * textureSampleLevel(vc_archetypes, vc_repeat_sampler, uv_c, 3, 2.0).a; }
                 let alpha = clamp(c_a * cirrus_strength * 0.42 * vc_arch.lab5.w * smoothstep(420000.0, 190000.0, tc), 0.0, 0.35);
                 if alpha > 1e-4 {
                     let ph_c = min(mix(0.62, ibl_hg(cos_t, 0.64), 0.50), 2.8);
