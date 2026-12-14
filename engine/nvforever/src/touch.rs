@@ -4514,15 +4514,20 @@ mod tests {
         crate::perf_overlay::measured_panel_footprint_px(&readings, row_flags, scale, size)
     }
 
+    #[derive(Clone, Copy)]
+    struct OverlayCheckFlags {
+        editing: bool,
+        editor_bottom: bool,
+        gyro_enabled: bool,
+    }
+
     fn assert_overlay_clears_all_obstacles(
         cfg: &layout::Config,
         size: Vec2,
         stick_center: Vec2,
         scale: f32,
         row_flags: crate::perf_overlay::Rows,
-        editing: bool,
-        editor_bottom: bool,
-        gyro_enabled: bool,
+        flags: OverlayCheckFlags,
     ) -> (f32, f32) {
         let obstacles = collect_touch_overlay_obstacles(
             cfg,
@@ -4532,18 +4537,18 @@ mod tests {
             nvf_play::touch_safe_area::SafeInsets::default(),
             true,
             false,
-            editing,
+            flags.editing,
             false,
-            editor_bottom,
-            false,
-            false,
+            flags.editor_bottom,
             false,
             false,
             false,
             false,
             false,
             false,
-            gyro_enabled,
+            false,
+            false,
+            flags.gyro_enabled,
             true,
         );
         let panel_px = measured_panel_for_mode(size, scale, row_flags);
@@ -4552,8 +4557,10 @@ mod tests {
         for (idx, obs) in obstacles.iter().enumerate() {
             assert!(
                 panel_rect.intersect(*obs).is_empty(),
-                "preset={} size={size} scale={scale} rows={row_flags:?} editing={editing} gyro={gyro_enabled}: panel {panel_rect:?} intersects obstacle #{idx} {obs:?}",
-                cfg.preset_name
+                "preset={} size={size} scale={scale} rows={row_flags:?} editing={} gyro={}: panel {panel_rect:?} intersects obstacle #{idx} {obs:?}",
+                cfg.preset_name,
+                flags.editing,
+                flags.gyro_enabled
             );
         }
         assert!(panel_rect.min.x >= 0.0 && panel_rect.max.x <= size.x + 0.5);
@@ -4586,6 +4593,7 @@ mod tests {
             Vec2::new(924.0, 424.0),
             Vec2::new(1280.0, 720.0),
         ];
+        let playing_gyro = OverlayCheckFlags { editing: false, editor_bottom: false, gyro_enabled: true };
         for size in sizes {
             for scale in [1.0, 1.25] {
                 for row_flags in [minimal_rows, full_rows, full_with_graph] {
@@ -4593,18 +4601,18 @@ mod tests {
                         let mut cfg = layout::Config::default();
                         cfg.apply_preset(preset_name);
                         let stick_center = cfg.center(Target::Stick, size);
-                        assert_overlay_clears_all_obstacles(&cfg, size, stick_center, scale, row_flags, false, false, true);
+                        assert_overlay_clears_all_obstacles(&cfg, size, stick_center, scale, row_flags, playing_gyro);
                     }
 
                     // Custom user layout: Reload moved above 45% or below 45% where a tall overlay could reach.
                     let mut custom_high = layout::Config::default();
                     custom_high.buttons[3].center = Vec2::new(0.88, 0.30);
                     let stick_center = custom_high.center(Target::Stick, size);
-                    assert_overlay_clears_all_obstacles(&custom_high, size, stick_center, scale, row_flags, false, false, true);
+                    assert_overlay_clears_all_obstacles(&custom_high, size, stick_center, scale, row_flags, playing_gyro);
 
                     let mut custom_mid = layout::Config::default();
                     custom_mid.buttons[3].center = Vec2::new(0.88, 0.48);
-                    assert_overlay_clears_all_obstacles(&custom_mid, size, stick_center, scale, row_flags, false, false, true);
+                    assert_overlay_clears_all_obstacles(&custom_mid, size, stick_center, scale, row_flags, playing_gyro);
                 }
             }
 
@@ -4632,15 +4640,29 @@ mod tests {
             let southpaw = layout::Config::preset(true);
             let sp_stick = southpaw.center(Target::Stick, size);
             for row_flags in [minimal_rows, full_rows] {
-                let offset_play = assert_overlay_clears_all_obstacles(&southpaw, size, sp_stick, 1.0, row_flags, false, false, true);
+                let offset_play = assert_overlay_clears_all_obstacles(&southpaw, size, sp_stick, 1.0, row_flags, playing_gyro);
                 assert_eq!(
                     offset_play,
                     crate::perf_overlay::default_offset_vh(1.0),
                     "southpaw + Gyro (playing, {row_flags:?}) at {size} must keep default top-right corner"
                 );
                 // Top-docked editor bar is avoided without overlap; bottom-docked editor restores top-right corner.
-                assert_overlay_clears_all_obstacles(&southpaw, size, sp_stick, 1.0, row_flags, true, false, true);
-                let offset_edit_bottom = assert_overlay_clears_all_obstacles(&southpaw, size, sp_stick, 1.0, row_flags, true, true, true);
+                assert_overlay_clears_all_obstacles(
+                    &southpaw,
+                    size,
+                    sp_stick,
+                    1.0,
+                    row_flags,
+                    OverlayCheckFlags { editing: true, editor_bottom: false, gyro_enabled: true },
+                );
+                let offset_edit_bottom = assert_overlay_clears_all_obstacles(
+                    &southpaw,
+                    size,
+                    sp_stick,
+                    1.0,
+                    row_flags,
+                    OverlayCheckFlags { editing: true, editor_bottom: true, gyro_enabled: true },
+                );
                 assert_eq!(
                     offset_edit_bottom,
                     crate::perf_overlay::default_offset_vh(1.0),
@@ -4697,7 +4719,14 @@ mod tests {
             graph: true,
             ..crate::perf_overlay::Rows::default()
         };
-        assert_overlay_clears_all_obstacles(&cfg, size, displaced_stick, 1.0, full_rows, false, false, true);
+        assert_overlay_clears_all_obstacles(
+            &cfg,
+            size,
+            displaced_stick,
+            1.0,
+            full_rows,
+            OverlayCheckFlags { editing: false, editor_bottom: false, gyro_enabled: true },
+        );
     }
 
     include!("touch/menu_sheet_router_tests.rs");
