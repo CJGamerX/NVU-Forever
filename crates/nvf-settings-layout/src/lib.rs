@@ -174,7 +174,9 @@ pub const NVF_FEATURES_KEYS: [&str; 28] = [
 pub const SECTIONS: &[Section] = &[
     // #2688's sound cover with the game's own rules (a bigger gameplay change: NVF Features is the
     // owner's call, recommended to them, not moved there).
-    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
+    // The Pip-Boy glance's two size rows right after Use Pip-Boy, the glance's own switch being the NVF
+    // Features tab's (#6621).
+    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
     // "V.A.T.S." as the data spells it (MESG `HelpVATS`).
     section("Gameplay", Some("V.A.T.S."), &["vats-style", "vats-slowdown", "kill-camera"]),
     // The detached camera's 360-degree movement rows right after its switch: the list, the
@@ -1194,6 +1196,8 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("crosshair-aim-third-person", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-scoped", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-aim-no-sights", "dynamic-crosshair", "Needs Dynamic Crosshair."),
+    ("pipboy-glance-size-first-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
+    ("pipboy-glance-size-third-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
     ("quick-loot-scale", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-background", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-weight", "quick-loot", "Needs Quick Loot."),
@@ -1404,10 +1408,11 @@ pub const CONTROLLER_DEVICE: &str = "Controller";
 /// (`nvf_play::settings::Settings::hidden`) and the launcher both go by this table: a row
 /// hidden by another row's choice is written here, not in code, so the two stay one.
 pub const SHOWN_WITH: &[(&str, &str, &[&str])] = &[
-    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2", "MetalFX"]),
+    ("upscaler-quality", "upscaler", &["FSR 3.1", "DLSS", "SGSR 2", "Bilinear", "MetalFX"]),
     ("dlss-model", "upscaler", &["DLSS"]),
     ("fsr-library", "upscaler", &["FSR 3.1"]),
-    ("anti-aliasing", "upscaler", &["Off"]),
+    // Bilinear (#2414) only stretches the picture: FXAA and SMAA stay under it.
+    ("anti-aliasing", "upscaler", &["Off", "Bilinear"]),
     ("frame-generation-frames", "frame-generation", &["DLSS"]),
     // Open Mic's threshold only means something in Open Mic (#5224).
     ("coop-voice-threshold", "coop-voice-mode", &["Open Mic"]),

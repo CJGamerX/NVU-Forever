@@ -39,7 +39,7 @@ counts each stub's calls; condition uses (CTDA) are the catalogue's
 (`schemas/script/functions.json`, from xEdit's table and the masters' scan). It lists every
 stub and no-op with its status and catalogue origin (`GECK1`, `VEGAS1`, … or an extender's,
 with the stub count per origin in `summary.by_origin`), sorted by use, and the functions
-used but not registered at all (§6). The smoke scenario `script-stubs` (tools/smoke/scenarios.toml) checks the counts
+used but not registered at all (§6). The smoke scenario `script-stubs` (tools/smoke/scenarios/) checks the counts
 of §1, kept in tools/smoke/expected/script-stubs.toml (a branch that implements a stub
 changes them there; `cargo test -p fnv-game` checks the stub and status counts against the
 registry).
