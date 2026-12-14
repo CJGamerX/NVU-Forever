@@ -641,8 +641,8 @@ impl Category {
 
     /// The player's list title [observed: "ITEMS", "MISC"; the others hypotheses]. A
     /// localized install's language plugin names them (`sContainerItemsTitle`,
-    /// `sInventoryWeapons` … `sInventoryAmmo`) [observed: a Russian install, 2026-12-05,
-    /// #5956; hypothesis: `sContainerItemsTitle` is the menus' word for all items, by its
+    /// `sInventoryWeapons` … `sInventoryAmmo`) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
+    /// hypothesis: `sContainerItemsTitle` is the menus' word for all items, by its
     /// name], and its words are shown; else ours in the language shown.
     pub fn title(self) -> &'static str {
         use crate::pipboy::labels::word;

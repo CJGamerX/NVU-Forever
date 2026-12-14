@@ -79,7 +79,8 @@ pub enum Action {
 /// Any other level is shown as a number.
 pub fn lock_text(level: u8) -> String {
     // A localized install's language plugin names the levels (`sLockLevelName*`)
-    // [observed: a Russian install, 2026-12-05, #5956]; else our words in the language shown.
+    // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956];
+    // else our words in the language shown.
     match level {
         0 => word("sLockLevelNameVeryEasy", "Very Easy").into(),
         25 => word("sLockLevelNameEasy", "Easy").into(),
@@ -108,8 +109,8 @@ impl Action {
     /// documentation names it ([`lock_text`]).
     ///
     /// A localized install's language plugin names most verbs (`sTargetTypeTake`,
-    /// `sTargetTypeOpen`, `sSteal`, `sLocked` …) [observed: a Russian install, 2026-12-05,
-    /// #5956], and its word is shown; else ours in the language shown (`lang/`).
+    /// `sTargetTypeOpen`, `sSteal`, `sLocked` …) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956],
+    /// and its word is shown; else ours in the language shown (`lang/`).
     pub fn label(&self) -> String {
         match self {
             Action::Take { .. } => verb("sTargetTypeTake", "Take").into(),

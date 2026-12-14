@@ -64,8 +64,8 @@ pub fn word(name: &str, ours: &'static str) -> &'static str {
 }
 
 /// A prompt's verb as [`word`], without the `:` a localized install's setting ends with
-/// ("Открыть:", `sTargetTypeOpen`) [observed: a Russian install's language plugin,
-/// 2026-12-05]: the prompt puts the name on the line below the verb [design; hypothesis:
+/// (`sTargetTypeOpen`, `sTargetTypeTake`, `sSteal`, `sSearch` … end with one) [observed:
+/// the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956]: the prompt puts the name on the line below the verb [design; hypothesis:
 /// the colon joins verb and name on one line in the original].
 pub fn verb(name: &str, ours: &'static str) -> &'static str {
     no_colon(word(name, ours))
@@ -102,8 +102,8 @@ mod tests {
 
     #[test]
     fn a_verb_drops_the_settings_colon() {
-        assert_eq!(no_colon("Открыть:"), "Открыть");
-        assert_eq!(no_colon("Обыскать: "), "Обыскать");
+        assert_eq!(no_colon("Xyzzy:"), "Xyzzy");
+        assert_eq!(no_colon("Plugh: "), "Plugh");
         assert_eq!(no_colon("Open"), "Open");
         assert_eq!(no_colon("Open: Goodsprings"), "Open: Goodsprings");
         // Before the settings are read: our word.

@@ -618,8 +618,8 @@ fn buttons(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel) {
     let (barter, container) = (at_menu(fnv_game::game::menus::BARTER), at_menu(crate::script::MENU_CONTAINER));
     let list: Vec<(&str, String, Command, bool)> = match (m.mode, &m.trade) {
         // A localized install's language plugin names the buttons (`sAccept`, `sExit`,
-        // `sTakeAll`) [observed: a Russian install, 2026-12-05, #5956]; else ours in the
-        // language shown.
+        // `sTakeAll`) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956];
+        // else ours in the language shown.
         (Mode::Barter(_), Some(t)) => vec![(word("sAccept", "Accept"), hint(&[KeyA], barter), Command::Accept, !t.is_empty()), (word("sExit", "Exit"), hint(&[KeyX, Escape], barter), Command::Close, true)],
         _ => vec![(word("sTakeAll", "Take All"), hint(&[KeyR], container), Command::TakeAll, !m.list(Side::Container).rows.is_empty()), (word("sExit", "Exit"), hint(&[KeyE, Escape], container), Command::Close, true)],
     };

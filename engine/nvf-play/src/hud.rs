@@ -323,8 +323,8 @@ pub enum Sneak {
 impl Sneak {
     /// [observed: docs/spec-notes/screen-strings-observed.md, sneak words; the original's own, #5566.]
     /// A localized install's language plugin names the four (`sSneakHidden`, `sSneakDetected`,
-    /// `sSneakCaution`, `sSneakDanger`) [observed: a Russian install, 2026-12-05, #5956], and
-    /// its words are drawn; else these in the language shown.
+    /// `sSneakCaution`, `sSneakDanger`) [observed:
+    /// the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956], and its words are drawn; else these in the language shown.
     pub fn word(self) -> &'static str {
         use crate::pipboy::labels::word;
         match self {

@@ -269,8 +269,8 @@ pub fn build_named(ui: &mut Ui, word: &dyn Fn(&str, &'static str) -> String) {
         num(ui, tile, "depth", 1.0);
     }
     // The settings a localized install's language plugin defines for these words
-    // [observed: a Russian install, 2026-12-05, #5956; hypothesis: which setting is which
-    // word, by their names, as the menu file names none].
+    // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
+    // hypothesis: which setting is which word, by their names, as the menu file names none].
     for (path, setting, text) in [
         ("HitPoints/justify_left_text", "sHitPointsShort", "HP"),
         ("ActionPoints/justify_right_text:0", "sStatsCNDAbbrev", "CND"),
