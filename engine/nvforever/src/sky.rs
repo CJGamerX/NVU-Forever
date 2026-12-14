@@ -3669,7 +3669,7 @@ pub fn update_sky(
     let in_studio = volume.3.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset_vals = volume.2.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let preset_light = preset_vals.lighting.resolve(sky.interior.is_some(), sky.sun_elevation());
-    let preset_atmo = preset_vals.atmosphere;
+    let preset_atmo = preset_vals.atmosphere.resolve(sky.interior.is_some(), sky.sun_elevation());
     let active_curve = crate::lights::active_tone_curve(volume.2.as_deref(), in_studio);
     // What the refresh below applies from the preset: sun (scales the exterior sun disc/glare
     // and the interior directional light), sky, ambient, fog_density, sky_saturation, and the
@@ -5774,11 +5774,16 @@ mod tests {
             }
             assert_eq!(c.day, if set > 24.0 { 19.0 } else { 18.0 }, "25 rolls the date at the next advance, -1 does not");
         }
-        let mut sky = SkyState::default();
-        for hour in [f32::NAN, f32::INFINITY] {
+        for hour in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut sky = SkyState::default();
+            sky.note_calendar(&at_23, 1);
+            assert_eq!(sky.clock_hours(), base + 23.0);
             sky.note_calendar(&Calendar { hour, ..at_23 }, 1);
             assert_eq!(sky.clock_hours(), base, "a GameHour of {hour} counts as 0");
         }
+        let mut sky = SkyState::default();
+        sky.note_calendar(&at_23, 1);
+        sky.note_calendar(&Calendar { hour: 0.0, ..at_23 }, 1);
         sky.note_calendar(&Calendar { year: 1e12, ..at_23 }, 1);
         sky.note_calendar(&Calendar { hour: 1e12, ..at_23 }, 1);
         assert_eq!(sky.clock_hours(), base, "absurd parts are not noted");

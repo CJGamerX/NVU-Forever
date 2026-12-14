@@ -283,7 +283,9 @@ unknown opcode and value parameters.
 `unmatched_elseif`, `unmatched_endif`, `unknown_opcode`, `raw_params`, `raw_token`,
 `raw_statement`, `misplaced_scriptname`, `begin_inside_block`, `if_open_at_begin`,
 `if_open_at_end`, `end_without_begin`, `statements_outside_blocks`, `unterminated_block`,
-`unterminated_if`. `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
+`unterminated_if`, `nested_too_deep` (a block opened inside `fnv_script::MAX_NESTING` = 128
+open ones: kept as one Raw statement and what it holds left out, so the tree stays shallow
+enough to walk [decision: #7909]). `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
 `duplicate_variable_index`, `undeclared_variable`, `variable_letter_mismatch`,
 `ref_index_out_of_range`, `scrv_undeclared_variable`; `fnvtool script decode` adds
 `remote_variable_unresolved`, `remote_variable_on_local_ref`,
@@ -896,7 +898,13 @@ test checks the name against `functions.json`). Dispatch is by opcode only.
 - **Added with dialogue (3, 2026-10-10, docs/spec-notes/dialogue.md §6)**:
   StartConversation (with the player as target: the conversation starts at once),
   GetTalkedToPC, GetDialogueEmotion. All three were stubs before; they are still named
-  in the stub list below as it stood after round 4.
+  in the stub list below as it stood after round 4. A StartConversation whose speaker
+  must first walk up to the player (the walk-up it still owes, `Game::walk_up_greets`)
+  is dropped for good when the speaker is disabled, dies or is deleted before it gets
+  there: an Enable soon after does not bring it back, and the conversation starts only
+  if a script calls StartConversation again (`functions::refs::drop_orders`, with the
+  script's weapon use and Look) [design, #7043; what the original does with an owed
+  walk-up across a Disable and Enable is not observed].
 - **Furniture (2026-10-10)**: GetSitting, GetSleeping, GetFurnitureMarkerID,
   IsCurrentFurnitureRef and IsCurrentFurnitureObj answer from the use set on the actor
   (`Game::set_furniture_use`, docs/spec-notes/furniture.md §2–3); 0 for an actor on no

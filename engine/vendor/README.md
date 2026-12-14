@@ -198,6 +198,27 @@ the vendored crate is upgraded to a release that has it. The test
 `sectional_color_grading_blends_shadows_into_midtones` (nvforever `tone_presets.rs`) guards
 the line.
 
+The thin surface buffer, slice S1 (#6151; docs/design/graphics-enhanced.md §3.28), marked
+`NVForever surface buffer`, in `src/core_3d/main_opaque_pass_3d_node.rs` [design]:
+`NVF_SURFACE_BUFFER_TARGETS` (the one list of the buffer's extra colour targets, a label, a
+format and a resolve method `NvfSurfaceResolve` each, at fragment locations 1, 2, ...; today
+one, `Rgb10a2Unorm`, resolved by `Average`) and the render-world view component
+`NvfSurfaceBuffer` (a target's `NvfSurfaceTexture`: on a multisampled view an attachment with
+the view's sample count, and on any view the single-sample texture readers bind,
+`reader_view`). The main opaque pass attaches them after the main target, cleared to 0, when
+the view has the component: on a single-sample view the texture itself, stored; on a
+multisampled one the multisampled texture with the single-sample one as its `resolve_target`,
+its samples discarded (`Average`, the one method today: the hardware's average, right for a
+colour, not for encoded values, for which a later slice adds a method that stores the samples
+and keeps one in a pass of its own). When they do not fit this frame (another sample count,
+textures missing or of another size or format) it draws no opaque or alpha-mask phase that
+frame and says so once, rather than run pipelines that name the targets in a pass without
+them. The main target's resolve (NVForever's one resolve, `bevy_render`) is not touched. A Bevy skybox (one target)
+is left out while they are attached, said once; NVForever draws none. Without the component
+the pass is upstream's. nvforever `surface_buffer.rs` inserts it, only behind its developer
+aid. Why vendored: the pass's attachments are fixed inside this node and have no extension
+point.
+
 Source: crates.io `bevy_core_pipeline` 0.20.1, archive SHA-256
 `2463cf477b683bfe8567c43142295d00ed980f8e2a293c0a69e2f9e10e9c0aaf`.
 
@@ -888,6 +909,37 @@ device with ray queries whose stage limits it admitted:
 Why vendored: the mesh view layout is bevy_pbr's own and has no extension point; the same
 component has to drive the key, the layout and the bind group in one frame (review of the plan,
 R1.2.2).
+
+The thin surface buffer, slice S1 (#6151; docs/design/graphics-enhanced.md §3.28), each part
+marked `NVForever surface buffer` [design]; it takes no view binding and no texture of the
+budget:
+
+- `src/render/mesh.rs`: `MeshPipelineKey::NVF_SURFACE_BUFFER` (bit 35; the packed fields move
+  up to 36-56), set by `check_views_need_specialization` when the view has bevy_core_pipeline's
+  `NvfSurfaceBuffer`, whatever its sample count (the pipeline's multisample state is every
+  attachment's). `MeshPipeline::specialize` calls the public
+  `nvf_surface_buffer_fragment`: with the bit, the fragment stage alone gets the def
+  `NVF_SURFACE_BUFFER` (`NVF_SURFACE_BUFFER_DEF`) and one colour target an entry of
+  `NVF_SURFACE_BUFFER_TARGETS` after the main one (no blend, all channels written); without it,
+  nothing. One bit for any number of targets: a later slice grows the list, not the key. The
+  public `nvf_surface_buffer_writes_off` keeps the targets but writes none of them, for a
+  material whose fragment entry point returns no `nvf_surface_<n>` (nvf-assets' first-person
+  shapes).
+- `src/render/forward_io.wesl`: `FragmentOutput` has `@location(1) nvf_surface_0` under the def,
+  one member an entry of the list. A shader that sets none of them writes zero, "no data": a
+  `var` is zero-initialised (nvf-shader-tests `surface_buffer` checks what Naga writes on
+  SPIR-V, HLSL and MSL).
+- `src/material.rs`: `queue_material_meshes`' phase rule moved, unchanged, into the public
+  `nvf_main_pass_phase` (with `nvf_drawn_in_main_opaque_pass`), which `specialize_material_meshes`
+  reads too: the bit is taken off a draw the transmissive or transparent pass makes (water,
+  refracting and blended shapes, the sky, clouds, distant lights), whose pass has no such
+  targets.
+- `src/wireframe.rs`: wireframe pipelines (drawn in a pass of their own) never take the bit.
+
+Prepass and shadow pipelines have keys of their own and never see the bit. Tests: nvforever
+`surface_buffer.rs` (the key, the targets, the phase rule, the list against `FragmentOutput`)
+and nvf-shader-tests `surface_buffer.rs` (without the def every world material composes to the
+text it had before; with it each validates with an output at location 1).
 Two more for the ALCS row (the ALC shadows' rewrite, 2026-11-24;
 docs/design/graphics-enhanced.md §3.17 "Rewrite of 2026-11-24"):
 
@@ -1033,7 +1085,8 @@ built the same way as the skin colour's:
   mesh view bind group (`layout_entries`, `prepare_mesh_view_bind_groups`), present only for
   a view with it.
 - `src/render/mesh.rs`: `MeshPipelineKey::NVF_AERIAL_LUT` (bit 32, after the skin colour's
-  31, so the last flag: `LAST_FLAG` is it now, and the bit fields above it move up by one
+  31, then the last flag: `LAST_FLAG` named it until later flags came (today's last is in the
+  slot table below), and the bit fields above it moved up by one
   more, the colour target format then ending at bit 53, still below the base mesh key's bits
   from 58), set by `check_views_need_specialization` from the same component, and the shader
   def of the same name.
@@ -1192,7 +1245,7 @@ nvforever `sun_visibility.wesl` (39 to 42, 45, 46), `ssao_lighting.wesl` (43, 44
 `rtgi_volume.wesl` (47 to 49), `sss.wesl` (51, 52), `physical_aerial.wesl` (53 to 55) and
 `src/render/mesh_view_bindings.wesl` (50). The next free view binding is 57.
 
-### `MeshPipelineKey` flags 25 to 32
+### `MeshPipelineKey` flags 25 to 35
 
 | Bit | Flag | Set when the view has | Shader def | Layout key twin |
 |---|---|---|---|---|
@@ -1204,18 +1257,22 @@ nvforever `sun_visibility.wesl` (39 to 42, 45, 46), `ssao_lighting.wesl` (43, 44
 | 30 | `NVF_RTGI_VOLUME` | `NvfRtgiVolumeBindings` | none | 20 |
 | 31 | `NVF_SKIN_ALBEDO` | `NvfSkinAlbedoBindings` | `NVF_SKIN_ALBEDO` | 21 |
 | 32 | `NVF_AERIAL_LUT` | `NvfAerialLutBindings` | `NVF_AERIAL_LUT` | 22 |
+| 34 | `NVF_RT_EFFECTS` | `NvfRtEffectsBindings` | none: the NIF material pushes its own | 24 |
+| 35 | `NVF_SURFACE_BUFFER` | `NvfSurfaceBuffer` (bevy_core_pipeline), any sample count; taken off again for draws outside the main opaque pass (material.rs) | `NVF_SURFACE_BUFFER`, fragment stage only, with the buffer's colour targets | none: no view binding |
+
+Bit 33 is held for #5963 (below).
 
 Bits 0 to 24 are Bevy's. `MeshPipelineKey` is a `u64`, and its flags are followed by packed
 fields: they start one bit above `LAST_FLAG` (`MSAA_SHIFT_BITS`), so `LAST_FLAG` must name the
-highest flag (the test checks it; it is `NVF_AERIAL_LUT` now). The fields are 21 bits wide:
+highest flag (the test checks it; it is `NVF_SURFACE_BUFFER` now). The fields are 21 bits wide:
 MSAA 3, blend 3, tonemap method 4, shadow filter method 2, view projection 2, screen-space
 specular transmission 2 and the colour target format 5 (bevy_render
-`view::COLOR_TARGET_FORMAT_MASK_BITS`). With the flags ending at 32 they take bits 33 to 53.
+`view::COLOR_TARGET_FORMAT_MASK_BITS`). With the flags ending at 35 they take bits 36 to 56.
 The base mesh key (bevy_mesh, not vendored) owns bits 58 to 63: strip index format 58 and 59,
-primitive topology 60 to 62, morph targets 63. Bits 54 to 57 are free, so four more flags fit,
-each moving every packed field up by one. After the two claimed below (33, 34) two are left. A
-fifth needs a narrower field or a second key; `mesh.rs`'s `const_assert_eq!` stops the build
-before a flag and a field overlap.
+primitive topology 60 to 62, morph targets 63. Bit 57 is free, so one more flag fits (36),
+moving every packed field up by one; bit 33, held for #5963, is inside the flags already. A
+flag after that needs a narrower field or a second key; `mesh.rs`'s `const_assert_eq!` stops
+the build before a flag and a field overlap.
 
 ### `MeshPipelineViewLayoutKey` flags 17 to 22
 
@@ -1921,6 +1978,14 @@ Weak `GpuImage` sampler deduplication ([design, #5819 / #5926]):
 fields except `label`) so textures with identical sampler settings share one GPU
 sampler per device without retaining handles after the last owning `GpuImage`
 unloads, pruning dead entries on cache misses (covered by noop-renderer unit tests).
+
+Present mode choice (marked `NVForever (2026-12-13, #7875)`, `src/view/window/mod.rs`): when
+a window's present mode changes, `create_surfaces` logs the mode asked, the one taken and the
+ones the surface offers (`window surface present mode: ...`), so a report shows what a Display
+sync change did. `present_mode` gives FIFO with a warning when the surface offers none of the
+fallbacks (an empty list, e.g. capabilities not read); upstream panics there (`unreachable!`).
+FIFO is the one present mode every Vulkan surface must offer [documented: Vulkan spec,
+`VkPresentModeKHR`]. Nothing else changes.
 
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
