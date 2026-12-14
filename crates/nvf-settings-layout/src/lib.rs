@@ -187,7 +187,7 @@ pub const SECTIONS: &[Section] = &[
     // The vanity camera on a key after the holstered camera spot, its three sliders right
     // after it [owner 2026-12-07, #6536].
     section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "aim-down-sights", "first-person-body", "weapon-lower", "gore-shake", "field-of-view", "viewmodel-field-of-view"]),
-    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync"]),
+    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync", "dialogue-subtitles", "general-subtitles"]),
     section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
     section("Gameplay", Some("Combat"), &["localized-dt-dr"]),
     section("Gameplay", Some("Menus"), &["quantity-select-short-keys"]),
@@ -1264,6 +1264,9 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("tweak-no-self-explosion-non-hostiles", "tweak-no-self-explosion-damage", "Needs Own Blasts Spare the Player."),
     ("tweak-grabbing-is-theft-min-value", "tweak-grabbing-is-theft", "Needs Grabbing Is Stealing."),
     ("tweak-marker-name-units", "tweak-hud-marker-name", "Needs Place Name on the HUD."),
+    // Stewie's subtitle rows change only overheard subtitles, which are off with their switch (#7519).
+    ("tweak-subtitle-names", "general-subtitles", "Needs Overheard Subtitles."),
+    ("tweak-subtitle-distance", "general-subtitles", "Needs Overheard Subtitles."),
     ("dialogue-choice-text-size", "touch-dialogue", "Needs Touch dialogue."),
     ("dialogue-subtitle-text-size", "touch-dialogue", "Needs Touch dialogue."),
     ("dialogue-touch-choice", "touch-dialogue", "Needs Touch dialogue."),

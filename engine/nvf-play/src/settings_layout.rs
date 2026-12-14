@@ -357,7 +357,7 @@ mod shared_table_tests {
     /// #3843's localized armor DT/DR row; the casino screens' poker tables and Caravan tips
     /// rows; the physical lighting, subsurface scattering and screen-space bounce light rows; the Light campfires row;
     /// #4690's tonemapping preset row; the Pip-Boy glance row and #6621's two glance size rows; the third-person body motion
-    /// rows, owner 2026-12-07, #6536; #5771's Seamless doors row), by the group it registers with.
+    /// rows, owner 2026-12-07, #6536; #5771's Seamless doors row; #7519's talk and overheard subtitles rows), by the group it registers with.
     pub(super) const KNOWN: &[(&str, &str)] = &[
         ("detached-camera", "Gameplay"),
         // The detached camera's 360-degree movement rows (owner 2026-12-07, #6536).
@@ -453,6 +453,8 @@ mod shared_table_tests {
         ("difficulty-kill-xp", "Gameplay"),
         ("hardcore", "Gameplay"),
         ("lip-sync", "Gameplay"),
+        ("dialogue-subtitles", "Gameplay"),
+        ("general-subtitles", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
         ("aim-down-sights", "Gameplay"),
         ("sprint-mode", "Gameplay"),
