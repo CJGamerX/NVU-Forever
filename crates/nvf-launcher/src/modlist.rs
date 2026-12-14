@@ -414,6 +414,88 @@ pub fn append_log(path: &Path, line: &str) -> Result<(), String> {
     writeln!(file, "{line}").map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// A list and its lock side file with the mod `from` renamed `to`, written back in MO2's form
+/// (`modlist_text`) and the side file's (`locks_text`); `None` when the list does not hold
+/// `from`. `rows` is the list as read (lowest priority first). Order, on/off, locks and the
+/// separators' colours and folds are kept. [design]
+pub fn rename_in_list(mut rows: Vec<fnv_install::mod_order::ModLine>, locks: &str, from: &str, to: &str) -> Option<(String, String)> {
+    fnv_install::mod_order::apply_side_file(&mut rows, locks);
+    if !rows.iter().any(|r| !r.separator && r.name.eq_ignore_ascii_case(from)) {
+        return None;
+    }
+    // A line already naming `to` is stale (a mod of that name removed while this list was
+    // closed): it goes, so the list does not name the renamed mod twice.
+    rows.retain(|r| r.separator || !r.name.eq_ignore_ascii_case(to));
+    let mut hit = false;
+    for row in rows.iter_mut().filter(|r| !r.separator && r.name.eq_ignore_ascii_case(from)) {
+        row.name = to.to_string();
+        hit = true;
+    }
+    hit.then(|| (fnv_install::mod_order::modlist_text(&rows), fnv_install::mod_order::locks_text(&rows)))
+}
+
+/// Moves a mod's launcher-side folder (`mod-meta/<from>`: its note, install source and
+/// installer choices) to `mod-meta/<to>`. One already at `<to>`, left by a mod removed earlier,
+/// goes into `recycle` first. Nothing to move is not an error. [design]
+pub fn move_mod_meta(meta: &Path, recycle: &Path, from: &str, to: &str) -> Result<(), String> {
+    let src = meta.join(from);
+    if !src.is_dir() {
+        return Ok(());
+    }
+    let dest = meta.join(to);
+    if dest.exists() {
+        std::fs::create_dir_all(recycle).map_err(|e| format!("{}: {e}", recycle.display()))?;
+        let mut aside = recycle.join(format!("mod-meta {to}"));
+        if aside.exists() {
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            aside = recycle.join(format!("mod-meta {to} {stamp}"));
+        }
+        std::fs::rename(&dest, &aside).map_err(|e| format!("{}: {e}", dest.display()))?;
+    }
+    std::fs::rename(&src, &dest).map_err(|e| format!("{}: {e}", src.display()))
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::{move_mod_meta, rename_in_list};
+    use fnv_install::mod_order::{read_mod_order, read_modlist};
+
+    #[test]
+    fn a_rename_keeps_the_order_the_locks_and_the_separators() {
+        let list = "+Top\r\n-Armour_separator\r\n+Old Name\r\n-Off Mod\r\n";
+        let locks = "Old Name\r\nsep:Armour\t#FF0000\t1\r\n";
+        let (list2, locks2) = rename_in_list(read_modlist(list), locks, "old name", "New Name").unwrap();
+        assert_eq!(list2, "+Top\r\n-Armour_separator\r\n+New Name\r\n-Off Mod\r\n");
+        assert_eq!(locks2, "New Name\r\nsep:Armour\t#FF0000\t1\r\n");
+        // The home's mod-order.txt is read the same way and written in the same form.
+        assert!(rename_in_list(read_mod_order(list), "", "Old Name", "New Name").is_some());
+        // A stale line under the new name goes; the renamed mod keeps its own place and state.
+        let stale = "+New Name\r\n+Old Name\r\n";
+        let (list3, _) = rename_in_list(read_modlist(stale), "", "Old Name", "New Name").unwrap();
+        assert_eq!(list3, "+New Name\r\n");
+        // A list without the mod is left alone.
+        assert!(rename_in_list(read_modlist(list), locks, "Elsewhere", "New Name").is_none());
+    }
+
+    #[test]
+    fn the_mod_meta_folder_follows_and_a_stale_one_goes_to_recycle() {
+        let t = std::env::temp_dir().join(format!("nvf-rename-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (meta, recycle) = (t.join("mod-meta"), t.join("recycle"));
+        std::fs::create_dir_all(meta.join("Old")).unwrap();
+        std::fs::write(meta.join("Old").join("source.txt"), "C:/downloads/old.7z\n\n2026").unwrap();
+        std::fs::create_dir_all(meta.join("New")).unwrap();
+        std::fs::write(meta.join("New").join("note.txt"), "left by a removed mod").unwrap();
+        move_mod_meta(&meta, &recycle, "Old", "New").unwrap();
+        assert!(!meta.join("Old").exists());
+        assert_eq!(std::fs::read_to_string(meta.join("New").join("source.txt")).unwrap(), "C:/downloads/old.7z\n\n2026");
+        assert_eq!(std::fs::read_to_string(recycle.join("mod-meta New").join("note.txt")).unwrap(), "left by a removed mod");
+        // A mod with no launcher-side folder: nothing to do.
+        move_mod_meta(&meta, &recycle, "Never", "Other").unwrap();
+        std::fs::remove_dir_all(&t).ok();
+    }
+}
+
 /// Each plugin's mod index, in list order: its place among the plugins that load (on, and not
 /// `left_out`: missing, unreadable or left out for its masters), counted from 0, which is the first byte of the form IDs it adds.
 /// `None` for a plugin that does not load, and for one past the 255th: 0xFE is the last index a

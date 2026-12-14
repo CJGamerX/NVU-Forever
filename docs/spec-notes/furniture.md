@@ -110,6 +110,19 @@ actor-behaviour.md §1 (packages that send actors to furniture), ai-observer.md 
   [observed]. The picker knows the first eleven and treats an IDLE with any other
   function as not chosen [design], which leaves out only the value-3 extras; those are
   chosen by the game's rules instead (§8).
+- Add-on furniture idles ask about the actor itself [observed: `UseIdles::pick` over the
+  TTW load order, 2026-12-04, #5844]: Honest Hearts' cross-legged floor sit
+  (`NVDLC02CrossLeggedSit` 0x0100DFE6: getting on `NVDLC02FloorSitCrossDown`, loop
+  `NVDLC02FloorSitCrossDynamicIdles`) asks `GetInFaction NVDLC02TribalsFaction
+  (0x0100F675) == 1`; The Pitt's work-spot loop `DLCPittSlaveDynamicIdle` asks
+  `GetCurrentAIProcedure != 50` with `GetSitting == 1`. Procedure 50 is CANNIBAL_FEED
+  [documented: the GECK wiki's GetCurrentAIProcedure table, kept in
+  `tools/capture/observe.py` `PROCEDURES`, ai-observer.md]. The game answers both for the
+  actor picked for, with its own condition functions (`Game::eval_conditions`, the
+  procedure by `fnv_game::functions::ai_state::get_current_ai_procedure`), beside
+  `GetStage` (`engine/nvforever/src/furniture.rs` `game_value`). NVForever's procedure is
+  never 50 (no cannibal feeding procedure is built), so the Pitt loop is taken whenever
+  the actor is in its loop.
 - `IsCurrentFurnitureObj` (and `IsCurrentFurnitureRef`) may name a form list: the
   dance group `NVDance` (00117BAD, under `Sitting` before `ChildBar`) has one condition,
   `IsCurrentFurnitureObj` of FLST `DanceMarkerObjects` (00117E55: DanceMarker03,
@@ -288,6 +301,29 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   before this: on a fresh `--cell FreesideAtomicWrangler` load both Garrets walked on
   0.26 s apart]. After any other getting-on clip the loop starts at its beginning, where
   that clip ends. Whether the original offsets or varies them: [observer check](../handoff/observer-checks/7148-barkeeper-idles.md).
+- **Dead, knocked out or disabled** [design, #7043]. An actor shown dead or knocked out
+  (`Dying`, `Corpse`, `KnockedOut`: `furniture::Fallen`) is off its furniture at once, as
+  for the Wait menu but without counting as getting up (log: `is off … at once (dead or
+  knocked out)`); its body is no longer placed on the seat, and no use begins for it.
+  The game clears its furniture use when it dies or is knocked out
+  (`Game::lets_go_of_furniture`), and the AI lets go of the furniture it kept for it,
+  also while it is disabled or deleted, and at once for one out of the high process (not
+  at its next low-process update); up or enabled again, its package begins again and takes
+  it back there. Only the AI's own start runs again (the goal worked out, the walk, the
+  furniture taken): the package stays the actor's current one, so its begin script, its
+  door flags at start and OnPackageStart do not run a second time, and a goal met before
+  stays met, so its end script and OnPackageDone do not either (`Game::package_goal_met`)
+  [design]. Three exceptions: a Dialogue package that has already talked from its seat is
+  not begun again (it would greet a second time; it stands by its seat), a sandbox
+  chooses afresh as after combat, and a patrol goes on from the point it sat at instead
+  of starting over at its nearest or first point, which would run each point's arrival
+  script again (as after a restraint, #3458): it is put back on that point's furniture
+  while the point's idle time (or the patrol's end) still holds it there, and walks on
+  to the next point once that time is over [design; whether the original keeps a
+  package's progress across a knockout is not observed, hypothesis]. A Use Weapon
+  package whose place is furniture would start its weapon use afresh; no such package
+  is known [hypothesis]. SetUnconscious alone does none of this: the scheduled sleepers set it while
+  lying in bed (unconscious.md §5.1) [hypothesis].
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the
@@ -482,6 +518,19 @@ minimum–maximum, replay delays 0 unless given:
   fidget is only asked in state 3, and when the actor starts getting off it fades out
   over the start of the getting-off clip, which starts where the body sits (§4)
   [design].
+- An NPC's fidget on furniture also fades out when a seated Find or Use Item At package
+  has idles of its own, and when the NPC is drawn into a conversation (talking or
+  listening), so the furniture branch's dialogue groups (§8.1), which sit ahead of its
+  fidgets, give the talk and listen clips (idles.md §12.2). A fidget asked just before
+  and still waiting for its clip is dropped then too, so it does not start in the
+  conversation (`furniture_fidget_ends`, `drop_furniture_fidget_waits`) [design,
+  #7413: a looping fidget held the gestures off; reported from a scan of a playthrough
+  video, Deputy Beagle at the slot machine and Ranger Jackson at his desk talking while
+  they fidget [hypothesis]; Easy Pete's first seated gesture waited 3.6 s behind his
+  fidget, `talk gesture: EasyPeteRef waits: another idle plays` [observed 2026-12-08,
+  smoke run on main 524718849]]. Where the branch has no dialogue leaf (beds, the dance
+  marker) the actor shows the bare furniture loop for the conversation. The player's
+  own fidget on furniture is not ended by this rule.
 - Only in the game being played (`--play`): the furniture's state is told to the
   script runtime's game (`nvf_play::furniture::set_use`), not to the residents' own.
 - Log: `idle: … plays SitChairRelaxIdleA (… ) (FurnitureFidget)`, and at exit
@@ -491,8 +540,8 @@ minimum–maximum, replay delays 0 unless given:
 ### 8.4 Open
 
 - Whether the original walks the tree for seated actors continuously (here: every 2 s
-  when nothing else plays), and whether a fidget plays out before getting off (here:
-  it fades out at once).
+  when nothing else plays), and whether a fidget plays out before getting off or before
+  a conversation's first gesture (here: it fades out at once).
 - Work spots (ID 22) need a way onto them before their idles can play.
 
 ## 9. Who may use which furniture (issue #1522) [design]

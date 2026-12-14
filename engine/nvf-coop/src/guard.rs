@@ -19,6 +19,8 @@
 //!   [`crate::net::NAME_MAX`] bytes. (The lobby's proof is the session's
 //!   [`crate::seam::Admission`]; a wrong one is counted here as [`Reason::Secret`].)
 //! - **Look**: at most [`crate::net::LOOK_MAX`] bytes.
+//! - **Voice**: the frame within [`crate::voice::VOICE_FRAME_MAX`] and naming the sender's
+//!   own id, at most [`crate::voice::RATE`] (a burst of 10, 60 a second).
 //! - **Revive**: its perks keep the bits this build knows ([`crate::net::revive_perk::KNOWN`]).
 //! - **Rel**: each item within [`crate::rel::ITEM_MAX`], and the frame within
 //!   [`crate::rel::PACKET_BUDGET`] as a sender packs one.
@@ -86,6 +88,8 @@ pub enum Kind {
     Clock,
     Scene,
     Actors,
+    /// Proximity voice (`crate::voice`): unreliable frames, guest to host.
+    Voice,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -122,6 +126,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Unlock => copies(4.0, 2.0),
         Kind::Door => copies(8.0, 4.0),
         Kind::Revive => copies(3.0, 1.0),
+        Kind::Voice => Some(crate::voice::RATE),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
@@ -449,7 +454,7 @@ impl Guard {
             return Err(Reason::Rate);
         }
         match msg {
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => Err(Reason::HostOnly),
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => Err(Reason::HostOnly),
             Msg::Revive { perks, .. } => {
                 *perks &= revive_perk::KNOWN;
@@ -461,6 +466,12 @@ impl Guard {
                 *name = clean_name(name);
                 Ok(None)
             }
+            // The sender is the guest its address belongs to; a frame naming another
+            // player, or over the size, is dropped (`crate::voice::check`).
+            Msg::Voice(f) => match peer.map(|id| crate::voice::check(id, f)) {
+                Some(Ok(())) | None => Ok(None),
+                Some(Err(_)) => Err(Reason::Bounds),
+            },
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),
             Msg::Rel { frame, .. } => bounded(frame_fits(frame)),
             Msg::State { state, .. } => {
@@ -703,7 +714,7 @@ mod tests {
                 assert_eq!(check(&mut g, &mut state(at(x, 0.0)), now), Verdict::Accept, "state at tick {tick}");
             }
             if tick % 50 == 0 {
-                assert_eq!(check(&mut g, &mut Msg::Hello { token: 1, lobby: 0, proof: 1, name: "A".into() }, now), Verdict::Accept);
+                assert_eq!(check(&mut g, &mut Msg::Hello { token: 1, lobby: 0, proof: 1, name: "A".into(), offer: Default::default() }, now), Verdict::Accept);
             }
             if tick % 200 == 0 {
                 assert_eq!(check(&mut g, &mut Msg::Look { id: 1, look: vec![1] }, now), Verdict::Accept);
@@ -996,9 +1007,9 @@ mod tests {
     #[test]
     fn a_hellos_name_keeps_its_printable_characters() {
         let mut g = Guard::default();
-        let mut msg = Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Co\u{7}u\nri\u{1b}[31mer".into() };
+        let mut msg = Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Co\u{7}u\nri\u{1b}[31mer".into(), offer: Default::default() };
         assert_eq!(check(&mut g, &mut msg, Instant::now()), Verdict::Accept);
-        assert_eq!(msg, Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Couri[31mer".into() });
+        assert_eq!(msg, Msg::Hello { token: 1, lobby: 0, proof: 1, name: "Couri[31mer".into(), offer: Default::default() });
         assert_eq!(clean_name(&"é".repeat(40)).len(), NAME_MAX);
         assert!(clean_name(&"é".repeat(40)).chars().all(|c| c == 'é'));
     }
@@ -1022,7 +1033,7 @@ mod tests {
     fn messages_only_the_host_sends_are_dropped() {
         let mut g = Guard::default();
         let now = Instant::now();
-        for mut msg in [Msg::Welcome { id: 1, proof: 0 }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }] {
+        for mut msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Host".into())] }] {
             assert_eq!(check(&mut g, &mut msg, now), refused(Reason::HostOnly), "{msg:?}");
         }
         assert_eq!(g.bad(1), 4);

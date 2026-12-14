@@ -21,6 +21,7 @@ pub mod aim_zoom;
 pub mod touch_action_presentation;
 pub mod touch_movement;
 pub mod ambient;
+pub mod audio_probe;
 pub mod audio_out;
 pub mod bindings;
 pub mod blocking;
@@ -34,7 +35,19 @@ pub mod combat;
 pub mod compass;
 pub mod compass_strip;
 pub mod clipboard;
+pub mod codemod_p2a;
 pub mod codemods;
+pub mod codemod_p2b;
+pub mod codemod_p2b1;
+pub mod codemod_p2c;
+pub mod codemod_p2c1;
+pub mod codemod_p2d;
+pub mod codemod_p3b;
+pub mod codemod_p3c;
+pub mod codemod_p3e;
+pub mod codemod_p3f;
+pub mod codemod_p3g;
+pub mod codemod_p3h;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
@@ -64,6 +77,7 @@ pub mod cursor;
 pub mod crime;
 pub mod dialogue;
 pub mod dialogue_look;
+pub mod dialogue_orbit;
 pub mod dialogue_zoom;
 pub mod dialogue_menu;
 pub mod dialogue_device;
@@ -74,6 +88,7 @@ pub mod touch_ui_options;
 pub mod difficulty;
 pub mod hardcore;
 pub mod dismember;
+pub mod door_handoff;
 pub mod doors;
 pub mod created_spots;
 pub mod dropped;
@@ -91,11 +106,13 @@ pub mod flashlight;
 pub mod free_cam;
 pub mod script_camera;
 pub mod camera_path;
+pub mod photo_folder;
 pub mod photo_lights;
 pub mod photo_path;
 pub mod photo_path_tab;
 pub mod photo_mode;
 pub mod live_tool;
+pub mod tool_kit;
 pub mod shake;
 pub mod sprint;
 pub mod game_start;
@@ -117,6 +134,7 @@ pub mod marker_added;
 pub mod vanity;
 pub mod grenade_indicator;
 pub mod hud_needs;
+pub mod hud_probe;
 pub mod hud_target;
 pub mod aim_assist;
 pub mod knockouts;
@@ -161,6 +179,7 @@ pub mod full_screen_key;
 pub mod pause;
 pub mod vector_font;
 pub mod graphics_resume;
+pub mod perf_probe;
 pub mod phys;
 pub mod phys_load;
 pub mod phys_rate;
@@ -213,7 +232,7 @@ pub mod ui_pointer;
 pub mod credits;
 mod test_aid;
 pub use test_aid::melee_knockback::MeleeKnockbackAid;
-pub use test_aid::{drives_run, MEASURING_AIDS};
+pub use test_aid::{drives_run, AidPad, MEASURING_AIDS};
 pub mod sfx;
 pub mod start_read;
 pub mod sneak_gauges;
@@ -227,6 +246,7 @@ pub mod vats_classic;
 pub mod vats_mode;
 pub mod kill_cam;
 pub mod weapon_wheel;
+pub mod coop_voice;
 pub mod voice;
 pub mod voice_filter;
 pub mod wait;
@@ -562,14 +582,15 @@ impl Plugin for PlayPlugin {
             .init_resource::<furniture::PlayerSeat>()
             .configure_sets(Update, (PlaySet::Input, PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui, PlaySet::Sync).chain())
             .add_plugins((sim::SimPlugin, phys::PhysPlugin, player::PlayerPlugin, activate::ActivatePlugin, menu::MenuPlugin, dropped::DroppedPlugin, moved::MovedPlugin, pause::PausePlugin, wait::WaitPlugin, flashlight::FlashlightPlugin))
-            .add_plugins((script::ScriptPlugin, hitvol::HitVolumePlugin, combat::CombatPlugin, bullet_snap::BulletSnapPlugin, sfx::SfxPlugin, music::MusicPlugin, ambient::AmbientPlugin, radio::RadioPlugin, voice::VoicePlugin, holotape::HolotapePlugin, loading::LoadingPlugin, dialogue_look::DialogueLookPlugin, hud::HudPlugin, compass::CompassPlugin))
+            .add_plugins((script::ScriptPlugin, codemod_p2a::CodemodPhase2aPlugin, hitvol::HitVolumePlugin, combat::CombatPlugin, bullet_snap::BulletSnapPlugin, sfx::SfxPlugin, music::MusicPlugin, ambient::AmbientPlugin, radio::RadioPlugin, voice::VoicePlugin, holotape::HolotapePlugin, loading::LoadingPlugin, dialogue_look::DialogueLookPlugin, hud::HudPlugin, compass::CompassPlugin))
+            .add_plugins(coop_voice::CoopVoicePlugin)
             .add_plugins((world_sounds::WorldSoundsPlugin, effect_sounds::EffectSoundsPlugin, reticle::ReticlePlugin, quick_loot::QuickLootPlugin, xp_meter::XpMeterPlugin, radiation::RadiationPlugin, borders::BordersPlugin))
             .add_plugins((ui_sounds::UiSoundsPlugin, pad::PadPlugin, key_repeat::KeyRepeatPlugin, rumble::RumblePlugin, shake::ShakePlugin, script_input::ScriptInputPlugin, aim_assist::AimAssistPlugin))
             .add_plugins(script_switches::ScriptSwitchesPlugin)
             .add_plugins(script_texture_filter::ScriptTextureFilterPlugin)
             .add_plugins((chargen::ChargenPlugin, creator::CreatorPlugin, fade::FadePlugin))
             .add_plugins((levelup::LevelUpPlugin, sneak_gauges::SneakGaugesPlugin, sound_cover::SoundCoverPlugin))
-            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin))
+            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin, door_handoff::ChildWorldHandoffPlugin))
             .add_plugins(perk_marks::PerkMarksPlugin)
             .add_plugins(softlock::SoftlockPlugin)
             .add_plugins(sup_screen::SupScreenPlugin)
@@ -595,6 +616,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(collision_view::CollisionViewPlugin)
             .add_plugins(free_cam::FreeCamPlugin)
             .add_plugins(script_camera::ScriptCameraPlugin)
+            .add_plugins(dialogue_orbit::DialogueOrbitPlugin)
             .add_plugins(photo_mode::PhotoModePlugin)
             // Which live in-game tool (nvforever's visual preset editor) has the screen.
             .init_resource::<live_tool::LiveTool>()
@@ -633,7 +655,12 @@ impl Plugin for PlayPlugin {
             .add_plugins(tweaks::TweaksPlugin)
             .add_plugins(hardcore::HardcorePlugin)
             .add_plugins((ui_colour::UiColourPlugin, language::LanguagePlugin))
-            .add_plugins((casino_hud::CasinoHudPlugin, flourish::FlourishPlugin, poker_tables::PokerTablesPlugin));
+            .add_plugins((casino_hud::CasinoHudPlugin, flourish::FlourishPlugin, poker_tables::PokerTablesPlugin))
+            .add_plugins(codemod_p2b::CodemodPhase2bPlugin)
+            .add_plugins(codemod_p2b1::CodemodPhase2b1Plugin)
+            .add_plugins(codemod_p2c::Phase2cPlugin)
+            .add_plugins(codemod_p2c1::CodemodPhase2c1Plugin)
+            .add_plugins(codemod_p2d::CodemodPhase2dPlugin);
         test_aid::setup(app);
         stress::setup(app);
         if benchmark {

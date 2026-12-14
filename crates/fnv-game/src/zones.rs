@@ -113,6 +113,14 @@ impl<'a> Game<'a> {
         })
     }
 
+    /// Whether actor `r` has ACBS Not Pushable (bit 27) as it runs now (its template chain
+    /// at its level, a SetActorBaseFlags change included): nothing pushes it aside, neither
+    /// the player nor other actors [documented: GECK wiki, Animation Tab: "Not Pushable:
+    /// Cannot be pushed by the player, NPCs or other forces"; actor-fields.md §1].
+    pub fn not_pushable(&self, r: FormId) -> bool {
+        crate::functions::base_of(self, r).is_some_and(|base| self.runtime_minor_flags(base, self.pick_seed(r), self.leveled_at(r)).not_pushable)
+    }
+
     /// The base form whose voice type `r` (placed with `base`) speaks with: the "Traits"
     /// source of its template chain, at its level, so an actor whose traits come from a
     /// leveled list speaks with the voice of the entry picked for it (the one whose race

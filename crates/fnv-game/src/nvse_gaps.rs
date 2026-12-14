@@ -469,7 +469,7 @@ fn weapon_damage(g: &mut Game, actor: FormId, w: FormId, condition: Option<f32>,
     if let Some(c) = condition {
         if !g.tweaks.no_condition_damage_penalty {
             let threshold = if g.tweaks.no_condition_damage_buffer { 1.0 } else { f64::from(fnv_sim::inventory::CONDITION_DAMAGE_THRESHOLD) };
-            let penalty = f64::from(g.condition_damage_penalty());
+            let penalty = f64::from(g.jip_condition_damage_penalty());
             let factor = (1.0 - (threshold - f64::from(c).clamp(0.0, 1.0)).max(0.0) * penalty).max(0.0);
             damage *= factor;
         }
@@ -864,10 +864,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // ---- base forms ----
         // CREA DATA type; not a creature -1 [observed: gaps2, the street brahmin 1
-        // (Mutated Animal), Doc -1].
+        // (Mutated Animal), Doc -1]. Read from the Traits source as GetIsCreatureType
+        // reads it (#7380): a reference's, its leveled list's pick included
+        // (`Game::creature_type`); a base form's along its "Use Traits" templates. A
+        // leveled list named as a base form has no pick: -1 [hypothesis].
         "getcreaturetype" => {
-            let b = form(args, 0).or(subject).map(|f| base(g, f)).unwrap_or(FormId(0));
-            if g.data.sig(b) == Some(*b"CREA") { XVal::Num(json_num(g.data.record_field(b, "DATA", "type"))) } else { XVal::Num(-1.0) }
+            let t = form(args, 0).or(subject).and_then(|f| {
+                if g.world.placed.get(f).is_some() || g.world.peek(f).is_some() {
+                    g.creature_type(f)
+                } else {
+                    let src = g.data.base_template_source(f, |d| d.template_traits);
+                    g.data.actors.get(&src).filter(|d| &d.sig == b"CREA").and_then(|d| d.creature_type)
+                }
+            });
+            XVal::Num(t.map_or(-1.0, |t| t as f64))
         }
         // [observed: gaps4, the street brahmin's PNAM 00015833]
         "getbodypartdata" => {
@@ -1163,7 +1173,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "setfullnamealt" => {
             let b = form(args, 1).or(subject).map(|f| base(g, f));
             if let Some(b) = b {
-                g.name_overrides.insert(b, text(args, 0));
+                g.set_name_override(b, text(args, 0));
             }
             zero
         }
@@ -1223,6 +1233,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [observed: gaps2, ar_Null; 2026-11-25, FNV 1.4.0.525,
         // w6d8_13_teammate_count_vs_getteammates_on_death: c2=2 a2=2 deadA=1 tmA=0 c1=1 a1=1 plrTm=0 cPlr=0].
         "getteammates" => {
+            // The index makes the walk proportional to the teammates (`Game::teammates`).
+            g.extra.refresh_index();
             let t: Vec<XVal> = g.teammates().into_iter().map(|r| XVal::Ref(r.0)).collect();
             if t.is_empty() { zero } else { list(g, t) }
         }
@@ -1251,8 +1263,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getformrefs" => {
             let Some(b) = form(args, 0) else { return Some(Ok(zero)) };
             let loaded: Vec<FormId> = g.loaded_cells.iter().copied().collect();
-            let mut refs: Vec<FormId> = loaded.iter().flat_map(|&c| g.refs_in_cell(c, false)).filter(|&r| base(g, r) == b).collect();
-            refs.extend(g.world.placed.refs.iter().filter(|&(&r, p)| p.base == b && g.persistent(r)).map(|(&r, _)| r));
+            let mut refs: Vec<FormId> = loaded.iter().flat_map(|&c| g.refs_of_base_in_cell(c, b)).collect();
+            // The placed references of the base that are persistent: those the plugins
+            // mark, unless an override clears them, and those an override sets.
+            let marked: Vec<FormId> = g.persistent_placed_of_base(b).to_vec();
+            refs.extend(marked.into_iter().filter(|&r| g.persistent(r)));
+            refs.extend(g.other.persistent_overrides.iter().filter(|&(_, &on)| on).map(|(&r, _)| r).filter(|&r| g.world.placed.get(r).is_some_and(|p| p.base == b)));
+            if g.world.placed.get(FormId::PLAYER_REF).is_some_and(|p| p.base == b) && g.persistent(FormId::PLAYER_REF) {
+                refs.push(FormId::PLAYER_REF);
+            }
             refs.extend(g.other.persistent_overrides.keys().copied().filter(|&r| {
                 g.world.placed.get(r).is_none()
                     && g.world.peek(r).is_some_and(|s| s.base == b && !s.deleted())
@@ -1317,6 +1336,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Actors currently following the calling reference (`Follow` / `Accompany` package)
         // [documented: GECK wiki GetFollowers; observed: gaps7, ar_Null when empty].
         "getfollowers" => {
+            // The index makes the walk proportional to the followers (`Game::followers_of`).
+            g.extra.refresh_index();
             let followers = subject.map(|leader| g.followers_of(leader)).unwrap_or_default();
             if followers.is_empty() {
                 zero

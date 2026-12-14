@@ -349,7 +349,8 @@ pub(crate) fn hand_destination(endpoint_env: Option<&str>, forced_off: Option<&s
 }
 
 /// Made by the release workflow (`.github/workflows/release.yml` sets it at build time).
-pub const OFFICIAL_BUILD: bool = option_env!("NVF_OFFICIAL_BUILD").is_some();
+/// The one check, shared with the overlays' build tag: `nvf_build::OFFICIAL` (#5092).
+pub const OFFICIAL_BUILD: bool = nvf_build::OFFICIAL;
 
 /// `NVF_REPORTS_PRODUCTION=1`: a local build may send to the project's server.
 fn production_allowed() -> bool {
@@ -609,9 +610,10 @@ fn base_summary(active: &Active, plugins: &[String], data: &Path, mo2: bool, now
         install_id: active.install_id.clone(),
         session_id: new_uuid(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        commit: option_env!("NVF_GIT_COMMIT").map(str::to_string),
+        commit: nvf_build::commit().map(str::to_string),
         profile: if cfg!(debug_assertions) { "dev" } else { "release" },
         dirty: None,
+        nightly: (nvf_build::channel() == nvf_build::Channel::Nightly).then(|| nvf_build::build_id().unwrap_or_default().to_string()),
         start_utc: iso_minute(now),
         #[cfg(not(target_os = "ios"))]
         os: System::name(),
@@ -1003,7 +1005,7 @@ fn detect(
         c.detectors.check_memory(&mut c.summary, &c.here, t_s, m.vram_use_mb, m.ram_share);
     }
     if let Some(v) = voice {
-        c.detectors.check_voice(&mut c.summary, &c.here, t_s, v.missing);
+        c.detectors.check_voice(&mut c.summary, &c.here, t_s, v.missing, v.last_missing.as_ref());
     }
 }
 

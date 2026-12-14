@@ -731,7 +731,7 @@ impl Game<'_> {
                     }
                 }
                 if let Some(name) = self.name_overrides.get(&source).cloned() {
-                    self.name_overrides.insert(clone, name);
+                    self.set_name_override(clone, name);
                 }
                 self.set_item_playable(clone, t.is_playable());
                 if let Some(w) = self.world.effective_weight(source) {
@@ -902,7 +902,7 @@ impl Game<'_> {
             return flags & (1 << 5) != 0;
         }
         matches!(
-            self.world.forms.get(self.unclone(projectile)).map(|b| &b.data),
+            self.world.forms.get(self.unclone(projectile)).as_deref().map(|b| &b.data),
             Some(fnv_sim::forms::BaseData::Projectile { can_be_disabled: true, .. })
         )
     }

@@ -78,6 +78,18 @@ come from MO2; its code does not. Only this page changes.
     **Run** of each program shows a notice saying it may change files in `Data`, with **Run
     it** and **Cancel**; once a program has started it is not asked about again, unless its
     path changes (`tools-ack.txt`).
+    **Edit…** opens the tool editor as its own window, centred over the page `[design]`:
+    Name, Program (**Locate…**), Arguments, Start in (the folder the program starts in;
+    **Browse…** picks it, or off Windows opens the path box) and "Close the launcher when it
+    starts", with **Save** and **Cancel** at the bottom; Escape or the window's close button
+    is Cancel. With the close box ticked, a successful start closes the launcher the way Play
+    does when "Close the launcher when the game starts" is on `[design]`. A tool's row shows
+    its arguments, its folder and "closes the launcher" on its second line when set.
+
+    `tools.txt` (in the launcher home) holds one tool a line,
+    `name<TAB>path<TAB>arguments<TAB>folder`. A tool with the close box set takes a fifth
+    field, `…<TAB>1`; a tool without it keeps the four-field line, which older launchers still read; they skip a
+    five-field line, so a tool with the close box set is missing from their list, and lost if an older launcher saves the list `[design]`. A line with more than five fields is skipped.
   - Profile: the name box and Add profile, then the profiles as a list: a left click picks
     one, a double click loads it, and Load, Open folder, Duplicate, Rename and Delete act on
     the picked one (right-click a profile for the same menu).
