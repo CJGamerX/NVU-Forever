@@ -396,6 +396,23 @@ impl FontKit<'_> {
         self.face(7.0).map_or(0.0, |face| measure(&face.font, 7, text, None).0 as f32)
     }
 
+    /// The prompt name's height as its tile draws it (#6229): `name` at the name tile's
+    /// own `font` (font 7 when it sets none, the prompt's font, `crate::reticle`) and
+    /// `wrapwidth` ([`fnv_game::ui_hud::prompt_name_tile`]), [`measure`]'s height: one
+    /// line of font 7 is 42 and two are 80, the heights the original wrote for one- and
+    /// two-line names [observed: hud.md §14.3, menu-xml.md §3.1.2]. A long name the tile
+    /// wraps is so as tall as it is drawn, and what stands under it by that height stays
+    /// clear of its second line. `None` without the tile or the game's face, so the
+    /// caller keeps its own rule (a stand-in font would write made-up heights) [design].
+    pub(crate) fn prompt_name_height(&mut self, ui: &Ui, name: &str) -> Option<f64> {
+        let tile = ui.tile(fnv_game::ui_hud::prompt_name_tile(ui)?);
+        let font = tile.get("font").map_or(7.0, Value::num);
+        let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
+        self.load(font);
+        let face = self.face(font).filter(|f| f.image.is_some())?;
+        Some(measure(&face.font, self.font_number(font), name, wrap).1)
+    }
+
     /// Font 7's lines for a text at a wrap width, as [`measure`] sets them, and the font's
     /// size (the HUD's texts, `super::notices`, which stack the quest objectives a size and
     /// the hand-built HUD's leading apart: 36 + 2, font 7's observed line pitch 38,
@@ -2888,6 +2905,10 @@ mod hud_text_measure_tests;
 #[cfg(test)]
 #[path = "draw/mod_text_height_tests.rs"]
 mod mod_text_height_tests;
+
+#[cfg(test)]
+#[path = "draw/prompt_name_height_tests.rs"]
+mod prompt_name_height_tests;
 
 /// A piece in its slot, in a clip wrapper when it has a clip: the wrapper and the piece's
 /// own outer node.

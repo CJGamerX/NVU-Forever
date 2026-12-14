@@ -38,6 +38,7 @@ mod android_render_diagnostics;
 mod android_render_admission;
 mod mobile_performance;
 mod quality_governor;
+mod gpu_choice;
 mod gpu_occlusion;
 mod texture_size;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
@@ -57,6 +58,7 @@ mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
+mod codemod_motion_debug;
 mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
@@ -766,7 +768,7 @@ struct Args {
     /// Instead of --graphics: exactly these improvements on, by the settings page's keys
     /// (ambient-occlusion, fine-shadows, bloom, sharpen, anisotropic, light-shafts,
     /// water-reflections, water-effects, terrain-height-blend, terrain-anti-tiling, terrain-parallax, cloud-shadows, terrain-shadows, heat-haze, desert-haze, volumetric-clouds, volumetric-light, aerial-perspective, night-sky-detail, distant-lights, physical-pbr,
-    /// subsurface-scattering, ssgi, rt-bounce-light, rt-bounce-light-outdoors, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
+    /// subsurface-scattering, ssgi, screen-space-reflections, rt-bounce-light, rt-bounce-light-outdoors, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
     /// shadow-filter-hardware or shadow-filter-temporal; full-detail-7x7 or full-detail-9x9;
     /// distant-objects-8 or distant-objects-12; volumetric-clouds-performance or
     /// volumetric-clouds-high instead of volumetric-clouds, which is Normal; authored-reflections-scene,
@@ -2540,6 +2542,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.add_systems(Startup, move || info!("texture size: {}", texture_size::describe(mip_skip)));
     // The screen-space skin pass's developer aid (`NVF_SSSS=0`, only in a build with the aids).
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
+    // The additive shapes' check of the frame copy they read (`NVF_ADD_DISPLAY=copy|linear`,
+    // #6248; only in a build with the aids), fixed before the first pipeline.
+    let add_display_aid = nvf_assets::nif_material::AddDisplayAid::parse(dev_aids::var(nvf_assets::nif_material::ADD_DISPLAY_ENV).as_deref());
+    nvf_assets::nif_material::set_add_display_aid(add_display_aid);
+    if add_display_aid != nvf_assets::nif_material::AddDisplayAid::Off {
+        app.add_systems(Startup, move || info!("additive shapes: developer aid {}={add_display_aid:?}", nvf_assets::nif_material::ADD_DISPLAY_ENV));
+    }
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
     app.add_systems(Startup, move || info!("physical PBR: {physical_words}"));
     // The ray-traced lighting rows (rt_settings.rs, #3009): the run's choice by the same rule,
@@ -2568,6 +2577,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         nvf_assets::authored::mount_has_reflecting_sets(&game)
     });
     nvf_assets::reflection_cube::set_enabled(reflection_run);
+    // Screen-space reflections (#6151, surface_buffer/reflect.rs): the run's row by the same rule,
+    // fixed before the surface buffer's plugin is added; they run only where the world camera gets
+    // a cube (the reflections above on and an authored set with an `_orm` in the mount: without
+    // one the NIF main pass marks nothing to reflect).
+    let ssr_row = settings::screen_space_reflections_after_ini(graphics.screen_space_reflections, start_given.as_ref());
+    let ssr_cube = ssr_row && reflection_run && nvf_assets::authored::mount_has_reflecting_sets(&game);
+    surface_buffer::reflect::set_run(ssr_row, ssr_cube);
+    app.add_systems(Startup, move || info!("{}", surface_buffer::reflect::start_line(ssr_row, ssr_cube)));
     if let Some(line) = index_line {
         app.add_systems(Startup, move || info!("{line}"));
     }
@@ -2632,6 +2649,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         settings::frame_generation_after_ini(args.frame_generation.unwrap_or_default(), ini.as_deref(), given.as_ref())
     };
     dlss::set_frame_generation_at_start(start_frame_generation == frame_gen::FrameGenKind::Dlss);
+    // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
+    // player's) and the renderer (which is asked for it, gpu_choice.rs).
+    gpu_choice::at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }

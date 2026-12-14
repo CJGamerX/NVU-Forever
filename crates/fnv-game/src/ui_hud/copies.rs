@@ -27,6 +27,12 @@ pub struct CompassMark {
 /// Prompt details shared with the drawing [design]. Height 42/80 gives the two
 /// captured subtitle positions; other heights follow the same rule [hypothesis:
 /// hud.md §14.3]. Text widths use the game's fonts [design: hud.md §14.8].
+/// `height` is the name's measured height at the name tile's font and `wrapwidth`
+/// ([`super::prompt_name_tile`]): a text tile's height is its font's tallest glyph and
+/// a line pitch for each line after the first, 42 and 80 for one and two lines of font
+/// 7 [observed: menu-xml.md §3.1.2], so a long name that wraps is two lines high and
+/// what stands under it (the `[EMPTY]` line, a mod's weight row) stays clear of its
+/// second line (#6229).
 #[derive(Clone, Debug)]
 pub struct Prompt {
     pub name: String,
