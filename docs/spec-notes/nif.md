@@ -1387,9 +1387,18 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   The static models' renderer uses them so (`nvf_assets::tangents`): a sign left open
   takes the remainder's (+ without one); a shape with a zero vector, a bitangent along
   its normal, a value that is not finite or arrays of the wrong length at a vertex a
-  triangle uses generates its tangents, as do actor parts [design]. That the original's
-  shader reads its normal maps in this stored frame is a [hypothesis]; it is the frame
-  the files carry. The models whose vertices differ most from the generator's (to look at
+  triangle uses generates its tangents [design]. Actor parts (skinned bodies, armour,
+  heads, creatures; `nvf_assets::actor`) take them the same way, with the same checks
+  [design]: a skinned shape's data block is the same block with the same flag, and the
+  engine draws it from that block's own vertices: the skin adds joint weights per vertex,
+  the dismemberment partitions only choose triangles over those vertices
+  (`actor::shape_partitions`, through each partition's vertex map), and a cut body or a
+  FaceGen head copies or moves vertices with their tangents. That those files' arrays
+  follow the frame above is a [hypothesis]: the sample above holds no `characters`,
+  `armor` or `creatures` models. A run logs the actor parts' counts apart
+  (`actor parts: normal-map tangents of …`). That the original's shader reads its normal
+  maps in this stored frame is a [hypothesis]; it is the frame the files carry. The
+  models whose vertices differ most from the generator's (to look at
   in game): Novac's `novac_home04burned.nif` (18 %), `novac_bungalow*.nif` (13-14 %),
   `novac_dino.nif` (10 %), `novac_motel02.nif`; Goodsprings' `scol\scolgshouse02.nif` and
   `06` (14 %, `NVRanchHouse01`), `noso\nv_noso_ranchhouse0*.nif`, the Nellis AFB sign, the

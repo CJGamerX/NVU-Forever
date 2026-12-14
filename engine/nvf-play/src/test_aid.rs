@@ -968,7 +968,7 @@ pub(crate) fn setup(app: &mut App) {
     }
     app.insert_resource(aids).add_systems(
         Update,
-        (take_shots, face_reference, goto_and_look, keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
+        (take_shots, face_reference, goto_and_look.after(crate::player::mouse_look), keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
     );
 }
 
@@ -1297,6 +1297,7 @@ fn goto_and_look(
     mut stats: ResMut<crate::control::LockStats>,
     (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
+    mut turned: Option<ResMut<crate::player::LookTurn>>,
 ) {
     let now = time.stage_secs().unwrap_or(f32::NEG_INFINITY);
     if phys.player.is_some() {
@@ -1344,7 +1345,12 @@ fn goto_and_look(
             continue;
         }
         info!("test aid: look heading {:.1} pitch {:.1}", h.to_degrees(), p.to_degrees());
+        let before = (player.heading, player.pitch);
         (player.heading, player.pitch) = (h, p);
+        // A mouse turn, as the scripts' GetCameraMovement sees it (`player::tell_look_turn`).
+        if let Some(t) = turned.as_deref_mut() {
+            t.0 = crate::player::look_turn(before, (h, p));
+        }
     }
 }
 

@@ -358,7 +358,7 @@ pub fn snapshot(forms: &mut Forms, sim: &mut SimState, script: Option<&mut Scrip
             }
             let scale = g.data.reputations.get(&rep).copied().unwrap_or(0.0) as f64;
             let t = forms.text(rep.0).clone();
-            let title = model::reputation_title(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale));
+            let title = crate::reputation::title_shown(gf::reputation_level(fame, scale), gf::reputation_level(infamy, scale), |n| crate::reputation::string_setting(&sim.forms.settings, n));
             // The player's tweak shows fame and infamy [design: docs/design/tweaks.md].
             let name = if g.tweaks.show_fame_infamy { format!("{} (fame {fame:.0}, infamy {infamy:.0})", t.name) } else { t.name };
             standings.push(Standing { form: rep, name, title, fame, infamy, icon: t.icon });

@@ -797,7 +797,10 @@ code does today. Nothing here changes a picture, and nothing is [observed] yet.
   `env light log: on (...)` says the aid is on (`engine/nvforever/src/env_light_log.rs`).
 - **What a line holds.** [design] The hour; which map the world camera binds for its diffuse
   and specular halves (the sky's, the synthetic cube's, none); the light's intensity,
-  `light_unit()` and the visual preset's scale on the sky's light; then each source's value
+  `light_unit()` and the visual preset's raw scale on the sky's light ("raw sky preset
+  scale", up to 4: the preset's own number, before the view's bound; what is applied is the
+  intensity over `light_unit()`, never above 1, `physical_ibl.rs` `view_ibl_intensity`);
+  then each source's value
   toward up, the horizon (Bevy's +X, as the reflection sky's first-fill line takes it) and
   down, as RGB and Rec. 709 luminance, in one unit: the diffuse map's, irradiance / pi (the
   cosine-weighted mean of the radiance over the hemisphere: a constant radiance c gives c;
