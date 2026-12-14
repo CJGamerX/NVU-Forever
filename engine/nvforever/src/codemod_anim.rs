@@ -368,14 +368,31 @@ fn resolve_live_rig(
     rigs: &Query<(Entity, &ActorRig)>,
     player_body: Option<&PlayerBody>,
 ) -> Option<(Entity, ActorRig, bool)> {
+    let t0 = crate::codemod_probe::start();
+    crate::codemod_probe::add(crate::codemod_probe::K::Resolves, 1);
     if target_ref == FormId::PLAYER_REF {
         if let Some((e, rig)) = player_body.and_then(PlayerBody::third_rig) {
+            crate::codemod_probe::time(crate::codemod_probe::K::ResolveNs, t0);
             return Some((e, rig, true));
         }
     }
-    rigs.iter()
-        .find(|(_, r)| r.reference == target_ref.0)
-        .map(|(e, r)| (e, r.clone(), false))
+    let mut compared = 0u64;
+    let found = rigs
+        .iter()
+        .find(|(_, r)| {
+            compared += 1;
+            r.reference == target_ref.0
+        })
+        .map(|(e, r)| (e, r.clone(), false));
+    if t0.is_some() {
+        crate::codemod_probe::add(crate::codemod_probe::K::RigCompares, compared);
+        crate::codemod_probe::add(crate::codemod_probe::K::RigsLive, rigs.iter().count() as u64);
+        if found.is_none() {
+            crate::codemod_probe::add(crate::codemod_probe::K::ResolveMisses, 1);
+        }
+        crate::codemod_probe::time(crate::codemod_probe::K::ResolveNs, t0);
+    }
+    found
 }
 
 /// Core animation layer driver (shared by [`drive_codemod_anims`] and headless tests).
@@ -418,6 +435,9 @@ pub fn apply_codemod_anim_layers(
         return;
     }
 
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::AnimNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::AnimPasses, 1);
+    crate::codemod_probe::add(crate::codemod_probe::K::AnimHandles, state.anims.len() as u64);
     let dt = dt.max(0.0);
     let mut finished = Vec::new();
     let mut newly_touched: HashMap<Entity, Vec<Arc<BoundClip>>> = HashMap::new();
@@ -447,8 +467,12 @@ pub fn apply_codemod_anim_layers(
             continue;
         };
         let bound = match anim.bound.as_ref() {
-            Some((cached_entity, b)) if *cached_entity == rig_entity => b.clone(),
+            Some((cached_entity, b)) if *cached_entity == rig_entity => {
+                crate::codemod_probe::add(crate::codemod_probe::K::AnimReuse, 1);
+                b.clone()
+            }
             _ => {
+                crate::codemod_probe::add(crate::codemod_probe::K::AnimBinds, 1);
                 let b = Arc::new(bind_clip(&rig.skel, Arc::clone(clip)));
                 anim.bound = Some((rig_entity, Arc::clone(&b)));
                 b
@@ -554,6 +578,8 @@ fn sync_codemod_props(
     if state.props.is_empty() {
         return;
     }
+    crate::codemod_probe::add(crate::codemod_probe::K::PropPasses, 1);
+    crate::codemod_probe::add(crate::codemod_probe::K::PropHandles, state.props.len() as u64);
 
     let third_layer = player_body.map(PlayerBody::third_person_layer);
 
