@@ -1020,6 +1020,7 @@ name = "Italiano"
 "Needs Player name tags." = "Richiede Nomi dei giocatori."
 "Needs Co-op." = "Richiede Co-op."
 "the other player" = "l'altro giocatore"
+"the host" = "l'host"
 # [design; engine/nvf-play/src/campfire.rs] Lighting a campfire: the settings row, and the two words on the prompt (not in the original).
 "Light campfires" = "Accendi i falò"
 "On: at a campfire with no fire, Ready Item lights it; Activate still opens crafting. Off: campfires are the original's. Not in the original." = "Sì: a un falò spento, Prepara oggetto lo accende; Attiva apre ancora la fabbricazione. No: i falò sono come nell'originale. Non presente nell'originale."
