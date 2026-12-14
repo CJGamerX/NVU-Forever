@@ -2974,3 +2974,8 @@ name = "简体中文"
 "Only the host can skip" = "只有主机可以跳过"
 "Skip: {votes} of {needed}" = "跳过：{votes}/{needed}"
 "(Jump to vote)" = "（跳跃以投票）"
+
+# [design, #8026; engine/nvforever/src/coop/edition.rs] Co-op: the notice when the other player's game is another store edition. {name}, {mine} and {theirs} are filled in; "another store" names an edition with none of the known store files.
+"You and the host have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "你和主机的游戏版本不同（{mine} / {theirs}）。合作模式可以运行，但建议使用相同版本。"
+"You and {name} have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "你和 {name} 的游戏版本不同（{mine} / {theirs}）。合作模式可以运行，但建议使用相同版本。"
+"another store" = "其他商店"

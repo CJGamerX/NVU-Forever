@@ -3324,3 +3324,8 @@ name = "한국어"
 "Only the host can skip" = "호스트만 건너뛸 수 있음"
 "Skip: {votes} of {needed}" = "건너뛰기: {votes}/{needed}"
 "(Jump to vote)" = "(점프로 투표)"
+
+# [design, #8026; engine/nvforever/src/coop/edition.rs] Co-op: the notice when the other player's game is another store edition. {name}, {mine} and {theirs} are filled in; "another store" names an edition with none of the known store files.
+"You and the host have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "당신과 호스트의 게임 에디션이 다릅니다 ({mine} / {theirs}). 협동은 가능하지만 같은 에디션을 권장합니다."
+"You and {name} have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "당신과 {name} 님의 게임 에디션이 다릅니다 ({mine} / {theirs}). 협동은 가능하지만 같은 에디션을 권장합니다."
+"another store" = "다른 스토어"

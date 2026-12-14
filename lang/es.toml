@@ -1743,3 +1743,8 @@ name = "Español"
 "Only the host can skip" = "Solo el anfitrión puede omitir"
 "Skip: {votes} of {needed}" = "Omitir: {votes} de {needed}"
 "(Jump to vote)" = "(Saltar para votar)"
+
+# [design, #8026; engine/nvforever/src/coop/edition.rs] Co-op: the notice when the other player's game is another store edition. {name}, {mine} and {theirs} are filled in; "another store" names an edition with none of the known store files.
+"You and the host have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "Tú y el anfitrión tenéis ediciones distintas del juego ({mine} / {theirs}). El cooperativo funciona, pero se recomienda la misma edición."
+"You and {name} have different editions of the game ({mine} / {theirs}). Co-op works, but the same edition is recommended." = "Tú y {name} tenéis ediciones distintas del juego ({mine} / {theirs}). El cooperativo funciona, pero se recomienda la misma edición."
+"another store" = "otra tienda"

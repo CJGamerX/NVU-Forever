@@ -1911,8 +1911,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(exit) = benchmark.as_ref().and_then(|job| job.skip_if_missing_ttw(&args.plugins)) {
         return exit;
     }
-    // Co-op's lobbies compare load orders by their hash (coop/connect.rs).
-    coop::set_load_order(&args.plugins);
+    // Co-op's lobbies compare load orders by their hash (coop/connect.rs), without a store
+    // edition's own record-less files (coop/edition.rs, #8026): a plugin holds no records
+    // when it has nothing but its header.
+    coop::set_load_order(&opened.plugins.iter().map(|p| coop::LoadOrderEntry { name: p.name.clone(), record_less: p.nodes.len() <= 1 }).collect::<Vec<_>>());
     // No setting names the code page: the plugins' own text says it, else the language
     // Steam installed the game in (a translation mod on an English install keeps its
     // Cyrillic text) (#1443).
