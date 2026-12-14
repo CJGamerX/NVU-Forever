@@ -1688,7 +1688,8 @@ const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;
 // does; the fill threshold's lower edge rises by `ARCH_HIGH_SOFT_GAP`, so sky shows between the
 // flakes; and the haze under them keeps `ARCH_HIGH_SOFT_VEIL` of its density. Every term is
 // scaled by `keep_fine`: with `keep_fine` 0 (cells too far to resolve, the horizon) the function
-// equals the shipped one, at the margin and in the interior alike. No texture read is added.
+// equals `arch_high_cell_density`, at the margin and in the interior alike. No texture read is
+// added.
 const ARCH_HIGH_SOFT_ERODE_COARSE: f32 = 0.6;
 const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;
 const ARCH_HIGH_SOFT_ERODE_HI: f32 = 0.94;
@@ -1779,7 +1780,7 @@ fn arch_high_cell_density(
 // The cells' density made airy (`highbreak`, pad13.w): `arch_high_cell_density` with the margin
 // softened (scaled by the margin) and the interior broken into flakes with sky between them, all
 // scaled by `keep_fine` (see ARCH_HIGH_SOFT_* above). Where the cells are not resolved it returns
-// the shipped value [design].
+// `arch_high_cell_density`'s value [design].
 fn arch_high_cell_density_soft(
     env: f32,
     cell_big: f32,
