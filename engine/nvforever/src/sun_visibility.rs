@@ -266,13 +266,14 @@ pub fn terrain_visibility(u: &SunVisibilityUniform, load: impl Fn(IVec2) -> Vec4
     }
     let (near, inner) = terrain_near(u, &load, p, l);
     if u.mode.x & MASK_TERRAIN_FAR == 0 {
-        return near;
+        return 1.0 + (near - 1.0) * inner;
     }
-    near.min(terrain_far(u, &load, p, l, inner))
+    let (all, out) = terrain_far(u, &load, p, l, inner);
+    all + (near.min(out) - all) * inner
 }
 
-/// CPU mirror of sun_visibility.wesl `nvf_terrain_near`: the near map's T at `p` and its edge
-/// weight there.
+/// CPU mirror of sun_visibility.wesl `nvf_terrain_near`: the near map's filtered comparisons
+/// at `p`, unfaded (1 outside the map), and its edge weight there.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn terrain_near(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: Vec3, l: Vec3) -> (f32, f32) {
     let (texel, side) = (u.terrain.z, u.terrain.w);
@@ -295,31 +296,20 @@ pub fn terrain_near(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: 
     let tan_e = (l.y / Vec2::new(l.x, l.z).length().max(1.0e-4)).clamp(0.0, TERRAIN_TAN_MAX);
     let extra = TERRAIN_SOFT_TEXELS * texel * tan_e;
     let lit = w00 * terrain_lit(t00, y, extra, texel) + w10 * terrain_lit(t10, y, extra, texel) + w01 * terrain_lit(t01, y, extra, texel) + w11 * terrain_lit(t11, y, extra, texel);
-    (1.0 + (lit - 1.0) * edge, edge)
+    (lit, edge)
 }
 
-/// CPU mirror of sun_visibility.wesl `nvf_terrain_far_lit`: one far texel's comparison, S_out's
-/// (x) where the near map shades (`inner` 1), S_all's (w) where it does not, mixed between.
+/// CPU mirror of sun_visibility.wesl `nvf_terrain_far`: the far map's terms at `p` (T_all from
+/// S_all, T_out from S_out), each faded at the far map's own edge; `inner` the near map's edge
+/// weight there (at 1, T_all repeats T_out). Its texels are read from rows `side..2·side`.
 #[cfg_attr(not(test), allow(dead_code))]
-pub fn terrain_far_lit(s: Vec4, y: f32, extra: f32, texel: f32, inner: f32) -> f32 {
-    let beyond = terrain_lit(s, y, extra, texel);
-    if inner >= 1.0 {
-        return beyond;
-    }
-    let every = terrain_lit(Vec4::new(s.w, s.y, s.z, 0.0), y, extra, texel);
-    every + (beyond - every) * inner
-}
-
-/// CPU mirror of sun_visibility.wesl `nvf_terrain_far`: the far map's T at `p`, `inner` the
-/// near map's edge weight there; its texels read from rows `side..2·side`.
-#[cfg_attr(not(test), allow(dead_code))]
-pub fn terrain_far(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: Vec3, l: Vec3, inner: f32) -> f32 {
+pub fn terrain_far(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: Vec3, l: Vec3, inner: f32) -> (f32, f32) {
     let (texel, side) = (u.terrain.z * TERRAIN_FAR_RATIO, u.terrain.w);
     let x = (Vec2::new(p.x, p.z) * (Vec2::new(u.terrain_uv.x, u.terrain_uv.y) / TERRAIN_FAR_RATIO) + Vec2::new(u.terrain.x, u.terrain.y)) * side;
     let inside = x.x.min(side - x.x).min(x.y.min(side - x.y));
     let edge = smooth((inside / TERRAIN_EDGE_TEXELS).clamp(0.0, 1.0));
     if edge <= 0.0 {
-        return 1.0;
+        return (1.0, 1.0);
     }
     let c = x - Vec2::splat(0.5);
     let base = c.floor();
@@ -328,17 +318,19 @@ pub fn terrain_far(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: V
     let i0 = base.as_ivec2().clamp(IVec2::ZERO, last);
     let i1 = (base.as_ivec2() + IVec2::ONE).clamp(IVec2::ZERO, last);
     let row = IVec2::new(0, side as i32);
-    let (t00, t10, t01, t11) = (load(i0 + row), load(IVec2::new(i1.x, i0.y) + row), load(IVec2::new(i0.x, i1.y) + row), load(i1 + row));
-    let (w00, w10, w01, w11) = ((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
-    let relief = w00 * t00.z + w10 * t10.z + w01 * t01.z + w11 * t11.z;
+    let t = [load(i0 + row), load(IVec2::new(i1.x, i0.y) + row), load(IVec2::new(i0.x, i1.y) + row), load(i1 + row)];
+    let w = [(1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y];
+    let relief: f32 = (0..4).map(|i| w[i] * t[i].z).sum();
     let y = p.y + TERRAIN_BIAS_MIN + TERRAIN_BIAS_RELIEF * relief;
     let tan_e = (l.y / Vec2::new(l.x, l.z).length().max(1.0e-4)).clamp(0.0, TERRAIN_TAN_MAX);
     let extra = TERRAIN_SOFT_TEXELS * texel * tan_e;
-    let lit = w00 * terrain_far_lit(t00, y, extra, texel, inner)
-        + w10 * terrain_far_lit(t10, y, extra, texel, inner)
-        + w01 * terrain_far_lit(t01, y, extra, texel, inner)
-        + w11 * terrain_far_lit(t11, y, extra, texel, inner);
-    1.0 + (lit - 1.0) * edge
+    let beyond: f32 = (0..4).map(|i| w[i] * terrain_lit(t[i], y, extra, texel)).sum();
+    let out = 1.0 + (beyond - 1.0) * edge;
+    if inner >= 1.0 {
+        return (out, out);
+    }
+    let every: f32 = (0..4).map(|i| w[i] * terrain_lit(Vec4::new(t[i].w, t[i].y, t[i].z, 0.0), y, extra, texel)).sum();
+    (1.0 + (every - 1.0) * edge, out)
 }
 
 /// CPU mirror of sun_visibility.wesl `nvf_solid_visibility` (terrain variant): Vsolid from
@@ -3064,7 +3056,8 @@ pub(crate) mod tests {
         // Both half shading (a receiver at 16 after the bias; S half a band above it, 103.6 units
         // near, 414.4 far, at tan(0.3)): the darker once, 0.5, never the product 0.25.
         let both = |c: IVec2| -> Vec4 { if (c.y as usize) < side { Vec4::new(67.8, 0.0, 0.0, 0.0) } else { Vec4::new(223.2, 0.0, 0.0, 223.2) } };
-        let (near_t, _) = terrain_near(&u, &both, centre, light);
+        let (near_t, edge) = terrain_near(&u, &both, centre, light);
+        assert_eq!(edge, 1.0, "the centre is inside the near map's band");
         let t = terrain_visibility(&u, both, centre, light);
         assert!((near_t - 0.5).abs() < 0.01 && (t - 0.5).abs() < 0.02, "near {near_t}, both {t}");
         // Without the far bit, the near map's T exactly, and no far load.
@@ -3075,5 +3068,43 @@ pub(crate) mod tests {
             none
         };
         assert_eq!(terrain_visibility(&near_only, near_loads, outside, light), 1.0);
+    }
+
+    /// A shadow both maps know (a near caster: the near map shades, the far map's every-caster
+    /// term S_all shades, its beyond-the-window term S_out does not) stays dark across the near
+    /// map's edge band: no lit stripe where the near term fades (review of the far map, finding
+    /// 1: with the near term faded toward 1 and the far term mixed from S_all to S_out, both
+    /// stood at 0.5 in the band's middle).
+    #[test]
+    fn a_shadow_in_both_maps_has_no_lit_stripe() {
+        let (side, far_texel) = (16usize, TEXEL * TERRAIN_FAR_RATIO);
+        let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
+        let (_, far_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::splat(-6_144.0), far_texel, side as u32);
+        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, far_offset: Some(far_offset) };
+        let u = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain), ..default() });
+        let no = crate::terrain_shadows::NO_SHADOW;
+        let both = |c: IVec2| -> Vec4 {
+            if (c.y as usize) < side {
+                Vec4::new(1_000.0, 0.0, 0.0, 0.0)
+            } else {
+                Vec4::new(no, 0.0, 0.0, 1_000.0)
+            }
+        };
+        let light = bevy_axes(toward_game(0.3, 1.0));
+        // From 1,000 units west of the near map, across its 1,024-unit west edge band, to its middle.
+        for i in 0..=96 {
+            let gx = -1_000.0 + i as f32 * 3_048.0 / 96.0;
+            let t = terrain_visibility(&u, both, bevy_axes(Vec3::new(gx, 2_048.0, 0.0)), light);
+            assert!(t < 1.0e-3, "at x {gx}: T {t}, a lit stripe");
+        }
+        // The far map's casters beyond the window shade through the band too, and nothing at
+        // all leaves it lit.
+        let beyond = |c: IVec2| -> Vec4 { if (c.y as usize) < side { Vec4::new(no, 0.0, 0.0, 0.0) } else { Vec4::new(1_000.0, 0.0, 0.0, 1_000.0) } };
+        let none = |_: IVec2| -> Vec4 { Vec4::new(no, 0.0, 0.0, no) };
+        for i in 0..=96 {
+            let p = bevy_axes(Vec3::new(-1_000.0 + i as f32 * 3_048.0 / 96.0, 2_048.0, 0.0));
+            assert!(terrain_visibility(&u, beyond, p, light) < 1.0e-3);
+            assert!(terrain_visibility(&u, none, p, light) > 1.0 - 1.0e-5);
+        }
     }
 }
