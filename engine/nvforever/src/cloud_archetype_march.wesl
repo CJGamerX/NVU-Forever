@@ -1242,6 +1242,11 @@ fn arch_under_light(tau_above: f32, sky_top: vec3<f32>) -> vec3<f32> {
 const ARCH_TAP_CONE: f32 = 1.0;
 
 fn arch_light_tap_dist(dist: f32, sd: f32) -> f32 {
+    // Off (pad13.x at or under 0, as shipped): the mix's weight below is 0 and it gives `dist + sd`
+    // exactly (`x * (1 - 0) + y * 0`, or `x + 0 * (y - x)`), so the cone is not worked out.
+    if vc_arch.pad13.x <= 0.0 {
+        return dist + sd;
+    }
     let cone = ARCH_TAP_CONE * sd / ARCH_FOOT_PER_UNIT;
     return mix(dist + sd, max(dist + sd, cone), clamp(vc_arch.pad13.x, 0.0, 1.0) * (1.0 - arch_deck_share()));
 }

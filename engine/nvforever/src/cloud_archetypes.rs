@@ -4701,23 +4701,24 @@ mod tests {
             let c = cone * sd / foot_per_unit;
             (dist + sd) + ((dist + sd).max(c) - (dist + sd)) * soft
         };
-        let march = include_str!("cloud_archetype_march.wesl");
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
         for line in [
             "const ARCH_SHAPE_TEXEL: f32 = 256.0;",
             "const ARCH_FOOT_PER_UNIT: f32 = 0.0032;",
             "const ARCH_TAP_CONE: f32 = 1.0;",
-            "let cone = ARCH_TAP_CONE * sd / ARCH_FOOT_PER_UNIT;",
+            "fn arch_light_tap_dist(dist: f32, sd: f32) -> f32 {",
+            "    if vc_arch.pad13.x <= 0.0 {\n        return dist + sd;\n    }\n    let cone = ARCH_TAP_CONE * sd / ARCH_FOOT_PER_UNIT;",
             "return mix(dist + sd, max(dist + sd, cone), clamp(vc_arch.pad13.x, 0.0, 1.0) * (1.0 - arch_deck_share()));",
             "arch_sample_density(pos + ldir * sd1, cam_xz, arch_light_tap_dist(dist, sd1), false,",
             "arch_sample_density(pos + ldir * sd0, cam_xz, dist + sd0, true,",
         ] {
             assert!(march.contains(line), "{line}");
         }
+        // Off (0, shipped): the early return above gives the point tap at the view's own level,
+        // `dist + sd`, without working out the cone.
         assert_eq!(EdgeLab::SHIPPED.uniform_soft_shade(), 0.0);
         assert_eq!(EdgeLab::OFF.uniform_soft_shade(), 0.0);
         for dist in [0.0f32, 2_000.0, 20_000.0, 80_000.0, 300_000.0, 600_000.0] {
-            // Off: the point tap at the view's own level, exactly as before.
-            assert_eq!(tap_dist(dist, 1_400.0, 0.0), dist + 1_400.0);
             // At 1: a footprint at least the tap's distance, so the shape volume is read at
             // texels of 1,400 units or more and the maps a level coarser, near or far.
             let foot = tap_dist(dist, 1_400.0, 1.0) * foot_per_unit;
