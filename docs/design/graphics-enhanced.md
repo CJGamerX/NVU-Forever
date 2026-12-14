@@ -113,7 +113,7 @@ contract identifies which newly visible assets a distance edit must await. That 
 of #1820 remains open; this change does not fully close the issue. Runtime compilation
 timing and the two smoke setups remain unverified until run. State tests use synthetic
 settings and controlled gate samples; smoke scenarios are `settings-resume-pipelines`
-and `settings-resume-unchanged` in `tools/smoke/scenarios.toml`.
+and `settings-resume-unchanged` in `tools/smoke/scenarios/`.
 
 The ambient occlusion runs between the depth prepass and the main pass, which reads it inside the lighting (§3.1.2; its picture placement, `NVF_PLAY_DEBUG_AO=post`, comes after tonemapping, or before FSR or DLSS under them, §3.1).
 Pass order after the main pass: tonemapping → (the ambient occlusion's picture placement) → temporal anti-aliasing, FXAA or
@@ -2838,6 +2838,19 @@ culls, extracts and queues every face view every frame.
       Marked when the cell is drawn (world.rs `spawn_model`); every casting light skips it.
     - A small shape (a bounding sphere up to 128 units) that a light sits in or within 16
       units of is skipped by that light too: a bulb or shade of another name.
+    - A flat shape of any size (thinnest side up to 64 units and a quarter of its longest)
+      that a light hangs edge-on beside, within its thickness and no more than 32 units
+      outside its box, is skipped by that light too (`edge_on_slab`, #6060). The Lucky 38
+      casino's kicker `BasementLightKickerWarm` 0011DA0E (red by its emittance) hangs 28
+      units off the rim of the ceiling ring `NVLucky38CenterpieceRing` (55 units thick,
+      1,380 across), at the ring's height [observed: `fnvtool world refs`, `nif decode`];
+      a ray test from the light to the elevator wall it lights found the ring in the way of
+      all 128 rays (a 16 x 8 grid over the wall), so the wall was black but for the patch
+      where light found a gap in the ring: two identical wall fixtures, one in a red pool
+      and one in the dark (player report, #6060). The game casts no shadows of placed
+      lights, so there nothing shades the wall from it [hypothesis: the original's frame is
+      asked for in `docs/handoff/observer-checks/6060-lucky38-elevator-wall.md`]. A wall or ceiling the light faces (the light
+      outside its thickness) keeps casting.
     - Taken out of the shapes Bevy culled for the maps, after its culling, only on the
       frames a light draws.
     - Test aid `NVF_LIGHT_SHADOW_FIXTURES=1` logs, once a light, the shapes it skips and
@@ -5104,7 +5117,21 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     without a fade (a forced weather). A jump of at least 0.05 game hours (3 game minutes) in one frame is
     a Wait, Sleep or Fast Travel: the cloud clock moves on by 120 s for each game hour skipped
     (`GAME_HOUR_TO_CLOUD_SECS`, one game hour at the default time scale of 30), so the clouds have moved
-    when the player looks up again. The maps drift with the weather's own drift plus a fixed 180 and 110
+    when the player looks up again. The game clock it watches (`SkyState::clock_hours`, #7797) is the
+    calendar's date as a count of days from year 0 (GameYear, GameMonth, GameDay, which the simulation
+    rolls when the hour wraps) times 24 plus GameHour, so it runs on through noon and midnight and the
+    same moment of a game reads the same in any session; the whole part of GameDaysPassed turns at the
+    hour the game began (noon in a new game), and `days_passed * 24 + hour` stepped a day on there and a
+    day back at midnight, each taken for a 24-hour wait. `sky_follows_game` notes the calendar on the
+    frames it follows or sets the game clock, with the simulation world it read it from; the detector
+    compares no clocks across a change of that world or from before the first note, so a load, whose
+    save's globals arrive in a new world under the loading screen, is no jump [design]. A script writing
+    the date moves the clock by whole days, which counts as a jump. Readers of `days_passed * 24 + hour`
+    (or of `days_passed` with the hour) that remain, with the same noon and midnight steps: the weather
+    fade's whole-day wait (sky.rs `follow_game_clock`, a whole-day wait read every game day where
+    GameDaysPassed turns), the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`, whose
+    count steps 1440 on and back), the hour index of the climate's volatility rolls (`follow_climate`) and
+    the moon phase [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
@@ -5339,7 +5366,16 @@ engineering choice tuned by eye on this machine (`[design]`) unless the row says
 
 **Physical PBR lighting** (`physical-pbr`, Graphics > Lighting and Effects; read once at
 the start, so a change applies at the next start; in a build with the developer aids,
-`NVF_PHYSICAL_PBR=1` / `0` overrides the row, settings.rs `physical_pbr_after_ini`).
+`NVF_PHYSICAL_PBR=1` / `0` overrides the row, settings.rs `physical_pbr_asked`).
+The row's stored choice is held off while the load order has no material pack (no file
+under `textures\pbr\`) [design, #7711]: on the original's textures alone the sky went white
+and the ground a flat sepia [observed, #7711, a player's run]. The start logs
+`physical PBR: off (no material pack under textures\pbr\)`, Subsurface scattering stays off
+with it, and the game's page greys the row ("Needs a material pack (textures\pbr\).") with
+its stored value kept, so a pack installed later brings it back. An explicit ask keeps it
+on and says so in the same line: `--graphics-only physical-pbr` (the smoke scenarios run it
+on the game's own data) and the developer aid. The launcher cannot see the mount (archives,
+mod layers), so it keeps the row live and the start's rule applies.
 The display-value lighting sum (world.md §8) is replaced by linear lighting:
 
 - *Diffuse*: the energy-preserving Oren-Nayar model (EON) [documented: Portsmouth, Kutz
@@ -6029,6 +6065,77 @@ that turn RTGI on; no player's game reaches it until RTGI gets its row.
   1.15 ms; Goodsprings at noon, 3840 x 2160, FSR Quality 6.73 -> 1.36 ms (GPU wall 12.08 ->
   6.49 ms). The trace was 87-89 % of the cost before, 60-65 % after.
 - **Screenshots**: before and after, posted on #4264.
+
+### 3.28 Thin surface buffer (#6151; no row, a developer aid in slice S1)
+
+[design, #6151] An addition of NVForever's own, not a fact about the original. Extra colour
+targets that the world camera's main opaque pass writes beside the picture, for screen-space
+passes that need what the depth alone cannot give. The first reader is to be a screen-space
+reflection pass (a later slice); none reads the buffer yet. The plan and its milestone 0
+(method (a), extra targets on the opaque pass) are on #6151.
+
+**Slice S1, the plumbing** (`surface_buffer.rs`; vendored `bevy_core_pipeline` and
+`bevy_pbr`, engine/vendor/README.md):
+
+- **One list of targets**: bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`, today one
+  `Rgb10a2Unorm` target (`nvf_surface_0`, 4 bytes a pixel: 8.3 MB at 1920 x 1080), at fragment
+  location 1. A later slice adds a target there and a member in `FragmentOutput`; the test
+  `the_targets_match_forward_io` holds the two together.
+- **Attached** by the main opaque pass, cleared to 0 ("no data") each frame, on a view with
+  `NvfSurfaceBuffer`: the world camera's view, HDR and perspective, inserted at extraction
+  while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` is set (builds with `dev-aids`,
+  §3.23). Under an upscaler the buffer is the main texture's size and written inside the main
+  pass's rectangle alone.
+- **Single-sample and multisampled views alike** [design]: a played game starts with 4x
+  multisampling whatever the look (`--msaa`'s default, main.rs), so an effect that worked on
+  single-sample views alone would be hidden from most players. Every colour attachment of a pass shares its sample count, so on a view with N
+  samples each target is drawn with N samples and resolved at the end of the opaque pass into a
+  single-sample texture; on a single-sample view the target is that texture. A reader binds
+  `NvfSurfaceBuffer::reader_view` and does not see which case it is in. A view whose sample
+  count a target's format cannot take on the adapter (8x is not guaranteed for every format),
+  or cannot resolve, stays off and says so.
+- **The resolve** is chosen in one place, the target's `NvfSurfaceResolve` in the list. In S1
+  every target uses `Average`, the pass's own attachment resolve (the samples are averaged and
+  then discarded), which is right for a colour and costs no pass of its own. It is wrong for an
+  encoded value: an octahedral normal or packed fields averaged across an edge give a value no
+  surface had. Such a target needs another variant, with its samples stored and a small pass
+  after the opaque pass that keeps one of them (sample 0), added by the slice whose writers
+  encode them.
+- **One key bit**, `MeshPipelineKey::NVF_SURFACE_BUFFER` (35), whatever the number of targets:
+  with it a mesh pipeline gets the targets after the main one and the def
+  `NVF_SURFACE_BUFFER`, under which `FragmentOutput` gains its `nvf_surface_<n>` members. The
+  bit is taken off every draw the transmissive or transparent pass makes (water, refraction,
+  blended shapes, the sky, clouds, distant lights), by the queue's own phase rule, so only the
+  opaque and alpha-tested draws carry it; prepass, shadow and wireframe pipelines never do.
+- **Writers**: none of its own yet. A shader that returns `FragmentOutput` writes zero there (a
+  WGSL `var` is zero-initialised; nvf-shader-tests `surface_buffer` checks what Naga writes on
+  SPIR-V, HLSL and MSL). The first-person shapes' entry point returns its own struct, so their
+  pipelines keep the targets with their writes off (`nvf_surface_buffer_writes_off`): the
+  pixels under the arms and weapon keep what the world wrote there, which the first writing
+  slice has to settle.
+- **Memory** [design: arithmetic; 1 MB = 10^6 bytes; allocations, before any compression a
+  driver does]: an `Rgb10a2Unorm` and an `Rgba8Unorm` target both take 4 bytes a sample. A
+  multisampled target holds N samples a pixel plus its single-sample resolve texture.
+
+  | One 4-byte target (`Rgb10a2Unorm` or `Rgba8Unorm`) | 1920 x 1080 | 3840 x 2160 |
+  |---|---|---|
+  | 1x (the target is what readers bind) | 8.3 MB | 33.2 MB |
+  | 4x: samples + resolve | 33.2 + 8.3 = 41.5 MB | 132.7 + 33.2 = 165.9 MB |
+  | 8x: samples + resolve | 66.4 + 8.3 = 74.6 MB | 265.4 + 33.2 = 298.6 MB |
+
+  S1 has one target. Two (an `Rgb10a2Unorm` and an `Rgba8Unorm`, as the reflection slice
+  plans) double each figure: 82.9 MB at 1080p with 4x, 597.2 MB at 2160p with 8x. The start
+  line gives the figure for the running view.
+- **Off is main**: without the aid (every release build) one start line,
+  `surface buffer: off: no reader`, and nothing else: no system, component, key bit, def, target
+  or texture; every world material composes to the text it had before (nvf-shader-tests
+  `no_def_composes_as_main`). With the aid, one line says on and which case
+  (`on (single-sample; ...` or `on (MSAA 4x with resolve; ...`, with the targets and their
+  memory) or off and why (`off: its formats cannot take 8x multisampling on this adapter`,
+  `off: the view is not HDR`, `off: the view is not perspective`), again when that or the sample
+  count changes, as when multisampling is switched while playing.
+- **Cost**: it sits inside the `main_opaque_pass_3d` span; not measured yet. Smoke:
+  `surface-buffer-off`, `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`.
 
 ## 4. Tried and dropped
 

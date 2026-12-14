@@ -28,10 +28,26 @@ fn reserved_net_is_rejected_at_wasm_import() {
 
 #[test]
 fn reserved_net_is_unavailable_to_luau_with_local_events() {
+    check_luau_local_events(MANIFEST);
+}
+
+#[test]
+fn v031_reserved_net_is_unavailable_to_luau_with_local_events() {
+    let manifest = MANIFEST.replace(r#"api = "0.3""#, r#"api = "0.3.1""#);
+    let denied = manifest.replace(r#"["events"]"#, r#"["events", "net.sync"]"#);
+    let error = Manifest::parse(&format!(
+        "{denied}\nruntime = \"luau\"\nscripts = [\"mod.luau\"]"
+    ))
+    .unwrap_err();
+    assert!(error.to_string().contains("reserved"), "{error:#}");
+    check_luau_local_events(&manifest);
+}
+
+fn check_luau_local_events(manifest: &str) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("codemod.toml"),
-        format!("{MANIFEST}\nruntime = \"luau\"\nscripts = [\"mod.luau\"]"),
+        format!("{manifest}\nruntime = \"luau\"\nscripts = [\"mod.luau\"]"),
     )
     .unwrap();
     std::fs::write(

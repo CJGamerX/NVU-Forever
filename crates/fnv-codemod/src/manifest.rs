@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 /// [`ApiVersion`] names every supported version.
 pub const API_VERSION: &str = "0.1";
 /// Every manifest `api` spelling this host accepts, oldest first.
-pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3"];
+pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
@@ -55,13 +55,14 @@ fn safe_relative_script_path(name: &str) -> bool {
         })
 }
 
-/// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, or `"0.3"`.
+/// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, `"0.3"`, or `"0.3.1"`.
 /// Package `version` is independent of this contract version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ApiVersion {
     V01,
     V02,
     V03,
+    V031,
 }
 
 impl ApiVersion {
@@ -71,6 +72,7 @@ impl ApiVersion {
             "0.1" => Ok(Self::V01),
             "0.2" => Ok(Self::V02),
             "0.3" => Ok(Self::V03),
+            "0.3.1" => Ok(Self::V031),
             _ => bail!("unsupported code-mod API {api}"),
         }
     }
@@ -81,6 +83,7 @@ impl ApiVersion {
             Self::V01 => "0.1",
             Self::V02 => "0.2",
             Self::V03 => "0.3",
+            Self::V031 => "0.3.1",
         }
     }
 }
@@ -232,7 +235,7 @@ impl Manifest {
             .map(|(id, spec)| (id.as_str(), spec.version()))
     }
 
-    /// The selected code-mod API. Fails for spellings other than `0.1`/`0.2`/`0.3`,
+    /// The selected code-mod API. Fails for spellings other than `0.1`/`0.2`/`0.3`/`0.3.1`,
     /// so callers holding a hand-built manifest see the same error as `parse`.
     pub fn api_version(&self) -> Result<ApiVersion> {
         ApiVersion::parse(&self.api)

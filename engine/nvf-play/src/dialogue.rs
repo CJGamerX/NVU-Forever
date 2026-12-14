@@ -830,7 +830,7 @@ pub fn held(g: &Game) -> bool {
 pub(crate) fn input(
     keys: crate::pad::ActionButtons<KeyCode>,
     controls: ControlInput,
-    scroll: Res<AccumulatedMouseScroll>,
+    (scroll, orbit): (Res<AccumulatedMouseScroll>, Option<Res<crate::dialogue_orbit::DialogueOrbit>>),
     time: (crate::pause::AidTime, Res<Time<Real>>),
     state: Res<State<PlayState>>,
     paused: Res<Paused>,
@@ -1038,7 +1038,10 @@ pub(crate) fn input(
             let len = conv.choices.len();
             let digits = [Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9];
             let pads = [Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9];
-            let wheel = scroll.delta.y;
+            // The free camera has the wheel and the pointer while the right button holds it
+            // (`crate::dialogue_orbit`, #6623): no scrolling and no hover then.
+            let camera_holds = orbit.as_deref().is_some_and(|o| o.grabs(controls.mouse.pressed(MouseButton::Right)));
+            let wheel = if camera_holds { 0.0 } else { scroll.delta.y };
             // The hand-built buttons ask as the tiles do, for the list they were spawned or last
             // brought up to date for.
             for (i, b) in clicks.iter().filter(|(_, b)| !touch_active && b.1 == list_now) {
@@ -1047,6 +1050,9 @@ pub(crate) fn input(
                     PointerState::Hovered => asked.hover = Some(b.0),
                     PointerState::None => {}
                 }
+            }
+            if camera_holds {
+                asked.hover = None;
             }
             let (up, down) = (keys.any_just_pressed([ArrowUp, KeyW]) || wheel > 0.0, keys.any_just_pressed([ArrowDown, KeyS]) || wheel < 0.0);
             // The list drawn from its file opens with nothing framed and the first press frames
