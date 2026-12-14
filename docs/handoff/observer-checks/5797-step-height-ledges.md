@@ -16,9 +16,9 @@ onto depends on the speed: 28 at a walk, up to 36 at a run [observed: synthetic 
 1. Hoover Dam, `HooverDamIntODeckStairs`, the stairs at 0x001321AC: walk up them without
    jumping, then run up them. Report whether the player gets onto the landing, and the
    feet's height on the last tread and on the landing.
-2. On level ground, place static boxes (`placeatme` of a crate or a plain box static
-   scaled to height, or the console's `setpos` on a flat-topped static) with tops 24, 28,
-   32 and 36 above the ground, each at least 64 deep. Walk into each, then run into each,
+2. On level ground, place flat-topped statics with the console (`placeatme`, then
+   `setscale` to the height) with tops 24, 28, 32 and 36 above the ground, each at least
+   64 deep. Walk into each, then run into each,
    straight on. Report which ones the player gets onto, and how (smoothly, a hitch on the
    edge, not at all).
 3. If 32 is climbed from level ground at a walk, the step height itself is higher than
