@@ -292,6 +292,12 @@ pub struct ModFiles {
     /// `&Game` readers stay allocation-free and `Send + Sync`; cleared on session writes)
     /// [design].
     ttw_karma_titles: OnceLock<crate::karma_titles::TtwKarmaTitles>,
+    /// `StewieGetValue`'s merged `nvse_stewie_tweaks.ini` + `Tweaks\INIs\*.ini` map
+    /// (`crate::stewie_inis::query_value`) with the session write [`Self::generation`] and
+    /// the [`roots_generation`] it was read at; read again when either moves [observed:
+    /// 2026-12-12, the script profiler, 244-plugin load order: `StewieGetValue` 2.9 ms a
+    /// call, every call reading and parsing every file again].
+    stewie_merged: Mutex<Option<StewieMerged>>,
     /// The INI readers' file texts as read from disk or the host ([`ModFiles::read_ini`]).
     /// A `Mutex` so `&self` readers can fill it and `Game` stays `Send + Sync`.
     ini_texts: Mutex<IniTexts>,
@@ -305,6 +311,9 @@ struct IniTexts {
     stamp: (u64, u64),
     texts: HashMap<String, Option<String>>,
 }
+
+/// `ModFiles::stewie_merged`: (session write generation, roots generation, the map).
+type StewieMerged = (u64, u64, Arc<crate::stewie_inis::StewieIniMap>);
 
 /// The folder of NVForever's layer standing for the game's own folder.
 const GAME_ROOT: &str = "GameRoot";
@@ -325,13 +334,17 @@ fn cell_text(v: &XVal) -> String {
 /// other systems. `None` for a path that could leave `base`: one that starts at a root
 /// (`\x`), names a drive or stream (`C:\x`, any `:`), or has a `.` or `..` part. Every
 /// part must be a plain name (`Component::Normal`), so a script's path stays under the
-/// folder it is meant for (CLAUDE.md charter; PR #1291 review).
+/// folder it is meant for (CLAUDE.md charter; PR #1291 review). A part that Windows
+/// would not take as a file of that name is refused too ([`windows_safe_part`], #7911).
 fn on_disk(base: &Path, rel: &str) -> Option<PathBuf> {
     if rel.starts_with(['\\', '/']) || rel.contains(':') {
         return None;
     }
     let mut p = base.to_path_buf();
     for part in rel.split(['\\', '/']).filter(|c| !c.is_empty()) {
+        if !windows_safe_part(part) {
+            return None;
+        }
         let mut c = Path::new(part).components();
         match (c.next(), c.next()) {
             (Some(Component::Normal(_)), None) => p.push(part),
@@ -339,6 +352,22 @@ fn on_disk(base: &Path, rel: &str) -> Option<PathBuf> {
         }
     }
     Some(p)
+}
+
+/// Whether Windows takes `part` as a plain file or folder name: not a device name
+/// (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`COM9`, `LPT1`-`LPT9`, any case, alone or before
+/// an extension, as `NUL.txt`) and not ending in a dot or a space, which Windows strips
+/// so that the name means another file [documented: Microsoft Learn, "Naming Files,
+/// Paths, and Namespaces"]. Checked on every system, so a script's path means the same
+/// file everywhere.
+fn windows_safe_part(part: &str) -> bool {
+    if part.ends_with(['.', ' ']) {
+        return false;
+    }
+    let stem = part.split('.').next().unwrap_or(part).trim_end_matches(' ').to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    !device
 }
 
 /// A folder under `base` by a Data-relative path, each part matched without regard to
@@ -795,6 +824,29 @@ impl ModFiles {
                 .map(|text| crate::karma_titles::TtwKarmaTitles::parse(&text))
                 .unwrap_or_default()
         })
+    }
+
+    /// The merged Stewie INI map `build` makes from these files, kept until a session
+    /// write or delete ([`Self::generation`]) or a change of the read roots
+    /// ([`roots_generation`]); `crate::stewie_inis::query_value` reads through it. A file
+    /// changed on disk by another program while the session runs is seen after the next
+    /// such change [design: the same rule as the other file caches here].
+    pub(crate) fn stewie_merged(&self, build: impl FnOnce(&Self) -> crate::stewie_inis::StewieIniMap) -> Arc<crate::stewie_inis::StewieIniMap> {
+        let key = (self.generation, roots_generation());
+        if let Ok(cached) = self.stewie_merged.lock() {
+            if let Some((generation, roots, map)) = cached.as_ref() {
+                if (*generation, *roots) == key {
+                    return Arc::clone(map);
+                }
+            }
+        }
+        // Read with the lock released (the build reads files); the key taken before it,
+        // so roots changed meanwhile make the next call read again.
+        let map = Arc::new(build(self));
+        if let Ok(mut cached) = self.stewie_merged.lock() {
+            *cached = Some((key.0, key.1, Arc::clone(&map)));
+        }
+        map
     }
 
     /// [`ModFiles::read_root`] for the other files of the crate.
@@ -2822,6 +2874,23 @@ mod path_tests {
         assert_eq!(on_disk(base, "Config//x.ini"), Some(base.join("Config").join("x.ini")));
         for bad in ["..\\..\\x", "../x", "Config\\..\\..\\x", "C:\\x", "C:x", "\\x", "/x", ".\\x", "x:stream", "\\\\server\\share\\x"] {
             assert_eq!(on_disk(base, bad), None, "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod on_disk_tests {
+    use super::on_disk;
+    use std::path::Path;
+
+    #[test]
+    fn refuses_device_names_and_trailing_dots_and_spaces() {
+        let base = Path::new("base");
+        for bad in ["NUL", "con", "Sound\\aux.txt", "COM1", "lpt9.log", "x\\NUL .txt", "name.", "name ", "dir.\\x.txt", "..", "C:\\x", "\\x"] {
+            assert_eq!(on_disk(base, bad), None, "{bad}");
+        }
+        for good in ["Sound\\x.wav", "COM10.txt", "console.txt", "NULL", "LPT0", "a.b.c", "Config/My Mod.ini"] {
+            assert!(on_disk(base, good).is_some(), "{good}");
         }
     }
 }

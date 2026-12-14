@@ -73,6 +73,110 @@ pub const GLANCE_HOLD: f32 = 0.31;
 /// The setting's key (`crate::settings`).
 pub const SETTING_KEY: &str = "PipBoyGlance";
 
+/// The keys of the glance's two size rows (Gameplay › Game, `crate::settings`, #6621): the screen
+/// held on the arm in first person, and the flat screen drawn in the lower left in third person
+/// (`super::glance_flat`).
+pub const SIZE_FIRST_KEY: &str = "pipboy-glance-size-first-person";
+/// See [`SIZE_FIRST_KEY`].
+pub const SIZE_THIRD_KEY: &str = "pipboy-glance-size-third-person";
+
+/// The sizes the two rows offer, against the glance's own size (1, the look before the rows)
+/// [design, #6621: small enough to keep the world in view, large enough to read on a small or
+/// far screen; six choices, so a list].
+pub const SIZES: [f32; 6] = [0.7, 0.85, 1.0, 1.15, 1.3, 1.5];
+
+/// The glance's size in first and in third person (#6621), each one of [`SIZES`]: 1 keeps the
+/// look it had before the rows. Read by nvforever `player_body.rs` (the arm's lens, through
+/// [`first_person_frame`]) and `super::flat_screen` (the flat image, [`third_person_scale`]).
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+pub struct GlanceSize {
+    pub first_person: f32,
+    pub third_person: f32,
+}
+
+impl Default for GlanceSize {
+    fn default() -> Self {
+        GlanceSize { first_person: 1.0, third_person: 1.0 }
+    }
+}
+
+/// The view's vertical field of view (radians) the first-person glance's place was tuned at:
+/// the game's default field of view, 75 degrees across 4:3 [design: `player_body.rs`
+/// `GLANCE_SHIFT` was picked at nvforever's `--fov` default, 75]. See [`fov_share`].
+pub fn tuned_vfov() -> f32 {
+    crate::free_cam::vertical_fov(75.0)
+}
+
+/// How far the first-person glance's shift is stretched at a view of vertical field of view
+/// `vfov` (radians) so that it lands on the same part of the screen as at [`tuned_vfov`]: 1
+/// there. The arm itself is drawn the same share of the screen at any field of view (its lens
+/// magnification divides the view's out, `player_body::arms_magnification`), but the shift is a
+/// distance across the view at the arm's depth, which the screen shows smaller as the view
+/// widens; stretched by the ratio of the half-angles' tangents it shows the same [design, #6621:
+/// the glance stays in the lower left at a wide or narrow field of view].
+pub fn fov_share(vfov: f32) -> f32 {
+    let tuned = tuned_vfov();
+    if !vfov.is_finite() || vfov <= 0.0 || vfov >= std::f32::consts::PI || vfov == tuned {
+        return 1.0;
+    }
+    (vfov / 2.0).tan() / (tuned / 2.0).tan()
+}
+
+/// The first-person glance's lens scale and shift (`player_body.rs` `GLANCE_SCALE`,
+/// `GLANCE_SHIFT`, passed in as `scale` and `shift`) for the size chosen and a view of vertical
+/// field of view `vfov` (radians): the scale times the size, so the screen is drawn that much
+/// bigger or smaller; the shift kept on the same part of the screen at any field of view
+/// ([`fov_share`]). At size 1 and the default field of view they are as given.
+pub fn first_person_frame(scale: f32, shift: Vec2, size: f32, vfov: f32) -> (f32, Vec2) {
+    (scale * fit_size(size), shift * fov_share(vfov))
+}
+
+/// The third-person (flat) glance's size against the screen menu's: `base`
+/// (`super::GLANCE_FLAT_SCALE`) times the size chosen.
+pub fn third_person_scale(base: f32, size: f32) -> f32 {
+    base * fit_size(size)
+}
+
+/// `size` as one of [`SIZES`]' range: a stray number (an edited INI) cannot hide the glance or
+/// blow it up past the largest choice.
+fn fit_size(size: f32) -> f32 {
+    if size.is_finite() {
+        size.clamp(SIZES[0], SIZES[SIZES.len() - 1])
+    } else {
+        1.0
+    }
+}
+
+fn size_names() -> Vec<String> {
+    SIZES.iter().map(|s| format!("{:.0}%", s * 100.0)).collect()
+}
+
+fn size_name(size: f32) -> String {
+    size_names()[crate::settings::nearest(&SIZES, size)].clone()
+}
+
+/// A choice of the size rows from its name, or (an INI edited by hand) a number: a share
+/// (1.15) or a percentage (115).
+fn size_of(text: &str) -> Option<f32> {
+    crate::settings::choice_of(text, &size_names(), |v| crate::settings::nearest(&SIZES, if v > 2.0 { v / 100.0 } else { v })).map(|i| SIZES[i])
+}
+
+fn first_chosen(w: &World) -> String {
+    size_name(w.resource::<GlanceSize>().first_person)
+}
+
+fn third_chosen(w: &World) -> String {
+    size_name(w.resource::<GlanceSize>().third_person)
+}
+
+fn take_first(w: &mut World, text: &str) -> bool {
+    size_of(text).map(|s| w.resource_mut::<GlanceSize>().first_person = s).is_some()
+}
+
+fn take_third(w: &mut World, text: &str) -> bool {
+    size_of(text).map(|s| w.resource_mut::<GlanceSize>().third_person = s).is_some()
+}
+
 /// The glance's setting, and the arm's phase as the body and the crosshair read it: a mirror of
 /// the Pip-Boy's while it is the live one ([`mirror`]).
 #[derive(Resource, Debug)]
@@ -209,7 +313,7 @@ pub fn face_rising(face: GlanceFace, n: [f32; 3], to_eye: [f32; 3]) -> Option<(G
 }
 
 pub(super) fn setup(app: &mut App) {
-    app.init_resource::<GlanceFace>().init_resource::<Glance>().init_resource::<ControlHold>().init_resource::<crate::pad::LiveKeys>();
+    app.init_resource::<GlanceFace>().init_resource::<GlanceSize>().init_resource::<Glance>().init_resource::<ControlHold>().init_resource::<crate::pad::LiveKeys>();
     crate::settings::add_setting(
         app,
         crate::settings::Setting {
@@ -222,6 +326,17 @@ pub(super) fn setup(app: &mut App) {
             set: |w, on| w.resource_mut::<Glance>().on = on,
             slider: None,
         },
+    );
+    let size_row = |key: &'static str, label: &'static str, note: &'static str| crate::settings::Setting { key, group: crate::pause::GROUP_MENUS, label, note, switches: "", get: |_| false, set: |_, _| {}, slider: None };
+    crate::settings::add_choice_list(
+        app,
+        size_row(SIZE_FIRST_KEY, "Pip-Boy glance size, first person", "How big the Pip-Boy glance's screen is drawn on the arm in first person. It keeps its place at any field of view."),
+        crate::settings::ChoiceList { names: |_| size_names(), chosen: first_chosen, pick: take_first, save: first_chosen, load: take_first, ask_keep: false },
+    );
+    crate::settings::add_choice_list(
+        app,
+        size_row(SIZE_THIRD_KEY, "Pip-Boy glance size, third person", "How big the Pip-Boy glance's screen is drawn in the lower left in third person."),
+        crate::settings::ChoiceList { names: |_| size_names(), chosen: third_chosen, pick: take_third, save: third_chosen, load: take_third, ask_keep: false },
     );
 }
 
@@ -599,6 +714,76 @@ pub(super) fn hold_controls(pip: Res<PipBoy>, bindings: Res<crate::bindings::Bin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The first-person size and place (#6621): unchanged at size 1 and the default field of view;
+    /// the scale follows the size; the shift lands on the same share of the screen at any field of view.
+    #[test]
+    fn the_first_person_glance_keeps_its_look_by_default_and_its_place_at_any_fov() {
+        let (scale, shift) = (0.46, Vec2::new(-7.2, -1.9));
+        let tuned = crate::free_cam::vertical_fov(75.0);
+        assert_eq!(first_person_frame(scale, shift, 1.0, tuned), (scale, shift), "today's look, exactly");
+        assert_eq!(fov_share(tuned), 1.0);
+        for fov in [55.0_f32, 75.0, 90.0, 110.0] {
+            let v = crate::free_cam::vertical_fov(fov);
+            for size in SIZES {
+                let (k, at) = first_person_frame(scale, shift, size, v);
+                assert!((k - scale * size).abs() < 1e-6, "the size scales the lens: {fov} {size}");
+                // A distance across the view at one depth shows as its share of the half-view's tangent.
+                let on_screen = at / (v / 2.0).tan();
+                let tuned_on_screen = shift / (tuned / 2.0).tan();
+                assert!((on_screen - tuned_on_screen).length() < 1e-4, "{fov} degrees, size {size}: {on_screen} against {tuned_on_screen}");
+            }
+        }
+        // Wider than the default: the shift stretches; narrower: it shrinks.
+        assert!(fov_share(crate::free_cam::vertical_fov(100.0)) > 1.0);
+        assert!(fov_share(crate::free_cam::vertical_fov(60.0)) < 1.0);
+        // No usable angle: as tuned.
+        for bad in [0.0, -1.0, f32::NAN, std::f32::consts::PI] {
+            assert_eq!(fov_share(bad), 1.0, "{bad}");
+        }
+    }
+
+    /// The third-person (flat) size: the base times the size, the base at 1; a stray stored number is
+    /// held to the list's range.
+    #[test]
+    fn the_third_person_glance_is_scaled_by_its_size() {
+        let base = 0.42;
+        assert_eq!(third_person_scale(base, 1.0), base);
+        assert!((third_person_scale(base, 0.7) - 0.294).abs() < 1e-6);
+        assert!((third_person_scale(base, 1.5) - 0.63).abs() < 1e-6);
+        assert!((third_person_scale(base, 9.0) - 0.63).abs() < 1e-6, "no larger than the largest choice");
+        assert!((third_person_scale(base, 0.0) - 0.294).abs() < 1e-6, "no smaller than the smallest");
+        assert_eq!(third_person_scale(base, f32::NAN), base);
+        assert_eq!(first_person_frame(0.46, Vec2::ZERO, f32::INFINITY, 1.0).0, 0.46);
+    }
+
+    /// The two rows: lists of six (so never sliders), 100% by default, each its own view's size, and the
+    /// INI's text read back by name or by number.
+    #[test]
+    fn the_size_rows_are_lists_that_keep_each_views_size() {
+        let mut app = App::new();
+        setup(&mut app);
+        let w = app.world_mut();
+        assert_eq!(*w.resource::<GlanceSize>(), GlanceSize::default());
+        assert_eq!(size_names(), ["70%", "85%", "100%", "115%", "130%", "150%"]);
+        assert!(SIZES.len() <= crate::settings::LIST_MOST, "a list, not a slider");
+        assert_eq!((first_chosen(w), third_chosen(w)), ("100%".to_string(), "100%".to_string()));
+        assert!(take_first(w, "130%"));
+        assert_eq!(w.resource::<GlanceSize>().first_person, 1.3);
+        assert_eq!(w.resource::<GlanceSize>().third_person, 1.0, "the other view's size stays");
+        assert!(take_third(w, "85"), "a percentage");
+        assert_eq!(w.resource::<GlanceSize>().third_person, 0.85);
+        assert!(take_third(w, "1.15"), "a share");
+        assert_eq!(third_chosen(w), "115%");
+        assert!(!take_first(w, "huge"));
+        assert_eq!(first_chosen(w), "130%");
+        let settings = w.resource::<crate::settings::Settings>();
+        for key in [SIZE_FIRST_KEY, SIZE_THIRD_KEY] {
+            let i = settings.index(key).unwrap_or_else(|| panic!("{key} registered"));
+            assert!(settings.choices(i).is_some(), "{key} is a list");
+            assert!(settings.list()[i].note.chars().count() <= crate::settings::NOTE_BUDGET, "{key}'s note");
+        }
+    }
 
     /// The page buttons (#6622): the three pages in the device's order, side by side across the small
     /// screen's width, all over the screen and none on it.

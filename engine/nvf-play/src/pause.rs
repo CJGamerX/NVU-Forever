@@ -1780,8 +1780,9 @@ pub struct PauseView {
     keep_selected: usize,
     /// The load page asks whether to delete the save at this row.
     delete_ask: Option<usize>,
-    /// The load page asks whether to load the save at this row, which a newer nightly made,
-    /// and says why (`fnv_save::SaveHeader::nightly_warning`, docs/design/nightly-channel.md §6).
+    /// The load page asks whether to load the save at this row, which a newer build or save
+    /// format made, and says why (`fnv_save::SaveHeader::load_warning`; a nightly's,
+    /// docs/design/nightly-channel.md §6; a newer release's or format's, #7912).
     load_ask: Option<(usize, String)>,
     /// The save page asks whether to overwrite the manual save at this index in
     /// `LoadList::saves`, and whether Yes (true) or No (false, default) is focused.
@@ -4490,14 +4491,14 @@ pub(crate) struct CaptureText;
 /// the keyboard's messages read, the search's keys kept for the pause menu while the
 /// search is open, and the keyboard held for it then ([`crate::bindings::KeyboardCapture`])
 /// [design: #1953].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn collect_search_keys(
     (mut typed, switching): (MessageReader<KeyboardInput>, Option<Res<crate::pad::SwitchingInput>>),
     keys: crate::pad::ActionButtons<KeyCode>,
     paused: Option<Res<Paused>>,
     page: Option<Res<Page>>,
     view: Option<Res<PauseView>>,
-    (form, live_tool): (Option<Res<FormOver>>, Option<Res<crate::live_tool::LiveTool>>),
+    (form, live_tool, creator): (Option<Res<FormOver>>, Option<Res<crate::live_tool::LiveTool>>, Option<Res<crate::creator::CreatorMenu>>),
     mut out: ResMut<SearchKeys>,
     mut capture: ResMut<crate::bindings::KeyboardCapture>,
 ) {
@@ -4508,8 +4509,9 @@ fn collect_search_keys(
     );
     let modifiers = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight, KeyCode::AltLeft, KeyCode::AltRight, KeyCode::SuperLeft, KeyCode::SuperRight]);
     out.0 = if open { search_keys(&events, modifiers) } else { Vec::new() };
-    // A live tool's text field (nvforever's visual preset editor) holds the keys too.
-    let typing = live_tool.is_some_and(|t| t.typing());
+    // A live tool's text field (nvforever's visual preset editor) or the character creator's
+    // preset name box holds the keys too.
+    let typing = live_tool.is_some_and(|t| t.typing()) || creator.is_some_and(|c| c.is_typing());
     capture.set_if_neq(crate::bindings::KeyboardCapture(open || form.is_some_and(|f| f.0) || typing));
 }
 
@@ -6173,8 +6175,9 @@ fn choose(
                 ) {
                     return;
                 }
-                // A save a newer nightly made asks first (docs/design/nightly-channel.md §6).
-                if let Some(warning) = header.nightly_warning(nvf_build::this()) {
+                // A save a newer build or save format made asks first (a nightly's,
+                // docs/design/nightly-channel.md §6; a newer release's or format's, #7912).
+                if let Some(warning) = header.load_warning(nvf_build::this()) {
                     info!("pause menu: load {}? {warning}", stem(path));
                     view.load_ask = Some((i, warning));
                     menu.list.import.status = None;
@@ -7124,6 +7127,10 @@ fn finish_resume(world: &mut World) {
         release_resume(world);
     }
 }
+
+/// The Mods page's nine past blank pages, one test each (#7901).
+#[cfg(test)]
+mod mods_page_regressions;
 
 #[cfg(test)]
 mod tests {
