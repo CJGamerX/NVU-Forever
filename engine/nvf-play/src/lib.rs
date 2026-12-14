@@ -12,6 +12,11 @@
 //! [`dialogue_look`] turns the player's view to the actor they talk to.
 
 pub mod after_combat;
+pub mod armwrestle;
+pub mod armwrestle_coop;
+pub mod drink_coop;
+pub mod drink_contest;
+pub mod drink_world;
 pub mod mem_status;
 pub mod game_files;
 pub mod activate;
@@ -32,6 +37,7 @@ pub mod clutter_pose;
 pub mod collision_view;
 pub mod creator;
 pub mod combat;
+pub mod remote_shot;
 pub mod compass;
 pub mod compass_strip;
 pub mod clipboard;
@@ -57,6 +63,7 @@ pub mod controller_aim;
 pub mod coop_companions;
 pub mod coop_downed;
 pub mod coop_hold;
+pub mod coop_skip;
 pub mod coop_mates;
 pub mod coop_subtitles;
 pub mod coop_social;
@@ -134,6 +141,7 @@ pub mod marker_added;
 pub mod vanity;
 pub mod grenade_indicator;
 pub mod hud_needs;
+pub mod hud_probe;
 pub mod hud_target;
 pub mod aim_assist;
 pub mod knockouts;
@@ -597,7 +605,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(tiles::TilesPlugin)
             .add_plugins(pipboy::PipBoyPlugin)
             .add_plugins(terminal::TerminalPlugin)
-            .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin))
+            .add_plugins((coop_hold::CoopHoldPlugin, coop_downed::CoopDownedPlugin, coop_mates::CoopMatesPlugin, coop_subtitles::CoopSubtitlesPlugin, coop_skip::CoopSkipPlugin))
             .add_plugins(tutorial_menu::TutorialMenuPlugin)
             .add_plugins(book_menu::BookMenuPlugin)
             .add_plugins(credits::CreditsPlugin)
@@ -624,6 +632,11 @@ impl Plugin for PlayPlugin {
             .add_plugins(save::SavePlugin)
             .add_plugins(main_menu::MainMenuPlugin)
             .add_plugins(lobby::LobbyPlugin)
+            // Arm wrestling at the saloon's table (an Extra co-op game, `extra_games`).
+            .add_plugins((armwrestle::ArmWrestlePlugin, armwrestle_coop::ArmCoopPlugin))
+            // The drinking contest at the saloon's bar (an Extra co-op game): the game, its stake page and
+            // co-op, and its bottle in the world.
+            .add_plugins((drink_contest::DrinkContestPlugin, drink_coop::DrinkCoopPlugin, drink_world::DrinkWorldPlugin))
             // Co-op's social layer: the interaction wheel, one conversation per NPC, name
             // tags and pings, emotes (nothing runs outside a session but the emote wheel).
             .add_plugins((coop_social::CoopSocialPlugin, coop_companions::CoopCompanionsPlugin, coop_talk::CoopTalkPlugin, extra_games::ExtraGamesPlugin, coop_party::CoopPartyPlugin, lobby_settings::LobbySettingsPlugin, world_marks::WorldMarksPlugin, emotes::EmotesPlugin, safe_zone::SafeZonePlugin))

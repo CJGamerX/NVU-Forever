@@ -796,6 +796,10 @@ pub struct Quantity {
     /// The row it is for.
     pub side: Side,
     pub row: usize,
+    /// Stable item identity when the list can reorder while the prompt is open (co-op barter).
+    pub item: Option<FormId>,
+    /// Stable row-units identity when multiple rows share `item` (condition/mods in co-op barter).
+    pub units: Option<Units>,
     /// The stack's size, the most it can move.
     pub max: i32,
     pub amount: i32,
@@ -2538,10 +2542,22 @@ impl MenuModel {
             cmd,
             side: self.focus,
             row: self.selected[self.focus as usize],
+            item: None,
+            units: None,
             max,
             amount: max,
             label: None,
         })
+    }
+
+    /// The live row a quantity prompt targets, preferring its stable unit/item identity when set.
+    pub fn quantity_row(&self, q: &Quantity) -> Option<&Row> {
+        let rows = &self.list(q.side).rows;
+        match (q.units, q.item) {
+            (Some(units), _) => rows.iter().find(|r| r.units() == units),
+            (None, Some(item)) => rows.iter().find(|r| r.item == item),
+            (None, None) => rows.get(q.row),
+        }
     }
 
     /// The weapon units an inventory drop is about to commit, if any.
@@ -3012,7 +3028,7 @@ pub fn report_progress_fixture(mode: Mode, step: usize) -> MenuModel {
         m.category[0] = Category::Weapons;
     }
     if step >= 4 {
-        m.quantity = Some(Quantity { cmd: Command::One, side: Side::Player, row: 0, max: 3, amount: 1, label: None });
+        m.quantity = Some(Quantity { cmd: Command::One, side: Side::Player, row: 0, item: None, units: None, max: 3, amount: 1, label: None });
     }
     if step >= 5 {
         m.quantity.as_mut().unwrap().amount = 2;

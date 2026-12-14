@@ -162,7 +162,29 @@ pub enum VmError {
     /// class argument) [observed: w4g_05_isactordetected_and_setclass_invalid].
     #[error("{0}")]
     RuntimeAbort(String),
+    /// Statements, an expression or an array nested deeper than the VM walks
+    /// ([`VM_NESTING`], [`MAX_ARRAY_NESTING`]), or a deep copy past
+    /// [`MAX_ARRAYS_WALKED`]: the run stops instead of overflowing the stack (#7909).
+    #[error("{0}")]
+    TooDeep(&'static str),
 }
+
+/// How deep the VM follows statements inside statements and expressions inside
+/// expressions before it stops the run with [`VmError::TooDeep`]: twice
+/// [`crate::MAX_NESTING`], so whatever the compiler and the decoder let through runs, and
+/// a tree built some other way still cannot overflow the stack [decision: #7909].
+pub const VM_NESTING: usize = 2 * crate::MAX_NESTING;
+
+/// How deep `$`, Ar_DeepCopy and Ar_DeepEquals follow arrays inside arrays [decision:
+/// #7909: arrays are a script's data, not its text, so more room than
+/// [`crate::MAX_NESTING`]; maps of arrays of maps in mods go a few levels deep].
+pub const MAX_ARRAY_NESTING: usize = 256;
+
+/// The most arrays one Ar_DeepCopy makes, and one `$` or PrintVar writes out [decision:
+/// #7909]. An array met on two paths is copied and written once per path (see
+/// [`copy_array`]), so arrays that share their entries (`[b, b]`, `b = [c, c]`, …) would
+/// otherwise make 2^depth copies or pieces of text.
+pub const MAX_ARRAYS_WALKED: usize = 100_000;
 
 /// What the VM needs from the game. Every method may fail with a message; a failure
 /// aborts the running script (the host decides which problems are failures and which
@@ -508,6 +530,9 @@ pub struct Vm<'t, 'h> {
     /// Nesting depth inside `stray_chain` subslices; prevents a `Stmt::Label` inside a stray
     /// arm from recording a subslice-relative index into `labels` or `loop_labels`.
     in_stray_arm: u32,
+    /// Statement lists and extended expressions being run inside each other
+    /// ([`VM_NESTING`]).
+    nest: usize,
 }
 
 impl<'t, 'h> Vm<'t, 'h> {
@@ -527,6 +552,7 @@ impl<'t, 'h> Vm<'t, 'h> {
             labels: Vec::new(),
             loop_labels: Vec::new(),
             in_stray_arm: 0,
+            nest: 0,
         }
     }
 
@@ -877,6 +903,16 @@ impl<'t, 'h> Vm<'t, 'h> {
 
     /// [`Vm::list`] from the statement at `start`.
     fn list_from(&mut self, stmts: &[Stmt], in_else: bool, start: usize) -> Result<Flow, VmError> {
+        if self.nest >= VM_NESTING {
+            return Err(VmError::TooDeep("statements nested too deep"));
+        }
+        self.nest += 1;
+        let r = self.list_from_in(stmts, in_else, start);
+        self.nest -= 1;
+        r
+    }
+
+    fn list_from_in(&mut self, stmts: &[Stmt], in_else: bool, start: usize) -> Result<Flow, VmError> {
         let mut i = start;
         while i < stmts.len() {
             self.step()?;
@@ -1612,12 +1648,48 @@ mod w6d11_sv_set_tests;
 /// An array met twice on separate paths (`[b, b]`) is copied twice, so the copies stay
 /// apart, as before #1089 [documented: Ar DeepCopy, "all the way down"; hypothesis: the
 /// original also copies each entry apart, not probed].
-fn copy_array(store: &mut ExtStore, id: u32, deep: bool) -> u32 {
+///
+/// A deep copy of arrays nested deeper than [`MAX_ARRAY_NESTING`], or one that would make
+/// more than [`MAX_ARRAYS_WALKED`] arrays, is refused before anything is copied (#7909).
+fn copy_array(store: &mut ExtStore, id: u32, deep: bool) -> Result<u32, VmError> {
     if !deep {
-        let Some(a) = store.array(id).cloned() else { return 0 };
-        return store.new_array(a.kind, a.entries);
+        let Some(a) = store.array(id).cloned() else { return Ok(0) };
+        return Ok(store.new_array(a.kind, a.entries));
     }
-    deep_copy(store, id, &mut std::collections::HashMap::new())
+    deep_copy_size(store, id, &mut Vec::new(), &mut std::collections::HashMap::new())?;
+    Ok(deep_copy(store, id, &mut std::collections::HashMap::new()))
+}
+
+/// How many arrays [`deep_copy`] makes for `id` (an entry leading back to an array on
+/// `path` makes none), or the error past [`MAX_ARRAY_NESTING`] or [`MAX_ARRAYS_WALKED`].
+/// `sizes` keeps each array's count, so counting arrays that share their entries costs no
+/// more than the arrays there are. For arrays that lead back to themselves a count kept
+/// from another path is an estimate, which is all the limit needs.
+fn deep_copy_size(store: &ExtStore, id: u32, path: &mut Vec<u32>, sizes: &mut std::collections::HashMap<u32, usize>) -> Result<usize, VmError> {
+    if path.contains(&id) {
+        return Ok(0);
+    }
+    if let Some(&n) = sizes.get(&id) {
+        return Ok(n);
+    }
+    let Some(a) = store.array(id) else { return Ok(0) };
+    if path.len() >= MAX_ARRAY_NESTING {
+        return Err(VmError::TooDeep("arrays nested too deep"));
+    }
+    path.push(id);
+    let mut n = 1usize;
+    for (_, v) in &a.entries {
+        if let XVal::Array(c) = v {
+            n = n.saturating_add(deep_copy_size(store, *c, path, sizes)?);
+            if n > MAX_ARRAYS_WALKED {
+                path.pop();
+                return Err(VmError::TooDeep("a deep copy that would make too many arrays"));
+            }
+        }
+    }
+    path.pop();
+    sizes.insert(id, n);
+    Ok(n)
 }
 
 fn deep_copy(store: &mut ExtStore, id: u32, copies: &mut std::collections::HashMap<u32, u32>) -> u32 {
@@ -1650,27 +1722,46 @@ fn deep_copy(store: &mut ExtStore, id: u32, copies: &mut std::collections::HashM
 /// [documented: Ar DeepEquals].
 /// A pair of arrays met again on the way down is taken as equal, so arrays that hold
 /// themselves compare without end (#1089).
-fn deep_equal(store: &ExtStore, a: &XVal, b: &XVal) -> bool {
-    deep_equal_in(store, a, b, &mut std::collections::HashSet::new())
+/// One more array written out on `path`: the error past [`MAX_ARRAY_NESTING`] deep or
+/// [`MAX_ARRAYS_WALKED`] in all (#7909).
+fn walk_one_more(path: &[u32], walked: &mut usize) -> Result<(), VmError> {
+    if path.len() >= MAX_ARRAY_NESTING {
+        return Err(VmError::TooDeep("arrays nested too deep"));
+    }
+    *walked += 1;
+    if *walked > MAX_ARRAYS_WALKED {
+        return Err(VmError::TooDeep("an array that would write too many arrays"));
+    }
+    Ok(())
 }
 
-fn deep_equal_in(store: &ExtStore, a: &XVal, b: &XVal, seen: &mut std::collections::HashSet<(u32, u32)>) -> bool {
-    match (a, b) {
+/// Arrays nested deeper than [`MAX_ARRAY_NESTING`] are an error (#7909).
+fn deep_equal(store: &ExtStore, a: &XVal, b: &XVal) -> Result<bool, VmError> {
+    deep_equal_in(store, a, b, &mut std::collections::HashSet::new(), 0)
+}
+
+fn deep_equal_in(store: &ExtStore, a: &XVal, b: &XVal, seen: &mut std::collections::HashSet<(u32, u32)>, depth: usize) -> Result<bool, VmError> {
+    Ok(match (a, b) {
         (XVal::Array(x), XVal::Array(y)) => match (store.array(*x), store.array(*y)) {
             (None, None) => true,
             (Some(_), Some(_)) if !seen.insert((*x, *y)) => true,
+            (Some(_), Some(_)) if depth >= MAX_ARRAY_NESTING => return Err(VmError::TooDeep("arrays nested too deep")),
             (Some(p), Some(q)) => {
-                p.entries.len() == q.entries.len()
-                    && p.entries
-                        .iter()
-                        .zip(&q.entries)
-                        .all(|(e, f)| e.0.cmp(&f.0) == std::cmp::Ordering::Equal && deep_equal_in(store, &e.1, &f.1, seen))
+                if p.entries.len() != q.entries.len() {
+                    return Ok(false);
+                }
+                for (e, f) in p.entries.iter().zip(&q.entries) {
+                    if e.0.cmp(&f.0) != std::cmp::Ordering::Equal || !deep_equal_in(store, &e.1, &f.1, seen, depth + 1)? {
+                        return Ok(false);
+                    }
+                }
+                true
             }
             _ => false,
         },
         (XVal::Num(0.0), XVal::Array(y)) | (XVal::Array(y), XVal::Num(0.0)) => store.array(*y).is_none(),
         _ => a == b,
-    }
+    })
 }
 
 /// A number as `$` and ToString write it: C `%g` formatting (6 significant digits,
@@ -2012,6 +2103,16 @@ impl Vm<'_, '_> {
     /// Arrays and the extender's own functions are tasks B3 and D, and stop the statement
     /// with `NotBuilt`.
     pub fn xeval(&mut self, e: &XExpr) -> Result<XVal, VmError> {
+        if self.nest >= VM_NESTING {
+            return Err(VmError::TooDeep("an expression nested too deep"));
+        }
+        self.nest += 1;
+        let v = self.xeval_in(e);
+        self.nest -= 1;
+        v
+    }
+
+    fn xeval_in(&mut self, e: &XExpr) -> Result<XVal, VmError> {
         Ok(match e {
             XExpr::Num { value, text } => XVal::Num(literal(text, *value)),
             XExpr::Str { s } => XVal::Str(literal_codes(s)),
@@ -2203,19 +2304,21 @@ impl Vm<'_, '_> {
     /// `[hypothesis]`; cycle detection (`path.contains(inner)` -> `"array #{inner}"`) is
     /// `[design]`.
     fn stringize_array(&mut self, id: u32) -> Result<String, VmError> {
-        self.stringize_array_in(id, &mut Vec::new())
+        self.stringize_array_in(id, &mut Vec::new(), &mut 0)
     }
 
-    fn stringize_array_in(&mut self, id: u32, path: &mut Vec<u32>) -> Result<String, VmError> {
+    /// `walked`: arrays written so far ([`MAX_ARRAYS_WALKED`]).
+    fn stringize_array_in(&mut self, id: u32, path: &mut Vec<u32>, walked: &mut usize) -> Result<String, VmError> {
         let Some(arr) = self.store()?.array(id).cloned() else {
             return Ok(format!("array ID {id} (invalid)"));
         };
+        walk_one_more(path, walked)?;
         path.push(id);
         let mut parts = Vec::new();
         for (k, v) in &arr.entries {
             let vt = match v {
                 XVal::Array(inner) if path.contains(inner) => format!("array #{inner}"),
-                XVal::Array(inner) => self.stringize_array_in(*inner, path)?,
+                XVal::Array(inner) => self.stringize_array_in(*inner, path, walked)?,
                 XVal::Str(s) => format!("{s:?}"),
                 other => self.text_of(other)?,
             };
@@ -2233,17 +2336,18 @@ impl Vm<'_, '_> {
     /// array already being written further out is written `array #n`, as Ar_Dump writes a
     /// nested one, so an array holding itself ends (#1089).
     fn brief_array(&mut self, id: u32) -> Result<String, VmError> {
-        self.brief_array_in(id, &mut Vec::new())
+        self.brief_array_in(id, &mut Vec::new(), &mut 0)
     }
 
-    fn brief_array_in(&mut self, id: u32, path: &mut Vec<u32>) -> Result<String, VmError> {
+    fn brief_array_in(&mut self, id: u32, path: &mut Vec<u32>, walked: &mut usize) -> Result<String, VmError> {
         let Some(arr) = self.store()?.array(id).cloned() else { return Ok("(no array)".into()) };
+        walk_one_more(path, walked)?;
         path.push(id);
         let mut parts = Vec::new();
         for (k, v) in &arr.entries {
             let vt = match v {
                 XVal::Array(inner) if path.contains(inner) => format!("array #{inner}"),
-                XVal::Array(inner) => self.brief_array_in(*inner, path)?,
+                XVal::Array(inner) => self.brief_array_in(*inner, path, walked)?,
                 other => self.text_of(other)?,
             };
             parts.push(match (arr.kind, k) {
@@ -2816,7 +2920,7 @@ impl Vm<'_, '_> {
             "ar_copy" | "ar_deepcopy" => {
                 let a = val(self, 0)?;
                 let id = array_of(&a).ok_or_else(|| VmError::Type(format!("{n} of an empty array variable")))?;
-                Ok(XVal::Array(copy_array(self.store()?, id, n == "ar_deepcopy")))
+                Ok(XVal::Array(copy_array(self.store()?, id, n == "ar_deepcopy")?))
             }
             // [documented: Ar Find] optionally within a range of keys; an uninitialized
             // (`Ar_Null` / `0`) array variable returns `Ar_BadNumericIndex` (`-99999.0`)
@@ -2986,7 +3090,7 @@ impl Vm<'_, '_> {
             "ar_deepequals" => {
                 let (a, b) = (val(self, 0)?, val(self, 1)?);
                 let store = self.store()?;
-                num(if deep_equal(store, &a, &b) { 1.0 } else { 0.0 })
+                num(if deep_equal(store, &a, &b)? { 1.0 } else { 0.0 })
             }
             "ar_dump" => {
                 let a = val(self, 0)?;

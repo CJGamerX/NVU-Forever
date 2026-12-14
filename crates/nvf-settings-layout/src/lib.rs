@@ -174,7 +174,9 @@ pub const NVF_FEATURES_KEYS: [&str; 28] = [
 pub const SECTIONS: &[Section] = &[
     // #2688's sound cover with the game's own rules (a bigger gameplay change: NVF Features is the
     // owner's call, recommended to them, not moved there).
-    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
+    // The Pip-Boy glance's two size rows right after Use Pip-Boy, the glance's own switch being the NVF
+    // Features tab's (#6621).
+    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
     // "V.A.T.S." as the data spells it (MESG `HelpVATS`).
     section("Gameplay", Some("V.A.T.S."), &["vats-style", "vats-slowdown", "kill-camera"]),
     // The detached camera's 360-degree movement rows right after its switch: the list, the
@@ -185,15 +187,16 @@ pub const SECTIONS: &[Section] = &[
     // The vanity camera on a key after the holstered camera spot, its three sliders right
     // after it [owner 2026-12-07, #6536].
     section("Gameplay", Some("Camera"), &["detached-camera", "detached-camera-sneak", "detached-camera-weapon-out", "detached-camera-idles", "detached-camera-lean", "detached-camera-turn", "detached-camera-face-turn", "holstered-camera", "holstered-camera-x", "holstered-camera-z", "aim-shoulder-camera", "aim-shoulder-camera-x", "aim-shoulder-camera-z", "aim-shoulder-camera-distance", "vanity-camera-key", "vanity-camera-swing-x", "vanity-camera-swing-y", "vanity-camera-distance", "true-iron-sights", "aim-down-sights", "first-person-body", "weapon-lower", "gore-shake", "field-of-view", "viewmodel-field-of-view"]),
-    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync"]),
+    section("Gameplay", Some("Dialogue"), &["dialogue-zoom", "dialogue-free-camera", "dialogue-look", "dialogue-recentre", "menu-pause", "dialogue-goodbye-hint", "lip-sync", "dialogue-subtitles", "general-subtitles"]),
     section("Gameplay", Some("Saving"), &["autosave-travel", "autosave-fast-travel", "autosave-wait", "autosave-sleep", "autosave-scripts"]),
     section("Gameplay", Some("Combat"), &["localized-dt-dr"]),
     section("Gameplay", Some("Menus"), &["quantity-select-short-keys"]),
     section("Gameplay", Some("Bug Reports"), &["send-reports", "reports-delete"]),
     // Co-op: its switch, its networking (docs/design/coop-networking.md §10), then what only
     // a co-op game uses: the name tags (their switch first, its two distances right after),
-    // (the host's lobby choices are rows of the Lobby menu, not here).
-    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far", "coop-voice", "coop-voice-input", "coop-voice-mode", "coop-voice-threshold", "coop-voice-mic", "coop-voice-volume"]),
+    // the voice rows, then who can skip scenes (#6009: the host's choice applies to its
+    // session) (the host's other lobby choices are rows of the Lobby menu, not here).
+    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far", "coop-voice", "coop-voice-input", "coop-voice-mode", "coop-voice-threshold", "coop-voice-mic", "coop-voice-volume", "coop-skip-scenes"]),
     section("Display", Some("Screen"), &["monitor", "resolution", "hdr-output", "borderless", "split-layout"]),
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate", "adaptive-quality"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen", "pipboy-native-res"]),
@@ -254,7 +257,7 @@ pub const SECTIONS: &[Section] = &[
     // Hold time, Double-tap window and Combo window: the controller's binding kinds
     // (controller.md §2a).
     section("Controls", Some("Input"), &["controls:device", "button-style", "controls:automatic-input", "controls:rumble", "controls:hold-time", "controls:double-tap", "controls:combo-window"]),
-    section("Controls", Some("Look"), &["controls:invert", "controls:sensitivity", "controls:vertical", "controls:aim-sensitivity"]),
+    section("Controls", Some("Look"), &["controls:invert", "controls:sensitivity", "controls:vertical", "controls:aim-pixel-velocity", "controls:aim-sensitivity"]),
     section("Controls", Some("Aim Assist"), &["aim-assist", "aim-slowdown", "aim-lock"]),
     section(
         "Controls",
@@ -271,6 +274,8 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Auto Move",
             // NVForever's own, greyed while its NVF Features switch is off (#3000).
             "controls:bind:Sprint",
+            // Its Hold or Toggle right after it, greyed the same way (#6634).
+            "sprint-mode",
         ],
     ),
     // The controller's split holds (`controls:padbind:`, nvf-play `bindings::SPLITS`) stand
@@ -1128,7 +1133,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-region-borders-message-only",
         ],
     ),
-    section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe"]),
+    section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain"]),
     section("Code Mods", Some("Asset budget"), &[
         "codemod-asset-budget",
         "codemod-gltf-max-texture-dim",
@@ -1174,6 +1179,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("coop-voice-threshold", "coop-voice", "Needs Voice chat."),
     ("coop-voice-mic", "coop-voice", "Needs Voice chat."),
     ("coop-voice-volume", "coop-voice", "Needs Voice chat."),
+    ("coop-skip-scenes", "coop", "Needs Co-op."),
     ("volume-music", "music", "Needs Play Music."),
     ("volume-voice", "voice", "Needs Dialogue Voice."),
     ("crosshair-style", "dynamic-crosshair", "Needs Dynamic Crosshair."),
@@ -1194,12 +1200,17 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("crosshair-aim-third-person", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-scoped", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-aim-no-sights", "dynamic-crosshair", "Needs Dynamic Crosshair."),
+    ("pipboy-glance-size-first-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
+    ("pipboy-glance-size-third-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
     ("quick-loot-scale", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-background", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-weight", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-value", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-value-per-weight", "quick-loot", "Needs Quick Loot."),
     ("aim-slowdown", "aim-assist", "Needs Aim Assist."),
+    // Sprint's Hold or Toggle (#6634): the Global Toggle first, then Sprint's own switch.
+    ("sprint-mode", "advanced-movement", "Needs Global Toggle."),
+    ("sprint-mode", "sprint", "Needs Sprint."),
     ("aim-lock", "aim-assist", "Needs Aim Assist."),
     ("shadow-filter", "sun-shadows", "Needs Sun Shadows."),
     ("shadow-distance", "sun-shadows", "Needs Sun Shadows."),
@@ -1253,6 +1264,9 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("tweak-no-self-explosion-non-hostiles", "tweak-no-self-explosion-damage", "Needs Own Blasts Spare the Player."),
     ("tweak-grabbing-is-theft-min-value", "tweak-grabbing-is-theft", "Needs Grabbing Is Stealing."),
     ("tweak-marker-name-units", "tweak-hud-marker-name", "Needs Place Name on the HUD."),
+    // Stewie's subtitle rows change only overheard subtitles, which are off with their switch (#7519).
+    ("tweak-subtitle-names", "general-subtitles", "Needs Overheard Subtitles."),
+    ("tweak-subtitle-distance", "general-subtitles", "Needs Overheard Subtitles."),
     ("dialogue-choice-text-size", "touch-dialogue", "Needs Touch dialogue."),
     ("dialogue-subtitle-text-size", "touch-dialogue", "Needs Touch dialogue."),
     ("dialogue-touch-choice", "touch-dialogue", "Needs Touch dialogue."),

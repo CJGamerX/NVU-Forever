@@ -178,9 +178,12 @@ pub const GLANCE_SWAY: f32 = 0.35;
 pub const GLANCE_SCALE: f32 = 0.46;
 pub const GLANCE_SHIFT: Vec2 = Vec2::new(-7.2, -1.9);
 
-/// [`GLANCE_SCALE`] and [`GLANCE_SHIFT`].
-fn glance_frame() -> (f32, Vec2) {
-    (GLANCE_SCALE, GLANCE_SHIFT)
+/// [`GLANCE_SCALE`] and [`GLANCE_SHIFT`] for the first-person glance size chosen (Gameplay: Pip-Boy glance
+/// size, first person, #6621) and the view's vertical field of view `vfov` (radians, the camera's own): the
+/// screen drawn that much bigger, and kept in the lower left at any field of view
+/// (`nvf_play::pipboy::glance::first_person_frame`). As before at size 1 and the default field of view.
+fn glance_frame(size: f32, vfov: f32) -> (f32, Vec2) {
+    nvf_play::pipboy::glance::first_person_frame(GLANCE_SCALE, GLANCE_SHIFT, size, vfov)
 }
 
 /// Whether the arms' sway runs this frame: as it always did (`advanced` movement inertia, the
@@ -335,6 +338,54 @@ const OWN_BODY_BACK_DOWN_FROM: f32 = 0.96;
 fn own_body_back(pitch: f32) -> f32 {
     let t = ((-pitch - OWN_BODY_BACK_DOWN_FROM) / (std::f32::consts::FRAC_PI_2 - OWN_BODY_BACK_DOWN_FROM)).clamp(0.0, 1.0);
     OWN_BODY_BACK + OWN_BODY_BACK_DOWN * t * t * (3.0 - 2.0 * t)
+}
+
+/// The body's open neck in first person, as the view straight down sees it: the top of the
+/// hole is about this far below the camera and this far ahead of the body's eyes (behind
+/// them, negative), in the skeleton's units [observed: frames at 89 degrees down with a
+/// 100 degree field of view in Goodsprings, the body stood 13, 16 and 19 units back: the
+/// hole's top edge moved down the picture as it does for a point 25 to 31 units down and
+/// 2 to 9 behind the eyes, in T-45d Power Armor, Leather Armor and the female Raider
+/// Blastmaster Armor, #5328; these are the deep, far-forward end of that].
+const NECK_HOLE_DOWN: f32 = 27.0;
+const NECK_HOLE_AHEAD: f32 = -2.0;
+/// How far past the view's lower edge the hole is kept, radians [engineering choice].
+const NECK_MARGIN: f32 = 2.0 * std::f32::consts::PI / 180.0;
+
+/// How far behind the camera the body's eyes must stand, in the skeleton's units, so its
+/// open neck stays out of the bottom of a view of vertical field `vfov` at pitch `pitch`
+/// (radians, negative looks down): the view's lower edge reaches `vfov / 2 - down` past
+/// straight down toward the back, and a point [`NECK_HOLE_DOWN`] below the camera is out
+/// of the view when it is further behind than that edge. [`own_body_back`]'s 16 units clear
+/// the default 75 degree setting's view; a wider one showed the hole (the rim and the
+/// ground through it) at the bottom of the picture, male and female, in most armours
+/// [observed: #5328, the frames above]. Zero while the edge does not reach behind.
+fn own_neck_clear(pitch: f32, vfov: f32) -> f32 {
+    let past = vfov / 2.0 - (std::f32::consts::FRAC_PI_2 + pitch.min(0.0)) + NECK_MARGIN;
+    if past <= 0.0 {
+        return 0.0;
+    }
+    NECK_HOLE_DOWN * past.min(1.4).tan() + NECK_HOLE_AHEAD
+}
+
+#[cfg(test)]
+mod own_neck_clear_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_wide_view_near_straight_down_needs_the_body_further_back() {
+        let d = |deg: f32| deg.to_radians();
+        // fov 75 at 4:3 and 100: vertical 59.8 and 83.6 degrees.
+        let (narrow, wide) = (d(59.8), d(83.6));
+        assert_eq!(own_neck_clear(0.0, wide), 0.0);
+        assert_eq!(own_neck_clear(-d(45.0), wide), 0.0);
+        // The default view straight down: #5354's curve already clears it.
+        assert!(own_neck_clear(-d(89.0), narrow) < own_body_back(-d(89.0)));
+        // The wide one needs more, and more the further down it looks.
+        let (w80, w89) = (own_neck_clear(-d(80.0), wide), own_neck_clear(-d(89.0), wide));
+        assert!(own_body_back(-d(89.0)) < w89 && w80 < w89, "{w80} {w89}");
+        assert!((w89 - (NECK_HOLE_DOWN * d(41.8 - 1.0 + 2.0).tan() + NECK_HOLE_AHEAD)).abs() < 0.05, "{w89}");
+    }
 }
 
 #[cfg(test)]
@@ -1397,13 +1448,20 @@ impl Rig {
                 Some((model.transform_point3(crate::scope_lens::eye_point(&e)), model.transform_vector3(Vec3::X), false))
             }
             (None, Some(path)) => {
-                let model = self.weapon_node_at(Transform::IDENTITY, &path[..path.len() - 1])?;
+                // Derive the barrel axis from the weapon root (`&[]`), not from the
+                // immediate parent of `##SightingNode` (`&path[..path.len() - 1]`).
+                // When `##SightingNode` is a direct child of the NIF root `path` has
+                // length 1 so `&path[..0]` was `&[]`, but when nested under animated
+                // helper nodes (e.g. `##SIGHTANIM -> ##ISControl -> ##SightingNode`),
+                // rotating a parent helper in an `AimIS` clip tilted the barrel axis
+                // off the weapon root (`+X`, matching `weapon_aim_at`), while `sight`
+                // still evaluates the full path so helper translations move the eye point.
+                let model = self.weapon_node_at(Transform::IDENTITY, &[])?;
                 let live_sight = entity.and_then(|node| {
                     let weapon_node = self.weapon_node?;
                     let weapon_root = *self.animator.nodes.get(weapon_node)?;
                     let local = live_weapon_node_local(weapon_root, node, live.0, live.1, live.2, true)?;
-                    let base = self.animator.model_space(self.weapon_parent?) * affine(self.animator.locals[weapon_node]);
-                    Some(base * local)
+                    Some(model * local)
                 });
                 let sight = live_sight.or_else(|| self.weapon_node_at(Transform::IDENTITY, path))?;
                 Some((sight.translation.into(), model.transform_vector3(Vec3::X), true))
@@ -1884,6 +1942,9 @@ struct Motion {
     third_told: Option<bool>,
     /// The body in first person as last logged (`None`: not yet; #5839).
     first_body_told: Option<bool>,
+    /// Whether the body in first person last stood further back for a wide view's open
+    /// neck (`own_neck_clear`), as logged (#5328).
+    neck_clear_told: bool,
     /// Seconds since the motion's last debug line.
     third_log: f32,
     /// A script moving the upper body by nodes holds the motion back
@@ -1960,6 +2021,7 @@ impl Default for Motion {
             third_square: 0.0,
             third_told: None,
             first_body_told: None,
+            neck_clear_told: false,
             third_log: 0.0,
             third_stood_down: false,
         }
@@ -2200,6 +2262,18 @@ impl PlayerBody {
 
     /// Each built player rig separately, including a hidden rig, for script model
     /// selection. Its names and entities must stay with the same model (#2387).
+    /// Whether the first-person rig was built: `None` while no body was built yet (its
+    /// files still being read, or the world not there yet), `Some(false)` when the body
+    /// failed or was built without a first-person rig. What waits for the player's
+    /// first-person model ends on this, not on a frame count (#7900).
+    pub fn first_person_built(&self) -> Option<bool> {
+        match &self.body {
+            Some(b) => Some(b.first.is_some()),
+            None if self.failed.is_some() => Some(false),
+            None => None,
+        }
+    }
+
     pub fn script_rig(&self, first_person: bool) -> Option<(Entity, crate::limbs::ActorRig)> {
         let body = self.body.as_ref()?;
         let r = if first_person { body.first.as_ref()? } else { &body.third };
@@ -5589,7 +5663,7 @@ fn drive_body(
         ResMut<nvf_play::furniture::PlayerSeat>,
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
-        (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>),
+        (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
         (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
@@ -6464,10 +6538,11 @@ fn drive_body(
         // Sized for the view the arms are drawn in: a wide split-screen half's
         // (`crate::split::view::HalfAspect::arms_vfov`).
         let arms_vfov = |v: f32| first_fov.3.as_deref().map_or(v, |h| h.arms_vfov(v));
-        let vfov = cams.single().ok().and_then(|p| match p {
-            Projection::Perspective(p) => Some(arms_vfov(p.fov)),
+        let camera_vfov = cams.single().ok().and_then(|p| match p {
+            Projection::Perspective(p) => Some(p.fov),
             _ => None,
         });
+        let vfov = camera_vfov.map(arms_vfov);
         // Down the true iron sights the gun zooms with the view (`iron_sights.rs`, the
         // zoom): drawn as at the unzoomed view, the share of the way the sights are up.
         let sights_zoom = sights_in.filter(|_| !lens_aim).zip(zoom.as_deref().and_then(|z| z.base())).map(|(s, base)| (s, arms_vfov(base)));
@@ -6475,6 +6550,7 @@ fn drive_body(
         // the screen; the glance widens it, the arm drawn smaller and lower with the world
         // seen past it.
         let pip_size = &first_fov.2;
+        let glance_size = first_fov.4.as_deref().map_or(1.0, |s| s.first_person);
         let first_fov = viewmodel_fov;
         let mut shift = Vec2::ZERO;
         let mut turn = Quat::IDENTITY;
@@ -6486,7 +6562,9 @@ fn drive_body(
                 let (to, ease) = if full { (pip_size.as_deref().map_or(PIPBOY_FOV, |s| s.device_fov(PIPBOY_FOV)), pipboy_ease(t)) } else { (GLANCE_FOV, glance_ease(t)) };
                 // The live Pip-Boy sits small in the lower left corner (`GLANCE_SCALE`,
                 // `GLANCE_SHIFT`), the full one as before.
-                let (scale, at) = if full { (1.0, Vec2::ZERO) } else { glance_frame() };
+                // Its size and its place for the field of view (#6621): the shift is across the view the
+                // camera draws, so it is the camera's own angle, not the arms' (`arms_vfov`).
+                let (scale, at) = if full { (1.0, Vec2::ZERO) } else { glance_frame(glance_size, camera_vfov.unwrap_or(v)) };
                 shift = at * ease;
                 if !full {
                     turn = Quat::IDENTITY.slerp(Quat::from_rotation_z(glance_face.yaw) * Quat::from_rotation_x(glance_face.pitch), ease);
@@ -6601,7 +6679,19 @@ fn drive_body(
     // The body in first person stands where its eyes are under the camera (and a little
     // behind), feet on the ground: the view is the arms rig's, the body is moved to it.
     if let (true, Some(cam), Some(head)) = (frame.upright, first_eye, third_eye) {
-        let back = root.rotation * Vec3::new(0.0, own_body_back(player.pitch) * root.scale.x, 0.0);
+        // Further back still where a wide view would show the open neck (#5328).
+        let vfov = cams.single().ok().and_then(|p| match p {
+            Projection::Perspective(p) => Some(p.fov),
+            _ => None,
+        });
+        let (curve, clear) = (own_body_back(player.pitch), vfov.map_or(0.0, |v| own_neck_clear(player.pitch, v)));
+        // Smoke tests read it (`first-person-body-neck-female`).
+        if (clear > curve) != m.neck_clear_told {
+            m.neck_clear_told = clear > curve;
+            info!("player body: first person, {} units behind the camera{}", clear.max(curve).round(), if clear > curve { " for the wide view's open neck" } else { "" });
+        }
+        let back_by = curve.max(clear) * root.scale.x;
+        let back = root.rotation * Vec3::new(0.0, back_by, 0.0);
         if let Ok(mut t) = transforms.get_mut(body.third.root) {
             t.translation += Vec3::new(cam.x - head.x - back.x, cam.y - head.y - back.y, 0.0);
         }
@@ -7264,6 +7354,32 @@ mod tests {
         assert!(walking > still, "it bobs more walking: {walking} against {still}");
         assert!(walking < full, "and less than the weapon's sway: {walking} against {full}");
         assert!(walking < 2.0, "slightly: {walking} units at most");
+    }
+
+    /// The first-person glance on the screen (#6621): at size 1 and the default field of view its lens is as
+    /// before; at any field of view its screen takes the same share of the view (the lens divides the view's
+    /// angle out) and its shift lands at the same place; the size chosen scales the share it takes.
+    #[test]
+    fn the_glance_is_one_size_and_place_on_screen_at_any_fov() {
+        let tuned = nvf_play::free_cam::vertical_fov(75.0);
+        assert_eq!(glance_frame(1.0, tuned), (GLANCE_SCALE, GLANCE_SHIFT));
+        // What the screen shows of a thing across the view at one depth: its size over the half-view's tangent.
+        let shown = |size: f32, fov: f32| {
+            let v = nvf_play::free_cam::vertical_fov(fov);
+            let (scale, shift) = glance_frame(size, v);
+            (arms_magnification(v, GLANCE_FOV) * scale / (v / 2.0).tan(), shift / (v / 2.0).tan())
+        };
+        let (k0, at0) = shown(1.0, 75.0);
+        for fov in [50.0, 60.0, 90.0, 100.0, 120.0] {
+            let (k, at) = shown(1.0, fov);
+            assert!((k / k0 - 1.0).abs() < 1e-4, "{fov} degrees: drawn {k} against {k0}");
+            assert!((at - at0).length() / at0.length() < 1e-4, "{fov} degrees: placed {at} against {at0}");
+            for size in nvf_play::pipboy::glance::SIZES {
+                let (k, at) = shown(size, fov);
+                assert!((k / k0 - size).abs() < 1e-4, "{fov} degrees, size {size}: {k} against {k0}");
+                assert!((at - at0).length() / at0.length() < 1e-4, "the size leaves the shift");
+            }
+        }
     }
 
     #[test]
@@ -8539,6 +8655,126 @@ mod tests {
         assert!(should_suppress_first_person(Some(&on_2d), None));
         assert!(!should_suppress_first_person(Some(&on_3d), None));
         assert!(!should_suppress_first_person(Some(&on_2d), Some(&empty)));
+    }
+
+    #[test]
+    fn sight_point_uses_weapon_root_barrel_axis_when_sighting_node_has_rotated_parent() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let parent_bone = world.spawn((Name::new("WeaponParent"), Transform::IDENTITY)).id();
+        let weapon_root = world.spawn((Name::new("Weapon"), Transform::IDENTITY, ChildOf(parent_bone))).id();
+        let helper_group = world.spawn((Name::new("##AnimGroup"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let helper_control = world
+            .spawn((
+                Name::new("##SightControl"),
+                Transform::from_translation(Vec3::new(0.0, 0.5, 0.0)).with_rotation(Quat::from_rotation_z(0.25)),
+                ChildOf(helper_group),
+            ))
+            .id();
+        let sighting = world
+            .spawn((
+                Name::new("##SightingNode"),
+                Transform::from_translation(Vec3::new(-12.0, 8.0, 0.0)),
+                ChildOf(helper_control),
+            ))
+            .id();
+        let third_root = world.spawn(Transform::IDENTITY).id();
+
+        let weapon_rot = Quat::from_rotation_y(0.15);
+        let skel_locals = vec![Transform::IDENTITY, Transform::from_rotation(weapon_rot)];
+        let mk_rig = |root: Entity, nodes: Vec<Entity>, parents: Vec<Option<usize>>, locals: Vec<Transform>| {
+            (
+                root,
+                crate::limbs::ActorRig {
+                    reference: FormId::PLAYER_REF.0,
+                    base: FormId::PLAYER_BASE.0,
+                    body: FormId::PLAYER_BASE.0,
+                    skeleton: String::new(),
+                    skel: Arc::new(PreparedSkeleton { parents, locals, ..Default::default() }),
+                    nodes,
+                    base_scale: 1.0,
+                },
+            )
+        };
+        let mut pb = PlayerBody::synthetic_script_models(
+            mk_rig(third_root, vec![third_root], vec![None], vec![Transform::IDENTITY]),
+            Some(mk_rig(parent_bone, vec![parent_bone, weapon_root], vec![None, Some(0)], skel_locals)),
+        );
+        let expected_barrel;
+        let expected_animated_sight;
+        {
+            let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+            rig.weapon_parent = Some(0);
+            rig.weapon_node = Some(1);
+            // Skeleton locals [0, 1] followed by 3 extra nodes: helper_group (0), helper_control (1), sighting (2).
+            let helper_anim = Transform::from_translation(Vec3::new(0.2, 0.5, -0.1)).with_rotation(Quat::from_rotation_z(0.25));
+            let sight_bind = Transform::from_translation(Vec3::new(-12.0, 8.0, 0.0));
+            rig.animator.locals = vec![
+                Transform::IDENTITY,
+                Transform::from_rotation(weapon_rot),
+                Transform::IDENTITY,
+                helper_anim,
+                sight_bind,
+            ];
+            rig.sighting = Some(vec![
+                (Some(0), Transform::IDENTITY),
+                (Some(1), Transform::IDENTITY),
+                (Some(2), sight_bind),
+            ]);
+            rig.sighting_entity = Some(sighting);
+            expected_barrel = weapon_rot * Vec3::X;
+            expected_animated_sight = (affine(Transform::from_rotation(weapon_rot)) * affine(helper_anim) * affine(sight_bind)).translation;
+        }
+        world.insert_resource(pb);
+
+        // 1. Static/animated path (no script edit markers): barrel must match weapon root +X,
+        //    not the rotated intermediate helper node, while sight includes helper animation.
+        let pt_anim = world
+            .run_system_once(
+                |pb: Res<PlayerBody>, parents: Query<&ChildOf>, transforms: Query<&mut Transform>, edited: ScriptEditedQuery| {
+                    let rig = pb.body.as_ref().unwrap().first.as_ref().unwrap();
+                    rig.sight_point((&parents, &transforms, &edited))
+                },
+            )
+            .unwrap();
+        let (pos_anim, barrel_anim, iron_anim) = pt_anim.expect("nested sighting path resolves");
+        assert!(iron_anim);
+        assert!(
+            (barrel_anim - expected_barrel).length() < 1e-5,
+            "barrel axis must come from weapon root (+X={expected_barrel:?}), got {barrel_anim:?}"
+        );
+        assert!(
+            (pos_anim - Vec3::from(expected_animated_sight)).length() < 1e-5,
+            "sight position must reflect animated intermediate parent ({expected_animated_sight:?}), got {pos_anim:?}"
+        );
+
+        // 2. Script-edited live walk on the same nested path: barrel still comes from weapon root,
+        //    while sight reflects live ECS transforms along the parent chain.
+        world.entity_mut(helper_control).insert((
+            crate::nif_mirror::ScriptTransformedNode,
+            Transform::from_translation(Vec3::new(0.0, 1.0, 0.25)).with_rotation(Quat::from_rotation_z(-0.4)),
+        ));
+        let pt_live = world
+            .run_system_once(
+                |pb: Res<PlayerBody>, parents: Query<&ChildOf>, transforms: Query<&mut Transform>, edited: ScriptEditedQuery| {
+                    let rig = pb.body.as_ref().unwrap().first.as_ref().unwrap();
+                    rig.sight_point((&parents, &transforms, &edited))
+                },
+            )
+            .unwrap();
+        let live_ctrl = Transform::from_translation(Vec3::new(0.0, 1.0, 0.25)).with_rotation(Quat::from_rotation_z(-0.4));
+        let sight_bind = Transform::from_translation(Vec3::new(-12.0, 8.0, 0.0));
+        let expected_live_sight: Vec3 = (affine(Transform::from_rotation(weapon_rot)) * affine(live_ctrl) * affine(sight_bind)).translation.into();
+        let (pos_live, barrel_live, iron_live) = pt_live.expect("script-edited nested sighting path resolves");
+        assert!(iron_live);
+        assert!(
+            (barrel_live - expected_barrel).length() < 1e-5,
+            "live-walk barrel axis must still come from weapon root (+X={expected_barrel:?}), got {barrel_live:?}"
+        );
+        assert!(
+            (pos_live - expected_live_sight).length() < 1e-5,
+            "live sight position must reflect ScriptTransformedNode parent ({expected_live_sight:?}), got {pos_live:?}"
+        );
     }
 }
 

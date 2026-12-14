@@ -130,6 +130,25 @@ schtasks /Create /TN "NVForever main smoke" /SC DAILY /ST 02:00 /TR "python C:\p
 
 A stable release is cut only from a commit this run passed on (releasing.md).
 
+### Tests that need game data (#7913)
+
+About two dozen Rust test files check the engine against the game's own data (dialogue,
+caravan, radio, crippled limbs, quest markers, hit effects, the `coop_*_data` tests, the
+voice and head files). They are listed, with the command for each, in
+[game-data-tests.md](game-data-tests.md). Without game data each prints
+`game-data test skipped: <test>: <reason>` and passes, so the push checks and CI run them
+as skips. On a machine with the game, run them all with `NVF_REQUIRE_GAME_DATA=1`, which
+lets a skip fail: the commands are in [game-data-tests.md](game-data-tests.md#running-them)
+(kept there, out of this page's command blocks, which list only the push checks).
+
+**Nothing runs them on a schedule yet.** A scheduled GitHub Actions job cannot: the hosted
+runners have no game data, and the data may not be uploaded to them (the charter). The
+route proposed is the owner's machine: the nightly run on main above (`main_run.py`)
+gets a step that runs the first command of game-data-tests.md, with `NVF_REQUIRE_GAME_DATA=1`, in its worktree
+and reports a failure the way it reports a new smoke failure. A self-hosted runner on a
+machine with the game installed would do the same from a workflow; either is the owner's
+decision.
+
 ## Running
 
 From `engine/`, with `$D` your game's `Data` folder (Windows PowerShell shown):

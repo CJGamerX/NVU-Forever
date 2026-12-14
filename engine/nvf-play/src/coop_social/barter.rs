@@ -175,6 +175,9 @@ pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[Line], world: &
             changed = true;
         }
     }
+    if sync_quantity(m, book) {
+        changed = true;
+    }
     if m.trade.as_ref() != Some(&trade) {
         m.trade = Some(trade);
         changed = true;
@@ -188,6 +191,54 @@ pub fn fill(m: &mut MenuModel, book: &Trade, name: &str, mine: &[Line], world: &
         changed = true;
     }
     changed
+}
+
+/// Keep an open quantity prompt aligned with the live barter list and cancel it cleanly
+/// if the item disappeared or its available count dropped below the requested amount.
+fn sync_quantity(m: &mut MenuModel, book: &Trade) -> bool {
+    let Some(mut q) = m.quantity else { return false };
+    let rows = &m.lists[q.side as usize].rows;
+    let pos = match (q.units, q.item) {
+        (Some(units), _) => rows.iter().position(|r| r.units() == units),
+        (None, Some(item)) => rows.iter().position(|r| r.item == item),
+        (None, None) => (q.row < rows.len()).then_some(q.row),
+    };
+    let next = pos.and_then(|row_idx| {
+        let r = &rows[row_idx];
+        let (item, units) = (r.item.0, units_of(r));
+        if q.label.is_some() {
+            let o = book.offers.iter().find(|o| o.item == item && o.units == units)?;
+            if r.count <= 0 {
+                return None;
+            }
+            q.row = row_idx;
+            q.item = Some(r.item);
+            q.units = Some(r.units());
+            let value = r.value.unwrap_or(1).max(1) as u32;
+            q.max = price_max(o.each, value);
+            q.amount = q.amount.clamp(1, q.max);
+            Some(q)
+        } else {
+            if book.asks.iter().any(|a| a.item == item && a.units == units && matches!(a.state, AskState::Buying(_))) {
+                return None;
+            }
+            let available = (r.count.max(0) as u16).min(book.in_stock(item, units)) as i32;
+            if available <= 0 || q.amount > available {
+                return None;
+            }
+            q.row = row_idx;
+            q.item = Some(r.item);
+            q.units = Some(r.units());
+            q.max = available;
+            Some(q)
+        }
+    });
+    if next != m.quantity {
+        m.quantity = next;
+        true
+    } else {
+        false
+    }
 }
 
 /// Where the selected item's trade stands.
@@ -253,24 +304,34 @@ pub fn command(m: &mut MenuModel, book: &mut Trade, cmd: Command, my_caps: u32) 
     // The prompt open: only its own commands (Close cancels it).
     if let Some(mut q) = m.quantity {
         match cmd {
-            Command::AmountStep(by) => q.amount = (q.amount + by).clamp(q.min(), q.max),
+            Command::AmountStep(by) => q.amount = q.amount.saturating_add(by).clamp(q.min(), q.max),
             Command::Amount(n) => q.amount = n.clamp(q.min(), q.max),
             Command::AmountOk => {
                 m.quantity = None;
-                let row = m.lists[q.side as usize].rows.get(q.row).map(|r| (r.item.0, units_of(r)));
-                match (row, q.label.is_some()) {
-                    (Some((item, units)), true) => {
+                let Some(row) = m.quantity_row(&q).cloned() else {
+                    return fx;
+                };
+                let (item, units) = (row.item.0, units_of(&row));
+                if q.label.is_some() {
+                    if row.count > 0 {
                         if let Some(i) = book.offers.iter().position(|o| o.item == item && o.units == units) {
-                            book.set_price(i, q.amount as u32);
+                            book.set_price(i, q.amount.clamp(1, PRICE_MAX as i32) as u32);
                             fx.extend(book.price(i).map(Effect::Send));
                         }
                     }
-                    // A count of 0 moves nothing and costs nothing: the row's ask (if it is not
-                    // being bought, or bought) is dropped, and the owner told, so its screen
-                    // stops showing "asks for N".
-                    (Some((item, units)), false) if q.amount == 0 => fx.extend(book.withdraw(item, units).map(Effect::Send)),
-                    (Some((item, units)), false) => ask(book, item, units, q.amount.clamp(1, u16::MAX as i32) as u16, &mut fx),
-                    (None, _) => {}
+                } else {
+                    let buying = book.asks.iter().any(|a| a.item == item && a.units == units && matches!(a.state, AskState::Buying(_)));
+                    let available = (row.count.max(0) as u16).min(book.in_stock(item, units));
+                    if !buying && available > 0 {
+                        if q.amount == 0 {
+                            // A count of 0 moves nothing and costs nothing: the row's ask (if it is not
+                            // being bought, or bought) is dropped, and the owner told, so its screen
+                            // stops showing "asks for N".
+                            fx.extend(book.withdraw(item, units).map(Effect::Send));
+                        } else if q.amount >= 1 && q.amount <= available as i32 {
+                            ask(book, item, units, q.amount as u16, &mut fx);
+                        }
+                    }
                 }
                 return fx;
             }
@@ -313,7 +374,7 @@ pub fn command(m: &mut MenuModel, book: &mut Trade, cmd: Command, my_caps: u32) 
                         if whole || have <= 1 {
                             ask(book, item, units, have.max(1), &mut fx);
                         } else {
-                            m.quantity = Some(Quantity { cmd: Command::One, side: f, row: m.selected[f as usize], max: have as i32, amount: have as i32, label: None });
+                            m.quantity = Some(Quantity { cmd: Command::One, side: f, row: m.selected[f as usize], item: Some(r.item), units: Some(r.units()), max: have as i32, amount: have as i32, label: None });
                         }
                     }
                 },
@@ -325,7 +386,7 @@ pub fn command(m: &mut MenuModel, book: &mut Trade, cmd: Command, my_caps: u32) 
                     Some(i) => {
                         let o = book.offers[i];
                         let value = r.value.unwrap_or(1).max(1) as u32;
-                        m.quantity = Some(Quantity { cmd: Command::One, side: f, row: m.selected[f as usize], max: price_max(o.each, value), amount: o.each as i32, label: Some(tr("Price for one (caps)")) });
+                        m.quantity = Some(Quantity { cmd: Command::One, side: f, row: m.selected[f as usize], item: Some(r.item), units: Some(r.units()), max: price_max(o.each, value), amount: o.each as i32, label: Some(tr("Price for one (caps)")) });
                     }
                     None => fx.push(Effect::Say(tr("Nobody has asked for that").into())),
                 },
@@ -563,5 +624,205 @@ mod tests {
         assert_eq!(price_max(1, 1), 20);
         assert_eq!(price_max(75, 75), 300);
         assert_eq!(price_max(PRICE_MAX, 1), PRICE_MAX as i32);
+    }
+
+    #[test]
+    fn reordering_barter_list_while_quantity_prompt_is_open_confirms_original_item() {
+        let ((mut buyer, mut bm), (mut owner, mut om)) = pair();
+        let f = forms();
+
+        // Buyer opens the quantity prompt on STIM while ROUND is above it, then the list reorders.
+        let stim_row = bm.lists[0].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        assert_ne!(stim_row, 0, "test expects STIM not at row 0 initially");
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, stim_row), 100);
+        assert!(command(&mut bm, &mut buyer, Command::One, 100).is_empty());
+        command(&mut bm, &mut buyer, Command::Amount(3), 100);
+        assert_eq!(bm.quantity.unwrap().item, Some(FormId(STIM)));
+
+        // Reorder directly without fill: STIM moves to row 0, ROUND moves to STIM's old row.
+        bm.lists[0].rows.swap(0, stim_row);
+        let fx = command(&mut bm, &mut buyer, Command::AmountOk, 100);
+        assert_eq!(sent(&fx), vec![Msg::TradeRequest { nonce: 7, item: STIM, units: P, count: 3 }]);
+        assert!(bm.quantity.is_none());
+
+        // Owner opens the price prompt on STIM (row 0), then ROUND becomes bartered and sorts ahead.
+        owner.request_heard(STIM, P, 3, 5, 75);
+        fill(&mut om, &owner, "Buyer", &[(ROUND, P, 20), (STIM, P, 5)], &f, None, 0.0);
+        let stim_row = om.lists[1].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        assert_eq!(stim_row, 0);
+        command(&mut om, &mut owner, Command::Hover(Side::Player, stim_row), 300);
+        command(&mut om, &mut owner, Command::One, 300);
+        command(&mut om, &mut owner, Command::Amount(42), 300);
+
+        owner.request_heard(ROUND, P, 10, 20, 1);
+        fill(&mut om, &owner, "Buyer", &[(ROUND, P, 20), (STIM, P, 5)], &f, None, 0.0);
+        let new_stim_row = om.lists[1].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        assert_eq!(new_stim_row, 1, "ROUND sorted ahead of STIM");
+        assert_eq!(om.quantity.unwrap().row, new_stim_row);
+        assert_eq!(om.quantity.unwrap().item, Some(FormId(STIM)));
+
+        let fx = command(&mut om, &mut owner, Command::AmountOk, 300);
+        assert_eq!(sent(&fx), vec![Msg::TradePrice { nonce: 7, item: STIM, units: P, each: 42 }]);
+        let round_offer = owner.offers.iter().find(|o| o.item == ROUND).unwrap();
+        assert_eq!((round_offer.each, round_offer.sent), (1, None));
+    }
+
+    #[test]
+    fn removing_item_or_dropping_stock_before_confirm_cancels_cleanly() {
+        let f = forms();
+
+        // Removing the target row directly before AmountOk cancels without touching another row.
+        let ((mut buyer, mut bm), _) = pair();
+        let stim_row = bm.lists[0].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, stim_row), 100);
+        command(&mut bm, &mut buyer, Command::One, 100);
+        command(&mut bm, &mut buyer, Command::Amount(2), 100);
+        bm.lists[0].rows.remove(stim_row);
+        if bm.lists[0].rows.is_empty() {
+            bm.lists[0].rows.push(row_of(&f, ROUND, P, 20));
+        }
+        let fx = command(&mut bm, &mut buyer, Command::AmountOk, 100);
+        assert!(fx.is_empty());
+        assert!(bm.quantity.is_none());
+        assert!(buyer.asks.is_empty());
+
+        // Removing the item via stock update + fill also cancels the open prompt cleanly.
+        let ((mut buyer, mut bm), _) = pair();
+        let stim_row = bm.lists[0].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, stim_row), 100);
+        command(&mut bm, &mut buyer, Command::One, 100);
+        command(&mut bm, &mut buyer, Command::Amount(2), 100);
+        buyer.stock = vec![(model::CAPS.0, P, 300), (ROUND, P, 20)];
+        assert!(fill(&mut bm, &buyer, "Owner", &[(model::CAPS.0, P, 100)], &f, None, 0.0));
+        assert!(bm.quantity.is_none());
+        assert!(command(&mut bm, &mut buyer, Command::AmountOk, 100).is_empty());
+        assert!(buyer.asks.is_empty());
+
+        // Dropping available count below the requested amount cancels cleanly.
+        let ((mut buyer, mut bm), _) = pair();
+        let stim_row = bm.lists[0].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, stim_row), 100);
+        command(&mut bm, &mut buyer, Command::One, 100);
+        command(&mut bm, &mut buyer, Command::Amount(4), 100);
+        buyer.stock = vec![(model::CAPS.0, P, 300), (ROUND, P, 20), (STIM, P, 2)];
+        assert!(command(&mut bm, &mut buyer, Command::AmountOk, 100).is_empty());
+        assert!(bm.quantity.is_none());
+        assert!(buyer.asks.is_empty());
+
+        // Dropping available count while staying >= requested amount clamps max and still confirms.
+        let ((mut buyer, mut bm), _) = pair();
+        let stim_row = bm.lists[0].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, stim_row), 100);
+        command(&mut bm, &mut buyer, Command::One, 100);
+        command(&mut bm, &mut buyer, Command::Amount(2), 100);
+        buyer.stock = vec![(model::CAPS.0, P, 300), (ROUND, P, 20), (STIM, P, 3)];
+        assert!(fill(&mut bm, &buyer, "Owner", &[(model::CAPS.0, P, 100)], &f, None, 0.0));
+        assert_eq!(bm.quantity.map(|q| (q.amount, q.max)), Some((2, 3)));
+        let fx = command(&mut bm, &mut buyer, Command::AmountOk, 100);
+        assert_eq!(sent(&fx), vec![Msg::TradeRequest { nonce: 7, item: STIM, units: P, count: 2 }]);
+    }
+
+    #[test]
+    fn unchanged_list_confirmation_still_works_for_asks_and_prices() {
+        let ((mut buyer, mut bm), (mut owner, mut om)) = pair();
+        let f = forms();
+        let stim_row = bm.lists[0].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, stim_row), 100);
+        command(&mut bm, &mut buyer, Command::One, 100);
+        command(&mut bm, &mut buyer, Command::Amount(4), 100);
+        let fx = command(&mut bm, &mut buyer, Command::AmountOk, 100);
+        assert_eq!(sent(&fx), vec![Msg::TradeRequest { nonce: 7, item: STIM, units: P, count: 4 }]);
+        assert!(bm.quantity.is_none());
+
+        owner.request_heard(STIM, P, 4, 5, 75);
+        fill(&mut om, &owner, "Buyer", &[(ROUND, P, 20), (STIM, P, 5)], &f, None, 0.0);
+        let mine = om.lists[1].rows.iter().position(|r| r.item.0 == STIM).unwrap();
+        command(&mut om, &mut owner, Command::Hover(Side::Player, mine), 300);
+        command(&mut om, &mut owner, Command::One, 300);
+        command(&mut om, &mut owner, Command::Amount(55), 300);
+        let fx = command(&mut om, &mut owner, Command::AmountOk, 300);
+        assert_eq!(sent(&fx), vec![Msg::TradePrice { nonce: 7, item: STIM, units: P, each: 55 }]);
+        assert!(om.quantity.is_none());
+    }
+
+    #[test]
+    fn price_and_units_identity_survives_reorders_saturates_and_cancels_on_disappearance() {
+        let f = forms();
+        let (worn, sound) = (Units { at: Some(0.37), mods: 1 }, Units { at: Some(1.0), mods: 0 });
+        let mut buyer = Trade::new(1, 7);
+        buyer.stock = vec![(model::CAPS.0, P, 300), (GUN, sound, 2), (GUN, worn, 2)];
+        let mut bm = open("Owner", 0xFF00_0001);
+        fill(&mut bm, &buyer, "Owner", &[(model::CAPS.0, P, 100)], &f, None, 0.0);
+
+        // Buyer opens the quantity prompt on the worn modded GUN row (not the sound GUN row).
+        let worn_row = bm.lists[0].rows.iter().position(|r| units_of(r) == worn).unwrap();
+        let sound_row = bm.lists[0].rows.iter().position(|r| units_of(r) == sound).unwrap();
+        assert_ne!(worn_row, sound_row);
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, worn_row), 100);
+        assert!(command(&mut bm, &mut buyer, Command::One, 100).is_empty());
+        let worn_units = bm.lists[0].rows[worn_row].units();
+        assert_eq!(bm.quantity.unwrap().item, Some(FormId(GUN)));
+        assert_eq!(bm.quantity.unwrap().units, Some(worn_units));
+        assert_eq!(bm.quantity_row(&bm.quantity.unwrap()).map(units_of), Some(worn));
+
+        // AmountStep saturates instead of overflowing and clamps to [0, max].
+        command(&mut bm, &mut buyer, Command::AmountStep(i32::MIN), 100);
+        assert_eq!(bm.quantity.unwrap().amount, 0);
+        command(&mut bm, &mut buyer, Command::AmountStep(i32::MAX), 100);
+        assert_eq!(bm.quantity.unwrap().amount, 2);
+        command(&mut bm, &mut buyer, Command::Amount(1), 100);
+
+        // Swapping the two GUN rows directly confirms against the worn row, not the sound row.
+        bm.lists[0].rows.swap(worn_row, sound_row);
+        let fx = command(&mut bm, &mut buyer, Command::AmountOk, 100);
+        assert_eq!(sent(&fx), vec![Msg::TradeRequest { nonce: 7, item: GUN, units: worn, count: 1 }]);
+        assert!(bm.quantity.is_none());
+
+        // If the worn row disappears while the sound row remains, sync_quantity cancels cleanly
+        // rather than falling back to the sound row of the same FormId.
+        fill(&mut bm, &buyer, "Owner", &[(model::CAPS.0, P, 100)], &f, None, 0.0);
+        let worn_row = bm.lists[0].rows.iter().position(|r| units_of(r) == worn).unwrap();
+        command(&mut bm, &mut buyer, Command::Hover(Side::Container, worn_row), 100);
+        command(&mut bm, &mut buyer, Command::One, 100);
+        command(&mut bm, &mut buyer, Command::Amount(1), 100);
+        buyer.stock = vec![(model::CAPS.0, P, 300), (GUN, sound, 2)];
+        assert!(fill(&mut bm, &buyer, "Owner", &[(model::CAPS.0, P, 100)], &f, None, 0.0));
+        assert!(bm.quantity.is_none(), "disappeared units must cancel instead of matching sibling units");
+
+        // Owner receives asks for both GUN variants, opens price prompt on worn, reorders, and confirms.
+        let mut owner = Trade::new(0, 7);
+        let mut om = open("Buyer", 0xFF00_0002);
+        owner.request_heard(GUN, sound, 2, 2, 200);
+        owner.request_heard(GUN, worn, 2, 2, 100);
+        fill(&mut om, &owner, "Buyer", &[(GUN, sound, 2), (GUN, worn, 2)], &f, None, 0.0);
+        let worn_row = om.lists[1].rows.iter().position(|r| units_of(r) == worn).unwrap();
+        let sound_row = om.lists[1].rows.iter().position(|r| units_of(r) == sound).unwrap();
+        command(&mut om, &mut owner, Command::Hover(Side::Player, worn_row), 300);
+        command(&mut om, &mut owner, Command::One, 300);
+        assert_eq!(om.quantity.unwrap().units, Some(worn_units));
+
+        // Price prompt AmountStep saturates and stays clamped within [1, max].
+        command(&mut om, &mut owner, Command::AmountStep(i32::MIN), 300);
+        assert_eq!(om.quantity.unwrap().amount, 1);
+        command(&mut om, &mut owner, Command::AmountStep(i32::MAX), 300);
+        assert_eq!(om.quantity.unwrap().amount, om.quantity.unwrap().max);
+        command(&mut om, &mut owner, Command::Amount(150), 300);
+
+        om.lists[1].rows.swap(worn_row, sound_row);
+        let fx = command(&mut om, &mut owner, Command::AmountOk, 300);
+        assert_eq!(sent(&fx), vec![Msg::TradePrice { nonce: 7, item: GUN, units: worn, each: 150 }]);
+        let sound_offer = owner.offers.iter().find(|o| o.item == GUN && o.units == sound).unwrap();
+        assert_eq!((sound_offer.each, sound_offer.sent), (200, None));
+
+        // If the worn offer/row disappears while sound remains, the open price prompt cancels cleanly.
+        owner.request_heard(GUN, worn, 2, 2, 100);
+        fill(&mut om, &owner, "Buyer", &[(GUN, sound, 2), (GUN, worn, 2)], &f, None, 0.0);
+        let worn_row = om.lists[1].rows.iter().position(|r| units_of(r) == worn).unwrap();
+        command(&mut om, &mut owner, Command::Hover(Side::Player, worn_row), 300);
+        command(&mut om, &mut owner, Command::One, 300);
+        command(&mut om, &mut owner, Command::Amount(120), 300);
+        assert!(fill(&mut om, &owner, "Buyer", &[(GUN, sound, 2)], &f, None, 0.0));
+        assert!(om.quantity.is_none(), "removed units must cancel open price prompt");
+        assert!(command(&mut om, &mut owner, Command::AmountOk, 300).is_empty());
     }
 }

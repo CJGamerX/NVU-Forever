@@ -79,6 +79,11 @@ fn marker_fits(game: &Game, skeleton: &str, base: FormId) -> bool {
 /// the default sandbox packages use 512].
 pub const DEFAULT_RADIUS: f32 = 512.0;
 
+/// How far above or below its area's centre a sandboxer with a radius counts as off the
+/// area ([`Sandbox::off_area`]): a floor or two, twice the 256 units a walk's arrival
+/// allows (`Ai::within`) [our choice, #5543: what the original does is not measured].
+pub const OFF_AREA_HEIGHT: f32 = 512.0;
+
 /// The behaviours a package leaves on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Allowed {
@@ -431,22 +436,33 @@ impl Sandbox {
         (since < hours).then_some(hours - since)
     }
 
-    /// The objects of the area: references of the centre's cell within the radius, at
-    /// about the actor's height unless the area is the whole cell (every floor of it,
-    /// #7367), present, not waiting out a failed way to them, not given
-    /// to another actor.
+    /// The objects of the area: references of the cells round the centre within the
+    /// radius (the centre's own cell in an interior, and for an area that is the whole
+    /// cell; outdoors the exterior cells the circle reaches, so a sandbox across a cell
+    /// border sees both sides, and references created at run time there too:
+    /// `errand::cells_around`), at about the actor's height unless the area is the whole
+    /// cell (every floor of it, #7367), present, not waiting out a failed way to them, not
+    /// given to another actor. None while the actor is in another space than the area's:
+    /// the area's coordinates mean nothing there (#5543).
     fn objects(&self, game: &Game, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
+        if at.space != self.centre.space {
+            return Vec::new();
+        }
         let refs = game.world.placed;
-        let Some(cell) = goal::cell_of_place(refs, &self.centre) else { return Vec::new() };
-        refs.by_cell
-            .get(&cell)
+        let cells: Vec<FormId> = if self.radius.is_infinite() {
+            // The whole cell: the centre's own, as before #5543.
+            let Some(cell) = goal::cell_of_place(refs, &self.centre) else { return Vec::new() };
+            refs.by_cell.get(&cell).into_iter().flatten().copied().collect()
+        } else {
+            crate::errand::cells_around(game, self.centre, self.radius)
+        };
+        cells
             .into_iter()
-            .flatten()
             .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
             .filter_map(|r| {
-                let p = refs.get(*r)?;
+                let p = refs.get(r)?;
                 let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
-                (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(*r)).then_some((*r, p.pos, p.rot[2]))
+                (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(r)).then_some((r, p.pos, p.rot[2]))
             })
             .collect()
     }
@@ -454,6 +470,10 @@ impl Sandbox {
     /// A spot of the navmesh to wander to: a triangle of the actor's walkable area
     /// within the radius, picked at random.
     fn wander_spot(&mut self, nav: &NavGraph, at: Place) -> Option<Place> {
+        // In another space the centre's coordinates name no spot there (#5543).
+        if at.space != self.centre.space {
+            return None;
+        }
         let here = nav.locate(at.space, at.pos, 256.0).or_else(|| nav.nearest(at.space, at.pos, 256.0).map(|n| n.0))?;
         let area = nav.area[here as usize];
         if area == NONE {
@@ -740,10 +760,17 @@ impl Sandbox {
         self.points.then(|| self.min_step() * 0.5)
     }
 
-    /// Whether `at` is off a guard's area: in another space (through a door) or outside
-    /// its circle. False for every other sandbox.
-    pub(crate) fn off_guard_area(&self, at: Place) -> bool {
-        self.points && (at.space != self.centre.space || hdist(at.pos, self.centre.pos) > self.radius)
+    /// Whether `at` is off the area: in another space (through a door, or chasing a
+    /// target into another cell), or, for an area with a radius, outside its circle or
+    /// more than [`OFF_AREA_HEIGHT`] above or below its centre. A sandboxer found so
+    /// when it goes back to its package gives the sandbox up and walks back to the area
+    /// before it sandboxes again (`Ai::back_to_package`) [design, #2027 for a guard's
+    /// wander, #5543 for every sandbox].
+    pub(crate) fn off_area(&self, at: Place) -> bool {
+        if at.space != self.centre.space {
+            return true;
+        }
+        self.radius.is_finite() && (hdist(at.pos, self.centre.pos) > self.radius || (at.pos[2] - self.centre.pos[2]).abs() > OFF_AREA_HEIGHT)
     }
 }
 
@@ -814,6 +841,39 @@ mod game_settings_tests {
             game.world.change_setting("fSandboxDurationRangeMult", Setting::Float(0.5)).unwrap();
             for (kind, _, _) in kinds {
                 assert_eq!((kind.duration_scale(game, 0.0), kind.duration_scale(game, 0.75)), (0.5, 1.25));
+            }
+        });
+    }
+
+    /// Off the area (#5543): another space for any sandbox; for one with a radius, also
+    /// outside the circle or the height band round its centre.
+    #[test]
+    fn off_the_area_in_another_space_or_outside_the_circle_or_band() {
+        with_game(|game, sandbox| {
+            let elsewhere = Place { space: Space::Interior(0x900), pos: [0.0; 3] };
+            // "In cell": anywhere in the cell is on it.
+            assert!(!sandbox.off_area(Place { pos: [5000.0, 5000.0, 2000.0], ..AT }));
+            assert!(sandbox.off_area(elsewhere));
+            let def = PackageDef::default();
+            let near = Sandbox::start(game, ACTOR, FormId(0x802), &def, &Goal::Near { place: AT, radius: 300.0, reference: None }, AT);
+            let at = |pos| Place { space: AT.space, pos };
+            assert!(!near.off_area(at([200.0, 200.0, 0.0])));
+            assert!(near.off_area(at([250.0, 250.0, 0.0])));
+            assert!(!near.off_area(at([0.0, 0.0, OFF_AREA_HEIGHT])));
+            assert!(near.off_area(at([0.0, 0.0, -OFF_AREA_HEIGHT - 1.0])));
+            assert!(near.off_area(elsewhere));
+        });
+    }
+
+    /// In another space than its area's a sandbox chooses no object and no spot there:
+    /// the area's coordinates name nothing in that space (#5543).
+    #[test]
+    fn in_another_space_it_chooses_no_target() {
+        with_game(|game, sandbox| {
+            let elsewhere = Place { space: Space::Interior(0x900), pos: [0.0; 3] };
+            for _ in 0..8 {
+                let next = sandbox.next(game, &NavGraph::default(), &BTreeMap::new(), ACTOR, elsewhere, &mut Eligibility::default());
+                assert_eq!((next.doing, next.target), (Doing::Standing, None));
             }
         });
     }
