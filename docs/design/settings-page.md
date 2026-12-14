@@ -72,8 +72,9 @@ one is broken. Read §1–§4 for how the page works.
 8. **The Simple and Advanced views** (#7674, owner 2026-12-13): both list every row, so a
    new row needs nothing for them. Simple is the single list beside the pause column;
    Advanced lays the rows in columns beside the pause column (in its place) with the rail in
-   a row of framed buttons across the top. The Settings View row (Display › Interface) picks the view the page opens in; the rail's View
-   line or F2 switches. The launcher's page is not changed by it.
+   a row of framed buttons across the top. The Settings View row (Display › Interface) picks the view the page opens in; the View button,
+   at the top right apart from the tabs in the same place in both views (owner 2026-12-14),
+   or F2 switches. The launcher's page is not changed by it.
 9. **Categories** are open by default and stay as the player leaves them (`[UI]
    SettingsCategories`); the Tweaks tab's are closed by default and it shows one group at a
    time by its Category row.

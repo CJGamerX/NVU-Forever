@@ -1807,7 +1807,7 @@ pub struct PauseView {
     view_mode: usize,
     /// The Advanced view is shown (#7674): set by the row's choice as the page first opens
     /// (and when the row changes), then kept as the player leaves it, as the tab is; the
-    /// rail's View line and F2 switch it. Not shown: the Simple view, the single list.
+    /// View button (top right) and F2 switch it. Not shown: the Simple view, the single list.
     advanced_view: bool,
     /// The row's choice has set [`PauseView::advanced_view`] this run.
     view_seeded: bool,
@@ -2762,6 +2762,7 @@ struct KeepLine;
 /// links under the note.
 fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: &[Setting], selected: Option<RowId>, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
     let f = &look.faces;
+    view_button(root, f, d, glyphs);
     if d.advanced {
         rail_row(root, f, d, lb, glyphs);
     } else {
@@ -3235,12 +3236,12 @@ const RAIL_ROW_TOP: f32 = SEARCH_TOP;
 /// The room between the rail row's lines.
 const RAIL_ROW_GAP: f32 = 16.0;
 
-/// The rail of the Advanced view (#7674): the View line, Search, Changed and the tabs in a
+/// The rail of the Advanced view (#7674): Search, Changed and the tabs in a
 /// row just over the rows, from their left edge to the scroll bar's right, in the title face, or the small one
 /// where the title face's would run past the list; framed buttons ([`row_button`])
 /// [design: owner 2026-12-13, "move the side options ... into a button row across the top"].
 fn rail_row(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, lb: ListBox, glyphs: &crate::pad::PadGlyphs) {
-    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).collect();
+    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| on_rail(*r)).collect();
     let widths = |face: &Face| -> Vec<f32> { lines.iter().map(|r| crate::pad::hint_width(face, rail_label(*r, d.device.1), glyphs) + 2.0 * ENTRY_BOX_PAD).collect() };
     // From the list's left edge to the scroll bar's right one [design: owner 2026-12-13, a
     // box drawn over the screenshot from the rows' left to the bar's right, just over them].
@@ -3261,7 +3262,30 @@ fn rail_row(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, lb: ListBox, 
     }
 }
 
-/// How a button of [`rail_row`] stands: the tab the page lists, under the pointer, or
+/// Whether a rail item is drawn on the rail (its column or its row): not Defaults and Back,
+/// at the bottom right, nor the View switch, a button of its own ([`view_button`]).
+fn on_rail(item: RailItem) -> bool {
+    !matches!(item, RailItem::Defaults | RailItem::Back | RailItem::View(_))
+}
+
+/// The View switch's button at the top right, apart from the tabs, in the same place in
+/// both views: its right edge on the pause column's, level with Advanced's tab row, as wide
+/// as the longer of its two words so it does not move when they change [design: owner
+/// 2026-12-14, "move the advanced view simple view button to the top right separate from
+/// the options and do the same on the simple view"]. Still the rail's first item for the
+/// keys (F6, the arrows) and the aids.
+fn view_button(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
+    let Some(item) = d.rail.iter().copied().find(|r| matches!(r, RailItem::View(_))) else { return };
+    let face = &f.title;
+    let w = [true, false].map(|simple| crate::pad::hint_width(face, rail_label(RailItem::View(simple), d.device.1), glyphs)).into_iter().fold(0.0, f32::max) + 2.0 * ENTRY_BOX_PAD;
+    let state = RowButton { shown: false, hovered: d.rail_hover == Some(item), focused: d.focus == SettingsFocus::Rail(item) };
+    row_button(root, face, rail_label(item, d.device.1), from_right(RIGHT, VIEW_BUTTON_TOP, w, ITEM), w, state, PauseButton::Rail(item), glyphs);
+}
+
+/// The View switch's top: the rail row's, in both views.
+const VIEW_BUTTON_TOP: f32 = RAIL_ROW_TOP;
+
+/// How a button of [`rail_row`] (or [`view_button`]) stands: the tab the page lists, under the pointer, or
 /// holding the keys.
 #[derive(Clone, Copy)]
 struct RowButton {
@@ -3303,7 +3327,7 @@ fn row_button(p: &mut ChildSpawnerCommands, face: &Face, label: &str, node: Node
 /// page lists bright, the others dim, the box round the line the keys are on (F6)
 /// [design: #1953]. Defaults and Back keep their place at the bottom right.
 fn rail_column(root: &mut ChildSpawnerCommands, f: &Faces, d: &Drawn, glyphs: &crate::pad::PadGlyphs) {
-    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).collect();
+    let lines: Vec<RailItem> = d.rail.iter().copied().filter(|r| on_rail(*r)).collect();
     let count = lines.len().max(1) as f32;
     let avail_bottom = back_top() - ITEM - 10.0;
     let (rail_top, rail_step) = if OPTIONS_TOP + count * ITEM <= avail_bottom {
@@ -3375,7 +3399,7 @@ fn note_fit(lines: usize, top: f32) -> usize {
 
 /// The rail's width: its widest line's, translated ([`rail_column`]).
 fn rail_width(f: &Faces, rail: &[RailItem], controller: bool) -> f32 {
-    rail.iter().filter(|r| !matches!(r, RailItem::Defaults | RailItem::Back)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r, controller)) + 20.0)).fold(SUB_WIDTH, f32::max)
+    rail.iter().filter(|r| on_rail(**r)).map(|r| SUB_WIDTH.max(f.title.font.width(rail_label(*r, controller)) + 20.0)).fold(SUB_WIDTH, f32::max)
 }
 
 /// A rail line's words, translated: Search says "Keyboard search" while a controller works
@@ -3383,7 +3407,7 @@ fn rail_width(f: &Faces, rail: &[RailItem], controller: bool) -> f32 {
 fn rail_label(item: RailItem, controller: bool) -> &'static str {
     match item {
         RailItem::Search if controller => tr(KEYBOARD_SEARCH),
-        // The View line names the view it goes to (#7674).
+        // The View button names the view it goes to (#7674).
         RailItem::View(true) => tr("Advanced View"),
         RailItem::View(false) => tr("Simple View"),
         _ => tr(item.name()),
@@ -5946,7 +5970,7 @@ fn choose(
                 }
                 _ if pressed.just(KeyCode::Tab) && !pressed.shift() => to_scope = Some(SettingsScope::Tab(tab_from(view.scope, 1))),
                 _ if pressed.just(KeyCode::Tab) || pressed.just(KeyCode::F1) => to_scope = Some(SettingsScope::Tab(tab_from(view.scope, -1))),
-                // The Simple and Advanced views (#7674): F2, as the rail's View line.
+                // The Simple and Advanced views (#7674): F2, as the View button.
                 _ if pressed.just(KeyCode::F2) => rail_take = Some(RailItem::View(view.simple())),
                 _ if pressed.just(KeyCode::F6) => {
                     view.focus = match view.focus {
@@ -7923,7 +7947,7 @@ mod tests {
         assert_eq!(rows_drawn.len(), 5, "{rows_drawn:?}");
         assert_eq!(rows_drawn.iter().filter(|r| matches!(r, RowId::Heading(_))).count(), 2);
         assert!(!rows_drawn.contains(&RowId::Setting(3)));
-        // The rail: the View line (#7674), Search, Changed, the tabs; the heading links.
+        // The rail: the View button (#7674, drawn at the top right), Search, Changed, the tabs; the heading links.
         let rail: Vec<RailItem> = buttons.iter().filter_map(|b| if let PauseButton::Rail(r) = b { Some(*r) } else { None }).collect();
         let standard_tabs = crate::settings_layout::TAB_ORDER
             .into_iter()
@@ -7963,6 +7987,38 @@ mod tests {
         assert_eq!(rail.first(), Some(&RailItem::View(false)), "{rail:?}");
         assert!(rail.contains(&RailItem::Tab("Debug")), "{rail:?}");
         assert_eq!(rows_drawn, [RowId::Setting(0), RowId::Setting(1)], "Advanced lists every row");
+    }
+
+    /// The View switch is a button of its own at the top right, in the same place and the
+    /// same width in both views, the tabs' row ending before it [design: owner 2026-12-14].
+    #[test]
+    fn the_view_switch_stands_at_the_top_right_in_both_views() {
+        let rows = [("difficulty", "Gameplay"), ("god-mode", "Debug")];
+        let mut app = settings_app(&rows, Page::Settings { selected: None });
+        let vh = |v: Val| if let Val::Vh(x) = v { x } else { panic!("{v:?}") };
+        // The button's right edge, top and width, as lengths of the view.
+        let place = |app: &mut App| {
+            app.update();
+            let world = app.world_mut();
+            let parent = world.query::<(&PauseButton, &ChildOf)>().iter(world).find(|(b, _)| matches!(b, PauseButton::Rail(RailItem::View(_)))).map(|(_, c)| c.parent()).expect("the View button is drawn");
+            let node = world.get::<Node>(parent).unwrap();
+            assert_eq!(node.left, Val::Auto, "placed from the right");
+            [vh(node.right), vh(node.top), vh(node.width)]
+        };
+        let simple = place(&mut app);
+        assert_eq!([simple[0], simple[1]], [vh(u(RIGHT)), vh(u(RAIL_ROW_TOP))], "{simple:?}");
+        app.world_mut().resource_mut::<PauseView>().advanced_view = true;
+        let advanced = place(&mut app);
+        // The same units in both: the Advanced page's scale on all three alike.
+        let k = advanced[0] / simple[0];
+        assert!(simple.iter().zip(advanced).all(|(s, a)| (a - s * k).abs() < 1e-4), "{simple:?} {advanced:?}");
+        let w = simple[2] / vh(u(1.0));
+        for view_w in VIEW_WIDTHS {
+            let view_w = view_w / COLUMNS_SCALE;
+            let (lb, _) = ListBox::columns(view_w, PAUSE_COLUMN_W, ADVANCED_COLUMNS);
+            let row_end = view_w / 2.0 + lb.left + lb.width + BAR_GAP + BAR_W;
+            assert!(row_end + RAIL_ROW_GAP <= view_w - RIGHT - w, "{view_w}: the tabs' row ends at {row_end}, the View button starts at {}", view_w - RIGHT - w);
+        }
     }
 
     #[test]
