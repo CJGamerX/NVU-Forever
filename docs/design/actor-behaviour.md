@@ -1015,7 +1015,7 @@ Now (`fnv_ai::process`, the residents' `process_levels`):
 
 Checked by the `far-actors` (camera flying north at 400 units/s: Mid-High updates) and
 `far-actors-low` (1500 units/s for 150 s: actors falling out of the buffer, updates every
-120 s) smoke scenarios (tools/smoke/scenarios.toml); the "process summary" line counts
+120 s) smoke scenarios (tools/smoke/scenarios/); the "process summary" line counts
 who left the loaded area, who fell out of the buffer and the updates at each rate. Tests
 in `crates/fnv-ai/tests/carry.rs` ("process levels") and `cell_buffer.rs`.
 

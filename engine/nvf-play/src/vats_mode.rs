@@ -1981,7 +1981,7 @@ fn update(
                     match validate_enter(*style, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed) {
                         Ok(ready) => {
                             let melee = ready.weapon.style == AttackStyle::Melee;
-                            let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, player.look_dir(), frustum, &combat, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
+                            let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, classic_entry_dir(&control, &player), frustum, &combat, mines.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
                             if first.is_some() {
                                 v.draw_weapon = true;
                             } else {
@@ -3022,6 +3022,18 @@ fn pick_initial_classic_part(v: &mut VatsMode, target: ClassicTarget, auto_head:
     }
 }
 
+/// The line the classic style takes its targets along on entering (and the holstered
+/// entry's check for one): with the detached camera (Gameplay › Camera, #6510) the camera's
+/// view line, where the crosshair is, since the body turns to the way it moves and can
+/// face away from what the screen shows; otherwise the player's own look, which the
+/// camera follows [design: #7889].
+fn classic_entry_dir(control: &PlayerControl, player: &Player) -> [f32; 3] {
+    match control.crosshair {
+        Some(c) if control.orbit.free => c.dir,
+        _ => player.look_dir(),
+    }
+}
+
 /// After [`try_enter`] let the mode start in the classic style: its targets are looked
 /// for, the nearest the crosshair selected; with none the mode does not start
 /// (vats-classic.md §3) [design: owner 2026-11-09, V with nothing to target only plays
@@ -3046,7 +3058,7 @@ fn classic_enter(
     }
     v.classic = ClassicState {
         scale: v.classic.scale,
-        entry_dir: player.look_dir(),
+        entry_dir: classic_entry_dir(control, player),
         entry_frustum: frustum,
         entry_view: Some((player.heading, player.pitch)),
         entry_feet: player.feet,
@@ -7805,6 +7817,63 @@ End)"#,
         dead_eye.update();
         assert_eq!(dead_eye.world().resource::<VatsMode>().phase, Phase::Off, "Dead Eye still refuses 0-AP entry");
         assert_eq!(dead_eye.world().resource::<HudMessage>().text(), Refusal::ActionPoints.message());
+    }
+
+    #[test]
+    fn classic_vats_with_the_detached_camera_takes_targets_where_the_camera_looks() {
+        use bevy::camera::{CameraProjection, RenderTargetInfo};
+        use fnv_phys::HitVolume;
+
+        // The body faces +Y (heading 0); the detached camera stands in front of it and looks
+        // back along -Y, past the body, at an actor in the middle of the screen (#7889).
+        let player = Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let eye = player.eye();
+        let cam_at = [0.0, 250.0, 130.0];
+        let crosshair = Crosshair::placed(cam_at, std::f32::consts::PI, 0.0, eye);
+        let mut detached = PlayerControl { pov: crate::control::Pov::Third, crosshair: Some(crosshair), ..Default::default() };
+        detached.orbit.free = true;
+        detached.orbit.yaw = std::f32::consts::PI;
+
+        let dir = classic_entry_dir(&detached, &player);
+        assert!((dir[1] + 1.0).abs() < 1e-4 && dir[0].abs() < 1e-4, "the camera's line, not the body's: {dir:?}");
+        // Attached (or first person), the player's own look as before, crosshair or not.
+        let attached = PlayerControl { orbit: crate::control::Orbit { free: false, ..detached.orbit }, ..detached };
+        assert_eq!(classic_entry_dir(&attached, &player), player.look_dir());
+        assert_eq!(classic_entry_dir(&PlayerControl::default(), &player), player.look_dir());
+
+        let mut phys = PhysState::default();
+        const AHEAD_OF_CAMERA: u32 = 0x5B0;
+        phys.world.set_actor_volume(AHEAD_OF_CAMERA, HitVolume { feet: [0.0, -400.0, 0.0], radius: 20.0, height: 180.0, dead: false });
+        phys.world.update_queries();
+        let combat = Combat::from_forms(fnv_combat::CombatForms::default());
+        let script = ScriptState::over_no_plugins();
+        let (s_forms, refs) = {
+            let g = &script.rt.as_ref().unwrap().game;
+            (g.world.forms, g.world.placed)
+        };
+        let mut sim = SimState { forms: s_forms, refs, world: fnv_sim::World::new(s_forms, refs, Default::default()) };
+
+        // The camera's own frustum (the view the player sees).
+        let cam_t = GlobalTransform::from(Transform::from_translation(space::to_bevy(cam_at)).looking_to(space::to_bevy(crosshair.dir), Vec3::Y));
+        let mut cam = Camera::default();
+        cam.computed.clip_from_view = PerspectiveProjection { fov: 75.0_f32.to_radians(), aspect_ratio: 16.0 / 9.0, ..Default::default() }.get_clip_from_view();
+        cam.computed.target_info = Some(RenderTargetInfo { physical_size: UVec2::new(1600, 900), scale_factor: 1.0 });
+        let frustum = EntryFrustum::from_camera(&cam, &cam_t).expect("viewport frustum");
+
+        // Along the body's look the actor is behind the eye and never a target (the bug).
+        let (targets, first, missed) = classic_targets_for(REACH, false, player.look_dir(), Some(frustum), &combat, None, None, &mut sim, &mut phys, eye);
+        assert!(targets.is_empty() && first.is_none());
+        assert_eq!(missed.aside, 1);
+        // Along the camera's line it is the target, with the viewport's frustum…
+        let (targets, first, _) = classic_targets_for(REACH, false, dir, Some(frustum), &combat, None, None, &mut sim, &mut phys, eye);
+        assert_eq!(targets.iter().map(|c| c.target).collect::<Vec<_>>(), vec![ClassicTarget::Actor(AHEAD_OF_CAMERA)]);
+        assert_eq!(first, Some(0));
+        // …and without one (the `CLASSIC_FRONT` cone around the entry line).
+        let (targets, first, _) = classic_targets_for(REACH, false, dir, None, &combat, None, None, &mut sim, &mut phys, eye);
+        assert_eq!(targets.iter().map(|c| c.target).collect::<Vec<_>>(), vec![ClassicTarget::Actor(AHEAD_OF_CAMERA)]);
+        assert_eq!(first, Some(0));
+        let (targets, _, _) = classic_targets_for(REACH, false, player.look_dir(), None, &combat, None, None, &mut sim, &mut phys, eye);
+        assert!(targets.is_empty(), "the body's look keeps the actor out of the cone");
     }
 
     #[test]

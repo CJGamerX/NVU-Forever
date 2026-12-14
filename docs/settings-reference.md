@@ -113,6 +113,29 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   always full screen.
 - Registered in `engine/nvf-play/src/pipboy.rs`
 
+### `pipboy-glance-size-first-person`: Pip-Boy glance size, first person
+
+- On the page: How big the Pip-Boy glance's screen is drawn on the arm in first person. It keeps its place at any field of view.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: the screen held on the arm while the Pip-Boy Glance is up in first person is drawn
+  that much bigger or smaller. The glance's screen takes the same share of the window at any
+  Field of view setting; its place in the lower left is also kept at any field of view
+  (before this row it slid towards the middle of a wide view and off the edge of a narrow one).
+  The full Pip-Boy (Tab) is not changed. Not in the original (#6621).
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
+### `pipboy-glance-size-third-person`: Pip-Boy glance size, third person
+
+- On the page: How big the Pip-Boy glance's screen is drawn in the lower left in third person.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: in third person (and the free camera) the Pip-Boy Glance shows its screen flat in
+  the lower left of the window, over the world; this sizes it against the window's height,
+  so it is the same size at any field of view and aspect. The pointer follows the resized
+  screen. Not in the original (#6621).
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
 ### `sound-cover`: Sounds of the world cover your noise
 
 - On the page: On: while a louder sound plays near you (machines, voices, shots, creatures),
@@ -1707,8 +1730,13 @@ below cover them all.
   the first start): the preset is not taken when it holds Quality or a row the preset
   sets. Custom: those rows match none of
   them. A preset whose file is missing is not offered. Elsewhere a fresh install's default
-  stays 4 x 4 whatever the Quality row reads. The effects, anti-aliasing and the upscaler
-  keep their own rows (the Enhanced effects row is gone since the menu overhaul).
+  stays 4 x 4 whatever the Quality row reads. Every other Graphics row is in the Look by
+  Quality table (`quality::TABLE`, #6473) or left out with its reason. In this first slice
+  no tier lowers any of them (owner decision 2026-12-13): no tier sets a most in the
+  Enhanced look, and in the Vanilla look every effect's most is Off, where the effects
+  already are. The table's second slice sets the caps for Low, Medium and Steam Deck.
+  Anti-aliasing and the upscaler keep their own rows (Display); the Enhanced effects row is
+  gone since the menu overhaul.
 - More: docs/spec-notes/quality-presets.md
 - Registered in `engine/nvforever/src/quality.rs`
 
