@@ -994,7 +994,7 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V03, _) | (ApiVersion::V01 | ApiVersion::V02, true) => {
+            (ApiVersion::V03 | ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v03
                 } else {
@@ -2242,6 +2242,14 @@ impl Host {
 
     pub fn gameplay_active(&self, id: &str) -> bool {
         self.loaded.read().unwrap().contains_key(id)
+    }
+
+    /// Lets every visual tick run without its wall-clock limit ([`VISUAL_EPOCHS`]), for a
+    /// test in another crate that checks something other than time: the epoch is the one
+    /// engine's every parallel test advances, so a busy machine stops the tick (#7120, #7906).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_visual_time_limit(&mut self) {
+        self.visual_epochs = u64::MAX / 2;
     }
 
     pub fn visual_active(&self, id: &str) -> bool {

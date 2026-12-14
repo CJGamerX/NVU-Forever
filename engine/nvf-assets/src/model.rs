@@ -1901,6 +1901,17 @@ impl ModelCtx<'_> {
         ready
     }
 
+    /// Keep a covered interior's prepared models alive until its final spawn slice.
+    pub fn reserve_models(&mut self, pending: &mut Vec<ReadyKey>, reserved: &mut Vec<Arc<PreparedModel>>) -> bool {
+        self.models_ready_keyed_at(pending.iter(), ReadPriority::NOW);
+        pending.retain(|k| {
+            let Some(model) = self.cache.map.get(&k.key) else { return true };
+            reserved.extend(model.iter().cloned());
+            false
+        });
+        pending.is_empty()
+    }
+
     /// Prepare the model at `path` (normalised) on a worker thread under `key`, taken in
     /// by [`Self::take_fetched`]. `shared`: the texture list and handle providers, made
     /// on the first call and reused for the rest of a batch. `priority`: its turn on the read

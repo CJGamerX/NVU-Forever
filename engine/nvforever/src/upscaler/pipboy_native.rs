@@ -75,7 +75,9 @@ pub(crate) fn settings(settings: UpscaleSettings, native: bool) -> Option<Upscal
         UpscaleSettings::Fsr(fsr) => Some(UpscaleSettings::Fsr(crate::fsr::FsrUpscaling { quality: UpscaleQuality::NativeAa, ..fsr })),
         UpscaleSettings::Dlss(_) => Some(UpscaleSettings::Dlss(UpscaleQuality::NativeAa)),
         UpscaleSettings::Sgsr2(_) => Some(UpscaleSettings::Sgsr2(UpscaleQuality::NativeAa)),
-        UpscaleSettings::Scale(_) => None,
+        // Bilinear has nothing to rebuild at Native AA: the view at the window's size, as
+        // without it.
+        UpscaleSettings::Bilinear(_) | UpscaleSettings::Scale(_) => None,
     }
 }
 

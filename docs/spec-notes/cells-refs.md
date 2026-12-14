@@ -222,7 +222,7 @@ picked through that floor by the bounds fallback. It can still win through the
 down through the floor cannot select the buried door. The transformed OBND above
 does not prove that the actual top ladder geometry is wholly buried.
 
-**Sweep and activation checks.** [design: `tools/smoke/scenarios.toml`,
+**Sweep and activation checks.** [design: `tools/smoke/scenarios/`,
 `engine/nvf-play/src/test_aid/activation_sweep.rs`, `reticle.rs::draw`]
 `helipad-ladder-top-crosshair` uses three configured standing spots and three
 headings per spot (the configured heading, plus/minus 30 degrees), at pitch
@@ -252,7 +252,7 @@ the supplied run settled spot 3 below the deck, as recorded above.
 activation target. [documented: offline GECK wiki GetCrosshairRef,
 https://geckwiki.com/index.php?title=GetCrosshairRef, snapshot 2026-10-28]
 The documented query includes non-activatable references and ignores objects
-without collision. [design: `tools/smoke/scenarios.toml`] The unchanged
+without collision. [design: `tools/smoke/scenarios/`] The unchanged
 `helipad-ladder-top-direct`, `helipad-ladder-bottom-crosshair` and
 `helipad-ladder-bottom-direct` scenarios retain their separate E/direct paths;
 their console XATO diagnostic is an override, not necessarily the drawn prompt.

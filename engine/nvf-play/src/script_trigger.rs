@@ -51,6 +51,16 @@
 //!   NellisArtilleryScript counts the actors in its field in and out, and a player who
 //!   fast-travelled out of the field stayed counted, so the barrage never stopped after
 //!   the Boomers took the player in; [`leave_reported`]].
+//! - **Saves** ([`SAVE_HOOK`], #7353): who is inside which trigger is kept with the save
+//!   and put back on load, so an actor saved inside a trigger is not entered into it a
+//!   second time on the first frame after the load; one no longer touching it then
+//!   leaves it with a Leave [design, not the original's: there a player saved inside
+//!   NellisArtilleryActivatorREF before VMS15 read ActorCount 1 before the save and 2
+//!   after the load, and still 2 after `SetPos` out past y 124200 (o43g, 2026-12-13,
+//!   observed; docs/owner-review.md); NellisArtilleryScript counts
+//!   the actors in its field in and out, and a player saved inside it before VMS15 was
+//!   counted twice by the load's Enter, so one Leave left the barrage aimed at the player
+//!   for good].
 
 use crate::script::Runtime;
 use crate::script_events::{trigger_changes, Capsule, TriggerKind, TriggerShape};
@@ -566,6 +576,45 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
     rt.triggers.inside = now;
 }
 
+/// The (trigger, actor) pairs inside, kept with the save (module notes, #7353).
+pub const SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
+    key: "triggers_inside",
+    save: |w| {
+        let rt = w.get_resource::<crate::script::ScriptState>()?.rt.as_ref()?;
+        serde_json::to_value(inside_to_save(&rt.triggers.inside)).ok()
+    },
+    load: |w, v| {
+        let pairs: Vec<[u32; 2]> = serde_json::from_value(v.clone()).unwrap_or_default();
+        if let Some(rt) = w.get_resource_mut::<crate::script::ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
+            rt.triggers.inside = inside_from_save(&pairs);
+            bevy::log::info!("script: {} actor(s) inside triggers put back from the save", rt.triggers.inside.len());
+        }
+    },
+    // Trigger and actor references by FormID: moved to the current load order, a pair
+    // with either one's plugin gone dropped.
+    remap: Some(|v, r| {
+        if let Some(a) = v.as_array_mut() {
+            *a = a
+                .iter()
+                .filter_map(|p| {
+                    let p = p.as_array()?;
+                    let t = r.map(p.first()?.as_u64()? as u32)?;
+                    let x = r.map(p.get(1)?.as_u64()? as u32)?;
+                    Some(serde_json::json!([t, x]))
+                })
+                .collect();
+        }
+    }),
+};
+
+fn inside_to_save(inside: &BTreeSet<(FormId, FormId)>) -> Vec<[u32; 2]> {
+    inside.iter().map(|&(t, a)| [t.0, a.0]).collect()
+}
+
+fn inside_from_save(pairs: &[[u32; 2]]) -> BTreeSet<(FormId, FormId)> {
+    pairs.iter().map(|&[t, a]| (FormId(t), FormId(a))).collect()
+}
+
 /// The triggers whose scripts wait for their volumes at game time `now`: those that
 /// began waiting less than [`HOLD_SECS`] ago.
 fn held(since: &HashMap<FormId, f64>, now: f64) -> BTreeSet<FormId> {
@@ -599,6 +648,22 @@ mod tests {
         // Left the host's world: the welcome stays, the flag goes, triggers run again.
         assert!(!t.held_for_guest(false, true));
         assert!(t.inside.is_empty(), "entered afresh after");
+    }
+
+    /// #7353: who was inside is put back from a save, so the first frame after a load
+    /// enters no one already inside and lets out one that moved off.
+    #[test]
+    fn occupancy_put_back_from_a_save_enters_no_one_twice() {
+        let (field, player, npc) = (FormId(0x0015_A378), FormId::PLAYER_REF, FormId(0x0010_0001));
+        let saved = BTreeSet::from([(field, player), (field, npc)]);
+        let back = inside_from_save(&inside_to_save(&saved));
+        assert_eq!(back, saved);
+        let now = BTreeSet::from([(field, player)]);
+        let ch = trigger_changes(&back, &now);
+        assert!(ch.entered.is_empty(), "no second Enter: {:?}", ch.entered);
+        assert_eq!(ch.left, vec![(field, npc)]);
+        // Without the save's pairs, the load entered the player again (the bug).
+        assert_eq!(trigger_changes(&BTreeSet::new(), &now).entered, vec![(field, player)]);
     }
 
     /// #2449: the player fast-travelling out of the Boomers' artillery field (its cell

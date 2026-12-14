@@ -160,8 +160,11 @@ pub fn capped(code: u16, v: f64) -> f64 {
 }
 
 /// The skills a creature's Combat Skill stands for [documented: GECK wiki Stats Tab -
-/// Creatures, "Small Guns, Big Guns, Energy Weapons, Explosives, Melee Weapons"].
-const CREATURE_COMBAT_SKILLS: [u16; 5] = [BIG_GUNS, ENERGY_WEAPONS, EXPLOSIVES, MELEE_WEAPONS, GUNS];
+/// Creatures, "Small Guns, Big Guns, Energy Weapons, Explosives, Melee Weapons"], and
+/// Unarmed too: `CrRadroach` (Combat Skill 25) reads Unarmed 25 beside Guns and Melee
+/// Weapons [hypothesis: reported in #4365 from an uncommitted probe,
+/// `w6d7_04_npc_and_creature_skills_offsets_and_ai_avs`; docs/spec-notes/actor-values.md].
+const CREATURE_COMBAT_SKILLS: [u16; 6] = [BIG_GUNS, ENERGY_WEAPONS, EXPLOSIVES, MELEE_WEAPONS, GUNS, UNARMED];
 
 /// Actor base configuration flags (`ACBS/flags`, `u32` bitmask)
 /// [documented: GECK wiki GetActorBaseFlagsLow, GetActorBaseFlagsHigh, ActorHasBaseFlag;
@@ -492,6 +495,13 @@ impl<'a> Game<'a> {
         if let Some(v) = creature.and_then(|d| d.stealth_skill).filter(|_| skill == SNEAK) {
             return v as f64;
         }
+        // A creature's other skills are 0, not the attribute formula: `CrRadroach`
+        // (Stealth Skill 0) reads Sneak 0 and Science 0 [hypothesis: reported in #4365
+        // from an uncommitted probe, `w6d7p2_05b_healrate_all_end_and_melee_dmg_odd_str`;
+        // the other non-combat skills alike].
+        if creature.is_some() {
+            return 0.0;
+        }
         self.derived_skill(r, skill)
     }
 
@@ -551,9 +561,10 @@ impl<'a> Game<'a> {
                 };
                 setting(self, "fAVDHealRateBase", 0.0) + bonus
             }
-            // [documented: GECK wiki Weapon Damage Formula.]
+            // [documented: GECK wiki Weapon Damage Formula], rounded down [observed:
+            // o43a, 2026-12-13, #4363: Strength 1 to 10 read 0, 1, 1, 2, 2, 3, 3, 4, 4, 5].
             MELEE_DAMAGE => {
-                setting(self, "fAVDMeleeDamageStrengthMult", 0.5) * (setting(self, "fAVDMeleeDamageStrengthOffset", 0.0) + self.formula_input(r, STRENGTH))
+                (setting(self, "fAVDMeleeDamageStrengthMult", 0.5) * (setting(self, "fAVDMeleeDamageStrengthOffset", 0.0) + self.formula_input(r, STRENGTH))).floor()
             }
             UNARMED_DAMAGE => setting(self, "fAVDUnarmedDamageBase", 0.5) + setting(self, "fAVDUnarmedDamageMult", 0.05) * self.formula_input(r, UNARMED),
             // [documented: GECK wiki Stats Tab - NPC, both derive from Endurance;

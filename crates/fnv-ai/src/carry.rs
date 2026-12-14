@@ -548,11 +548,17 @@ pub enum Talking {
     /// Going up to its target, last planned for where the target stood (`to`); from
     /// `replan` on (`Game::time`) the way is planned again when the target has moved.
     Approaching { to: Place, replan: f64 },
-    /// In the conversation it started, or saying its greeting at the player (a Goodbye
-    /// line, which opens no conversation).
+    /// In the conversation it started, saying its greeting at the player (a Goodbye
+    /// line, which opens no conversation), or saying its Say To line.
     Speaking,
     /// It has talked: the package has met its goal.
     Done,
+}
+
+/// Whether `actor` is saying the Say To line of its Dialogue package (`topic`): a SayTo
+/// line of that topic, outside a conversation (`Game::say_package_line`).
+fn says_package_line(game: &Game, actor: FormId, topic: Option<FormId>) -> bool {
+    game.speech.iter().any(|s| s.say_to && s.speaker == actor && s.conversation.is_none() && Some(s.topic) == topic)
 }
 
 /// Whether `actor` is saying its greeting at the player outside a conversation
@@ -717,6 +723,8 @@ impl Mover for Passed {}
 
 /// One actor the AI moves.
 pub struct Agent {
+    /// Off-screen handovers share the 18-second interval for their first low update.
+    pub(crate) first_low: bool,
     pub walker: Walker,
     pub activity: Activity,
     /// The package the actor was last seen with.
@@ -1620,7 +1628,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
         Ok(())
     }
 
@@ -1666,7 +1674,7 @@ impl Ai {
         // #3041: VERStalkersSouth01 moves 18 stalkers at 0.1 s intervals before clearing
         // StalkersOn 1.8 s later) [design: matches `SCRIPT_MOVE_HOLD`].
         if !self.coming.contains(&actor) {
-            let every = if self.far.contains(&actor) {
+            let every = if self.far.contains(&actor) && !self.agents.get(&actor).is_some_and(|a| a.first_low) {
                 crate::process::FAR_PROCESS_SECONDS
             } else {
                 crate::process::LOW_PROCESS_SECONDS
@@ -2092,12 +2100,17 @@ impl Ai {
     /// Tell the game what `actor` does within its package (`fnv_game::ai::AiPhase`), for
     /// GetCurrentAIProcedure: nothing for an actor out of the high process (the original
     /// reads its package's main procedure there, 45 for a Sandbox; docs/spec-notes/packages.md
-    /// §4, procedure codes), its sandbox's doing in a sandbox, fleeing while a Flee Not
-    /// Combat package has a threat, else on its way or there.
+    /// §4, procedure codes), observing combat while it runs from or watches a fight as
+    /// a spectator, its sandbox's doing in a sandbox, fleeing while a Flee Not Combat
+    /// package has a threat, else on its way or there.
     pub(crate) fn publish_phase(&self, game: &mut Game, actor: FormId) {
         let Some(a) = self.agents.get(&actor) else { return };
         let phase = if self.low.contains_key(&actor) || a.package.is_none() {
             None
+        } else if self.social.fleeing.contains_key(&actor) {
+            // A spectator running from a fight, or watching it from its flee spot
+            // (`crate::social`): its package waits meanwhile.
+            Some(AiPhase::ObservingCombat)
         } else if let Some(sb) = &a.sandbox {
             Some(AiPhase::Sandbox(sb.phase()))
         } else if matches!(a.errand, Some(crate::errand::Errand::Flee { from: Some(_), .. })) {
@@ -2460,8 +2473,17 @@ impl Ai {
                 // line [hypothesis: the package lasts as long as the line, as it lasts
                 // as long as a conversation].
                 // A conversation with another actor lasts while either says its lines.
-                let with_actor = talk.target != FormId::PLAYER_REF && game.in_actor_conversation(actor);
-                if game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor {
+                // A Say To line lasts while it is said: its voice file's length, or for a
+                // line with none its timed length (`Game::say`); a line cut short ends it
+                // too. The conversation a Say To line to an actor leads on to
+                // (`Game::say_package_line`) goes on after the package [hypothesis].
+                let speaking = if talk.say_to {
+                    says_package_line(game, actor, talk.topic)
+                } else {
+                    let with_actor = talk.target != FormId::PLAYER_REF && game.in_actor_conversation(actor);
+                    game.dialogue.as_ref().is_some_and(|c| c.actor == actor) || greets(game, actor) || with_actor
+                };
+                if speaking {
                     // It turns to the one it talks to [documented: unless No
                     // Headtracking, speaker and target are "forced to look at each
                     // other by the package"; how fast is our choice]. Seated, only its
@@ -2471,7 +2493,9 @@ impl Ai {
                         self.face(game, actor, t, dt);
                     }
                 } else {
-                    if talk.target == FormId::PLAYER_REF {
+                    // A Say To line opens no conversation, so it starts no wait before
+                    // the trigger location counts again (`TRIGGER_AGAIN_SECONDS`).
+                    if talk.target == FormId::PLAYER_REF && !talk.say_to {
                         self.talk_ended.insert(actor, game.time);
                     }
                     self.talk_done(game, actor);
@@ -2905,14 +2929,23 @@ impl Ai {
         a.activity = Activity::There;
         if talk.say_to {
             let Some(topic) = talk.topic else { return };
+            // The package lasts while its line is said and meets its goal when the line
+            // ends (`talk_step`), so a Must Complete holds and the end script (POEA) runs
+            // only then [observed: issue #7416, the original 1.4.0.525 sampled at about
+            // 14 Hz: Sarah Weintraub's VVault21SarahStartTour (Say To) stayed her package
+            // for the 61 samples, about 4.4 s, IsTalking was 1, and its POEA switched her
+            // to VVault21SarahTourTo00 on the sample IsTalking fell to 0].
             match game.say_package_line(actor, talk.target, topic) {
-                Some(line) => self.log(game, actor, AiEvent::Talk { package, target: talk.target, line, away, say_to: true, greeting: false }),
+                Some(line) => {
+                    self.agents.get_mut(&actor).expect("listed").talk = Some(Talking::Speaking);
+                    self.log(game, actor, AiEvent::Talk { package, target: talk.target, line, away, say_to: true, greeting: false });
+                }
                 None => {
                     let why = format!("it has no line of {} to say", game.data.name(topic));
                     self.log(game, actor, AiEvent::NoTalk { package, why });
+                    self.talk_done(game, actor);
                 }
             }
-            self.talk_done(game, actor);
             return;
         }
         if game.in_menu() || game.loading {
@@ -3529,7 +3562,7 @@ impl Ai {
         }
     }
 
-    fn within(&self, feet: Place, place: Place, radius: f32) -> bool {
+    pub(crate) fn within(&self, feet: Place, place: Place, radius: f32) -> bool {
         feet.space == place.space && hdist(feet.pos, place.pos) <= radius.max(self.cfg.arrive) && (feet.pos[2] - place.pos[2]).abs() <= 256.0
     }
 
