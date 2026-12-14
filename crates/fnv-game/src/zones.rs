@@ -98,10 +98,12 @@ impl<'a> Game<'a> {
         self.template_source(base, r, |d| d.template_base).map_or(base, |(id, _)| id)
     }
 
-    /// Minor actor flags from the same runtime list view as drawing and gameplay.
+    /// Minor actor flags from the same runtime list view as drawing and gameplay, through
+    /// the "Use Model/Animation" template as [`crate::data::GameData::minor_flags`], with
+    /// the session's SetActorBaseFlags overrides.
     pub fn runtime_minor_flags(&self, base: FormId, seed: FormId, at: LevelAt) -> crate::templates::MinorFlags {
         use crate::actor_values::acbs;
-        self.runtime_template_source(base, seed, at, |d| d.template_base).map_or(Default::default(), |(id, d)| {
+        self.runtime_template_source(base, seed, at, |d| d.template_model).map_or(Default::default(), |(id, d)| {
             let crea = &d.sig == b"CREA";
             crate::templates::MinorFlags {
                 not_pushable: self.acbs_flag(id, d, acbs::NOT_PUSHABLE, |d| d.not_pushable),
