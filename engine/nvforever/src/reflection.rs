@@ -8,6 +8,14 @@
 //! One plane at a time [hypothesis: enough for the Mojave, where lakes do not overlap
 //! in height on screen]: water at another height reflects only the sky (water.wesl).
 //!
+//! The plane is a cell's water ([`reflection_height`]) or, with no cell water near, a
+//! placed reflecting pool's (#5125, [`placed_reflection_height`]): 17 of the base game's
+//! and DLC's 23 exterior references to reflecting PWATs have no visible cell water within
+//! two cells [observed: a read-only scan of the masters, #5125], e.g. the Monticello Park
+//! pools, and showed only the sky and screen-space reflections. A pool qualifies only when
+//! it is drawn, its material reflects, it is flat (its surface is its bounds' top), it lies
+//! below the camera and the camera stands within [`POOL_REACH`] of its edge.
+//!
 //! Only when water is seen: the camera renders while water lies within [`SEARCH`] cells
 //! and some water at the reflected height lay inside the main camera's view within the
 //! last [`KEEP_UNSEEN`] seconds ([`water_on_screen`]: the wet part of each cell and placed
@@ -86,6 +94,13 @@ const SCALE: u32 = 2;
 
 /// Cells (in grid steps from the camera's cell) searched for the water to reflect in.
 const SEARCH: i32 = 2;
+
+/// How far (game units, level) from a placed pool's edge the camera may stand for the
+/// pool to give the plane ([`placed_reflection_height`]): one cell. The mirror camera
+/// costs several ms a frame where it runs (module notes), and a pool farther away covers
+/// little of the screen [engineering choice, #5125: a 512-unit pool a cell away still
+/// spans about 7 degrees of the 75-degree view].
+const POOL_REACH: f32 = fnv_world::CELL_SIZE;
 
 /// Seconds the camera keeps rendering after water was last inside the view, so turning
 /// along the edge of a lake does not switch it on and off [engineering choice].
@@ -427,7 +442,7 @@ struct ReflectionGate {
 type PlacedWater<'w, 's> = Query<
     'w,
     's,
-    (&'static GlobalTransform, &'static Aabb, &'static RefVisual, &'static InheritedVisibility),
+    (&'static GlobalTransform, &'static Aabb, &'static RefVisual, &'static InheritedVisibility, &'static MeshMaterial3d<WaterMaterial>),
     (With<MeshMaterial3d<WaterMaterial>>, Without<ReflectionCamera>),
 >;
 
@@ -461,7 +476,7 @@ fn water_on_screen(
     cam: Vec3,
 ) -> Option<SeenWater> {
     cell_water_on_screen(world, &streamer.loaded, dw, clip_from_world, h, cam).or_else(|| {
-        placed_water_on_screen(placed.iter().map(|(t, aabb, r, v)| (t.affine(), aabb, r.0, v.get())), clip_from_world, h, cam)
+        placed_water_on_screen(placed.iter().map(|(t, aabb, r, v, _)| (t.affine(), aabb, r.0, v.get())), clip_from_world, h, cam)
     })
 }
 
@@ -506,29 +521,51 @@ fn placed_water_on_screen<'a>(
         if !visible {
             continue;
         }
-        let (c, e) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
-        let corners: [Vec3; 8] = std::array::from_fn(|i| {
-            let s = Vec3::new(
-                if i & 1 == 0 { -1.0 } else { 1.0 },
-                if i & 2 == 0 { -1.0 } else { 1.0 },
-                if i & 4 == 0 { -1.0 } else { 1.0 },
-            );
-            m.transform_point3(c + e * s)
-        });
-        // Bevy y is game z.
-        let (lo, hi) = corners.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        let corners = placed_corners(m, aabb);
+        let (lo, hi) = height_range(&corners);
         if h < lo - SAME_HEIGHT || h > hi + SAME_HEIGHT {
             continue;
         }
         if box_in_view(clip_from_world, &corners) {
             // The nearest one seen, the lower FormID on a tie.
-            let d = m.transform_point3(c).distance_squared(cam);
+            let d = m.transform_point3(Vec3::from(aabb.center)).distance_squared(cam);
             if best.is_none_or(|(bd, bf)| (d, r) < (bd, bf)) {
                 best = Some((d, r));
             }
         }
     }
     best.map(|(_, f)| SeenWater::Placed(f))
+}
+
+/// The corners of a placed water object's bounds in Bevy space (bit 0: its first axis,
+/// bit 1: its second, bit 2: its third), as [`box_in_view`] takes them.
+fn placed_corners(m: bevy::math::Affine3A, aabb: &Aabb) -> [Vec3; 8] {
+    let (c, e) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+    std::array::from_fn(|i| {
+        let s = Vec3::new(
+            if i & 1 == 0 { -1.0 } else { 1.0 },
+            if i & 2 == 0 { -1.0 } else { 1.0 },
+            if i & 4 == 0 { -1.0 } else { 1.0 },
+        );
+        m.transform_point3(c + e * s)
+    })
+}
+
+/// The lowest and highest Bevy y (game z) of `points`.
+fn height_range(points: &[Vec3]) -> (f32, f32) {
+    points.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)))
+}
+
+/// The level distance (Bevy x and z, game x and y) from `cam` to the footprint of
+/// `corners` (the box round them seen from above); 0 when the camera is over it.
+fn level_distance(corners: &[Vec3], cam: Vec3) -> f32 {
+    let (mut lo, mut hi) = (Vec2::INFINITY, Vec2::NEG_INFINITY);
+    for p in corners {
+        lo = lo.min(p.xz());
+        hi = hi.max(p.xz());
+    }
+    let c = cam.xz();
+    (lo - c).max(c - hi).max(Vec2::ZERO).length()
 }
 
 /// Cell `g`'s visible water (height, type) as it is drawn: a loaded cell's as the
@@ -634,6 +671,33 @@ fn reflection_height(world: &WorldData, loaded: &HashMap<(i32, i32), Entity>, dw
     })
 }
 
+/// Without cell water to reflect in ([`reflection_height`]): the surface (Bevy y, game z)
+/// of the placed water (a pool, PWAT) to reflect in (#5125). Each object as its transform,
+/// bounds, reference and whether it is drawn and its material reflects (a PWAT without
+/// "Reflects", the Ultra-Luxe fountain's, needs no mirror: `water::water_material`).
+///
+/// It qualifies when drawn and reflecting, flat (bounds no taller than [`SAME_HEIGHT`],
+/// whose top is the surface: a model with height, a waterfall, has no one plane [design]),
+/// below `cam` (Bevy space) as cell water must be, and with the camera within
+/// [`POOL_REACH`] of its footprint. Of those, the nearest below the camera (as the cells),
+/// then the nearer to stand by, then the lower FormID, so the choice does not depend on
+/// the order the objects come in.
+fn placed_reflection_height<'a>(placed: impl Iterator<Item = (bevy::math::Affine3A, &'a Aabb, u32, bool)>, cam: Vec3) -> Option<f32> {
+    placed
+        .filter(|&(.., shown)| shown)
+        .filter_map(|(m, aabb, r, _)| {
+            let corners = placed_corners(m, aabb);
+            let (lo, hi) = height_range(&corners);
+            if hi - lo > SAME_HEIGHT || hi >= cam.y {
+                return None;
+            }
+            let reach = level_distance(&corners, cam);
+            (reach <= POOL_REACH).then_some((cam.y - hi, reach, r, hi))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2)))
+        .map(|(.., h)| h)
+}
+
 /// Test aid `NVF_PLAY_TEST_NO_REFLECTION=1`: the camera stays off (water reflects the sky),
 /// for measuring what it costs where water is seen (docs/design/frame-rate-audit.md §1).
 fn no_reflection() -> bool {
@@ -674,7 +738,11 @@ fn update_reflection(
         (None, Some((_, main_gt, Projection::Perspective(_), _))) if mirror && water_drawn && !under && !no_reflection() => {
             match &pool {
                 Some(pool) => (main_gt.translation().y > pool.center.y).then_some(pool.center.y),
-                None => reflection_height(&world, &streamer.loaded, &mut dw, bevy_to_game(main_gt.translation())),
+                None => reflection_height(&world, &streamer.loaded, &mut dw, bevy_to_game(main_gt.translation())).or_else(|| {
+                    let reflects = |m: &MeshMaterial3d<WaterMaterial>| materials.get(&m.0).is_some_and(|m| m.params.surface.x > 0.0);
+                    let pools = placed.iter().map(|(t, aabb, r, v, m)| (t.affine(), aabb, r.0, v.get() && reflects(m)));
+                    placed_reflection_height(pools, main_gt.translation())
+                }),
             }
         }
         _ => None,
@@ -1405,6 +1473,114 @@ mod tests {
         let _ = probe_sample(&app, 0);
         tick(&mut app, READBACK_WAIT);
         assert_reflection(&mut app, true);
+    }
+
+    /// A flat placed pool `half` units each way round game point `at` (its surface at
+    /// `at.z`), as its transform and bounds (Bevy space, as the model's shapes are drawn).
+    fn pool(at: Vec3, half: f32) -> (bevy::math::Affine3A, Aabb) {
+        (bevy::math::Affine3A::from_translation(game_point(at)), Aabb::from_min_max(Vec3::new(-half, 0.0, -half), Vec3::new(half, 0.0, half)))
+    }
+
+    /// #5125: without cell water a drawn, reflecting, flat pool below the camera and
+    /// near it gives the plane: its surface, the top of its bounds.
+    #[test]
+    fn a_reflecting_pool_gives_the_plane() {
+        let cam = game_point(Vec3::new(0.0, 0.0, 7450.0));
+        let (m, aabb) = pool(Vec3::new(600.0, 0.0, 7336.0), 512.0);
+        let one = |shown| placed_reflection_height(std::iter::once((m, &aabb, 0x0015_3C6D, shown)), cam);
+        assert_eq!(one(true), Some(7336.0));
+        // Not drawn, or a PWAT without Reflects: no mirror.
+        assert_eq!(one(false), None);
+        assert_eq!(placed_reflection_height(std::iter::empty(), cam), None);
+    }
+
+    /// A pool at or above the camera, or one with height (a waterfall, a tilted model):
+    /// no plane.
+    #[test]
+    fn a_pool_above_the_camera_or_not_flat_gives_no_plane() {
+        let (m, aabb) = pool(Vec3::new(0.0, 0.0, 7336.0), 512.0);
+        let at = |z| placed_reflection_height(std::iter::once((m, &aabb, 1, true)), game_point(Vec3::new(0.0, 0.0, z)));
+        assert_eq!(at(7400.0), Some(7336.0));
+        assert_eq!(at(7336.0), None);
+        assert_eq!(at(7000.0), None, "under the pool's surface");
+        let tall = Aabb::from_min_max(Vec3::new(-50.0, -300.0, -50.0), Vec3::new(50.0, 0.0, 50.0));
+        assert_eq!(placed_reflection_height(std::iter::once((m, &tall, 1, true)), game_point(Vec3::new(0.0, 0.0, 7400.0))), None);
+        // A flat square tilted on its side is not flat either.
+        let tilted = bevy::math::Affine3A::from_rotation_translation(Quat::from_rotation_x(0.5), game_point(Vec3::new(0.0, 0.0, 7336.0)));
+        assert_eq!(placed_reflection_height(std::iter::once((tilted, &aabb, 1, true)), game_point(Vec3::new(0.0, 0.0, 7600.0))), None);
+    }
+
+    /// Reach is measured from the pool's edge, level: a big pool's far centre does not
+    /// keep a camera next to it out, and a pool more than [`POOL_REACH`] off gives none.
+    #[test]
+    fn a_pool_counts_within_reach_of_its_edge() {
+        let (m, aabb) = pool(Vec3::new(0.0, 0.0, 100.0), 1024.0);
+        let from = |x: f32, y: f32| placed_reflection_height(std::iter::once((m, &aabb, 1, true)), game_point(Vec3::new(x, y, 300.0)));
+        assert_eq!(from(0.0, 0.0), Some(100.0), "over the pool");
+        assert_eq!(from(1024.0 + POOL_REACH - 1.0, 0.0), Some(100.0));
+        assert_eq!(from(0.0, -(1024.0 + POOL_REACH - 1.0)), Some(100.0));
+        assert_eq!(from(1024.0 + POOL_REACH + 1.0, 0.0), None);
+        // Diagonally off a corner: the distance to the corner counts.
+        let d = POOL_REACH / 2f32.sqrt();
+        assert_eq!(from(1024.0 + d - 2.0, 1024.0 + d - 2.0), Some(100.0));
+        assert_eq!(from(1024.0 + d + 2.0, 1024.0 + d + 2.0), None);
+        // A rotated pool: its footprint is its transformed corners'.
+        let turned = bevy::math::Affine3A::from_rotation_translation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_4), game_point(Vec3::new(0.0, 0.0, 100.0)));
+        let corner = 1024.0 * 2f32.sqrt();
+        let near = placed_reflection_height(std::iter::once((turned, &aabb, 1, true)), game_point(Vec3::new(corner + POOL_REACH - 1.0, 0.0, 300.0)));
+        assert_eq!(near, Some(100.0));
+    }
+
+    /// Of several, the nearest below the camera, then the nearer to stand by, then the
+    /// lower FormID, whatever order they come in; hidden ones are passed over.
+    #[test]
+    fn of_several_pools_the_nearest_below_is_chosen() {
+        let cam = game_point(Vec3::new(0.0, 0.0, 500.0));
+        let (low, aabb) = pool(Vec3::new(0.0, 0.0, 100.0), 256.0);
+        let (high, _) = pool(Vec3::new(2000.0, 0.0, 300.0), 256.0);
+        let (high_far, _) = pool(Vec3::new(3000.0, 0.0, 300.0), 256.0);
+        let pick = |list: &[(bevy::math::Affine3A, u32, bool)]| placed_reflection_height(list.iter().map(|&(m, r, s)| (m, &aabb, r, s)), cam);
+        assert_eq!(pick(&[(low, 1, true), (high, 2, true)]), Some(300.0));
+        assert_eq!(pick(&[(high, 2, true), (low, 1, true)]), Some(300.0));
+        assert_eq!(pick(&[(low, 1, true), (high, 2, false)]), Some(100.0));
+        // Same height: the nearer, in either order (both give 300; the FormID decides a
+        // full tie and the height is the same either way).
+        assert_eq!(pick(&[(high_far, 1, true), (high, 2, true)]), Some(300.0));
+        assert_eq!(pick(&[(high, 2, true), (high_far, 1, true)]), Some(300.0));
+    }
+
+    /// Through `update_reflection`: far from any cell water a reflecting pool on screen
+    /// turns the mirror camera on in the pool's plane, and the same pool not reflecting
+    /// (or with cell water near, which keeps the precedence) leaves it as before.
+    #[test]
+    fn a_pool_without_cell_water_turns_the_mirror_on() {
+        let (mut app, camera, _data) = scheduled_reflection();
+        // Cell (10, 0): the fixture's cell water lies at cells -1..=1, more than SEARCH off.
+        let eye = game_point(Vec3::new(10.0 * 4096.0 + 1024.0, 1024.0, 200.0));
+        app.world_mut().entity_mut(camera).insert(Transform::from_translation(eye).with_rotation(Quat::from_rotation_x(-80f32.to_radians())));
+        let id = app.world().resource::<Assets<WaterMaterial>>().ids().next().unwrap();
+        let mut materials = app.world_mut().resource_mut::<Assets<WaterMaterial>>();
+        let strong = materials.get_strong_handle(id).unwrap();
+        materials.get_mut(id).unwrap().params.surface.x = 0.5;
+        let at = game_point(Vec3::new(10.0 * 4096.0 + 1024.0, 1024.0, 100.0));
+        let (m, aabb) = (bevy::math::Affine3A::from_translation(at), Aabb::from_min_max(Vec3::new(-512.0, 0.0, -512.0), Vec3::new(512.0, 0.0, 512.0)));
+        let pool_e = app
+            .world_mut()
+            .spawn((Transform::from_matrix(Mat4::from(m)), GlobalTransform::from(m), aabb, RefVisual(0x0015_3C6D), InheritedVisibility::VISIBLE, MeshMaterial3d(strong)))
+            .id();
+        tick(&mut app, 0.25);
+        let _ = probe_sample(&app, 0);
+        tick(&mut app, READBACK_WAIT);
+        assert_reflection(&mut app, true);
+        // The same pool not reflecting: the camera goes off, no plane is offered.
+        app.world_mut().resource_mut::<Assets<WaterMaterial>>().get_mut(id).unwrap().params.surface.x = 0.0;
+        tick(&mut app, 0.25);
+        assert!(app.world().resource::<WaterProbe>().target.is_none());
+        tick(&mut app, KEEP_UNSEEN + 0.25);
+        let world = app.world_mut();
+        let mut q = world.query_filtered::<&Camera, With<ReflectionCamera>>();
+        assert!(!q.single(world).unwrap().is_active);
+        world.entity_mut(pool_e).despawn();
     }
 
     #[test]

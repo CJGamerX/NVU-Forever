@@ -885,6 +885,32 @@ its own set of the sun's cascades (Bevy's renderer needs them for every view the
 emptying their caster lists was tried and saved 0.12 ms of shadow-pass GPU time and nothing of
 the frame, so the reflected world keeps its shadows.
 
+**Placed pools (#5125).** With no cell water within two cells, a placed reflecting pool (a PWAT
+that sets "Reflects") gives the plane: drawn, its material reflecting, flat (bounds no taller
+than 1 unit, the top being its surface), below the camera, and the camera within one cell of
+its edge (`reflection.rs` `placed_reflection_height`, `POOL_REACH`). Of several, the nearest
+below the camera. Cell water keeps precedence, so lakes behave as before. The camera then runs
+only while the pool is on screen and the GPU counts its pixels, as for cell water. 17 of the
+base game's and DLC's 23 exterior references to reflecting PWATs have no visible cell water
+within two cells [observed: read-only scan of the masters, #5125], e.g. the Monticello Park
+pools (`00153C6D`).
+
+A first try in #5095 showed a flat beige sheet with dark specks and a jagged edge in the
+Monticello Park pool. The code was checked for faults that would give that picture, and none
+was found [checked in code, 2026-12-14; no game data]:
+- Lengyel's oblique near plane, worked through numerically for eye heights of 5 to 150 units
+  above the plane and pitches of -20° to +10°: with Bevy's infinite reverse-z projection it
+  clips nothing beyond its far plane that lies in the view.
+- Water is depth-tested like everything else (no depth bias).
+- The reflection camera's frustum is built from its matrix's `back()` column, which the
+  mirror keeps.
+
+[hypothesis] So the sheet is what the oblique plane keeps: scenery just above the waterline,
+such as a sandy bank rising more steeply than the view looks down, mirrored in front of the
+slope behind. A bank like that is the true reflection of a pool sunk in a bowl, not a fault.
+To be checked with game data at the Monticello Park pool (smoke `reflection-placed-pool` and
+its screenshot), together with the camera's cost there, which has not been measured yet.
+
 ### 3.8.2 Enhanced water effects (`water-effects`)
 
 [design] A nonexplosive missile crossing the surface can also disturb the reflected and
