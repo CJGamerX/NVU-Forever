@@ -416,7 +416,11 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   installed (`hand_over_to_wanted_channel`; never after `--channel`, `--updated` or
   `--rolled-back`). On Nightly the version is the build id (`20261212.1`), shown as
   "Nightly 12 Dec 2026" with a NIGHTLY mark; its updater compares build ids and keeps one
-  previous nightly as `update/previous/v<build id>/`. Remove Nightly (Stable's Version card,
+  previous nightly as `update/previous/v<build id>/`. The nightly's Version card also has
+  **Choose a nightly…** (#8081): every nightly still published on NVForever-Nightly (the
+  newest 7), newest first, the running one marked; the kept one rolls back at once, any other
+  goes through the update dialog ("Run Nightly 12 Dec 2026 in place of …", Install it), so the
+  one it replaces is kept and the next start offers the newest again. Remove Nightly (Stable's Version card,
   after a question) deletes `nightly/` and the nightly cache; its saves stay in
   `saves/Nightly`.
 - **Crates.** `zip` 9 (MIT; deflate only, no AES/bzip2/lzma/zstd), `tar` 0.4 (MIT/Apache-2.0,

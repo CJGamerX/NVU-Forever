@@ -382,12 +382,31 @@ location, in cell (radius ignored), near reference; the radius is editable.
   timer 0), with LooseCowerIdles (0x000C0A9A, looping 3rdP_Cowering.kf)
   [documented: #2715 issue comment, supplied record findings]. That he stays cowering
   throughout the original's staged fight is unmeasured [hypothesis; observer check 208].
+  **What others hold** (#5499, #5544) [design]: a sandbox's choice, a Sleep or Eat
+  package's search, the furniture a package names, a patrol point's furniture and a
+  Find or Use Item At pass over what others hold (`fnv_ai::Ai::held`,
+  `fnv_ai::furniture::Held`): an idle marker another sandboxer chose (one actor at a
+  time; #5499 added the reservation, `Ai::markers`), furniture kept for or used by
+  another actor, and furniture the game has anyone on, the player too
+  (`Game::furniture_used_by_other`). Before #5544 the sandbox, Sleep and Eat saw only
+  the AI's own reservations: an actor walked to the chair the player sat in, was
+  refused by the engine and stood beside it asking again for the whole meal. A piece
+  whose model's markers are all seats of their own (ID 14 or 15: benches, a table's
+  stools) is open while fewer actors than its enabled seats hold it
+  (`FurnitureFacts::users_at_once`), the engine's seating rule (furniture.md §5,
+  question 3); before, one actor locked the whole bench. Whether the original
+  reserves idle markers and seats this way is not captured.
 - **Patrol**: walk the chain of linked references; repeatable patrols loop (or go back
   and forth: a chain that comes back to a point loops, one that ends is walked back and
   forth, #7376 [hypothesis: which shape gives which]) and start at the nearest point; non-repeatable ones start at the first point
   and are done at the last; data on the points (Idle Markers, XMarkerHeading: idle time,
   topic, result script, facing). In New Vegas a patrolling actor never re-evaluates its
-  package list. A point that is furniture is used for its idle time; a non-repeatable
+  package list. A point that is an idle marker with an idle time is waited at facing the
+  marker's way, and the engine plays the marker's idles meanwhile, as at a sandbox's
+  marker; so does a Use Item At whose thing is an idle marker (`fnv_ai::Ai::idle_marker`,
+  the engine's `residents.rs` `stand`; #5544) [documented: GECK wiki, Idle Markers,
+  Patrol Package, as #5544 cites them; the facing is ours, as the sandbox's: design].
+  Before #5544 only a sandbox's marker played its idles. A point that is furniture is used for its idle time; a non-repeatable
   patrol that ends at furniture with no idle time uses it and stays (Pvt. Morales's
   patrol to her linked VBench01 0x000FC46F at Camp McCarran, #5912) [observed: capture
   o36d_morales_5912, 2026-12-06, `coc CampMCTermInt01` at 11:00: her package

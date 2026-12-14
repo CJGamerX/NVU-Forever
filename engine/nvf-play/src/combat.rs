@@ -4115,7 +4115,7 @@ fn world_only() -> Filter {
         layers::BIPED,
         layers::DEAD_BIP,
     ]);
-    Filter { exclude_layers: layers::character_ignores().union(passes), no_actors: true, ..Default::default() }
+    Filter { exclude_layers: layers::object_ignores().union(passes), no_actors: true, ..Default::default() }
 }
 
 /// The first wall, rock, floor or wreck ([`world_only`]) on the line from `from` along
