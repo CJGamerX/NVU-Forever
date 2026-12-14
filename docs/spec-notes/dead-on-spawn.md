@@ -187,8 +187,11 @@ What the records hold [observed: `fnvtool esm decode`, FalloutNV.esm]:
   same).
 - #3139's attached log does not show a placeholder at work: its Caution came from two
   ravens (`VCrTier0Raven` 0x0016177A and 0x0016177D, in the same faction, Unaggressive)
-  in a combat state carried over in the save ("Lost → Combat"), a separate cause not
-  fixed here [observed: the issue's log]. The placeholder OnLoads in it ran on
+  in a combat state carried over in the save ("Lost → Combat") [observed: the issue's
+  log]. Since #3139 the sneak word and the level-up gate count a searcher only while it
+  would attack the player, is enabled and has its AI running (hud.md §9); the ravens'
+  carried-over search counts while their rule makes them hostile to the player (a
+  grudge, an order) and no longer once it does not [design]. The placeholder OnLoads in it ran on
   references already dead. The name the player gives ("vControlOblivionChanceSpawns") is
   most likely the placeholder's Editor ID [hypothesis].
 - What a ghost does is unchanged: nobody attacks or detects it as an enemy, and it may
