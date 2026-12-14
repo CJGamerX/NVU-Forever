@@ -165,6 +165,7 @@ pub mod nvse_itr1;
 mod itr_cover;
 pub mod nvse_itr2;
 pub mod nav_ask;
+pub mod phys_ask;
 pub mod nvse_jippp;
 pub mod nvse_pp_devkit;
 pub mod nvse_knvse;

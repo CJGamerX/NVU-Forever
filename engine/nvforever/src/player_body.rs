@@ -2262,6 +2262,18 @@ impl PlayerBody {
 
     /// Each built player rig separately, including a hidden rig, for script model
     /// selection. Its names and entities must stay with the same model (#2387).
+    /// Whether the first-person rig was built: `None` while no body was built yet (its
+    /// files still being read, or the world not there yet), `Some(false)` when the body
+    /// failed or was built without a first-person rig. What waits for the player's
+    /// first-person model ends on this, not on a frame count (#7900).
+    pub fn first_person_built(&self) -> Option<bool> {
+        match &self.body {
+            Some(b) => Some(b.first.is_some()),
+            None if self.failed.is_some() => Some(false),
+            None => None,
+        }
+    }
+
     pub fn script_rig(&self, first_person: bool) -> Option<(Entity, crate::limbs::ActorRig)> {
         let body = self.body.as_ref()?;
         let r = if first_person { body.first.as_ref()? } else { &body.third };

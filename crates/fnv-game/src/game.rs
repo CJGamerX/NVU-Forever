@@ -2548,6 +2548,10 @@ pub struct Game<'a> {
     start_frame: u32,
     start_depth: u32,
     start_times: Option<crate::start_frames::ScriptTimes>,
+    /// While [`Game::came_through_start_menu_within`] runs: the MenuMode frames each
+    /// instance has run and the last frame it ran in, so the frames end once every
+    /// instance still running has run its frames (#7900).
+    start_runs: Option<std::collections::HashMap<InstKey, (u32, u32)>>,
     /// The script profiler, when `NVF_SCRIPT_PROFILE` asks for it
     /// (`crate::script_profile`). Not saved.
     pub(crate) script_profile: Option<crate::script_profile::Shared>,
@@ -3978,6 +3982,7 @@ impl<'a> Game<'a> {
             start_frame: 0,
             start_depth: 0,
             start_times: None,
+            start_runs: None,
             script_profile: crate::script_profile::ScriptProfile::from_env(),
             compiled_profile_keys: std::collections::HashMap::new(),
             activate_menu: None,
@@ -4660,7 +4665,7 @@ impl<'a> Game<'a> {
     /// more than [`STACK_HOP`] of its stack, on a new thread of [`STACK_SEGMENT`] while this
     /// one waits (#1991, the deepest nesting needs more than a 1 MiB main thread). The
     /// host's answerers lent on this thread ([`crate::ray::with_caster`],
-    /// [`crate::nav_ask::with_nav`]) are lent on that one too, so a ray cast or a navmesh
+    /// [`crate::nav_ask::with_nav`], [`crate::phys_ask::with_phys`]) are lent on that one too, so a ray cast or a navmesh
     /// question gets the same answer however deep it is asked. A panic in it goes on in
     /// the caller; if no thread can be started it runs here.
     fn nested<R: Send>(&mut self, f: impl FnOnce(&mut Self) -> R + Send) -> R
@@ -4671,7 +4676,11 @@ impl<'a> Game<'a> {
             return f(self);
         }
         /// The caller's lent answerers, carried to the new thread.
-        struct Lent(Option<*const crate::ray::Cast<'static>>, Option<*const (dyn crate::nav_ask::NavAsk + 'static)>);
+        struct Lent(
+            Option<*const crate::ray::Cast<'static>>,
+            Option<*const (dyn crate::nav_ask::NavAsk + 'static)>,
+            Option<*const (dyn crate::phys_ask::PhysAsk + 'static)>,
+        );
         // SAFETY: the pointers are only used on the new thread while this one is blocked
         // in its `join` (the scope below ends before `with_caster` / `with_nav` on this
         // thread can return), so their referents are alive and nothing else uses them
@@ -4680,20 +4689,23 @@ impl<'a> Game<'a> {
         impl Lent {
             /// The pointers out (a method on the whole, so the closure below moves the
             /// whole `Lent`, not its fields one by one).
-            fn into_parts(self) -> (Option<*const crate::ray::Cast<'static>>, Option<*const (dyn crate::nav_ask::NavAsk + 'static)>) {
-                (self.0, self.1)
+            #[allow(clippy::type_complexity)]
+            fn into_parts(
+                self,
+            ) -> (Option<*const crate::ray::Cast<'static>>, Option<*const (dyn crate::nav_ask::NavAsk + 'static)>, Option<*const (dyn crate::phys_ask::PhysAsk + 'static)>) {
+                (self.0, self.1, self.2)
             }
         }
-        let lent = Lent(crate::ray::lent(), crate::nav_ask::lent());
+        let lent = Lent(crate::ray::lent(), crate::nav_ask::lent(), crate::phys_ask::lent());
         let mut f = Some(f);
         let hopped = std::thread::scope(|s| {
             let (game, f) = (&mut *self, &mut f);
             let spawned = std::thread::Builder::new().name("nvf-script-nest".into()).stack_size(STACK_SEGMENT).spawn_scoped(s, move || {
-                let (caster, nav) = lent.into_parts();
+                let (caster, nav, phys) = lent.into_parts();
                 let f = f.take().expect("the nested run is taken once");
                 let base = std::mem::replace(&mut game.stack_base, stack_here());
                 // SAFETY: as for `Lent` above: lent only while the caller waits.
-                let r = unsafe { crate::ray::lend(caster, || crate::nav_ask::lend(nav, || f(&mut *game))) };
+                let r = unsafe { crate::ray::lend(caster, || crate::nav_ask::lend(nav, || crate::phys_ask::lend(phys, || f(&mut *game)))) };
                 game.stack_base = base;
                 r
             });
@@ -7065,6 +7077,7 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Quest { quest: q }, Some(script));
             }
+            self.start_ran(InstKey::Quest { quest: q });
             let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Quest { quest: q }, script, event::MENU_MODE, subject, RunCtx { quest: Some(q), ..Default::default() }, !any);
             self.start_script_ends(script, began);
@@ -7077,6 +7090,7 @@ impl<'a> Game<'a> {
             if page {
                 self.mark_page_run(InstKey::Ref { reference: r }, Some(script));
             }
+            self.start_ran(InstKey::Ref { reference: r });
             let began = self.start_script_begins(script);
             self.run_blocks(InstKey::Ref { reference: r }, script, event::MENU_MODE, subject, RunCtx { self_ref: Some(r), ..Default::default() }, !any);
             self.start_script_ends(script, began);
@@ -7127,14 +7141,18 @@ impl<'a> Game<'a> {
         self.came_through_start_menu_within(frames, dt, std::time::Duration::MAX, None);
     }
 
-    /// [`Game::came_through_start_menu`] that stops after the frame in which `limit` ran
-    /// out, the rest of its frames not run, and counts the time each script took. Those
-    /// frames run inside one engine frame before a save is read, and a mod list's script
-    /// there froze a load with nothing in the log to say which (#6102) [observed: a
-    /// player's 0.9.1 log, 2026-12-06]. `progress` tells a watchdog on another thread which
-    /// script is running ([`crate::start_frames`]). A limit that cuts the frames short can
-    /// leave a mod's MenuMode 1013 timer unfinished (an MCM mod not in MCM's list): the
-    /// caller says so in its warning [design].
+    /// [`Game::came_through_start_menu`] with a watchdog: the frames end on the game's
+    /// state, never on the clock, so a slow machine and a fast one run the same frames and
+    /// the same mods register (#7900). They run `frames` frames, then go on, a frame at a
+    /// time, while a MenuMode instance that ran in the last frame has run fewer than
+    /// `frames` (a quest another script started during them, which gets its frames too),
+    /// at most [`crate::start_frames::MOST_FRAMES_FACTOR`] times `frames` in all [design].
+    /// `limit` stops nothing: a run that takes longer is reported (`over_limit`) for the
+    /// caller's loud warning. Those frames run inside one engine frame before a save is
+    /// read, and a mod list's script there froze a load with nothing in the log to say
+    /// which (#6102) [observed: a player's 0.9.1 log, 2026-12-06], so the time each script
+    /// took is counted and `progress` tells a watchdog on another thread which script is
+    /// running ([`crate::start_frames`]).
     pub fn came_through_start_menu_within(
         &mut self,
         frames: u32,
@@ -7148,12 +7166,19 @@ impl<'a> Game<'a> {
         self.start_frames = true;
         self.start_progress = progress;
         self.start_times = Some(crate::start_frames::ScriptTimes::default());
+        self.start_runs = Some(std::collections::HashMap::new());
+        let most = frames.saturating_mul(crate::start_frames::MOST_FRAMES_FACTOR);
         let mut ran = 0;
-        for frame in 1..=frames {
-            self.start_frame = frame;
+        let mut unfinished = Vec::new();
+        while ran < most {
+            ran += 1;
+            self.start_frame = ran;
             self.page_tick(menus::START);
-            ran = frame;
-            if frame < frames && began.elapsed() >= limit {
+            if ran < frames {
+                continue;
+            }
+            unfinished = self.start_unfinished(ran, frames);
+            if unfinished.is_empty() {
                 break;
             }
         }
@@ -7163,8 +7188,36 @@ impl<'a> Game<'a> {
             p.set(None);
         }
         self.start_frame = 0;
+        self.start_runs = None;
         let slowest = self.start_times.take().map(crate::start_frames::ScriptTimes::slowest).unwrap_or_default();
-        crate::start_frames::StartFramesReport { ran, asked: frames, elapsed: began.elapsed(), cut_short: ran < frames, slowest }
+        let elapsed = began.elapsed();
+        crate::start_frames::StartFramesReport { ran, asked: frames, elapsed, over_limit: elapsed > limit, unfinished, slowest }
+    }
+
+    /// The MenuMode instances that ran in start-menu frame `frame` and have run fewer than
+    /// `frames` frames: who they are, for the log.
+    fn start_unfinished(&self, frame: u32, frames: u32) -> Vec<String> {
+        let Some(runs) = &self.start_runs else { return Vec::new() };
+        let mut left: Vec<(InstKey, u32)> = runs.iter().filter(|(_, (n, last))| *last == frame && *n < frames).map(|(k, (n, _))| (*k, *n)).collect();
+        left.sort();
+        left.into_iter()
+            .map(|(k, n)| match k {
+                InstKey::Quest { quest } => format!("quest {} ({n} of {frames} frames)", self.data.name(quest)),
+                InstKey::Ref { reference } => format!("reference {} ({n} of {frames} frames)", self.data.name(reference)),
+                other => format!("{} ({n} of {frames} frames)", other.label()),
+            })
+            .collect()
+    }
+
+    /// An instance ran its MenuMode blocks in a start-menu frame ([`Game::start_unfinished`]).
+    fn start_ran(&mut self, key: InstKey) {
+        let frame = self.start_frame;
+        if let Some(runs) = self.start_runs.as_mut() {
+            let e = runs.entry(key).or_insert((0, 0));
+            if e.1 != frame {
+                *e = (e.0 + 1, frame);
+            }
+        }
     }
 
     /// A script is about to run in a start-menu frame (a MenuMode block, a main-loop

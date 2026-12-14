@@ -1148,6 +1148,19 @@ impl PhysState {
         self.models.triggers(path)
     }
 
+    /// [`PhysState::model_triggers`], the model read now through the shared cache when the
+    /// cell loader has not read it yet (a reader that comes second waits for the first):
+    /// empty when it cannot be read or there are no archives. What a trigger's script
+    /// sees then never depends on how fast the loader is (#7900).
+    pub fn model_triggers_now(&self, data: Option<&GameData>, path: &str) -> Arc<Vec<fnv_collide::CollisionObject>> {
+        if let Some(t) = self.models.triggers(path) {
+            return t;
+        }
+        let Some(data) = data else { return Arc::default() };
+        let _ = self.models.objects(data, path, &mut LoadTimes::default());
+        self.models.triggers(path).unwrap_or_default()
+    }
+
     pub fn has_collision(&self, form_id: u32) -> bool {
         !self.world.ref_bodies(form_id).is_empty()
     }
@@ -3681,4 +3694,36 @@ pub fn one_dynamic_body(objects: &[fnv_collide::CollisionObject]) -> Option<fnv_
         shape: Arc::new(fnv_collide::Shape::Compound { children }),
         ..first.clone()
     })
+}
+
+/// #7900: a trigger's model is read through the cell loader's cache at once when the
+/// loader has not read it, so its volumes never depend on how fast the loader is.
+#[cfg(test)]
+mod trigger_read_tests {
+    use super::*;
+
+    fn empty_data() -> (tempfile::TempDir, GameData) {
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = fnv_vfs::Vfs::open(dir.path(), &[]).unwrap();
+        (dir, GameData::new(Arc::new(vfs), Arc::new(fnv_nif::Schema::default())))
+    }
+
+    #[test]
+    fn a_triggers_model_is_read_at_once_and_the_answer_does_not_depend_on_the_loader() {
+        let (_dir, data) = empty_data();
+        let path = "meshes\\traps\\nvf7900trap.nif";
+        // A slow loader: it has not read the model when the trigger is looked at.
+        let slow = PhysState::default();
+        assert!(slow.model_triggers(path).is_none(), "the loader has not read it");
+        let first = slow.model_triggers_now(Some(&data), path);
+        assert!(slow.model_triggers(path).is_some(), "read now, through the loader's cache");
+        // A fast loader: it read the model first.
+        let fast = PhysState::default();
+        let _ = fast.models.objects(&data, path, &mut LoadTimes::default());
+        let second = fast.model_triggers_now(Some(&data), path);
+        assert_eq!(first.len(), second.len(), "the same volumes either way");
+        assert_eq!(slow.model_triggers(path).map(|t| t.len()), fast.model_triggers(path).map(|t| t.len()));
+        // No archives: no volumes, at once, nothing waited for.
+        assert!(PhysState::default().model_triggers_now(None, path).is_empty());
+    }
 }
