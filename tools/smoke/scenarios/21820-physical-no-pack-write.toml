@@ -1,0 +1,14 @@
+[[scenario]]
+name = "physical-no-pack-write"
+source = "[design, #7711] docs/design/graphics-enhanced.md §3.25 (engine/nvforever/src/settings.rs `physical_pbr_start`): the first half of the no-pack round trip (physical-no-pack-read starts in the same home): Physical lighting asked on the command line on data without a material pack stays on and the start says there is no pack; a switch changed on the page writes every row, so the home's NVForever.ini keeps Physical lighting on"
+note = "The same paths as physical-no-pack-read, so a change that selects that one selects this one, which writes the INI it reads. Needs a Data folder with no file under textures\\pbr\\ (the game's own data)."
+areas = ["renderer", "graphics", "settings"]
+paths = ["engine/nvforever/src/settings.rs", "engine/nvforever/src/main.rs", "engine/nvf-assets/src/data.rs"]
+env = { NVFOREVER_HOME = "physical-no-pack-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "10:15", NVF_PLAY_TEST_SETTINGS = "11:page,13:glow" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--graphics-only", "physical-pbr"]
+run_seconds = 17
+expect = [
+  { text = 'physical PBR: on (asked on the command line; no material pack under textures\pbr\)', count = 1, label = "the command line's ask keeps it on without a pack, and the start says so" },
+  { text = "settings: glow on", label = "a row changed on the page: every row is written, Physical lighting's on with them" },
+]
+forbid = [{ text = "Caught rendering error", label = "a rendering (validation) error" }]

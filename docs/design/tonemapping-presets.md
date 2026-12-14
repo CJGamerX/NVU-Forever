@@ -54,18 +54,22 @@ A preset acts on five existing main-view stages:
    `PostEffects` (never doubling over FSR's RCAS) and lays optional post-grade warmth,
    vignette, and film grain through `imagespace.wesl`'s `photo_look` pass, composing
    cleanly when Photo Mode is open.
-4. **Time-of-day and interior/exterior lighting** (`sky.rs`, `physical_ibl.rs`, `ssao.rs`):
-   multiplies direct sun/moon (or interior directional) illuminance, sky dome & physical
-   IBL intensity, ambient brightness, and ambient occlusion strength separately for
-   exterior **day**, **sunrise/sunset**, **night**, and **interior** scenes, blending
-   smoothly across sun elevation (`<= -6°` night, `-6°..+4°` night→sunset, `+4°..+18°`
-   sunset→day, `>= +18°` day).
-5. **Eye adaptation and atmosphere** (`eye_adapt.rs`, `sky.rs`, `aerial.rs`, `haze.rs`,
-   `shafts.rs`, `medium_air_light.rs`): adds an optional EV bias and speed multiplier to
-   eye adaptation, scales fog density, desert haze density, sky dome saturation (with
-   horizon fog, aerial perspective and the clouds aligned; what does not follow: "What the
-   stage 2 values reach" below), and light shafts / volumetric light strength while
-   respecting off switches in Graphics settings.
+4. **Time-of-day and interior/exterior lighting** (`sky.rs`, `physical_ibl.rs`, `ssao.rs`,
+   `lights.rs`): multiplies direct sun/moon (or interior directional) illuminance, sky dome
+   & physical IBL intensity, ambient brightness, ambient occlusion strength, and placed
+   LIGH point/spot light intensity (`point_lights`) separately for exterior **day**,
+   **sunrise/sunset**, **night**, and **interior** scenes, blending smoothly across sun
+   elevation (`<= -6°` night, `-6°..+4°` night→sunset, `+4°..+18°` sunset→day, `>= +18°`
+   day).
+5. **Eye adaptation and atmosphere** (`eye_adapt.rs`, `sky.rs`, `aerial.rs`,
+   `physical_aerial.rs`, `haze.rs`, `shafts.rs`, `medium_air_light.rs`, `underwater.rs`,
+   `volumetric_clouds.rs`, `water.rs`): adds an optional EV bias and speed multiplier to eye adaptation,
+   scales fog density, desert haze density, sky dome saturation (with horizon fog, aerial
+   perspective and the clouds aligned; what does not follow: "What the stage 2 values reach"
+   below), and light shafts / volumetric light strength while respecting off switches in
+   Graphics settings. Like `[lighting]`, `[tonemapping]` (`exposure`), `[bloom]`,
+   `[adaptation]`, and `[atmosphere]` accept optional per-period (`exterior.{day,sunset,night}`)
+   and `interior` sub-tables inheriting from the base section [design, #7524].
 
 **Default** carries Bevy's default grading, the mode's own curve, neutral (`1.0` / `0.0`)
 bloom, sharpening, lighting, adaptation, and atmosphere multipliers, and zero post
@@ -131,7 +135,7 @@ the file logs one warning naming them, an unknown table once by its name, not it
 | Value | Range | Default | What it does |
 |---|---|---|---|
 | `curve` | `default` / `tony_mc_mapface` / `agx` / `blender_filmic` | `default` | Optional tonemapper curve on the world camera (active under Physical lighting / linear tonemapping) |
-| `exposure` | -3 … +3 EV | 0 | Exposure compensation, before the curve: `ColorGrading.global.exposure` |
+| `exposure` | -3 … +3 EV | 0 | Exposure compensation, before the curve: `ColorGrading.global.exposure`. Optional per-period sub-tables (`[tonemapping.exterior]`, `[tonemapping.exterior.{day,sunset,night}]`, `[tonemapping.interior]`) may override `exposure`, inheriting the base value when omitted [design, #7524] |
 | `contrast` | 0.5 … 1.5 | 1 | Contrast of shadows, midtones and highlights alike (`ColorGradingSection::contrast`, `0.5 + (c - 0.5) * contrast` in linear light [documented: `engine/vendor/bevy_core_pipeline/src/tonemapping.wesl` `sectional_color_grading`] — under Physical lighting, keep near `1.0` or pair with `[grade.shadows] lift` so dark linear shadows do not crush) |
 | `highlights` | 0 … 1 | 0 | Highlight roll-off: the highlights' gain lowered by up to half (`highlights.gain *= 1 - 0.5 x`), so bright light reaches the curve's shoulder later |
 | `temperature` | -0.5 … +0.5 | 0 | CIE x white balance offset (`ColorGrading.global.temperature`; positive = warmer) |
@@ -148,7 +152,12 @@ Optional per-section sub-tables (`[grade.shadows]`, `[grade.midtones]`,
 | `gain` | 0.25 … 2 | 1 | ASC CDL linear multiplier for that section (multiplied by highlight roll-off on highlights) |
 | `lift` | -0.25 … +0.25 | 0 | ASC CDL additive offset for that section |
 
-### `[bloom]`
+### `[bloom]` (supports optional per-period and interior overrides)
+
+Base values may be set directly under `[bloom]` (inherited by all four periods), under
+`[bloom.exterior]` (inherited by exterior `day`, `sunset`, and `night`), or per period in
+`[bloom.exterior.day]`, `[bloom.exterior.sunset]`, `[bloom.exterior.night]`, and
+`[bloom.interior]` [design, #7524]:
 
 | Value | Range | Default | What it does |
 |---|---|---|---|
@@ -191,15 +200,24 @@ period in `[lighting.exterior.day]`, `[lighting.exterior.sunset]`,
 | `sky` | 0 … 3 | 1 | Sky dome brightness (including physical sky), aligned horizon fog & aerial perspective, plain cloud layers, volumetric clouds' light from above, water reflected sky (`water.rs`), and exterior physical IBL multiplier *(unused in `[lighting.interior]`, where the dome is hidden and IBL reads `ambient` only; reflection cube stays unscaled; when an authored PBR pack mounts `ReflectionCube`, `sky` still scales the dome while the IBL intensity of the camera carrying the cube stays fixed at the cube's unit, for the sky's diffuse cube as for the reflection cube, which share Bevy's one intensity (`physical_ibl.rs` `view_ibl_intensity`); the rest that does not follow: "What the stage 2 values reach")* |
 | `ambient` | 0 … 3 | 1 | Ambient light brightness, volumetric clouds' ground bounce (`volumetric_clouds.rs`), and physical IBL multiplier *(combined `sky × ambient` IBL multiplier is capped at `4.0`; when an authored PBR pack mounts `ReflectionCube`, the IBL intensity of the camera carrying the cube stays fixed, as under `sky`)* |
 | `ao` | 0 … 2 | 1 | Ambient occlusion strength multiplier (respects AO off switch) |
+| `point_lights` | 0 … 3 | 1 | Placed LIGH `PointLight` and `SpotLight` intensity multiplier (`lights.rs`, including script-created `PlaceAtMe` LIGH references; scales live without modifying `MovingLight::full` or `ModelDimmerLight::full`, and leaves the player flashlight, creator studio, minigames, and transient VFX lights untouched) [design, #7524] |
 
-### `[adaptation]`
+### `[adaptation]` (supports optional per-period and interior overrides)
+
+Base values may be set directly under `[adaptation]` (inherited by all four periods), under
+`[adaptation.exterior]`, or per period in `[adaptation.exterior.{day,sunset,night}]` and
+`[adaptation.interior]` [design, #7524]:
 
 | Value | Range | Default | What it does |
 |---|---|---|---|
 | `ev_bias` | -2 … +2 EV | 0 | Exposure bias added to eye adaptation's target luminance (respects Eye adaptation off switch) |
 | `speed` | 0.1 … 4 | 1 | Multiplier on eye adaptation brighten/darken speed (clamped to `0.25..=40` EV/s; leaves instant `Eye Adapt Speed <= 0` image spaces instant) |
 
-### `[atmosphere]`
+### `[atmosphere]` (supports optional per-period and interior overrides)
+
+Base values may be set directly under `[atmosphere]` (inherited by all four periods), under
+`[atmosphere.exterior]`, or per period in `[atmosphere.exterior.{day,sunset,night}]` and
+`[atmosphere.interior]` [design, #7524]:
 
 | Value | Range | Default | What it does |
 |---|---|---|---|
@@ -346,6 +364,9 @@ longer on disk falls back to Default.
 3. **Optional `.cube` 3D LUTs** (this page's `[lut]` section, `lut.rs` and `lut.wesl`):
    a preset may name a `.cube` file in the Tonemapping folder, applied after tonemapping
    at a set strength and reloaded live when the file changes on disk.
+4. **Stage 4 (#7524)**: per-period / interior overrides for `[tonemapping]` (`exposure`),
+   `[bloom]`, `[adaptation]`, and `[atmosphere]`, plus placed `point_lights` scaling on
+   `[lighting]` (`lights.rs`).
 
 An in-game preset editor (live sliders over the game, duplicate/save/cancel) together with
 single-file preset import and export is a later, separate piece, not part of these stages.
