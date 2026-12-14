@@ -37,6 +37,7 @@ use visit::{Admitted, Do, Frame, Phase, Stocked, Visits, Wait, GAVE_UP, SOLVED, 
 
 mod device;
 mod live;
+pub(crate) mod lost;
 pub(crate) mod visit;
 
 /// The aid's variables: on; the limit in seconds (a test aid that forces it); stage one refused.
@@ -349,6 +350,8 @@ fn entry(
             Do::Take(place, deadline) => {
                 let streamer = streamer.as_deref().expect("a room is there");
                 let taken = match (world.as_deref(), data.as_deref(), streamer.loaded.get(&INTERIOR)) {
+                    // A room whose bounce light lost the device under this build: nothing of it taken (#7974).
+                    _ if lost::marked(place.cell) => Err(lost::why()),
                     (Some(world), Some(data), Some(root)) => e.take(place, deadline, *root, &capture, Disk::new(data, world), live.as_deref_mut()),
                     _ => Err("no game data to read the room again from".into()),
                 };
@@ -766,6 +769,9 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
     // Live updates admitted: the room is kept on success (its reservations stay taken) and handed to
     // the render world alone.
     let live = link.lock().live == Some(Ok(()));
+    // From here to the volume's texture the room's work is on the queue: a device lost meanwhile marks
+    // the room for the next start of this build (lost.rs, #7974).
+    let _on_gpu = lost::on_gpu(here.cell);
     let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
     let waves = WgpuWaves::new(gpu.device, gpu.queue, reach, moments, Poll::External).map_err(|r| r.to_string())?;
     let mut waves = if live { waves.keeping() } else { waves }.with_gate(device::gate);

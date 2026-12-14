@@ -517,6 +517,10 @@ fn note_device_lost(line: &str) {
     if let Some(what) = lost_in_line(line) {
         // Never waits: a line logged while the lock is held is not the first.
         if let Ok(mut lost) = DEVICE_LOST.try_lock() {
+            if lost.is_none() {
+                // The bounce light's room with work on the queue is marked for the next start (#7974).
+                crate::rtgi_volume::entry::lost::device_lost();
+            }
             lost.get_or_insert_with(|| if what.is_empty() { "no reason given".to_string() } else { what.to_string() });
         }
     }
@@ -1065,6 +1069,7 @@ fn render_error(error: &bevy::render::error_handler::RenderError, main: &mut Wor
         // No panic came first (#2934): the loss gets its crash report here, and the
         // player is told. Bevy asks again every frame until the game has stopped; once.
         let what = device_lost().unwrap_or_else(|| error.description.clone());
+        crate::rtgi_volume::entry::lost::device_lost();
         write_lost_report(&what);
         tell_player_at_start(DEVICE_LOST_TEXT, false);
     }
