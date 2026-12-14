@@ -8,7 +8,7 @@ is unchanged. Duels and trade are accepted as described below (same ruling). Eve
 below is NVForever's own [design] unless a line says otherwise.
 
 The players' actions are reliable items of kind `nvf_coop::action::ACTION` (0x40), after
-shared progress's 0x30-0x3F; the protocol is version 141 for them (`nvf_coop::net::VERSION`).
+shared progress's 0x30-0x3F; legacy protocol 141 introduced them.
 
 ## Actions: how the games talk
 
@@ -177,8 +177,8 @@ way: its progression switch (`coop-lobby.ini`) and its emotes (`emote-slots.txt`
 tags stay where they are (the Settings page). The rows that were Settings rows on main (killing in
 conversation, asking before joining) start from their old `[Settings]` line, once.
 - **Extra co-op games** (`extra-coop-games`, off by default): the host's switch for every game NVForever
-  adds that the original does not have. **Nothing reads it yet**: no added game is in this build (a player
-  against player Caravan is planned), so the row has no effect today. The host's choice will count for the party: the host sends it
+  adds that the original does not have (player against player Caravan, arm
+  wrestling, drinking; later table and wheel games). The host's choice counts for the party: the host sends it
   (`Effect::Games`, when it changes and when a guest's stream starts), a guest sees it greyed and its
   own game follows it, and it is back to its own row when the session ends. Each added game gates on
   `nvf_play::extra_games::enabled` or `on`: with it off, its wheel entry, table props and prompts do not

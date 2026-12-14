@@ -517,6 +517,10 @@ fn note_device_lost(line: &str) {
     if let Some(what) = lost_in_line(line) {
         // Never waits: a line logged while the lock is held is not the first.
         if let Ok(mut lost) = DEVICE_LOST.try_lock() {
+            if lost.is_none() {
+                // The bounce light's room with work on the queue is marked for the next start (#7974).
+                crate::rtgi_volume::entry::lost::device_lost();
+            }
             lost.get_or_insert_with(|| if what.is_empty() { "no reason given".to_string() } else { what.to_string() });
         }
     }
@@ -875,7 +879,7 @@ pub fn run_log_path() -> Option<&'static Path> {
 fn report_text(thread: &str, message: &str, location: &str, place: &str, command: &str, run_log: Option<&Path>, backtrace: &str) -> String {
     format!(
         "NVForever {} crashed (panic)\ntime (UTC): {}\nthread: {thread}\nmessage: {message}\nat: {location}\nwhere: {}\ncommand line: {command}\nrun log: {}\n\nbacktrace:\n{backtrace}\n",
-        env!("CARGO_PKG_VERSION"),
+        nvf_build::describe(),
         stamp(now_secs()),
         if place.is_empty() { "not known yet (before the first frame)" } else { place },
         run_log.map_or_else(|| "none".to_string(), |p| p.display().to_string()),
@@ -1065,6 +1069,7 @@ fn render_error(error: &bevy::render::error_handler::RenderError, main: &mut Wor
         // No panic came first (#2934): the loss gets its crash report here, and the
         // player is told. Bevy asks again every frame until the game has stopped; once.
         let what = device_lost().unwrap_or_else(|| error.description.clone());
+        crate::rtgi_volume::entry::lost::device_lost();
         write_lost_report(&what);
         tell_player_at_start(DEVICE_LOST_TEXT, false);
     }
@@ -1117,6 +1122,41 @@ pub fn report_exit(mut exit: MessageReader<AppExit>) {
         info!("{CLEAN_EXIT}");
         crate::events_log::flush();
     }
+}
+
+/// Ends the process without the C runtime's exit path on Linux (#1825): the NVIDIA driver's
+/// own exit handlers fault at shutdown (SIGSEGV in `libnvidia-glcore`, after every summary
+/// has been written), and on a handoff that is the old run's window left up, with its audio
+/// stream, while the player sees two windows and the sound stops (#3065) [hypothesis: the
+/// fault is in the driver's `atexit`/teardown, which `_exit(2)` skips; the module, fault
+/// address and frame offsets in #3065's and #1825's logs are the same]. Nothing is lost by
+/// skipping it: the kernel frees the process's memory, fds and GPU objects at once, and the
+/// summaries are on disk before this runs. `_exit` also skips the C runtime's flush of
+/// stdout and stderr: this crate writes no stdout, and its console lines and run log lines
+/// are queued (`log_queue.rs`) rather than written on the logging thread, so they are drained
+/// here by hand ([`flush_logs`], the events log through [`crate::events_log::flush`]) before
+/// the process ends. Every other target keeps the normal exit:
+/// Windows, where its driver, Streamline (dlss) and the exit watcher all tear down there,
+/// and Android and macOS, where `libc` is not a dependency.
+pub fn exit_now(exit: AppExit) -> ! {
+    let code = match exit {
+        AppExit::Success => 0,
+        AppExit::Error(n) => i32::from(n.get()),
+    };
+    // The summaries have been written; the events log's count is already in the run log
+    // when an `AppExit` went by (crash::report_exit), so this flush only closes it.
+    let _ = crate::events_log::flush();
+    // The run log and the console are queued `Lines` (log_queue.rs); their writer threads end
+    // with the process, so drain them here: `_exit` runs no destructor.
+    flush_logs();
+    // `libc` is a Linux-only dependency (`engine/nvforever/Cargo.toml`), so this branch is
+    // gated on Linux, not on `unix`: Android and macOS are unix too and would fail to build.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        libc::_exit(code)
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(code)
 }
 
 #[cfg(test)]

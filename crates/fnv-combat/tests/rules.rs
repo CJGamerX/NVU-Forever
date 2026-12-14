@@ -261,6 +261,8 @@ fn limb_damage_leaves_out_the_part_multiplier() {
     // Armour first, then the part multiplier: DT 10 off the hit, then the head's ×2.
     let armoured = hit(&w, 1, &skilled(), &Target { dt: 10.0, ..Target::default() }, &[], HitPart { damage_mult: 2.0, head: true }, 0.99);
     assert!(close(armoured.dealt, 20.0) && close(armoured.limb_damage(1.0), 10.0), "{armoured:?}");
+    // The armour's wear takes the same damage: through the armour, before the head's ×2.
+    assert!(close(armoured.through_armour(), 10.0) && close(head.through_armour(), 20.0));
     // A part of multiplier 0 deals no health damage and so no limb damage.
     let none = hit(&w, 1, &skilled(), &Target::default(), &[], HitPart { damage_mult: 0.0, head: false }, 0.99);
     assert!(close(none.limb_damage(1.0), 0.0));
@@ -290,6 +292,29 @@ fn sneak_melee_unarmed() {
     let fists = WeaponStats { anim_type: Some("Hand to Hand".into()), ..gun(2) };
     let boxer = Attacker { unarmed_skill: 100.0, ..Attacker::default() };
     assert!(close(hit(&fists, 1, &boxer, &Target::default(), &[], HitPart::default(), 0.99).dealt, 7.5));
+}
+
+/// A creature's own blow: its DATA Damage in the Fists' place, no UnarmedDamage, and a
+/// critical adds its DATA Damage again [observed: issue #7420, a coyote's 15 with
+/// UnarmedDamage 0 and 50, 30 on a critical; combat-rules.md §2].
+#[test]
+fn creature_blow_no_unarmed_damage_critical_doubles() {
+    // The Fists with the coyote's DATA Damage 15 as base and critical damage.
+    let blow = WeaponStats { anim_type: Some("Hand to Hand".into()), crit_damage: 15, ..gun(15) };
+    let coyote = Attacker { creature: true, unarmed_skill: 100.0, unarmed_damage_bonus: 50.0, ..Attacker::default() };
+    let d = hit(&blow, 1, &coyote, &Target::default(), &[], HitPart::default(), 0.99);
+    assert!(!d.critical && close(d.base, 15.0) && close(d.dealt, 15.0), "{d:?}");
+    // The same with UnarmedDamage at its base: the same 15.
+    let plain = Attacker { creature: true, ..Attacker::default() };
+    assert!(close(hit(&blow, 1, &plain, &Target::default(), &[], HitPart::default(), 0.99).dealt, 15.0));
+    // A critical (CritChance 100): 15 + 15, before armour.
+    let sure = Attacker { crit_chance_bonus: 100.0, ..coyote.clone() };
+    let d = hit(&blow, 1, &sure, &Target::default(), &[], HitPart::default(), 0.5);
+    assert!(d.critical && close(d.crit_bonus, 15.0) && close(d.raw, 30.0) && close(d.dealt, 30.0), "{d:?}");
+    // A person's unarmed blow with the same figures keeps UnarmedDamage:
+    // 15 + (0.5 + 0.05 × 100) + 50.
+    let person = Attacker { creature: false, ..coyote };
+    assert!(close(hit(&blow, 1, &person, &Target::default(), &[], HitPart::default(), 0.99).dealt, 15.0 + 5.5 + 50.0));
 }
 
 #[test]

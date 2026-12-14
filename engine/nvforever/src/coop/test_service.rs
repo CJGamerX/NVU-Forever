@@ -54,7 +54,7 @@ pub(super) fn service() -> Option<String> {
 
 fn start_local_service() -> Option<nvf_signal_server::Server> {
     // No STUN servers: loopback needs none, and a smoke run does not reach the internet.
-    let cfg = nvf_signal_server::deployment_config(nvf_coop::net::VERSION as u32, Vec::new());
+    let cfg = nvf_signal_server::deployment_config(nvf_coop::net::FAMILY, Vec::new());
     #[cfg(test)]
     LOCAL_BIND_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     match nvf_signal_server::Server::start(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), cfg) {
@@ -116,11 +116,11 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
         return;
     };
     let Some(code) = nvf_signal::code::Code::parse(code) else { return };
-    let (password, load_order) = (password.to_string(), load_order.to_string());
+    let (password, load_order, edition) = (password.to_string(), load_order.to_string(), super::connect::edition());
     let spawned = std::thread::Builder::new().name("coop-test-guest".into()).spawn(move || {
         let me = Identity::generate();
         let token = stack::token_of(&me.public());
-        let (st, control) = match Stack::join_online(&service, code, &name, &load_order, &password, me) {
+        let (st, control) = match Stack::join_online(&service, code, &name, &load_order, &edition, &password, me) {
             Ok(s) => s,
             Err(e) => {
                 warn!("co-op test guest: cannot open a socket: {e}");

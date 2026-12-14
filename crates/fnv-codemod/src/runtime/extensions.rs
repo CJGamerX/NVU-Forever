@@ -20,6 +20,9 @@ type GuestResult<T> = Result<T, types::Error>;
 #[derive(Default)]
 pub(super) struct State {
     filters: Vec<events::Filter>,
+    pub(super) events_v02_mask: u32,
+    pub(super) events_v03_mask: u32,
+    pub(super) pre_damage_subscribed: bool,
     pub(super) hooks: u8,
     schema: ConfigSchema,
     values: BTreeMap<String, ConfigValue>,
@@ -259,9 +262,10 @@ impl Host {
     ) -> anyhow::Result<()> {
         self.purge_faulted_boxes(Some(game));
         let ini = crate::config::overrides(home);
+        let source = super::script_host::PackageSource::read(package, vfs)?;
         self.load_impl(
             &package.manifest,
-            &package.read_bytes(vfs)?,
+            source.borrow(),
             Some(game),
             State::from_package(package, &ini)?,
             false,
@@ -292,6 +296,14 @@ impl Host {
             if !changed.is_empty() {
                 if let Some(visual) = module.visual.lock().unwrap().as_mut() {
                     visual
+                        .store
+                        .data_mut()
+                        .extensions
+                        .values
+                        .clone_from(&state.values);
+                }
+                if let Some(motion) = module.motion.as_mut() {
+                    motion
                         .store
                         .data_mut()
                         .extensions
