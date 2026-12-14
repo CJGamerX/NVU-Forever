@@ -637,6 +637,15 @@ impl Host {
         self.dev_mode
     }
 
+    /// Tests only: the visual tick's interrupt deadline, in epochs of
+    /// [`EPOCH_PERIOD`] (2 in play, about 1 ms of wall clock). A test that checks
+    /// scheduling rather than the deadline lifts it, so a loaded CI runner that
+    /// pauses the thread for a millisecond does not stop the tier mid-test (#7461).
+    #[doc(hidden)]
+    pub fn set_visual_epochs(&mut self, epochs: u64) {
+        self.visual_epochs = epochs;
+    }
+
     /// Install the API 0.2 scope adapter before loading any guest instances.
     /// The default keeps layers and handles in the host's in-memory registries.
     pub fn set_scope_adapter(&mut self, adapter: Box<dyn ScopeAdapter>) -> Result<()> {
