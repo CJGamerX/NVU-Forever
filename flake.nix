@@ -80,6 +80,7 @@
           engine = rustPlatform.buildRustPackage (common // {
             pname = "nvforever-engine";
             cargoLock.lockFile = ./engine/Cargo.lock;
+            cargoRoot = "engine";
             buildAndTestSubdir = "engine";
             cargoBuildFlags = [ "-p" "nvforever" "-p" "nvf-viewer" ];
           });
