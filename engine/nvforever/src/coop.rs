@@ -382,6 +382,8 @@ pub(crate) struct Coop {
     pub(crate) host_lobby: Option<Vec<(String, String)>>,
     /// The downed player this one was last told it can revive.
     revive_offer: Option<u8>,
+    /// This player's revive waiting for the downed player's game to answer ([`revive`]).
+    reviving: revive::Reviving,
     /// Revived by this player (name), shown on the black until it lifts.
     revived_by: Option<String>,
     /// References whose every body in the world is taken away on the next frame ([`draw`]:
@@ -515,6 +517,7 @@ impl Coop {
             lobby_rows: Vec::new(),
             host_lobby: None,
             revive_offer: None,
+            reviving: revive::Reviving::default(),
             revived_by: None,
             strays: Vec::new(),
             unknock: Vec::new(),
@@ -2089,6 +2092,15 @@ fn refused(coop: &mut Coop, id: u8, why: &'static str, now: f32) {
     refused_by(&mut coop.checks, id, why, now);
 }
 
+/// The answer a revive's reviver hears for a refusal (`checks::revive`'s reasons).
+fn revive_answer_of(why: &str) -> u8 {
+    match why {
+        checks::why::REVIVE_UP => net::revive_answer::NOT_DOWN,
+        checks::why::REVIVE_REACH => net::revive_answer::REACH,
+        _ => net::revive_answer::NO_STATE,
+    }
+}
+
 /// A guest's hit the host refused: counted as [`refused`] does, and logged as a HIT REFUSED
 /// warning through the same once-a-second gate per reason (in place of the general line).
 fn refused_hit(coop: &mut Coop, id: u8, hit: &net::HitView, why: &'static str, now: f32) {
@@ -2400,6 +2412,10 @@ fn take_events(
                 };
                 if let Err(why) = verdict {
                     refused(coop, by, why, now);
+                    // The reviver hears why, and uses nothing (#7747).
+                    if let Some(link) = coop.link.as_ref() {
+                        link.relay_revive_answer(target, by, revive_answer_of(why));
+                    }
                     continue;
                 }
                 info!("co-op: player {} revives player {}: passed on", by + 1, target + 1);
@@ -2420,8 +2436,19 @@ fn take_events(
                     };
                     if let Err(why) = verdict {
                         refused(coop, by, why, now);
+                        if let Some(link) = coop.link.as_ref() {
+                            link.send_revive_answer(by, revive_answer_of(why));
+                        }
                         continue;
                     }
+                }
+                // The reviver uses its item, and says so, only once this answers that the
+                // revive took (#7747).
+                let taken = rt.as_deref().is_some_and(|rt| rt.game.is_dead(FormId::PLAYER_REF));
+                if let Some(link) = coop.link.as_ref() {
+                    let answer = if taken { net::revive_answer::UP } else { net::revive_answer::NOT_DOWN };
+                    info!("co-op: revived by player {}: {}", by + 1, if taken { "getting up" } else { "not down here: refused" });
+                    link.send_revive_answer(by, answer);
                 }
                 if let Some(rt) = rt.as_deref_mut().filter(|rt| rt.game.is_dead(FormId::PLAYER_REF)) {
                     rt.game.resurrect(FormId::PLAYER_REF, false);
@@ -2436,6 +2463,26 @@ fn take_events(
                     let name = label(by, &coop.peers.get(&by).map_or(String::new(), |p| p.name.clone()));
                     coop.revived_by = Some(name.clone());
                     notes.push(trf("{name} revived you", &[("name", &name)]));
+                }
+            }
+            // A downed player's answer to a revive: this player's own (spend the item, or
+            // say why not; `revive::Reviving`), or, on the host, one for another guest,
+            // passed on to it.
+            Event::ReviveAnswered { target, by, answer } => {
+                let me = coop.link.as_ref().and_then(|l| l.id());
+                if is_host && by != 0 {
+                    if let Some(link) = coop.link.as_ref() {
+                        link.relay_revive_answer(target, by, answer);
+                    }
+                } else if me == Some(by) {
+                    match sim.as_deref_mut() {
+                        Some(sim) => {
+                            if let Some(n) = coop.reviving.answered(&mut sim.world, target, answer) {
+                                notes.push(n);
+                            }
+                        }
+                        None => info!("co-op: player {}'s answer to this player's revive came with no world to use the item from", target + 1),
+                    }
                 }
             }
             Event::Lines(lines) => coop.host_lines = Some((now, lines)),
@@ -4471,6 +4518,10 @@ fn downed_body(
             c.push(n.into());
         }
     };
+    // This player's revive that the downed player's game never answered ([`revive`]).
+    if let Some(n) = coop.reviving.expire(now) {
+        say(n);
+    }
     // Players who left while knocked down: the reference is no longer knocked out.
     for r in std::mem::take(&mut coop.unknock) {
         let e = g.extra.entry(FormId(r)).or_default();
@@ -4598,22 +4649,22 @@ fn downed_body(
         return;
     }
     // What the revive uses: the crosshair's rollover named it (`ReviveKit`: a Stimpak).
-    let Some((item, item_name)) = kit.0.clone() else {
-        say(trf("You need a Stimpak to revive {name}", &[("name", &name)]));
-        return;
-    };
-    let have = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map_or(0, |i| i.count(item));
-    if have < 1 {
-        say(trf("You need a Stimpak to revive {name}", &[("name", &name)]));
-        return;
+    // It is used, and "You revived" said, only once the downed player's game takes the
+    // revive (`take_events`, `Event::ReviveAnswered`; #7747). One waiting: nothing more.
+    match coop.reviving.ask(&sim.world, id, &name, kit.0.clone(), now) {
+        Ok(()) => {}
+        Err(Some(n)) => {
+            say(n);
+            return;
+        }
+        Err(None) => return,
     }
-    let _ = sim.world.remove_item(FormId::PLAYER_REF, item, 1);
     // The co-op perks that go with a revive are the progress side's (piece 3): none here.
     let perks = 0;
     if let Some(link) = coop.link.as_ref() {
         link.send_revive(id, perks);
     }
-    say(trf("You revived {name} ({item} used, {left} left)", &[("name", &name), ("item", &item_name), ("left", &(have - 1))]));
+    info!("co-op: reviving {name}: waiting for their game to take it");
 }
 
 /// Where a reference is in this game's world, as [`net::NpcState::space`] tells it: its
