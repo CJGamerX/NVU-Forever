@@ -182,7 +182,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Graphics | Distance | `distant-lod`, `full-detail` (#2701; a list Off, 7 x 7, 9 x 9, after `distant-lod` in Detail and Distance; 7 x 7 in `enhanced`), `distant-objects` (#3014; a list, after `full-detail`), `grass`, `authored-materials` (#2981), `authored-reflections` (#2981 reflections; right after `authored-materials`, greyed while it is off; a list Off, Sky and room, Scene since #6035, Sky and room in both looks: graphics-enhanced.md §8.9), `object-distance`, `actor-distance`, `item-distance`, `shadow-distance`, `grass-distance`, `tree-distance` (#3016), `distant-lights` (#3013; the last row of Detail and Distance) |
 | Graphics | World | `head-tracking`, `foot-ik`, `npc-diagonal-movement` (#6536, owner 2026-12-08: off by default; under World and Animation with the other actors' animation rows), `sky-clock` |
 | Tweaks | (none) | none named yet |
-| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149) |
+| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149), `phys-step-off-chain` (#2081) |
 
 The Smooth terrain row is a list, Off, 2 x 2, 4 x 4 (the default) and 4 x 4 near, and
 applies at the next start. Its recipe is detail, bound 8, thresholds 2:6: smooth height
@@ -417,9 +417,10 @@ same `row_line`.
 
 [design, #2200; `settings_view.rs::ControlRow::rows`] The Controls tab lists Input Device,
 Automatic Input Switching (default ON), the 29 controls, Invert Y, the device's sensitivity,
-Vertical Sensitivity and Aim Sensitivity (the look while aiming down the sights or through a
-scope, following the aim's zoom; 100% as unzoomed; owner 2026-11-15), and with a controller
-Rumble, then the four controller rows.
+Vertical Sensitivity, Match Hip-Fire Speed (Monitor Distance 0% dead-center pixel velocity
+scaling while aiming, disabling Aim Sensitivity while on [design]), and Aim Sensitivity (the
+look while aiming down the sights or through a scope, following the aim's zoom; 100% as
+unzoomed; owner 2026-11-15), and with a controller Rumble, then the four controller rows.
 Automatic Input Switching selects and saves Input Device on fresh use only when the old
 device was idle at frame start and has no release in that frame. Release its buttons and
 return sticks/triggers to neutral, then press again on a later frame. Only the switching

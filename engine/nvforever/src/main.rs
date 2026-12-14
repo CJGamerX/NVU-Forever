@@ -178,6 +178,7 @@ mod head_look;
 mod rigid_head_probe;
 mod idles;
 mod light_shadow_casters;
+mod lamp_probe;
 mod light_shadow_detail;
 mod light_shadows;
 mod lights;
@@ -223,6 +224,12 @@ mod darts_arm;
 mod darts_world;
 mod pool_world;
 mod slots_seat;
+mod armwrestle_arm;
+mod armwrestle_end;
+mod armwrestle_free_arm;
+mod armwrestle_view;
+// The drinking contest's win shot: one camera on the dancing winner, lit (drink_stage.rs).
+mod drink_stage;
 mod lod;
 mod locomotion;
 mod combat_face;
@@ -1118,6 +1125,14 @@ struct Args {
     /// the log still names each file).
     #[arg(long)]
     no_voice: bool,
+    /// With --play: no talk subtitles: the dialogue menu leaves out the response being
+    /// said (the settings page's row `dialogue-subtitles`, #7519).
+    #[arg(long)]
+    no_dialogue_subtitles: bool,
+    /// With --play: no overheard subtitles: lines said outside the player's conversation
+    /// are heard, not drawn (the row `general-subtitles`, on by default, #7519, #7527).
+    #[arg(long)]
+    no_general_subtitles: bool,
     /// With --play: do not play sound effects (weapons, impacts, explosions, placed
     /// sounds and the cells' background loops).
     #[arg(long)]
@@ -2994,6 +3009,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if args.no_messages {
         app.insert_resource(nvf_play::script::NoMessages);
     }
+    nvf_play::voice::set_dialogue_subtitles(!args.no_dialogue_subtitles);
+    nvf_play::voice::set_general_subtitles(!args.no_general_subtitles);
     app.insert_resource(nvf_play::voice::VoiceSettings { play: !args.no_voice, volume: args.voice_volume, fast_silent: args.pilot_fast_voice, ..Default::default() });
     app.insert_resource(nvf_play::sfx::SfxSettings { play: !args.no_sound, reverb: !args.no_reverb, occlusion: args.sound_occlusion, ..Default::default() });
     app.insert_resource(nvf_play::combat::HitMarks { show: args.hit_markers });
@@ -3224,6 +3241,18 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // A slot machine played in the world: the body's idles and win celebration
             // (slots_seat.rs).
             app.add_plugins(slots_seat::SlotsSeatPlugin);
+            // The drinking contest's win shot: the stage camera and its fill light (drink_stage.rs).
+            app.add_plugins(drink_stage::DrinkStagePlugin);
+            // Arm wrestling: the wrestlers' right arms posed from the bout (armwrestle_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_arm::arms.before(bevy::transform::TransformSystems::Propagate));
+            // Seated at the arm-wrestling table: forearms rested on the top, under the match's
+            // pose (armwrestle_free_arm.rs).
+            app.add_systems(PostUpdate, armwrestle_free_arm::rest.before(armwrestle_arm::arms));
+            // The match's camera, close over the shoulder onto the clasp (armwrestle_view.rs).
+            app.add_systems(PostUpdate, armwrestle_view::camera.before(bevy::transform::TransformSystems::Propagate));
+            // The end of a bout: the winner cheers, the loser looks beaten, the camera in front of the
+            // pair, then a fade back (armwrestle_end.rs).
+            app.add_plugins(armwrestle_end::ArmEndPlugin);
             // Creatures fight with their body weapons and switch between them (body_weapons.rs).
             app.add_plugins(body_weapons::BodyWeaponsPlugin);
             // Scripted weapon use: UseWeapon, Use Weapon packages (use_weapon.rs).

@@ -357,7 +357,7 @@ mod shared_table_tests {
     /// #3843's localized armor DT/DR row; the casino screens' poker tables and Caravan tips
     /// rows; the physical lighting, subsurface scattering and screen-space bounce light rows; the Light campfires row;
     /// #4690's tonemapping preset row; the Pip-Boy glance row and #6621's two glance size rows; the third-person body motion
-    /// rows, owner 2026-12-07, #6536; #5771's Seamless doors row), by the group it registers with.
+    /// rows, owner 2026-12-07, #6536; #5771's Seamless doors row; #7519's talk and overheard subtitles rows), by the group it registers with.
     pub(super) const KNOWN: &[(&str, &str)] = &[
         ("detached-camera", "Gameplay"),
         // The detached camera's 360-degree movement rows (owner 2026-12-07, #6536).
@@ -453,6 +453,8 @@ mod shared_table_tests {
         ("difficulty-kill-xp", "Gameplay"),
         ("hardcore", "Gameplay"),
         ("lip-sync", "Gameplay"),
+        ("dialogue-subtitles", "Gameplay"),
+        ("general-subtitles", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
         ("aim-down-sights", "Gameplay"),
         ("sprint-mode", "Gameplay"),
@@ -602,6 +604,7 @@ mod shared_table_tests {
         ("god-mode", "Debug"),
         ("navmesh", "Debug"),
         ("terrain-wireframe", "Debug"),
+        ("phys-step-off-chain", "Debug"),
         ("codemod-asset-budget", "Code Mods"),
         ("codemod-gltf-max-texture-dim", "Code Mods"),
         ("codemod-gltf-max-file-mb", "Code Mods"),
@@ -626,6 +629,8 @@ mod shared_table_tests {
         ("coop-voice-threshold", "Gameplay"),
         ("coop-voice-mic", "Gameplay"),
         ("coop-voice-volume", "Gameplay"),
+        // Who can skip scenes in co-op (`coop_skip.rs`).
+        ("coop-skip-scenes", "Gameplay"),
         // The co-op connection rows (nvforever `coop/net_settings.rs`).
         ("coop-connection", "Gameplay"),
         ("coop-router-port", "Gameplay"),
@@ -890,6 +895,45 @@ mod shared_table_tests {
         assert_ne!(layout_stamp(), mobile_layout_stamp());
     }
 
+    /// The smoke scenario `settings-scroll-headings` (#1953, #8048) replayed on the desktop
+    /// Gameplay tab without game data: from Difficulty, six notches of the wheel down and one up
+    /// in the page's window of 11 lines (#2377) put `[V.A.T.S.]` on the window's last line, where
+    /// `drawn_slots` leaves it and the empty line before it for the next window. A row added to
+    /// Gameplay's first categories moves the heading: this fails then, and the scenario's numbers
+    /// (and its note) are worked again from here.
+    #[test]
+    fn the_settings_scroll_headings_scenario_ends_a_window_on_vats() {
+        use crate::settings_view::{self as view, Found, RowId, SettingsScope, ViewEntry};
+        const LINES: usize = 11;
+        let list = registry(KNOWN);
+        let l = resolve_layout(&list);
+        let e = view::project(&l, &list, SettingsScope::Tab("Gameplay"), &view::Visibility::default(), &Found::default(), &view::Folding::default());
+        let at = |k: &str| list.iter().position(|s| s.key == k).map(RowId::Setting);
+        // `[V.A.T.S.]` is line 16 (1-based), the empty line before it line 15.
+        assert_eq!(e[14], ViewEntry::Gap);
+        assert!(matches!(e[15], ViewEntry::Heading(p) if p.heading == Some("V.A.T.S.")));
+        // The wheel as `crate::pause` moves the settings window: a line a notch, the choice
+        // kept in the drawn lines.
+        let wheel = |first: usize, by: i64, selected: Option<RowId>| {
+            let first = view::land(&e, (first as i64 + by).clamp(0, (e.len() - LINES) as i64) as usize, by, LINES);
+            (first, view::clamp_into_window(&e, first, selected, LINES))
+        };
+        let drawn = |first: usize| {
+            let d = view::drawn_slots(&e, first, LINES);
+            (d.start + 1, d.end, d.len())
+        };
+        let (mut first, mut selected) = (0, at("difficulty"));
+        for _ in 0..6 {
+            (first, selected) = wheel(first, 1, selected);
+        }
+        // "rows 7-17 shown"; inspect: "selected reload-slows, lines 7-17", "11 drawn".
+        assert_eq!((first + 1, selected, drawn(first)), (7, at("reload-slows"), (7, 17, 11)));
+        // A notch up: "rows 6-16 shown"; inspect: "selected reload-slows, lines 6-14", "9 drawn".
+        (first, selected) = wheel(first, -1, selected);
+        assert_eq!((first + 1, selected, drawn(first)), (6, at("reload-slows"), (6, 14, 9)));
+        assert_eq!(view::window_first(&e, first, selected, selected, LINES), first, "the next frame keeps the window");
+    }
+
     #[test]
     fn the_tabs_come_first_with_every_row_once_in_the_tables_order() {
         let list = registry(KNOWN);
@@ -907,7 +951,7 @@ mod shared_table_tests {
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain"]);
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         // These registry rows cover the flashlight and the optional list setting.
         let mut tweaks = vec!["[Flashlight]"];
@@ -1331,7 +1375,7 @@ mod android_profile_tests {
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain"]);
         // The Tweaks tab holds the flashlight's category alone (#3280), no #1892 tweak.
         let mut tweaks = vec!["[Flashlight]"];
         tweaks.extend(FLASHLIGHT_ROWS);
