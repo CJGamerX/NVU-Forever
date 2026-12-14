@@ -2956,7 +2956,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::photo_mode::view_live),
     )
     // [design, #2685] Manager morphs follow the active rig, including restored groups.
-    .add_systems(Update, nvf_assets::morph::play_sequence_morphs.after(advance_animations))
+    // [design, #5231] Like the free morphs: only shapes visible this frame, and only when
+    // their weights moved, after visibility propagation and before the asset events.
+    .add_systems(
+        PostUpdate,
+        nvf_assets::morph::play_sequence_morphs
+            .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+            .before(bevy::asset::AssetEventSystems),
+    )
     .init_resource::<activators::ActivatorStats>()
     .add_systems(
         Update,
