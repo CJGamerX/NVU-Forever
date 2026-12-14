@@ -22,7 +22,7 @@ A row whose module is not part of a run (lip sync without lip data, the draw dis
 quality presets without the install's preset files) is not on the page then. Some rows are
 hidden while they cannot apply: the upscaler's own rows (Upscaling mode shows only with an
 upscaler on, DLSS model only with DLSS, FSR library only with FSR, Anti-aliasing only with
-the upscaler off) and Generated frames (only with DLSS frame generation). Others stay on the
+the upscaler off or Bilinear) and Generated frames (only with DLSS frame generation). Others stay on the
 page greyed out while the row they need is off, their value kept and the reason in the note
 (`crates/nvf-settings-layout/src/lib.rs`, `NEEDS`; Shadow distance needs Sun shadows, for
 one).
@@ -31,7 +31,18 @@ The Controls tab's own rows (Input Device, Automatic Input Switching, Rumble, In
 sensitivities, the controls) stand under the Controls headings the page shows them in. The
 Tweaks tab's rows (#1892) are listed in docs/design/settings-tweaks-layout.md (including
 `tweak-keep-chosen-ammo` — Keep Chosen Ammo, under Tweaks › Combat › Weapons and Armour,
-off by default, saved in `NVForever.ini` `[Settings]` [design: #3305]); the flashlight's
+off by default, saved in `NVForever.ini` `[Settings]` [design: #3305]; and #6527's two
+rows, both off by default and not in the original [design]: `tweak-breath-sights` — Held
+breath: down the sights, under Tweaks › Gameplay › Weapons and Reloading right after Hold
+Breath Through a Scope's Activate key row and greyed while Hold Breath Through a Scope is
+off: holding the breath (Shift, or Activate with its option) down a gun's iron sights with
+no scope steadies the aim's sway there (a crippled arm's sway of the view and the gun's own
+drift) to Held Breath Sway's share, at Held Breath AP's cost, as through a scope; and
+`tweak-hotkey-two` — Hotkey 2, under Tweaks › Quality of Life › Weapons and Aiming right
+after Double-Tap Reload Changes Ammo: key 2 (the Ammo Swap control, D-pad right on a
+controller) uses hotkey slot 2 like the other seven instead of swapping the ammo, and the
+Pip-Boy's hotkey panel and the weapon wheel take an item in slot 2; the ammo is then changed
+with Double-Tap Reload Changes Ammo or in the Pip-Boy); the flashlight's
 own rows, on that tab too, are listed here (Tweaks › Flashlight).
 
 Android-specific rows and HUD compatibility are documented in [the Android settings supplement](settings-reference-android.md); they are not part of the desktop launcher's built-in table.
@@ -102,6 +113,29 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   always full screen.
 - Registered in `engine/nvf-play/src/pipboy.rs`
 
+### `pipboy-glance-size-first-person`: Pip-Boy glance size, first person
+
+- On the page: How big the Pip-Boy glance's screen is drawn on the arm in first person. It keeps its place at any field of view.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: the screen held on the arm while the Pip-Boy Glance is up in first person is drawn
+  that much bigger or smaller. The glance's screen takes the same share of the window at any
+  Field of view setting; its place in the lower left is also kept at any field of view
+  (before this row it slid towards the middle of a wide view and off the edge of a narrow one).
+  The full Pip-Boy (Tab) is not changed. Not in the original (#6621).
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
+### `pipboy-glance-size-third-person`: Pip-Boy glance size, third person
+
+- On the page: How big the Pip-Boy glance's screen is drawn in the lower left in third person.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: in third person (and the free camera) the Pip-Boy Glance shows its screen flat in
+  the lower left of the window, over the world; this sizes it against the window's height,
+  so it is the same size at any field of view and aspect. The pointer follows the resized
+  screen. Not in the original (#6621).
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
 ### `sound-cover`: Sounds of the world cover your noise
 
 - On the page: On: while a louder sound plays near you (machines, voices, shots, creatures),
@@ -131,6 +165,18 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   `bSneakBoundingBoxFix` behaviour in JIP LN NVSE Plugin v57.30
   (`docs/spec-notes/sneak-bounding-box.md`, #3845).
 - Registered in `engine/nvf-play/src/player.rs`
+
+### `child-world-door-handoff`: Actors behind world doors
+
+- On the page: Let persistent actors beyond a load door into a child worldspace start their routines before you enter. This door trigger is unconfirmed in the original game.
+- In full: [design] A loaded exterior or interior cell with a load door into a
+  child worldspace lets the AI take its persistent actors early. Offscreen actors
+  start in Low, with their first updates spread over 18 seconds. The destination
+  counts as buffered while the door is loaded. Root worlds are excluded.
+  Turning this off stops new handovers and removes the extra buffering. Actors
+  already admitted keep their normal AI lifecycle. See `docs/design/actor-behaviour.md` §5.9.
+- Off by default (maintainer decision on #4286, 2026-12-13).
+- Registered in `engine/nvf-play/src/door_handoff.rs`
 
 ## Gameplay › V.A.T.S.
 
@@ -448,6 +494,22 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Command-line switches: `--no-dialogue-zoom`
 - Registered in `engine/nvf-play/src/dialogue_look.rs`
 
+### `dialogue-free-camera`: Free camera in conversations
+
+- On the page: On: in the close-up, hold the right mouse button and move the mouse (or use
+  the right stick) to circle the speaker; the wheel, held so, zooms out. Off: the close-up
+  stays put.
+- In full: On: while "Close In on the Speaker" holds the view in a conversation, the mouse
+  moved with the right button held (or the right stick) circles the camera round the
+  speaker, and the wheel with the right button held (or Page Up / Page Down, a
+  controller's bumpers) pulls it back, up to 300 units, the view widening back to your
+  field of view as it goes; the middle button or R3 puts it back on the close-up. Choosing
+  a line and scrolling the choices work as before. When the conversation ends the camera
+  comes back onto the close-up, which then eases out as usual. Off (the default): the
+  close-up stays fixed, as in the original. Needs "Close In on the Speaker".
+- Command-line switches: `--dialogue-free-camera`
+- Registered in `engine/nvf-play/src/dialogue_orbit.rs`
+
 ### `dialogue-look`: Turn to Each Other
 
 - On the page: On: in a conversation the actor faces the player and the view turns to the
@@ -493,6 +555,33 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   back to rest.
 - Command-line switches: `--no-lip`
 - Registered in `engine/nvforever/src/settings.rs`
+
+### `dialogue-subtitles`: Talk subtitles
+
+- On the page: On: in a conversation the dialogue box shows what is said to you. Off: the
+  line is only heard; your choices still show.
+- In full: On by default. Off: the dialogue menu leaves out the response being said; its
+  voice plays and the log's `subtitle:` line ends `(not drawn: talk subtitles off)`
+  (#7519). The original keeps the same switch as `bDialogueSubtitles` under [Interface],
+  on in its shipped default file
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+- Command-line switches: `--no-dialogue-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
+### `general-subtitles`: Overheard subtitles
+
+- On the page: On: lines said near you outside your conversation show at the bottom of the
+  screen. Off: they are only heard.
+- In full: On by default [design: owner decision 2026-12-13, #7527], until observer check 7519-subtitle-defaults is
+  answered whole; the original's shipped default file has it off
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+  Off: a line said outside the player's conversation is heard but not drawn, and the log's
+  `subtitle:` line ends `(not drawn: overheard subtitles off)`; a line a script forces
+  (Say's ForceSubtitles, AlwaysShowActorSubtitles) still shows [hypothesis]. Stewie's
+  Tweaks' subtitle rows are greyed while it is off. The original keeps the same switch as
+  `bGeneralSubtitles` under [Interface] [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739] (#7519).
+- Command-line switches: `--no-general-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
 
 ## Gameplay › Saving
 
@@ -589,7 +678,8 @@ The name-tag rows are what only a co-op game uses; each is greyed while the
 Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.", the shared `NEEDS`
 table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
 
-The host's choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
+Who can skip scenes (`coop-skip-scenes`, below) is the one host's choice on this page: the host's row decides
+for its session. The host's other choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
 players join, the difficulty lock, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
 Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-op and Photo Mode, with Co-op on), and are kept in `coop-lobby.ini` beside
 `NVForever.ini` (module notes of `engine/nvf-play/src/lobby_settings.rs`).
@@ -689,6 +779,23 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   game (at most 2, about 15 KB/s each). Their traffic stays encrypted.
 - Greyed with LAN only.
 - Registered in `engine/nvforever/src/coop/net_settings.rs`
+
+### `coop-skip-scenes`: Who can skip scenes
+
+- On the page: In co-op, Jump skips a scene or film for everyone. Anyone: any player. Vote:
+  most players. Host only: the host. The host's choice is the lobby's.
+- Its choices: Anyone, Vote, Host only (the default). A list of three.
+- In full: what can be skipped is the host's: a film (a script's PlayBink, or the intro) or a
+  script scene that holds the host's movement (an add-on's opening slideshow, the endings'
+  slides). Anyone: the first player's press skips it for the whole party. Vote: each press is
+  a vote and it is skipped once more than half the players in the session have pressed; every
+  player sees the count ("Skip: 1 of 2"), and a player who leaves takes its vote with it.
+  Host only: only the host's press. The press is Jump while the scene holds the player (Esc
+  too, on the host's own film). A film ends at once; a script scene is not cut but runs ten
+  times as fast until it lets the players go, so the game ends up where the scene would have
+  left it. The host's row decides for its session; a guest's row is kept for when it hosts.
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/coop_skip.rs`
 
 ## Display › Screen
 
@@ -808,8 +915,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `upscaler`: Upscaler
 
-- On the page: SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution.
-  DLSS needs an NVIDIA RTX card and its files in the dlss folder.
+- On the page: SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution;
+  Bilinear only stretches it, for weak GPUs. DLSS needs an RTX card and the dlss folder.
 - In full: Reconstruct the world at display resolution with SGSR 2, FSR 3.1 or NVIDIA DLSS.
   Off is the default. Upscaling replaces MSAA, FXAA, SMAA and TAA. Menus draw at display
   resolution. SGSR 2 uses built-in WGSL compute shaders. FSR and DLSS require Vulkan.
@@ -821,8 +928,13 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   Frame generation works with FSR 3.1 and DLSS according to its own requirements. MetalFX, listed
   last, has Apple's MetalFX Temporal scaler rebuild the picture at FSR's render sizes; it needs
   macOS and the Metal renderer and is held out of reach with that reason elsewhere. Sharpening then
-  runs as the separate pass it is without an upscaler.
-- Command-line switches: `--upscaler` (`off`, `fsr`, `dlss`, `sgsr2`, `metalfx`), `--upscaler-quality`, `--fsr`
+  runs as the separate pass it is without an upscaler. Bilinear, for GPUs too weak for the
+  others (integrated graphics), draws the world at the Upscaling mode's size and stretches it
+  to the window with a plain bilinear filter: no motion vectors, jitter or temporal pass, so it
+  runs on every GPU and costs almost nothing itself, but the picture is softer than the
+  others make it. Native AA draws at full size, nothing to stretch. Multisampling and TAA
+  step aside under it; FXAA, SMAA and Sharpening stay. Off is still the default.
+- Command-line switches: `--upscaler` (`off`, `fsr`, `dlss`, `sgsr2`, `bilinear`, `metalfx`), `--upscaler-quality`, `--fsr`
 - More: docs/dlss.md, docs/design/fsr-upscaling.md, docs/design/dlss-upscaling.md, docs/design/sgsr2-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -835,7 +947,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   the sharpest upscaled look, for 1440p and 4K. Balanced: more speed with little visible
   loss. Performance: the highest frame rate, for 4K or heavy scenes. Ultra Performance: for
   very high resolutions only. Takes effect at once. With Upscaler Off there is nothing to
-  set.
+  set. With Bilinear the steps are FSR's sizes, stretched rather than rebuilt, and Native AA
+  draws at full size.
 - Command-line switches: `--upscaler-quality`, `--upscaler`, `--fsr`
 - More: docs/design/fsr-upscaling.md, docs/design/dlss-upscaling.md, docs/design/sgsr2-upscaling.md
 - Registered in `engine/nvforever/src/settings.rs`
@@ -868,7 +981,7 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 ### `anti-aliasing`: Anti-aliasing
 
 - On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or
-  FXAA, SMAA or TAA afterwards. Shown while no upscaler is chosen.
+  FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
   edges of plants too), or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
   (sharper, a little dearer) or TAA (over the frames; plants too, soft while moving;
@@ -877,7 +990,9 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   ms (Goodsprings and Novac at noon); FXAA, SMAA and TAA cost less than 4x. Where the
   processor sets the pace (the Strip at night) the choice costs next to nothing. While an
   upscaler is active it handles anti-aliasing. The row is hidden while an upscaler is
-  selected. Your saved choice comes back when Upscaler is Off.
+  selected, except Bilinear, which only stretches the picture: under it FXAA and SMAA still
+  apply, while multisampling and TAA step aside. Your saved choice comes back when Upscaler
+  is Off.
 - Shown as a list since the menu overhaul; an older slider number in the INI still loads as
   the nearest choice.
 - Command-line switches: `--msaa`, `--graphics-only`
@@ -889,6 +1004,23 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   (contrast-adaptive sharpening).
 - Command-line switches: `--graphics`, `--graphics-only`
 - More: docs/design/graphics-enhanced.md
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `pipboy-native-res`: Sharp Pip-Boy screen
+
+- On the page: On: while the Pip-Boy is up, the world is drawn at display resolution so the
+  screen's text stays sharp. Costs frame rate in the Pip-Boy only. Not in the original.
+- In full: While the full Pip-Boy is raised or up on the arm, the world is drawn at display
+  resolution instead of the upscaler's lower one: SGSR 2, FSR 3.1, MetalFX and DLSS run at
+  their Native AA mode (DLAA for DLSS), and the macOS render scale stands aside. The menus'
+  image is not what blurs (it is the same size at any render scale); the text softens because
+  the world, with the screen in it, is drawn smaller and stretched back. The game stands still
+  behind the full Pip-Boy, so the cost lands there only. The live glance and the screen menu
+  are left alone (the screen menu is drawn at display resolution already). The upscaler starts
+  its history again when the Pip-Boy goes up and down. Greyed with Upscaler Off. Off by
+  default. Not in the original.
+- Command-line switches: none
+- More: issue #6619, `engine/nvforever/src/upscaler/pipboy_native.rs`
 - Registered in `engine/nvforever/src/settings.rs`
 
 ## Display › Frame Generation and Latency
@@ -983,6 +1115,21 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   menus keep the game's font.
 - Registered in `engine/nvf-play/src/pause.rs` (`MenuFont`), the font in
   `engine/nvf-play/src/vector_font.rs`
+### `settings-view`: Settings view
+
+- On the page: Simple lists the settings most players change, Advanced every one; the rail's
+  View line or F2 switches between them. Off: one list of every row, as before.
+- In full: Simple and Advanced (the default) opens the page in its Simple view, Advanced first
+  in its Advanced view; with either the page's rows stand in columns (two in Simple, up to
+  three in Advanced, as many as the view's width allows), the pause column folds away while
+  the page is open (Back goes to it), and the page is drawn a little smaller to fit them.
+  Off keeps the single list beside the pause column. The Simple view's rows are
+  `nvf_settings_layout::SIMPLE`; a tab with none (Tweaks, Debug, Code Mods) leaves the rail
+  in Simple, and the search and the Changed list always reach every row (choosing a row
+  Simple does not list goes to the Advanced view) [design proposal: #7674]. The launcher
+  shows every row whatever this says (owner 2026-12-12).
+- Registered in `engine/nvf-play/src/pause.rs`
+
 ### `sneak-gauges`: Light and noise gauges while sneaking
 
 - On the page: On: two bars under the sneak word show how lit you are and how much noise you
@@ -1288,8 +1435,10 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - On the page: Machine and game CPU use, read once a second. Game use is cores kept busy:
   1.0 is one full core.
 - In full: Machine and game CPU use, read once a second while shown. Windows uses
-  performance counters; Linux uses /proc; macOS uses Mach host statistics and getrusage. Missing machine readings say Not available. Game
-  use is cores kept busy: 1.0 is one full core.
+  performance counters; Linux and Android read machine use from /proc where available, and
+  Android reads game use from its process CPU clock; macOS uses Mach host statistics and
+  getrusage. Missing machine readings say Not available. Game use is cores kept busy: 1.0 is
+  one full core.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -1300,7 +1449,8 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - In full: GPU use, read once a second while shown. Windows: busiest engine across programs.
   Linux: NVIDIA NVML, then amdgpu, then DRM client time. DRM reads game use and says game;
   the other Linux sources read whole-device use. macOS: the GPU driver's whole-GPU utilisation
-  (IORegistry `PerformanceStatistics`). Missing readings say Not available.
+  (IORegistry `PerformanceStatistics`). Android uses readable mobile GPU counters for
+  whole-device use. Missing readings say Not available.
 - More: docs/design/settings-page.md (Performance usage availability)
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -1311,20 +1461,20 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 - In full: The graphics memory the game holds against the budget the driver gives it
   (Vulkan's memory budget, read every 2 seconds). It is the driver's figure: it counts the
   blocks kept empty for reuse, so it is what the game holds, not the size of what is drawn.
-  Left out on a graphics chip that shares the machine's RAM, which has no budget of its own.
-  Marked ! while the game keeps fewer unused models and textures because it is near the
-  budget.
+  Desktop integrated GPUs leave out this row. Android includes unified device-local
+  heaps and shows only their capacity if the driver exposes no process budget. On desktop,
+  ! marks a budget that is keeping fewer unused models and textures.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-ram`: Counter: RAM
 
 - On the page: The game's RAM and the machine's RAM in use. Marked ! while under a tenth is
-  free and the game keeps fewer unused assets. Windows, Linux and macOS.
+  free and the game keeps fewer unused assets. Windows, Linux, macOS and Android.
 - In full: The game's memory in RAM (once a second while the counter shows: its working set
-  on Windows, resident set on Linux, memory footprint on macOS) and the share of the
-  machine's RAM in use (read every 2 seconds; on macOS the kernel's available-memory level).
-  Marked ! while the game keeps fewer unused models and textures because the machine has
-  under a tenth of its RAM free.
+  on Windows, resident set on Linux and Android, memory footprint on macOS) and the share of
+  the machine's RAM in use (read every 2 seconds; on macOS the kernel's available-memory
+  level). Marked ! while the game keeps fewer unused models and textures because the machine
+  has under a tenth of its RAM free.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-loaded`: Counter: loaded
@@ -1345,6 +1495,21 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
   and with DLSS the model asked for. Reads Off and the window's size while nothing upscales,
   also when the upscaler asked for cannot run on this computer. Follows a change within a
   frame or two, showing the upscaler without sizes until then.
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `fps-counter-version`: Counter: version
+
+- On the page: The NVForever version and whether it is an official release or a local or
+  fork build: last in the frame rate counter, first in the text overlay.
+- In full: The build's version (with a nightly's build id) and who made it, on by default:
+  official release or official nightly (the project's own release or nightly workflow made
+  it), fork build (another repository's copy of those workflows, named in the text overlay),
+  or local build (built anywhere else, so it may hold changes of its own). The counter's last
+  row reads `NVF 0.9.2 official release`; the text overlay's first line `NVForever 0.9.2
+  (official release)`, with the commit when the build knows it. It is the check the player
+  reports and the benchmark results read (`nvf_build::provenance`, #5092). Not greyed while
+  the counter is off: the text overlay follows it too. A benchmark's own overlay leaves it
+  out. Self-reported by the build, so a label, never proof a build is genuine.
 - Registered in `engine/nvforever/src/settings.rs`
 
 ### `fps-counter-low`: Counter: last figure
@@ -1528,12 +1693,17 @@ in `engine/nvf-play/src/pause.rs` (`row_note`, `AUTOMATIC_INPUT_NOTE`) and
   Sensitivity" in [Controls] and "Stick Vertical Sensitivity" in [Controller] of
   NVForever.ini.
 
+### Match Hip-Fire Speed
+
+- On the page: Enter or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.
+- In full: each device's own On/Off switch above Aim Sensitivity. When on, angular look while aiming scales by `tan(current_vfov / 2) / tan(base_vfov / 2)` (tracking iron sights, scopes, and `Wheel Zooms Scopes` notches) and greys out the Aim Sensitivity slider while preserving its percentage. Kept as "Mouse Aim Pixel Velocity Match" in [Controls] and "Stick Aim Pixel Velocity Match" in [Controller] of NVForever.ini.
+
 ### Aim Sensitivity
 
 - On the page: Left/Right or a click on the meter: how far the view turns as the mouse moves
   (how fast the right stick turns it) while you aim down the sights or through a scope,
   between the least and the most. 100%: as without aiming.
-- In full: each device's own, on the same steps as the sensitivities (5% to 300%). It
+- In full: each device's own, on the same steps as the sensitivities (5% to 300%), disabled while Match Hip-Fire Speed is on. It
   follows the aim's zoom: the chosen speed once the view is zoomed in (down the sights, or a
   scope up), the unzoomed look with no zoom, in step while the view zooms in or out. Aiming
   with a gun that does not zoom (no Sight FOV), blocking with a melee weapon, and the hip look
@@ -1592,6 +1762,23 @@ below cover them all.
   it gets the old one). X or Delete clears it.
 - In full: kept under the control's name in [Controller] of NVForever.ini.
 
+## Controls › Movement
+
+The movement controls are the tab's own rows (above); after Sprint's stands its mode.
+
+### `sprint-mode`: Sprint mode
+
+- On the page: Hold: sprint while the Sprint control is held. Toggle: a press sprints until
+  you press it again, stop going forward, aim, attack, reload, sneak or run out of AP.
+- In full: Hold (the default) sprints while the Sprint control (its key, or its controller
+  button) is held, as before. Toggle: one press starts the sprint and it keeps going with
+  the control let go, until the control is pressed again or anything that stops a sprint
+  ends it (the keys not going ahead, aiming, attacking, reloading, sneaking, no AP left,
+  a hotkey swap, over-encumbered, in water); then it waits for a new press and never comes
+  back by itself. A press while one of those holds does nothing. Greyed while Sprint
+  (`sprint`, NVF Features › Gameplay) or its Global Toggle is off (#6634).
+- Registered in `engine/nvf-play/src/sprint.rs`
+
 ## Graphics › Quality
 
 ### `quality`: Quality preset
@@ -1613,8 +1800,13 @@ below cover them all.
   the first start): the preset is not taken when it holds Quality or a row the preset
   sets. Custom: those rows match none of
   them. A preset whose file is missing is not offered. Elsewhere a fresh install's default
-  stays 4 x 4 whatever the Quality row reads. The effects, anti-aliasing and the upscaler
-  keep their own rows (the Enhanced effects row is gone since the menu overhaul).
+  stays 4 x 4 whatever the Quality row reads. Every other Graphics row is in the Look by
+  Quality table (`quality::TABLE`, #6473) or left out with its reason. In this first slice
+  no tier lowers any of them (owner decision 2026-12-13): no tier sets a most in the
+  Enhanced look, and in the Vanilla look every effect's most is Off, where the effects
+  already are. The table's second slice sets the caps for Low, Medium and Steam Deck.
+  Anti-aliasing and the upscaler keep their own rows (Display); the Enhanced effects row is
+  gone since the menu overhaul.
 - More: docs/spec-notes/quality-presets.md
 - Registered in `engine/nvforever/src/quality.rs`
 
@@ -2156,6 +2348,21 @@ graphics preset leaves the switch off. Enhanced turns it on.
   next frames. Off: it is hidden and none grows on new cells.
 - Command-line switches: `--no-grass`
 - Registered in `engine/nvforever/src/settings.rs`
+
+### `texture-size`: Texture size
+
+- On the page: Half or Quarter: world textures load smaller and use less video memory. Menus
+  keep full size. Takes effect at the next start.
+- In full: [design, #3780] A list: Full (the default), Half, Quarter. Half and Quarter leave
+  the largest one or two mip levels of each world texture out as it loads, never below 64
+  texels on the longer side nor fewer than 3 levels; a block-compressed texture keeps a
+  largest level whose sides are multiples of 4. Interface pictures (those in an `interface`
+  folder: the main menu, the base game's loading screens, the credits), fonts and cube maps
+  keep every level; distant (LOD) textures read from files are cut like the others. Read once
+  at the start, so a change applies at the next start. No quality preset sets it. Kept in the INI as `Full`, `Half` or `Quarter`. The test aid
+  `NVF_TEXTURE_SIZE` (a choice's name, or 0, 1, 2) overrides the saved row for a run. The
+  original's `iTexMipMapSkip` is not read.
+- Registered in `engine/nvforever/src/texture_size.rs`
 
 ### `anisotropic`: Anisotropic filtering 16x
 
@@ -2907,16 +3114,18 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - More: docs/spec-notes/world.md §3 "Smoothing"
 - Registered in `engine/nvforever/src/settings.rs` (drawn by `engine/nvforever/src/terrain_wireframe.rs`)
 
-### `scope-3d`: 3D scopes (test)
+### `phys-step-off-chain`: Physics step off the frame (experimental)
 
-- On the page: On: a scoped gun stays on screen and shows the zoomed view in its lens. Off:
-  the full-screen scope picture, as in the original.
-- In full: On: aiming a scoped gun keeps the gun on screen and shows the zoomed view in its
-  scope's lens, with the reticle; the view around it zooms only a little. Off: the
-  full-screen scope picture with its black border, as in the original. Guns whose scope lens
-  is not known yet keep the picture.
-- Command-line switches: `--scope-3d`
-- Registered in `engine/nvforever/src/settings.rs`
+- On the page: Experimental, for testing: the frame's last physics step runs on its own
+  thread. Results stay the same; logs what waits for it. Changes immediately.
+- In full: Off by default. On: the last fixed physics step of each frame starts on a thread
+  of its own and the frame goes on; anything that reads or changes the physics world waits
+  for it first, so the steps and their results are the same as with it off, and only when
+  the step is waited for changes. Every 10 seconds of steps the log says how long the step
+  took, how long the frame went on beside it, how long the wait was and which code waited
+  first (`physics: step off the chain: …`). For checking parity and measuring #2081; it
+  saves frame time only once the first readers run later. Not in the original.
+- Registered in `engine/nvforever/src/settings.rs` (the step: `engine/nvf-play/src/phys/deferred.rs`)
 
 ## Code Mods › Asset budget
 
@@ -2971,10 +3180,42 @@ Changing presets keeps the custom values. Larger imports may use more RAM and GP
   Each channel counts its timestamps, not the extra tangents in a cubic spline.
 - Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
 
+## Code Mods › Shader budget
+
+[design, #7469] Limits for new post-process shader registrations, not permissions.
+These controls apply only to shader registrations with separate `render.shader` consent.
+Higher limits can reduce frame rates. Choose a number in
+`[Settings]`; the middle choice is the default. Asset presets never change these limits.
+
+### `codemod-shader-max-loops`: Loop iterations
+
+- On the page: Maximum iterations of a proven bounded loop. Unbounded loops remain unavailable. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 16, 32, 64, 128, 256.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-textures`: Texture operations
+
+- On the page: Maximum texture operations per fragment, including calls and repeated samples. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 16, 32, 64, 128, 256.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-statements`: Dynamic statements
+
+- On the page: Maximum statements per fragment, including repeated work in loops and calls. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 256, 512, 1024, 2048, 4096.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
+### `codemod-shader-max-expressions`: Dynamic expressions
+
+- On the page: Maximum expressions per fragment, including repeated work in loops and calls. Applies to new shaders. Higher limits can lower frame rates.
+- Choices: 512, 1024, 2048, 4096, 8192.
+- Registered in `engine/nvforever/src/settings/shader_budget.rs`
+
 ## Code Mods
 
 [design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. Only the asset budget rows belong to the game-wide settings registry.
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset and shader budget
+rows belong to the game-wide settings registry.

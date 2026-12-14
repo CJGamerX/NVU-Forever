@@ -339,8 +339,13 @@ pub fn no_menu(active: Res<ActiveMenu>) -> bool {
     active.0.is_none()
 }
 
-/// The barter menus scripts asked for (ShowBarterMenu), as [`OpenBarter`].
-fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, mut out: MessageWriter<OpenBarter>) {
+/// The barter menus scripts asked for (ShowBarterMenu), as [`OpenBarter`]. While a
+/// terminal is up the requests wait: the terminal closes for them
+/// (`crate::terminal::leave_for_barter`, #7737) and they open over the world after.
+fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, terminal: Option<Res<crate::terminal::TerminalScreen>>, mut out: MessageWriter<OpenBarter>) {
+    if terminal.is_some_and(|t| t.0.is_some()) {
+        return;
+    }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     for r in std::mem::take(&mut rt.game.barter_requests) {
         info!("menu: a script opens the barter menu with {} (discount {})", r.merchant, r.discount);
@@ -1849,7 +1854,7 @@ fn draw(
             let words = look::quantity_words(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game));
             // The player's tweaks: the price in a barter, the weight in a container [design: docs/design/tweaks.md].
             let t = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| (rt.game.tweaks.quantity_shows_price, rt.game.tweaks.quantity_shows_weight));
-            let row = m.list(q.side).rows.get(q.row);
+            let row = m.quantity_row(q);
             let (price, weight) = match (m.mode, t) {
                 (Mode::Barter(_), Some((true, _))) => (row.and_then(|r| r.price), None),
                 (Mode::Container(_), Some((_, true))) => (None, row.and_then(|r| r.weight)),
@@ -2011,6 +2016,7 @@ mod wheel_hold_tests {
                 cmd: Command::One,
                 side: Side::Player,
                 row: 0,
+                item: None,
                 max: 5,
                 amount: 2,
                 label: None,

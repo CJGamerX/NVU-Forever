@@ -573,6 +573,10 @@ pub struct ActorDef {
     /// [documented: xEdit NPC_ and CREA INAM, hidden with the Traits flag;
     /// docs/spec-notes/death-items.md].
     pub death_item: Option<FormId>,
+    /// CREA LNAM, the creature's weapon list (a FLST) [documented: xEdit
+    /// wbDefinitionsFNV.pas CREA, "Melee Weapon List"]: the weapons it may fight with
+    /// (`Game::creature_may_fight_with`, docs/spec-notes/creature-weapon-list.md).
+    pub weapon_list: Option<FormId>,
     /// NPC_ ACBS "Auto-calc stats".
     pub autocalc: bool,
     /// ACBS "No VATS Melee", "No Blood Spray", "No Blood Decal"; CREA "Allow PC Dialogue"
@@ -2913,8 +2917,8 @@ impl GameData {
         self.sigs.get(&id).copied()
     }
 
-    /// Look up an actor base definition, checking the Code Mods 0.2 runtime overlay first.
-    pub fn runtime_actor(&self, id: FormId) -> Option<ActorDef> {
+    /// Look up a runtime-only actor definition from the Code Mods 0.2 overlay.
+    pub(crate) fn runtime_overlay_actor(&self, id: FormId) -> Option<ActorDef> {
         if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(ov) = self.runtime_overlay.read() {
                 if let Some(a) = ov.actors.get(&id) {
@@ -2922,7 +2926,12 @@ impl GameData {
                 }
             }
         }
-        self.actors.get(&id).cloned()
+        None
+    }
+
+    /// Look up an actor base definition, checking the Code Mods 0.2 runtime overlay first.
+    pub fn runtime_actor(&self, id: FormId) -> Option<ActorDef> {
+        self.runtime_overlay_actor(id).or_else(|| self.actors.get(&id).cloned())
     }
 
     /// Upsert a runtime-defined form's signature, Editor ID, display name, and optional
@@ -4024,6 +4033,8 @@ fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usi
                     b"EAMT" => a.unarmed_anim = v.as_ref().and_then(Json::as_str).map(str::to_string),
                     b"ZNAM" => a.combat_style = fid(v).filter(|f| f.0 != 0),
                     b"INAM" => a.death_item = fid(v).filter(|f| f.0 != 0),
+                    // NPC_ LNAM is the hair length, a number.
+                    b"LNAM" if &sig == b"CREA" => a.weapon_list = fid(v).filter(|f| f.0 != 0),
                     b"RNAM" if &sig == b"NPC_" => a.race = fid(v),
                     b"NAM5" if &sig == b"CREA" => a.sound_level = v.as_ref().and_then(Json::as_str).map(str::to_string),
                     b"RNAM" if &sig == b"CREA" => a.attack_reach = v.as_ref().and_then(Json::as_u64).map(|n| n.min(255) as u8),

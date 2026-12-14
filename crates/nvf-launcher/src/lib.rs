@@ -19,6 +19,8 @@ mod fomod;
 mod fonts;
 #[cfg(feature = "desktop")]
 mod home_folder;
+#[cfg(feature = "desktop")]
+mod intro;
 pub mod launch;
 #[cfg(feature = "desktop")]
 mod modlist;
@@ -43,6 +45,7 @@ mod theme_picture;
 mod tools;
 #[cfg(feature = "desktop")]
 mod update;
+pub mod watch;
 
 #[cfg(feature = "desktop")]
 pub use app::App;

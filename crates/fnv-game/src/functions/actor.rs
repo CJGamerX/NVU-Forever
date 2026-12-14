@@ -1152,14 +1152,29 @@ fn teammates_unprotected(g: &Game) -> bool {
 /// (SetActorRefEssential) or its base's (ACBS, changed by SetEssential). The reference
 /// flag cannot clear the base's [documented: catalogue notes of SetActorRefEssential].
 /// A teammate in Hardcore reads 0 (the SetPlayerTeammate note, [`essential`]).
+///
+/// SetEssential writes the named base's own ACBS Essential bit [observed:
+/// docs/spec-notes/save-files.md, NPC_ change flag bit 1], so its write is read where
+/// that bit is: on the Base Data source, the template a `Use Base Data` chain ends at
+/// (#7072). A child whose Base Data comes from a template reads the template's write,
+/// and a write on the child itself (or on a middle link of the chain) is hidden by the
+/// template as its own ACBS bit is [hypothesis: ext-last-core.md §10]. A reference
+/// placed with a leveled list or a temporary clone keeps reading its placed base's
+/// write as before [design]; leveled spawns are left to their own check
+/// (docs/spec-notes/unconscious.md §2 rule 2, the spawned trooper).
 pub fn essential_flagged(g: &Game, r: FormId) -> bool {
     if teammates_unprotected(g) && g.is_teammate(r) {
         return false;
     }
     let base = base_of(g, r);
-    let base_flag = base
+    let source = g.base_data_source(r);
+    let set_on = match (base, source) {
+        (Some(b), Some((id, _))) if g.data.actors.contains_key(&b) => Some(id),
+        _ => base,
+    };
+    let base_flag = set_on
         .and_then(|b| g.forms.essential.get(&b).copied())
-        .unwrap_or_else(|| g.base_data_source(r).is_some_and(|(id, d)| g.acbs_flag(id, d, crate::actor_values::acbs::ESSENTIAL, |d| d.essential)));
+        .unwrap_or_else(|| source.is_some_and(|(id, d)| g.acbs_flag(id, d, crate::actor_values::acbs::ESSENTIAL, |d| d.essential)));
     base_flag || g.extra.get(&r).and_then(|e| e.essential).unwrap_or(false)
 }
 
@@ -1676,16 +1691,28 @@ pub fn add_script_package(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
     // (delaycounter 1 until MenuMode 1009), so a second talk after Stay Here never
     // opened one and the floor box never came back, issue #2424]. A call while it
     // still runs changes nothing, so a script adding it every frame does not restart it.
-    if e.current_package == Some(p) && e.package_goal_met {
+    let restart = e.current_package == Some(p) && e.package_goal_met;
+    if restart {
         e.package_goal_met = false;
         e.package_reached = false;
         e.ai_reset = true;
+        // Begun afresh here: `set_package` does not restart a finished errand a second time.
+        e.package_invalidated = false;
     }
     e.script_package = Some(p);
     if g.hold_for_talk(r, Some(p)) {
-        // The speaker of a co-op conversation takes it up once the conversation closes.
+        // The speaker of a co-op conversation takes it up once the conversation closes,
+        // begun afresh then (#7046).
+        if restart {
+            g.restart_package_or_hold(r, p);
+        }
     } else if g.runs_packages() {
         g.set_package(r, Some(p));
+        // `set_package` keeps the package it already runs as it is: begun afresh, it
+        // also gets its duration, start doors and begin script again (#7046).
+        if restart {
+            g.restart_package(r, p);
+        }
     } else {
         g.extra.entry(r).or_default().current_package = Some(p);
     }

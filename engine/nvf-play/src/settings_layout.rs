@@ -353,11 +353,11 @@ mod shared_table_tests {
     /// full-detail scenery row; #3014's distant objects row; #2993's aerial perspective row;
     /// #2995's night sky detail row; #3013's distant lights row; #3322's terrain parallax row;
     /// #2991's volumetric clouds row; #3348's HDR output row; #3783's occlusion culling row;
-    /// #3032's volumetric light row and its strength; #3776's world decal limit row;
+    /// #3032's volumetric light row and its strength; #3776's world decal limit row; #3780's texture size row;
     /// #3843's localized armor DT/DR row; the casino screens' poker tables and Caravan tips
     /// rows; the physical lighting, subsurface scattering and screen-space bounce light rows; the Light campfires row;
-    /// #4690's tonemapping preset row; the Pip-Boy glance row; the third-person body motion
-    /// rows, owner 2026-12-07, #6536; #5771's Seamless doors row), by the group it registers with.
+    /// #4690's tonemapping preset row; the Pip-Boy glance row and #6621's two glance size rows; the third-person body motion
+    /// rows, owner 2026-12-07, #6536; #5771's Seamless doors row; #7519's talk and overheard subtitles rows), by the group it registers with.
     pub(super) const KNOWN: &[(&str, &str)] = &[
         ("detached-camera", "Gameplay"),
         // The detached camera's 360-degree movement rows (owner 2026-12-07, #6536).
@@ -397,6 +397,8 @@ mod shared_table_tests {
         ("sneak-bounding-box", "Gameplay"),
         ("light-campfires", "Gameplay"),
         ("seamless-doors", "Gameplay"),
+        // Persistent actors behind child-worldspace doors handed to the AI, off by default (#3052, #4286).
+        ("child-world-door-handoff", "Gameplay"),
         ("menu-pause", "Gameplay"),
         ("dialogue-goodbye-hint", "Gameplay"),
         ("reload-slows", "Gameplay"),
@@ -413,6 +415,7 @@ mod shared_table_tests {
         ("dialogue-look", "Gameplay"),
         ("dialogue-recentre", "Gameplay"),
         ("dialogue-zoom", "Gameplay"),
+        ("dialogue-free-camera", "Gameplay"),
         ("dynamic-crosshair", "Gameplay"),
         ("crosshair-style", "Gameplay"),
         ("crosshair-size", "Gameplay"),
@@ -438,6 +441,9 @@ mod shared_table_tests {
         ("sneak-gauges", "Gameplay"),
         ("UsePipBoy", "Gameplay"),
         ("PipBoyGlance", "Gameplay"),
+        // The glance's two size rows (#6621).
+        ("pipboy-glance-size-first-person", "Gameplay"),
+        ("pipboy-glance-size-third-person", "Gameplay"),
         ("kill-camera", "Gameplay"),
         ("vats-style", "Gameplay"),
         ("vats-slowdown", "Gameplay"),
@@ -447,9 +453,11 @@ mod shared_table_tests {
         ("difficulty-kill-xp", "Gameplay"),
         ("hardcore", "Gameplay"),
         ("lip-sync", "Gameplay"),
+        ("dialogue-subtitles", "Gameplay"),
+        ("general-subtitles", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
         ("aim-down-sights", "Gameplay"),
-        ("scope-3d", "Gameplay"),
+        ("sprint-mode", "Gameplay"),
         ("button-style", "Controller"),
         ("aim-assist", "Controller"),
         ("aim-slowdown", "Controller"),
@@ -469,6 +477,7 @@ mod shared_table_tests {
         ("pipboy-blue", "Interface"),
         ("language", "Interface"),
         ("menu-font", "Interface"),
+        ("settings-view", "Interface"),
         ("location-load-screens", "Interface"),
         ("head-tracking", "World"),
         ("foot-ik", "World"),
@@ -511,6 +520,7 @@ mod shared_table_tests {
         ("fps-counter-ram", "Display"),
         ("fps-counter-loaded", "Display"),
         ("fps-counter-upscaling", "Display"),
+        ("fps-counter-version", "Display"),
         ("display-sync", "Display"),
         ("frame-cap", "Display"),
         ("physics-rate", "Display"),
@@ -541,6 +551,7 @@ mod shared_table_tests {
         ("eye-adaptation", "Graphics"),
         ("neon-glow", "Graphics"),
         ("sharpen", "Graphics"),
+        ("pipboy-native-res", "Graphics"),
         ("anisotropic", "Graphics"),
         ("authored-materials", "Graphics"),
         ("authored-reflections", "Graphics"),
@@ -551,6 +562,7 @@ mod shared_table_tests {
         ("terrain-parallax-contrast", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
         ("occlusion-culling", "Graphics"),
+        ("texture-size", "Graphics"),
         ("full-detail", "Graphics"),
         ("distant-objects", "Graphics"),
         ("smooth-terrain", "Graphics"),
@@ -592,6 +604,7 @@ mod shared_table_tests {
         ("god-mode", "Debug"),
         ("navmesh", "Debug"),
         ("terrain-wireframe", "Debug"),
+        ("phys-step-off-chain", "Debug"),
         ("codemod-asset-budget", "Code Mods"),
         ("codemod-gltf-max-texture-dim", "Code Mods"),
         ("codemod-gltf-max-file-mb", "Code Mods"),
@@ -600,6 +613,10 @@ mod shared_table_tests {
         ("codemod-gltf-max-nodes", "Code Mods"),
         ("codemod-gltf-max-vertices", "Code Mods"),
         ("codemod-gltf-max-keyframes", "Code Mods"),
+        ("codemod-shader-max-loops", "Code Mods"),
+        ("codemod-shader-max-textures", "Code Mods"),
+        ("codemod-shader-max-statements", "Code Mods"),
+        ("codemod-shader-max-expressions", "Code Mods"),
         ("send-reports", "Reports"),
         ("reports-delete", "Reports"),
         ("coop", "Gameplay"),
@@ -612,6 +629,8 @@ mod shared_table_tests {
         ("coop-voice-threshold", "Gameplay"),
         ("coop-voice-mic", "Gameplay"),
         ("coop-voice-volume", "Gameplay"),
+        // Who can skip scenes in co-op (`coop_skip.rs`).
+        ("coop-skip-scenes", "Gameplay"),
         // The co-op connection rows (nvforever `coop/net_settings.rs`).
         ("coop-connection", "Gameplay"),
         ("coop-router-port", "Gameplay"),
@@ -727,8 +746,8 @@ mod shared_table_tests {
         hack-no-repeat-words hack-dud-when-full hack-spare-guessed hack-mark-guesses-as-duds \
         hack-keep-matching-chars hack-compact-guesses hack-replenish-bonus run-overencumbered over-run-ap over-jump-ap \
         npc-melee-part-damage disarm-needs-skill disarm-mult disarm-explode-mult cap-skills-by-special skill-cap-base \
-        skill-cap-per-special skill-cap-per-luck skill-cap-most cap-skills-spare-tagged hold-breath breath-activate breath-sway \
-        breath-ap scope-wheel-zoom wheel-cycles-hotkeys dpad-cycles-hotkeys keys-with-pad double-tap-ammo \
+        skill-cap-per-special skill-cap-per-luck skill-cap-most cap-skills-spare-tagged hold-breath breath-activate breath-sights breath-sway \
+        breath-ap scope-wheel-zoom wheel-cycles-hotkeys dpad-cycles-hotkeys keys-with-pad double-tap-ammo hotkey-two \
         improved-weather vats-stop-following-dead night-vision-toggle night-vision-off-first night-vision-by-day \
         kill-cam-outside-vats kill-cam-hit-location weather-trip-distance compass-pips-fade compass-places-fade \
         buffed-health-bars recent-dead-secs armor-sounds-3d mine-blasts-heard blasts-spare-items grabbed-weighs \
@@ -876,6 +895,45 @@ mod shared_table_tests {
         assert_ne!(layout_stamp(), mobile_layout_stamp());
     }
 
+    /// The smoke scenario `settings-scroll-headings` (#1953, #8048) replayed on the desktop
+    /// Gameplay tab without game data: from Difficulty, six notches of the wheel down and one up
+    /// in the page's window of 11 lines (#2377) put `[V.A.T.S.]` on the window's last line, where
+    /// `drawn_slots` leaves it and the empty line before it for the next window. A row added to
+    /// Gameplay's first categories moves the heading: this fails then, and the scenario's numbers
+    /// (and its note) are worked again from here.
+    #[test]
+    fn the_settings_scroll_headings_scenario_ends_a_window_on_vats() {
+        use crate::settings_view::{self as view, Found, RowId, SettingsScope, ViewEntry};
+        const LINES: usize = 11;
+        let list = registry(KNOWN);
+        let l = resolve_layout(&list);
+        let e = view::project(&l, &list, SettingsScope::Tab("Gameplay"), &view::Visibility::default(), &Found::default(), &view::Folding::default());
+        let at = |k: &str| list.iter().position(|s| s.key == k).map(RowId::Setting);
+        // `[V.A.T.S.]` is line 16 (1-based), the empty line before it line 15.
+        assert_eq!(e[14], ViewEntry::Gap);
+        assert!(matches!(e[15], ViewEntry::Heading(p) if p.heading == Some("V.A.T.S.")));
+        // The wheel as `crate::pause` moves the settings window: a line a notch, the choice
+        // kept in the drawn lines.
+        let wheel = |first: usize, by: i64, selected: Option<RowId>| {
+            let first = view::land(&e, (first as i64 + by).clamp(0, (e.len() - LINES) as i64) as usize, by, LINES);
+            (first, view::clamp_into_window(&e, first, selected, LINES))
+        };
+        let drawn = |first: usize| {
+            let d = view::drawn_slots(&e, first, LINES);
+            (d.start + 1, d.end, d.len())
+        };
+        let (mut first, mut selected) = (0, at("difficulty"));
+        for _ in 0..6 {
+            (first, selected) = wheel(first, 1, selected);
+        }
+        // "rows 7-17 shown"; inspect: "selected reload-slows, lines 7-17", "11 drawn".
+        assert_eq!((first + 1, selected, drawn(first)), (7, at("reload-slows"), (7, 17, 11)));
+        // A notch up: "rows 6-16 shown"; inspect: "selected reload-slows, lines 6-14", "9 drawn".
+        (first, selected) = wheel(first, -1, selected);
+        assert_eq!((first + 1, selected, drawn(first)), (6, at("reload-slows"), (6, 14, 9)));
+        assert_eq!(view::window_first(&e, first, selected, selected, LINES), first, "the next frame keeps the window");
+    }
+
     #[test]
     fn the_tabs_come_first_with_every_row_once_in_the_tables_order() {
         let list = registry(KNOWN);
@@ -886,14 +944,14 @@ mod shared_table_tests {
         assert_eq!(all.len(), list.len());
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
-        assert_eq!(keys(&list, &l, "Gameplay")[..16], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
+        assert_eq!(keys(&list, &l, "Gameplay")[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-occlusion"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain"]);
         let at = |k: &str| l.placement_of(list.iter().position(|s| s.key == k).unwrap()).unwrap().path();
         // These registry rows cover the flashlight and the optional list setting.
         let mut tweaks = vec!["[Flashlight]"];
@@ -982,7 +1040,7 @@ mod shared_table_tests {
         let l = resolve_layout(&list);
         let closed = |p: &Placement| p.heading != Some("V.A.T.S.") && p.heading != Some("Camera");
         let g = lines(&list, &l, "Gameplay", closed);
-        assert_eq!(g[..15], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
+        assert_eq!(g[..18], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
         let p = l.placement_of(list.iter().position(|s| s.key == "vats-style").unwrap()).unwrap();
         assert_eq!(l.shown_count(&p, |_| true), 3);
         assert_eq!(l.shown_count(&p, |i| i != LayoutItem::Setting(list.iter().position(|s| s.key == "vats-slowdown").unwrap())), 2);
@@ -1079,6 +1137,12 @@ mod shared_table_tests {
         assert_eq!(next("tweak-revive-down-seconds"), "tweak-revive-on-cell-change");
         assert_eq!(next("tweak-hack-mark-guesses-as-duds"), "tweak-hack-keep-matching-chars");
         assert_eq!(next("tweak-hold-breath"), "tweak-breath-activate");
+        // #6527: the sights' held breath under Hold Breath, greyed without it; Hotkey 2 by
+        // Double-Tap Reload Changes Ammo, which frees key 2.
+        assert_eq!(next("tweak-breath-activate"), "tweak-breath-sights");
+        assert_eq!(next("tweak-double-tap-ammo"), "tweak-hotkey-two");
+        assert_eq!(at("tweak-breath-sights"), "Tweaks > Gameplay > Weapons and Reloading");
+        assert_eq!(at("tweak-hotkey-two"), "Tweaks > Quality of Life > Weapons and Aiming");
         assert_eq!(next("tweak-sync-categories"), "tweak-sync-categories-keep-empty");
         assert_eq!(next("tweak-jump-ap-cost"), "tweak-jump-ap-danger-only");
         assert_eq!(next("tweak-jump-ap-danger-only"), "tweak-jump-without-enough-ap");
@@ -1087,6 +1151,9 @@ mod shared_table_tests {
         assert_eq!(next("tweak-no-self-explosion-damage"), "tweak-no-self-explosion-non-hostiles");
         assert_eq!(needs("tweak-breath-activate").len(), 1);
         assert_eq!(needs("tweak-breath-activate")[0].parent, "tweak-hold-breath");
+        assert_eq!(needs("tweak-breath-sights").len(), 1);
+        assert_eq!(needs("tweak-breath-sights")[0].parent, "tweak-hold-breath");
+        assert!(needs("tweak-hotkey-two").is_empty());
         assert_eq!(needs("tweak-sync-categories-keep-empty").len(), 1);
         assert_eq!(needs("tweak-sync-categories-keep-empty")[0].parent, "tweak-sync-categories");
         assert_eq!(needs("tweak-revive-on-cell-change")[0].parent, "tweak-revive-companions");
@@ -1301,14 +1368,14 @@ mod android_profile_tests {
         assert_eq!(all.len(), list.len());
         all.sort_unstable();
         assert_eq!(all, (0..list.len()).collect::<Vec<_>>(), "each registered row once");
-        assert_eq!(keys(&list, &l, "Gameplay")[..16], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
+        assert_eq!(keys(&list, &l, "Gameplay")[..19], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "vats-style", "vats-slowdown", "kill-camera"]);
         assert_eq!(keys(&list, &l, "Audio"), ["[Volume]", "volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio", "", "[Sound]", "music", "voice", "reverb", "voice-reverb", "sound-occlusion"]);
         assert_eq!(keys(&list, &l, "Controls")[..9], ["[Input]", "@device", "button-style", "@automatic-input", "@rumble", "@hold-time", "@double-tap", "@combo-window", ""]);
         assert_eq!(
             keys(&list, &l, NVF_FEATURES_TAB),
             ["[Advanced Movement]", "advanced-movement", "movement-weight", "", "[Gameplay]", "movement-inertia", "weapon-handling", "advanced-recoil", "sprint", "poker-tables", "PipBoyGlance", "", "[Visual Only]", "weapon-inertia", "animation-smoothing", "camera-motion", "third-person-motion", "third-person-head-look", "third-person-diagonal", "third-person-lean", "third-person-lag", "third-person-turn-sway", "third-person-head-bob", "third-person-interior-drop", "", "[World Interaction]", "grass-fire", "light-campfires", "seamless-doors", "", "[Quick Loot]", "quick-loot", "quick-loot-scale", "quick-loot-background", "quick-loot-weight", "quick-loot-value", "quick-loot-value-per-weight"]
         );
-        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "scope-3d"]);
+        assert_eq!(keys(&list, &l, "Debug"), ["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain"]);
         // The Tweaks tab holds the flashlight's category alone (#3280), no #1892 tweak.
         let mut tweaks = vec!["[Flashlight]"];
         tweaks.extend(FLASHLIGHT_ROWS);
@@ -1338,7 +1405,7 @@ mod android_profile_tests {
         let l = resolve_layout(&list);
         let closed = |p: &Placement| p.heading != Some("V.A.T.S.") && p.heading != Some("Camera");
         let g = lines(&list, &l, "Gameplay", closed);
-        assert_eq!(g[..15], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
+        assert_eq!(g[..18], ["[Game]", "difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff", "", "[V.A.T.S.]", "[Camera]", "[Dialogue]"]);
         let p = l.placement_of(list.iter().position(|s| s.key == "vats-style").unwrap()).unwrap();
         assert_eq!(l.shown_count(&p, |_| true), 3);
         assert_eq!(l.shown_count(&p, |i| i != LayoutItem::Setting(list.iter().position(|s| s.key == "vats-slowdown").unwrap())), 2);

@@ -229,17 +229,38 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   starts there and does not need the actor's own link [observed: GSVictorRef has no
   linked reference and ran VGSVictorCircuitPatrol, whose location is a patrol marker
   starting a chain of 11 linked references, for 13,225 samples, §4].
+- A **Follow** package aimed at the linked reference is still chosen when the actor has
+  none, and the actor then stays where it stands [observed: issue #6030, parity census
+  `pilot_15_v2` stop `primm`: the NCR trooper `0x00156FF5` (base `PrimmTrooper02`, no
+  `XLKR`, no enable parent; nothing in FalloutNV.esm gives it a link) ran
+  `DefaultFollowLinkedClose` `0x000A471B`, the first package of its list, GetCurrentAIPackage
+  type 1, at its editor position in all four samples of two captures, past
+  `DefaultPatrolWeaponDrawn` and `DefaultSandboxEditorLocation512`]. NVForever:
+  `PackageDef::needs_linked_ref` (`crates/fnv-game/src/package.rs`) leaves Follow out of
+  the skip, and the Follow's goal is "stay here" (`crates/fnv-ai/src/goal.rs`, `follow`).
+- Travel, Guard, Sandbox and the other types located at or aimed at a missing linked
+  reference are skipped like Patrol [hypothesis: not observed either way; 74 Travel, 10
+  Guard and 8 Sandbox placed actors of FalloutNV.esm depend on it (issue #6030); the
+  observer check is an actor without `XLKR` whose first unconditional package is a Travel
+  to the linked reference, e.g. a `VStreetMP*` reference, and one with
+  `DefaultSandboxLinkedMarker512`].
 - A script package (`AddScriptPackage`) takes precedence over all other packages until
   it is done; an actor has one at a time; without Must Complete / Must Reach Location it
   is removed at the next evaluation; it is saved with the game.
 - The same package added again while it is still the actor's current one and its goal
   was met (no choice has dropped it yet) begins afresh: the goal is forgotten and the AI
-  takes it up anew, as after ResetAI; added while it still runs, nothing changes
+  takes it up anew, as after ResetAI, and as a newly given package its schedule duration
+  counts again and its start doors and begin script run (#7046); added while it still
+  runs, nothing changes
   [hypothesis: the GECK wiki's "until it is done" read per call; observer check 183].
   The Lucky 38 elevator Victor needs it: his OnActivate adds his Dialogue package on
   every talk and waits for the conversation before showing the floor box, and a second
   talk soon after Stay Here otherwise opened none, for good [observed:
   Lucky38VictorElevatorScript, SCPT 0x0015725D in FalloutNV.esm; issue #2424].
+  The same restart is made where a finished package is otherwise taken up again: chosen
+  again after ResetAI (a package ResetAI finds still running is only taken up afresh by
+  the AI), an errand the AI finished as invalid chosen again, and a re-add a co-op
+  conversation held, once it closes [hypothesis: as a completed re-add, #7046].
 - `EvaluatePackage` drops even a Must Complete / Must Reach Location package and chooses
   again.
 - Flags that shape choosing: **Must Complete** (does not end until its conditions are met:
@@ -332,7 +353,7 @@ location, in cell (radius ignored), near reference; the radius is editable.
     the supplied conjunctions/order for both guards, including attack, death, flee and
     saferoom transitions: no condition-evaluation bug is established. The selected
     SpeechIdle destination is each guard's linked stage marker; retaining its heading
-    fixes the demonstrated facing defect. [design: tools/smoke/scenarios.toml]
+    fixes the demonstrated facing defect. [design: tools/smoke/scenarios/]
     `scene-kimball-guard-natural-heading` stages these quest variables and asserts both
     natural SpeechIdle selections and arrival headings without AddScriptPackage;
     `scene-kimball-guard-heading` remains the focused forced-package arrival check.
@@ -418,7 +439,10 @@ location, in cell (radius ignored), near reference; the radius is editable.
   [design, #2027]. How often and how far it moves is ours (observer check 115).
 - **Follow / Accompany / Escort**: keep a distance to a target actor (follow walks
   behind it; accompany paths to its destination; escort leads it to a destination);
-  follow can have start and end locations.
+  follow can have start and end locations. NVForever does not carry out a Follow's
+  start or end location or its PKFD trigger radius yet (#7047): which of PLDT and PLD2
+  holds which location is not recorded here, no Follow package of the masters has a
+  PLD2 (§2), and what the trigger radius sets off is not documented beyond its xEdit name.
 - **Find / Use Item At / Use Weapon / Ambush / Flee Not Combat / Wander**:
   search for and pick up / activate objects; go and use an item or furniture; shoot at
   a target with the PKW3 fire pattern; wait at a location until enemies enter another;
@@ -488,6 +512,23 @@ location, in cell (radius ignored), near reference; the radius is editable.
     CaptainParkerArrestKeith [observed: `fnvtool ai show`].
   - Must Complete: the package "will not reevaluate until actor has engaged in
     dialogue with the target".
+  - **When a Say To package is done**: not when its line starts but when it ends. The
+    actor stays in the package, held by Must Complete, while it says the line; on the
+    update the line ends its goal is met, Must Complete lets go and its end (POEA) runs
+    [observed: issue #7416, Fallout: New Vegas 1.4.0.525 with xNVSE 6.4.9 and JIP LN
+    57.30, 2EOVault21GiftShop sampled about 14 times a second: SarahWeintraubREF
+    0x00116598 running VVault21SarahStartTour 0x0011B63D (Say To, whose end (POEA)
+    gives her the package VVault21SarahTourTo00 0x0011B63E) kept that package (procedure
+    43) for the 61 samples, about 4.4 s, that IsTalking was 1, and changed to
+    0x0011B63E on the very sample IsTalking fell to 0]. The line's length is its voice
+    file's, or for a line with none its timed length, as for any said line
+    (`Game::say`); a line cut short ends the package too. A topic with no line to say
+    ends the package at once [our choice]. A Say To line to another actor that leads on
+    to a conversation (dialogue.md §5.1) holds the package for its own line only; the
+    conversation goes on after [hypothesis]. A Say To line starts no
+    `TRIGGER_AGAIN_SECONDS` wait (it opens no conversation) [design]. Before #7416 the
+    package was done the update its line started (`fnv_ai` `talk_start`), so a tour
+    hand-over such as Sarah's cut in while she still spoke.
   - **A wait location that is furniture**: the actor sits on it and talks from its
     seat; it does not go up to the target, even without a trigger location (case 3),
     and waits until the target is within the activate distance [observed: the owner's
@@ -600,6 +641,16 @@ not work" on Escort]:
   player under an escort distance of 300 stood until the session ended, and one the
   player followed led the player to its location; our choice: the 64]. At the destination its goal is met. A target that is gone or dead
   is not waited for [our choice]. Without PKE2, 200 [our choice: the most common value].
+  A target that is the player, already at the destination (inside its cell, for an
+  interior) or in the escort's cell and nearer the destination than the escort, is not
+  waited for either: the escort goes on (and one already waiting sets off again) [design:
+  LootJunkieAzza/NVForever#7047, which asks for it; not checked against a source, the
+  local wiki export has no Escort Package page]. Once it passes the player,
+  the player is behind it and the rule above holds again (`Ai::escort_led_ahead`).
+  It touches the [observed] settler of §4 that stood until the session ended only if the
+  player there stood nearer the destination than the settler; the capture records the
+  player standing still 352 units away, not on which side. A rerun with the player
+  placed between the settler and the Atrium would settle it.
   The target's own count / distance (256, 800) is not used [hypothesis: unknown meaning].
 - **Joining the target's fights** (since 2026-10-20 for Escort, since 2026-11-16 for
   Follow and Accompany too, #2793; `Game::escorts_assist` in `fnv_game::provocation`,
@@ -777,8 +828,18 @@ different thing: `fnv_ai::alert`); ForceFlee]:
   has one it runs: to location 1
   when the package has one, else to a spot the flee distance plus 256 beyond the threat,
   straight away from it (turning up to 90° when the navmesh ends) [our choice: as the
-  combat flight's third try]. Arrived, or out of reach of the threat, its goal is met and
-  it stands; a threat that comes near again sends it off again. It never starts combat.
+  combat flight's third try]. Already inside location 1's radius with the threat near, it
+  runs to a spot of that area away from the threat, found the same way and pulled in to
+  the area, when that is at least 128 farther from the threat than where it stands (#7049)
+  [documented: GECK wiki Flee not Combat Package, "The actor will continue to try to
+  maintain the distance from the flee target", Radius "The area around the target location
+  that I can flee to"; our choice: the spot and the 128]; in an interior cell location the
+  area is the cell's navmesh, without a radius [design, #7049]. With no such spot, or at a
+  location without an area (a marker's radius within the arrival distance) it is there.
+  There, or out of reach of the threat, its goal is met and it stands; arrived with the
+  threat still within the flee distance it looks again at once and runs on instead [design,
+  #7049: meeting the goal would end a script or Once Per Day package with the threat at
+  hand]; a threat that comes near again sends it off again. It never starts combat.
 - Nothing threatens it: it stands and its goal is met [observed: §4, Easy Pete].
 - What scripts read: while it has a threat (running, or standing at location 1 facing
   it) the original runs a flee package of its own (a run-time form, 0xFF…): IsFleeing 1,
@@ -1007,7 +1068,8 @@ different thing: `fnv_ai::alert`); ForceFlee]:
   - Must Complete keeps holding it.
 
   A schedule duration still ends one of them on time, with its change script and no end
-  script [design: the original's end of a timed Sandbox is not captured].
+  script [design: the original's end of a timed Sandbox is not captured]; kept because
+  nothing else is valid, it never left, and no change script runs (#7046).
 
 ## 5. The reader and the CLI contract
 
@@ -1144,7 +1206,8 @@ packages, packages in no list, placed actors whose base lists packages).
   its list (§4), and what does an actor that has run none do?
 - How Once Per Day, Must Complete and Continue If PC Near interact with the periodic
   choice (implemented as documented; not yet seen in a capture), and whether a package
-  needing a linked reference is skipped for types other than Patrol.
+  needing a linked reference is skipped for types other than Patrol: **answered for
+  Follow** (not skipped, §3, issue #6030); open for Travel, Guard and Sandbox.
 - Script packages: **answered in part.** One at a time (od_08, owner-decision-captures.md
   §4). One whose goal was met is let go at a later choice: Ringo's travel package read
   DONE for at least 600 game loops and his list package 1,500 loops after it was given,
@@ -1375,6 +1438,13 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   take a side and do not run. It runs from the middle of the fighters within 1,500
   units, not only the nearest, so as not to run into the fight's far side [design for
   each: review of #1216; tests `spectators_run_only_from_a_real_fight_and_not_the_players_side`].
+  While it runs from the fight or watches it from its spot, GetCurrentAIProcedure reads 9
+  OBSERVE_COMBAT and IsInCombat 0 (`AiPhase::ObservingCombat`, #7376) [observed: onlookers
+  in procedure OBSERVE_COMBAT read IsInCombat 0, `hv_knights` and `geckos`, 606 samples,
+  npc-behaviour-compare.md; documented: GECK wiki GetCurrentAIProcedure]; its
+  GetCurrentAIPackage stays its own package's [hypothesis: 9 SPECTATOR there, and whether
+  onlookers that do not run read 9 too, are observer check
+  7376-observe-combat-onlookers's].
 - **Avoid Radiation** ("Allow actors to avoid entering radiated areas" [documented:
   Category:Packages]): for an actor whose Rad Resistance is below
   `fRadiationResistanceAvoidLevel` (50) [hypothesis: the setting's name], the radiation

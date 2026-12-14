@@ -842,6 +842,25 @@ fn a_restrained_actor_stays_in_place_until_released() {
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
 }
 
+#[test]
+fn an_actor_let_go_of_its_seat_stays_a_while_then_walks_on() {
+    // The arm-wrestling opponent (`fnv_game::armwrestle_table`): sent to a seat over its
+    // package, then let go; it stays where it stood up for its reaction, then its package
+    // takes it on.
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let actor = FormId(R_TRAVEL);
+    s.game.extra.entry(actor).or_default().seat_override = Some(FormId(MARK_B));
+    s.run(1.0);
+    s.game.extra.get_mut(&actor).unwrap().seat_override = None;
+    s.run(0.1);
+    let up = s.feet(R_TRAVEL);
+    s.run(fnv_ai::carry::SEAT_LINGER - 1.0);
+    assert!(dist(s.feet(R_TRAVEL), up) < 1.0, "it walked off at once");
+    s.run(40.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "its package did not take it on: feet {:?}, up at {up:?}", s.feet(R_TRAVEL));
+}
+
 /// A conversation with `actor`, open and between lines.
 fn open_conversation(s: &mut Sim, actor: u32) {
     s.game.dialogue = Some(fnv_game::dialogue::Conversation { actor: FormId(actor), through: None, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
@@ -859,6 +878,27 @@ fn a_co_op_speaker_stays_in_place_until_the_conversation_closes() {
     open_conversation(&mut s, R_TRAVEL);
     s.run(30.0);
     assert!(dist(s.feet(R_TRAVEL), start) < 1.0, "the speaker walked off in the middle of its conversation");
+    s.game.dialogue = None;
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "and it goes on once the conversation closed");
+}
+
+/// Co-op, #7792: a speaker already on its way when the conversation opens (Sunny, sent to the
+/// saloon by VCG02's EvaluatePackage as the geckos died, talked to on her way) stops where
+/// it is for the whole conversation, and walks on once it closes.
+#[test]
+fn a_co_op_speaker_on_its_way_stops_for_the_conversation() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.game.coop_game = true;
+    let start = s.feet(R_TRAVEL);
+    s.run(1.0);
+    assert!(dist(s.feet(R_TRAVEL), start) > 10.0, "it set off");
+    open_conversation(&mut s, R_TRAVEL);
+    s.run(0.1);
+    let held = s.feet(R_TRAVEL);
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), held) < 1.0, "the speaker walked on in the middle of its conversation");
     s.game.dialogue = None;
     s.run(30.0);
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "and it goes on once the conversation closed");
@@ -2089,6 +2129,43 @@ fn a_patrol_ending_at_furniture_sits_there() {
     assert_eq!(s.ai.agents[&actor].using, Some(FormId(M3)));
 }
 
+/// #7043 review: a patroller knocked out or disabled on its last point's chair sits
+/// there again once up or enabled, without walking its patrol again from the first
+/// point (which would run each point's arrival script a second time, as #3458 did
+/// after a restraint).
+#[test]
+fn a_patroller_knocked_off_its_last_points_chair_sits_again_without_walking_the_patrol_again() {
+    use fnv_game::unconscious::Cause;
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(M3)).unwrap().base = FormId(CHAIR);
+    let actor = FormId(R_PATROL);
+    let arrivals = |s: &Sim| s.events(R_PATROL).iter().filter(|e| matches!(e, AiEvent::Arrived { patrol_point: Some(_), .. })).count();
+    for disable in [false, true] {
+        let mut s = sim(&f, &[R_PATROL]);
+        s.run(60.0);
+        assert_eq!(s.ai.agents[&actor].using, Some(FormId(M3)), "disable={disable}");
+        assert_eq!(arrivals(&s), 3, "disable={disable}");
+        if disable {
+            s.game.world.set_enabled(actor, false).unwrap();
+        } else {
+            assert!(s.game.knock_out(actor, Cause::Essential, None));
+        }
+        s.run(1.0);
+        assert_eq!(s.ai.agents[&actor].using, None, "disable={disable}");
+        if disable {
+            s.game.world.set_enabled(actor, true).unwrap();
+            s.run(5.0);
+        } else {
+            s.run(30.0);
+            assert!(s.game.knockout(actor).is_none(), "up again");
+        }
+        assert_eq!(s.ai.agents[&actor].using, Some(FormId(M3)), "disable={disable}: {:?}", s.events(R_PATROL));
+        s.run(30.0);
+        assert_eq!(arrivals(&s), 3, "disable={disable}: no point reached again: {:?}", s.events(R_PATROL));
+        assert_eq!(s.ai.agents[&actor].using, Some(FormId(M3)), "disable={disable}");
+    }
+}
+
 /// #7147: a patrol that goes round and comes to furniture with no idle time holds there
 /// for `PATROL_FURNITURE_STAY_HOURS` (0.32 game hours, 38.4 s at TimeScale 30) and then
 /// goes on round; it gets on the furniture only when that is the chain's last point
@@ -2432,6 +2509,106 @@ fn a_follower_keeps_step_with_a_walking_target() {
     let last = *speeds.last().unwrap();
     assert!((95.0..=140.0).contains(&last), "it goes at {last}: {speeds:?}");
     assert!(gaps.iter().all(|g| *g < 256.0 + 64.0 + 80.0), "{gaps:?}");
+}
+
+/// A follower whose target steps off the navmesh, farther from it than a way can end
+/// (`fnv_nav::path::SNAP_RADIUS`), keeps its package and stands, looking for a way again
+/// only every few seconds (2, then 4, then 8), not at every update; once the target is
+/// back on the navmesh it follows again (#7047). Before, one failed way set the package
+/// aside for a game hour.
+#[test]
+fn a_follower_keeps_its_package_while_its_target_is_off_the_navmesh() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player) = (FormId(R_COMPANION), FormId::PLAYER_REF);
+    // Both in cell C, the companion 200 units from the player: within its 256.
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    // The player steps 1,000 units past the edge of cell C's navmesh (x 11,000).
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(7.0);
+    let ev = s.events(R_COMPANION);
+    // Tried at once, 2 s later and 4 s after that: 3 of the 14 updates.
+    let tries = ev.iter().filter(|e| matches!(e, AiEvent::FollowNoWay { target, .. } if *target == player)).count();
+    assert!((1..=4).contains(&tries), "{tries} tries: {ev:?}");
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)), "{ev:?}");
+    assert!(s.game.extra[&mate].package_blocked.is_empty(), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.ai.agents[&mate].activity, Activity::There);
+    // Back on the navmesh: within the next wait it follows again and catches up.
+    s.game.world.get(player).unwrap().pos = [10500.0, 10900.0, 0.0];
+    s.run(25.0);
+    let ev = s.events(R_COMPANION);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Follow { target, .. } if *target == player)), "{ev:?}");
+    assert!(dist(s.feet(R_COMPANION), [10500.0, 10900.0, 0.0]) <= 256.0 + 64.0 + 1.0, "{:?}", s.feet(R_COMPANION));
+    assert_eq!(s.game.extra[&mate].current_package, Some(FormId(P_WITH_PLAYER)));
+}
+
+/// A follower whose target never comes back within reach does not stand and search for
+/// good: after `FOLLOW_NO_WAY_GIVE_UP` seconds of failures in a row the package is set
+/// aside as any other way not found (review of #7182).
+#[test]
+fn a_follower_whose_target_stays_out_of_reach_gives_up_after_the_cap() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player, package) = (FormId(R_COMPANION), FormId::PLAYER_REF, FormId(P_WITH_PLAYER));
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    // The player steps off cell C's navmesh and stays there.
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    let set_aside = |s: &Sim<'_>| s.game.extra.get(&mate).is_some_and(|e| e.package_blocked.contains_key(&package));
+    // Short of the cap: it keeps the package and waits.
+    s.run(fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP - 20.0);
+    let ev = s.events(R_COMPANION);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(!set_aside(&s), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.game.extra[&mate].current_package, Some(package));
+    // Past the cap (and its last wait, 16 s): given up, the package set aside.
+    s.run(40.0);
+    let ev = s.events(R_COMPANION);
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::Unreachable { package: p, .. } if *p == package)), "{ev:?}");
+    assert!(set_aside(&s), "{ev:?}");
+}
+
+/// A way found again before the cap starts the count over: a follower whose target goes
+/// out of reach twice, each time for less than `FOLLOW_NO_WAY_GIVE_UP` but together for
+/// more, keeps its package (review of #7182).
+#[test]
+fn a_way_found_before_the_cap_starts_the_follower_count_over() {
+    let f = fixture();
+    let mut s = sim(&f, &[]);
+    let (mate, player, package) = (FormId(R_COMPANION), FormId::PLAYER_REF, FormId(P_WITH_PLAYER));
+    for (r, y) in [(player, 10250.0), (mate, 10050.0)] {
+        let p = s.game.world.get(r).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_C)), [10100.0, y, 0.0], [0.0; 3]);
+    }
+    s.ai.add(&s.game, mate).unwrap();
+    s.run(1.0);
+    let short = fnv_ai::carry::FOLLOW_NO_WAY_GIVE_UP * 0.75;
+    let follows = |s: &Sim<'_>| s.events(R_COMPANION).iter().filter(|e| matches!(e, AiEvent::Follow { target, .. } if *target == player)).count();
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(short);
+    let before = follows(&s);
+    // Back on the navmesh: it follows again within its wait.
+    s.game.world.get(player).unwrap().pos = [10500.0, 10900.0, 0.0];
+    s.run(25.0);
+    assert!(follows(&s) > before, "{:?}", s.events(R_COMPANION));
+    // Off again for as long: 1.5 times the cap in all, but not in a row.
+    s.game.world.get(player).unwrap().pos = [12000.0, 10500.0, 0.0];
+    s.run(short);
+    let ev = s.events(R_COMPANION);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{ev:?}");
+    assert!(s.game.extra[&mate].package_blocked.is_empty(), "{:?}", s.game.extra[&mate].package_blocked);
+    assert_eq!(s.game.extra[&mate].current_package, Some(package));
 }
 
 /// Two actors following one target walk after it in a line: the one nearer the target
@@ -3496,6 +3673,78 @@ fn an_actor_taken_off_its_furniture_by_an_alert_settles_again() {
     assert_eq!(s.ai.agents[&FormId(R_TO_CHAIR)].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
 }
 
+/// The sitter on its chair and the sleeper in its bed, each kept for them.
+fn seated(f: &Fixture) -> Sim<'_> {
+    let mut s = sim(f, &[R_TO_CHAIR, R_SLEEP_C]);
+    s.run(30.0);
+    assert_eq!(s.ai.furniture_of(FormId(R_TO_CHAIR)), Some(FormId(CHAIR_C)));
+    assert_eq!(s.ai.furniture_of(FormId(R_SLEEP_C)), Some(FormId(BED_C)));
+    s
+}
+
+/// A death, a knockout and a Disable let go of the furniture an actor uses, for others
+/// to take; up or enabled again, its package takes it back there. SetUnconscious alone
+/// keeps a scheduled sleeper in its bed, the bed still kept for it (#7043;
+/// docs/spec-notes/unconscious.md §5.1-§5.2).
+#[test]
+fn death_knockout_and_disable_let_go_of_furniture_but_set_unconscious_does_not() {
+    use fnv_game::unconscious::Cause;
+    let f = fixture();
+    let (sitter, sleeper) = (FormId(R_TO_CHAIR), FormId(R_SLEEP_C));
+    // SetUnconscious 1 in bed.
+    let mut s = seated(&f);
+    s.game.extra.entry(sleeper).or_default().unconscious = true;
+    s.run(10.0);
+    assert_eq!(s.ai.agents[&sleeper].using, Some(FormId(BED_C)));
+    assert_eq!(s.ai.furniture_of(sleeper), Some(FormId(BED_C)));
+    // Killed: the chair is free, for good.
+    let mut s = seated(&f);
+    assert!(s.game.kill(sitter, None));
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&sitter].using, None);
+    assert_eq!(s.ai.furniture_of(sitter), None);
+    s.run(30.0);
+    assert_eq!(s.ai.furniture_of(sitter), None, "a corpse keeps no seat");
+    // Knocked out: free while it lies; up again, its package seats it again.
+    let mut s = seated(&f);
+    assert!(s.game.knock_out(sitter, Cause::Essential, None));
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&sitter].using, None);
+    assert_eq!(s.ai.furniture_of(sitter), None);
+    s.run(30.0);
+    assert!(s.game.knockout(sitter).is_none(), "up again");
+    assert_eq!(s.ai.agents[&sitter].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
+    // Disabled: free; enabled again, seated again.
+    let mut s = seated(&f);
+    s.game.world.set_enabled(sitter, false).unwrap();
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&sitter].using, None);
+    assert_eq!(s.ai.furniture_of(sitter), None);
+    s.game.world.set_enabled(sitter, true).unwrap();
+    s.run(5.0);
+    assert_eq!(s.ai.agents[&sitter].using, Some(FormId(CHAIR_C)), "{:?}", s.events(R_TO_CHAIR));
+}
+
+/// Out of the high process, where it is updated only every 120 s, a sitter killed or
+/// disabled lets go of its chair at once, not at its next update (#7043).
+#[test]
+fn a_sitter_out_of_the_high_process_lets_go_of_its_chair_at_once() {
+    let f = fixture();
+    let sitter = FormId(R_TO_CHAIR);
+    for disable in [false, true] {
+        let mut s = seated(&f);
+        assert!(s.ai.set_level(&s.game, sitter, fnv_ai::ProcessLevel::Low));
+        if disable {
+            s.game.world.set_enabled(sitter, false).unwrap();
+        } else {
+            assert!(s.game.kill(sitter, None));
+        }
+        s.run(1.0);
+        assert_eq!(s.ai.furniture_of(sitter), None, "disable={disable}");
+        assert_eq!(s.ai.agents[&sitter].using, None, "disable={disable}");
+    }
+}
+
 /// A patroller whose walk to a point an alert cut off walks on along its route once the
 /// search ends (issue #2137: Nipton's patroller stood 118 s after a fight) [documented:
 /// "Actor moves along patrol route continuously until another package evaluates", GECK
@@ -3749,7 +3998,7 @@ fn a_fleeing_actor_runs_away_and_stays_at_its_spot() {
     s.game.awareness.tactics.settings = Some(GroupSettings { flee_normal: 400.0, ..GroupSettings::default() });
     fighting(&mut s, R_SB_NOTHING, threat);
     let now = s.game.time;
-    s.game.awareness.tactics.flights.insert(FormId(R_SB_NOTHING), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, forced: false });
+    s.game.awareness.tactics.flights.insert(FormId(R_SB_NOTHING), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, cornered: None, forced: false });
     let before = dist(s.feet(R_SB_NOTHING), threat);
     s.run(4.0);
     let ev = s.events(R_SB_NOTHING);
@@ -3774,7 +4023,7 @@ fn a_fleeing_actor_takes_a_door_near_it() {
     let threat = [0.0, 0.0, 0.0];
     fighting(&mut s, R_TRAVEL, threat);
     let now = s.game.time;
-    s.game.awareness.tactics.flights.insert(FormId(R_TRAVEL), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, forced: false });
+    s.game.awareness.tactics.flights.insert(FormId(R_TRAVEL), Flight { from: FormId::PLAYER_REF, from_at: threat, since: now, spot: None, arrived: None, cornered: None, forced: false });
     s.run(1.0);
     let ev = s.events(R_TRAVEL);
     assert!(ev.iter().any(|e| matches!(e, AiEvent::Flee { how: FleeBy::Door { door }, .. } if door.0 == DOOR_A)), "{ev:?}");
@@ -5099,9 +5348,25 @@ fn a_melee_use_closes_in_on_its_target_within_its_reach() {
     assert!(s.events(R_LONER).iter().any(|e| matches!(e, AiEvent::WeaponUseOver)));
 }
 
-/// DisableNavmesh while an actor walks a way over that navmesh: it plans again, finds no
-/// way and sets the package aside; enabled again, the way is there (docs/design/
-/// script-stubs.md §3.5). The switches are applied once per change.
+#[test]
+fn a_removed_handover_does_not_pass_its_first_low_interval_to_a_replacement() {
+    use fnv_ai::ProcessLevel;
+
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let actor = FormId(R_TRAVEL);
+    s.ai.set_handover_level(&s.game, actor, ProcessLevel::Low);
+    s.ai.agents.remove(&actor).unwrap();
+    // Replace the agent before its first update and keep the same Low process entry.
+    s.ai.add(&s.game, actor).unwrap();
+    assert_eq!(s.ai.level(actor), ProcessLevel::Low);
+    s.run(f64::from(fnv_ai::LOW_PROCESS_SECONDS));
+    assert_eq!(s.ai.process_stats.far_updates, 0, "replacement uses the normal far interval");
+    s.run(f64::from(fnv_ai::FAR_PROCESS_SECONDS));
+    assert!(s.ai.process_stats.far_updates > 0);
+}
+
+/// A disabled navmesh blocks a route and sends its actor to plan again.
 #[test]
 fn a_navmesh_disabled_under_a_walk_sends_the_actor_to_plan_again() {
     let f = fixture();
@@ -6332,7 +6597,7 @@ fn sandbox_interrupt_post_flee_and_search_do_not_complete_the_old_choice() {
                 s.game.awareness.tactics.posts.insert(actor, Post { at: [10200.0, 10600.0, 0.0], kind: PostKind::Flank, run: true });
             } else {
                 s.game.awareness.tactics.settings = Some(GroupSettings { flee_normal: 300.0, ..GroupSettings::default() });
-                s.game.awareness.tactics.flights.insert(actor, Flight { from: FormId::PLAYER_REF, from_at: threat, since: s.game.time, spot: None, arrived: None, forced: false });
+                s.game.awareness.tactics.flights.insert(actor, Flight { from: FormId::PLAYER_REF, from_at: threat, since: s.game.time, spot: None, arrived: None, cornered: None, forced: false });
             }
         }
         let before = doings(&s, R_SB_OBJECTS).len();
@@ -8016,6 +8281,39 @@ fn set_package_flag_location_and_travel_to_ref_reach_ai_carry() {
     });
     assert_eq!(loner_running, Some(true));
     assert!(dist(travel.feet(R_LONER), [350.0, 350.0, 0.0]) < 80.0, "TravelToRef moved R_LONER to MarkA: {:?}", travel.feet(R_LONER));
+}
+
+/// #3052: a Low-level actor handed over from an unloaded cell (not in `game.loaded_cells`,
+/// with `current_package == None`) chooses its valid Travel package on its first Low update
+/// (or `pass_time` wait hour) and walks through the load door into the loaded cell.
+#[test]
+fn low_process_actor_from_unloaded_cell_picks_initial_package_and_walks_in() {
+    let f = fixture();
+    // Case 1: Low-level update (`low_update`) picks the initial package when only CELL_B is loaded.
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.game.loaded_cells.clear();
+    s.game.loaded_cells.insert(FormId(CELL_B));
+    s.game.extra.entry(FormId(R_TRAVEL)).or_default().current_package = None;
+    s.ai.set_loaded(Some(fnv_ai::LoadedArea { space: B, cells: Default::default() }));
+    assert!(s.ai.set_level(&s.game, FormId(R_TRAVEL), fnv_ai::ProcessLevel::Low));
+    assert_eq!(s.game.extra.get(&FormId(R_TRAVEL)).and_then(|e| e.current_package), None);
+    // Advance past FAR_PROCESS_SECONDS so the Low update fires and walks R_TRAVEL into CELL_B.
+    s.run(f64::from(fnv_ai::FAR_PROCESS_SECONDS) + 20.0);
+    assert_eq!(s.game.current_package(FormId(R_TRAVEL)), Some(FormId(P_TRAVEL_B)));
+    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, B);
+
+    // Case 2: Wait-menu `pass_time` also picks the initial package for an unloaded Low actor.
+    let mut w = sim(&f, &[R_TRAVEL]);
+    w.game.loaded_cells.clear();
+    w.game.loaded_cells.insert(FormId(CELL_B));
+    w.game.extra.entry(FormId(R_TRAVEL)).or_default().current_package = None;
+    w.ai.set_loaded(Some(fnv_ai::LoadedArea { space: B, cells: Default::default() }));
+    assert!(w.ai.set_level(&w.game, FormId(R_TRAVEL), fnv_ai::ProcessLevel::Low));
+    assert_eq!(w.game.extra.get(&FormId(R_TRAVEL)).and_then(|e| e.current_package), None);
+    let walked = w.ai.pass_time(&mut w.game, &w.nav, 60.0, 0.25);
+    assert_eq!(walked, 1);
+    assert_eq!(w.game.current_package(FormId(R_TRAVEL)), Some(FormId(P_TRAVEL_B)));
+    assert_eq!(w.ai.agents[&FormId(R_TRAVEL)].walker.space, B);
 }
 
 /// #3224: combat tactical posts (flank, cover, etc.) must never route through a load door

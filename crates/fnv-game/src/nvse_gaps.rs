@@ -469,7 +469,7 @@ fn weapon_damage(g: &mut Game, actor: FormId, w: FormId, condition: Option<f32>,
     if let Some(c) = condition {
         if !g.tweaks.no_condition_damage_penalty {
             let threshold = if g.tweaks.no_condition_damage_buffer { 1.0 } else { f64::from(fnv_sim::inventory::CONDITION_DAMAGE_THRESHOLD) };
-            let penalty = f64::from(g.condition_damage_penalty());
+            let penalty = f64::from(g.jip_condition_damage_penalty());
             let factor = (1.0 - (threshold - f64::from(c).clamp(0.0, 1.0)).max(0.0) * penalty).max(0.0);
             damage *= factor;
         }
@@ -1081,6 +1081,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679):
         // `PROBE|w4d_06_player_setpersistent_0|p0=1,after0=0,after1=1`; no DLL or source
         // consulted]. The explicit override belongs to the save [design, #3705].
+        // Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+        // contested-rule: set-persistent [observed: w4d_06_player_setpersistent_0] [hypothesis: the save keeps the change; the return value 0]
         "setpersistent" => {
             if let Some(r) = subject {
                 g.set_record_flag_bits(r, fnv_sim::refs::FLAG_PERSISTENT, num(args, 0, 0.0) != 0.0);
@@ -1233,6 +1235,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [observed: gaps2, ar_Null; 2026-11-25, FNV 1.4.0.525,
         // w6d8_13_teammate_count_vs_getteammates_on_death: c2=2 a2=2 deadA=1 tmA=0 c1=1 a1=1 plrTm=0 cPlr=0].
         "getteammates" => {
+            // The index makes the walk proportional to the teammates (`Game::teammates`).
+            g.extra.refresh_index();
             let t: Vec<XVal> = g.teammates().into_iter().map(|r| XVal::Ref(r.0)).collect();
             if t.is_empty() { zero } else { list(g, t) }
         }
@@ -1261,8 +1265,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         "getformrefs" => {
             let Some(b) = form(args, 0) else { return Some(Ok(zero)) };
             let loaded: Vec<FormId> = g.loaded_cells.iter().copied().collect();
-            let mut refs: Vec<FormId> = loaded.iter().flat_map(|&c| g.refs_in_cell(c, false)).filter(|&r| base(g, r) == b).collect();
-            refs.extend(g.world.placed.refs.iter().filter(|&(&r, p)| p.base == b && g.persistent(r)).map(|(&r, _)| r));
+            let mut refs: Vec<FormId> = loaded.iter().flat_map(|&c| g.refs_of_base_in_cell(c, b)).collect();
+            // The placed references of the base that are persistent: those the plugins
+            // mark, unless an override clears them, and those an override sets.
+            let marked: Vec<FormId> = g.persistent_placed_of_base(b).to_vec();
+            refs.extend(marked.into_iter().filter(|&r| g.persistent(r)));
+            refs.extend(g.other.persistent_overrides.iter().filter(|&(_, &on)| on).map(|(&r, _)| r).filter(|&r| g.world.placed.get(r).is_some_and(|p| p.base == b)));
+            if g.world.placed.get(FormId::PLAYER_REF).is_some_and(|p| p.base == b) && g.persistent(FormId::PLAYER_REF) {
+                refs.push(FormId::PLAYER_REF);
+            }
             refs.extend(g.other.persistent_overrides.keys().copied().filter(|&r| {
                 g.world.placed.get(r).is_none()
                     && g.world.peek(r).is_some_and(|s| s.base == b && !s.deleted())
@@ -1327,6 +1338,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // Actors currently following the calling reference (`Follow` / `Accompany` package)
         // [documented: GECK wiki GetFollowers; observed: gaps7, ar_Null when empty].
         "getfollowers" => {
+            // The index makes the walk proportional to the followers (`Game::followers_of`).
+            g.extra.refresh_index();
             let followers = subject.map(|leader| g.followers_of(leader)).unwrap_or_default();
             if followers.is_empty() {
                 zero

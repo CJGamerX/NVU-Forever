@@ -145,6 +145,14 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
     let name = sim.name(base.id)?.to_string();
     let state = sim.world.peek(id);
     let placed = sim.refs.get(id);
+    // The drinking contest's prop (`fnv_game::drink_table`, an Extra co-op game): the bottle
+    // starts the contest ("Drink"), the bill under it is not offered. Made only with the
+    // games on; a bar's piece with them off is disabled and never gets here.
+    match fnv_game::drink_table::piece_of(id).map(|(_, p)| p) {
+        Some(fnv_game::drink_table::Piece::Bottle) => return Some((name, Action::Drink)),
+        Some(_) => return None,
+        None => {}
+    }
     // A primitive (XPRM) is a trigger volume or marker, not an object to use, whatever
     // name its activator has (docs/spec-notes/level-design.md §4.1).
     if placed.is_some_and(|p| p.primitive.is_some()) {
@@ -764,9 +772,9 @@ fn actor_action(rt: Option<&mut crate::script::Runtime>, sim: &mut SimState, id:
 
 /// Whether `id`, shown by name only ([`Action::Name`]), is so because this co-op guest has
 /// nothing to trade, play or change with them ([`actor_action_in`]): a living person
-/// (not a creature, not another player) in a guest's game. Its E then says so.
+/// (not a creature, not another player) in a guest's game without Party mode. The default action is silent after any OnActivate script.
 fn guest_cannot_talk(g: Option<&fnv_game::Game>, sim: &SimState, id: u32) -> bool {
-    g.is_some_and(|g| g.coop_guest && !g.is_coop_actor(FormId(id)) && !g.is_dead(FormId(id))) && sim.is_actor(id) && !sim.is_creature(id)
+    g.is_some_and(|g| g.coop_guest && !g.party.remote && !g.is_coop_actor(FormId(id)) && !g.is_dead(FormId(id))) && sim.is_actor(id) && !sim.is_creature(id)
 }
 
 /// The player's Talk While Sneaking tweak: Shift held while sneaking talks instead of
@@ -1097,7 +1105,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), Local<SipPace>, SeamlessDoor),
+    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), mut bottles, mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), Option<MessageWriter<crate::drink_world::BottleUsed>>, Local<SipPace>, SeamlessDoor),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -1355,11 +1363,9 @@ pub(crate) fn activate(
                 return;
             }
         }
-        // A co-op guest's E on a person who has nothing for it (no trade, game or chips,
-        // `fnv_game::Game::guest_can_talk`) says why, rather than nothing (#6942).
+        // [design, #7757] Keep scripted activation even when the guest has no conversation.
         if t.action == Action::Name && guest_cannot_talk(script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &rt.game), &sim, t.form_id) {
-            info!("activate 0x{:08X} {}: a co-op guest has nothing to trade or play with them; the host talks to them", t.form_id, t.name);
-            hud.show(trf("{name} has nothing to trade or play with you; the host talks to them", &[("name", &t.name)]));
+            info!("activate 0x{:08X} {}: a co-op guest has nothing to trade or use with them: nothing to do", t.form_id, t.name);
             return;
         }
         info!("activate 0x{:08X} {}: nothing to do ({})", t.form_id, t.name, if t.action == Action::Hostile { "hostile" } else { "name only" });
@@ -1391,6 +1397,15 @@ pub(crate) fn activate(
     if crate::coop_tables::native_on(match_tables.as_deref(), match_extra.as_deref()) && crate::minigames::claims(&sim, t.form_id) {
         sounds.write(crate::world_sounds::Activated { reference: t.form_id });
         info!("activate 0x{:08X} {}: a co-op match table, played natively", t.form_id, t.name);
+        return;
+    }
+    // A drinking contest's bottle: the contest's stake page (`crate::drink_world`), never taken
+    // or drunk from.
+    if fnv_game::drink_table::bar_of_bottle(FormId(t.form_id)).is_some() {
+        info!("activate 0x{:08X} {}: a drinking contest's bottle", t.form_id, t.name);
+        if let Some(b) = bottles.as_mut() {
+            b.write(crate::drink_world::BottleUsed { bottle: t.form_id });
+        }
         return;
     }
     // The player's tweak: a Stimpak gets a knocked-out companion up [design: docs/design/tweaks.md].
@@ -1729,5 +1744,65 @@ pub fn sync_visuals(
     }
     if restored_unloaded > 0 {
         info!("references restored from save: {restored_unloaded} not drawn (0 render entities updated)");
+    }
+}
+
+#[cfg(test)]
+mod guest_talk_tests {
+    use super::*;
+    use crate::script::ScriptState;
+    use fnv_esm::raw::{write_subrecords, Subrecord};
+    use fnv_sim::{SimConfig, World};
+
+    const GUEST_CELL: u32 = 0x200;
+    const GUEST_NPC_BASE: u32 = 0x171;
+    const GUEST_NPC_REF: u32 = 0x30C;
+    const GUEST_CREA_BASE: u32 = 0x172;
+    const GUEST_CREA_REF: u32 = 0x30D;
+
+    fn sub(sig: &[u8; 4], data: impl Into<Vec<u8>>) -> Subrecord {
+        Subrecord { sig: *sig, data: data.into(), extended: false }
+    }
+
+    fn record(sig: &[u8; 4], id: u32, flags: u32, subs: &[Subrecord]) -> Vec<u8> {
+        let body = write_subrecords(subs);
+        [&sig[..], &(body.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+    }
+
+    fn grup(label: [u8; 4], gtype: i32, body: &[u8]) -> Vec<u8> {
+        [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &gtype.to_le_bytes(), &[0; 8], body].concat()
+    }
+
+    #[test]
+    fn guest_cannot_talk_respects_party_mode_and_actor_kind() {
+        let hedr = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x2000u32.to_le_bytes()].concat();
+        let mut bytes = record(b"TES4", 0, 1, &[sub(b"HEDR", hedr)]);
+        bytes.extend(grup(*b"NPC_", 0, &record(b"NPC_", GUEST_NPC_BASE, 0, &[sub(b"EDID", *b"TestGuestNpc\0"), sub(b"FULL", *b"Townsperson\0"), sub(b"ACBS", [0u8; 24])])));
+        bytes.extend(grup(*b"CREA", 0, &record(b"CREA", GUEST_CREA_BASE, 0, &[sub(b"EDID", *b"TestGuestCrea\0"), sub(b"FULL", *b"Critter\0"), sub(b"ACBS", [0u8; 24])])));
+        let cell_rec = record(b"CELL", GUEST_CELL, 0, &[sub(b"EDID", *b"GuestNpcCell\0"), sub(b"DATA", [1u8])]);
+        let achr = record(b"ACHR", GUEST_NPC_REF, 0x0400, &[sub(b"NAME", GUEST_NPC_BASE.to_le_bytes()), sub(b"DATA", [0u8; 24])]);
+        let acre = record(b"ACRE", GUEST_CREA_REF, 0x0400, &[sub(b"NAME", GUEST_CREA_BASE.to_le_bytes()), sub(b"DATA", [0u8; 24])]);
+        let cell_children = grup(GUEST_CELL.to_le_bytes(), 6, &grup(GUEST_CELL.to_le_bytes(), 8, &[achr, acre].concat()));
+        bytes.extend(grup(*b"CELL", 0, &grup(0u32.to_le_bytes(), 2, &grup(0u32.to_le_bytes(), 3, &[cell_rec, cell_children].concat()))));
+
+        let mut script = ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "GuestGuardTest.esm".into()).unwrap()]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let sim = SimState { forms: g.world.forms, refs: g.world.placed, world: World::new(g.world.forms, g.world.placed, SimConfig::default()) };
+
+        g.coop_guest = true;
+        g.party.remote = false;
+        assert!(guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "non-party guest on living NPC");
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_CREA_REF), "creatures are excluded");
+
+        g.party.remote = true;
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "party mode guest can talk");
+
+        g.party.remote = false;
+        g.coop_guest = false;
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "host or single-player is excluded");
+
+        g.coop_guest = true;
+        g.extra.entry(FormId(GUEST_NPC_REF)).or_default().dead = true;
+        assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "dead NPCs are excluded");
     }
 }
