@@ -1372,6 +1372,18 @@ fn view_ibl_intensity(scale: f32, paired: bool) -> (f32, bool) {
 /// the blow-out in #7711's picture taken under a visual preset [hypothesis]. Holding it at
 /// the paired unit means no view is lit brighter by the sky's light without a pack than with
 /// one; a preset's darker fill still applies [design].
+///
+/// The bound holds on every unpaired view, not only in runs without a pack [design]. Only the
+/// world camera (`FlyCam`) is ever given a cube (reflection_sky.rs `decide`), and it pairs
+/// only with Reflections on authored materials and Authored materials both on, an authored
+/// (`_orm`) set in the mount, the reflection pairing installed, and the cube's first fill on
+/// the GPU ([`paired_cube`]). So the bound also applies to a player with a pack who turns
+/// either row off, or whose pack has no `_orm` sets (the world camera then unpaired), and
+/// always to the water reflection camera (reflection.rs `ReflectionCamera`) and a 3D scope's
+/// lens camera (scope_view.rs `LensCamera`), which never carry a cube. Before the bound those
+/// views took a brightening preset's scale up to 4; for the reflection and lens cameras beside
+/// a paired world camera that lit them brighter than the main view they sit in, a mismatch
+/// the bound removes.
 const UNPAIRED_IBL_SCALE_MAX: f32 = 1.0;
 
 fn ibl_preset_scale(slot: crate::tone_presets::LightingSlot, interior: bool) -> f32 {
