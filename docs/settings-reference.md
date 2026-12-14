@@ -1943,6 +1943,22 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - More: docs/design/graphics-enhanced.md §3.23, docs/design/volumetric-medium.md
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `cloud-height`: Cloud height
+
+- On the page: How high the volumetric clouds float: higher, they look smaller and more of
+  them show. Physical lighting only. Not in the original.
+- In full: Default, High, Higher or Highest: the base of the volumetric clouds drawn under
+  Physical lighting stands 1, 1.5, 2.5 or 4 times as high over the land as before the row
+  (Default is the picture as before). The clouds keep their size, so higher ones look smaller
+  from the ground and more of them are in view; their shadows on the ground, their light,
+  the lightning in them and their reflection in water move with them. A change eases in over
+  a second and a half while the clouds are drawn. Greyed while Volumetric clouds is Off or
+  Physical lighting is off (it does not move the clouds drawn without Physical lighting). The
+  steps are a first proposal, to be chosen from pictures. Not in the original.
+- Kept in the INI by name (`cloud-height=Higher`); no command-line switch.
+- More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/cloud_height.rs)
+
 ### `light-shafts`: Sun shafts
 
 - On the page: On: sunlight streams past what stands in front of the sun, stronger the

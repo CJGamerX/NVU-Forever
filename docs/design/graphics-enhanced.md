@@ -4323,8 +4323,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
   [observed, 2026-11-27, vanilla data, the smoke `volumetric-clouds` at Goodsprings] WastelandNV: 16,386
   cells read in 1.4 s, heights -3,104 to 20,672, median 5,720 (reference 6,144), 99th percentile 13,872:
   the plane at 26,144 is about 5,500 units over the highest land. 20,000 units is still about 290 m at 70
-  units a metre, low for real clouds and soon reached in flight (how high, and the sizes with it, is the
-  open part of #4727); the cloud shadows on the ground and the clouds must agree,
+  units a metre, low for real clouds and soon reached in flight (#4727; under Physical lighting the
+  Cloud height row raises the archetype clouds' base, below, "Cloud height"); the cloud shadows on the ground and the clouds must agree,
   and `NVF_PLAY_DEBUG_CLOUD_SHADOW=<height>,...` moves both together. Above it cloud may occupy 24,000 units
   (`NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS_HEIGHT=<16000..80000>`). The sizes that scale with the domain (the
   probe spacing, the placement's cells) are stated at 40,000 in the code (`REFERENCE_HEIGHT`).
@@ -5275,6 +5275,39 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     shipped and removed from the code: rain shafts under the deck, a pale band low on the sky under a
     high-cover deck and a glow of the deck around a lightning strike (the scene's lightning flash and the
     clouds' broad flash light are as before).
+  - *Cloud height* [design, decided by the fork's owner on 14 Dec 2026; #4727 part B] (cloud_height.rs;
+    the Graphics row `cloud-height`, right after Volumetric clouds): the archetype slab's base stands
+    `factor` times as high over the ground reference as the cloud shadows' plane does (20,000 units),
+    the raise `(factor - 1) x 20,000` added to the weather's lift (`archetype_plane`). Default is 1 (the
+    values of before the row bit for bit: test `the_default_cloud_height_keeps_the_plane_of_before_bit_for_bit`),
+    High 1.5, Higher 2.5, Highest 4: a first proposal, to be chosen by look from stills at a plain and at
+    a peak, not from real cloud-base heights. Only this march moves: the refined march (Volumetric
+    clouds without Physical lighting) keeps the shadows' plane, and the row is greyed while the
+    archetype clouds are not drawn (Volumetric clouds Off, Physical lighting's row off or not in force
+    this run; settings.rs `cloud_height_status`, nvf-settings-layout `NEEDS`). What moves with the base:
+    the fair lift and the storm drop (offsets over it), the slab (its thickness unchanged), the cirrus
+    veil and the high layer (their offsets above the slab, which the march measures from the base it is
+    given), the bend (its radius from the whole height, so the base still meets the reference's
+    horizontal at 420,000 units), the lightning strikes (base plus 0.28 to 0.72 of the slab), the
+    archetype ground map's plane (cloud_shadows.rs `archetype_shadow_plane`) and through it the sun
+    visibility and the light in the air, the cloud image-based light (at its next periodic refresh,
+    within 12 frames, physical_ibl.rs) and the water's mirrored clouds (both read the same uniform). The maps' spans do not scale [design]: the clouds keep their real
+    size, so higher clouds read smaller and more of them are in view. The height in force is a resource
+    (`CloudHeight`): a change while the archetype clouds draw is eased over 1.5 real seconds by a
+    smoothstep from the height in force; at the first frame and while they do not draw it applies at
+    once. No cost at Default; at the other steps none beyond the moved plane. Log, once per height asked
+    for: `cloud height: High (x1.50): the archetype clouds' base 30000 units over the ground reference
+    (eased)` (smoke `cloud-height-steps`). Developer aid `NVF_PLAY_DEBUG_CLOUD_HEIGHT=<factor>` (1.0 to
+    6.0, through `dev_aids::var`, so not in release builds; unset: the row's) for a ladder of stills
+    before the steps are fixed. Known limits [hypothesis, not looked at]: the aerial table reaches
+    360,000 units (physical_aerial.rs `AERIAL_MAX_DISTANCE`) and a farther hit reads its last slice
+    (medium_trace.wesl clamps the distance); the bend keeps the base's horizon where it was, but at a
+    given elevation a higher base is hit farther away, so more of the raised deck reads that slice. The
+    march's light shafts under the deck cap their offset toward the sun at 260,000 units, which a raised
+    base reaches at a higher sun (from the reference: at Highest with a sun below about 18 degrees,
+    at Default never, as the sun's sine is held at 0.10 or more there). The
+    flat layers' own deck (medium_air_grid.rs `flat_deck`) keeps the shadows' plane, as it kept it
+    under the weather's lift. Neither table is changed for the row.
   - *Developer aid*: `NVF_CLOUD_LAB="key=value,..."` sets the look's values without a rebuild (`dens`,
     `light`, `shadow`, `phase`, the lobes and gains, and every key of the tables above;
     cloud_archetypes.rs `CloudLab`, `EdgeLab`). Unset keys keep the shipped values. It is read only
