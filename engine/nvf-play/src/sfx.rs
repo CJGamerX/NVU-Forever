@@ -175,6 +175,25 @@ pub struct ActorSound {
     pub at: [f32; 3],
 }
 
+/// Play a sound file or a random `.wav`/`.ogg` from a folder directly by path relative to
+/// `Data\Sound\` (kNVSE `SoundPath:` animation text keys, `docs/spec-notes/ext-knvse.md`
+/// §8). `at`: `None` plays non-positionally at the listener (player 1st person);
+/// `Some(pos)` plays in 3D at `pos` (player 3rd person and NPCs) using the default
+/// path-sound reach.
+#[derive(Message, Clone, Debug, PartialEq)]
+pub struct PlaySoundPath {
+    pub path: String,
+    pub at: Option<[f32; 3]>,
+}
+
+/// First synthetic FormID for sounds registered on the fly by [`PlaySoundPath`] [design:
+/// `0xFFF1_0000..0xFFF1_1000`, disjoint from plugin indices (`0x00..=0xFD`), `0xFE..`
+/// game/callable/BulletSnap ranges, dynamic refs (`0xFF00_0000..`), and JG9 script
+/// `PATH_SOUND_BASE` (`0xFFF0_0000..`)].
+const ANIM_PATH_SOUND_BASE: u32 = 0xFFF1_0000;
+/// Maximum distinct `SoundPath:` paths registered per session [design].
+const MAX_ANIM_PATH_SOUNDS: u32 = 4096;
+
 /// Start (`on`) or stop a SOUN that goes round until it is stopped, at the listener.
 #[derive(Message, Clone, Copy, Debug)]
 pub struct LoopSound {
@@ -1085,6 +1104,11 @@ pub struct Sfx {
     pub files_released: u64,
     /// The files of the sounds made for files ([`ScriptSounds::paths`]), by their id.
     path_files: HashMap<FormId, String>,
+    /// Synthetic SOUN FormIDs allocated for kNVSE `SoundPath:` keys ([`PlaySoundPath`]),
+    /// by normalized path relative to `Data\Sound\`.
+    anim_path_ids: HashMap<String, FormId>,
+    /// Next candidate offset in `ANIM_PATH_SOUND_BASE..` for [`Sfx::anim_path_ids`].
+    next_anim_path: u32,
     /// Script sounds (request ids) to fade in once they start ([`ScriptSounds::fades_in`]).
     fades_in: HashMap<u32, f32>,
 }
@@ -1151,6 +1175,8 @@ impl Sfx {
             swept_at: 0.0,
             files_released: 0,
             path_files: HashMap::new(),
+            anim_path_ids: HashMap::new(),
+            next_anim_path: 0,
             fades_in: HashMap::new(),
         }
     }
@@ -1164,6 +1190,53 @@ impl Sfx {
         let s = Sound { edid: Some(name), flags, min_distance: 100.0, max_distance: 2000.0, ..Default::default() };
         self.forms.sounds.insert(id, s);
         self.path_files.insert(id, path.to_string());
+    }
+
+    /// Ensure an engine-only synthetic SOUN exists for a kNVSE `SoundPath:` path relative
+    /// to `Data\Sound\` (`docs/spec-notes/ext-knvse.md` §8), caching its folder listing
+    /// once in [`Sfx::folders`] when it names a folder rather than a `.wav`/`.ogg` file.
+    /// Never overwrites an already-loaded SOUN record [design].
+    fn ensure_anim_path_sound(&mut self, vfs: &fnv_vfs::Vfs, raw_path: &str) -> Option<FormId> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() || trimmed.contains(':') || trimmed.chars().any(char::is_control) {
+            return None;
+        }
+        let norm = fnv_vfs::normalize(trimmed);
+        let rel = norm
+            .strip_prefix("data\\sound\\")
+            .or_else(|| norm.strip_prefix("sound\\"))
+            .unwrap_or(&norm)
+            .trim_matches('\\');
+        if rel.is_empty() || rel.split('\\').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+            return None;
+        }
+        if let Some(&id) = self.anim_path_ids.get(rel) {
+            return Some(id);
+        }
+        while self.next_anim_path < MAX_ANIM_PATH_SOUNDS {
+            let id = FormId(ANIM_PATH_SOUND_BASE + self.next_anim_path);
+            self.next_anim_path += 1;
+            if self.forms.sounds.contains_key(&id) {
+                continue;
+            }
+            let s = Sound {
+                edid: Some(format!("soundpath {rel}")),
+                file: Some(rel.to_string()),
+                min_distance: 100.0,
+                max_distance: 2000.0,
+                ..Default::default()
+            };
+            if let Some(folder) = folder_of(&sound_path(rel)) {
+                self.folders.entry(folder.clone()).or_insert_with(|| list_folder(vfs, &folder));
+            }
+            self.forms.sounds.insert(id, s);
+            self.anim_path_ids.insert(rel.to_string(), id);
+            return Some(id);
+        }
+        if self.reported.insert("soundpath limit".to_string()) {
+            warn!("sfx: soundpath limit ({MAX_ANIM_PATH_SOUNDS}) reached; further distinct SoundPath: keys ignored");
+        }
+        None
     }
 
     /// Register a synthetic sound backed by a pre-listed VFS folder of `.wav`/`.ogg`
@@ -1910,10 +1983,16 @@ fn reconcile(sfx: &mut Sfx, playing: &Voices) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn play(
     mut commands: Commands,
-    (mut requests, mut scaled, mut keyed, mut actors): (MessageReader<PlaySound>, MessageReader<ScaledSound>, MessageReader<KeyedSound>, MessageReader<ActorSound>),
+    (mut requests, mut scaled, mut keyed, mut actors, mut path_sounds): (
+        MessageReader<PlaySound>,
+        MessageReader<ScaledSound>,
+        MessageReader<KeyedSound>,
+        MessageReader<ActorSound>,
+        MessageReader<PlaySoundPath>,
+    ),
     mut loops: MessageReader<LoopSound>,
     looping: Query<(Entity, &Looping)>,
     scripted: Query<(Entity, &ScriptPlayed)>,
@@ -1930,6 +2009,7 @@ fn play(
         scaled.clear();
         keyed.clear();
         actors.clear();
+        path_sounds.clear();
         loops.clear();
         return;
     };
@@ -2016,6 +2096,11 @@ fn play(
     }
     for r in actors.read() {
         request(&mut out, sfx, vfs, &mut ss.heard, r.sound, Wanted::Actor(r.at));
+    }
+    for r in path_sounds.read() {
+        if let Some(sound) = sfx.ensure_anim_path_sound(vfs, &r.path) {
+            request(&mut out, sfx, vfs, &mut ss.heard, sound, Wanted::Once(r.at));
+        }
     }
     for (id, sound, at) in std::mem::take(&mut ss.plays) {
         if stopped_before(&stops, sound, id) {
@@ -2609,6 +2694,7 @@ impl Plugin for SfxPlugin {
             .add_message::<ScaledSound>()
             .add_message::<KeyedSound>()
             .add_message::<ActorSound>()
+            .add_message::<PlaySoundPath>()
             .add_message::<LoopSound>()
             .init_resource::<ScriptSounds>()
             .add_message::<SoundSource>()
@@ -3253,6 +3339,7 @@ mod tests {
             .add_message::<ScaledSound>()
             .add_message::<KeyedSound>()
             .add_message::<ActorSound>()
+            .add_message::<PlaySoundPath>()
             .add_message::<LoopSound>()
             .add_systems(Update, (prepare, play).chain());
         (app, dir)
@@ -4124,5 +4211,60 @@ mod tests {
         let picked = pick_file(&mut sfx, &vfs, "fx\\takes").unwrap();
         assert!(picked.starts_with("sound\\fx\\takes\\"), "{picked}");
         assert_eq!(pick_file(&mut sfx, &vfs, "fx\\nothing"), None);
+    }
+
+    #[test]
+    fn sound_path_plays_files_folders_and_handles_missing_cleanly() {
+        let (mut app, files) = sound_app();
+        app.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 100.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
+        // Mark the startup folder index as already finished to verify SoundPath folders
+        // still list and play even when no ESM SOUN referenced that folder at startup.
+        app.world_mut().resource_mut::<Sfx>().indexed = true;
+
+        // 1. Direct .wav in 2D (player 1st person: at = None) -> SfxSound without SoundAt.
+        app.world_mut().write_message(PlaySoundPath { path: "fx\\beep.wav".into(), at: None });
+        run_until(&mut app, |w| w.resource::<Sfx>().played >= 1);
+        assert_eq!(count::<SfxSound>(&mut app), 1);
+        assert_eq!(count::<SoundAt>(&mut app), 0);
+
+        // 2. Direct .wav in 3D (player 3rd person / NPC: at = Some(...)) -> SfxSound with SoundAt.
+        app.world_mut().write_message(PlaySoundPath { path: "Sound/FX/Beep.wav".into(), at: Some([80.0, 0.0, 0.0]) });
+        run_until(&mut app, |w| w.resource::<Sfx>().played >= 2);
+        assert_eq!(count::<SfxSound>(&mut app), 2);
+        assert_eq!(count::<SoundAt>(&mut app), 1);
+        // Same normalized path reuses the same synthetic FormId.
+        assert_eq!(app.world().resource::<Sfx>().anim_path_ids.len(), 1);
+
+        // 3. Folder path (no extension) picks a random .wav from sound\fx\takes\ even after indexed = true.
+        app.world_mut().write_message(PlaySoundPath { path: "fx\\takes".into(), at: None });
+        run_until(&mut app, |w| w.resource::<Sfx>().played >= 3);
+        assert_eq!(count::<SfxSound>(&mut app), 3);
+
+        // 4. Missing file, broken file, empty/missing folder, and malformed paths do not panic
+        //    and record at most one failure report per distinct path across repeated plays.
+        for _ in 0..3 {
+            app.world_mut().write_message(PlaySoundPath { path: "fx\\no_such_file.wav".into(), at: None });
+            app.world_mut().write_message(PlaySoundPath { path: "fx\\broken.wav".into(), at: None });
+            app.world_mut().write_message(PlaySoundPath { path: "fx\\no_such_dir".into(), at: None });
+            app.world_mut().write_message(PlaySoundPath { path: "..\\escape.wav".into(), at: None });
+            app.world_mut().write_message(PlaySoundPath { path: String::new(), at: None });
+            app.update();
+        }
+        run_until(&mut app, |w| w.resource::<Sfx>().decoding.is_empty());
+        let sfx = app.world().resource::<Sfx>();
+        assert_eq!(sfx.played, 3);
+        assert!(sfx.failed >= 3);
+        assert!(!sfx.anim_path_ids.contains_key("..\\escape.wav"));
+        assert!(!sfx.anim_path_ids.contains_key(""));
+        assert_eq!(sfx.reported.iter().filter(|r| r.contains("no_such_dir")).count(), 1);
+
+        // 5. Never overwrites an already-loaded SOUN at ANIM_PATH_SOUND_BASE.
+        let vfs = Arc::new(fnv_vfs::Vfs::open(&files.0, &[]).unwrap());
+        let occupied = FormId(ANIM_PATH_SOUND_BASE);
+        let mut fresh = Sfx::new(FxForms::default());
+        fresh.forms.sounds.insert(occupied, record("ExistingSound", Some("fx\\beep.wav"), &[]));
+        let allocated = fresh.ensure_anim_path_sound(&vfs, "fx\\beep.wav").unwrap();
+        assert_eq!(allocated, FormId(ANIM_PATH_SOUND_BASE + 1));
+        assert_eq!(fresh.forms.sounds[&occupied].edid.as_deref(), Some("ExistingSound"));
     }
 }

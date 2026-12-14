@@ -3797,7 +3797,7 @@ on by default), `engine/nvf-play/src/collision_view.rs` (drawing, Bevy gizmos).
   a collider came or went, or every 2 s; the rest are gathered after each physics step and
   drawn each frame. The log line `collision view: <n> segments within <r> units …` (at the first
   draw, then every 10 s) gives the counts per kind and the mean gather time.
-- Smoke: `collision-view` in `tools/smoke/scenarios.toml`.
+- Smoke: `collision-view` in `tools/smoke/scenarios/`.
 
 
 ### Code mod fall damage hook

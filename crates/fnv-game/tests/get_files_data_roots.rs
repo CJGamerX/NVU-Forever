@@ -204,6 +204,12 @@ fn model_queries_keep_file_fallback_until_a_reference_tree_is_published() {
         assert_eq!(has(game, "OwnedModel", ""), XVal::Num(0.0));
         assert_eq!(has(game, "OwnedRefA", ""), XVal::Num(0.0));
         assert_eq!(reads.lock().unwrap().len(), before_empty + 2, "base and cold empty queries retain their existing file consumer");
+        // A name already asked of the same file is answered without reading it again
+        // [observed: 2026-12-12, the script profiler, ModelHasBlock 120 µs a call].
+        let before_repeat = reads.lock().unwrap().len();
+        assert_eq!(has(game, "OwnedModel", "FileBlock"), XVal::Num(1.0));
+        assert_eq!(has(game, "OwnedRefA", "Absent"), XVal::Num(0.0));
+        assert_eq!(reads.lock().unwrap().len(), before_repeat, "repeated names reuse the file's answer");
         let before = reads.lock().unwrap().len();
         game.scene.set_tree(FIRST, tree("SceneBlock"));
         assert_eq!(has(game, "OwnedRefA", "SceneBlock"), XVal::Num(1.0));
@@ -216,6 +222,13 @@ fn model_queries_keep_file_fallback_until_a_reference_tree_is_published() {
         game.world.set_deleted(FIRST, true).unwrap();
         assert_eq!(has(game, "OwnedRefA", "FileBlock"), XVal::Num(1.0), "retain the previous deleted-reference file lookup");
         assert_eq!(has(game, "57005", "FileBlock"), XVal::Num(0.0));
+        // New read roots: the file is asked again and its new names answer.
+        mod_files::update_roots(|roots| roots.reader = Some(std::sync::Arc::new(|path: &str| {
+            let name = b"SwappedBlock";
+            (path == "meshes\\Owned/base.nif").then(|| [(name.len() as u32).to_le_bytes().as_slice(), name].concat())
+        })));
+        assert_eq!(has(game, "OwnedModel", "FileBlock"), XVal::Num(0.0), "the old roots' answer is not kept");
+        assert_eq!(has(game, "OwnedModel", "SwappedBlock"), XVal::Num(1.0));
     });
     files.unchanged();
 }
