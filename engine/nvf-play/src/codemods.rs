@@ -798,6 +798,7 @@ impl Session {
                                 .expect("fresh code-mod host has no guests");
                         }
                         if let Some(bridge) = &launch.phase4a {
+                            host.set_motion_workers(bridge.motion_workers());
                             host.set_phase4a_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
