@@ -41,9 +41,8 @@
 //!   is off ([`player_mine_spares`]). A guest's game only draws them: a mine it threw goes
 //!   to the host (`MineLay`) to be made there and reach every game as any made reference
 //!   does, its fuse is the one the host started ([`Mines::fuse_in`]; the host's explosion
-//!   and its damage reach the guest as a blast and a hit). A guest disarms a mine with its
-//!   own activation, as in single player, and the host takes it away from its world too
-//!   (`nvforever::coop::replication`, `Loose::Took` on a live mine). A disarmed mine's item
+//!   and its damage reach the guest as a blast and a hit). A guest requests a disarm.
+//!   Only the host can grant the item and confirm the action. A disarmed mine's item
 //!   lies where the mine was, owned as the mine was, one copy every player sees and takes
 //!   like any dropped item (with the Pick Up Disarmed tweak it goes into the disarmer's own
 //!   inventory).

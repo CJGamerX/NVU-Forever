@@ -315,7 +315,7 @@ pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
     Ok(())
 }
 
-/// A guest's disarm of a mine of the host's world (`Loose::Took` on a live mine,
+/// A guest's disarm of a mine of the host's world (`Trap::Disarm` on a live mine,
 /// `super::replication`): the mine loaded in the guest's space, within
 /// [`ACTIVATE_REACH`] (a disarm is an activation). The caller knows it is a mine.
 pub fn disarmed(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {

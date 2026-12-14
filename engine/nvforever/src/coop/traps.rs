@@ -9,9 +9,9 @@
 //! - **Host to guest.** `Returned` (a refused `Lay`: the mine's item is the guest's again)
 //!   and `Fuse` (a mine was set off: the guest's copy blinks and ticks while it burns).
 //!
-//! A guest disarms a mine as in single player, with its own activation; the host takes the
-//! mine away from its world too (`super::replication`, `Loose::Took` on a live mine,
-//! `super::checks::disarmed`). The host checks every thrown mine against its world before
+//! A guest sends Disarm without creating an item. The host checks reach, disarms once
+//! and sends Disarmed to credit the guest. Only auto-pickup includes the item.
+//! The host checks every thrown mine against its world before
 //! making it (`super::checks::lay`): in the guest's space, thrown by a guest with an actor
 //! here, at most [`super::checks::MINES_KEPT`] lying. A refusal is counted and logged as any
 //! other (`co-op check:`), and the mine is given back so the guest is not left without it.
@@ -99,6 +99,9 @@ pub(super) fn traps(
         }
         *told = None;
         skills.clear();
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.coop_disarms.clear();
+        }
         coop.repl.traps_in.clear();
         return;
     };
@@ -158,7 +161,7 @@ pub(super) fn traps(
                     }
                 }
                 // The host's own: refused on the way in.
-                Trap::Fuse { .. } => {}
+                Trap::Fuse { .. } | Trap::Disarm { .. } | Trap::Disarmed { .. } => {}
             }
         }
         m.coop_skills = coop.peers.iter().filter_map(|(id, p)| Some((p.actor?, *skills.get(id)?))).collect();
@@ -177,11 +180,35 @@ pub(super) fn traps(
         m.returned_out.clear();
         m.fuse_out.clear();
         m.coop_skills.clear();
-        for (_, t, _) in heard {
+        for (sender, t, guest) in heard {
             match t {
+                Trap::Disarmed { reference, item, owner } => {
+                    if let (Some(sim), Some(rt)) = (sim.as_deref_mut(), script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
+                        nvf_play::script::with_world(rt, sim, |rt| {
+                            if item != 0 {
+                                let extra = fnv_sim::inventory::Extra { owner: (owner != 0).then_some(FormId(owner)), ..Default::default() };
+                                if let Err(e) = rt.game.world.add_item_extra(FormId::PLAYER_REF, FormId(item), 1, extra) {
+                                    warn!("replication: cannot collect disarmed item: {e}");
+                                }
+                            }
+                            rt.game.credit_disarm();
+                            info!("replication: host confirmed disarm of {reference:#010X}");
+                        });
+                    } else {
+                        coop.repl.traps_in.push((sender, t, guest));
+                    }
+                }
                 Trap::Returned { item } => m.returned_in.push(FormId(item)),
                 Trap::Fuse { reference, millis } => m.fuse_in.push((FormId(reference), f32::from(millis) / 1000.0)),
                 _ => {}
+            }
+        }
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|rt| !rt.game.coop_disarms.is_empty()) {
+            let pick_up = rt.game.tweaks.pick_up_disarmed;
+            for mine in std::mem::take(&mut rt.game.coop_disarms) {
+                if link.send_reliable(None, repl::pack_trap(&Trap::Disarm { reference: mine.0, pick_up })) {
+                    info!("replication: asked the host to disarm {mine}");
+                }
             }
         }
         for lay in std::mem::take(&mut m.lay_out) {

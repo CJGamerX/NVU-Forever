@@ -30,9 +30,8 @@
 //!   knows its forms, an explosion record. The rate is the
 //!   guard's (a burst of 24, 12 a second).
 //! - **Trap** ([`check_trap`]): a guest's skills and the mine it threw (`Trap::Lay`: the
-//!   pose finite and within [`DROP_REACH`] of the guest's feet) are the only mine items a
-//!   guest sends; `Trap::Returned` and `Trap::Fuse` are the host's only. A guest's disarm
-//!   is a `Loose::Took` on a live mine.
+//!   pose finite and within [`DROP_REACH`] of the guest's feet) and its disarm requests.
+//!   Only the host can confirm a disarm, return an item or start a fuse.
 //! - **Effects**: a guest's effects item holds the syncing screen's ask
 //!   (`Effect::Sync { done: false }`) alone; any other effect is the host's only. The
 //!   ask's rate is the guard's (one per 5 seconds).
@@ -215,7 +214,7 @@ pub fn check_blast(ctx: &Ctx, b: &Blast) -> Verdict {
 /// A guest's mine messages (module notes).
 pub fn check_trap(ctx: &Ctx, t: &Trap) -> Verdict {
     match *t {
-        Trap::Skills { .. } => Verdict::Accept,
+        Trap::Skills { .. } | Trap::Disarm { .. } => Verdict::Accept,
         Trap::Lay { proj, pos, heading, .. } => {
             if proj == 0 || !finite(&pos) || !heading.is_finite() {
                 return Verdict::Drop(Reason::Bounds);
@@ -226,7 +225,7 @@ pub fn check_trap(ctx: &Ctx, t: &Trap) -> Verdict {
             }
             Verdict::Accept
         }
-        Trap::Returned { .. } | Trap::Fuse { .. } => Verdict::Drop(Reason::HostOnly),
+        Trap::Disarmed { .. } | Trap::Returned { .. } | Trap::Fuse { .. } => Verdict::Drop(Reason::HostOnly),
     }
 }
 
@@ -518,6 +517,8 @@ mod tests {
         assert_eq!(check_trap(&ctx(Kind::Item(kind::TRAP), None, now, None), &lay([0.0; 3])), refused(why::NO_STATE));
         assert_eq!(check_trap(&c, &Trap::Skills { explosives: 255, light_step: true }), Verdict::Accept, "clamped by the host's game side");
         // Only the host gives a mine back or counts a fuse down.
+        assert_eq!(check_trap(&c, &Trap::Disarm { reference: 17, pick_up: true }), Verdict::Accept);
+        assert_eq!(check_trap(&c, &Trap::Disarmed { reference: 17, item: 1, owner: 0 }), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_trap(&c, &Trap::Returned { item: 2 }), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_trap(&c, &Trap::Fuse { reference: 1, millis: 1000 }), Verdict::Drop(Reason::HostOnly));
     }

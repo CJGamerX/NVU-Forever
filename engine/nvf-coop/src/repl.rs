@@ -524,8 +524,7 @@ pub fn unpack_blast(item: &[u8]) -> Option<Blast> {
 }
 
 /// Mines and traps. The host's world holds the one set of them and runs them (who sets
-/// one off, its fuse, its blast); a guest's game only draws them. A guest disarms a mine
-/// as it takes a loose item (`Loose::Took` on a live mine).
+/// one off, its fuse, its blast). The host alone creates disarm rewards.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Trap {
     /// Guest to host: what the guest's own character brings to a mine: its Explosives, and
@@ -543,6 +542,11 @@ pub enum Trap {
     /// Host to guest: the mine `reference` was set off and burns for `millis` ms, so the
     /// guest's copy blinks and ticks as the host's does.
     Fuse { reference: u32, millis: u16 },
+    /// Guest to host. No local reward until confirmed.
+    Disarm { reference: u32, pick_up: bool },
+    /// Host to disarmer only. Zero item means the reward is in the world.
+    /// Otherwise grant this item directly, retaining its owner (zero for none).
+    Disarmed { reference: u32, item: u32, owner: u32 },
 }
 
 pub fn pack_trap(t: &Trap) -> Vec<u8> {
@@ -564,6 +568,17 @@ pub fn pack_trap(t: &Trap) -> Vec<u8> {
         Trap::Returned { item } => {
             u(2);
             u(item);
+        }
+        Trap::Disarm { reference, pick_up } => {
+            u(4);
+            u(reference);
+            u(u32::from(pick_up));
+        }
+        Trap::Disarmed { reference, item, owner } => {
+            u(5);
+            u(reference);
+            u(item);
+            u(owner);
         }
         Trap::Fuse { reference, millis } => {
             u(3);
@@ -599,6 +614,16 @@ pub fn unpack_trap(item: &[u8]) -> Option<Trap> {
         3 => {
             let (reference, millis) = (r.u32()?, r.u32()?);
             Trap::Fuse { reference, millis: u16::try_from(millis).ok()? }
+        }
+        4 => {
+            let (reference, flag) = (r.u32()?, r.u32()?);
+            if reference == 0 || flag > 1 { return None; }
+            Trap::Disarm { reference, pick_up: flag != 0 }
+        }
+        5 => {
+            let (reference, item, owner) = (r.u32()?, r.u32()?, r.u32()?);
+            if reference == 0 || (item == 0 && owner != 0) { return None; }
+            Trap::Disarmed { reference, item, owner }
         }
         _ => return None,
     };
@@ -1100,6 +1125,10 @@ mod tests {
             Trap::Lay { proj: 0x0000_43FA, cell: 0x0010_4C00, pos: [-12000.5, 300.0, 64.25], heading: 1.5 },
             Trap::Returned { item: 0x433C },
             Trap::Fuse { reference: 0x0017_2DDA, millis: 2030 },
+            Trap::Disarm { reference: 17, pick_up: false },
+            Trap::Disarm { reference: 18, pick_up: true },
+            Trap::Disarmed { reference: 17, item: 0, owner: 0 },
+            Trap::Disarmed { reference: 18, item: 19, owner: 20 },
         ];
         for t in all {
             assert_eq!(unpack_trap(&pack_trap(&t)), Some(t));
@@ -1113,6 +1142,12 @@ mod tests {
             assert_eq!(unpack_trap(&pack_trap(&Trap::Lay { proj: 1, cell: 0, pos: [0.0; 3], heading: bad })), None, "heading not finite");
         }
         assert_eq!(unpack_trap(&[kind::LOOSE, 2, 0, 0, 0, 1, 0, 0, 0]), None, "another kind");
+        assert_eq!(unpack_trap(&pack_trap(&Trap::Disarm { reference: 0, pick_up: false })), None);
+        assert_eq!(unpack_trap(&pack_trap(&Trap::Disarmed { reference: 0, item: 0, owner: 0 })), None);
+        let mut bad = pack_trap(&Trap::Disarm { reference: 17, pick_up: true });
+        bad[9] = 2;
+        assert_eq!(unpack_trap(&bad), None);
+        assert_eq!(unpack_trap(&pack_trap(&Trap::Disarmed { reference: 17, item: 0, owner: 1 })), None);
         assert_eq!(unpack_trap(&[kind::TRAP, 9, 0, 0, 0]), None, "a tag there is not");
         assert_eq!(unpack_trap(&[kind::TRAP, 0, 0, 0, 0, 0, 2, 0, 0]), None, "a flag that is neither 0 nor 1");
         assert_eq!(unpack_trap(&[kind::TRAP, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]), None, "a fuse past 65 seconds");
