@@ -159,7 +159,7 @@ colour and the unset-range rule are not contested.
 - Evidence: [observed: #5330, NVForever's Calvert Mansion against a tester's account of the original] [hypothesis: a straight line indoors; the power curve was fitted outdoors only]
 - Check: 5330-interior-fog-power
 - Code: engine/nvforever/src/fog.rs
-- Pinned: engine/nvforever/src/fog.rs interior_fog_is_a_straight_line_whatever_the_stored_power 58e319db4d331897
+- Pinned: engine/nvforever/src/fog.rs interior_fog_is_a_straight_line_whatever_the_stored_power bb6f5d33116f23ab
 
 | Date | Commit | Rule | Evidence it had |
 |---|---|---|---|

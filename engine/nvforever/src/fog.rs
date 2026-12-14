@@ -226,9 +226,9 @@ mod tests {
         assert_eq!(share(0.0, 100.0, 0.5, 1e6), 1.0);
     }
 
-    /// #5330: indoors the stored fog power does not shape the curve. Calvert Mansion
-    /// (DLC04Mansion01, 0..3,000, power 0.5): a wall 300 units away takes a tenth of the fog
-    /// colour, not a third; powers above 1 (up to 2.0 in the masters) are a straight line too.
+    /// #5330: indoors the stored fog power does not shape the curve. A made-up interior of
+    /// the kind seen (fog 0..2,000, power 0.5): a wall 200 units away takes a tenth of the fog
+    /// colour, not a third; powers above 1 are a straight line too.
     /// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
     /// contested-rule: interior-fog-power [observed: #5330, NVForever's Calvert Mansion against a tester's account of the original] [hypothesis: a straight line indoors; the power curve was fitted outdoors only]
     #[test]
@@ -236,11 +236,11 @@ mod tests {
         for stored in [0.5, 0.6, 1.0, 1.5, 2.0, 0.0, -1.0] {
             assert_eq!(interior_power(stored), 1.0, "stored power {stored}");
         }
-        let calvert = |d: f32| share(0.0, 3_000.0, interior_power(0.5), d);
-        assert!((calvert(300.0) - 0.1).abs() < 1e-6);
-        assert!((calvert(1_500.0) - 0.5).abs() < 1e-6);
-        assert_eq!(calvert(3_000.0), 1.0);
-        // The curve as it was drawn before: a third of the fog at 300 units.
-        assert!((share(0.0, 3_000.0, 0.5, 300.0) - 0.316).abs() < 0.001);
+        let room = |d: f32| share(0.0, 2_000.0, interior_power(0.5), d);
+        assert!((room(200.0) - 0.1).abs() < 1e-6);
+        assert!((room(1_000.0) - 0.5).abs() < 1e-6);
+        assert_eq!(room(2_000.0), 1.0);
+        // The curve as it was drawn before: about a third of the fog at 200 units.
+        assert!((share(0.0, 2_000.0, 0.5, 200.0) - 0.316).abs() < 0.001);
     }
 }

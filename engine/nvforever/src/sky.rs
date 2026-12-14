@@ -5273,27 +5273,27 @@ mod tests {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 
-    /// #5330: Calvert Mansion (DLC04Mansion01: fog 0..3,000, power 0.5, colour (71, 60, 35),
-    /// no template) gets a straight-line fog from 0 to 3,000; the stored power is not drawn.
+    /// #5330: an interior of Calvert Mansion's kind (made-up values: fog 0..2,000, power 0.5,
+    /// no template) gets a straight-line fog from 0 to 2,000; the stored power is not drawn.
     #[test]
-    fn interior_fog_draws_a_straight_line_for_calvert_mansion() {
-        let calvert = fnv_world::lighting::CellLighting {
-            fog_color: [71, 60, 35],
+    fn interior_fog_draws_a_straight_line_with_a_stored_power_under_one() {
+        let room = fnv_world::lighting::CellLighting {
+            fog_color: [80, 64, 40],
             fog_near: 0.0,
-            fog_far: 3000.0,
+            fog_far: 2000.0,
             fog_power: 0.5,
             directional_fade: 1.0,
             ..Default::default()
         };
         let mut sky = SkyState::default();
-        sky.set_interior(Some(calvert));
+        sky.set_interior(Some(room));
         let mut fog = DistanceFog::default();
         apply_cell_fog(&sky, &mut fog, 1.0, false);
         assert_eq!(fog.color.alpha(), 1.0);
-        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 3000.0, 1.0, false, 1.0));
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.0, false, 1.0));
         match fog.falloff {
-            FogFalloff::Atmospheric { extinction, .. } => assert_eq!(extinction, Vec3::new(0.0, 3000.0, 1.0)),
-            FogFalloff::Linear { start, end } => assert_eq!((start, end), (0.0, 3000.0)),
+            FogFalloff::Atmospheric { extinction, .. } => assert_eq!(extinction, Vec3::new(0.0, 2000.0, 1.0)),
+            FogFalloff::Linear { start, end } => assert_eq!((start, end), (0.0, 2000.0)),
             other => panic!("unexpected fog falloff {other:?}"),
         }
     }
