@@ -650,6 +650,7 @@ fn other_keyboard_owners_keep_their_keys() {
                     cmd: Command::Drop,
                     side: Side::Player,
                     row: 1,
+                    item: None,
                     max: 3,
                     amount: 1,
                     label: None,

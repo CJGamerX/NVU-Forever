@@ -47,7 +47,9 @@ import bevy_render::maths::{E, powsafe};
 @if(NVF_LIGHTS_SSS && NVF_OUTFIT && ENVIRONMENT_MAP) import nvforever::sss::nvf_outfit_sheen_sky;
 // NVForever ambient occlusion (nvforever ssao_lighting.rs).
 @if(NVF_LIGHTS_DISPLAY && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::{nvf_ambient_visibility, nvf_ao_debug, nvf_ao_multibounce_display, nvf_ao_multibounce_linear, nvf_lamp_visibility, nvf_shadowed_lamp_visibility, nvf_specular_visibility};
+@if(NVF_LIGHTS_DISPLAY && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::nvf_cube_spec_ao;
 @if(NVF_LIGHTS_PHYSICAL && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::{nvf_ambient_visibility, nvf_ao_debug, nvf_ao_multibounce_linear, nvf_lamp_visibility, nvf_physical_bent_normal, nvf_physical_occlusion, nvf_shadowed_lamp_visibility};
+@if(NVF_LIGHTS_PHYSICAL && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::nvf_cube_spec_ao;
 // NVForever sun visibility (nvforever sun_visibility.rs).
 @if(NVF_SUN_VISIBILITY) import nvforever::sun_visibility::{nvf_sun_visibility, nvf_sun_visibility_parts, nvf_sun_debug_value, nvf_sun_debug_mode};
 
@@ -1416,6 +1418,7 @@ fn nvf_apply_pbr_lighting(
     if nvf_display {
         environment_light.diffuse *= nvf_ao_spec;
         environment_light.specular *= nvf_ao_spec;
+        nvf_cube_spec_ao = nvf_ao_spec;
     }
 
     indirect_light += environment_light.diffuse * diffuse_occlusion;
@@ -1484,7 +1487,9 @@ fn nvf_apply_pbr_lighting(
     @if(NVF_LIGHTS_PHYSICAL && NVF_AMBIENT_OCCLUSION)
     let nvf_ibl_diff_ao = diffuse_occlusion * nvf_ao_multibounce_linear(nvf_ao_ambient * nvf_ibl_sky_factor, diffuse_color);
     @if(NVF_LIGHTS_PHYSICAL && NVF_AMBIENT_OCCLUSION)
-    let nvf_ibl_spec_ao = specular_occlusion * nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);
+    nvf_cube_spec_ao = nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);
+    @if(NVF_LIGHTS_PHYSICAL && NVF_AMBIENT_OCCLUSION)
+    let nvf_ibl_spec_ao = specular_occlusion * nvf_cube_spec_ao;
     // NVForever RTGI volume (nvforever rtgi_volume.rs), Physical lighting: the cube's diffuse
     // light with the volume's bounce; skin's (subsurface scattering) is its own below.
     @if(!NVF_LIGHTS_SSS) {

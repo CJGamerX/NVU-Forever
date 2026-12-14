@@ -1532,6 +1532,10 @@ struct Core {
     /// How far their attack clips carry actors this frame (`attack_anims::AttackTravel`,
     /// game x, y): their characters move them ([`Core::carry`]).
     travel: HashMap<u32, [f32; 2]>,
+    /// Of those, the ones a code mod's root motion carries (its log's words),
+    /// and those of the last update.
+    mod_carried: HashSet<u32>,
+    mod_carried_last: HashSet<u32>,
     /// The actors carried in the last update: their characters are kept for it. Each
     /// with where its feet were when the carry began and the travel asked of it since.
     carried: HashMap<u32, ([f32; 3], f32)>,
@@ -1990,6 +1994,11 @@ impl Residents {
         self.core.ai.set_pace(actor, pace);
     }
 
+    /// `actor`'s body for the ways planned for it (`nav_bodies.rs`, #5547).
+    pub fn set_nav_body(&mut self, actor: FormId, body: Option<fnv_ai::NavBody>) {
+        self.core.ai.set_nav_body(actor, body);
+    }
+
     /// Give `actor` speeds of its own (`creature_pace.rs`).
     pub fn set_speeds(&mut self, actor: FormId, speeds: fnv_ai::ActorSpeeds) {
         self.core.ai.set_speeds(actor, speeds);
@@ -2076,6 +2085,8 @@ impl Residents {
             carried_off: HashSet::new(),
             breaking: HashSet::new(),
             travel: HashMap::new(),
+            mod_carried: HashSet::new(),
+            mod_carried_last: HashSet::new(),
             carried: HashMap::new(),
             falling: HashMap::new(),
             fall_check: 0.0,
@@ -2395,9 +2406,13 @@ impl Core {
     /// leveled actor list, `fnv_game::Game::created_actors`): residents from where they
     /// were put, so they are drawn, walk, sense and fight as placed actors do [until
     /// 2026-10-16 they were drawn as a static model and never fought: owner's playtest].
+    /// Not another player's stand-in on a co-op host (`Game::coop_actors`): co-op draws
+    /// that one as its puppet, under the same reference, and a resident drawn too was a
+    /// second body of the player [design, #6070: the host drew the guest twice until
+    /// co-op's sweep took one away].
     fn take_created(&mut self, game: &Game) {
         for id in game.created_actors() {
-            if self.known.contains(&id.0) {
+            if self.known.contains(&id.0) || game.is_coop_actor(id) {
                 continue;
             }
             let Some(s) = game.world.peek(id) else { continue };
@@ -2418,7 +2433,7 @@ impl Core {
     /// they were put, not inside the object that made them or each other
     /// (`nvf_play::created_spots`; playtest list 7 item 4).
     fn spread_created(&mut self, game: &mut Game, phys: &mut nvf_play::phys::PhysState) {
-        let new: Vec<FormId> = game.created_actors().into_iter().filter(|id| !self.known.contains(&id.0)).collect();
+        let new: Vec<FormId> = game.created_actors().into_iter().filter(|id| !self.known.contains(&id.0) && !game.is_coop_actor(*id)).collect();
         let refs = game.world.placed;
         for (id, how) in nvf_play::created_spots::place(&mut game.world, refs, phys, &new) {
             match how {
@@ -3374,6 +3389,7 @@ impl Core {
             return;
         };
         let last = std::mem::take(&mut self.carried);
+        let last_mod = std::mem::replace(&mut self.mod_carried_last, self.mod_carried.clone());
         for (&id, &(from, asked)) in &last {
             let Some(feet) = phys.npcs.get(&id).map(|b| b.ch.feet) else { continue };
             if let Some(a) = self.ai.agents.get_mut(&FormId(id)).filter(|a| a.activity != Activity::Travelling) {
@@ -3386,9 +3402,10 @@ impl Core {
             if !travel.contains_key(&id) {
                 let _ = stop_body(Some(&mut *phys), id);
                 info!(
-                    "ai [{}] {} {id:08X}: its attack clip carried it {:.0} units of {asked:.0}, from ({:.0}, {:.0}, {:.0}) to ({:.0}, {:.0}, {:.0})",
+                    "ai [{}] {} {id:08X}: {} carried it {:.0} units of {asked:.0}, from ({:.0}, {:.0}, {:.0}) to ({:.0}, {:.0}, {:.0})",
                     self.clock_text,
                     game.data.name(FormId(id)),
+                    if last_mod.contains(&id) { "a code mod's root motion" } else { "its attack clip" },
                     (feet[0] - from[0]).hypot(feet[1] - from[1]),
                     from[0],
                     from[1],
@@ -4161,10 +4178,9 @@ impl Core {
             r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !extra.is_some_and(|e| e.dead || e.out_cold());
             // No idle marker's idles for one dead or out cold (#7043).
             let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none() && !extra.is_some_and(|e| e.dead || e.out_cold());
-            r.stand = still.then(|| match agent.sandbox.as_ref().map(|s| s.doing) {
-                Some(Doing::AtIdleMarker(m)) => game.world.placed.get(m).map(|p| p.base),
-                _ => None,
-            });
+            // The idle marker it stands at: a sandbox's, a Patrol point's it waits at, a
+            // Use Item At's (`Ai::idle_marker`, #5544).
+            r.stand = still.then(|| self.ai.idle_marker(game, r.actor).and_then(|m| game.world.placed.get(m).map(|p| p.base)));
             // Doors that open in place: when it starts waiting and when it walks on.
             match (agent.waiting_at, r.waiting) {
                 (Some(d), w) if w.is_none_or(|w| w.0 != d) => {
@@ -4554,6 +4570,7 @@ type Moves<'w, 's> = (
     ResMut<'w, crate::door_fade::DoorFades>,
     MessageWriter<'w, nvf_play::world_sounds::DoorPassed>,
     Option<ResMut<'w, crate::attack_anims::AttackTravel>>,
+    Option<Res<'w, nvf_play::codemod_p4a::RootMotionOverride>>,
     Option<MessageReader<'w, 's, nvf_play::combat::Knockback>>,
     Option<MessageReader<'w, 's, nvf_play::Travel>>,
     Option<ResMut<'w, nvf_play::loading::Loading>>,
@@ -4625,7 +4642,7 @@ pub fn drive(
     mut doors: ResMut<nvf_play::doors::Doors>,
     (script, mut sim, mut phys, mut blocks): PlayState,
     (seated, hours, flinches, fighters, idle_holds, mut refusals, stances): Held,
-    (mut door_fades, mut door_sounds, mut travel, mut knocks, trips, mut screen, asked): Moves,
+    (mut door_fades, mut door_sounds, mut travel, mod_root, mut knocks, trips, mut screen, asked): Moves,
 ) {
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
     // there is no menu and no such message).
@@ -4704,6 +4721,15 @@ pub fn drive(
     // How far attack clips carry actors (`attack_anims.rs`), from the frame before.
     if let Some(t) = travel.as_deref_mut() {
         res.core.travel = t.take();
+    }
+    // And how far a code mod's root motion carries those standing without a walk
+    // (`codemod_p4a::RootMotionOverride::carried`): carried the same way.
+    res.core.mod_carried.clear();
+    for (&id, d) in mod_root.as_deref().map(|r| &r.carried).into_iter().flatten() {
+        let t = res.core.travel.entry(id).or_default();
+        t[0] += d[0];
+        t[1] += d[1];
+        res.core.mod_carried.insert(id);
     }
     // Melee blows' knockbacks on actors (`nvf_play::combat`).
     for k in knocks.iter_mut().flat_map(|k| k.read()).filter(|k| k.form_id != FormId::PLAYER_REF.0) {
@@ -6204,6 +6230,31 @@ pub(crate) mod tests {
         assert_eq!(bodies(&mut app, world_root), (vec![stray], vec![stray]));
     }
 
+    /// On a co-op host, another player's stand-in (a created actor of this world,
+    /// `Game::coop_actors`) is co-op's to draw as its puppet: it is never a resident, so
+    /// the world does not draw it a second body; an actor a script created still is
+    /// (#6070).
+    #[test]
+    fn a_co_op_player_s_stand_in_is_not_a_resident() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::{actor_forms, empty_world_data, game, OTHER};
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(actor_forms(vec![])));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut world = fnv_sim::World::new(forms, refs, Default::default());
+        let room = FormId(0x500);
+        let made = world.place(OTHER, Some(room), [0.0; 3], [0.0; 3], 1).unwrap();
+        let guest = world.place(OTHER, Some(room), [50.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+        let mut g = game(world);
+        g.coop_actors.insert(guest, "Guest".into());
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.take_created(&g);
+        let taken: Vec<FormId> = residents.core.list.iter().map(|r| r.actor).collect();
+        assert_eq!(taken, vec![made]);
+        // Taken again on a later frame (`take_created` runs on every full pass): still not.
+        residents.core.take_created(&g);
+        assert_eq!(residents.core.list.len(), 1);
+    }
+
     fn placed_ref(id: FormId, sig: [u8; 4], base: FormId, cell: FormId, persistent: bool, teleport: Option<fnv_sim::refs::Teleport>) -> fnv_sim::refs::PlacedRef {
         fnv_sim::refs::PlacedRef {
             id,
@@ -6234,6 +6285,7 @@ pub(crate) mod tests {
             primitive: None,
             activate_parents: Vec::new(),
             parent_activate_only: false,
+            ignored_by_sandbox: false,
             prompt: None,
             radiation: None,
             radius: None,
