@@ -66,6 +66,8 @@ pub enum ControlRow {
     Sensitivity(InputDevice),
     /// A device's Vertical Sensitivity, a multiple of its horizontal look (#2201).
     Vertical(InputDevice),
+    /// A device's Pixel Velocity Match toggle: Monitor Distance 0% scaling while aiming.
+    AimPixelVelocity(InputDevice),
     /// A device's Aim Sensitivity: its look while aiming down the sights or through a scope,
     /// a multiple of the unzoomed look [design: owner 2026-11-15].
     AimSensitivity(InputDevice),
@@ -89,7 +91,7 @@ impl ControlRow {
     pub fn rows(device: InputDevice) -> Vec<ControlRow> {
         let mut out = vec![ControlRow::Device, ControlRow::AutomaticInput];
         out.extend(GAME_CONTROLS.iter().filter(|(c, _, _)| has_row(*c, device)).map(|(c, _, _)| ControlRow::Binding(*c, device)));
-        out.extend([ControlRow::Invert, ControlRow::Sensitivity(device), ControlRow::Vertical(device), ControlRow::AimSensitivity(device)]);
+        out.extend([ControlRow::Invert, ControlRow::Sensitivity(device), ControlRow::Vertical(device), ControlRow::AimPixelVelocity(device), ControlRow::AimSensitivity(device)]);
         if device == InputDevice::Controller {
             out.extend([ControlRow::Rumble, ControlRow::HoldTime, ControlRow::DoubleTap, ControlRow::ComboWindow]);
         }
@@ -104,7 +106,7 @@ impl ControlRow {
         }
         out.push(ControlRow::Invert);
         for d in [InputDevice::KeyboardMouse, InputDevice::Controller] {
-            out.extend([ControlRow::Sensitivity(d), ControlRow::Vertical(d), ControlRow::AimSensitivity(d)]);
+            out.extend([ControlRow::Sensitivity(d), ControlRow::Vertical(d), ControlRow::AimPixelVelocity(d), ControlRow::AimSensitivity(d)]);
         }
         out.extend([ControlRow::Rumble, ControlRow::HoldTime, ControlRow::DoubleTap, ControlRow::ComboWindow]);
         out
@@ -120,16 +122,18 @@ impl ControlRow {
             ControlRow::Invert => GAME_CONTROLS.len() + 2,
             ControlRow::Sensitivity(_) => GAME_CONTROLS.len() + 3,
             ControlRow::Vertical(_) => GAME_CONTROLS.len() + 4,
-            ControlRow::AimSensitivity(_) => GAME_CONTROLS.len() + 5,
-            ControlRow::Rumble => GAME_CONTROLS.len() + 6,
-            ControlRow::HoldTime => GAME_CONTROLS.len() + 7,
-            ControlRow::DoubleTap => GAME_CONTROLS.len() + 8,
-            ControlRow::ComboWindow => GAME_CONTROLS.len() + 9,
+            ControlRow::AimPixelVelocity(_) => GAME_CONTROLS.len() + 5,
+            ControlRow::AimSensitivity(_) => GAME_CONTROLS.len() + 6,
+            ControlRow::Rumble => GAME_CONTROLS.len() + 7,
+            ControlRow::HoldTime => GAME_CONTROLS.len() + 8,
+            ControlRow::DoubleTap => GAME_CONTROLS.len() + 9,
+            ControlRow::ComboWindow => GAME_CONTROLS.len() + 10,
         }
     }
 
     /// The row as the log and the test aids name it (`device`, `bind:Jump`,
-    /// `padbind:Jump`, `invert`, `sensitivity`, `vertical`, `aim-sensitivity`, `rumble`).
+    /// `padbind:Jump`, `invert`, `sensitivity`, `vertical`, `aim-pixel-velocity`,
+    /// `aim-sensitivity`, `rumble`).
     pub fn name(self) -> String {
         match self {
             ControlRow::Device => "device".into(),
@@ -139,6 +143,7 @@ impl ControlRow {
             ControlRow::Invert => "invert".into(),
             ControlRow::Sensitivity(_) => "sensitivity".into(),
             ControlRow::Vertical(_) => "vertical".into(),
+            ControlRow::AimPixelVelocity(_) => "aim-pixel-velocity".into(),
             ControlRow::AimSensitivity(_) => "aim-sensitivity".into(),
             ControlRow::Rumble => "rumble".into(),
             ControlRow::HoldTime => "hold-time".into(),
@@ -168,6 +173,7 @@ impl ControlRow {
             "invert" => ControlRow::Invert,
             "sensitivity" => ControlRow::Sensitivity(device),
             "vertical" => ControlRow::Vertical(device),
+            "aim-pixel-velocity" => ControlRow::AimPixelVelocity(device),
             "aim-sensitivity" => ControlRow::AimSensitivity(device),
             "rumble" if device == InputDevice::Controller => ControlRow::Rumble,
             "hold-time" if device == InputDevice::Controller => ControlRow::HoldTime,
@@ -849,6 +855,7 @@ pub fn normalize(layout: &ResolvedLayout, list: &[Setting], scope: SettingsScope
         RowId::Control(ControlRow::Binding(c, _)) => Some(RowId::Control(ControlRow::Binding(c, vis.device))),
         RowId::Control(ControlRow::Sensitivity(_)) => Some(RowId::Control(ControlRow::Sensitivity(vis.device))),
         RowId::Control(ControlRow::Vertical(_)) => Some(RowId::Control(ControlRow::Vertical(vis.device))),
+        RowId::Control(ControlRow::AimPixelVelocity(_)) => Some(RowId::Control(ControlRow::AimPixelVelocity(vis.device))),
         RowId::Control(ControlRow::AimSensitivity(_)) => Some(RowId::Control(ControlRow::AimSensitivity(vis.device))),
         RowId::Control(ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow) => Some(RowId::Control(ControlRow::Device)),
         RowId::Control(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => None,
@@ -880,7 +887,7 @@ pub fn shown_as(list: &[Setting], id: RowId, vis: &Visibility) -> Option<RowId> 
             RowId::Setting(j) if j != i => shown_as(list, p, vis),
             _ => Some(p),
         }),
-        RowId::Control(ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimSensitivity(d)) if d != vis.device => Some(RowId::Control(ControlRow::Device)),
+        RowId::Control(ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimPixelVelocity(d) | ControlRow::AimSensitivity(d)) if d != vis.device => Some(RowId::Control(ControlRow::Device)),
         RowId::Control(ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow) if vis.device != InputDevice::Controller => Some(RowId::Control(ControlRow::Device)),
         RowId::Control(_) | RowId::Heading(_) | RowId::Group | RowId::Package(_) => Some(id),
     }
@@ -1246,8 +1253,8 @@ mod tests {
         // The Controls tab: its own rows in the table's categories, the controller's with a controller only.
         let c = |device| names(&list, &project(&l, &list, SettingsScope::Tab(CONTROLS_TAB), &Visibility { device, ..Visibility::default() }, &NONE, &open()));
         let kb = c(InputDevice::KeyboardMouse);
-        assert_eq!(kb[..10], ["[Input]", "device", "automatic-input", "", "[Look]", "invert", "sensitivity", "vertical", "aim-sensitivity", ""]);
-        assert_eq!(kb[10..12], ["[Movement]", "bind:Forward"]);
+        assert_eq!(kb[..11], ["[Input]", "device", "automatic-input", "", "[Look]", "invert", "sensitivity", "vertical", "aim-pixel-velocity", "aim-sensitivity", ""]);
+        assert_eq!(kb[11..13], ["[Movement]", "bind:Forward"]);
         assert_eq!(kb.iter().filter(|n| n.starts_with("bind:")).count(), GAME_CONTROLS.len() - crate::bindings::PAD_ONLY.len(), "every control with a key once");
         let pad = c(InputDevice::Controller);
         assert_eq!(pad[..9], ["[Input]", "device", "button-style", "automatic-input", "rumble", "hold-time", "double-tap", "combo-window", ""]);
@@ -1491,7 +1498,7 @@ mod tests {
         for c in ControlRow::all() {
             assert!(l.control_placement(&c.table_name()).is_some(), "{} has no place", c.name());
             assert_eq!(ControlRow::of_table(&c.table_name(), match c {
-                ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimSensitivity(d) => d,
+                ControlRow::Binding(_, d) | ControlRow::Sensitivity(d) | ControlRow::Vertical(d) | ControlRow::AimPixelVelocity(d) | ControlRow::AimSensitivity(d) => d,
                 _ => InputDevice::Controller,
             }), Some(c));
         }

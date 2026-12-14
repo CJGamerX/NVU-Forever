@@ -49,6 +49,7 @@ fn placed(id: FormId, base: FormId, pos: [f32; 3]) -> PlacedRef {
         primitive: None,
         activate_parents: vec![],
         parent_activate_only: false,
+        ignored_by_sandbox: false,
         prompt: None,
         radiation: None,
         radius: None,

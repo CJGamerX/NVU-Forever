@@ -1,13 +1,17 @@
-//! The thin surface buffer's shader side (#6151, slice S1; nvforever surface_buffer.rs,
-//! engine/vendor/README.md): bevy_pbr's `FragmentOutput` gains one `nvf_surface_<n>` member a
-//! target under the def `NVF_SURFACE_BUFFER`, which the mesh pipeline pushes only with the key
-//! bit. Three things are held here, without a render device:
+//! The thin surface buffer's shader side (#6151, slices S1 and S2; nvforever surface_buffer.rs,
+//! nvf-assets surface_buffer.wesl, engine/vendor/README.md): bevy_pbr's `FragmentOutput` gains
+//! one `nvf_surface_<n>` member a target under the def `NVF_SURFACE_BUFFER`, which the mesh
+//! pipeline pushes only with the key bit, and the NIF main pass writes them where it read the
+//! view's reflection cube. Held here, without a render device:
 //!
-//! - without the def, every world material composes to the very text it did before the member
-//!   was written (the switch off is main);
-//! - with it, every material that returns `FragmentOutput` composes and validates, with an output
-//!   at location 1; the first-person entry point returns its own struct without one (its
-//!   pipelines turn the targets' writes off, nvf-assets nif_material.rs);
+//! - without the def, every world material composes to the very text it did before the buffer
+//!   (its members and the NIF writer's lines taken out): the switch off is main;
+//! - with it, every material that returns `FragmentOutput` composes and validates, with outputs
+//!   at locations 1 and 2; the first-person entry point's own struct has them too, written 0;
+//! - the NIF writer is in the composed text only with the reflection gate's opt-in and the view's
+//!   cube (display-value and Physical lighting; the probe array's binding array is beyond the
+//!   validator here), and never for skin,
+//!   eyes, hair or a first-person shape; nvforever's passes over the buffer compose and validate;
 //! - a `FragmentOutput` local that sets no `nvf_surface_<n>` writes zero on SPIR-V, HLSL and MSL:
 //!   Naga's back ends zero-initialise a local declared without a value (plan of #6151, risk 1).
 
@@ -16,6 +20,7 @@ use support::{Compiled, Compiler};
 
 const DEF: &str = "NVF_SURFACE_BUFFER";
 const FORWARD_IO: &str = "bevy_pbr/render/forward_io.wesl";
+const NIF: &str = "nvf_assets/nif_material.wesl";
 
 /// The world materials whose main pass returns bevy_pbr's forward `FragmentOutput`, with the
 /// defs of their common variants (as ambient_occlusion_lighting.rs lists them).
@@ -29,9 +34,31 @@ const MATERIALS: &[(&str, &[&str])] = &[
     ("bevy_pbr/render/pbr.wesl", &["ENVIRONMENT_MAP"]),
 ];
 
+fn source(relative: &str) -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join(relative);
+    std::fs::read_to_string(path).unwrap_or_else(|_| panic!("{relative}")).replace("\r\n", "\n")
+}
+
 fn forward_io_source() -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().join("vendor/bevy_pbr/src/render/forward_io.wesl");
-    std::fs::read_to_string(path).expect("forward_io.wesl").replace("\r\n", "\n")
+    source("vendor/bevy_pbr/src/render/forward_io.wesl")
+}
+
+fn nif_source() -> String {
+    source("nvf-assets/src/nif_material.wesl")
+}
+
+/// `text` once in `out`, taken out.
+fn cut(out: &mut String, text: &str) {
+    assert_eq!(out.matches(text).count(), 1, "{text}");
+    *out = out.replacen(text, "", 1);
+}
+
+/// From `from` through `through` (the first `through` after it), once in `out`, taken out.
+fn cut_span(out: &mut String, from: &str, through: &str) {
+    assert_eq!(out.matches(from).count(), 1, "{from}");
+    let start = out.find(from).unwrap();
+    let end = start + out[start..].find(through).unwrap_or_else(|| panic!("{through} after {from}")) + through.len();
+    out.replace_range(start..end, "");
 }
 
 /// forward_io.wesl as it was before the buffer: its lines in `FragmentOutput` taken out.
@@ -42,11 +69,30 @@ fn without_the_buffer(source: &str) -> String {
         "    // bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`, in its order, under the def bevy_pbr's\n",
         "    // mesh pipeline pushes with `MeshPipelineKey::NVF_SURFACE_BUFFER`. Unset, it is zero.\n",
         "    @if(NVF_SURFACE_BUFFER)\n    @location(1) nvf_surface_0: vec4<f32>,\n",
+        "    @if(NVF_SURFACE_BUFFER)\n    @location(2) nvf_surface_1: vec4<f32>,\n",
     ] {
-        assert_eq!(out.matches(line).count(), 1, "{line}");
-        out = out.replacen(line, "", 1);
+        cut(&mut out, line);
     }
     assert!(!out.contains(DEF) && !out.contains("nvf_surface_"), "every line of the buffer found");
+    out
+}
+
+/// The condition of every line of the NIF writer (nif_material.wesl).
+const WRITER: &str = "@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY)";
+
+/// nif_material.wesl as it was before the buffer: the writer's import, functions and lines, and
+/// the first-person struct's members taken out, its return as it was.
+fn nif_without_the_buffer(source: &str) -> String {
+    let mut out = source.to_string();
+    cut(&mut out, &format!("// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).\n{WRITER} import nvf_assets::surface_buffer::{{nvf_surface_0, nvf_surface_1, MARK_VIEW_CUBE, MARK_PROBES}};\n"));
+    cut_span(&mut out, "\n// [design, #6151] The thin surface buffer's weight W", "    return MARK_VIEW_CUBE;\n}\n");
+    cut_span(&mut out, "    // The thin surface buffer's targets (#6151, bevy_pbr forward_io.wesl's members), written 0:\n", "    @location(2) nvf_surface_1: vec4<f32>,\n");
+    cut(&mut out, "    @if(!NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));\n    @if(NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z), vec4(0.0), vec4(0.0));\n");
+    out = out.replacen("    let out = nif_fragment(in, is_front);\n", "    let out = nif_fragment(in, is_front);\n    return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));\n", 1);
+    cut_span(&mut out, "        // [design, #6151] The thin surface buffer (nvf_assets surface_buffer.wesl), where the\n", "            out.nvf_surface_1 = vec4(nvf_surface_cube_weight(");
+    cut(&mut out, "pbr_input.material.base_color.rgb, pbr_input.material.metallic, pbr_input.material.reflectance, pbr_input.material.perceptual_roughness, pbr_input.N, pbr_input.V, pbr_input.specular_occlusion), 0.0);\n        }\n");
+    cut_span(&mut out, "    // [design, #6151] The surface buffer's weight: W times what the lit colour kept on its way\n", "        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_fog_t);\n    }\n");
+    assert!(!out.contains(DEF) && !out.contains("nvf_surface") && !out.contains("6151"), "every line of the buffer found");
     out
 }
 
@@ -99,10 +145,20 @@ fn no_def_composes_as_main() {
     let before = without_the_buffer(&forward_io_source());
     let mut extras: Vec<(&str, Vec<&str>)> = MATERIALS.iter().map(|(s, d)| (*s, d.to_vec())).collect();
     extras.push(("nvf_assets/nif_material.wesl", vec!["FIRST_PERSON_DEPTH"]));
+    // The writer's own variants: with the gate's opt-in and the view's cube (it is compiled out
+    // without the def all the same).
+    extras.push((NIF, vec!["ENVIRONMENT_MAP", "NVF_PBR_REFLECT"]));
+    // Not MULTIPLE_LIGHT_PROBES_IN_ARRAY: its `binding_array` of cubes is beyond the capabilities
+    // the support's validator allows (no test of this crate composes the array path).
+    extras.push((NIF, vec!["ENVIRONMENT_MAP", "NVF_PBR_REFLECT", "MAY_DISCARD"]));
+    let nif_before = nif_without_the_buffer(&nif_source());
     for (shader, extra) in extras {
-        let now = Compiler::with_ambient_occlusion_hook().compile(shader, &extra).wgsl.clone();
-        let mut then = Compiler::with_ambient_occlusion_hook();
+        let gate = extra.contains(&"NVF_PBR_REFLECT");
+        let compiler = || if gate { Compiler::with_reflection_gate() } else { Compiler::with_ambient_occlusion_hook() };
+        let now = compiler().compile(shader, &extra).wgsl.clone();
+        let mut then = compiler();
         then.register(FORWARD_IO, before.clone());
+        then.register(NIF, nif_before.clone());
         let then = then.compile(shader, &extra).wgsl.clone();
         assert!(!now.contains("nvf_surface_"), "{shader} {extra:?}: a member of the buffer composed without the def");
         assert_eq!(now.len(), then.len(), "{shader} {extra:?}: the composed text's length differs without the def");
@@ -115,7 +171,7 @@ fn no_def_composes_as_main() {
 }
 
 #[test]
-fn opaque_materials_write_location_1_under_def() {
+fn opaque_materials_write_locations_1_and_2_under_def() {
     let mut compiler = Compiler::with_ambient_occlusion_hook();
     for (shader, extra) in MATERIALS {
         let off = compiler.compile(shader, extra);
@@ -126,14 +182,71 @@ fn opaque_materials_write_location_1_under_def() {
         let on = compiler.compile(shader, &defs);
         let mut locations = fragment_locations(&on);
         locations.sort();
-        assert_eq!(locations, vec![0, 1], "{shader} {defs:?}");
-        assert!(on.wgsl.contains("nvf_surface_0"), "{shader} {defs:?}");
+        assert_eq!(locations, vec![0, 1, 2], "{shader} {defs:?}");
+        assert!(on.wgsl.contains("nvf_surface_0") && on.wgsl.contains("nvf_surface_1"), "{shader} {defs:?}");
     }
-    // The first-person entry point squeezes its depth and returns its own struct: it composes
-    // with the def and has no output for the buffer, so its pipelines must not write the
-    // targets (bevy_pbr `nvf_surface_buffer_writes_off`, called by nif_material.rs).
-    let first_person = compiler.compile("nvf_assets/nif_material.wesl", &["FIRST_PERSON_DEPTH", DEF]);
+    // The first-person entry point squeezes its depth and returns its own struct, which has the
+    // buffer's outputs under the def (written 0: "no data" under the arms and weapon) and none
+    // without it.
+    let first_person = compiler.compile(NIF, &["FIRST_PERSON_DEPTH"]);
     assert_eq!(fragment_locations(&first_person), vec![0]);
+    let first_person = compiler.compile(NIF, &["FIRST_PERSON_DEPTH", DEF]);
+    let mut locations = fragment_locations(&first_person);
+    locations.sort();
+    assert_eq!(locations, vec![0, 1, 2]);
+}
+
+/// Whether the composed NIF fragment has the writer (its weight function).
+fn writes(compiled: &Compiled) -> bool {
+    compiled.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains("nvf_surface_cube_weight")))
+}
+
+/// The NIF writer is there only where the gate lets the fragment read the view's cube, in the
+/// display-value and the Physical light loops; never for skin or a first-person shape.
+/// Every variant validates. The probe array (MULTIPLE_LIGHT_PROBES_IN_ARRAY, the mark's second
+/// value) is left out: its `binding_array` of cubes is beyond the support's validator.
+#[test]
+fn the_nif_writer_is_where_the_cube_is_read() {
+    let cube = ["ENVIRONMENT_MAP", "NVF_PBR_REFLECT", DEF];
+    for (physical, mut compiler) in [(false, Compiler::with_reflection_gate()), (true, Compiler::with_physical_pbr_and_pairing())] {
+        let mut variants: Vec<(Vec<&'static str>, bool)> = vec![
+            (cube.to_vec(), true),
+            ([&cube[..], &["MAY_DISCARD"][..]].concat(), true),
+            ([&cube[..], &["DISTANCE_FOG", "NVF_AMBIENT_OCCLUSION"][..]].concat(), true),
+            ([&cube[..], &["FIRST_PERSON_DEPTH", "SHADE_LIGHT"][..]].concat(), false),
+            (vec!["ENVIRONMENT_MAP", DEF], false),
+            (vec!["NVF_PBR_REFLECT", DEF], false),
+            (cube[..2].to_vec(), false),
+        ];
+        if physical {
+            for (defs, _) in &mut variants {
+                defs.push("NVF_PHYSICAL_PBR");
+            }
+        }
+        for (defs, expected) in variants {
+            let compiled = compiler.compile(NIF, &defs);
+            assert_eq!(writes(&compiled), expected, "physical={physical} {defs:?}");
+        }
+    }
+    // Skin: its sky reflection is the subsurface hook's own (nvforever sss/hook.rs), not the
+    // cube's plain weight, so no writer (physical_pbr.rs's split skin, with the opt-in).
+    let skin = ["NVF_PHYSICAL_PBR", "ENVIRONMENT_MAP", "NVF_SKIN_SSS", "NVF_SKIN_SPLIT", "NVF_SKIN_ALBEDO", "DEPTH_PREPASS", "NVF_PBR_REFLECT", DEF];
+    assert!(!writes(&Compiler::with_sss(true).compile(NIF, &skin)), "{skin:?}");
+}
+
+/// nvforever's passes over the buffer: the first-sample resolve, the developer view in each of
+/// its channels and the count.
+#[test]
+fn the_buffer_passes_compose() {
+    let mut compiler = Compiler::with_ambient_occlusion_hook();
+    let resolve = compiler.compile("nvforever/surface_buffer_resolve.wesl", &[]);
+    assert!(resolve.module.entry_points.iter().any(|e| e.name == "resolve" && e.stage == naga::ShaderStage::Fragment));
+    for def in ["VIEW_NORMAL", "VIEW_ROUGHNESS", "VIEW_MARK", "VIEW_WEIGHT"] {
+        let view = compiler.compile("nvforever/surface_buffer_view.wesl", &[def]);
+        assert!(view.module.entry_points.iter().any(|e| e.name == "view" && e.stage == naga::ShaderStage::Fragment), "{def}");
+    }
+    let count = compiler.compile("nvforever/surface_buffer_count.wesl", &[]);
+    assert!(count.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
 }
 
 /// The production local is a plain `var out: FragmentOutput;`: no value of its own, so each
@@ -175,7 +288,7 @@ fn production_output_locals_have_no_initial_value() {
     }
 }
 
-/// A fragment that sets the colour alone, as every material does in this slice.
+/// A fragment that sets the colour alone, as every material but the NIF writer does.
 const UNWRITTEN: &str = "
 struct FragmentOutput {
     @location(0) color: vec4<f32>,

@@ -34,6 +34,9 @@
 //!   braces (`crate::dialogue::shown_text`). A line said where the player does not hear
 //!   it (another cell, or too faint to be heard: `crate::voice::SUBTITLE_MIN_GAIN`) has no
 //!   subtitle.
+//!   With Overheard subtitles off (on by default, #7527) a line outside the conversation is
+//!   logged, not drawn, unless a script forces it; with Talk subtitles off the dialogue
+//!   menu leaves its response out (`crate::voice`, the two switches, #7519).
 //!   While the player is in a conversation no other line is drawn: the actors' lines to
 //!   each other stay in the log only [owner's playtest list 5, item 74:
 //!   Joe Cobb's line to Trudy over the player's conversation with her].
@@ -325,6 +328,7 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
     // In a conversation with the player only the dialogue menu's own line is on screen.
     let talking = g.dialogue.is_some();
     let mut wheel = None;
+    let general = crate::voice::general_subtitles();
     for s in &g.speech {
         crate::hud_probe::add(crate::hud_probe::K::SubSpeech, 1);
         // A line the player does not hear has no subtitle (`crate::voice::audible`),
@@ -336,7 +340,8 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
         // Heard where it is said: through a talking activator, at the activator, with no
         // distance attenuation (`crate::voice::subtitle_in_reach`).
         let heard = crate::voice::audible_line(sim, player, s.place(), s.through.is_some(), (reach > 0.0).then_some(reach));
-        if !heard && !g.always_subtitles(s.speaker) && !s.force_subtitles && !s.two_d {
+        let forced = g.always_subtitles(s.speaker) || s.force_subtitles;
+        if !heard && !forced && !s.two_d {
             continue;
         }
         crate::hud_probe::add(crate::hud_probe::K::SubHeard, 1);
@@ -360,10 +365,19 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
             wheel = Some(text);
             continue;
         }
-        subs.push(format!("{who}: {text}{}", if talking { " (not drawn: in dialogue)" } else { "" }));
+        // Overheard subtitles off: heard, logged, not drawn (#7519, `crate::voice::overheard_drawn`).
+        let drawn = crate::voice::overheard_drawn(general, forced);
+        let held = if talking {
+            " (not drawn: in dialogue)"
+        } else if !drawn {
+            " (not drawn: overheard subtitles off)"
+        } else {
+            ""
+        };
+        subs.push(format!("{who}: {text}{held}"));
         crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
         crate::hud_probe::add(crate::hud_probe::K::SubBytes, subs.last().map_or(0, String::len) as u64);
-        if !talking {
+        if !talking && drawn {
             if g.tweaks.subtitle_names {
                 crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
                 crate::hud_probe::add(crate::hud_probe::K::SubBytes, (who.len() + 2 + text.len()) as u64);
@@ -373,9 +387,11 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
         }
     }
     // The response being said in the conversation with the player: drawn by the dialogue
-    // menu (`crate::dialogue_menu`), logged with the others.
+    // menu (`crate::dialogue_menu`), logged with the others; with Talk subtitles off the
+    // menu leaves it out (`crate::dialogue::view_named`, #7519).
+    let talk = crate::voice::dialogue_subtitles();
     let before = subs.len();
-    subs.extend(crate::dialogue::subtitle(g, sim));
+    subs.extend(crate::dialogue::subtitle(g, sim).map(|line| if talk { line } else { format!("{line} (not drawn: talk subtitles off)") }));
     let logged = subs.join("\n");
     if crate::hud_probe::on() {
         // The dialogue menu's line and the joined log text.

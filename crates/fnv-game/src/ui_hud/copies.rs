@@ -260,6 +260,16 @@ pub fn build(ui: &mut Ui) {
     }
     if let Some(tile) = find(ui, "ReticleCenter/reticle_center") {
         num(ui, tile, "depth", 1.0);
+        // [design] The crosshair's own alpha, there to be read when the template leaves it
+        // out, as the ammo copy's below: the renderer already draws the picture at 255,
+        // and an absent trait otherwise reads -999. A mod crosshair that hides this
+        // picture and draws its own copies this alpha to its tiles every frame, so at
+        // -999 no crosshair showed at all [hypothesis: the original keeps a readable
+        // alpha here, 255 while the crosshair shows; hud.md §14.4]. A template's own
+        // alpha wins, and later script writes stay: this runs only when copies are built.
+        if ui.tile(tile).trait_index("alpha").is_none() {
+            num(ui, tile, "alpha", 255.0);
+        }
     }
     for (path, text) in [
         ("HitPoints/justify_left_text", "HP"),

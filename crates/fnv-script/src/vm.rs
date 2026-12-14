@@ -93,14 +93,44 @@ pub fn to_int_storage(x: f64) -> i32 {
 /// a double [observed: `set x to 3000000000` stores 2147483647 in float and integer
 /// variables alike, `3000000000.5` stores 3000000000.5 in a float; the compiler writes
 /// `-3000000000` as `3000000000 ~`, which gives −2147483647; scripts.md §4.1].
+///
+/// Every evaluation of a number token comes here, so the text is read in one pass with no
+/// second scan: it gives what `text.parse::<u64>()` after a search for `.` gave. Text with
+/// a `.` anywhere keeps `value`. Otherwise digits alone (at least one) give their number
+/// capped at 2147483647, also when they overflow a `u64`; one leading `+` before digits
+/// alone gives their number capped the same way, but `value` when they overflow (the
+/// parse failed and the text was not all digits); anything else (empty, a lone `+`, a
+/// `-`, a letter) keeps `value`. The token's text stays in the IR as it is (the
+/// decompiler and the tests read it), so the value is not stored a second time there.
 pub fn literal(text: &str, value: f64) -> f64 {
-    if text.contains('.') {
-        return value;
+    let bytes = text.as_bytes();
+    let (plus, digits) = match bytes.split_first() {
+        Some((&b'+', rest)) => (true, rest),
+        _ => (false, bytes),
+    };
+    let mut n: u64 = 0;
+    let mut overflow = false;
+    let mut digits_only = !digits.is_empty();
+    for &b in digits {
+        match b {
+            b'.' => return value,
+            b'0'..=b'9' => match n.checked_mul(10).and_then(|m| m.checked_add(u64::from(b - b'0'))) {
+                Some(m) => n = m,
+                None => overflow = true,
+            },
+            _ => digits_only = false,
+        }
     }
-    match text.parse::<u64>() {
-        Ok(v) => v.min(i32::MAX as u64) as f64,
-        Err(_) if text.bytes().all(|b| b.is_ascii_digit()) && !text.is_empty() => i32::MAX as f64,
-        Err(_) => value,
+    if !digits_only {
+        value
+    } else if overflow {
+        if plus {
+            value
+        } else {
+            i32::MAX as f64
+        }
+    } else {
+        n.min(i32::MAX as u64) as f64
     }
 }
 
@@ -227,6 +257,13 @@ pub trait Host {
     /// budget ([`RunOpts::max_steps`]) holds for the whole call tree [#1991]; `None`: each
     /// run counts its own.
     fn shared_steps(&mut self) -> Option<&mut u64> {
+        None
+    }
+    /// A larger step budget the host grants the run now, asked only when the count
+    /// passes [`RunOpts::max_steps`]; `None` keeps the budget and the run stops there.
+    /// The game grants one to a run that took a once-per-start branch (GetGameRestarted,
+    /// GetGameLoaded), whose loops over every loaded form are finite [design].
+    fn raised_step_budget(&mut self) -> Option<u64> {
         None
     }
     /// How a variable is stored (the extender's `string_var` and `array_var` hold ids).
@@ -487,6 +524,65 @@ impl EvalStack {
             Some(self.inline[self.len])
         } else {
             self.spill.pop()
+        }
+    }
+}
+
+/// Arguments of a classic call [`Vm::call`] keeps in place before it uses the heap; a
+/// function of the game's takes a few (`GetAV Strength`, `SetPos z 10`, `PlaceAtMe x 1`)
+/// [hypothesis: not counted over the masters; more only allocate, as before].
+const CALL_INLINE_ARGS: usize = 8;
+
+/// The evaluated arguments of one classic call: up to [`CALL_INLINE_ARGS`] in place, more
+/// in a vector. Every classic call (each function in a condition or a `Set`, every frame)
+/// built a vector of its arguments, one allocation per call that has any [observed:
+/// 2026-12-12, the script profiler, 244-plugin load order: scripts average 2.1 ms a frame,
+/// EnhancedMovementSprintScript runs 186 times a frame at 1.6 µs a run with ~1.7 statements
+/// a run; the share of that the vector was is a hypothesis]. Safe code, unlike the
+/// `MaybeUninit` buffer of [`Vm::xcall`]: unused places hold a payload-free placeholder.
+/// Invariant: while `!spilled` the arguments are `buf[..len]` and `heap` is empty (never
+/// allocated); once `spilled` they are all in `heap`.
+struct CallArgs {
+    buf: [ArgValue; CALL_INLINE_ARGS],
+    len: usize,
+    heap: Vec<ArgValue>,
+    spilled: bool,
+}
+
+impl CallArgs {
+    /// Room for `count` arguments: in place when they fit, else on the heap from the start.
+    fn new(count: usize) -> Self {
+        let spilled = count > CALL_INLINE_ARGS;
+        CallArgs {
+            buf: [const { ArgValue::Enum(0) }; CALL_INLINE_ARGS],
+            len: 0,
+            heap: if spilled { Vec::with_capacity(count) } else { Vec::new() },
+            spilled,
+        }
+    }
+
+    /// The next argument, in order; past the room in place the arguments move to the heap.
+    fn push(&mut self, v: ArgValue) {
+        if !self.spilled {
+            if self.len < CALL_INLINE_ARGS {
+                self.buf[self.len] = v;
+                self.len += 1;
+                return;
+            }
+            self.heap.reserve(self.len + 1);
+            for a in &mut self.buf[..self.len] {
+                self.heap.push(std::mem::replace(a, ArgValue::Enum(0)));
+            }
+            self.spilled = true;
+        }
+        self.heap.push(v);
+    }
+
+    fn as_slice(&self) -> &[ArgValue] {
+        if self.spilled {
+            self.heap.as_slice()
+        } else {
+            &self.buf[..self.len]
         }
     }
 }
@@ -875,7 +971,10 @@ impl<'t, 'h> Vm<'t, 'h> {
             None => self.steps,
         };
         if used > self.opts.max_steps {
-            return Err(VmError::Budget(self.opts.max_steps));
+            match self.host.raised_step_budget() {
+                Some(raised) if raised >= used => self.opts.max_steps = raised,
+                _ => return Err(VmError::Budget(self.opts.max_steps)),
+            }
         }
         Ok(())
     }
@@ -1182,7 +1281,7 @@ impl<'t, 'h> Vm<'t, 'h> {
             Some(r) => Some(self.host.ref_value(r).map_err(VmError::Host)?),
             None => None,
         };
-        let mut args = Vec::with_capacity(c.args.len());
+        let mut args = CallArgs::new(c.args.len());
         for a in &c.args {
             match self.arg(a)? {
                 Some(v) => args.push(v),
@@ -1196,7 +1295,7 @@ impl<'t, 'h> Vm<'t, 'h> {
                 }
             }
         }
-        self.host.call(c.opcode, on, &args).map(XVal::from_value).map_err(VmError::Host)
+        self.host.call(c.opcode, on, args.as_slice()).map(XVal::from_value).map_err(VmError::Host)
     }
 
     fn call_classic_extender(&mut self, name: String, c: &Call) -> Result<XVal, VmError> {
@@ -4756,6 +4855,57 @@ mod tests {
         assert_eq!(s.len, 0);
         s.push(Value::Ref(7));
         assert_eq!(s.inline[0], Value::Ref(7));
+    }
+
+    /// A classic call's argument buffer gives its arguments back in order: in place up to
+    /// its room, on the heap when announced as more, and moved to the heap when more come
+    /// than were announced (strings and message variables kept whole).
+    #[test]
+    fn call_args_keep_their_order_in_place_and_on_the_heap() {
+        let arg = |i: usize| match i % 3 {
+            0 => ArgValue::Value(Value::Num(i as f64)),
+            1 => ArgValue::Str(format!("s{i}")),
+            _ => ArgValue::Vars(vec![Value::Ref(i as u32)]),
+        };
+        let expect = |n: usize| (0..n).map(arg).collect::<Vec<_>>();
+        for (announced, pushed) in [(0, 0), (3, 3), (CALL_INLINE_ARGS, CALL_INLINE_ARGS), (CALL_INLINE_ARGS + 4, CALL_INLINE_ARGS + 4), (2, CALL_INLINE_ARGS + 3)] {
+            let mut a = CallArgs::new(announced);
+            for i in 0..pushed {
+                a.push(arg(i));
+            }
+            assert_eq!(a.as_slice(), expect(pushed).as_slice(), "{announced} announced, {pushed} pushed");
+            assert_eq!(a.spilled, pushed > CALL_INLINE_ARGS || announced > CALL_INLINE_ARGS);
+        }
+    }
+
+    /// `literal` in one pass gives what the parse after a search for `.` gave, for every
+    /// shape of text: digits, overflow, a leading `+` (with and without overflow), a `-`,
+    /// points, exponents, hex, spaces, non-ASCII digits and empty text.
+    #[test]
+    fn literal_matches_the_two_pass_reading() {
+        fn before(text: &str, value: f64) -> f64 {
+            if text.contains('.') {
+                return value;
+            }
+            match text.parse::<u64>() {
+                Ok(v) => v.min(i32::MAX as u64) as f64,
+                Err(_) if text.bytes().all(|b| b.is_ascii_digit()) && !text.is_empty() => i32::MAX as f64,
+                Err(_) => value,
+            }
+        }
+        let texts = [
+            "", "0", "1", "42", "007", "2147483646", "2147483647", "2147483648", "3000000000",
+            "18446744073709551615", "18446744073709551616", "99999999999999999999999", "+", "+5", "+0",
+            "+2147483648", "++5", "-", "-5", "-0", "+-5", "+18446744073709551615", "+18446744073709551616",
+            "+99999999999999999999.5", "1.5", ".5", "5.", ".", "+.5", "-1.5", "3000000000.5", "19.50",
+            "1.2.3", "1e5", "1E5", "0x10", " 5", "5 ", "5\n", "abc", "1_000", "\u{0663}", "1\u{0663}",
+            "99999999999999999999x", "x99999999999999999999", "5+", "1,5",
+        ];
+        for text in texts {
+            for value in [0.0, 123.25, -7.5, 3e9, f64::INFINITY] {
+                assert_eq!(literal(text, value).to_bits(), before(text, value).to_bits(), "{text:?} with {value}");
+            }
+        }
     }
 
     /// Releasing an array frees it and, with it, the arrays only it held, nested deeper
