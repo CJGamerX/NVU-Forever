@@ -13,13 +13,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from smoke import runner
 from smoke.plan import plan
-from smoke.scenarios import load_text
+from smoke.scenarios import load
 
 
 class DeathRecoveryLaunchTests(unittest.TestCase):
     def deliver(self, name):
-        registry = Path(os.environ.get("NVF_DEATH_BOUNDARY_REGISTRY", Path(__file__).resolve().parent.parent / "scenarios.toml"))
-        suite = load_text(registry.read_bytes().decode("utf-8"), base=registry.parent)
+        registry = Path(os.environ.get("NVF_DEATH_BOUNDARY_REGISTRY", Path(__file__).resolve().parent.parent / "scenarios"))
+        suite = load(registry)
         selected = [s for s in suite.scenarios if s.name == name]
         self.assertEqual(len(selected), 1)
         launch, = plan(suite, selected, no_merge=True)

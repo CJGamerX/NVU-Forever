@@ -431,6 +431,45 @@ pub fn fetch_latest() -> Result<Option<Latest>, String> {
     Ok(newest(parse_release_list(&text)?))
 }
 
+/// The nightly channel's newest build (docs/design/nightly-channel.md §7): the code-free
+/// repository's `releases/latest`, which is always the newest nightly (they are not marked
+/// pre-release there). One request, next to the news fetch.
+pub const NIGHTLY_LATEST: &str = "https://api.github.com/repos/LootJunkieAzza/NVForever-Nightly/releases/latest";
+/// What a nightly's tag starts with (`nightly-20261212.1`, .github/workflows/nightly.yml).
+pub const NIGHTLY_TAG: &str = "nightly-";
+
+/// A nightly release from `releases/latest`: its version is the build id (`20261212.1`, the
+/// tag without `nightly-`), which sorts by date and then the day's number with
+/// [`cmp_versions`]. `None` for a release that is not a nightly or a draft.
+pub fn parse_nightly_latest(text: &str) -> Result<Option<Latest>, String> {
+    let r: ListedRelease = serde_json::from_str(text).map_err(|e| format!("nightly: {e}"))?;
+    if r.draft {
+        return Ok(None);
+    }
+    let Some(id) = r.tag_name.strip_prefix(NIGHTLY_TAG) else { return Ok(None) };
+    if !is_build_id(id) {
+        return Ok(None);
+    }
+    let version = id.to_string();
+    Ok(Some(Latest { version, ..Latest::from(r) }))
+}
+
+/// Whether `s` is a nightly build id: `YYYYMMDD.N` (the UTC date, then the day's number).
+pub fn is_build_id(s: &str) -> bool {
+    let Some((day, n)) = s.split_once('.') else { return false };
+    day.len() == 8 && day.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() && n.len() <= 4 && n.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The newest nightly, when GitHub answers; `None` when there is none yet (404).
+#[cfg(feature = "desktop")]
+pub fn fetch_nightly_latest() -> Result<Option<Latest>, String> {
+    match get_text(&agent(), NIGHTLY_LATEST) {
+        Ok(text) => parse_nightly_latest(&text),
+        Err(e) if e.contains("404") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The site's next release, if it announces one.
 #[cfg(feature = "desktop")]
 pub fn fetch_next_release() -> Result<Option<NextRelease>, String> {
@@ -531,5 +570,21 @@ mod tests {
         assert_eq!(back[0].title, "T");
         assert_eq!(back[0].image_bytes, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_nightly_is_read_by_its_build_id() {
+        let text = r#"{"tag_name":"nightly-20261212.2","html_url":"https://github.com/LootJunkieAzza/NVForever-Nightly/releases/tag/nightly-20261212.2","body":"notes\r\n","draft":false,
+            "assets":[{"name":"NVForever-nightly-20261212.2-x86_64-pc-windows-msvc.zip","browser_download_url":"https://x/a.zip","size":5}]}"#;
+        let l = parse_nightly_latest(text).unwrap().unwrap();
+        assert_eq!((l.version.as_str(), l.tag.as_str(), l.notes.as_str()), ("20261212.2", "nightly-20261212.2", "notes\n"));
+        assert_eq!(l.assets.len(), 1);
+        // Build ids sort by date, then the day's number.
+        assert!(is_newer("20261212.2", "20261212.1") && is_newer("20261213.1", "20261212.9") && !is_newer("20261212.1", "20261212.1"));
+        // Not a nightly: a stable tag, a draft, an id of another form.
+        for bad in [r#"{"tag_name":"v0.9.3"}"#, r#"{"tag_name":"nightly-20261212.1","draft":true}"#, r#"{"tag_name":"nightly-2026.1"}"#, r#"{"tag_name":"nightly-../x"}"#] {
+            assert_eq!(parse_nightly_latest(bad).unwrap(), None, "{bad}");
+        }
+        assert!(is_build_id("20261212.1") && !is_build_id("0.9.2") && !is_build_id("20261212.") && !is_build_id("20261212"));
     }
 }

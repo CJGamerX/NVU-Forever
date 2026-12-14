@@ -234,12 +234,18 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   is removed at the next evaluation; it is saved with the game.
 - The same package added again while it is still the actor's current one and its goal
   was met (no choice has dropped it yet) begins afresh: the goal is forgotten and the AI
-  takes it up anew, as after ResetAI; added while it still runs, nothing changes
+  takes it up anew, as after ResetAI, and as a newly given package its schedule duration
+  counts again and its start doors and begin script run (#7046); added while it still
+  runs, nothing changes
   [hypothesis: the GECK wiki's "until it is done" read per call; observer check 183].
   The Lucky 38 elevator Victor needs it: his OnActivate adds his Dialogue package on
   every talk and waits for the conversation before showing the floor box, and a second
   talk soon after Stay Here otherwise opened none, for good [observed:
   Lucky38VictorElevatorScript, SCPT 0x0015725D in FalloutNV.esm; issue #2424].
+  The same restart is made where a finished package is otherwise taken up again: chosen
+  again after ResetAI (a package ResetAI finds still running is only taken up afresh by
+  the AI), an errand the AI finished as invalid chosen again, and a re-add a co-op
+  conversation held, once it closes [hypothesis: as a completed re-add, #7046].
 - `EvaluatePackage` drops even a Must Complete / Must Reach Location package and chooses
   again.
 - Flags that shape choosing: **Must Complete** (does not end until its conditions are met:
@@ -332,7 +338,7 @@ location, in cell (radius ignored), near reference; the radius is editable.
     the supplied conjunctions/order for both guards, including attack, death, flee and
     saferoom transitions: no condition-evaluation bug is established. The selected
     SpeechIdle destination is each guard's linked stage marker; retaining its heading
-    fixes the demonstrated facing defect. [design: tools/smoke/scenarios.toml]
+    fixes the demonstrated facing defect. [design: tools/smoke/scenarios/]
     `scene-kimball-guard-natural-heading` stages these quest variables and asserts both
     natural SpeechIdle selections and arrival headings without AddScriptPackage;
     `scene-kimball-guard-heading` remains the focused forced-package arrival check.
@@ -362,7 +368,8 @@ location, in cell (radius ignored), near reference; the radius is editable.
   [documented: #2715 issue comment, supplied record findings]. That he stays cowering
   throughout the original's staged fight is unmeasured [hypothesis; observer check 208].
 - **Patrol**: walk the chain of linked references; repeatable patrols loop (or go back
-  and forth) and start at the nearest point; non-repeatable ones start at the first point
+  and forth: a chain that comes back to a point loops, one that ends is walked back and
+  forth, #7376 [hypothesis: which shape gives which]) and start at the nearest point; non-repeatable ones start at the first point
   and are done at the last; data on the points (Idle Markers, XMarkerHeading: idle time,
   topic, result script, facing). In New Vegas a patrolling actor never re-evaluates its
   package list. A point that is furniture is used for its idle time; a non-repeatable
@@ -417,7 +424,10 @@ location, in cell (radius ignored), near reference; the radius is editable.
   [design, #2027]. How often and how far it moves is ours (observer check 115).
 - **Follow / Accompany / Escort**: keep a distance to a target actor (follow walks
   behind it; accompany paths to its destination; escort leads it to a destination);
-  follow can have start and end locations.
+  follow can have start and end locations. NVForever does not carry out a Follow's
+  start or end location or its PKFD trigger radius yet (#7047): which of PLDT and PLD2
+  holds which location is not recorded here, no Follow package of the masters has a
+  PLD2 (§2), and what the trigger radius sets off is not documented beyond its xEdit name.
 - **Find / Use Item At / Use Weapon / Ambush / Flee Not Combat / Wander**:
   search for and pick up / activate objects; go and use an item or furniture; shoot at
   a target with the PKW3 fire pattern; wait at a location until enemies enter another;
@@ -487,6 +497,23 @@ location, in cell (radius ignored), near reference; the radius is editable.
     CaptainParkerArrestKeith [observed: `fnvtool ai show`].
   - Must Complete: the package "will not reevaluate until actor has engaged in
     dialogue with the target".
+  - **When a Say To package is done**: not when its line starts but when it ends. The
+    actor stays in the package, held by Must Complete, while it says the line; on the
+    update the line ends its goal is met, Must Complete lets go and its end (POEA) runs
+    [observed: issue #7416, Fallout: New Vegas 1.4.0.525 with xNVSE 6.4.9 and JIP LN
+    57.30, 2EOVault21GiftShop sampled about 14 times a second: SarahWeintraubREF
+    0x00116598 running VVault21SarahStartTour 0x0011B63D (Say To, whose end (POEA)
+    gives her the package VVault21SarahTourTo00 0x0011B63E) kept that package (procedure
+    43) for the 61 samples, about 4.4 s, that IsTalking was 1, and changed to
+    0x0011B63E on the very sample IsTalking fell to 0]. The line's length is its voice
+    file's, or for a line with none its timed length, as for any said line
+    (`Game::say`); a line cut short ends the package too. A topic with no line to say
+    ends the package at once [our choice]. A Say To line to another actor that leads on
+    to a conversation (dialogue.md §5.1) holds the package for its own line only; the
+    conversation goes on after [hypothesis]. A Say To line starts no
+    `TRIGGER_AGAIN_SECONDS` wait (it opens no conversation) [design]. Before #7416 the
+    package was done the update its line started (`fnv_ai` `talk_start`), so a tour
+    hand-over such as Sarah's cut in while she still spoke.
   - **A wait location that is furniture**: the actor sits on it and talks from its
     seat; it does not go up to the target, even without a trigger location (case 3),
     and waits until the target is within the activate distance [observed: the owner's
@@ -599,6 +626,16 @@ not work" on Escort]:
   player under an escort distance of 300 stood until the session ended, and one the
   player followed led the player to its location; our choice: the 64]. At the destination its goal is met. A target that is gone or dead
   is not waited for [our choice]. Without PKE2, 200 [our choice: the most common value].
+  A target that is the player, already at the destination (inside its cell, for an
+  interior) or in the escort's cell and nearer the destination than the escort, is not
+  waited for either: the escort goes on (and one already waiting sets off again) [design:
+  LootJunkieAzza/NVForever#7047, which asks for it; not checked against a source, the
+  local wiki export has no Escort Package page]. Once it passes the player,
+  the player is behind it and the rule above holds again (`Ai::escort_led_ahead`).
+  It touches the [observed] settler of §4 that stood until the session ended only if the
+  player there stood nearer the destination than the settler; the capture records the
+  player standing still 352 units away, not on which side. A rerun with the player
+  placed between the settler and the Atrium would settle it.
   The target's own count / distance (256, 800) is not used [hypothesis: unknown meaning].
 - **Joining the target's fights** (since 2026-10-20 for Escort, since 2026-11-16 for
   Follow and Accompany too, #2793; `Game::escorts_assist` in `fnv_game::provocation`,
@@ -646,8 +683,15 @@ normal package behavior"]:
   target's count (at least 1) [hypothesis for every part of this paragraph]:
   - an item (ALCH, AMMO, ARMO, BOOK, INGR, KEYM, MISC, WEAP, NOTE, CHIP, IMOD, CCRD,
     CMNY): it picks it up (the default activation); flora: it harvests it; furniture: it
-    sits (or lies) on it; an actor, a container or anything else: it goes up to it (for a
+    sits (or lies) on it; an activator: it activates it (the default activation, its
+    OnActivate block runs) [documented: "Find: Idles play when 'activating' the target of
+    the find"; #7376]; an actor, a container or anything else: it goes up to it (for a
     specific reference, within the target's distance);
+  - object types "Weapons: Ranged" (21) and "Weapons: Melee" (22) [documented: xEdit
+    wbObjectTypeEnum] are told apart by the weapon's animation type as the combat AI tells
+    them (`style_weapon::reach_of`: hand to hand, one-hand and two-hand melee are melee;
+    the pistols, rifles, automatics and launchers ranged) [design]; grenades, mines and
+    thrown weapons are only "Weapons: Any" (12) [hypothesis] (#7376);
   - the player is looked for only by a package naming them (§10); one looking for NPCs or
     "Actors: Any" (object types 14 / 28), or anything else, passes them over [hypothesis,
     #7076: open. Whether the masters' four NPC and one Actors: Any Find packages mean the
@@ -738,6 +782,11 @@ ambush location, then will drop out of combat and perform the normal package beh
   always; a base form or faction: its members) or, with no target, an actor it
   would attack (`Game::would_attack`) [hypothesis]. Without a location 2, within 1,024 of
   where it waits [our choice; every master Ambush has one].
+- It is not sprung on an actor its factions count as an Ally or a Friend, even one the
+  package names, unless either is Frenzied, as StartCombat (`Game::spring_ambush`,
+  #7376) [documented: GECK wiki Ambush Package, "Note that this will not force an actor
+  to attack a friend/ally"; hypothesis: that the faction relation is the test, and that
+  the ambusher then lies on in wait]. A Neutral target is still attacked.
 - In the original an ambusher on QJDeathclawAmbushPackage did not spring on the player
   hidden inside its ambush location, nor on the player detected outside it; it sprang
   when the player was both detected and inside [observed: npc-behaviour-compare.md
@@ -994,7 +1043,8 @@ different thing: `fnv_ai::alert`); ForceFlee]:
   - Must Complete keeps holding it.
 
   A schedule duration still ends one of them on time, with its change script and no end
-  script [design: the original's end of a timed Sandbox is not captured].
+  script [design: the original's end of a timed Sandbox is not captured]; kept because
+  nothing else is valid, it never left, and no change script runs (#7046).
 
 ## 5. The reader and the CLI contract
 
@@ -1136,8 +1186,12 @@ packages, packages in no list, placed actors whose base lists packages).
   §4). One whose goal was met is let go at a later choice: Ringo's travel package read
   DONE for at least 600 game loops and his list package 1,500 loops after it was given,
   with no ResetAI (od_06, owner-decision-captures.md §7), as the Use Item At package
-  above did after 0.12 game hours [observed]. The runtime now drops it at the next
-  choice (`Game::select_package`). Whether one that is not done ever goes without
+  above did after 0.12 game hours [observed]. The runtime drops it at the first choice
+  once it has read DONE for 14.4 s, 0.12 game hours at TimeScale 30 (`ai::FINISHED_SCRIPT_PACKAGE_HOLD`,
+  `Game::select_package`; issue #5175) [observed: both packages have no schedule
+  duration; Ringo's 600 loops are about 10 s, which a drop at the next choice, 0 to 10 s
+  after the goal, could undercut; the Use Item At package's 0.12 h is the one length
+  seen]. Before, it went at the very next choice. Whether one that is not done ever goes without
   ResetAI or RemoveScriptPackage is open: EvaluatePackage kept a sandbox one (od_08).
   One with a schedule duration and no starting hour stays after its goal until the
   duration has run out, counted from when it was given (2026-10-20: the Strip's SS2
@@ -1358,6 +1412,13 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   take a side and do not run. It runs from the middle of the fighters within 1,500
   units, not only the nearest, so as not to run into the fight's far side [design for
   each: review of #1216; tests `spectators_run_only_from_a_real_fight_and_not_the_players_side`].
+  While it runs from the fight or watches it from its spot, GetCurrentAIProcedure reads 9
+  OBSERVE_COMBAT and IsInCombat 0 (`AiPhase::ObservingCombat`, #7376) [observed: onlookers
+  in procedure OBSERVE_COMBAT read IsInCombat 0, `hv_knights` and `geckos`, 606 samples,
+  npc-behaviour-compare.md; documented: GECK wiki GetCurrentAIProcedure]; its
+  GetCurrentAIPackage stays its own package's [hypothesis: 9 SPECTATOR there, and whether
+  onlookers that do not run read 9 too, are observer check
+  7376-observe-combat-onlookers's].
 - **Avoid Radiation** ("Allow actors to avoid entering radiated areas" [documented:
   Category:Packages]): for an actor whose Rad Resistance is below
   `fRadiationResistanceAvoidLevel` (50) [hypothesis: the setting's name], the radiation
@@ -1411,8 +1472,17 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   names that one reference. A living actor so flagged stays a target for Allow Killing and
   Allow Buying, since the flag speaks of picking up [hypothesis for both exceptions]. 67
   REFR and 12 actor references carry it [observed].
-- **DOOR Minimal Use**: the wiki says only that SetMinimalUse sets the flag; no source
-  says what it changes.
+- **DOOR Minimal Use** (built 2026-12-12, #7377): "This keeps NPCs from using the door
+  as a shortcut" [documented: GECK wiki, Door]; SetMinimalUse sets the flag on a
+  reference [documented: GECK wiki, SetMinimalUse]. A load door whose base has FNAM 0x08,
+  or that a script's SetMinimalUse set, is left out of an NPC's door route while another
+  way leads there however longer, and used when none does
+  (`fnv_nav::NavGraph::minimal_use_doors`, `PathParams::through_minimal_use`; synced from
+  the game by `fnv_ai::Ai::apply_minimal_use`) [hypothesis: whether the original weighs
+  such a door with a penalty instead, and how much, is not known]. A walk under way when
+  SetMinimalUse changes goes on [design]. Doors that open in place are not affected
+  [design: not built; they stand inside one walkable area, where no route chooses
+  between doors].
 - **AIDT Responsibility in crime reactions**: the wiki documents Responsibility in the
   disposition formula and in combat's iAvoidHurtingNonTargetsResponsibility, not in
   crime reactions.

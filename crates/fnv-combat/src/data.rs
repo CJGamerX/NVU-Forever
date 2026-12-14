@@ -1765,11 +1765,17 @@ mod tests {
         let vanilla_armor = FormId(0x0000_1234);
         let runtime_ammo = FormId(0xFE7F_8005);
 
-        let orig_w = WeaponStats { base_damage: 30, ..Default::default() };
+        let orig_w = WeaponStats {
+            base_damage: 30,
+            ..Default::default()
+        };
         forms.weapons.insert(vanilla_weap, orig_w);
         forms.sigs.insert(vanilla_weap, *b"WEAP");
 
-        let orig_ar = ArmorStats { dt: 12.0, ..Default::default() };
+        let orig_ar = ArmorStats {
+            dt: 12.0,
+            ..Default::default()
+        };
         forms.armor.insert(vanilla_armor, orig_ar);
         forms.sigs.insert(vanilla_armor, *b"ARMO");
 
@@ -1782,7 +1788,11 @@ mod tests {
         patched_ar.dt = 28.0;
         forms.upsert_runtime_armor(vanilla_armor, patched_ar);
 
-        let new_ammo = AmmoStats { value: 12, projectiles_per_shot: 3, ..Default::default() };
+        let new_ammo = AmmoStats {
+            value: 12,
+            projectiles_per_shot: 3,
+            ..Default::default()
+        };
         forms.upsert_runtime_ammo(runtime_ammo, new_ammo);
 
         // Both direct map lookups (`weapons.get` / `ammo.get` / `armor.get`) and helper methods see the live overlay,
