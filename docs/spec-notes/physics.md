@@ -690,11 +690,17 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
 - Any other placed reference with **two or more dynamic bodies keeps them keyframed** at its
   placement (`hold_jointed` in `phys/prepare.rs`; tallied `jointed_held`): solid where it
   is drawn, never moving [engineering choice until constraints are modelled for placed
-  references; then they would hang and swing as in the game]. Two kinds are let go
+  references; then they would hang and swing as in the game]. Three kinds are let go
   later, their bodies then an object ragdoll the drawing follows: a swinging trap once
-  the game has it live (traps.md §4), and a destroyed object's hulk, whose loose parts
+  the game has it live (traps.md §4), a destroyed object's hulk, whose loose parts
   (no constraints) fall once its collision is built from it (destruction-stages.md §4,
-  issue #1410).
+  issue #1410), and a moveable static (MSTT) of loose parts that a script enables at run
+  time, awake as soon as its collision is in (nvforever `wrecks.rs`, issue #7224:
+  Calvert Mansion's ceiling planks in Point Lookout, `dlc04fxceilingcrashplanks01.nif`,
+  nine bodies of mass 8 or 10 and no constraint, hung under the ceiling; in a video of
+  the original Fallout 3 they drop within about 2 seconds of the blast [observed, #7224]).
+  One present from the start stays held [design: whether the original lets it go
+  asleep is open].
 
 `fnvtool phys cell` keeps the shared rule (dynamic bodies awake, jointed parts dynamic):
 it simulates only its probes, and the parity lab's L4 scenarios are built on it.
