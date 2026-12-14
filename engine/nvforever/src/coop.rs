@@ -5352,7 +5352,7 @@ mod tests {
     fn a_stand_ins_legs_stand_soon_after_the_guest_stops() {
         let tick = 1.0 / net::SEND_HZ as f32;
         let mut p = walked(150.0);
-        for i in 1..=20 {
+        for i in 1..=10 {
             p.samples.push_back((1.0 + i as f32 * tick, PlayerState::at(Place::Exterior(0xA001), [150.0, 0.0, 0.0], 0.0)));
             while p.samples.len() > 16 {
                 p.samples.pop_front();
