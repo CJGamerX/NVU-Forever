@@ -4,7 +4,9 @@
 //! switches between them by its target's distance.
 //!
 //! - **Which arms** (once per creature, [`attach`]): each embedded weapon in its
-//!   inventory (not "Player Only" or "Not Used In Normal Combat") whose stance its
+//!   inventory (not "Player Only" or "Not Used In Normal Combat", and held by its weapon
+//!   list, CREA LNAM: `fnv_game::creature_weapons`, #6656; the golden geckos carry the
+//!   fire gecko's breath without a list, and bite) whose stance its
 //!   skeleton has (`<prefix>aim.kf` or `holster`, at the folder's root or in its
 //!   `specialanims` folder: `weapons::Stance::load`), and its own attack where its folder
 //!   has `h2hattack…` clips (a fire gecko's bite). Creatures with a drawable weapon in
@@ -237,6 +239,8 @@ struct BodyStats {
     crippled: usize,
     /// Embedded weapons whose stance the skeleton lacks, by "folder prefix".
     no_stance: BTreeMap<String, usize>,
+    /// Embedded weapons left out because the creature's weapon list lacks them, by EDID.
+    unlisted: BTreeMap<String, usize>,
 }
 
 /// The distance the first arm is chosen for, before any fight, units [design: a target
@@ -258,6 +262,7 @@ fn attach(
     mut stats: ResMut<BodyStats>,
     mut own_attacks: Local<Option<std::sync::Arc<OwnAttacks>>>,
     mut stances_asked: Local<HashSet<(String, &'static str)>>,
+    script: Option<Res<ScriptState>>,
     mut fresh: Query<Fresh, Unchecked>,
 ) {
     let (Some(world), Some(combat)) = (world, combat) else { return };
@@ -334,11 +339,25 @@ fn attach(
                 continue;
             }
         }
+        // Its weapon list (CREA LNAM) as scripts left it (`Game::creature_may_fight_with`,
+        // #6656): read once the game is up; with scripts off there is no game, and every
+        // embedded weapon is taken as before [design].
+        let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+        if game.is_none() && script.as_deref().is_some_and(|s| s.off.is_none()) {
+            continue;
+        }
+        let listed = game.and_then(|g| Some((g, sim.base_of(rig.reference)?, sim.pick(g, me))));
         let folder = folder_of(&rig.skeleton);
         let mut arms = Vec::new();
         for (item, count) in inv.iter() {
             let Some(ws) = combat.forms.weapons.get(&item).filter(|w| w.embedded && count > 0) else { continue };
             if ws.flags.iter().any(|f| f == "Player Only" || f == "Not Used In Normal Combat") || arms.iter().any(|a: &BodyArm| a.weapon == Some(item)) {
+                continue;
+            }
+            if listed.as_ref().is_some_and(|(g, base, (seed, at))| !g.creature_may_fight_with(*base, *seed, *at, item)) {
+                let name = ws.edid.clone().unwrap_or_else(|| item.to_string());
+                info!("body weapons: {} {:08X} leaves {name} unused: not in its weapon list", rig.skeleton, rig.reference);
+                *stats.unlisted.entry(name).or_default() += 1;
                 continue;
             }
             let Some(prefix) = ws.anim_type.as_deref().and_then(AnimType::from_name).map(AnimType::prefix) else { continue };
@@ -506,13 +525,14 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<BodyStats>) {
     }
     let switches: Vec<String> = stats.switches.iter().map(|((a, b), n)| format!("{a} -> {b} x{n}")).collect();
     info!(
-        "body weapons summary: {} creatures armed ({}); {} switches ({}); {} arms lost to crippled limbs; no stance for: {:?}",
+        "body weapons summary: {} creatures armed ({}); {} switches ({}); {} arms lost to crippled limbs; no stance for: {:?}; not in the weapon list: {:?}",
         stats.armed.len(),
         stats.armed.values().cloned().collect::<Vec<_>>().join("; "),
         stats.switches.values().sum::<usize>(),
         switches.join(", "),
         stats.crippled,
         stats.no_stance,
+        stats.unlisted,
     );
 }
 

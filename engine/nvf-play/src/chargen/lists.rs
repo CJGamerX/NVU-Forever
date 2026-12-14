@@ -201,9 +201,11 @@ pub struct ListView {
 impl ListMenu {
     /// The menu for `code` (1048 or 1084), from the player as the game holds them; 1048
     /// is the attributes page when AddSPECIALPoints opened it, or the character
-    /// revision's SetSPECIALPoints (#1031).
+    /// revision's SetSPECIALPoints (#1031). 1074, the Vigor Tester's, is the attributes
+    /// page too: drawn here only when the machine's model could not be (#6085).
     pub fn open(code: u16, g: &mut Game) -> ListMenu {
-        let sheet = if code == menus::TAG_SKILLS && matches!(g.ui.special, Some(SpecialMenu::Add(_) | SpecialMenu::Set(_))) {
+        let special = code == menus::LOVE_TESTER || (code == menus::TAG_SKILLS && matches!(g.ui.special, Some(SpecialMenu::Add(_) | SpecialMenu::Set(_))));
+        let sheet = if special {
             let s = SpecialSheet::for_menu(g);
             Sheet::Special { now: s, start: s }
         } else if code == menus::TAG_SKILLS {
@@ -627,7 +629,7 @@ pub fn info_lines_shown() -> usize {
 fn info(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &ListView, s: &Shape) -> usize {
     let bright = amber(255.0);
     let [x, y, w] = s.info;
-    if v.code == menus::TAG_SKILLS {
+    if v.code == menus::TAG_SKILLS || v.attributes {
         // [documented] Lines 560 long at the top and 300 down; the text at 20, 20
         // wrapping at 540; the counter 20 under the second line.
         c.line(p, x, y, 560.0, THICK, bright);

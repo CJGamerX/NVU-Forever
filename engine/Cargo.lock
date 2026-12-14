@@ -3638,6 +3638,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hmac 0.12.1",
+ "naga",
  "rand",
  "rand_chacha",
  "rand_core 0.9.5",
@@ -3746,6 +3747,7 @@ name = "fnv-install"
 version = "0.9.2"
 dependencies = [
  "directories",
+ "nvf-build",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -5802,6 +5804,7 @@ dependencies = [
  "nvf-build",
  "nvf-nat",
  "nvf-signal",
+ "nvf-signal-server",
  "proptest",
  "serde",
  "serde_json",

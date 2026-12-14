@@ -6,8 +6,10 @@ waiting for the next release or building from source. A switch in the launcher m
 changes: not the release workflow, not `Cargo.toml`'s version, not `tools/release/notes/`,
 and not what a stable launcher shows or offers.
 
-Status: agreed, 2026-12-10. Phase 1 (identity) in #7281; phase 2 (publishing:
-`.github/workflows/nightly.yml`, `tools/release/nightly.py`) built 2026-12-12. The owner's decisions are marked
+Status: agreed, 2026-12-10. Phase 1 (identity, #7281) and phase 2 (publishing:
+`.github/workflows/nightly.yml`, `tools/release/nightly.py`) are on `main` (2026-12-12);
+phase 3 (the launcher switch, §5-§7) is in #7714. Stable's warning before loading a
+nightly's save (§6) is #7817. The owner's decisions are marked
 [design: owner 2026-12-10, #7279] and listed in §12.
 
 ## 1. Goals and limits
@@ -162,6 +164,16 @@ mods, logs. A nightly may write data a stable build cannot read yet.
   moved). Stable's Load menu does not list nightly saves; a nightly save copied back by hand
   is loaded with a warning ("made by Nightly 10 Dec 2026; it may not load in 0.9.2") taken from
   the new header `build` field.
+  Built (#7817): picking such a save on the Load page (the pause menu's, which the main
+  menu's Load Game opens too) asks first, in the thumbnail's place: "Made by a newer build",
+  then "Made by Nightly 10 Dec 2026 (after 0.9.2); it may not load in 0.9.2." and "Load it
+  anyway?", with **Load** (Y / Enter) and **Cancel** (N / Esc), which stays on the page. It
+  asks when the running build is stable and the save's `build` names a nightly of the same
+  release or a later one (`fnv_save::SaveHeader::nightly_warning`); a nightly loads any
+  save without asking, and a nightly made before the running release is not warned about
+  (that release already has its changes). Saves made before the field read as stable.
+  `--load` and the console's `load` do not ask. Smoke `save-nightly-warning` (test aid
+  `NVF_PLAY_TEST_SAVE_NIGHTLY`).
   Not chosen: one shared save folder with only the warning. It is simpler for players, but
   one bad nightly could break a save the player then loads in Stable.
 - **Settings (`NVForever.ini`), `plugins.txt`, mods: shared.** A nightly may add INI keys; a
@@ -227,7 +239,13 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
 - The dashboard (NVForever-Data) splits every chart by channel, so nightly crashes never
   lower Stable's crash-free rate.
 - `/v1/config` gains `kill` per channel, so a bad nightly can be silenced without touching
-  Stable.
+  Stable. Built as `kill_channels` (a list: `["nightly"]`, `["stable"]` or both) beside the
+  plain `kill`, which still silences every build so older games keep obeying it (#7822,
+  NVForever-Data#25). The game stops sending for the run when its own channel is listed
+  (`reports/upload.rs` `parse_config`), and says its channel in an `X-NVF-Channel` header on
+  every request, so the server refuses a listed channel before reading the body; for games
+  from before the header the server reads the channel from the report itself
+  (NVForever-Data `docs/wire-format.md`).
 - A nightly player's first report consent is the same popup; no new consent version is
   needed (the same kinds of data are sent).
 
@@ -245,8 +263,13 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
 
 ## 10. Bug reports
 
-- The issue templates gain a **Build** field (Stable 0.9.2 / Nightly + date), read from the
-  pause menu or launcher.
+- The Bug, Crash and Differs-from-the-original forms gain a required **Build** dropdown
+  (Stable / Nightly / Built from source) above the version field, and the version field asks
+  for the version line word for word (`0.9.2`, `Nightly 12 Dec 2026 (after 0.9.2)`, plus the
+  build id from the launcher). Where to find it: under the pause menu's column, and the
+  launcher's Version card. Done (#7818, part of #7279). No in-game link pre-fills a form:
+  "Report a Bug" opens the in-game report form, which already sends the channel and build id
+  (`reports/form.rs`).
 - The `player-report` issues the reports pipeline files carry the channel; a crash only seen
   on Nightly gets a `nightly` label.
 
@@ -259,7 +282,8 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
    gate, generated notes and retention. Nightlies can be downloaded by hand from here on.
 3. **Launcher switch:** channel setting, side-by-side folder, nightly updater, separate saves
    and cache, Remove Nightly. Ships in a stable release; from then on players switch in the
-   launcher.
+   launcher. The Load page's warning for a nightly's save (§6, #7817) needs none of it and
+   can ship first.
 4. **Optional:** reusable `build.yml` shared by both workflows; signed checksums (minisign) for
    both channels, as the launcher design's "Not yet" already asks.
 

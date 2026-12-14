@@ -804,7 +804,6 @@ pub(crate) fn follow(
     script: Option<ResMut<crate::script::ScriptState>>,
     (wheel, vats, creator, driven, kill_cam, locks, hud_hidden): Overlays,
     (mut taken, mut stolen, mut changed, mut sounds): Out,
-    mut corner: Option<ResMut<crate::corner_messages::CornerMessages>>,
 ) {
     let mut script = script;
     let busy = wheel.is_some_and(|w| w.holds_input())
@@ -902,19 +901,9 @@ pub(crate) fn follow(
     if cmd == Command::TakeAll && !a.taken.is_empty() {
         sounds.write(crate::ui_sounds::UiSound { menu: crate::ui_sounds::UiMenu::Container, event: crate::ui_sounds::UiEvent::TakeAll });
     }
-    // What came into the inventory, as a script's AddItem says it (`crate::script_events`).
-    if let Some(c) = corner.as_deref_mut() {
-        const MANY: usize = 4;
-        if a.taken.len() >= MANY {
-            let total: i32 = a.taken.iter().map(|(_, n)| n).sum();
-            c.push(format!("{} items added ({total} in all)", a.taken.len()).into());
-        } else {
-            for (item, n) in &a.taken {
-                let name = crate::menu::model::display_name(&sim.world, *item);
-                c.push(if *n > 1 { format!("{name} ({n}) added") } else { format!("{name} added") }.into());
-            }
-        }
-    }
+    // No "X added" corner message for a take through the box: the Quick Loot mod shows none
+    // and a run of takes piled them up for minutes [design: the mod's behaviour per the player
+    // reports; #5498]. Pick-ups in the world and the full container menu keep theirs.
     if a.caught.is_some() {
         info!("quick loot: caught on 0x{:08X} \"{}\": hidden", s.target, s.title);
         ql.closed_on = Some(s.target);
@@ -1189,6 +1178,19 @@ impl Plugin for QuickLootPlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5498: a take through the box raises no "X added" corner message, so the take path
+    /// (`follow`) neither reads nor writes the corner messages at all.
+    #[test]
+    fn a_take_through_the_box_adds_no_corner_message() {
+        let mut world = World::new();
+        let corner = world.init_resource::<crate::corner_messages::CornerMessages>();
+        let mut system = IntoSystem::into_system(follow);
+        let access = system.initialize(&mut world);
+        let access = access.to_filtered_access_set();
+        let combined = access.combined_access();
+        assert!(!combined.has_write(corner) && !combined.has_read(corner), "Quick Loot's take path touches the corner messages");
+    }
 
     #[test]
     fn the_dpad_up_and_down_move_the_selection() {

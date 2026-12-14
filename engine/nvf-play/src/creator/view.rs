@@ -24,6 +24,7 @@ use crate::interface::{
 };
 use bevy::prelude::*;
 use fnv_font::Line;
+use fnv_util::words::tr;
 use nvf_assets::GameData;
 
 /// Font 6, the menus' titles, and font 2, their body text [documented:
@@ -260,6 +261,12 @@ pub enum HitWhat {
     /// A slider's track: the pointer's place along it sets it.
     Track(usize),
     Swatch(usize, usize),
+    LoadCustomPreset(usize),
+    DeleteCustomPreset(usize),
+    ConfirmDeleteCustomPreset(usize),
+    CancelDeleteCustomPreset(usize),
+    PresetNameInput(usize),
+    SaveCustomPreset(usize),
     Action(usize),
     /// The panel itself (the wheel zooms nowhere on it).
     Panel,
@@ -339,6 +346,22 @@ fn first_line(face: &Face, s: &str) -> Line {
 
 pub fn width(face: &Face, s: &str, scale: f32) -> f32 {
     first_line(face, s).width * scale
+}
+
+fn fit_text(face: &Face, s: &str, scale: f32, max_w: f32) -> String {
+    if width(face, s, scale) <= max_w {
+        return s.to_string();
+    }
+    let ellipsis = "...";
+    let mut out: String = s.chars().collect();
+    while !out.is_empty() {
+        out.pop();
+        let candidate = format!("{out}{ellipsis}");
+        if width(face, &candidate, scale) <= max_w {
+            return candidate;
+        }
+    }
+    ellipsis.to_string()
 }
 
 /// One line of text, its top at `top`, `scale` times the font's size. Its width.
@@ -434,6 +457,8 @@ fn height(v: &RowView) -> f32 {
         RowView::Choice { .. } => 52.0,
         RowView::Slider { .. } => 82.0,
         RowView::Swatches { .. } => 76.0,
+        RowView::CustomPreset { .. } => 102.0,
+        RowView::SavePreset { .. } => 108.0,
     }
 }
 
@@ -573,7 +598,7 @@ fn spawn_panel(p: &mut ChildSpawnerCommands, m: &Model, kit: &Kit, layout: Layou
         if on {
             fill(p, THICK, y, PANEL_W - 2.0 * THICK, h - 6.0, highlight());
             // The small square the game's lists mark a row with, level with the label.
-            let mark_y = y + if matches!(v, RowView::Choice { .. }) { 14.0 } else { 10.0 };
+            let mark_y = y + if matches!(v, RowView::Choice { .. } | RowView::CustomPreset { .. } | RowView::SavePreset { .. }) { 14.0 } else { 10.0 };
             piece(p, &kit.pieces.square, [MARK_X, mark_y, MARK_SIZE, MARK_SIZE], accent(1.0), accent(1.0));
         }
         hits.push(Hit { rect: [0.0, y, PANEL_W, h], what: HitWhat::Row(i) });
@@ -631,6 +656,84 @@ fn spawn_panel(p: &mut ChildSpawnerCommands, m: &Model, kit: &Kit, layout: Layou
                     }
                     fill(p, x, sy, size, size, Color::srgb_u8(c[0], c[1], c[2]));
                     hits.push(Hit { rect: [x, sy, size, size], what: HitWhat::Swatch(i, k) });
+                }
+            }
+            RowView::CustomPreset { label, value, at: n, of, has_presets, confirm_delete } => {
+                text(p, &kit.body, label, LEFT, y + 10.0, 0.85, Align::Left, label_colour);
+                let count = if *of > 0 { format!("{n}/{of}") } else { String::new() };
+                let lw = width(&kit.body, label, 0.85);
+                text(p, &kit.body, &count, LEFT + lw + 10.0, y + 14.0, 0.62, Align::Left, bone(FAINT));
+                let (ax0, ax1) = (RIGHT - 228.0, RIGHT - 8.0);
+                let arrow_col = if *has_presets && on { accent(1.0) } else { bone(FAINT) };
+                text(p, &kit.body, "<", ax0, y + 10.0, 0.85, Align::Centre, arrow_col);
+                text(p, &kit.body, ">", ax1, y + 10.0, 0.85, Align::Centre, arrow_col);
+                let shown = fit_text(&kit.body, value, 0.80, 176.0);
+                let val_col = if *has_presets {
+                    if on { sand(1.0) } else { sand(0.8) }
+                } else {
+                    bone(FAINT)
+                };
+                text(p, &kit.body, &shown, (ax0 + ax1) / 2.0, y + 11.0, 0.80, Align::Centre, val_col);
+                hits.push(Hit { rect: [ax0 - 24.0, y, 48.0, 40.0], what: HitWhat::Arrow(i, -1) });
+                hits.push(Hit { rect: [ax1 - 24.0, y, 48.0, 40.0], what: HitWhat::Arrow(i, 1) });
+
+                let (bw, bh, by) = (104.0, 30.0, y + 44.0);
+                let left_x = RIGHT - 220.0;
+                let right_x = RIGHT - 104.0;
+                let btn_col = if *has_presets { bone(if on || *confirm_delete { 1.0 } else { 0.85 }) } else { bone(0.35) };
+                let border_col = if *has_presets && (on || *confirm_delete) { accent(1.0) } else if *has_presets { bone(0.55) } else { bone(0.22) };
+                if *confirm_delete && *has_presets {
+                    outline(p, left_x, by, bw, bh, 2.0, border_col);
+                    text(p, &kit.head, tr("CONFIRM"), left_x + bw / 2.0, by + 4.0, 0.52, Align::Centre, btn_col);
+                    outline(p, right_x, by, bw, bh, 2.0, border_col);
+                    text(p, &kit.head, tr("CANCEL"), right_x + bw / 2.0, by + 4.0, 0.52, Align::Centre, btn_col);
+                    hits.push(Hit { rect: [left_x, by, bw, bh], what: HitWhat::ConfirmDeleteCustomPreset(i) });
+                    hits.push(Hit { rect: [right_x, by, bw, bh], what: HitWhat::CancelDeleteCustomPreset(i) });
+                    let hint = fit_text(&kit.body, tr("Confirm delete? [Enter/A]   Cancel [Esc/B]"), 0.55, RIGHT - LEFT);
+                    text(p, &kit.body, &hint, RIGHT, y + 78.0, 0.55, Align::Right, sand(0.95));
+                } else {
+                    outline(p, left_x, by, bw, bh, 2.0, border_col);
+                    text(p, &kit.head, tr("LOAD"), left_x + bw / 2.0, by + 4.0, 0.52, Align::Centre, btn_col);
+                    outline(p, right_x, by, bw, bh, 2.0, border_col);
+                    text(p, &kit.head, tr("DELETE"), right_x + bw / 2.0, by + 4.0, 0.52, Align::Centre, btn_col);
+                    hits.push(Hit { rect: [left_x, by, bw, bh], what: HitWhat::LoadCustomPreset(i) });
+                    hits.push(Hit { rect: [right_x, by, bw, bh], what: HitWhat::DeleteCustomPreset(i) });
+                    if on && *has_presets {
+                        let hint = fit_text(&kit.body, tr("Load [Enter/A]   Delete [Del/LS]"), 0.55, RIGHT - LEFT);
+                        text(p, &kit.body, &hint, RIGHT, y + 78.0, 0.55, Align::Right, bone(FAINT));
+                    }
+                }
+            }
+            RowView::SavePreset { label, name, focused, overwrite, can_save, status, status_is_error } => {
+                text(p, &kit.body, label, LEFT, y + 10.0, 0.85, Align::Left, label_colour);
+                let (box_x, box_y, box_w, box_h) = (RIGHT - 228.0, y + 6.0, 228.0, 32.0);
+                fill(p, box_x, box_y, box_w, box_h, if *focused { highlight() } else { bone(0.08) });
+                outline(p, box_x, box_y, box_w, box_h, 2.0, if *focused { accent(1.0) } else { bone(0.45) });
+                let (display, text_col) = if name.is_empty() && !*focused {
+                    (tr("Type name...").to_string(), bone(FAINT))
+                } else {
+                    let raw = if *focused { format!("{name}_") } else { name.clone() };
+                    (fit_text(&kit.body, &raw, 0.72, box_w - 16.0), sand(1.0))
+                };
+                text(p, &kit.body, &display, box_x + 8.0, box_y + 5.0, 0.72, Align::Left, text_col);
+                hits.push(Hit { rect: [box_x, box_y, box_w, box_h], what: HitWhat::PresetNameInput(i) });
+
+                let (bw, bh, by) = (136.0, 30.0, y + 44.0);
+                let bx = RIGHT - bw;
+                let save_label = if *overwrite { tr("OVERWRITE") } else { tr("SAVE") };
+                let btn_col = if *can_save { bone(if on { 1.0 } else { 0.88 }) } else { bone(0.4) };
+                let border_col = if *can_save && on { accent(1.0) } else if *can_save { bone(0.6) } else { bone(0.25) };
+                outline(p, bx, by, bw, bh, 2.0, border_col);
+                text(p, &kit.head, save_label, bx + bw / 2.0, by + 4.0, 0.52, Align::Centre, btn_col);
+                hits.push(Hit { rect: [bx, by, bw, bh], what: HitWhat::SaveCustomPreset(i) });
+
+                if let Some(msg) = status {
+                    let shown = fit_text(&kit.body, msg, 0.56, RIGHT - LEFT);
+                    let col = if *status_is_error { Color::srgba(1.0, 0.45, 0.35, 0.95) } else { sand(0.9) };
+                    text(p, &kit.body, &shown, LEFT, y + 80.0, 0.56, Align::Left, col);
+                } else if *focused {
+                    let hint = fit_text(&kit.body, tr("Type name, Enter to save, Esc to cancel"), 0.55, RIGHT - LEFT);
+                    text(p, &kit.body, &hint, LEFT, y + 80.0, 0.55, Align::Left, bone(FAINT));
                 }
             }
         }

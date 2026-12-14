@@ -536,7 +536,7 @@ pub(crate) mod tests {
             dt: 0.0, dr_raw: 0, power_armor: false, ragdoll_template: None, addons: vec![],
         });
         actors.weapons.insert(WEAPON, Weapon {
-            edid: None, model: None, anim_type: None, damage: 0, projectile: None,
+            edid: None, model: None, anim_type: None, damage: 10, projectile: None,
             explosion_damage: 0.0, skill: None, embedded: false, non_playable: false, not_for_npcs: false,
             first_person: None, first_person_model: None, mod_models: Default::default(),
             mod_first_person: Default::default(), mod_first_person_models: Default::default(),

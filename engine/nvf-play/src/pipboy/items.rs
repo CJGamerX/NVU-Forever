@@ -320,8 +320,18 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
     // The player's tweaks: one item's figures, and none for quest items and keys [design: docs/design/tweaks.md].
     let n = if tweaks.single_item_figures { 1.0 } else { r.count.max(1) as f32 };
     let hidden = tweaks.hide_quest_item_figures && (r.quest || r.kind == Some(ItemKind::Key));
+    // The weight the player's rules count, as the carried total does
+    // (`WeightRules::counted_unit`): none for ammo outside Hardcore, none under the
+    // weightless tweaks, the perks' changes (#7396).
+    let unit = |w: f32| match r.kind {
+        Some(kind) => {
+            let world = &sim.world;
+            world.weight_rules(FormId::PLAYER_REF).counted_unit(w, kind, r.equipped, world.effective_power_armor(r.item), world.config().hardcore)
+        }
+        None => w,
+    };
     let mut i = Info {
-        weight: r.weight.filter(|_| !hidden).and_then(|w| figure(w * n, true)),
+        weight: r.weight.filter(|_| !hidden).and_then(|w| figure(unit(w) * n, true)),
         value: r.value.filter(|_| !hidden).and_then(|v| figure(v as f32 * n, false)),
         condition: r.condition.filter(|_| matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor))),
         ..Info::default()
@@ -1109,6 +1119,32 @@ mod tests {
             assert_eq!(info.weight.as_deref(), Some(weight));
             assert_eq!(info.value.as_deref(), Some(value));
         }
+    }
+
+    #[test]
+    fn the_weight_figure_is_what_the_players_rules_count() {
+        use fnv_sim::forms::ItemKind;
+        use fnv_sim::inventory::{WeightRules, WEIGHTLESS_AID, WEIGHTLESS_AMMO};
+        let mut sim = SimState::over_placed([]);
+        let weight = |sim: &mut SimState, kind: ItemKind| {
+            let mut r = row(Some(kind));
+            r.count = 10;
+            r.weight = Some(0.5);
+            info_of(&r, None, sim, None, None).weight
+        };
+        // Outside Hardcore ammo weighs nothing, as in the carried total (#7396).
+        assert_eq!(weight(&mut sim, ItemKind::Ammo), None);
+        assert_eq!(weight(&mut sim, ItemKind::Aid).as_deref(), Some("5.00"));
+        sim.world.set_hardcore(true);
+        assert_eq!(weight(&mut sim, ItemKind::Ammo).as_deref(), Some("5.00"));
+        // The weightless tweaks.
+        sim.world.set_weight_rules(FormId::PLAYER_REF, WeightRules { weightless: WEIGHTLESS_AMMO | WEIGHTLESS_AID, ..Default::default() });
+        assert_eq!(weight(&mut sim, ItemKind::Ammo), None, "ammo weighs nothing under the tweak");
+        assert_eq!(weight(&mut sim, ItemKind::Aid), None);
+        assert_eq!(weight(&mut sim, ItemKind::Misc).as_deref(), Some("5.00"));
+        // A perk's rule (Pack Rat's halving).
+        sim.world.set_weight_rules(FormId::PLAYER_REF, WeightRules { light: Some((2.0, 0.5)), ..Default::default() });
+        assert_eq!(weight(&mut sim, ItemKind::Misc).as_deref(), Some("2.50"));
     }
 
     fn shown(h: &[Hint]) -> Vec<(String, bool)> {
