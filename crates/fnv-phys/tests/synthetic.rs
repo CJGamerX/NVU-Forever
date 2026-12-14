@@ -605,6 +605,75 @@ fn character_walks_out_over_a_threshold_lip() {
     }
 }
 
+/// The doorway of Ranger Station Charlie's mobile home (`MobileHomeASNV`, issue #6053,
+/// physics.md §6.9.4), laid out as `fnvtool phys cell --ray` found it there: a floor 50
+/// above the ground ending at x = 100, door jambs either side, the door header's lip 149.2
+/// above the floor ending at x = 98, and beyond a 3.3-unit gap a plank whose upper end lies
+/// 19.7 above the floor and slopes down outwards at 17 degrees.
+fn trailer_doorway() -> PhysWorld {
+    let mut w = ground();
+    let floor = 50.0;
+    w.add_ref(&at(1, [-100.0, 0.0, floor / 2.0]), &[object(boxed([200.0, 200.0, floor / 2.0]), Motion::Static)]);
+    for (id, y) in [(3, 55.0), (4, -55.0)] {
+        w.add_ref(&at(id, [100.0, y, floor + 100.0]), &[object(boxed([20.0, 10.0, 100.0]), Motion::Static)]);
+    }
+    w.add_ref(&at(5, [79.0, 0.0, floor + 149.2 + 30.0]), &[object(boxed([19.0, 200.0, 30.0]), Motion::Static)]);
+    let (s, c) = 17f32.to_radians().sin_cos();
+    let rot = [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c];
+    let half = [100.0, 40.0, 3.0];
+    let top_west = [-c * half[0] + s * half[2], s * half[0] + c * half[2]];
+    let pos = [103.3 - top_west[0], 0.0, floor + 19.7 - top_west[1]];
+    w.add_ref(&RefPose { form_id: 6, position: pos, rotation: rot, scale: 1.0 }, &[object(boxed(half), Motion::Static)]);
+    w
+}
+
+#[test]
+fn character_walks_out_onto_a_plank_under_a_door_header() {
+    // Issue #6053: the cone bottom climbing the plank's upper end lifted the head into the
+    // header's lip before it was past it; the step-up had less than `MIN_STEP_UP` of
+    // headroom and the player slid along the plank's edge into the door jamb. The original's
+    // player walks out here sneaking, walking and running (physics.md §6.9.4).
+    for speed in [49.5f32, 86.8, 344.0] {
+        for y in [-10.0f32, 0.0, 10.0] {
+            let mut w = trailer_doorway();
+            let mut c = w.add_character(1, CharacterParams::default(), [30.0, y, 51.0]);
+            settle(&mut w, &mut c, 30);
+            let steps = walk(&mut w, &mut c, [speed, 0.0], 600);
+            let peak = steps.iter().map(|s| s.feet[2]).fold(f32::MIN, f32::max);
+            assert!(c.feet[0] > 200.0, "speed {speed}, y {y}: {:?}, peak {peak}", c.feet);
+            assert!(peak < 50.0 + 19.7 + 2.0, "speed {speed}, y {y}: peak {peak}");
+            // The whole character fits where it ended.
+            assert!(w.queries().character_overlap(&c, c.feet).is_empty(), "speed {speed}, y {y}");
+        }
+    }
+}
+
+#[test]
+fn character_walks_in_off_a_plank_under_a_door_header() {
+    // Issue #6053, the other way: on the plank's upper end the head met the lip before the
+    // feet were off the end. The original's player walks in here (physics.md §6.9.4).
+    for speed in [86.8f32, 344.0] {
+        let mut w = trailer_doorway();
+        let mut c = w.add_character(1, CharacterParams::default(), [340.0, 0.0, 1.0]);
+        settle(&mut w, &mut c, 30);
+        // To about x = 30, well inside the floor.
+        walk(&mut w, &mut c, [-speed, 0.0], (310.0 / speed * 60.0) as usize);
+        assert!(c.feet[0] < 60.0 && c.feet[0] > 0.0 && (c.feet[2] - 50.0).abs() < 2.0, "speed {speed}: {:?}", c.feet);
+    }
+}
+
+#[test]
+fn a_lintel_over_level_floor_still_stops_the_head() {
+    // The head's give (issue #6053) is for stepping up or down under a header: on level
+    // floor a lintel 126 high, 3 under the head, stops the character as before.
+    let mut w = ground();
+    w.add_ref(&at(1, [130.0, 0.0, 126.0 + 25.0]), &[object(boxed([50.0, 200.0, 25.0]), Motion::Static)]);
+    let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 1.0]);
+    settle(&mut w, &mut c, 30);
+    walk(&mut w, &mut c, [200.0, 0.0], 120);
+    assert!(c.feet[0] < 80.0, "{:?}", c.feet);
+}
+
 #[test]
 fn thin_walls_are_stepped_over_up_to_the_step_height() {
     // [design, #2494, #2511] The crest rule climbs an edge with no top up to
@@ -1027,7 +1096,7 @@ fn slow_bodies_far_from_the_origin_move_at_the_shortest_step() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "probe: prints how far slow bodies move per step size, run by hand with --nocapture"]
 fn probe_slow_steps_far_from_the_origin() {
     for (x0, label) in [(-68000.0f32, "goodsprings"), (-150000.0, "far")] {
         for dt in [1.0 / 60.0f32, 1.0 / 240.0, 1.0 / 500.0, 1.0 / 1000.0, 1.0 / 3000.0] {

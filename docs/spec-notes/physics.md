@@ -3226,6 +3226,44 @@ character leaves the head some give over a ledge it is stepping up [hypothesis; 
 measured]. NVForever should let a character through the middle of this doorway in every gait;
 the engine change is #6053.
 
+**Cause in NVForever** [observed: `fnvtool phys walk` with a debug trace of `plan_move`,
+2026-12-13]. Measured more finely with `fnvtool phys cell --ray`, the header is a sawtooth: its
+inner face slopes down outwards to a lip about 6994.7 high, about 63 out from (4176, −49106) along
+heading 135. Beyond the lip the outer eave starts again at 7045. The trailer's floor ends about 2
+further out, and the plank's upper end (6864 + its shell) starts about 3 beyond that.
+The original's feet rise slowly, from about 56 to 79 units out (6846 → 6864), so they are still
+about 6851 under the lip. Ours ride the cone bottom up the plank's end and reach 6863 at 66 units
+out, while the head's flat top is still under the lip.
+The cone then rests on the plank's edge (a contact 58° from level, not walkable), and the
+step-up that would carry it over had 0.9 units of headroom against its `MIN_STEP_UP` of 1.0.
+The character slid along the edge into the door jamb. A character 128 tall gets out, ours at 128.9
+does not. Walking in, the head met the lip from the plank's upper end before the feet were off it.
+
+**Now** (`fnv_phys::character`, `HEAD_GIVE` = 6) [hypothesis: the original's head gets through
+here, by what means is not measured]. A step-up the headroom held back is tried again with the
+head tucked by 6 units. So is a grounded move held back with the head against something above
+when walkable ground a step lower lies 19 ahead. The controller then moves the shorter shape until
+the whole height fits again, with the skin to spare above the head. The body's own collider keeps
+the whole height. A tucked step-up must rise (at least `MIN_STEP_RISE`). A lintel over level floor
+within the give still stops the character (test `a_lintel_over_level_floor_still_stops_the_head`).
+
+**Checked**. With `fnvtool phys walk` at the real doorway, 17 lanes 5 apart across the
+doorway's middle (−40…40 from (4176, −49106) across heading 135) were run at headings 120, 135 and
+150, at run pace (344) for 3.5 s:
+
+| | before | after |
+|---|---|---|
+| lanes out of 51 | 3 | 47 (the 4 left run into the door frame at 62-69 off the middle) |
+| the observer's two spots, running / walking / sneaking | 0 / 0 / 1 of 2 | 2 / 2 / 2 of 2 |
+| the spot 62 off-centre, all gaits | stopped | stopped (as in the original) |
+| in from (4296, −49226), heading 315, running / walking | 0 / 0 | 1 / 1 |
+
+The feet peak at 6863-6865 on the plank. Tests `character_walks_out_onto_a_plank_under_a_door_header`
+and `character_walks_in_off_a_plank_under_a_door_header` (a synthetic doorway laid out from these
+rays; both stall with the give off), smoke `trailer-plank-walk-out`, `trailer-plank-sneak-out`.
+Not matched: the original's slower rise onto the plank itself. Walking in, ours drifts about 20
+sideways where the original walks straight.
+
 ### 6.8.1 Dead actors' characters, small actors' characters (playtest list 7 items 14 and 35, 2026-10-23)
 
 - **Item 14** [observed: owner, "bodies glide along the floor ... like they are still
@@ -3298,6 +3336,60 @@ runs on in every direction [observed: `fnvtool phys walk` with `"free_when_pinne
 The parity-checked walks do not set it, so their rules are unchanged. Smoke
 `boulder-hollow-walk-out`; tests `a_player_pinned_in_a_slot_is_freed`,
 `a_player_against_a_wall_or_under_a_low_ceiling_is_left_where_it_is`.
+
+### 6.9.5 The Bison Steve Hotel's stuck spots (issue #7876, 2026-12-13)
+
+**Reports** [observed: player reports store, `player_stuck` anomalies, builds 0.9.1-0.9.2]: 13
+on 6 installs, all in `BisonSteve02`, the feet rounded to 50 units: (1050, −3150, 550) 5 times
+on 2 installs, (1600, −2750, 350) 3, (−750, −1550, 250) 3, (50, −3150, 250) 1, (1050, −1950, 650) 1.
+The anomaly fires when a movement key is held 5 s and the feet move under 10 units: it
+cannot tell a trap from a player pressing against a wall.
+
+**How it was checked** [observed: `fnvtool phys walk`, 2026-12-13]: around each spot, walks
+from a grid of starts 30 apart (±120) in 16 directions at run (344) and walk (86.8) pace,
+1.5 s each and started 60 above the floor (so some land on the way, as after a jump). From
+each end within 60 units of the spot, 8 tries to walk away for 1 s. An end is trapped if
+none moves 10 units. Then in game, at each spot, a 2 s run and a 2 s walk in 8 headings
+(test aids `GOTO`, `LOOK`, `MOVE`; the move aid's log line gives the feet).
+
+- **(1050, −3150, 550): a trap, fixed by #7815** (§6.9.4, the head give). The rubble pile
+  0x000D7145 has a dip under the fallen floor slab 0x000D7141 (`HtlRmFloorHolePlatform01`).
+  The slab's underside slopes down southwards, from about 709 at y −3114 to 687 at y −3140
+  (x 1071). The rubble chunk 0x000E4500, a block about 9 high (top 561.3, y −3111…−3091),
+  closes the dip to the north under the slab's lower edge. A character that lands in the
+  dip, for example running south off the chunk, stops at about (1071, −3130, 559). Before
+  #7815 every way out failed: north the step onto the chunk held the head under the slab;
+  west is the hallway wall; east and south the slab comes lower. Running out moved 6 units
+  and walking out 173 (fnvtool built before #7815). On main, the step-up with the head
+  tucked climbs the chunk: running north from the same spot goes 686 units, walking 173,
+  in game too, and the search finds no trapped end at either pace. Smoke
+  `bison-steve-rubble-dip-run-out`, `bison-steve-rubble-dip-walk-out`.
+- **(1600, −2750, 350): climbing a bookshelf.** `ShelvesWooden01` 0x000D72C5 and its top
+  0x000D72C4 collide board by board, with tops about 26 apart (266.6, 292.8, 318.8, 348.0,
+  374.8, 400, 430). Jumping repeatedly into the shelf from the south climbs the boards' front
+  edges to feet 322-382, and pressing on stays there. Walking away always works. Behind the
+  shelf, the slot to the wall `HtlRmCorInExSmR01` 0x000D7300 is 26-38 wide, too narrow for
+  the capsule (44). Whether the original's player climbs the shelf so is not known
+  [hypothesis].
+- **(1050, −1950, 650): climbing the fire hose box.** Jumping west into the hallway wall
+  perches the feet at 586-660, on a walkable sloped ledge along the wall (top 613, 27°) and
+  the fire hose box 0x000AFACB (top 680, a steep face at its south end). Walking away always
+  works.
+- **(−750, −1550, 250): a room corner.** In game, west and south-west move 1-3 units, into
+  the corner of `HtlRmCorIn01` 0x000D717E. Every other heading moves 49-378 units.
+- **(50, −3150, 250): a pit left by a jump.** `CollisionMarker` 0x000D7199 is a plane,
+  XPRM bounds (128, 1, 128) at (128, −3168, 384), across the corridor from x 0 to 256 and
+  z 256 to 512. In front of it the rubble 0x000D7127 (floor 258-264) lies in a basin
+  about 35 deep: to the north and east is the face of the fallen floor slab 0x000D70EB
+  (`HtlRmFloorHolePlatform02`), rising from 270 to 298 at 61° (steeper than the player's
+  47°, and higher than a 24 step); to the west is the hallway wall 0x000D711B's 48° foot;
+  to the south is the plane. Running south over the rubble with jumps lands the player in
+  it, at about (45, −3144, 263) (3 of 24 runs). From there every walk moves 15 units or
+  less, in game too. A jump north leaves it: from (42, −3135) it goes 594 units, and from
+  (45, −3144) the first jump lands at (42, −3135). Not changed: the slab is too steep to
+  walk by the slope rule, and the marker is in the data, so the original stops the player
+  at the plane too [hypothesis: §4.1, what a CollisionMarker plane does; whether the
+  original's player can land in the pit is not known].
 
 ### 6.10 Heavy bodies do not give way to characters (playtest list 7 item 37, 2026-10-23)
 
@@ -3759,7 +3851,7 @@ on by default), `engine/nvf-play/src/collision_view.rs` (drawing, Bevy gizmos).
   a collider came or went, or every 2 s; the rest are gathered after each physics step and
   drawn each frame. The log line `collision view: <n> segments within <r> units …` (at the first
   draw, then every 10 s) gives the counts per kind and the mean gather time.
-- Smoke: `collision-view` in `tools/smoke/scenarios.toml`.
+- Smoke: `collision-view` in `tools/smoke/scenarios/`.
 
 
 ### Code mod fall damage hook

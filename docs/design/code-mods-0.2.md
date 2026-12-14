@@ -308,6 +308,23 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     identity tracking so vanilla `ActivateAnim` layers are preserved.
   - Owned bone-attached props (`attach-prop-to-bone`) with rig-swap rebinding and owner
     auto-despawn.
+  - **Bone-attached prop meshes come from the mod's own package, never the game's
+    archives** (#7980). The guest accepts only `assets/....nif` (or a `procedural:` shape;
+    `fnv-codemod` `phase2b.rs`, `validate_asset_path`), and the engine
+    (`engine/nvforever/src/codemod_anim.rs`, `prop_model`) reads that path from the
+    mod's registered package root through `Phase2aBridge::read_mod_asset`, the same
+    confinement as `audio-3d` sounds and `.glb` content: the `.nif` extension only, at
+    most `MAX_MOD_ASSET_BYTES` (16 MiB), no `..` or other way out of the folder
+    (`AnchoredDir`). The bytes are parsed and prepared as a model of the game's archives
+    is (`ModelCtx::model_from_bytes`); the textures the mesh names are still looked up in
+    the game's data, as a loose mod mesh's are. A model with an animated rig plays its
+    idle clip; a static one is spawned as its node tree. Game-archive meshes stay
+    refused: a prop is the mod's content, and letting `attach-prop-to-bone` name any game
+    mesh would open a second, unconfined read path a mod does not need (a mod can ship
+    the mesh it wants). Each (owner, path) is read and prepared once: a missing or broken
+    file is warned about once and drawn as a bare node that still follows the bone, and
+    is not read again until the mod reloads (a new owner); retiring the owner drops its
+    cached meshes.
 - **`spatial-query` (`game.read`):**
   - Deterministic batch queries (`actors-in-radius`, `refs-in-radius` up to `256` results
     sorted by `(distance, FormId)`), `find-navmesh-path` (`NavGraph::find_path`),
@@ -356,6 +373,11 @@ and `nvf.hud_overlay`/`nvf.combat`):
     ray sweeps with gravity, bounce reflection (`max-bounces <= 16`), homing steering, impact
     damage + radial splash (honoring `on-pre-damage`), brief impact VFX flash, and handle
     reclamation on hit, expiry, or unload.
+    A `form(id)` visual is drawn with that `PROJ`'s own model (`MODL`), its +y along the
+    flight; a form that is no loaded `PROJ`, a `PROJ` without a model or a model that does
+    not load is drawn as the tinted default orb, as is an asset that is neither
+    `procedural:*` nor a loadable glTF (`engine/nvforever/src/codemod_projectiles.rs`
+    `select_visual`, #7551) [design].
 
 ---
 

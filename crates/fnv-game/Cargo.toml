@@ -36,6 +36,9 @@ qrcodegen = "1.8"
 fnv-save = { path = "../fnv-save" }
 
 [dev-dependencies]
+# Finds the game data for the game-data tests: a counted skip line without it, a failure
+# with NVF_REQUIRE_GAME_DATA=1 (docs/game-data-tests.md).
+nvf-test-data = { path = "../nvf-test-data" }
 proptest = "1"
 tracing-subscriber = "0.3"
 
@@ -175,3 +178,7 @@ path = "tests/pp_devkit_data.rs"
 [[test]]
 name = "yui_plugin_version"
 path = "tests/yui_plugin_version.rs"
+
+[[test]]
+name = "ui_hud_template_locus"
+path = "tests/ui_hud_template_locus.rs"

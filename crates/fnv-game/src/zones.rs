@@ -98,10 +98,12 @@ impl<'a> Game<'a> {
         self.template_source(base, r, |d| d.template_base).map_or(base, |(id, _)| id)
     }
 
-    /// Minor actor flags from the same runtime list view as drawing and gameplay.
+    /// Minor actor flags from the same runtime list view as drawing and gameplay, through
+    /// the "Use Model/Animation" template as [`crate::data::GameData::minor_flags`], with
+    /// the session's SetActorBaseFlags overrides.
     pub fn runtime_minor_flags(&self, base: FormId, seed: FormId, at: LevelAt) -> crate::templates::MinorFlags {
         use crate::actor_values::acbs;
-        self.runtime_template_source(base, seed, at, |d| d.template_base).map_or(Default::default(), |(id, d)| {
+        self.runtime_template_source(base, seed, at, |d| d.template_model).map_or(Default::default(), |(id, d)| {
             let crea = &d.sig == b"CREA";
             crate::templates::MinorFlags {
                 not_pushable: self.acbs_flag(id, d, acbs::NOT_PUSHABLE, |d| d.not_pushable),
@@ -111,6 +113,14 @@ impl<'a> Game<'a> {
                 no_left_arm: crea && self.acbs_flag(id, d, acbs::NO_LEFT_ARM, |d| d.no_left_arm),
             }
         })
+    }
+
+    /// Whether actor `r` has ACBS Not Pushable (bit 27) as it runs now (its template chain
+    /// at its level, a SetActorBaseFlags change included): nothing pushes it aside, neither
+    /// the player nor other actors [documented: GECK wiki, Animation Tab: "Not Pushable:
+    /// Cannot be pushed by the player, NPCs or other forces"; actor-fields.md §1].
+    pub fn not_pushable(&self, r: FormId) -> bool {
+        crate::functions::base_of(self, r).is_some_and(|base| self.runtime_minor_flags(base, self.pick_seed(r), self.leveled_at(r)).not_pushable)
     }
 
     /// The base form whose voice type `r` (placed with `base`) speaks with: the "Traits"

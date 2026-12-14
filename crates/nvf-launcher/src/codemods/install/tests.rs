@@ -39,6 +39,18 @@ plugins = ["Required.esp"]
     )
 }
 
+#[test]
+fn settings_discovery_needs_a_package_manifest() {
+    let home = Home::new();
+    let root = home.0.root.join("codemods");
+    assert!(!contains_package_manifest(&root));
+    let package = root.join("test-mod");
+    fs::create_dir_all(&package).unwrap();
+    assert!(!contains_package_manifest(&root));
+    fs::write(package.join("codemod.toml"), fixture_toml("1.0")).unwrap();
+    assert!(contains_package_manifest(&root));
+}
+
 const WASM: &[u8] = b"\0asm\x0d\0\x01\0";
 
 fn zip(write: impl FnOnce(&mut zip::ZipWriter<Cursor<Vec<u8>>>)) -> Vec<u8> {

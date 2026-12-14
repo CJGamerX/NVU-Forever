@@ -63,10 +63,19 @@ pub enum HandleKind {
     Terminal,
     StatusEffect,
     VehicleJoint,
+    InteriorCell,
+    DoorPortal,
+    NavmeshRegion,
+    PostShader,
+    RenderCamera,
+    HudRtt,
+    SkinnedRig,
+    UiPanel,
+    SimAgent,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 38] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -96,6 +105,15 @@ impl HandleKind {
         Self::Terminal,
         Self::StatusEffect,
         Self::VehicleJoint,
+        Self::InteriorCell,
+        Self::DoorPortal,
+        Self::NavmeshRegion,
+        Self::PostShader,
+        Self::RenderCamera,
+        Self::HudRtt,
+        Self::SkinnedRig,
+        Self::UiPanel,
+        Self::SimAgent,
     ];
 
     /// WIT spelling.
@@ -130,6 +148,15 @@ impl HandleKind {
             Self::Terminal => "terminal",
             Self::StatusEffect => "status-effect",
             Self::VehicleJoint => "vehicle-joint",
+            Self::InteriorCell => "interior-cell",
+            Self::DoorPortal => "door-portal",
+            Self::NavmeshRegion => "navmesh-region",
+            Self::PostShader => "post-shader",
+            Self::RenderCamera => "render-camera",
+            Self::HudRtt => "hud-rtt",
+            Self::SkinnedRig => "skinned-rig",
+            Self::UiPanel => "ui-panel",
+            Self::SimAgent => "sim-agent",
         }
     }
 
@@ -141,7 +168,7 @@ impl HandleKind {
     pub const fn domain(self) -> CleanupDomain {
         match self {
             Self::Light | Self::Beam | Self::Rope | Self::ParticleEmitter | Self::Decal
-            | Self::MeshInstance => CleanupDomain::Render,
+            | Self::MeshInstance | Self::PostShader | Self::RenderCamera | Self::HudRtt => CleanupDomain::Render,
             Self::Sound => CleanupDomain::Audio,
             Self::InputBinding => CleanupDomain::Input,
             Self::Tether => CleanupDomain::Physics,
@@ -154,12 +181,16 @@ impl HandleKind {
             | Self::Vendor
             | Self::Note
             | Self::StatusEffect => CleanupDomain::Content,
-            Self::Animation | Self::AttachedProp => CleanupDomain::Animation,
+            Self::Animation | Self::AttachedProp | Self::SkinnedRig => CleanupDomain::Animation,
             Self::AiOrder | Self::EncounterSpawner => CleanupDomain::Ai,
             Self::DialogueTree | Self::ActivatorPrompt => CleanupDomain::Dialogue,
             Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
-            Self::HudElement | Self::Terminal => CleanupDomain::Ui,
+            Self::HudElement | Self::Terminal | Self::UiPanel => CleanupDomain::Ui,
             Self::Projectile => CleanupDomain::Combat,
+            Self::InteriorCell | Self::DoorPortal | Self::NavmeshRegion => {
+                CleanupDomain::WorldBuilder
+            }
+            Self::SimAgent => CleanupDomain::Gameplay,
         }
     }
 }
@@ -184,6 +215,8 @@ pub enum CleanupDomain {
     Vehicle,
     Ui,
     Combat,
+    WorldBuilder,
+    Gameplay,
 }
 
 /// A backend registration behind a token. `backend` is private to the
@@ -320,6 +353,24 @@ impl OwnedHandleRegistry {
                 })
                 .count()
         })
+    }
+
+    pub fn kind_len(&self, kind: HandleKind) -> usize {
+        self.by_token
+            .values()
+            .filter(|e| e.resource.kind == kind)
+            .count()
+    }
+
+    /// Aggregated live handle counts grouped by `(mod_id, HandleKind)` in deterministic order.
+    pub fn counts_by_owner_kind(&self) -> BTreeMap<(String, HandleKind), usize> {
+        let mut counts = BTreeMap::new();
+        for entry in self.by_token.values() {
+            *counts
+                .entry((entry.owner.mod_id.to_string(), entry.resource.kind))
+                .or_insert(0) += 1;
+        }
+        counts
     }
 
     /// Register a resource that depends on existing handles of the same owner.
@@ -725,7 +776,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 29);
+        assert_eq!(HandleKind::ALL.len(), 38);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());

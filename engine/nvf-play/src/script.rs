@@ -603,7 +603,7 @@ fn source_compile_mode(unattended: bool) {
 
 /// The game INI text the script VM's INI functions read (`fnv_game::nvse_settings`),
 /// lowest precedence first. `--mo2` sets the profile's own INIs and `initweaks.ini`
-/// (#1526 phase 2b); empty otherwise, so a setting reads as missing.
+/// (#1526 phase 2b). The LAND default is added below these layers at load.
 static INI_TEXTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Give the script VM the game INI text to read (start-up, before the scripts load).
@@ -611,8 +611,40 @@ pub fn set_ini_texts(texts: Vec<String>) {
     *INI_TEXTS.lock().unwrap_or_else(|e| e.into_inner()) = texts;
 }
 
-fn ini_texts() -> Vec<String> {
-    INI_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// Seed only this native setting, below the profile and its tweaks.
+fn landscape_ini(defaults: &str) -> String {
+    let value = fnv_install::mo2::ini_value(defaults, "Landscape", "fLandFriction")
+        .and_then(|s| s.parse::<f32>().ok()).unwrap_or(2.5);
+    format!("[Landscape]\nfLandFriction={value}")
+}
+
+pub(crate) fn ini_texts() -> Vec<String> {
+    let defaults = fnv_game::mod_files::data_dir()
+        .and_then(|data| fnv_install::child_ci(data.parent()?, "Fallout_default.ini"))
+        .and_then(|path| std::fs::read(path).ok())
+        .unwrap_or_default();
+    let mut texts = vec![landscape_ini(&String::from_utf8_lossy(&defaults))];
+    texts.extend(INI_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    texts
+}
+
+#[test]
+fn land_friction_reads_defaults_profile_and_native_writes() {
+    use fnv_script::vm::XVal;
+    let defaults = landscape_ini("[Other]\nfLandFriction=6\n[Landscape]\nfLandFriction=1.25");
+    assert_eq!(defaults, "[Landscape]\nfLandFriction=1.25");
+    assert_eq!(landscape_ini(""), "[Landscape]\nfLandFriction=2.5");
+    let mut script = ScriptState::over_plugins_with(&[], |data| {
+        data.ini_texts = vec![defaults, "[Landscape]\nfLandFriction=3.75".into()];
+    });
+    let game = &mut script.rt.as_mut().unwrap().game;
+    assert_eq!(crate::phys::land_friction(game), 3.75);
+    for n in [0.0, 5.0, 2.5] {
+        let args = [XVal::Str("fLandFriction:Landscape".into()), XVal::Num(n)];
+        let result = fnv_game::nvse::call(game, &fnv_game::game::RunCtx::default(), "setnumericinisetting", None, &args).unwrap().unwrap();
+        assert!(matches!(result, XVal::Num(1.0)));
+        assert_eq!(crate::phys::land_friction(game), n as f32);
+    }
 }
 
 /// Build the script data on its own thread (decoding every unit takes about a second;
@@ -634,7 +666,7 @@ fn start_loading(d: PlayData, refs: &'static RefTable) -> Receiver<Loaded> {
                 if d.index.merge_region_lists {
                     data.enable_hnvse_region_merge(d.lo, d.schema);
                 }
-                // The game INI text the extender's INI functions read (`--mo2`'s profile).
+                // The LAND default followed by any profile INIs and tweaks.
                 data.ini_texts = ini_texts();
                 // The co-op perks (fnv_game::coop_perks): NVForever's own records.
                 fnv_game::coop_perks::add(&mut data);
@@ -808,12 +840,7 @@ impl Runtime {
         // their template's items too (template flag "Inventory"), each picked at the
         // level it reads leveled lists at, as `Game::new` picks them (not level 1).
         sim.world.set_inventory_sources(inventory_sources(data, sim, &game));
-        let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
-        for (id, p) in &sim.refs.refs {
-            if let Some(ep) = p.enable_parent {
-                children.entry(ep.reference).or_default().push(*id);
-            }
-        }
+        let children = enable_children_index(sim.refs);
         let mut rt = Runtime {
             game,
             codemods: None,
@@ -859,6 +886,13 @@ impl Runtime {
         rt
     }
 
+    /// [`Runtime::children`] built over `refs` again (tests whose played world is not the
+    /// runtime's own).
+    #[cfg(test)]
+    pub(crate) fn index_enable_children(&mut self, refs: &RefTable) {
+        self.children = enable_children_index(refs);
+    }
+
     /// Put a save's game state in place of the new game's (`crate::save`): the
     /// simulation's world and the game's own state. The random numbers start from a
     /// fresh position unless `NVF_PLAY_TEST_SAVE_SAME_ROLLS=1` (docs/design/save-load.md
@@ -874,7 +908,18 @@ impl Runtime {
         let world = World::restore(sim.forms, sim.refs, &s.sim)?;
         // Moves the save caught during their fade are made as the game restores: those
         // references are redrawn too, changed by the save or not.
-        let mut changed: Vec<FormId> = s.sim.refs.keys().chain(s.fade_moves.keys()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+        // A reference shown or hidden only through its enable parent has no state of its
+        // own in the save, so its parent's children (every level) are named too, as a
+        // script's Enable and Disable name them: the collision built for the cell before
+        // the restore, as the plugins place it, follows each one's effective state then
+        // (#7225: Point Lookout's bookcase, hidden through its parent, kept blocking the
+        // doorway after a load).
+        let saved: BTreeSet<FormId> = s.sim.refs.keys().chain(s.fade_moves.keys()).copied().collect();
+        let mut changed: BTreeSet<FormId> = saved.clone();
+        for &r in &saved {
+            changed.extend(enable_children(&self.children, r));
+        }
+        let mut changed: Vec<FormId> = changed.into_iter().collect();
         let data = self.game.data;
         let cfg = self.game.cfg;
         // The game restores on the played world, so that what it does there stays (the
@@ -1341,14 +1386,30 @@ impl Runtime {
                 info!("companion wheel: {} is a teammate, but a menu or conversation is open: talked to instead", g.data.name(actor));
             }
             // Asleep in its bed: it wakes and gets up first; the conversation starts
-            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`).
-            if g.asleep(actor) && g.wake_talk.is_none() {
-                g.wake(actor);
+            // once it is up ([`Runtime::talk_when_awake`]; `Game::wake`). An actor still
+            // in its bed never talks [design, #7366]: activated again while its wake talk
+            // is pending, the activation is swallowed and the pending talk kept; another
+            // sleeper woken meanwhile takes the one pending talk over, so the first does
+            // not open a conversation later.
+            if g.asleep(actor) {
                 self.skip.insert(i);
-                let request = WakeTalkId::next();
-                self.wake_talk_request = Some(request);
-                g.wake_talk = Some((actor, g.time));
-                info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                let pending = g.wake_talk.is_some_and(|(woken, _)| woken == actor);
+                let request = match self.wake_talk_request.filter(|_| pending) {
+                    Some(request) => {
+                        info!("dialogue: the player talks to {} again, still getting up: it talks once it is up", g.data.name(actor));
+                        request
+                    }
+                    None => {
+                        if !pending {
+                            g.wake(actor);
+                            g.wake_talk = Some((actor, g.time));
+                        }
+                        let request = WakeTalkId::next();
+                        self.wake_talk_request = Some(request);
+                        info!("dialogue: the player talks to {}, asleep: it wakes and gets up first", g.data.name(actor));
+                        request
+                    }
+                };
                 done = Some(ByHand::Woken(request));
                 continue;
             }
@@ -1822,6 +1883,33 @@ pub(crate) fn scripted_pickups(events: &[Event], skip: &BTreeSet<usize>) -> Vec<
 
 // ---- effects context -----------------------------------------------------------------
 
+/// The references each reference is the enable parent of, from the plugins' placements.
+fn enable_children_index(refs: &RefTable) -> HashMap<FormId, Vec<FormId>> {
+    let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    for (id, p) in &refs.refs {
+        if let Some(ep) = p.enable_parent {
+            children.entry(ep.reference).or_default().push(*id);
+        }
+    }
+    children
+}
+
+/// The references `r` is the enable parent of, at every level (`r` itself left out).
+fn enable_children(children: &HashMap<FormId, Vec<FormId>>, r: FormId) -> Vec<FormId> {
+    let mut out = Vec::new();
+    let mut todo = vec![r];
+    let mut seen = BTreeSet::from([r]);
+    while let Some(p) = todo.pop() {
+        for &c in children.get(&p).map_or(&[][..], |v| v.as_slice()) {
+            if seen.insert(c) {
+                out.push(c);
+                todo.push(c);
+            }
+        }
+    }
+    out
+}
+
 struct PlayCtx<'a> {
     sim: &'a SimState,
     data: &'a GameData,
@@ -1893,18 +1981,7 @@ impl EffectCtx for PlayCtx<'_> {
     }
 
     fn enable_children(&self, r: FormId) -> Vec<FormId> {
-        let mut out = Vec::new();
-        let mut todo = vec![r];
-        let mut seen = BTreeSet::from([r]);
-        while let Some(p) = todo.pop() {
-            for &c in self.children.get(&p).map_or(&[][..], |v| v.as_slice()) {
-                if seen.insert(c) {
-                    out.push(c);
-                    todo.push(c);
-                }
-            }
-        }
-        out
+        enable_children(self.children, r)
     }
 
     fn player_heading_deg(&self) -> f32 {
@@ -2204,6 +2281,7 @@ pub struct ScriptPlugin;
 
 impl Plugin for ScriptPlugin {
     fn build(&self, app: &mut App) {
+        crate::save::add_save_hook(app, crate::script_trigger::SAVE_HOOK);
         let d = app.world().resource::<PlayWorld>().0;
         let refs = app.world().resource::<SimState>().refs;
         let new_game = app.world().contains_resource::<NewGame>();
@@ -2518,7 +2596,7 @@ fn runtime_waits(held: bool, menu_to_open: bool) -> bool {
 /// owner's run of 2026-11-12, the box after a settings change restarted the game into its
 /// save]. The frame's own sync drops the menu again. The caller puts the played world in
 /// the game (`with_world`).
-fn start_menu_frames(rt: &mut Runtime) {
+pub(crate) fn start_menu_frames(rt: &mut Runtime) {
     if rt.game.ui_files.is_some() {
         for line in fnv_game::ui_loading::sync(&mut rt.game, false, true).changes {
             info!("ui: {line} (for the start menu's frames before the game)");
@@ -2657,6 +2735,8 @@ pub(crate) fn run_scripts(
     // Co-op: another player in play keeps game time and the GameMode blocks going under this
     // player's menu (`crate::coop_hold`).
     if let Some(rt) = st.rt.as_mut() {
+        // The script profiler's frame mark (`NVF_SCRIPT_PROFILE`; nothing when off).
+        rt.game.script_profile_frame();
         rt.pause_message_input = false;
         rt.game.world_runs_in_menu = hold.as_deref().is_some_and(|h| h.world_runs());
     }

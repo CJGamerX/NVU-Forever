@@ -54,6 +54,17 @@ For one projectile (or one swing) that hits [documented unless marked]:
    - Unarmed: weapon damage × multiplier × condition + UnarmedDamage
      (`fAVDUnarmedDamageBase` + `fAVDUnarmedDamageMult` × Unarmed) + the crippled-arm
      term.
+   - A creature's own blow (no weapon drawn, CREA DATA Damage in the Fists' place):
+     its DATA Damage alone, without UnarmedDamage, neither the Unarmed-skill base nor
+     the actor value's modifiers; and its critical adds its DATA Damage again, 2 × DATA
+     Damage before armour [observed: issue #7420, 2026-12-11, Fallout: New Vegas
+     1.4.0.525, a spawned `CrCoyote` (DATA Damage 15) on an unarmoured settler: 15 a
+     blow with UnarmedDamage 0 and after `ModAV UnarmedDamage 50` alike, 30 a blow on
+     11 of 11 hits with CritChance 100] (`Attacker::creature`; `nvf_play::combat` sets
+     the critical damage to DATA Damage over the Fists' 0). Its blow takes no weapon
+     condition: the Fists' condition is not read, the blow is whole [design: a creature
+     carries no Fists]. The crippled-arm term on a creature's blow was not measured
+     and stays as for a person's [hypothesis].
    - The crippled-arm term is weapon damage × (`fDamageArmConditionBase` − 1 +
      `fDamageArmConditionMult` × arm condition) / 2.
    - The condition multiplier is the original's hard-coded one: full damage at and above
@@ -713,6 +724,19 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
   - The last hit (location, critical, attacker, weapon) is kept for `GetHitLocation`,
     which is now implemented.
   - OnHit runs with the attacker, then OnHitWith with the weapon.
+  - Order within the hit: JIP's hit handlers, then the xNVSE `OnHit` and `OnHitWith`
+    events (SetEventHandler), then the damage, then the target's OnHit and OnHitWith
+    blocks [documented: SetEventHandler's event table, the events run "before damage,
+    unlike the OnHit block" (ext-events.md §2); SetOnHitEventHandler, before the damage;
+    observed: npc-behaviour-compare.md §16.3, the event reported Health 1.76 on the
+    killing shot; hypothesis: JIP's handlers before xNVSE's] (#7373). Until 2026-12-12
+    the events ran with the blocks, after the damage.
+  - A hit on a corpse (enabled and not deleted) deals nothing, credits no one and does
+    not kill again, but becomes its last hit (`GetHitLocation`; the killing hit stays)
+    and runs the xNVSE events and the blocks [documented: GECK wiki OnHit, "Still runs
+    on dead actors. If a filter is needed, check GetDead or GetLifeState."] (#7374).
+    JIP's hit handlers and the weapon's own OnHit block do not run on it [hypothesis:
+    the wiki does not say]. Until 2026-12-12 a corpse ran nothing.
   - Child races and Invulnerable creatures take nothing.
   - Essential actors (base flag or `SetActorRefEssential`) fall unconscious at 1 health
     instead of dying [design]; they get up again (docs/spec-notes/unconscious.md).
@@ -755,7 +779,8 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
 - **Checked** [observed 2026-10-09, `nvforever --cell Goodsprings --play`, exit 0, "run
   finished"; screenshots kept privately]:
   - **Raven** (creature, 6 health): killed by one 9mm hit, its OnHit script ran, +1 XP
-    (very easy creature). Later hits on the corpse did nothing.
+    (very easy creature). Later hits on the corpse did nothing (it ran no OnHit then;
+    since #7374 a corpse's OnHit runs, nothing else changes).
   - **Goodsprings Settler** (55 health, Field Hand Outfit, DT 2): 7 hits (7.2 each, a
     23.2 critical) killed it, +10 XP.
   - **The body:** it lay in the death pose, the crosshair showed "Search", and
@@ -1063,8 +1088,9 @@ module notes).
   Attack is added to the attack chance now too [documented]. The fields are CSTD's
   `power_attack_chance` (u8), `recoil_stagger_bonus_to_power`,
   `unconscious_bonus_to_power_attack` (f32) [documented: schemas/fnv/ai.json, xEdit
-  layout]. Recoiling is the existing test (its blow was blocked); staggering is not told
-  to the decision yet. Every actor gets a style (its own, else `DefaultCombatstyle`); with
+  layout]. Recoiling is its blow blocked; staggering is a hit reaction still playing on
+  it, an NPC's or creature's (`Flinch`, its clip not over) or the player's
+  (`Combat::player_flinching`) (#7379). Every actor gets a style (its own, else `DefaultCombatstyle`); with
   no style record at all the chance is the creatures' fallback 25 % [design: owner
   2026-10-16, random power attacks where the rule is not found].
 - **Which.** With the flag "Choose Attack using % Chance" (CSTD flags bit 0) a roll of
@@ -1956,9 +1982,30 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     spent, not worn. The Fists are not an item and do not wear.
   - The per-class multipliers (gun, energy, launcher, melee) and the weapon's damage
     play no part [hypothesis: with them the 10mm Pistol would not come out near 395].
-- **Armour wear.** A hit takes `fDamageToArmorPercentage` of its damage before armour
-  from the armour it lands on, as health points (`condition::armor_wear`)
-  [hypothesis: the setting's role, from its name].
+- **Armour wear.** Ours: a hit takes `fDamageToArmorPercentage` of its damage before
+  armour from the armour it lands on, as health points (`condition::armor_wear`)
+  [hypothesis: the setting's role, from its name]. Players report a full-condition
+  armour worn to nothing within one fight (#6157).
+  - **The original** loses `fDamageToArmorPercentage` (0.35) × min(D, DT) per hit,
+    where D is the hit's damage after DT and DR and before the body part multiplier,
+    and DT is the player's total DT (every worn piece); only the piece hit loses it
+    [observed: batch o41, #7739, campaign o41_armor_wear; observer check
+    6157-armour-wear-rate, answered on #7731]. A 10mm hit (16.06
+    before armour) took 1.75 off a settler's outfit (total DT 5) and 1.12 off combat
+    armour (total DT 18, D 3.21); larger hits on combat armour, a critical and a C4
+    blast, took 6.30 (0.35 × 18). Head hits took what body hits took, although their
+    Health damage was doubled. So ours wears about 3 times (settler's outfit) to 5
+    times (combat armour) faster. Building the rule into `condition::armor_wear` is
+    still to do (#6157).
+  - Open: a frag mine's blast took 0.37 off the body (0.35 × 1.06), which the rule
+    does not explain [observed: the same run]. Armour with DR was not tried.
+  - **The JIP cap** [documented: GECK wiki SetDamageToArmorMaxPercent, "the maximum
+    condition damage a single attack hit can inflict to any worn armor item, as a
+    percentage of the armor base health"]. Each piece struck loses at most that share of
+    its base health to one hit (`condition::armor_wear_capped`, `Rules::damage_to_armor_max`,
+    synced from `Game`'s `damage_to_armor_max` each frame). It is 1 until a script sets
+    it [observed: jip-records-7.md §5], so unmodded it caps nothing; a mod's call to
+    SetDamageToArmorMaxPercent now changes the wear (#6157).
   - Where it lands [design: the owner's rule]: a hit on a head part (Head 1, Head 2,
     Brain) wears what is worn on the head, any other hit what is worn on the upper
     body, an explosion both (`condition::Zone`, `CombatForms::armor_struck`).

@@ -26,7 +26,13 @@ pub fn var(name: &str) -> Option<String> {
 
 /// A finite tuning value within the aid's range. Invalid inputs keep its default.
 pub(crate) fn bounded(name: &str, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
-    let Some(text) = var(name) else { return default };
+    bounded_text(name, var(name).as_deref(), default, range)
+}
+
+/// [`bounded`] of the aid's text as given (none: unset), for a caller that reads its variables
+/// through a function of its own (the tests give theirs).
+pub(crate) fn bounded_text(name: &str, text: Option<&str>, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
+    let Some(text) = text else { return default };
     if let Some(value) = text.trim().parse::<f32>().ok().filter(|n| range.contains(n)) {
         return value;
     }
@@ -34,7 +40,7 @@ pub(crate) fn bounded(name: &str, default: f32, range: std::ops::RangeInclusive<
     default
 }
 
-/// [design] Shared by room entries and their live rounds.
+/// [design] Shared by room entries, their live rounds and exterior scene solves.
 pub(crate) fn rtgi_emission_gain() -> f32 {
     use nvf_rtgi::GatherConfig;
     static GAIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
@@ -68,9 +74,13 @@ mod tests {
             ("rtgi_volume/entry.rs", include_str!("rtgi_volume/entry.rs")),
             ("rtgi_volume/entry/live.rs", include_str!("rtgi_volume/entry/live.rs")),
             ("rtgi_volume/made.rs", include_str!("rtgi_volume/made.rs")),
+            ("rtgi_window.rs", include_str!("rtgi_window.rs")),
+            ("rtgi_window/driver.rs", include_str!("rtgi_window/driver.rs")),
+            ("rtgi_window/render.rs", include_str!("rtgi_window/render.rs")),
             ("rt_settings.rs", include_str!("rt_settings.rs")),
             ("rt_shadows.rs", include_str!("rt_shadows.rs")),
             ("solid_cores.rs", include_str!("solid_cores.rs")),
+            ("surface_buffer.rs", include_str!("surface_buffer.rs")),
             ("volumetric_clouds.rs", include_str!("volumetric_clouds.rs")),
             ("volumetric_clouds_light.rs", include_str!("volumetric_clouds_light.rs")),
             ("volumetric_clouds_lightvol.rs", include_str!("volumetric_clouds_lightvol.rs")),

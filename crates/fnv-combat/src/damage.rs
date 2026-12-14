@@ -171,6 +171,13 @@ pub struct Attacker {
     /// actor-values.md §4); 0 for everyone else. Not part of any report.
     #[serde(skip)]
     pub nerve: f32,
+    /// A creature's own blow (its CREA DATA Damage as the weapon's damage): an unarmed
+    /// blow without the UnarmedDamage actor value, neither its base from the Unarmed
+    /// skill nor its modifiers [observed: issue #7420's capture of 2026-12-11, a coyote's
+    /// 15 with UnarmedDamage 0 and 50 alike; docs/spec-notes/combat-rules.md §10.2].
+    /// Not part of any report.
+    #[serde(skip)]
+    pub creature: bool,
 }
 
 impl Default for Attacker {
@@ -187,6 +194,7 @@ impl Default for Attacker {
             sneaking: false,
             in_vats: false,
             nerve: 0.0,
+            creature: false,
         }
     }
 }
@@ -315,8 +323,9 @@ pub fn skill_bonus(r: &Rules, skill: f32) -> f32 {
 pub use fnv_sim::inventory::{condition_mult, CONDITION_DAMAGE_PENALTY, CONDITION_DAMAGE_THRESHOLD};
 
 /// The MeleeDamage actor value's base: Strength × mult + offset [documented].
+/// Rounded down [observed: o43a, 2026-12-13, #4363: Strength 3 reads 1, Strength 10 reads 5].
 pub fn melee_damage_av(r: &Rules, strength: f32) -> f32 {
-    r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)
+    (r.melee_damage_strength_mult * (r.melee_damage_strength_offset + strength)).floor()
 }
 
 /// The UnarmedDamage actor value's base [documented].
@@ -355,6 +364,7 @@ pub fn hit(
     let base = match kind {
         AttackKind::Gun => weapon_base * cond * skill_bonus(r, a.skill) / n,
         AttackKind::Melee => weapon_base * cond * skill_bonus(r, a.skill) + melee_damage_av(r, a.strength) + a.melee_damage_bonus + arm,
+        AttackKind::Unarmed if a.creature => weapon_base * cond + arm,
         AttackKind::Unarmed => weapon_base * cond + unarmed_damage_av(r, a.unarmed_skill) + a.unarmed_damage_bonus + arm,
     };
     let base = (base * h.power.max(0.0)).max(0.0);

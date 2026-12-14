@@ -6,7 +6,10 @@ waiting for the next release or building from source. A switch in the launcher m
 changes: not the release workflow, not `Cargo.toml`'s version, not `tools/release/notes/`,
 and not what a stable launcher shows or offers.
 
-Status: agreed, 2026-12-10; nothing built yet. The owner's decisions are marked
+Status: agreed, 2026-12-10. Phase 1 (identity, #7281) and phase 2 (publishing:
+`.github/workflows/nightly.yml`, `tools/release/nightly.py`) are on `main` (2026-12-12);
+phase 3 (the launcher switch, §5-§7) is in #7714. Stable's warning before loading a
+nightly's save (§6) is #7817. The owner's decisions are marked
 [design: owner 2026-12-10, #7279] and listed in §12.
 
 ## 1. Goals and limits
@@ -85,27 +88,42 @@ The release workflow sets `NVF_GIT_COMMIT` too (a one-line `env:` addition, the 
 
 ## 4. The nightly workflow: `.github/workflows/nightly.yml`
 
-A new file. It does not call, change or share state with `release.yml`.
+A new file. It shares only the build with `release.yml` (below, #7914): no state, no tags,
+no publishing.
 
 - **When:** `schedule` once a day (e.g. 04:00 UTC) and `workflow_dispatch`. Scheduled runs
   always use `main`.
-- **Skip** when `main`'s head is the commit of the newest nightly (nothing merged).
-- **Gate:** publish only when `main`'s CI (`ci.yml`) passed on that exact commit (read with
-  `gh api repos/.../commits/<sha>/check-runs`); otherwise skip and say why in the run summary.
-  No game data in CI, so the smoke tests cannot gate it: a nightly is "CI green", nothing more.
-  **A docs-only head:** `ci.yml` does not run on a push to `main` that changes only paths its
-  `push.paths` filter leaves out (`docs/**`, `**/*.md` other than `tools/**/*.md`), so such a
-  head has no `ci` run. The gate then walks back from the head through commits whose changes
-  are all in those paths, to the first commit that does change built paths, and publishes the
-  head if `ci` passed on that commit (the head's build is the same code). It skips when that
-  commit's `ci` failed or is still running, or when no such commit is found within the last
-  50 commits, and says which commit it judged in the run summary [design].
-- **Build:** the same steps and the same package layout as `release.yml`, with `NVF_OFFICIAL_BUILD=1`,
-  `NVF_CHANNEL=nightly`, `NVF_BUILD_ID`, `NVF_GIT_COMMIT`. To keep the two in step without
-  touching `release.yml` now, phase 1 copies the build job; phase 3 (optional) moves both to
-  one reusable `build.yml` (`workflow_call`) once the nightly has run a few weeks.
-  `tools/release/check_workflows.py` (pinned SHAs, read-only build job) must pass for the new
-  file; its tests run because `.github/workflows/` changed.
+- **Skip** when the commit to build is the newest nightly's (nothing merged). Each
+  nightly's body ends with `<!-- nvf-commit: <sha> -->`, which is how the next run knows.
+- **Gate:** build the newest commit of `main` that `ci.yml` passed on (read with
+  `gh api repos/.../commits/<sha>/check-runs`), walking back along `main`'s first parents
+  at most 50 commits. No game data in CI, so the smoke tests cannot gate it: a nightly is
+  "CI green", nothing more. Two things make the head alone too strict [observed 2026-12-12]:
+  - **Docs-only commits** have no `ci` run: `ci.yml`'s `push.paths` leaves out `docs/**`
+    and `**/*.md` other than `tools/**/*.md`. They are walked over; when everything above
+    the green commit is docs only, the head itself is built (the same code).
+  - **Cancelled and never-run `ci`:** a newer push to `main` cancels any `ci` run still
+    queued, so commits merged close together often have none (the two newest `ci` runs on
+    `main` were cancelled when this was written). Commits whose `ci` failed, is running,
+    was cancelled or never ran are passed over, and the run summary lists them.
+  No nightly when the chosen commit is the newest nightly's, or no commit in the 50 passed
+  [design]. `tools/release/nightly.py gate`.
+- **Build:** `release.yml`'s own: both call the reusable `.github/workflows/build.yml`
+  (`workflow_call`; the `tools`, `engine` and `package` jobs), the nightly with
+  `NVF_CHANNEL=nightly`, `NVF_BUILD_ID` and `NVF_GIT_COMMIT` as inputs; both builds set
+  `NVF_OFFICIAL_BUILD=1`. Phase 1 had copied the release's jobs by hand, and the copy had
+  already lost the signing step (#7914). `tools/release/tests/test_build_workflow.py` fails
+  when either caller builds anything itself, passes `build.yml` an input it does not declare,
+  leaves out a required one or a signing secret, or passes the secrets with
+  `secrets: inherit`. `tools/release/check_workflows.py` (pinned SHAs, read-only build jobs)
+  checks all three files.
+- **Signing:** nightlies are signed exactly when stable releases are. `nightly.yml` passes
+  `build.yml` the same two secrets as `release.yml` (`WINDOWS_CERT_PFX_BASE64`,
+  `WINDOWS_CERT_PASSWORD`; docs/releasing.md), which reach the package job's signing step
+  alone; no secret of the nightly's own. While the repository has no certificate (none is
+  set as of 2026-12-13) the step logs "Code signing skipped" and both channels ship
+  unsigned. The nightly's notes carry no signing footer: the footers name this repository's
+  releases page.
 - **Archive names:** `NVForever-nightly-<build id>-<target>.zip` / `.tar.gz`, plus
   `SHA256SUMS.txt`, as stable does.
 - **Publish:** a release in the nightly repository, tag `nightly-<build id>`, title
@@ -157,6 +175,16 @@ mods, logs. A nightly may write data a stable build cannot read yet.
   moved). Stable's Load menu does not list nightly saves; a nightly save copied back by hand
   is loaded with a warning ("made by Nightly 10 Dec 2026; it may not load in 0.9.2") taken from
   the new header `build` field.
+  Built (#7817): picking such a save on the Load page (the pause menu's, which the main
+  menu's Load Game opens too) asks first, in the thumbnail's place: "Made by a newer build",
+  then "Made by Nightly 10 Dec 2026 (after 0.9.2); it may not load in 0.9.2." and "Load it
+  anyway?", with **Load** (Y / Enter) and **Cancel** (N / Esc), which stays on the page. It
+  asks when the running build is stable and the save's `build` names a nightly of the same
+  release or a later one (`fnv_save::SaveHeader::nightly_warning`); a nightly loads any
+  save without asking, and a nightly made before the running release is not warned about
+  (that release already has its changes). Saves made before the field read as stable.
+  `--load` and the console's `load` do not ask. Smoke `save-nightly-warning` (test aid
+  `NVF_PLAY_TEST_SAVE_NIGHTLY`).
   Not chosen: one shared save folder with only the warning. It is simpler for players, but
   one bad nightly could break a save the player then loads in Stable.
 - **Settings (`NVForever.ini`), `plugins.txt`, mods: shared.** A nightly may add INI keys; a
@@ -222,7 +250,13 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
 - The dashboard (NVForever-Data) splits every chart by channel, so nightly crashes never
   lower Stable's crash-free rate.
 - `/v1/config` gains `kill` per channel, so a bad nightly can be silenced without touching
-  Stable.
+  Stable. Built as `kill_channels` (a list: `["nightly"]`, `["stable"]` or both) beside the
+  plain `kill`, which still silences every build so older games keep obeying it (#7822,
+  NVForever-Data#25). The game stops sending for the run when its own channel is listed
+  (`reports/upload.rs` `parse_config`), and says its channel in an `X-NVF-Channel` header on
+  every request, so the server refuses a listed channel before reading the body; for games
+  from before the header the server reads the channel from the report itself
+  (NVForever-Data `docs/wire-format.md`).
 - A nightly player's first report consent is the same popup; no new consent version is
   needed (the same kinds of data are sent).
 
@@ -240,8 +274,13 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
 
 ## 10. Bug reports
 
-- The issue templates gain a **Build** field (Stable 0.9.2 / Nightly + date), read from the
-  pause menu or launcher.
+- The Bug, Crash and Differs-from-the-original forms gain a required **Build** dropdown
+  (Stable / Nightly / Built from source) above the version field, and the version field asks
+  for the version line word for word (`0.9.2`, `Nightly 12 Dec 2026 (after 0.9.2)`, plus the
+  build id from the launcher). Where to find it: under the pause menu's column, and the
+  launcher's Version card. Done (#7818, part of #7279). No in-game link pre-fills a form:
+  "Report a Bug" opens the in-game report form, which already sends the channel and build id
+  (`reports/form.rs`).
 - The `player-report` issues the reports pipeline files carry the channel; a crash only seen
   on Nightly gets a `nightly` label.
 
@@ -254,9 +293,11 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
    gate, generated notes and retention. Nightlies can be downloaded by hand from here on.
 3. **Launcher switch:** channel setting, side-by-side folder, nightly updater, separate saves
    and cache, Remove Nightly. Ships in a stable release; from then on players switch in the
-   launcher.
-4. **Optional:** reusable `build.yml` shared by both workflows; signed checksums (minisign) for
-   both channels, as the launcher design's "Not yet" already asks.
+   launcher. The Load page's warning for a nightly's save (§6, #7817) needs none of it and
+   can ship first.
+4. **Optional:** signed checksums (minisign) for both channels, as the launcher design's
+   "Not yet" already asks. (The reusable `build.yml` shared by both workflows was done
+   early, #7914.)
 
 ## 12. Owner decisions (all answered 2026-12-10)
 

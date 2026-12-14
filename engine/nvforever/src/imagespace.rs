@@ -107,6 +107,19 @@ pub struct ImageSpaceGrade {
     /// Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
     /// y night-vision grade intensity (0..1), z/w reserved (all 0 when inactive).
     pub codemod: Vec4,
+    /// The part of the scene depth's width and height the main passes drew into (x, y):
+    /// 1 without an upscaler, the render size over the picture's with one, where the depth
+    /// texture has the picture's size and only its top-left part is drawn. Set in the render
+    /// world ([`depth_part`]); the blur passes read the depth through it.
+    pub depth_part: Vec4,
+    /// Visual preset split-toning shadows (`[split_tone]`): RGB tint colour (0..1) and
+    /// strength (0..1; 0 off) [design, #7524].
+    pub split_shadows: Vec4,
+    /// Visual preset split-toning highlights (`[split_tone]`): RGB tint colour (0..1) and
+    /// strength (0..1; 0 off) [design, #7524].
+    pub split_highlights: Vec4,
+    /// Visual preset split-toning parameters: x balance (-1..=1), y/z/w reserved [design, #7524].
+    pub split_params: Vec4,
 }
 
 /// VATS mode's grade for the interface's colour `rgb` (the settings page's HUD colour):
@@ -148,6 +161,10 @@ impl Default for ImageSpaceGrade {
             photo: Vec4::ZERO,
             bokeh: Vec4::ZERO,
             codemod: Vec4::ZERO,
+            depth_part: Vec4::ONE,
+            split_shadows: Vec4::ZERO,
+            split_highlights: Vec4::ZERO,
+            split_params: Vec4::ZERO,
         }
     }
 }
@@ -343,6 +360,7 @@ impl Plugin for ImageSpacePlugin {
         render_app
             .add_systems(RenderStartup, init_blur)
             .add_systems(Render, prepare_blur.in_set(RenderSystems::Prepare))
+            .add_systems(Render, depth_part.in_set(RenderSystems::PrepareViews))
             .add_systems(Core3d, blur_pass.in_set(Core3dSystems::PostProcess).after(tonemapping).after(bevy::anti_alias::fxaa::fxaa).after(bevy::anti_alias::smaa::smaa).before(fullscreen_material_system::<ImageSpaceGrade>));
     }
 }
@@ -688,6 +706,36 @@ fn effective_grade_base(base: fnv_world::imagespace::Cinematic, physical: bool, 
     }
 }
 
+/// Scales the base `IMGS` image-space colour tint amount by a visual preset's
+/// `[post] imagespace_tint` (`0..=1`, `1` unchanged) before gameplay `IMAD` modifiers
+/// compose on top [design, #7524]. Exact no-op at `1.0` (or non-finite input) so Default is
+/// bit-identical.
+fn apply_preset_tint(base: fnv_world::imagespace::Cinematic, imagespace_tint: f32) -> fnv_world::imagespace::Cinematic {
+    if !imagespace_tint.is_finite() || imagespace_tint == 1.0 {
+        return base;
+    }
+    fnv_world::imagespace::Cinematic { tint_amount: base.tint_amount * imagespace_tint.clamp(0.0, 1.0), ..base }
+}
+
+/// Packs a visual preset's `[split_tone]` into `(split_shadows, split_highlights,
+/// split_params)` shader uniforms [design, #7524], clamping values for defense in depth
+/// against direct callers. Exact zeros when inactive so Default skips the split-tone branch
+/// on the GPU.
+fn split_tone_uniforms(split: crate::tone_presets::SplitTonePreset) -> (Vec4, Vec4, Vec4) {
+    let unit = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+    let sh_str = unit(split.shadows_strength);
+    let hi_str = unit(split.highlights_strength);
+    if sh_str == 0.0 && hi_str == 0.0 {
+        return (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO);
+    }
+    let bal = if split.balance.is_finite() { split.balance.clamp(-1.0, 1.0) } else { 0.0 };
+    (
+        Vec4::new(unit(split.shadows[0]), unit(split.shadows[1]), unit(split.shadows[2]), sh_str),
+        Vec4::new(unit(split.highlights[0]), unit(split.highlights[1]), unit(split.highlights[2]), hi_str),
+        Vec4::new(bal, 0.0, 0.0, 0.0),
+    )
+}
+
 /// Combine a visual preset's `[post]` finish (`[warmth, vignette, film_grain]`) with Photo
 /// Mode's finish (`[warmth, vignette, film_grain, letterbox]`) for `ImageSpaceGrade.photo`.
 /// Zero inputs stay exact zero so Default is bit-identical.
@@ -744,7 +792,8 @@ pub(crate) fn update_grade(
     // Wastelands' birth scene, where CG00BirthBaseISFX (Bright Scale x2, Bright Clamp
     // x0.2) and the eye adaptation it drives left the player a silhouette on black]. The
     // cell's own grade stays.
-    if creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio) {
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    if in_studio {
         effect = ScreenEffect::default();
     }
     // A new game shows nothing of the world before its opening runs: until the scripts
@@ -818,10 +867,14 @@ pub(crate) fn update_grade(
         Some(n) if pipboy > 0.0 => (PIPBOY_BLUR * pipboy, n / PIPBOY_SHARP),
         _ => (0.0, 0.0),
     };
+    let preset_vals = tone_presets.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let base = sky.cinematic();
     let c_hdr = graded(&base, &effect);
     mods.hdr = Some((base.hdr, c_hdr.hdr));
-    let grade_base = effective_grade_base(base, nvf_assets::authored::physical_pbr(), sky.interior.is_some());
+    let grade_base = apply_preset_tint(
+        effective_grade_base(base, nvf_assets::authored::physical_pbr(), sky.interior.is_some()),
+        preset_vals.post.imagespace_tint,
+    );
     let c = graded(&grade_base, &effect);
     if let Some(w) = &world {
         modifier_sounds(&mut mods, w, &forms, sounds);
@@ -831,6 +884,7 @@ pub(crate) fn update_grade(
     // while its camera moves for the shot [design].
     let (photo_b, photo_s, photo_c) = photo.as_deref().and_then(|p| p.look()).unwrap_or((1.0, 1.0, 1.0));
     let motion = if photo.as_deref().is_some_and(|p| p.on) { 0.0 } else { motion };
+    let (split_shadows, split_highlights, split_params) = split_tone_uniforms(preset_vals.split_tone);
     let g = ImageSpaceGrade {
         tint: Vec4::new(c.tint[0], c.tint[1], c.tint[2], c.tint_amount),
         fade: Vec4::from_array(effect.fade),
@@ -857,14 +911,13 @@ pub(crate) fn update_grade(
         dof_mode: Vec4::new(if dof.use_target { 1.0 } else { 0.0 }, f32::from(dof.flags), near.unwrap_or(1.0), 0.0),
         motion: Vec4::new(motion, near.map_or(0.0, |n| n / MOTION_SHARP), MOTION_MAX_REACH, 0.0),
         reproject: Mat4::IDENTITY,
-        photo: combine_post_look(
-            tone_presets.as_deref().map_or([0.0; 3], |t| {
-                t.effective_values(creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio)).post.finish()
-            }),
-            photo.as_deref().map_or([0.0; 4], |p| p.finish()),
-        ),
+        photo: combine_post_look(preset_vals.post.finish(), photo.as_deref().map_or([0.0; 4], |p| p.finish())),
         bokeh,
         codemod: Vec4::ZERO,
+        depth_part: Vec4::ONE,
+        split_shadows,
+        split_highlights,
+        split_params,
     };
     let g = if let Some(p) = codemod_vfx.as_deref().and_then(|v| v.resolved_post) {
         let mut g = g;
@@ -1033,6 +1086,29 @@ fn init_blur(mut commands: Commands, device: Res<RenderDevice>, assets: Res<Asse
     commands.insert_resource(BlurPipelines { layouts: [single, multi], sampler, base, by_format: HashMap::default() });
 }
 
+/// The share of the picture the main passes draw ([`ImageSpaceGrade::depth_part`]): the
+/// upscaler's render size over the picture's size, each way; 1 where either is unknown.
+fn depth_share(render: Option<UVec2>, picture: Option<UVec2>) -> Vec2 {
+    match (render, picture) {
+        (Some(r), Some(p)) if p.x > 0 && p.y > 0 => (r.as_vec2() / p.as_vec2()).clamp(Vec2::splat(1.0 / 64.0), Vec2::ONE),
+        _ => Vec2::ONE,
+    }
+}
+
+/// Tells each graded view's blur passes which part of the scene depth is drawn. With an
+/// upscaler the main passes draw at the render size into the top-left of a depth texture
+/// that has the picture's size, and the blur runs on the upscaled picture: reading the depth
+/// across the whole texture kept sharp only what lay in that part of the screen, so the
+/// Pip-Boy's screen was blurred outside a rectangle from the top-left corner
+/// [observed: FSR Quality, the sharp rectangle two thirds of the screen each way]. Before
+/// the uniforms are written.
+fn depth_part(mut views: Query<(&mut ImageSpaceGrade, &bevy::render::camera::ExtractedCamera, Option<&bevy::camera::MainPassResolutionOverride>)>) {
+    for (mut grade, camera, render) in &mut views {
+        let share = depth_share(render.map(|r| r.0), camera.physical_target_size);
+        grade.depth_part = Vec4::new(share.x, share.y, 0.0, 0.0);
+    }
+}
+
 fn prepare_blur(
     mut commands: Commands,
     cache: Res<PipelineCache>,
@@ -1100,17 +1176,19 @@ fn readable_scene_depth(mut cams: Query<&mut Camera3d, With<ImageSpaceGrade>>) {
 /// Smear the picture by its motion while a motion blur is on, draw photo mode's lens blur
 /// while its Blur is up, then blur it across and down while a modifier blurs or a depth of
 /// field is on (a view without a depth prepass is not blurred).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn blur_pass(
-    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<ImageSpaceGrade>, &ImageSpaceGrade, &BlurPipelineIds, &ViewPrepassTextures, Option<&ViewDepthStencilTexture>)>,
+    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<ImageSpaceGrade>, &ImageSpaceGrade, &BlurPipelineIds, &ViewPrepassTextures, Option<&ViewDepthStencilTexture>, Option<&crate::upscaler::prep::PreparedUpscale>)>,
     pipelines: Res<BlurPipelines>,
+    upscale: Res<crate::upscaler::prep::UpscaleRenderer>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<ImageSpaceGrade>>,
     device: Res<RenderDevice>,
     mut depth_shown: Local<Option<bool>>,
+    mut expansion_shown: Local<bool>,
     mut ctx: RenderContext,
 ) {
-    let (target, index, grade, ids, prepass, main_depth) = view.into_inner();
+    let (target, index, grade, ids, prepass, main_depth, upscaled) = view.into_inner();
     let (smear, bokeh, blur) = (grade.motion.x > 0.0, grade.bokeh.x > 0.0, grade.blur > 0.0 || grade.dof.x != 0.0);
     if !(smear || bokeh || blur) || crate::ssao::depth_multisampled(prepass) != Some(ids.1) || !crate::ssao::format_matches(target, ids.2) {
         return;
@@ -1123,7 +1201,29 @@ pub(crate) fn blur_pass(
         info!("image space blur depth: {}", if main_depth.is_some() { "the main passes' (blended shapes that write depth included)" } else { "the depth prepass's" });
         *depth_shown = Some(main_depth.is_some());
     }
-    let Some(depth) = main_depth.or_else(|| prepass.depth_only_view()) else { return };
+    // Under an upscaler the main passes drew at the render size, into the top left of the
+    // display-size depth; the blur passes run after the upscaler, at the display size, so
+    // that depth is expanded to it first, as the prepass's already was (`upscaler::prep`
+    // `expand_depth`). Read as it was, the blur's sharp test and depth of field saw the whole
+    // picture's depth squeezed into the top-left render_size/output_size of the screen: with
+    // the Pip-Boy up, only that rectangle stayed sharp [observed in NVForever: MetalFX
+    // Balanced and Performance and FSR 3.1.4 Performance on macOS; the expansion is shared
+    // by every upscaler].
+    let expanded = match (main_depth, upscaled, upscale.0.as_ref()) {
+        (Some(main), Some(prepared), Some(common)) => common.expand_main_depth(device.wgpu_device(), ctx.command_encoder(), prepared, main),
+        _ => None,
+    };
+    if expanded.is_some() && !*expansion_shown {
+        info!("image space blur depth: the main passes', expanded to the display size");
+        *expansion_shown = true;
+    }
+    let main_depth = match (&expanded, upscaled) {
+        (Some(view), _) => Some(view),
+        // Upscaled but not expanded (no shared pipelines yet): the prepass's, which is.
+        (None, Some(prepared)) if prepared.render_size != prepared.output_size => None,
+        (None, _) => main_depth.map(|d| &**d),
+    };
+    let Some(depth) = main_depth.or_else(|| prepass.depth_only_view().map(|d| &**d)) else { return };
     let wanted = [smear, bokeh, bokeh, bokeh, blur, blur];
     let mut passes = Vec::with_capacity(wanted.len());
     for (id, on) in ids.0.iter().zip(wanted) {
@@ -1157,8 +1257,27 @@ pub(crate) fn blur_pass(
 
 #[cfg(test)]
 mod tests {
-    use super::{black_over, black_text, bokeh_text, dof_text, effective_grade_base, engine_dof, motion_blur, motion_frames, tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE, TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR};
+    use super::{
+        apply_preset_tint, black_over, black_text, bokeh_text, dof_text, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
+        tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
+        TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR,
+    };
     use bevy::prelude::*;
+
+    /// The blur passes read the depth from the part the main passes drew: all of it without an
+    /// upscaler, the render size's share of the picture with one (FSR Quality: two thirds).
+    #[test]
+    fn the_scene_depth_is_read_from_the_part_the_upscaler_draws() {
+        use super::depth_share;
+        assert_eq!(depth_share(None, Some(UVec2::new(2560, 1440))), Vec2::ONE);
+        assert_eq!(depth_share(Some(UVec2::new(1280, 720)), None), Vec2::ONE);
+        assert_eq!(depth_share(Some(UVec2::new(1280, 720)), Some(UVec2::ZERO)), Vec2::ONE);
+        let quality = depth_share(Some(UVec2::new(1707, 960)), Some(UVec2::new(2560, 1440)));
+        assert!((quality.x - 1707.0 / 2560.0).abs() < 1e-6 && (quality.y - 2.0 / 3.0).abs() < 1e-6, "{quality}");
+        // Never more than the whole texture.
+        assert_eq!(depth_share(Some(UVec2::new(4000, 3000)), Some(UVec2::new(2560, 1440))), Vec2::ONE);
+        assert_eq!(ImageSpaceGrade::default().depth_part, Vec4::ONE);
+    }
 
     /// What `update_grade` writes this frame: the screen's own blur and what stays sharp.
     /// (`update_grade` itself needs a `SkyState`, which only `WorldData` builds; the smoke
@@ -1441,6 +1560,41 @@ mod tests {
         assert_eq!(out.w, 1.85);
         // Clamps to valid shader bounds.
         assert_eq!(combine_post_look([0.8, 0.8, 0.8], [0.8, 0.8, 0.8, 0.0]), Vec4::new(1.0, 1.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn apply_preset_tint_scales_base_imgs_only_and_keeps_default_exact() {
+        let base = fnv_world::imagespace::Cinematic {
+            tint: [0.9, 0.6, 0.25],
+            tint_amount: 0.4,
+            saturation: 0.85,
+            contrast: 1.05,
+            contrast_avg_lum: 0.5,
+            brightness: 1.1,
+            hdr: Hdr::default(),
+        };
+        assert_eq!(apply_preset_tint(base, 1.0).tint_amount, 0.4);
+        assert_eq!(apply_preset_tint(base, 0.0).tint_amount, 0.0);
+        assert!((apply_preset_tint(base, 0.25).tint_amount - 0.1).abs() < 1e-6);
+        // An active IMAD tint modifier composed after apply_preset_tint still applies cleanly.
+        let imad = ScreenEffect { tint: [0.8, 0.1, 0.1, 0.5], ..ScreenEffect::default() };
+        let stripped = graded(&apply_preset_tint(base, 0.0), &imad);
+        assert!((stripped.tint_amount - 0.5).abs() < 1e-6);
+        assert_eq!(stripped.tint, [0.8, 0.1, 0.1]);
+    }
+
+    #[test]
+    fn split_tone_uniforms_are_zero_when_inactive_and_pack_when_active() {
+        use crate::tone_presets::SplitTonePreset;
+        assert_eq!(split_tone_uniforms(SplitTonePreset::default()), (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO));
+        // Custom colour with zero strength still emits exact zeros for the GPU skip.
+        let dormant = SplitTonePreset { shadows: [0.2, 0.4, 0.9], ..SplitTonePreset::default() };
+        assert_eq!(split_tone_uniforms(dormant), (Vec4::ZERO, Vec4::ZERO, Vec4::ZERO));
+        let active = SplitTonePreset { shadows: [0.15, 0.35, 0.85], shadows_strength: 0.4, highlights: [1.0, 0.8, 0.4], highlights_strength: 0.3, balance: -0.25 };
+        assert_eq!(
+            split_tone_uniforms(active),
+            (Vec4::new(0.15, 0.35, 0.85, 0.4), Vec4::new(1.0, 0.8, 0.4, 0.3), Vec4::new(-0.25, 0.0, 0.0, 0.0))
+        );
     }
 }
 

@@ -21,7 +21,7 @@
 //! with this aid unless `NVF_PLAY_DEBUG_RTGI_LIVE=0`.
 
 use super::{place, Charge, Fit, Place, RtgiRequest};
-use crate::rtgi_collect::assemble::{assemble, Limits, Observed, Stop};
+use crate::rtgi_collect::assemble::{assemble, Limits, Observed, SamplerBudget, Stop};
 use crate::rtgi_collect::capture::{Capture, CaptureLimits};
 use crate::rtgi_collect::worker::{Polled, Worker};
 use crate::rtgi_collect::Disk;
@@ -37,6 +37,7 @@ use visit::{Admitted, Do, Frame, Phase, Stocked, Visits, Wait, GAVE_UP, SOLVED, 
 
 mod device;
 mod live;
+pub(crate) mod lost;
 pub(crate) mod visit;
 
 /// The aid's variables: on; the limit in seconds (a test aid that forces it); stage one refused.
@@ -154,7 +155,8 @@ pub(crate) fn add(app: &mut App) {
     let visits = Visits::new(limits());
     let limits = visits.limits();
     let link = Link::default();
-    let budget = Budget::default();
+    // The run's one budget, which the exterior window's driver draws on too (#3009 exterior S4).
+    let budget = super::shared_budget();
     let live = live::wanted();
     {
         let mut s = link.lock();
@@ -338,13 +340,18 @@ fn entry(
                 if let Some(v) = before.filter(|v| !v.done() && v.armed.is_some()) {
                     info!("rtgi entry: {:08X} visit {}: left before it was done (a travel, a load or the exit); its work dropped, nothing of it bound", v.place.cell, v.place.travels);
                 }
-                commands.remove_resource::<RtgiRequest>();
+                // Only the left visit's request: the exterior window's (another place) stays.
+                if let Some(v) = before {
+                    take_away(&mut commands, v.place);
+                }
                 (e.taken, e.fading, e.remove) = (None, None, None);
             }
             Do::Warm(place) => commands.insert_resource(RtgiRequest::empty(place, WARM)),
             Do::Take(place, deadline) => {
                 let streamer = streamer.as_deref().expect("a room is there");
                 let taken = match (world.as_deref(), data.as_deref(), streamer.loaded.get(&INTERIOR)) {
+                    // A room whose bounce light lost the device under this build: nothing of it taken (#7974).
+                    _ if lost::marked(place.cell) => Err(lost::why()),
                     (Some(world), Some(data), Some(root)) => e.take(place, deadline, *root, &capture, Disk::new(data, world), live.as_deref_mut()),
                     _ => Err("no game data to read the room again from".into()),
                 };
@@ -411,7 +418,8 @@ fn flip(keys: Option<Res<ButtonInput<KeyCode>>>, mut entry: ResMut<Entry>, reque
     }
     entry.mode = entry.mode.next();
     let level = entry.visits.level(Instant::now());
-    // Only the entry's own visit's request.
+    // Only the entry's own visit's request: the exterior window's (another place) keeps its share
+    // and view.
     let mine = entry.visits.visit().map(|v| v.place);
     let solved = request.filter(|r| Some(r.place) == mine).is_some_and(|mut r| shown(&mut r, entry.mode, level));
     info!("rtgi entry: F8: {}{}", entry.mode.name(), if solved { "" } else { " (no solved volume now; kept for the next)" });
@@ -594,7 +602,7 @@ impl Entry {
                 // screen may settle while a volume is still published and not drawn).
                 match v.stocked(screen) {
                     Stocked::Removed => self.remove = Some(v.place),
-                    Stocked::Emptied => commands.insert_resource(RtgiRequest::empty(v.place, GAVE_UP)),
+                    Stocked::Emptied => empty_again(commands, v.place),
                     Stocked::Kept => {}
                 }
                 self.fading = None;
@@ -614,13 +622,14 @@ impl Entry {
     /// light in play does (visit.rs
     /// `Visit::stocked`), and one still up takes the request away. Only for the visit it was left
     /// for, stocked; a visit left meanwhile (`Do::Forget`) took its request and the removal with it.
-    /// The commands are applied in `Last`, before the render world extracts this frame.
+    /// The commands are applied in `Last`, before the render world extracts this frame, and touch
+    /// only this visit's request ([`take_away`], [`empty_again`]).
     fn removal(&mut self, screen: bool, commands: &mut Commands) {
         let Some(place) = self.remove.take() else { return };
         let Some(v) = self.visits.visit().filter(|v| v.place == place && v.phase == Phase::Stock) else { return };
         match v.stocked(screen) {
-            Stocked::Removed => commands.remove_resource::<RtgiRequest>(),
-            Stocked::Emptied => commands.insert_resource(RtgiRequest::empty(place, GAVE_UP)),
+            Stocked::Removed => take_away(commands, place),
+            Stocked::Emptied => empty_again(commands, place),
             Stocked::Kept => {}
         }
     }
@@ -656,6 +665,30 @@ impl Entry {
     }
 }
 
+/// [design] The entry's one rule for taking its request away, as the exterior window's driver's
+/// (rtgi_window/driver.rs `writes` and its `end`): the resource is shared with the window, so the
+/// command looks at it as it is applied and takes away only a request of the entry's visit `place`;
+/// another place's (the window's, an exterior's) is never removed here. Used by a visit left
+/// (`Do::Forget`) and by the stock light's removal under the screen ([`Entry::removal`]).
+fn take_away(commands: &mut Commands, place: Place) {
+    commands.queue(move |world: &mut World| {
+        if world.get_resource::<RtgiRequest>().is_some_and(|r| r.place() == place) {
+            world.remove_resource::<RtgiRequest>();
+        }
+    });
+}
+
+/// [design] The stock light in play with a volume published (`Stocked::Emptied`): the empty texture
+/// [`GAVE_UP`] of the entry's visit `place` replaces this visit's request, or goes in where there is
+/// none; another place's (the window's) is never replaced here ([`take_away`]'s rule).
+fn empty_again(commands: &mut Commands, place: Place) {
+    commands.queue(move |world: &mut World| {
+        if world.get_resource::<RtgiRequest>().is_none_or(|r| r.place() == place) {
+            world.insert_resource(RtgiRequest::empty(place, GAVE_UP));
+        }
+    });
+}
+
 /// The capture's and the worker's times, for the line; a stage still at work said as unfinished.
 fn times(t: &Taken) -> String {
     let mut out = format!("capture {:.2} ms in one pass ({} shapes)", t.capture_ms, t.shapes);
@@ -688,7 +721,7 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
     let late = |stage: &str| if cancel() { format!("{stage}: cancelled") } else { format!("the give-up limit passed in {stage}") };
     let floor = Progress::stage(progress, "navmeshes", || disk.floor(here.cell))?;
     // The RT effects' parts (their aid's hard arm alone): records asked and boxes found only then.
-    let limits = Limits { deadline: Some(deadline), parts: crate::rt_shadows::wants_parts(), ..Limits::default() };
+    let limits = Limits { sampling: Some(SamplerBudget::Entry(deadline)), parts: crate::rt_shadows::wants_parts(), ..Limits::default() };
     let collected = Progress::stage(progress, "assembly", || assemble(observed, floor, disk, &limits, &stop)).map_err(|e| match e {
         Stop::Refused(why) => format!("the room: {why}"),
         Stop::Cancelled => late("the room"),
@@ -723,9 +756,22 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
         info!("rtgi entry: pronounced light balance, share {:.3}, least {:.3}, pull {:.3}, directional spill {direction:.3}", fit.share, fit.least, fit.pull);
         config.fit = Some(fit);
     }
+    // Look development for #7082 (a developer aid, rt_settings.rs `KNEE_AID`): the knee on the look's
+    // fit, or on the default fit nvf_rtgi_live makes without one (the same emission, offset and threads).
+    // Said once a run. Not under Physical lighting, whose fit makes no constants (nvf_rtgi
+    // `PHYSICAL_FITTED`): the config stays as it is there.
+    if let Some(knee) = crate::rt_settings::knee().filter(|_| light.source == nvf_rtgi::Source::Display) {
+        let fit = config.fit.unwrap_or_else(|| nvf_rtgi::FitConfig { emission: config.gather.emission, offset: config.offset, threads, ..Default::default() });
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| info!("rtgi entry: test aid {}: the fit's pay x {knee:.3} (share {:.3}, least {:.3}, pull {:.3}, cap {:.1})", crate::rt_settings::KNEE_AID, fit.share, fit.least, fit.pull, fit.cap));
+        config.fit = Some(nvf_rtgi::FitConfig { knee, ..fit });
+    }
     // Live updates admitted: the room is kept on success (its reservations stay taken) and handed to
     // the render world alone.
     let live = link.lock().live == Some(Ok(()));
+    // From here to the volume's texture the room's work is on the queue: a device lost meanwhile marks
+    // the room for the next start of this build (lost.rs, #7974).
+    let _on_gpu = lost::on_gpu(here.cell);
     let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
     let waves = WgpuWaves::new(gpu.device, gpu.queue, reach, moments, Poll::External).map_err(|r| r.to_string())?;
     let mut waves = if live { waves.keeping() } else { waves }.with_gate(device::gate);

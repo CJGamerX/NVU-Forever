@@ -100,7 +100,10 @@
 //! `warming` is written while the list is being built from (removed once its pool has built
 //! everything, or the first loading screen came down when there is no list, or at a normal
 //! exit): left there, the run before ended in that window, and the folder is emptied too, so
-//! a bad cache costs a player one crash, not every start. ([`prepare_dir`].)
+//! a bad cache costs a player one crash, not every start. A file that cannot be removed then
+//! (another instance holding it) is read as it is that run, and the folder is left unstamped,
+//! so the next start empties it again; the file's trailer shows its body is whole, not which
+//! build wrote it (#7549). ([`prepare_dir`].)
 //!
 //! **When they are saved:** once every pipeline asked for has been ready for
 //! [`QUIET_SECS`], at most every [`MIN_GAP_SECS`], when more were asked for since the last
@@ -147,7 +150,7 @@ const MAX_DRIVER_BYTES: usize = 128 << 20;
 const TRAILER_MAGIC: &[u8; 8] = b"NVFPCH01";
 const TRAILER_LEN: usize = TRAILER_MAGIC.len() + 8;
 /// Pipelines made through the driver cache outside Bevy's pipeline cache (the bounce light's
-/// kernels, `rtgi_volume/entry/device.rs`): counted with Bevy's asked
+/// kernels, `rtgi_volume/entry/device.rs`, `rtgi_window/render.rs`): counted with Bevy's asked
 /// pipelines, so that a save comes after them too ([`outside_pipelines_made`]).
 static OUTSIDE: AtomicU32 = AtomicU32::new(0);
 
@@ -166,12 +169,13 @@ const STAMP_FILE: &str = "build.txt";
 /// There while the list is being built from ([`prepare_dir`]).
 const WARMING_FILE: &str = "warming";
 
-/// This build, as the cache folder's stamp says it: NVForever's version, and its commit when
-/// the build carries one (`NVF_GIT_COMMIT`, as the player reports).
+/// This build, as the cache folder's stamp says it: NVForever's build (the version, a
+/// nightly's id with it: docs/design/nightly-channel.md §3), and its commit when the build
+/// carries one (`NVF_GIT_COMMIT`, as the player reports).
 fn this_build() -> String {
-    match option_env!("NVF_GIT_COMMIT") {
-        Some(commit) if !commit.is_empty() => format!("{} {commit}", env!("CARGO_PKG_VERSION")),
-        _ => env!("CARGO_PKG_VERSION").to_string(),
+    match nvf_build::commit() {
+        Some(commit) => format!("{} {commit}", nvf_build::describe()),
+        None => nvf_build::describe().to_string(),
     }
 }
 
@@ -189,8 +193,14 @@ enum Found {
 /// Before anything in `dir` is read: empty it when another build wrote it or the run before
 /// ended during its warm-up (module notes), then stamp it with `build` and mark the warm-up
 /// begun. Errors are left: a file that cannot go (another instance holding it) is read as
-/// before, and checked again next start.
-fn prepare_dir(dir: &Path, build: &str) -> (Found, usize) {
+/// before, and the folder is then not stamped, so the next start empties it again.
+fn prepare_dir(dir: &Path, build: &str) -> (Found, usize, usize) {
+    prepare_dir_with(dir, build, |path| std::fs::remove_file(path))
+}
+
+/// [`prepare_dir`] with the removal given, so a test can make one fail. Returns what was
+/// found, the files removed and the files that could not be removed.
+fn prepare_dir_with(dir: &Path, build: &str, remove: impl Fn(&Path) -> std::io::Result<()>) -> (Found, usize, usize) {
     let stamp = std::fs::read_to_string(dir.join(STAMP_FILE)).ok().map(|s| s.trim().to_string());
     let others = || std::fs::read_dir(dir).map(|r| r.flatten().any(|e| e.file_name() != STAMP_FILE && e.path().is_file())).unwrap_or(false);
     let found = if dir.join(WARMING_FILE).is_file() {
@@ -202,21 +212,34 @@ fn prepare_dir(dir: &Path, build: &str) -> (Found, usize) {
     } else {
         Found::Kept
     };
-    let mut removed = 0;
+    let (mut removed, mut left) = (0, 0);
     if found != Found::Kept {
         if let Ok(read) = std::fs::read_dir(dir) {
             for entry in read.flatten() {
                 let path = entry.path();
-                if path.is_file() && std::fs::remove_file(&path).is_ok() && entry.file_name() != WARMING_FILE && entry.file_name() != STAMP_FILE {
-                    removed += 1;
+                if !path.is_file() {
+                    continue;
+                }
+                let ours = entry.file_name() == WARMING_FILE || entry.file_name() == STAMP_FILE;
+                match remove(&path) {
+                    Ok(()) if !ours => removed += 1,
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) if !ours => left += 1,
+                    Err(_) => {}
                 }
             }
         }
     }
     let _ = std::fs::create_dir_all(dir);
-    let _ = std::fs::write(dir.join(STAMP_FILE), build);
+    // Stamped only once nothing of the old cache is left: a file that could not go keeps the
+    // folder unstamped (its old stamp was removed with the rest), so the next start finds it
+    // another build's and tries again, also after this run's warm-up ended (#7549).
+    if left == 0 {
+        let _ = std::fs::write(dir.join(STAMP_FILE), build);
+    }
     let _ = std::fs::write(dir.join(WARMING_FILE), std::process::id().to_string());
-    (found, removed)
+    (found, removed, left)
 }
 
 /// What this run keeps, and what was saved of it.
@@ -286,14 +309,18 @@ impl Plugin for PipelineDiskCachePlugin {
         }
         let Some(dir) = cache_dir() else { return };
         let build = this_build();
-        match prepare_dir(&dir, &build) {
-            (Found::Kept, _) => {}
-            (Found::OtherBuild(old), n) => {
+        let prepared = prepare_dir(&dir, &build);
+        match &prepared {
+            (Found::Kept, ..) => {}
+            (Found::OtherBuild(old), n, _) => {
                 info!("pipeline cache: cleared ({n} files), written by {}; this is {build}", old.as_deref().unwrap_or("an earlier build"))
             }
-            (Found::Warming, n) => warn!(
+            (Found::Warming, n, _) => warn!(
                 "pipeline cache: cleared ({n} files): the run before ended while pipelines were being built from it (a crash in the graphics driver?, #5480)"
             ),
+        }
+        if let (_, _, left @ 1..) = prepared {
+            warn!("pipeline cache: {left} files could not be removed (another instance holding them?): read as they are, cleared again next start");
         }
         let stale_dir = dir.clone();
         IoTaskPool::get()
@@ -570,13 +597,24 @@ fn driver_file(body: &[u8], hash: u64) -> Vec<u8> {
 
 /// `<cache>\pipelines` of this run's home, or `None` when this run keeps nothing (module notes).
 fn cache_dir() -> Option<PathBuf> {
-    // Unattended: a test aid drives this run (as nvf_play's test_aid::Unattended).
-    let unattended = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
-    if !keeps_cache(unattended, std::env::var_os(fnv_install::HOME_ENV).is_some_and(|h| !h.is_empty())) {
+    if !keeps() {
         info!("pipeline cache: off, an unattended run without its own home");
         return None;
     }
     Some(fnv_install::EngineHome::user()?.cache().join("pipelines"))
+}
+
+/// Whether this run keeps a cache folder (module notes).
+fn keeps() -> bool {
+    // Unattended: a test aid drives this run (as nvf_play's test_aid::Unattended).
+    let unattended = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
+    keeps_cache(unattended, std::env::var_os(fnv_install::HOME_ENV).is_some_and(|h| !h.is_empty()))
+}
+
+/// This run's cache folder, under the same rule as the pipelines' (an unattended run without its own
+/// home keeps none): for the bounce light's rooms that lost the device (rtgi_volume/entry/lost.rs).
+pub(crate) fn cache_root() -> Option<PathBuf> {
+    keeps().then(fnv_install::EngineHome::user).flatten().map(|h| h.cache())
 }
 
 /// An unattended run keeps a cache only in a home of its own, as its INI (module notes).
@@ -816,29 +854,173 @@ mod tests {
             n
         };
         // A new install: nothing to clear; stamped, warm-up marked.
-        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Kept, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Kept, 0, 0));
         assert_eq!(names(&dir), ["build.txt", "warming"]);
         // The run's caches, then its warm-up ends (end_warming).
         std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
         std::fs::write(dir.join("key.bin"), b"driver").unwrap();
         std::fs::remove_file(dir.join(WARMING_FILE)).unwrap();
         // The same build: kept.
-        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Kept, 0));
+        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Kept, 0, 0));
         assert!(dir.join(LIST_FILE).is_file() && dir.join("key.bin").is_file());
         // That run crashed during its warm-up: emptied, whatever the build.
-        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Warming, 2));
+        assert_eq!(prepare_dir(&dir, "0.9.1"), (Found::Warming, 2, 0));
         assert_eq!(names(&dir), ["build.txt", "warming"]);
         // Another build's cache: emptied, and stamped with this one.
         std::fs::write(dir.join(LIST_FILE), b"list").unwrap();
         std::fs::remove_file(dir.join(WARMING_FILE)).unwrap();
-        assert_eq!(prepare_dir(&dir, "0.9.2 abc123"), (Found::OtherBuild(Some("0.9.1".into())), 1));
+        assert_eq!(prepare_dir(&dir, "0.9.2 abc123"), (Found::OtherBuild(Some("0.9.1".into())), 1, 0));
         assert_eq!(std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(), "0.9.2 abc123");
         // A cache from before the stamp (v0.9.0 and earlier): emptied.
         std::fs::remove_file(dir.join(WARMING_FILE)).unwrap();
         std::fs::remove_file(dir.join(STAMP_FILE)).unwrap();
         std::fs::write(dir.join(COMPOSED_FILE), b"composed").unwrap();
-        assert_eq!(prepare_dir(&dir, "0.9.2 abc123"), (Found::OtherBuild(None), 1));
+        assert_eq!(prepare_dir(&dir, "0.9.2 abc123"), (Found::OtherBuild(None), 1, 0));
         assert!(!dir.join(COMPOSED_FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A disposable cache folder for the two-startup tests (#7549), emptied first.
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nvf-pipeline-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A folder as build `build` leaves it after a run whose warm-up ended: stamped, its three
+    /// caches written, no warm-up mark.
+    fn left_by(dir: &Path, build: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(STAMP_FILE), build).unwrap();
+        std::fs::write(dir.join(COMPOSED_FILE), format!("composed by {build}")).unwrap();
+        std::fs::write(dir.join(LIST_FILE), format!("list by {build}")).unwrap();
+        std::fs::write(dir.join("wgpu_pipeline_cache_vulkan_1_2.bin"), format!("driver by {build}")).unwrap();
+    }
+
+    /// The run's warm-up ends (`end_warming`).
+    fn warm_up_ends(dir: &Path) {
+        std::fs::remove_file(dir.join(WARMING_FILE)).unwrap();
+    }
+
+    /// BUG-0252 (#7549): an update's cleanup that could not remove one file (another instance
+    /// holding it) leaves it to be read that run, but must try again at the next start of the
+    /// same build, also after the warm-up ended normally. Controls: every file removed (the
+    /// next start keeps the folder), and the warm-up mark left (the next start empties it).
+    #[test]
+    fn a_cleanup_that_could_not_remove_a_file_is_tried_again_next_start() {
+        let stuck_name = std::ffi::OsString::from(COMPOSED_FILE);
+        let stuck = |p: &Path| {
+            if p.file_name() == Some(stuck_name.as_os_str()) {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            } else {
+                std::fs::remove_file(p)
+            }
+        };
+
+        // The failed deletion: 0.9.1's folder, first start of 0.9.2.
+        let dir = scratch("retry");
+        left_by(&dir, "0.9.1");
+        let first = prepare_dir_with(&dir, "0.9.2", stuck);
+        assert_eq!(first, (Found::OtherBuild(Some("0.9.1".into())), 2, 1), "the list and the driver cache go; the compositions stay");
+        // What this start reads: 0.9.1's compositions (their trailer would pass: it proves the
+        // body, not the build), no list and no driver cache.
+        assert_eq!(std::fs::read_to_string(dir.join(COMPOSED_FILE)).unwrap(), "composed by 0.9.1");
+        assert!(!dir.join(LIST_FILE).exists() && !dir.join("wgpu_pipeline_cache_vulkan_1_2.bin").exists());
+        // The run writes its list and driver cache, not the compositions (a hit-only run,
+        // the lock still held), and its warm-up ends.
+        std::fs::write(dir.join(LIST_FILE), "list by 0.9.2").unwrap();
+        warm_up_ends(&dir);
+        // Second start of 0.9.2, the lock released: the cleanup is tried again.
+        let second = prepare_dir(&dir, "0.9.2");
+        assert_ne!(second.0, Found::Kept, "the file the first start could not remove is not kept");
+        assert_eq!(second.2, 0);
+        assert!(!dir.join(COMPOSED_FILE).exists(), "0.9.1's compositions are gone");
+        assert_eq!(std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(), "0.9.2", "stamped once the folder is clean");
+        // Third start: clean and stamped, so kept.
+        std::fs::write(dir.join(COMPOSED_FILE), "composed by 0.9.2").unwrap();
+        warm_up_ends(&dir);
+        assert_eq!(prepare_dir(&dir, "0.9.2"), (Found::Kept, 0, 0));
+        assert!(dir.join(COMPOSED_FILE).is_file());
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Control: every file removed. The second start keeps what the first run wrote.
+        let dir = scratch("retry-ok");
+        left_by(&dir, "0.9.1");
+        assert_eq!(prepare_dir(&dir, "0.9.2"), (Found::OtherBuild(Some("0.9.1".into())), 3, 0));
+        std::fs::write(dir.join(LIST_FILE), "list by 0.9.2").unwrap();
+        warm_up_ends(&dir);
+        assert_eq!(prepare_dir(&dir, "0.9.2"), (Found::Kept, 0, 0));
+        assert_eq!(std::fs::read_to_string(dir.join(LIST_FILE)).unwrap(), "list by 0.9.2");
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Control: the warm-up mark left (the run ended during it). The second start empties
+        // the folder whatever the first could remove.
+        let dir = scratch("retry-warming");
+        left_by(&dir, "0.9.1");
+        assert_eq!(prepare_dir_with(&dir, "0.9.2", stuck).2, 1);
+        std::fs::write(dir.join(LIST_FILE), "list by 0.9.2").unwrap();
+        let second = prepare_dir(&dir, "0.9.2");
+        assert_eq!(second, (Found::Warming, 2, 0), "the stuck compositions and the run's list");
+        assert!(!dir.join(COMPOSED_FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// BUG-0291 (#7549), an open question, recorded not decided: a cache hit only bumps its
+    /// composition's recency (`ComposedStore::get`, `used`), and nothing saves on that alone.
+    /// A hit at 20 s after the run's first save is still unsaved at 70 s unless another
+    /// pipeline is asked for. No flush requirement for recency is established [design: an
+    /// entry is dropped only after `UNUSED_RUNS` runs without use, so a lost bump costs at
+    /// most a recomposition], so this test keeps today's rule; change it with the rule.
+    #[test]
+    fn a_hit_only_recency_bump_waits_for_another_asked_pipeline() {
+        let first = ComposedStore::from_bytes(&[]);
+        first.put("k".into(), "fn main() {}".into(), vec![("m".into(), Some(1))]);
+        let next = ComposedStore::from_bytes(&first.to_bytes());
+        // The run's first save at 5 s (10 pipelines asked) wrote the compositions.
+        let _ = next.to_bytes();
+        assert!(!next.changed());
+        // 20 s: a hit, no new pipeline asked.
+        assert!(next.get("k", |p| (p == "m").then_some(1)).is_some());
+        assert!(next.changed() && next.pending_new() == 0, "dirty: a recency bump, not a new composition");
+        // 70 s, nothing more asked: no save is due, the bump stays unsaved.
+        let (saved_asked, quiet_for, since_save) = (10, Some(65.0), Some(65.0));
+        assert!(!due(10, saved_asked, quiet_for, since_save));
+        assert!(next.changed(), "still dirty at 70 s");
+        // 70 s with another pipeline asked: the save runs and takes the compositions along.
+        assert!(due(11, saved_asked, quiet_for, since_save));
+        assert!(composed_save_due(next.changed(), next.pending_new(), Some(65.0)));
+        // 25 s with another asked: a save, but the compositions wait for their own gap.
+        assert!(due(11, saved_asked, Some(QUIET_SECS), Some(20.0)));
+        assert!(!composed_save_due(next.changed(), next.pending_new(), Some(20.0)));
+    }
+
+    /// PERF-0190 (#7549): an unchanged driver cache is fetched (`get_data`, done by the
+    /// caller) and hashed, then not written. Within a run the second save writes nothing; the
+    /// first save of the next run writes the same contents again, as the hash of what was
+    /// written lives only in the run (`DiskCache::driver_saved`). Recorded, not judged:
+    /// whether `get_data` gives back the very bytes it was loaded with is not known
+    /// [hypothesis], so this keeps today's behaviour until a cache-capable backend measures it.
+    #[test]
+    fn an_unchanged_driver_save_fetches_but_writes_only_once_a_run() {
+        let dir = scratch("fetched-written");
+        let file = dir.join("wgpu_pipeline_cache_vulkan_1_2.bin");
+        let data = vec![7u8; 4096];
+        // A write leaves the trailed file; a skipped one leaves the sentinel put in its place.
+        let written = |f: &Path| {
+            let w = std::fs::read(f).unwrap() != b"sentinel";
+            std::fs::write(f, b"sentinel").unwrap();
+            w
+        };
+        let run_one = AtomicU64::new(0);
+        save_driver(&data, &file, &run_one, 10);
+        assert!(written(&file), "run one, first save: 4096 bytes fetched, written");
+        save_driver(&data, &file, &run_one, 11);
+        assert!(!written(&file), "run one, unchanged: 4096 bytes fetched and hashed, none written");
+        let run_two = AtomicU64::new(0);
+        save_driver(&data, &file, &run_two, 10);
+        assert!(written(&file), "run two, first save: the same contents written again");
+        save_driver(&data, &file, &run_two, 11);
+        assert!(!written(&file));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
