@@ -1740,7 +1740,9 @@ docs/design/frame-generation.md "Presentation and pacing", h9x000/NVForever#1). 
   `present`). `create_surfaces` reconfigures under the same lock, so never while that thread
   holds an image (wgpu allows one per surface).
 - `SWAPCHAIN_WAITS`: the time spent in the swapchain's acquires and presents, for frame
-  generation's log line.
+  generation's log line; and (2026-12-14, #8069) `misses()`, the takes through
+  `SurfaceGuard::acquire` that gave no image, so that nvforever's bounce light counts only frames a
+  presenter thread really presented (`rtgi_volume/entry/lost.rs` `Present`).
 
 Review fixes (2026-11-09, h9x000/NVForever#6), marked `NVForever (2026-11-09)`:
 

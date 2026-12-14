@@ -11,8 +11,9 @@
 //! lines: it may carry the fix, so it tries the room again.
 //!
 //! An admitted room stays noted past its worker too ([`UntilShown`], #8069): from the worker's
-//! result until the render world has drawn the visit's volume in [`SHOWN`] frames in a row
-//! ([`Run`]), or until the visit is left, refused or its light ended (entry.rs drops it then).
+//! result until the render world has drawn the visit's volume in [`SHOWN`] frames in a row, each
+//! handed to the surface ([`Run`], [`Present`]), or until the visit is left, refused or its light
+//! ended (entry.rs drops it then). The loss's line says which kind of guard held the room.
 //!
 //! Only a run that keeps a cache folder writes or reads the file (pipeline_disk_cache.rs
 //! `cache_root`): a test aid's unattended run without a home of its own never marks the player's
@@ -32,9 +33,14 @@ pub(crate) const AID: &str = "NVF_PLAY_DEBUG_RTGI_LOST_ROOMS";
 /// driver 26.11.2, Prospector Saloon] The room was admitted, then the hang began with the finished
 /// volume's first draws: frames of 5 to 8 s, then no swap chain texture ("Timeout") each second, the
 /// device ended about 20 s later; at most about 4 frames were drawn in that time. 30 is well above that, and it
-/// counts frames, not seconds, so a slow but healthy machine lets go in the end too; a frame drawn
-/// without the volume (no swap chain texture, no view) starts the count again. [hypothesis] The
-/// swap chain lets only a few frames run ahead of the GPU, so by the 30th most of them were done.
+/// counts frames, not seconds, so a slow but healthy machine lets go in the end too. What starts the
+/// count again ([`Run::after`]): on Bevy's own present path, a frame without the volume's draw (no
+/// swap chain texture: no view is drawn then; no view; nothing of the room drawn); on a presenter
+/// thread's path (deferred present, frame generation), where the frame is drawn into a stand-in
+/// whatever the surface does, that too, and any take of an image that gave none (the hang's
+/// "Timeout"), and there a drawn frame counts only with an image presented since the last frame
+/// ([`Present`]). [hypothesis] The swap chain lets only a few frames run ahead of the GPU, so by
+/// the 30th most of them were done.
 pub(crate) const SHOWN: u32 = 30;
 
 /// The cells whose entry has GPU work on the queue now, or whose admitted volume is not yet drawn in
@@ -53,12 +59,32 @@ static MARKED: LazyLock<Vec<u32>> = LazyLock::new(|| {
     cells
 });
 
-/// The cells with entry work on the queue, one for each guard held [design]. Mostly one; a second
-/// room's worker may start while the first room's last work is still queued (#8069: a worker that
-/// gave up leaves its submitted work behind), and a loss then marks both. Beside them, the cells the
-/// queue said were done, with when, kept for [`GRACE`].
+/// What a guard holds its cell for: work on the queue ([`on_gpu`]), or an admitted volume not yet
+/// drawn in [`SHOWN`] frames in a row ([`until_shown`]). The loss's line says which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Queue,
+    Shown,
+}
+
+/// Why a loss marks a cell ([`Queued::why`]), for its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Noted {
+    /// A guard of its work on the queue is held.
+    Queue,
+    /// Only its admitted volume, not yet drawn in [`SHOWN`] frames in a row.
+    Shown,
+    /// Neither: the queue said its work was done less than [`GRACE`] before.
+    Done,
+}
+
+/// The cells with entry work on the queue or a volume not yet shown, one for each guard held, with
+/// its kind [design]. Mostly one; a second room's worker may start while the first room's last
+/// work is still queued (#8069: a worker that gave up leaves its submitted work behind), and a loss
+/// then marks both. Beside them, the cells the queue said were done, with when, kept for [`GRACE`]
+/// (queue guards alone: a volume drawn in [`SHOWN`] frames lets go at once).
 struct Queued {
-    held: Vec<u32>,
+    held: Vec<(u32, Kind)>,
     done: Vec<(u32, Instant)>,
 }
 
@@ -67,34 +93,51 @@ impl Queued {
         Queued { held: Vec::new(), done: Vec::new() }
     }
 
-    fn armed(&mut self, cell: u32) {
-        self.held.push(cell);
+    fn armed(&mut self, cell: u32, kind: Kind) {
+        self.held.push((cell, kind));
     }
 
-    /// One guard of the cell let go; the cell's other guards, and other cells, stay.
-    fn retired(&mut self, cell: u32) {
-        if let Some(i) = self.held.iter().position(|c| *c == cell) {
+    /// One guard of the cell, of that kind, let go; the cell's other guards, and other cells, stay.
+    fn retired(&mut self, cell: u32, kind: Kind) {
+        if let Some(i) = self.held.iter().position(|g| *g == (cell, kind)) {
             self.held.remove(i);
         }
     }
 
     /// One guard of the cell let go by the queue's done notice at `at`: kept as done for [`GRACE`].
-    fn finished(&mut self, cell: u32, at: Instant) {
-        self.retired(cell);
+    fn finished(&mut self, cell: u32, kind: Kind, at: Instant) {
+        self.retired(cell, kind);
         self.done.retain(|(_, t)| at.saturating_duration_since(*t) < GRACE);
         self.done.push((cell, at));
     }
 
-    /// The cells on the queue, each once, in the order they were armed.
+    /// The cells held, each once, in the order they were armed.
     fn cells(&self) -> Vec<u32> {
-        once_each(self.held.clone())
+        once_each(self.held.iter().map(|(c, _)| *c).collect())
     }
 
-    /// The cells a loss at `now` marks: those on the queue, then those done less than [`GRACE`]
-    /// before; each once.
+    /// Whether the cell has work on the queue (else only a volume not yet shown).
+    fn on_queue(&self, cell: u32) -> bool {
+        self.held.contains(&(cell, Kind::Queue))
+    }
+
+    /// The cells a loss at `now` marks: those held, then those done less than [`GRACE`] before;
+    /// each once.
     fn lost_at(&self, now: Instant) -> Vec<u32> {
         let recent = self.done.iter().filter(|(_, t)| now.saturating_duration_since(*t) < GRACE).map(|(c, _)| *c);
         once_each(self.cells().into_iter().chain(recent).collect())
+    }
+
+    /// Why a cell of [`Queued::lost_at`] is marked: work on the queue first, then an admitted volume
+    /// not yet shown, else done within the grace.
+    fn why(&self, cell: u32) -> Noted {
+        if self.on_queue(cell) {
+            Noted::Queue
+        } else if self.held.iter().any(|(c, _)| *c == cell) {
+            Noted::Shown
+        } else {
+            Noted::Done
+        }
     }
 }
 
@@ -109,15 +152,17 @@ fn once_each(mut cells: Vec<u32>) -> Vec<u32> {
     cells
 }
 
-/// While held, the cell's entry has GPU work on the queue.
+/// While held, the cell's entry has GPU work on the queue, or (`Kind::Shown`) an admitted volume
+/// not yet drawn in [`SHOWN`] frames in a row.
 pub(super) struct OnGpu {
     cell: u32,
+    kind: Kind,
     queued: &'static Mutex<Queued>,
 }
 
 impl Drop for OnGpu {
     fn drop(&mut self) {
-        self.queued.lock().unwrap_or_else(PoisonError::into_inner).retired(self.cell);
+        self.queued.lock().unwrap_or_else(PoisonError::into_inner).retired(self.cell, self.kind);
     }
 }
 
@@ -139,7 +184,7 @@ impl OnGpu {
 
     fn done_at(self, at: Instant) {
         let guard = std::mem::ManuallyDrop::new(self);
-        guard.queued.lock().unwrap_or_else(PoisonError::into_inner).finished(guard.cell, at);
+        guard.queued.lock().unwrap_or_else(PoisonError::into_inner).finished(guard.cell, guard.kind, at);
     }
 }
 
@@ -163,27 +208,57 @@ pub(super) fn on_gpu(cell: u32) -> OnGpu {
 }
 
 fn on_gpu_in(queued: &'static Mutex<Queued>, cell: u32) -> OnGpu {
-    queued.lock().unwrap_or_else(PoisonError::into_inner).armed(cell);
-    OnGpu { cell, queued }
+    guard_in(queued, cell, Kind::Queue)
 }
 
-/// The frames in a row in which a watched reader drew a visit's solved volume (device.rs `heard`,
-/// once a frame in the render world), counted up to [`SHOWN`] and kept there.
+fn guard_in(queued: &'static Mutex<Queued>, cell: u32, kind: Kind) -> OnGpu {
+    queued.lock().unwrap_or_else(PoisonError::into_inner).armed(cell, kind);
+    OnGpu { cell, kind, queued }
+}
+
+/// How the window's image went since the last frame, for [`Run::after`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Present {
+    /// Bevy's own path: the frame was drawn into the image `prepare_windows` took from the surface
+    /// and is presented by the render thread; where none was taken (a "Couldn't get swap chain
+    /// texture" frame) no view is drawn, so no draw of the volume is said.
+    Own,
+    /// A presenter thread's (deferred present, frame generation: bevy_render `DeferredSwapchain`):
+    /// the frame was drawn into a stand-in whatever the surface does, and the presenter takes the
+    /// image and presents later. `presented`, the images handed to the surface since the last frame;
+    /// `missed`, the takes that gave none (a timeout, occluded, lost, outdated), from bevy_render's
+    /// `SWAPCHAIN_WAITS`.
+    Deferred { presented: u64, missed: u64 },
+}
+
+/// The frames in a row in which a watched reader drew a visit's solved volume and the image went
+/// to the surface (device.rs `heard`, once a frame in the render world), counted up to [`SHOWN`]
+/// and kept there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Run(Option<(Place, u32)>);
 
 impl Run {
     /// After a frame: `drawn`, the visit whose solved volume a watched reader's issued draw was bound
-    /// with in it; none for a frame without such a draw (no swap chain texture, no view, nothing of
-    /// the room drawn). The same visit's draw counts one more; another visit's begins at one; a frame
-    /// without one begins again at none. A visit at [`SHOWN`] stays there (its draws are no longer
-    /// watched) until another visit's volume is drawn.
-    pub(crate) fn after(self, drawn: Option<Place>) -> Run {
-        match (self.0, drawn) {
-            (Some((p, n)), _) if n >= SHOWN && drawn.is_none_or(|d| d == p) => self,
-            (Some((p, n)), Some(d)) if d == p => Run(Some((p, n + 1))),
-            (_, Some(d)) => Run(Some((d, 1))),
-            (_, None) => Run(None),
+    /// with in it; none for a frame without such a draw (no swap chain texture on Bevy's own path, no
+    /// view, nothing of the room drawn). The same visit's draw counts one more, another visit's
+    /// begins at one, a frame without one begins again at none. On a presenter thread's path
+    /// ([`Present::Deferred`]) a take that gave no image begins again at none too, and a drawn frame
+    /// counts only once an image was presented since the last frame (the presenter's present lags
+    /// its frame; a frame with none yet keeps the count as it is). A visit at [`SHOWN`] stays there
+    /// (its draws are no longer watched) until another visit's volume is drawn.
+    pub(crate) fn after(self, drawn: Option<Place>, present: Present) -> Run {
+        if let Some((p, n)) = self.0 {
+            if n >= SHOWN && drawn.is_none_or(|d| d == p) {
+                return self;
+            }
+        }
+        let Some(d) = drawn else { return Run(None) };
+        let n = self.0.filter(|(p, _)| *p == d).map_or(0, |(_, n)| n);
+        match present {
+            Present::Own => Run(Some((d, n + 1))),
+            Present::Deferred { missed, .. } if missed > 0 => Run(None),
+            Present::Deferred { presented: 0, .. } => Run(Some((d, n))),
+            Present::Deferred { .. } => Run(Some((d, n + 1))),
         }
     }
 
@@ -197,7 +272,9 @@ impl Run {
 /// result (before its own guard goes to the queue, so the cell is never left unnoted in between),
 /// held by the entry (entry.rs) until [`UntilShown::shown`], or dropped there when the visit is left,
 /// refused or its light ended, or with a result that is not published. The hang it covers comes
-/// with the finished volume's first draws, after the worker's work is done.
+/// with the finished volume's first draws, after the worker's work is done. It lets go at once,
+/// with no [`GRACE`]: frames presented are the sign the room is fine, and a visit left is not the
+/// room's any more; the grace is the queue's done notice's alone ([`OnGpu::done`]).
 pub(super) struct UntilShown {
     place: Place,
     _guard: OnGpu,
@@ -220,7 +297,14 @@ pub(super) fn until_shown(place: Place) -> UntilShown {
 }
 
 fn until_shown_in(queued: &'static Mutex<Queued>, place: Place) -> UntilShown {
-    UntilShown { place, _guard: on_gpu_in(queued, place.cell) }
+    UntilShown { place, _guard: guard_in(queued, place.cell, Kind::Shown) }
+}
+
+/// How many guards of any kind hold `cell` in [`ON_GPU`] now: the entry's tests, each with a cell
+/// of its own, check the global note with it.
+#[cfg(test)]
+pub(super) fn held(cell: u32) -> usize {
+    ON_GPU.lock().unwrap_or_else(PoisonError::into_inner).held.iter().filter(|(c, _)| *c == cell).count()
 }
 
 /// Whether the bounce light lost the device in this cell under this build.
@@ -233,30 +317,38 @@ pub(super) fn why() -> String {
     "a run of this build lost the graphics device during this room's bounce light (#7974); the stock light here until the next update".to_string()
 }
 
-/// The device is lost (crash.rs, once). Where the entry had GPU work of a room on the queue, the room
-/// is marked for the next start. Never waits: a lock held now is the entry's own, and a loss that
+/// The device is lost (crash.rs, once). Where the entry had GPU work of a room on the queue (or the
+/// queue said it was done less than [`GRACE`] before), or an admitted room's volume not yet drawn
+/// in [`SHOWN`] frames in a row, the room is marked for the next start. Never waits: a lock held now is the entry's own, and a loss that
 /// comes then is noted by the next call (crash.rs calls it from more than one place).
 pub(crate) fn device_lost() {
     let Some(folder) = folder() else { return };
     lost_in(&ON_GPU, &folder.join(FILE), &this_build());
 }
 
-/// The cells with work on `queued` marked in the file at `path` for `build`, a line each; the cells.
+/// The cells held in `queued`, and those done within [`GRACE`], marked in the file at `path` for
+/// `build`, a line each (saying why: on the queue, admitted and not yet shown, or done on the queue
+/// within the grace); the cells.
 fn lost_in(queued: &Mutex<Queued>, path: &Path, build: &str) -> Vec<u32> {
     lost_in_at(queued, path, build, Instant::now())
 }
 
 fn lost_in_at(queued: &Mutex<Queued>, path: &Path, build: &str, now: Instant) -> Vec<u32> {
     // Copied out first: the lock is not held while the file is written.
-    let Some(cells) = queued.try_lock().ok().map(|q| q.lost_at(now)) else { return Vec::new() };
-    for &cell in &cells {
+    let Some(noted) = queued.try_lock().ok().map(|q| q.lost_at(now).into_iter().map(|c| (c, q.why(c))).collect::<Vec<_>>()) else { return Vec::new() };
+    for &(cell, why) in &noted {
+        let what = match why {
+            Noted::Queue => "on the queue".to_string(),
+            Noted::Shown => format!("admitted and not yet drawn in {SHOWN} frames in a row"),
+            Noted::Done => format!("done on the queue within the last {} s", GRACE.as_secs()),
+        };
         match mark(path, build, cell) {
-            Ok(true) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light on the queue; the next start of this build gives that room the stock light ({FILE} in the cache folder)"),
+            Ok(true) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light {what}; the next start of this build gives that room the stock light ({FILE} in the cache folder)"),
             Ok(false) => {}
-            Err(e) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light on the queue; {FILE} could not be written: {e}"),
+            Err(e) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light {what}; {FILE} could not be written: {e}"),
         }
     }
-    cells
+    noted.into_iter().map(|(cell, _)| cell).collect()
 }
 
 /// This build's cache folder, where it keeps one (pipeline_disk_cache.rs).
@@ -458,10 +550,10 @@ mod tests {
         Place { cell, travels, game: Some(7) }
     }
 
-    /// `frames` frames each drawn with `place`'s volume.
+    /// `frames` frames each drawn with `place`'s volume, on Bevy's own path.
     fn drawn(mut run: Run, place: Place, frames: u32) -> Run {
         for _ in 0..frames {
-            run = run.after(Some(place));
+            run = run.after(Some(place), Present::Own);
         }
         run
     }
@@ -480,8 +572,10 @@ mod tests {
             // Armed as the worker hands on its result, while its own guard is still held.
             until_shown_in(&Q, saloon)
         };
+        assert!(Q.lock().unwrap().on_queue(saloon.cell), "its work still on the queue");
         queue.clear(); // the worker's work done on the queue
         assert_eq!(Q.lock().unwrap().cells(), vec![saloon.cell], "admitted: still held");
+        assert!(!Q.lock().unwrap().on_queue(saloon.cell), "admitted and not yet shown");
         let run = drawn(Run::default(), saloon, 4);
         assert!(!shown.shown(run), "4 frames drawn, as in the hang");
         assert_eq!(lost_in(&Q, &path, "b"), vec![saloon.cell], "a loss now is the room's");
@@ -500,12 +594,12 @@ mod tests {
         let saloon = room(0x0010_4E85, 0);
         let mut shown = Some(until_shown_in(&Q, saloon));
         let mut run = drawn(Run::default(), saloon, SHOWN - 1);
-        run = run.after(None);
+        run = run.after(None, Present::Own);
         assert_eq!(run, Run::default(), "a frame without the draw (no swap chain texture): again from none");
         run = drawn(run, saloon, SHOWN - 1);
         assert!(!shown.as_ref().unwrap().shown(run), "one frame short");
         assert_eq!(Q.lock().unwrap().cells(), vec![saloon.cell]);
-        run = run.after(Some(saloon));
+        run = run.after(Some(saloon), Present::Own);
         // What entry.rs `presented` does with it.
         if shown.as_ref().is_some_and(|s| s.shown(run)) {
             shown = None;
@@ -514,6 +608,36 @@ mod tests {
         assert!(Q.lock().unwrap().cells().is_empty(), "let go");
         assert!(lost_in(&Q, &path, "b").is_empty(), "a loss afterwards marks nothing");
         assert!(!path.exists());
+    }
+
+    /// On a presenter thread's path (deferred present, frame generation) the stand-in is drawn
+    /// whatever the surface does: a drawn frame counts only with an image presented since the last
+    /// frame, a take that gave none (the hang's "Timeout") starts again from none, and a frame whose
+    /// present has not come yet neither counts nor starts again.
+    #[test]
+    fn a_presenter_path_counts_only_presented_frames() {
+        let p = room(0x0010_4E85, 0);
+        let presented = Present::Deferred { presented: 1, missed: 0 };
+        let timed_out = Present::Deferred { presented: 0, missed: 1 };
+        let pending = Present::Deferred { presented: 0, missed: 0 };
+        let mut run = Run::default();
+        for _ in 0..SHOWN * 2 {
+            run = run.after(Some(p), timed_out);
+        }
+        assert!(!run.shown(p), "drawn into the stand-in every frame, no image taken: never let go");
+        assert_eq!(run, Run::default());
+        run = run.after(Some(p), presented).after(Some(p), pending);
+        assert_eq!(run, Run(Some((p, 1))), "a frame whose present is still to come keeps the count");
+        run = run.after(Some(p), Present::Deferred { presented: 2, missed: 0 });
+        assert_eq!(run, Run(Some((p, 2))), "two presents since (frame generation's pair, or a late one) count one frame");
+        run = run.after(Some(p), Present::Deferred { presented: 1, missed: 1 });
+        assert_eq!(run, Run::default(), "a take that gave no image starts again");
+        for _ in 0..SHOWN {
+            run = run.after(Some(p), presented);
+        }
+        assert!(run.shown(p), "{SHOWN} frames presented in a row");
+        assert_eq!(run.after(Some(p), timed_out), run, "once there, kept");
+        assert_eq!(run.after(None, pending), run);
     }
 
     /// Leaving the room (or its refusal, or its light ended) before the count drops the guard: a
@@ -532,26 +656,29 @@ mod tests {
         assert!(!path.exists());
     }
 
-    /// Two rooms' guards at once (a travel's next room solved while the first room's guard is
-    /// still held): each lets go of its own cell alone, on its own visit's frames.
+    /// What can be held at once: the first room's work left on the queue by a worker that gave up
+    /// (handed to the queue, #8069), while the next room's volume, admitted, is not yet shown. A
+    /// loss marks both; each guard lets go of its own cell alone, the shown one on its own visit's
+    /// frames.
     #[test]
-    fn two_rooms_shown_stay_independent() {
+    fn a_queued_room_and_a_shown_room_stay_independent() {
         static Q: Mutex<Queued> = Mutex::new(Queued::new());
         let dir = scratch("shown-two");
         let path = dir.join(FILE);
         let (first, second) = (room(0x0000_0001, 0), room(0x0000_0002, 1));
-        let a = until_shown_in(&Q, first);
-        let b = until_shown_in(&Q, second);
-        let run = drawn(Run::default(), first, SHOWN);
-        assert!(a.shown(run) && !b.shown(run), "the first visit's frames are not the second's");
+        let mut queue: Vec<OnGpu> = Vec::new();
+        drop(on_gpu_in(&Q, first.cell).until(|g| queue.push(g)));
+        let shown = until_shown_in(&Q, second);
+        assert_eq!(Q.lock().unwrap().cells(), vec![1, 2]);
         assert_eq!(lost_in(&Q, &path, "b"), vec![1, 2], "a loss with both held marks both");
-        drop(a);
-        assert_eq!(Q.lock().unwrap().cells(), vec![2], "the first let go: the second still held");
-        let run = drawn(run, second, SHOWN - 1);
-        assert!(!b.shown(run), "the second visit's count begins at its own first draw");
-        let run = run.after(Some(second));
-        assert!(b.shown(run));
-        drop(b);
+        assert_eq!(read(&path, "b"), vec![1, 2]);
+        let run = drawn(Run::default(), first, SHOWN);
+        assert!(!shown.shown(run), "another visit's frames");
+        queue.clear();
+        assert_eq!(Q.lock().unwrap().cells(), vec![2], "the first room's queue done: the second still held");
+        let run = drawn(run, second, SHOWN);
+        assert!(shown.shown(run));
+        drop(shown);
         assert!(Q.lock().unwrap().cells().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -561,27 +688,62 @@ mod tests {
     #[test]
     fn the_run_counts_one_visits_frames_in_a_row() {
         let (p, again) = (room(0x0010_3DF9, 0), room(0x0010_3DF9, 1));
-        assert_eq!(Run::default().after(None), Run::default());
-        assert_eq!(Run::default().after(Some(p)), Run(Some((p, 1))));
-        assert_eq!(drawn(Run::default(), p, 3).after(Some(again)), Run(Some((again, 1))), "another visit of the same cell");
+        assert_eq!(Run::default().after(None, Present::Own), Run::default());
+        assert_eq!(Run::default().after(Some(p), Present::Own), Run(Some((p, 1))));
+        assert_eq!(drawn(Run::default(), p, 3).after(Some(again), Present::Own), Run(Some((again, 1))), "another visit of the same cell");
         let full = drawn(Run::default(), p, SHOWN + 5);
         assert_eq!(full, Run(Some((p, SHOWN))), "kept at the count");
-        assert_eq!(full.after(None), full, "no longer watched: kept");
+        assert_eq!(full.after(None, Present::Own), full, "no longer watched: kept");
         assert!(full.shown(p) && !full.shown(again));
-        assert_eq!(full.after(Some(again)), Run(Some((again, 1))));
+        assert_eq!(full.after(Some(again), Present::Own), Run(Some((again, 1))));
+    }
+
+    /// The loss's line says why each room is marked: work on the queue, an admitted volume not yet
+    /// shown, or work the queue said was done within the grace; a shown guard let go has no grace.
+    #[test]
+    fn the_loss_says_why_each_room_is_marked() {
+        static Q: Mutex<Queued> = Mutex::new(Queued::new());
+        let dir = scratch("why");
+        let path = dir.join(FILE);
+        let t0 = Instant::now();
+        let queued = on_gpu_in(&Q, 1);
+        let shown = until_shown_in(&Q, room(2, 0));
+        on_gpu_in(&Q, 3).done_at(t0);
+        {
+            let q = Q.lock().unwrap();
+            assert_eq!(q.lost_at(t0), vec![1, 2, 3]);
+            assert_eq!([q.why(1), q.why(2), q.why(3)], [Noted::Queue, Noted::Shown, Noted::Done]);
+        }
+        assert_eq!(lost_in_at(&Q, &path, "b", t0), vec![1, 2, 3]);
+        assert_eq!(read(&path, "b"), vec![1, 2, 3]);
+        drop(shown); // its frames presented, or its visit left
+        assert_eq!(Q.lock().unwrap().lost_at(t0), vec![1, 3], "the shown guard lets go at once, no grace");
+        drop(queued);
+        assert_eq!(Q.lock().unwrap().lost_at(t0), vec![3], "a queue guard dropped outright: at once too");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn the_queued_cells_count_each_guard() {
         let mut q = Queued::new();
-        q.armed(5);
-        q.armed(5);
-        q.armed(7);
+        q.armed(5, Kind::Queue);
+        q.armed(5, Kind::Queue);
+        q.armed(7, Kind::Queue);
         assert_eq!(q.cells(), vec![5, 7], "each cell once");
-        q.retired(5);
+        q.retired(5, Kind::Queue);
         assert_eq!(q.cells(), vec![5, 7], "one guard of 5 left");
-        q.retired(5);
-        q.retired(9);
+        q.retired(5, Kind::Queue);
+        q.retired(9, Kind::Queue);
         assert_eq!(q.cells(), vec![7]);
+        // A cell held both ways: each guard lets go of its own kind alone.
+        q.armed(7, Kind::Shown);
+        assert!(q.on_queue(7));
+        q.retired(7, Kind::Queue);
+        assert_eq!(q.cells(), vec![7], "still held until shown");
+        assert!(!q.on_queue(7), "admitted and not yet shown");
+        q.retired(7, Kind::Queue);
+        assert_eq!(q.cells(), vec![7], "a queue guard's release takes no shown guard");
+        q.retired(7, Kind::Shown);
+        assert!(q.cells().is_empty());
     }
 }

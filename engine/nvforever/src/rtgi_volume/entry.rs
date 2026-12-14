@@ -276,8 +276,9 @@ struct Solved {
     atlas: [u32; 3],
     fit: Fit,
     peak: u64,
-    /// The room noted for a device loss until its volume is drawn (lost.rs `UntilShown`, #8069).
-    shown: lost::UntilShown,
+    /// The room noted for a device loss until its volume is drawn (lost.rs `UntilShown`, #8069);
+    /// none where the worker was stopped (its visit left, the give-up limit) as it ended.
+    shown: Option<lost::UntilShown>,
 }
 
 fn ms(d: Duration) -> f64 {
@@ -549,7 +550,7 @@ impl Entry {
                     t.lit = Some((solved.points, solved.atlas, solved.fit.b, solved.fit.g, solved.peak));
                 }
                 // The room stays noted while its volume's first frames are drawn (#8069).
-                self.shown = Some(solved.shown);
+                self.shown = solved.shown;
                 return;
             }
             Err(why) => why,
@@ -880,8 +881,10 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
         }
     }
     // The room stays noted past the queue's work, until its volume's first frames were drawn: the
-    // hang may come with them (#8069). Armed here, while `_on_gpu` is still held, so there is no gap.
-    let shown = lost::until_shown(here);
+    // hang may come with them (#8069). Armed here, while `_on_gpu` is still held, so there is no gap;
+    // not for a worker stopped meanwhile (its visit left during the texture's making, the give-up
+    // limit), whose result is dropped as it is polled.
+    let shown = (!stop()).then(|| lost::until_shown(here));
     Ok(Solved { request, points, atlas, fit, peak, shown })
 }
 

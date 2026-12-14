@@ -6,7 +6,7 @@
 
 use super::super::admit::{stage_one, FORMAT, LIVE_USAGE};
 use super::live::{LiveCounts, Owned, RoomShown};
-use super::lost::Run;
+use super::lost::{Present, Run};
 use super::super::gpu::{reads, RtgiGpu};
 use super::super::plan::Key;
 use super::super::{hook_state, HookState, Place};
@@ -15,6 +15,7 @@ use bevy::pbr::{MeshPipelineViewLayouts, NvfRtgiDrawWatch};
 use bevy::prelude::*;
 use bevy::render::render_resource::{CachedPipelineState, CachedRenderPipelineId, PipelineCache, RENDER_DEVICE_API_GATE};
 use bevy::render::renderer::{RenderAdapter, RenderDevice, RenderQueue};
+use bevy::render::view::{DeferredSwapchain, ExtractedWindow, SWAPCHAIN_WAITS};
 use bevy::render::RenderSystems;
 use nvf_rtgi_live::{Budget, Kernel, Target};
 use std::sync::{Arc, Mutex, PoisonError, RwLockReadGuard};
@@ -135,6 +136,7 @@ pub(super) fn add(render_app: &mut bevy::app::SubApp, link: Link) {
     render_app
         .insert_resource(link)
         .init_resource::<NvfRtgiDrawWatch>()
+        .init_resource::<Heard>()
         .add_systems(bevy::render::Render, (watch.in_set(RenderSystems::Prepare), (answer, heard).in_set(RenderSystems::Cleanup)));
 }
 
@@ -224,44 +226,86 @@ pub(super) fn word(held: Option<Key>, drawn_with_it: bool) -> Option<(Place, u64
     drawn_with_it.then_some((key.place, key.revision))
 }
 
-/// The solved request held and not said yet.
-fn waiting(link: &Link, state: Option<&RtgiGpu>) -> Option<(Place, u64)> {
-    let key = state?.held.as_ref()?.key;
-    word(Some(key), true).filter(|w| link.lock().acked != Some(*w))
+/// The render world's own copy of what [`heard`] last told the main world, and of the reader set
+/// [`watch`] last built [design, #8069]: read every frame without the link's lock, which is taken
+/// only in a frame whose word or count changes. [`heard`] is the only writer of
+/// [`Shared::acked`] and [`Shared::run`], so the copy is theirs exactly.
+#[derive(Resource, Default)]
+struct Heard {
+    acked: Option<(Place, u64)>,
+    run: Run,
+    /// The presents and the takes that gave no image so far (bevy_render `SWAPCHAIN_WAITS`), at
+    /// the last frame: what a presenter thread did since is told apart from them.
+    presents: u64,
+    misses: u64,
+    /// The pipeline cache's size, and whether some of its pipelines were waiting, when the reader
+    /// set was last built; none while nothing is watched.
+    built: Option<(usize, bool)>,
 }
 
-/// The visit of the solved request held, while its frames in a row are counted, up to lost.rs
-/// `SHOWN` ([`Shared::run`]): its draws are watched on after the first [design, #8069].
-fn counting(link: &Link, state: Option<&RtgiGpu>) -> Option<Place> {
-    let (place, _) = word(Some(state?.held.as_ref()?.key), true)?;
-    (!link.lock().run.shown(place)).then_some(place)
+/// Whether the held solved request's draws are watched: until its first draw is said, and then
+/// while its frames in a row are counted, up to lost.rs `SHOWN` (#8069). `held`, its word as
+/// [`word`] gives it with a draw (none: no solved request held).
+pub(super) fn watched(held: Option<(Place, u64)>, acked: Option<(Place, u64)>, run: Run) -> bool {
+    held.is_some_and(|w| acked != Some(w) || !run.shown(w.0))
 }
 
-/// Before the frame is drawn: the pipelines to watch, those ready that read the volume, while a
-/// solved request waits for its first draw, and after it while its frames in a row are counted;
-/// none otherwise, and nothing is watched.
-fn watch(link: Res<Link>, state: Option<Res<RtgiGpu>>, cache: Res<PipelineCache>, mut watch: ResMut<NvfRtgiDrawWatch>) {
-    if waiting(&link, state.as_deref()).is_none() && counting(&link, state.as_deref()).is_none() {
+/// Whether the reader set built at `built` (the cache's size and whether some pipelines were
+/// waiting) is still the cache's at `now`: the same size, and no pipeline waiting then or now (a
+/// pipeline that became ready since was waiting when the set was built).
+pub(super) fn readers_current(built: Option<(usize, bool)>, now: (usize, bool)) -> bool {
+    built.is_some_and(|(size, waited)| size == now.0 && !waited && !now.1)
+}
+
+/// Before the frame is drawn: the pipelines to watch, those ready that read the volume, while the
+/// held solved request is [`watched`]; none otherwise, and nothing is watched. Built again only
+/// when the pipeline cache may have changed ([`readers_current`]). No lock of the link.
+fn watch(state: Option<Res<RtgiGpu>>, cache: Res<PipelineCache>, mut watch: ResMut<NvfRtgiDrawWatch>, mut mine: ResMut<Heard>) {
+    let held = state.as_deref().and_then(|s| s.held.as_ref()).and_then(|h| word(Some(h.key), true));
+    if !watched(held, mine.acked, mine.run) {
         if !watch.readers.is_empty() {
             watch.readers.clear();
         }
+        mine.built = None;
         return;
     }
+    let now = (cache.pipelines().count(), cache.waiting_pipelines().next().is_some());
+    if readers_current(mine.built, now) {
+        return;
+    }
+    mine.built = Some(now);
     let ready = cache.pipelines().enumerate().filter(|(_, p)| matches!(p.state, CachedPipelineState::Ok(_)) && reads(&p.descriptor));
     watch.readers = ready.map(|(i, _)| CachedRenderPipelineId::new(i)).collect();
 }
 
 /// After the frame was drawn: the word, where a watched reader's issued draw was bound with the
-/// held texture. A frame that drew none (no view, every reader's draw skipped) says nothing. Every
-/// frame, the frames in a row drawn with it ([`Shared::run`]; a frame that drew none starts again).
-fn heard(link: Res<Link>, state: Option<Res<RtgiGpu>>, watch: Res<NvfRtgiDrawWatch>) {
+/// held texture. A frame that drew none (no view, every reader's draw skipped) says nothing. The
+/// frames in a row drawn with it and handed to the surface ([`Shared::run`], lost.rs `Run`): on a
+/// window whose images a presenter thread takes (`DeferredSwapchain`: deferred present, frame
+/// generation) the frame is drawn into a stand-in whatever the surface does, so what that thread
+/// presented and failed to take since the last frame is read too ([`Present`]). The link is locked
+/// only in a frame whose word or count changed.
+fn heard(link: Res<Link>, state: Option<Res<RtgiGpu>>, watch: Res<NvfRtgiDrawWatch>, deferred: Query<(), (With<ExtractedWindow>, With<DeferredSwapchain>)>, mut mine: ResMut<Heard>) {
     let drawn = watch.drawn.lock().unwrap_or_else(PoisonError::into_inner).take();
     let held = state.as_deref().and_then(|s| s.held.as_ref());
     let said = held.and_then(|h| word(Some(h.key), drawn == Some(h.texture().id())));
+    let (presents, misses) = (SWAPCHAIN_WAITS.totals().1, SWAPCHAIN_WAITS.misses());
+    let present = if deferred.is_empty() {
+        Present::Own
+    } else {
+        Present::Deferred { presented: presents.saturating_sub(mine.presents), missed: misses.saturating_sub(mine.misses) }
+    };
+    (mine.presents, mine.misses) = (presents, misses);
+    let run = mine.run.after(said.map(|(place, _)| place), present);
+    let acked = said.filter(|w| mine.acked != Some(*w));
+    if run == mine.run && acked.is_none() {
+        return;
+    }
+    mine.run = run;
     let mut s = link.lock();
-    s.run = s.run.after(said.map(|(place, _)| place));
-    if said.is_some() && s.acked != said {
-        s.acked = said;
+    s.run = run;
+    if let Some(w) = acked {
+        (mine.acked, s.acked) = (Some(w), Some(w));
     }
 }
 
