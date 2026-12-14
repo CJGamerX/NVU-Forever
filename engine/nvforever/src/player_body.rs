@@ -1198,6 +1198,13 @@ struct Rig {
     carry: Option<Vec2>,
 }
 
+/// Whether `path` (under the data folder, `meshes\…`, as `Rig::clip_for` names a clip)
+/// is one of kNVSE's replacement files in `overrides` (their paths under meshes).
+fn is_replacement(overrides: &HashMap<String, Vec<String>>, path: &str) -> bool {
+    let Some(rest) = path.get(7..).filter(|_| path.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("meshes\\"))) else { return false };
+    overrides.values().flatten().any(|p| p.eq_ignore_ascii_case(rest))
+}
+
 /// The node of a weapon model that shots are drawn from, by either of its names
 /// (animation.md §9.9).
 const MUZZLE_NODES: [&str; 2] = ["ProjectileNode", "##ProjectileNode"];
@@ -1226,6 +1233,10 @@ struct SightsLine {
     /// than they are held, and the gun was kept out instead (`keep_sights_ahead`); logged
     /// as the clip ends.
     kept_out: Option<f32>,
+    /// This frame: a kNVSE replacement of the down-the-sights clip is in. Only then may a
+    /// clip's own pose keep its distance from the eye (`iron_sights::kept_relief`, #6373):
+    /// the stock clips are lined up as they always were.
+    replaced_aim: bool,
 }
 
 type ScriptEditedQuery<'w, 's> = Query<'w, 's, (), Or<(With<crate::nif_mirror::InsertedNode>, With<crate::nif_mirror::ScriptTransformedNode>)>>;
@@ -1531,6 +1542,17 @@ impl Rig {
         }
     }
 
+    /// Whether a kNVSE replacement file (`overrides`) is the level down-the-sights clip of
+    /// this frame's stance and weapon type, and it is in (fading in, held or fading out)
+    /// (#6373).
+    fn replaced_aim_in(&mut self, ctx: &mut ActorCtx, f: &Frame) -> bool {
+        if self.overrides.is_empty() || !self.sights_clips(true) {
+            return false;
+        }
+        let Some(c) = self.clip(ctx, ClipKey::Aim(f.stance, f.prefix, Aim::Level, true)) else { return false };
+        is_replacement(&self.overrides, &c.path) && self.animator.layers.iter().any(|l| Arc::ptr_eq(&l.clip, &c.clip) && l.ease > 0.0)
+    }
+
     /// Whether an attack's, a reload's or a jam's clip is in.
     fn clip_moves_gun(&self) -> bool {
         self.animator.layers.iter().any(|l| ((TAG_ATTACK..TAG_ATTACK + 3).contains(&l.tag) || l.tag == TAG_RELOAD) && l.ease > 0.0)
@@ -1589,14 +1611,23 @@ impl Rig {
         let Some((sight, barrel, iron)) = self.sight_point((parents, transforms, script_edited)) else { return };
         let a = &self.animator;
         let eye: Vec3 = a.model_space(camera).translation.into();
+        // (The clip's own pose: the sights' change is not yet in `t`'s local this frame.)
         // Iron sights: the gun pushed on along the line of sight so the gripping hand is
-        // not at the eye (`iron_sights::eye_relief`); a 3D scope keeps its own eye point.
+        // not at the eye (`iron_sights::eye_relief`), and never pulled nearer the eye than
+        // a clip whose own pose is already down the sights holds it (a kNVSE pack's,
+        // `iron_sights::kept_relief`, #6373); a 3D scope keeps its own eye point.
         let busy = self.clip_moves_gun();
         if iron && (!busy || self.sight_relief.is_none()) {
             let grip = a.skel.by_name.get("Bip01 R Hand").map(|&h| Vec3::from(a.model_space(h).translation));
-            let relief = grip.map_or(0.0, |g| crate::iron_sights::eye_relief(sight, barrel, g));
+            let replaced = self.sights_line.replaced_aim;
+            let relief = if replaced { crate::iron_sights::kept_relief(eye, view, sight, barrel, grip) } else { grip.map_or(0.0, |g| crate::iron_sights::eye_relief(sight, barrel, g)) };
             if self.sight_relief.is_none_or(|r| (r - relief).abs() > 0.5) {
-                debug!("true iron sights: eye relief {relief:.1} units");
+                let authored = if replaced { crate::iron_sights::authored_share(eye, view, sight, barrel) } else { 0.0 };
+                if authored > 0.0 {
+                    info!("true iron sights: the clip holds the sights on the eye's line ({authored:.2}); kept {relief:.1} units out");
+                } else {
+                    debug!("true iron sights: eye relief {relief:.1} units");
+                }
             }
             self.sight_relief = Some(relief);
         }
@@ -4695,7 +4726,8 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
         a.locals[l].rotation = Quat::from_rotation_x(look_pitch) * bind.rotation;
     }
     // This frame's measures start at nothing; the hold lasts while the sights are up.
-    rig.sights_line = SightsLine { held: rig.sights_line.held, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, ..default() };
+    let replaced_aim = sights.is_some() && rig.replaced_aim_in(ctx, f);
+    rig.sights_line = SightsLine { held: rig.sights_line.held, held_turn: rig.sights_line.held_turn, kept_out: rig.sights_line.kept_out, replaced_aim, ..default() };
     match (sights.filter(|(s, _)| *s > 0.0), rig.translate) {
         (Some((share, view)), Some(t)) => rig.line_up_sights(t, share, view, (parents, &*transforms, script_edited)),
         _ => rig.sights_line.held = None,
@@ -5191,7 +5223,7 @@ fn bed_clip_eye_guarded(lying: bool, looped: bool, third_view: bool) -> bool {
 /// their hit volumes or loose clutter (as the death camera's, `death_cam::clear`).
 fn bed_eye_filter() -> fnv_phys::Filter {
     fnv_phys::Filter {
-        exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
         no_dynamic: true,
         ..Default::default()
     }
@@ -6826,6 +6858,18 @@ fn should_suppress_first_person(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A kNVSE pack's `2hraimis.kf` is told from the stock clip of the same name (#6373).
+    #[test]
+    fn a_knvse_replacement_is_told_from_the_stock_clip() {
+        let overrides: HashMap<String, Vec<String>> =
+            [("2hraimis.kf".to_string(), vec!["AnimGroupOverride\\Rock_SingleShotgun\\_1stPerson\\2hrAimIS.kf".to_string()])].into_iter().collect();
+        assert!(is_replacement(&overrides, "meshes\\animgroupoverride\\rock_singleshotgun\\_1stperson\\2hraimis.kf"));
+        assert!(is_replacement(&overrides, "Meshes\\AnimGroupOverride\\Rock_SingleShotgun\\_1stPerson\\2hrAimIS.kf"));
+        assert!(!is_replacement(&overrides, "meshes\\characters\\_1stperson\\2hraimis.kf"));
+        assert!(!is_replacement(&overrides, "2hraimis.kf"));
+        assert!(!is_replacement(&HashMap::new(), "meshes\\animgroupoverride\\rock_singleshotgun\\_1stperson\\2hraimis.kf"));
+    }
 
     /// #6620: the player's third-person rig keeps the Pip-Boy light's glow shape that
     /// `part_uses` leaves out (spawned hidden, shown with the light), and leaves every
