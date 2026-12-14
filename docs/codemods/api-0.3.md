@@ -173,8 +173,8 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 ### 9. Controller input (`pad-input`, `input.bind`)
 - `pad-active()`: whether the controller is the device in use this frame.
 - `pad-axis(axis)`: `left-x`, `left-y`, `right-x`, `right-y` (-1..1, y up, the
-  game's dead zones), `left-trigger`, `right-trigger` (0..1). These are read
-  whichever device is in use, unlike `input-camera.axis`.
+  game's dead zones), `left-trigger`, `right-trigger` (0..1). Like
+  `input-camera.axis`, they are read only while the controller is in use.
 - `stick-samples(stick)`: every raw reading of that stick since the last frame,
   oldest first, with no dead zone and y up; at most 32 (the newest kept), and
   empty when the stick did not move. The pad is read every 8 ms on Windows, so

@@ -199,7 +199,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 - **Why.** `input-camera` (0.2) gives four axes a frame (`move-x/y`, `look-x/y`) and
   binds only the face buttons and bumpers. A mod that reads the controller itself (a
   skate or vehicle mod's flick tricks, trigger throttle) needs the triggers, both
-  sticks whatever the device and, above all, the readings between frames: a flick that
+  sticks with no dead zone and, above all, the readings between frames: a flick that
   goes out and springs back inside one frame is lost to a once-a-frame read. [design]
 - **Where the readings come from.** On Windows the pad backend reads every pad every
   8 ms and reports each changed axis as its own event [documented: gilrs-core 0.6.8,
