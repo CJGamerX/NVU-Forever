@@ -294,7 +294,7 @@ the compass the eight directions' letters in Bevy's font.
 
 - Smoke scenarios `hud-sneak-target` (the sneak word and a bighorner's health on the
   enemy bar) and `hud-dialogue` (Trudy's lines while Sunny talks to the player are logged
-  `(not drawn: in dialogue)`), `tools/smoke/scenarios.toml`.
+  `(not drawn: in dialogue)`), `tools/smoke/scenarios/`.
 
 ## 7. Not built, and open
 
