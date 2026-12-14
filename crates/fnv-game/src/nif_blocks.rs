@@ -1644,15 +1644,65 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let published = if reference { g.scene.tree(f).map(|nodes| !want.is_empty() && nodes.iter().any(|node| node.name == want)) } else { None };
             let found = published.unwrap_or_else(|| {
                 (!want.is_empty() && g.jippp.has_inserted_node(f, &want))
-                    || model_of(g, f)
-                        .and_then(|m| crate::mod_files::read_data(&format!("meshes\\{m}")))
-                        .is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, &want))
+                    || model_of(g, f).is_some_and(|m| mesh_file_has_block(&format!("meshes\\{m}"), &want))
             });
             XVal::Num(f64::from(u8::from(found)))
         }
         _ => return None,
     };
     Some(Ok(v))
+}
+
+/// The most mesh-file answers [`mesh_file_has_block`] keeps; past it the table starts
+/// again empty, so a session asking about every model never grows it unbounded [design].
+const MESH_BLOCK_CACHE_LIMIT: usize = 4096;
+
+/// [`mesh_file_has_block`]'s answers for non-empty names: the read roots' generation they
+/// were read under ([`crate::mod_files::roots_generation`]) and, by (Data path, name),
+/// whether the file names the block.
+type MeshBlockCache = Option<(u64, HashMap<(String, String), bool>)>;
+
+static MESH_BLOCK_CACHE: std::sync::Mutex<MeshBlockCache> = std::sync::Mutex::new(None);
+
+/// Whether the mesh file at the Data path `path` names a block exactly `want`
+/// ([`crate::mod_files::nif_has_name`] over the file the host reads). ModelHasBlock's
+/// file fallback asked the host for the whole file each call, an archive read and
+/// decompression [observed: 2026-12-12, the script profiler, 244-plugin load order:
+/// `ModelHasBlock` 120 µs a call, up to 1 ms, from the start's Script Runner files]; the
+/// answer for a non-empty name is kept until the read roots change, which is when the
+/// host's files can (`mod_files::set_roots` / `update_roots`); this session's own file
+/// writes never reach the host reader. An empty name is never named, and is still asked
+/// of the host each time as before.
+fn mesh_file_has_block(path: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    }
+    let generation = crate::mod_files::roots_generation();
+    let key = (path.to_string(), want.to_string());
+    if let Ok(cache) = MESH_BLOCK_CACHE.lock() {
+        if let Some((cached, answers)) = cache.as_ref() {
+            if *cached == generation {
+                if let Some(&found) = answers.get(&key) {
+                    return found;
+                }
+            }
+        }
+    }
+    // Read with the lock released; kept under the generation taken before the read, so
+    // roots changed meanwhile make the next call read again.
+    let found = crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    if let Ok(mut cache) = MESH_BLOCK_CACHE.lock() {
+        let (cached, answers) = cache.get_or_insert_with(|| (generation, HashMap::new()));
+        if *cached != generation {
+            *cached = generation;
+            answers.clear();
+        }
+        if answers.len() >= MESH_BLOCK_CACHE_LIMIT {
+            answers.clear();
+        }
+        answers.insert(key, found);
+    }
+    found
 }
 
 #[cfg(test)]

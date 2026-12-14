@@ -289,7 +289,7 @@ impl Plugin for ChargenPlugin {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ChargenSet;
 
-fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: Option<ResMut<SimState>>) {
+fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: Option<ResMut<SimState>>, vigor: Option<Res<vigor::VigorMenu>>) {
     let (Some(mut script), Some(mut sim)) = (script, sim) else { return };
     // SetTextInputString on a script's text input menu (`fnv_game::nvse_jip12`).
     if matches!(&st.open, Some(OpenMenu::Name(n)) if n.script.is_some()) {
@@ -308,7 +308,11 @@ fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: 
             }
         }
     }
-    let code = open_code(&script).filter(|&c| has_own_menu(c) && c != menus::LOVE_TESTER);
+    // The Vigor Tester's menu is the machine's (`vigor`), unless its model could not be
+    // drawn: then its attributes page is drawn here in its place, so the opening's script
+    // is answered and goes on (#6085).
+    let vigor_fell_back = vigor.as_deref().is_some_and(vigor::VigorMenu::fell_back);
+    let code = open_code(&script).filter(|&c| has_own_menu(c) && (c != menus::LOVE_TESTER || vigor_fell_back));
     if st.open.as_ref().map(OpenMenu::code) == code {
         return;
     }
@@ -331,6 +335,9 @@ fn sync(mut st: ResMut<ChargenMenus>, script: Option<ResMut<ScriptState>>, sim: 
             OpenMenu::Name(m)
         } else {
             let m = ListMenu::open(code, g);
+            if code == menus::LOVE_TESTER {
+                warn!("chargen: the Vigor Tester's machine could not be drawn; its S.P.E.C.I.A.L. page opens as a list in its place");
+            }
             let what = if m.attributes() {
                 "attributes menu open, points"
             } else if code == menus::TAG_SKILLS {
@@ -586,7 +593,7 @@ fn input(
 
 /// The tag-skill or the trait menu, for its sounds.
 fn list_menu(code: u16) -> UiMenu {
-    if code == menus::TAG_SKILLS {
+    if code == menus::TAG_SKILLS || code == menus::LOVE_TESTER {
         UiMenu::TagSkills
     } else {
         UiMenu::Traits
