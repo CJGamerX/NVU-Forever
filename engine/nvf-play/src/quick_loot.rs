@@ -1573,6 +1573,37 @@ End");
         }
     }
 
+    /// #6229: a long container name ("Sunset Sarsaparilla Crate") and the weight column's
+    /// head stand on rows of their own, the rule between them, full or empty, in either font
+    /// and with any columns; a name too long for the room gives way before the place.
+    #[test]
+    fn a_long_container_name_stays_clear_of_the_weight_head() {
+        let names = ["Sunset Sarsaparilla Crate", "Sunset Sarsaparilla Crate of the Mojave Wasteland's Longest Names"];
+        for (font, fonts) in both_fonts() {
+            for name in names {
+                for bits in 0..16u8 {
+                    let c = Columns { weight: bits & 1 != 0, value: bits & 2 != 0, per_weight: bits & 4 != 0, chance: bits & 8 != 0 };
+                    for rows in [rows(), Vec::new()] {
+                        let mut s = spec(c, rows);
+                        s.title = name.into();
+                        let l = layout(&s, &fonts, room());
+                        assert_eq!(overlaps(&l, &fonts), Vec::<String>::new(), "{font}, {name:?}, {c:?}");
+                        let title = l.pieces.iter().find(|p| p.which == Which::Title).expect("the name");
+                        let place = find(&l, &s.position);
+                        let title_box = text_box(title, &fonts);
+                        assert!(title_box.max.x <= text_box(place, &fonts).min.x, "{font}, {name:?}: the name ends before its place");
+                        assert!(title_box.max.y <= l.rule, "{font}, {name:?}: the name above the rule");
+                        if c.weight {
+                            let wg = text_box(find(&l, WG), &fonts);
+                            assert!(wg.min.y >= l.rule + RULE, "{font}, {name:?}, {c:?}: the weight head under the rule");
+                            assert!(title_box.intersect(wg).is_empty(), "{font}, {name:?}, {c:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Sixth look (#2933): with columns, the names' head on their heads' line, where the
     /// names start; none without columns.
     #[test]

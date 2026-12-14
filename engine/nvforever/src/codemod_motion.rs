@@ -51,7 +51,7 @@ impl Plugin for CodemodMotionPlugin {
                 PostUpdate,
                 pose_finalize.in_set(BoneOverrideSystems::Visual),
             )
-            .add_systems(Last, report)
+            .add_systems(Last, (write_capture, report))
             .add_systems(
                 Update,
                 npc_combat_events
@@ -192,6 +192,37 @@ fn report(mut exit: MessageReader<AppExit>, frame: Option<Res<MotionFrame>>) {
     }
     for line in frame.map(|f| f.summary()).unwrap_or_default() {
         info!("{line}");
+    }
+}
+
+fn capture_folder() -> Option<std::path::PathBuf> {
+    fnv_install::EngineHome::user().map(|h| h.cache_root.join("codemods").join("motion"))
+}
+
+/// Write a finished motion capture to the cache, for `fnvtool codemod
+/// motion-replay` (code-mods-0.4-animation.md §17).
+fn write_capture(frame: Option<ResMut<MotionFrame>>) {
+    let Some(capture) = frame.and_then(|mut f| f.finished_capture.take()) else {
+        return;
+    };
+    let calls = capture.calls.len();
+    let written = (|| -> Result<std::path::PathBuf, String> {
+        let folder = capture_folder().ok_or("no NVForever home")?;
+        std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let path = folder.join(format!("capture-{stamp}.nvfmotion"));
+        let bytes = capture.to_bytes().map_err(|e| e.to_string())?;
+        std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        Ok(path)
+    })();
+    match written {
+        Ok(path) => info!(
+            "codemod motion capture: {calls} calls written to {}",
+            path.display()
+        ),
+        Err(e) => warn!("codemod motion capture: {calls} calls not written: {e}"),
     }
 }
 
@@ -501,6 +532,7 @@ fn pose_finalize(
             let result = result.map(|mut f| {
                 frame.take_keys(&mod_id, std::mem::take(&mut f.keys));
                 frame.take_rig(&mod_id, std::mem::take(&mut f.rig));
+                frame.take_debug(&mod_id, std::mem::take(&mut f.debug));
                 f
             });
             match result {
