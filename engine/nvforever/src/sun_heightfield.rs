@@ -130,8 +130,15 @@ pub const PHYSICAL_LOADER_THREADS: usize = 2;
 /// cell (Chebyshev distance) [engineering choice: at least 11 cells, 45,056 units, of map
 /// beyond the camera on every side, while a move happens at most every 4 cells].
 pub const RECENTRE_CELLS: i32 = 4;
-/// Finished cells taken per frame [engineering choice; each is a 256-height copy].
+/// Finished cells taken per frame [engineering choice; each is a 256-height copy]. Only cells
+/// with heights accepted into the window count; answers with no heights (no LAND, outside the
+/// worldspace) and answers refused (another worldspace's, a cell the window left) cost no copy
+/// and are taken beside them, up to [`RESULTS_SCANNED_PER_FRAME`] in all (review of the far
+/// map, finding 3: refused answers counted against the 64 held a worldspace change or a fast
+/// travel up for seconds behind the far map's thousands of quick empty answers).
 pub const RESULTS_PER_FRAME: usize = 64;
+/// The most loader answers looked at in a frame, refused and empty ones included [design].
+pub const RESULTS_SCANNED_PER_FRAME: usize = 4_096;
 /// While cells keep arriving, a publication at most this often (seconds) [engineering
 /// choice; each costs a copy of the map and its image, about 3.3 MB].
 pub const PUBLISH_INTERVAL_SECS: f32 = 0.5;
@@ -1413,6 +1420,12 @@ impl Loader {
     pub fn try_recv(&self) -> Option<CellResult> {
         self.shared.queue().done.pop_front()
     }
+
+    /// Drop every finished request not taken yet (a worldspace change: all of them are of
+    /// the earlier one).
+    pub fn clear_done(&self) {
+        self.shared.queue().done.clear();
+    }
 }
 
 impl Drop for Loader {
@@ -1795,6 +1808,7 @@ fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Asset
     if w.tracker.world() != Some(f.world.world) {
         w.tracker.begin(f.world.world);
         w.loader.schedule(Vec::new());
+        w.loader.clear_done();
         w.last_publish = None;
         w.built_told = false;
         // Always, even when nothing was published: the new generation tells the shadow
@@ -1808,9 +1822,16 @@ fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Asset
         w.built_told = false;
         w.loader.schedule(requests);
     }
-    for _ in 0..RESULTS_PER_FRAME {
+    let mut taken = 0;
+    for _ in 0..RESULTS_SCANNED_PER_FRAME {
+        if taken >= RESULTS_PER_FRAME {
+            break;
+        }
         let Some(r) = w.loader.try_recv() else { break };
-        w.tracker.accept(r);
+        let heights = r.tile.is_some();
+        if w.tracker.accept(r) && heights {
+            taken += 1;
+        }
     }
     // The object occluders stay out of the cells the sun's cascades reach (#6482): the
     // last cascade's far bound, while the sun casts shadow maps. The far map keeps them only
@@ -2982,4 +3003,21 @@ mod tests {
         assert_eq!(statics_drawn_rings(3, 0), 3);
         assert_eq!(statics_drawn_rings(4, 12), 12);
     }
+
+    /// Review of the far map, finding 3: a worldspace change drops the finished answers not
+    /// taken yet, so the new world's cells are not held up behind them.
+    #[test]
+    fn worldspace_change_drops_finished_answers() {
+        let src: Arc<dyn HeightSource> = Arc::new(Synthetic(|_, _| None));
+        let loader = Loader::new(src, 2, 1);
+        loader.schedule((0..64).map(|x| Request { generation: 1, world: 1, cell: (x, 0) }).collect());
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while loader.shared.queue().done.len() < 64 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert_eq!(loader.shared.queue().done.len(), 64);
+        loader.clear_done();
+        assert!(loader.try_recv().is_none());
+    }
 }
+

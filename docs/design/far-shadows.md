@@ -103,7 +103,9 @@ beside the merged tile, as in the near grid. Cells with no LAND are invalid.
 **Building it off the main thread** [design: the near map's loader]. A loader thread of its
 own at the lowest priority, nearest cells first, with its own block cache sized for the far
 window (`FAR_LOD_BLOCK_CACHE_SQUARES` = 1,200 ≥ 33 × 33 = 1,089 squares, at most 1.2 MiB at
-1,024 units and 4.7 MiB at 512). The main thread takes at most 64 results a frame and
+1,024 units and 4.7 MiB at 512). The main thread takes at most 64 cells with heights a frame
+(answers without heights and refused ones beside them, up to 4,096 looked at a frame; a
+worldspace change drops the answers not taken yet) and
 publishes at most every 0.5 s while cells arrive (`PUBLISH_INTERVAL_SECS`), at once when the
 last cell is in. One log line once per build (the window placed or moved, every cell in):
 `sun heightfield (far): built: span <units> (<cells> cells), texel <units>, side <texels>,
