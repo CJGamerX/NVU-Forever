@@ -5009,8 +5009,8 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     [design: tuned by eye, lab t4, w1]), and the result maps to extinction exponentially (`2^(-stops (1 -
     s))`), so a ramp that is even in space is even in optical depth and the outer part of a cloud is
     see-through. The share of that ramp over which a tuft reaches the core's extinction runs from 0.85
-    on small detached pieces to 0.72 at the base and 0.24 at the crown of thick bodies (`edgebot`,
-    `edgetop`); `ARCH_EDGE`, 0.45, is the ramp when those two are off [design: tuned by eye, lab f1 and
+    on small detached pieces to 0.62 at the base and 0.24 at the crown of thick bodies (`edgebot`,
+    `edgetop`; the base 0.72 until 14 Dec 2026, see the depth from below below); `ARCH_EDGE`, 0.45, is the ramp when those two are off [design: tuned by eye, lab f1 and
     f2]. The fair core's mean free path is `1 / 0.00190`, about 530 units. The tops lean downwind by up to 4,200 units
     over the layer and a slow curl field moves the map's lookup sideways with height (bulges and
     overhangs). The overcast and storm deck uses the same volumes with a wider edge where the cover is
@@ -5025,14 +5025,22 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
   - *The light* [design, starting values; the octave form documented: Bauer 2019, slides 28-30, as cited
     in cloud_archetype_march.wesl]: two octaves of direct light, the first by the full optical depth toward
     the light with Draine's phase for 10 um droplets (Jendersie and d'Eon's fit, as the code cites it),
-    the second by 0.24 of the depth with a Henyey-Greenstein lobe of g 0.22 and weight 0.45 [design:
-    tuned by eye, lab w1, w2], a lobe peak capped at 12, a back-scatter floor of 0.55 on dense cloud, and a
+    the second by 0.30 of the depth with a Henyey-Greenstein lobe of g 0.22 and weight 0.385 [design:
+    tuned by eye, lab w1, w2; 0.24 and 0.45 until 14 Dec 2026], a lobe peak capped at 12, a back-scatter floor of 0.55 on dense cloud, and a
     third isotropic octave of weight 0.06 at 0.08 of the depth that keeps thick bellies from going black.
     The depth toward the light is two short local taps (480 and 1,400 units along the light, the second
     without the detail lookup) plus the blurred shadow field read past them [documented: Bauer 2019,
     slides 33-36, as cited]. The sky's light is three lobes the uniform carries: the zenith under what the
     shadow field leaves open above, the horizon's ring under the crowns, a little of the ground's bounce
-    (a fixed warm albedo 0.36, 0.27, 0.19). The sky's share grows from about 24 degrees of sun elevation
+    (a fixed warm albedo 0.36, 0.27, 0.19; on the fair cells its gain `ground` 1.4, 2.0 until 14 Dec
+    2026), the fair cells' three lobes times `exp(-0.18 tau)` of the depth toward the sun (`ambk`,
+    0 until 14 Dec 2026). *Depth from below at half strength* [design: chosen from stills and in
+    game, 14 Dec 2026, cloud_archetypes.rs `CloudLab::shipped`]: `att` 0.30, `w1` 0.385, `ambk`
+    0.18, `ground` 1.4, `edgebot` 0.62 give less sunlight through a cloud's body, a base shaded from
+    the sky and ground light and a tighter base; the clouds' shapes are unchanged. `att` and `w1`
+    also light the overcast and storm deck and the cloud image-based light, `ambk` and `ground` the
+    storm deck's share lit by the cells' model (0.65 of it), `edgebot` the fair and broken cells
+    only. The sky's share grows from about 24 degrees of sun elevation
     down [design: tuned by eye, lab g2, g4]; the light left under the thickest cloud is 0.22 with a high
     sun, 0.50 low, 0.42 at night, 0.20 in the deck [design: tuned by eye, lab c1, k3, d2, n1]. The light's
     colours come from the sky model (`physical_cloud_light`, the sun's transmittance taken at cloud height

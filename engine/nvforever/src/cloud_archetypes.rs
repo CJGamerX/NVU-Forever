@@ -2092,20 +2092,32 @@ pub fn cell_extinction_share(
 
 impl CloudLab {
     /// The values the clouds are drawn with when no lab is set (a release build always).
+    ///
+    /// Depth from below at half strength [design: chosen from stills and in game, 14 Dec 2026, run
+    /// as `att=0.30,w1=0.385,ambk=0.18,ground=1.4,edgebot=0.62` on the shipped look; the values
+    /// before in brackets]: less sunlight through a cloud's body (the second octave of direct light
+    /// attenuated by 0.30 of the depth toward the sun [0.24] and weighted 0.385 [0.45]); the base
+    /// shaded from the sky and ground light (the fair cells' sky and ground light times
+    /// `exp(-0.18 tau)` of that depth [0, none], the ground's bounce gain 1.4 [2.0]); a tighter
+    /// base (the edge ramp at the base of thick bodies 0.62 of the profile [0.72], so the density
+    /// reaches the core over a shorter stretch). The clouds' shapes (outlines, heaps, heights) are
+    /// unchanged. `att` and `w1` also light the overcast and storm deck and the cloud image-based
+    /// light; `ambk` and `ground` the storm deck's share that takes the cells' light (0.65 of it);
+    /// `edgebot` the fair and broken cells only (the march and the shadow field).
     pub fn shipped() -> CloudLab {
         CloudLab {
             dens: 1.0,
             stops: None,
             window: None,
             carve: None,
-            lab0: [2.0, 0.0, 1.0, 0.24],
+            lab0: [2.0, 0.0, 1.0, 0.30],
             lab1: [1.0, 0.80, 1.25, 0.30],
             lab2: [0.55, 1.0, 0.45, -1.0],
-            lab3: [0.80, 0.22, 0.45, 12.0],
-            lab4: [1.0, 0.90, 2.0, 1.0],
-            lab5: [0.6, 0.0, 0.70, 1.0],
+            lab3: [0.80, 0.22, 0.385, 12.0],
+            lab4: [1.0, 0.90, 1.4, 1.0],
+            lab5: [0.6, 0.18, 0.70, 1.0],
             lab6: [0.0, 1.0, 1.0, 2.4],
-            lab7: [0.08, 0.06, 0.24, 0.72],
+            lab7: [0.08, 0.06, 0.24, 0.62],
             lab8: [1.4, 0.85, 1.0, 0.25],
             thr: 0.0,
             bodywarp: 0.06,
@@ -4192,14 +4204,20 @@ mod tests {
         let lab = CloudLab { edges: EdgeLab::OFF, ..CloudLab::shipped() };
         assert_eq!((lab.dens, lab.stops, lab.window, lab.carve, lab.thr), (1.0, None, None, None, 0.0));
         assert_eq!((lab.bodywarp, lab.detmip, lab.sunset, lab.night, lab.overcast, lab.flash), (0.06, -1.0, 1.0, 1.0, 1.0, 0.0));
-        assert_eq!(lab.lab0, [2.0, 0.0, 1.0, 0.24]);
+        assert_eq!(lab.lab0, [2.0, 0.0, 1.0, 0.30]);
         assert_eq!(lab.lab1, [1.0, 0.80, 1.25, 0.30]);
         assert_eq!(lab.lab2, [0.55, 1.0, 0.45, -1.0]);
-        assert_eq!(lab.lab3, [0.80, 0.22, 0.45, 12.0]);
-        assert_eq!(lab.lab4, [1.0, 0.90, 2.0, 1.0]);
-        assert_eq!(lab.lab5, [0.6, 0.0, 0.70, 1.0]);
+        assert_eq!(lab.lab3, [0.80, 0.22, 0.385, 12.0]);
+        assert_eq!(lab.lab4, [1.0, 0.90, 1.4, 1.0]);
+        assert_eq!(lab.lab5, [0.6, 0.18, 0.70, 1.0]);
         assert_eq!(lab.lab6, [0.0, 1.0, 1.0, 2.4]);
-        assert_eq!(lab.lab7, [0.08, 0.06, 0.24, 0.72]);
+        assert_eq!(lab.lab7, [0.08, 0.06, 0.24, 0.62]);
+        // Depth from below at half strength (14 Dec 2026): the look before it with the lab string
+        // it was chosen as is the shipped look now, value for value.
+        let mut before = CloudLab::shipped();
+        (before.lab0[3], before.lab3[2], before.lab5[1], before.lab4[2], before.lab7[3]) = (0.24, 0.45, 0.0, 2.0, 0.72);
+        before.apply("att=0.30,w1=0.385,ambk=0.18,ground=1.4,edgebot=0.62");
+        assert_eq!(before, CloudLab::shipped());
         assert_eq!(lab.lab8, [1.4, 0.85, 1.0, 0.25]);
         // The composed uniform slots: every term off, the toe the shader's old 0.10, every
         // per-cloud range 0 (the shaders then skip the hash and read the centre values).
