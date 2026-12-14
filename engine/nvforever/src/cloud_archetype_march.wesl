@@ -542,9 +542,12 @@ const ARCH_VAPOUR_FADE: f32 = 0.1;
 // sheets (G) that curled into hooks, while keeping irregular 4-cell Perlin + merged billow breakup
 // with softer effective variance (so detached outliers fade out through the vapour/toe falloff
 // instead of clamping to 0 as firm balls) and preserving the far-mip mean. Curl is kept at
-// `ARCH_FRINGE_CURL_KEEP` to shear the coarse clumps into torn shreds without hooking. Adds one
-// extra detail-volume read inside the band only (`fringe_w > 0`); zero extra reads and exact old
-// float ops when `fringe == 0`.
+// `ARCH_FRINGE_CURL_KEEP` to shear the coarse clumps into torn shreds without hooking. Detail
+// reads per detailed sample [code]: the body (`fringe_w` 0) 1, the old read; the band
+// (`fringe_w > 0`) 2, the fine read and the coarse one, except where the band is full
+// (`fringe_w` 1: fringe 1, `raw1` at or under the cut) and the billow share `f_bil` is 0, where
+// the fine read is weighed by 0 and skipped: 1, the coarse read alone. Zero extra reads and exact
+// old float ops when `fringe == 0`.
 const ARCH_FRINGE_LO: f32 = 0.0;
 const ARCH_FRINGE_HI: f32 = 0.28;
 const ARCH_FRINGE_MIP: f32 = 1.5;
@@ -1037,19 +1040,31 @@ fn arch_density_cells(
             }
             pd += vec3<f32>(c_xz.x + 0.5 * c_xy.x, 0.25 * c_xy.y, c_xz.y) * (ARCH_WISP_AMP * vc_arch.lab2.z * body_keep);
             let detail_lod: f32 = max(detail_mip, 0.0);
-            let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);
             var live: f32 = 0.0;
             if fringe_w > 0.0 {
-                let w_raw: f32 = mix(e.r, e.g, ARCH_DETAIL_WISP_MIX);
-                let b_raw: f32 = mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX);
                 let e_c: vec4<f32> = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod + ARCH_FRINGE_MIP);
                 let w_c: f32 = mix(e_c.r, e_c.g, ARCH_DETAIL_WISP_MIX);
                 let b_c: f32 = mix(e_c.b, e_c.a, ARCH_DETAIL_BILLOW_MIX);
                 let delta_c: f32 = mix(w_c - vc_arch.carve.y, b_c - vc_arch.carve.z, ARCH_FRINGE_BILLOW);
                 let w_fringe: f32 = clamp(vc_arch.carve.y + delta_c * ARCH_FRINGE_CONTRAST, 0.0, 1.0);
-                let w_use: f32 = mix(w_raw, w_fringe, fringe_w);
-                live = mix(w_use, b_raw, f_bil);
+                // The fine read enters `live` by (1 - fringe_w) (its wisp, through `w_use`) and by
+                // f_bil (its billow): with the band full (fringe 1, raw1 at or under the cut) and no
+                // billow share (f_bil 0: there wisp 5/12 or more) both are 0 and the read is
+                // skipped, so the band's outer part takes the one coarse read. `live` is then
+                // `w_fringe`: what mix(mix(w_raw, w_fringe, 1.0), b_raw, 0.0) gives by WGSL's
+                // `x * (1 - t) + y * t` [code]; a backend that forms mix as `x + t * (y - x)` may
+                // have rounded it to within one ulp of it [hypothesis].
+                if fringe_w >= 1.0 && f_bil <= 0.0 {
+                    live = w_fringe;
+                } else {
+                    let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);
+                    let w_raw: f32 = mix(e.r, e.g, ARCH_DETAIL_WISP_MIX);
+                    let b_raw: f32 = mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX);
+                    let w_use: f32 = mix(w_raw, w_fringe, fringe_w);
+                    live = mix(w_use, b_raw, f_bil);
+                }
             } else {
+                let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);
                 live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);
             }
             n_d = mix(live, n_d, smoothstep(3.0, 4.5, detail_mip));
