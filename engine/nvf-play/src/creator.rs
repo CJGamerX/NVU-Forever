@@ -126,7 +126,7 @@ pub struct CreatorMenu {
     camera_button: Option<MouseButton>,
     /// Active touch interaction on the character creator (panel controls + 3D preview).
     touch: CreatorTouch,
-    kit: Option<view::Kit>,
+    kit: crate::interface::Kept<view::Kit>,
     /// The layout the panel was last drawn for (viewport size, safe insets, menu scale).
     drawn_layout: Option<view::Layout>,
     /// The look last written into the game.
@@ -1211,16 +1211,21 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     (windows, safe): (Query<&Window, With<PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>),
-    mut font_revision: Local<u32>,
+    (mut font_revision, mut drawn_px): (Local<u32>, Local<(f32, f32)>),
 ) {
     let layout = current_layout(windows.single().ok(), safe.as_deref().copied().unwrap_or_default());
     let revision = crate::cjk_font::revision();
-    if !st.dirty && st.drawn_layout == Some(layout) && *font_revision == revision {
+    // The view's pixels too: on a desktop the layout follows the view's shape alone, and the
+    // whole-pixel lines (`crate::interface::line`) and the Sharp drawings are made for the
+    // pixels the view had.
+    let px = crate::interface::view_px();
+    if !st.dirty && st.drawn_layout == Some(layout) && *font_revision == revision && *drawn_px == px {
         return;
     }
     st.dirty = false;
     st.drawn_layout = Some(layout);
     *font_revision = revision;
+    *drawn_px = px;
     for e in &roots {
         commands.entity(e).despawn();
     }
@@ -1230,7 +1235,7 @@ fn draw(
         return;
     };
     let bc = crate::interface::bc_supported(formats.as_deref());
-    let kit = st.kit.get_or_insert_with(|| view::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = st.kit.get_or_make(|| view::Kit::load(data.as_deref(), &mut images, bc));
     let root = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
     let mut hits = Vec::new();
     let _units = (!layout.use_menu_frame).then(|| crate::interface::units_at(layout.draw_scale));

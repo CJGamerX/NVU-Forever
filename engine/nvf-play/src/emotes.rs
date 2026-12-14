@@ -622,7 +622,7 @@ pub mod draw {
 
     use super::{angle_of, EmoteBook, EmoteSlots, EmoteWheel, CATALOG, SLOTS};
     use fnv_util::words::{tr, trf};
-    use crate::interface::{amber, at, face, in_menu_frame, plain_font, Face, Pictures, MIDDLE};
+    use crate::interface::{amber, at, in_menu_frame, plain_font, screen_face, Face, Pictures, MIDDLE};
     use crate::weapon_wheel::draw::{slice_uniform, text, SliceMaterial, FONT_1, FONT_3, HUB, INNER, LINE, MATTE, OUTER, RAISE, RIM, SIZE};
     use bevy::image::CompressedImageFormatSupport;
     use bevy::prelude::*;
@@ -681,7 +681,7 @@ pub mod draw {
         mut materials: ResMut<Assets<SliceMaterial>>,
         bindings: Option<Res<crate::bindings::Bindings>>,
         mut last: Local<Option<Shown>>,
-        mut kit: Local<Option<Kit>>,
+        mut kit: Local<crate::interface::Kept<Kit>>,
     ) {
         let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
         let key = bindings.as_deref().map_or_else(|| "B".to_string(), |b| b.prompt(crate::bindings::Control::Emote).trim_start_matches('[').trim_end_matches(']').to_string());
@@ -691,7 +691,8 @@ pub mod draw {
             width: width.round() as i32,
             key: key.clone(),
         });
-        if now == *last {
+        // New letters (`crate::vector_font::screen_face`): drawn again.
+        if now == *last && !(now.is_some() && kit.stale()) {
             return;
         }
         *last = now.clone();
@@ -701,9 +702,12 @@ pub mod draw {
         let Some(s) = now else { return };
         let bc = crate::interface::bc_supported(formats.as_deref());
         let data = data.as_deref();
-        let kit = kit.get_or_insert_with(|| Kit {
-            large: face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
-            medium: face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
+        // In the sharp letters while the Menu Font row says Sharp, as the weapon wheel's
+        // (`crate::interface::screen_face`) [design: "check all
+        // box UIs and make sure they have their Sharp font version"].
+        let kit = kit.get_or_make(|| Kit {
+            large: screen_face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
+            medium: screen_face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
             pictures: Pictures::load(data),
         });
         let bright = amber(255.0);

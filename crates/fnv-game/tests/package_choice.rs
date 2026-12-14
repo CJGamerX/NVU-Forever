@@ -79,6 +79,22 @@ fn pack(p: &Pack) -> Vec<u8> {
     record(b"PACK", p.id, &subs)
 }
 
+/// A Follow package aimed at the actor's linked reference, any time, no conditions, as
+/// DefaultFollowLinkedClose (issue #6030). PTDT: type 3 (linked reference), target,
+/// distance 128, acquire skill.
+fn follow_linked(fid: u32, edid: &str) -> Vec<u8> {
+    record(
+        b"PACK",
+        fid,
+        &[
+            sub(b"EDID", z(edid)),
+            sub(b"PKDT", [&0u32.to_le_bytes()[..], &[FOLLOW, 0], &[0; 6]].concat()),
+            sub(b"PSDT", [&[0xFF, 0xFF, 0, 0xFF][..], &0u32.to_le_bytes()].concat()),
+            sub(b"PTDT", [3i32.to_le_bytes(), 0u32.to_le_bytes(), 128i32.to_le_bytes(), 0f32.to_le_bytes()].concat()),
+        ],
+    )
+}
+
 fn npc(fid: u32, edid: &str, packages: &[u32]) -> Vec<u8> {
     let mut subs = vec![sub(b"EDID", z(edid))];
     subs.extend(packages.iter().map(|p| sub(b"PKID", p.to_le_bytes().to_vec())));
@@ -117,6 +133,7 @@ const P_MUST_SANDBOX: u32 = 0x82F;
 const P_PATROL_COND: u32 = 0x830;
 const P_GUARD_REACH: u32 = 0x831;
 const P_GUARD_MUST: u32 = 0x832;
+const P_FOLLOW_LINKED: u32 = 0x833;
 // Actor bases and references.
 const NPC_A: u32 = 0x840;
 const NPC_B: u32 = 0x841;
@@ -132,6 +149,7 @@ const NPC_K: u32 = 0x84A;
 const NPC_L: u32 = 0x84B;
 /// Flagged No Low Level Processing (`ACBS` bit 9).
 const NPC_NLLP: u32 = 0x84C;
+const NPC_M: u32 = 0x84D;
 const STAT: u32 = 0x850;
 const CELL: u32 = 0x860;
 const CELL_FAR: u32 = 0x861;
@@ -152,7 +170,9 @@ const REF_K: u32 = 0x87D;
 const REF_L: u32 = 0x87E;
 const REF_NLLP_HERE: u32 = 0x87F;
 const REF_NLLP_FAR: u32 = 0x880;
+const REF_M: u32 = 0x881;
 
+const FOLLOW: u8 = 1;
 const TRAVEL: u8 = 6;
 const SLEEP: u8 = 4;
 const SANDBOX: u8 = 12;
@@ -193,6 +213,7 @@ fn plugin_bytes() -> Vec<u8> {
         p(P_PATROL_COND, "ConditionalLinkedPatrol", 0, PATROL, NEAR_LINKED, -1, 0, -1, Some(G_SWITCH)),
         p(P_GUARD_REACH, "GuardMustReach", flags::MUST_REACH_LOCATION, GUARD, NEAR_EDITOR, -1, 0, -1, Some(G_SWITCH)),
         p(P_GUARD_MUST, "GuardMustCompleteAndReach", flags::MUST_COMPLETE | flags::MUST_REACH_LOCATION, GUARD, NEAR_EDITOR, -1, 0, -1, Some(G_SWITCH)),
+        follow_linked(P_FOLLOW_LINKED, "FollowLinkedClose"),
     ]
     .concat();
     let npcs = [
@@ -219,6 +240,7 @@ fn plugin_bytes() -> Vec<u8> {
                 sub(b"PKID", P_DEFAULT.to_le_bytes().to_vec()),
             ],
         ),
+        npc(NPC_M, "M", &[P_FOLLOW_LINKED, P_PATROL, P_DEFAULT]),
     ]
     .concat();
     let stat = record(b"STAT", STAT, &[sub(b"EDID", z("Marker"))]);
@@ -238,6 +260,7 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"ACHR", REF_K, "KRef", NPC_K, None),
         placed(b"ACHR", REF_L, "LRef", NPC_L, None),
         placed(b"ACHR", REF_NLLP_HERE, "NoLowLevelHereRef", NPC_NLLP, None),
+        placed(b"ACHR", REF_M, "MRef", NPC_M, None),
     ]
     .concat();
     let cell = |id: u32, edid: &str, refs: &[u8]| {
@@ -329,6 +352,20 @@ fn a_package_at_the_linked_reference_needs_one() {
     assert_eq!(g.evaluate_package(id(REF_B_LINKED)), Some(id(P_PATROL)));
     assert_eq!(g.check_package(id(REF_B_PLAIN), id(P_PATROL)), PackageCheck::NoLinkedRef);
     assert_eq!(g.evaluate_package(id(REF_B_PLAIN)), Some(id(P_DEFAULT)));
+}
+
+#[test]
+fn a_follow_aimed_at_a_missing_linked_reference_is_still_chosen() {
+    // The Primm trooper's list (#6030): DefaultFollowLinkedClose, DefaultPatrolWeaponDrawn
+    // (located near the linked reference), DefaultSandboxEditorLocation512; no XLKR. The
+    // original ran the Follow; the Patrol alone would still be skipped.
+    let f = fixture();
+    assert!(f.data.issues.is_empty(), "{:?}", f.data.issues.to_json());
+    let mut g = game(&f, None);
+    let m = id(REF_M);
+    assert_eq!(g.check_package(m, id(P_FOLLOW_LINKED)), PackageCheck::Valid);
+    assert_eq!(g.check_package(m, id(P_PATROL)), PackageCheck::NoLinkedRef);
+    assert_eq!(g.evaluate_package(m), Some(id(P_FOLLOW_LINKED)));
 }
 
 #[test]

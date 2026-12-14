@@ -215,7 +215,10 @@ in the engine: §7.
 3. **Occupied furniture**: one user per marker, per seat or per reference? Benches have
    one marker per seat; chairs three markers for one seat. Here: one user per reference
    unless every marker has ID 14 or 15 (benches, tables of stools), where it is one per
-   marker [design]. A bed in use is therefore never the player's to use, and the
+   marker [design]. The AI's choices count the same way, the player included: such a
+   piece is open while fewer actors than its enabled markers hold it, anything else
+   while nobody does (`fnv_ai::furniture::Held`, `FurnitureFacts::users_at_once`; #5544)
+   [design]. A bed in use is therefore never the player's to use, and the
    crosshair on it targets its sleeper (simulation.md §5, crosshair activation; #3231)
    [design].
 4. **GetSitting 1**, and whether the loop is chosen once or looked up again.
