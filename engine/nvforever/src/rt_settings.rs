@@ -209,6 +209,75 @@ const PAIRS_AID: &str = "NVF_PLAY_DEBUG_RTGI_CONTACT_PAIRS";
 pub(crate) const PHYSICAL_GAIN_AID: &str = "NVF_PLAY_DEBUG_RTGI_PHYSICAL_GAIN";
 pub(crate) const PHYSICAL_FLOOR_AID: &str = "NVF_PLAY_DEBUG_RTGI_PHYSICAL_FLOOR";
 
+// Look development for #7082 (docs/design/rtgi-volume.md "Look development aids") [design]: three
+// developer aids for the shoot that settles the look. Unset, the knee and the bounce scale leave the
+// light as it is to the bit and the kept scale is [`KEPT_SCALE`]. Display lighting only (the
+// physical hook reads none of the display fit).
+/// The fit's knee (nvf_rtgi `FitConfig::knee`, a factor on the fitted `pay`, 1/16..16): how soon
+/// the light around takes the whole share. On the look's fit, or on the default (Faithful) one.
+pub(crate) const KNEE_AID: &str = "NVF_PLAY_DEBUG_RTGI_FIT_KNEE";
+/// After the fit, a factor on a room's bounce gain g (0..4): the bounce steps back (or forward)
+/// while the ambient it was fitted against stays; the room's mean is not kept.
+pub(crate) const BOUNCE_SCALE_AID: &str = "NVF_PLAY_DEBUG_RTGI_BOUNCE_SCALE";
+/// After the fit, a factor on a room's b, the share of the flat ambient that stays where the
+/// bounce is around (0..1), in place of [`KEPT_SCALE`]: 1 is the light as fitted, the look before
+/// #7082's decision; the mean is not kept.
+pub(crate) const KEPT_SCALE_AID: &str = "NVF_PLAY_DEBUG_RTGI_KEPT_SCALE";
+/// The factor on a room's b after the fit (`RtgiRequest::uniform`, rtgi_volume.rs `scaled`): with
+/// the bounce light on, the share of the cell's flat ambient that stays where the bounce is around
+/// steps back to half [design, decided from stills, 13 Dec 2026, #7082 question 2 (the ambient and
+/// the bounce added up, or one steps back while the other is on): the ambient steps back, the
+/// bounce stays].
+/// Every look row alike (Faithful's b is 1 - 0.75 = 0.25, Softer's 0.07, Pronounced's 0.05 where
+/// uncapped: each keeps half of its own); rooms under the display light only (the exterior window's
+/// constants and a Physical room's uniform are left as they are, rtgi_volume.rs `factors`); the
+/// room's mean is not kept (the fit is not run again). [`KEPT_SCALE_AID`] wins where set.
+pub(crate) const KEPT_SCALE: f32 = 0.5;
+
+/// The knee where its aid is set (a number within 1/16..16; one outside or not a number keeps 1
+/// with a warning, as [`crate::dev_aids::bounded`] does), else none: the fit's own.
+/// Read once for the run.
+pub(crate) fn knee() -> Option<f32> {
+    static KNEE: OnceLock<Option<f32>> = OnceLock::new();
+    *KNEE.get_or_init(|| knee_with(crate::dev_aids::var))
+}
+
+/// [`knee`] of the variables `var` gives.
+fn knee_with(var: impl Fn(&str) -> Option<String>) -> Option<f32> {
+    let text = var(KNEE_AID)?;
+    Some(crate::dev_aids::bounded_text(KNEE_AID, Some(&text), 1.0, nvf_rtgi::MOST_KNEE.recip()..=nvf_rtgi::MOST_KNEE))
+}
+
+/// The factors on a room's bounce gain and on its kept ambient after the fit (rtgi_volume.rs
+/// `RtgiRequest::uniform`): 1 and [`KEPT_SCALE`] where their aids are not set; read once for the
+/// run (the first display room's uniform: a Physical room takes none of them), and said once where
+/// either aid is set.
+pub(crate) fn room_scales() -> (f32, f32) {
+    static SCALES: OnceLock<(f32, f32)> = OnceLock::new();
+    *SCALES.get_or_init(|| {
+        let scales = room_scales_with(crate::dev_aids::var);
+        if let Some(words) = room_scales_words(scales, crate::dev_aids::var) {
+            info!("{words}");
+        }
+        scales
+    })
+}
+
+/// [`room_scales`] of the variables `var` gives: each aid a number within its range (bounce 0..4,
+/// kept 0..1), else its default with a warning, as [`crate::dev_aids::bounded`] does.
+pub(crate) fn room_scales_with(var: impl Fn(&str) -> Option<String>) -> (f32, f32) {
+    let bounce = crate::dev_aids::bounded_text(BOUNCE_SCALE_AID, var(BOUNCE_SCALE_AID).as_deref(), 1.0, 0.0..=4.0);
+    let kept = crate::dev_aids::bounded_text(KEPT_SCALE_AID, var(KEPT_SCALE_AID).as_deref(), KEPT_SCALE, 0.0..=1.0);
+    (bounce, kept)
+}
+
+/// The line [`room_scales`] says once where either aid is set; none where neither is.
+fn room_scales_words((bounce, kept): (f32, f32), var: impl Fn(&str) -> Option<String>) -> Option<String> {
+    (var(BOUNCE_SCALE_AID).is_some() || var(KEPT_SCALE_AID).is_some()).then(|| {
+        format!("rtgi: test aids after the fit: a room's bounce x {bounce:.3} ({BOUNCE_SCALE_AID}), its kept ambient b x {kept:.3} ({KEPT_SCALE_AID}; the default {KEPT_SCALE:.3}); the room's mean is not kept")
+    })
+}
+
 /// The run's choice of the four rows, fixed at the start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Choice {
@@ -663,6 +732,40 @@ mod tests {
             physical_words(Look::Faithful, p, false, true),
             "rtgi: under Physical lighting the bounce's gain is 1.00 (look Faithful), floor 0.30 (test aid NVF_PLAY_DEBUG_RTGI_PHYSICAL_FLOOR)"
         );
+    }
+
+    /// The variables of a run that has these set, and no other.
+    fn vars<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| set.iter().find(|(n, _)| *n == name).map(|(_, v)| (*v).to_string())
+    }
+
+    /// #7082's room scales and knee of the variables given: the defaults (1 and [`KEPT_SCALE`], no
+    /// knee); each aid wins where set, within its bounds, both ends taken; anything else (out of
+    /// range, no number, not finite) keeps the default. The line is said only where an aid is set.
+    #[test]
+    fn the_look_aids_take_their_defaults_bounds_and_overrides() {
+        assert_eq!(KEPT_SCALE, 0.5, "decided from stills, 13 Dec 2026 (#7082)");
+        assert_eq!(room_scales_with(vars(&[])), (1.0, KEPT_SCALE));
+        assert_eq!(knee_with(vars(&[])), None);
+        assert_eq!(room_scales_words((1.0, KEPT_SCALE), vars(&[])), None);
+        // Set, they win over the defaults; the other keeps its own.
+        assert_eq!(room_scales_with(vars(&[(KEPT_SCALE_AID, "1")])), (1.0, 1.0), "the aid at 1: the light as fitted");
+        assert_eq!(room_scales_with(vars(&[(KEPT_SCALE_AID, " 0.25 ")])), (1.0, 0.25));
+        assert_eq!(room_scales_with(vars(&[(BOUNCE_SCALE_AID, "2.5")])), (2.5, KEPT_SCALE));
+        assert_eq!(room_scales_with(vars(&[(BOUNCE_SCALE_AID, "0"), (KEPT_SCALE_AID, "0")])), (0.0, 0.0));
+        assert_eq!(knee_with(vars(&[(KNEE_AID, "4")])), Some(4.0));
+        // Bounds: both ends taken, past them or no finite number the default.
+        let kept = |t: &str| room_scales_with(vars(&[(KEPT_SCALE_AID, t)])).1;
+        let bounce = |t: &str| room_scales_with(vars(&[(BOUNCE_SCALE_AID, t)])).0;
+        let knee = |t: &str| knee_with(vars(&[(KNEE_AID, t)]));
+        assert_eq!(["0", "1", "1.01", "-0.1", "half", "NaN", "inf", ""].map(kept), [0.0, 1.0, KEPT_SCALE, KEPT_SCALE, KEPT_SCALE, KEPT_SCALE, KEPT_SCALE, KEPT_SCALE]);
+        assert_eq!(["0", "4", "4.01", "-1", "x", "NaN", "-inf"].map(bounce), [0.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(["0.0625", "16", "0.06", "16.5", "0", "x", "NaN", "inf"].map(knee), [0.0625, 16.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0].map(Some), "a set knee is never none");
+        assert_eq!(nvf_rtgi::MOST_KNEE.recip(), 0.0625);
+        // The line, where either aid is set.
+        let words = room_scales_words((1.0, 1.0), vars(&[(KEPT_SCALE_AID, "1")])).expect("said where set");
+        assert_eq!(words, "rtgi: test aids after the fit: a room's bounce x 1.000 (NVF_PLAY_DEBUG_RTGI_BOUNCE_SCALE), its kept ambient b x 1.000 (NVF_PLAY_DEBUG_RTGI_KEPT_SCALE; the default 0.500); the room's mean is not kept");
+        assert!(room_scales_words((0.5, KEPT_SCALE), vars(&[(BOUNCE_SCALE_AID, "0.5")])).is_some());
     }
 
     /// Under Physical lighting the row's look sets no display values: no contact rays (so the RT
