@@ -61,7 +61,7 @@ pub struct CharacterParams {
     /// and up to this is climbed only within [`STAIR_RUN`] of a step the character just
     /// went up, onto a walkable top deep enough to stand on ([`step_up_move`]'s tall
     /// step). The neoclassical free stairs' top riser is 32 (issue #5797, physics.md
-    /// §6.9.5); 0 or `step_height` turns this off. [hypothesis: player reports that the
+    /// §6.9.6); 0 or `step_height` turns this off. [hypothesis: player reports that the
     /// original climbs those stairs without a jump; its limit is not measured.]
     pub stair_step_height: f32,
     /// Steepest walkable slope, degrees from horizontal; steeper slopes are slid down
@@ -2529,7 +2529,7 @@ const CREST_SINK: f32 = 2.0;
 const STEP_TOP_BELOW: f32 = 4.0;
 const STEP_TOP_ABOVE: f32 = 26.0;
 
-/// A stair climb (issue #5797, physics.md §6.9.5, [`StairClimb`]): a walkable footing at
+/// A stair climb (issue #5797, physics.md §6.9.6, [`StairClimb`]): a walkable footing at
 /// least this much above the one before is a step up; after one the character may walk
 /// this far on the ground and still climb a riser up to `stair_step_height`, game units
 /// [design: half a 24-unit riser; past a tread's depth, with room for the axis to come up
@@ -2543,7 +2543,7 @@ const STAIR_SLOPE_EPS: f32 = 0.5;
 /// the player, with the axis the radius short of the edge].
 const STAIR_PROBE_PAST: f32 = 2.0;
 
-/// A stair climb under way (issue #5797, physics.md §6.9.5) [design]: the character's last
+/// A stair climb under way (issue #5797, physics.md §6.9.6) [design]: the character's last
 /// walkable footing on the ground, and how far it walked since. A footing at least
 /// [`STAIR_MIN_RISE`] above the one before, and more than a walkable slope rises over the
 /// distance between them, is a step up: the character went up a riser

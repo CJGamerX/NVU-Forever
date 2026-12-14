@@ -1,4 +1,4 @@
-//! A stair's taller riser (issue #5797, physics.md §6.9.5) on hand-built collision (no
+//! A stair's taller riser (issue #5797, physics.md §6.9.6) on hand-built collision (no
 //! game data): the neoclassical free stairs (`neormpitfreestairs01.nif`, Tenpenny Tower,
 //! the Museum of Technology, Hoover Dam, The Pitt) rise 24 per tread for twelve treads
 //! and then 32 onto the landing [observed: the collision's up-facing triangles, issue
@@ -174,7 +174,7 @@ fn a_ledge_met_from_level_ground_is_walked_as_before() {
     // No stair climb behind it: a ledge of 26 to 36 with a deep top (a counter, a loading
     // dock) ends the walk where it did without the stair rule, at every speed. (Whether
     // the walk gets onto it then depends on the speed: the cone's perch on the edge
-    // climbs 28 at a walk and more at a run, physics.md §6.9.5; that is not this rule's.)
+    // climbs 28 at a walk and more at a run, physics.md §6.9.6; that is not this rule's.)
     // At a walk the 32-unit riser of the neoclassical stairs stays a wall from the ground.
     for (who, p) in walkers() {
         for height in [26.0f32, 28.0, 30.0, 32.0, 34.0, 36.0] {
