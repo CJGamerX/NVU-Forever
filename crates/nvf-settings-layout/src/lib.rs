@@ -201,7 +201,7 @@ pub const SECTIONS: &[Section] = &[
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate", "adaptive-quality"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen", "pipboy-native-res"]),
     section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction", "deferred-present"]),
-    section("Display", Some("Interface"), &["language", "menu-font", SETTINGS_VIEW_KEY, "sneak-gauges", "caravan-tips", "location-load-screens", "ui-scale", "menu-scale"]),
+    section("Display", Some("Interface"), &["language", "menu-font", "box-background", "subtitle-position", SETTINGS_VIEW_KEY, "sneak-gauges", "caravan-tips", "location-load-screens", "ui-scale", "menu-scale"]),
     // The crosshair's own category (#6663): the switch first, the style right after it;
     // the look's lists, Own opacity with its Opacity right after it; what shows in each
     // situation; how the spread moves it; then the switches.
@@ -367,7 +367,7 @@ pub const SECTIONS: &[Section] = &[
     section("Graphics", Some("Shadows"), &["sun-shadows", "shadow-filter", "shadow-resolution", "shadow-distance", "fine-shadows", "cloud-shadows", "terrain-shadows", "light-shadows"]),
     section("Graphics", Some("Lighting and Effects"), &["ambient-occlusion", "volumetric-clouds", "light-shafts", "heat-haze", "desert-haze", "volumetric-light", "volumetric-light-strength", "aerial-perspective", "night-sky-detail", "physical-pbr", "subsurface-scattering", "ssgi", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "tonemap-preset", "bloom", "grade", "glow", "eye-adaptation", "neon-glow"]),
     section("Graphics", Some("Water"), &["water-reflections", "water-mirror", "water-effects"]),
-    section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "texture-size", "anisotropic", "authored-materials", "authored-reflections", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
+    section("Graphics", Some("Detail and Distance"), &["distant-lod", "full-detail", "distant-objects", "grass", "texture-size", "anisotropic", "authored-materials", "authored-reflections", "screen-space-reflections", "screen-space-reflections-reach", "terrain-height-blend", "terrain-anti-tiling", "terrain-parallax", "terrain-parallax-depth", "terrain-parallax-contrast", "mesh-terrain-blend", "occlusion-culling", "smooth-terrain", "decal-limit", "object-distance", "actor-distance", "item-distance", "grass-distance", "tree-distance", "distant-lights"]),
     // NPC diagonal movement beside the other actors' animation rows (#6536).
     section("Graphics", Some("World and Animation"), &["head-tracking", "foot-ik", "npc-diagonal-movement", "sky-clock"]),
     // The owner's own layout of the movement work (tech/movement-inertia, 2026-11-15).
@@ -1239,6 +1239,14 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("tree-distance", "distant-lod", "Needs Distant terrain and objects."),
     // #2981: the reflections act only on authored materials, so the row greys while they are off.
     ("authored-reflections", "authored-materials", "Needs Authored materials."),
+    // #6151: the screen-space reflections replace the cube's reflection on authored materials, so
+    // they need both rows (the run's cube, surface_buffer/reflect.rs `running`).
+    ("screen-space-reflections", "authored-materials", "Needs Authored materials."),
+    ("screen-space-reflections", "authored-reflections", "Needs Reflections on authored materials."),
+    // Its reach applies only where it draws, so it greys as the row does, then while the row is off.
+    ("screen-space-reflections-reach", "authored-materials", "Needs Authored materials."),
+    ("screen-space-reflections-reach", "authored-reflections", "Needs Reflections on authored materials."),
+    ("screen-space-reflections-reach", "screen-space-reflections", "Needs Screen-space reflections."),
     // #3009: the ray-traced rows act only with the bounce light (the lamp shadows trace the room
     // its live updates keep).
     ("rt-bounce-light-outdoors", "rt-bounce-light", "Needs Ray-traced bounce light."),
@@ -1481,6 +1489,10 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("dialogue-hints-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
     ("coop-router-port", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
     ("coop-relay", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
+    // The game's font keeps upstream's boxes and places: these two apply to the sharp
+    // letters' screens only [design: Menu Font Original draws as upstream].
+    ("box-background", "menu-font", &["Sharp"], "Menu Font Sharp only."),
+    ("subtitle-position", "menu-font", &["Sharp"], "Menu Font Sharp only."),
     // (#7343: the terrain parallax rows are no longer greyed under Terrain anti-tiling; the
     // march runs over its taps, engine terrain.wesl `parallax_shift_taps`. #5135 greyed them
     // while no march ran there.)
