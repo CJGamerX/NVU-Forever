@@ -1306,6 +1306,22 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   original's `dm_lamp_front` 61.4). Frames of the Strip at night must be taken
   after its light show (script 0x00127E9E: the three street light groups switch on 0,
   about 30 and 60 s after arriving, so a frame at 12 s has two groups dark).
+  Across a door into another worldspace (2026-12-14, #6178): the game's clock stands
+  still behind the loading screen (and the Seamless doors' black), so the adaptation,
+  which runs on that clock, kept the old worldspace's exposure until the screen came
+  down and only then chased the new view; leaving Freeside by its east gate the Mojave
+  was drawn washed out (mean level 248, 85 % of pixels clipped) for at least 10 s
+  [observed: smoke runs pt-gate-east and pt-gate-east-off, 2026-12-06]. As built
+  [hypothesis: the original's adapted lum does not carry across its loading screen,
+  observer check 6178-adaptation-across-a-loading-screen]: after a worldspace change
+  the view adapts at once (as Eye Adapt Speed 0, "the adapted lum always equals the
+  actual lum" [documented: GECK wiki ImageSpace, HDR tab]) for 0.5 s of play after the
+  screen comes down, then at the destination image space's Eye Adapt Speed
+  (`eye_adapt.rs` `Resettle`, logged `eye adaptation: worldspace …: adapts at once …`
+  and `eye adaptation: settled in worldspace …`). Doors into and out of interiors are
+  left as they were: there an image space modifier (NVCaveEnteringISFX) slows the
+  adaptation on purpose. Whether the carried exposure was the whole of the 10 s is not
+  measured: the fix has not been run with game data yet.
 - **Emissive mult** (2026-10-23). "Emissive Mult: (non-imagespace) Multiplier applied to
   the emittance of an object" [documented: GECK wiki ImageSpace, HDR tab]. Values
   [observed]: NVDefaultExterior 1.5 (the Mojave's adapters leave it), interiors 1.0-1.3;
