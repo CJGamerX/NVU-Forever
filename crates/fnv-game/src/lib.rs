@@ -102,6 +102,7 @@ pub mod armwrestle;
 pub mod armwrestle_table;
 pub mod drink_contest;
 pub mod drink_table;
+pub mod door_pursuit;
 pub mod data;
 pub mod yui_ini;
 mod ysi_filename;

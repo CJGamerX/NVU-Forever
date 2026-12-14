@@ -2184,6 +2184,9 @@ pub struct Game<'a> {
     /// (`crate::followers`), for the engine's log; they are in [`Game::teleported`] too.
     /// Not part of the saved state.
     pub brought_along: BTreeSet<FormId>,
+    /// Fighters following the player through a load door (`crate::door_pursuit`, #5580).
+    /// Not part of the saved state (fights are not saved).
+    pub door_pursuits: crate::door_pursuit::DoorPursuits,
     /// Doors locked or unlocked by packages' door flags (`crate::ai`), for the engine's
     /// log: actor, package, locked (else unlocked), how many. Not part of the saved state.
     pub package_door_notes: Vec<(FormId, FormId, bool, usize)>,
@@ -3892,6 +3895,7 @@ impl<'a> Game<'a> {
             npc_stimpaks: Default::default(),
             rearms: Default::default(),
             brought_along: BTreeSet::new(),
+            door_pursuits: Default::default(),
             package_door_notes: Vec::new(),
             hour_jump: None,
             rest: Default::default(),
@@ -6799,6 +6803,8 @@ impl<'a> Game<'a> {
             }
         }
         self.itr_tick();
+        // Fighters due to follow the player through a load door (`crate::door_pursuit`).
+        self.door_pursuit_tick();
         let (dt, frame) = (self.cfg.frame_seconds, self.frame);
         self.gaps.sounds.tick(dt, frame);
         self.projectiles_tick(dt as f32);
@@ -9311,7 +9317,7 @@ impl<'a> Game<'a> {
                 if enter_cell {
                     self.player_entered(cell);
                 }
-                self.bring_through_door(from);
+                self.bring_through_door(Some(target), from);
             }
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
@@ -9344,12 +9350,21 @@ impl<'a> Game<'a> {
     pub fn complete_door_crossing(&mut self, door: FormId, cell: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
         self.arrived_through(door, cell);
         self.player_entered(cell);
-        self.bring_through_door(from)
+        // No fighter follows across a seamless door yet: the place left stays staged
+        // behind it, and its fighters stay there (smoke `seamless-door-chase`;
+        // docs/spec-notes/combat-door-pursuit.md §3) [design, #5580].
+        self.bring_through_door(None, from)
     }
 
-    /// [`Game::bring_teammates`] after the player went through a door, logged: how many came.
-    fn bring_through_door(&mut self, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
+    /// [`Game::bring_teammates`] after the player went through a door, logged: how many
+    /// came. Through the load door `door` (behind a loading screen), the fighters pursuing
+    /// the player near it are noted to follow after a delay ([`Game::note_door_pursuers`],
+    /// #5580).
+    fn bring_through_door(&mut self, door: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
         let brought = self.bring_teammates(from).len();
+        if let Some(door) = door {
+            self.note_door_pursuers(door, from);
+        }
         if brought > 0 {
             tracing::info!("script: {brought} teammate(s) or follower(s) come along through the door");
         }
