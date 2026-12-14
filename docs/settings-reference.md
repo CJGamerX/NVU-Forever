@@ -2039,7 +2039,10 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   Reflections on authored materials, every surface keeps the sky's light, the pack's
   materials keep their reflections, and every other surface reflects a blurred sky (the
   sky's diffuse light along the reflection) in place of the sky's sharp reflection; without
-  a pack the sky's light, its reflection too, reaches every surface. Works without a
+  a pack the sky's light, its reflection too, reaches every surface. Outfits and armour
+  without a pack's materials are shaded as leather, cloth or metal by their texture's path
+  and their normal map's specular mask (the game's own maps), buckles and metal plates
+  metallic; their cloth sheen comes with Subsurface scattering. Works without a
   material pack: surfaces keep the game's own textures, and the sky, clouds, air and
   exposure are the same. The start line in the log says whether a pack (any file under
   `textures\pbr\`, loose or in an archive) is there:
@@ -2055,8 +2058,8 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - In full: Skin takes pre-integrated scattering with per-vertex curvature and a warm shadow
   edge, and its diffuse light is blurred on the screen; eyes take a cornea clear coat, iris
   depth and lid occlusion; hair takes a strand BSDF along the texture's painted strands;
-  outfits and armour are shaded as leather, cloth or metal by their texture's path and
-  their normal map's specular mask (the game's own maps: no material pack needed).
+  outfits and armour (shaded as leather, cloth or metal by Physical lighting itself) take
+  a cloth sheen (the game's own maps: no material pack needed).
   Greyed while Physical lighting is off.
   Read at the start. Off by default and in every preset.
 - Command-line switches: `--graphics-only`
