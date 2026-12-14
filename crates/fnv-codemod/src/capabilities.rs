@@ -107,7 +107,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera"],
+        &["input-camera", "pad-input"],
     ),
     v02("anim.play", "Play animations", &["animations"]),
     v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay"]),
@@ -262,6 +262,7 @@ const V03_GATED: &[&str] = &[
     "ui-menus",
     "world-sim",
     "events-v03",
+    "pad-input",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -378,6 +379,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "ui-menus" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),
+        "pad-input" => Some("input.bind"),
         _ => None,
     }
 }
