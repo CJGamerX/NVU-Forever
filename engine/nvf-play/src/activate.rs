@@ -829,6 +829,11 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
                 t
             }
         };
+        // Its own scripts asked it to talk and the talk is the host's (`Game::host_holds_talk`):
+        // E says to wait for the host, not nothing (#7518).
+        if !talks && g.host_holds_talk(r) {
+            return Action::HostOnly { host: tr("the host").into() };
+        }
         return if talks { Action::Talk } else { Action::Name };
     }
     // Sneaking, the player picks pockets instead (`crate::pickpocket`); one that caught
@@ -1316,7 +1321,7 @@ pub(crate) fn activate(
         }
     }
     if let Action::HostOnly { host } = &t.action {
-        info!("activate 0x{:08X} {}: in another player's conversation: wait for {host}", t.form_id, t.name);
+        info!("activate 0x{:08X} {}: in another player's conversation, or its talk is the host's: wait for {host}", t.form_id, t.name);
         hud.show(trf("Wait for {host}", &[("host", host)]));
         return;
     }

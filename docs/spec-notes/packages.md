@@ -1489,7 +1489,9 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   these as location 1; "At package location" is Eat's location 2 in 47 [observed:
   `fnvtool ai packages` location_kinds].
 - **XIBS Ignored By Sandbox**: "Appears not to work in New Vegas" [documented: GECK wiki
-  Reference Data Flags]; left alone on purpose.
+  Reference Data Flags]. Honoured all the same since #7351: a sandbox never picks a
+  flagged reference [design: owner decision 2026-12-13]; what the original does is
+  observer check 7351-ignored-by-sandbox.
 - **Header bit 25 No AI Acquire** ("AI will not attempt to pick up containers or objects
   marked with this flag" [documented: Reference Data Flags]): honoured (#962,
   `fnv_sim::refs::FLAG_NO_AI_ACQUIRE`). Re-arming (`fnv_ai::rearm`, combat-ai.md §22)
