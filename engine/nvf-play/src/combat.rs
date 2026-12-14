@@ -758,6 +758,24 @@ pub const SHOT_PUSH: f32 = 140.0;
 pub const MELEE_PUSH: f32 = 220.0;
 pub const POWER_PUSH: f32 = 1.6;
 
+fn melee_push(dir: [f32; 3], power: bool) -> [f32; 3] {
+    vec::scale(dir, MELEE_PUSH * if power { POWER_PUSH } else { 1.0 })
+}
+
+const BIPED_IMPULSE: &str = "fGameplayImpulseMultBiped";
+
+/// [observed: fnvtool esm decode --schema schemas/fnv --edid fGameplayImpulseMultBiped FalloutNV.esm -> GMST 00018940 = 0.04]
+/// [hypothesis] In the original game, projectile push on a biped grows with
+/// `fGameplayImpulseMultBiped`. Zero means no push.
+/// [design] Normalize at impact
+/// against vanilla, even when a plugin replaces the record. Reject overflow.
+fn projectile_push(world: &fnv_sim::World<'_>, dir: [f32; 3]) -> Option<[f32; 3]> {
+    const STOCK: f32 = 0.04;
+    let speed = SHOT_PUSH * (world.setting_f32(BIPED_IMPULSE).unwrap_or(STOCK) / STOCK);
+    // Even a zero ActorPush wakes a resting ragdoll.
+    (speed.is_finite() && speed > 0.0).then(|| vec::scale(dir, speed))
+}
+
 /// A shot's push on a loose object [design]: the projectile's Impact Force (PROJ DATA)
 /// read as an impulse in the stored collision's units, mass × metres per second
 /// [hypothesis: the field's unit is not documented; the masters' bullets carry 3–6, which
@@ -6552,7 +6570,7 @@ fn melee(
                 limb,
                 ..HitInfo::default()
             };
-            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: vec::scale(player.look_dir(), MELEE_PUSH * if power.is_some() { POWER_PUSH } else { 1.0 }) });
+            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: melee_push(player.look_dir(), power.is_some()) });
             let mut items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, Some(id), None);
             // A special move's effect goes on with the blow (Ranger Takedown's knockdown
             // spell, Khan Trick's head crippling: the DOBJ's).
@@ -7042,7 +7060,7 @@ fn actor_attacks(
             ..HitInfo::default()
         };
         if b.target != FormId::PLAYER_REF {
-            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: vec::scale(b.dir, MELEE_PUSH) });
+            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: melee_push(b.dir, false) });
         }
         if let Some(sound) = sfx.as_deref().and_then(|x| b.weapon.and_then(|w| x.forms.weapons.get(&w))).and_then(|f| f.shoot_3d.or(f.shoot_2d)) {
             sounds.write(PlaySound { sound, at: Some(b.point) });
@@ -8325,7 +8343,9 @@ fn fly(
             ..HitInfo::default()
         };
         if target != FormId::PLAYER_REF {
-            pushes.write(ActorPush { form_id: target.0, point: p.point, dv: vec::scale(p.dir, SHOT_PUSH) });
+            if let Some(dv) = projectile_push(&sim.world, p.dir) {
+                pushes.write(ActorPush { form_id: target.0, point: p.point, dv });
+            }
         }
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
         note_hit_point(script.as_deref_mut(), target, p.point);
@@ -8640,6 +8660,35 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projectile_push_tracks_native_setting_at_impact() {
+        use fnv_game::game::{GameConfig, RunCtx};
+        use fnv_script::vm::XVal;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World, settings::Setting};
+
+        let mut forms = FormStore::default();
+        forms.settings.insert(BIPED_IMPULSE.to_ascii_lowercase(), Setting::Float(0.08));
+        let refs = RefTable::default();
+        let fresh = || World::new(&forms, &refs, SimConfig::default());
+        let script = ScriptState::over_no_plugins();
+        let mut game = fnv_game::Game::new(script.rt.unwrap().game.data, fresh(), GameConfig::default());
+        let dir = [0.25, -0.75, 0.5];
+        assert_eq!(projectile_push(&game.world, dir), Some(vec::scale(dir, 280.0)));
+        for (value, expected) in [(0.04, SHOT_PUSH), (0.0, 0.0), (0.02, 70.0), (-1.0, 0.0), (f64::NAN, 0.0), (f64::INFINITY, 0.0)] {
+            let args = [XVal::Str(BIPED_IMPULSE.into()), XVal::Num(value)];
+            let result = fnv_game::nvse::call(&mut game, &RunCtx::default(), "setnumericgamesetting", None, &args).unwrap().unwrap();
+            assert!(matches!(result, XVal::Num(1.0)));
+            let want = (expected > 0.0).then(|| vec::scale(dir, expected).map(f32::to_bits));
+            assert_eq!(projectile_push(&game.world, dir).map(|v| v.map(f32::to_bits)), want);
+        }
+        assert_eq!(melee_push([1.0, 0.0, 0.0], false), [220.0, 0.0, 0.0]);
+        assert_eq!(melee_push([1.0, 0.0, 0.0], true), [352.0, 0.0, 0.0]);
+        let mut loaded = fresh();
+        loaded.put_session(game.world.take_session());
+        assert_eq!(projectile_push(&loaded, dir), None);
+        assert_eq!(projectile_push(&fresh(), dir), Some(vec::scale(dir, 280.0)));
+    }
+
     /// Ignore Crippled Limbs: no limping clips and no crippled-limb spread, the limbs still
     /// crippled [documented: GECK wiki Stats List] (issue #7380, gap 4).
     #[test]

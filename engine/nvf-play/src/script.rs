@@ -603,7 +603,7 @@ fn source_compile_mode(unattended: bool) {
 
 /// The game INI text the script VM's INI functions read (`fnv_game::nvse_settings`),
 /// lowest precedence first. `--mo2` sets the profile's own INIs and `initweaks.ini`
-/// (#1526 phase 2b); empty otherwise, so a setting reads as missing.
+/// (#1526 phase 2b). The LAND default is added below these layers at load.
 static INI_TEXTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// Give the script VM the game INI text to read (start-up, before the scripts load).
@@ -611,8 +611,40 @@ pub fn set_ini_texts(texts: Vec<String>) {
     *INI_TEXTS.lock().unwrap_or_else(|e| e.into_inner()) = texts;
 }
 
-fn ini_texts() -> Vec<String> {
-    INI_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+/// Seed only this native setting, below the profile and its tweaks.
+fn landscape_ini(defaults: &str) -> String {
+    let value = fnv_install::mo2::ini_value(defaults, "Landscape", "fLandFriction")
+        .and_then(|s| s.parse::<f32>().ok()).unwrap_or(2.5);
+    format!("[Landscape]\nfLandFriction={value}")
+}
+
+pub(crate) fn ini_texts() -> Vec<String> {
+    let defaults = fnv_game::mod_files::data_dir()
+        .and_then(|data| fnv_install::child_ci(data.parent()?, "Fallout_default.ini"))
+        .and_then(|path| std::fs::read(path).ok())
+        .unwrap_or_default();
+    let mut texts = vec![landscape_ini(&String::from_utf8_lossy(&defaults))];
+    texts.extend(INI_TEXTS.lock().unwrap_or_else(|e| e.into_inner()).iter().cloned());
+    texts
+}
+
+#[test]
+fn land_friction_reads_defaults_profile_and_native_writes() {
+    use fnv_script::vm::XVal;
+    let defaults = landscape_ini("[Other]\nfLandFriction=6\n[Landscape]\nfLandFriction=1.25");
+    assert_eq!(defaults, "[Landscape]\nfLandFriction=1.25");
+    assert_eq!(landscape_ini(""), "[Landscape]\nfLandFriction=2.5");
+    let mut script = ScriptState::over_plugins_with(&[], |data| {
+        data.ini_texts = vec![defaults, "[Landscape]\nfLandFriction=3.75".into()];
+    });
+    let game = &mut script.rt.as_mut().unwrap().game;
+    assert_eq!(crate::phys::land_friction(game), 3.75);
+    for n in [0.0, 5.0, 2.5] {
+        let args = [XVal::Str("fLandFriction:Landscape".into()), XVal::Num(n)];
+        let result = fnv_game::nvse::call(game, &fnv_game::game::RunCtx::default(), "setnumericinisetting", None, &args).unwrap().unwrap();
+        assert!(matches!(result, XVal::Num(1.0)));
+        assert_eq!(crate::phys::land_friction(game), n as f32);
+    }
 }
 
 /// Build the script data on its own thread (decoding every unit takes about a second;
@@ -634,7 +666,7 @@ fn start_loading(d: PlayData, refs: &'static RefTable) -> Receiver<Loaded> {
                 if d.index.merge_region_lists {
                     data.enable_hnvse_region_merge(d.lo, d.schema);
                 }
-                // The game INI text the extender's INI functions read (`--mo2`'s profile).
+                // The LAND default followed by any profile INIs and tweaks.
                 data.ini_texts = ini_texts();
                 // The co-op perks (fnv_game::coop_perks): NVForever's own records.
                 fnv_game::coop_perks::add(&mut data);
@@ -2564,7 +2596,7 @@ fn runtime_waits(held: bool, menu_to_open: bool) -> bool {
 /// owner's run of 2026-11-12, the box after a settings change restarted the game into its
 /// save]. The frame's own sync drops the menu again. The caller puts the played world in
 /// the game (`with_world`).
-fn start_menu_frames(rt: &mut Runtime) {
+pub(crate) fn start_menu_frames(rt: &mut Runtime) {
     if rt.game.ui_files.is_some() {
         for line in fnv_game::ui_loading::sync(&mut rt.game, false, true).changes {
             info!("ui: {line} (for the start menu's frames before the game)");
