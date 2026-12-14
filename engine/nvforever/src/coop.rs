@@ -282,6 +282,8 @@ pub(crate) struct Coop {
     link: Option<Link>,
     /// Voice frames taken from other players, waiting for `voice::pump`.
     voice_heard: Vec<nvf_coop::voice::VoiceFrame>,
+    /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
+    uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The loopback port and secret of the lobby this game opened for split screen's player 2
     /// ([`Coop::host_local`]).
     local: Option<(u16, u64)>,
@@ -465,6 +467,7 @@ impl Coop {
         Coop {
             link: None,
             voice_heard: Vec::new(),
+            uses_heard: Vec::new(),
             local: None,
             name,
             peers: BTreeMap::new(),
@@ -614,7 +617,7 @@ impl Plugin for CoopPlugin {
                     lobby,
                     send,
                     take_events,
-                    (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
+                    (social::pump, voice::pump, send_uses, matches::near, matches::mirror_extra).chain(),
                     share_doors,
                     social_mates,
                     share_npcs,
@@ -646,7 +649,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, (leave::guest_leaves.before(crate::handoff::leave), leave::tell_ended))
             .add_systems(Last, (leave::host_ends, leave::guest_exit_hold))
             .init_resource::<LitPuppets>()
-            .add_systems(Update, (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_emotes).chain().after(nvf_play::PlaySet::Sync).before(crate::locomotion::walk_test))
+            .add_systems(Update, (stand_ins, second_listener, draw, one_body_each, scene::hide_players_in_scene, peer_lights, swimmers, peer_pipboys, peer_uses, peer_emotes).chain().after(nvf_play::PlaySet::Sync).before(crate::locomotion::walk_test))
             .add_systems(Update, (progress::progress, story::share_story).chain().after(take_events));
     }
 }
@@ -2527,6 +2530,21 @@ fn take_events(
                 }
                 coop.voice_heard.push(f);
             }
+            // An optional item-use event (`puppet_use`): a guest's goes on to the other
+            // guests that negotiated the lane once the guard took it and the guest is live.
+            Event::ItemUse(u) => {
+                if is_host {
+                    let ok = coop.peers.get(&u.player).is_some_and(|p| {
+                        !p.lost && p.samples.back().is_some_and(|&(_, s)| !s.has(flag::DOWN))
+                    });
+                    if ok {
+                        if let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) {
+                            link.relay_item_use(u.player, u);
+                        }
+                    }
+                }
+                coop.uses_heard.push(u);
+            }
             Event::Scene(v) => coop.scene.heard = Some((v, now)),
             Event::Clock(c) => {
                 // Not before this game is kept as the guest's own.
@@ -4348,6 +4366,34 @@ fn peer_pipboys(coop: Res<Coop>, loc: Option<Res<Location>>, out: Option<ResMut<
     }
 }
 
+/// Send this player's queued animated item uses on the optional lane, or discard them
+/// outside a co-op session so single player is unchanged.
+fn send_uses(coop: Res<Coop>, used: Option<ResMut<crate::puppet_use::LocalUse>>) {
+    let Some(mut used) = used else { return };
+    let pending = used.drain();
+    let Some(link) = coop.link.as_ref() else { return };
+    for kind in pending {
+        link.send_item_use(kind);
+    }
+}
+
+/// The items the other players used since the last frame on the optional item-use lane,
+/// for their puppets here to eat, drink or inject (`puppet_use.rs`). A peer without a
+/// state here, in another place, down or lost shows nothing (and the event is dropped,
+/// never replayed later).
+fn peer_uses(mut coop: ResMut<Coop>, loc: Option<Res<Location>>, out: Option<ResMut<crate::puppet_use::PeerUses>>) {
+    let heard = std::mem::take(&mut coop.uses_heard);
+    let Some(mut out) = out else { return };
+    let here = loc.as_deref().map(place_of);
+    for u in heard {
+        let Some(p) = coop.peers.get(&u.player) else { continue };
+        let Some(s) = p.samples.back().map(|&(_, s)| s) else { continue };
+        if Some(s.place) == here && !p.lost && !s.has(flag::DOWN) {
+            out.0.push((p.reference(u.player), u.kind));
+        }
+    }
+}
+
 /// The emote each other player plays, for their puppet here (`emote_play::puppets`): the
 /// state their last sample carries, for the players in this place that are neither lost nor
 /// down. A player with no emote (`id` 0) is left out, which ends theirs.
@@ -5314,6 +5360,55 @@ mod tests {
         app.world_mut().resource_mut::<Coop>().peers.get_mut(&1).unwrap().lost = true;
         app.update();
         assert!(wants(&app).is_empty(), "lost");
+    }
+
+    /// A peer's optional-lane item use reaches its puppet once while the peer is here and
+    /// up, not before the peer has a state (initial contact), and not while away, down or
+    /// lost (dropped rather than replayed later).
+    #[test]
+    fn a_players_item_use_is_played_once_and_not_when_away_down_or_lost() {
+        use nvf_coop::item_use::{use_kind, ItemUse};
+        let mut app = App::new();
+        app.init_resource::<crate::puppet_use::PeerUses>();
+        app.insert_resource(Location { world: 0xA001, interior: None });
+        app.insert_resource(Coop::new("A".into()));
+        app.add_systems(Update, peer_uses);
+        let at = PlayerState::at(Place::Exterior(0xA001), [0.0; 3], 0.0);
+        let taken = |app: &mut App| std::mem::take(&mut app.world_mut().resource_mut::<crate::puppet_use::PeerUses>().0);
+        let hear = |app: &mut App, seq, kind| {
+            app.world_mut().resource_mut::<Coop>().uses_heard.push(ItemUse { player: 1, seq, kind });
+        };
+        // Before any PlayerState sample for peer 1 (initial contact): dropped, not replayed.
+        hear(&mut app, 0, use_kind::EAT);
+        app.update();
+        assert!(taken(&mut app).is_empty(), "no state yet: dropped");
+        set_peer(&mut app, Some(at));
+        app.update();
+        assert!(taken(&mut app).is_empty(), "prior use is not replayed when state arrives");
+        // Peer here and up: plays once.
+        hear(&mut app, 1, use_kind::DRINK);
+        app.update();
+        app.update();
+        assert_eq!(taken(&mut app), vec![(PUPPET_REF + 1, use_kind::DRINK)], "one use, played once");
+        // Away: dropped, not replayed when returning here.
+        set_peer(&mut app, Some(PlayerState { place: Place::Exterior(0xB002), ..at }));
+        hear(&mut app, 2, use_kind::INJECT);
+        app.update();
+        assert!(taken(&mut app).is_empty(), "used somewhere else");
+        set_peer(&mut app, Some(at));
+        app.update();
+        assert!(taken(&mut app).is_empty(), "coming here shows no use from before");
+        // Down: dropped.
+        set_peer(&mut app, Some(PlayerState { flags: flag::DOWN, ..at }));
+        hear(&mut app, 3, use_kind::INJECT);
+        app.update();
+        assert!(taken(&mut app).is_empty(), "down");
+        // Lost: dropped.
+        set_peer(&mut app, Some(at));
+        app.world_mut().resource_mut::<Coop>().peers.get_mut(&1).unwrap().lost = true;
+        hear(&mut app, 4, use_kind::EAT);
+        app.update();
+        assert!(taken(&mut app).is_empty(), "lost");
     }
 
     /// A player's emote reaches their puppet's side (`PeerEmotes`) while they are here and

@@ -1414,6 +1414,115 @@ fn open_locked_in_place_door_allows_arrival_despite_script_refusal() {
     }
 }
 
+/// The fixture with `source` compiled as the script of door M1, locked at level 255
+/// with no key and placed as a door that opens in place across cell A (#8055).
+fn fixture_with_locked_scripted_m1(source: &str) -> Fixture {
+    use fnv_game::data::Compiled;
+    use fnv_script::compile::{compile, env::LoadOrderIndex};
+    use fnv_script::unit::{Header, ScriptKind, ScriptUnit, UnitOwner};
+    let mut f = fixture();
+    let plugins = vec![Plugin::parse(&plugin_bytes(), "Carry.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let names = LoadOrderIndex::build(&lo, &[]);
+    let c = compile(source, &f.data.table, &names.env(0), None);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    let decoded = fnv_script::decode(&c.bytes, &f.data.table);
+    assert_eq!(decoded.report.raw_total(), 0);
+    let script = FormId(0xF00);
+    let unit = ScriptUnit {
+        plugin: "Carry.esm".into(), owner: UnitOwner::Script { form: script.0 }, kind: ScriptKind::Object,
+        header: Header { ref_count: c.refs.len() as u32, compiled_size: c.bytes.len() as u32, variable_count: c.variables.len() as u32, flags: 0 },
+        variables: c.variables, refs: c.refs, has_scda: true, bytes: c.bytes, source: Some(source.into()),
+    };
+    let index = f.data.units.len();
+    let compiled = Compiled::new(unit, decoded.program, 0);
+    f.data.unit_by_key.insert(compiled.key(), index);
+    f.data.units.push(compiled);
+    f.data.scripts.insert(script, index);
+    f.data.form_script.insert(FormId(SCRIPT_DOOR_BASE), script);
+    let placed = f.refs.refs.get_mut(&FormId(M1)).unwrap();
+    placed.base = FormId(SCRIPT_DOOR_BASE);
+    placed.lock = Some(fnv_sim::refs::Lock { level: 255, key: None, leveled: false });
+    f
+}
+
+fn sim_with_locked_m1<'a>(f: &'a Fixture, actors: &[u32]) -> Sim<'a> {
+    let mut s = sim(f, actors);
+    s.nav.set_in_place_doors(vec![fnv_nav::InPlaceDoor {
+        door: M1, space: A, position: [200.0, 200.0, 0.0],
+        rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0,
+        bounds: ([-4.0, -200.0, 0.0], [4.0, 200.0, 200.0]),
+    }], |_| Some(DoorLock { level: 255, key: None }));
+    s.ai.apply_door_locks(&mut s.game, &mut s.nav);
+    s
+}
+
+/// #8055: a locked door (level 255, no key) whose own OnActivate block activates it for
+/// one actor by name (`IsActionRef TravellerRef`, as VMcCarranSilusDoorSCRIPT does for
+/// Lt. Boyd) is open to that actor's paths and lets it through at the door, the lock
+/// kept; an actor it names under a condition that is false now (a variable) and an
+/// actor it does not name stay shut out, as before. Synthetic data.
+#[test]
+fn a_locked_door_whose_script_admits_an_actor_by_name_lets_only_that_actor_through() {
+    let source = "scn AdmitByNameDoor\nbegin OnActivate\nif IsActionRef TravellerRef || IsActionRef player\nActivate\nelseif IsActionRef LodgerRef && TestGlobal == 1\nActivate\nendif\nend\n";
+    for (actor, global, through) in [(R_TRAVEL, 0.0, true), (R_IN, 0.0, false), (R_IN, 1.0, true)] {
+        let f = fixture_with_locked_scripted_m1(source);
+        let mut s = sim_with_locked_m1(&f, &[actor]);
+        s.game.world.set_global(FormId(0x807), global).unwrap();
+        let door = FormId(M1);
+        assert_eq!(s.game.door_script_admits(FormId(actor), door), through, "{actor:#x} global {global}");
+        s.run(60.0);
+        let events = s.events(actor);
+        if through {
+            assert!(events.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{actor:#x} global {global}: {events:?}");
+            assert!(!events.iter().any(|e| matches!(e, AiEvent::DoorRefused { .. } | AiEvent::Unreachable { .. })), "{actor:#x} global {global}: {events:?}");
+            assert_eq!(s.ai.agents[&FormId(actor)].walker.space, B, "{actor:#x} global {global}");
+        } else {
+            assert!(events.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{actor:#x} global {global}: {events:?}");
+            assert!(!events.iter().any(|e| matches!(e, AiEvent::Arrived { .. } | AiEvent::Door { .. })), "{actor:#x} global {global}: {events:?}");
+            assert_eq!(s.ai.agents[&FormId(actor)].walker.space, A, "{actor:#x} global {global}");
+        }
+        assert!(s.game.world.lock_of(door).unwrap().locked, "the lock stays");
+    }
+}
+
+/// #8055: what counts as a block admitting an actor by name, read without running it.
+/// The guard of an `Activate` must name the actor and not be false for it; a condition
+/// the read cannot know (a function other than the action-reference tests) is left to
+/// the block at the door; a block that lets in everyone but the player names no one and
+/// does not count; an `Activate` after a `Return` the actor takes is never reached.
+#[test]
+fn door_script_admits_reads_the_guards_of_activate() {
+    let (traveller, lodger) = (FormId(R_TRAVEL), FormId(R_IN));
+    let cases: &[(&str, bool, bool)] = &[
+        // GetActionRef compared, either side.
+        ("begin OnActivate\nif GetActionRef == TravellerRef\nActivate\nendif\nend\n", true, false),
+        ("begin OnActivate\nif LodgerRef == GetActionRef\nActivate\nendif\nend\n", false, true),
+        // The Else of a test that names the actor and comes out false for it.
+        ("begin OnActivate\nif IsActionRef TravellerRef == 0\nreturn\nelse\nActivate\nendif\nend\n", true, false),
+        // A Return the others take, then the Activate.
+        ("begin OnActivate\nif IsActionRef TravellerRef == 0\nreturn\nendif\nActivate\nend\n", true, false),
+        // An unknown function beside the name: left to the block at the door.
+        ("begin OnActivate\nif IsActionRef LodgerRef && GetDead == 0\nActivate\nendif\nend\n", false, true),
+        // Everyone but the player: no one is named.
+        ("begin OnActivate\nif IsActionRef player == 0\nActivate\nendif\nend\n", false, false),
+        // The block's own parameter.
+        ("begin OnActivate TravellerRef\nActivate\nend\n", true, false),
+        // An Activate with the run-on-activate flag, or for someone else, is no block's own.
+        ("begin OnActivate\nif IsActionRef TravellerRef\nActivate TravellerRef 1\nendif\nend\n", false, false),
+        ("begin OnActivate\nif IsActionRef TravellerRef\nActivate player\nendif\nend\n", false, false),
+        // No Activate at all.
+        ("begin OnActivate\nif IsActionRef TravellerRef\nset TestGlobal to 1\nendif\nend\n", false, false),
+    ];
+    for &(body, t, l) in cases {
+        let source = format!("scn AdmitReadDoor\n{body}");
+        let f = fixture_with_locked_scripted_m1(&source);
+        let s = sim_with_locked_m1(&f, &[]);
+        assert_eq!(s.game.door_script_admits(traveller, FormId(M1)), t, "traveller: {body}");
+        assert_eq!(s.game.door_script_admits(lodger, FormId(M1)), l, "lodger: {body}");
+    }
+}
+
 #[test]
 fn open_locked_in_place_doors_reach_actor_path_parameters() {
     // [design, #2716] Synthetic barrier across cell A, using a fixture reference:
