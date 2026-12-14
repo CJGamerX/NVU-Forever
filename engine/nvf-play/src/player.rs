@@ -347,6 +347,59 @@ pub fn look_with(heading: f32, pitch: f32, delta: Vec2, sensitivity: f32, invert
     (h, p)
 }
 
+/// How far the look input turned the player's view this frame ([`mouse_look`]), for the
+/// scripts' GetCameraMovement: about Z, then about X, in radians with the game's signs
+/// (`fnv_game::functions::senses::Senses::camera_movement`). Zero on a frame the input
+/// turned nothing; a script's own turn (SetAngle, such as B42 Recoil's kick) is never in it.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]
+pub struct LookTurn(pub [f32; 2]);
+
+/// The turn from one `(heading, pitch)` to the next as GetCameraMovement gives it: the
+/// heading's change the short way round (it wraps at a full turn), growing to the right,
+/// and the pitch's with the game's sign, growing looking down (ours grows looking up).
+pub fn look_turn(before: (f32, f32), after: (f32, f32)) -> [f32; 2] {
+    use std::f32::consts::{PI, TAU};
+    let yaw = (after.0 - before.0 + PI).rem_euclid(TAU) - PI;
+    [yaw, before.1 - after.1]
+}
+
+/// Tell the scripts the frame's look turn ([`LookTurn`]), after [`mouse_look`] set it.
+/// It is taken, so a frame the look does not run on (a menu) tells no turn.
+fn tell_look_turn(mut turned: ResMut<LookTurn>, mut script: Option<ResMut<crate::script::ScriptState>>, mut told: Local<u32>) {
+    let turn = turned.0;
+    if turn != [0.0; 2] {
+        turned.0 = [0.0; 2];
+    }
+    let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
+    if rt.game.senses.camera_movement != turn {
+        rt.game.senses.camera_movement = turn;
+        // The first few turns only, so a player's own mouse does not fill the log.
+        if turn != [0.0; 2] && *told < 4 {
+            *told += 1;
+            info!("scripts: look turn {} told (GetCameraMovement): z {:.4} x {:.4} rad", *told, turn[0], turn[1]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod look_turn_tests {
+    use super::look_turn;
+
+    /// Right and left are mirror images, across the heading's wrap too, and the pitch
+    /// takes the game's sign.
+    #[test]
+    fn the_turn_is_signed_and_takes_the_short_way() {
+        let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5;
+        assert!(near(look_turn((1.0, 0.0), (1.02, 0.0)), [0.02, 0.0]), "right");
+        assert!(near(look_turn((1.0, 0.0), (0.98, 0.0)), [-0.02, 0.0]), "left");
+        let tau = std::f32::consts::TAU;
+        assert!(near(look_turn((tau - 0.01, 0.0), (0.01, 0.0)), [0.02, 0.0]), "right over the wrap");
+        assert!(near(look_turn((0.01, 0.0), (tau - 0.01, 0.0)), [-0.02, 0.0]), "left over the wrap");
+        assert!(near(look_turn((0.0, 0.1), (0.0, 0.13)), [0.0, -0.03]), "looking up: X falls");
+        assert!(near(look_turn((0.0, 0.1), (0.0, 0.07)), [0.0, 0.03]), "looking down: X grows");
+    }
+}
+
 /// Where `a` is `t` of the way to `b`.
 fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t]
@@ -485,6 +538,8 @@ impl Plugin for PlayerPlugin {
             .insert_resource(NearAid::from_env())
             .add_systems(Startup, (init_player, crate::control::init_settings))
             .add_systems(Update, (grab_cursor, read_input, crate::control::read_controls, mouse_look).chain().in_set(PlaySet::Input))
+            .init_resource::<LookTurn>()
+            .add_systems(Update, tell_look_turn.after(mouse_look).after(PlaySet::Input))
             .add_plugins(crate::vanity::VanityPlugin)
             .init_resource::<RunPace>()
             .init_resource::<PerkSpeed>()
@@ -1260,8 +1315,12 @@ pub(crate) fn mouse_look(
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     assist: Option<Res<crate::aim_assist::AimAssistState>>,
     (talk, switches, mut mouse_guard, gyro, platform, touch_switch, controller_aim, ads): LookContext<'_, '_>,
-    (tweaks, mut smooth, without_focus, vanity): (Option<Res<crate::tweaks::TweakSettings>>, Local<Vec2>, Option<Res<crate::split_screen::PlayerTwo>>, Option<Res<crate::vanity::Vanity>>),
+    (tweaks, mut smooth, without_focus, vanity, mut turned): (Option<Res<crate::tweaks::TweakSettings>>, Local<Vec2>, Option<Res<crate::split_screen::PlayerTwo>>, Option<Res<crate::vanity::Vanity>>, Option<ResMut<LookTurn>>),
 ) {
+    // Nothing turned the view until the look below does (every early return included).
+    if let Some(t) = turned.as_deref_mut() {
+        t.0 = [0.0; 2];
+    }
     if platform.as_deref().is_some_and(|gate| !gate.allows_actions()) { *smooth = Vec2::ZERO; return; }
     let dialogue = *state.get() == PlayState::Dialogue;
     // Android touch-look is available without an unsupported OS cursor lock.
@@ -1415,7 +1474,11 @@ pub(crate) fn mouse_look(
         player.pitch = pitch;
         return;
     }
+    let before = (player.heading, player.pitch);
     (player.heading, player.pitch) = look_with(player.heading, player.pitch, delta, s, inv);
+    if let Some(t) = turned.as_deref_mut() {
+        t.0 = look_turn(before, (player.heading, player.pitch));
+    }
     if seat.hold.is_some() {
         // Held by furniture: what was asked for, for a holder with a frame of its own.
         let dy = if inv { -delta.y } else { delta.y };
