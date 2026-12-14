@@ -3335,6 +3335,15 @@ impl Ai {
         // key and owned by Dad's base (TTW's Fallout3.esm REFR 0602EA4A); without this his
         // package was out of reach and the scene stopped, owner's TTW run 2026-11-02].
         params.owned_doors.extend(self.locked_doors.iter().copied().filter(|&d| game.ownership(FormId(d)).is_some_and(|o| !o.from_cell && game.counts_as_owner(actor, &o))));
+        // Locked doors whose own OnActivate block lets it through by name (`IsActionRef
+        // <actor>` … `Activate`, `Game::door_script_admits`) are open to it the same way;
+        // at the door the block decides ([`Ai::ask_door`]) [hypothesis, #8055: the
+        // interrogation room's doors in McCarran (VMcCarranSilusDoorSCRIPT, SCPT
+        // 0x00172536) are locked at level 255 with no key and their block activates them
+        // for Lt. Boyd, Cpl. Hornsby and the player; the quest has Boyd walk out;
+        // docs/spec-notes/doors.md §5.3].
+        let admitted: Vec<u32> = self.locked_doors.iter().copied().filter(|&d| !params.owned_doors.contains(&d) && game.door_script_admits(actor, FormId(d))).collect();
+        params.owned_doors.extend(admitted);
         // [design, #2716 / fnv_sim::World::initial] An untouched locked door uses its
         // default-open placement; a materialized reference's live state wins below.
         // Open locked doors do not refuse nav triangles [hypothesis,
@@ -3413,7 +3422,10 @@ impl Ai {
         // with the same configured overrides as `path_params`. Cell ownership does
         // not authorize opening a locked door (`path_params`).
         let p = &self.cfg.params;
-        let locked_out = in_place && !open_in_place && game.world.lock_of(FormId(door)).is_some_and(|lock| {
+        // A block that let it through by name opens the lock for it (`path_params`,
+        // `Game::door_script_admits`, #8055).
+        let admitted = answer == fnv_game::npc_doors::DoorAnswer::Let && game.door_script_admits(actor, FormId(door));
+        let locked_out = in_place && !open_in_place && !admitted && game.world.lock_of(FormId(door)).is_some_and(|lock| {
             lock.locked
                 && !p.open_locked
                 && !p.owned_doors.contains(&door)
