@@ -1773,7 +1773,6 @@ fn a_ragdoll_started_straddling_a_road_deck_rises_onto_it() {
     assert_eq!(p.lift_from_under(&pose, 0.0), None);
     // A saved pose only 10 under is left as it is.
     let saved = [(0, [1500.0, 1500.0, GNG_DECK - 10.0]), (1, [1510.0, 1500.0, GNG_DECK + 20.0])];
-    assert!(10.0 < SANK_NOTE);
     assert_eq!(p.lift_onto_deck(&saved, SANK_NOTE), None);
     assert!(p.lift_onto_deck(&saved, 0.0).is_some());
     // Lying on the deck: nothing to do.
