@@ -556,6 +556,33 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Command-line switches: `--no-lip`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `dialogue-subtitles`: Talk subtitles
+
+- On the page: On: in a conversation the dialogue box shows what is said to you. Off: the
+  line is only heard; your choices still show.
+- In full: On by default. Off: the dialogue menu leaves out the response being said; its
+  voice plays and the log's `subtitle:` line ends `(not drawn: talk subtitles off)`
+  (#7519). The original keeps the same switch as `bDialogueSubtitles` under [Interface],
+  on in its shipped default file
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+- Command-line switches: `--no-dialogue-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
+### `general-subtitles`: Overheard subtitles
+
+- On the page: On: lines said near you outside your conversation show at the bottom of the
+  screen. Off: they are only heard.
+- In full: On by default [design: owner decision 2026-12-13, #7527], until observer check 7519-subtitle-defaults is
+  answered whole; the original's shipped default file has it off
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+  Off: a line said outside the player's conversation is heard but not drawn, and the log's
+  `subtitle:` line ends `(not drawn: overheard subtitles off)`; a line a script forces
+  (Say's ForceSubtitles, AlwaysShowActorSubtitles) still shows [hypothesis]. Stewie's
+  Tweaks' subtitle rows are greyed while it is off. The original keeps the same switch as
+  `bGeneralSubtitles` under [Interface] [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739] (#7519).
+- Command-line switches: `--no-general-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
 ## Gameplay › Saving
 
 ### `autosave-travel`: Autosave after travel
@@ -651,7 +678,8 @@ The name-tag rows are what only a co-op game uses; each is greyed while the
 Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.", the shared `NEEDS`
 table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
 
-The host's choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
+Who can skip scenes (`coop-skip-scenes`, below) is the one host's choice on this page: the host's row decides
+for its session. The host's other choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
 players join, the difficulty lock, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
 Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-op and Photo Mode, with Co-op on), and are kept in `coop-lobby.ini` beside
 `NVForever.ini` (module notes of `engine/nvf-play/src/lobby_settings.rs`).
@@ -751,6 +779,23 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   game (at most 2, about 15 KB/s each). Their traffic stays encrypted.
 - Greyed with LAN only.
 - Registered in `engine/nvforever/src/coop/net_settings.rs`
+
+### `coop-skip-scenes`: Who can skip scenes
+
+- On the page: In co-op, Jump skips a scene or film for everyone. Anyone: any player. Vote:
+  most players. Host only: the host. The host's choice is the lobby's.
+- Its choices: Anyone, Vote, Host only (the default). A list of three.
+- In full: what can be skipped is the host's: a film (a script's PlayBink, or the intro) or a
+  script scene that holds the host's movement (an add-on's opening slideshow, the endings'
+  slides). Anyone: the first player's press skips it for the whole party. Vote: each press is
+  a vote and it is skipped once more than half the players in the session have pressed; every
+  player sees the count ("Skip: 1 of 2"), and a player who leaves takes its vote with it.
+  Host only: only the host's press. The press is Jump while the scene holds the player (Esc
+  too, on the host's own film). A film ends at once; a script scene is not cut but runs ten
+  times as fast until it lets the players go, so the game ends up where the scene would have
+  left it. The host's row decides for its session; a guest's row is kept for when it hosts.
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/coop_skip.rs`
 
 ## Display › Screen
 
@@ -1648,12 +1693,17 @@ in `engine/nvf-play/src/pause.rs` (`row_note`, `AUTOMATIC_INPUT_NOTE`) and
   Sensitivity" in [Controls] and "Stick Vertical Sensitivity" in [Controller] of
   NVForever.ini.
 
+### Match Hip-Fire Speed
+
+- On the page: Enter or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.
+- In full: each device's own On/Off switch above Aim Sensitivity. When on, angular look while aiming scales by `tan(current_vfov / 2) / tan(base_vfov / 2)` (tracking iron sights, scopes, and `Wheel Zooms Scopes` notches) and greys out the Aim Sensitivity slider while preserving its percentage. Kept as "Mouse Aim Pixel Velocity Match" in [Controls] and "Stick Aim Pixel Velocity Match" in [Controller] of NVForever.ini.
+
 ### Aim Sensitivity
 
 - On the page: Left/Right or a click on the meter: how far the view turns as the mouse moves
   (how fast the right stick turns it) while you aim down the sights or through a scope,
   between the least and the most. 100%: as without aiming.
-- In full: each device's own, on the same steps as the sensitivities (5% to 300%). It
+- In full: each device's own, on the same steps as the sensitivities (5% to 300%), disabled while Match Hip-Fire Speed is on. It
   follows the aim's zoom: the chosen speed once the view is zoomed in (down the sights, or a
   scope up), the unzoomed look with no zoom, in step while the view zooms in or out. Aiming
   with a gun that does not zoom (no Sight FOV), blocking with a melee weapon, and the hip look
@@ -3063,6 +3113,19 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - Command-line switches: `--terrain-wireframe`
 - More: docs/spec-notes/world.md §3 "Smoothing"
 - Registered in `engine/nvforever/src/settings.rs` (drawn by `engine/nvforever/src/terrain_wireframe.rs`)
+
+### `phys-step-off-chain`: Physics step off the frame (experimental)
+
+- On the page: Experimental, for testing: the frame's last physics step runs on its own
+  thread. Results stay the same; logs what waits for it. Changes immediately.
+- In full: Off by default. On: the last fixed physics step of each frame starts on a thread
+  of its own and the frame goes on; anything that reads or changes the physics world waits
+  for it first, so the steps and their results are the same as with it off, and only when
+  the step is waited for changes. Every 10 seconds of steps the log says how long the step
+  took, how long the frame went on beside it, how long the wait was and which code waited
+  first (`physics: step off the chain: …`). For checking parity and measuring #2081; it
+  saves frame time only once the first readers run later. Not in the original.
+- Registered in `engine/nvforever/src/settings.rs` (the step: `engine/nvf-play/src/phys/deferred.rs`)
 
 ## Code Mods › Asset budget
 

@@ -848,6 +848,8 @@ fn reset_quest_keeps_the_set_quest_delay() {
 /// External ResetQuest leaves Start Game Enabled quests running, a stopped one too, and
 /// stops the manual-start control (observed, scripts.md §5, #3916). Self-reset keeping an
 /// already running quest alive, and a self-reset of a stopped one, remain hypotheses.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: reset-quest-external [observed: o41, w6d9_02_quest_reset_stages_objs_delay_and_vars, w6d_reset_quest_sge_external, o36e_reset_stopped_3916] [hypothesis: a self-reset; a mod's Start Game Enabled quest (MCM)]
 #[test]
 fn reset_quest_runs_start_enabled_quests_and_keeps_a_self_reset_running() {
     const RESET_QUEST: u16 = 0x11DB;
@@ -5519,6 +5521,8 @@ fn generic_form_lists_and_animation_lists_change_for_the_session() {
     assert_eq!(nth(&mut g, 0), XVal::Str(String::new()));
 }
 
+// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+// contested-rule: generic-add-form-index [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst] [hypothesis: which entry a negative GenericDeleteForm takes out]
 #[test]
 fn generic_form_lists_validate_target_type_and_past_end_index() {
     // [observed: 2026-11-23, GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas
