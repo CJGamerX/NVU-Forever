@@ -1051,17 +1051,8 @@ impl Game<'_> {
             return false;
         }
         let calm = self.def_following(r, |d| d.template_ai).is_some_and(|d| d.aggression == Some(0) && d.assistance == Some(0));
-        // Armed: a weapon in its inventory, or, before it has one (not loaded yet), a
-        // weapon or leveled item list among its base's items (CNTO, from the definition
-        // supplying its inventory): the turrets carry their guns so.
-        let armed = || match self.world.peek(r).and_then(|s| s.inventory.as_ref()) {
-            Some(inv) => inv.iter().any(|(item, n)| n > 0 && self.data.sig(item).as_ref() == Some(b"WEAP")),
-            None => crate::functions::base_of(self, r)
-                .and_then(|b| self.template_source(b, r, |d| d.template_inventory))
-                .and_then(|(id, _)| self.world.forms.entries(id))
-                .is_some_and(|items| items.iter().any(|e| matches!(self.data.sig(e.item).as_ref(), Some(b"WEAP") | Some(b"LVLI")))),
-        };
-        calm && !armed()
+        // Armed (`Game::carries_weapon`): the turrets carry their guns.
+        calm && !self.carries_weapon(r)
     }
 
     /// Whether `SetCombatDisabled 1` keeps `r` out of combat: the actor never enters

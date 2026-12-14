@@ -183,6 +183,8 @@ mod sup7;
 mod sweep;
 mod temporary_scene_bases;
 mod traps;
+mod turret_death;
+mod turret_death_data;
 mod tutorial_hints;
 mod ui_float_user_traits;
 mod ui_functions;

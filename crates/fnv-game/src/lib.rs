@@ -180,6 +180,7 @@ pub mod nvse_sup7;
 pub mod nvse_jg_nif;
 pub mod nvse_sup4;
 pub mod image_files;
+pub mod turret_death;
 pub mod tweaks;
 pub mod stewie_inis;
 mod stewie_stat_profile;
