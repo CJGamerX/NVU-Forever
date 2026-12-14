@@ -114,7 +114,8 @@ pub(crate) const AMD: u32 = 0x1002;
 /// the aids never admits it.
 pub(crate) const KNOWN_CRASH_AID: &str = "NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH";
 
-/// Why the known-crash rule refuses, for the log lines (the entry's and the window's) [design]:
+/// Why the known-crash rule refuses, for the log lines (the entry's, the window's and the RT
+/// effects') [design]:
 /// our words, with the issue to follow.
 pub(crate) const KNOWN_CRASH_WHY: &str = "off on this graphics driver for a known crash (AMD integrated graphics on Windows lose the device with it, issue #8069)";
 
@@ -123,17 +124,19 @@ pub(crate) const KNOWN_CRASH_WHY: &str = "off on this graphics driver for a know
 pub(crate) enum DriverRule {
     /// Not an adapter the rule names: stage one decides, as before.
     Clear,
-    /// The rule names it: the bounce light is refused, indoors and outdoors.
+    /// The rule names it: the bounce light is refused, indoors and outdoors, and the RT effects.
     KnownCrash,
     /// The rule names it, but the developer aid [`KNOWN_CRASH_AID`] admits it anyway: stage one
-    /// decides, and the log says so.
+    /// decides, and the log says so where it then admits the device.
     Overridden,
 }
 
 /// The known-crash rule (#8069), a stopgap [design: the project user's decision, 14 Dec 2026]:
-/// the bounce light (both rows, the entry's stage one and the exterior window's) is refused where
-/// the adapter is AMD's (`vendor` [`AMD`]), integrated (`device_type`), and the driver is AMD's own
-/// Windows driver, until the crash itself is understood.
+/// the bounce light and what needs it (the entry's stage one, the exterior window's and the RT
+/// effects', and the four rows: rt_settings.rs `hear_known_crash`) is refused where the adapter is
+/// AMD's (`vendor` [`AMD`]), integrated (`device_type`), and the driver is AMD's own Windows
+/// driver, until the crash itself is understood. Each asks it after the device's ray queries (its
+/// features, which make nothing), so a device without them still says no ray tracing.
 ///
 /// [observed, 14 Dec 2026, Radeon 780M, AMD Windows driver 26.11.2, three builds including main
 /// with #7985] With the rows on the graphics device was lost about 20 to 28 s into the Prospector
@@ -147,9 +150,10 @@ pub(crate) enum DriverRule {
 /// itself as Windows while the driver beneath is Linux's, Mesa's RADV on the Steam Deck). On
 /// Windows itself an AMD adapter is driven by AMD's driver, so no driver name needs matching and
 /// no name was invented. Linux (RADV on the Steam Deck and elsewhere), discrete AMD cards and every
-/// other vendor are admitted exactly as before. [hypothesis] The 780M reports itself as
-/// `IntegratedGpu` through wgpu (it shares the system's memory); the laptop's log of the adapter
-/// would confirm it. `aid`: the developer aid [`KNOWN_CRASH_AID`] is set to `1`.
+/// other vendor are admitted exactly as before. [observed, 14 Dec 2026, Radeon 780M, the run log's
+/// AdapterInfo line] The 780M reports vendor 4098 (0x1002) and `IntegratedGpu` through wgpu
+/// (driver "AMD proprietary driver", Vulkan). `aid`: the developer aid [`KNOWN_CRASH_AID`] is set
+/// to `1`.
 pub(crate) fn driver_rule(vendor: u32, device_type: wgpu::DeviceType, windows: bool, wine: bool, aid: bool) -> DriverRule {
     let named = windows && !wine && vendor == AMD && device_type == wgpu::DeviceType::IntegratedGpu;
     match (named, aid) {

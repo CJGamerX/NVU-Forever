@@ -497,7 +497,9 @@ is set (`rt_shadows.rs` `arm`), so every scenario with it runs as before. Withou
 - F6 (and F7, F8, the debug line) exist only in a build with the aids.
 
 The device's refusal of the RT bindings greys the lamp shadows row for the run (no ray queries,
-or a limit short); the look's row greys only with the bounce light's refusal (its fit still acts
+a limit short, or the bounce light's known-crash rule, #8069: AMD integrated graphics on Windows,
+asked after the ray queries and before anything of the effects is made, rtgi-entry.md "The
+device"); the look's row greys only with the bounce light's refusal (its fit still acts
 without the contact rays). A refusal greys a row only while it is off (a look: Faithful,
 `rt_settings::refused_status`): a greyed row takes no edit, so a row stored on would stay on,
 refused at every start, with no way to turn it off in the game. While on it stays live and its

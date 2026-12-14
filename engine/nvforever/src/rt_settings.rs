@@ -38,6 +38,7 @@
 
 use crate::graphics::Graphics;
 use bevy::prelude::*;
+use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 use nvf_play::settings::{add_choice_list, add_setting, set_disabled_status, set_note_now, ChoiceList, GivenSwitches, Setting};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
@@ -485,8 +486,11 @@ pub(crate) enum Answer {
     NoRayTracing = 2,
     /// A limit, the layout or a format short (or a test aid's refusal).
     Short = 3,
-    /// The known-crash rule (#8069, rtgi_volume/admit.rs `driver_rule`): the adapter has what the
-    /// feature needs, but its driver is known to lose the device with it.
+    /// The known-crash rule (#8069, rtgi_volume/admit.rs `driver_rule`): the device has ray queries
+    /// (asked first: a device without them is [`Answer::NoRayTracing`]), but the rule names its
+    /// adapter and driver, known to lose the device with the bounce light. Asked before the
+    /// device's limits, so nothing is said of those. Heard once at the start whether or not the rows
+    /// are on ([`hear_known_crash`]), and again by each feature that starts.
     KnownCrash = 4,
 }
 
@@ -531,6 +535,33 @@ pub(crate) fn heard(feature: Feature, answer: Answer) {
 
 fn answer(feature: Feature) -> Answer {
     Answer::of(ANSWERS[feature as usize].load(Ordering::Relaxed))
+}
+
+/// [design, #8069] The known-crash rule needs only the adapter, not a started feature: once, as
+/// soon as the renderer is there, every ray-traced row's feature is refused on an adapter it names
+/// ([`known_crash_at_start`]), so the rows are greyed with the reason from the first start whether
+/// or not they are on, and a row off cannot be turned on to learn it at the next start. Every other
+/// answer still comes from the feature's own start (the entry's stage one, the window's, the RT
+/// effects').
+fn hear_known_crash(info: Option<Res<RenderAdapterInfo>>, device: Option<Res<RenderDevice>>, mut done: Local<bool>) {
+    if *done {
+        return;
+    }
+    let (Some(info), Some(device)) = (info, device) else { return };
+    *done = true;
+    if known_crash_at_start(crate::rtgi_volume::driver_rule(&info), has_ray_queries(device.wgpu_device())) {
+        info!("ray-traced lighting: off on this graphics driver for a known crash (AMD integrated graphics on Windows, issue #8069); the rows are greyed");
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::KnownCrash);
+        }
+    }
+}
+
+/// Whether [`hear_known_crash`] refuses the rows: the rule names the adapter (not overridden by its
+/// developer aid) and the device has ray queries (without them the features say no ray tracing,
+/// as before, when they start).
+fn known_crash_at_start(rule: crate::rtgi_volume::DriverRule, ray_queries: bool) -> bool {
+    rule == crate::rtgi_volume::DriverRule::KnownCrash && ray_queries
 }
 
 /// What a row says in place of its value while the device refused its feature; none while it was
@@ -579,6 +610,25 @@ fn lamp_shadows_on(w: &World) -> bool {
     w.get_resource::<Graphics>().is_some_and(|g| g.rt_lamp_shadows)
 }
 
+/// The bounce light row set to `on`. Turned off while the device refused the bounce light, the rows
+/// that need it are settled with it (the outdoors row and the lamp shadows off, the look Faithful):
+/// the shared rule then greys them (nvf_settings_layout `NEEDS`), a greyed row takes no edit, and
+/// a refused bounce light cannot be turned on again, so a child left on would stay on, greyed by
+/// that rule, with no way to turn it off, against its note ([`REFUSED_NOTE`]). None of them runs
+/// without the bounce light anyway (the window is its exterior part, the look its tuning, the RT
+/// effects trace the room it keeps). Admitted or not asked, the children keep their values, as
+/// before.
+fn set_bounce(w: &mut World, on: bool) {
+    let refused = status_of(answer(Feature::Bounce)).is_some();
+    let mut g = w.resource_mut::<Graphics>();
+    g.rt_bounce_light = on;
+    if !on && refused {
+        g.rt_bounce_outdoors = false;
+        g.rt_bounce_look = Look::Faithful;
+        g.rt_lamp_shadows = false;
+    }
+}
+
 /// Whether `device` was made with ray queries (the refusal's kind).
 pub(crate) fn has_ray_queries(device: &wgpu::Device) -> bool {
     device.features().contains(wgpu::Features::EXPERIMENTAL_RAY_QUERY)
@@ -599,10 +649,11 @@ pub(crate) fn add_rows(app: &mut App, group: &'static str) {
             note: BOUNCE_NOTE,
             switches: SWITCHES,
             get: |w| w.resource::<Graphics>().rt_bounce_light,
-            set: |w, on| w.resource_mut::<Graphics>().rt_bounce_light = on,
+            set: set_bounce,
             slider: None,
         },
     );
+    app.add_systems(Update, hear_known_crash);
     // All four are read once at the start ([`set`], the run's [`choice`]): a change takes effect
     // at the next start, as their notes say.
     for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
@@ -968,10 +1019,12 @@ mod tests {
             assert_eq!(nvf_play::settings::flip(world, i), None, "{key}: not on again");
         }
         let i = row(world, LOOK_KEY);
-        // The bounce light now off, the look is greyed by the shared rule too; with it on again
-        // (as stored) the look is live and goes back to Faithful, then greys.
+        // The bounce light turned off while refused settled the look with it (`set_bounce`), so
+        // it is not left on behind the shared rule's greying: Faithful, and with the bounce light
+        // on again (as stored) greyed with the reason. (A look turned back by the player while the
+        // bounce light is on: a_known_crash_keeps_the_stored_rows_and_says_why.)
+        assert_eq!(world.resource::<Graphics>().rt_bounce_look, Look::Faithful, "the look settled with the bounce light");
         world.resource_mut::<Graphics>().rt_bounce_light = true;
-        assert!(nvf_play::settings::pick(world, i, "Faithful"), "the look back to Faithful");
         assert_eq!(status(world, LOOK_KEY), Some("No ray tracing on this GPU"));
         assert!(!nvf_play::settings::pick(world, i, "Pronounced"), "not past Faithful again");
         for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
@@ -979,40 +1032,102 @@ mod tests {
         }
     }
 
-    /// #8069: on an adapter the known-crash rule refuses (both bounce rows, the entry's and the
-    /// window's answers), a player's stored rows are kept; the rows say why while on, can be
-    /// turned off and then grey with the reason. The lamp shadows row, whose answer is the RT
-    /// effects' own, is not touched by it.
+    /// #8069: on an adapter the known-crash rule refuses (the bounce light's, the window's and the
+    /// RT effects' answers), every row a player stored on keeps its value and stays live with the
+    /// reason in its note; each can be turned off in either order, the bounce light first (which
+    /// settles the rows that need it, `set_bounce`) or last, and none can be turned on again.
+    /// Admitted, turning the bounce light off leaves the other rows as stored, as before.
     #[test]
     fn a_known_crash_keeps_the_stored_rows_and_says_why() {
         let _held = ANSWERS_HELD.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = App::new();
-        let mut g = Graphics::preset(Preset::Vanilla);
-        (g.rt_bounce_light, g.rt_bounce_outdoors, g.rt_bounce_look, g.rt_lamp_shadows) = (true, true, Look::Pronounced, true);
-        app.insert_resource(g);
+        app.insert_resource(Graphics::preset(Preset::Vanilla));
         add_rows(&mut app, "Graphics");
-        heard(Feature::Bounce, Answer::KnownCrash);
-        heard(Feature::Outdoors, Answer::KnownCrash);
-        heard(Feature::Effects, Answer::Unknown);
         let world = app.world_mut();
+        let all_on = |w: &mut World| {
+            let mut g = w.resource_mut::<Graphics>();
+            g.rt_bounce_light = true;
+            g.rt_bounce_outdoors = true;
+            g.rt_bounce_look = Look::Pronounced;
+            g.rt_lamp_shadows = true;
+        };
+        let stored = |w: &World| {
+            let g = w.resource::<Graphics>();
+            (g.rt_bounce_light, g.rt_bounce_outdoors, g.rt_bounce_look, g.rt_lamp_shadows)
+        };
         let row = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().index(key).expect(key);
         let status = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().disabled_status(w, row(w, key));
         let note = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().note_now(w, row(w, key));
         let why = "Off on this graphics driver (known crash)";
-        for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY] {
+        let children = [OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY];
+
+        // Admitted: the bounce light off leaves the rest as stored (greyed by the shared rule).
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::Admitted);
+        }
+        all_on(world);
+        let i = row(world, BOUNCE_KEY);
+        assert_eq!(nvf_play::settings::flip(world, i), Some(false));
+        assert_eq!(stored(world), (false, true, Look::Pronounced, true), "admitted: nothing settled");
+
+        // Refused by the rule, every row stored on: kept, live, the reason in each note.
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::KnownCrash);
+        }
+        all_on(world);
+        for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
             assert_eq!(status(world, key), None, "{key}: stored on, so live");
             assert!(note(world, key).is_some_and(|n| n.starts_with(why)), "{key}: the reason in the note");
         }
-        assert_eq!((status(world, LAMP_SHADOWS_KEY), note(world, LAMP_SHADOWS_KEY)), (None, None), "the RT effects' row: its own answer");
-        let g = world.resource::<Graphics>();
-        assert!(g.rt_bounce_light && g.rt_bounce_outdoors, "the stored values are kept");
-        let i = row(world, OUTDOORS_KEY);
-        assert_eq!(nvf_play::settings::flip(world, i), Some(false), "turned off");
-        assert_eq!(status(world, OUTDOORS_KEY), Some(why), "off, greyed with the reason");
-        assert_eq!(nvf_play::settings::flip(world, i), None, "not on again");
+        assert_eq!(stored(world), (true, true, Look::Pronounced, true), "the stored values are kept");
+
+        // Top-down: the bounce light off first settles the rest; every row then greys with the
+        // reason, and none takes an edit back on.
+        let i = row(world, BOUNCE_KEY);
+        assert_eq!(nvf_play::settings::flip(world, i), Some(false), "the bounce light turned off");
+        assert_eq!(stored(world), (false, false, Look::Faithful, false), "the rows that need it settled");
+        for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
+            assert_eq!(status(world, key), Some(why), "{key}: off, greyed with the reason");
+            assert_eq!(note(world, key), None, "{key}: its own note");
+        }
+        for key in [BOUNCE_KEY, OUTDOORS_KEY, LAMP_SHADOWS_KEY] {
+            let i = row(world, key);
+            assert_eq!(nvf_play::settings::flip(world, i), None, "{key}: not on again");
+        }
+        let look = row(world, LOOK_KEY);
+        assert!(!nvf_play::settings::pick(world, look, "Pronounced"), "the look not past Faithful again");
+
+        // Bottom-up: each row that needs the bounce light turned off (the look back to Faithful)
+        // while it is still on, then the bounce light; each greys with the reason as it goes.
+        all_on(world);
+        for key in [OUTDOORS_KEY, LAMP_SHADOWS_KEY] {
+            let i = row(world, key);
+            assert_eq!(nvf_play::settings::flip(world, i), Some(false), "{key}: turned off");
+            assert_eq!(status(world, key), Some(why), "{key}: off, greyed with the reason");
+        }
+        assert!(nvf_play::settings::pick(world, look, "Faithful"), "the look back to Faithful");
+        assert_eq!(status(world, LOOK_KEY), Some(why));
+        let i = row(world, BOUNCE_KEY);
+        assert_eq!(nvf_play::settings::flip(world, i), Some(false), "the bounce light turned off last");
+        assert_eq!(stored(world), (false, false, Look::Faithful, false));
+        for key in children {
+            assert_eq!(status(world, key), Some(why), "{key}: greyed with the reason, not the shared rule's");
+        }
         for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
             heard(f, Answer::Unknown);
         }
+    }
+
+    /// #8069: the start's answer ([`hear_known_crash`]) refuses the rows only where the rule names
+    /// the adapter and the device has ray queries; overridden by the developer aid, or without ray
+    /// queries (the features say no ray tracing when they start), nothing is heard at the start.
+    #[test]
+    fn the_known_crash_is_heard_at_the_start_only_where_the_rule_names_the_adapter() {
+        use crate::rtgi_volume::DriverRule;
+        assert!(known_crash_at_start(DriverRule::KnownCrash, true));
+        assert!(!known_crash_at_start(DriverRule::KnownCrash, false), "no ray queries: no ray tracing, as before");
+        assert!(!known_crash_at_start(DriverRule::Overridden, true), "the aid admits it");
+        assert!(!known_crash_at_start(DriverRule::Clear, true));
     }
 
     #[test]

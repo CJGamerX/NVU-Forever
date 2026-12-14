@@ -118,12 +118,13 @@ pub(crate) fn shared_budget() -> nvf_rtgi_live::Budget {
     BUDGET.get_or_init(nvf_rtgi_live::Budget::default).clone()
 }
 
-/// The known-crash rule (#8069, admit.rs [`admit::driver_rule`]) for `adapter` in this build: a
-/// Windows build, under Wine or not (wine.rs), and the developer aid [`KNOWN_CRASH_AID`]. Asked by
-/// the entry's stage one (entry/device.rs) and the exterior window's (rtgi_window/render.rs)
-/// before their own, so that both rows are refused alike.
-pub(crate) fn driver_rule(adapter: &bevy::render::renderer::RenderAdapter) -> DriverRule {
-    let info = adapter.get_info();
+/// The known-crash rule (#8069, admit.rs [`admit::driver_rule`]) for the adapter `info` describes
+/// in this build: a Windows build, under Wine or not (wine.rs), and the developer aid
+/// [`KNOWN_CRASH_AID`]. Asked by the entry's stage one (entry/device.rs), the exterior window's
+/// (rtgi_window/render.rs) and the RT effects' (rt_shadows/render.rs `prepare`), each after its
+/// ray-query check, and once at the start for the settings page (rt_settings.rs
+/// `hear_known_crash`), so that every ray-traced row is refused alike.
+pub(crate) fn driver_rule(info: &wgpu::AdapterInfo) -> DriverRule {
     let windows = cfg!(windows);
     let wine = windows && crate::wine::version().is_some();
     admit::driver_rule(info.vendor, info.device_type, windows, wine, crate::dev_aids::var(KNOWN_CRASH_AID).as_deref() == Some("1"))

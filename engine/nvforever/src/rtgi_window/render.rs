@@ -64,27 +64,24 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>) {
     let (Some(device), Some(queue), Some(adapter), Some(layouts)) = (&gpu.device, &gpu.queue, &gpu.adapter, &gpu.layouts) else { return };
     let hook_failed = hook_state() == HookState::Failed;
     // The known-crash rule (#8069, rtgi_volume/admit.rs `driver_rule`), as the entry's stage one
-    // asks it: both rows refused alike.
-    let rule = driver_rule(adapter);
-    let known_crash = !hook_failed && rule == DriverRule::KnownCrash;
+    // asks it, after the ray queries (the device's features, nothing made): both rows refused alike.
+    let rule = driver_rule(&adapter.get_info());
+    let rays = crate::rt_settings::has_ray_queries(device.wgpu_device());
+    let known_crash = !hook_failed && rays && rule == DriverRule::KnownCrash;
     let answer = if hook_failed {
         Err("the lighting hook is not installed".to_string())
     } else if known_crash {
         Err(KNOWN_CRASH_WHY.to_string())
     } else {
-        if rule == DriverRule::Overridden {
-            info!("rtgi window: the device: the known-crash rule (#8069) admitted anyway by test aid {KNOWN_CRASH_AID}");
-        }
         window_device(device, adapter, layouts)
     };
+    if rule == DriverRule::Overridden && answer.is_ok() {
+        info!("rtgi window: the device: the known-crash rule (#8069) admitted anyway by test aid {KNOWN_CRASH_AID}");
+    }
     // For the settings page (rt_settings.rs): the device's answer (the known-crash rule's as its
     // own); a hook that failed is none.
     if !hook_failed {
-        let page = if known_crash {
-            crate::rt_settings::Answer::KnownCrash
-        } else {
-            crate::rt_settings::Answer::of_result(&answer, crate::rt_settings::has_ray_queries(device.wgpu_device()))
-        };
+        let page = if known_crash { crate::rt_settings::Answer::KnownCrash } else { crate::rt_settings::Answer::of_result(&answer, rays) };
         crate::rt_settings::heard(crate::rt_settings::Feature::Outdoors, page);
     }
     match &answer {

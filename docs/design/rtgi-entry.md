@@ -41,22 +41,38 @@ same cell is another visit, and so is a load.
    2.6 s, and a first visit ran out of its limit waiting for them.
 
    **The known-crash rule (#8069).** [design: the project user's decision, 14 Dec 2026, a
-   stopgap] Before stage one, and before the kernels are begun, the adapter is asked whether it is
-   AMD's (PCI vendor 0x1002), integrated, and driven by AMD's own Windows driver, recognised as a
-   Windows build not running under Wine or Proton (`admit.rs` `driver_rule`; no driver name is
-   matched). Such an adapter refuses the bounce light, this entry and the exterior window alike
-   (rtgi_window/render.rs asks the same rule): nothing is made, one line for the run, `rtgi entry:
-   the device: refused, off on this graphics driver for a known crash (... issue #8069); stock light
-   in every interior, nothing taken` (and the window's), and the rows say `Off on this graphics
-   driver (known crash)` (rt_settings.rs `Answer::KnownCrash`): greyed while off, and while stored
-   on kept on, with the reason in the note, so the player can turn them off. [observed, 14 Dec
-   2026, Radeon 780M, AMD Windows driver 26.11.2, three builds including main with #7985] With the
-   rows on the device was lost about 20 to 28 s into the Prospector Saloon and about 55 s outdoors
-   at Goodsprings; with them off the same runs completed. The lost-room guard ([Refusals](#refusals), #7974)
-   cannot prevent a room's first crash, and the outdoor window has no such mark. Linux (Mesa's
-   RADV, the Steam Deck), discrete AMD cards and other vendors are admitted as before. Developer
-   aid: `NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH=1` admits such an adapter anyway (a line says so), to
-   study the crash; a build without the aids has no such override.
+   stopgap] After the ray queries (the device's features, which make nothing; a device without
+   them is refused as before and the rows say no ray tracing) and before the rest of stage one and
+   the kernels, the adapter is asked whether it is AMD's (PCI vendor 0x1002), integrated, and
+   driven by AMD's own Windows driver, recognised as a Windows build not running under Wine or
+   Proton (`admit.rs` `driver_rule`; no driver name is matched). Such an adapter refuses the bounce
+   light and everything that needs it: this entry, the exterior window (rtgi_window/render.rs) and
+   the RT effects (rt_shadows/render.rs `prepare`: their pipeline, structures and textures are not
+   made) ask the same rule. Nothing is made; one line each for the run, `rtgi entry: the device:
+   refused, off on this graphics driver for a known crash (... issue #8069); stock light in every
+   interior, nothing taken` (the window's and the RT effects' the same way).
+
+   The settings page does not wait for a feature to start: once at the start, as soon as the
+   renderer is there, the rule refuses all four ray-traced rows (rt_settings.rs
+   `hear_known_crash`, one line), whether or not they are on, so they say `Off on this graphics
+   driver (known crash)` from the first start and a row that is off cannot be turned on. A row a
+   player stored on keeps its value and stays live with the reason in its note, so it can be
+   turned off: the others first, or the bounce light first, which then settles the rows that need
+   it (outdoors and lamp shadows off, the look Faithful; `set_bounce`, for any refusal of the
+   bounce light), since a row greyed by the shared rule takes no edit. Every other refusal is
+   still heard only when its feature starts.
+
+   [observed, 14 Dec 2026, Radeon 780M, AMD Windows driver 26.11.2, three builds including main
+   with #7985] With the rows on the device was lost about 20 to 28 s into the Prospector Saloon and
+   about 55 s outdoors at Goodsprings; with them off the same runs completed. The run log's adapter
+   line gave vendor 4098 (0x1002), `IntegratedGpu`, driver "AMD proprietary driver", Vulkan. The
+   lost-room guard ([Refusals](#refusals), #7974) cannot prevent a room's first crash, and the
+   outdoor window has no such mark. Linux (Mesa's RADV, the Steam Deck), discrete AMD cards and
+   other vendors are admitted as before. Developer aid: `NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH=1`
+   admits such an adapter anyway, to study the crash (a line says so once the device is then
+   admitted); a build without the aids has no such override. The developer aids
+   `NVF_PLAY_DEBUG_RTGI_MADE` and `NVF_PLAY_DEBUG_RTGI_FRAME_GPU` do not ask the rule: neither
+   traces rays.
 3. **Warm.** The empty texture is asked for at once (5b's `RtgiRequest::empty`, revision 1), so the
    pipelines that read a volume are made under the screen while the room is solved.
 4. **Taken.** In the first `Last` frame with the destination's root there, its streaming settled and

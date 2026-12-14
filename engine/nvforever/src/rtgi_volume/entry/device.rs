@@ -156,8 +156,8 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>, mut told: L
             s.kernels_asked = true;
             // [design, #8069] Not on an adapter the known-crash rule refuses (admit.rs
             // `driver_rule`; stage one below says the refusal): nothing of the bounce light's is
-            // made there.
-            if driver_rule(adapter) != DriverRule::KnownCrash {
+            // made there. Asked only of a device with ray queries, as the filter above.
+            if driver_rule(&adapter.get_info()) != DriverRule::KnownCrash {
                 if s.live_wanted {
                     let live = live_writes(adapter.get_texture_format_features(FORMAT), &device.limits());
                     match &live {
@@ -175,8 +175,12 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>, mut told: L
     }
     if s.capability.is_none() && hook_state() != HookState::Pending {
         if let (Some(device), Some(queue), Some(adapter), Some(layouts)) = (&gpu.device, &gpu.queue, &gpu.adapter, &gpu.layouts) {
-            let rule = driver_rule(adapter);
-            let known_crash = !s.refuse && hook_state() != HookState::Failed && rule == DriverRule::KnownCrash;
+            // The known-crash rule (#8069) after the ray queries, which the device's features answer
+            // with nothing made: a device without them is refused by stage one as before, and the
+            // page says no ray tracing there.
+            let rule = driver_rule(&adapter.get_info());
+            let rays = crate::rt_settings::has_ray_queries(device.wgpu_device());
+            let known_crash = !s.refuse && hook_state() != HookState::Failed && rays && rule == DriverRule::KnownCrash;
             let answer = if s.refuse {
                 Err("test aid NVF_PLAY_DEBUG_RTGI_ENTRY_UNSUPPORTED".to_string())
             } else if hook_state() == HookState::Failed {
@@ -184,15 +188,15 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>, mut told: L
             } else if known_crash {
                 Err(KNOWN_CRASH_WHY.to_string())
             } else {
-                if rule == DriverRule::Overridden {
-                    info!("rtgi entry: the device: the known-crash rule (#8069) admitted anyway by test aid {KNOWN_CRASH_AID}");
-                }
                 stage_one(device, adapter, layouts)
             };
+            if rule == DriverRule::Overridden && answer.is_ok() {
+                info!("rtgi entry: the device: the known-crash rule (#8069) admitted anyway by test aid {KNOWN_CRASH_AID}");
+            }
             // For the settings page (rt_settings.rs): the device's answer (a test aid's refusal as
             // a short one, the known-crash rule's as its own); a hook that failed is none.
             if s.refuse || hook_state() != HookState::Failed {
-                let rays = s.refuse || crate::rt_settings::has_ray_queries(device.wgpu_device());
+                let rays = s.refuse || rays;
                 let page = if known_crash { crate::rt_settings::Answer::KnownCrash } else { crate::rt_settings::Answer::of_result(&answer, rays) };
                 crate::rt_settings::heard(crate::rt_settings::Feature::Bounce, page);
             }
