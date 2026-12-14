@@ -586,6 +586,16 @@ fn consume_sounds(lo: &LoadOrder) -> (u32, HashMap<FormId, FormId>) {
     (records, out)
 }
 
+impl UiSounds {
+    /// The Editor ID of the sound `item` makes when used (its ALCH consume sound), if it
+    /// names one that exists: what tells eating from drinking and injecting (the stand-ins'
+    /// use animations, `puppet_use.rs` in the game).
+    pub fn consume_sound_edid(&self, sfx: &Sfx, item: u32) -> Option<String> {
+        let sound = self.consume.get(&FormId(item))?;
+        sfx.forms.sounds.get(sound)?.edid.clone()
+    }
+}
+
 fn init(mut commands: Commands, d: Res<PlayWorld>) {
     let (records, consume) = consume_sounds(d.lo);
     info!("ui sounds: {records} ALCH records, {} name a consume sound", consume.len());

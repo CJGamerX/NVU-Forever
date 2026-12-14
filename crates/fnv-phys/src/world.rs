@@ -784,6 +784,9 @@ impl PhysWorld {
                     self.w.colliders[c].set_solver_groups(crate::actors::NO_CONTACTS);
                 }
             }
+            if o.motion != Motion::Dynamic {
+                self.set_actor_only_contacts(body, o.layer);
+            }
             if o.motion == Motion::Dynamic {
                 self.set_mass(body, o.material.mass);
                 self.heavy_unpushed(body);
@@ -829,6 +832,26 @@ impl PhysWorld {
             }
         }
         n
+    }
+
+    /// A fixed body on a layer that stops actors only ([`crate::layers::actor_only`], the
+    /// Actor Zone): no contact pairs, so loose bodies (clutter, debris, ragdolls, vehicles)
+    /// pass it, while the character controller, whose moves are queries that test no
+    /// groups, still stops at it [documented: GECK wiki "Collision layer", ACTOR ZONE:
+    /// "Actors cannot go through this, but everything else can", as quoted in #7227].
+    /// Any other layer gets the default groups back, so a script's layer change
+    /// (`set_script_layer`) works both ways. Fixed bodies only: a dynamic body without
+    /// contacts would fall through the floor.
+    pub(crate) fn set_actor_only_contacts(&mut self, body: RigidBodyHandle, layer: u8) {
+        let Some(b) = self.w.bodies.get(body) else { return };
+        if !b.is_fixed() {
+            return;
+        }
+        let groups = if crate::layers::actor_only().contains(layer) { crate::actors::NO_CONTACTS } else { InteractionGroups::all() };
+        for c in b.colliders().to_vec() {
+            self.w.colliders[c].set_collision_groups(groups);
+            self.w.colliders[c].set_solver_groups(groups);
+        }
     }
 
     /// A dynamic body heavier than [`crate::character::PUSH_MAX_MASS`]: no contacts

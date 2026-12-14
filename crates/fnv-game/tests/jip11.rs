@@ -339,6 +339,44 @@ fn condition_penalties_honor_stewie_tweaks_and_script_overrides() {
     assert_eq!(g.weapon_condition_mult(0.0), 0.0);
 }
 
+/// #7045: the player's light reads what the engine measured at the last round with no NPC
+/// measuring the player (none was, here), and the next round's value replaces it; an
+/// NPC no round measured still reads 0.
+#[test]
+fn player_light_amount_follows_each_round_without_watchers() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert_eq!(n(&mut g, "player.GetActorLightAmount"), 0.0, "no round yet");
+    g.set_player_light(36.08);
+    assert!((n(&mut g, "player.GetActorLightAmount") - 36.08).abs() < 1e-9);
+    // Another place, the next round: the new value, not the old.
+    g.set_player_light(82.35);
+    assert!((n(&mut g, "player.GetActorLightAmount") - 82.35).abs() < 1e-9);
+    assert_eq!(n(&mut g, "MarkRef.GetActorLightAmount"), 0.0, "an NPC is recorded only by its pairs");
+}
+
+/// #7045 follow-up: an NPC's light is what the current round measured; at the next round
+/// that measures it in no pair (out of reach, another cell) it reads 0 again, not the last
+/// value, while the player's own light stays.
+#[test]
+fn npc_light_amount_is_forgotten_by_a_round_that_does_not_measure_it() {
+    use fnv_game::detection::{Settings, Situation};
+    let f = fixture();
+    let mut g = game(&f);
+    let seen = Situation { distance: 300.0, line_of_sight: true, in_view: true, light: 64.3, ..Default::default() };
+    g.set_player_light(82.35);
+    g.begin_detection_round();
+    g.detect(&Settings::default(), FormId::PLAYER_REF, FormId(MARK), &seen);
+    g.end_detection_round();
+    assert!((n(&mut g, "MarkRef.GetActorLightAmount") - 64.3).abs() < 1e-9, "measured this round");
+    // The next round: the player alone, MarkRef measured by no pair.
+    g.set_player_light(36.08);
+    g.begin_detection_round();
+    g.end_detection_round();
+    assert_eq!(n(&mut g, "MarkRef.GetActorLightAmount"), 0.0, "not measured this round");
+    assert!((n(&mut g, "player.GetActorLightAmount") - 36.08).abs() < 1e-9);
+}
+
 #[test]
 fn get_actor_velocity_alt_honors_get_local_flag() {
     let f = fixture();

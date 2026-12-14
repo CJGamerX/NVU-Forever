@@ -5,8 +5,9 @@
 //! The text is the game's font 7 (`baked-in_monofonto_large.fnt`, the HUD's corner
 //! messages' font) set as glyphs of its texture as the HUD sets it
 //! (`nvf_play::interface::set_line`), at [`TEXT_SCALE`] of the HUD's size and the UI
-//! scale; without the game's font (no game data) Bevy's own font stands in, in the same
-//! layout. Labels are drawn dim and values full in the HUD's colour
+//! scale, or in the sharp font as the HUD while the Menu Font row says Sharp
+//! (`nvf_play::vector_font::screen_face`); without the game's font (no game data) Bevy's
+//! own font stands in, in the same layout. Labels are drawn dim and values full in the HUD's colour
 //! (`nvf_play::interface::amber`, so the settings' HUD colour holds here too); a row that
 //! warns gets its label at full brightness and a `!` mark beside it, never another
 //! colour [design: issue #1868].
@@ -70,22 +71,37 @@ const GRAPH_PX: (u32, u32) = (8, 2048);
 #[derive(Component)]
 pub(super) struct PanelRoot;
 
-/// What the panel is drawn with: font 7 (or its stand-in).
+/// What the panel is drawn with: font 7 (or its stand-in), in the sharp font while the Menu
+/// Font row says Sharp (`nvf_play::vector_font::screen_face`).
 pub(super) struct Kit {
     face: Face,
     /// Whether there was game data to read the font from; a kit made without it is made
     /// again once the data is there.
     pub(super) had_data: bool,
+    /// The letters it was made in (`nvf_play::vector_font::letters`): made again on a change.
+    pub(super) letters: u32,
     mark_width: f32,
+    /// Where the rows' letters stand under their tops: font 7's, in either letters, so the
+    /// sharp ones stand on the game's line.
+    base: f32,
 }
 
 impl Kit {
     pub(super) fn load(data: Option<&GameData>, images: &mut Assets<Image>, formats: Option<&CompressedImageFormatSupport>) -> Kit {
         // Font 7 [documented: Fallout_default.ini `sFontFile_7`]; the stand-in as the
         // corner messages' (`nvf_play::corner_messages`).
-        let face = face(FONT_FILES[6], plain_font(36.0, 17.0), data, images, bc_supported(formats));
+        let letters = nvf_play::vector_font::letters();
+        let raster = face(FONT_FILES[6], plain_font(36.0, 17.0), data, images, bc_supported(formats));
+        let base = line_base(&raster);
+        let face = nvf_play::vector_font::screen_face(raster, FONT_FILES[6], images);
         let mark_width = face.font.width(MARK);
-        Kit { had_data: data.is_some(), face, mark_width }
+        Kit { had_data: data.is_some(), letters, face, mark_width, base }
+    }
+
+    /// Whether lines are set in the face (the game's glyphs or the sharp font), not Bevy's
+    /// stand-in font.
+    fn set(&self) -> bool {
+        self.face.image.is_some() || self.face.vector.is_some()
     }
 }
 
@@ -100,7 +116,9 @@ pub(super) struct Measured {
 /// units), to them: it never shrinks, so the backing does not jump as the numbers change.
 pub(super) fn measure(kit: &Kit, rows: &[Row], width: &mut f32) -> Measured {
     let font = &kit.face.font;
-    let values: Vec<_> = rows.iter().map(|r| tabular(font, &r.value)).collect();
+    // Sharp: each value as the sharp letters draw it ([`sharp_value`]); the game's font sets
+    // them with even-width figures ([`tabular`]).
+    let values: Vec<_> = rows.iter().map(|r| match &kit.face.vector { Some(v) => sharp_value(font, v.shift, &r.value), None => tabular(font, &r.value) }).collect();
     let widest = values.iter().map(|l| l.width).fold(0.0, f32::max);
     let label_width = rows.iter().map(|r| font.width(r.label)).fold(0.0, f32::max);
     let label_column = label_width + MARK_GAP + kit.mark_width;
@@ -121,7 +139,7 @@ pub(super) fn graph_pixels(kit: &Kit, width: f32, view_height: u32) -> (u32, u32
 
 /// Spawn the panel of `rows` at the top right, `width` wide ([`measure`]); the graph row
 /// shows `graph`.
-pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: &Measured, width: f32, graph: Option<Handle<Image>>) {
+pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: &Measured, width: f32, graph: Option<Handle<Image>>, images: &mut Assets<Image>) {
     if rows.is_empty() {
         return;
     }
@@ -135,7 +153,7 @@ pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: 
     let Measured { values, label_column } = measured;
     let label_column = *label_column;
     let pitch = font.size;
-    let base = line_base(&kit.face);
+    let base = kit.base;
     let node = Node {
         position_type: PositionType::Absolute,
         top,
@@ -145,8 +163,21 @@ pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: 
         min_width: u(width),
         ..default()
     };
-    commands.spawn((PanelRoot, node, BackgroundColor(Color::BLACK.with_alpha(BACKING)), GlobalZIndex(Z), Pickable::IGNORE)).with_children(|panel| {
-        bracket(panel);
+    // Sharp: the bracket in vector with the dark glow and the backing baked on its pixels, at
+    // the panel's own faint darkness ([`sharp_bracket`]) [design:
+    // "check all box UIs and make sure they have their Sharp font version"]. The game's font
+    // keeps upstream's fill and lines.
+    let sharp = nvf_play::vector_menu::on();
+    let backing = if sharp { Color::NONE } else { Color::BLACK.with_alpha(BACKING) };
+    commands.spawn((PanelRoot, node, BackgroundColor(backing), GlobalZIndex(Z), Pickable::IGNORE)).with_children(|panel| {
+        if sharp {
+            // In the HUD's units, so its line is the HUD's (`nvf_play::vector_hud::LINE`).
+            let _hud = units_at(ui_scale());
+            let (w, h) = (width * TEXT_SCALE, panel_height(rows, pitch) * TEXT_SCALE);
+            nvf_play::vector_menu::spawn_shaded(panel, &sharp_bracket(w, h), 0.0, 0.0, amber(BRACKET), Color::BLACK.with_alpha(BACKING), images);
+        } else {
+            bracket(panel);
+        }
         for (row, value) in rows.iter().zip(values) {
             if row.graph {
                 // Across the inner width, given outright: a percentage of the panel, whose
@@ -169,9 +200,10 @@ pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: 
                     }
                 });
                 line.spawn(Node { width: u(value.width), height: u(pitch), ..default() }).with_children(|cell| {
-                    match kit.face.image {
-                        Some(_) => set_line(cell, &kit.face, value, 0.0, base, amber(VALUE)),
-                        None => stand_in(cell, kit, &row.value, 0.0, base, amber(VALUE)),
+                    if kit.set() {
+                        set_line(cell, &kit.face, value, 0.0, base, amber(VALUE));
+                    } else {
+                        stand_in(cell, kit, &row.value, 0.0, base, amber(VALUE));
                     }
                 });
             });
@@ -200,14 +232,30 @@ fn tabular(font: &Font, s: &str) -> Line {
     line
 }
 
+/// `s` as the sharp letters draw it, measured in their face (`font`, the sharp font's table,
+/// `nvf_play::vector_font::screen_face`): a sharp line is drawn as its words and spaces
+/// (`fnv_font::Line::text_spaced`), not glyph by glyph at its places, so the value is set as
+/// that text, and its width is the text's and `shift` more, as far right of its place as a
+/// sharp line is drawn (`nvf_play::interface::VectorFace::shift`). [`tabular`]'s even-width
+/// cells measured the value narrower than it was drawn: each padding space, a figure wide
+/// there, came out as up to three of the face's spaces, and the shift was not counted, so the
+/// frame rate row ran past the panel's right edge and its bracket [design:
+/// "the Framerate monitor box/text does not fit correctly"]. Now the value ends
+/// [`PAD_BRACKET`] before the panel's right edge, as the label starts [`PAD`] and the same
+/// shift after its left edge.
+fn sharp_value(font: &Font, shift: f32, s: &str) -> Line {
+    let mut line = font.lines(s, None).into_iter().next().unwrap_or_default();
+    line.width += shift;
+    line
+}
+
 /// A line of text in a cell: the game's glyphs, or the stand-in's text.
 fn text(cell: &mut ChildSpawnerCommands, kit: &Kit, s: &str, x: f32, base: f32, color: Color) {
-    match kit.face.image {
-        Some(_) => {
-            let line = kit.face.font.lines(s, None).into_iter().next().unwrap_or_default();
-            set_line(cell, &kit.face, &line, x, base, color);
-        }
-        None => stand_in(cell, kit, s, x, base, color),
+    if kit.set() {
+        let line = kit.face.font.lines(s, None).into_iter().next().unwrap_or_default();
+        set_line(cell, &kit.face, &line, x, base, color);
+    } else {
+        stand_in(cell, kit, s, x, base, color);
     }
 }
 
@@ -220,13 +268,32 @@ fn stand_in(cell: &mut ChildSpawnerCommands, kit: &Kit, s: &str, x: f32, base: f
     });
 }
 
+/// The panel's height in the text's units: its padding and its rows, `pitch` each, the
+/// frame graph's [`GRAPH_PITCHES`] of them.
+fn panel_height(rows: &[Row], pitch: f32) -> f32 {
+    2.0 * PAD.1 + rows.iter().map(|r| if r.graph { pitch * GRAPH_PITCHES } else { pitch }).sum::<f32>()
+}
+
+/// The bracket with Sharp on, for a panel `w` by `h` in the HUD's units: the line down its
+/// right side the whole height and the arms turning in at the top and the bottom
+/// ([`BRACKET_ARM`] long, at the HUD's size), [`nvf_play::vector_menu::LINE`] thick and
+/// joined in the corners, over the panel's backing on the lines' pixels.
+fn sharp_bracket(w: f32, h: f32) -> nvf_play::vector_menu::Drawing {
+    let arm = BRACKET_ARM * TEXT_SCALE;
+    nvf_play::vector_menu::Drawing::new(w, h).vline_left(w, 0.0, h).hline(w - arm, w, 0.0).hline_up(w - arm, w, h).fill(0.0, 0.0, w, h)
+}
+
 /// The bracket on the panel's outer side: a line down its whole height, turning in at the
-/// top and the bottom.
+/// top and the bottom. Its line is a whole number of pixels (`nvf_play::interface::line`):
+/// at the panel's 0.6 of the HUD's size [`BRACKET_LINE`] is 1.35 pixels at 1080 lines, and a
+/// node that thin came out 1 or 2 pixels by where it stood [design: the scaling
+/// review].
 fn bracket(panel: &mut ChildSpawnerCommands) {
     let color = BackgroundColor(amber(BRACKET));
     let edge = |n: Node| Node { right: Val::Px(0.0), ..n };
-    let down = Node { position_type: PositionType::Absolute, top: Val::Px(0.0), bottom: Val::Px(0.0), width: u(BRACKET_LINE), ..default() };
-    let arm = Node { position_type: PositionType::Absolute, width: u(BRACKET_ARM), height: u(BRACKET_LINE), ..default() };
+    let thick = nvf_play::interface::line(BRACKET_LINE);
+    let down = Node { position_type: PositionType::Absolute, top: Val::Px(0.0), bottom: Val::Px(0.0), width: thick, ..default() };
+    let arm = Node { position_type: PositionType::Absolute, width: u(BRACKET_ARM), height: thick, ..default() };
     panel.spawn((edge(down), color));
     panel.spawn((edge(Node { top: Val::Px(0.0), ..arm.clone() }), color));
     panel.spawn((edge(Node { bottom: Val::Px(0.0), ..arm }), color));
@@ -249,6 +316,30 @@ mod tests {
         Font { size: 20.0, texture: String::new(), glyphs, extra: Default::default() }
     }
 
+    /// With Sharp the bracket is the kit's lines on the panel's
+    /// right edge, joined in its corners, over the backing to their pixels.
+    #[test]
+    fn the_sharp_bracket_closes_the_panels_right_side() {
+        use nvf_play::vector_menu::LINE;
+        let row = |graph: bool| Row { label: "FPS", value: String::new(), warn: false, graph };
+        let h = panel_height(&[row(false), row(false), row(true)], 20.0);
+        assert_eq!(h, 2.0 * PAD.1 + 40.0 + 20.0 * GRAPH_PITCHES);
+        let d = sharp_bracket(300.0, h);
+        let r: Vec<Rect> = d
+            .parts
+            .iter()
+            .map(|p| match &p.form {
+                nvf_play::vector_hud::Form::Rect(r) => *r,
+                _ => panic!("a line is a rectangle"),
+            })
+            .collect();
+        let arm = BRACKET_ARM * TEXT_SCALE;
+        assert_eq!(r[0], Rect::new(300.0 - LINE, 0.0, 300.0, h), "down the right side");
+        assert_eq!(r[1], Rect::new(300.0 - arm, 0.0, 300.0, LINE), "the top arm into its corner");
+        assert_eq!(r[2], Rect::new(300.0 - arm, h - LINE, 300.0, h), "the bottom arm into its corner");
+        assert_eq!(d.fills, vec![Rect::new(0.0, 0.0, 300.0, h)]);
+    }
+
     #[test]
     fn values_of_one_pattern_are_as_wide_whatever_their_digits() {
         let f = uneven();
@@ -259,6 +350,20 @@ mod tests {
         for (ga, gb) in a.glyphs.iter().zip(&b.glyphs).filter(|(g, _)| g.code == b'.' || g.code == b'm') {
             assert_eq!(ga.x, gb.x);
         }
+    }
+
+    /// In the sharp letters a value is measured as it is drawn,
+    /// its text with the spaces as written and the line's shift; set in even-width cells the
+    /// same value is drawn wider than the cells measure, past the panel's edge.
+    #[test]
+    fn a_sharp_value_is_as_wide_as_it_is_drawn() {
+        let f = uneven();
+        let s = " 90  11.1 ms";
+        let line = sharp_value(&f, 3.0, s);
+        assert_eq!(line.text_spaced(&f), s, "drawn as written");
+        assert_eq!(line.width, f.width(s) + 3.0, "the text's width and the shift");
+        let cells = tabular(&f, s);
+        assert!(f.width(&cells.text_spaced(&f)) > cells.width, "the cells' padding spaces drawn wider than measured");
     }
 
     #[test]
