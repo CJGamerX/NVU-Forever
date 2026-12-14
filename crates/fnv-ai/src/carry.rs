@@ -1798,15 +1798,16 @@ impl Ai {
 
     /// Left alone after a push: back to the place of its package when the push took it
     /// out of it [hypothesis: the game's package has the actor at its location again;
-    /// not captured]. A sandboxing actor goes on from where it is, a patrol from its
-    /// next point.
+    /// not captured]. A sandboxing actor goes on from where it is while it is within its
+    /// area (one pushed off it walks back first, #5543), a patrol from its next point.
     fn back_after_push(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
         self.agents.get_mut(&actor).expect("listed").pushed_at = None;
         self.back_to_package(game, nav, actor, |package, away| AiEvent::PushedBack { package, away });
     }
 
-    /// An actor taken out of its package's place (a push, a random conversation) goes back
-    /// there, unless it sandboxes (it goes on from where it is), waits at a patrol point
+    /// An actor taken out of its package's place (a push, a random conversation, a search
+    /// or flight) goes back there, unless it sandboxes within its area (it goes on from
+    /// where it is; one off the area walks back first), waits at a patrol point
     /// or carries out a Dialogue package. `why` is logged before the trip, with the
     /// package and how far away its place is.
     pub(crate) fn back_to_package(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, why: impl FnOnce(FormId, f32) -> AiEvent) {
@@ -1815,15 +1816,24 @@ impl Ai {
             self.back_home(game, nav, actor);
             return;
         }
-        // A guard's wander off its area (in another cell after a flight through a door,
-        // or outside its circle) is given up: the guard goes back to the wander's area,
-        // its goal from now, and wanders again from there (`settle`). A "near current
-        // location" guard (`Goal::Here`) so keeps the area it began in [design, #2027].
+        // A sandbox off its area (in another cell after a flight through a door or a
+        // chase, or outside its circle or height band: `Sandbox::off_area`) is given up,
+        // with any furniture or marker kept for its next choice: the actor goes back to
+        // the area, its goal from now, and sandboxes again from there (`settle`). Left
+        // as it was, it chose among the area's objects and spots from where it stood,
+        // pairing the area's coordinates with another cell (#5543). A "near current
+        // location" sandbox or guard (`Goal::Here`) so keeps the area it began in
+        // [design, #2027 for a guard's wander, #5543 for every Sandbox and Wander].
         let here = Place { space: a.walker.space, pos: a.walker.feet };
-        if let Some((place, radius)) = a.sandbox.as_ref().filter(|s| s.off_guard_area(here)).map(Sandbox::area) {
+        if let Some((place, radius)) = a.sandbox.as_ref().filter(|s| s.off_area(here)).map(Sandbox::area) {
+            if self.agents[&actor].using.is_some() {
+                self.set_using(game, actor, None);
+            }
+            self.release(actor);
             let a = self.agents.get_mut(&actor).expect("listed");
             a.sandbox = None;
-            a.goal = Some(Goal::Near { place, radius, reference: None });
+            // An "in cell" area (no radius) is the cell itself, anywhere in it.
+            a.goal = Some(if radius.is_finite() { Goal::Near { place, radius, reference: None } } else { Goal::Inside { space: place.space, at: place } });
         }
         let a = &self.agents[&actor];
         // A patroller taken off its point during the point's idle time (a random
@@ -3382,10 +3392,13 @@ impl Ai {
         // do (`Ai::plan`): Freeside's chased rat (VFSChasedRatEscapingPackage, Sandbox,
         // Always Run) walked at 56 units/s with the child running after it (#4487).
         let running = self.agents[&actor].package.and_then(|p| game.package_def(&p)).is_some_and(|d| d.has(flags::ALWAYS_RUN));
-        let speed = if running { self.pace(game, actor, true) } else { self.calm_speeds(actor).walk };
+        // Its walk at the package's pace (`Ai::pace`): Always Sneak's fMoveSneakMult and
+        // the drawn walk share, as the package's other walks (#5543).
+        let speed = self.pace(game, actor, running);
+        let own = Ai::walk_pace_of(game, actor, running, speed);
         let a = self.agents.get_mut(&actor).expect("listed");
-        // A package's walk: [`Ai::repace_walk`] gives it the drawn walk; a run is not one.
-        (a.walker.speed, a.walk_pace) = (speed, (!running).then_some((1.0, speed)));
+        // A package's walk: [`Ai::repace_walk`] keeps it at the drawn walk; a run is not one.
+        (a.walker.speed, a.walk_pace) = (speed, own);
         match a.walker.go_to(nav, to, &params) {
             Ok(path) => {
                 let walk = path.length;
@@ -3813,6 +3826,10 @@ impl Ai {
             return true;
         }
         self.set_using(game, actor, None);
+        // The sandbox goes, and with it what was kept for its next choice (#5543).
+        if self.agents[&actor].sandbox.is_some() {
+            self.release(actor);
+        }
         let params = self.path_params(game, actor);
         let speed = self.pace(game, actor, false);
         let a = self.agents.get_mut(&actor).expect("listed");
@@ -3878,6 +3895,10 @@ impl Ai {
             }
             (Some((seq, stand, target)), order) if order != Some(seq) => {
                 self.set_using(game, actor, None);
+                // The sandbox goes, and with it what was kept for its next choice (#5543).
+                if self.agents[&actor].sandbox.is_some() {
+                    self.release(actor);
+                }
                 let params = self.path_params(game, actor);
                 let speed = self.pace(game, actor, false);
                 let arrive = self.cfg.arrive;
