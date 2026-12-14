@@ -102,7 +102,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "physics.write",
         "Change movement and physics",
-        &["physics-movement"],
+        &["physics-movement", "player-facing"],
     ),
     v02(
         "input.bind",
@@ -263,6 +263,7 @@ const V03_GATED: &[&str] = &[
     "world-sim",
     "events-v03",
     "pad-input",
+    "player-facing",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -380,6 +381,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),
         "pad-input" => Some("input.bind"),
+        "player-facing" => Some("physics.write"),
         _ => None,
     }
 }

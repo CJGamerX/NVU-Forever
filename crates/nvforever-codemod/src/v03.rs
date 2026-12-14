@@ -62,7 +62,7 @@ pub mod bindings {
 }
 
 pub use bindings::nvforever::api0_3_0::{
-    anim_ik, coop_net, events_v03, mod_interop, pad_input, render_fx, ui_menus, world_builder,
+    anim_ik, coop_net, events_v03, mod_interop, pad_input, player_facing, render_fx, ui_menus, world_builder,
     world_sim,
 };
 pub use pad_input::{PadAxisKind, PadStick, StickSample};

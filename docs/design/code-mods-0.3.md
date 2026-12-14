@@ -226,3 +226,25 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
   `raw_stick_readings_are_whole_readings_in_order_and_carry_over_frames`,
   `the_pad_snapshot_is_empty_unless_mod_input_is_allowed_and_focused` (nvf-play) and
   the capability table test (fnv-codemod). Not yet seen in game. [design]
+
+## 11. The player's heading (`player-facing`, gated by `physics.write`, #8074)
+
+**Why.** `physics-movement.set-velocity` lets a mod move the player (the skate mod,
+#7302), but only the look input turns the player: a mod that steers with the left
+stick and does tricks with the right had no way to face the player along its path.
+[design]
+
+**Held, not set.** `hold-facing` lasts one frame: the bridge's command fills
+`nvf_play::codemod_p2b::HeldFacing`, and `apply_held_facing` puts it on
+`Player::heading` once, after the look input and `control::detach_camera` and before
+physics, then takes it. A mod holds the heading by calling every frame; one that stops
+(unloaded, failed, or done) can never leave the player stuck facing one way.
+`release-facing` drops the frame's hold. The heading is wrapped to 0..2pi; non-finite
+values are refused by the host and ignored by the engine. [design]
+
+**Token.** `physics.write`, the token that already moves the player: facing is part
+of moving the player, and a new token would ask players to approve the same power
+twice. [design]
+
+**Checked.** nvf-play `a_held_facing_turns_the_player_once_and_lapses_unless_renewed`
+and the capability table test (fnv-codemod). [design]

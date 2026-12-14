@@ -91,7 +91,7 @@ mod wit_v03 {
 }
 pub(super) use wit_v03::{CodeModHostV03, CodeModHostV03Pre};
 pub(super) use wit_v03::nvforever::api0_3_0::{
-    anim_ik, coop_net, events_v03, mod_interop, pad_input, render_fx, ui_menus, world_builder,
+    anim_ik, coop_net, events_v03, mod_interop, pad_input, player_facing, render_fx, ui_menus, world_builder,
     world_sim,
 };
 
@@ -1847,6 +1847,32 @@ impl pad_input::Host for Data {
             .iter()
             .map(|&[x, y]| pad_input::StickSample { x, y })
             .collect()
+    }
+}
+
+impl player_facing::Host for Data {
+    fn hold_facing(&mut self, yaw_rad: f32) -> Result<(), types::Error> {
+        self.v03_stage("player-facing", "physics.write", true)?;
+        if !yaw_rad.is_finite() {
+            return Err(invalid_arg("yaw-rad must be finite"));
+        }
+        let yaw = yaw_rad.rem_euclid(std::f32::consts::TAU);
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b_command(
+            &owner,
+            crate::phase2b::Phase2bCommand::HoldFacing { owner: owner.clone(), yaw: Some(yaw) },
+        );
+        Ok(())
+    }
+
+    fn release_facing(&mut self) -> Result<(), types::Error> {
+        self.v03_stage("player-facing", "physics.write", true)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b_command(
+            &owner,
+            crate::phase2b::Phase2bCommand::HoldFacing { owner: owner.clone(), yaw: None },
+        );
+        Ok(())
     }
 }
 

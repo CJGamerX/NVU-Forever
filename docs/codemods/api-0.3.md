@@ -32,6 +32,7 @@ The shader members require API 0.3.1.
 | `world.sim` | `world-sim` | Off-screen A-Life simulation agents and spatial I3DL2 reverb zones |
 | `events` *(0.1+)* | `events-v03` | Subscribe to `0.3` events (`on-event-v03`) |
 | `input.bind` *(0.2+)* | `pad-input` | Trigger pressure, both sticks, every stick reading of the frame |
+| `physics.write` *(0.2+)* | `player-facing` | Hold the player's heading while a mod moves the player |
 
 API 0.3 and 0.3.1 manifests support semantic-versioned `[dependencies]` (resolved
 via Kahn topological sort with lexicographical `mod_id` tie-breaking):
@@ -68,6 +69,7 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 | `world-sim` | `world_sim` | `v03::world_sim` |
 | `events-v03` | `events_v03` | `v03::events_v03` |
 | `pad-input` | not yet (needs a Luau host rebuild) | `v03::pad_input` |
+| `player-facing` | not yet (needs a Luau host rebuild) | `v03::player_facing` |
 
 API `0.3` adds two guest exports:
 - **Events (`events-v03`):** `on_event_v03(kind, data)` in Luau and
@@ -190,6 +192,16 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   (`PadLeftThumb`/`PadRightThumb`), `PadStart` and `PadBack` (`PadSelect`).
   Case, `-`, `_` and spaces are ignored. `PadLeftTrigger`/`PadRightTrigger` keep
   their old meaning: the bumpers.
+
+### 10. The player's heading (`player-facing`, `physics.write`)
+For a mod that moves the player itself (a board, a rail, a scripted dash) with
+`physics-movement.set-velocity`: the look input turns the player otherwise.
+- `hold-facing(yaw-rad)`: for the next frame the player faces `yaw-rad` (compass
+  radians: 0 north, pi/2 east), set after the look input and before physics; the
+  camera behind the player follows. Call it every frame to hold the heading; when
+  the calls stop, the look input turns the player again. Non-finite values are
+  refused.
+- `release-facing()`: let go at once.
 
 ## Live session & input ergonomics
 

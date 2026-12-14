@@ -785,6 +785,21 @@ interface pad-input {
     stick-samples: func(stick: pad-stick) -> list<stick-sample>;
 }
 
+// Gated by `physics.write` (api = "0.3").
+// The player's heading, held by a mod that moves the player itself (a board, a rail):
+// the look input turns the player otherwise.
+interface player-facing {
+    use nvforever:api/types@0.1.0.{error};
+
+    // For the next frame the player faces `yaw-rad` (compass radians: 0 north,
+    // pi/2 east), applied after the look input and before physics; the camera behind
+    // the player follows. Call it every frame to hold the heading; when the calls stop,
+    // the look input turns the player again. Non-finite values are refused.
+    hold-facing: func(yaw-rad: f32) -> result<_, error>;
+    // Let go at once (this frame's held heading is dropped).
+    release-facing: func() -> result<_, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v03 {
     include nvforever:api/code-mod-host-v02@0.2.0;
@@ -796,6 +811,7 @@ world code-mod-host-v03 {
     import ui-menus;
     import world-sim;
     import pad-input;
+    import player-facing;
     import events-v03;
 }
 
@@ -809,6 +825,7 @@ world code-mod-v03 {
     import ui-menus;
     import world-sim;
     import pad-input;
+    import player-facing;
     import events-v03;
     use nvforever:api/types@0.1.0.{error};
     use events-v03.{event-v03};

@@ -149,6 +149,24 @@ impl AxisSnapshot {
     }
 }
 
+/// The player's heading a mod holds (`player-facing`, 0.3): set by the frame's
+/// `hold-facing` commands, applied once by [`apply_held_facing`] in the next frame's input
+/// stage and taken, so a mod holds it only by renewing it every frame [design].
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
+pub struct HeldFacing {
+    /// Compass radians (0 north, pi/2 east), the latest command's.
+    pub yaw: Option<f32>,
+}
+
+/// Turn the player to the held heading, after the look input and the detached camera and
+/// before physics; the camera behind the player follows it. The hold is taken: no new
+/// `hold-facing` by the next frame, and the look input turns the player again.
+pub fn apply_held_facing(mut held: ResMut<HeldFacing>, mut player: ResMut<crate::player::Player>) {
+    if let Some(yaw) = held.yaw.take().filter(|y| y.is_finite()) {
+        player.heading = yaw.rem_euclid(std::f32::consts::TAU);
+    }
+}
+
 /// Owner-scoped dynamic action registry sitting beside vanilla [`crate::bindings::Bindings`].
 #[derive(Resource, Debug, Default)]
 pub struct DynamicInputRegistry {
@@ -1965,6 +1983,14 @@ pub struct CodemodPhase2bPlugin;
 impl Plugin for CodemodPhase2bPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(DynamicInputRegistry::new())
+            .init_resource::<HeldFacing>()
+            .add_systems(
+                Update,
+                apply_held_facing
+                    .after(crate::control::detach_camera)
+                    .before(PlaySet::Physics)
+                    .run_if(resource_exists::<crate::player::Player>),
+            )
             .init_resource::<ControlConsumeState>()
             .init_resource::<CameraLayerState>()
             .init_resource::<TimeScaleLayerState>()
@@ -2960,11 +2986,17 @@ fn drive_phase2b_play(
     sim: Option<Res<SimState>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     bindings: Option<Res<Bindings>>,
+    mut facing: Option<ResMut<HeldFacing>>,
 ) {
     let actions = bridge.drain_play();
     for action in actions {
         match action {
             Phase2bAction::Command(cmd) => match cmd {
+                Phase2bCommand::HoldFacing { yaw, .. } => {
+                    if let Some(f) = facing.as_deref_mut() {
+                        f.yaw = yaw.filter(|y| y.is_finite());
+                    }
+                }
                 Phase2bCommand::SetVelocity {
                     target, velocity, ..
                 } => {
@@ -4341,5 +4373,26 @@ mod tests {
         reg.set_pad_snapshot(true, pad.clone());
         bridge.publish_input_snapshot(reg.snapshot_action_states(), reg.axes(), reg.pad().clone());
         assert_eq!(bridge.pad_snapshot(), pad, "the host reads what the frame published");
+    }
+
+    #[test]
+    fn a_held_facing_turns_the_player_once_and_lapses_unless_renewed() {
+        let mut app = App::new();
+        app.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 100.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .init_resource::<HeldFacing>()
+            .add_systems(Update, apply_held_facing);
+        app.world_mut().resource_mut::<HeldFacing>().yaw = Some(1.25 + std::f32::consts::TAU);
+        app.update();
+        let heading = app.world().resource::<Player>().heading;
+        assert!((heading - 1.25).abs() < 1e-5, "{heading}");
+        assert_eq!(app.world().resource::<HeldFacing>().yaw, None, "taken: a mod renews it every frame");
+        // Not renewed: the look input owns the heading again.
+        app.world_mut().resource_mut::<Player>().heading = 0.5;
+        app.update();
+        assert_eq!(app.world().resource::<Player>().heading, 0.5);
+        // A non-finite heading never reaches the player.
+        app.world_mut().resource_mut::<HeldFacing>().yaw = Some(f32::NAN);
+        app.update();
+        assert_eq!(app.world().resource::<Player>().heading, 0.5);
     }
 }
