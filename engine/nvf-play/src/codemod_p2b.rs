@@ -468,7 +468,8 @@ fn snapshot_dynamic_input(
     bindings: Res<Bindings>,
     mut focus_events: MessageReader<WindowFocused>,
     windows: Query<&Window, With<PrimaryWindow>>,
-    mut raw_pad: MessageReader<RawGamepadEvent>,
+    // Optional: an app without the gamepad plugin (tests, tools) has no such messages.
+    raw_pad: Option<MessageReader<RawGamepadEvent>>,
     mut raw_sticks: Local<RawStickState>,
 ) {
     if !registry.focus_initialized {
@@ -530,7 +531,10 @@ fn snapshot_dynamic_input(
             });
         km || pad_hit
     });
-    let samples = raw_sticks.read(raw_pad.read());
+    let samples = match raw_pad {
+        Some(mut r) => raw_sticks.read(r.read()),
+        None => Default::default(),
+    };
     let pad = if is_pad {
         let trigger = |b: GamepadButton| {
             pads.iter().filter_map(|g| g.get(b)).fold(0.0_f32, f32::max).clamp(0.0, 1.0)
