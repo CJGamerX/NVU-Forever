@@ -135,7 +135,7 @@ const CASING_REST: f32 = 25.0;
 /// passes through. A casing thrown from the weapon starts inside the shooter's hit
 /// volume, and came to rest on it in the air where the player had stood.
 pub fn casing_filter() -> Filter {
-    Filter { no_actors: true, no_dynamic: true, exclude_layers: layers::character_ignores(), ..Default::default() }
+    Filter { no_actors: true, no_dynamic: true, exclude_layers: layers::object_ignores(), ..Default::default() }
 }
 
 /// A short-lived effect and how long it has left.

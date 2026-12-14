@@ -122,10 +122,6 @@ advanced by the engine's playback of the mod's last clip choice when the mod ret
 
 ### 5.4 Parallel workers (built in M5, §19) [design]
 
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
-
 The host may instantiate a motion mod K times on a thread pool and split actors between
 them. Per-actor state lives in a host-held blob (`actor-frame-in.state`, returned in
 `motion-out.state`), so instances hold no per-actor state and nothing is shared between
@@ -381,10 +377,6 @@ mods stay consistent.
 hit, return `vanilla`, `suppress` (the mod reacts physically) or `replace(knockdown-secs)`.
 
 ### 6.8 `motion-debug` (capability `debug.draw`, only with `--codemod-dev`)
-
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
 
 Lines, spheres, arrows and text in the world per frame; a mod-registered tab in the F9
 DevTools panel (built on the existing [codemod_devtools.rs](../../engine/nvforever/src/codemod_devtools.rs));
@@ -784,10 +776,6 @@ velocity is not handed over to a corpse; rigs are not replicated in co-op.
 
 ## 17. M5 record and replay as built (2026-12-09)
 
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
-
 - **Recording.** The F9 profiler's motion section has a Record button (10 s); the test aid
   `NVF_PLAY_TEST_MOTION_CAPTURE=<seconds>` starts one at the first motion call. While it
   runs, every `on-motion-prepare` and `on-pose-finalize` call of every mod is kept with
@@ -824,10 +812,6 @@ every open is anchored to the folder and a write replaces its file whole
 what the game built. `read-game-clip`: §25. [design]
 
 ## 19. M5 motion workers as built (2026-12-09)
-
-**In a later pull request.** The motion tooling (record and replay, `motion-debug`, motion
-workers and the Motion instances row) comes in its own pull request after the core tier
-and the physical rigs; this section is the design it follows. [design]
 
 - **Asking.** A mod that keeps no per-actor state in its instance (§5.4) declares
   `[limits] motion-workers = K` (1 by default, at most 4). The engine runs

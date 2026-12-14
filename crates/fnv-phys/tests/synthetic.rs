@@ -1456,7 +1456,7 @@ fn queries_skip_excluded_layers() {
 
 #[test]
 fn character_passes_through_non_solid_layers() {
-    for (layer, blocks) in [(layers::TRIGGER, false), (layers::STATIC, true), (layers::INVISIBLE_WALL, true)] {
+    for (layer, blocks) in [(layers::TRIGGER, false), (layers::STATIC, true), (layers::INVISIBLE_WALL, true), (layers::ACTOR_ZONE, true)] {
         let mut w = ground();
         // A wall across the path, west face at x = 100.
         w.add_ref(&at(1, [110.0, 0.0, 100.0]), &[on_layer(boxed([10.0, 300.0, 100.0]), layer)]);
@@ -1465,6 +1465,57 @@ fn character_passes_through_non_solid_layers() {
         walk(&mut w, &mut c, [150.0, 0.0], 90);
         let through = c.feet[0] > 200.0;
         assert_eq!(through, !blocks, "layer {layer} ({:?}): {:?}", layers::name(layer as u32), c.feet);
+    }
+}
+
+/// Where a 4-unit box dropped at (0, 0, 300) onto a slab at z 80-100 on `layer` rests,
+/// after 5 s (z of its centre).
+fn drop_on_slab(layer: u8, switch_to: Option<u8>) -> f32 {
+    let mut w = ground();
+    w.add_ref(&at(1, [0.0, 0.0, 90.0]), &[on_layer(boxed([60.0, 60.0, 10.0]), layer)]);
+    if let Some(l) = switch_to {
+        assert!(w.set_script_layer(1, 0, l));
+    }
+    w.add_ref(&at(2, [0.0, 0.0, 300.0]), &[object(boxed([4.0, 4.0, 4.0]), Motion::Dynamic)]);
+    for _ in 0..300 {
+        w.step();
+    }
+    w.ref_bodies(2)[0].translation[2]
+}
+
+#[test]
+fn actor_zones_let_loose_bodies_through() {
+    // "Actors cannot go through this, but everything else can" (#7227): a crate dropped
+    // on an Actor Zone slab falls through to the ground; on a marker's Invisible Wall or a
+    // Static slab it rests on top.
+    let through = drop_on_slab(layers::ACTOR_ZONE, None);
+    assert!(through < 20.0, "Actor Zone held the body at z {through}");
+    for layer in [layers::INVISIBLE_WALL, layers::STATIC] {
+        let z = drop_on_slab(layer, None);
+        assert!((z - 104.0).abs() < 2.0, "layer {layer}: the body rests at z {z}");
+    }
+    // A script's layer change takes the contacts with it, both ways.
+    let z = drop_on_slab(layers::STATIC, Some(layers::ACTOR_ZONE));
+    assert!(z < 20.0, "switched to Actor Zone, the body rests at z {z}");
+    let z = drop_on_slab(layers::ACTOR_ZONE, Some(layers::STATIC));
+    assert!((z - 104.0).abs() < 2.0, "switched to Static, the body rests at z {z}");
+}
+
+#[test]
+fn actor_zones_stop_characters_but_not_rays() {
+    let mut w = ground();
+    // A wall across the path, west face at x = 100, in front of a static wall at x = 300.
+    w.add_ref(&at(1, [110.0, 0.0, 100.0]), &[on_layer(boxed([10.0, 300.0, 100.0]), layers::ACTOR_ZONE)]);
+    w.add_ref(&at(2, [310.0, 0.0, 100.0]), &[on_layer(boxed([10.0, 300.0, 100.0]), layers::STATIC)]);
+    let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 1.0]);
+    settle(&mut w, &mut c, 30);
+    walk(&mut w, &mut c, [150.0, 0.0], 90);
+    assert!(c.feet[0] < 100.0, "the character got through to {:?}", c.feet);
+    // Shots, blows and the other rays pass it.
+    for set in [layers::shot_ignores(), layers::melee_ignores(), layers::object_ignores()] {
+        let f = Filter { exclude_layers: set, ..Default::default() };
+        let hit = w.queries().ray([0.0, 50.0, 100.0], [1.0, 0.0, 0.0], 1_000.0, &f).unwrap();
+        assert_eq!(hit.owner.key(), Key::Ref(2));
     }
 }
 

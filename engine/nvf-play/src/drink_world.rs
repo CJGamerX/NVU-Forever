@@ -228,7 +228,7 @@ pub fn contest_view(bar: &Bar, drinkers: usize, phys: Option<&mut PhysState>) ->
 /// What blocks the win camera: everything but the layers characters pass through and
 /// actors' hit volumes.
 fn filter() -> Filter {
-    Filter { exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() }
+    Filter { exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() }
 }
 
 /// From `look_at` towards `camera`: the direction and how far out the camera may stand,

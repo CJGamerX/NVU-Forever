@@ -3812,10 +3812,29 @@ impl Ai {
         let a = self.agents.get_mut(&actor).expect("listed");
         (a.walker.speed, a.walk_pace) = (speed, own);
         let from = Place { space: a.walker.space, pos: a.walker.feet };
-        match a.walker.go_to(nav, to, &params) {
-            Ok(path) => {
-                let doors = path.legs.iter().filter_map(|l| l.door.map(|d| FormId(d.door))).collect();
-                let event = AiEvent::Trip { package, to: to.pos, space: to.space, length: path.length, doors, running, patrol_point };
+        let way = |a: &mut Agent, to: Place| a.walker.go_to(nav, to, &params).map(|path| (path.legs.iter().filter_map(|l| l.door.map(|d| FormId(d.door))).collect::<Vec<_>>(), path.length));
+        let mut planned = way(a, to).map(|(doors, length)| (doors, length, to));
+        // [design, #7226] A place inside the bounds of a door that opens in place and is
+        // closed to it (locked, refused) is no end for a path: the bounds take in the
+        // space the leaf swings through, and a marker in front of the closed leaf lies
+        // in them (Desmond's DLC04MansionDesmondStage02SayTo02 marker 0x0100B7F6, 97
+        // units before the locked DLC04EastWingFirstDoor in Calvert Mansion, inside its
+        // base's bounds [observed: issue #7226]). It goes to the door instead: to just
+        // outside the bounds, on the side it can reach, and is there when it arrives. A
+        // place behind the door, outside the bounds, stays out of reach.
+        if matches!(planned, Err(PathError::Unreachable { .. })) {
+            let clear = params.radius + fnv_nav::doors::STOP_MARGIN;
+            let stands: Vec<Place> = nav.doors_holding(to, &params).into_iter().filter_map(|d| nav.in_place.get(&d)).flat_map(|d| d.outside(to.pos, clear)).map(|pos| Place { space: to.space, pos }).collect();
+            for stand in stands {
+                if let Ok((doors, length)) = way(a, stand) {
+                    planned = Ok((doors, length, stand));
+                    break;
+                }
+            }
+        }
+        match planned {
+            Ok((doors, length, end)) => {
+                let event = AiEvent::Trip { package, to: end.pos, space: end.space, length, doors, running, patrol_point };
                 // A walk planned at speeds of 0 keeps its gait for when they come back; an
                 // earlier walk's stop is not this one's (issue #2118).
                 let to = a.walker.trip.as_ref().map(|t| t.to);
