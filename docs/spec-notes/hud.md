@@ -294,7 +294,7 @@ the compass the eight directions' letters in Bevy's font.
 
 - Smoke scenarios `hud-sneak-target` (the sneak word and a bighorner's health on the
   enemy bar) and `hud-dialogue` (Trudy's lines while Sunny talks to the player are logged
-  `(not drawn: in dialogue)`), `tools/smoke/scenarios.toml`.
+  `(not drawn: in dialogue)`), `tools/smoke/scenarios/`.
 
 ## 7. Not built, and open
 
@@ -477,6 +477,20 @@ same rule, observer-checks.md P3 16]. Other actors, hostile or not, still count
 [hypothesis: a neutral seeing the player is what theft and pickpocketing care about;
 not checked in the original, observer-checks.md P3 16]. An actor with the player that
 is in Combat with the player still gives `[DANGER]` [design].
+Who counts for `[DANGER]` and `[CAUTION]` (`Game::fights_player`,
+`Game::searches_for_player`; the level-up gate, `fnv_game::experience::hunters`, by the
+same rule) [design, #3139]: only an actor alive, present (enabled, not deleted), with its
+AI running (not SetActorsAI 0, not `tai`: such an actor detects nothing and searches for
+nobody [documented: GECK wiki SetActorsAI]) and neither a fixture nor combat-disabled
+(`Game::is_fixture`, `Game::combat_disabled`). A searcher must also be one that would
+attack the player at its last settle (`Game::would_attack`, kept in
+`Awarenesses::calm_to_player`): Alert and Lost are the states of an actor that noticed or
+lost "an actor it would attack" [documented: GECK wiki Category:Detection], so an
+Unaggressive creature's search carried over in a save, which held a player's `[CAUTION]`
+and level-up menu at the Mojave Pit Stop (#3139, dead-on-spawn.md §4.1), counts no more
+[hypothesis: the original's word leaves it out too; observer check
+3139-caution-from-calm-searchers]. A fight is still a fight: an actor in Combat with
+the player gives `[DANGER]` whether or not the rule would make it hostile now.
 Logged as `hud: sneak [WORD]` on each change. (`fnv_game::detection::Band::meter`
 names the bands HIDDEN, CAUTION, DANGER for the detection log; that older mapping is not
 what the HUD shows.)

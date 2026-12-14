@@ -501,6 +501,44 @@ pub struct ShotVisuals {
     pub water_entries: Vec<ShotWaterEntry>,
 }
 
+/// A shot that left in this game whose flight another player's game can draw (co-op: a
+/// projectile exists only where it is simulated, so a guest saw an NPC's flame breath or
+/// beam as a muzzle flash alone). Only the flights worth the bytes: a flame, a beam or
+/// a missile that flies, not a hitscan bullet or a lobbed grenade ([`launch_worth`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Launch {
+    /// Monotonic host time, never serialized. Only the elapsed interval travels.
+    pub started: std::time::Instant,
+    pub projectile: FormId,
+    pub weapon: FormId,
+    pub shooter: FormId,
+    /// Where it was drawn leaving (the muzzle) and the way it flew (unit).
+    pub at: V3,
+    pub dir: V3,
+}
+
+/// Launches kept at most for co-op to take; the oldest go first [design].
+const LAUNCHED_MAX: usize = 64;
+
+/// Note that a shot whose first projectile was `first` left `shooter`'s `weapon` at `at`
+/// along `first`'s way, for the other co-op players' games ([`Launch`]; only a flight worth
+/// sending is kept, [`launch_worth`]).
+fn note_launch(launched: &mut Vec<Launch>, first: Option<&Projectile>, projectile: FormId, weapon: FormId, shooter: FormId, at: V3) {
+    let Some(p) = first.filter(|p| launch_worth(p)) else { return };
+    if launched.len() >= LAUNCHED_MAX {
+        launched.remove(0);
+    }
+    launched.push(Launch { started: std::time::Instant::now(), projectile, weapon, shooter, at, dir: vec::normalize(p.vel) });
+}
+
+/// Whether a projectile's flight is worth sending to the other players' games: a flame, a
+/// beam and a missile that is not found at once (hitscan: a bullet's tracer is not worth a
+/// packet each, and a lobbed grenade's bounces depend on the world it lands in); a mine
+/// never flies [design].
+pub fn launch_worth(p: &Projectile) -> bool {
+    !p.mine && (matches!(p.motion, Motion::Flame | Motion::Beam) || (p.motion == Motion::Missile && !p.hitscan))
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ShotWaterEntry {
     pub point: V3,
@@ -757,6 +795,24 @@ pub const BLAST_KNOCKDOWN_SPEED: f32 = 300.0;
 pub const SHOT_PUSH: f32 = 140.0;
 pub const MELEE_PUSH: f32 = 220.0;
 pub const POWER_PUSH: f32 = 1.6;
+
+fn melee_push(dir: [f32; 3], power: bool) -> [f32; 3] {
+    vec::scale(dir, MELEE_PUSH * if power { POWER_PUSH } else { 1.0 })
+}
+
+const BIPED_IMPULSE: &str = "fGameplayImpulseMultBiped";
+
+/// [observed: fnvtool esm decode --schema schemas/fnv --edid fGameplayImpulseMultBiped FalloutNV.esm -> GMST 00018940 = 0.04]
+/// [hypothesis] In the original game, projectile push on a biped grows with
+/// `fGameplayImpulseMultBiped`. Zero means no push.
+/// [design] Normalize at impact
+/// against vanilla, even when a plugin replaces the record. Reject overflow.
+fn projectile_push(world: &fnv_sim::World<'_>, dir: [f32; 3]) -> Option<[f32; 3]> {
+    const STOCK: f32 = 0.04;
+    let speed = SHOT_PUSH * (world.setting_f32(BIPED_IMPULSE).unwrap_or(STOCK) / STOCK);
+    // Even a zero ActorPush wakes a resting ragdoll.
+    (speed.is_finite() && speed > 0.0).then(|| vec::scale(dir, speed))
+}
 
 /// A shot's push on a loose object [design]: the projectile's Impact Force (PROJ DATA)
 /// read as an impulse in the stored collision's units, mass × metres per second
@@ -1419,6 +1475,12 @@ pub struct Combat {
     cycle: Option<Cycle>,
     kick: Kick,
     flying: Vec<Flying>,
+    /// The shots that left this frame whose flight another player's game can draw, for
+    /// co-op to send on ([`Combat::take_launched`]); bounded, the oldest go first.
+    launched: Vec<Launch>,
+    /// The shots other players' games sent, waiting or flying here for show only
+    /// ([`Combat::show_remote_shot`], [`fly_remote`]).
+    remote: crate::remote_shot::Remotes,
     /// Actors whose next shot is a live grenade dropped as they died (the player's NPCs
     /// Drop Live Grenades tweak, `death_drops`): it leaves at [`LIVE_DROP_SPEED`] of its
     /// speed.
@@ -1538,6 +1600,24 @@ pub struct Combat {
 }
 
 impl Combat {
+    /// The shots that left since the last call, for co-op to send on (nothing without it).
+    pub fn take_launched(&mut self) -> Vec<Launch> {
+        std::mem::take(&mut self.launched)
+    }
+
+    /// Another player's game's shot, to draw here for show only: its flight is stepped
+    /// through this world and lands as an impact, and it hurts no one ([`fly_remote`]).
+    pub fn show_remote_shot(&mut self, r: crate::remote_shot::Remote) {
+        self.remote.push(r);
+    }
+
+    /// Whether any remote shot is waiting or flying.
+    pub fn remote_shots_active(&self) -> bool {
+        !self.remote.is_empty()
+    }
+}
+
+impl Combat {
     /// [design, #2652] Run normal combat initialization over authored plugin tables,
     /// without the game/render plugins, for downstream engine tests.
     #[cfg(feature = "test-support")]
@@ -1582,6 +1662,8 @@ impl Combat {
             cycle: None,
             kick: Kick::default(),
             flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
             dropped_live: Vec::new(),
             settled: Vec::new(),
             landed: Vec::new(),
@@ -1677,6 +1759,22 @@ impl Combat {
     pub(crate) fn for_test_sighted_gun(weapon: FormId, sight_fov: f32) -> Self {
         let mut forms = CombatForms::default();
         forms.weapons.insert(weapon, WeaponStats { sight_fov, ..Default::default() });
+        let mut c = Self::from_forms(forms);
+        c.weapon = Some(weapon);
+        c.equipped = Some(Some(weapon));
+        c.melee = false;
+        c
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_scoped_gun(weapon: FormId, sight_fov: f32) -> Self {
+        let mut forms = CombatForms::default();
+        forms.weapons.insert(weapon, WeaponStats {
+            sight_fov,
+            scope_nif: Some("fixture-scope.nif".into()),
+            flags: vec!["Has Scope".into()],
+            ..Default::default()
+        });
         let mut c = Self::from_forms(forms);
         c.weapon = Some(weapon);
         c.equipped = Some(Some(weapon));
@@ -2507,7 +2605,7 @@ impl Plugin for CombatPlugin {
             // screen (`crate::seamless::world_runs`, #5771).
             .add_systems(
                 Update,
-                ((actor_attacks, sync_player_anim_events).chain(), fly, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(CombatSteps).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
+                ((actor_attacks, sync_player_anim_events).chain(), fly, fly_remote, crate::dismember::resolve, (crate::mines::tick, crate::grass_fire::tick).chain(), crate::thrown::land, disarm, death_drops, meltdown, log_combat_lines).chain().after(melee).in_set(CombatSteps).run_if(crate::coop_hold::world_steps).run_if(crate::seamless::world_runs).run_if(resource_exists::<Combat>),
             )
             // Another player's hits land while this player talks, too: the world stands
             // still behind a conversation, and a guest's hit that came then would be
@@ -4216,7 +4314,7 @@ fn shown_dt_of(g: &mut fnv_game::Game, target: FormId, armour_dt: f32) -> f32 {
 
 /// [`shown_dt_of`] in the played world: the DT the Pip-Boy shows for `target`. Without a
 /// script runtime, its armour and DT actor value alone.
-pub(crate) fn shown_dt(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> f32 {
+pub fn shown_dt(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> f32 {
     let dt = target_armor(c, script.as_deref_mut(), sim, target).0;
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return dt };
     with_world(rt, sim, |rt| shown_dt_of(&mut rt.game, target, dt))
@@ -4964,6 +5062,7 @@ pub(crate) fn fire(
                     }
                 }
                 stats.projectiles += shots.len() as u32;
+                note_launch(&mut c.launched, shots.first(), proj, id, FormId::PLAYER_REF, leaving.seen.at(leaving.origin, 0.0));
                 // ShowOff's SetProjectileTracerChanceOverride and SetForceDrawHitscanProjectiles.
                 let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
                 let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
@@ -5399,21 +5498,24 @@ fn hit_on_corpse(r: Option<&HitResult>) -> bool {
     r.is_some_and(|r| r.corpse && r.overkill > 0.0)
 }
 
-/// A hit of `damage` (before armour) wears the armour `target` wears in `zone` (§17):
-/// the player's only. Another actor's armour keeps its condition [observed: Cook-Cook's
+/// A hit that deals `through` after DT and DR (before the body part's multiplier) wears
+/// the armour `target` wears in `zone` (§17): `condition::armor_wear` of it and the
+/// target's total DT (every worn piece, `target_armor`) [observed: batch o41, #7739]; the
+/// player's only. Another actor's armour keeps its condition [observed: Cook-Cook's
 /// armour stayed at health 85 and his DT at 13 through 60 hits, and the troopers' and
 /// Fiends' through theirs, AI observer campaign fight_stats_round 2026-10-19,
 /// npc-behaviour-compare.md §9].
-fn wear_armor(c: &Combat, sim: &mut SimState, stats: &mut CombatStats, target: FormId, zone: Zone, damage: f32) {
+fn wear_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, stats: &mut CombatStats, target: FormId, zone: Zone, through: f32) {
     if target != FormId::PLAYER_REF || keeps_condition(target, god_mode()) {
         return;
     }
     let worn: Vec<FormId> = worn_armor(&c.forms, sim, target).into_iter().map(|w| w.0).collect();
     let struck = c.forms.armor_struck(&worn, zone);
-    if struck.is_empty() || damage <= 0.0 {
+    if struck.is_empty() || through <= 0.0 {
         return;
     }
-    let points = condition::armor_wear(&c.rules, damage) / struck.len() as f32;
+    let total_dt = target_armor(c, script, sim, target).0;
+    let points = condition::armor_wear(&c.rules, through, total_dt) / struck.len() as f32;
     for item in struck {
         let health = c.forms.item_health(item);
         let points = condition::armor_wear_capped(&c.rules, points, health);
@@ -6568,7 +6670,7 @@ fn melee(
                 limb,
                 ..HitInfo::default()
             };
-            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: vec::scale(player.look_dir(), MELEE_PUSH * if power.is_some() { POWER_PUSH } else { 1.0 }) });
+            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: melee_push(player.look_dir(), power.is_some()) });
             let mut items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, Some(id), None);
             // A special move's effect goes on with the blow (Ranger Takedown's knockdown
             // spell, Khan Trick's head crippling: the DOBJ's).
@@ -6609,7 +6711,7 @@ fn melee(
                 dm.checks.push(check);
             }
             if hit_deals_damage(r.as_ref(), d.dealt) {
-                wear_armor(c, &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.raw);
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour());
             }
             match r {
                 Some(r) => info!(
@@ -6931,6 +7033,7 @@ fn actor_attacks(
             ps.iter_mut().for_each(|p| p.speed_up(LIVE_DROP_SPEED));
         }
         let probe_created = ps.len();
+        note_launch(&mut c.launched, ps.first(), proj, s.weapon, s.shooter, seen_from);
         let (tracer_over, draw_hitscan) = shot_switches(script.as_deref());
         let suppress_tracer = kill_cam.as_deref().is_some_and(crate::kill_cam::KillCam::no_tracer) && c.tracer_hold.is_none();
         for p in ps {
@@ -7058,7 +7161,7 @@ fn actor_attacks(
             ..HitInfo::default()
         };
         if b.target != FormId::PLAYER_REF {
-            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: vec::scale(b.dir, MELEE_PUSH) });
+            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: melee_push(b.dir, false) });
         }
         if let Some(sound) = sfx.as_deref().and_then(|x| b.weapon.and_then(|w| x.forms.weapons.get(&w))).and_then(|f| f.shoot_3d.or(f.shoot_2d)) {
             sounds.write(PlaySound { sound, at: Some(b.point) });
@@ -7105,7 +7208,7 @@ fn actor_attacks(
         }
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, b.target, &items, info.attacker);
         if hit_deals_damage(r.as_ref(), d.dealt) {
-            wear_armor(c, &mut sim, &mut stats, b.target, Zone::Body, d.raw);
+            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, b.target, Zone::Body, d.through_armour());
         }
         // A living actor struck (the player too) is pushed back by the knockback; not the
         // player in god mode (`tgm`), which captures and smoke tests keep in place.
@@ -7187,6 +7290,7 @@ fn leave_space_shots(
     c.mine_blasts.clear();
     c.ghosts.clear();
     visuals.water_entries.clear();
+    c.remote.clear();
     visuals.flying.clear();
     let n = c.flying.len() + c.pending.len() + c.boom.len();
     if n == 0 {
@@ -7204,6 +7308,71 @@ fn leave_space_shots(
         });
     }
     info!("combat: {} drops {n} shot(s) and blast(s) of the space left", if travelled { "a door travel" } else { "a seamless crossing" });
+}
+
+/// The other players' games' shots ([`Combat::show_remote_shot`]): started where they left,
+/// flown through this world by the projectile rules and drawn as this game's own are
+/// ([`ShotVisuals`]); where one lands, the weapon's impact is shown and heard there (the
+/// model, the decal, the sound). They hurt no one: nothing here writes a hit, a push or a
+/// blast, and the flights have no explosion ([`crate::remote_shot`]); the host's world's
+/// damage reaches this game as its own items [design].
+#[allow(clippy::too_many_arguments)]
+fn fly_remote(
+    time: Res<Time>,
+    mut c: ResMut<Combat>,
+    sim: Res<SimState>,
+    mut phys: ResMut<PhysState>,
+    script: Option<Res<ScriptState>>,
+    mut visuals: ResMut<ShotVisuals>,
+    sfx: Option<Res<Sfx>>,
+    mut sounds: MessageWriter<PlaySound>,
+    mut impacts: MessageWriter<ImpactFx>,
+) {
+    let c = &mut *c;
+    if c.remote.is_empty() {
+        return;
+    }
+    let dt = time.delta_secs();
+    let gravity = phys.world.params.gravity;
+    let waiting = std::mem::take(&mut c.remote.waiting);
+    let mut started: Vec<(crate::remote_shot::Flight, f32)> = Vec::new();
+    for r in waiting {
+        if c.remote.flying.len() + started.len() >= crate::remote_shot::MAX_FLIGHTS {
+            break;
+        }
+        let Some(stats) = c.forms.projectiles.get(&r.projectile) else { continue };
+        let id = c.remote.next_id();
+        if let Some(f) = crate::remote_shot::Flight::new(id, &r, stats, gravity, &c.tuning) {
+            started.push((f, r.lead.clamp(0.0, 0.25)));
+        }
+    }
+    let mut landed: Vec<(FormId, Vec<crate::remote_shot::Landed>)> = Vec::new();
+    {
+        let world = view(&mut phys, script.as_deref(), Some(&sim));
+        for f in &mut c.remote.flying {
+            let l = f.step(&world, dt);
+            landed.push((f.weapon, l));
+        }
+        for (mut f, lead) in started {
+            // Run up to the present, with this frame's step, so it is drawn where it is.
+            let mut l = crate::remote_shot::advance(&mut f, &world, lead);
+            l.extend(f.step(&world, dt));
+            landed.push((f.weapon, l));
+            visuals.flying.extend(f.arrival_flash());
+            c.remote.flying.push(f);
+        }
+    }
+    c.remote.flying.retain(crate::remote_shot::Flight::alive);
+    visuals.flying.extend(c.remote.flying.iter().filter_map(crate::remote_shot::Flight::visual));
+    let Some(s) = sfx.as_deref() else { return };
+    for (weapon, hits) in landed {
+        for h in hits {
+            let (impact, _) = impact_for(s, script.as_deref(), &sim, weapon, h.actor, h.material);
+            let Some(impact) = impact else { continue };
+            let actor = h.actor.map(actor_ref);
+            show_impact(s, script.as_deref(), &sim, ImpactFx { impact, shooter: FormId(0), point: h.point, normal: h.normal, dir: h.dir, actor, no_spray: false, no_decal: false, splatter: false, shot: None }, &mut sounds, &mut impacts);
+        }
+    }
 }
 
 /// The charges `actor` put down that wait for their detonator (#1986): the references
@@ -7954,7 +8123,7 @@ fn fly(
             }
             let mut hit = hit.flatten();
             if hit_deals_damage(r.as_ref(), dealt) {
-                wear_armor(c, &mut sim, &mut stats, target, Zone::All, b.damage);
+                wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::All, dealt);
             }
             // A blast that kills (or hits a corpse) may dismember the part facing it, by
             // its weapon's On Hit (dismemberment.md §4, §7): most grenades and every mine are
@@ -8341,7 +8510,9 @@ fn fly(
             ..HitInfo::default()
         };
         if target != FormId::PLAYER_REF {
-            pushes.write(ActorPush { form_id: target.0, point: p.point, dv: vec::scale(p.dir, SHOT_PUSH) });
+            if let Some(dv) = projectile_push(&sim.world, p.dir) {
+                pushes.write(ActorPush { form_id: target.0, point: p.point, dv });
+            }
         }
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
         note_hit_point(script.as_deref_mut(), target, p.point);
@@ -8398,7 +8569,7 @@ fn fly(
             }
         }
         if deals {
-            wear_armor(c, &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.raw);
+            wear_armor(c, script.as_deref_mut(), &mut sim, &mut stats, target, Zone::of(bp.as_ref()), d.through_armour());
         }
         match r {
             Some(r) => info!(
@@ -8656,6 +8827,35 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projectile_push_tracks_native_setting_at_impact() {
+        use fnv_game::game::{GameConfig, RunCtx};
+        use fnv_script::vm::XVal;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World, settings::Setting};
+
+        let mut forms = FormStore::default();
+        forms.settings.insert(BIPED_IMPULSE.to_ascii_lowercase(), Setting::Float(0.08));
+        let refs = RefTable::default();
+        let fresh = || World::new(&forms, &refs, SimConfig::default());
+        let script = ScriptState::over_no_plugins();
+        let mut game = fnv_game::Game::new(script.rt.unwrap().game.data, fresh(), GameConfig::default());
+        let dir = [0.25, -0.75, 0.5];
+        assert_eq!(projectile_push(&game.world, dir), Some(vec::scale(dir, 280.0)));
+        for (value, expected) in [(0.04, SHOT_PUSH), (0.0, 0.0), (0.02, 70.0), (-1.0, 0.0), (f64::NAN, 0.0), (f64::INFINITY, 0.0)] {
+            let args = [XVal::Str(BIPED_IMPULSE.into()), XVal::Num(value)];
+            let result = fnv_game::nvse::call(&mut game, &RunCtx::default(), "setnumericgamesetting", None, &args).unwrap().unwrap();
+            assert!(matches!(result, XVal::Num(1.0)));
+            let want = (expected > 0.0).then(|| vec::scale(dir, expected).map(f32::to_bits));
+            assert_eq!(projectile_push(&game.world, dir).map(|v| v.map(f32::to_bits)), want);
+        }
+        assert_eq!(melee_push([1.0, 0.0, 0.0], false), [220.0, 0.0, 0.0]);
+        assert_eq!(melee_push([1.0, 0.0, 0.0], true), [352.0, 0.0, 0.0]);
+        let mut loaded = fresh();
+        loaded.put_session(game.world.take_session());
+        assert_eq!(projectile_push(&loaded, dir), None);
+        assert_eq!(projectile_push(&fresh(), dir), Some(vec::scale(dir, 280.0)));
+    }
+
     /// Ignore Crippled Limbs: no limping clips and no crippled-limb spread, the limbs still
     /// crippled [documented: GECK wiki Stats List] (issue #7380, gap 4).
     #[test]
@@ -9844,6 +10044,8 @@ mod tests {
                 cycle: Some(cycle.clone()),
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -10074,6 +10276,8 @@ mod tests {
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -10445,6 +10649,8 @@ mod tests {
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -10789,6 +10995,8 @@ mod tests {
                 cycle: None,
                 kick: Kick::default(),
                 flying: Vec::new(),
+            launched: Vec::new(),
+            remote: Default::default(),
                 dropped_live: Vec::new(),
                 settled: Vec::new(),
                 landed: Vec::new(),
@@ -11166,6 +11374,54 @@ mod tests {
             },
         );
         assert!(high.fatal, "high-chance burst must estimate fatal");
+    }
+}
+
+#[cfg(test)]
+mod launch_tests {
+    use super::*;
+    use fnv_combat::data::ProjectileStats;
+
+    fn proj(kind: &str, hitscan: bool) -> Projectile {
+        let stats = ProjectileStats { kind: Some(kind.to_string()), speed: 600.0, range: 500.0, flags: if hitscan { vec!["Hitscan".to_string()] } else { Vec::new() }, ..Default::default() };
+        Projectile::spawn(&stats, None, [0.0, 0.0, 50.0], [0.0, 1.0, 0.0], Some(0x100), 0.0, &CombatTuning::default())
+    }
+
+    /// The gecko's flame, a laser's beam and a plasma bolt are sent on to the other players;
+    /// a bullet found at once and a lobbed grenade are not.
+    #[test]
+    fn the_flights_worth_sending_are_flames_beams_and_missiles_that_fly() {
+        assert!(launch_worth(&proj("Flame", false)));
+        assert!(launch_worth(&proj("Beam", false)));
+        assert!(launch_worth(&proj("Continuous Beam", false)));
+        assert!(launch_worth(&proj("Missile", false)));
+        assert!(!launch_worth(&proj("Missile", true)), "a bullet");
+        assert!(!launch_worth(&proj("Lobber", false)), "a grenade");
+    }
+
+    #[test]
+    fn a_flame_that_leaves_is_noted_once_for_co_op_and_taken_once() {
+        let mut c = Combat::from_forms(CombatForms::default());
+        note_launch(&mut c.launched, Some(&proj("Flame", false)), FormId(0x55), FormId(0x77), FormId(0x100), [1.0, 2.0, 3.0]);
+        note_launch(&mut c.launched, Some(&proj("Missile", true)), FormId(0x56), FormId(0x78), FormId(0x100), [1.0, 2.0, 3.0]);
+        note_launch(&mut c.launched, None, FormId(0x57), FormId(0x78), FormId(0x100), [1.0, 2.0, 3.0]);
+        let l = c.take_launched();
+        assert_eq!(l, vec![Launch { started: l[0].started, projectile: FormId(0x55), weapon: FormId(0x77), shooter: FormId(0x100), at: [1.0, 2.0, 3.0], dir: [0.0, 1.0, 0.0] }]);
+        assert!(c.take_launched().is_empty());
+        for i in 0..200 {
+            note_launch(&mut c.launched, Some(&proj("Flame", false)), FormId(i + 1), FormId(0x77), FormId(0x100), [0.0; 3]);
+        }
+        assert_eq!(c.take_launched().len(), LAUNCHED_MAX, "bounded");
+    }
+
+    /// A shot another game sent starts no projectile of this one: nothing that can hit,
+    /// explode or hurt is made.
+    #[test]
+    fn a_remote_shot_makes_no_projectile_of_this_game() {
+        let mut c = Combat::from_forms(CombatForms::default());
+        c.show_remote_shot(crate::remote_shot::Remote { projectile: FormId(0x55), weapon: FormId(0x77), shooter: FormId(0x100), origin: [0.0; 3], dir: [1.0, 0.0, 0.0], lead: 0.0 });
+        assert!(c.remote_shots_active());
+        assert_eq!((c.in_flight(), c.pending.len(), c.boom.len(), c.ghosts.len()), (0, 0, 0, 0));
     }
 }
 

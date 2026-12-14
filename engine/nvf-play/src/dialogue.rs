@@ -328,7 +328,7 @@ fn response_text(g: &Game) -> Option<String> {
 }
 
 pub(crate) fn observe_classic(state: &mut crate::dialogue_touch::classic_state::State, game: &Game) {
-    state.observe(game, response_text);
+    state.observe(game, |g| crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()));
 }
 
 /// The subtitle of the response being said in the conversation: "Speaker: text".
@@ -406,7 +406,8 @@ pub(crate) fn view_named(g: &Game, speaker: String) -> Option<MenuView> {
         return None;
     }
     if c.line.is_some() || c.choices.is_empty() {
-        return Some(MenuView { speaker, line: response_text(g), choices: Vec::new(), goodbye: false });
+        // Talk subtitles off: the line is heard, not shown (#7519, `crate::voice::talk_line`).
+        return Some(MenuView { speaker, line: crate::voice::talk_line(response_text(g), crate::voice::dialogue_subtitles()), choices: Vec::new(), goodbye: false });
     }
     let choices = c
         .choices

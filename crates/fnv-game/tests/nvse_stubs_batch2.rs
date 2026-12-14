@@ -395,6 +395,8 @@ fn set_persistent_ignores_unrelated_flag_writes_on_persistent_group_ref() {
     assert_eq!(num(&mut g, "PersistGroupOnlyRef.GetReferenceFlag 64"), 1.0);
 }
 
+// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+// contested-rule: set-persistent [observed: w4d_06_player_setpersistent_0] [hypothesis: the save keeps the change; the return value 0]
 #[test]
 fn player_set_persistent_zero_preserves_all_consumers() {
     let f = fixture();

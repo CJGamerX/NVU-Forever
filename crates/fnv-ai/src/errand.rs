@@ -24,7 +24,8 @@
 //! - **Flee Not Combat**: while something threatens it (the package's target, else the
 //!   nearest actor, within the flee distance, that is its enemy: one of the two would
 //!   attack the other) it runs, to the
-//!   package's location or straight away; with nothing threatening it its goal is met
+//!   package's location or straight away (already inside the location's area: away
+//!   within it, #7049); with nothing threatening it its goal is met
 //!   and it stands. It never starts a fight.
 
 use crate::carry::{Activity, Ai, AiEvent};
@@ -89,6 +90,10 @@ pub const FLEE_LOOK_SECONDS: f64 = 1.0;
 /// A fleeing actor without a destination runs to this much beyond the flee distance,
 /// game units [our choice].
 const FLEE_MARGIN: f32 = 256.0;
+/// A fleeing actor already inside its package's location area runs to a spot in it only
+/// when that is at least this much farther from the threat than where it stands, game
+/// units [our choice] (#7049).
+const FLEE_AREA_GAIN: f32 = 128.0;
 /// Of the objects found, this many nearest are tried before it gives up for this look
 /// [our choice].
 const TRIES: usize = 4;
@@ -274,7 +279,15 @@ impl Ai {
             (Some(Goal::Ambush(_)), Some(Errand::Ambush { sprung: true, .. })) => {
                 self.log(game, actor, AiEvent::Arrived { package, seconds, travelled, patrol_point: None });
             }
-            (Some(Goal::Flee(_)), Some(Errand::Flee { from, .. })) => {
+            (Some(Goal::Flee(fl)), Some(Errand::Flee { from, .. })) => {
+                // Arrived with the threat still within the flee distance: not safe yet, it
+                // looks again at once and runs on (or stays, at its location) rather than
+                // meeting its goal, which would end a script or Once Per Day package with
+                // the threat at hand (#7049) [design].
+                if self.threat(game, actor, &fl).is_some() {
+                    self.flee_look(game, nav, actor, package, &fl, from);
+                    return;
+                }
                 self.log(game, actor, AiEvent::FleeSafe { package, from, seconds });
                 *self.errand_mut(actor) = Some(Errand::Flee { from: None, next_look: game.time + FLEE_LOOK_SECONDS });
                 game.package_goal_met(actor);
@@ -893,32 +906,57 @@ impl Ai {
         let feet = self.feet(actor);
         // To the package's location, else straight away from the threat.
         let mut tries: Vec<Place> = Vec::new();
+        // Already inside the package's location area: it keeps away from the threat
+        // within that area (#7049) [documented: GECK wiki Flee not Combat Package, "The
+        // actor will continue to try to maintain the distance from the flee target";
+        // Radius, "The area around the target location that I can flee to"].
+        let mut area = None;
         if let Some(to) = f.to.as_deref() {
-            match self.way_to(feet, to) {
-                Some(p) => tries.push(p),
-                // There already: it stays (its goal met), facing the threat.
-                None => {
-                    self.agents.get_mut(&actor).expect("listed").activity = Activity::There;
-                    self.face(game, actor, at, FLEE_LOOK_SECONDS as f32);
-                    if !game.extra.get(&actor).is_some_and(|e| e.package_goal_met) {
-                        self.log(game, actor, AiEvent::FleeSafe { package, from: Some(from), seconds: 0.0 });
-                        game.package_goal_met(actor);
-                    }
+            match (self.way_to(feet, to), to) {
+                (Some(p), _) => tries.push(p),
+                (None, Goal::Near { place, radius, .. }) if *radius > self.cfg.arrive => area = Some((*place, *radius)),
+                // In its package's interior cell: the area is the cell's walkable space,
+                // the same rule without a radius (#7049) [design].
+                (None, Goal::Inside { at, .. }) => area = Some((*at, f32::INFINITY)),
+                // There already, at a marker (no area to run about in): it stays (its
+                // goal met), facing the threat.
+                (None, _) => {
+                    self.flee_stays(game, actor, package, from, at);
                     return;
                 }
             }
-        } else {
+        }
+        if f.to.is_none() || area.is_some() {
             let (dx, dy) = (feet.pos[0] - at.pos[0], feet.pos[1] - at.pos[1]);
             let base = if dx.hypot(dy) > 1.0 { dy.atan2(dx) } else { 0.0 };
             let reach = f.distance + FLEE_MARGIN;
+            // Inside the area a spot counts only when it gains [`FLEE_AREA_GAIN`]: at the
+            // far side from the threat it stands instead of shuffling.
+            let gain = if area.is_some() { FLEE_AREA_GAIN } else { 0.0 };
             for turn in [0.0f32, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0] {
                 let h = base + turn.to_radians();
-                let p = [at.pos[0] + reach * h.cos(), at.pos[1] + reach * h.sin(), feet.pos[2]];
+                let mut p = [at.pos[0] + reach * h.cos(), at.pos[1] + reach * h.sin(), feet.pos[2]];
+                // Pulled in to the area, a little inside its edge.
+                if let Some((c, r)) = area {
+                    let (ox, oy) = (p[0] - c.pos[0], p[1] - c.pos[1]);
+                    let (d, keep) = (ox.hypot(oy), r - self.cfg.arrive);
+                    if d > keep {
+                        p = [c.pos[0] + ox * keep / d, c.pos[1] + oy * keep / d, feet.pos[2]];
+                    }
+                }
                 if let Some((_, p)) = nav.nearest(feet.space, p, 512.0) {
-                    if hdist(p, at.pos) > hdist(feet.pos, at.pos) {
+                    // The navmesh's nearest point is in the actor's own space: all a cell
+                    // asks for.
+                    let inside = area.is_none_or(|(c, r)| r.is_infinite() || self.within(Place { space: feet.space, pos: p }, c, r));
+                    if inside && hdist(p, at.pos) > hdist(feet.pos, at.pos) + gain {
                         tries.push(Place { space: feet.space, pos: p });
                     }
                 }
+            }
+            // Nowhere in the area farther from the threat: it stays, as there already.
+            if tries.is_empty() && area.is_some() {
+                self.flee_stays(game, actor, package, from, at);
+                return;
             }
         }
         let params = self.path_params(game, actor);
@@ -937,6 +975,17 @@ impl Ai {
         a.activity = Activity::There;
         a.walker.follower = None;
         self.face(game, actor, at, FLEE_LOOK_SECONDS as f32);
+    }
+
+    /// At the package's location with nowhere better in it to go: it stays (its goal
+    /// met), facing the threat `from` at `at`.
+    fn flee_stays(&mut self, game: &mut Game, actor: FormId, package: FormId, from: FormId, at: Place) {
+        self.agents.get_mut(&actor).expect("listed").activity = Activity::There;
+        self.face(game, actor, at, FLEE_LOOK_SECONDS as f32);
+        if !game.extra.get(&actor).is_some_and(|e| e.package_goal_met) {
+            self.log(game, actor, AiEvent::FleeSafe { package, from: Some(from), seconds: 0.0 });
+            game.package_goal_met(actor);
+        }
     }
 }
 

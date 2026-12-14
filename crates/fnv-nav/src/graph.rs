@@ -200,6 +200,10 @@ pub struct NavGraph {
     /// portals authored one way): (the triangle they leave, its edge). The backwards search
     /// walks these too, so a drop onto an island is still a way in (#2870).
     pub links_into: HashMap<u32, Vec<(u32, u8)>>,
+    /// Every downward ledge edge: (the triangle it leaves, its edge). A safe-drop retry
+    /// reads these as one-way links between walkable areas, so it keeps to the door
+    /// routing instead of one search over every space [design, #5547].
+    pub(crate) ledge_down_edges: Vec<(u32, u8)>,
     /// Lock data of door references (authored XLOC; the game updates it as doors are
     /// unlocked, [`NavGraph::set_door_lock`]).
     pub door_locks: HashMap<u32, DoorLock>,
@@ -505,6 +509,9 @@ impl NavGraph {
                 let (n, kind) = (g.tris[t as usize].next[e], g.tris[t as usize].kind[e]);
                 if n == NONE || matches!(kind, EdgeKind::Boundary) {
                     continue;
+                }
+                if kind == EdgeKind::LedgeDown {
+                    g.ledge_down_edges.push((t, e as u8));
                 }
                 if !g.tris[n as usize].next.contains(&t) {
                     g.links_into.entry(n).or_default().push((t, e as u8));
