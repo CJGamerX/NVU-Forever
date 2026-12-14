@@ -617,6 +617,8 @@ mod shared_table_tests {
         ("codemod-shader-max-textures", "Code Mods"),
         ("codemod-shader-max-statements", "Code Mods"),
         ("codemod-shader-max-expressions", "Code Mods"),
+        ("codemod-motion-frame-ms", "Code Mods"),
+        ("codemod-motion-cache-mb", "Code Mods"),
         ("send-reports", "Reports"),
         ("reports-delete", "Reports"),
         ("coop", "Gameplay"),

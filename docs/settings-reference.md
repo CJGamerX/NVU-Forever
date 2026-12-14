@@ -3211,11 +3211,28 @@ Higher limits can reduce frame rates. Choose a number in
 - Choices: 512, 1024, 2048, 4096, 8192.
 - Registered in `engine/nvforever/src/settings/shader_budget.rs`
 
+## Code Mods › Motion budget
+
+[design, after #7468] Limits of the API 0.4 motion tier (docs/design/code-mods-0.4-animation.md),
+not permissions. Choose a number in `[Settings]`. Asset presets never change these limits.
+
+### `codemod-motion-frame-ms`: Frame time (ms)
+
+- On the page: Most time per frame for all motion mods together. Past it, actors fall back to the game's own animation that frame. Higher can lower frame rates.
+- Choices: 2, 3, 4, 6, 8; 4 by default.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
+### `codemod-motion-cache-mb`: Cache per mod (MiB)
+
+- On the page: Most disk space each motion mod's cache folder may use for data it builds once and keeps. Applies to new cache writes.
+- Choices: 128, 256, 512, 1024, 2048; 512 by default.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
 ## Code Mods
 
 [design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. Only the asset and shader budget
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset, shader and motion budget
 rows belong to the game-wide settings registry.

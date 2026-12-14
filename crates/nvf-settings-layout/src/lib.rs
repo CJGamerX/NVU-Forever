@@ -1150,6 +1150,10 @@ pub const SECTIONS: &[Section] = &[
         "codemod-shader-max-statements",
         "codemod-shader-max-expressions",
     ]),
+    section("Code Mods", Some("Motion budget"), &[
+        "codemod-motion-frame-ms",
+        "codemod-motion-cache-mb",
+    ]),
 ];
 
 /// Rows that cannot apply while another row is off: (the row, the row it needs, why), the
