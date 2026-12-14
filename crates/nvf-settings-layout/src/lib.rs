@@ -1153,6 +1153,7 @@ pub const SECTIONS: &[Section] = &[
     ]),
     section("Code Mods", Some("Motion budget"), &[
         "codemod-motion-frame-ms",
+        "codemod-motion-instances",
         "codemod-motion-cache-mb",
     ]),
 ];

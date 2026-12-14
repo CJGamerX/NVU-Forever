@@ -8,6 +8,7 @@ mod hook_payload;
 mod manifest;
 pub mod modifiers;
 pub mod mod_cache;
+pub mod motion_capture;
 pub mod motion_kernels;
 pub mod owned_handles;
 pub mod phase2a;

@@ -39,7 +39,9 @@ mod v02;
 mod v03;
 mod v04;
 mod motion;
+pub(crate) mod motion_workers;
 pub use motion::{MotionCallError, MotionPrepared, PoseFinalized};
+pub use motion_workers::MAX_MOTION_WORKERS;
 use bridge::{Bridge, GuestCall};
 pub use ownership::{
     NullScopeAdapter, RecordingScopeAdapter, RetireReason, ScopeAdapter, ScopeError, ScopeEvent,
@@ -493,6 +495,12 @@ pub struct Host {
     session: SessionEpoch,
     generations: BTreeMap<String, InstanceGeneration>,
     dev_mode: bool,
+    /// The motion host's tape (`set_phase4a_host`), and the capture it is
+    /// filling (`start_motion_capture`).
+    tape: Option<Arc<crate::motion_capture::TapeHost>>,
+    capture: Option<crate::motion_capture::Capture>,
+    /// The most motion instances a mod runs (the player's Code Mods › Motion budget › Motion instances).
+    motion_workers: usize,
 }
 
 /// Owns the host borrow while a store runs. The active frame always ends
@@ -667,6 +675,9 @@ impl Host {
             session: SessionEpoch::FIRST,
             generations: BTreeMap::new(),
             dev_mode: false,
+            tape: None,
+            capture: None,
+            motion_workers: 1,
         })
     }
 
@@ -846,7 +857,10 @@ impl Host {
             self.mods.is_empty(),
             "phase 4A host must be configured before loading mods"
         );
-        ownership::lock(&self.scope).set_phase4a(adapter);
+        // Every motion host has a tape, for record and replay (`motion_capture`).
+        let tape = Arc::new(crate::motion_capture::TapeHost::new(adapter));
+        self.tape = Some(Arc::clone(&tape));
+        ownership::lock(&self.scope).set_phase4a(tape);
         Ok(())
     }
 
@@ -1134,6 +1148,7 @@ impl Host {
                     check_only: true,
                     generation: InstanceGeneration(1),
                     tier: TierKind::Gameplay,
+                    worker: 0,
                 },
             )?;
         }
@@ -1345,6 +1360,7 @@ impl Host {
                     check_only: false,
                     generation,
                     tier: TierKind::Gameplay,
+                    worker: 0,
                 },
             )
         });
@@ -1403,6 +1419,7 @@ impl Host {
                         check_only: false,
                         generation,
                         tier: TierKind::Visual,
+                        worker: 0,
                     },
                 )
             };
@@ -1450,6 +1467,7 @@ impl Host {
                         check_only: false,
                         generation,
                         tier: TierKind::Motion,
+                        worker: 0,
                     },
                 )
             };
@@ -1474,16 +1492,23 @@ impl Host {
             motion_start,
             motion_restarts: 0,
             motion_overruns: 0,
+            motion_workers: Vec::new(),
             frame_fuel: existing.map_or(FRAME_FUEL, |i| self.mods[i].frame_fuel),
             frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].frame_time),
             last_frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].last_frame_time),
             telemetry,
         };
-        if let Some(index) = existing {
-            self.mods[index] = module;
-        } else {
-            self.mods.push(module);
-        }
+        let at = match existing {
+            Some(index) => {
+                self.mods[index] = module;
+                index
+            }
+            None => {
+                self.mods.push(module);
+                self.mods.len() - 1
+            }
+        };
+        self.start_motion_workers(at);
         Ok(())
     }
 
@@ -1531,7 +1556,8 @@ impl Host {
                 api: manifest.api_version()?,
                 scope: ownership::TierScope::new(
                     Arc::clone(&self.scope),
-                    OwnerScope::new(self.session, id.as_str(), start.generation, tier),
+                    OwnerScope::new(self.session, id.as_str(), start.generation, tier)
+                        .with_worker(start.worker),
                 ),
                 time: self.time,
                 wasi,
@@ -3058,6 +3084,8 @@ struct RunningMod {
     /// Motion calls that ran past the frame's budget but within the hard
     /// limit (they finish; logged now and then).
     motion_overruns: u32,
+    /// The mod's other motion instances, workers 1.. (`motion_workers`).
+    motion_workers: Vec<Tier>,
     frame_fuel: u64,
     frame_time: Duration,
     last_frame_time: Duration,
