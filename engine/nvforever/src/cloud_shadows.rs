@@ -858,7 +858,7 @@ pub fn archetype_shadow_plane(base_plane: f32, lift: f32, raise: f32) -> f32 {
 /// `ARCHETYPE_WORLD_SPAN` and identical wind drift, so ground shadows register 1:1 under the
 /// overhead clouds. While the refined march draws (or nothing volumetric does) the weather's
 /// layers stay the ground map, the producer's own output given back [design, #6078].
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn override_archetype_cloud_shadows(
     sky: Option<Res<crate::sky::SkyState>>,
     archetypes: Option<Res<crate::cloud_archetypes::CloudArchetypeCpuMaps>>,
