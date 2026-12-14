@@ -567,10 +567,10 @@ fn placement(window: &Window, entity: Entity) -> Placement {
     let size = UVec2::new(window.resolution.physical_width(), window.resolution.physical_height());
     WINIT_WINDOWS.with_borrow(|windows| match windows.get_window(entity) {
         Some(w) => {
-            let (outer, display) = winit_place(w);
-            let p = Placement::of(window.mode, outer, size, w.is_maximized(), display);
+            let (outer, screen) = winit_place(w);
+            let p = Placement::of(window.mode, outer, size, w.is_maximized(), screen);
             if let Some(old) = p.old {
-                info!("load: the old window: {}{}", old.describe(), display.map_or(String::new(), |d| format!(", its display's scale {:.0} %", d.scale * 100.0)));
+                info!("load: the old window: {}{}", old.describe(), screen.map_or(String::new(), |d| format!(", its display's scale {:.0} %", d.scale * 100.0)));
             }
             p
         }
@@ -1329,8 +1329,8 @@ pub fn reveal(
             // (Windows, `cover`); split screen places its windows itself (`crate::split`).
             let wait_for_place = cfg!(windows) && !crate::split::is_p1() && std::env::var_os(crate::split::P2_ENV).is_none();
             let old = h.old.filter(|_| wait_for_place);
-            let (outer, display) = WINIT_WINDOWS.with_borrow(|ws| ws.get_window(entity).map(|w| winit_place(w)).unwrap_or((None, None)));
-            let placed = old.is_none_or(|old| placed_like(&old, h.maximize, window.mode, outer, display.map(|d| d.at)));
+            let (outer, screen) = WINIT_WINDOWS.with_borrow(|ws| ws.get_window(entity).map(|w| winit_place(w)).unwrap_or((None, None)));
+            let placed = old.is_none_or(|old| placed_like(&old, h.maximize, window.mode, outer, screen.map(|d| d.at)));
             let mut since = h.place_since;
             let on_place = if late { Some(placed) } else { place_wait(placed, &mut since, now) };
             h.place_since = since;
@@ -1344,7 +1344,7 @@ pub fn reveal(
                     old.describe(),
                     if late { "" } else { " after waiting for it" },
                     outer.map_or(ShownAs::of(window.mode).describe().to_string(), |(at, size)| format!("{}x{} at {},{}, {}", size.x, size.y, at.x, at.y, ShownAs::of(window.mode).describe())),
-                    display.map_or("?".to_string(), |d| format!("{},{}", d.at.x, d.at.y)),
+                    screen.map_or("?".to_string(), |d| format!("{},{}", d.at.x, d.at.y)),
                 ),
             }
             window.visible = true;
@@ -1422,7 +1422,7 @@ mod tests {
     fn the_new_run_waits_for_no_old_run_when_there_is_none() {
         // No such process: nothing to wait for, logged as ended.
         let f = std::env::temp_dir().join(format!("nvforever-handoff-{}-1.ready", u32::MAX - 1));
-        before_gpu(&f);
+        before_gpu(&f, None);
         let note = BEFORE_GPU.lock().unwrap().take();
         assert!(matches!(&note, Some((true, n)) if n.contains("already ended")), "{note:?}");
         assert!(!gpu_file(&f).exists());
