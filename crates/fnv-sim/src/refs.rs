@@ -267,6 +267,16 @@ impl PlacedHot {
 
 const _: () = assert!(std::mem::size_of::<PlacedHot>() == 12);
 
+/// The placed references by record type ([`PlacedRefs::of_sig`],
+/// [`PlacedRefs::persistent_of_sig`]), each list in FormID order.
+#[derive(Default)]
+struct SigIndex {
+    all: HashMap<[u8; 4], Vec<FormId>>,
+    /// Only those whose record makes them persistent: the Persistent flag
+    /// ([`FLAG_PERSISTENT`]) or a place in a persistent-children group.
+    persistent: HashMap<[u8; 4], Vec<FormId>>,
+}
+
 /// Ordered placement storage. The map-style accessors also support fixture edits.
 #[derive(Default)]
 pub struct PlacedRefs {
@@ -274,6 +284,8 @@ pub struct PlacedRefs {
     entries: Vec<PlacedRef>,
     index: FormMap<u32>,
     hot: std::sync::OnceLock<Vec<PlacedHot>>,
+    /// [design] Built on first use and dropped by every edit, like `hot`.
+    by_sig: std::sync::OnceLock<SigIndex>,
 }
 
 impl Clone for PlacedRefs {
@@ -283,6 +295,7 @@ impl Clone for PlacedRefs {
             entries: self.entries.clone(),
             index: self.index.clone(),
             hot: std::sync::OnceLock::new(),
+            by_sig: std::sync::OnceLock::new(),
         }
     }
 }
@@ -322,7 +335,37 @@ impl PlacedRefs {
     pub fn get_mut(&mut self, id: &FormId) -> Option<&mut PlacedRef> {
         let slot = *self.index.get(id)? as usize;
         self.hot.take();
+        self.by_sig.take();
         Some(&mut self.entries[slot])
+    }
+
+    /// The placed references of record type `sig` (REFR, ACHR, ACRE …), in FormID order:
+    /// the same as a walk of [`PlacedRefs::iter`] keeping that type, without the walk.
+    /// Scripts ask for these every few frames, and a walk touches every placed reference
+    /// of the load order [observed: 2026-12-12, the script profiler, 244 plugins:
+    /// GetActorsByProcessingLevel and GetLoadedTypeArray walking every placed reference].
+    pub fn of_sig(&self, sig: &[u8; 4]) -> &[FormId] {
+        self.sig_index().all.get(sig).map_or(&[], Vec::as_slice)
+    }
+
+    /// The placed references of record type `sig` whose record makes them persistent
+    /// (the Persistent flag or a persistent-children group), in FormID order. Run-time
+    /// changes (SetPersistent) are not in it: the caller applies those.
+    pub fn persistent_of_sig(&self, sig: &[u8; 4]) -> &[FormId] {
+        self.sig_index().persistent.get(sig).map_or(&[], Vec::as_slice)
+    }
+
+    fn sig_index(&self) -> &SigIndex {
+        self.by_sig.get_or_init(|| {
+            let mut ix = SigIndex::default();
+            for (&id, p) in self.iter() {
+                ix.all.entry(p.sig).or_default().push(id);
+                if p.flags & FLAG_PERSISTENT != 0 || p.in_persistent_group {
+                    ix.persistent.entry(p.sig).or_default().push(id);
+                }
+            }
+            ix
+        })
     }
 
     fn reindex_from(&mut self, start: usize) {
@@ -336,6 +379,7 @@ impl PlacedRefs {
             return Some(std::mem::replace(entry, value));
         }
         self.hot.take();
+        self.by_sig.take();
         let slot = if self.keys.last().is_none_or(|&last| last < id) {
             self.keys.len()
         } else {
@@ -350,6 +394,7 @@ impl PlacedRefs {
     pub fn remove(&mut self, id: &FormId) -> Option<PlacedRef> {
         let slot = self.index.remove(id)? as usize;
         self.hot.take();
+        self.by_sig.take();
         self.keys.remove(slot);
         let value = self.entries.remove(slot);
         self.reindex_from(slot);
