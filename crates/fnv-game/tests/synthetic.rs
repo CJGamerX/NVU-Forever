@@ -5761,7 +5761,7 @@ SetFunctionValue (Ar_DeepEquals aC aA)")), Ok(XVal::Num(0.0)));
 /// lists; the statements (`let`, `while`, …) are syntax and skipped. A name the compiler
 /// does not know at all is listed apart, with what the compiler said.
 #[test]
-#[ignore]
+#[ignore = "census report, run by hand: writes target/tmp/extender-census.txt"]
 fn extender_census() {
     const STATEMENTS: [&str; 8] = ["let", "while", "loop", "foreach", "break", "continue", "eval", "search"];
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
