@@ -229,6 +229,21 @@ every PACK and IDLM subrecord of the six masters decodes with nothing left over
   starts there and does not need the actor's own link [observed: GSVictorRef has no
   linked reference and ran VGSVictorCircuitPatrol, whose location is a patrol marker
   starting a chain of 11 linked references, for 13,225 samples, §4].
+- A **Follow** package aimed at the linked reference is still chosen when the actor has
+  none, and the actor then stays where it stands [observed: issue #6030, parity census
+  `pilot_15_v2` stop `primm`: the NCR trooper `0x00156FF5` (base `PrimmTrooper02`, no
+  `XLKR`, no enable parent; nothing in FalloutNV.esm gives it a link) ran
+  `DefaultFollowLinkedClose` `0x000A471B`, the first package of its list, GetCurrentAIPackage
+  type 1, at its editor position in all four samples of two captures, past
+  `DefaultPatrolWeaponDrawn` and `DefaultSandboxEditorLocation512`]. NVForever:
+  `PackageDef::needs_linked_ref` (`crates/fnv-game/src/package.rs`) leaves Follow out of
+  the skip, and the Follow's goal is "stay here" (`crates/fnv-ai/src/goal.rs`, `follow`).
+- Travel, Guard, Sandbox and the other types located at or aimed at a missing linked
+  reference are skipped like Patrol [hypothesis: not observed either way; 74 Travel, 10
+  Guard and 8 Sandbox placed actors of FalloutNV.esm depend on it (issue #6030); the
+  observer check is an actor without `XLKR` whose first unconditional package is a Travel
+  to the linked reference, e.g. a `VStreetMP*` reference, and one with
+  `DefaultSandboxLinkedMarker512`].
 - A script package (`AddScriptPackage`) takes precedence over all other packages until
   it is done; an actor has one at a time; without Must Complete / Must Reach Location it
   is removed at the next evaluation; it is saved with the game.
@@ -1191,7 +1206,8 @@ packages, packages in no list, placed actors whose base lists packages).
   its list (§4), and what does an actor that has run none do?
 - How Once Per Day, Must Complete and Continue If PC Near interact with the periodic
   choice (implemented as documented; not yet seen in a capture), and whether a package
-  needing a linked reference is skipped for types other than Patrol.
+  needing a linked reference is skipped for types other than Patrol: **answered for
+  Follow** (not skipped, §3, issue #6030); open for Travel, Guard and Sandbox.
 - Script packages: **answered in part.** One at a time (od_08, owner-decision-captures.md
   §4). One whose goal was met is let go at a later choice: Ringo's travel package read
   DONE for at least 600 game loops and his list package 1,500 loops after it was given,
