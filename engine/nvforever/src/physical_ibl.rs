@@ -2140,11 +2140,13 @@ mod tests {
 
     /// Review of #6124: `update_physical_ibl` and the cube's attach step together, in either
     /// order within the frame, under a visual preset that scales the IBL by 0.6 (a dimming
-    /// one: a brightening one is held at the unit without a cube too). The camera
-    /// with a reflection cube takes the preset-scaled sky light until its cube is
-    /// ready, then holds the unit intensity with the cube's specular frame after frame (the
-    /// attach step's write is no longer overwritten); a camera without a cube keeps the
-    /// scaled value throughout.
+    /// one), then under one that would scale it by 2 (sky 2.0, a brightening one). Under the
+    /// dimming preset the camera with a reflection cube takes the preset-scaled sky light
+    /// until its cube is ready, then holds the unit intensity with the cube's specular map,
+    /// frame after frame (the attach step's write is no longer overwritten); a camera without
+    /// a cube keeps the scaled value throughout. Under the brightening preset both cameras
+    /// hold `light_unit()` exactly from the first frame ([`UNPAIRED_IBL_SCALE_MAX`]), so the
+    /// camera whose cube pairs takes no step in intensity when it pairs.
     #[test]
     fn physical_ibl_and_the_cube_attach_keep_a_paired_view_at_the_unit_intensity() {
         use crate::tone_presets::{LightingPreset, LightingSlot, TonePreset, TonePresets};
@@ -2162,55 +2164,70 @@ mod tests {
 
         let _gate = GateGuard;
         set_gate_state(GateState::Installed);
-        let slot = LightingSlot { sky: 0.8, ambient: 0.75, ..LightingSlot::default() };
-        let preset = TonePreset {
-            name: "IBL Scale Test".into(),
-            lighting: LightingPreset { day: slot, sunset: slot, night: slot, interior: slot },
-            ..TonePreset::default_preset()
-        };
-        let presets = TonePresets { presets: vec![preset], active: "IBL Scale Test".into(), ..TonePresets::default() };
         let unit = light_unit();
-        let scaled = unit * 0.6;
+        // (the preset's slot, what an unpaired view's intensity is under it): a dimming
+        // preset applies; a brightening one is held at the paired unit, exactly.
+        let dimming = LightingSlot { sky: 0.8, ambient: 0.75, ..LightingSlot::default() };
+        let brightening = LightingSlot { sky: 2.0, ..LightingSlot::default() };
+        assert_eq!(ibl_preset_scale(brightening, false), 2.0);
+        for (slot, scaled) in [(dimming, unit * 0.6), (brightening, unit)] {
+            let held = scaled == unit;
+            let preset = TonePreset {
+                name: "IBL Scale Test".into(),
+                lighting: LightingPreset { day: slot, sunset: slot, night: slot, interior: slot },
+                ..TonePreset::default_preset()
+            };
+            let presets = TonePresets { presets: vec![preset], active: "IBL Scale Test".into(), ..TonePresets::default() };
+            // The unpaired view's intensity: within the write step of the dimming preset's
+            // scale, the unit bit for bit under the brightening one.
+            let near = |got: f32| if held { got == unit } else { (got - scaled).abs() <= 1e-3 * scaled };
 
-        for attach_first in [false, true] {
-            let mut app = App::new();
-            app.init_resource::<Assets<Image>>()
-                .insert_resource(SkyState::default())
-                .insert_resource(presets.clone())
-                .init_resource::<PhysicalIblState>()
-                .add_systems(Update, update_physical_ibl);
-            if attach_first {
-                app.add_systems(PreUpdate, attach);
-            } else {
-                app.add_systems(PostUpdate, attach);
-            }
-            let mut cube = ReflectionCube::new(&mut app.world_mut().resource_mut::<Assets<Image>>());
-            cube.fill(|_, _| Vec3::splat(0.5));
-            let cube_spec = cube.specular.clone();
-            // Any camera `update_physical_ibl` serves will do (the game's cube is on the world
-            // camera, `FlyCam`).
-            let paired = app.world_mut().spawn((Camera3d::default(), ReflectionCamera, cube)).id();
-            let plain = app.world_mut().spawn((Camera3d::default(), ReflectionCamera)).id();
-            let light = |app: &App, e: Entity| app.world().get::<EnvironmentMapLight>(e).expect("light attached").clone();
+            for attach_first in [false, true] {
+                let mut app = App::new();
+                app.init_resource::<Assets<Image>>()
+                    .insert_resource(SkyState::default())
+                    .insert_resource(presets.clone())
+                    .init_resource::<PhysicalIblState>()
+                    .add_systems(Update, update_physical_ibl);
+                if attach_first {
+                    app.add_systems(PreUpdate, attach);
+                } else {
+                    app.add_systems(PostUpdate, attach);
+                }
+                let mut cube = ReflectionCube::new(&mut app.world_mut().resource_mut::<Assets<Image>>());
+                cube.fill(|_, _| Vec3::splat(0.5));
+                let cube_spec = cube.specular.clone();
+                // Any camera `update_physical_ibl` serves will do (the game's cube is on the world
+                // camera, `FlyCam`).
+                let paired = app.world_mut().spawn((Camera3d::default(), ReflectionCamera, cube)).id();
+                let plain = app.world_mut().spawn((Camera3d::default(), ReflectionCamera)).id();
+                let light = |app: &App, e: Entity| app.world().get::<EnvironmentMapLight>(e).expect("light attached").clone();
 
-            // The cube's fill is not on the GPU yet: both cameras take the sky's scaled light.
-            app.update();
-            for e in [paired, plain] {
-                let env = light(&app, e);
-                assert_ne!(env.specular_map, cube_spec, "attach_first={attach_first}");
-                assert!((env.intensity - scaled).abs() <= 1e-3 * scaled, "attach_first={attach_first}: {} vs {scaled}", env.intensity);
-            }
-
-            // The fill is written: the cube pairs and its view holds the unit, frame after frame.
-            test_support::mark_uploaded(app.world().get::<ReflectionCube>(paired).unwrap());
-            for frame in 0..3 {
+                // The cube's fill is not on the GPU yet: both cameras take the sky's scaled light
+                // (held at the unit under the brightening preset).
                 app.update();
-                let env = light(&app, paired);
-                assert_eq!(env.specular_map, cube_spec, "attach_first={attach_first} frame {frame}");
-                assert_eq!(env.intensity, unit, "attach_first={attach_first} frame {frame}: the paired view's intensity");
-                let env = light(&app, plain);
-                assert_ne!(env.specular_map, cube_spec, "attach_first={attach_first} frame {frame}");
-                assert!((env.intensity - scaled).abs() <= 1e-3 * scaled, "attach_first={attach_first} frame {frame}: {} vs {scaled}", env.intensity);
+                for e in [paired, plain] {
+                    let env = light(&app, e);
+                    assert_ne!(env.specular_map, cube_spec, "held={held} attach_first={attach_first}");
+                    assert!(near(env.intensity), "held={held} attach_first={attach_first}: {} vs {scaled}", env.intensity);
+                }
+                let before_pairing = light(&app, paired).intensity;
+
+                // The fill is written: the cube pairs and its view holds the unit, frame after frame.
+                test_support::mark_uploaded(app.world().get::<ReflectionCube>(paired).unwrap());
+                for frame in 0..3 {
+                    app.update();
+                    let env = light(&app, paired);
+                    assert_eq!(env.specular_map, cube_spec, "held={held} attach_first={attach_first} frame {frame}");
+                    assert_eq!(env.intensity, unit, "held={held} attach_first={attach_first} frame {frame}: the paired view's intensity");
+                    if held {
+                        // No step in intensity when the cube pairs: the same value before and after.
+                        assert_eq!(env.intensity, before_pairing, "attach_first={attach_first} frame {frame}: a step when the cube paired");
+                    }
+                    let env = light(&app, plain);
+                    assert_ne!(env.specular_map, cube_spec, "held={held} attach_first={attach_first} frame {frame}");
+                    assert!(near(env.intensity), "held={held} attach_first={attach_first} frame {frame}: {} vs {scaled}", env.intensity);
+                }
             }
         }
     }
