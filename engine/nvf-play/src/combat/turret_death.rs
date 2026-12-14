@@ -62,3 +62,39 @@ pub(super) fn blow_up(c: &mut Combat, parts: &ActorParts, sim: &mut SimState, rt
     info!("turret death: {name} {actor} blew up: {what}; {}", if removed { "removed" } else { "already gone" });
     removed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hitvol::{PartSegment, PosedParts};
+    use crate::script::ScriptState;
+    use fnv_combat::data::Limb;
+    use fnv_sim::{SimConfig, World as SimWorld};
+
+    /// A turret's blast goes off at the middle of its drawn body parts (a ceiling turret
+    /// hangs below its reference's spot), not at the spot itself.
+    #[test]
+    fn the_blast_goes_off_at_the_middle_of_the_drawn_body() {
+        let script = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let game = &script.rt.as_ref().unwrap().game;
+            (game.world.forms, game.world.placed)
+        };
+        let sim = SimState { forms, refs, world: SimWorld::new(forms, refs, SimConfig::default()) };
+        let turret = FormId(0x1001);
+        let mut parts = ActorParts::default();
+        assert_eq!(blast_point(&parts, &sim, turret), None, "not drawn and not in the world");
+        parts.by_ref.insert(
+            turret.0,
+            PosedParts {
+                data: FormId(0x900),
+                segments: vec![
+                    PartSegment { part: 0, limb: Limb::Torso, a: [0.0, 0.0, 100.0], b: [0.0, 0.0, 60.0], radius: None },
+                    PartSegment { part: 1, limb: Limb::Torso, a: [20.0, 0.0, 60.0], b: [20.0, 0.0, 20.0], radius: None },
+                ],
+                weapon: None,
+            },
+        );
+        assert_eq!(blast_point(&parts, &sim, turret), Some([10.0, 0.0, 60.0]));
+    }
+}

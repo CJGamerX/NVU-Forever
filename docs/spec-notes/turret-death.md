@@ -80,7 +80,8 @@ to match the report.
    (`nvf_play::dismember`), so the torso's explosion is not thrown twice [design].
 5. **Removed**: the turret is then disabled as a script's plain Disable would (no fade), so no
    ragdoll is built and nothing is left to search; what it carried goes with it
-   [hypothesis: observer check 8149-turret-death step 3]. It stays dead (GetDead 1) and keeps
+   [hypothesis: observer check 8149-turret-death step 3]. It drops no weapon on death
+   (`death_drops` passes it over) [hypothesis: same]. It stays dead (GetDead 1) and keeps
    its time of death, which a script's Disable clears [design].
 6. **Debris stays**: the pieces belong to nobody (the crosshair names none and none opens an
    inventory) and stay after the turret is gone, until their cell unloads or the 64-piece
