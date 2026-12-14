@@ -938,10 +938,10 @@ mod effects_sync_cost {
     }
 
     #[test]
-    #[ignore]
+    #[ignore = "micro-benchmark; needs the game's Data folder in NVF_DATA"]
     fn effects_sync_cost() {
-        let Ok(data_dir) = std::env::var("NVF_DATA") else { return };
-        let plugins = vec![Plugin::open(std::path::Path::new(&data_dir).join("FalloutNV.esm")).unwrap()];
+        let Some(data_dir) = nvf_test_data::data_dir() else { return };
+        let plugins = vec![Plugin::open(data_dir.join("FalloutNV.esm")).unwrap()];
         let lo = LoadOrder::new(&plugins).unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();

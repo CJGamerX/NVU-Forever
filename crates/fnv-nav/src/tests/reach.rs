@@ -77,12 +77,13 @@ fn a_way_through_a_door_and_down_a_drop_is_still_searched() {
     assert_eq!(p.legs[0].door.map(|d| d.door), Some(0xD1));
     assert_eq!(p.legs[1].hops.len(), 1);
     // A locked door still counts for the check (it cannot know the actor's keys): the
-    // search itself says no, after looking.
+    // search itself says no. Since #5547 that search is the door route with the drops
+    // joining areas, which refuses the locked door before any triangle is searched, so
+    // the check is asked directly.
     g.door_locks.insert(0xD1, DoorLock { level: 50, key: None });
-    match g.find_path(from, to, &safe()) {
-        Err(PathError::Unreachable { expanded }) => assert!(expanded > 0, "{expanded}"),
-        other => panic!("{other:?}"),
-    }
+    let (start, goal) = (g.nearest(from.space, from.pos, 256.0).unwrap().0, g.nearest(to.space, to.pos, 256.0).unwrap().0);
+    assert!(!g.no_drop_or_door_reaches(start, goal), "the check leaves a locked door's way to the search");
+    assert!(matches!(g.find_path(from, to, &safe()), Err(PathError::Unreachable { .. })));
     assert!(g.find_path(from, to, &PathParams { open_locked: true, ..safe() }).is_ok());
 }
 
