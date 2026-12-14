@@ -70,6 +70,30 @@ pub const NO_SWIM_WATER_COST: f32 = 50.0;
 /// engine/nvf-play/src/falls.rs use 600 when fJumpFallHeightMin is absent].
 const SAFE_DROP_HEIGHT: f32 = 600.0;
 
+/// Fallback for the game setting `fPathingLargeActorRadius` when the load order carries
+/// none: an actor at least this wide counts as large and keeps off "No Large Creatures"
+/// navmesh triangles [hypothesis: #5547 cites the GECK wiki for the setting and this
+/// default; not checked by that session, the wiki was not reachable from it].
+const LARGE_ACTOR_RADIUS: f32 = 80.0;
+
+/// The clearance a path keeps from the navmesh's outline for an actor of its own size
+/// ([`NavBody`]) is held within these, game units [design, #5547: at the top, a doorway
+/// still passes a creature whose drawn bounds are wider than the opening it walks
+/// through in the game; at the bottom, the smallest blocking radius of
+/// `nvf_play::blocking`].
+pub const NAV_RADIUS_MIN: f32 = 10.0;
+pub const NAV_RADIUS_MAX: f32 = 40.0;
+
+/// What the engine measured of an actor's body, for the ways planned for it
+/// ([`Ai::set_nav_body`], [`Ai::path_params`]) [design, #5547].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NavBody {
+    /// How wide it is: the radius it blocks others with, game units.
+    pub radius: f32,
+    /// The steepest slope its character climbs, degrees (`None`: any the navmesh has).
+    pub max_slope_deg: Option<f32>,
+}
+
 /// A way through a radiation marker's radius costs this many times as much for an actor
 /// that avoids radiation [design: kept off where a way round is not far longer, still
 /// taken when there is none].
@@ -905,6 +929,9 @@ pub struct Ai {
     /// Actors slowed by crippled legs: the share of their speed they keep
     /// ([`Ai::set_pace`]; `fnv_game::Game::leg_speed_mult`).
     pub paces: BTreeMap<FormId, f32>,
+    /// Actors whose body the engine measured ([`Ai::set_nav_body`]); the others' ways
+    /// keep [`AiConfig::params`]' clearance and no slope limit.
+    pub nav_bodies: BTreeMap<FormId, NavBody>,
     /// The scripts' navmesh switches last applied to the graph
     /// ([`Ai::apply_navmesh_switches`]).
     applied_switches: Option<BTreeMap<u32, bool>>,
@@ -1128,7 +1155,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1592,6 +1619,20 @@ impl Ai {
             self.stalled.remove(&actor);
         } else {
             self.stalled.insert(actor, Stall { gait, share, to });
+        }
+    }
+
+    /// `actor`'s body as the engine measured it (`None`: not known, or gone), for the
+    /// ways planned for it from now on ([`Ai::path_params`]). A walk under way keeps the
+    /// way it has until its next plan.
+    pub fn set_nav_body(&mut self, actor: FormId, body: Option<NavBody>) {
+        match body.filter(|b| b.radius.is_finite() && b.radius > 0.0) {
+            Some(b) => {
+                self.nav_bodies.insert(actor, b);
+            }
+            None => {
+                self.nav_bodies.remove(&actor);
+            }
         }
     }
 
@@ -3270,7 +3311,32 @@ impl Ai {
         }
         // Scripted doors that did not let it through lately (`fnv_game::npc_doors`).
         params.refused_doors = game.refused_doors(actor);
+        if let Some(body) = self.nav_bodies.get(&actor) {
+            self.fit_to_body(game, actor, body, &mut params);
+        }
         params
+    }
+
+    /// `params` for an actor of `body`'s size [design, #5547]. Large (as wide as
+    /// `fPathingLargeActorRadius` or wider): "No Large Creatures" triangles are closed to
+    /// it, always. Its own clearance (within [`NAV_RADIUS_MIN`]..[`NAV_RADIUS_MAX`]) and,
+    /// unless it flies, its character's slope limit are a preference: where they find no
+    /// way, the way the default clearance and no slope limit find is taken
+    /// ([`PathParams::fallback`]), as before these were read.
+    fn fit_to_body(&self, game: &Game, actor: FormId, body: &NavBody, params: &mut PathParams) {
+        let large_at = game.world.forms.setting_f32("fPathingLargeActorRadius").filter(|r| r.is_finite() && *r > 0.0).unwrap_or(LARGE_ACTOR_RADIUS);
+        if body.radius >= large_at {
+            params.large = true;
+        }
+        let radius = body.radius.clamp(NAV_RADIUS_MIN, NAV_RADIUS_MAX);
+        let slope = body.max_slope_deg.filter(|s| s.is_finite() && *s > 0.0 && *s < 90.0 && !game.flies(actor));
+        if radius == params.radius && (slope.is_none() || slope == params.max_slope_deg) {
+            return;
+        }
+        let fallback = params.clone();
+        params.radius = radius;
+        params.max_slope_deg = slope.or(params.max_slope_deg);
+        params.fallback = Some(Box::new(fallback));
     }
 
     /// Before `actor` reaches the next door of its way, the door's OnActivate block runs
@@ -4622,6 +4688,66 @@ mod tests {
     }
 
     use super::*;
+
+    /// A bare game with `forms` (no load order) for `test`.
+    fn with_forms(forms: fnv_sim::FormStore, test: impl FnOnce(&mut Game)) {
+        use fnv_esm::{LoadOrder, Schema};
+        use fnv_game::{game::GameConfig, GameData};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{RefTable, World};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let functions = root.join("schemas/script/functions.json");
+        let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();
+        let order = LoadOrder::new(&[]).unwrap();
+        let refs = RefTable::default();
+        let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap(), &refs);
+        let mut game = Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig::default());
+        test(&mut game);
+    }
+
+    /// #5547: the body the engine measured sets an actor's clearance, its slope limit
+    /// and whether it is large; the default clearance and no slope limit stay as the
+    /// fallback, and an actor without a body keeps the configured parameters.
+    #[test]
+    fn an_actors_body_sets_its_clearance_slope_limit_and_largeness() {
+        const ACTOR: FormId = FormId(0x801);
+        with_forms(fnv_sim::FormStore::default(), |game| {
+            let mut ai = Ai::new(AiConfig::default());
+            let plain = ai.path_params(game, ACTOR);
+            assert_eq!((plain.radius, plain.large, plain.max_slope_deg, plain.fallback.is_some()), (24.0, false, None, false));
+            assert!(plain.safe_drop_max.is_some());
+
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 60.0, max_slope_deg: Some(56.0) }));
+            let wide = ai.path_params(game, ACTOR);
+            assert_eq!(wide.radius, NAV_RADIUS_MAX);
+            assert_eq!(wide.max_slope_deg, Some(56.0));
+            assert!(!wide.large, "narrower than the large-actor radius");
+            let fallback = wide.fallback.as_deref().expect("a fallback");
+            assert_eq!((fallback.radius, fallback.max_slope_deg, fallback.fallback.is_some()), (24.0, None, false));
+            assert_eq!(fallback.safe_drop_max, wide.safe_drop_max);
+
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: LARGE_ACTOR_RADIUS, max_slope_deg: None }));
+            let large = ai.path_params(game, ACTOR);
+            assert!(large.large);
+            assert!(large.fallback.as_deref().expect("a fallback").large, "No Large Creatures triangles stay closed");
+
+            // A body the size of the defaults changes nothing; none, nothing.
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 24.0, max_slope_deg: None }));
+            assert_eq!(ai.path_params(game, ACTOR), plain);
+            ai.set_nav_body(ACTOR, None);
+            assert_eq!(ai.path_params(game, ACTOR), plain);
+        });
+        // The load order's fPathingLargeActorRadius wins over the fallback.
+        let mut forms = fnv_sim::FormStore::default();
+        forms.settings.insert("fpathinglargeactorradius".into(), fnv_sim::settings::Setting::Float(50.0));
+        with_forms(forms, |game| {
+            let mut ai = Ai::new(AiConfig::default());
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 60.0, max_slope_deg: None }));
+            assert!(ai.path_params(game, ACTOR).large);
+            ai.set_nav_body(ACTOR, Some(NavBody { radius: 40.0, max_slope_deg: None }));
+            assert!(!ai.path_params(game, ACTOR).large);
+        });
+    }
 
     /// In step: at its distance a follower goes at its target's pace, a little faster
     /// the farther behind, and its run only when well behind.
