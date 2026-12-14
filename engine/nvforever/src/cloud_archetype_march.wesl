@@ -658,6 +658,18 @@ fn arch_frag_cap(uv: vec2<f32>, d_cap: f32, mip: f32) -> f32 {
     return max(d_cap, 0.5 * ring * f);
 }
 
+// Scalar first channel of `arch_hash3_deal(x, y, 0u, salt)` for `arch_value2` (bit-identical to
+// `arch_hash3_deal(x, y, 0u, salt).x` without unpacking the two unused channels).
+fn arch_hash1_salt(x: u32, y: u32, salt: u32) -> f32 {
+    var h = ((x ^ (salt * 0x632be5abu)) * 0x8da6b343u)
+        ^ ((y + salt * 0x27d4eb2fu) * 0xd8163841u)
+        ^ 0x2c1b3c6du;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+}
+
 // LAB deck relief and lid (lab18.x relief, lab18.w lidcap; both 0: no hash) [design]: smooth
 // value noise in -1..1 on the unit torus, on a lattice of `n` cells (whole numbers) a side, the
 // lattice hash's first value (`salt`, deal 0) at the corners (smooth, unlike the per-cloud
@@ -670,10 +682,10 @@ fn arch_value2(uv: vec2<f32>, n: vec2<f32>, salt: u32) -> f32 {
     let ni = vec2<u32>(n);
     let c0 = vec2<u32>(c);
     let c1 = (c0 + vec2<u32>(1u)) % ni;
-    let a = arch_hash3_deal(c0.x, c0.y, 0u, salt).x;
-    let b = arch_hash3_deal(c1.x, c0.y, 0u, salt).x;
-    let d = arch_hash3_deal(c0.x, c1.y, 0u, salt).x;
-    let e = arch_hash3_deal(c1.x, c1.y, 0u, salt).x;
+    let a = arch_hash1_salt(c0.x, c0.y, salt);
+    let b = arch_hash1_salt(c1.x, c0.y, salt);
+    let d = arch_hash1_salt(c0.x, c1.y, salt);
+    let e = arch_hash1_salt(c1.x, c1.y, salt);
     return mix(mix(a, b, s.x), mix(d, e, s.x), s.y);
 }
 
@@ -1099,6 +1111,17 @@ fn arch_deck_gain(w_deck: f32) -> f32 {
 // cloud_shadow_field.wesl and cloud_ibl.wesl.
 const ARCH_DECK_LAYER_CUT: f32 = 0.005;
 
+// Symmetric upper cutoff for the cell path under a heavy overcast/storm deck: eases the small
+// remaining cell share smoothly to zero over ARCH_CELLS_FULL..ARCH_CELLS_CUT so heavy overcast
+// skies (e.g. amount 0.80, w_deck ~ 0.96) skip the full 3D cell evaluation when its contribution
+// under an opaque deck is negligible, without any step during weather transitions.
+const ARCH_CELLS_FULL: f32 = 0.88;
+const ARCH_CELLS_CUT: f32 = 0.95;
+
+fn arch_cells_gain(w_deck: f32) -> f32 {
+    return (1.0 - w_deck) * smoothstep(ARCH_CELLS_CUT, ARCH_CELLS_FULL, w_deck);
+}
+
 // Returns vec3(extinction_density, local_h_norm, ambient_height_lift): the cell path and the
 // deck path mixed by the deck's share of the weights; the height and the lift are those of
 // whichever path gave the density.
@@ -1110,20 +1133,26 @@ fn arch_sample_density(
     noise_sampler: sampler,
 ) -> vec3<f32> {
     let w_deck = arch_deck_share();
-    var cells = vec3<f32>(0.0, 0.0, 1.0);
-    if w_deck < 0.995 {
-        cells = arch_density_cells(pos, cam_xz, dist, detailed, noise_sampler);
-        if w_deck <= ARCH_DECK_CUT {
-            return cells;
-        }
+    if w_deck <= ARCH_DECK_CUT {
+        return arch_density_cells(pos, cam_xz, dist, detailed, noise_sampler);
     }
-    let deck = arch_density_deck(pos, cam_xz, dist, detailed, noise_sampler);
-    if w_deck >= 0.995 {
-        return deck;
+    if w_deck >= ARCH_CELLS_CUT {
+        let deck = arch_density_deck(pos, cam_xz, dist, detailed, noise_sampler);
+        if w_deck >= 0.995 {
+            return deck;
+        }
+        let scale = mix(w_deck, 1.0, smoothstep(ARCH_CELLS_CUT, 0.995, w_deck));
+        return vec3<f32>(scale * deck.x, deck.y, deck.z);
     }
     let above_mix = arch_above(pos, cam_xz);
     let cell_base_blend = mix(1.0, smoothstep(0.0, 2200.0, above_mix), smoothstep(0.20, 0.55, w_deck));
-    let part_cells = (1.0 - w_deck) * cells.x * cell_base_blend;
+    let cell_w = arch_cells_gain(w_deck) * cell_base_blend;
+    var cells = vec3<f32>(0.0, 0.0, 1.0);
+    if cell_w > ARCH_DECK_CUT {
+        cells = arch_density_cells(pos, cam_xz, dist, detailed, noise_sampler);
+    }
+    let deck = arch_density_deck(pos, cam_xz, dist, detailed, noise_sampler);
+    let part_cells = cell_w * cells.x;
     let part_deck = arch_deck_gain(w_deck) * deck.x;
     let total = part_cells + part_deck;
     if total <= 1e-9 {
@@ -1315,6 +1344,7 @@ fn arch_eval_light(
     cos_t: f32,
     jitter: f32,
     rl: ArchRayLight,
+    local_taps: bool,
     noise_sampler: sampler,
 ) -> vec3<f32> {
     let ldir = vc_arch.light_dir.xyz;
@@ -1332,18 +1362,22 @@ fn arch_eval_light(
         let inv_span = vc_arch.map_xform.z;
         let billow_g = max(vc_arch.lab6.w, 0.0);
         let reach = max(vc_arch.lab0.z, 0.05);
-        // Local high-frequency cauliflower billow self-shadowing (zero per-frame random jitter).
-        let sd0 = 480.0;
-        let s0 = arch_sample_density(pos + ldir * sd0, cam_xz, dist + sd0, true, noise_sampler).x;
-        var tau_local = s0 * 800.0;
-        var handoff = 1200.0;
-        if vc_arch.lab6.z < 1.5 {
-            // Medium-scale puff-on-puff shadow uses `detailed = false` (128^3 shape volume only),
-            // skipping 2x curl + 64^3 detail fetches while keeping crisp sculpted billow contrast.
-            let sd1 = 1400.0;
-            let s1 = arch_sample_density(pos + ldir * sd1, cam_xz, arch_light_tap_dist(dist, sd1), false, noise_sampler).x;
-            tau_local += s1 * 1250.0;
-            handoff = 2200.0;
+        var tau_local = 0.0;
+        var handoff = 0.0;
+        if local_taps {
+            // Local high-frequency cauliflower billow self-shadowing (zero per-frame random jitter).
+            let sd0 = 480.0;
+            let s0 = arch_sample_density(pos + ldir * sd0, cam_xz, dist + sd0, true, noise_sampler).x;
+            tau_local = s0 * 800.0;
+            handoff = 1200.0;
+            if vc_arch.lab6.z < 1.5 {
+                // Medium-scale puff-on-puff shadow uses `detailed = false` (128^3 shape volume only),
+                // skipping 2x curl + 64^3 detail fetches while keeping crisp sculpted billow contrast.
+                let sd1 = 1400.0;
+                let s1 = arch_sample_density(pos + ldir * sd1, cam_xz, arch_light_tap_dist(dist, sd1), false, noise_sampler).x;
+                tau_local += s1 * 1250.0;
+                handoff = 2200.0;
+            }
         }
         // Blurred macro shadow shifted past the local taps so near & far don't double-count.
         let far_p = pos + ldir * handoff;
@@ -2163,26 +2197,35 @@ fn nvf_trace_archetype_clouds(
             let sigma = samp.x;
 
             if sigma > 1e-6 {
-                // Full back-step to the exact prior empty sample + one fine step so no ray
-                // ever enters the cloud at a coarse skip-phase boundary.
-                if skipping {
+                // Only drop from coarse skip to fine in-cloud stride when optical depth per base
+                // step is non-trivial (`sigma * base_dt > 0.08`): optically thin transition veils
+                // (e.g. w_deck = 0.01..0.15) have a mean free path >12x base_dt and integrate
+                // smoothly without burning 160 fine steps across the whole sky.
+                let dense_hit = sigma * base_dt > 0.08;
+                if skipping && dense_hit {
                     empty_streak = 0u;
                     in_cloud = true;
                     t = max(t - last_step + fine_dt, t_start);
                     last_step = fine_dt;
                     continue;
                 }
-                empty_streak = 0u;
-                in_cloud = true;
+                if dense_hit {
+                    empty_streak = 0u;
+                    in_cloud = true;
+                } else {
+                    in_cloud = false;
+                }
                 let h_fade = smoothstep(max_dist, max_dist * 0.76, t);
                 let eff_sigma = sigma * h_fade;
                 if eff_sigma > 1e-6 {
                     let step_t = exp(-eff_sigma * dt);
+                    let taken = trans * (1.0 - step_t);
+                    // Faint veil steps contributing <0.3% opacity use the blurred macro shadow
+                    // field directly instead of paying 2 extra 3D density taps per step.
                     let lit = arch_eval_light(
                         pos, dir, origin.xz, t, eff_sigma, samp.y, samp.z, cos_t, dither,
-                        rl, noise_sampler,
+                        rl, taken >= 0.003, noise_sampler,
                     );
-                    let taken = trans * (1.0 - step_t);
                     accum += taken * lit;
                     hit_w_sum += taken;
                     hit_d_sum += taken * t;

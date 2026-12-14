@@ -225,6 +225,18 @@ fn arch_frag_cap(uv: vec2<f32>, d_cap: f32, mip: f32) -> f32 {
     return max(d_cap, 0.5 * ring * f);
 }
 
+// Scalar first channel of `arch_hash3_deal(x, y, 0u, salt)` for `arch_value2` (bit-identical to
+// `arch_hash3_deal(x, y, 0u, salt).x` without unpacking the two unused channels).
+fn arch_hash1_salt(x: u32, y: u32, salt: u32) -> f32 {
+    var h = ((x ^ (salt * 0x632be5abu)) * 0x8da6b343u)
+        ^ ((y + salt * 0x27d4eb2fu) * 0xd8163841u)
+        ^ 0x2c1b3c6du;
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    h = h ^ (h >> 16u);
+    return f32(h & 1023u) * (2.0 / 1023.0) - 1.0;
+}
+
 // LAB deck relief and lid (lab18.x relief, lab18.w lidcap; both 0: no hash) [design]: smooth
 // value noise in -1..1 on the unit torus, on a lattice of `n` cells (whole numbers) a side, the
 // lattice hash's first value (`salt`, deal 0) at the corners (smooth, unlike the per-cloud
@@ -237,10 +249,10 @@ fn arch_value2(uv: vec2<f32>, n: vec2<f32>, salt: u32) -> f32 {
     let ni = vec2<u32>(n);
     let c0 = vec2<u32>(c);
     let c1 = (c0 + vec2<u32>(1u)) % ni;
-    let a = arch_hash3_deal(c0.x, c0.y, 0u, salt).x;
-    let b = arch_hash3_deal(c1.x, c0.y, 0u, salt).x;
-    let d = arch_hash3_deal(c0.x, c1.y, 0u, salt).x;
-    let e = arch_hash3_deal(c1.x, c1.y, 0u, salt).x;
+    let a = arch_hash1_salt(c0.x, c0.y, salt);
+    let b = arch_hash1_salt(c1.x, c0.y, salt);
+    let d = arch_hash1_salt(c0.x, c1.y, salt);
+    let e = arch_hash1_salt(c1.x, c1.y, salt);
     return mix(mix(a, b, s.x), mix(d, e, s.x), s.y);
 }
 

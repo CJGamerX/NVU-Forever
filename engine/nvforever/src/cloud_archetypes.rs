@@ -6934,4 +6934,26 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn heavy_overcast_cell_cutoff_and_thin_veil_gates_are_continuous() {
+        // Mirror of arch_cells_gain: matches (1 - w_deck) up to 0.88, eases smoothly to 0 at 0.95.
+        let cells_gain = |w_deck: f32| (1.0 - w_deck) * smoothstep(0.95, 0.88, w_deck);
+        assert!((cells_gain(0.0) - 1.0).abs() < 1e-6);
+        assert!((cells_gain(0.88) - 0.12).abs() < 1e-6);
+        assert_eq!(cells_gain(0.95), 0.0);
+        assert_eq!(cells_gain(0.96), 0.0);
+        let mut prev = 1.0f32;
+        for i in 0..=100 {
+            let w = i as f32 / 100.0;
+            let g = cells_gain(w);
+            assert!(g <= prev + 1e-6 && g >= 0.0, "monotone at {w}: {g} after {prev}");
+            prev = g;
+        }
+        let march = include_str!("cloud_archetype_march.wesl");
+        assert!(march.contains("const ARCH_CELLS_FULL: f32 = 0.88;"));
+        assert!(march.contains("const ARCH_CELLS_CUT: f32 = 0.95;"));
+        assert!(march.contains("let dense_hit = sigma * base_dt > 0.08;"));
+        assert!(march.contains("taken >= 0.003"));
+    }
 }
