@@ -95,7 +95,7 @@ struct CloudArchetypeUniform {
     lab12: vec4<f32>,
     // x LAB softshade (`arch_light_tap_dist`), y LAB fringe (`arch_density_cells`),
     // z LAB overhaze (`nvf_archetype_over_haze` -> medium_trace.wesl `medium_apply_aerial`),
-    // w LAB highbreak (`arch_eval_high` / `arch_high_cell_density_break`). The slot keeps the
+    // w LAB highbreak (`arch_eval_high` / `arch_high_cell_density_soft`). The slot keeps the
     // slots after it in their places.
     pad13: vec4<f32>,
     // LAB per-cloud body (0 every cloud alike, no second lattice): x the depth of the thinning
@@ -1106,7 +1106,7 @@ fn arch_deck_share() -> f32 {
 // was still a pale veil over the whole sky, and it went in one frame when a fade took the weight
 // under the cut (about 80 % into a stretched fade from rain to clear) [design, #5492]. The weight
 // itself from ARCH_DECK_FULL up: a steady deck is as before. cloud_shadow_field.wesl and
-// cloud_ibl.wesl have the same function; cloud_archetypes.rs `deck_gain` mirrors it.
+// cloud_ibl.wesl have the same function; a test in cloud_archetypes.rs checks the three agree.
 const ARCH_DECK_CUT: f32 = 0.005;
 const ARCH_DECK_FULL: f32 = 0.02;
 
@@ -1640,25 +1640,19 @@ const ARCH_HIGH_CELL_SHEAR_ACROSS: f32 = 150.0;
 const ARCH_HIGH_CELL_ROUND_COARSE: f32 = 1.10;
 const ARCH_HIGH_CELL_ROUND_FINE: f32 = 1.05;
 const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;
-// LAB highbreak (pad13.w; 0 off, bit-identical old path and zero extra reads) [design]: breaks up
-// the regular polka-dot pattern of cirrocumulus cells seen face-on from below without moving the
-// approved horizon views. Weighted smoothly by world-space ray elevation (`ARCH_HIGH_BREAK_ELEV_LO`
-// ..`HI`, ~18.7..38.3 deg): pitching or panning the camera in place leaves every sky point's world
-// `dir.y` unchanged, and clouds drift slowly across the 20-deg ramp, so no view-angle pop or UV
-// swim occurs. One wind-stretched read of `vc_curl_map` (`ARCH_HIGH_BREAK_RIPPLE_SCALE`,
-// `ARCH_HIGH_BREAK_RIPPLE_ASPECT`, fanned +9 deg) provides non-periodic rippled rows (`b`) and
-// broader bands/sheets (`a`) that join multi-octave billows into broken rows, widen the fill
-// threshold swing, gate single-octave 12-cell Worley strictly to ripple crests
-// (`ARCH_HIGH_BREAK_FLECK`), soften interior dot contrast, fray margins irregularly, and let a
-// bounded share (`ARCH_HIGH_BREAK_STREAK`) drift into thin brushed streaks.
-const ARCH_HIGH_BREAK_ELEV_LO: f32 = 0.32;
-const ARCH_HIGH_BREAK_ELEV_HI: f32 = 0.62;
-const ARCH_HIGH_BREAK_RIPPLE_SCALE: f32 = 19500.0;
-const ARCH_HIGH_BREAK_RIPPLE_ASPECT: f32 = 3.2;
-const ARCH_HIGH_BREAK_ROW_MIX: f32 = 0.45;
-const ARCH_HIGH_BREAK_FLECK: f32 = 0.32;
-const ARCH_HIGH_BREAK_SHIFT: f32 = 0.22;
-const ARCH_HIGH_BREAK_STREAK: f32 = 0.38;
+// LAB highbreak (pad13.w; 0 off, the old path bit for bit, no extra read at any value) [design]:
+// seen from below, the patches of the high layer's cells ended in separate round discs of one
+// size (each fine Worley cell eroded into a tuft of its own and squared to a firm rim), which
+// read as a printed pattern. `arch_high_cell_density_soft` changes only that edge treatment:
+// the erosion field takes `ARCH_HIGH_SOFT_ERODE_COARSE` of the coarser cells, so the tufts at a
+// patch's margin come in mixed sizes and join; its window is wider (`ARCH_HIGH_SOFT_ERODE_LO`..
+// `HI`), so a tuft thins out instead of ending at a rim; and the squaring at the margin drops to
+// `ARCH_HIGH_SOFT_SQUARE`. A patch's interior (margin 0) and cells too far to resolve
+// (`keep_fine` 0, the horizon) are the shipped function's exactly.
+const ARCH_HIGH_SOFT_ERODE_COARSE: f32 = 0.6;
+const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;
+const ARCH_HIGH_SOFT_ERODE_HI: f32 = 0.94;
+const ARCH_HIGH_SOFT_SQUARE: f32 = 0.15;
 
 // The high layer's shell hit along the ray, or -1 (looking down, or beyond 420,000 units).
 fn arch_high_hit(origin: vec3<f32>, dir: vec3<f32>) -> f32 {
@@ -1739,64 +1733,50 @@ fn arch_high_cell_density(
     return clamp(veil_base + env * clump_gain * tufts, 0.0, 1.0);
 }
 
-// Face-on cirrocumulus density (`highbreak`, pad13.w) in [0, 1]: replaces the single-octave
-// 12-cell Worley polka-dot look with mixed-size multi-octave billows (`cell_big`, `cell_med2`)
-// joined along non-periodic wind-stretched ripple rows (`rip_row`, `rip_band` from one extra
-// `vc_curl_map` read), gating 12-cell Worley (`cell_mid`, `cell_fine`) strictly as zero-mean fine
-// flecks on ripple crests, widening low-frequency threshold/gap modulation, fraying margins by
-// ripples + multi-octave billows, softening interior dot contrast, and letting a bounded share of
-// each patch drift into thin wind-brushed streaks without raising the opacity ceiling [design].
-fn arch_high_cell_density_break(
+// The cells' density with the margin softened (`highbreak`, pad13.w): `arch_high_cell_density`
+// with three changes, all scaled by the margin and by `keep_fine` (see ARCH_HIGH_SOFT_* above).
+// Where the margin is 0 or the cells are not resolved it returns the shipped value [design].
+fn arch_high_cell_density_soft(
     env: f32,
     cell_big: f32,
     cell_mid: f32,
     cell_med2: f32,
     cell_fine: f32,
-    rip_band: f32,
-    rip_row: f32,
     size_noise: f32,
     cluster_noise: f32,
     contrast_noise: f32,
-    streak_noise: f32,
     foot_h: f32,
     scale: f32,
 ) -> f32 {
     let keep_fine: f32 = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
     let keep_coarse: f32 = 1.0 - smoothstep(900.0 * scale, 2600.0 * scale, foot_h);
-    let keep_rip: f32 = 1.0 - smoothstep(650.0 * scale, 1900.0 * scale, foot_h);
     let c_big: f32 = mix(0.5, cell_big, keep_coarse);
     let c_med2: f32 = mix(0.5, cell_med2, keep_coarse);
     let c_mid: f32 = mix(0.5, cell_mid, keep_fine);
     let c_fine: f32 = mix(0.5, cell_fine, keep_fine);
-    let r_band: f32 = mix(0.5, rip_band, keep_coarse);
-    let r_row: f32 = mix(0.5, rip_row, keep_rip);
 
-    let size_mod: f32 = smoothstep(0.14, 0.86, 0.65 * size_noise + 0.35 * r_band);
-    let multi_cell: f32 = mix(c_big, c_med2, 0.18 + 0.64 * size_mod);
-    let row_carrier: f32 = mix(multi_cell, r_row, ARCH_HIGH_BREAK_ROW_MIX);
+    let size_mod: f32 = smoothstep(0.18, 0.82, size_noise);
+    let group_mix: f32 = 0.35 + 0.35 * smoothstep(0.20, 0.80, cluster_noise);
+    let coarse_c: f32 = mix(c_med2, c_big, group_mix);
+    let fine_c: f32 = mix(c_fine, c_mid, group_mix);
+    let raw_cell: f32 = mix(coarse_c, fine_c, 0.22 + 0.56 * size_mod);
 
-    let fleck_gate: f32 = smoothstep(0.24, 0.76, row_carrier);
-    let fleck_n: f32 = (0.55 * c_mid + 0.45 * c_fine) - 0.5;
-    let raw_cell: f32 = row_carrier + ARCH_HIGH_BREAK_FLECK * (0.60 + 0.80 * size_mod) * fleck_gate * fleck_n;
-
-    let fill_shift: f32 = ((cluster_noise - 0.5) * 0.55 + (r_band - 0.5) * 0.45) * (2.0 * ARCH_HIGH_BREAK_SHIFT);
-    let c_soft: f32 = smoothstep(0.18, 0.84, raw_cell + fill_shift);
+    let fill_shift: f32 = (cluster_noise - 0.5) * 0.14;
+    let c_soft: f32 = smoothstep(0.16, 0.84, raw_cell + fill_shift);
     let margin: f32 = 1.0 - smoothstep(0.14, 0.72, env);
-    let c_puff: f32 = mix(c_soft, c_soft * c_soft, 0.10 + 0.38 * margin);
+    let square: f32 = 0.30 + margin * mix(0.55, ARCH_HIGH_SOFT_SQUARE, keep_fine);
+    let c_puff: f32 = mix(c_soft, c_soft * c_soft, square);
 
-    let margin_field: f32 = 0.45 * r_row + 0.35 * c_med2 + 0.20 * (0.5 * c_mid + 0.5 * c_fine);
-    let margin_erode: f32 = mix(1.0, smoothstep(0.16, 0.80, margin_field), margin * 0.78 * keep_rip);
+    let erode_fine: f32 = 0.55 * c_fine + 0.45 * c_mid;
+    let erode_src: f32 = mix(erode_fine, coarse_c, ARCH_HIGH_SOFT_ERODE_COARSE);
+    let erode_raw: f32 = smoothstep(ARCH_HIGH_SOFT_ERODE_LO, ARCH_HIGH_SOFT_ERODE_HI, erode_src);
+    let margin_erode: f32 = mix(1.0, erode_raw, margin * 0.82 * keep_fine);
     let tufts: f32 = c_puff * margin_erode;
 
-    let streak_field: f32 = smoothstep(0.18, 0.84, 0.52 * r_band + 0.48 * r_row + (cluster_noise - 0.5) * 0.16);
-    let streak_w: f32 = ARCH_HIGH_BREAK_STREAK * smoothstep(0.32, 0.84, 0.55 * streak_noise + 0.45 * (1.0 - size_noise));
-    let mottled: f32 = mix(tufts, streak_field * (0.35 + 0.65 * margin_erode), streak_w);
-
-    let tex_contrast: f32 = mix(0.24, 0.76, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_coarse);
-    let gap_mod: f32 = smoothstep(0.15, 0.85, 0.55 * cluster_noise + 0.45 * r_band);
-    let veil_base: f32 = env * env * mix(0.44, 0.16, tex_contrast) * (0.45 + 0.85 * gap_mod);
-    let clump_gain: f32 = mix(0.42, 0.86, tex_contrast) * (0.64 + 0.56 * cluster_noise);
-    return clamp(veil_base + env * clump_gain * mottled, 0.0, 1.0);
+    let tex_contrast: f32 = mix(0.28, 0.94, smoothstep(0.18, 0.82, contrast_noise)) * (0.25 + 0.75 * keep_coarse);
+    let veil_base: f32 = env * env * mix(0.52, 0.12, tex_contrast);
+    let clump_gain: f32 = mix(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_noise);
+    return clamp(veil_base + env * clump_gain * tufts, 0.0, 1.0);
 }
 
 // Anisotropic cirrus fibre density in [0, 1] from three fanned non-harmonic wind-stretched noise
@@ -1957,37 +1937,20 @@ fn arch_eval_high(origin: vec3<f32>, dir: vec3<f32>, t: f32, cos_t: f32, noise_s
         );
         var cell_out: f32 = cell_d;
         let high_break: f32 = clamp(vc_arch.pad13.w, 0.0, 1.0);
-        if high_break > 0.0 && dir.y > ARCH_HIGH_BREAK_ELEV_LO {
-            let break_w: f32 = high_break * smoothstep(ARCH_HIGH_BREAK_ELEV_LO, ARCH_HIGH_BREAK_ELEV_HI, dir.y);
-            if break_w > 0.0 {
-                let s_rip: f32 = ARCH_HIGH_BREAK_RIPPLE_SCALE * scale;
-                let mip_rip: f32 = clamp(log2(foot_h * 256.0 / s_rip), 0.0, 5.0);
-                // Fanned +9 deg off upper wind (distinct from c1 +4 deg and c2 -6 deg), with
-                // bounded broad shear so rows undulate without periodic stripes or UV stretching.
-                let along_rip: f32 = (along_raw * 0.9877 + across_raw * 0.1564) + (sh.a * 2.0 - 1.0) * (900.0 * scale);
-                let across_rip: f32 = (-along_raw * 0.1564 + across_raw * 0.9877) + (sh.b * 2.0 - 1.0) * (350.0 * scale);
-                let uv_rip: vec2<f32> = vec2<f32>(
-                    along_rip / (ARCH_HIGH_BREAK_RIPPLE_ASPECT * s_rip) + 0.23,
-                    across_rip / s_rip + 0.71,
-                );
-                let e_rip: vec4<f32> = textureSampleLevel(vc_curl_map, vc_repeat_sampler, uv_rip, mip_rip);
-                let break_d: f32 = arch_high_cell_density_break(
-                    env,
-                    1.0 - e_c1.b,
-                    1.0 - e_c1.a,
-                    1.0 - e_c2.b,
-                    1.0 - e_c2.a,
-                    e_rip.a,
-                    e_rip.b,
-                    wm.a,
-                    wm.b,
-                    contrast_noise,
-                    sh.a,
-                    foot_h,
-                    scale,
-                );
-                cell_out = mix(cell_d, break_d, break_w);
-            }
+        if high_break > 0.0 {
+            let soft_d: f32 = arch_high_cell_density_soft(
+                env,
+                1.0 - e_c1.b,
+                1.0 - e_c1.a,
+                1.0 - e_c2.b,
+                1.0 - e_c2.a,
+                wm.a,
+                wm.b,
+                contrast_noise,
+                foot_h,
+                scale,
+            );
+            cell_out = mix(cell_d, soft_d, high_break);
         }
         shape += w_cell * cell_out;
     }

@@ -1202,13 +1202,12 @@ pub struct EdgeLab {
     /// with `deck_fog`, so horizon rays (`dir.y <= 0.22`) and overcast/storm decks already handled
     /// by `deckfog` are unchanged. 0 off.
     pub overhaze: f32,
-    /// `highbreak`, 0..1: breaks up the regular polka-dot look of high-layer cirrocumulus cells
-    /// seen face-on from below without moving the approved horizon views
-    /// (cloud_archetype_march.wesl `arch_eval_high`, `arch_high_cell_density_break`). Fades in
-    /// over world-space ray elevation `dir.y` 0.32..0.62 (~19..38 deg), adding one wind-stretched
-    /// `vc_curl_map` read for non-periodic ripple rows and broad bands, gating single-octave
-    /// 12-cell Worley strictly to ripple crests, widening threshold/gap modulation, softening
-    /// interior dot contrast, and letting a bounded share drift into thin brushed streaks. 0 off.
+    /// `highbreak`, 0..1: softens the margin of the high layer's cell patches, where seen from
+    /// below each fine cell stood as a separate round disc of one size (a printed look)
+    /// (cloud_archetype_march.wesl `arch_eval_high`, `arch_high_cell_density_soft`): the tufts at
+    /// a patch's margin come in mixed sizes, join and thin out instead of ending at a rim. A
+    /// patch's interior and cells too far to resolve (the horizon) are unchanged; no extra read.
+    /// 0 off.
     pub highbreak: f32,
 }
 
@@ -1368,7 +1367,7 @@ impl EdgeLab {
     }
 
     /// `pad13.w` of the uniform: `highbreak` held to 0..1. 0 at the off value (the high layer's
-    /// cirrocumulus cells use the old path, bit for bit as before, with no extra read).
+    /// cells use the old function, bit for bit as before).
     pub fn uniform_high_break(&self) -> f32 {
         self.highbreak.clamp(0.0, 1.0)
     }
@@ -4906,13 +4905,11 @@ mod tests {
         }
     }
 
-    /// highbreak: off at 0 (bit-identical to the old path, matching OFF's uniform packing in
-    /// `pad13.w`), untouched at horizon elevations (`dir.y <= 0.32`) even at `highbreak=1`,
-    /// suppresses standalone 12-cell Worley polka dots in overhead cirrocumulus patches while
-    /// preserving rippled row contrast and keeping the layer thin, and blends smoothly over both
-    /// `highbreak` and world-space `dir.y`.
+    /// highbreak: off at 0 (the old function, matching OFF's uniform packing in `pad13.w`); at 1
+    /// a patch's interior and cells too far to resolve are the old function's exactly; at a
+    /// resolved margin a lone fine cell is fainter and a fine gap inside a coarse clump is filled.
     #[test]
-    fn highbreak_breaks_overhead_cirrocumulus_dots_without_moving_horizon() {
+    fn highbreak_softens_the_margin_of_the_high_cells_and_nothing_else() {
         let mut lab = CloudLab::shipped();
         assert_eq!(lab.edges.highbreak, 0.0);
         assert_eq!(lab.edges.uniform_high_break(), EdgeLab::OFF.uniform_high_break());
@@ -4935,19 +4932,14 @@ mod tests {
 
         let march = include_str!("cloud_archetype_march.wesl");
         for line in [
-            "const ARCH_HIGH_BREAK_ELEV_LO: f32 = 0.32;",
-            "const ARCH_HIGH_BREAK_ELEV_HI: f32 = 0.62;",
-            "const ARCH_HIGH_BREAK_RIPPLE_SCALE: f32 = 19500.0;",
-            "const ARCH_HIGH_BREAK_RIPPLE_ASPECT: f32 = 3.2;",
-            "const ARCH_HIGH_BREAK_ROW_MIX: f32 = 0.45;",
-            "const ARCH_HIGH_BREAK_FLECK: f32 = 0.32;",
-            "const ARCH_HIGH_BREAK_SHIFT: f32 = 0.22;",
-            "const ARCH_HIGH_BREAK_STREAK: f32 = 0.38;",
-            "fn arch_high_cell_density_break(",
+            "const ARCH_HIGH_SOFT_ERODE_COARSE: f32 = 0.6;",
+            "const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;",
+            "const ARCH_HIGH_SOFT_ERODE_HI: f32 = 0.94;",
+            "const ARCH_HIGH_SOFT_SQUARE: f32 = 0.15;",
+            "fn arch_high_cell_density_soft(",
             "let high_break: f32 = clamp(vc_arch.pad13.w, 0.0, 1.0);",
-            "if high_break > 0.0 && dir.y > ARCH_HIGH_BREAK_ELEV_LO {",
-            "let e_rip: vec4<f32> = textureSampleLevel(vc_curl_map, vc_repeat_sampler, uv_rip, mip_rip);",
-            "cell_out = mix(cell_d, break_d, break_w);",
+            "if high_break > 0.0 {",
+            "cell_out = mix(cell_d, soft_d, high_break);",
         ] {
             assert!(march.contains(line), "march: {line}");
         }
@@ -4955,8 +4947,9 @@ mod tests {
             assert!(!src.contains("pad13.w"));
         }
 
+        // The two shader functions, in the shader's own order of operations.
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
-        let eval_old = |env: f32, cells: [f32; 4], size_n: f32, cluster_n: f32, contrast_n: f32, foot_h: f32, scale: f32| -> f32 {
+        let eval = |soft: bool, env: f32, cells: [f32; 4], size_n: f32, cluster_n: f32, contrast_n: f32, foot_h: f32, scale: f32| -> f32 {
             let keep_fine = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
             let keep_coarse = 1.0 - smoothstep(900.0 * scale, 2600.0 * scale, foot_h);
             let c_big = lerp(0.5, cells[0], keep_coarse);
@@ -4971,112 +4964,38 @@ mod tests {
             let fill_shift = (cluster_n - 0.5) * 0.14;
             let c_soft = smoothstep(0.16, 0.84, raw_cell + fill_shift);
             let margin = 1.0 - smoothstep(0.14, 0.72, env);
-            let c_puff = lerp(c_soft, c_soft * c_soft, 0.30 + 0.55 * margin);
-            let fine_erode_raw = smoothstep(0.16, 0.80, 0.55 * c_fine + 0.45 * c_mid);
-            let margin_erode = lerp(1.0, fine_erode_raw, margin * 0.82 * keep_fine);
+            let square = if soft { 0.30 + margin * lerp(0.55, 0.15, keep_fine) } else { 0.30 + 0.55 * margin };
+            let c_puff = lerp(c_soft, c_soft * c_soft, square);
+            let erode_fine = 0.55 * c_fine + 0.45 * c_mid;
+            let erode_raw = if soft { smoothstep(0.06, 0.94, lerp(erode_fine, coarse_c, 0.6)) } else { smoothstep(0.16, 0.80, erode_fine) };
+            let margin_erode = lerp(1.0, erode_raw, margin * 0.82 * keep_fine);
             let tufts = c_puff * margin_erode;
             let tex_contrast = lerp(0.28, 0.94, smoothstep(0.18, 0.82, contrast_n)) * (0.25 + 0.75 * keep_coarse);
             let veil_base = env * env * lerp(0.52, 0.12, tex_contrast);
             let clump_gain = lerp(0.45, 0.96, tex_contrast) * (0.68 + 0.52 * cluster_n);
             (veil_base + env * clump_gain * tufts).clamp(0.0, 1.0)
         };
-        let eval_break = |env: f32, cells: [f32; 4], rip: [f32; 2], size_n: f32, cluster_n: f32, contrast_n: f32, streak_n: f32, foot_h: f32, scale: f32| -> f32 {
-            let keep_fine = 1.0 - smoothstep(320.0 * scale, 1050.0 * scale, foot_h);
-            let keep_coarse = 1.0 - smoothstep(900.0 * scale, 2600.0 * scale, foot_h);
-            let keep_rip = 1.0 - smoothstep(650.0 * scale, 1900.0 * scale, foot_h);
-            let c_big = lerp(0.5, cells[0], keep_coarse);
-            let c_med2 = lerp(0.5, cells[2], keep_coarse);
-            let c_mid = lerp(0.5, cells[1], keep_fine);
-            let c_fine = lerp(0.5, cells[3], keep_fine);
-            let r_band = lerp(0.5, rip[0], keep_coarse);
-            let r_row = lerp(0.5, rip[1], keep_rip);
-            let size_mod = smoothstep(0.14, 0.86, 0.65 * size_n + 0.35 * r_band);
-            let multi_cell = lerp(c_big, c_med2, 0.18 + 0.64 * size_mod);
-            let row_carrier = lerp(multi_cell, r_row, 0.45);
-            let fleck_gate = smoothstep(0.24, 0.76, row_carrier);
-            let fleck_n = (0.55 * c_mid + 0.45 * c_fine) - 0.5;
-            let raw_cell = row_carrier + 0.32 * (0.60 + 0.80 * size_mod) * fleck_gate * fleck_n;
-            let fill_shift = ((cluster_n - 0.5) * 0.55 + (r_band - 0.5) * 0.45) * 0.44;
-            let c_soft = smoothstep(0.18, 0.84, raw_cell + fill_shift);
-            let margin = 1.0 - smoothstep(0.14, 0.72, env);
-            let c_puff = lerp(c_soft, c_soft * c_soft, 0.10 + 0.38 * margin);
-            let margin_field = 0.45 * r_row + 0.35 * c_med2 + 0.20 * (0.5 * c_mid + 0.5 * c_fine);
-            let margin_erode = lerp(1.0, smoothstep(0.16, 0.80, margin_field), margin * 0.78 * keep_rip);
-            let tufts = c_puff * margin_erode;
-            let streak_field = smoothstep(0.18, 0.84, 0.52 * r_band + 0.48 * r_row + (cluster_n - 0.5) * 0.16);
-            let streak_w = 0.38 * smoothstep(0.32, 0.84, 0.55 * streak_n + 0.45 * (1.0 - size_n));
-            let mottled = lerp(tufts, streak_field * (0.35 + 0.65 * margin_erode), streak_w);
-            let tex_contrast = lerp(0.24, 0.76, smoothstep(0.18, 0.82, contrast_n)) * (0.25 + 0.75 * keep_coarse);
-            let gap_mod = smoothstep(0.15, 0.85, 0.55 * cluster_n + 0.45 * r_band);
-            let veil_base = env * env * lerp(0.44, 0.16, tex_contrast) * (0.45 + 0.85 * gap_mod);
-            let clump_gain = lerp(0.42, 0.86, tex_contrast) * (0.64 + 0.56 * cluster_n);
-            (veil_base + env * clump_gain * mottled).clamp(0.0, 1.0)
-        };
-        let eval_cell = |hb: f32, dir_y: f32, env: f32, cells: [f32; 4], rip: [f32; 2], size_n: f32, cluster_n: f32, contrast_n: f32, streak_n: f32, foot_h: f32, scale: f32| -> f32 {
-            let old = eval_old(env, cells, size_n, cluster_n, contrast_n, foot_h, scale);
-            let hb_c = hb.clamp(0.0, 1.0);
-            if hb_c > 0.0 && dir_y > 0.32 {
-                let bw = hb_c * smoothstep(0.32, 0.62, dir_y);
-                if bw > 0.0 {
-                    let br = eval_break(env, cells, rip, size_n, cluster_n, contrast_n, streak_n, foot_h, scale);
-                    return lerp(old, br, bw);
-                }
-            }
-            old
-        };
-
-        let sample_cells = [0.55f32, 0.85, 0.45, 0.20];
-        let sample_rip = [0.60f32, 0.75];
-        // Off (highbreak=0): bit-identical at every elevation.
-        for dir_y in [0.05f32, 0.20, 0.32, 0.48, 0.62, 0.85, 1.0] {
-            let base = eval_old(0.75, sample_cells, 0.70, 0.55, 0.80, 260.0, 1.0);
-            let got = eval_cell(0.0, dir_y, 0.75, sample_cells, sample_rip, 0.70, 0.55, 0.80, 0.30, 260.0, 1.0);
-            assert_eq!(got.to_bits(), base.to_bits(), "off at dir_y {dir_y}");
+        // [big, mid, med2, fine]
+        let lone_fine = [0.20f32, 0.90, 0.20, 0.90]; // a fine cell with no coarse cell under it
+        let fine_gap = [0.85f32, 0.12, 0.85, 0.12]; // a fine gap inside a coarse clump
+        // A patch's interior (env 1: margin 0): the old function's value, at any cells.
+        for cells in [lone_fine, fine_gap, [0.5, 0.5, 0.5, 0.5]] {
+            let (old, new) = (eval(false, 1.0, cells, 0.6, 0.5, 0.7, 200.0, 1.0), eval(true, 1.0, cells, 0.6, 0.5, 0.7, 200.0, 1.0));
+            assert!((old - new).abs() < 1e-6, "interior: {old} {new}");
         }
-        // Horizon (dir.y <= 0.32): bit-identical even at highbreak=1.
-        for dir_y in [0.05f32, 0.15, 0.25, 0.32] {
-            let base = eval_old(0.75, sample_cells, 0.70, 0.55, 0.80, 1400.0, 1.0);
-            let got = eval_cell(1.0, dir_y, 0.75, sample_cells, sample_rip, 0.70, 0.55, 0.80, 0.30, 1400.0, 1.0);
-            assert_eq!(got.to_bits(), base.to_bits(), "horizon at dir_y {dir_y}");
+        // Cells too far to resolve (footprint 1,100: keep_fine 0), at a margin: the old value.
+        for cells in [lone_fine, fine_gap] {
+            let (old, new) = (eval(false, 0.3, cells, 0.6, 0.5, 0.7, 1100.0, 1.0), eval(true, 0.3, cells, 0.6, 0.5, 0.7, 1100.0, 1.0));
+            assert!((old - new).abs() < 1e-6, "unresolved: {old} {new}");
         }
-        // Overhead (dir.y >= 0.62) at highbreak=1: single-octave 12-cell Worley dot swing drops
-        // by more than half, vanishes in open ripple troughs, while ripple crests vs troughs stay crisp.
-        let dot_hi = [0.50f32, 0.90, 0.50, 0.90];
-        let dot_lo = [0.50f32, 0.15, 0.50, 0.15];
-        let old_swing = eval_old(0.80, dot_hi, 0.80, 0.50, 0.85, 250.0, 1.0)
-            - eval_old(0.80, dot_lo, 0.80, 0.50, 0.85, 250.0, 1.0);
-        let new_swing = eval_cell(1.0, 0.90, 0.80, dot_hi, [0.50, 0.50], 0.80, 0.50, 0.85, 0.20, 250.0, 1.0)
-            - eval_cell(1.0, 0.90, 0.80, dot_lo, [0.50, 0.50], 0.80, 0.50, 0.85, 0.20, 250.0, 1.0);
-        assert!(old_swing > 0.50 && new_swing > 0.05 && new_swing < old_swing * 0.5, "dot swing {old_swing} -> {new_swing}");
-
-        // In an open ripple trough inside a patch, 12-cell Worley produces zero standalone dots.
-        let trough_hi = eval_cell(1.0, 0.90, 0.80, [0.20, 0.95, 0.20, 0.95], [0.50, 0.10], 0.70, 0.50, 0.80, 0.20, 250.0, 1.0);
-        let trough_lo = eval_cell(1.0, 0.90, 0.80, [0.20, 0.05, 0.20, 0.05], [0.50, 0.10], 0.70, 0.50, 0.80, 0.20, 250.0, 1.0);
-        assert!((trough_hi - trough_lo).abs() < 1e-6, "no stray 12-cell dots in trough: {trough_hi} vs {trough_lo}");
-
-        // Ripple crests vs troughs retain clear contrast (layer does not turn to uniform smear).
-        let crest = eval_cell(1.0, 0.90, 0.80, [0.60, 0.50, 0.60, 0.50], [0.55, 0.90], 0.50, 0.50, 0.75, 0.20, 250.0, 1.0);
-        let trough = eval_cell(1.0, 0.90, 0.80, [0.60, 0.50, 0.60, 0.50], [0.45, 0.10], 0.50, 0.50, 0.75, 0.20, 250.0, 1.0);
-        assert!(crest - trough > 0.30, "ripple row contrast preserved: {crest} vs {trough}");
-
-        // Opacity stays thin: mid-value does not rise above old, and peak stays clamped to [0, 1].
-        let mid_old = eval_old(0.70, [0.5; 4], 0.50, 0.50, 0.50, 250.0, 1.0);
-        let mid_new = eval_cell(1.0, 0.90, 0.70, [0.5; 4], [0.5; 2], 0.50, 0.50, 0.50, 0.50, 250.0, 1.0);
-        assert!(mid_new <= mid_old + 0.01 && (mid_old - mid_new).abs() < 0.06, "thin mean: {mid_old} -> {mid_new}");
-        let peak = eval_cell(1.0, 1.0, 1.0, [1.0; 4], [1.0; 2], 1.0, 1.0, 1.0, 1.0, 220.0, 1.0);
-        assert!((0.0..=1.0).contains(&peak), "peak in [0, 1]: {peak}");
-
-        // Smooth blend in highbreak and monotonic ramp across dir.y 0.32..0.62.
-        let v0 = eval_cell(0.0, 0.85, 0.80, dot_hi, [0.50, 0.50], 0.80, 0.50, 0.85, 0.20, 250.0, 1.0);
-        let v5 = eval_cell(0.5, 0.85, 0.80, dot_hi, [0.50, 0.50], 0.80, 0.50, 0.85, 0.20, 250.0, 1.0);
-        let v1 = eval_cell(1.0, 0.85, 0.80, dot_hi, [0.50, 0.50], 0.80, 0.50, 0.85, 0.20, 250.0, 1.0);
-        assert!((v5 - 0.5 * (v0 + v1)).abs() < 1e-6, "linear highbreak blend: {v0} {v5} {v1}");
-        let mut prev = v0;
-        for dir_y in [0.32f32, 0.40, 0.47, 0.54, 0.62] {
-            let v = eval_cell(1.0, dir_y, 0.80, dot_hi, [0.50, 0.50], 0.80, 0.50, 0.85, 0.20, 250.0, 1.0);
-            assert!(v <= prev + 1e-6 && v >= v1 - 1e-6, "monotonic ramp at {dir_y}: {prev} -> {v} (end {v1})");
-            prev = v;
-        }
+        // A resolved margin (env 0.3, footprint 200): the lone fine cell is fainter, the fine gap
+        // inside a coarse clump is filled, so the margin is no row of equal discs.
+        let (old_lone, new_lone) = (eval(false, 0.3, lone_fine, 0.6, 0.5, 0.7, 200.0, 1.0), eval(true, 0.3, lone_fine, 0.6, 0.5, 0.7, 200.0, 1.0));
+        assert!(new_lone < old_lone - 0.01, "a lone fine cell fades: {old_lone} {new_lone}");
+        let (old_gap, new_gap) = (eval(false, 0.3, fine_gap, 0.6, 0.5, 0.7, 200.0, 1.0), eval(true, 0.3, fine_gap, 0.6, 0.5, 0.7, 200.0, 1.0));
+        assert!(new_gap > old_gap + 0.01, "a fine gap in a coarse clump fills: {old_gap} {new_gap}");
+        // The contrast between the two cases drops: the discs' rim against their gaps.
+        assert!((new_lone - new_gap).abs() < (old_lone - old_gap).abs(), "less disc contrast at the margin");
     }
 
     /// Per-cloud body terms: `vardens` thins clouds by their own value and never under 0.6 of the
