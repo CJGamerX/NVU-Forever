@@ -7,9 +7,9 @@
 //! | FPS  | frames a second and the mean frame time of the last half second, the 1 % low (or the slowest frame, a choice) of the last 10 s; while frame generation shows generated frames, the frames shown and the rendered ones apart, the times the rendered frames' ([`readings::fps_text`]) | the time between frames ([`readings::Frames`], the 1 % low as `stress_sample::frame_stats` takes it: [`readings::low_of`]); frame generation's count of generated frames shown (`frame_gen::GeneratedFrames`) |
 //! | graph (off) | the last 5 s of frame times as a line | the same frame times ([`graph`]) |
 //! | SPLIT (off) | a frame's main-thread, render-thread (with its wait for the window's image) and GPU time | the schedules' spans and GPU timestamps ([`split`]) |
-//! | CPU  | the machine's use, and the game's own as cores kept busy | Windows PDH or Linux `/proc`; process time ([`usage`]) [design] |
-//! | GPU  | device use, or game-only use labelled `game` | Windows PDH; Linux NVML, amdgpu or DRM fdinfo ([`usage`]) [design, #2249] |
-//! | VRAM | this process's GPU memory against the budget | `memory_budget.rs`'s check every 2 s (`MemoryBudget::vram_use_mb`) |
+//! | CPU  | the machine's use, and the game's own as cores kept busy | Windows PDH or Linux/Android `/proc`; process time ([`usage`]) [design] |
+//! | GPU  | device use, or game-only use labelled `game` | Windows PDH; Linux NVML, amdgpu or DRM fdinfo; Android Adreno/Mali counters ([`usage`]) [design, #2249] |
+//! | VRAM | this process's GPU memory against the budget, or Android heap capacity alone | `memory_budget.rs`'s check every 2 s (`MemoryBudget::vram_use_mb`) |
 //! | RAM  | the game's working set, the machine's RAM in use | the process's memory counters ([`usage`]); `memory_budget.rs`'s check |
 //! | LOADED (off) | cells, references drawn, actors, entities | the stress samples' counts (`stress_sample::LoadedCounts`) |
 //! | UPSCALING (off) | the upscaler that draws, its mode, the render and output size, for DLSS the model asked for ([`readings::upscale_text`]) | the effective choice (`upscaler::effective_temporal`), `Graphics::dlss_model`, what the render world drew the main camera with (`upscaler::UpscaleDrawn`), the window's size [design, #2242] |
@@ -148,6 +148,8 @@ impl Plugin for PerfOverlayPlugin {
         // In Update: the panel is drawn at the UI scale, fixed once the INI is read
         // (`nvf_play::interface::fix_ui_scale`, PostStartup).
         app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
+        // The build the version row and the text overlay name, once in the log (#5092).
+        app.add_systems(Startup, || info!("build: {}", nvf_build::tag()));
         // The GPU timestamps are a plugin, added now or not at all: from the INI as the
         // settings will apply it (`split::timestamps_at_start`).
         split::build(app, split::timestamps_at_start(self.0, self.1.as_ref()));
@@ -298,12 +300,13 @@ fn sample(
     let split = (rows.split && !timing.for_benchmark()).then(|| timing.read()).flatten();
     let loaded = rows.loaded.then(|| counts.read());
     let vram_mb = budget.as_ref().and_then(|b| b.vram_use_mb);
+    let vram_capacity_mb = budget.as_ref().and_then(|b| b.vram_capacity_mb);
     let ram_share = budget.as_ref().and_then(|b| b.ram_share);
-    let vram_share = vram_mb.map(|(used, b)| used as f64 / b.max(1) as f64);
+    let vram_share = vram_mb.filter(|_| crate::memory_budget::USE_GPU_PRESSURE).map(|(used, b)| used as f64 / b.max(1) as f64);
     let (vram_warn, ram_warn) = readings::pressed_rows(budget.as_ref().is_some_and(|b| b.pressed), vram_share, ram_share);
     let o = &mut *overlay;
     let upscale = o.readings.upscale.take();
-    o.readings = Readings { frame, cpu: got.cpu, game_cores: got.cores, gpu: got.gpu, gpu_game: got.gpu_game, vram_mb, game_ram_mb: got.ram_mb, ram_share, vram_warn, ram_warn, split, loaded, upscale };
+    o.readings = Readings { frame, cpu: got.cpu, game_cores: got.cores, gpu: got.gpu, gpu_game: got.gpu_game, vram_mb, vram_capacity_mb, game_ram_mb: got.ram_mb, ram_share, vram_warn, ram_warn, split, loaded, upscale };
     o.dirty = true;
     if let (false, Some(frame)) = (o.logged, frame) {
         o.logged = true;
@@ -380,11 +383,12 @@ fn log_every() -> Option<f64> {
 }
 
 /// The rows on one line as the panel shows them: each label (with the mark of a row that
-/// warns) and its value, `; ` between rows, the graph row (no text) left out:
+/// warns) and its value, `; ` between rows, the graph row (no text) and the version row
+/// (the same all run; the log's start says the build) left out:
 /// `FPS 156  (78 rendered)  12.8 ms  1% low 14.0; CPU 34%  game 1.6 cores; GPU 71%`.
 fn rows_log(rows: &[readings::Row]) -> String {
     rows.iter()
-        .filter(|r| !r.graph)
+        .filter(|r| !r.graph && r.label != readings::VERSION_LABEL)
         .map(|r| format!("{}{} {}", r.label, if r.warn { draw::MARK } else { "" }, r.value.trim_start()))
         .collect::<Vec<_>>()
         .join("; ")
@@ -555,8 +559,10 @@ mod tests {
             vram_warn: true,
             ..Readings::default()
         };
-        // The graph row has no text; the RAM row nothing to read.
+        // The graph row has no text; the RAM row nothing to read; the version row (on by
+        // default, #5092) is the same all run and left out.
         let on = Rows { graph: true, ..Rows::default() };
+        assert!(on.version);
         assert_eq!(rows_log(&readings::rows(&r, &on)), "FPS 156  (78 rendered)  12.8 ms  1% low 14.0; CPU 34%  game 1.6 cores; GPU 71%; VRAM! 10.9 / 11.4 GB");
         let plain = Readings { frame: r.frame.map(|f| readings::FrameReading { shown_fps: None, ..f }), ..Readings::default() };
         assert_eq!(rows_log(&readings::rows(&plain, &on)), "FPS 78  12.8 ms  1% low 14.0; CPU Not available; GPU Not available");

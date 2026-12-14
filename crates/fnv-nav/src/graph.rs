@@ -200,6 +200,10 @@ pub struct NavGraph {
     /// portals authored one way): (the triangle they leave, its edge). The backwards search
     /// walks these too, so a drop onto an island is still a way in (#2870).
     pub links_into: HashMap<u32, Vec<(u32, u8)>>,
+    /// Every downward ledge edge: (the triangle it leaves, its edge). A safe-drop retry
+    /// reads these as one-way links between walkable areas, so it keeps to the door
+    /// routing instead of one search over every space [design, #5547].
+    pub(crate) ledge_down_edges: Vec<(u32, u8)>,
     /// Lock data of door references (authored XLOC; the game updates it as doors are
     /// unlocked, [`NavGraph::set_door_lock`]).
     pub door_locks: HashMap<u32, DoorLock>,
@@ -258,6 +262,9 @@ pub struct NavGraph {
     /// Existing-triangle `(tri, edge)` links patched to `EdgeKind::Portal` by each
     /// runtime navmesh region (`form_id`), restored to `Boundary` on removal [design].
     pub(crate) runtime_portals: HashMap<u32, Vec<(u32, usize)>>,
+    /// The walkable areas joined by every drop and door, built on first use and dropped
+    /// whenever the areas are labelled again ([`crate::reach`], #3273).
+    pub(crate) drop_door_links_cache: std::sync::OnceLock<crate::reach::DropDoorLinks>,
     pub stats: BuildStats,
 }
 
@@ -503,6 +510,9 @@ impl NavGraph {
                 if n == NONE || matches!(kind, EdgeKind::Boundary) {
                     continue;
                 }
+                if kind == EdgeKind::LedgeDown {
+                    g.ledge_down_edges.push((t, e as u8));
+                }
                 if !g.tris[n as usize].next.contains(&t) {
                     g.links_into.entry(n).or_default().push((t, e as u8));
                 }
@@ -601,6 +611,7 @@ impl NavGraph {
     /// triangles) and index the doors leaving and entering each. Run again after enabling or disabling
     /// navmeshes or joining doors.
     pub fn compute_areas(&mut self) {
+        self.drop_door_links_cache.take();
         self.area = vec![NONE; self.tris.len()];
         self.area_space.clear();
         self.free_areas.clear();
@@ -673,6 +684,7 @@ impl NavGraph {
         if dirty_spaces.is_empty() {
             return;
         }
+        self.drop_door_links_cache.take();
         if self.area.len() != self.tris.len()
             || dirty_spaces.iter().any(|space| self.cross_space_edges.contains(&Some(*space)))
         {

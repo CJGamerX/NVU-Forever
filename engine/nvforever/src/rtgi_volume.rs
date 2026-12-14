@@ -275,7 +275,14 @@ const EMPTY: [u32; 3] = [3, 3, 12];
 impl RtgiRequest {
     /// Whether this visit's diffuse bounce is visible in the current F8 mode.
     pub(crate) fn shows_bounce(&self, current: Option<Place>) -> bool {
-        current == Some(self.place) && self.solved.as_ref().is_some_and(|s| s.share > 0.0 && s.view < 1.5 && s.fit.g > 0.0)
+        self.shows_bounce_of(current, light_source(), crate::rt_settings::room_scales)
+    }
+
+    /// [`RtgiRequest::shows_bounce`] by the g the uniform takes ([`factors`]): a bounce scaled to 0
+    /// (`NVF_PLAY_DEBUG_RTGI_BOUNCE_SCALE=0`, a developer aid) shows none, so the contact rays that
+    /// shade it are not traced for it. Unset (1), and under Physical lighting, the fitted g as it is.
+    fn shows_bounce_of(&self, current: Option<Place>, source: nvf_rtgi::Source, room: impl FnOnce() -> (f32, f32)) -> bool {
+        current == Some(self.place) && self.solved.as_ref().is_some_and(|s| s.share > 0.0 && s.view < 1.5 && s.fit.g * factors(s, source, room).0 > 0.0)
     }
 
     /// The stock light through the bindings.
@@ -416,11 +423,37 @@ impl RtgiRequest {
     }
 
     fn uniform(&self) -> RtgiVolumeUniform {
+        self.uniform_of(light_source(), crate::rt_settings::room_scales)
+    }
+
+    /// The uniform, a solved volume's g and b times its [`factors`]: a display room's `room` (the
+    /// run's, rt_settings.rs `room_scales`, read only here), else 1 and 1, its constants as they
+    /// are. The empty texture's is the stock light's.
+    fn uniform_of(&self, source: nvf_rtgi::Source, room: impl FnOnce() -> (f32, f32)) -> RtgiVolumeUniform {
         self.solved.as_ref().map_or_else(RtgiVolumeUniform::empty, |s| {
-            let uniform = RtgiVolumeUniform::new(&s.volume, s.fit, s.share).viewed(s.view);
+            let uniform = RtgiVolumeUniform::new(&s.volume, scaled(s.fit, factors(s, source, room)), s.share).viewed(s.view);
             s.sky.map_or(uniform, |[strength, gain, open]| uniform.sky(strength, gain).with_open(open))
         })
     }
+}
+
+/// The factors on a solved volume's g and b as the uniform takes them [design]: a room's under the
+/// display light, `room` (rt_settings.rs `room_scales`: 1 and `KEPT_SCALE`, the developer aids of
+/// #7082 where set; called only then); 1 and 1 for the exterior window (its bounce has its own gain,
+/// `sky.z`) and for a room under Physical lighting (the physical hook reads no b or g, so its
+/// uniform stays as fitted, and no aid is read or said for it).
+fn factors(s: &Solved, source: nvf_rtgi::Source, room: impl FnOnce() -> (f32, f32)) -> (f32, f32) {
+    if s.sky.is_none() && source == nvf_rtgi::Source::Display {
+        room()
+    } else {
+        (1.0, 1.0)
+    }
+}
+
+/// A room's constants with its bounce gain g times `bounce` and its kept ambient b times `kept`
+/// ([`factors`]) [design]. At 1 and 1 it is `fit` to the bit: a product with 1 is exact.
+fn scaled(fit: Fit, (bounce, kept): (f32, f32)) -> Fit {
+    Fit { g: fit.g * bounce, b: fit.b * kept, ..fit }
 }
 
 /// How far a window's alphas may go past their bounds, for half floats' rounding.

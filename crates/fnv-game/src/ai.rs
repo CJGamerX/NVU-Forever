@@ -70,6 +70,13 @@ pub enum AiPhase {
     /// VMS49MaxREF: runtime package 0xFF00130B, 10 / 16 / IsFleeing 1 on 160 of 160
     /// samples; docs/spec-notes/packages.md §4].
     Fleeing,
+    /// A spectator of a fight nearby (Observe Combat) runs from it, or watches it from
+    /// where it ran to, out of a combat state: GetCurrentAIProcedure reads 9
+    /// OBSERVE_COMBAT (`functions::ai_state`) [observed: onlookers in procedure
+    /// OBSERVE_COMBAT read IsInCombat 0, `hv_knights` and `geckos`, 606 samples,
+    /// docs/spec-notes/npc-behaviour-compare.md; documented: GECK wiki
+    /// GetCurrentAIProcedure, 9 OBSERVE_COMBAT]. Issue #7376.
+    ObservingCombat,
 }
 
 /// What a sandboxing actor does ([`AiPhase::Sandbox`]).
@@ -162,10 +169,11 @@ impl<'a> Game<'a> {
     /// in this order:
     /// 1. the schedule (`Schedule::allows`) [documented: the schedule is an implicit
     ///    condition and the conditions count only while it holds; observed];
-    /// 2. a package located at, or aimed at, the actor's linked reference needs one
-    ///    [documented for Patrol and Ambush; observed: two coyotes without one ran
-    ///    their sandbox past DefaultPatrolCasual, 15,518 samples; hypothesis for the
-    ///    other types];
+    /// 2. a package located at, or aimed at, the actor's linked reference needs one,
+    ///    except a Follow ([`PackageDef::needs_linked_ref`]) [documented for Patrol and
+    ///    Ambush; observed: two coyotes without one ran their sandbox past
+    ///    DefaultPatrolCasual, 15,518 samples; observed: a Primm trooper without one ran
+    ///    DefaultFollowLinkedClose, issue #6030; hypothesis for the other types];
     /// 3. a package whose location the actor found unreachable is left out for a while
     ///    ([`Game::block_package`]) [hypothesis: what the game does with a package it
     ///    cannot carry out is not documented];
@@ -185,7 +193,7 @@ impl<'a> Game<'a> {
         if self.package_clock().is_some_and(|c| !def.schedule.allows(&c)) {
             return PackageCheck::OutOfSchedule;
         }
-        if def.uses_linked_ref() && self.linked_ref(actor).is_none() {
+        if def.needs_linked_ref() && self.linked_ref(actor).is_none() {
             return PackageCheck::NoLinkedRef;
         }
         let now = self.world.calendar().map(|c| c.days_passed).unwrap_or(0.0);
@@ -329,8 +337,12 @@ impl<'a> Game<'a> {
         let old = e.current_package;
         if old == package {
             // Chosen again: what an earlier choice of the conversation asked for is no longer asked
-            // ([`Game::asked_package`] reads the current package again).
-            self.conversation_held.remove(&actor);
+            // ([`Game::asked_package`] reads the current package again). A package to begin
+            // afresh once the conversation closes stays held for that (#7046).
+            if package.is_none() || self.conversation_restarts.get(&actor) != package.as_ref() {
+                self.conversation_held.remove(&actor);
+                self.conversation_restarts.remove(&actor);
+            }
             let e = self.extra.entry(actor).or_default();
             if e.package_invalidated && package.is_some_and(|p| self.package_conditions_pass(actor, p)) {
                 if let Some(e) = self.extra.get_mut(&actor).filter(|e| e.current_package == package && e.package_invalidated) {
@@ -339,6 +351,12 @@ impl<'a> Game<'a> {
                     e.package_relocated = false;
                     e.package_reached = false;
                     e.ai_reset = true;
+                    // Its end script ran as the errand was finished: taken up again it begins
+                    // afresh, its duration, start doors and begin script too [hypothesis: as a
+                    // completed re-add, #7046].
+                    if let Some(p) = package {
+                        self.restart_package_or_hold(actor, p);
+                    }
                 }
             }
             return;
@@ -386,6 +404,39 @@ impl<'a> Game<'a> {
                     self.run_package_event(actor, p, 0);
                 }
             }
+        }
+    }
+
+    /// `package`, the actor's current package, begins afresh as a newly chosen one does,
+    /// for the script package added again after its goal was met (`AddScriptPackage`,
+    /// #2424), which [`Game::set_package`] leaves alone as the package it already runs:
+    /// its schedule duration counts again and, when the AI runs packages, its start doors
+    /// and begin script and OnPackageStart run (#7046) [hypothesis, as the restart itself:
+    /// `functions::actor::add_script_package`]; likewise a finished package chosen again
+    /// after ResetAI or as an invalidated errand. Its Once Per Day clock and the
+    /// trace of a change are left as they are: it is no change of package.
+    pub(crate) fn restart_package(&mut self, actor: FormId, package: FormId) {
+        if self.extra.get(&actor).and_then(|e| e.current_package) != Some(package) {
+            return;
+        }
+        // Before the begin script runs, so that a SetPackDuration there replaces it.
+        self.start_schedule_duration(actor);
+        if self.runs_packages() {
+            self.package_doors(actor, package, flags::LOCK_DOORS_AT_START, flags::UNLOCK_DOORS_AT_START);
+            self.package_location_doors(actor, package);
+            self.run_package_event(actor, package, 0);
+        }
+    }
+
+    /// [`Game::restart_package`], or, for a speaker a co-op conversation holds, once the
+    /// conversation closes ([`Game::release_conversation_packages`]), as the package
+    /// changes it asks for wait (#7046).
+    pub(crate) fn restart_package_or_hold(&mut self, actor: FormId, package: FormId) {
+        if self.in_player_conversation(actor) {
+            self.conversation_held.entry(actor).or_insert(Some(package));
+            self.conversation_restarts.insert(actor, package);
+        } else {
+            self.restart_package(actor, package);
         }
     }
 
@@ -595,8 +646,14 @@ impl<'a> Game<'a> {
         let ready: Vec<FormId> = self.conversation_held.keys().copied().filter(|a| !self.in_player_conversation(*a)).collect();
         for a in ready {
             self.conversation_held.remove(&a);
+            let restart = self.conversation_restarts.remove(&a);
             if self.present(a) && !self.extra.get(&a).is_some_and(|e| e.dead) && !self.ai_off(a) {
                 self.evaluate_package(a);
+                // A finished package taken up again meanwhile begins afresh now, as it does
+                // outside a conversation, if it is still the one chosen (#7046).
+                if let Some(p) = restart {
+                    self.restart_package(a, p);
+                }
             }
         }
     }
@@ -782,7 +839,9 @@ impl<'a> Game<'a> {
     /// Location before its goal, Continue If PC Near with the player in the cell)
     /// [documented: the flags "will not terminate" until then]. With no other valid
     /// package the actor keeps the ended one [hypothesis, as the keep rule of
-    /// [`Game::select_package`]]. A package changed in the meantime drops the timer.
+    /// [`Game::select_package`]], as a package it never left: no end doors, change script
+    /// or OnPackageChange (#7046); its goal is forgotten and the AI works it again
+    /// (`ai_reset`) [design]. A package changed in the meantime drops the timer.
     pub fn end_timed_packages(&mut self) {
         self.extra.refresh_index();
         if self.extra.index.package_ends.is_empty() {
@@ -847,14 +906,46 @@ impl<'a> Game<'a> {
                 e.script_package = None;
             }
             self.package_goal_met(a);
-            if p.is_some_and(|p| self.extra.get(&a).is_some_and(|e| e.script_package != Some(p))) {
-                self.set_package(a, None);
+            // The actor chooses before it leaves the ended package (not
+            // `evaluate_package`, which leaves it as soon as the choice finds nothing):
+            // kept for want of another, it never left, so no end doors, change script or
+            // OnPackageChange run (#7046). An ended list package is set aside during the
+            // choice, so that it is not kept by the keep rule and Once Per Day counts it
+            // as done, as when the actor had let it go first.
+            let list_package = p.filter(|p| self.extra.get(&a).is_some_and(|e| e.script_package != Some(*p)));
+            if list_package.is_some() {
+                self.extra.entry(a).or_default().current_package = None;
             }
-            if self.evaluate_package(a).is_none() {
-                // Nothing else is valid: the ended package goes on (no begin script).
+            let next = self.select_package(a);
+            if list_package.is_some() {
                 self.extra.entry(a).or_default().current_package = p;
-                self.emit(EventKind::PackageChosen { actor: a, package: p });
             }
+            let Some(next) = next else {
+                // Nothing else is valid: the ended package goes on (no begin script),
+                // its goal forgotten as when it was let go and taken back. The AI takes it
+                // up afresh (`ai_reset`), as the let-go and choice did: otherwise it would
+                // stay done at the old goal, never report it met again, and a Must
+                // Complete package would hold for good [design].
+                let e = self.extra.entry(a).or_default();
+                e.package_invalidated = false;
+                e.package_goal_met = false;
+                e.package_relocated = false;
+                e.package_reached = false;
+                e.ai_reset = true;
+                continue;
+            };
+            if list_package.is_some() {
+                // Let go, then chosen: the same package chosen again starts afresh (its
+                // begin script, its schedule duration counted again).
+                self.set_package(a, None);
+                // A change script that chose again (EvaluatePackage) has the last word. (A
+                // speaker a conversation holds still has the ended package: it goes on
+                // to hold the choice.)
+                if !self.in_player_conversation(a) && self.extra.get(&a).is_some_and(|e| e.current_package.is_some()) {
+                    continue;
+                }
+            }
+            self.set_package(a, Some(next));
         }
     }
 
@@ -1010,9 +1101,11 @@ impl<'a> Game<'a> {
             r >= FormId::FIRST_DYNAMIC && self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(forms, s.base))
         }));
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        // Unloaded actors flagged No Low Level Processing are left out until their cell
-        // loads (`Game::unloaded_without_low_level`, #7417).
-        out.extend(self.running_package_actors(is_actor).into_iter().filter(|r| !self.unloaded_without_low_level(*r)));
+        // A created actor that runs a package stays covered once its cell unloads, as a
+        // placed one does (#7046). Unloaded actors flagged No Low Level Processing are
+        // left out until their cell loads (`Game::unloaded_without_low_level`, #7417).
+        let runs = |r: &FormId| is_actor(r) || (*r >= FormId::FIRST_DYNAMIC && self.world.peek(*r).is_some_and(|s| !s.deleted() && is_actor_base(forms, s.base)));
+        out.extend(self.running_package_actors(runs).into_iter().filter(|r| !self.unloaded_without_low_level(*r)));
         out
     }
 

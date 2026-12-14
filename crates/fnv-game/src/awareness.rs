@@ -738,6 +738,12 @@ pub struct Awarenesses {
     /// window [`PLAYER_HIT_TARGET_SECONDS`] is hypothesis]. Kept separate from
     /// `jip.pc_target` so hits never fire spurious `pctargetchange` events [design].
     pub(crate) player_hit_target: Option<(FormId, f64)>,
+    /// Actors searching for the player (Alert or Lost, the player on their target or
+    /// alert list) that would not attack the player at their last settle
+    /// ([`Game::settle_awareness`], [`Game::would_attack`]): they count for neither the
+    /// sneak word's `[CAUTION]` nor the level-up gate ([`Game::searches_for_player`],
+    /// #3139). Worked out again at every settle, so not saved.
+    pub calm_to_player: BTreeSet<FormId>,
     rng: u64,
 }
 
@@ -1640,9 +1646,69 @@ impl Game<'_> {
                     self.detection_bark(id, about, topic);
                 }
             }
+            // Whether it still would attack the player it searches for, for
+            // [`Game::searches_for_player`] (#3139), asked here where the rule may be
+            // worked out (`&mut`).
+            let searches_player = state.searching() && self.awareness.actors.get(&id).is_some_and(|a| a.hunts(FormId::PLAYER_REF));
+            if searches_player && !self.would_attack(id, FormId::PLAYER_REF) {
+                self.awareness.calm_to_player.insert(id);
+            } else {
+                self.awareness.calm_to_player.remove(&id);
+            }
             if state == State::Normal && self.awareness.actors.get(&id).is_some_and(|a| a.alarms.is_empty() && a.targets.is_empty() && a.scripted.is_empty()) {
                 self.awareness.actors.remove(&id);
             }
+        }
+        let actors = &self.awareness.actors;
+        self.awareness.calm_to_player.retain(|id| actors.contains_key(id));
+    }
+
+    /// Whether `actor` takes part in the player's danger as the HUD and the level-up gate
+    /// count it ([`Game::fights_player`], [`Game::searches_for_player`], #3139): alive,
+    /// neither disabled nor deleted (a disabled reference is out of the game, as
+    /// `Game::hostility_as` and [`Game::settle_awareness`] already treat it [design]; one
+    /// the world does not hold is left to the settle, which drops it),
+    /// its AI running (not SetActorsAI 0 or `tai`: the actor's AI does not run [documented:
+    /// GECK wiki SetActorsAI]; such an actor searches for nobody, [`Game::lose_unmeasured`]),
+    /// and neither a fixture nor combat-disabled ([`Game::is_fixture`],
+    /// [`Game::combat_disabled`]: they never fight).
+    fn takes_part_against_player(&self, actor: FormId) -> bool {
+        let out = self.world.is_enabled(actor).is_ok_and(|on| !on) || self.world.peek(actor).is_some_and(|r| r.deleted());
+        !self.is_dead(actor) && !out && !self.ai_off(actor) && !self.is_fixture(actor) && !self.combat_disabled(actor)
+    }
+
+    /// Whether `actor` fights the player: in Combat with the player as its combat target,
+    /// and taking part (`Game::takes_part_against_player`). The sneak word's `[DANGER]`.
+    pub fn fights_player(&self, actor: FormId) -> bool {
+        self.awareness.get(actor).is_some_and(|a| a.state == State::Combat && a.combat_target().is_some_and(|(t, _)| t == FormId::PLAYER_REF))
+            && self.takes_part_against_player(actor)
+    }
+
+    /// Whether `actor` searches for the player: Alert or Lost with the player on its
+    /// target or alert list, taking part (`Game::takes_part_against_player`), not with
+    /// the player ([`Game::with_player`], #1159), and an actor that would attack the
+    /// player at its last settle ([`Awarenesses::calm_to_player`]). The sneak word's
+    /// `[CAUTION]` [hypothesis: the word means someone hostile searches for the player,
+    /// `nvf_play::hud::Sneak::of`]. Alert and Lost are the states of an actor that has
+    /// noticed or lost "an actor it would attack" [documented: GECK wiki
+    /// Category:Detection]: one searching for a player it would no longer attack (an
+    /// Unaggressive creature's search carried over in a save, #3139) is not hunting it.
+    pub fn searches_for_player(&self, actor: FormId) -> bool {
+        self.awareness.get(actor).is_some_and(|a| a.state.searching() && a.hunts(FormId::PLAYER_REF))
+            && !self.awareness.calm_to_player.contains(&actor)
+            && !self.with_player(actor)
+            && self.takes_part_against_player(actor)
+    }
+
+    /// Whether `actor` hunts the player as the level-up gate counts it
+    /// (`crate::experience::hunters`): in Combat with the player on its target or alert
+    /// list and taking part, or searching for the player ([`Game::searches_for_player`]).
+    pub fn hunts_player(&self, actor: FormId) -> bool {
+        let Some(a) = self.awareness.get(actor) else { return false };
+        match a.state {
+            State::Combat => a.hunts(FormId::PLAYER_REF) && self.takes_part_against_player(actor),
+            State::Alert | State::Lost => self.searches_for_player(actor),
+            State::Normal => false,
         }
     }
 

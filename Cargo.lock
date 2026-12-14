@@ -1400,6 +1400,7 @@ dependencies = [
  "fnv-sim",
  "fnv-vfs",
  "fnv-world",
+ "nvf-test-data",
  "rand_chacha",
  "rand_core 0.9.5",
  "rayon",
@@ -1452,6 +1453,8 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "hmac",
+ "naga",
+ "proptest",
  "rand 0.10.4",
  "rand_chacha",
  "rand_core 0.9.5",
@@ -1542,6 +1545,7 @@ dependencies = [
  "fnv-vfs",
  "fnv-world",
  "jiff",
+ "nvf-test-data",
  "png",
  "proptest",
  "qrcodegen",
@@ -1721,6 +1725,7 @@ dependencies = [
  "fnv-sim",
  "fnv-util",
  "fnv-vfs",
+ "nvf-test-data",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -3163,6 +3168,10 @@ dependencies = [
  "serde_json",
  "tungstenite",
 ]
+
+[[package]]
+name = "nvf-test-data"
+version = "0.9.2"
 
 [[package]]
 name = "nvforever-codemod"

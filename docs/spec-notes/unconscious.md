@@ -255,7 +255,12 @@ on screen).
   Other actors' detections of the body are kept. The player, only ever knocked down or
   paralysed, keeps its own detections [design].
 - Crime witnesses, aggression (`aggro.rs`) and the AI's movement (`fnv-ai` carry.rs)
-  treat a knocked-out actor as they treat SetUnconscious's.
+  treat a knocked-out actor as they treat SetUnconscious's, but for furniture: a
+  knocked-out (or dead) actor is off its chair or bed and the AI lets go of it
+  (`RefExtra::fallen`, furniture.md), while one SetUnconscious alone holds stays on it,
+  as the scheduled sleepers of §5.1 lie in bed [hypothesis, from those scripts]. Neither
+  plays its package's or idle marker's idle collection, and a knocked-out actor's idles
+  stop but for one a script asked for (`idles.rs`, #7043).
 - Dialogue: `Game::start_dialogue` refuses a knocked-out or SetUnconscious actor; the
   player's activation shows "<Name> is unconscious." in the corner (the GMST's text after
   the name) [hypothesis: what the setting's name says it is for].
