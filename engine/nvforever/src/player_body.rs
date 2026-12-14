@@ -5191,7 +5191,7 @@ fn bed_clip_eye_guarded(lying: bool, looped: bool, third_view: bool) -> bool {
 /// their hit volumes or loose clutter (as the death camera's, `death_cam::clear`).
 fn bed_eye_filter() -> fnv_phys::Filter {
     fnv_phys::Filter {
-        exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
         no_dynamic: true,
         ..Default::default()
     }

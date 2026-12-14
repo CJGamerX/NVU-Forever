@@ -109,9 +109,13 @@ mesh collision objects use the same numbering is [hypothesis] (collision.md §4)
 original's layer matrix (which layers collide with which) is unknown. Queries take
 `Filter::exclude_layers`; the character controller ignores, by default, the layers whose
 names describe volumes or picks rather than obstacles: Water, Trigger, Non Collidable,
-Portal, Acoustic Space, Actor Zone, Projectile Zone, Cloud/Gas Trap, Avoid Box, Camera
+Portal, Acoustic Space, Projectile Zone, Cloud/Gas Trap, Avoid Box, Camera
 Sphere, Door Detection, the pick layers, Spell Explosion, Debris Small and Shell Casing
 (`layers::character_ignores`) [hypothesis: chosen from the names; capture question §6].
+Actor Zone is the exception, decided by its documented description: it stops the
+character and nothing else (§4.1.1, #7227). Rays and objects that are not an actor's body
+(the camera, sight, shots, item drops) pass `layers::object_ignores`, the character's
+list plus Actor Zone.
 
 `fnvtool phys cell` skips deleted references, initially disabled ones and ones disabled
 through their enable parent (the renderer's rule, `engine/nvforever/src/world.rs`):
@@ -196,6 +200,49 @@ Wall and, since #2340, Transparent; melee swings take `layers::melee_ignores`, w
 Transparent: docs/spec-notes/combat-rules.md), and so do sight (`detection.rs`
 `see_through`) and blast cover lines, which already passed layer 27. Before the change, a 10mm round fired at the box 0x00176AD0 in Goodsprings
 stopped on it (smoke `shot-passes-collision-marker`).
+
+### 4.1.1 Actor Zone: stops actors, lets everything else through (issue #7227, 2026-12-14)
+
+"Actors cannot go through this, but everything else can" [documented: GECK wiki
+"Collision layer", ACTOR ZONE, as quoted in #7227; the wiki was not reachable from the
+session that made the change, so the quote is the issue's]. TTW's load order has 57
+references with XTRI Actor Zone (§4.1) [observed: `fnvtool esm fields`, 2026-11-12].
+
+Before #7227 NVForever did the reverse: `layers::character_ignores` let the character
+through Actor Zone colliders, and loose bodies met every placed collider whatever its
+layer, because `PhysWorld::insert_ref` set no contact groups on them. In Calvert
+Mansion's breaking floor (Point Lookout, `DLC04Mansion01`) the Actor Zone planes
+0x0100DD79 and 0x0100DD78 line the shaft the player falls down, and the five loose
+planks that the floor's trigger enables lie across them [observed: the placements in
+Fallout 3 GOTY's `PointLookout.esm`, read in #7227]; that the planks wedged on these
+planes and held the player is [hypothesis] (#7227 made no run).
+
+Now [documented, as above]:
+
+- **The character controller stops at Actor Zone** (`character_ignores` leaves it out).
+  So do the other places that stand for an actor's body: arrival after a teleport, safe
+  and created-actor spots, a knocked-back actor's way, `fnvtool`'s walks.
+- **Loose bodies pass it**: a fixed body on Actor Zone gets no contact pairs
+  (`PhysWorld::set_actor_only_contacts`, the groups of `actors::NO_CONTACTS`). The
+  controller still meets it: its moves are scene queries, which test no groups. A
+  script's layer change into or out of Actor Zone (`set_script_layer`) moves the contacts
+  with it. A dynamic body on Actor Zone keeps its contacts [design: without them it would
+  fall through the floor]. Ragdolls and vehicles are loose bodies here and pass it
+  [hypothesis: whether a dead actor's body counts as an actor for this layer is not
+  known].
+- **Rays that are not an actor's body pass it** (`layers::object_ignores`: the camera,
+  sight, shots, blows, drops and piles), as they did before.
+
+**Markers without XTRI and loose objects.** A CollisionMarker without XTRI is on the
+Invisible Wall layer (§4.1) and still stops loose bodies [hypothesis]. Whether the
+original's do is not known; in the mansion the plain marker 0x0100B79B and the box
+0x0100DD7F (no XTRI) also cross or touch the planks, so if the planks still wedge there
+this is the rule to question. Observer check 7227-loose-objects-on-collision-markers asks.
+
+Tests: `actor_zones_let_loose_bodies_through`, `actor_zones_stop_characters_but_not_rays`
+and the Actor Zone row of `character_passes_through_non_solid_layers`
+(`crates/fnv-phys/tests/synthetic.rs`); `actor_zones_stop_characters_and_nothing_else`
+(`fnv_phys::layers`).
 
 ### 4.2 Collision layer matrix (B11): design and predictions
 
