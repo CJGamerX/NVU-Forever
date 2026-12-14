@@ -883,9 +883,12 @@ pub fn rasterize_triangle_max(
 ///
 /// A shape's vertices go to game space through every node above it, its tree's root
 /// included, the same product as `lod.rs` draws blocks with (`PreparedModel::root ∘
-/// PreparedShape::transform`, nvf_assets model.rs) for a file with one root. Unlike the
-/// model loader, it keeps shapes hidden in the file, editor markers and helper shapes, and
-/// gives a shape under a second root its own root's transform rather than the first's.
+/// PreparedShape::transform`, nvf_assets model.rs) for a file with one root. Shapes hidden
+/// in the file (flag bit 0 on the shape or a node above it) are left out, as the drawn model
+/// leaves them out; unlike the model loader, it keeps editor markers and helper shapes, and
+/// gives a shape under a second root its own root's transform rather than the first's. (The
+/// shapes kept and the triangles stamped are the same as before the triangles were read by
+/// [`nif_triangles`]: the same objects, transforms, order and hidden test.)
 pub fn rasterize_lod_block_heights(
     bytes: &[u8],
     schema: &fnv_nif::Schema,
@@ -906,6 +909,22 @@ pub fn rasterize_lod_block_heights(
 /// ([`rasterize_lod_block_heights`]'s rules; also the placed statics' models, §9 of
 /// docs/design/far-shadows.md). `None` when the file does not parse or holds no scene object.
 pub fn nif_triangles(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<Vec<[Vec3; 3]>> {
+    nif_triangles_with(bytes, schema, false)
+}
+
+/// [`nif_triangles`] for a placed static's model (`statics`, docs/design/far-shadows.md §9):
+/// also leaving out the shapes the game shows as no solid caster [design, from the shape data]:
+/// - under a node named `EditorMarker…` [documented: nif.xml BSXFlags bit 5 "EditorMarkers
+///   present"; nvf_assets nif_spawn.rs `is_editor_marker`, observed mostly without the hidden
+///   flag];
+/// - under a `NiBillboardNode` [documented: nif.xml: a node turned to face the camera; a card];
+/// - with a `NiAlphaProperty` whose blending is on [documented: nif.xml AlphaFlags bit 0]: glass,
+///   smoke, mist, light beams and glows are blended, a solid rock or wall is not (an alpha-
+///   tested cut-out, bit 9 alone, is kept).
+///
+/// Particle systems are no scene shapes at all (fnv-nif `scene_objects` lists the triangle
+/// shapes alone), so they cast in neither case.
+pub fn nif_triangles_with(bytes: &[u8], schema: &fnv_nif::Schema, statics: bool) -> Option<Vec<[Vec3; 3]>> {
     let nif = fnv_nif::NifFile::parse(bytes, Some(schema)).ok()?;
     let dec = fnv_nif::scene::Decoded::new(&nif, bytes, schema);
     let objects = fnv_nif::scene::scene_objects(&nif, &dec);
@@ -955,8 +974,25 @@ pub fn nif_triangles(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<Vec<[Vec3
             None => break false,
         }
     };
+    // A static's shapes that cast nothing solid (the doc above).
+    let not_solid = |b: usize| {
+        let blended = dec.get(b as i32).and_then(|s| s.refs("properties")).unwrap_or_default().iter().any(|&r| {
+            nif.blocks.get(r as usize).is_some_and(|p| p.type_name == "NiAlphaProperty") && dec.get(r).and_then(|a| a.int("flags")).unwrap_or(0) & 1 != 0
+        });
+        let mut up = Some(b);
+        let mut card = false;
+        while let Some(n) = up {
+            let Some(obj) = by_block.get(&n) else { break };
+            if nvf_assets::nif_spawn::is_editor_marker(obj.name.as_deref()) || dec.is_a(n, "NiBillboardNode") {
+                card = true;
+                break;
+            }
+            up = obj.parent;
+        }
+        blended || card
+    };
     for o in &objects {
-        if o.is_node || hidden(o.block) {
+        if o.is_node || hidden(o.block) || (statics && not_solid(o.block)) {
             continue;
         }
         let Some(shape) = dec.get(o.block as i32) else { continue };
@@ -1052,7 +1088,7 @@ impl RecordSource {
         if let Some(found) = st.models.lock().unwrap_or_else(PoisonError::into_inner).meshes.get(path) {
             return found.clone();
         }
-        let mesh = game.read(path).and_then(|bytes| nif_triangles(&bytes, &game.schema)).and_then(ModelMesh::new).map(Arc::new);
+        let mesh = game.read(path).and_then(|bytes| nif_triangles_with(&bytes, &game.schema, true)).and_then(ModelMesh::new).map(Arc::new);
         st.stats.models.fetch_add(1, Ordering::Relaxed);
         let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(stored) = cache.meshes.get(path) {
@@ -1381,11 +1417,13 @@ type CasterLists = HashMap<(u32, Cell), Arc<Vec<ListedCaster>>>;
 type PersistentRefs = (u32, Arc<HashMap<Cell, Vec<u32>>>);
 
 /// The rings of cells around the camera's cell whose placed statics that are not "visible
-/// when distant" are drawn: the loaded cells, the full-detail ring (`ring`: 0, 3 or 4) and the
-/// distant objects (`distant`: 0, 8 or 12), whichever reaches furthest [design:
-/// docs/design/far-shadows.md §9; no shadow without its caster].
-pub fn statics_drawn_rings(ring: i32, distant: i32) -> i32 {
-    LOADED_RINGS.max(ring).max(distant)
+/// when distant" are surely drawn: the loaded cells and the full-detail ring (`ring`: 0, 3 or
+/// 4), whichever reaches further [design: docs/design/far-shadows.md §9; no shadow without its
+/// caster]. The Distant objects row's band is left out: it draws a static by its size against
+/// its distance, its triangle budget and the blocks' answers (distant_objects.rs `choose`,
+/// `fit_budget`), which a cell's tile made once cannot follow (review of the far map, finding 5).
+pub fn statics_drawn_rings(ring: i32) -> i32 {
+    LOADED_RINGS.max(ring)
 }
 
 /// The grid with the worldspace and generation its requests belong to.
@@ -1821,7 +1859,7 @@ pub(crate) fn update_heightfield(
 ) {
     let (Some(world), Some(streamer)) = (world, streamer) else { return };
     let (at, reach) = frame_inputs(&streamer, &camera, &suns);
-    let statics_rings = graphics.map(|g| statics_drawn_rings(g.full_detail.radius(), g.distant_objects.reach()));
+    let statics_rings = graphics.map(|g| statics_drawn_rings(g.full_detail.radius()));
     let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings };
     let statics = statics.is_some_and(|s| s.0);
     drive(&mut work.0, &mut field, &mut images, (false, statics), &frame);
@@ -3057,16 +3095,16 @@ mod tests {
         for (cell, rock, house) in [((0, 0), 100.0, 100.0), ((2, -2), 100.0, 100.0), ((3, 0), 900.0, 600.0), ((-4, 4), 900.0, 600.0), ((5, 0), 900.0, 100.0), ((-16, 15), 900.0, 100.0)] {
             assert_eq!((out[at(&t.grid, cell, 0.0)], out[at(&t.grid, cell, 1.0)]), (rock, house), "cell {cell:?}");
         }
-        // The reach moves with the settings (the ring, the distant objects) and the camera.
+        // The reach moves with the settings (the ring) and the camera.
         assert!(t.grid.rule_differs(rule, ObjectRule { statics: Some(ObjectCut { at: (0, 0), rings: 12 }), ..rule }));
         assert!(!t.grid.rule_differs(rule, rule));
         // Without a statics reach, everything outside the cut (the rule before the statics).
         t.grid.heights_rule(ObjectRule { statics: None, ..rule }, &mut out);
         assert_eq!(out[at(&t.grid, (10, 0), 1.0)], 600.0);
-        // The drawn reach: the loaded cells, the ring, the distant objects.
-        assert_eq!(statics_drawn_rings(0, 0), LOADED_RINGS);
-        assert_eq!(statics_drawn_rings(3, 0), 3);
-        assert_eq!(statics_drawn_rings(4, 12), 12);
+        // The drawn reach: the loaded cells, the full-detail ring (not the distant objects' band).
+        assert_eq!(statics_drawn_rings(0), LOADED_RINGS);
+        assert_eq!(statics_drawn_rings(3), 3);
+        assert_eq!(statics_drawn_rings(4), 4);
     }
 
     /// Review of the far map, finding 3: a worldspace change drops the finished answers not

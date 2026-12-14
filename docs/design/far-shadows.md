@@ -13,7 +13,7 @@ other rocks. Today nothing past about 45,000 to 82,000 units casts or receives a
 shadow (below).
 
 Stages: F0 this note; F1 the far map from LAND and the Level-4 object LOD blocks, both
-lighting modes; F2 (later, not in this note's build) placed statics as far casters.
+lighting modes; F2 placed statics as casters, in the near map (§9).
 
 ## 1. What exists today [documented: the code as of ca22c0a419]
 
@@ -40,8 +40,8 @@ lighting modes; F2 (later, not in this note's build) placed statics as far caste
 | LAND records | 33 × 33 heights per cell, 128 units apart [documented: `fnv_world::land`] | every cell of the worldspace, read on demand from the load order by the near map's loader (not tied to the loaded cells) | yes, every cell of the far window |
 | LOD terrain chunks | levels 4, 8, 16, 32 of the game's distant terrain [observed: lod.rs module notes] | drawn to `terrain_far` 250,000 units (`LodSettings::terrain_reach`) | no: LAND is the source the LOD land was made from and is finer [hypothesis: the LOD chunks are a simplification of LAND, lod.rs] |
 | Level-4 object LOD blocks | one file per 4 × 4-cell square, `...\blocks\<world>.level4.x<X>.y<Y>.nif`, the "visible when distant" objects [observed: lod.rs] | drawn over squares nearer than `far`, `fBlockLoadDistance`, 125,000 units by default (`lod::DEFAULT_FAR`) | yes, rasterised as the near map does, kept within that reach |
-| Distant objects (#3014), full-detail ring (#2701) | full or `_lod` models of placed statics beyond the loaded cells, 8 or 12 cells; 7 × 7 or 9 × 9 cells [documented: distant_objects.rs, full_detail.rs] | rows off by default | no (F2) |
-| Loaded placed references | the 5 × 5 loaded cells' statics | always | no (F2; the cascades shade them near) |
+| Distant objects (#3014), full-detail ring (#2701) | full or `_lod` models of placed statics beyond the loaded cells, 8 or 12 cells; 7 × 7 or 9 × 9 cells [documented: distant_objects.rs, full_detail.rs] | rows off by default | the ring's band through the records (§9); the distant objects' band no |
+| Loaded placed references | the 5 × 5 loaded cells' statics | always | through the records (§9), cut out where the cascades reach |
 
 Object blocks exist at level 4 only, for the whole worldspace (WastelandNV's LOD grid starts
 at (−64, −64)) [observed: lod.rs]. A block file is parsed once per square and window.
@@ -128,18 +128,21 @@ which sees them at its finer texel.
 
 **Where the two results meet** [design]. In the receivers (sun_visibility.wesl):
 
-`T = min(T_near, T_far)`, `T_far` from the far map's four texels around P, each comparison
-`mix(lit(S_all), lit(S_out), w)`,
+`T = mix(T_all, min(T_near, T_out), w)`,
 
-with `w` the near map's own edge weight at P (1 inside the near window, falling to 0 over its
-last 4 texels, the existing edge fade). Inside the near window the far term holds only the
-casters beyond it, so a near ridge is not shaded a second time by its own coarse copy; over
-the near map's edge band the far term turns from "beyond the window" to "every caster" as the
-near term fades out, so a shadow crossing the edge has no seam; past the near window the far
-map alone shades. `min` never darkens twice where both see a caster [design: the near map's
-own rule, terrain-shadows.md "Only terrain-scale shadows; the darker of the two"]. Without a
-far map published, T is the near term exactly (the far bit is clear and the far reads are
-skipped).
+with `T_near` the near map's filtered comparisons (unfaded), `T_out` and `T_all` the far map's
+from its four texels around P against S_out and S_all, and `w` the near map's own edge weight
+at P (1 inside the near window, falling to 0 over its last 4 texels, the existing edge fade).
+Inside the near window (w = 1) T is the darker of the near map and the far map's casters beyond
+it, so a near ridge is not shaded a second time by its own coarse copy; past the near window
+(w = 0) the far map's every-caster term alone shades; across the edge band the near term fades
+toward the far map's every-caster term, never toward 1, so a shadow both maps know stays dark
+through the band (test `a_shadow_in_both_maps_has_no_lit_stripe`; an earlier version, the min
+of a near term faded to 1 and a far term mixed from S_all to S_out, left a half-lit stripe in
+the band's middle: review of the far map, finding 1). `min` never darkens twice where both see a
+caster [design: the near map's own rule, terrain-shadows.md "Only terrain-scale shadows; the
+darker of the two"]. Without a far map published, T is the near term faded to 1 exactly as
+before (the far bit is clear and the far reads are skipped).
 
 **Getting it to the receivers without a new binding** [design]. The producer's two targets
 are made `side × 2·side` while the far map is wanted: rows `0..side` the near map exactly as
@@ -221,15 +224,18 @@ variant or behind `params.far`, which only the far march sets.
   the edge-movement rule asks for a new far map at nearly every floor.
 - **The seam at the near window's edge.** The blend band is the near map's 4-texel edge fade
   (512 or 1,024 units). The far term's G (penumbra) is S_out's caster distance, also used for
-  S_all's comparison inside the near window; there S_all's own caster can be nearer, so its
-  band is a little wider than it should be, in the edge band only [design].
+  S_all's comparison, which weighs only in the edge band and past the near window. Outside the
+  near window S_out is S_all (one march), so G is right there; in the band, over a far texel
+  whose centre is inside the window, S_all's band is the floor (a quarter texel) where S_out
+  has no caster (G = 0), narrower than its own caster's distance would give, and wider where
+  S_out's caster is farther than S_all's [design]. Near-only details the far map does not hold
+  (statics, features under a far texel) fade out across the band.
 - **The far map's own edge** fades T to 1 over its last 4 texels (2,048 or 4,096 units), at
   least 3.2 km away.
 
 ## 7. Out of scope
 
-- Placed statics (loaded references, the full-detail ring, distant objects) as far casters
-  (F2): rasterising their meshes or bounds into both maps with the same cut.
+- Placed statics in the far map, and those of the Distant objects row's band (§9).
 - Separate object and terrain terms; any change to the cascades, the near map's texel, its
   window or its arithmetic; screen-space sun shadows (#5963), grass shadows (#4193) and
   interiors' shadow maps (#7734).
@@ -266,8 +272,12 @@ No oriented boxes are used: every caster is a mesh.
   Physical lighting their block stand-in is in the map too; the maximum of the two heights counts
   the higher once (`statics_and_blocks_do_not_double`), never twice: the max of heights is what
   makes the overlap harmless, and the design relies on it.
-- The others: drawn only within `max(2, ring, distant objects)` rings of the camera's cell
-  (`statics_drawn_rings`, read from the settings at every publication), so they cast only there.
+- The others: surely drawn only within `max(2, ring)` rings of the camera's cell, the loaded
+  cells and the full-detail ring (`statics_drawn_rings`, read from the settings at every
+  publication), so they cast only there. The Distant objects row's band (8 or 12 rings) is left
+  out: that row draws a static by its size against its distance, a triangle budget and its
+  block's answer (distant_objects.rs `choose`, `fit_budget`), which a tile made once per cell
+  cannot follow (review of the far map, finding 5).
   The grid keeps, per cell, the heights without them beside the full ones (`Layer::Objects`).
 
 Both kinds are cut out of the cells the cascades reach exactly as the blocks are (#6482's
@@ -281,7 +291,12 @@ vista's Joshua trees are TREE records and their shadows stay the cascades' near 
 128- to 1,024-unit texels they would be one-texel columns); SpeedTree models; deleted,
 imposter and primitive references (`drawn_with_cell`); references not enabled at the start of a
 game (`world::enabled`); markers (`is_drawn_marker`); models under `meshes\effects\`
-[hypothesis: the effect meshes live there]; statics less than 256 units tall or less than 256
+[hypothesis: the effect meshes live there]; within a model (`nif_triangles_with`), shapes under
+an `EditorMarker…` node [documented: nif.xml BSXFlags bit 5; nvf_assets `is_editor_marker`], under
+a `NiBillboardNode` [documented: nif.xml, a camera-facing card], or with a `NiAlphaProperty`
+whose blending is on [documented: nif.xml AlphaFlags bit 0: glass, smoke, mist, beams, glows;
+an alpha-tested cut-out is kept]; particle systems are no triangle shapes and never cast;
+no upper size bound (an opaque static as large as a town block is a true caster); statics less than 256 units tall or less than 256
 units wide on both horizontal axes (`STATICS_MIN_HEIGHT`, `STATICS_MIN_WIDTH`: poles, posts,
 signs, fences, clutter). No "casts no shadow" flag of a reference or base is read: none is known
 to the code.
@@ -289,7 +304,7 @@ to the code.
 **Which maps** [design, a scope choice]: the near map only, in both lighting modes. The far
 map's object casters stay the Level-4 blocks: they hold every "visible when distant" static,
 and at the far map's 512- or 1,024-unit texels a block stand-in and its full model give the same
-heights. Near-only statics (drawn within 12 rings at most) lie inside the near window (at least
+heights. Near-only statics (drawn within 4 rings at most) lie inside the near window (at least
 11 rings each way), so the far map adds nothing for receivers inside it; what is lost is the
 part of such a static's shadow that runs out past the near window's edge (it fades out over the
 edge band). In display-value lighting the near map gains the statics but still reads no blocks:
