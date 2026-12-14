@@ -753,6 +753,16 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
         info!("rtgi entry: pronounced light balance, share {:.3}, least {:.3}, pull {:.3}, directional spill {direction:.3}", fit.share, fit.least, fit.pull);
         config.fit = Some(fit);
     }
+    // Look development for #7082 (a developer aid, rt_settings.rs `KNEE_AID`): the knee on the look's
+    // fit, or on the default fit nvf_rtgi_live makes without one (the same emission, offset and threads).
+    // Said once a run. Not under Physical lighting, whose fit makes no constants (nvf_rtgi
+    // `PHYSICAL_FITTED`): the config stays as it is there.
+    if let Some(knee) = crate::rt_settings::knee().filter(|_| light.source == nvf_rtgi::Source::Display) {
+        let fit = config.fit.unwrap_or_else(|| nvf_rtgi::FitConfig { emission: config.gather.emission, offset: config.offset, threads, ..Default::default() });
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| info!("rtgi entry: test aid {}: the fit's pay x {knee:.3} (share {:.3}, least {:.3}, pull {:.3}, cap {:.1})", crate::rt_settings::KNEE_AID, fit.share, fit.least, fit.pull, fit.cap));
+        config.fit = Some(nvf_rtgi::FitConfig { knee, ..fit });
+    }
     // Live updates admitted: the room is kept on success (its reservations stay taken) and handed to
     // the render world alone.
     let live = link.lock().live == Some(Ok(()));

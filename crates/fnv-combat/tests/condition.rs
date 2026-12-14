@@ -112,6 +112,31 @@ fn a_hit_wears_the_armour_where_it_lands() {
 }
 
 #[test]
+fn jip_caps_each_pieces_wear_from_one_hit() {
+    let mut r = Rules::defaults();
+    r.damage_to_armor_percentage = 0.35;
+    // Unset (1): no cap below the piece's whole health.
+    assert_eq!(r.damage_to_armor_max, 1.0);
+    assert!(close(condition::armor_wear_capped(&r, 35.0, 150), 35.0));
+    assert!(close(condition::armor_wear_capped(&r, 500.0, 150), 150.0));
+    // SetDamageToArmorMaxPercent 0.05: at most 5 % of the base health a hit.
+    r.damage_to_armor_max = 0.05;
+    let points = condition::armor_wear(&r, 100.0);
+    assert!(close(condition::armor_wear_capped(&r, points, 150), 7.5));
+    assert!(close(condition::armor_wear_capped(&r, points, 1000), 35.0));
+    assert!(close(condition::armor_wear_capped(&r, 2.0, 150), 2.0));
+    let mut inv = Inventory::new();
+    inv.add(SUIT, 1);
+    let w = condition::wear_item(&mut inv, SUIT, condition::armor_wear_capped(&r, points, 150), 150).unwrap();
+    assert!(close(w.after, 0.95));
+    // 0: armour does not wear; nothing negative.
+    r.damage_to_armor_max = 0.0;
+    assert_eq!(condition::armor_wear_capped(&r, points, 150), 0.0);
+    r.damage_to_armor_max = 1.0;
+    assert_eq!(condition::armor_wear_capped(&r, -3.0, 150), 0.0);
+}
+
+#[test]
 fn worn_armour_protects_less() {
     let f = forms();
     // Full DT and DR down to half condition, then 1 − (0.5 − condition): half at zero

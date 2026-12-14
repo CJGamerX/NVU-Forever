@@ -39,6 +39,7 @@ mod android_render_admission;
 mod mobile_performance;
 mod quality_governor;
 mod gpu_occlusion;
+mod texture_size;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
 #[cfg(target_os = "ios")]
 mod ios_input;
@@ -329,6 +330,8 @@ mod place_layers;
 mod occlusion;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod room_beam_census;
+#[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+mod env_light_log;
 mod rooms;
 mod terrain;
 mod terrain_surface;
@@ -730,8 +733,9 @@ struct Args {
     /// --upscaler, both must say the same. Off when neither is given.
     #[arg(long, value_enum)]
     fsr: Option<graphics::FsrMode>,
-    /// The temporal upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2) or dlss (NVIDIA DLSS through Streamline, with
-    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), at
+    /// The upscaler: off, fsr (FSR 3.1), sgsr2 (SGSR 2), dlss (NVIDIA DLSS through Streamline, with
+    /// NVIDIA's files in the dlss folder beside the program; upscaler.rs, dlss/), bilinear (the
+    /// scene drawn smaller and stretched, any GPU; upscaler/scale.rs) or metalfx, at
     /// --upscaler-quality. Saved Graphics settings take precedence in normal play, as for other
     /// switches. Streamline is loaded when the start chooses DLSS or the files are in the dlss
     /// folder; then every switch takes effect at once.
@@ -1280,6 +1284,12 @@ struct Args {
     /// what is behind them (docs/design/dialogue-play.md §8.8).
     #[arg(long)]
     no_dialogue_zoom: bool,
+    /// With --play: in a conversation's close-up the player may circle the speaker and pull
+    /// back (the right mouse button with the mouse and the wheel, the right stick, Page Up /
+    /// Page Down); the camera comes back onto the close-up when it ends. Off by default
+    /// (#6623, docs/design/dialogue-play.md §8.9).
+    #[arg(long)]
+    dialogue_free_camera: bool,
 }
 
 impl Args {
@@ -1363,6 +1373,47 @@ fn lodgen_job(args: &Args, world: &WorldData, game: &GameData) -> Result<lodgen:
     })
 }
 
+/// Read the NVSD string files of the mounted data (loose or in an archive) for the plugins
+/// of the load order and replace their records' text (`fnv_esm::nvsd`). Files are read in
+/// path order, a later file's text for a field winning; a file that is not valid JSON is
+/// skipped with a line. One line says what was applied.
+fn apply_nvsd_strings(vfs: &fnv_vfs::Vfs, plugins: &mut [fnv_esm::Plugin]) {
+    use fnv_esm::nvsd;
+    let loaded: std::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+    let files = vfs.paths(|p| nvsd::plugin_of_path(p).is_some_and(|pl| loaded.contains(pl)));
+    if files.is_empty() {
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let mut tr = nvsd::Translations::default();
+    let mut bad = 0;
+    for path in &files {
+        let Some(plugin) = nvsd::plugin_of_path(path) else { continue };
+        let read = match vfs.read(path) {
+            Some(Ok(bytes)) => String::from_utf8(bytes).map_err(|_| "not UTF-8 text".to_owned()),
+            Some(Err(e)) => Err(e.to_string()),
+            None => continue,
+        };
+        if let Err(e) = read.and_then(|text| tr.add_file(plugin, &text)) {
+            eprintln!("warning: NVSD strings {path} skipped: {e}");
+            bad += 1;
+        }
+    }
+    let r = nvsd::apply(plugins, &tr);
+    eprintln!(
+        "NVSD strings: {} files ({bad} skipped), {} records, {} fields replaced, {} built-in settings added, {} not in their record, {} with no record, {} entries unread, {} with letters the code page lacks ({:.2} s)",
+        files.len(),
+        r.records,
+        r.fields,
+        r.added_settings,
+        r.missing,
+        r.no_record,
+        tr.skipped_entries,
+        r.unencodable,
+        t0.elapsed().as_secs_f64()
+    );
+}
+
 /// The archives that stop the start ([`fnv_vfs::Vfs::broken_archives`]): the run log's
 /// one-line reason and the message box's text. None when every archive reads.
 fn damaged_archives(broken: &[(String, String)]) -> Option<(String, String)> {
@@ -1399,6 +1450,9 @@ fn forget_missing_mod_models(data: Res<GameData>, world: Option<ResMut<actors::A
 
 fn report_archives(data: Res<GameData>, world: Res<WorldData>) {
     info!("archives: {}", data.vfs.archives().collect::<Vec<_>>().join(", "));
+    // How many files each base archive lists, so a log shows a rewritten one (#7951).
+    let counts: Vec<String> = fnv_vfs::archive_list().iter().filter_map(|n| Some(format!("{n} {}", data.vfs.archive_file_count(n)?))).collect();
+    info!("base archive files: {}", counts.join(", "));
     // Read before the log was up: said now. A broken mod's files are skipped, not fatal.
     for (name, why) in data.vfs.skipped() {
         warn!("skipped {name}: cannot be read: {why}");
@@ -1823,7 +1877,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if mo2.is_none() && !stock_benchmark {
         eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, !args.mod_layers.is_empty(), launcher_layers.len()));
     }
-    let opened = if stock_benchmark {
+    let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
     } else if mo2.is_some() {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &mods, n))
@@ -1985,6 +2039,15 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         Ok(g) => g,
         Err(e) => return fail(e),
     };
+    // What a mod manager (Vortex) left in Data that changes what loads, in plain words
+    // (#7951): a base archive replaced by a mod's copy, a linked one, plugins Vortex
+    // deployed that NVForever's own load order has off. Read only.
+    if !stock_benchmark {
+        let setup = fnv_vfs::data_setup::DataSetup::inspect(args.data(), &fnv_vfs::archive_list(), &args.plugins);
+        for (warning, line) in setup.report() {
+            eprintln!("vfs: {}{line}", if warning { "warning: " } else { "" });
+        }
+    }
     // A damaged archive stops the start (owner 2026-10-25): the player is told which one
     // and why, and no save or world loads with its assets missing. A file inside a
     // readable archive that fails later is only that file's error.
@@ -2001,6 +2064,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         },
         None => None,
     };
+    // NVSD string files (`Strings/<plugin>.<TYPE>.json`, a translation made for the String
+    // Distributor plugin): their text replaces the records' own before the world is built,
+    // in the code page chosen above (fnv_esm::nvsd, docs/spec-notes/nvsd-strings.md).
+    apply_nvsd_strings(&game.vfs, &mut opened.plugins);
     let bos_sources: Vec<(String, String)> = game
         .vfs
         .paths(|p| p.starts_with("baseobjectswapper\\") && p.ends_with(".ini"))
@@ -2446,6 +2513,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     nvf_assets::authored::set_physical_pbr(physical_pbr);
     let sss = settings::sss_after_ini(graphics.subsurface_scattering, start_given.as_ref());
     nvf_assets::authored::set_sss_enabled(sss);
+    // The Texture size row (#3780), before any texture is loaded: read once at the start.
+    let mip_skip = texture_size::wanted(start_given.is_some());
+    nvf_assets::texture::set_mip_skip(mip_skip);
+    app.add_systems(Startup, move || info!("texture size: {}", texture_size::describe(mip_skip)));
     // The screen-space skin pass's developer aid (`NVF_SSSS=0`, only in a build with the aids).
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
@@ -2515,6 +2586,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Startup, move || info!("scene cube: off ({why})"));
     }
     scene_cube::install(&mut app, scene_mode, &scene_source);
+    // The developer aid NVF_PLAY_DEBUG_ENV_LIGHT_LOG=1 (env_light_log.rs, #6467): one line per
+    // change of the world camera's environment sources, each source's light up, toward the
+    // horizon and down in one unit; only in a build with the aids, and nothing is added without it.
+    #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
+    env_light_log::install(&mut app, scene_mode.is_some());
     let start_upscaler = {
         let ini = start_given.as_ref().and_then(|_| settings::settings_text_at_start()).map(|text| settings::UpscalerIni::read(&text));
         settings::upscaler_after_ini(graphics.upscaler, ini.as_ref(), start_given.as_ref())
@@ -2926,6 +3002,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.insert_resource(if args.menu_pause == "original" { nvf_play::pause::MenuPause::Original } else { nvf_play::pause::MenuPause::Living });
     app.insert_resource(args.dialogue_look_settings());
     app.insert_resource(nvf_play::dialogue_zoom::ZoomSettings { enabled: !args.no_dialogue_zoom });
+    app.insert_resource(nvf_play::dialogue_orbit::OrbitSettings { enabled: args.dialogue_free_camera });
     if let Some(hz) = args.physics_hz {
         app.insert_resource(nvf_play::phys_rate::ForcedRate(hz));
     }
@@ -2971,7 +3048,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .add_plugins(backend_note::BackendNotePlugin)
             // Meshes drawn unculled under the loading screen (pipeline_prewarm.rs).
             .add_plugins(pipeline_prewarm::PipelinePrewarmPlugin)
-            .add_systems(Update, world::loading_gate.after(world::stream))
+            .add_systems(Update, world::loading_gate.after(world::draw_waiting_actors))
             .configure_sets(Update, nvf_play::PlaySet::Physics.before(world::stream));
         // Animation groups scripts play on objects (object_anims.rs).
         app.add_plugins(object_anims::ObjectAnimsPlugin);
@@ -3254,7 +3331,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if let Some(r) = residents {
             app.insert_resource(r)
                 .add_systems(Startup, residents::log_startup)
-                .add_systems(Update, residents::drive.after(world::stream).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
+                .add_systems(Update, residents::drive.after(cell_buffer::remember).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
                 .add_systems(Update, residents::melee_knockback::arrange.after(residents::drive).run_if(resource_exists::<nvf_play::MeleeKnockbackAid>))
                 .add_systems(Last, residents::report.after(bevy::window::ExitSystems));
             // Patrols and sandboxes go on after a load where the save had them.
@@ -4066,6 +4143,12 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
         }
     } else if let Ok(c) = sim.world.calendar() {
         sky.follow_game_clock(c.hour, c.days_passed);
+    }
+    // The clouds' time jumps read the date, which turns at midnight (#7797): noted on the
+    // frames the sky follows or sets the game clock (not while the time-lapse, a still sky or
+    // an hour preview holds the sky), the hand-set first frame of a run included.
+    if let Ok(c) = sim.world.calendar() {
+        sky.note_calendar(&c, sim.world.instance_id());
     }
     *shown = Some(sky.hour);
 }

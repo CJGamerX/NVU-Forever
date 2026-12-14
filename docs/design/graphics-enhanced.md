@@ -113,7 +113,7 @@ contract identifies which newly visible assets a distance edit must await. That 
 of #1820 remains open; this change does not fully close the issue. Runtime compilation
 timing and the two smoke setups remain unverified until run. State tests use synthetic
 settings and controlled gate samples; smoke scenarios are `settings-resume-pipelines`
-and `settings-resume-unchanged` in `tools/smoke/scenarios.toml`.
+and `settings-resume-unchanged` in `tools/smoke/scenarios/`.
 
 The ambient occlusion runs between the depth prepass and the main pass, which reads it inside the lighting (§3.1.2; its picture placement, `NVF_PLAY_DEBUG_AO=post`, comes after tonemapping, or before FSR or DLSS under them, §3.1).
 Pass order after the main pass: tonemapping → (the ambient occlusion's picture placement) → temporal anti-aliasing, FXAA or
@@ -2838,6 +2838,19 @@ culls, extracts and queues every face view every frame.
       Marked when the cell is drawn (world.rs `spawn_model`); every casting light skips it.
     - A small shape (a bounding sphere up to 128 units) that a light sits in or within 16
       units of is skipped by that light too: a bulb or shade of another name.
+    - A flat shape of any size (thinnest side up to 64 units and a quarter of its longest)
+      that a light hangs edge-on beside, within its thickness and no more than 32 units
+      outside its box, is skipped by that light too (`edge_on_slab`, #6060). The Lucky 38
+      casino's kicker `BasementLightKickerWarm` 0011DA0E (red by its emittance) hangs 28
+      units off the rim of the ceiling ring `NVLucky38CenterpieceRing` (55 units thick,
+      1,380 across), at the ring's height [observed: `fnvtool world refs`, `nif decode`];
+      a ray test from the light to the elevator wall it lights found the ring in the way of
+      all 128 rays (a 16 x 8 grid over the wall), so the wall was black but for the patch
+      where light found a gap in the ring: two identical wall fixtures, one in a red pool
+      and one in the dark (player report, #6060). The game casts no shadows of placed
+      lights, so there nothing shades the wall from it [hypothesis: the original's frame is
+      asked for in `docs/handoff/observer-checks/6060-lucky38-elevator-wall.md`]. A wall or ceiling the light faces (the light
+      outside its thickness) keeps casting.
     - Taken out of the shapes Bevy culled for the maps, after its culling, only on the
       frames a light draws.
     - Test aid `NVF_LIGHT_SHADOW_FIXTURES=1` logs, once a light, the shapes it skips and
@@ -5104,7 +5117,21 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     without a fade (a forced weather). A jump of at least 0.05 game hours (3 game minutes) in one frame is
     a Wait, Sleep or Fast Travel: the cloud clock moves on by 120 s for each game hour skipped
     (`GAME_HOUR_TO_CLOUD_SECS`, one game hour at the default time scale of 30), so the clouds have moved
-    when the player looks up again. The maps drift with the weather's own drift plus a fixed 180 and 110
+    when the player looks up again. The game clock it watches (`SkyState::clock_hours`, #7797) is the
+    calendar's date as a count of days from year 0 (GameYear, GameMonth, GameDay, which the simulation
+    rolls when the hour wraps) times 24 plus GameHour, so it runs on through noon and midnight and the
+    same moment of a game reads the same in any session; the whole part of GameDaysPassed turns at the
+    hour the game began (noon in a new game), and `days_passed * 24 + hour` stepped a day on there and a
+    day back at midnight, each taken for a 24-hour wait. `sky_follows_game` notes the calendar on the
+    frames it follows or sets the game clock, with the simulation world it read it from; the detector
+    compares no clocks across a change of that world or from before the first note, so a load, whose
+    save's globals arrive in a new world under the loading screen, is no jump [design]. A script writing
+    the date moves the clock by whole days, which counts as a jump. Readers of `days_passed * 24 + hour`
+    (or of `days_passed` with the hour) that remain, with the same noon and midnight steps: the weather
+    fade's whole-day wait (sky.rs `follow_game_clock`, a whole-day wait read every game day where
+    GameDaysPassed turns), the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`, whose
+    count steps 1440 on and back), the hour index of the climate's volatility rolls (`follow_climate`) and
+    the moon phase [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
