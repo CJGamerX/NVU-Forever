@@ -4564,6 +4564,10 @@ mod tests {
         assert_eq!(s.uniform_fringe(), 0.0);
         // overhaze at 0: overhead clouds' aerial perspective as it was, behind its switch.
         assert_eq!(s.uniform_over_haze(), 0.0);
+        // softshade at 0: the light tap a point, returned before the cone (`arch_light_tap_dist`).
+        assert_eq!(s.uniform_soft_shade(), 0.0);
+        // highbreak at 0: the high layer's cells by the old function, behind its switch.
+        assert_eq!(s.uniform_high_break(), 0.0);
         // The rain shafts, the horizon band and the in-cloud glow are not shipped: gone from the
         // march, the uniform's lab21.zw unused and no lab22. The six edge keys left out of the look
         // are gone too, and the lattice's cells are a constant.
@@ -4731,12 +4735,15 @@ mod tests {
     }
 
     /// fringe: shipped at 1 (the full edge fill against the hooked tufts seen from below), off at 0
-    /// (bit-for-bit identical to the old path, matching OFF's uniform packing),
-    /// active in the outer edge band (`raw1` below 0.28, full at or below 0), untouched in the
-    /// cloud body (`raw1 >= 0.28`), blends coarser-mip (`+1.5`) wisp and billow channels (50/50,
-    /// contrast 1.35, curl kept at 0.45) so neither mip-0 wisp sheets nor mip-0 Worley beads enter
-    /// the outer fringe, preserves the far-mip mean (`e == e_c == at_means`), and clamps to 0..1
-    /// in `pad13.y`.
+    /// (the old path: `fringe_w` stays 0 and the old line runs, matching OFF's uniform packing),
+    /// active in the outer edge band (`raw1` below 0.28, full at or below 0), not in the cloud body
+    /// (`raw1 >= 0.28`: `fringe_w` is 0 there). In the band the wisp share of the fine read is
+    /// replaced by a read 1.5 levels coarser (wisp and billow 50/50 about their means, contrast
+    /// 1.35, curl kept at 0.45), so no mip-0 wisp sheet enters where the band is full; the fine
+    /// read's billow still enters at the `f_bil` share (`live = mix(w_use, b_raw, f_bil)`), and
+    /// where the band is full and `f_bil` is 0 the fine read is skipped. The far-mip mean is kept
+    /// (`e == e_c == at_means`); the key clamps to 0..1 in `pad13.y`. The Rust mirror below is
+    /// tied to the shader by the lines that carry its maths.
     #[test]
     fn fringe_replaces_outer_wisps_without_moving_body_or_mean() {
         let mut lab = CloudLab::shipped();
@@ -4753,8 +4760,10 @@ mod tests {
         assert_eq!(lab.edges.uniform_fringe(), 1.0);
         lab.apply("fringe=-0.5");
         assert_eq!(lab.edges.uniform_fringe(), 0.0);
-        let march = include_str!("cloud_archetype_march.wesl");
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
         for line in [
+            "const ARCH_DETAIL_WISP_MIX: f32 = 0.45;",
+            "const ARCH_DETAIL_BILLOW_MIX: f32 = 0.40;",
             "const ARCH_FRINGE_LO: f32 = 0.0;",
             "const ARCH_FRINGE_HI: f32 = 0.28;",
             "const ARCH_FRINGE_MIP: f32 = 1.5;",
@@ -4762,23 +4771,41 @@ mod tests {
             "const ARCH_FRINGE_CONTRAST: f32 = 1.35;",
             "const ARCH_FRINGE_CURL_KEEP: f32 = 0.45;",
             "let fringe: f32 = clamp(vc_arch.pad13.y, 0.0, 1.0);",
-            "let e_c: vec4<f32> = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod + ARCH_FRINGE_MIP);",
-            "live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);",
+            // Off: `fringe_w` stays 0, the curl keeps its weight and the old line runs.
+            "var fringe_w: f32 = 0.0;\n            if fringe > 0.0 {\n                fringe_w = fringe * (1.0 - smoothstep(ARCH_FRINGE_LO, ARCH_FRINGE_HI, raw1));\n                if fringe_w > 0.0 {\n                    body_keep = body_keep * mix(1.0, ARCH_FRINGE_CURL_KEEP, fringe_w);\n                }\n            }",
+            "} else {\n                let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);\n                live = mix(mix(e.r, e.g, ARCH_DETAIL_WISP_MIX), mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX), f_bil);\n            }",
+            // The band: the mirror's maths, line by line.
+            "if fringe_w > 0.0 {\n                let e_c: vec4<f32> = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod + ARCH_FRINGE_MIP);",
+            "let w_c: f32 = mix(e_c.r, e_c.g, ARCH_DETAIL_WISP_MIX);",
+            "let b_c: f32 = mix(e_c.b, e_c.a, ARCH_DETAIL_BILLOW_MIX);",
+            "let delta_c: f32 = mix(w_c - vc_arch.carve.y, b_c - vc_arch.carve.z, ARCH_FRINGE_BILLOW);",
+            "let w_fringe: f32 = clamp(vc_arch.carve.y + delta_c * ARCH_FRINGE_CONTRAST, 0.0, 1.0);",
+            "if fringe_w >= 1.0 && f_bil <= 0.0 {\n                    live = w_fringe;\n                } else {\n                    let e = textureSampleLevel(vc_detail_volume, noise_sampler, pd * ARCH_INV_DETAIL, detail_lod);",
+            "let w_raw: f32 = mix(e.r, e.g, ARCH_DETAIL_WISP_MIX);",
+            "let b_raw: f32 = mix(e.b, e.a, ARCH_DETAIL_BILLOW_MIX);",
+            "let w_use: f32 = mix(w_raw, w_fringe, fringe_w);",
+            "live = mix(w_use, b_raw, f_bil);",
         ] {
             assert!(march.contains(line), "{line}");
         }
+        // The fine detail read: twice in the march's cells (the band's and the old path's), never
+        // where the band is full and the billow share 0.
+        assert_eq!(march.matches("pd * ARCH_INV_DETAIL, detail_lod);").count(), 2);
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        // `live` and the curl's weight, as `arch_density_cells` forms them (the lines above), with
+        // `means` the carve's wisp and billow means (carve.y, carve.z). The mirror takes the fine
+        // read everywhere: where the shader skips it, the formula does not depend on it (below).
         let eval = |fringe: f32, raw1: f32, f_bil: f32, e: [f32; 4], e_c: [f32; 4], means: [f32; 2]| -> (f32, f32) {
             let fr = fringe.clamp(0.0, 1.0);
             let fw = if fr > 0.0 { fr * (1.0 - smoothstep(0.0, 0.28, raw1)) } else { 0.0 };
             let curl_k = if fw > 0.0 { lerp(1.0, 0.45, fw) } else { 1.0 };
             let live = if fw > 0.0 {
-                let w_raw = lerp(e[0], e[1], 0.45);
-                let b_raw = lerp(e[2], e[3], 0.40);
                 let w_c = lerp(e_c[0], e_c[1], 0.45);
                 let b_c = lerp(e_c[2], e_c[3], 0.40);
                 let delta_c = lerp(w_c - means[0], b_c - means[1], 0.50);
                 let w_fringe = (means[0] + delta_c * 1.35).clamp(0.0, 1.0);
+                let w_raw = lerp(e[0], e[1], 0.45);
+                let b_raw = lerp(e[2], e[3], 0.40);
                 let w_use = lerp(w_raw, w_fringe, fw);
                 lerp(w_use, b_raw, f_bil)
             } else {
@@ -4792,32 +4819,22 @@ mod tests {
         let coarse_a = [0.22f32, 0.28, 0.44, 0.48];
         let coarse_w_shift = [0.38f32, 0.34, 0.44, 0.48];
         let coarse_b_shift = [0.22f32, 0.28, 0.62, 0.58];
-        // Off (fringe=0): untouched everywhere.
-        for raw1 in [-0.25f32, -0.10, 0.0, 0.14, 0.28, 0.60] {
-            let (l0, c0) = eval(0.0, raw1, 0.0, sample_a, coarse_a, means);
-            let old = lerp(sample_a[0], sample_a[1], 0.45);
-            assert_eq!((l0.to_bits(), c0), (old.to_bits(), 1.0), "raw1 {raw1}");
-        }
-        // Cloud body (raw1 >= 0.28): untouched even at fringe=1.
-        for raw1 in [0.28f32, 0.40, 0.80] {
-            for f_bil in [0.0f32, 0.4, 1.0] {
-                assert_eq!(
-                    eval(1.0, raw1, f_bil, sample_a, coarse_a, means),
-                    eval(0.0, raw1, f_bil, sample_a, coarse_a, means)
-                );
-            }
-        }
-        // Outer vapour band (raw1 <= 0) at fringe=1: fine mip-0 sheets and fine Worley spikes drop
-        // out completely in favour of the coarse-mip blend, curl damps to 0.45, and both coarse
-        // wisp and coarse billow contribute (neither pure billow nor pure wisp).
+        // Where the band is full (raw1 <= 0) at fringe 1: no fine wisp enters, the curl damps to
+        // 0.45, and both coarse fields move the edge (neither pure billow nor pure wisp). At f_bil 0
+        // nothing of the fine read enters (so the shader skips it there); at a billow share its
+        // billow does, by that share.
         for raw1 in [-0.25f32, -0.10, 0.0] {
             let (la, ca) = eval(1.0, raw1, 0.0, sample_a, coarse_a, means);
             let (lb, cb) = eval(1.0, raw1, 0.0, sample_b, coarse_a, means);
-            assert!((la - lb).abs() < 1e-6, "mip-0 detail ignored at raw1 {raw1}: {la} vs {lb}");
+            assert!((la - lb).abs() < 1e-6, "no fine read at f_bil 0, raw1 {raw1}: {la} vs {lb}");
             assert!((ca - 0.45).abs() < 1e-6 && (cb - 0.45).abs() < 1e-6);
             let (lw, _) = eval(1.0, raw1, 0.0, sample_a, coarse_w_shift, means);
             let (lbi, _) = eval(1.0, raw1, 0.0, sample_a, coarse_b_shift, means);
             assert!(lw > la + 0.01 && lbi > la + 0.01, "both coarse fields move fringe: {la} -> {lw}, {lbi}");
+            let (pa, _) = eval(1.0, raw1, 0.4, sample_a, coarse_a, means);
+            let (pb, _) = eval(1.0, raw1, 0.4, sample_b, coarse_a, means);
+            let billow_moved = 0.4 * (lerp(sample_b[2], sample_b[3], 0.40) - lerp(sample_a[2], sample_a[3], 0.40));
+            assert!(((pb - pa) - billow_moved).abs() < 1e-5, "the fine billow by its share, raw1 {raw1}: {}", pb - pa);
         }
         // Far-mip limit (horizon view: detail averages to its means): exact mean preservation.
         let at_means = [means[0], means[0], means[1], means[1]];
@@ -4835,10 +4852,12 @@ mod tests {
         assert!((l5 - 0.5 * (l0 + l1)).abs() < 1e-6 && (c5 - 0.5 * (c0 + c1)).abs() < 1e-6);
     }
 
-    /// overhaze: off at 0 (bit-identical to the old path, matching OFF's uniform packing in
-    /// `pad13.z`), untouched for rays at or below `dir.y == 0.22` at every overhaze value,
-    /// non-stacking with `deckfog` on overcast/storm decks (`max`), and reusing `DECK_FOG_DEPTH`
-    /// to clamp overhead fair clouds' aerial distance from `dir.y` 0.22..0.55.
+    /// overhaze: off at 0 (matching OFF's uniform packing in `pad13.z`), skipped for rays at or
+    /// below `dir.y == 0.22` at every overhaze value (the gate line), taking the larger of its
+    /// relief and `deckfog`'s (`max`, no stacking), so a deck whose own relief is at least
+    /// `over_w` is unchanged while a partial deck's (deckfog is weighted by the deck's share)
+    /// takes the overhaze's; reusing `DECK_FOG_DEPTH` to shorten overhead fair clouds' aerial
+    /// distance from `dir.y` 0.22..0.55. The mirror is tied to medium_trace.wesl by its lines.
     #[test]
     fn overhaze_relieves_high_clouds_without_touching_horizon_or_decks() {
         let mut lab = CloudLab::shipped();
@@ -4868,14 +4887,20 @@ mod tests {
         ] {
             assert!(march.contains(line), "march: {line}");
         }
-        let trace = include_str!("medium_trace.wesl");
+        let trace = include_str!("medium_trace.wesl").replace('\r', "");
         for line in [
             "const DECK_FOG_DEPTH: f32 = 0.05;",
             "const OVER_HAZE_LO: f32 = 0.22;",
             "const OVER_HAZE_HI: f32 = 0.55;",
-            "if over_haze > 0.0 && dir.y > OVER_HAZE_LO {",
+            // Off, or at or below OVER_HAZE_LO: `over_w` stays 0 and the old path runs.
+            "var over_w: f32 = 0.0;\n    if over_haze > 0.0 && dir.y > OVER_HAZE_LO {",
             "over_w = over_haze * smoothstep(OVER_HAZE_LO, OVER_HAZE_HI, dir.y);",
-            "relief = max(relief, over_w);",
+            "let has_deck: bool = deck_fog > 0.0 && dir.y > 0.0;\n    if has_deck || over_w > 0.0 {",
+            "let low_air: f32 = max(DECK_FOG_DEPTH * (fog_far - fog_near), 1.0);",
+            "let d_low: f32 = min(s.hit_distance, low_air / max(dir.y, 0.02));",
+            "relief = deck_fog * smoothstep(0.0, 0.02, dir.y);",
+            "if over_w > 0.0 {\n            relief = max(relief, over_w);\n        }",
+            "d_air = mix(s.hit_distance, d_low, relief);",
         ] {
             assert!(trace.contains(line), "trace: {line}");
         }
@@ -4905,22 +4930,21 @@ mod tests {
             d_air
         };
         let fair_base = crate::cloud_shadows::PLANE_ABOVE_GROUND + FAIR_ALTITUDE_LIFT;
-        // Horizon and below (dir.y <= 0.22): bit-identical at every overhaze value.
-        for dir_y in [-0.1f32, 0.0, 0.01, 0.10, 0.22] {
-            for deck_fog in [0.0f32, 0.5, 1.0] {
-                let hit = 120_000.0f32;
-                let base = eval_d_air(hit, dir_y, deck_fog, 0.0, 1_000.0, 55_000.0);
-                let with = eval_d_air(hit, dir_y, deck_fog, 1.0, 1_000.0, 55_000.0);
-                assert_eq!(with.to_bits(), base.to_bits(), "dir_y {dir_y} deck {deck_fog}");
-            }
-        }
-        // Full overcast/storm deck (deck_fog == 1.0): unchanged and never stacks.
+        // A full deck (deck_fog 1.0, its relief 1 from dir.y 0.02 up): unchanged and no stacking.
         for dir_y in [0.05f32, 0.22, 0.35, 0.55, 0.85, 1.0] {
             let hit = fair_base / dir_y;
             let base = eval_d_air(hit, dir_y, 1.0, 0.0, 1_000.0, 55_000.0);
             let with = eval_d_air(hit, dir_y, 1.0, 1.0, 1_000.0, 55_000.0);
             assert_eq!(with.to_bits(), base.to_bits(), "full deck at dir_y {dir_y}");
             assert!(with > 0.0 && with <= hit);
+        }
+        // A partial deck (deck_fog 0.3: deckfog weighted by a deck share of 0.3) is not unchanged:
+        // above OVER_HAZE_LO its relief is the larger, the overhaze's.
+        for dir_y in [0.35f32, 0.55, 1.0] {
+            let hit = fair_base / dir_y;
+            let base = eval_d_air(hit, dir_y, 0.3, 0.0, 1_000.0, 55_000.0);
+            let with = eval_d_air(hit, dir_y, 0.3, 1.0, 1_000.0, 55_000.0);
+            assert!(with < base, "partial deck at dir_y {dir_y}: {base} -> {with}");
         }
         // Overhead fair clouds (35, 55, 90 deg) under both reference fog curves: relief lowers d_air
         // to d_low at overhaze=1 and blends linearly at overhaze=0.5.
@@ -4942,6 +4966,8 @@ mod tests {
     /// highbreak: off at 0 (the old function, matching OFF's uniform packing in `pad13.w`); at 1
     /// a patch's interior and cells too far to resolve are the old function's exactly; at a
     /// resolved margin a lone fine cell is fainter and a fine gap inside a coarse clump is filled.
+    /// The soft function is the old one but for its `square`, `erode_src`, `erode_raw` and
+    /// `margin_erode` lines (checked on the shader text), and the mirror below carries those lines.
     #[test]
     fn highbreak_softens_the_margin_of_the_high_cells_and_nothing_else() {
         let mut lab = CloudLab::shipped();
@@ -4964,7 +4990,7 @@ mod tests {
         lab.apply("highbreak=-0.5");
         assert_eq!(lab.edges.uniform_high_break(), 0.0);
 
-        let march = include_str!("cloud_archetype_march.wesl");
+        let march = include_str!("cloud_archetype_march.wesl").replace('\r', "");
         for line in [
             "const ARCH_HIGH_SOFT_ERODE_COARSE: f32 = 0.6;",
             "const ARCH_HIGH_SOFT_ERODE_LO: f32 = 0.06;",
@@ -4980,6 +5006,36 @@ mod tests {
         for src in [include_str!("cloud_shadow_field.wesl"), include_str!("cloud_ibl.wesl")] {
             assert!(!src.contains("pad13.w"));
         }
+        // The two functions' bodies, line by line with the soft one's type annotations dropped:
+        // the same lines in the same order but for the margin's softening.
+        let body = |name: &str| -> Vec<String> {
+            let rest = &march[march.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("{name}"))..];
+            let open = rest.find(") -> f32 {\n").expect("its body") + ") -> f32 {\n".len();
+            let end = rest.find("\n}\n").expect("its end");
+            rest[open..end].lines().map(|l| l.trim().replace(": f32 =", " =")).filter(|l| !l.is_empty()).collect()
+        };
+        let (old_fn, soft_fn) = (body("arch_high_cell_density"), body("arch_high_cell_density_soft"));
+        let only = |a: &[String], b: &[String]| -> Vec<String> { a.iter().filter(|l| !b.contains(l)).cloned().collect() };
+        assert_eq!(
+            only(&old_fn, &soft_fn),
+            [
+                "let c_puff = mix(c_soft, c_soft * c_soft, 0.30 + 0.55 * margin);",
+                "let fine_erode_raw = smoothstep(0.16, 0.80, 0.55 * c_fine + 0.45 * c_mid);",
+                "let margin_erode = mix(1.0, fine_erode_raw, margin * 0.82 * keep_fine);",
+            ]
+        );
+        assert_eq!(
+            only(&soft_fn, &old_fn),
+            [
+                "let square = 0.30 + margin * mix(0.55, ARCH_HIGH_SOFT_SQUARE, keep_fine);",
+                "let c_puff = mix(c_soft, c_soft * c_soft, square);",
+                "let erode_fine = 0.55 * c_fine + 0.45 * c_mid;",
+                "let erode_src = mix(erode_fine, coarse_c, ARCH_HIGH_SOFT_ERODE_COARSE);",
+                "let erode_raw = smoothstep(ARCH_HIGH_SOFT_ERODE_LO, ARCH_HIGH_SOFT_ERODE_HI, erode_src);",
+                "let margin_erode = mix(1.0, erode_raw, margin * 0.82 * keep_fine);",
+            ]
+        );
+        assert_eq!(only(&old_fn, &only(&old_fn, &soft_fn)), only(&soft_fn, &only(&soft_fn, &old_fn)), "the shared lines in order");
 
         // The two shader functions, in the shader's own order of operations.
         let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
@@ -6371,7 +6427,6 @@ mod tests {
         const CUT: f32 = DECK_CUT;
         const FULL: f32 = DECK_FULL;
         let gain = deck_gain;
-        let old = |w: f32| if w > CUT { w } else { 0.0 };
         assert_eq!(gain(0.0), 0.0);
         assert_eq!(gain(CUT), 0.0);
         for i in 0..=1000 {
@@ -6381,20 +6436,19 @@ mod tests {
                 assert_eq!(gain(w), w, "a steady deck as before: {w}");
             }
         }
-        // Continuous and monotone in the weight across the cut (the old share steps by the cut).
-        let (mut last, mut last_old, mut old_step) = (0.0f32, 0.0f32, 0.0f32);
+        // Continuous and monotone in the weight across the cut (the old share, the weight itself
+        // down to the cut, stepped by the cut there).
+        let mut last = 0.0f32;
         for i in 0..=4000 {
             let w = i as f32 * 1e-5;
-            let (g, o) = (gain(w), old(w));
+            let g = gain(w);
             assert!(g >= last && g - last < 1e-4, "at {w}: {last} -> {g}");
-            old_step = old_step.max(o - last_old);
-            (last, last_old) = (g, o);
+            last = g;
         }
-        assert!(old_step >= CUT - 1e-4, "the old share stepped: {old_step}");
         // This branch's clearing path: rain (rainy, 0.88) to clear (pleasant, 0.29) over a 30 s fade,
         // the weights eased by `step`, then the clear sky until the deck is gone. Where the deck's
-        // weight is in the eased band (under 0.02) the new share moves under 0.001 a frame; the old
-        // one stepped by more than the cut where the weight passed it.
+        // weight is in the eased band (under 0.02) the share moves under 0.001 a frame (the old one
+        // stepped by the weight itself, more than the cut, where the weight passed it).
         let dt = 1.0f32 / 60.0;
         let rain = AtmosphereInput {
             real_secs: 0.0,
@@ -6413,7 +6467,7 @@ mod tests {
         s.step(rain);
         let deck = |s: &CloudAtmosphereState| s.weights[2] + s.weights[3];
         assert!(deck(&s) > 0.5, "starts under the deck: {:?}", s.weights);
-        let (mut crossed, mut max_new, mut max_old) = (None, 0.0f32, 0.0f32);
+        let (mut crossed, mut max_new) = (None, 0.0f32);
         let mut prev = deck(&s);
         for frame in 1..=(240 * 60) {
             let t = frame as f32 * dt;
@@ -6435,12 +6489,10 @@ mod tests {
             if prev.min(now) < FULL {
                 max_new = max_new.max((gain(prev) - gain(now)).abs());
             }
-            max_old = max_old.max((old(prev) - old(now)).abs());
             prev = now;
         }
         let at = crossed.expect("the deck weight passes the cut as the sky clears");
         assert!(at > 1.0, "not at the start: {at}");
-        assert!(max_old > CUT, "the old share stepped there: {max_old}");
         assert!(max_new < 1e-3, "the share glides: {max_new}");
         // A layer a weather change leaves behind: a storm (rainy, 0.88: the storm layer alone at
         // the shipped rainstorm) turning overcast (cloudy, 0.88) over 30 s. The deck stays whole;
