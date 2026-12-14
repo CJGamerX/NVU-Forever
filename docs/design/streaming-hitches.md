@@ -213,10 +213,11 @@ uGridsToLoad=5).
     time and 0.33-0.46 s on the main thread under the screen]. The mapping and its checks:
     docs/spec-notes/nif.md §6 "Stored tangents". A shape that stores none, or unusable ones
     (wrong length, not finite, a zero vector or a bitangent along the normal at a vertex a
-    triangle uses), generates them as before; so do actor parts (`nvf_assets::actor`), which
-    #3072 rewrites. Test aid `NVF_STORED_TANGENTS=0`: all generated. A run ends with
-    `models: normal-map tangents of <n> shapes read from their files (…), <n> generated
-    (…)`. Bench (a local probe, not in the repo: the 230 static models of the Novac start
+    triangle uses), generates them as before. Actor parts (`nvf_assets::actor`) take them
+    the same way (after #3087), with the same checks; whether
+    they shorten actor pop-in is not measured yet. Test aid `NVF_STORED_TANGENTS=0`: all
+    generated. A run ends with `models: normal-map tangents of <n> shapes read from their
+    files (…), <n> generated (…)` and the same line for `actor parts:`. Bench (a local probe, not in the repo: the 230 static models of the Novac start
     prepared without the game, on the calling thread and on the read pool, the time
     `generate_tangents` took counted apart; 7 alternating runs each, medians, a busy
     machine) [observed 2026-11-19]:
@@ -824,8 +825,10 @@ for five minutes, at most 2048 per cache. Those numbers were set on the owner's 
 nvforever `memory_budget.rs` from the machine's RAM (`GlobalMemoryStatusEx`) and the GPU's
 memory budget (`VK_EXT_memory_budget`, read through wgpu's Vulkan device: the device-local
 heaps' `heapBudget`). Under 16 GB of RAM or an 8 GB budget they scale down by the smaller
-share, to no less than 30 s and 128 entries. An integrated GPU has no GPU budget: its
-memory is the RAM.
+share, to no less than 30 s and 128 entries. Desktop integrated GPUs use the RAM
+budget. On Android, unified GPU heap figures help size caches and feed diagnostics.
+System RAM drives cache pressure there, so the unified GPU reading cannot trigger
+the GPU warning or automatic graphics reductions [design, #5128].
 
 Every 2 s the GPU budget is read again (other programs change it) with this process's
 use of the same heaps (`heapUsage`: what the driver gave the process, blocks the

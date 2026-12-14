@@ -9,13 +9,14 @@ the old file stops every smoke command until this moves its scenarios into the f
 - the blocks are cut as the split cut them (`blocks`): each `[[scenario]]` with the
   comment lines right above it, up to the next table's;
 - a scenario already in the folder with the same content (TOML values, comments aside), or
-  as main last had it in the old file (`--base`, default MERGE_HEAD during a merge, else
-  origin/main): skipped, the branch did not change it; one main has removed since: skipped;
+  as the old file had it where the branch forked from main (`--base`, default the merge base,
+  `default_base`): skipped, the branch did not change it; one main has removed since: skipped;
 - one the branch added: a new file, numbered after every file there (`next_number`), in
   the old file's order;
-- one the branch changed (it differs from the folder's and from main's last old file):
-  nothing is written and the scenario is named, to carry the change into its file by hand
-  (then delete its block from the old file and run this again);
+- one the branch changed (it differs from the old file at the fork) that main has not changed
+  since (the folder's equals the fork's): the branch's block replaces its file's text;
+- one both changed: nothing is written and the scenario is named, to carry the branch's change
+  into its file by hand (then delete its block from the old file and run this again);
 - the masters, untimed, timed and check tables: values the branch added that
   tools/smoke/suite.toml lacks are listed, to add there by hand.
 
@@ -129,6 +130,7 @@ def next_number(numbers) -> int:
 @dataclass
 class Plan:
     add: list[Block] = field(default_factory=list)
+    update: list[Block] = field(default_factory=list)  # changed on this branch only: into its file
     skipped: list[str] = field(default_factory=list)  # one line each: name and why
     clashes: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)  # top-level values to carry by hand
@@ -153,8 +155,11 @@ def plan_moves(old: str, folder: dict[str, dict], suite: dict, base: str | None)
                 p.skipped.append(f"{b.name}: already in the folder")
             elif was == b.values:
                 p.skipped.append(f"{b.name}: as main had it; changed on main since (the folder's kept)")
+            elif was is not None and was == here:
+                p.update.append(b)  # main left it as it was at the fork; the change is the branch's
             else:
-                p.clashes.append(f"{b.name}: the old file's differs from the folder's")
+                p.clashes.append(f"{b.name}: changed on this branch and on main since" if theirs is not None
+                                 else f"{b.name}: the old file's differs from the folder's (no base to tell whose)")
         elif was is not None:
             if was == b.values:
                 p.skipped.append(f"{b.name}: removed on main since")
@@ -194,8 +199,23 @@ def git(repo: Path, *args: str) -> str | None:
 
 
 def default_base(repo: Path) -> str:
-    """MERGE_HEAD during a merge (main, merged into the branch), else origin/main."""
-    return "MERGE_HEAD" if git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD") is not None else "origin/main"
+    """Where the branch forked from main (#7992): the merge base of HEAD and MERGE_HEAD during a
+    merge, of the merge commit's two parents when the merge is already committed, else of HEAD
+    and origin/main. The old file there is the copy the branch started from, so a scenario main
+    changed after the fork is not taken for one the branch changed. Without a merge base:
+    MERGE_HEAD during a merge, else origin/main (main's last old file)."""
+
+    def merge_base(a: str, b: str) -> str | None:
+        got = (git(repo, "merge-base", a, b) or "").strip()
+        return got or None
+
+    if git(repo, "rev-parse", "-q", "--verify", "MERGE_HEAD") is not None:
+        return merge_base("HEAD", "MERGE_HEAD") or "MERGE_HEAD"
+    if git(repo, "rev-parse", "-q", "--verify", "HEAD^2") is not None:
+        got = merge_base("HEAD^1", "HEAD^2")
+        if got:
+            return got
+    return merge_base("HEAD", "origin/main") or "origin/main"
 
 
 def base_text(repo: Path, rev: str) -> str | None:
