@@ -6867,13 +6867,15 @@ mod tests {
     fn shadow_field_key_ignores_drift_and_tracks_shadow_inputs() {
         let arr = AssetId::<Image>::default();
         let lut = AssetId::<Image>::default();
-        let mut base = CloudArchetypeUniform::default();
-        base.weights = Vec4::new(0.9, 0.1, 0.0, 0.0);
-        base.map_xform = Vec4::new(0.12, 0.34, 1.0 / ARCHETYPE_WORLD_SPAN, 0.35);
-        base.light_dir = Vec4::new(0.3, 0.9, 0.2, 1.0);
-        base.domain = Vec4::new(22_000.0, 26_000.0, 1e6, 620_000.0);
-        base.ground_bounce = Vec4::new(0.2, 0.15, 0.1, 0.0019);
-        base.lab18 = EdgeLab::SHIPPED.uniform_deck();
+        let base = CloudArchetypeUniform {
+            weights: Vec4::new(0.9, 0.1, 0.0, 0.0),
+            map_xform: Vec4::new(0.12, 0.34, 1.0 / ARCHETYPE_WORLD_SPAN, 0.35),
+            light_dir: Vec4::new(0.3, 0.9, 0.2, 1.0),
+            domain: Vec4::new(22_000.0, 26_000.0, 1e6, 620_000.0),
+            ground_bounce: Vec4::new(0.2, 0.15, 0.1, 0.0019),
+            lab18: EdgeLab::SHIPPED.uniform_deck(),
+            ..Default::default()
+        };
         let k0 = ShadowFieldKey::from_uniform(&base, arr, lut);
 
         // Pure drift, sky/sun colours, flash, and camera-only fields must not invalidate the key.
