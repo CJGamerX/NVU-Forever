@@ -37,6 +37,9 @@ use rapier3d::prelude::*;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+mod motors;
+pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
+
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
 /// human pelvis) would glue a body to a slope].
 pub const MAX_FRICTION: f32 = 1.0;
@@ -221,6 +224,9 @@ pub(crate) struct RagdollBodies {
     /// not an actor's: its colliders report the reference ([`Owner::Ref`]) and its
     /// keyframed and static bodies are fixed.
     object: bool,
+    /// A living actor's rig for a code mod ([`PhysWorld::add_living_ragdoll`]), not a
+    /// corpse's: the actor keeps its hit volume.
+    pub(crate) living: bool,
 }
 
 /// Contact filtering for ragdoll colliders (see the module notes).
@@ -501,7 +507,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -871,6 +877,12 @@ impl PhysWorld {
 
     pub fn has_ragdoll(&self, form_id: u32) -> bool {
         self.ragdolls.contains_key(&form_id)
+    }
+
+    /// Whether the actor's ragdoll is a living actor's rig for a code mod
+    /// ([`PhysWorld::add_living_ragdoll`]) rather than a corpse's.
+    pub fn has_living_ragdoll(&self, form_id: u32) -> bool {
+        self.ragdolls.get(&form_id).is_some_and(|r| r.living)
     }
 
     /// The actors that have a ragdoll, by FormID.

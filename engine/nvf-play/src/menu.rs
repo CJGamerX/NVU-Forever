@@ -1744,11 +1744,11 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
-    mut kit: Local<Option<look::Kit>>,
+    mut kit: Local<crate::interface::Kept<look::Kit>>,
     (combat, play, mut script): DrawSources,
     mut forms: Local<Option<crate::pipboy::stats::read::Forms>>,
     (tiles, mut was_tiled, tile_menu, barter_tiles, inventory_tiles): DrawTiles,
-    (readability,mut last_text_size):(Option<Res<crate::menu_readability::MenuReadability>>,Local<f32>),
+    (readability,mut last_text_size,mut last_view):(Option<Res<crate::menu_readability::MenuReadability>>,Local<f32>,Local<crate::vector_menu::DrawnFor>),
     (mut physical_meter,environment,mut repaint_input):(PhysicalMeterNodes,PhysicalMeterEnvironment,MessageReader<MenuInput>),
 ) {
     // Drain even on unchanged/absent-menu early returns; queued input is not proof
@@ -1792,11 +1792,14 @@ fn draw(
     let text_size=if active.0.as_ref().is_some_and(|m|matches!(m.mode,Mode::Barter(_))) {
         readability::size(readability.as_deref(),crate::menu_readability::MenuKind::Barter)
     } else {1.0};
-    if !active.is_changed() && !roots.is_empty() && (tiled, item_tiled) == *was_tiled && *last_text_size==text_size && !changed_presentation {
+    // The view and the letters too (`crate::vector_menu::DrawnFor`).
+    let view = crate::vector_menu::drawn_for();
+    if !active.is_changed() && !roots.is_empty() && (tiled, item_tiled) == *was_tiled && *last_text_size==text_size && *last_view==view && !changed_presentation {
         return;
     }
     *was_tiled = (tiled, item_tiled);
     *last_text_size=text_size;
+    *last_view=view;
     if let Some(e)=retained {commands.entity(e).remove::<ChildOf>();}
     for e in &roots {
         commands.entity(e).despawn();
@@ -1807,7 +1810,7 @@ fn draw(
         return;
     }
     let bc = crate::interface::bc_supported(formats.as_deref());
-    let kit = kit.get_or_insert_with(|| look::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = kit.get_or_make(|| look::Kit::load(data.as_deref(), &mut images, bc));
     kit.set_text_size(text_size);
     // The lists' scroll positions follow the rows drawn (`MenuModel::pointer_pick`).
     if m.mode != Mode::Inventory && !item_tiled {

@@ -1254,7 +1254,7 @@ fn general(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
                 let zoom = ICON_ZOOM * c.picture_zoom(icon, 256.0);
                 c.image_cut(p, icon, bx - 32.0, top - 80.0, 256.0 * ICON_ZOOM, 350.0, zoom, c.bright());
             }
-            centred(p, c, st.title, mid, top + 290.0, bw);
+            centred(p, c, &st.title, mid, top + 290.0, bw);
             centred(p, c, &st.name, mid, top + 340.0, bw);
         }
     } else if let Some((karma, word, picture)) = s.karma {

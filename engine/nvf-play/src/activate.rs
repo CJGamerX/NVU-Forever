@@ -1810,4 +1810,64 @@ mod guest_talk_tests {
         g.extra.entry(FormId(GUEST_NPC_REF)).or_default().dead = true;
         assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "dead NPCs are excluded");
     }
+
+    #[test]
+    fn terminal_action_after_auto_unlock_stays_access_when_note_is_later_acquired() {
+        let hedr = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x2000u32.to_le_bytes()].concat();
+        let note_id = 0x180u32;
+        let term_id = 0x181u32;
+        let cell_id = 0x210u32;
+        let auto_ref = 0x320u32;
+        let sibling_ref = 0x321u32;
+        let refused_ref = 0x322u32;
+
+        let mut bytes = record(b"TES4", 0, 1, &[sub(b"HEDR", hedr)]);
+        bytes.extend(grup(*b"NOTE", 0, &record(b"NOTE", note_id, 0, &[sub(b"EDID", *b"TermNote\0")])));
+        bytes.extend(grup(
+            *b"TERM",
+            0,
+            &record(
+                b"TERM",
+                term_id,
+                0,
+                &[
+                    sub(b"EDID", *b"TestTerm\0"),
+                    sub(b"DNAM", [1u8, 0, 0, 0]),
+                    sub(b"PNAM", note_id.to_le_bytes()),
+                ],
+            ),
+        ));
+        let cell_rec = record(b"CELL", cell_id, 0, &[sub(b"EDID", *b"TermCell\0"), sub(b"DATA", [1u8])]);
+        let make_ref = |id: u32| record(b"REFR", id, 0x0400, &[sub(b"NAME", term_id.to_le_bytes()), sub(b"DATA", [0u8; 24])]);
+        let cell_children = grup(
+            cell_id.to_le_bytes(),
+            6,
+            &grup(cell_id.to_le_bytes(), 8, &[make_ref(auto_ref), make_ref(sibling_ref), make_ref(refused_ref)].concat()),
+        );
+        bytes.extend(grup(*b"CELL", 0, &grup(0u32.to_le_bytes(), 2, &grup(0u32.to_le_bytes(), 3, &[cell_rec, cell_children].concat()))));
+
+        let mut script = ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "TermAutoUnlockTest.esm".into()).unwrap()]);
+        let rt = script.rt.as_mut().unwrap();
+        let mut sim = SimState {
+            forms: rt.game.world.forms,
+            refs: rt.game.world.placed,
+            world: World::new(rt.game.world.forms, rt.game.world.placed, SimConfig::default()),
+        };
+        rt.game.tweaks.auto_unlock_terminals = true;
+        rt.game.tweaks.terminal_password_prompt = true;
+
+        assert_eq!(
+            crate::script::with_world(rt, &mut sim, |rt| fnv_game::terminal::opening(&mut rt.game, FormId(refused_ref), FormId(term_id), 0.0)),
+            Some(fnv_game::terminal::Opening::Refused(fnv_game::hacking::Refusal::Science { needed: 25.0 }))
+        );
+        assert_eq!(
+            crate::script::with_world(rt, &mut sim, |rt| fnv_game::terminal::opening(&mut rt.game, FormId(auto_ref), FormId(term_id), 25.0)),
+            Some(fnv_game::terminal::Opening::Menu)
+        );
+
+        rt.game.file_note(FormId(note_id));
+        assert_eq!(terminal_action(Some(rt), &mut sim, auto_ref), Action::Access);
+        assert_eq!(terminal_action(Some(rt), &mut sim, sibling_ref), Action::UsePassword);
+        assert_eq!(terminal_action(Some(rt), &mut sim, refused_ref), Action::UsePassword);
+    }
 }
