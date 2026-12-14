@@ -2,7 +2,7 @@
 
 use super::super::plan::{plan, Admission, Key, Now, Plan};
 use super::super::{made, Charge, HookState, Place, RtgiRequest};
-use super::device::word;
+use super::device::{word, Link};
 use super::live::{BounceShown, RoomShown};
 use super::{debug_text, empty_again, take_away, uncovered, Entry, Mode};
 use super::visit::{ramp, Admitted, Do, Frame, Limits, Phase, Stocked, Visits, Wait, GAVE_UP, SOLVED, WARM};
@@ -741,6 +741,42 @@ fn a_device_refused_in_stage_one_takes_nothing_and_holds_nothing() {
     assert_eq!(v.wait(), Wait::Nothing);
 }
 
+/// Kernels that failed to compile are the device's refusal, latched once (#7337): a device admitted
+/// by stage one is refused from then on, and the next visit warms nothing and takes no room, where
+/// it would otherwise capture and prepare it and only then fail at the kernels' wait.
+#[test]
+fn a_kernel_failure_is_the_devices_refusal() {
+    let link = Link::default();
+    assert_eq!(link.lock().latch_kernels(), None, "no answer from the kernels yet");
+    link.lock().capability = Some(Ok(()));
+    assert_eq!(link.lock().latch_kernels(), None, "kernels still being made");
+    link.lock().kernels = Some(Err("the shader did not compile".into()));
+    let why = link.lock().latch_kernels();
+    assert_eq!(why.as_deref(), Some("the kernels: the shader did not compile"));
+    assert_eq!(link.lock().latch_kernels(), None, "said once");
+    let capability = link.lock().capability.clone();
+    assert_eq!(capability, Some(Err("the kernels: the shader did not compile".into())));
+    assert!(link.lock().gpu.is_none());
+    // A failure before stage one answered is its answer too (stage one then asks nothing).
+    let early = Link::default();
+    early.lock().kernels = Some(Err("no thread".into()));
+    assert_eq!(early.lock().latch_kernels().as_deref(), Some("the kernels: no thread"));
+    // The visit, with the device as entry.rs `entry` reads it.
+    let (t0, p) = (Instant::now(), doc(0));
+    let mut v = visits();
+    let device = capability.as_ref().map(|c| c.as_ref().map(|_| ()).map_err(String::as_str));
+    let steps = v.frame(&Frame { device, ..at(t0, 0, Some(p)) });
+    assert_eq!(steps, [Do::Stock(p, "the device: the kernels: the shader did not compile".into())]);
+    assert!(!steps.iter().any(|d| matches!(d, Do::Warm(_) | Do::Take(..))), "no warm request, no room taken");
+    assert_eq!(v.wait(), Wait::Nothing);
+    // A visit armed while the device was admitted, before the kernels failed, gives up at once.
+    let mut v = visits();
+    assert_eq!(v.frame(&Frame { room: false, ..at(t0, 0, Some(p)) }), [Do::Warm(p)]);
+    let steps = v.frame(&Frame { device, room: true, ..at(t0, 5, Some(p)) });
+    assert_eq!(stock(&steps), Some("the device: the kernels: the shader did not compile"));
+    assert!(!steps.iter().any(|d| matches!(d, Do::Take(..))));
+}
+
 /// The capture, the worker or the volume refused: the stock light at once, with the reason; one
 /// stopped by the deadline before the frame looked gives the limit as its reason.
 #[test]
@@ -819,7 +855,9 @@ fn the_volume_and_its_fit_are_published_together() {
     assert!(key.solved && key.revision == SOLVED && key.place == doc(0));
     assert_eq!(request.atlas().0, volume.atlas);
     let u = request.uniform();
-    assert_eq!((u.light.x, u.light.y, u.light.z), (made::FIT.b, made::FIT.g, 1.0), "the fit at full share");
+    // b as the room's kept ambient takes it after the fit (rt_settings.rs `KEPT_SCALE`, #7082, or its aid).
+    let (bounce, kept) = crate::rt_settings::room_scales();
+    assert_eq!((u.light.x, u.light.y, u.light.z), (made::FIT.b * kept, made::FIT.g * bounce, 1.0), "the fit at full share");
     assert_eq!(u.fit.x, made::FIT.pay);
     assert_eq!(Arc::strong_count(&charge), 2);
     drop(request);

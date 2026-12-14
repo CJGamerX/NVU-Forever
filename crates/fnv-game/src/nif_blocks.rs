@@ -168,6 +168,8 @@ pub struct SceneMirror {
     trees: HashMap<(FormId, ModelView), Vec<SceneNode>>,
     player_view: ModelView,
     watched: HashSet<FormId>,
+    /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
+    watched_stamp: u64,
     /// Whether the load order's scripts call a NIF block function
     /// ([`crate::data::GameData::scripts_use_nif_blocks`], or a unit compiled while the
     /// game runs did): the engine then tells the player's tree and those of created
@@ -255,7 +257,22 @@ impl SceneMirror {
         self.attachment_changes.push(AttachmentChange {
             reference: r, view: self.resolve_view(r, view), target: target.into(), model: model.into(), mode, captured,
         });
-        self.watched.insert(r);
+        self.note_watched(r);
+    }
+
+    fn note_watched(&mut self, r: FormId) {
+        if self.watched.insert(r) {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            self.watched_stamp = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A number that differs whenever the watched references differ: 0 with none, else
+    /// one no other mirror or earlier state of this one has had, so the engine can keep
+    /// what it worked out from them between frames (a load order's scripts may watch
+    /// thousands of references that are not drawn) [design].
+    pub fn watched_stamp(&self) -> u64 {
+        self.watched_stamp
     }
 
     /// The references whose trees the engine should tell.
@@ -389,7 +406,7 @@ impl SceneMirror {
     /// Have the engine tell `r`'s trees from now on, before any script asks (the player:
     /// a new game's first script question would otherwise find no tree and read 0).
     pub fn watch(&mut self, r: FormId) {
-        self.watched.insert(r);
+        self.note_watched(r);
     }
 
     /// Whether the engine has told `r`'s tree for `view` (the player's first-person one
@@ -560,7 +577,7 @@ impl SceneMirror {
     }
 
     fn tree_for(&mut self, r: FormId, view: ModelView) -> Option<&mut Vec<SceneNode>> {
-        self.watched.insert(r);
+        self.note_watched(r);
         let view = self.resolve_view(r, view);
         self.trees.get_mut(&(r, view))
     }
@@ -613,7 +630,7 @@ impl SceneMirror {
     /// the node: `Game::insert_runtime_nodes` calls this each frame
     /// for every drawn form with runtime nodes [design].
     pub(crate) fn insert_node(&mut self, r: FormId, target: &str, name: &str, as_parent: bool) -> bool {
-        self.watched.insert(r);
+        self.note_watched(r);
         let mut any = false;
         for view in [ModelView::Reference, ModelView::ThirdPerson, ModelView::FirstPerson] {
             let Some(t) = self.trees.get_mut(&(r, view)) else { continue };
@@ -1627,15 +1644,65 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let published = if reference { g.scene.tree(f).map(|nodes| !want.is_empty() && nodes.iter().any(|node| node.name == want)) } else { None };
             let found = published.unwrap_or_else(|| {
                 (!want.is_empty() && g.jippp.has_inserted_node(f, &want))
-                    || model_of(g, f)
-                        .and_then(|m| crate::mod_files::read_data(&format!("meshes\\{m}")))
-                        .is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, &want))
+                    || model_of(g, f).is_some_and(|m| mesh_file_has_block(&format!("meshes\\{m}"), &want))
             });
             XVal::Num(f64::from(u8::from(found)))
         }
         _ => return None,
     };
     Some(Ok(v))
+}
+
+/// The most mesh-file answers [`mesh_file_has_block`] keeps; past it the table starts
+/// again empty, so a session asking about every model never grows it unbounded [design].
+const MESH_BLOCK_CACHE_LIMIT: usize = 4096;
+
+/// [`mesh_file_has_block`]'s answers for non-empty names: the read roots' generation they
+/// were read under ([`crate::mod_files::roots_generation`]) and, by (Data path, name),
+/// whether the file names the block.
+type MeshBlockCache = Option<(u64, HashMap<(String, String), bool>)>;
+
+static MESH_BLOCK_CACHE: std::sync::Mutex<MeshBlockCache> = std::sync::Mutex::new(None);
+
+/// Whether the mesh file at the Data path `path` names a block exactly `want`
+/// ([`crate::mod_files::nif_has_name`] over the file the host reads). ModelHasBlock's
+/// file fallback asked the host for the whole file each call, an archive read and
+/// decompression [observed: 2026-12-12, the script profiler, 244-plugin load order:
+/// `ModelHasBlock` 120 µs a call, up to 1 ms, from the start's Script Runner files]; the
+/// answer for a non-empty name is kept until the read roots change, which is when the
+/// host's files can (`mod_files::set_roots` / `update_roots`); this session's own file
+/// writes never reach the host reader. An empty name is never named, and is still asked
+/// of the host each time as before.
+fn mesh_file_has_block(path: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    }
+    let generation = crate::mod_files::roots_generation();
+    let key = (path.to_string(), want.to_string());
+    if let Ok(cache) = MESH_BLOCK_CACHE.lock() {
+        if let Some((cached, answers)) = cache.as_ref() {
+            if *cached == generation {
+                if let Some(&found) = answers.get(&key) {
+                    return found;
+                }
+            }
+        }
+    }
+    // Read with the lock released; kept under the generation taken before the read, so
+    // roots changed meanwhile make the next call read again.
+    let found = crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    if let Ok(mut cache) = MESH_BLOCK_CACHE.lock() {
+        let (cached, answers) = cache.get_or_insert_with(|| (generation, HashMap::new()));
+        if *cached != generation {
+            *cached = generation;
+            answers.clear();
+        }
+        if answers.len() >= MESH_BLOCK_CACHE_LIMIT {
+            answers.clear();
+        }
+        answers.insert(key, found);
+    }
+    found
 }
 
 #[cfg(test)]

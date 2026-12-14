@@ -84,6 +84,10 @@
 //!   cube is bound with the synthetic pair's black diffuse cube and the synthetic cube's
 //!   intensity, so the ambient stays the game's flat colour and the units are the synthetic
 //!   cube's (texel = what the main view writes before tone mapping).
+//! - **Room probes** [design]: while the capture is bound, the room marker it is anchored to
+//!   ([`Shown::room`], the old capture's until a fade completes) is published
+//!   ([`publish_room`]); that room alone gets no room probe (reflection_sky.rs
+//!   `wanted_probes`), so the capture is seen there and every other room keeps its own.
 //! - **Log** (grep `scene cube:`): one info line at the start and one when the capture
 //!   starts (mechanism and face size); one debug line per finished refresh; an info line for
 //!   each fall-back to the synthetic cube and why; the exit summary `scene cube summary: ...`.
@@ -471,6 +475,8 @@ pub struct Fade {
     pub secs: f64,
     /// The refresh it shows, which the render world reports once it wrote `t` = 1.
     pub id: u64,
+    /// Where the capture it shows was drawn from.
+    pub anchor: Anchor,
 }
 
 impl Fade {
@@ -489,6 +495,8 @@ pub struct Shown {
     /// The filtered cube the shown cube equals; none before this room's first capture.
     pub cur: Option<usize>,
     pub fade: Option<Fade>,
+    /// Where the capture `cur` holds was drawn from: during a fade still the old one's.
+    pub anchor: Option<Anchor>,
 }
 
 impl Shown {
@@ -504,15 +512,29 @@ impl Shown {
 
     /// Start showing the capture just filtered into [`spare`](Self::spare): a fade from the
     /// shown cube, or an instant switch when there is none (this room's first capture) or
-    /// `instant` (the cost-measuring mode). None while a fade runs.
-    pub fn start(&mut self, now: f64, id: u64, instant: bool) -> Option<usize> {
+    /// `instant` (the cost-measuring mode); `anchor`: where it was drawn from. None while a
+    /// fade runs.
+    pub fn start(&mut self, now: f64, id: u64, instant: bool, anchor: Anchor) -> Option<usize> {
         if self.fade.is_some() {
             return None;
         }
         let to = self.spare();
         let secs = if self.cur.is_none() || instant { 0.0 } else { FADE_SECS };
-        self.fade = Some(Fade { from: self.cur, to, start: now, secs, id });
+        self.fade = Some(Fade { from: self.cur, to, start: now, secs, id, anchor });
         Some(to)
+    }
+
+    /// The room marker the capture the shown cube holds is anchored to: the room whose probe
+    /// that capture stands in for (reflection_sky.rs `wanted_probes`). None for a capture
+    /// anchored by the rays, the eye or outdoors, and before the first. During a fade it is
+    /// the old capture's until the fade completes [design: the new room keeps its synthetic
+    /// probe through the fade, so it never shows the mix, which starts as the old room's
+    /// capture; the old room, seen back through the portal, shows the mix until then].
+    pub fn room(&self) -> Option<u32> {
+        match self.anchor {
+            Some(Anchor::Room(BoxSource::Marker(id))) => Some(id),
+            _ => None,
+        }
     }
 
     /// The blend to write now: (from, to, t); an instant switch writes `to` into both.
@@ -525,6 +547,7 @@ impl Shown {
     pub fn finish(&mut self, now: f64, blended: u64) -> Option<Fade> {
         let f = self.fade.filter(|f| f.t(now) >= 1.0 && blended >= f.id)?;
         self.cur = Some(f.to);
+        self.anchor = Some(f.anchor);
         self.fade = None;
         Some(f)
     }
@@ -1019,8 +1042,8 @@ fn drive(
                 state.filtered_frame = frame;
                 // `always` measures the capture's cost: its captures switch at once.
                 let instant = state.mode == Mode::Always;
-                let refresh = state.refresh;
-                let started = state.shown.start(now, refresh, instant);
+                let (refresh, anchor) = (state.refresh, state.anchor);
+                let started = state.shown.start(now, refresh, instant, anchor);
                 debug_assert_eq!(started, Some(into), "the filter went into the spare cube");
                 state.stage = Stage::Fading;
                 write_blend(&mut order.0, &state, &filters, now);
@@ -1097,6 +1120,15 @@ fn bind(commands: &mut Commands, state: &mut SceneCube, fly: Entity, cube: &Refl
         info!("scene cube: bound on the world camera {fly} (refresh {}), in place of the synthetic cube", state.refresh);
     }
     state.bound = Some(fly);
+}
+
+/// After [`drive`]: the room marker of the capture bound on the world camera
+/// ([`Shown::room`]), none while the synthetic cube is bound, for the room probes
+/// (reflection_sky.rs `ShownCaptureRoom`, read by its `produce` in the next frame's Update).
+fn publish_room(state: Res<SceneCube>, room: Option<ResMut<crate::reflection_sky::ShownCaptureRoom>>) {
+    if let Some(mut room) = room {
+        room.set_if_neq(crate::reflection_sky::ShownCaptureRoom(state.bound.and(state.shown.room())));
+    }
 }
 
 /// The exit summary.
@@ -1270,6 +1302,7 @@ impl Plugin for SceneCubePlugin {
                     .before(VisibilitySystems::UpdateFrusta)
                     .before(SimulationLightSystems::UpdateDirectionalLightCascades),
             )
+            .add_systems(PostUpdate, publish_room.after(drive))
             .add_systems(Last, report);
     }
 
@@ -1489,12 +1522,12 @@ mod tests {
         assert!(on.is_plugin_added::<SceneCubePlugin>() && on.world().contains_resource::<SceneCube>());
     }
 
-    /// The eye's room is left without a room probe (reflection_sky.rs `wanted_probes`) only when
-    /// the capture is installed, as main.rs sets the reflection sky's plugin from `run_mode`: not
-    /// under Physical lighting, without Authored materials or with Sky and room, where the
-    /// synthetic cube and every near room's probe stay as they were.
+    /// The shown capture's room is left without a room probe (reflection_sky.rs `wanted_probes`)
+    /// only when the capture is installed, as main.rs sets the reflection sky's plugin from
+    /// `run_mode`: not under Physical lighting, without Authored materials or with Sky and room,
+    /// where the synthetic cube and every near room's probe stay as they were.
     #[test]
-    fn the_eyes_room_is_left_to_the_capture_only_when_it_is_installed() {
+    fn the_shown_captures_room_is_left_to_it_only_when_it_is_installed() {
         use crate::reflection_sky::{ReflectionSky, ReflectionSkyPlugin};
         for (row, authored, physical, aid, installed, what) in [
             (true, true, false, None, true, "Scene"),
@@ -1513,16 +1546,65 @@ mod tests {
     /// A room's first capture, shown: the shown cube holds filtered cube 0.
     fn shown_once() -> Shown {
         let mut s = Shown::default();
-        assert_eq!(s.start(0.0, 1, false), Some(0));
+        assert_eq!(s.start(0.0, 1, false, Anchor::Eye), Some(0));
         assert!(s.finish(0.0, 1).is_some());
         s
+    }
+
+    /// The room a capture leaves without a probe (reflection_sky.rs `wanted_probes`): the shown
+    /// capture's room marker, the old one's through a fade, the new one's once it completes;
+    /// none for a capture anchored by the rays, the eye or outdoors.
+    #[test]
+    fn the_shown_captures_room_is_the_old_one_until_the_fade_completes() {
+        let (a, b) = (Anchor::Room(BoxSource::Marker(0x000E_3498)), Anchor::Room(BoxSource::Marker(0x000E_3499)));
+        let mut s = Shown::default();
+        assert_eq!(s.room(), None, "nothing shown yet");
+        s.start(0.0, 1, false, a);
+        assert_eq!(s.room(), None, "the first capture is shown only once the render world wrote it");
+        s.finish(0.0, 1).expect("shown at once");
+        assert_eq!(s.room(), Some(0x000E_3498));
+        s.start(10.0, 2, false, b);
+        assert_eq!(s.room(), Some(0x000E_3498), "through the fade the old capture's room");
+        assert_eq!(s.finish(10.0 + FADE_SECS / 2.0, 2), None);
+        assert_eq!(s.room(), Some(0x000E_3498), "half way still");
+        s.finish(10.0 + FADE_SECS, 2).expect("done");
+        assert_eq!(s.room(), Some(0x000E_3499), "the new capture's room once it completes");
+        s.start(20.0, 3, false, Anchor::Room(BoxSource::Rays));
+        s.finish(20.0 + FADE_SECS, 3).expect("done");
+        assert_eq!(s.room(), None, "a capture anchored by the rays: no room left out");
+        for anchor in [Anchor::RoomEye, Anchor::Eye] {
+            s.start(30.0, 4, true, anchor);
+            s.finish(30.0, 4).expect("done");
+            assert_eq!(s.room(), None, "{anchor}");
+        }
+        s.room_changed();
+        assert_eq!(s.room(), None, "a change of room keeps nothing");
+    }
+
+    /// What is published for the room probes: the shown capture's room only while it is bound.
+    #[test]
+    fn only_a_bound_capture_leaves_its_room_without_a_probe() {
+        use crate::reflection_sky::ShownCaptureRoom;
+        let mut app = App::new();
+        let mut state = SceneCube::new(Mode::Moved, Arc::new(Shared::default()));
+        state.shown.start(0.0, 1, false, Anchor::Room(BoxSource::Marker(7)));
+        state.shown.finish(0.0, 1).expect("shown");
+        app.insert_resource(state).init_resource::<ShownCaptureRoom>().add_systems(Update, publish_room);
+        app.update();
+        assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(None), "not bound: the synthetic cube, nobody left out");
+        app.world_mut().resource_mut::<SceneCube>().bound = Some(Entity::PLACEHOLDER);
+        app.update();
+        assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(Some(7)));
+        app.world_mut().resource_mut::<SceneCube>().bound = None;
+        app.update();
+        assert_eq!(*app.world().resource::<ShownCaptureRoom>(), ShownCaptureRoom(None), "a fall-back to the synthetic cube");
     }
 
     #[test]
     fn a_rooms_first_capture_switches_at_once() {
         let mut s = Shown::default();
         assert_eq!(s.spare(), 0);
-        assert_eq!(s.start(10.0, 1, false), Some(0));
+        assert_eq!(s.start(10.0, 1, false, Anchor::Eye), Some(0));
         assert_eq!(s.order(10.0), Some((0, 0, 1.0)), "nothing to fade from: the new capture whole");
         assert_eq!(s.finish(10.0, 0), None, "not before the render world wrote it");
         assert_eq!(s.finish(10.0, 1).map(|f| f.secs), Some(0.0));
@@ -1533,7 +1615,7 @@ mod tests {
     #[test]
     fn a_fade_starts_progresses_and_completes() {
         let mut s = shown_once();
-        assert_eq!(s.start(100.0, 2, false), Some(1));
+        assert_eq!(s.start(100.0, 2, false, Anchor::Eye), Some(1));
         assert_eq!(s.order(100.0), Some((0, 1, 0.0)), "starts on the shown capture");
         let (_, _, half) = s.order(100.0 + FADE_SECS / 2.0).unwrap();
         assert!((half - 0.5).abs() < 1e-6);
@@ -1548,30 +1630,30 @@ mod tests {
     #[test]
     fn no_capture_starts_or_lands_while_a_fade_runs() {
         let mut s = shown_once();
-        s.start(5.0, 2, false);
+        s.start(5.0, 2, false, Anchor::Eye);
         assert!(!s.can_capture(), "the next capture waits for the fade's end");
-        assert_eq!(s.start(5.1, 3, false), None, "and a finished one could not start a second fade");
+        assert_eq!(s.start(5.1, 3, false, Anchor::Eye), None, "and a finished one could not start a second fade");
         assert_eq!(s.order(5.1).map(|(a, b, _)| (a, b)), Some((0, 1)), "the running fade is untouched");
         s.finish(5.0 + FADE_SECS, 2).expect("done");
         assert!(s.can_capture());
-        assert_eq!(s.start(6.0, 3, false), Some(0), "then from the new capture to the next");
+        assert_eq!(s.start(6.0, 3, false, Anchor::Eye), Some(0), "then from the new capture to the next");
         assert_eq!(s.order(6.0), Some((1, 0, 0.0)));
     }
 
     #[test]
     fn a_room_change_during_a_fade_drops_it() {
         let mut s = shown_once();
-        s.start(5.0, 2, false);
+        s.start(5.0, 2, false, Anchor::Eye);
         s.room_changed();
         assert_eq!(s, Shown::default(), "nothing of the place left is kept");
         assert!(s.can_capture());
-        assert_eq!(s.start(9.0, 3, false).and(s.fade).map(|f| f.secs), Some(0.0), "the new room's first capture switches at once");
+        assert_eq!(s.start(9.0, 3, false, Anchor::Eye).and(s.fade).map(|f| f.secs), Some(0.0), "the new room's first capture switches at once");
     }
 
     #[test]
     fn the_cost_mode_switches_at_once() {
         let mut s = shown_once();
-        s.start(5.0, 2, true);
+        s.start(5.0, 2, true, Anchor::Eye);
         assert_eq!(s.order(5.0), Some((0, 1, 1.0)));
         assert!(s.finish(5.0, 2).is_some());
     }

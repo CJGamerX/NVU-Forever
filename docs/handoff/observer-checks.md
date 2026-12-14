@@ -2850,7 +2850,7 @@ already talking takes over at once, same topic or another; nothing is queued or 
      GetDetectionValue read -100 for a detector in combat without line of sight.
      These captures did not time detection loss or the search after breaking sight.
 
-     [design, #2573; tools/smoke/scenarios.toml] `detection-combat-target-sneak`
+     [design, #2573; tools/smoke/scenarios/] `detection-combat-target-sneak`
      uses the cleared Searchlight Airport runway at hour 12 with god mode. The
      player sneaks from 2 s and stands still. Fighter GoodspringsSettler01Ref
      (00104F03) and watcher GoodspringsSettler03Ref (00104F0A) have Perception 5 and
@@ -3405,9 +3405,11 @@ already talking takes over at once, same topic or another; nothing is queued or 
        were in combat 0.5 s later (6 on the player), 9 by 1.5 s, and the same 9 for the
        rest of the 10 s, all with the player as their target: those 145-1,872 units from the
        player (TecLegionaryRaider5REF 0x0011F654 among them); none of the 8 at 2,038 units
-       and more joined. None had been in combat before the call. Ours turns the first member
-       in FormID order (0x0011F654) and lets the combat-group alarm spread it: whether that
-       gives the same 9 is to be checked in a headless run.
+       and more joined. None had been in combat before the call. Ours turned the first member
+       in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
+       turns every member present, alive, loaded and not ignoring crime within 1,900 units
+       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
+       in a headless run.
      Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
      guards at the entrance outside the cell.
 

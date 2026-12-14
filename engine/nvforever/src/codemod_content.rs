@@ -80,6 +80,7 @@ fn spawn_model_entity(
     materials: &mut Assets<StandardMaterial>,
     images: &mut Assets<Image>,
     bridge2a: Option<&Phase2aBridge>,
+    asset_budget: Option<&crate::codemod_gltf::budget::AssetBudget>,
     mod_id: &str,
     model_asset: &str,
     transform: Transform,
@@ -113,7 +114,7 @@ fn spawn_model_entity(
     }
     if (lower.ends_with(".glb") || lower.ends_with(".gltf")) && bridge2a.is_some() {
         if let Some(b2a) = bridge2a {
-            match crate::codemod_gltf::load_mod_gltf(b2a, mod_id, model_asset, None) {
+            match crate::codemod_gltf::load_mod_gltf(b2a, asset_budget, mod_id, model_asset, None) {
                 Ok(parsed) => {
                     let root = crate::codemod_gltf::spawn_parsed_gltf(
                         commands,
@@ -162,6 +163,7 @@ pub fn drive_codemod_content(
     mut commands: Commands,
     bridge2c: Option<Res<Phase2cBridge>>,
     bridge2a: Option<Res<Phase2aBridge>>,
+    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     sim: Option<Res<SimState>>,
     mut residents: Option<ResMut<crate::residents::Residents>>,
     mut state: ResMut<CodemodContentState>,
@@ -228,6 +230,7 @@ pub fn drive_codemod_content(
                 &mut materials,
                 &mut images,
                 bridge2a.as_deref(),
+                asset_budget.as_deref(),
                 &entry.mod_id,
                 &entry.model_asset,
                 transform,
@@ -313,6 +316,7 @@ pub fn drive_codemod_content(
             &mut materials,
             &mut images,
             bridge2a.as_deref(),
+            asset_budget.as_deref(),
             &swap.mod_id,
             &swap.model_asset,
             transform,
