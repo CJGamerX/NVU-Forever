@@ -1728,6 +1728,23 @@ impl ModelCtx<'_> {
         self.load(path, false)
     }
 
+    /// [design, #7980] A model prepared from `bytes` the caller has read itself (a code
+    /// mod's own mesh, read from its package by `nvf_play::codemod_p2a::Phase2aBridge`),
+    /// parsed and prepared as [`Self::model`] prepares a file of the game's archives.
+    /// `name` names it in the log (it is not looked up in the archives); the textures it
+    /// names are still found in the game's data. Not kept in the model cache (no path
+    /// there can read it again): the caller keeps the model it gets.
+    pub fn model_from_bytes(&mut self, name: &str, bytes: &[u8]) -> Result<PreparedModel, String> {
+        let mut share = SharedGeometry::default();
+        let mut stores = Stores {
+            textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
+            meshes: &mut self.meshes, materials: &mut self.materials,
+            bindposes: &mut self.bindposes, morphs: &mut self.cache.morphs,
+        };
+        let asked = Asked { bytes: Some(bytes), ..default() };
+        crate::guard::guarded(|| prepare_unguarded(&mut stores, name, asked, &mut share))
+    }
+
     /// Attachment variant: capture node/property identities in the same decode as
     /// geometry. Stored in the ordinary model cache/sweeper under its own key, so
     /// ordinary world streaming does not retain an unused second scene graph.
@@ -2127,23 +2144,33 @@ struct Asked<'a> {
     attachments: bool,
     /// An external idle's clip ([`ModelCtx::model_for_idle`]).
     external: Option<&'a Clip>,
+    /// The file's bytes, read by the caller instead of from the archives
+    /// ([`ModelCtx::model_from_bytes`]).
+    bytes: Option<&'a [u8]>,
 }
 
 fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
-    let Asked { keep_cpu, first_person, swaps, attachments, external } = asked;
+    let Asked { keep_cpu, first_person, swaps, attachments, external, bytes: given } = asked;
     let game = sink.data().clone();
     // Where this file's time goes, for the exit's summary (#3149).
     let mut timed = crate::load_times::Timed::start(&crate::load_times::DRAWN);
-    let bytes = game.read(path).ok_or("not in any archive")?;
+    let read;
+    let bytes: &[u8] = match given {
+        Some(b) => b,
+        None => {
+            read = game.read(path).ok_or("not in any archive")?;
+            &read
+        }
+    };
     timed.read();
     let schema = game.schema.clone();
-    let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
+    let file = NifFile::parse(bytes, Some(&schema)).map_err(|e| e.to_string())?;
     timed.parsed();
     if file.size_table_ignored {
         // Its size table is wrong; the blocks were split by decoding them (#3198).
         bevy::log::info!("model: {path}: its block-size table does not fit its blocks; read block by block");
     }
-    let dec = Decoded::new(&file, &bytes, &schema);
+    let dec = Decoded::new(&file, bytes, &schema);
     timed.decoded();
     // Which textures this mesh names, by its archive (#6069: the reports' missing textures).
     crate::texture_namers::note_mesh(&game, path, &file, &dec);

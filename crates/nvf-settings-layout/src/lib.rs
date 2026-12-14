@@ -174,7 +174,9 @@ pub const NVF_FEATURES_KEYS: [&str; 28] = [
 pub const SECTIONS: &[Section] = &[
     // #2688's sound cover with the game's own rules (a bigger gameplay change: NVF Features is the
     // owner's call, recommended to them, not moved there).
-    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
+    // The Pip-Boy glance's two size rows right after Use Pip-Boy, the glance's own switch being the NVF
+    // Features tab's (#6621).
+    section("Gameplay", Some("Game"), &["difficulty", "difficulty-player-damage", "difficulty-npc-damage", "difficulty-kill-xp", "hardcore", "reload-slows", "UsePipBoy", "pipboy-glance-size-first-person", "pipboy-glance-size-third-person", "sound-cover", "npc-weapon-mods", "sneak-bounding-box", "child-world-door-handoff"]),
     // "V.A.T.S." as the data spells it (MESG `HelpVATS`).
     section("Gameplay", Some("V.A.T.S."), &["vats-style", "vats-slowdown", "kill-camera"]),
     // The detached camera's 360-degree movement rows right after its switch: the list, the
@@ -271,6 +273,8 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Auto Move",
             // NVForever's own, greyed while its NVF Features switch is off (#3000).
             "controls:bind:Sprint",
+            // Its Hold or Toggle right after it, greyed the same way (#6634).
+            "sprint-mode",
         ],
     ),
     // The controller's split holds (`controls:padbind:`, nvf-play `bindings::SPLITS`) stand
@@ -1194,12 +1198,17 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("crosshair-aim-third-person", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-scoped", "dynamic-crosshair", "Needs Dynamic Crosshair."),
     ("crosshair-aim-no-sights", "dynamic-crosshair", "Needs Dynamic Crosshair."),
+    ("pipboy-glance-size-first-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
+    ("pipboy-glance-size-third-person", "PipBoyGlance", "Needs Pip-Boy Glance (NVF Features)."),
     ("quick-loot-scale", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-background", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-weight", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-value", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-value-per-weight", "quick-loot", "Needs Quick Loot."),
     ("aim-slowdown", "aim-assist", "Needs Aim Assist."),
+    // Sprint's Hold or Toggle (#6634): the Global Toggle first, then Sprint's own switch.
+    ("sprint-mode", "advanced-movement", "Needs Global Toggle."),
+    ("sprint-mode", "sprint", "Needs Sprint."),
     ("aim-lock", "aim-assist", "Needs Aim Assist."),
     ("shadow-filter", "sun-shadows", "Needs Sun Shadows."),
     ("shadow-distance", "sun-shadows", "Needs Sun Shadows."),

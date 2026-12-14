@@ -643,7 +643,19 @@ fn play(
     mut loops: MessageWriter<crate::sfx::LoopSound>,
 ) {
     let ui = &mut *ui;
+    let t0 = crate::hud_probe::start();
     let now = seen_now(&active, wait.as_deref(), dialogue.as_deref(), paused.is_some_and(|p| p.0), page.as_deref().copied());
+    crate::hud_probe::time(crate::hud_probe::K::SeenNs, t0);
+    if crate::hud_probe::on() {
+        crate::hud_probe::add(crate::hud_probe::K::SeenCalls, 1);
+        if let Some((labels, _)) = &now.choices {
+            crate::hud_probe::add(crate::hud_probe::K::SeenLabels, labels.len() as u64);
+            crate::hud_probe::add(crate::hud_probe::K::SeenBytes, labels.iter().map(String::len).sum::<usize>() as u64);
+        }
+        if ui.seen != now {
+            crate::hud_probe::add(crate::hud_probe::K::SeenChanged, 1);
+        }
+    }
     let mut events = watched(&ui.seen, &now);
     ui.seen = now;
     events.extend(sent.read().copied());

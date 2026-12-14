@@ -304,7 +304,7 @@ def main(argv=None, say=None) -> int:
                      sorted(n for n, s in now.items() if s == "FAIL"), flaky,
                      sorted(n for n, s in now.items() if s == "SKIP"))
         commits = commits_between(worktree, before.sha, sha) if before else []
-        suite = load(worktree / "tools" / "smoke" / "scenarios.toml")
+        suite = load(worktree / "tools" / "smoke" / "scenarios")
         private = [f"{a.data}=<Data>", f"{state}=<state>", f"{worktree}=<checkout>", f"{Path.home()}=<home>"]
         report = render(rec, cmp, before, rows, commits, {s.name: s.paths for s in suite.scenarios}, private)
         (run_dir / "report.md").write_text(report, encoding="utf-8")
