@@ -1578,7 +1578,7 @@ mod tests {
 
         // 1. Enter first co-op contest in First person.
         let n1 = nonce_for(0, 1);
-        app.world_mut().resource_mut::<Tables>().actions_in.push((0, u32::from(game::EVERYONE), game::DRINK, Msg::Invite { nonce: n1, bottle, stake: 0 }.encode()));
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, game::EVERYONE, game::DRINK, Msg::Invite { nonce: n1, bottle, stake: 0 }.encode()));
         app.update();
         assert!(app.world().resource::<DrinkCoop>().invited.is_some());
 
@@ -1587,10 +1587,11 @@ mod tests {
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter);
         app.world_mut().resource_mut::<Tables>().actions_in.push((
             0,
-            u32::from(game::EVERYONE),
+            game::EVERYONE,
             game::DRINK,
             Msg::Start { nonce: n1, bottle, seed: 11, stake: 0, drinkers: vec![(0, 5), (1, 5)] }.encode(),
         ));
+        app.update();
         app.update();
         assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
         assert_eq!(app.world().resource::<DrinkWorld>().at.map(|a| a.pov), Some(Pov::First));
@@ -1616,7 +1617,7 @@ mod tests {
         {
             let mut tables = app.world_mut().resource_mut::<Tables>();
             tables.actions_out.clear();
-            tables.actions_in.push((0, u32::from(game::EVERYONE), game::DRINK, Msg::Invite { nonce: n2, bottle, stake: 0 }.encode()));
+            tables.actions_in.push((0, game::EVERYONE, game::DRINK, Msg::Invite { nonce: n2, bottle, stake: 0 }.encode()));
         }
         app.update();
         assert!(app.world().resource::<DrinkCoop>().invited.is_none());
@@ -1633,10 +1634,11 @@ mod tests {
         app.world_mut().resource_mut::<DrinkCoop>().invited = Some(Invited { nonce: n2, leader: 0, stake: 0, since: 0.0, answered: Some(true) });
         app.world_mut().resource_mut::<Tables>().actions_in.push((
             0,
-            u32::from(game::EVERYONE),
+            game::EVERYONE,
             game::DRINK,
             Msg::Start { nonce: n2, bottle, seed: 22, stake: 0, drinkers: vec![(0, 5), (1, 5)] }.encode(),
         ));
+        app.update();
         app.update();
         assert!(app.world().resource::<DrinkCoop>().active.is_none());
         assert!(app.world().resource::<DrinkScreen>().0.is_none());
@@ -1649,7 +1651,7 @@ mod tests {
 
         // 5. Same nearby remote invite after recovery completes succeeds and restores First on finish.
         let n3 = nonce_for(0, 3);
-        app.world_mut().resource_mut::<Tables>().actions_in.push((0, u32::from(game::EVERYONE), game::DRINK, Msg::Invite { nonce: n3, bottle, stake: 0 }.encode()));
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, game::EVERYONE, game::DRINK, Msg::Invite { nonce: n3, bottle, stake: 0 }.encode()));
         app.update();
         assert!(app.world().resource::<DrinkCoop>().invited.is_some());
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
@@ -1657,10 +1659,11 @@ mod tests {
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter);
         app.world_mut().resource_mut::<Tables>().actions_in.push((
             0,
-            u32::from(game::EVERYONE),
+            game::EVERYONE,
             game::DRINK,
             Msg::Start { nonce: n3, bottle, seed: 33, stake: 0, drinkers: vec![(0, 5), (1, 5)] }.encode(),
         ));
+        app.update();
         app.update();
         assert_eq!(app.world().resource::<DrinkWorld>().at.map(|a| a.pov), Some(Pov::First));
         assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
