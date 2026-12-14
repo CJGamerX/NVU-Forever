@@ -1776,6 +1776,13 @@ pub struct FarSunHeightfield(pub SunHeightfield);
 #[derive(Resource, Default)]
 pub(crate) struct FarHeightWork(Option<Work>);
 
+/// The near map published in this frame: the far map then waits a frame, so the two
+/// publications (each a copy of the grid, a max-mip pyramid built and a full image uploaded on
+/// the main thread, about 10.7 MiB each under Physical lighting) never fall in one frame, as
+/// they did on every cell the camera crossed (review of the far map, finding 6) [design].
+#[derive(Resource, Default)]
+pub(crate) struct NearPublishedThisFrame(bool);
+
 pub struct SunHeightfieldPlugin;
 
 impl Plugin for SunHeightfieldPlugin {
@@ -1791,7 +1798,7 @@ impl Plugin for SunHeightfieldPlugin {
                 .chain()
                 .after(crate::world::stream),
         );
-        app.init_resource::<StaticsWanted>();
+        app.init_resource::<StaticsWanted>().init_resource::<NearPublishedThisFrame>();
         app.init_resource::<FarHeightfieldWanted>().init_resource::<FarSunHeightfield>().init_resource::<FarHeightWork>().add_systems(
             Update,
             (
@@ -1831,6 +1838,8 @@ struct Frame<'a> {
     reach: Option<f32>,
     /// The near-only statics' drawn reach in rings ([`statics_drawn_rings`]), from the settings.
     statics_rings: Option<i32>,
+    /// Hold a due publication back this frame (the far map, after the near map published).
+    hold: bool,
 }
 
 /// The camera's cell and the sun's cascade reach for this frame.
@@ -1855,14 +1864,15 @@ pub(crate) fn update_heightfield(
     mut work: ResMut<HeightWork>,
     mut field: ResMut<SunHeightfield>,
     mut images: ResMut<Assets<Image>>,
-    (statics, graphics): (Option<Res<StaticsWanted>>, Option<Res<crate::graphics::Graphics>>),
+    (statics, graphics, mut published): (Option<Res<StaticsWanted>>, Option<Res<crate::graphics::Graphics>>, ResMut<NearPublishedThisFrame>),
 ) {
+    published.0 = false;
     let (Some(world), Some(streamer)) = (world, streamer) else { return };
     let (at, reach) = frame_inputs(&streamer, &camera, &suns);
     let statics_rings = graphics.map(|g| statics_drawn_rings(g.full_detail.radius()));
-    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings };
+    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings, hold: false };
     let statics = statics.is_some_and(|s| s.0);
-    drive(&mut work.0, &mut field, &mut images, (false, statics), &frame);
+    published.0 = drive(&mut work.0, &mut field, &mut images, (false, statics), &frame);
 }
 
 /// The far map's heightfield (docs/design/far-shadows.md): [`update_heightfield`]'s rules on
@@ -1877,18 +1887,22 @@ pub(crate) fn update_far_heightfield(
     mut work: ResMut<FarHeightWork>,
     mut field: ResMut<FarSunHeightfield>,
     mut images: ResMut<Assets<Image>>,
+    near: Option<ResMut<NearPublishedThisFrame>>,
 ) {
+    // Read and cleared, so a frame without the near map's update holds nothing back.
+    let hold = near.is_some_and(|mut n| std::mem::take(&mut n.0));
     let (Some(world), Some(streamer)) = (world, streamer) else { return };
     let (at, reach) = frame_inputs(&streamer, &camera, &suns);
-    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings: None };
+    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings: None, hold };
     drive(&mut work.0, &mut field.0, &mut images, (true, false), &frame);
 }
 
 /// One heightfield's update (the near map's or the far map's, `far`; with the placed statics,
 /// `statics`): interiors empty it, a new world index or the statics switched restarts the
 /// loader, a worldspace change starts over, the window follows the camera, finished cells are
-/// taken and the grid is published when due.
-fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Assets<Image>, (far, statics): (bool, bool), f: &Frame) {
+/// taken and the grid is published when due (and not held back, `Frame::hold`). True when it
+/// published.
+fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Assets<Image>, (far, statics): (bool, bool), f: &Frame) -> bool {
     let tag = if far { "sun heightfield (far)" } else { "sun heightfield" };
     if slot.as_ref().is_some_and(|w| w.statics != statics) {
         // Its heights are other heights now: start over, as for another worldspace.
@@ -1901,13 +1915,13 @@ fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Asset
             field.clear();
             info!("{tag}: interior, nothing kept");
         }
-        return;
+        return false;
     }
     let index = f.world.index as *const WorldIndex as usize;
     if slot.as_ref().is_none_or(|w| w.index != index) {
         *slot = Some(Work::new(f.world, f.game.cloned(), far, statics));
     }
-    let Some(w) = slot.as_mut() else { return };
+    let Some(w) = slot.as_mut() else { return false };
     if w.tracker.world() != Some(f.world.world) {
         w.tracker.begin(f.world.world);
         w.loader.schedule(Vec::new());
@@ -1947,9 +1961,11 @@ fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Asset
     let rule = ObjectRule { cut, reach, statics: statics_reach };
     let pending = w.tracker.grid.pending();
     let due = pending == 0 || w.last_publish.is_none_or(|t| t.elapsed().as_secs_f32() >= PUBLISH_INTERVAL_SECS);
-    if (w.tracker.grid.changed() || w.tracker.grid.rule_differs(w.rule, rule)) && due {
+    if (w.tracker.grid.changed() || w.tracker.grid.rule_differs(w.rule, rule)) && due && !f.hold {
         publish(w, pending, rule, field, images);
+        return true;
     }
+    false
 }
 
 /// Copy the grid into [`SunHeightfield`] and its image, and log it.
