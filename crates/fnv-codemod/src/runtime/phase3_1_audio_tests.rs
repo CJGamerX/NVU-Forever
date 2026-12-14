@@ -10,6 +10,7 @@ use crate::phase3h::{Phase3hAction, Phase3hHost, ReverbPresetParams};
 use crate::runtime::gameplay_tests::WorldFixture;
 use crate::runtime::Host;
 use crate::{ApiVersion, Manifest, Package};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
@@ -20,6 +21,7 @@ struct MockPhase3hAudioHost {
     preset_at_value: Mutex<Option<ReverbPresetParams>>,
     preset_queries: Mutex<Vec<[f32; 3]>>,
     retired_override_mods: Mutex<Vec<String>>,
+    epoch_gate: Option<Arc<AtomicBool>>,
 }
 
 impl Phase3hHost for MockPhase3hAudioHost {
@@ -29,6 +31,9 @@ impl Phase3hHost for MockPhase3hAudioHost {
 
     fn preset_at(&self, pos: [f32; 3]) -> Option<ReverbPresetParams> {
         self.preset_queries.lock().unwrap().push(pos);
+        if let Some(gate) = &self.epoch_gate {
+            gate.store(true, Ordering::Release);
+        }
         *self.preset_at_value.lock().unwrap()
     }
 
@@ -434,8 +439,15 @@ fn audio_live_50_sound_batch_and_epoch_overrun_safety() {
     let fixture = WorldFixture::new();
     let mut game = fixture.game();
     let alive = Arc::new(RecordingAudioLiveHost::default());
-    let p3h = Arc::new(MockPhase3hAudioHost::default());
+    // Gate epoch interruption until MockPhase3hAudioHost::preset_at observes the witness call,
+    // so slow CI runners cannot time out before preset_at while the infinite loop still traps.
+    let epoch_gate = Arc::new(AtomicBool::new(false));
+    let p3h = Arc::new(MockPhase3hAudioHost {
+        epoch_gate: Some(Arc::clone(&epoch_gate)),
+        ..Default::default()
+    });
     let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.set_audio_epoch_gate(Some(Arc::clone(&epoch_gate)));
     host.set_phase3h_host(Arc::clone(&p3h) as Arc<dyn Phase3hHost>)
         .unwrap();
     host.set_audio_live_host(Arc::clone(&alive) as Arc<dyn crate::phase3_1_audio::AudioLiveHost>)
@@ -505,6 +517,7 @@ fn audio_live_50_sound_batch_and_epoch_overrun_safety() {
         .unwrap()
         .contains(&"overrun-mod".to_string()));
     // Second audio pass: overrun-mod is skipped, batch-mod still serves cleanly.
+    epoch_gate.store(false, Ordering::Release);
     let out2 = host.run_audio_decide(
         0.016,
         vec![SoundStartItem {

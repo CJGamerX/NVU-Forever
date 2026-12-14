@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use wasmtime::component::types::{ComponentItem, Type};
@@ -468,6 +470,8 @@ pub struct Host {
     /// other than time raises it, as the tests share one engine whose epoch every
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
+    #[cfg(test)]
+    audio_epoch_gate: Option<Arc<AtomicBool>>,
     ticker: Option<TickerLease<'static>>,
     visual_host: Option<Arc<dyn VisualHost>>,
     scope: ownership::SharedScope,
@@ -641,6 +645,8 @@ impl Host {
             saved: BTreeMap::new(),
             visual_start: 0,
             visual_epochs: VISUAL_EPOCHS,
+            #[cfg(test)]
+            audio_epoch_gate: None,
             ticker: None,
             visual_host: None,
             scope: Arc::default(),
@@ -2391,6 +2397,11 @@ impl Host {
         self.visual_epochs = u64::MAX / 2;
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_audio_epoch_gate(&mut self, gate: Option<Arc<AtomicBool>>) {
+        self.audio_epoch_gate = gate;
+    }
+
     pub fn visual_active(&self, id: &str) -> bool {
         self.mods
             .iter()
@@ -2982,10 +2993,26 @@ impl Host {
                 continue;
             }
 
+            #[cfg(test)]
+            let epoch_gate = self.audio_epoch_gate.clone();
             let run_on_tier = |tier: &mut Tier| -> Result<_> {
                 let prev_fuel = tier.store.get_fuel().unwrap_or(CALL_FUEL);
                 tier.set_time(self.time);
                 tier.store.set_fuel(u64::MAX)?;
+                #[cfg(test)]
+                if let Some(gate) = epoch_gate.clone() {
+                    tier.store.set_epoch_deadline(1);
+                    tier.store.epoch_deadline_callback(move |_| {
+                        if gate.load(Ordering::Acquire) {
+                            Err(wasmtime::Error::msg("audio epoch deadline exceeded"))
+                        } else {
+                            Ok(wasmtime::UpdateDeadline::Continue(1))
+                        }
+                    });
+                } else {
+                    tier.store.set_epoch_deadline(AUDIO_EPOCHS);
+                }
+                #[cfg(not(test))]
                 tier.store.set_epoch_deadline(AUDIO_EPOCHS);
                 tier.store.data_mut().in_audio_decide = true;
                 tier.store.data().scope.begin();
@@ -3034,6 +3061,10 @@ impl Host {
                     Ok(edits)
                 });
                 tier.store.data_mut().in_audio_decide = false;
+                #[cfg(test)]
+                if epoch_gate.is_some() {
+                    tier.store.epoch_deadline_trap();
+                }
                 tier.store.set_epoch_deadline(u64::MAX / 2);
                 let _ = tier.store.set_fuel(prev_fuel);
                 match outcome {
