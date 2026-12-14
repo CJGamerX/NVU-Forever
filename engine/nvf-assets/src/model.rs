@@ -2194,7 +2194,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     let bytes: &[u8] = match given {
         Some(b) => b,
         None => {
-            read = game.read(path).ok_or("not in any archive")?;
+            read = game.read(path).ok_or_else(|| {
+                crate::data::note_absent(&game, path);
+                "not in any archive"
+            })?;
             &read
         }
     };
