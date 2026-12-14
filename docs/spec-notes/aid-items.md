@@ -492,8 +492,25 @@ Rules (`crates/fnv-game/src/needs.rs`):
 
   The needs tick is gated on GameMode, so the old build would reconcile the stage on
   the first eligible needs tick after Goodbye when play resumed. That timing is
-  inferred from the gate. The original game's timing for a drink used in a menu remains
-  an observer check.
+  inferred from the gate.
+
+  The original takes the stage's effect away at once, in play and in a menu alike
+  [observed: batch o43, 2026-12-13, nvf_capture console reads, nvfHardcore save, #7739]:
+  in play, the console read straight after `player.EquipItem WaterPurified` already has
+  the lower dehydration and `IsSpellTarget 0015FA1C` 0, and they stay so; with the
+  Pip-Boy open (menu 1003), the read after the drink, still in the menu, has the effect
+  gone; and the drink's own script call already reads it gone. Ours removes it on the
+  next game-mode frame in play, one frame after the original, and keeps that [design:
+  one frame cannot be seen; engine test
+  `dehydration_stage_clears_on_the_next_game_mode_frame`]; in a menu ours sets the stage
+  at once, as the original does. A drink during a conversation was not tried
+  [hypothesis: at once, as in a menu]; it is observer check
+  5305-dehydration-stage-removal-timing.
+
+  The same batch saw that after `SetAV Dehydration 230` (which puts on the first stage,
+  Minor Dehydration `0015FA1C`) a Purified Water lowers nothing, since the drink restores
+  toward the base value SetAV moved; `ModAV`, `DamageAV` and `ForceAV` by 230 each give
+  230 and the stage, and a drink then takes 80 off (230 to 150) [observed: batch o43].
 - Turning Hardcore off (SetHardcore 0, or the settings page's Gameplay switch "Hardcore
   mode", `hardcore` in `NVForever.ini`) also sets the three needs back to 0 at once, so
   their stages' effects go with them and the needs start from nothing if it is turned

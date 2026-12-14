@@ -217,6 +217,7 @@
 //! `automatic-input:0|1` toggles automatic device selection [design, #2200];
 //! `sensitivity:<percent>` (`sensitivity:150`) the sensitivity slider of the device in use,
 //! `vertical:<percent>` (`vertical:80`) its Vertical Sensitivity,
+//! `aim-pixel-velocity:0|1` its Pixel Velocity Match toggle,
 //! `aim-sensitivity:<percent>` (`aim-sensitivity:50`) its Aim Sensitivity;
 //! `tab:<name>` (`tab:Tweaks`, an empty tab too) shows a tab on its first row,
 //! `select:<key>` chooses a row without changing it (a hidden one: the row that stands for
@@ -1311,7 +1312,11 @@ const INVERT_ROW: &str = "Invert Y";
 const SENSITIVITY_ROWS: [&str; 2] = ["Mouse Sensitivity", "Stick Sensitivity"];
 /// The Controls tab's slider under the sensitivity, each device's own (#2201).
 const VERTICAL_ROW: &str = "Vertical Sensitivity";
-/// The Controls tab's slider under the vertical sensitivity, each device's own: the look
+/// The Controls tab's On/Off switch above Aim Sensitivity, each device's own: Monitor
+/// Distance 0% pixel velocity matching while aiming down the sights or through a scope.
+const AIM_PIXEL_VELOCITY_ROW: &str = "Match Hip-Fire Speed";
+const AIM_PIXEL_VELOCITY_GREYED: &str = "Match Hip-Fire Speed is on.";
+/// The Controls tab's slider under Pixel Velocity Match, each device's own: the look
 /// while aiming down the sights or through a scope [design: owner 2026-11-15].
 const AIM_ROW: &str = "Aim Sensitivity";
 
@@ -2018,6 +2023,8 @@ struct Drawn {
     sensitivity: f32,
     /// The device in use's Vertical Sensitivity, a multiple of its horizontal look.
     vertical: f32,
+    /// Whether Pixel Velocity Match (Monitor Distance 0%) is on for the device in use.
+    aim_pixel_velocity: bool,
     /// The device in use's Aim Sensitivity, a multiple of its unzoomed look.
     aim: f32,
     /// The settings page's (or the load page's) first row shown ([`PauseView::scroll`]).
@@ -2068,12 +2075,17 @@ impl Drawn {
         if self.settings_scale == 0 { 1.0 } else { f32::from_bits(self.settings_scale) }
     }
 
-    /// Why Controls row `c` is greyed (Sprint's binding with its switch off);
-    /// `None`: it is not.
+    /// Why Controls row `c` is greyed (Sprint's binding with its switch off, or Aim Sensitivity
+    /// while Pixel Velocity Match is on); `None`: it is not.
     fn control_greyed(&self, c: ControlRow) -> Option<&'static str> {
-        let ControlRow::Binding(k, _) = c else { return None };
-        let at = crate::bindings::GAME_CONTROLS.iter().position(|(x, _, _)| *x == k)?;
-        self.controls_greyed.get(at).copied().flatten()
+        match c {
+            ControlRow::AimSensitivity(_) if self.aim_pixel_velocity => Some(AIM_PIXEL_VELOCITY_GREYED),
+            ControlRow::Binding(k, _) => {
+                let at = crate::bindings::GAME_CONTROLS.iter().position(|(x, _, _)| *x == k)?;
+                self.controls_greyed.get(at).copied().flatten()
+            }
+            _ => None,
+        }
     }
 
     /// Controller row `c`'s overlap warning; `None`: it has none.
@@ -3040,6 +3052,8 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
             let (name, value) = control_line(d, c);
             let name = on_page(name);
             let name = name.as_str();
+            let greyed = d.control_greyed(c);
+            let shade = color(if greyed.is_some() { Shade::Dim } else { Shade::Bright });
             root.spawn((Button, PauseButton::Row(id), node)).with_children(|r| {
                 if let ControlRow::Sensitivity(_) | ControlRow::Vertical(_) | ControlRow::AimSensitivity(_) = c {
                     let m = match c {
@@ -3047,16 +3061,18 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                         ControlRow::AimSensitivity(_) => d.aim,
                         _ => d.sensitivity,
                     };
+                    let value_shade = if greyed.is_some() { Shade::Dim } else { Shade::Bright };
+                    if let Some(reason) = greyed {
+                        r.spawn((SwitchState(id), Text::new(tr(reason)), Node { display: Display::None, ..default() }));
+                    }
                     let parts = parts(ValueKind::Slider(width(tr_str(&value))));
-                    sm_text(r, &f.entry, &fit_text(width, name, parts.label_room()), parts.label.0, BASE + 2.0, color(Shade::Bright));
-                    slider_row(r, look, &parts, id, crate::bindings::sensitivity_part(m), &value, Shade::Bright, true, d.touch);
+                    sm_text(r, &f.entry, &fit_text(width, name, parts.label_room()), parts.label.0, BASE + 2.0, shade);
+                    slider_row(r, look, &parts, id, crate::bindings::sensitivity_part(m), &value, value_shade, greyed.is_none(), d.touch);
                     return;
                 }
                 let vw = crate::pad::button_width(&f.entry, &value, glyphs);
                 let parts = parts(ValueKind::Binding(vw));
                 // Draw unavailable bindings dim; the state below retains the reason.
-                let greyed = d.control_greyed(c);
-                let shade = color(if greyed.is_some() { Shade::Dim } else { Shade::Bright });
                 sm_text(r, &f.entry, &fit_text(width, name, parts.label_room()), parts.label.0, BASE + 2.0, shade);
                 // The full words stay in the state the aids read; what is drawn is cut to the
                 // row (a button's picture is narrow and always fits).
@@ -3107,6 +3123,7 @@ fn control_line(d: &Drawn, c: ControlRow) -> (&'static str, String) {
         ControlRow::Invert => (INVERT_ROW, on_off(d.invert_y)),
         ControlRow::Sensitivity(_) => (SENSITIVITY_ROWS[usize::from(controller)], crate::bindings::sensitivity_text(d.sensitivity)),
         ControlRow::Vertical(_) => (VERTICAL_ROW, crate::bindings::sensitivity_text(d.vertical)),
+        ControlRow::AimPixelVelocity(_) => (AIM_PIXEL_VELOCITY_ROW, on_off(d.aim_pixel_velocity)),
         ControlRow::AimSensitivity(_) => (AIM_ROW, crate::bindings::sensitivity_text(d.aim)),
         ControlRow::Rumble => (RUMBLE_ROW, on_off(d.rumble)),
         ControlRow::HoldTime => (HOLD_TIME_ROW, format!("{:.2} s", d.hold_time)),
@@ -3155,6 +3172,8 @@ fn row_note(list: &[Setting], id: RowId, d: &Drawn) -> String {
             crate::bindings::sensitivity_text(crate::bindings::SENSITIVITY_LEAST),
             crate::bindings::sensitivity_text(crate::bindings::SENSITIVITY_MOST)
         ),
+        ControlRow::AimPixelVelocity(_) if controller => "A or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.".into(),
+        ControlRow::AimPixelVelocity(_) => "Enter or a click: match dead-center pixel velocity while aiming using Monitor Distance 0% (scales with weapon and scope wheel zoom). Disables Aim Sensitivity.".into(),
         ControlRow::AimSensitivity(_) if controller => format!(
             "Left/Right or a click on the meter: how fast the right stick turns the view while you aim down the sights or through a scope ({} to {}). 100%: as without aiming.",
             crate::bindings::sensitivity_text(crate::bindings::SENSITIVITY_LEAST),
@@ -4017,6 +4036,7 @@ struct ControlState {
     invert: bool,
     sensitivity: f32,
     vertical: f32,
+    aim_pixel_velocity: bool,
     aim: f32,
     hold_time: f32,
     double_tap: f32,
@@ -4123,6 +4143,12 @@ fn act_on_row(id: RowId, action: RowAction, settings: &Settings, launch: Option<
                 commands.queue(move |world: &mut World| crate::bindings::set_vertical(world, m));
                 sounds.write(flipped);
             }
+            (ControlRow::AimPixelVelocity(_), Activate | Step(_)) => {
+                let on = !controls.aim_pixel_velocity;
+                commands.queue(move |world: &mut World| crate::bindings::set_aim_pixel_velocity(world, on));
+                sounds.write(flipped);
+            }
+            (ControlRow::AimSensitivity(_), Step(_)) if controls.aim_pixel_velocity => {}
             (ControlRow::AimSensitivity(_), Step(s)) => {
                 let m = crate::bindings::step_sensitivity(controls.aim, s);
                 commands.queue(move |world: &mut World| crate::bindings::set_aim_sensitivity(world, m));
@@ -4452,7 +4478,7 @@ fn step_choice(now: f32, choices: &[f32], step: i32, wrap: bool) -> f32 {
 /// rows are not registered settings, so this stands in for their label and note].
 fn control_words(c: ControlRow) -> String {
     use crate::bindings::InputDevice;
-    let controller = matches!(c, ControlRow::Binding(_, InputDevice::Controller) | ControlRow::Sensitivity(InputDevice::Controller) | ControlRow::Vertical(InputDevice::Controller) | ControlRow::AimSensitivity(InputDevice::Controller) | ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow);
+    let controller = matches!(c, ControlRow::Binding(_, InputDevice::Controller) | ControlRow::Sensitivity(InputDevice::Controller) | ControlRow::Vertical(InputDevice::Controller) | ControlRow::AimPixelVelocity(InputDevice::Controller) | ControlRow::AimSensitivity(InputDevice::Controller) | ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow);
     let d = Drawn { device: ("", controller), ..default() };
     let (label, _) = control_line(&d, c);
     let key = match c {
@@ -4460,6 +4486,8 @@ fn control_words(c: ControlRow) -> String {
         ControlRow::HoldTime => "Hold Time",
         ControlRow::DoubleTap => "Double Tap Window",
         ControlRow::ComboWindow => "Combo Window",
+        ControlRow::AimPixelVelocity(InputDevice::Controller) => "Stick Aim Pixel Velocity Match",
+        ControlRow::AimPixelVelocity(InputDevice::KeyboardMouse) => "Mouse Aim Pixel Velocity Match",
         ControlRow::Device | ControlRow::AutomaticInput | ControlRow::Invert | ControlRow::Sensitivity(_) | ControlRow::Vertical(_) | ControlRow::AimSensitivity(_) | ControlRow::Rumble => label,
     };
     let note = row_note(&[], RowId::Control(c), &d);
@@ -4942,14 +4970,29 @@ fn choose(
             }
             continue;
         }
+        if let Some(v) = item.strip_prefix("aim-pixel-velocity:") {
+            match v {
+                "0" | "1" => {
+                    let on = v == "1";
+                    show_row(&mut page, &mut view, layout, list, control(ControlRow::AimPixelVelocity(device)));
+                    commands.queue(move |world: &mut World| crate::bindings::set_aim_pixel_velocity(world, on));
+                }
+                _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected aim-pixel-velocity:1 or aim-pixel-velocity:0"),
+            }
+            continue;
+        }
         if let Some(v) = item.strip_prefix("aim-sensitivity:") {
             // `aim-sensitivity:<percent>`: the device in use's Aim Sensitivity set to it (onto
             // the sliders' steps).
             match v.trim_end_matches('%').parse::<f32>() {
                 Ok(p) if p.is_finite() => {
-                    let m = crate::bindings::step_sensitivity(p / 100.0, 0);
                     show_row(&mut page, &mut view, layout, list, control(ControlRow::AimSensitivity(device)));
-                    commands.queue(move |world: &mut World| crate::bindings::set_aim_sensitivity(world, m));
+                    if bindings.as_ref().is_some_and(|b| b.aim_pixel_velocity()) {
+                        info!("test aid NVF_PLAY_TEST_SETTINGS: aim-sensitivity is greyed now ({AIM_PIXEL_VELOCITY_GREYED}): not changed");
+                    } else {
+                        let m = crate::bindings::step_sensitivity(p / 100.0, 0);
+                        commands.queue(move |world: &mut World| crate::bindings::set_aim_sensitivity(world, m));
+                    }
                 }
                 _ => warn!("NVF_PLAY_TEST_SETTINGS: {item:?}: expected aim-sensitivity:<percent>"),
             }
@@ -5236,6 +5279,7 @@ fn choose(
         invert: bindings.as_ref().is_some_and(|b| b.invert_y),
         sensitivity: bindings.as_ref().map_or(1.0, |b| b.sensitivity()),
         vertical: bindings.as_ref().map_or(1.0, |b| b.vertical_sensitivity()),
+        aim_pixel_velocity: bindings.as_ref().is_some_and(|b| b.aim_pixel_velocity()),
         aim: bindings.as_ref().map_or(1.0, |b| b.aim_sensitivity()),
         hold_time: bindings.as_ref().map_or(crate::pad::resolver::HOLD_TIME, |b| b.hold_time),
         double_tap: bindings.as_ref().map_or(crate::pad::resolver::DOUBLE_TAP_WINDOW, |b| b.double_tap),
@@ -6020,7 +6064,7 @@ fn choose(
                         commands.queue(move |world: &mut World| crate::bindings::set_vertical(world, m));
                     }
                 }
-                Some((RowId::Control(ControlRow::AimSensitivity(_)), v)) => {
+                Some((RowId::Control(ControlRow::AimSensitivity(_)), v)) if !controls.aim_pixel_velocity => {
                     let m = crate::bindings::sensitivity_at_part(v);
                     if (m - controls.aim).abs() > 1e-4 {
                         commands.queue(move |world: &mut World| crate::bindings::set_aim_sensitivity(world, m));
@@ -6763,6 +6807,7 @@ fn drawn_now(world: &mut World) -> Drawn {
         invert_y: world.get_resource::<crate::bindings::Bindings>().is_some_and(|b| b.invert_y),
         sensitivity: world.get_resource::<crate::bindings::Bindings>().map_or(1.0, |b| b.sensitivity()),
         vertical: world.get_resource::<crate::bindings::Bindings>().map_or(1.0, |b| b.vertical_sensitivity()),
+        aim_pixel_velocity: world.get_resource::<crate::bindings::Bindings>().is_some_and(|b| b.aim_pixel_velocity()),
         aim: world.get_resource::<crate::bindings::Bindings>().map_or(1.0, |b| b.aim_sensitivity()),
         scroll: view.scroll,
         lines: view.lines(),
@@ -6793,11 +6838,11 @@ fn stand_in_name(list: &[Setting], id: RowId) -> String {
     match id {
         RowId::Setting(i) => list.get(i).map_or_else(String::new, |s| tr(s.label).to_string()),
         RowId::Control(c) => {
-            let controller = matches!(c, ControlRow::Binding(_, InputDevice::Controller) | ControlRow::Sensitivity(InputDevice::Controller) | ControlRow::Vertical(InputDevice::Controller) | ControlRow::AimSensitivity(InputDevice::Controller) | ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow);
+            let controller = matches!(c, ControlRow::Binding(_, InputDevice::Controller) | ControlRow::Sensitivity(InputDevice::Controller) | ControlRow::Vertical(InputDevice::Controller) | ControlRow::AimPixelVelocity(InputDevice::Controller) | ControlRow::AimSensitivity(InputDevice::Controller) | ControlRow::Rumble | ControlRow::HoldTime | ControlRow::DoubleTap | ControlRow::ComboWindow);
             let d = Drawn { device: ("", controller), ..default() };
             let (label, _) = control_line(&d, c);
             match c {
-                ControlRow::Binding(_, dev) | ControlRow::Vertical(dev) | ControlRow::AimSensitivity(dev) => format!("{label} ({})", tr(dev.name())),
+                ControlRow::Binding(_, dev) | ControlRow::Vertical(dev) | ControlRow::AimPixelVelocity(dev) | ControlRow::AimSensitivity(dev) => format!("{label} ({})", tr(dev.name())),
                 _ => label.to_string(),
             }
         }
@@ -8018,6 +8063,8 @@ mod tests {
         assert!(pad.contains("controller button"), "{pad}");
         assert!(control_words(ControlRow::Sensitivity(InputDevice::Controller)).contains("stick sensitivity"));
         for device in [InputDevice::KeyboardMouse, InputDevice::Controller] {
+            let pvm = control_words(ControlRow::AimPixelVelocity(device));
+            assert!(pvm.contains("match hip-fire speed") && pvm.contains("monitor distance"), "{pvm}");
             let aim = control_words(ControlRow::AimSensitivity(device));
             assert!(aim.contains("aim sensitivity") && aim.contains("scope") && aim.contains("sights"), "{aim}");
         }
@@ -8474,7 +8521,7 @@ mod tests {
         assert_eq!(crate::settings::note_over_budget(AUTOMATIC_INPUT_NOTE), None);
         for controller in [false, true] {
             for device in [InputDevice::KeyboardMouse, InputDevice::Controller] {
-                let mut rows = vec![ControlRow::Device, ControlRow::AutomaticInput, ControlRow::Invert, ControlRow::Sensitivity(device), ControlRow::Vertical(device), ControlRow::AimSensitivity(device), ControlRow::Rumble];
+                let mut rows = vec![ControlRow::Device, ControlRow::AutomaticInput, ControlRow::Invert, ControlRow::Sensitivity(device), ControlRow::Vertical(device), ControlRow::AimPixelVelocity(device), ControlRow::AimSensitivity(device), ControlRow::Rumble];
                 rows.extend(GAME_CONTROLS.iter().map(|(c, _, _)| ControlRow::Binding(*c, device)));
                 for listening in [None, Some(GAME_CONTROLS[0].0)] {
                     let d = Drawn { device: ("", controller), listening, ..default() };
@@ -9025,11 +9072,95 @@ mod tests {
         assert_eq!(value_of(&mut app, is_aim).as_deref(), Some("100%"), "the stick's own");
         crate::bindings::set_device(app.world_mut(), InputDevice::KeyboardMouse);
         assert_eq!(value_of(&mut app, is_aim).as_deref(), Some("50%"), "the mouse's kept");
+        // Match Hip-Fire Speed switch: toggles on, disables Aim Sensitivity slider, kept per device.
+        let is_pvm = |r: &RowId| matches!(r, RowId::Control(ControlRow::AimPixelVelocity(_)));
+        choose_row(&mut app, ControlRow::AimPixelVelocity(InputDevice::KeyboardMouse));
+        assert_eq!(value_of(&mut app, is_pvm).as_deref(), Some("Off"));
+        crate::bindings::set_aim_pixel_velocity(app.world_mut(), true);
+        assert_eq!(value_of(&mut app, is_pvm).as_deref(), Some("On"));
+        // Aim Sensitivity row is greyed, exposes the reason, and removes clickable slider controls.
+        choose_row(&mut app, ControlRow::AimSensitivity(InputDevice::KeyboardMouse));
+        assert_eq!(value_of(&mut app, is_aim).as_deref(), Some(AIM_PIXEL_VELOCITY_GREYED));
+        let buttons: Vec<PauseButton> = app.world_mut().query::<&PauseButton>().iter(app.world()).copied().collect();
+        assert!(!buttons.iter().any(|b| matches!(b, PauseButton::Meter(r) | PauseButton::SliderStep(r, _) if *r == aim)));
+        let drawn = app.world().resource::<PauseView>().drawn.clone().unwrap();
+        assert!(note_of(&[], aim, &drawn).contains(AIM_PIXEL_VELOCITY_GREYED));
+        let pvm_pos = drawn.entries.iter().position(|e| matches!(e, ViewEntry::Row(r) if is_pvm(r))).unwrap();
+        let aim_pos = drawn.entries.iter().position(|e| matches!(e, ViewEntry::Row(r) if is_aim(r))).unwrap();
+        assert_eq!(pvm_pos + 1, aim_pos, "Pixel Velocity Match sits directly above Aim Sensitivity");
+        // Controller keeps its own Pixel Velocity Match state and slider remains active.
+        crate::bindings::set_device(app.world_mut(), InputDevice::Controller);
+        assert_eq!(value_of(&mut app, is_pvm).as_deref(), Some("Off"));
+        assert_eq!(value_of(&mut app, is_aim).as_deref(), Some("100%"));
+        // Turning Pixel Velocity Match back off restores the Aim Sensitivity slider and its 50% value.
+        crate::bindings::set_device(app.world_mut(), InputDevice::KeyboardMouse);
+        crate::bindings::set_aim_pixel_velocity(app.world_mut(), false);
+        assert_eq!(value_of(&mut app, is_aim).as_deref(), Some("50%"));
+        let buttons: Vec<PauseButton> = app.world_mut().query::<&PauseButton>().iter(app.world()).copied().collect();
+        assert!(buttons.contains(&PauseButton::Meter(aim)) && buttons.contains(&PauseButton::SliderStep(aim, 1)));
         let is_invert = |r: &RowId| *r == RowId::Control(ControlRow::Invert);
         choose_row(&mut app, ControlRow::Invert);
         assert_eq!(value_of(&mut app, is_invert).as_deref(), Some("Off"));
         crate::bindings::set_invert_y(app.world_mut(), true);
         assert_eq!(value_of(&mut app, is_invert).as_deref(), Some("On"));
+    }
+
+    #[test]
+    fn pixel_velocity_match_row_action_toggles_and_blocks_aim_slider_step() {
+        use crate::bindings::{Bindings, InputDevice};
+        let mut app = App::new();
+        app.init_resource::<Bindings>()
+            .init_resource::<Settings>()
+            .init_resource::<PauseView>()
+            .init_resource::<Listening>()
+            .add_message::<crate::ui_sounds::UiSound>();
+        crate::bindings::set_aim_sensitivity(app.world_mut(), 0.5);
+
+        let run_act = |app: &mut App, id: RowId, action: RowAction| {
+            let device = app.world().resource::<Bindings>().device;
+            let state = ControlState {
+                device,
+                automatic_input: true,
+                rumble: true,
+                invert: false,
+                sensitivity: 1.0,
+                vertical: 1.0,
+                aim_pixel_velocity: app.world().resource::<Bindings>().aim_pixel_velocity(),
+                aim: app.world().resource::<Bindings>().aim_sensitivity(),
+                hold_time: crate::pad::resolver::HOLD_TIME,
+                double_tap: crate::pad::resolver::DOUBLE_TAP_WINDOW,
+                combo_window: crate::pad::resolver::COMBO_WINDOW,
+            };
+            app.world_mut()
+                .run_system_cached_with(
+                    |In((id, action, state)): In<(RowId, RowAction, ControlState)>,
+                     settings: Res<Settings>,
+                     mut view: ResMut<PauseView>,
+                     mut listening: ResMut<Listening>,
+                     mut commands: Commands,
+                     mut sounds: MessageWriter<crate::ui_sounds::UiSound>| {
+                        let mut fx = RowEffects::default();
+                        act_on_row(id, action, &settings, None, &mut view, &mut fx, state, &mut listening, &mut commands, &mut sounds);
+                    },
+                    (id, action, state),
+                )
+                .unwrap();
+            app.update();
+        };
+
+        // Activate Match Hip-Fire Speed switch -> turns on.
+        run_act(&mut app, RowId::Control(ControlRow::AimPixelVelocity(InputDevice::KeyboardMouse)), RowAction::Activate);
+        assert!(app.world().resource::<Bindings>().aim_pixel_velocity());
+
+        // Stepping Aim Sensitivity while Pixel Velocity Match is on leaves Aim Sensitivity at 0.5.
+        run_act(&mut app, RowId::Control(ControlRow::AimSensitivity(InputDevice::KeyboardMouse)), RowAction::Step(1));
+        assert!((app.world().resource::<Bindings>().aim_sensitivity() - 0.5).abs() < 1e-6);
+
+        // Activate again -> turns off; stepping Aim Sensitivity now changes it.
+        run_act(&mut app, RowId::Control(ControlRow::AimPixelVelocity(InputDevice::KeyboardMouse)), RowAction::Activate);
+        assert!(!app.world().resource::<Bindings>().aim_pixel_velocity());
+        run_act(&mut app, RowId::Control(ControlRow::AimSensitivity(InputDevice::KeyboardMouse)), RowAction::Step(1));
+        assert!(app.world().resource::<Bindings>().aim_sensitivity() > 0.5);
     }
 
     #[derive(Resource)]

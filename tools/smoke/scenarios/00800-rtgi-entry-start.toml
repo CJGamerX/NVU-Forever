@@ -16,6 +16,7 @@ order = [[
   "rtgi entry: on, each interior lit under its loading screen",
   "rtgi entry: the device: admitted",
   { re = 'rtgi: cell [0-9A-F]{8}, revision 1: the empty texture of \[3, 3, 12\] bound', label = "the empty texture warms the readers under the screen" },
+  { re = 'rtgi entry: the room.s structures built: \d+ triangles, done [0-9.]+ ms after their submission', label = "the structures are built before the waves (#7974)" },
   { re = 'rtgi: cell [0-9A-F]{8}, revision 2: a solved texture of \[\d+, \d+, \d+\] bound', label = "the solved one takes its place under the screen" },
   { re = 'rtgi entry: [0-9A-F]{8} visit 0: admitted, bound before the screen lifts', label = "drawn under the screen, then the screen goes" },
   "loading screen down after",

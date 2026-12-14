@@ -428,7 +428,7 @@ fn current_settings(state: &mut DetectionState, g: &fnv_game::game::Game) -> Set
 /// Fred Wilks' body lay at z 454 with the player's feet at 449 (#3232) [observed: the
 /// report's log, `ragdoll: actor 060393EA at rest at (1896, -1574, 454)`].
 fn body_point(phys: Option<&PhysState>, id: u32, feet: [f32; 3]) -> [f32; 3] {
-    let world = phys.map(|p| &p.world);
+    let world = phys.map(|p| &*p.world);
     world.and_then(|w| w.ragdoll_center(id)).or_else(|| world.and_then(|w| w.actor_aim_point(id))).unwrap_or([feet[0], feet[1], feet[2] + BODY_LIFT])
 }
 

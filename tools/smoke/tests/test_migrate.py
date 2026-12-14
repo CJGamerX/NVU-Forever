@@ -91,7 +91,7 @@ class Migrate(unittest.TestCase):
         self.old.write_text(HEAD + game("a", "'changed'") + "\n" + T, encoding="utf-8")
         code, text = self.cli("migrate", "--base", "no-such-rev")
         self.assertEqual(code, 1)
-        self.assertIn("clash: a:", text)
+        self.assertIn("clash: a: the old file's differs from the folder's", text)
         self.assertTrue(self.old.exists())
         self.assertEqual([p.name for p in self.dir.iterdir()], ["00010-a.toml"])
 
@@ -121,17 +121,23 @@ class AfterMergingMain(unittest.TestCase):
         self.old = self.smoke / "scenarios.toml"
         self.dir = self.smoke / "scenarios"
         self.git("init", "-q", "-b", "main")
-        self.old.write_text(HEAD + A + "\n" + B, encoding="utf-8")
+        self.old.write_text(HEAD + A + "\n" + B + "\n" + game("c") + "\n" + game("d"), encoding="utf-8")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "old file")
         self.git("checkout", "-q", "-b", "branch")
         self.git("checkout", "-q", "main")
-        # Main: the split, then `a` changed and `b` removed.
+        # Main, after the branch forked: `c` changed in the old file, then the split, then `a`
+        # changed and `b` removed.
+        self.old.write_text(HEAD + A + "\n" + B + "\n" + game("c", "'main changed it first'") + "\n" + game("d"),
+                            encoding="utf-8")
+        self.git("commit", "-q", "-am", "c changed in the old file")
         self.old.unlink()
         self.dir.mkdir()
         (self.smoke / "suite.toml").write_text(SUITE, encoding="utf-8")
         (self.dir / "00010-a.toml").write_text(A, encoding="utf-8")
         (self.dir / "00020-b.toml").write_text(B, encoding="utf-8")
+        (self.dir / "00030-c.toml").write_text(game("c", "'main changed it first'"), encoding="utf-8")
+        (self.dir / "00040-d.toml").write_text(game("d"), encoding="utf-8")
         self.git("add", "-A")
         self.git("commit", "-q", "-m", "split")
         (self.dir / "00010-a.toml").write_text(game("a", "'main changed it'"), encoding="utf-8")
@@ -154,21 +160,46 @@ class AfterMergingMain(unittest.TestCase):
         return code, out.getvalue()
 
     def test_only_the_branchs_scenarios_move(self):
-        self.merge_main(HEAD + A + "\n" + B + "\n" + T)
-        code, text = self.migrate()  # base: MERGE_HEAD
+        self.merge_main(HEAD + A + "\n" + B + "\n" + game("c") + "\n" + game("d") + "\n" + T)
+        code, text = self.migrate()  # base: the merge base of HEAD and MERGE_HEAD
         self.assertEqual(code, 0, text)
-        self.assertIn("1 scenarios added, 2 already there or main's", text)  # a changed on main, b removed
-        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["00010-a.toml", "00020-t.toml"])
+        # a and c changed on main (c before the split, #7992), b removed: none of them the branch's
+        self.assertIn("1 scenarios added, 0 updated, 4 already there or main's", text)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()),
+                         ["00010-a.toml", "00030-c.toml", "00040-d.toml", "00050-t.toml"])
         self.assertEqual((self.dir / "00010-a.toml").read_text(encoding="utf-8"), game("a", "'main changed it'"))
+        self.assertEqual((self.dir / "00030-c.toml").read_text(encoding="utf-8"), game("c", "'main changed it first'"))
         self.assertFalse(self.old.exists())
 
-    def test_a_scenario_the_branch_changed_clashes(self):
-        self.merge_main(HEAD + game("a", "'the branch changed it'") + "\n" + B + "\n" + T)
+    def test_the_same_once_the_merge_is_committed(self):
+        self.merge_main(HEAD + A + "\n" + B + "\n" + game("c") + "\n" + game("d") + "\n" + T)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--no-edit")
+        code, text = self.migrate()  # base: the merge base of the merge commit's parents
+        self.assertEqual(code, 0, text)
+        self.assertIn("1 scenarios added, 0 updated, 4 already there or main's", text)
+        self.assertFalse(self.old.exists())
+
+    def test_a_scenario_only_the_branch_changed_goes_into_its_file(self):
+        mine = game("d", "'the branch changed it'")
+        self.merge_main(HEAD + A + "\n" + B + "\n" + game("c") + "\n" + mine + "\n" + T)
+        code, text = self.migrate()
+        self.assertEqual(code, 0, text)
+        self.assertIn("updated 00040-d.toml", text)
+        self.assertIn("1 scenarios added, 1 updated, 3 already there or main's", text)
+        self.assertEqual((self.dir / "00040-d.toml").read_text(encoding="utf-8"), mine)
+        self.assertFalse(self.old.exists())
+
+    def test_a_scenario_both_changed_clashes(self):
+        self.merge_main(HEAD + game("a", "'the branch changed it'") + "\n" + B + "\n" + game("c") + "\n"
+                        + game("d", "'the branch changed it'") + "\n" + T)
         code, text = self.migrate()
         self.assertEqual(code, 1)
-        self.assertIn("clash: a: the old file's differs from the folder's", text)
+        self.assertIn("clash: a: changed on this branch and on main since", text)
+        self.assertNotIn("clash: c", text)
+        self.assertNotIn("clash: d", text)
         self.assertTrue(self.old.exists())
-
+        self.assertEqual((self.dir / "00040-d.toml").read_text(encoding="utf-8"), game("d"))
 
 if __name__ == "__main__":
     unittest.main()
