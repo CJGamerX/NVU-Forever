@@ -701,6 +701,17 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   copy on a triangle of no area in every render layer (`TransmissionAnchor`); otherwise
   the shader would read a white stand-in. Cost: one copy of the frame per view and frame.
 
+  The sum is right only where the copy is the frame the shape is drawn over. The
+  shape's own inputs are white for the light beams of #6248 (`FXSoftGlowBeamMulti.dds`,
+  white vertex colours and emissive), yet players saw red cones there. A copy brighter in
+  red than the picture would do that, since the linear light added to reach a fixed
+  display step grows with the value behind [hypothesis, #6248; the input is not yet
+  named]. A channel of the copy, or of the colour or alpha, that is NaN or infinite adds
+  nothing [design, #6248]. The developer aid `NVF_ADD_DISPLAY=copy` draws the copy where
+  an additive shape would add, so the shapes vanish where the copy matches the frame;
+  `NVF_ADD_DISPLAY=linear` adds in linear light without reading it
+  (`nif_material::AddDisplayAid`).
+
   Why the fixed power (alpha^1.5, `ADD_ALPHA_POWER`, fitted in the Saloon) was replaced
   [observed, `nvforever` against the original's frames, `C:\fnv-private\references\owb`
   and `fx_audit`, 2026-10-23]:

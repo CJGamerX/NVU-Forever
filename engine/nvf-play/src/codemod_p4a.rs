@@ -21,7 +21,7 @@ pub use fnv_codemod;
 use fnv_codemod::modifiers::{OwnerScope, TierKind};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase4a::{
-    ActionFlags, ActorFrameIn, AnalogPush, AnimEvent, AnimKey, ClaimSpec, FrameFlags,
+    ActionFlags, ActorFrameIn, AnalogPush, AnimEvent, AnimKey, ClaimSpec, DebugShape, FrameFlags,
     GroundSample, HitInfo, Intent, Phase4aAction, Phase4aCommand, Phase4aHost, RigBalance,
     RigBodyState, RigCommand, RigInfo, RootMotionMode, RootTransform, SkeletonInfo, SpeedClass,
     Stance, SuspendReason, MAX_PACKAGE_FILE_BYTES,
@@ -44,6 +44,10 @@ pub const PLAYER: u32 = FormId::PLAYER_REF.0;
 /// player's Code Mods › Motion budget › Frame time).
 pub const MOTION_BUDGET: Duration =
     Duration::from_millis(fnv_codemod::phase4a::DEFAULT_MOTION_BUDGET_MS);
+
+/// Default for the most motion instances a mod that asks for them runs (design §19;
+/// the player's Code Mods › Motion budget › Motion instances).
+pub const DEFAULT_MOTION_WORKERS: usize = 2;
 
 /// A committed pose claim.
 #[derive(Clone, Debug, PartialEq)]
@@ -70,6 +74,8 @@ struct Inner {
     finished: Vec<(OwnerScope, HandleToken)>,
     /// The player's Code Mods › Motion budget › Frame time; `None`: [`MOTION_BUDGET`].
     budget: Option<Duration>,
+    /// The player's Motion instances; `None`: [`DEFAULT_MOTION_WORKERS`].
+    workers: Option<usize>,
     /// The player's Cache per mod, bytes; `None`: `mod_cache::MAX_CACHE_TOTAL_BYTES`.
     cache_most: Option<u64>,
     /// Committed physical rigs: actor by (owner, token).
@@ -80,6 +86,8 @@ struct Inner {
     balances: HashMap<u32, RigBalance>,
     /// Each mod's share of the motion budget the last frame (`motion-load`).
     loads: HashMap<String, f32>,
+    /// Whether `motion-debug` shapes are drawn (`--codemod-dev`).
+    debug_shown: bool,
 }
 
 /// Thread-safe engine bridge for API 0.4 (`pose-control`, `movement-control`,
@@ -216,9 +224,26 @@ impl Phase4aBridge {
         self.lock().loads.insert(mod_id.to_owned(), load);
     }
 
+    /// Whether mods' `motion-debug` shapes are drawn: the game runs with
+    /// `--codemod-dev` (design §6.8). Off, the host drops them as they come.
+    pub fn set_debug_shown(&self, shown: bool) {
+        self.lock().debug_shown = shown;
+    }
+
     /// The motion budget per frame (the player's Code Mods › Motion budget › Frame time).
     pub fn set_budget(&self, budget: Duration) {
         self.lock().budget = Some(budget);
+    }
+
+    /// The most motion instances a mod that asks for them runs (Motion instances): for
+    /// mods loaded after the change.
+    pub fn set_motion_workers(&self, workers: usize) {
+        self.lock().workers = Some(workers);
+    }
+
+    /// The most motion instances a mod runs, [`DEFAULT_MOTION_WORKERS`] unless set.
+    pub fn motion_workers(&self) -> usize {
+        self.lock().workers.unwrap_or(DEFAULT_MOTION_WORKERS)
     }
 
     /// The most a mod's cache folder holds, bytes (Cache per mod).
@@ -417,6 +442,10 @@ impl Phase4aHost for Phase4aBridge {
         self.lock().loads.get(mod_id).copied()
     }
 
+    fn debug_shown(&self) -> Option<bool> {
+        Some(self.lock().debug_shown)
+    }
+
 }
 
 /// Root motion for this frame's player step, from the mod holding a movement
@@ -541,6 +570,8 @@ pub struct MotionFrame {
     pub keys: Vec<(String, u32, AnimKey)>,
     /// Rig commands mods queued this frame, in order, for the rig system.
     pub rig: Vec<(String, RigCommand)>,
+    /// `motion-debug` shapes mods drew this frame, for the overlay.
+    pub debug: Vec<(String, DebugShape)>,
     /// Actors the engine owns this frame (dead, out cold, in conversation):
     /// still sent, flagged `suspended`, but their root motion and pose are
     /// not used (design §6.2 Suspension).
@@ -556,6 +587,13 @@ pub struct MotionFrame {
     /// Actors whose rig's mod turned the engine's hit reactions off
     /// (`set-hit-reactions`), set by the engine's rig system.
     pub own_reactions: HashSet<u32>,
+    /// Seconds of motion capture asked for (the F9 profiler, the test aid
+    /// `NVF_PLAY_TEST_MOTION_CAPTURE`): it starts at the next prepare.
+    pub capture_request: Option<f32>,
+    /// Seconds left of the capture under way.
+    pub capture_left: Option<f32>,
+    /// A finished capture, for the engine to write to its cache.
+    pub finished_capture: Option<fnv_codemod::motion_capture::Capture>,
     /// NPCs' and creatures' attacks and reloads since the last prepare, from
     /// the engine's combat (`nvforever::codemod_motion`), as events for their
     /// next frame (design §6.7).
@@ -663,6 +701,12 @@ impl MotionFrame {
                 self.rig.push((mod_id.to_owned(), c));
             }
         }
+    }
+
+    /// Keep a call's debug shapes for this frame's drawing.
+    pub fn take_debug(&mut self, mod_id: &str, shapes: Vec<DebugShape>) {
+        self.debug
+            .extend(shapes.into_iter().map(|s| (mod_id.to_owned(), s)));
     }
 
     /// Record a mod's prepare call this frame.
@@ -1353,10 +1397,19 @@ pub fn motion_prepare(
     frame.held.clear();
     frame.keys.clear();
     frame.rig.clear();
+    frame.debug.clear();
     frame.suspended.clear();
     frame.spent = Duration::ZERO;
     frame.dt = time.delta_secs();
     frame.prepared_root.clear();
+    if frame.capture_request.is_some() || frame.capture_left.is_some() {
+        if let Some(h) = script.as_deref().and_then(crate::codemods::visual_host) {
+            step_capture(
+                &mut frame,
+                &mut h.lock().unwrap_or_else(PoisonError::into_inner),
+            );
+        }
+    }
     let Some(bridge) = bridge.filter(|b| b.has_claims()) else {
         return;
     };
@@ -1546,6 +1599,7 @@ pub fn motion_prepare(
                     }
                     frame.take_keys(&mod_id, prepared.keys);
                     frame.take_rig(&mod_id, prepared.rig);
+                    frame.take_debug(&mod_id, prepared.debug);
                 }
                 Err(fnv_codemod::MotionCallError::NoMotionTier) => {}
                 Err(e) => {
@@ -1589,6 +1643,27 @@ pub fn motion_prepare(
         info!("codemod motion: a mod's root motion carries actor {actor:08X}, standing: it gets a character");
     }
     frame.mod_carried = carried;
+}
+
+/// Start an asked-for motion capture, count its time down, and finish it
+/// (record and replay, `fnv_codemod::motion_capture`). Skeletons are sent
+/// again at its start, so the capture holds them.
+fn step_capture(frame: &mut MotionFrame, host: &mut fnv_codemod::Host) {
+    if let Some(secs) = frame.capture_request.take() {
+        if host.start_motion_capture() {
+            info!("codemod motion capture: recording {secs:.0} s");
+            frame.capture_left = Some(secs);
+            frame.sent_skeleton.clear();
+        }
+    }
+    let Some(left) = frame.capture_left.as_mut() else {
+        return;
+    };
+    *left -= frame.dt;
+    if *left <= 0.0 {
+        frame.capture_left = None;
+        frame.finished_capture = host.finish_motion_capture();
+    }
 }
 
 /// Stunned actors ([`MotionFrame::stunned`]) do not walk: their root motion
@@ -1655,7 +1730,14 @@ fn publish_posed(bridge: Option<Res<Phase4aBridge>>, mut posed: ResMut<PlayerPos
 /// Register the 0.4 resources and the prepare stage. Called by the launch
 /// when a 0.4 bridge is attached.
 pub fn install(app: &mut App) {
-    app.init_resource::<MotionFrame>()
+    let capture = std::env::var("NVF_PLAY_TEST_MOTION_CAPTURE")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|s| s.is_finite() && *s > 0.0);
+    app.insert_resource(MotionFrame {
+        capture_request: capture,
+        ..Default::default()
+    })
     .init_resource::<RootMotionOverride>()
     .init_resource::<PlayerPosedByMod>()
     .add_systems(Update, publish_posed.before(crate::PlaySet::Input))
@@ -2274,6 +2356,18 @@ mod tests {
         };
         frame.take_rig("m", vec![impulse(1), impulse(2)]);
         assert_eq!(frame.rig, vec![("m".to_owned(), impulse(1))]);
+    }
+
+    #[test]
+    fn debug_shapes_are_kept_for_the_frame_and_shown_only_in_dev_mode() {
+        let bridge = Phase4aBridge::default();
+        assert_eq!(bridge.debug_shown(), Some(false));
+        bridge.set_debug_shown(true);
+        assert_eq!(bridge.debug_shown(), Some(true));
+        let mut frame = MotionFrame::default();
+        let line = DebugShape::Line { from: [0.0; 3], to: [1.0; 3], color: [1.0; 4] };
+        frame.take_debug("m", vec![line.clone()]);
+        assert_eq!(frame.debug, [("m".to_owned(), line)]);
     }
 
     #[test]
