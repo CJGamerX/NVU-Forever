@@ -1,7 +1,7 @@
 # Bundled Script Host Notices
 
-NVForever ships one unified `wasm32-wasip2` script-host component serving both
-`api = "0.1"` and `api = "0.2"` code mods:
+NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
+0.1, 0.2, 0.3 and 0.3.1:
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 
@@ -27,13 +27,11 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The multiplayer-enabled `luau_host.wasm` was built for `wasm32-wasip2` with Rust
-1.100.1 and WASI SDK 34.0. It contains 2,358,265 bytes (SHA-256
-`babc20a84d058f62b14a15e47fe02d50a4618b70efbf65ac2f106a64c3334773`). The hosted builds at
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/48873567584> and
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/48997567124>
-verified this component. The multiplayer permission and backend checks run
-in the native host. The object-section observations below cover the earlier build.
+The bundled API 0.3.1 `luau_host.wasm` was built on Windows for `wasm32-wasip2`
+with Rust 1.100.1 and WASI SDK 34.0. It contains 2,357,832 bytes (SHA-256
+`0948dbeb69e11ca881284b7a6a0ea8466049c86a074dfd420b653534c77d3e6f`).
+The locked dependency graph is unchanged. The earlier link-map observations
+below apply to the earlier API 0.3 baseline.
 
 The [Apache-2.0 text](../../nvforever-codemod/LICENSE-APACHE) and the
 [MIT text](../../nvforever-codemod/LICENSE-MIT) accompany the SDK and are

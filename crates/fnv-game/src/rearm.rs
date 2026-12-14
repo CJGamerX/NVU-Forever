@@ -268,7 +268,7 @@ impl Game<'_> {
         let it = self.world.forms.item(weapon).filter(|i| i.kind == ItemKind::Weapon)?.clone();
         let restriction = self.combat_style(actor).map_or(0, |s| s.weapon_restrictions);
         let reach = crate::style_weapon::reach_of(self.data.weapon_anim_types.get(&weapon).copied());
-        if !it.drawable || it.not_for_npcs || condition <= 0.0 || !crate::style_weapon::allowed(restriction, reach) {
+        if !it.drawable || it.not_for_npcs || !it.can_hurt() || condition <= 0.0 || !crate::style_weapon::allowed(restriction, reach) {
             return None;
         }
         if !ammo_found && !self.accepted_ammo(weapon).is_empty() {

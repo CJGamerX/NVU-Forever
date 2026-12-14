@@ -155,7 +155,7 @@ StartCombat is called 938 times in the masters' scripts: quest fights now start 
   (36, 62), run up and stop about 60–70 units off (bodies just apart), about 20 blows,
   4 run/stop lines in all, and the player's step changed by actors about 12 times.
 
-- Smoke scenarios (`tools/smoke/scenarios.toml`): `combat-violet`, `combat-dogs`,
+- Smoke scenarios (`tools/smoke/scenarios/`): `combat-violet`, `combat-dogs`,
   `combat-sights` (§10.6), `provoked-yield` (§10.1–§10.2); the Fiends' `alert-fiend`
   and `cook-cook-camp` forbid or show no Combat ↔ Lost flicker (alert.md §8).
 
@@ -710,11 +710,26 @@ a way that stops short.
   stays hidden at the same spot and its wait goes on [design]
   (`fnv_game::combat_group::spot_check`, `Game::recheck_at_flee_spot`). Before, it hid
   until fCombatFleeWaitTime was over.
+- **Cornered is an event**, the target coming within the radius [documented: Confidence,
+  Flee Behavior, "An enemy comes within (gamesetting) distance"], not a check repeated
+  every update: an actor that stays cornered (flees on, finds no way and stands where it
+  is) is cornered again only after fCombatFleeWaitTime since the last time, a fresh hit
+  (which counts as that cornering: one hit, one boost) or the target leaving the radius
+  and coming back (`Game::cornered_anew`, `Flight::cornered`) [design, #7053: before, a
+  coward boosted every update turned to fight within four, and a child searched for a
+  way out every update]. **Leaving is distance, not sight** [design, #7930]: a target
+  still within the radius that the actor briefly cannot see (a pillar, a doorway)
+  corners it on none of those updates, and the last cornering stands, so sight coming
+  back is no new cornering; only the target out of the radius, or the fight gone Lost
+  (its detection's memory over) or the target gone from the drawn area
+  (`Game::threat_gone`), ends it. Before, one unseen update ended the cornering and the
+  next seen one boosted it again at once.
 - It does not attack while it flees.
 - **Children never fight** [owner decision 2026-11-13, #2438]: an actor whose race has
   the Child flag (`Game::never_fights`) fails every flee check, whatever its confidence,
   aggression or style, and makes its first one at once, unhurt (it takes no damage, so
-  the "once hurt" rule would never start it). At its flee spot it only flees on, and its
+  the "once hurt" rule would never start it). At its flee spot it only flees on (cornered,
+  once per fCombatFleeWaitTime or hit, as above), and its
   weapon stays away (`Game::wants_weapon_out`). It still turns hostile, so crime,
   faction and reputation rules are unchanged. Smoke `child-flees-never-fights`; what the
   original does is observer check 178. **Except a scripted fight** [owner decision
@@ -1106,7 +1121,7 @@ Unit tests: `fnv-nav` (`cover_edges_are_the_outline_of_listed_triangles_facing_o
 the search test now looks midway), nvforever (`combat_tactics` flank places, line of fire,
 peek points).
 
-Smoke scenarios (`tools/smoke/scenarios.toml`), observed on this branch 2026-10-12:
+Smoke scenarios (`tools/smoke/scenarios/`), observed on this branch 2026-10-12:
 
 - `battle-ncr-fiends`, `combat-cover`, `allies-alerted` (one run): six NCR troopers put
   1,900 units south of Cook-Cook's camp, the player unseen. The troopers notice the camp
@@ -1528,7 +1543,7 @@ charges … across open ground: no cover on the way`, `… guards … against �
   chance from FalloutNV.esm's default style (80 % and 40 %), no block against a gunman,
   the attack chance's recoil and during-block terms, a block from the front only, the
   guard post and its release, a bound's rules (gain, lane).
-- Smoke scenarios (`tools/smoke/scenarios.toml`): `combat-crouch` (the NCR troopers and
+- Smoke scenarios (`tools/smoke/scenarios/`): `combat-crouch` (the NCR troopers and
   the Fiends of §12.9 crouch to fire, and stand up), `combat-block` (the same two groups
   with `--actor-weapons none`: fists against fists, blocks and recoils), and
   `combat-bound` (melee fighters against gunmen at a distance: bounds or a charge, no
@@ -1779,8 +1794,19 @@ beyond that distance. Log: `npc combat: … rushes … from … units (… %)`.
 
 [documented: Combat Style, Advanced]: base + mult × fatigue percent is added to the
 power attack chance, for people (§10.4, with the recoil and unconscious bonuses) and for
-creatures (their style's chance). The masters' 5 and −10 make a rested actor's chance 5
-points higher than before.
+creatures, with the same bonuses (#7371). The masters' 5 and −10 make a rested actor's
+chance 5 points higher than before. A style's Power Attack % Chance of 0 is never, for
+creatures as for people (#7371): FalloutNV.esm's fire ants, raven, street securitron,
+Protectrons, Mister Gutsies, turrets, Liberty Prime and `VCSUnaggressive` set 0
+[observed: `fnvtool esm decode`, 11 of the 84 CSTY records]. All of them but
+`VCSUnaggressive` carry a non-zero Power Attack Fatigue Modifier, and most the recoil and
+unconscious bonuses too [observed: `fnvtool esm decode --edid`, the same 11 records,
+2026-12-13], so a 0 that only started the sum would still make them power attack about one
+blow in twenty. We read the 0 as never instead: neither the modifier nor the bonuses are
+added to it (`combat_style::power_attack_chance`) [hypothesis: those are fighters with no
+power attack of their own; an observer check could settle it]. Before, a creature read a
+style's 0 as no style and took the 25 % fallback, which is now only for a creature with
+no style record at all.
 
 ### 17.4 Combat Radius
 
@@ -2019,7 +2045,9 @@ bloatfly and protectron folders also keep stance clips there.
 
 - A creature without a drawable weapon gets as its arms each embedded weapon it carries
   whose stance its skeleton has (root or `specialanims`), and its own attack where its
-  folder has `h2hattack…` clips (a fire gecko bites and breathes fire).
+  folder has `h2hattack…` clips (a fire gecko bites and breathes fire). Only weapons its
+  weapon list (CREA LNAM) holds count (#6656, spec-notes/creature-weapon-list.md): the
+  golden geckos carry the fire geckos' breath with no list, and only bite.
 - The arm in use is drawn as a weapon without a model (its stance's draw cycle and aim);
   `npc_combat` fights with it as with any weapon: a gun shoots its projectile from the
   WEAP NNAM node, a melee weapon strikes with its damage and reach, its clips are the

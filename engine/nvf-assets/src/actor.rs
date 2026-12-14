@@ -115,6 +115,20 @@ pub struct PartShape {
 }
 
 impl PartShape {
+    /// For tests in other crates (nvforever player_body.rs): a skinned shape named `name`
+    /// drawing mesh `cpu` (its `mesh` handle the default) with `partitions` and bones
+    /// `bones`, no material, no transform.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn fixture(name: &str, cpu: Mesh, partitions: Vec<Partition>, bones: Vec<String>) -> Self {
+        PartShape {
+            name: Some(name.into()), mesh: Handle::default(), material: Handle::default(),
+            props: Props::default(), cpu: Arc::new(cpu), skin: Some((Handle::default(), bones)), skin_blocks: Vec::new(),
+            transform: Affine3A::IDENTITY, cap: false, partitions: Arc::new(partitions),
+            ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0,
+        }
+    }
+
     /// The look its material stores, for clips that drive it (`material_anim`).
     pub fn stored_look(&self) -> crate::material_anim::StoredLook {
         let (emissive, mult) = self.props.emissive_parts();

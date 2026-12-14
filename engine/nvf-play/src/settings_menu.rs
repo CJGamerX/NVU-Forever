@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(row("button-style").shown_with, Some(controller));
         assert_eq!(row("upscaler-quality").shown_with, Some(menu::Rule {
             parent: "upscaler".into(),
-            choices: vec!["FSR 3.1".into(), "DLSS".into(), "SGSR 2".into(), "MetalFX".into()],
+            choices: vec!["FSR 3.1".into(), "DLSS".into(), "SGSR 2".into(), "Bilinear".into(), "MetalFX".into()],
             why: String::new(),
         }));
         assert!(row("a-later-row").shown_with.is_none());
