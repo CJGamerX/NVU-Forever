@@ -2486,7 +2486,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             })
         });
         // The normal map's tangents: those the file stores (crate::tangents).
-        let (mut material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored));
+        let (mut material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored, crate::tangents::Shapes::Models));
         if !rejected.accept_mesh(o.block, &mesh) {
             continue;
         }

@@ -3137,6 +3137,21 @@ fn a_sandbox_without_wandering_takes_turns_at_the_chair_and_the_idle_marker() {
     assert!(s.ai.agents[&FormId(R_SB_OBJECTS)].walker.travelled > 100.0);
 }
 
+/// #7351: a chair flagged Ignored By Sandbox (XIBS) is never used by a sandboxer; the
+/// idle marker it may also use still is (Nipton's captives' restraint markers, which a
+/// Legion decanus's sandbox took).
+#[test]
+fn a_sandboxer_leaves_furniture_flagged_ignored_by_sandbox() {
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(CHAIR_C)).expect("the chair").ignored_by_sandbox = true;
+    let mut s = sim(&f, &[R_SB_OBJECTS]);
+    s.run(600.0);
+    let did = doings(&s, R_SB_OBJECTS);
+    assert!(did.iter().any(|d| matches!(d, Doing::AtIdleMarker(m) if m.0 == IDLE_C)), "{did:?}");
+    assert!(!did.iter().any(|d| matches!(d, Doing::Sitting(_))), "{did:?}");
+    assert!(s.events(R_SB_OBJECTS).iter().all(|e| !matches!(e, AiEvent::Furniture { furniture: Some(_) })));
+}
+
 #[test]
 fn an_idle_marker_turns_the_actor_its_way() {
     let f = fixture();
