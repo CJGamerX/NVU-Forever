@@ -244,7 +244,7 @@ observed: the five casinos]:
 
 - `fnv_game::slots` unit tests: the record's stops dealt onto a reel, every payout row,
   cherries from the left, steps and limits.
-- Smoke `slots` (tools/smoke/scenarios.toml): a slot machine at The Tops (0x0016546A in
+- Smoke `slots` (tools/smoke/scenarios/): a slot machine at The Tops (0x0016546A in
   `TOPSCasino`) activated with 200 chips: its script opens the menu (bets 1 to 75) with
   the help the first time, a spin of 5 made to stop on three oranges pays 800, a spin
   made to stop on a cherry in the left place pays 10, a losing spin; screenshots of the

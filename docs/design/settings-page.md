@@ -653,7 +653,7 @@ Smoke scenarios: `settings-layout`, `settings-headings`, `settings-scroll-headin
 `settings-changed`, `settings-heading-pointer`, `settings-search-language`,
 `settings-reopen`, `settings-tab-write` and `settings-tab-read` (a pair), `settings-rail-hover`,
 `settings-note-budget`, `settings-layout-ultrawide`
-(tools/smoke/scenarios.toml).
+(tools/smoke/scenarios/).
 
 ## 10. The notes: short, within a budget (#2377)
 
