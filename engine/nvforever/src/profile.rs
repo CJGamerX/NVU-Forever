@@ -378,6 +378,7 @@ impl Plugin for ProfilePlugin {
                 count_material_type::<crate::water::WaterMaterial>,
                 count_material_type::<crate::sky::SkyMaterial>,
                 count_material_type::<crate::grass::GrassMaterial>,
+                count_material_type::<crate::grass::GrassInstancedMaterial>,
                 count_material_type::<crate::tree::LeafMaterial>,
                 count_material_type::<crate::tree::BarkMaterial>,
                 count_material_type::<crate::tree::BillboardMaterial>,
