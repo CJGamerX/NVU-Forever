@@ -65,6 +65,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
+use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
 use crate::seam::{Admission, Admit, Transport};
 use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, VoiceFrame};
@@ -165,6 +166,8 @@ pub const EVENTS_MAX: usize = 4096;
 /// a second of five talkers at 50 frames a second, so a stalled game never fills
 /// [`EVENTS_MAX`] with voice].
 pub const VOICE_EVENTS_MAX: usize = 256;
+/// Optional item-use events waiting for the game at most; the oldest are dropped first [design].
+pub const ITEM_USE_EVENTS_MAX: usize = 64;
 
 /// Where a player is: an interior cell, or a worldspace (exterior), by FormID in the
 /// game's load order. Both games must run the same load order for the IDs to agree.
@@ -703,6 +706,9 @@ pub enum Msg {
     /// One frame of proximity voice ([`crate::voice`]), unreliable: a guest's to the host,
     /// and from it to the other players. Sent once, never resent.
     Voice(VoiceFrame),
+    /// One animated item-use event ([`crate::item_use`]), optional kind-32 lane: a guest's
+    /// to the host, and from it to the other guests that negotiated the lane.
+    ItemUse(ItemUse),
 }
 
 impl Msg {
@@ -733,6 +739,7 @@ impl Msg {
             Msg::ReviveAnswer { .. } => Kind::ReviveAnswer,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
+            Msg::ItemUse(_) => Kind::ItemUse,
         }
     }
 }
@@ -816,6 +823,10 @@ pub enum Event {
     /// ones dropped). On the host, a guest's reaches the other players only through
     /// [`Session::relay_voice`].
     Voice(VoiceFrame),
+    /// An animated item use from player `item.player`, taken once and in order on the
+    /// optional lane. On the host, a guest's reaches the other guests only through
+    /// [`Session::relay_item_use`].
+    ItemUse(ItemUse),
 }
 
 impl Event {
@@ -826,7 +837,7 @@ impl Event {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
             Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
         }
     }
 
@@ -1003,6 +1014,9 @@ pub struct Session {
     /// The voice lane: the local frames' numbers and the order check on those heard.
     voice_out: VoiceSender,
     voice_in: VoiceReceiver,
+    /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
+    item_use_out: ItemUseSender,
+    item_use_in: ItemUseReceiver,
 }
 
 impl Session {
@@ -1059,6 +1073,8 @@ impl Session {
             started: Instant::now(),
             voice_out: VoiceSender::default(),
             voice_in: VoiceReceiver::default(),
+            item_use_out: ItemUseSender::default(),
+            item_use_in: ItemUseReceiver::default(),
         }
     }
 
@@ -1071,6 +1087,7 @@ impl Session {
             return false;
         }
         self.host_agreement = None;
+        self.item_use_in.clear();
         self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
@@ -1425,6 +1442,29 @@ impl Session {
         }
     }
 
+    /// This player's own animated item use (`kind` in [`item_use::use_kind`]): to the host,
+    /// or from the host to every guest that negotiated the lane ([`COPIES`] times). False
+    /// when `kind` has no animation, this player has no id yet, or a guest is awaiting
+    /// negotiation.
+    pub fn send_item_use(&mut self, kind: u8) -> bool {
+        let Some(id) = self.id() else { return false };
+        if !self.is_host() && self.host_agreement.is_none() {
+            return false;
+        }
+        let Some(item) = self.item_use_out.next(id, kind) else { return false };
+        self.to_all_copies(&Msg::ItemUse(item));
+        true
+    }
+
+    /// Guest `except`'s [`Event::ItemUse`], once taken: to every other guest that negotiated
+    /// the lane ([`COPIES`] times; host only).
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        if !self.is_host() || except == 0 || item.player != except || !item_use::use_kind::valid(item.kind) {
+            return;
+        }
+        self.relay_from(except, &Msg::ItemUse(item));
+    }
+
     /// Guest `except`'s door [`Event::Door`], once the game's own checks passed: to every
     /// other guest ([`COPIES`] times; host only).
     pub fn relay_door(&mut self, except: u8, reference: u32, open: bool) {
@@ -1522,6 +1562,7 @@ impl Session {
             if id.is_some() && !*host_lost && silent >= LOST_AFTER {
                 *host_lost = true;
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostLost);
             }
@@ -1692,6 +1733,9 @@ impl Session {
         if matches!(msg, Msg::Voice(_)) && !self.supports(to, features::VOICE) {
             return;
         }
+        if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
+            return;
+        }
         let bytes = encode(msg);
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
@@ -1734,9 +1778,10 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
-        // A player that left starts its voice frames from the start when it comes back.
+        // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
+            self.item_use_in.forget(*id);
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
@@ -1762,6 +1807,16 @@ impl Session {
             let held = self.events.iter().filter(|o| matches!(o, Event::Voice(_))).count();
             if held >= VOICE_EVENTS_MAX {
                 if let Some(i) = self.events.iter().position(|o| matches!(o, Event::Voice(_))) {
+                    self.events.remove(i);
+                    self.events_dropped += 1;
+                }
+            }
+        }
+        // Optional item-use events never crowd out core events either.
+        if matches!(e, Event::ItemUse(_)) {
+            let held = self.events.iter().filter(|o| matches!(o, Event::ItemUse(_))).count();
+            if held >= ITEM_USE_EVENTS_MAX {
+                if let Some(i) = self.events.iter().position(|o| matches!(o, Event::ItemUse(_))) {
                     self.events.remove(i);
                     self.events_dropped += 1;
                 }
@@ -1841,8 +1896,9 @@ impl Session {
                     let back = std::mem::take(&mut p.lost);
                     self.last_names = None;
                     self.guard.forget(id);
-                    // A game started again numbers its voice frames from 0 (voice::Sender), so the order check forgets the old run.
+                    // A game started again numbers its voice and item-use runs from 0, so the order checks forget the old run.
                     self.voice_in.forget(id);
+                    self.item_use_in.forget(id);
                     self.push_event(Event::RelReset { id });
                     if back {
                         self.push_event(Event::Back(id));
@@ -2006,6 +2062,13 @@ impl Session {
                     self.push_event(Event::Voice(f));
                 }
             }
+            // Checked by the guard (valid kind, the sender's own id, rate); duplicates and
+            // older copies end here, the rest wait for [`Session::relay_item_use`].
+            Msg::ItemUse(u) => {
+                if peer.is_some() && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
+                }
+            }
         }
     }
 
@@ -2087,6 +2150,7 @@ impl Session {
                 *gone = true;
                 *id = None;
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
@@ -2134,6 +2198,7 @@ impl Session {
             Msg::Who => {
                 let Role::Guest { asked, last_hello, .. } = &mut self.role else { return };
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
@@ -2295,6 +2360,12 @@ impl Session {
             Msg::Voice(f) => {
                 if Some(f.player) != me && self.voice_in.take(f.player, f.seq, now) {
                     self.push_event(Event::Voice(f));
+                }
+            }
+            // From the host: the item user is another player (never this one).
+            Msg::ItemUse(u) => {
+                if Some(u.player) != me && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
                 }
             }
             // A guest's messages, for the host only.
@@ -2578,6 +2649,16 @@ impl Link {
     /// [`Session::relay_voice`].
     pub fn relay_voice(&self, except: u8, frame: VoiceFrame) {
         self.with(|s| s.relay_voice(except, frame));
+    }
+
+    /// [`Session::send_item_use`].
+    pub fn send_item_use(&self, kind: u8) -> bool {
+        self.with(|s| s.send_item_use(kind))
+    }
+
+    /// [`Session::relay_item_use`].
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        self.with(|s| s.relay_item_use(except, item));
     }
 
     /// [`Session::relay_door`].
@@ -2898,6 +2979,14 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.extend_from_slice(&body);
             }
         }
+        Msg::ItemUse(u) => {
+            if let Some(body) = item_use::encode(u) {
+                b.push(32);
+                b.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
         Msg::Actors { seq, ms, poses } => {
             b.push(31);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -3136,10 +3225,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             Msg::Actors { seq, ms, poses }
         }
         32 => {
-            let (features::VOICE, body) = extension(b)? else { return None };
-            let f = voice::decode(body)?;
+            let (id, body) = extension(b)?;
+            let msg = match id {
+                features::VOICE => Msg::Voice(voice::decode(body)?),
+                features::ITEM_USE => Msg::ItemUse(item_use::decode(body)?),
+                _ => return None,
+            };
             r.0 = &[];
-            Msg::Voice(f)
+            msg
         }
         _ => return None,
     };
@@ -3292,6 +3385,8 @@ mod tests {
             },
             Msg::State { id: 0, seq: 3, state: PlayerState { flags: flag::LIGHT, light: GREEN_POINT, ..state(5.0) } },
             Msg::State { id: 1, seq: 4, state: PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) } },
+            Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
+            Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Bye { id: 3 },
         ] {
             assert_eq!(decode(&encode(&msg)), Some(msg));
@@ -4696,5 +4791,83 @@ mod tests {
         clock += GRACE + Duration::from_secs(1);
         a.tick(clock);
         assert!(a.take_events().contains(&Event::HostGone));
+    }
+
+    /// The host's checks on a guest's item-use events: sender must match the guest's id,
+    /// kind and body length must be valid, and flooding is rate-limited; valid copies are
+    /// taken once.
+    #[test]
+    fn the_host_checks_a_guests_item_uses() {
+        use crate::item_use::use_kind;
+        let (hub, mut host, _a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        let bad = host.bad_messages(1);
+        let raw_item_use = |body: &[u8]| {
+            let mut p = MAGIC.to_vec();
+            p.push(32);
+            p.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+            p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            p
+        };
+        // Spoofed player id, invalid kind (0 and 4), and truncated/oversized bodies.
+        for packet in [
+            encode(&Msg::ItemUse(ItemUse { player: 0, seq: 0, kind: use_kind::EAT })),
+            encode(&Msg::ItemUse(ItemUse { player: 2, seq: 1, kind: use_kind::DRINK })),
+            raw_item_use(&[1, 2, 0, use_kind::NONE]),
+            raw_item_use(&[1, 3, 0, use_kind::INJECT + 1]),
+            raw_item_use(&[1, 4, 0]),
+            raw_item_use(&[1, 5, 0, use_kind::EAT, 0]),
+        ] {
+            raw.send_to(&packet, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))));
+        assert_eq!(host.bad_messages(1), bad + 6);
+        // Duplicate copies of a valid use produce a single Event::ItemUse.
+        let valid = encode(&Msg::ItemUse(ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }));
+        for _ in 0..COPIES {
+            raw.send_to(&valid, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let got: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(got, vec![ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }]);
+    }
+
+    /// Item uses cross the host relay once per use across UDP copies, and leaving forgets
+    /// the peer's run so a rejoin starts cleanly at seq 0.
+    #[test]
+    fn item_use_crosses_the_relay_once_per_use_and_forgets_on_leave() {
+        use crate::item_use::use_kind;
+        let (mut host, mut guests, _) = host_and(2);
+        let (mut a, mut b) = (guests.remove(0), guests.remove(0));
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        assert!(a.send_item_use(use_kind::DRINK));
+        assert!(!a.send_item_use(use_kind::NONE));
+        host.tick(clock);
+        let host_uses: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(host_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        host.relay_item_use(host_uses[0].player, host_uses[0]);
+        a.tick(clock);
+        b.tick(clock);
+        assert!(!a.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))), "sender does not hear its own relay");
+        let b_uses: Vec<_> = b.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(b_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        // Leaving resets the receiver's sequence state for that peer.
+        host.push_event(Event::Left(1));
+        assert!(host.item_use_in.take(1, 0, clock));
     }
 }

@@ -273,7 +273,7 @@ fn reach(phys: &mut PhysState, face: [f32; 3], want: [f32; 3]) -> f32 {
     if len < 1e-3 {
         return len;
     }
-    let filter = Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     match phys.ray(face, d, len + WALL_MARGIN, filter) {
         Some(h) => (h.distance - WALL_MARGIN).max(0.0).min(len),
         None => len,

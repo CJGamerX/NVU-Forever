@@ -993,3 +993,25 @@ impl FurnitureFacts for NoChair {
         Fit::Unsupported
     }
 }
+
+/// A Use Item At whose thing is an idle marker: there, the actor faces the marker's way
+/// and stands at it for the engine's idles (`Ai::idle_marker`, #5544).
+#[test]
+fn use_item_at_an_idle_marker_stands_at_it() {
+    let mut f = fixture();
+    let marker_base = FormId(0x9F0);
+    f.data.idle_markers.insert(marker_base, fnv_game::package::IdleCollection::default());
+    let r = f.refs.refs.get_mut(&FormId(R_CHAIR)).unwrap();
+    r.base = marker_base;
+    r.rot[2] = 1.5;
+    let mut s = sim(&f, &[R_SITTER_NAMED]);
+    let actor = FormId(R_SITTER_NAMED);
+    assert_eq!(s.ai.idle_marker(&s.game, actor), None);
+    s.run(15.0);
+    assert!(s.events(R_SITTER_NAMED).iter().any(|e| matches!(e, AiEvent::UsesAt { thing: Some(t), .. } if t.0 == R_CHAIR)), "{:?}", s.events(R_SITTER_NAMED));
+    assert_eq!(s.ai.agents[&actor].using, None);
+    // Turned to the marker's way (`face_to`, cleared once the turn is done).
+    let heading = s.ai.agents[&actor].walker.heading;
+    assert!((heading - 1.5).abs() < 0.01, "{heading}");
+    assert_eq!(s.ai.idle_marker(&s.game, actor), Some(FormId(R_CHAIR)));
+}

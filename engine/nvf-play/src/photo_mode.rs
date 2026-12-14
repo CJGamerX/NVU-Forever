@@ -1686,7 +1686,7 @@ fn place(
     // Walls stop the camera; actors and the player's own capsule do not (`no_actors`: on
     // the ship line the rays meet the characters' capsules, which pulled the orbit camera
     // in to the back of the player's head [observed 2026-11-13, ship frame run]).
-    let filter = Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), no_actors: true, ..Default::default() };
+    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), no_actors: true, ..Default::default() };
     let mut reach = |from: [f32; 3], to: [f32; 3]| -> [f32; 3] {
         let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -2654,11 +2654,14 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     roots: Query<Entity, OwnRoots>,
-    (mut kit, mut shown, glyphs): (Local<Option<Kit>>, Local<Option<String>>, Res<crate::pad::PadGlyphs>),
+    (mut kit, mut shown, glyphs): (Local<crate::interface::Kept<Kit>>, Local<Option<String>>, Res<crate::pad::PadGlyphs>),
 ) {
     let controller = bindings.device == InputDevice::Controller;
-    let key = view_key(&photo, controller);
-    if key == *shown {
+    // With Sharp, the view's pixels and the letters too: its lines are baked for them
+    // (`crate::vector_menu::DrawnFor`).
+    let key = view_key(&photo, controller).map(|k| if crate::vector_menu::on() { format!("{k}:{:?}", crate::vector_menu::drawn_for()) } else { k });
+    // New letters (`crate::vector_font::screen_face`): drawn again.
+    if key == *shown && !(key.is_some() && kit.stale()) {
         return;
     }
     for e in &roots {
@@ -2669,7 +2672,7 @@ fn draw(
         return;
     }
     let bc = crate::interface::bc_supported(formats.as_deref());
-    let kit = kit.get_or_insert_with(|| Kit::load(data.as_deref(), &mut images, bc));
+    let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
     let mut c = Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
     spawn_panel(&mut commands, &mut c, &photo, controller);
     if photo.settings.grid() {
@@ -2753,6 +2756,39 @@ fn spawn_grid(commands: &mut Commands) {
     });
 }
 
+/// A line `w` long with Sharp on: the kit's, square-ended with the dark glow.
+fn sharp_rule(w: f32) -> crate::vector_menu::Drawing {
+    crate::vector_menu::Drawing::new(w, crate::vector_menu::LINE).hline(0.0, w, 0.0)
+}
+
+/// The slider's knob, the pictures' 6 by 18, its middle on the track's.
+const KNOB: Vec2 = Vec2::new(6.0, 18.0);
+
+/// A slider's track `w` long with Sharp on, its middle where the picture's 2-high track had
+/// it (1 under `ty`): the dim track the kit's line ([`sharp_rule`]), and over it the part up
+/// to `share` the same line lit with the knob at its end ([`sharp_slider_lit`]), in
+/// `colours.1` [design: "check all box UIs and make sure they
+/// have their Sharp font version"].
+fn sharp_slider(p: &mut ChildSpawnerCommands, c: &mut Ctx, x: f32, ty: f32, w: f32, share: f32, colours: (Color, Color)) {
+    let mid = ty + 1.0;
+    crate::vector_menu::spawn(p, &sharp_rule(w), x, mid - crate::vector_menu::LINE / 2.0, colours.0, c.images);
+    crate::vector_menu::spawn(p, &sharp_slider_lit(w, share), x - KNOB.x / 2.0, mid - KNOB.y / 2.0, colours.1, c.images);
+}
+
+/// The lit part of [`sharp_slider`]'s track `w` long, in a box the knob's height (its middle
+/// the track's) from half the knob before the track's start: the line from the start to
+/// `share` of it and the knob centred on that end.
+fn sharp_slider_lit(w: f32, share: f32) -> crate::vector_menu::Drawing {
+    let (line, half, end) = (crate::vector_menu::LINE, KNOB.x / 2.0, w * share.clamp(0.0, 1.0));
+    let mid = KNOB.y / 2.0;
+    let d = crate::vector_menu::Drawing::new(w + KNOB.x, KNOB.y).block(end, 0.0, end + KNOB.x, KNOB.y);
+    if end > 0.0 {
+        d.block(half, mid - line / 2.0, half + end, mid + line / 2.0)
+    } else {
+        d
+    }
+}
+
 /// A row of a tab whose rows scroll (Lights, Path): its label, its value, the slider's place
 /// when it has a track, whether it can do anything now, and whether its value sits between
 /// arrows (it changes with Left/Right).
@@ -2824,6 +2860,10 @@ const TAB_GAP: f32 = 16.0;
 
 fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: bool) {
     let bright = amber(255.0);
+    // Sharp: the tab's underline, the line under the tabs and the sliders in vector, square
+    // ended with the dark glow ([`sharp_rule`], [`sharp_slider`]); the game's font keeps
+    // upstream's pictures.
+    let sharp = crate::vector_menu::on();
     let dim = amber(DIM);
     let tab = f.tab();
     let rows = tab.settings();
@@ -2863,12 +2903,20 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
                 let on = t == tab;
                 c.text_in(p, FontKind::Menu, t.label(), x, y - 6.0, false, if on { bright } else { dim });
                 if on {
-                    c.image(p, "interface\\shared\\line\\solid.dds", at(x, y + 28.0, w, 3.0), bright);
+                    if sharp {
+                        crate::vector_menu::spawn(p, &sharp_rule(w), x, y + 28.0, bright, c.images);
+                    } else {
+                        c.image(p, "interface\\shared\\line\\solid.dds", at(x, y + 28.0, w, 3.0), bright);
+                    }
                 }
                 x += w + gap;
             }
             y += tabs_h;
-            c.image(p, "interface\\shared\\line\\solid.dds", at(PAD, y - 12.0, panel_w - 2.0 * PAD, 2.0), dim);
+            if sharp {
+                crate::vector_menu::spawn(p, &sharp_rule(panel_w - 2.0 * PAD), PAD, y - 12.0 + 1.0 - crate::vector_menu::LINE / 2.0, dim, c.images);
+            } else {
+                c.image(p, "interface\\shared\\line\\solid.dds", at(PAD, y - 12.0, panel_w - 2.0 * PAD, 2.0), dim);
+            }
             let track_w = panel_w - 2.0 * PAD - 24.0;
             if !list.is_empty() {
                 // The Lights and Path rows scroll: as many as the longest other tab, round
@@ -2890,9 +2938,13 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
                     } else if let Some(share) = r.track {
                         c.text_in(p, FontKind::Menu, &r.text, panel_w - PAD, y, true, col);
                         let ty = y + TRACK_DROP;
-                        c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty, track_w, 2.0), dim);
-                        c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty - 1.0, track_w * share, 4.0), col);
-                        c.image(p, "interface\\shared\\line\\solid.dds", at(x + track_w * share - 3.0, ty - 8.0, 6.0, 18.0), col);
+                        if sharp {
+                            sharp_slider(p, c, x, ty, track_w, share, (dim, col));
+                        } else {
+                            c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty, track_w, 2.0), dim);
+                            c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty - 1.0, track_w * share, 4.0), col);
+                            c.image(p, "interface\\shared\\line\\solid.dds", at(x + track_w * share - 3.0, ty - 8.0, 6.0, 18.0), col);
+                        }
                     } else if r.arrows {
                         c.text_in(p, FontKind::Menu, &format!("< {} >", r.text), panel_w - PAD, y, true, col);
                     } else {
@@ -2924,10 +2976,14 @@ fn spawn_panel(commands: &mut Commands, c: &mut Ctx, f: &PhotoMode, controller: 
                 } else {
                     c.text_in(p, FontKind::Menu, &f.settings.text(s), panel_w - PAD, y, true, col);
                     let ty = y + TRACK_DROP;
-                    c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty, track_w, 2.0), dim);
-                    let share = f.settings.share(s);
-                    c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty - 1.0, track_w * share, 4.0), col);
-                    c.image(p, "interface\\shared\\line\\solid.dds", at(x + track_w * share - 3.0, ty - 8.0, 6.0, 18.0), col);
+                    if sharp {
+                        sharp_slider(p, c, x, ty, track_w, f.settings.share(s), (dim, col));
+                    } else {
+                        c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty, track_w, 2.0), dim);
+                        let share = f.settings.share(s);
+                        c.image(p, "interface\\shared\\line\\solid.dds", at(x, ty - 1.0, track_w * share, 4.0), col);
+                        c.image(p, "interface\\shared\\line\\solid.dds", at(x + track_w * share - 3.0, ty - 8.0, 6.0, 18.0), col);
+                    }
                 }
                 y += ROW_STEP;
             }
@@ -2971,6 +3027,25 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn the_sharp_sliders_lit_line_ends_under_its_knob() {
+        use crate::vector_menu::LINE;
+        let rect = |p: &crate::vector_hud::Part| match &p.form {
+            crate::vector_hud::Form::Rect(r) => *r,
+            _ => panic!("a block is a rectangle"),
+        };
+        // Drawn from half a knob before the track: the track's start at KNOB.x / 2.
+        let d = sharp_slider_lit(300.0, 0.25);
+        let (knob, lit) = (rect(&d.parts[0]), rect(&d.parts[1]));
+        assert_eq!(knob, Rect::new(75.0, 0.0, 75.0 + KNOB.x, KNOB.y), "the knob centred on the lit line's end");
+        assert_eq!(lit, Rect::new(KNOB.x / 2.0, (KNOB.y - LINE) / 2.0, KNOB.x / 2.0 + 75.0, (KNOB.y + LINE) / 2.0));
+        assert_eq!(lit.center().y, knob.center().y, "on the knob's middle, the track's");
+        // At nothing: the knob alone at the start.
+        let d = sharp_slider_lit(300.0, 0.0);
+        assert_eq!(d.parts.len(), 1);
+        assert_eq!(rect(&d.parts[0]).center().x, KNOB.x / 2.0);
+    }
 
     #[test]
     fn alone_photo_mode_holds_the_world_and_in_co_op_only_the_view() {

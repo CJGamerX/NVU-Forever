@@ -496,7 +496,7 @@ struct SightFilters {
 
 impl SightFilters {
     fn of(phys: &PhysState) -> SightFilters {
-        let mut walk = Filter { exclude_layers: layers::character_ignores().union(layers::actor_volumes()).union(see_through()), ..Default::default() };
+        let mut walk = Filter { exclude_layers: layers::object_ignores().union(layers::actor_volumes()).union(see_through()), ..Default::default() };
         walk.exclude.extend(phys.player.as_ref().map(|c| c.key()));
         let statics = Filter { no_actors: true, ..walk.clone() };
         SightFilters { walk, statics }

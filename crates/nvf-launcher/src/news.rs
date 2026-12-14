@@ -470,6 +470,29 @@ pub fn fetch_nightly_latest() -> Result<Option<Latest>, String> {
     }
 }
 
+/// Every published nightly, for the nightly launcher's picker (#8081). The repository keeps
+/// the newest 7 (`tools/release/nightly.py prune --keep 7`); one page of 30 holds them all.
+pub const NIGHTLY_RELEASES: &str = "https://api.github.com/repos/LootJunkieAzza/NVForever-Nightly/releases?per_page=30";
+
+/// The nightlies in a `releases` list, newest build id first; drafts and other tags are left out.
+pub fn parse_nightly_list(text: &str) -> Result<Vec<Latest>, String> {
+    let all: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|e| format!("nightlies: {e}"))?;
+    let mut out: Vec<Latest> = all.iter().filter_map(|r| parse_nightly_latest(&r.to_string()).ok().flatten()).collect();
+    out.sort_by(|a, b| cmp_versions(&b.version, &a.version));
+    out.dedup_by(|a, b| a.version == b.version);
+    Ok(out)
+}
+
+/// The published nightlies, newest first; empty when there are none yet.
+#[cfg(feature = "desktop")]
+pub fn fetch_nightly_list() -> Result<Vec<Latest>, String> {
+    match get_text(&agent(), NIGHTLY_RELEASES) {
+        Ok(text) => parse_nightly_list(&text),
+        Err(e) if e.contains("404") => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// The site's next release, if it announces one.
 #[cfg(feature = "desktop")]
 pub fn fetch_next_release() -> Result<Option<NextRelease>, String> {
@@ -586,5 +609,15 @@ mod tests {
             assert_eq!(parse_nightly_latest(bad).unwrap(), None, "{bad}");
         }
         assert!(is_build_id("20261212.1") && !is_build_id("0.9.2") && !is_build_id("20261212.") && !is_build_id("20261212"));
+    }
+
+    #[test]
+    fn the_nightly_list_is_newest_first_and_nightlies_only() {
+        let text = r#"[{"tag_name":"nightly-20261212.1"},{"tag_name":"nightly-20261213.2"},{"tag_name":"v0.9.2"},
+            {"tag_name":"nightly-20261214.1","draft":true},{"tag_name":"nightly-20261213.1"},{"tag_name":"nightly-20261213.2"}]"#;
+        let ids: Vec<String> = parse_nightly_list(text).unwrap().into_iter().map(|l| l.version).collect();
+        assert_eq!(ids, ["20261213.2", "20261213.1", "20261212.1"]);
+        assert_eq!(parse_nightly_list("[]").unwrap(), Vec::new());
+        assert!(parse_nightly_list("{}").is_err());
     }
 }
