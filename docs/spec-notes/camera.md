@@ -122,7 +122,11 @@ is not covered: the frames show no weapon.
 - NVForever (on by default, settings page, `--no-true-iron-sights`): the arms rig's
   `Bip01 Translate` is turned about the sighting node so the barrel's axis lies along
   the view and moved so the node lands on the camera node, eased in with the zoom
-  [design]. A lever-action rifle's node is on the receiver, so with it on the eye the
+  [design]. The barrel's axis is always taken from the weapon root (`+X` of the `Weapon`
+  node, matching `Rig::weapon_aim_at`), not from `##SightingNode`'s immediate parent,
+  while the sighting point itself is evaluated along the node's path under `Weapon`
+  [design], so animated intermediate helper nodes above `##SightingNode` move the
+  sighting point without tilting the barrel axis off the weapon root. A lever-action rifle's node is on the receiver, so with it on the eye the
   gripping hand came to the eye's depth (Trail Carbine 0.35 units ahead, Cowboy
   Repeater −1.6; Varmint Rifle 14.8) [observed: the motion trace, 2026-11-17] and the
   right forearm, reaching back past the camera, filled the bottom of the view (the
