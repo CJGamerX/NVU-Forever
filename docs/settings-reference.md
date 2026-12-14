@@ -1123,7 +1123,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   (the default) is the single list beside the pause column, as the page was before #7674.
   Advanced lays the rows in columns (as many as the view's width allows, up to three) beside
   the pause column, which keeps its place, puts the rail (Search, Changed, the tabs) in
-  a row of framed buttons across the top, and draws the page a little smaller to fit them. The page keeps the view it was left in for the rest of the run
+  a row of framed buttons across the top, and draws the page a little smaller to fit them, its rows spaced a little apart; a name too long for its
+  row goes on two smaller lines rather than being cut (owner 2026-12-14). The page keeps the view it was left in for the rest of the run
   (owner 2026-12-13). The View button stands apart at the top right, in the same place in
   both views (owner 2026-12-14). The launcher shows every row as one list whatever this says.
 - Registered in `engine/nvf-play/src/pause.rs`

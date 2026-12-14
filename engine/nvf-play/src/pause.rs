@@ -1365,6 +1365,11 @@ const ROW_BASE: f32 = 820.0;
 const LABEL_GAP: f32 = 16.0;
 const LABEL_MIN: f32 = 160.0;
 const CUT_MARK: &str = "...";
+/// A row narrower than [`ROW_BASE`] (a column of the Advanced view) takes the difference, up
+/// to this much, from its list's box and its slider's meter, so its label keeps the room
+/// [design: owner 2026-12-14, "is there anyway we can get the setting name to not be cut
+/// off"]. The meter keeps a little more than [`METER_MIN`] for wide words.
+const VALUE_NARROW_MAX: f32 = METER_WIDTH - METER_MIN - 4.0;
 /// A value's text keeps this far from the row's right end, and a slider's words this far
 /// from its right arrow [design: #2377].
 const VALUE_PAD: f32 = 6.0;
@@ -1828,7 +1833,7 @@ impl PauseView {
     /// the layout's; with columns, every column's lines (#7674).
     fn lines(&self) -> usize {
         if self.lines == 0 {
-            window_lines() * self.columns()
+            window_lines_at(row_step(self.advanced())) * self.columns()
         } else {
             self.lines
         }
@@ -1875,7 +1880,7 @@ impl PauseView {
     fn set_lines(&mut self, settings_scale: f32) {
         let _units = settings_units(settings_scale, self.advanced());
         let cols = self.columns();
-        let lines = window_lines() * cols;
+        let lines = window_lines_at(row_step(self.advanced())) * cols;
         if lines != self.lines {
             if cols > 1 {
                 info!("pause menu: settings window of {} lines in {cols} columns", lines / cols);
@@ -2168,20 +2173,38 @@ struct Window {
 /// one; 11 with today's layout [design: #2377, the menu overhaul; observed: `pause menu: inspect: window 11 lines` at 1280x720, 2026-11-22, #3375]. Worked out here only and carried as a value
 /// ([`PauseView::lines`], [`Drawn::lines`]) to everything that draws, scrolls or points at
 /// the window, so a later layout can make it depend on the view.
+#[cfg(test)]
 fn window_lines() -> usize {
+    window_lines_at(OPTION_ROW)
+}
+
+/// [`window_lines`] for rows `step` apart: the Advanced view's ([`row_step`]).
+fn window_lines_at(step: f32) -> usize {
     let room = note_bottom() - OPTIONS_TOP - NOTE_GAP - NOTE_LINES as f32 * NOTE_STEP - LINKS_GAP - ITEM;
-    ((room / OPTION_ROW).floor().max(1.0)) as usize
+    // The last row needs only its own height, not the gap after it.
+    (((room + step - OPTION_ROW) / step).floor().max(1.0)) as usize
+}
+
+/// The room between the Advanced view's rows, so its columns read less busy [design: owner
+/// 2026-12-14, "on the advanced can we add more spacing between rows"].
+const ADVANCED_ROW_GAP: f32 = 14.0;
+
+/// How far apart the settings page's lines are: [`OPTION_ROW`], with [`ADVANCED_ROW_GAP`]
+/// in the Advanced view.
+fn row_step(advanced: bool) -> f32 {
+    if advanced { OPTION_ROW + ADVANCED_ROW_GAP } else { OPTION_ROW }
 }
 
 /// The settings page's (and the Controls tab's) window of `lines` rows.
 #[cfg(test)]
 fn settings_window(lines: usize) -> Window {
-    settings_window_in(lines, 1)
+    settings_window_in(lines, 1, OPTION_ROW)
 }
 
-/// The window of `lines` lines in `cols` columns (#7674): its scroll bar as tall as a column.
-fn settings_window_in(lines: usize, cols: usize) -> Window {
-    Window { shown: lines.max(1), row: OPTION_ROW / cols.max(1) as f32 }
+/// The window of `lines` lines `step` apart in `cols` columns (#7674): its scroll bar as
+/// tall as a column.
+fn settings_window_in(lines: usize, cols: usize, step: f32) -> Window {
+    Window { shown: lines.max(1), row: step / cols.max(1) as f32 }
 }
 /// The load page's window of saves.
 const LOAD_WINDOW: Window = Window { shown: LOAD_ROWS, row: ITEM };
@@ -2775,8 +2798,9 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     // The window's lines in columns, each `per` lines down, filled one after the other (#7674).
     let cols = d.cols.clamp(1, lines);
     let per = (lines / cols).max(1);
+    let step = row_step(d.advanced);
     if d.touch {
-        root.spawn((touch::Surface::Rows, from_middle(lb.left, top, lb.width, per as f32 * OPTION_ROW)));
+        root.spawn((touch::Surface::Rows, from_middle(lb.left, top, lb.width, per as f32 * step)));
     }
     if entries.is_empty() {
         root.spawn(from_middle(left, top, lb.width, OPTION_ROW)).with_children(|t| sm_text(t, &f.entry, tr(empty_words(d.scope)), 10.0, BASE, color(Shade::Dim)));
@@ -2789,11 +2813,11 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     }
     let first = if cols > 1 { d.scroll.min(entries.len()) } else { d.scroll.min(entries.len().saturating_sub(lines)) };
     let drawn = crate::settings_view::drawn_slots(entries, first, lines);
-    scroll_bar(root, look, entries.len(), first, top, lb, settings_window_in(lines, cols));
+    scroll_bar(root, look, entries.len(), first, top, lb, settings_window_in(lines, cols, step));
     // Line `k`'s column and its top.
     let place = |k: usize| {
         let n = k - first;
-        (lb.column(n / per, cols), top + (n % per) as f32 * OPTION_ROW)
+        (lb.column(n / per, cols), top + (n % per) as f32 * step)
     };
     for k in drawn.clone() {
         let (lb, y) = place(k);
@@ -2813,7 +2837,8 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     };
     root.spawn((SwitchNote, Text::new(note.clone()), Node { display: Display::None, ..default() }));
     let shown = (entries.len() - first.min(entries.len())).min(per) as f32;
-    let note_top = top + shown * OPTION_ROW + NOTE_GAP;
+    // Under the last row drawn, not the gap after it.
+    let note_top = top + (shown * step - (step - OPTION_ROW)).max(0.0) + NOTE_GAP;
     let selected_key = selected.and_then(|id| match id { RowId::Setting(i) => list.get(i), _ => None }).map(|s| s.key);
     let appearance_row = selected_key.is_some_and(crate::dialogue_touch::appearance::is_row);
     // The crosshair's rows show their preview the same way (`crate::reticle::look`, #6663).
@@ -2860,14 +2885,15 @@ fn settings_page(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, l
     let lb = row_lb;
     let y = if row_top + OPTION_ROW + h > page_h() - 10.0 { (row_top - h).max(10.0) } else { row_top + OPTION_ROW };
     let (line, _) = highlight_colors();
-    root.spawn((touch::Surface::Choices, Node { border: UiRect::all(u(LINE)), ..from_middle(left + lb.row().list_left(), y, LIST_WIDTH, h) }, BorderColor::all(line), BackgroundColor(Color::BLACK), GlobalZIndex(111))).with_children(|b| {
+    let list_w = lb.row().list_width();
+    root.spawn((touch::Surface::Choices, Node { border: UiRect::all(u(LINE)), ..from_middle(left + lb.row().list_left(), y, list_w, h) }, BorderColor::all(line), BackgroundColor(Color::BLACK), GlobalZIndex(111))).with_children(|b| {
         for (k, name) in names.iter().enumerate().skip(o.first).take(shown) {
-            let name = fit_text(|t| f.entry.font.width(t), &on_page(d.choice_words(o.row, k, name)), LIST_WIDTH - 2.0 * LINE - 2.0 * VALUE_PAD);
+            let name = fit_text(|t| f.entry.font.width(t), &on_page(d.choice_words(o.row, k, name)), list_w - 2.0 * LINE - 2.0 * VALUE_PAD);
             let name = name.as_str();
             let shade = if d.choice_reason(o.row, k).is_some() { Shade::Dim } else { Shade::Bright };
             let nw = f.entry.font.width(name);
-            b.spawn((Button, PauseButton::Choice(o.row, k), boxed(at(0.0, (k - o.first) as f32 * DROP_ITEM, LIST_WIDTH - 2.0 * LINE, DROP_ITEM), k == o.at)))
-            .with_children(|r| sm_text(r, &f.entry, name, (LIST_WIDTH - nw) / 2.0 - LINE, crate::start_menu::base_in(&f.entry, DROP_ITEM), color(shade)));
+            b.spawn((Button, PauseButton::Choice(o.row, k), boxed(at(0.0, (k - o.first) as f32 * DROP_ITEM, list_w - 2.0 * LINE, DROP_ITEM), k == o.at)))
+            .with_children(|r| sm_text(r, &f.entry, name, (list_w - nw) / 2.0 - LINE, crate::start_menu::base_in(&f.entry, DROP_ITEM), color(shade)));
         }
     });
 }
@@ -3027,14 +3053,14 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                 if let Some(slider) = &s.slider {
                     let value = slider.text(v);
                     let parts = parts(ValueKind::Slider(width(tr_str(&value))));
-                    sm_text(r, &f.entry, &fit_text(width, label, parts.label_room()), parts.label.0, BASE + 2.0, label_shade);
+                    row_label(r, f, label, &parts, label_shade);
                     slider_row(r, look, &parts, id, v, &value, value_shade, disabled.is_none(), d.touch);
                     return;
                 }
                 if let Some((_, chosen)) = d.list(i) {
                     let shown = d.chosen_words(i, chosen);
                     let parts = parts(ValueKind::List(width(tr_str(shown.0))));
-                    sm_text(r, &f.entry, &fit_text(width, label, parts.label_room()), parts.label.0, BASE + 2.0, label_shade);
+                    row_label(r, f, label, &parts, label_shade);
                     list_row(r, look, &parts, id, chosen, (shown.0, shown.1 || disabled.is_some()), d.dropdown.is_some_and(|o| o.row == i), disabled.is_none());
                     return;
                 }
@@ -3043,8 +3069,8 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                     r.spawn((SwitchState(id), Text::new(value), Node { display: Display::None, ..default() }));
                 }
                 let parts = parts(ValueKind::Centred(width(value)));
-                let (label, value) = fit_row(width, &parts, label, value);
-                sm_text(r, &f.entry, &label, parts.label.0, BASE + 2.0, label_shade);
+                let value = fit_text(width, value, parts.text_room());
+                row_label(r, f, label, &parts, label_shade);
                 sm_text(r, &f.entry, &value, parts.text_x(width(&value)), BASE + 2.0, color(value_shade));
             });
         }
@@ -3066,14 +3092,14 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
                         r.spawn((SwitchState(id), Text::new(tr(reason)), Node { display: Display::None, ..default() }));
                     }
                     let parts = parts(ValueKind::Slider(width(tr_str(&value))));
-                    sm_text(r, &f.entry, &fit_text(width, name, parts.label_room()), parts.label.0, BASE + 2.0, shade);
+                    row_label(r, f, name, &parts, shade);
                     slider_row(r, look, &parts, id, crate::bindings::sensitivity_part(m), &value, value_shade, greyed.is_none(), d.touch);
                     return;
                 }
                 let vw = crate::pad::button_width(&f.entry, &value, glyphs);
                 let parts = parts(ValueKind::Binding(vw));
                 // Draw unavailable bindings dim; the state below retains the reason.
-                sm_text(r, &f.entry, &fit_text(width, name, parts.label_room()), parts.label.0, BASE + 2.0, shade);
+                row_label(r, f, name, &parts, shade);
                 // The full words stay in the state the aids read; what is drawn is cut to the
                 // row (a button's picture is narrow and always fits).
                 let state = greyed.map_or_else(|| value.clone(), |why| tr(why).to_string());
@@ -3099,7 +3125,7 @@ fn row_line(root: &mut ChildSpawnerCommands, d: &Drawn, look: &PauseLook, list: 
             let group = d.group.unwrap_or("");
             root.spawn((Button, PauseButton::Row(id), node)).with_children(|r| {
                 let parts = parts(ValueKind::List(width(tr(group))));
-                sm_text(r, &f.entry, &fit_text(width, &on_page(GROUP_ROW), parts.label_room()), parts.label.0, BASE + 2.0, color(Shade::Bright));
+                row_label(r, f, &on_page(GROUP_ROW), &parts, color(Shade::Bright));
                 list_row(r, look, &parts, id, group, (group, false), d.dropdown.is_some_and(|o| o.row == GROUP_LIST), true);
             });
         }
@@ -3481,26 +3507,41 @@ impl RowX {
         self.0 - (ROW_BASE - at)
     }
 
-    /// A switch's state's and a reason's centre.
+    /// How much narrower than in a [`ROW_BASE`] row the list's box and the meter are: the
+    /// row's shortfall, up to [`VALUE_NARROW_MAX`]. Their left edges move right by it, their
+    /// right ends stay.
+    fn narrow(self) -> f32 {
+        (ROW_BASE - self.0).clamp(0.0, VALUE_NARROW_MAX)
+    }
+
+    /// A switch's state's and a reason's centre: the list box's words' (left of its arrow).
     fn value_at(self) -> f32 {
-        self.kept_from_right(VALUE_AT)
+        self.kept_from_right(VALUE_AT) + self.narrow() / 2.0
     }
 
     /// The left edge of the row's value part: a slider's left arrow, a list's box.
     fn value_left(self) -> f32 {
-        self.kept_from_right(LIST_LEFT)
+        self.list_left()
     }
 
     fn meter_left(self) -> f32 {
-        self.kept_from_right(METER_LEFT)
+        self.kept_from_right(METER_LEFT) + self.narrow()
+    }
+
+    fn meter_width(self) -> f32 {
+        METER_WIDTH - self.narrow()
     }
 
     fn arrows(self) -> [f32; 2] {
-        METER_ARROWS.map(|a| self.kept_from_right(a))
+        [self.kept_from_right(METER_ARROWS[0]) + self.narrow(), self.kept_from_right(METER_ARROWS[1])]
     }
 
     fn list_left(self) -> f32 {
-        self.kept_from_right(LIST_LEFT)
+        self.kept_from_right(LIST_LEFT) + self.narrow()
+    }
+
+    fn list_width(self) -> f32 {
+        LIST_WIDTH - self.narrow()
     }
 }
 
@@ -3590,31 +3631,94 @@ fn row_parts(x: RowX, kind: ValueKind) -> RowParts {
     let (value, text, centre, meter_w, right_arrow) = match kind {
         ValueKind::Centred(vw) => {
             let left = fixed.min(right - vw).max(floor);
-            ((left, right), (left, right), x.value_at(), METER_WIDTH, right_arrow)
+            ((left, right), (left, right), x.value_at(), x.meter_width(), right_arrow)
         }
         ValueKind::Slider(vw) => {
             // The meter between its arrows, the number right-aligned after them at the cell's
             // right end; wide words take room from the meter, down to its least, the right
             // arrow moving left with its end.
-            let text_right = x.list_left() + LIST_WIDTH - VALUE_PAD;
-            let extra = (vw - READOUT_W).clamp(0.0, METER_WIDTH - METER_MIN);
+            let text_right = x.list_left() + x.list_width() - VALUE_PAD;
+            let extra = (vw - READOUT_W).clamp(0.0, x.meter_width() - METER_MIN);
             let right_arrow = right_arrow - extra;
             let text = (right_arrow + METER_ARROW.x + READOUT_GAP, text_right);
-            ((left_arrow, text_right + VALUE_PAD), text, text_right - vw / 2.0, METER_WIDTH - extra, right_arrow)
+            ((left_arrow, text_right + VALUE_PAD), text, text_right - vw / 2.0, x.meter_width() - extra, right_arrow)
         }
         ValueKind::List(_) => {
             let left = x.list_left();
-            let text = (left + VALUE_PAD, left + LIST_WIDTH - LIST_ARROW_STRIP - VALUE_PAD);
-            ((left, left + LIST_WIDTH), text, x.value_at(), METER_WIDTH, right_arrow)
+            let text = (left + VALUE_PAD, left + x.list_width() - LIST_ARROW_STRIP - VALUE_PAD);
+            ((left, left + x.list_width()), text, x.value_at(), x.meter_width(), right_arrow)
         }
         ValueKind::Binding(vw) => {
             // Within the row: words wider than from `floor` to its right end are cut.
             let left = (x.value_at() - vw / 2.0).min(w - vw - 14.0).max(floor);
             let text = (left, (left + vw).min(right));
-            ((left.min(fixed), right), text, (text.0 + text.1) / 2.0, METER_WIDTH, right_arrow)
+            ((left.min(fixed), right), text, (text.0 + text.1) / 2.0, x.meter_width(), right_arrow)
         }
     };
     RowParts { label: (label_left, (value.0 - LABEL_GAP).max(label_left)), value, text, centre, meter: (x.meter_left(), meter_w), right_arrow }
+}
+
+/// How a row's label is drawn in its room.
+#[derive(Clone, Debug, PartialEq)]
+enum LabelFit {
+    /// On one line in the entry face: the whole label where it fits.
+    One(String),
+    /// Too long for that: on two lines in the small face, the second cut with [`CUT_MARK`]
+    /// only where even both lines are too short.
+    Two(String, String),
+}
+
+impl LabelFit {
+    /// Whether the label is drawn whole.
+    fn whole(&self, label: &str) -> bool {
+        match self {
+            LabelFit::One(t) => t == label,
+            LabelFit::Two(a, b) => !a.ends_with(CUT_MARK) && !b.ends_with(CUT_MARK),
+        }
+    }
+}
+
+/// `label` laid out in `room`: one line of the entry face where it fits, else two of the
+/// small face, so a name is cut only where even they do not hold it [design: owner
+/// 2026-12-14, "is there anyway we can get the setting name to not be cut off"].
+fn label_fit(f: &Faces, label: &str, room: f32) -> LabelFit {
+    if f.entry.font.width(label) <= room + 0.01 {
+        return LabelFit::One(label.to_string());
+    }
+    let small = &f.small.font;
+    let width = |t: &str| small.width(t);
+    // Wrapped by words (the font's lines keep no spaces in their text).
+    let mut lines: Vec<String> = Vec::new();
+    for word in label.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if width(&format!("{line} {word}")) <= room + 0.01 => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    match lines.as_slice() {
+        [] => LabelFit::One(String::new()),
+        [one] if width(one) <= room + 0.01 => LabelFit::Two(one.clone(), String::new()),
+        [one] => LabelFit::Two(fit_text(width, one, room), String::new()),
+        [first, rest @ ..] => LabelFit::Two(fit_text(width, first, room), fit_text(width, &rest.join(" "), room)),
+    }
+}
+
+/// A row's label in its room ([`label_fit`]): one line level with the value, or two small
+/// lines filling the row's height.
+fn row_label(r: &mut ChildSpawnerCommands, f: &Faces, label: &str, parts: &RowParts, shade: Color) {
+    match label_fit(f, label, parts.label_room()) {
+        LabelFit::One(t) => sm_text(r, &f.entry, &t, parts.label.0, BASE + 2.0, shade),
+        LabelFit::Two(a, b) if b.is_empty() => sm_text(r, &f.small, &a, parts.label.0, crate::start_menu::base_in(&f.small, OPTION_ROW), shade),
+        LabelFit::Two(a, b) => {
+            let half = OPTION_ROW / 2.0;
+            let base = crate::start_menu::base_in(&f.small, half);
+            sm_text(r, &f.small, &a, parts.label.0, base + 2.0, shade);
+            sm_text(r, &f.small, &b, parts.label.0, half + base - 2.0, shade);
+        }
+    }
 }
 
 /// A row's label and value words as drawn in `parts`, each cut to its room where it does
@@ -6307,7 +6411,7 @@ fn choose(
     // window; else the window follows the choice (the keys'; the pointer takes only rows in
     // the window, so it never moves it).
     let window = match *page {
-        Page::Settings { .. } => Some((rows.len(), settings_window_in(lines, view.columns()))),
+        Page::Settings { .. } => Some((rows.len(), settings_window_in(lines, view.columns(), row_step(view.advanced())))),
         Page::Save { .. } if view.overwrite_ask.is_none() => Some((1 + menu.list.saves.len(), LOAD_WINDOW)),
         Page::Save { selected } => {
             view.scroll = crate::menu::model::keep_in_view(view.scroll, selected, 1 + menu.list.saves.len(), LOAD_ROWS);
@@ -7015,8 +7119,8 @@ fn check_page_text(world: &mut World, f: &Faces) {
         let mut what = Vec::new();
         for (kind, value) in row_values(world, settings, i, width) {
             let parts = row_parts(x, kind);
-            let (l, v) = fit_row(width, &parts, label, &value);
-            if l != label && !what.iter().any(|w: &String| w.starts_with("label")) {
+            let (_, v) = fit_row(width, &parts, label, &value);
+            if !label_fit(f, label, parts.label_room()).whole(label) && !what.iter().any(|w: &String| w.starts_with("label")) {
                 what.push(format!("label \"{label}\" ({:.0} of {:.0} units)", width(label), parts.label_room()));
             }
             if v != value {
@@ -7665,7 +7769,7 @@ mod tests {
                 // as wide) inside the row.
                 let x = lb.row();
                 assert!(x.value_left() - 10.0 >= 150.0, "{view_w}/{tabs_w}: a label's room {}", x.value_left() - 10.0);
-                assert!(x.list_left() >= 0.0 && x.list_left() + LIST_WIDTH <= lb.width && x.meter_left() > x.arrows()[0] && x.arrows()[1] + METER_ARROW.x <= lb.width);
+                assert!(x.list_left() >= 0.0 && x.list_left() + x.list_width() <= lb.width && x.meter_left() > x.arrows()[0] && x.arrows()[1] + METER_ARROW.x <= lb.width);
             }
         }
         // 16:9 with a 220-unit rail: the list is about 1036 units wide (820 before #2377),
@@ -8686,15 +8790,55 @@ mod tests {
     /// of value and long words, the label ends LABEL_GAP before the value, the value stays in
     /// its row, words drawn stay in their room, a slider's meter and arrows keep their order;
     /// a row of the width before #2377 draws a usual value where it did.
+    /// #7958: a column of the Advanced view gives its label the room its list box and meter
+    /// give up, and a name too long for one line goes on two small ones before it is cut
+    /// [design: owner 2026-12-14].
+    #[test]
+    fn advanced_columns_keep_the_names_whole() {
+        let (lb, cols) = ListBox::columns(VIEW_W / COLUMNS_SCALE, PAUSE_COLUMN_W, ADVANCED_COLUMNS);
+        let column = lb.column(0, cols);
+        let x = column.row();
+        assert!(column.width < ROW_BASE && x.narrow() > 0.0, "{column:?}");
+        for kind in [ValueKind::Centred(40.0), ValueKind::Slider(40.0), ValueKind::List(80.0)] {
+            let before = column.width - (ROW_BASE - LIST_LEFT) - 10.0 - LABEL_GAP;
+            assert!((row_parts(x, kind).label_room() - (before + x.narrow())).abs() < 0.01, "{kind:?}: the label gains what the value gives up");
+        }
+        assert!(x.meter_width() > METER_MIN && x.list_width() >= LIST_WIDTH - VALUE_NARROW_MAX, "{x:?}");
+        // A row as wide as before #2377 or wider keeps its value part as it was.
+        assert_eq!(RowX(ROW_BASE).narrow(), 0.0);
+        assert_eq!(RowX(1036.0).list_width(), LIST_WIDTH);
+        let f = Faces::plain();
+        let room = row_parts(x, ValueKind::List(80.0)).label_room();
+        assert_eq!(label_fit(&f, "Grass", room), LabelFit::One("Grass".into()));
+        let long = "Pip-Boy Glance Size, First Person";
+        assert!(f.entry.font.width(long) > room, "a name too long for one line");
+        let fit = label_fit(&f, long, room);
+        assert!(matches!(fit, LabelFit::Two(..)) && fit.whole(long), "{fit:?} in {room}");
+        if let LabelFit::Two(a, b) = &fit {
+            assert_eq!(format!("{a} {b}"), long);
+            assert!(f.small.font.width(a) <= room + 0.01 && f.small.font.width(b) <= room + 0.01);
+        }
+        let endless = "An extremely long translated label that cannot fit in any settings row at all, not even on two lines of the small face";
+        let fit = label_fit(&f, endless, room);
+        assert!(!fit.whole(endless), "{fit:?}");
+        if let LabelFit::Two(a, b) = &fit {
+            assert!(b.ends_with(CUT_MARK) && f.small.font.width(a) <= room + 0.01 && f.small.font.width(b) <= room + 0.01, "{fit:?}");
+        }
+    }
+
     #[test]
     fn a_rows_label_and_value_never_overlap() {
         let font = Faces::plain().entry.font;
         let width = |t: &str| font.width(t);
         let long = "An extremely long translated label that cannot fit in any settings row at all";
         let values = ["ON", "Off (upscaling active)", "Controlled by another setting entirely, with more words", "Performance", "Ultra Performance mode at a very long name", "50%", "Right Bracket, Middle Mouse", "Left Shift, Right Bracket, Middle Mouse, Mouse Wheel Down"];
-        for view_w in VIEW_WIDTHS {
-            for tabs_w in [SUB_WIDTH, 220.0] {
-                let lb = ListBox::of(view_w, tabs_w);
+        // The single list's rows and the Advanced view's columns (#7958).
+        let boxes = VIEW_WIDTHS.into_iter().flat_map(|view_w| {
+            let (cols_lb, cols) = ListBox::columns(view_w / COLUMNS_SCALE, PAUSE_COLUMN_W, ADVANCED_COLUMNS);
+            [(view_w, SUB_WIDTH, ListBox::of(view_w, SUB_WIDTH)), (view_w, 220.0, ListBox::of(view_w, 220.0)), (view_w, 0.0, cols_lb.column(0, cols))]
+        });
+        for (view_w, tabs_w, lb) in boxes {
+            {
                 let x = lb.row();
                 for value in values {
                     let vw = width(value);

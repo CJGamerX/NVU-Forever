@@ -124,7 +124,7 @@ impl Input<'_, '_> {
             _ => 0,
         };
         let unit_scale = crate::interface::menu_scale() * settings_scale;
-        let row_units = if matches!(modal, Modal::Choices(_)) { DROP_ITEM } else { OPTION_ROW };
+        let row_units = if matches!(modal, Modal::Choices(_)) { DROP_ITEM } else { row_step(view.advanced()) };
         let step_px = (row_units * (frame.size.y / 960.0) * unit_scale).max(16.0);
         let bounds = Rect::from_corners(Vec2::ZERO, frame.size);
         if frame.neutral || state.contact.as_ref().is_some_and(|c| c.scope != view.scope || c.modal != modal

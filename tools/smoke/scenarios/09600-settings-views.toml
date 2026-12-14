@@ -12,7 +12,7 @@ expect = [
   { re = 'pause menu: inspect: words Advanced View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "Simple: every tab, the View line first, naming Advanced" },
   { text = "pause menu: Advanced view", count = 1, label = "F2 switches" },
   { re = 'pause menu: inspect: words Simple View \| Search \| Changed \| Gameplay \| Display \| Audio \| Controls \| Graphics \| NVF Features \| Tweaks \| Debug \| ', label = "Advanced: every tab, the View line naming Simple" },
-  { re = 'pause menu: rows 16-45 of \d+ shown', label = "a notch of the wheel moves the window a column (15 lines in two columns at 1280x720)" },
+  { re = 'pause menu: rows 13-36 of \d+ shown', label = "a notch of the wheel moves the window a column (12 lines in two columns at 1280x720, the rows spaced apart, owner 2026-12-14)" },
 ]
 order = [["pause menu: inspect: words Advanced View | Search", "pause menu: Advanced view", "pause menu: inspect: words Simple View | Search"]]
 forbid = [{ re = 'NVF_PLAY_TEST_(SETTINGS|PAUSE_MENU): ("|no switch|\S+ is a (list|slider):)', label = "every aid step is understood" }]
