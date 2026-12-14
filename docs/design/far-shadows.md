@@ -304,12 +304,20 @@ One line once per build: `sun heightfield: statics: <n> references rasterised (<
 distant) from <k> models in <ms> ms of the loader threads, <ms> ms since the footprint was
 placed; near-only statics within <r> cells`.
 
-**Memory and cost** [derived; unmeasured]: the model cache up to 36 MiB; the caster lists
-(about 100 bytes a caster); a third height layer of the near grid only once a cell has
-near-only statics (4 MiB Physical, 1 MiB display value); the near map's texture, its targets
-and every pass unchanged in size. The loader's time per cell grows by its nine neighbours'
-lists (each read once) and the rasterising of the casters that reach it; the near map's build
-takes longer by that [hypothesis: not measured]. The receivers and the producer are unchanged.
+**Memory and cost** [derived]: the model cache is the only long-lived holder of a mesh (the
+caster lists keep each caster's model path, placement and bounds, about 100 bytes, never its
+mesh), so its bound is the memory's: at most `STATICS_MODEL_CACHE_TRIS` = 1,000,000 triangles
+(36 MiB) and `STATICS_MODELS` = 16,384 models, plus one model larger than the cap stored alone,
+plus, per loader thread, the meshes of the casters reaching the one cell it rasterises; two
+threads parsing the same model at once keep and count the first. The lists: at most
+`STATICS_LIST_CELLS` = 2,048 cells, 6,900 to 7,900 casters at Primm and Goodsprings in the
+main session's runs (under 1 MiB) [observed: the build line, 2026-12-14]. The bases' answers:
+at most `STATICS_BASES` = 65,536 (about 6.5 MiB at the worst), started over with the lists when
+a script's SetInternalMarker changes the markers. A third height layer of the near grid only
+once a cell has near-only statics (4 MiB Physical, 1 MiB display value); the near map's texture,
+its targets and every pass unchanged in size. Loading time: 2.2 to 3.2 s of the loader threads
+for a near window [observed: the build line, 2026-12-14]. The receivers and the producer are
+unchanged.
 
 **Switching**: only with the Terrain shadows row (never the light in the air alone);
 `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_STATICS=off` (dev-aids builds) leaves them out. Switching

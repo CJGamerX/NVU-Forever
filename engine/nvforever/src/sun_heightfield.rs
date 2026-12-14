@@ -168,6 +168,12 @@ pub const STATICS_MIN_WIDTH: f32 = 256.0;
 /// The statics' model cache holds at most this many triangles; past it the cache starts over
 /// [design: 1,000,000 triangles of 36 bytes, 36 MiB].
 pub const STATICS_MODEL_CACHE_TRIS: usize = 1_000_000;
+/// The statics' model cache holds at most this many models [design: a bound on its entries,
+/// models without triangles included].
+pub const STATICS_MODELS: usize = 16_384;
+/// The bases' answers kept (a STAT's or SCOL's model, or none); past it they start over
+/// [design: a worldspace's distinct bases, with room; about 100 bytes each].
+pub const STATICS_BASES: usize = 65_536;
 /// The statics' per-cell caster lists kept; past it the lists start over [design: the near
 /// window's 32 × 32 cells and their neighbours, 34 × 34 = 1,156, with room].
 pub const STATICS_LIST_CELLS: usize = 2_048;
@@ -1027,11 +1033,21 @@ impl RecordSource {
             let path = b.world_model_path()?;
             (!crate::world::is_drawn_marker(b.form_id, &path) && !path.starts_with("meshes\\effects\\")).then_some(path)
         });
-        st.bases.lock().unwrap_or_else(PoisonError::into_inner).insert(base, path.clone());
+        let mut bases = st.bases.lock().unwrap_or_else(PoisonError::into_inner);
+        if bases.len() >= STATICS_BASES {
+            bases.clear();
+        }
+        bases.insert(base, path.clone());
         path
     }
 
     /// A model's triangles, parsed once and kept ([`STATICS_MODEL_CACHE_TRIS`]).
+    ///
+    /// The cache is the only long-lived holder of a mesh (the caster lists keep paths, not
+    /// meshes), so its bound is the memory's: at most [`STATICS_MODEL_CACHE_TRIS`] triangles,
+    /// plus one model larger than that alone, plus what each loader thread holds while it
+    /// rasterises one cell. Two threads that parse the same model at once keep the first one
+    /// stored and count it once (review of the far map, finding 2).
     fn static_mesh(&self, st: &StaticsSource, game: &nvf_assets::GameData, path: &str) -> Option<Arc<ModelMesh>> {
         if let Some(found) = st.models.lock().unwrap_or_else(PoisonError::into_inner).meshes.get(path) {
             return found.clone();
@@ -1039,13 +1055,10 @@ impl RecordSource {
         let mesh = game.read(path).and_then(|bytes| nif_triangles(&bytes, &game.schema)).and_then(ModelMesh::new).map(Arc::new);
         st.stats.models.fetch_add(1, Ordering::Relaxed);
         let mut cache = st.models.lock().unwrap_or_else(PoisonError::into_inner);
-        let tris = mesh.as_ref().map_or(0, |m| m.tris.len());
-        if cache.tris + tris > STATICS_MODEL_CACHE_TRIS {
-            cache.meshes.clear();
-            cache.tris = 0;
+        if let Some(stored) = cache.meshes.get(path) {
+            return stored.clone();
         }
-        cache.tris += tris;
-        cache.meshes.insert(path.to_string(), mesh.clone());
+        cache.store(path, mesh.clone());
         mesh
     }
 
@@ -1053,7 +1066,7 @@ impl RecordSource {
     /// pass the filters (not deleted, drawn with the cell, enabled at the start of a game, a
     /// static's model, at least [`STATICS_MIN_HEIGHT`] tall and [`STATICS_MIN_WIDTH`] wide),
     /// made once and kept ([`STATICS_LIST_CELLS`]).
-    fn caster_list(&self, st: &StaticsSource, game: &nvf_assets::GameData, world: u32, cell: Cell) -> Arc<Vec<Caster>> {
+    fn caster_list(&self, st: &StaticsSource, game: &nvf_assets::GameData, world: u32, cell: Cell) -> Arc<Vec<ListedCaster>> {
         if let Some(found) = st.lists.lock().unwrap_or_else(PoisonError::into_inner).get(&(world, cell)) {
             return found.clone();
         }
@@ -1073,7 +1086,7 @@ impl RecordSource {
                 continue;
             }
             let distant = fnv_world::placed::placement_visible_when_distant(self.lo, &p);
-            out.push(Caster { xform, mesh, lo, hi, distant });
+            out.push(ListedCaster { xform, path, lo, hi, distant });
         }
         st.stats.casters.fetch_add(out.len() as u64, Ordering::Relaxed);
         st.stats.distant.fetch_add(out.iter().filter(|c| c.distant).count() as u64, Ordering::Relaxed);
@@ -1113,8 +1126,23 @@ impl HeightSource for RecordSource {
         let started = Instant::now();
         // The cell's own casters and its eight neighbours': a static standing in the next cell
         // can reach into this one (each is rasterised only where its bounds meet the cell).
-        let lists: Vec<Arc<Vec<Caster>>> = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (cell.0 + dx, cell.1 + dy))).map(|c| self.caster_list(st, game, world, c)).collect();
-        let tiles = rasterize_casters(lists.iter().flat_map(|l| l.iter()), cell, per_cell);
+        // A script's SetInternalMarker changes which bases are markers: the bases' answers and
+        // the lists made from them start over (cells already in the map keep theirs until they
+        // are loaded again).
+        let markers = crate::world::script_markers_generation();
+        if st.markers.swap(markers, Ordering::AcqRel) != markers {
+            st.bases.lock().unwrap_or_else(PoisonError::into_inner).clear();
+            st.lists.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        }
+        let lists: Vec<Arc<Vec<ListedCaster>>> = (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (cell.0 + dx, cell.1 + dy))).map(|c| self.caster_list(st, game, world, c)).collect();
+        // Only the casters whose bounds meet the cell fetch their mesh (from the model cache).
+        let casters: Vec<Caster> = lists
+            .iter()
+            .flat_map(|l| l.iter())
+            .filter(|c| c.meets(cell))
+            .filter_map(|c| Some(Caster { xform: c.xform, mesh: self.static_mesh(st, game, &c.path)?, lo: c.lo, hi: c.hi, distant: c.distant }))
+            .collect();
+        let tiles = rasterize_casters(casters.iter(), cell, per_cell);
         st.stats.nanos.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         tiles
     }
@@ -1231,6 +1259,25 @@ pub struct Caster {
     pub distant: bool,
 }
 
+/// A cell's caster as its list keeps it: the model's path, not its mesh, so the lists never
+/// hold meshes the model cache let go ([`Caster`] is made from it when a cell is rasterised).
+#[derive(Debug, Clone)]
+pub struct ListedCaster {
+    pub xform: Affine3A,
+    pub path: String,
+    pub lo: Vec3,
+    pub hi: Vec3,
+    pub distant: bool,
+}
+
+impl ListedCaster {
+    /// Whether its bounds meet cell `cell`'s square.
+    pub fn meets(&self, cell: Cell) -> bool {
+        let origin = Vec2::new(cell.0 as f32 * CELL_SIZE, cell.1 as f32 * CELL_SIZE);
+        !(self.hi.x < origin.x || self.hi.y < origin.y || self.lo.x > origin.x + CELL_SIZE || self.lo.y > origin.y + CELL_SIZE)
+    }
+}
+
 /// The game-space bounds of `mesh` placed by `xform` (its bounds' eight corners).
 pub fn world_bounds(mesh: &ModelMesh, xform: Affine3A) -> (Vec3, Vec3) {
     let mut lo = Vec3::splat(f32::INFINITY);
@@ -1266,7 +1313,8 @@ pub fn rasterize_casters<'a>(casters: impl Iterator<Item = &'a Caster>, cell: Ce
     let mut near = vec![INVALID_HEIGHT; per_cell * per_cell];
     let mut any = false;
     for c in casters {
-        if c.hi.x < origin.x || c.hi.y < origin.y || c.lo.x > origin.x + CELL_SIZE || c.lo.y > origin.y + CELL_SIZE {
+        let listed = ListedCaster { xform: c.xform, path: String::new(), lo: c.lo, hi: c.hi, distant: c.distant };
+        if !listed.meets(cell) {
             continue;
         }
         let out = if c.distant { &mut distant } else { &mut near };
@@ -1298,6 +1346,20 @@ struct ModelCache {
     tris: usize,
 }
 
+impl ModelCache {
+    /// Keep `mesh` for `path` (not stored yet), starting over first when it would pass
+    /// [`STATICS_MODEL_CACHE_TRIS`]: a model larger than the cap alone is stored alone.
+    fn store(&mut self, path: &str, mesh: Option<Arc<ModelMesh>>) {
+        let tris = mesh.as_ref().map_or(0, |m| m.tris.len());
+        if self.tris + tris > STATICS_MODEL_CACHE_TRIS || self.meshes.len() >= STATICS_MODELS {
+            self.meshes.clear();
+            self.tris = 0;
+        }
+        self.tris += tris;
+        self.meshes.insert(path.to_string(), mesh);
+    }
+}
+
 /// The placed statics' caches behind [`RecordSource::cell_statics_tiles`] [design]: the
 /// bases' models, the models' triangles, each cell's casters and the worldspace's persistent
 /// references by cell. Locks are taken to look up and to store, never across a read or a parse.
@@ -1308,10 +1370,13 @@ struct StaticsSource {
     lists: Mutex<CasterLists>,
     persistent: Mutex<Option<PersistentRefs>>,
     stats: Arc<StaticsStats>,
+    /// The scripts' marker generation the bases and lists were made under
+    /// (`world::script_markers_generation`).
+    markers: AtomicU64,
 }
 
 /// Each cell's casters, by worldspace and cell.
-type CasterLists = HashMap<(u32, Cell), Arc<Vec<Caster>>>;
+type CasterLists = HashMap<(u32, Cell), Arc<Vec<ListedCaster>>>;
 /// A worldspace's persistent references by the cell they stand in.
 type PersistentRefs = (u32, Arc<HashMap<Cell, Vec<u32>>>);
 
