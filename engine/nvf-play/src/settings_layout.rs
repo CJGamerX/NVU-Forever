@@ -895,6 +895,45 @@ mod shared_table_tests {
         assert_ne!(layout_stamp(), mobile_layout_stamp());
     }
 
+    /// The smoke scenario `settings-scroll-headings` (#1953, #8048) replayed on the desktop
+    /// Gameplay tab without game data: from Difficulty, six notches of the wheel down and one up
+    /// in the page's window of 11 lines (#2377) put `[V.A.T.S.]` on the window's last line, where
+    /// `drawn_slots` leaves it and the empty line before it for the next window. A row added to
+    /// Gameplay's first categories moves the heading: this fails then, and the scenario's numbers
+    /// (and its note) are worked again from here.
+    #[test]
+    fn the_settings_scroll_headings_scenario_ends_a_window_on_vats() {
+        use crate::settings_view::{self as view, Found, RowId, SettingsScope, ViewEntry};
+        const LINES: usize = 11;
+        let list = registry(KNOWN);
+        let l = resolve_layout(&list);
+        let e = view::project(&l, &list, SettingsScope::Tab("Gameplay"), &view::Visibility::default(), &Found::default(), &view::Folding::default());
+        let at = |k: &str| list.iter().position(|s| s.key == k).map(RowId::Setting);
+        // `[V.A.T.S.]` is line 16 (1-based), the empty line before it line 15.
+        assert_eq!(e[14], ViewEntry::Gap);
+        assert!(matches!(e[15], ViewEntry::Heading(p) if p.heading == Some("V.A.T.S.")));
+        // The wheel as `crate::pause` moves the settings window: a line a notch, the choice
+        // kept in the drawn lines.
+        let wheel = |first: usize, by: i64, selected: Option<RowId>| {
+            let first = view::land(&e, (first as i64 + by).clamp(0, (e.len() - LINES) as i64) as usize, by, LINES);
+            (first, view::clamp_into_window(&e, first, selected, LINES))
+        };
+        let drawn = |first: usize| {
+            let d = view::drawn_slots(&e, first, LINES);
+            (d.start + 1, d.end, d.len())
+        };
+        let (mut first, mut selected) = (0, at("difficulty"));
+        for _ in 0..6 {
+            (first, selected) = wheel(first, 1, selected);
+        }
+        // "rows 7-17 shown"; inspect: "selected reload-slows, lines 7-17", "11 drawn".
+        assert_eq!((first + 1, selected, drawn(first)), (7, at("reload-slows"), (7, 17, 11)));
+        // A notch up: "rows 6-16 shown"; inspect: "selected reload-slows, lines 6-14", "9 drawn".
+        (first, selected) = wheel(first, -1, selected);
+        assert_eq!((first + 1, selected, drawn(first)), (6, at("reload-slows"), (6, 14, 9)));
+        assert_eq!(view::window_first(&e, first, selected, selected, LINES), first, "the next frame keeps the window");
+    }
+
     #[test]
     fn the_tabs_come_first_with_every_row_once_in_the_tables_order() {
         let list = registry(KNOWN);
