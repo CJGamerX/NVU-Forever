@@ -864,6 +864,27 @@ fn a_co_op_speaker_stays_in_place_until_the_conversation_closes() {
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "and it goes on once the conversation closed");
 }
 
+/// Co-op, #7792: a speaker already on its way when the conversation opens (Sunny, sent to the
+/// saloon by VCG02's EvaluatePackage as the geckos died, talked to on her way) stops where
+/// it is for the whole conversation, and walks on once it closes.
+#[test]
+fn a_co_op_speaker_on_its_way_stops_for_the_conversation() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.game.coop_game = true;
+    let start = s.feet(R_TRAVEL);
+    s.run(1.0);
+    assert!(dist(s.feet(R_TRAVEL), start) > 10.0, "it set off");
+    open_conversation(&mut s, R_TRAVEL);
+    s.run(0.1);
+    let held = s.feet(R_TRAVEL);
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), held) < 1.0, "the speaker walked on in the middle of its conversation");
+    s.game.dialogue = None;
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "and it goes on once the conversation closed");
+}
+
 /// Co-op: nobody pushes the speaker of a conversation: neither another actor's crowding
 /// (`Ai::keep_apart`) nor the player's push (`Ai::push`).
 #[test]
@@ -5308,9 +5329,25 @@ fn a_melee_use_closes_in_on_its_target_within_its_reach() {
     assert!(s.events(R_LONER).iter().any(|e| matches!(e, AiEvent::WeaponUseOver)));
 }
 
-/// DisableNavmesh while an actor walks a way over that navmesh: it plans again, finds no
-/// way and sets the package aside; enabled again, the way is there (docs/design/
-/// script-stubs.md §3.5). The switches are applied once per change.
+#[test]
+fn a_removed_handover_does_not_pass_its_first_low_interval_to_a_replacement() {
+    use fnv_ai::ProcessLevel;
+
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let actor = FormId(R_TRAVEL);
+    s.ai.set_handover_level(&s.game, actor, ProcessLevel::Low);
+    s.ai.agents.remove(&actor).unwrap();
+    // Replace the agent before its first update and keep the same Low process entry.
+    s.ai.add(&s.game, actor).unwrap();
+    assert_eq!(s.ai.level(actor), ProcessLevel::Low);
+    s.run(f64::from(fnv_ai::LOW_PROCESS_SECONDS));
+    assert_eq!(s.ai.process_stats.far_updates, 0, "replacement uses the normal far interval");
+    s.run(f64::from(fnv_ai::FAR_PROCESS_SECONDS));
+    assert!(s.ai.process_stats.far_updates > 0);
+}
+
+/// A disabled navmesh blocks a route and sends its actor to plan again.
 #[test]
 fn a_navmesh_disabled_under_a_walk_sends_the_actor_to_plan_again() {
     let f = fixture();
@@ -8225,6 +8262,39 @@ fn set_package_flag_location_and_travel_to_ref_reach_ai_carry() {
     });
     assert_eq!(loner_running, Some(true));
     assert!(dist(travel.feet(R_LONER), [350.0, 350.0, 0.0]) < 80.0, "TravelToRef moved R_LONER to MarkA: {:?}", travel.feet(R_LONER));
+}
+
+/// #3052: a Low-level actor handed over from an unloaded cell (not in `game.loaded_cells`,
+/// with `current_package == None`) chooses its valid Travel package on its first Low update
+/// (or `pass_time` wait hour) and walks through the load door into the loaded cell.
+#[test]
+fn low_process_actor_from_unloaded_cell_picks_initial_package_and_walks_in() {
+    let f = fixture();
+    // Case 1: Low-level update (`low_update`) picks the initial package when only CELL_B is loaded.
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.game.loaded_cells.clear();
+    s.game.loaded_cells.insert(FormId(CELL_B));
+    s.game.extra.entry(FormId(R_TRAVEL)).or_default().current_package = None;
+    s.ai.set_loaded(Some(fnv_ai::LoadedArea { space: B, cells: Default::default() }));
+    assert!(s.ai.set_level(&s.game, FormId(R_TRAVEL), fnv_ai::ProcessLevel::Low));
+    assert_eq!(s.game.extra.get(&FormId(R_TRAVEL)).and_then(|e| e.current_package), None);
+    // Advance past FAR_PROCESS_SECONDS so the Low update fires and walks R_TRAVEL into CELL_B.
+    s.run(f64::from(fnv_ai::FAR_PROCESS_SECONDS) + 20.0);
+    assert_eq!(s.game.current_package(FormId(R_TRAVEL)), Some(FormId(P_TRAVEL_B)));
+    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, B);
+
+    // Case 2: Wait-menu `pass_time` also picks the initial package for an unloaded Low actor.
+    let mut w = sim(&f, &[R_TRAVEL]);
+    w.game.loaded_cells.clear();
+    w.game.loaded_cells.insert(FormId(CELL_B));
+    w.game.extra.entry(FormId(R_TRAVEL)).or_default().current_package = None;
+    w.ai.set_loaded(Some(fnv_ai::LoadedArea { space: B, cells: Default::default() }));
+    assert!(w.ai.set_level(&w.game, FormId(R_TRAVEL), fnv_ai::ProcessLevel::Low));
+    assert_eq!(w.game.extra.get(&FormId(R_TRAVEL)).and_then(|e| e.current_package), None);
+    let walked = w.ai.pass_time(&mut w.game, &w.nav, 60.0, 0.25);
+    assert_eq!(walked, 1);
+    assert_eq!(w.game.current_package(FormId(R_TRAVEL)), Some(FormId(P_TRAVEL_B)));
+    assert_eq!(w.ai.agents[&FormId(R_TRAVEL)].walker.space, B);
 }
 
 /// #3224: combat tactical posts (flank, cover, etc.) must never route through a load door

@@ -1,5 +1,5 @@
 """The push checks are listed in five places that must agree (#2001): CI's steps
-(.github/workflows/ci.yml), the `[[check]]` entries of tools/smoke/scenarios.toml (what
+(.github/workflows/ci.yml), the `[[check]]` entries of tools/smoke/suite.toml (what
 `python tools/smoke run --checks` runs), and the command blocks of CLAUDE.md,
 CONTRIBUTING.md and docs/development.md. This test reads each as a list of commands
 (cargo test, clippy and deny, and the Python suites), written the same way —
@@ -108,7 +108,7 @@ class CheckLists(unittest.TestCase):
                 self.assertEqual(from_doc((ROOT / doc).read_text(encoding="utf-8")), self.ci)
 
     def test_the_push_checks_run_what_ci_runs(self):
-        suite = scenarios.load(ROOT / "tools" / "smoke" / "scenarios.toml")
+        suite = scenarios.load(ROOT / "tools" / "smoke" / "scenarios")
         checks = sorted(norm(" ".join(c.cmd), None if c.cwd in ("", ".", None) else c.cwd) for c in suite.checks)
         self.assertEqual(checks, sorted(self.ci))
 

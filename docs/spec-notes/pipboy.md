@@ -193,6 +193,25 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   left of a 1280 × 960 image. So the screen shows the canvas to about 964 across and 731
   down. NVForever draws the menus into such an image (interface lengths are its pixels)
   and puts it on the screen as it is.
+- **Stock screen bounds** [observed: read-only extraction of the first-person
+  `pipboyarm.nif` and `pipboyarmfemale.nif` from a staged `Fallout - Meshes.bsa`,
+  decoded with `fnvtool nif decode`]. Taking the minimum and maximum of each axis
+  over the 56 screen UVs in each model gave the same corners for both arms,
+  approximately (−0.010453255, 0.001969397) and (0.75292575, 0.7624793).
+- **Wider screen layout** [observed: [2026-12-11 original-game comparison in
+  #7026](https://github.com/LootJunkieAzza/NVForever/pull/7026#issuecomment-7642534976)].
+  Fallout New Vegas 1.4.0.525 with `FalloutNV.esm` alone, xNVSE 6.4.9 and JIP LN
+  57.30 for menu automation. The run started in Doc Mitchell's house and captured
+  Items and Stats in Goodsprings at noon, at 1280 × 720. The as-installed Vanilla
+  Style Pip-Boy 3000 v1.0 male arm retained stock bounds. With its 56 screen UV
+  pairs normalized to [0, 1] on each axis in a synthetic control, the original
+  menu left more unused glass on the right and bottom.
+- **Screen mapping and selection** [design] NVForever uses a zero origin and 0.8
+  extent for every screen mesh and selects one eligible visible screen for
+  the menu material, mouse, touch, map projection and aim aid. Input uses the
+  selected screen's posed geometry and the inverse of the canvas mapping.
+  Clearing the claim allows the flat display even on a stock rig with all
+  screens hidden. The aid uses double precision for UV triangle arithmetic.
 - **Colour** [observed: private job pipboy_special_device_base]: a filled bar in the
   original at noon in Goodsprings, level view, is about (177, 133, 47), dimmer than the
   playtest shots below, about (206, 163, 57) indoors and (201, 161, 54) at dusk. Whether the
@@ -786,7 +805,7 @@ is the top left 85 × 92 of `head.dds`) [observed].
   `perk=<FormID>` / `fame=<FormID>=<n>` to give the player something to show; each step and each selection is logged ("pipboy stats:
   Skills: Science 15 selected"), and a summary when a tab is drawn ("pipboy stats: LVL 1,
   HP 200/200, AP 80/80, XP 0/200; 7 S.P.E.C.I.A.L., 13 skills, …").
-  [design: `tools/smoke/scenarios.toml`, `engine/nvf-play/src/test_aid.rs`]
+  [design: `tools/smoke/scenarios/`, `engine/nvf-play/src/test_aid.rs`]
   `pipboy-stats-rad-radaway` presses real keyboard A on RAD with RadAway carried,
   requires its use and forbids a General-tab log. `pipboy-stats-cnd-limb-pad`
   uses `NVF_PLAY_TEST_KEYS=24:pad-X,25:pad-X`: a synthetic controller's West button
@@ -2263,7 +2282,7 @@ and the disabled-warm path keep their opening-frame sound. A cancelled hidden op
 has no access sound.
 The treatment's visible log is independent of when its layers were prepared.
 
-[design: `tools/smoke/scenarios.toml`, `engine/nvforever/src/pipboy_ready.rs`]
+[design: `tools/smoke/scenarios/`, `engine/nvforever/src/pipboy_ready.rs`]
 Run `pipboy-first-open` and `pipboy-first-open-no-warm`, then the unchanged
 `pipboy-screen-menu` and `pipboy-screen-menu-unworn`. `NVF_PLAY_TEST_PIPBOY_DRAW=1`
 installs the logging system only for the aid. Its first visible render report is
@@ -2282,7 +2301,7 @@ actual queued main entries and prepass cache, excluding the world's. IDs are loc
 each run. Both scenarios enable shader definitions and the submission report.
 
 [design: `engine/nvforever/src/pipboy_ready.rs`, `engine/nvf-play/src/pipboy.rs`,
-`ui_sounds.rs`, `tools/smoke/scenarios.toml`]
+`ui_sounds.rs`, `tools/smoke/scenarios/`]
 `pipboy-first-open` asserts that the first report after pose restoration has every
 shape prepared, bound and uploaded (shapes still out of view aren't queued yet), that a
 later report has at least 15 queued and all of those ready, and forbids the first-raise

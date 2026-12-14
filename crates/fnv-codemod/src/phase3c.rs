@@ -1,7 +1,8 @@
 //! Code-mod API 0.3 Pillar 3 (Phase 3C) domain types, validation, budgets,
-//! and host-bridge traits: Render FX (`render.rtt` / `render.material`).
-//! The post-shader ABI remains reserved and refused; only RTT cameras and
-//! layered PBR material overrides are available.
+//! and host bridge. API 0.3.1 adds bounded post-processing to Render FX.
+
+mod shader;
+pub use shader::SandboxedModPostWgsl;
 
 use crate::modifiers::{LayerName, OwnerScope};
 use crate::owned_handles::HandleToken;
@@ -37,7 +38,7 @@ pub const MATERIAL_LAYER_TARGET_PREFIX: &str = "render_fx.material";
 #[derive(Clone, Debug, PartialEq)]
 pub struct PostShaderSpec {
     pub shader_key: String,
-    pub wgsl_source: String,
+    pub program: std::sync::Arc<SandboxedModPostWgsl>,
     pub priority: i32,
     pub params: Vec<f32>,
 }
@@ -147,8 +148,48 @@ pub enum Phase3cAction {
     Scope(ScopeEvent),
 }
 
+/// Independent per-registration ceilings [design, #7469]. No guest setter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShaderLimit {
+    Trips,
+    Textures,
+    Statements,
+    Expressions,
+}
+
+impl ShaderLimit {
+    pub fn choices(self) -> [usize; 5] {
+        match self {
+            Self::Trips | Self::Textures => [16, 32, 64, 128, 256],
+            Self::Statements => [256, 512, 1024, 2048, 4096],
+            Self::Expressions => [512, 1024, 2048, 4096, 8192],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ShaderBudget([u8; 4]);
+
+impl Default for ShaderBudget {
+    fn default() -> Self { Self([2; 4]) }
+}
+
+impl ShaderBudget {
+    pub fn value(self, limit: ShaderLimit) -> usize {
+        limit.choices()[self.0[limit as usize] as usize]
+    }
+
+    pub fn set(&mut self, limit: ShaderLimit, value: usize) -> bool {
+        let Some(index) = limit.choices().iter().position(|&n| n == value) else { return false };
+        self.0[limit as usize] = index as u8;
+        true
+    }
+}
+
 /// Host bridge for Phase 3C (`render-fx`).
 pub trait Phase3cHost: Send + Sync {
+    fn shader_budget(&self) -> ShaderBudget { ShaderBudget::default() }
+
     fn apply_actions(&self, actions: &[Phase3cAction]);
 
     /// Return the committed handle token if `mod_id` has an active post-shader with `shader_key`.
@@ -233,22 +274,19 @@ pub fn validate_params(params: &[f32]) -> Result<Vec<f32>, String> {
     Ok(params.to_vec())
 }
 
-pub fn validate_post_shader_spec(spec: &PostShaderSpec) -> Result<PostShaderSpec, String> {
-    let shader_key = validate_render_key("shader-key", &spec.shader_key)?;
-    if spec.wgsl_source.trim().is_empty() {
-        return Err("wgsl-source cannot be empty".into());
-    }
-    if spec.wgsl_source.len() > MAX_WGSL_SOURCE_BYTES {
-        return Err(format!(
-            "wgsl-source length {} exceeds maximum {MAX_WGSL_SOURCE_BYTES} bytes",
-            spec.wgsl_source.len()
-        ));
-    }
-    let params = validate_params(&spec.params)?;
+pub(crate) fn compile_post_shader(
+    shader_key: String,
+    source: &str,
+    priority: i32,
+    params: &[f32],
+    budget: ShaderBudget,
+) -> Result<PostShaderSpec, String> {
+    let params = validate_params(params)?;
+    let program = shader::validate_and_sandbox_mod_post_wgsl(source, budget)?;
     Ok(PostShaderSpec {
         shader_key,
-        wgsl_source: spec.wgsl_source.clone(),
-        priority: spec.priority,
+        program: std::sync::Arc::new(program),
+        priority,
         params,
     })
 }

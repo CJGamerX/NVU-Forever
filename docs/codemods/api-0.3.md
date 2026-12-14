@@ -15,15 +15,16 @@ the architecture specification is in
 
 ## Manifest (`codemod.toml`) & capabilities
 
-Set `api = "0.3"` in `codemod.toml` and request only the capability tokens your
-mod uses. Every `0.3` interface is strictly gated on `api = "0.3"` plus its
-capability token:
+Set `api = "0.3"` or `api = "0.3.1"` in `codemod.toml` and request the capability
+tokens your mod uses. The 0.3.0 WIT ABI is shared by both manifest versions.
+The shader members require API 0.3.1.
 
 | Capability token | WIT interface (`nvforever:api@0.3.0`) | Purpose |
 | --- | --- | --- |
 | `world.build` | `world-builder` | Zero-ESP interior cells, door portals, runtime navmesh, terrain sculpts |
 | `render.rtt` | `render-fx` camera members | RTT cameras and HUD/mesh image bindings |
 | `render.material` | `render-fx` material members | PBR material layers |
+| `render.shader` *(0.3.1)* | `render-fx` post-shader members | Bounded fullscreen post-processing |
 | `interop.export` | `mod-interop` | Export RPC functions and publish pub-sub topics |
 | `interop.call` | `mod-interop` | Call other mods' exported functions and subscribe to topics |
 | `anim.rig` | `anim-ik` | Skinned glTF 2.0 rigs, 2-bone/FABRIK IK, active ragdoll blends |
@@ -31,7 +32,7 @@ capability token:
 | `world.sim` | `world-sim` | Off-screen A-Life simulation agents and spatial I3DL2 reverb zones |
 | `events` *(0.1+)* | `events-v03` | Subscribe to `0.3` events (`on-event-v03`) |
 
-API `0.3` manifests also support semantic-versioned `[dependencies]` (resolved
+API 0.3 and 0.3.1 manifests support semantic-versioned `[dependencies]` (resolved
 via Kahn topological sort with lexicographical `mod_id` tie-breaking):
 
 ```toml
@@ -93,13 +94,15 @@ Code Mod multiplayer sync is tracked in #6661. The host rejects `net.sync` grant
   `flatten`, `smooth`) folds deterministically and auto-reverts on clear or
   mod retire.
 
-### 3. Render FX (`render-fx`, `render.rtt` and `render.material`)
+### 3. Render FX
 
-`render.shader` is reserved and refused at load. Mod WGSL is not compiled.
-The legacy post-shader WIT members return `denied`; neither RTT nor material
-permission enables them. This follows the
+[design, #7469] Post-process shaders require API 0.3.1 and independent
+consent for `render.shader`. Older manifests reject that permission. The WIT ABI
+remains 0.3.0. The engine audits both depth variants and compiles WGSL
+emitted from validated Naga IR. See [Depth Visor](../../examples/codemods/depth-visor/)
+and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 [owner decision](https://github.com/LootJunkieAzza/NVForever/pull/7284#issuecomment-7629697594).
-Shader support requires a separate issue and PR.
+
 - **Secondary RTT cameras (`render.rtt`):** `create-render-camera` (`64..=512` px, `1..=60` Hz,
   `<= 4`/mod, `<= 6` global), `update-render-camera`,
   `bind-render-camera-to-hud`, `bind-render-camera-to-mesh`, and
