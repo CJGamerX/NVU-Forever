@@ -1096,3 +1096,22 @@ fn without_the_scene_cube_every_near_room_keeps_its_probe() {
         }
     }
 }
+
+/// #5330: the interior reflection's fog takes the same straight line as the camera's fog
+/// (fog.rs `interior_power`), not the cell's stored power.
+#[test]
+fn interior_reflection_fog_ignores_the_stored_power() {
+    let calvert = fnv_world::lighting::CellLighting {
+        fog_color: [71, 60, 35],
+        fog_near: 0.0,
+        fog_far: 3000.0,
+        fog_power: 0.5,
+        directional_fade: 1.0,
+        ..Default::default()
+    };
+    let mut sky = SkyState::default();
+    sky.set_interior(Some(calvert));
+    let light = interior_light(&sky, None, None, false).expect("an interior");
+    assert_eq!(light.fog_range, Some([0.0, 3000.0, 1.0]));
+    assert_eq!(interior_light(&sky, None, None, true).expect("an interior").fog_range, None);
+}

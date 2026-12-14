@@ -1704,6 +1704,33 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   - Not checked: the fog clip distance's interplay, Honest Hearts' and the other add-ons'
     worldspaces (Honest Hearts' archive is a lab holdout), the underwater fog (still
     linear, water.md).
+- **Interior fog power** (#5330, 2026-12-14; contested rule `interior-fog-power`). The
+  frames above that fitted the power curve are exteriors; the two interiors (the saloon,
+  Doc Mitchell's bedroom) were scored only on whether they got worse, and no interior with
+  a stored power other than 1 was compared with the original. Calvert Mansion
+  (`DLC04Mansion01`, Point Lookout through Tale of Two Wastelands) stores fog near 0, far
+  3,000, power 0.5, colour (71, 60, 35), clip 0, no lighting template (LTMP 0; LNAM's
+  inherit bits are those of about 58,000 cells without one, and are not read without a
+  template) [observed: #5330, the load order's record]. Through the power curve a wall 300
+  units away took 0.1^0.5 = 32 % of the fog colour and one 1,000 units away 58 %; in
+  NVForever the stairs and walls a few metres off became one brown tone, which a tester
+  says the original does not do [observed: NVForever, #5330's screenshots; the original by
+  the tester's account, not captured]. The cell's values are read as stored (no inherited
+  field, no image space in play), so the difference is the curve: a power under 1 makes
+  the curve's share near the camera rise fastest (its slope at near is unbounded), and
+  over a 3,000-unit room that fogs most of what is in view.
+  As built since #5330 [hypothesis]: indoors the fog's share at a distance d is the
+  straight line
+  `share = clamp((d − near) / (far − near), 0, 1)` (near clamped to 0, far at least
+  near + 1; `fog.rs::interior_power` gives the shader power 1 whatever the cell stores),
+  blended in linear light as before; Calvert Mansion's wall at 300 units takes 10 %, at
+  1,500 units 50 %. Interiors that store power 1 (189 of 388 in `FalloutNV.esm`) draw
+  exactly as before; those storing a power above 1 (up to 2.0) now fog near things more
+  than they did. The stored power is still what GetInteriorLightingTraitNumeric trait 14
+  and the lighting-template traits read and set, and what the log prints; the interior
+  reflection probe's fog (`reflection_sky.rs`) takes the same straight line. Outdoors the
+  power curve stays. What would settle it: observer check `5330-interior-fog-power` (the
+  shares at 300 and 1,500 units in Calvert Mansion and in an interior of power 1).
 
 ### Lamps above the water on the bed seen through it (#4829, 2026-12-13)
 
