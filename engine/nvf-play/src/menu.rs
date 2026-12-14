@@ -1854,7 +1854,7 @@ fn draw(
             let words = look::quantity_words(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game));
             // The player's tweaks: the price in a barter, the weight in a container [design: docs/design/tweaks.md].
             let t = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| (rt.game.tweaks.quantity_shows_price, rt.game.tweaks.quantity_shows_weight));
-            let row = m.list(q.side).rows.get(q.row);
+            let row = m.quantity_row(q);
             let (price, weight) = match (m.mode, t) {
                 (Mode::Barter(_), Some((true, _))) => (row.and_then(|r| r.price), None),
                 (Mode::Container(_), Some((_, true))) => (None, row.and_then(|r| r.weight)),
@@ -2016,6 +2016,7 @@ mod wheel_hold_tests {
                 cmd: Command::One,
                 side: Side::Player,
                 row: 0,
+                item: None,
                 max: 5,
                 amount: 2,
                 label: None,

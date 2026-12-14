@@ -22,6 +22,17 @@ pub enum ModelView {
     FirstPerson,
 }
 
+/// Where a reference's model stands for what waits on it ([`SceneMirror::model_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelState {
+    /// The engine has not told it yet: it is still being read or built.
+    Loading,
+    /// Its tree is told.
+    Told,
+    /// The engine said it will not come.
+    Missing,
+}
+
 /// One node as the scripts see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
@@ -166,6 +177,9 @@ impl SceneEdit {
 pub struct SceneMirror {
     code_mod_transitions: Option<Vec<(FormId, bool)>>,
     trees: HashMap<(FormId, ModelView), Vec<SceneNode>>,
+    /// Models the engine said will not come ([`SceneMirror::set_model_missing`]): a wait
+    /// for one ends on that, not on a frame count (#7900).
+    missing: HashSet<(FormId, ModelView)>,
     player_view: ModelView,
     watched: HashSet<FormId>,
     /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
@@ -415,6 +429,31 @@ impl SceneMirror {
         self.trees.contains_key(&(r, self.resolve_view(r, view)))
     }
 
+    /// The engine could not build `r`'s model for `view` (its files failed, or there is
+    /// none to build): it will tell no tree of it until it does build one, which
+    /// [`SceneMirror::set_tree_for`] then tells. What waits for the model stops waiting
+    /// ([`SceneMirror::model_state`], #7900).
+    pub fn set_model_missing(&mut self, r: FormId, view: ModelView) {
+        let view = self.resolve_view(r, view);
+        if !self.trees.contains_key(&(r, view)) {
+            self.missing.insert((r, view));
+        }
+    }
+
+    /// Where `r`'s model for `view` stands: its tree told, said missing, or neither yet
+    /// (still loading). A wait for a model ends on this, the asset's load state, so a slow
+    /// machine and a fast one see the same thing (#7900).
+    pub fn model_state(&self, r: FormId, view: ModelView) -> ModelState {
+        let key = (r, self.resolve_view(r, view));
+        if self.trees.contains_key(&key) {
+            ModelState::Told
+        } else if self.missing.contains(&key) {
+            ModelState::Missing
+        } else {
+            ModelState::Loading
+        }
+    }
+
     /// The forms the mirror holds a tree of (any model), each once, into `out` (cleared
     /// first): the drawn ones the runtime node lists are replayed into each frame
     /// (`Game::insert_runtime_nodes`), a handful where the lists may hold thousands [design].
@@ -458,6 +497,7 @@ impl SceneMirror {
     /// Publish one model without replacing the other player rig's tree.
     pub fn set_tree_for(&mut self, r: FormId, view: ModelView, mut nodes: Vec<SceneNode>) {
         let view = self.resolve_view(r, view);
+        self.missing.remove(&(r, view));
         // An explicit legacy publication deliberately opts this host back out.
         self.identified.remove(&(r, view));
         for ((ir, iv, name), (_, state)) in self.inserted.iter_mut() {

@@ -2917,8 +2917,8 @@ impl GameData {
         self.sigs.get(&id).copied()
     }
 
-    /// Look up an actor base definition, checking the Code Mods 0.2 runtime overlay first.
-    pub fn runtime_actor(&self, id: FormId) -> Option<ActorDef> {
+    /// Look up a runtime-only actor definition from the Code Mods 0.2 overlay.
+    pub(crate) fn runtime_overlay_actor(&self, id: FormId) -> Option<ActorDef> {
         if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
             if let Ok(ov) = self.runtime_overlay.read() {
                 if let Some(a) = ov.actors.get(&id) {
@@ -2926,7 +2926,12 @@ impl GameData {
                 }
             }
         }
-        self.actors.get(&id).cloned()
+        None
+    }
+
+    /// Look up an actor base definition, checking the Code Mods 0.2 runtime overlay first.
+    pub fn runtime_actor(&self, id: FormId) -> Option<ActorDef> {
+        self.runtime_overlay_actor(id).or_else(|| self.actors.get(&id).cloned())
     }
 
     /// Upsert a runtime-defined form's signature, Editor ID, display name, and optional

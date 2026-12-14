@@ -1,11 +1,18 @@
 # Code Mods 0.4 (proposal): the character motion tier
 
-Status: **proposal; M1, parts of M2 and M3 and the `motion-kernels` search are built**
-(2026-12-09, branch `feat/anim-overhaul-design`; what exists and its limits: §14, the M2
-measurement and the kernels: §15).
-Companion: the mod this tier exists to host, [docs/codemods/anim-overhaul-mod.md](../codemods/anim-overhaul-mod.md).
-Related roadmaps: [Code Mods 0.4 frontier systems](../codemods/roadmap-0.4.md),
-[0.3.1 audio and raycast batches](../codemods/roadmap-0.3.1-audio.md).
+Status: **accepted as a public mod API (maintainer decision, 2026-12-13); built in three
+pull requests.** #7968 builds the core tier: M1, parts of M2 and M3 and the
+`motion-kernels` search (what exists and its limits: §14, the M2 measurement and the
+kernels: §15), with the events, weapon types, `read-game-clip`, passing through and the
+first-person view (§22, §23, §25, §27, §31). Physical rigs on living actors (§6.5,
+§16) and stunned players and impacts (§24) are #7969's; record and replay,
+`motion-debug` and the motion workers (§6.8, §17–§19) are #7970's. Sections marked **Not in the upstream tier** were built
+on HazelHS's fork and kept here as design only.
+The mod this tier exists to host, the motion overhaul, is kept outside this repository
+(github.com/HazelHS/nvforever-motion-overhaul). Its smoke scenarios
+(`codemod-motion-overhaul-*`, cited below) ran on the fork on the dates given and are
+kept with the mod (its `docs/smoke-tests.md`), not in `tools/smoke/`. Batched raycasts
+come from 0.3.1's `spatial-query-ext` (#7510; §6.4).
 
 Tags follow the charter: **[observed]** and **[documented]** cite their source,
 **[hypothesis]** needs measuring, **[design]** is a choice this proposal makes.
@@ -751,7 +758,7 @@ bodies' poses. [design]
   is blended, smoothly, from where physics last drew it to the animated pose, rather than
   jumping there; the pose motors reach can be some way off the one they are sent (joint
   limits; 10 to 35 degrees at the forearms, hands and neck in the motion overhaul's
-  hit reactions) [design, 2026-12-11; observed in smoke `codemod-motion-overhaul-flinch`].
+  hit reactions) [design, 2026-12-11; observed 2026-12-11 in the mod's smoke `codemod-motion-overhaul-flinch`, on the fork].
   The first time an actor's motor targets are not all set (a body not powered, a joint
   with no frames to turn), it is logged once.
 - Bones of bodies that are not kinematic are written where the bodies are drawn, after
@@ -877,15 +884,16 @@ and the physical rigs; this section is the design it follows. [design]
   in a two-game session on one machine (2026-12-12, the motion overhaul): the guest's copy
   took the host's state and followed its clips, and mirrored the host's fallen rig 35 ms
   after the fall, back to the animation with the host's (log `codemod rig: actor X mirrors
-  the host's physical rig`; anim-overhaul-mod.md §10). [observed]
+  the host's physical rig`). [observed 2026-12-12: a two-game session on one machine,
+  the fork's build with the motion overhaul]
 - **NPCs with no body on a guest** (2026-12-12). The host's NPCs have no walking body on a
   guest. Two engine paths needed one: code mods' spatial queries (`actors_in_radius`) now
   also list `PhysState::host_drawn` (the NPCs the host's poses place in the player's space,
   refilled by the residents each frame), and the pose stage takes an actor with no body
   where it is drawn (`MotionFrame::npc_feet`, as the prepare stage does). Before, a guest's
   copy never claimed such an NPC found only by search, and the pose of one it did claim was
-  never shown (the game's own clips played). [observed: anim-overhaul-mod.md §10, two-game
-  runs]
+  never shown (the game's own clips played). [observed 2026-12-12: two-game sessions on
+  one machine, the fork's build with the motion overhaul]
 
 ## 21. M6 creatures as built (2026-12-09)
 
@@ -973,7 +981,7 @@ Unit test `an_npc_busy_with_the_engines_own_animation_is_suspended_as_scripted`.
 walking body, `PhysState::npcs`) only while they walk an NPC, and the motion tier sent only
 NPCs with one: a claimed NPC that stopped (to shoot, to face the player) left the tier
 without a word, the game's pose showing, a mod's state for it (a get-up under way) stranded
-[observed: smoke codemod-motion-overhaul-fall, 2026-12-12]. Such an NPC is now sent standing
+[observed 2026-12-12: the mod's smoke `codemod-motion-overhaul-fall`, on the fork]. Such an NPC is now sent standing
 where it is drawn (its transform's feet, `MotionFrame::npc_feet`, collected with the
 headings): grounded, `stand`, `idle`, wishing no move (`npc_standing_frame`). When a mod's
 root motion moves such an NPC (10 units/s or more: a get-up, a stumble), the residents give
@@ -999,8 +1007,8 @@ pose claim covers an NPC's head, the engine's head tracking (`head_look.rs`) sti
 whom it looks at, but writes no bones: it puts that point (the target's eyes, game space)
 in `MotionFrame::npc_looks`, sent as the intent's `look-target`. Where a claim covers the
 legs, the engine's foot placement (`foot_ik.rs`) stays off that actor
-(`codemod_motion::mod_posed`). Smoke `codemod-motion-overhaul-flinch` checks that Easy
-Pete's head turns. [design]
+(`codemod_motion::mod_posed`). The mod's smoke `codemod-motion-overhaul-flinch` (on the
+fork, 2026-12-11) checks that Easy Pete's head turns. [design]
 
 ## 24. Stunned players and impacts (2026-12-09)
 
@@ -1027,8 +1035,8 @@ Pete's head turns. [design]
   the oldest dropped) with where it struck and the way it travelled, the shot's own
   (`GetHit3DData`) when it has them, else from the attacker toward the player; the
   frame sends them (`codemod_p4a::player_hit_events`). There is no shove (force 0) and
-  no weapon type. Unit test `the_players_hits_become_events_with_their_way`; smoke
-  `codemod-motion-overhaul-flinch`. [design]
+  no weapon type. Unit test `the_players_hits_become_events_with_their_way`; the mod's smoke
+  `codemod-motion-overhaul-flinch` (on the fork, 2026-12-11). [design]
 - **Checked.** Unit tests `a_stunned_player_cannot_fire_or_reload` and
   `impacts_are_the_speed_lost_beyond_gravity`. Not yet seen in game. [design]
 
@@ -1097,7 +1105,7 @@ Pete's head turns. [design]
   stunned player ignore it (`RootMotionOverride::player_pass`, `player::step`). [design]
 - **Checked.** Unit test `a_pass_through_lifts_the_player_as_given_and_holds_them_up`
   (a 40-unit rise over 20 ticks, held up, then falls once it stops). The motion
-  overhaul's crossings use it (anim-overhaul-mod.md §8). [observed 2026-12-10: tests]
+  overhaul's vaults and mantles use it. [observed 2026-12-10: tests]
 
 ## 28. A controller sprint toggle (2026-12-10)
 
@@ -1213,7 +1221,7 @@ overhaul; kept here as the design for the native or generic replacement.
   tenth of its length behind its middle (`holster_pivot` 10). The hip, tried first, looked
   wrong [observed: HazelHS, 2026-12-10, "just bellow the left shoulder on the lower part of
   where the ribs are"]; 8 below was a hand's width too high [observed: HazelHS,
-  2026-12-11]. Smoke `codemod-motion-overhaul-sling`.
+  2026-12-11]. The mod's smoke `codemod-motion-overhaul-sling` (on the fork, 2026-12-11).
 - **Checked.** Unit tests `a_holster_spec_is_kept_within_bounds_and_its_axes_made_square`,
   `a_holster_spec_holds_only_on_a_held_player_movement_claim`,
   `the_slung_weapon_hangs_at_its_place_with_its_barrel_along_the_spec` and
@@ -1235,6 +1243,6 @@ overhaul; kept here as the design for the native or generic replacement.
   the view, the Pip-Boy and a conversation's close-up have the view to themselves. The
   engine logs "player view: a code mod dips the first-person view" when one starts and
   "the code mod's dip is over" when it ends (`RootMotionOverride::player_view`). [design]
-- **Used by** the motion overhaul's first-person slide (anim-overhaul-mod.md §8). Checked:
-  unit tests `view_offsets_stay_in_range` and `stunned_actors_are_held_still`; smoke
-  `codemod-motion-overhaul-slide-first-person`.
+- **Used by** the motion overhaul's first-person slide. Checked: unit tests
+  `view_offsets_stay_in_range` and `stunned_actors_are_held_still`; the mod's smoke
+  `codemod-motion-overhaul-slide-first-person` [observed 2026-12-12, on the fork].

@@ -31,7 +31,7 @@ class Controls(unittest.TestCase):
     def test_rename_out_of_watched_directory_is_a_deletion(self):
         workflow = (HERE.parent.parent/'.github/workflows/ci.yml').read_text(encoding='utf-8')
         self.assertIn('git diff --no-renames --name-only -z "$base" HEAD', workflow)
-        self.assertIn('needs: [changes, core, engine, engine-game-tests, engine-play-tests, engine-clippy, windows-clippy, tools]', workflow)
+        self.assertIn('needs: [changes, core, engine, engine-game-tests, engine-play-tests, engine-clippy, windows-clippy, windows-play-tests, tools]', workflow)
         self.assertNotIn('codemod-wasm', workflow.split('needs: [changes, core')[1].split('\n')[0])
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)

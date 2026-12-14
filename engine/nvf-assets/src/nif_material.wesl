@@ -96,6 +96,8 @@ import bevy_pbr::{
     render::view_transformations::{position_ndc_to_world, depth_ndc_to_view_z},
 };
 @if(!PREPASS_PIPELINE && BLEND_MULTIPLY && DISTANCE_FOG && NVF_PHYSICAL_PBR) import bevy_pbr::render::pbr_functions::apply_fog;
+// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_VIEW_CUBE, MARK_PROBES};
 @if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::prepass::utils as prepass_utils;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::get_world_from_local;
 @if(!PREPASS_PIPELINE) import nvf_assets::first_person_depth;
@@ -173,6 +175,37 @@ import nvf_assets::nif_surface_bindings::{NifSurface, nif_surface, standard_mate
     let brightest = max(max(base.r, base.g), max(base.b, 1e-4));
     let lifted = base * max(min(gain, 1.0 / brightest), 1.0);
     return mix(base, lifted, metallic);
+}
+
+// [design, #6151] The thin surface buffer's weight W (nvf_assets surface_buffer.wesl), before
+// the fog: what bevy_pbr multiplies the view's specular cube by in apply_pbr_lighting, from the
+// very inputs that call takes. pbr_functions.wesl gives environment_map_light F0 (dielectric
+// from the reflectance, metallic from the base colour, mixed by the metallic: calculate_F0),
+// F_ab = F_AB(perceptual roughness, N.V with N.V held to 0.0001) and adds its `.specular`
+// times `specular_occlusion` (the gate's condition, nvforever lights/reflection_gate.rs);
+// environment_map.wesl `environment_map_light` makes `.specular` the cube's radiance (its
+// intensity included) times FssEss = (F0 F_ab.x + F_ab.y) x the pre-baked occlusion
+// saturate(dot(F0, 16.5)), mixed by the metallic, which is linear in F0, so this one product.
+// The view's exposure is left out (one number a view, the reader's to apply), and so are the
+// screen-space ambient occlusion's factor on the cube's light (the ambient occlusion row, read
+// inside the lighting call from its own texture) and a clearcoat or anisotropy layer (no
+// writer here: the import's condition).
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) fn nvf_surface_cube_weight(base_color: vec3<f32>, metallic: f32, reflectance: vec3<f32>, perceptual_roughness: f32, N: vec3<f32>, V: vec3<f32>, specular_occlusion: f32) -> vec3<f32> {
+    let NdotV = max(dot(N, V), 0.0001);
+    let F_ab = F_AB(perceptual_roughness, NdotV);
+    let F0 = calculate_F0(base_color, metallic, reflectance);
+    return (F0 * F_ab.x + F_ab.y) * saturate(dot(F0, vec3(50.0 * 0.33))) * specular_occlusion;
+}
+
+// The mark of the cube the fragment reads (surface_buffer.wesl): the view's own, unless Bevy's
+// light-probe array has room probes in the view (nvforever reflection_sky/room_probes.rs), whose
+// boxes take the fragments they hold (bevy_pbr environment_map.wesl, the array's
+// `compute_radiances`).
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) fn nvf_surface_cube_mark() -> u32 {
+    @if(MULTIPLE_LIGHT_PROBES_IN_ARRAY) if light_probes.reflection_probe_count > 0 {
+        return MARK_PROBES;
+    }
+    return MARK_VIEW_CUBE;
 }
 
 // NVF_PBR_VIEW=reflection: what a white perfect mirror (metallic 1, roughness 0) facing N
@@ -614,6 +647,12 @@ const BODY_CLEARANCE: f32 = 24.0;
 @if(FIRST_PERSON_DEPTH) struct FirstPersonOutput {
     @location(0) color: vec4<f32>,
     @builtin(frag_depth) depth: f32,
+    // The thin surface buffer's targets (#6151, bevy_pbr forward_io.wesl's members), written 0:
+    // "no data" under the arms and weapon, which so mask what the world wrote there.
+    @if(NVF_SURFACE_BUFFER)
+    @location(1) nvf_surface_0: vec4<f32>,
+    @if(NVF_SURFACE_BUFFER)
+    @location(2) nvf_surface_1: vec4<f32>,
 }
 
 // NVF_SKIN_SSS: strand noise for the hairline's shade (nvforever sss_screen.wesl `hairline`):
@@ -874,7 +913,8 @@ fn fragment(
     @builtin(front_facing) is_front: bool,
 ) -> FirstPersonOutput {
     let out = nif_fragment(in, is_front);
-    return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));
+    @if(!NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));
+    @if(NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z), vec4(0.0), vec4(0.0));
 }
 @if(!FIRST_PERSON_DEPTH) @fragment
 fn fragment(
@@ -1500,6 +1540,13 @@ fn nif_fragment(
         }
         @if(!PREPASS_PIPELINE && SHADE_LIGHT) pbr_input = apply_shade_light(pbr_input);
         out.color = apply_pbr_lighting(pbr_input);
+        // [design, #6151] The thin surface buffer (nvf_assets surface_buffer.wesl), where the
+        // reflection gate let the call above read the cube (its weight above 0): the normal,
+        // roughness and cube weight that call used; the weight's fog share at the end.
+        @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) if pbr_input.specular_occlusion > 0.0 {
+            out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, nvf_surface_cube_mark());
+            out.nvf_surface_1 = vec4(nvf_surface_cube_weight(pbr_input.material.base_color.rgb, pbr_input.material.metallic, pbr_input.material.reflectance, pbr_input.material.perceptual_roughness, pbr_input.N, pbr_input.V, pbr_input.specular_occlusion), 0.0);
+        }
         // Bevy's ambient specular, with the same inputs as in apply_pbr_lighting and
         // bevy_pbr::ambient::ambient_light (no lightmaps are used here). Not under Physical
         // lighting, which keeps the physical specular image-based light.
@@ -1749,5 +1796,13 @@ fn nif_fragment(
     @if(NVF_PBR_VIEW && !PREPASS_PIPELINE && BLEND_MULTIPLY) out.color = vec4(vec3(out.color.a), out.color.a);
     // The RT effects' spike (above): the ray's answer in place of the surface's colour.
     @if(NVF_RT_SPIKE && !PREPASS_PIPELINE) out.color = vec4(nvf_rt_spike(in.position.xy), out.color.a);
+    // [design, #6151] The surface buffer's weight: W times what the lit colour kept on its way
+    // out, the holes' edge band (mixed over it above) and the fog's transmittance (the
+    // post-lighting step, affine in the colour on an HDR view, on white less on black, as for a
+    // multiplied shape's factor above), then encoded. Only where the cube was read.
+    @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) if out.nvf_surface_0.a > 0.0 {
+        let nvf_fog_t = saturate(main_pass_post_lighting_processing(pbr_input, vec4(1.0)).rgb - main_pass_post_lighting_processing(pbr_input, vec4(0.0, 0.0, 0.0, 1.0)).rgb);
+        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_fog_t);
+    }
     return out;
 }
