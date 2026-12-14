@@ -91,7 +91,7 @@ pub(crate) fn placed(id: u32, base: u32, cell: u32) -> PlacedRef {
         open_by_default: false,
         primitive: None,
         activate_parents: Vec::new(),
-        parent_activate_only: false,
+        parent_activate_only: false, ignored_by_sandbox: false,
         prompt: None,
         radiation: None,
         radius: None,
@@ -199,7 +199,7 @@ pub(crate) fn scene(colliding: &[(u32, f32)]) -> App {
     }
     let me = world.add_character(1, CharacterParams::default(), [0.0, 0.0, 0.0]);
     let mut phys = PhysState::default();
-    (phys.world, phys.player) = (world, Some(me));
+    (phys.world, phys.player) = (world.into(), Some(me));
     let mut app = App::new();
     app.insert_resource(sim())
         .insert_resource(PlayWorld(play_data(index())))
@@ -220,6 +220,7 @@ pub(crate) fn scene(colliding: &[(u32, f32)]) -> App {
         .add_message::<crate::lockpick::OpenLockpick>()
         .add_message::<crate::pickpocket::OpenPickpocket>()
         .add_message::<crate::pickpocket::Pickpocketed>()
+        .add_message::<crate::drink_world::BottleUsed>()
         .add_message::<crate::ui_sounds::UiSound>()
         .add_systems(Update, (find_target, activate, sync_visuals).chain());
     crate::visual_root_cache::install(&mut app);

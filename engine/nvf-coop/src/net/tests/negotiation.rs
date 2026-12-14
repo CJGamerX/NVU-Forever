@@ -178,3 +178,117 @@ fn renegotiation_pauses_senders_and_refusal_retires_peers() {
     assert!(guest.peers.is_empty());
     assert_eq!(guest.id(), None);
 }
+
+fn item_uses(events: &[Event]) -> Vec<crate::item_use::ItemUse> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ItemUse(u) => Some(*u),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn mixed_builds_share_state_and_only_send_negotiated_item_use() {
+    use crate::item_use::use_kind;
+    for (host_use, guest_use, rev_mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_use {
+            host.offer.without_item_use();
+        }
+        if !guest_use {
+            guest.offer.without_item_use();
+        }
+        if rev_mismatch {
+            guest.offer.bump_revision(features::ITEM_USE);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        let both = host_use && guest_use && !rev_mismatch;
+        assert_eq!(host.supports(addr(2), features::ITEM_USE), both);
+        assert_eq!(guest.supports(addr(1), features::ITEM_USE), both);
+        let before = (host.sent.borrow().clone(), guest.sent.borrow().clone());
+        assert!(host.send_item_use(use_kind::EAT));
+        assert!(guest.send_item_use(use_kind::DRINK));
+        if !both {
+            assert_eq!(*host.sent.borrow(), before.0);
+            assert_eq!(*guest.sent.borrow(), before.1);
+        }
+        host.tick(clock);
+        guest.tick(clock);
+        let host_got = item_uses(&host.take_events());
+        let guest_got = item_uses(&guest.take_events());
+        if both {
+            assert_eq!(host_got, vec![crate::item_use::ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+            assert_eq!(guest_got, vec![crate::item_use::ItemUse { player: 0, seq: 0, kind: use_kind::EAT }]);
+        } else {
+            assert!(host_got.is_empty());
+            assert!(guest_got.is_empty());
+        }
+    }
+}
+
+#[test]
+fn relay_omits_unsupported_guest_and_unsolicited_item_use_is_inert() {
+    use crate::item_use::{use_kind, ItemUse};
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut supported = guest(&hub, 2);
+    let mut unsupported = guest(&hub, 3);
+    unsupported.offer.without_item_use();
+    let now = Instant::now();
+    supported.tick(now);
+    unsupported.tick(now);
+    host.tick(now);
+    supported.tick(now);
+    unsupported.tick(now);
+    assert_eq!(supported.id(), Some(1));
+    assert_eq!(unsupported.id(), Some(2));
+    assert!(host.supports(addr(2), features::ITEM_USE));
+    assert!(!host.supports(addr(3), features::ITEM_USE));
+    assert!(supported.send_item_use(use_kind::INJECT));
+    host.tick(now);
+    let got = item_uses(&host.take_events());
+    assert_eq!(got, vec![ItemUse { player: 1, seq: 0, kind: use_kind::INJECT }]);
+    let sent_to_unsupported = host.sent.borrow().get(&addr(3)).copied();
+    host.relay_item_use(got[0].player, got[0]);
+    assert_eq!(host.sent.borrow().get(&addr(3)).copied(), sent_to_unsupported, "no bytes sent to unsupported guest");
+    unsupported.tick(now);
+    assert!(item_uses(&unsupported.take_events()).is_empty());
+    // An unsolicited optional-lane packet from an unsupported peer has no effect and no penalty.
+    let bad = host.bad_messages(2);
+    let unsolicited = encode(&Msg::ItemUse(ItemUse { player: 2, seq: 0, kind: use_kind::EAT }));
+    host.handle(&unsolicited, addr(3), now);
+    assert_eq!(host.bad_messages(2), bad);
+    assert!(item_uses(&host.take_events()).is_empty());
+}
+
+#[test]
+fn late_join_and_renegotiation_suppress_stale_item_uses() {
+    use crate::item_use::use_kind;
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.set_state(state(1.0));
+    // Host uses an item before any guest connects: nothing is queued or carried in PlayerState.
+    assert!(host.send_item_use(use_kind::EAT));
+    let mut late = guest(&hub, 2);
+    let mut clock = Instant::now();
+    run(&mut [&mut host, &mut late], &mut clock, Duration::from_millis(10), |seen| seen[1].iter().any(|e| matches!(e, Event::State { id: 0, .. })));
+    assert!(item_uses(&late.take_events()).is_empty(), "late join sees no prior item use");
+    // Renegotiation pauses local sends until a fresh Welcome arrives.
+    late.handle(&encode(&Msg::Who), addr(1), clock);
+    assert!(!late.send_item_use(use_kind::DRINK));
+    clock += HELLO_EVERY;
+    late.tick(clock);
+    host.tick(clock);
+    late.tick(clock);
+    assert!(late.send_item_use(use_kind::DRINK));
+    host.tick(clock);
+    assert_eq!(item_uses(&host.take_events()), vec![crate::item_use::ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+}

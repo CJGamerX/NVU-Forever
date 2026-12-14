@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::code::Code;
 use crate::wire::{
-    clean_origin, is_key, key_fingerprint, wire_supported, BrowseAnswer, BrowseQuery, BrowseRow, CreateLobby, ErrorBody, FromService,
+    clean_edition, clean_origin, is_key, key_fingerprint, wire_supported, BrowseAnswer, BrowseQuery, BrowseRow, CreateLobby, ErrorBody, FromService,
     Listing, LobbyCreated, LobbyInfo, PeerNo, Report, ToService,
 };
 
@@ -197,6 +197,7 @@ impl StandIn {
             return (403, error_body("blocked", BLOCKED));
         }
         req.origin = Some(origin);
+        req.edition = clean_edition(req.edition.as_deref());
         let code = loop {
             let c = Code::from_random(self.random() as u32).compact();
             if !self.lobbies.contains_key(&c) {
@@ -244,6 +245,7 @@ impl StandIn {
             max_players: l.req.max_players,
             full: players >= l.req.max_players,
             locked: l.locked(),
+            edition: l.req.edition.clone(),
         };
         (200, json(&info))
     }
@@ -305,7 +307,7 @@ impl StandIn {
                 self.conns.get_mut(&conn).unwrap().role = Role::Host;
                 Self::send(&mut out, conn, &FromService::Hosting { code, peers });
             }
-            (Role::Unbound, ToService::Join { wire, name, key, candidates, password, origin }) => {
+            (Role::Unbound, ToService::Join { wire, name, key, candidates, password, origin, edition }) => {
                 if !wire_supported(wire) {
                     self.fail(&mut out, conn, "wire_version", "this service speaks wire versions 1 to 3", true);
                     return out;
@@ -347,7 +349,7 @@ impl StandIn {
                 lobby.guests.insert(peer, Guest { conn, accepted: false, helper: false });
                 self.conns.get_mut(&conn).unwrap().role = Role::Guest(peer);
                 Self::send(&mut out, conn, &FromService::Waiting { peer });
-                Self::send(&mut out, host, &FromService::Join { peer, name, key, candidates, origin });
+                Self::send(&mut out, host, &FromService::Join { peer, name, key, candidates, origin, edition: clean_edition(edition.as_deref()) });
             }
             (Role::Host, ToService::Accept { peer, candidates }) => {
                 let lobby = self.lobbies.get_mut(&code).unwrap();

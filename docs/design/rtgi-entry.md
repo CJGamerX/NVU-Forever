@@ -221,6 +221,18 @@ length of its publication; the screen coming down before the room was taken, or 
 published in time was drawn under it (the view keeps its bindings, an empty texture in the volume's
 place: [The hold and its limit](#the-hold-and-its-limit)). A device lost or out of memory goes the game's own way.
 
+**A room whose bounce light lost the device** (#7974) [design]: a lost device cannot be given back,
+and the run ends. While the entry's worker has a room's work on the queue (from the structures'
+build to the volume's texture), a loss adds the room's cell, with the build, to
+`rtgi-lost-rooms.txt` in the cache folder (`entry/lost.rs`; only a run that keeps a cache folder,
+never an unattended one without a home of its own). Each later start of the same build refuses the
+entry there before anything is taken: the stock light in that room, one line, every other room as
+before. An update reads none of the old lines and tries the room again. The developer aid
+`NVF_PLAY_DEBUG_RTGI_LOST_ROOMS=<cells>` marks cells the same way (smoke `rtgi-entry-lost-room`).
+The structures' build is also waited for before the first wave in every room, and said in a line
+(`the room's structures built: … done … ms after their submission`), so that a loss after that line
+was in the waves and one before it in the build.
+
 ## What the player sees
 
 Lit in time: the room as it will stay, from the first frame after the screen. Late: the stock light
