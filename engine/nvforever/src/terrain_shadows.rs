@@ -526,10 +526,7 @@ pub fn produce_far_output(heights: &[f32], valid: &[u8], p: &MarchParams, skip: 
         .map(|i| {
             let at = (i % side, i / side);
             let relief = texel_relief(heights, valid, side, at);
-            if valid[i] == 0 {
-                return Vec4::new(NO_SHADOW, 0.0, relief, NO_SHADOW);
-            }
-            if p.steps == 0 {
+            if valid[i] == 0 || p.steps == 0 {
                 return Vec4::new(NO_SHADOW, 0.0, relief, NO_SHADOW);
             }
             let (all, all_g) = march_texel_with_pyramid(&pyramid, at, p);

@@ -174,7 +174,9 @@ iterations; the ~6 % of texels inside the near window walk twice (S_out and S_al
 cadence is at least 0.5 s and half a far texel (four times the near's tolerance), so it runs
 less often than the near pass [hypothesis: unmeasured]. Upload: the far heights (2.7 or
 10.7 MiB) on every far publication: at most every 0.5 s while loading, then on each cell the
-camera crosses (the cut moves). Loading: every cell of a 128 × 128-cell window once per
+camera crosses (the cut moves). Each far publication also copies the grid, builds the max-mip
+chain and the image bytes on the main thread, as the near map's publication does (1,024² texels
+under Physical lighting: about as much again as the near map's, unmeasured). Loading: every cell of a 128 × 128-cell window once per
 worldspace (most of them outside WastelandNV answer at once, no cell record), about 355 object
 block files parsed once [observed: lod.rs notes the 355 blocks of WastelandNV]. Receivers:
 four more 16-byte loads and four to eight more smoothsteps per lit fragment, only with the row
