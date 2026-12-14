@@ -1378,6 +1378,32 @@ mod tests {
         assert!(value.x >= val.x + val.line.width + FIGURE_GAP, "{value:?} after {val:?}");
     }
 
+    /// A long name (#6229: "Sunset Sarsaparilla Crate") stands on its own row: neither an
+    /// empty container's note nor an item's weight and value line meets it, whatever its width.
+    #[test]
+    fn a_long_name_meets_neither_the_note_nor_the_figures() {
+        let f = font();
+        // A text's box: its advances across, a font size up from its line.
+        let boxed = |s: &Set| (s.x, s.base - f.size, s.x + s.line.width, s.base);
+        let meet = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3;
+        for name in ["Sunset Sarsaparilla Crate", "Sunset Sarsaparilla Crate Sunset Sarsaparilla Crate"] {
+            let empty = Prompt { note: Some(EMPTY.into()), ..prompt("Open", name, None) };
+            let item = prompt("Take", name, Some(["123.5", "1234"]));
+            for p in [empty, item] {
+                let l = layout(&p, &f);
+                // The key, the action, then the name.
+                let name_box = boxed(&l.texts[2]);
+                assert_eq!(l.texts[2].base, ACTION_BASE + LINE_PITCH, "{name:?}: the name's line");
+                for (i, other) in l.texts.iter().enumerate().filter(|(i, _)| *i != 2) {
+                    assert!(!meet(name_box, boxed(other)), "{name:?} meets text {i} {:?}", other.line.text());
+                }
+                if let Some(corner) = l.divider {
+                    assert!(corner.y >= name_box.3, "the divider starts under the name's line");
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_arrows_stand_on_the_cones_edge() {
         let fov = 2.0 * (0.5f32).atan();
