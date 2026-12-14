@@ -20,8 +20,10 @@
 // - r, g, b: the square root of W, the factor the forward shading multiplied the cube's
 //   radiance by on its way into the picture (before the view's exposure): its split-sum
 //   weight, the fragment's specular occlusion (the authored mark, the ORM's occlusion, the
-//   mesh's share) and the fog's transmittance. The square root gives a dielectric's
-//   F0 = 0.04 about 51 steps instead of 10. Squared back, W.
+//   mesh's share), the screen-space ambient occlusion's factor on the cube's light where that
+//   row is on (the lighting's own, nif_material.wesl `nvf_surface_cube_ao`) and the fog's share
+//   (`nvf_surface_fog_share`). The square root gives a
+//   dielectric's F0 = 0.04 about 51 steps instead of 10. Squared back, W.
 // - a: 0, kept.
 
 const MARK_NONE: u32 = 0u;
@@ -66,4 +68,21 @@ fn nvf_surface_mark(t0: vec4<f32>) -> u32 {
 // W of target 1's value.
 fn nvf_surface_weight(t1: vec4<f32>) -> vec3<f32> {
     return t1.rgb * t1.rgb;
+}
+
+// The fog's share of W (the writer, nif_material.wesl) [design: approximate]: the
+// post-lighting step F run on white less on black, per channel, held to [0, 1] as W is
+// stored: the secant of F from black to white. Exact where F is affine in the colour: indoors
+// (a linear mix) and with the fog off (1). Outdoors it is not affine (the game's fog mixes in
+// display values, nvforever fog.rs; the aerial perspective adds a term that depends on the
+// luminance), and the secant is an approximation of the share of a reflection's change that gets
+// worse with the fog's amount (close in light fog; not measured in a run, see the design
+// note's limit). A slope at the pixel's own colour was tried and rejected: the reader adds a large
+// change (hit less the cube's term), over which the tangent misstates the share on dark glossy
+// surfaces, and its value would follow the albedo texture and the TAA jitter, where the secant
+// is one value a pixel. The developer views hooked into F's end draw a value independent of
+// the colour, so the share is 0 there. CPU mirror: nvforever surface_buffer/reflect.rs
+// `fog_share`.
+fn nvf_surface_fog_share(f_white: vec3<f32>, f_black: vec3<f32>) -> vec3<f32> {
+    return saturate(f_white - f_black);
 }
