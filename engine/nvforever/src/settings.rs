@@ -2299,7 +2299,9 @@ fn physical_ask_of(command_line: bool, stored: Option<bool>, given: &nvf_play::s
 /// The run's Physical PBR lighting state and its log words: the asked-for state
 /// ([`physical_pbr_asked`]), with or without a material pack (`pack`, asked only for an on, so
 /// the line says which). A pack adds ORM, normal and height maps to the surfaces it covers;
-/// without one every surface is the game's own texture with metallic 0 and the roughness and
+/// without one every surface is the game's own texture with metallic 0 (except the outfit
+/// shading's hardware on un-authored armour and clothing, metallic up to 0.85: nvf_assets
+/// nif_material.wesl `NVF_OUTFIT`, on under Physical lighting) and the roughness and
 /// reflectance its NIF gives (nvf_assets nif_spawn.rs: rough on most surfaces), and the
 /// physical sky, clouds, air and exposure draw all the same
 /// [design]. #7711 held the stored choice off without a pack; that is undone, as the clouds,

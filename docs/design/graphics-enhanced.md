@@ -5374,7 +5374,10 @@ the start, so a change applies at the next start; in a build with the developer 
 `NVF_PHYSICAL_PBR=1` / `0` overrides the row, settings.rs `physical_pbr_asked`).
 It runs with or without a material pack [design]. A pack adds ORM, normal and height maps
 to the surfaces it covers and never their base colour, so without one every surface is the
-game's own texture with metallic 0 and the roughness and reflectance derived from its NIF
+game's own texture with metallic 0 (except the outfit shading's hardware: buckles, studs and
+env-masked or metal armour plates on un-authored outfits, metallic up to 0.85, nvf-assets
+nif_material.wesl `NVF_OUTFIT`, which Physical lighting alone turns on) and the roughness and
+reflectance derived from its NIF
 (nvf-assets nif_spawn.rs: rough on most surfaces, `physical_unauthored_roughness`), and the physical
 sky, the volumetric clouds and their ground shadows, the air and the exposure draw as they do
 with one. The start line says which: `physical PBR: on (material pack under textures\pbr\)`
