@@ -706,6 +706,28 @@ fn resurrect_generates_a_dead_actor_again_where_it_lies() {
     assert!(g.take_resurrections().is_empty());
 }
 
+/// #7395: `ResurrectActor 0` takes back what was given to a placed reference too, not only
+/// to one created at run time [observed: o43, 2026-12-13, #7739, console reads through
+/// nvf_capture: placed Easy Pete given 123 caps, killed, raised with 0: his own 3 caps
+/// made up again as 4, the gift gone]. The engine's own revivals keep what it carries.
+#[test]
+fn resurrect_actor_0_takes_back_what_a_placed_actor_was_given() {
+    let f = fixture();
+    let mut g = game(&f);
+    let adult = FormId(ADULT_REF);
+    assert!(!adult.is_dynamic());
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(3.0)]);
+    call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
+    call(&mut g, 0x108C, Some(ADULT_REF), &[n(0.0)]);
+    assert_eq!(call(&mut g, 0x102E, Some(ADULT_REF), &[]), 0.0);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 0.0, "the given items are gone");
+    // The engine's revival (SetUnconscious on a corpse, ResurrectAll, ...) keeps them.
+    call(&mut g, 0x1002, Some(ADULT_REF), &[r(MISC), n(3.0)]);
+    call(&mut g, 0x108B, Some(ADULT_REF), &[r(PLAYER)]);
+    g.resurrect(adult, false);
+    assert_eq!(call(&mut g, 0x102F, Some(ADULT_REF), &[r(MISC)]), 3.0, "an engine revival keeps them");
+}
+
 #[test]
 fn roll_seeds_keep_the_first_pick_and_differ_after() {
     use fnv_sim::leveled::roll_seed;

@@ -17,9 +17,11 @@
 //!   `fnv_sim::leveled::roll_seed`): the entry a leveled actor list stands for (which can
 //!   be a man or a woman), and, when its carried items come through such a pick, the
 //!   template they come from and the items themselves (`fnv_sim::World::reset_inventory`).
-//!   An actor with its own item list keeps what it carries, looted or given [observed:
-//!   capture rs1, 2026-10-17: Ringo given three Stimpaks, two taken from his corpse, one
-//!   left after ResurrectActor 0], and the items of that list are made up again: the
+//!   Otherwise (the engine's revivals, below) an actor with its own item list keeps what
+//!   it carries, looted or given [observed: capture rs1, 2026-10-17: Ringo given three
+//!   Stimpaks, two taken from his corpse, one left after ResurrectActor 0; o43 shows
+//!   ResurrectActor 0 taking given items back, so rs1's kept one is unexplained and this
+//!   rule is kept for the engine's revivals, design], and the items of that list are made up again: the
 //!   list is rolled anew and what the actor has fewer of is added
 //!   (`fnv_sim::World::restock_inventory`, issue #2683) [hypothesis: the owner's "rerolls
 //!   any level list" read for an actor's own list; rs1 gave Ringo none of his own items
@@ -30,18 +32,19 @@
 //!   squad came with fists, its guns left beside the first one's bodies [observed: owner
 //!   playtest 2026-11-15].
 //! - **The two modes** (#7395) [observed: w6d7_38, 2026-11-25, for ModAV, the added
-//!   items and faction ranks; hypothesis: reported in #7395 from capture t4b_07,
-//!   2026-12-11, not committed, for SetAV and spells: two spawned GSSettlerAAM given
+//!   items and faction ranks; o43, 2026-12-13, #7739, console reads through nvf_capture,
+//!   for SetAV and items on placed Easy Pete and a PlaceAtMe settler; hypothesis:
+//!   reported in #7395 from capture t4b_07, 2026-12-11, not committed, for spells: two
+//!   spawned GSSettlerAAM given
 //!   SetAV Variable05, ModAV Strength 3, AddItem Caps 123 and AddSpell
 //!   JasonBrightGlowSpell, killed and raised]:
 //!   - `ResurrectActor 0` (`Game::resurrect_actor` with 0) is a full reset: everything
 //!     above, and what scripts gave it goes: actor values set or modified, S.P.E.C.I.A.L.
 //!     included (Variable05 1 to 0, Strength 8 to 5), the spells added (IsSpellTarget 1 to
-//!     0) and the items added (Caps 123 to 0). Faction ranks stay (w6d7_38). The items: a
-//!     reference created at run time carries its record's items again
-//!     (`fnv_sim::World::reset_inventory`); a placed one keeps the rule above (rs1, Ringo,
-//!     kept a given Stimpak) [hypothesis: the captures that wiped the items raised
-//!     PlaceAtMe actors and rs1 a placed one; this split is how both are read].
+//!     0) and the items added (Caps 123 to 0). Faction ranks stay (w6d7_38). The items:
+//!     placed or created at run time alike, it carries its record's items again, rolled
+//!     anew (`fnv_sim::World::reset_inventory`) [observed: o43, placed Easy Pete lost 123
+//!     given caps and came back with 4 of his own].
 //!   - `ResurrectActor 1` stands it up as it was: nothing rolled again, no items made up
 //!     or taken, actor values, items and spells as scripts left them (Variable05 2, Strength
 //!     8, Caps 131, IsSpellTarget 1, all kept). That a leveled actor's picks are not
@@ -137,8 +140,9 @@ impl Game<'_> {
     /// `actor.ResurrectActor animate` (module notes): with 0 a dead actor is generated
     /// again and loses what scripts gave it (actor values set and modified, items added,
     /// spells added); with 1 it stands up as it was, nothing rolled again [observed:
-    /// w6d7_38 for ModAV and items; hypothesis: t4b_07, reported in #7395, for SetAV and
-    /// spells, and the picks not rolled with 1, observer check 7395-resurrect-actor-items-and-picks].
+    /// w6d7_38 for ModAV and items; o43, #7739, for SetAV and a placed reference's items;
+    /// hypothesis: t4b_07, reported in #7395, for spells, and the picks not rolled with 1,
+    /// observer check 7395-resurrect-actor-items-and-picks].
     pub fn resurrect_actor(&mut self, r: FormId, animate: bool) {
         self.raise(r, animate, if animate { Raise::AsItWas } else { Raise::Reset });
     }
@@ -211,8 +215,9 @@ impl Game<'_> {
 
     /// ResurrectActor 0: the actor values scripts set or modified go back to the
     /// record's, S.P.E.C.I.A.L. included, and the spells scripts added leave it with their
-    /// effects [observed: w6d7_38, ModAV gone; hypothesis: reported in #7395 from
-    /// t4b_07, Variable05 1 to 0, Strength 8 to 5, JasonBrightGlowSpell gone]. Faction
+    /// effects [observed: w6d7_38, ModAV gone; o43, #7739, SetAV Variable05 1 to 0 on
+    /// placed Easy Pete; hypothesis: reported in #7395 from t4b_07, JasonBrightGlowSpell
+    /// gone]. Faction
     /// ranks stay [observed: w6d7_38]. Its carried items are reset in [`Game::roll_again`].
     fn forget_what_scripts_gave(&mut self, r: FormId) {
         if let Some(e) = self.extra.get_mut(&r) {
@@ -233,13 +238,13 @@ impl Game<'_> {
     /// Roll the carried items of `r` again when they come through a leveled pick (its
     /// base or a template in its Inventory chain is a leveled actor list); an actor with
     /// its own item list keeps what it carries and has the items of that list made up
-    /// again (module notes): how many were added. With `reset` (ResurrectActor 0) a
-    /// reference created at run time carries its record's items again, what it was given
-    /// gone (module notes).
+    /// again (module notes): how many were added. With `reset` (ResurrectActor 0) it
+    /// carries its record's items again, rolled anew, and what it was given is gone,
+    /// placed or created at run time alike (module notes).
     fn roll_again(&mut self, r: FormId, rolls: u32, reset: bool) -> u32 {
         let Some(base) = base_of(self, r) else { return 0 };
         let through_pick = self.inventory_chain_has_list_edit(base) || self.data.template_sources_any_pick(base, |d| d.template_inventory).len() >= 2;
-        if !through_pick && !(reset && r.is_dynamic()) {
+        if !through_pick && !reset {
             let added = self.world.restock_inventory(r).unwrap_or_default();
             if !added.is_empty() {
                 let said = |items: &[(FormId, i32)]| items.iter().map(|(i, n)| format!("{n} {}", self.data.name(*i))).collect::<Vec<_>>().join(", ");
@@ -259,6 +264,15 @@ impl Game<'_> {
         } else {
             self.clear_npc_weapon_mods_roll(r);
             self.maybe_apply_npc_weapon_mods(r);
+        }
+        if reset && !through_pick {
+            let all: Vec<String> = self
+                .world
+                .peek(r)
+                .and_then(|s| s.inventory.as_ref())
+                .map(|inv| inv.iter().filter(|(_, n)| *n > 0).map(|(i, n)| format!("{n} {}", self.data.name(i))).collect())
+                .unwrap_or_default();
+            tracing::info!("resurrect: {r} carries its record's items again, what it was given gone; it carries {}", all.join(", "));
         }
         0
     }

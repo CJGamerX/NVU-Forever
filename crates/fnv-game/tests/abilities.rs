@@ -1088,9 +1088,9 @@ fn given_and_killed(g: &mut Game) -> FormId {
     r
 }
 
-/// #7395: `ResurrectActor 0` is a full reset [observed: w6d7_38, ModAV and items;
-/// hypothesis: reported in #7395 from t4b_07, Variable05 1 to 0, Strength 8 to 5,
-/// Caps 123 to 0, IsSpellTarget JasonBrightGlowSpell 1 to 0]: the SetAV,
+/// #7395: `ResurrectActor 0` is a full reset [observed: w6d7_38, ModAV and items; o43,
+/// #7739, SetAV Variable05 1 to 0; hypothesis: reported in #7395 from t4b_07,
+/// IsSpellTarget JasonBrightGlowSpell 1 to 0]: the SetAV,
 /// the ModAV, the added item and the added ability go; what the record gives stays.
 #[test]
 fn resurrect_actor_0_takes_back_what_scripts_gave() {
