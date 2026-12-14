@@ -149,6 +149,18 @@ impl AxisSnapshot {
     }
 }
 
+/// `put-weapon-away`: the weapon holstered as the Holster Weapon key does it (the
+/// holster clip plays), the aim and a held trigger or Ready Item dropped.
+pub fn put_weapon_away(c: &mut crate::control::PlayerControl) {
+    if c.weapon_out {
+        c.weapon_out = false;
+        c.lowered = false;
+        c.ready_held = None;
+        c.trigger = false;
+        c.drop_aim();
+    }
+}
+
 /// The player's heading a mod holds (`player-facing`, 0.3): set by the frame's
 /// `hold-facing` commands, applied once by [`apply_held_facing`] in the next frame's input
 /// stage and taken, so a mod holds it only by renewing it every frame [design].
@@ -2987,6 +2999,7 @@ fn drive_phase2b_play(
     mut script: Option<ResMut<crate::script::ScriptState>>,
     bindings: Option<Res<Bindings>>,
     mut facing: Option<ResMut<HeldFacing>>,
+    mut control: Option<ResMut<crate::control::PlayerControl>>,
 ) {
     let actions = bridge.drain_play();
     for action in actions {
@@ -2995,6 +3008,11 @@ fn drive_phase2b_play(
                 Phase2bCommand::HoldFacing { yaw, .. } => {
                     if let Some(f) = facing.as_deref_mut() {
                         f.yaw = yaw.filter(|y| y.is_finite());
+                    }
+                }
+                Phase2bCommand::PutWeaponAway { .. } => {
+                    if let Some(c) = control.as_deref_mut() {
+                        put_weapon_away(c);
                     }
                 }
                 Phase2bCommand::SetVelocity {
@@ -4373,6 +4391,17 @@ mod tests {
         reg.set_pad_snapshot(true, pad.clone());
         bridge.publish_input_snapshot(reg.snapshot_action_states(), reg.axes(), reg.pad().clone());
         assert_eq!(bridge.pad_snapshot(), pad, "the host reads what the frame published");
+    }
+
+    #[test]
+    fn putting_the_weapon_away_holsters_and_drops_the_aim_once_out() {
+        let mut c = crate::control::PlayerControl { weapon_out: true, aiming: true, trigger: true, ready_held: Some(0.2), ..Default::default() };
+        put_weapon_away(&mut c);
+        assert!(!c.weapon_out && !c.aiming && !c.trigger && c.ready_held.is_none());
+        // Away already: nothing changes (no held aim or trigger dropped).
+        let mut c = crate::control::PlayerControl { aiming: true, ..Default::default() };
+        put_weapon_away(&mut c);
+        assert!(c.aiming);
     }
 
     #[test]

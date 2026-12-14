@@ -237,6 +237,9 @@ impl ResourceLimiter for Limits {
     }
 }
 
+/// The bytes a mod's gameplay tier hands its visual tier (`visual-share`).
+type VisualShare = Arc<Mutex<Option<Vec<u8>>>>;
+
 struct Data {
     id: String,
     time: GameTime,
@@ -247,6 +250,9 @@ struct Data {
     wasi: wasi::State,
     visual_log: Option<SharedLog>,
     visual_state: Option<visual::State>,
+    /// What the gameplay tier last handed the visual tier (`visual-share`), shared
+    /// by both instances of one mod.
+    visual_share: VisualShare,
     bridge: Bridge,
     permissions: std::collections::BTreeSet<String>,
     prefix: String,
@@ -449,6 +455,8 @@ pub struct Host {
     visual_epochs: u64,
     ticker: Option<TickerLease<'static>>,
     visual_host: Option<Arc<dyn VisualHost>>,
+    /// Each mod's `visual-share` bytes, by id.
+    visual_shares: BTreeMap<String, VisualShare>,
     scope: ownership::SharedScope,
     session: SessionEpoch,
     generations: BTreeMap<String, InstanceGeneration>,
@@ -620,6 +628,7 @@ impl Host {
             visual_epochs: VISUAL_EPOCHS,
             ticker: None,
             visual_host: None,
+            visual_shares: BTreeMap::new(),
             scope: Arc::default(),
             session: SessionEpoch::FIRST,
             generations: BTreeMap::new(),
@@ -1370,6 +1379,11 @@ impl Host {
         );
         let bridge = Bridge::default();
         let saved = if visual { None } else { self.saved.get(id) };
+        let visual_share = Arc::clone(self.visual_shares.entry(id.clone()).or_default());
+        if !visual {
+            // A new gameplay instance starts with nothing handed over.
+            *visual_share.lock().unwrap() = None;
+        }
         let storage = match saved {
             Some(saved) => {
                 *rng.lock().unwrap() = persistence::restore_rng(&saved.rng)?;
@@ -1400,6 +1414,7 @@ impl Host {
                 visual_log,
                 visual_state: visual
                     .then(|| visual::State::new(self.visual_host.clone(), id.clone())),
+                visual_share,
                 rng,
                 loaded: Arc::clone(&self.loaded),
                 loaded_api: Arc::clone(&self.loaded_api),
@@ -1786,6 +1801,7 @@ impl Host {
                 wasi,
                 visual_log: None,
                 visual_state: None,
+                visual_share: VisualShare::default(),
                 rng,
                 loaded: Arc::clone(&self.loaded),
                 loaded_api: Arc::clone(&self.loaded_api),

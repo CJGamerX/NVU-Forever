@@ -93,7 +93,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("save", "Store data in saves", &["storage"]),
     v01("config", "Read its settings", &["config"]),
     v01("ui", "Show messages and menus", &["ui"]),
-    v01("visual.bones", "Pose skeleton bones", &["visual-bones"]),
+    v01("visual.bones", "Pose skeleton bones", &["visual-bones", "visual-share"]),
     v01("visual.nif-data", "Read model metadata", &["nif-data"]),
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
@@ -264,6 +264,7 @@ const V03_GATED: &[&str] = &[
     "events-v03",
     "pad-input",
     "player-facing",
+    "visual-share",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -382,6 +383,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "events-v03" => Some("events"),
         "pad-input" => Some("input.bind"),
         "player-facing" => Some("physics.write"),
+        "visual-share" => Some("visual.bones"),
         _ => None,
     }
 }
@@ -389,6 +391,13 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_share_is_a_gated_0_3_interface_under_visual_bones() {
+        assert_eq!(import_permission("visual-share", Some("publish")), Some("visual.bones"));
+        assert_eq!(import_permission("visual-share", Some("latest")), Some("visual.bones"));
+        assert!(V03_GATED.contains(&"visual-share"));
+    }
 
     #[test]
     fn token_tables_match_the_design() {

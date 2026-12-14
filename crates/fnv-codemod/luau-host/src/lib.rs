@@ -79,6 +79,7 @@ mod bindings {
             "nvforever:api/events-v03@0.3.0": nvforever_codemod::v03::events_v03,
             "nvforever:api/pad-input@0.3.0": nvforever_codemod::v03::pad_input,
             "nvforever:api/player-facing@0.3.0": nvforever_codemod::v03::player_facing,
+            "nvforever:api/visual-share@0.3.0": nvforever_codemod::v03::visual_share,
         },
     });
 }

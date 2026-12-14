@@ -430,6 +430,10 @@ pub enum Phase2bCommand {
         owner: OwnerScope,
         yaw: Option<f32>,
     },
+    /// Put the player's weapon away (`player-facing.put-weapon-away`, 0.3).
+    PutWeaponAway {
+        owner: OwnerScope,
+    },
     AddImpulse {
         owner: OwnerScope,
         target: u32,

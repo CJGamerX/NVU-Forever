@@ -91,8 +91,8 @@ mod wit_v03 {
 }
 pub(super) use wit_v03::{CodeModHostV03, CodeModHostV03Pre};
 pub(super) use wit_v03::nvforever::api0_3_0::{
-    anim_ik, coop_net, events_v03, mod_interop, pad_input, player_facing, render_fx, ui_menus, world_builder,
-    world_sim,
+    anim_ik, coop_net, events_v03, mod_interop, pad_input, player_facing, render_fx, ui_menus, visual_share,
+    world_builder, world_sim,
 };
 
 fn invalid_arg(message: impl Into<String>) -> types::Error {
@@ -1873,6 +1873,41 @@ impl player_facing::Host for Data {
             crate::phase2b::Phase2bCommand::HoldFacing { owner: owner.clone(), yaw: None },
         );
         Ok(())
+    }
+
+    fn put_weapon_away(&mut self) -> Result<(), types::Error> {
+        self.v03_stage("player-facing", "physics.write", true)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2b_command(&owner, crate::phase2b::Phase2bCommand::PutWeaponAway { owner: owner.clone() });
+        Ok(())
+    }
+}
+
+/// The most bytes a mod hands its visual tier at once (`visual-share`).
+pub(super) const VISUAL_SHARE_MAX: usize = 4096;
+
+impl visual_share::Host for Data {
+    fn publish(&mut self, data: Vec<u8>) -> Result<(), types::Error> {
+        self.v03_stage("visual-share", "visual.bones", true)?;
+        if data.len() > VISUAL_SHARE_MAX {
+            return Err(invalid_arg(format!(
+                "visual-share holds at most {VISUAL_SHARE_MAX} bytes ({} given)",
+                data.len()
+            )));
+        }
+        *self.visual_share.lock().unwrap() = Some(data);
+        Ok(())
+    }
+
+    fn latest(&mut self) -> Result<Option<Vec<u8>>, types::Error> {
+        if self.api < crate::ApiVersion::V03 {
+            return Err(denied(format!(
+                "visual-share requires api = \"0.3\" (manifest declares api = \"{}\")",
+                self.api.as_str()
+            )));
+        }
+        self.check_permission("visual.bones")?;
+        Ok(self.visual_share.lock().unwrap().clone())
     }
 }
 

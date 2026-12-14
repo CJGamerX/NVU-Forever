@@ -242,9 +242,35 @@ physics, then takes it. A mod holds the heading by calling every frame; one that
 `release-facing` drops the frame's hold. The heading is wrapped to 0..2pi; non-finite
 values are refused by the host and ignored by the engine. [design]
 
+**Weapon away.** `put-weapon-away` sends one command that clears
+`PlayerControl::weapon_out` (and a lowered weapon, a held Ready Item or trigger, the
+aim), the same change the Holster Weapon key makes, so the game's holster clip plays.
+A mod that takes the player's hands (a board, a vehicle) calls it once and consumes
+`Attack` and `ReadyItem` while it needs them. [design]
+
 **Token.** `physics.write`, the token that already moves the player: facing is part
 of moving the player, and a new token would ask players to approve the same power
 twice. [design]
 
 **Checked.** nvf-play `a_held_facing_turns_the_player_once_and_lapses_unless_renewed`
 and the capability table test (fnv-codemod). [design]
+
+## 12. Gameplay to the visual tier (`visual-share`, gated by `visual.bones`, #8088)
+
+**Why.** A mod's gameplay and visual instances share no memory (code-mods.md §6.1;
+one instance is #6194), and the visual tier may call no gameplay API, storage
+included. A mod that decides a pose in gameplay (the skate mod's crouch, push and
+trick) had no way to apply it in `on-visual-tick`. [design]
+
+**Shape.** One byte buffer per mod, shared by its two instances
+(`Runtime::visual_shares`, by id): `publish` replaces it from the gameplay tier
+(4096 bytes at most, refused on the visual tier and in hooks), `latest` reads it on
+either tier. A new gameplay instance (a reload) starts it empty. Bytes, not a record:
+the mod picks its encoding, and the host keeps no schema. [design]
+
+**Token.** `visual.bones`: the buffer only reaches the mod's own visual tier, which
+that token already grants; a new token would ask players to approve nothing new.
+[design]
+
+**Checked.** The capability table test (fnv-codemod) and the skate mod in game, which
+poses its rider from it. [design]

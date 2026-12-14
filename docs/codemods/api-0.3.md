@@ -33,6 +33,7 @@ The shader members require API 0.3.1.
 | `events` *(0.1+)* | `events-v03` | Subscribe to `0.3` events (`on-event-v03`) |
 | `input.bind` *(0.2+)* | `pad-input` | Trigger pressure, both sticks, every stick reading of the frame |
 | `physics.write` *(0.2+)* | `player-facing` | Hold the player's heading while a mod moves the player |
+| `visual.bones` *(0.1+)* | `visual-share` | Hand the visual tick what gameplay decided |
 
 API 0.3 and 0.3.1 manifests support semantic-versioned `[dependencies]` (resolved
 via Kahn topological sort with lexicographical `mod_id` tie-breaking):
@@ -70,6 +71,7 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 | `events-v03` | `events_v03` | `v03::events_v03` |
 | `pad-input` | not yet (needs a Luau host rebuild) | `v03::pad_input` |
 | `player-facing` | not yet (needs a Luau host rebuild) | `v03::player_facing` |
+| `visual-share` | not yet (needs a Luau host rebuild) | `v03::visual_share` |
 
 API `0.3` adds two guest exports:
 - **Events (`events-v03`):** `on_event_v03(kind, data)` in Luau and
@@ -202,6 +204,21 @@ For a mod that moves the player itself (a board, a rail, a scripted dash) with
   the calls stop, the look input turns the player again. Non-finite values are
   refused.
 - `release-facing()`: let go at once.
+- `put-weapon-away()`: holster the player's weapon as the Holster Weapon key does
+  (the holster clip plays); nothing when it is away. To keep it away, consume
+  `Attack` and `ReadyItem` each frame (`input-camera.consume-control`).
+
+### 11. Gameplay to the visual tick (`visual-share`, `visual.bones`)
+A mod's gameplay and visual instances share no memory: `init` runs on each, and the
+visual tick may call no gameplay API. This hands the visual tick what gameplay
+decided this frame (a pose's inputs, say), as bytes the mod encodes itself.
+- `publish(data)`: gameplay tier only; at most 4096 bytes, replacing the last
+  (empty is allowed). Refused on the visual tier and in hooks.
+- `latest()`: either tier; the bytes gameplay last published, none before the first
+  (and none again after a reload). The gameplay tick runs before the frame's visual
+  tick, so the visual tick reads this frame's bytes.
+- `init` runs on both instances: call gameplay APIs there only when they succeed
+  (the visual instance's calls return `wrong-stage`).
 
 ## Live session & input ergonomics
 
