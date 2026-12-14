@@ -881,6 +881,8 @@ mod tests {
             let ae = auto_exposure(eye);
             app.world_mut().spawn(ae).id()
         };
+        // Colour grade on, so the image space's Eye Adapt Speed is read.
+        app.world_mut().resource_mut::<crate::sky::SkyState>().grade = true;
         // An image space slower than the base (a modifier's Eye Adapt Speed 0.45).
         let mut hdr = fnv_world::imagespace::Hdr::default();
         hdr.v[HDR_EYE_ADAPT_SPEED] = 0.45;
