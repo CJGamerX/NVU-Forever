@@ -58,6 +58,7 @@ mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
 mod codemod_motion;
+mod codemod_motion_debug;
 mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
@@ -2541,6 +2542,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.add_systems(Startup, move || info!("texture size: {}", texture_size::describe(mip_skip)));
     // The screen-space skin pass's developer aid (`NVF_SSSS=0`, only in a build with the aids).
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
+    // The additive shapes' check of the frame copy they read (`NVF_ADD_DISPLAY=copy|linear`,
+    // #6248; only in a build with the aids), fixed before the first pipeline.
+    let add_display_aid = nvf_assets::nif_material::AddDisplayAid::parse(dev_aids::var(nvf_assets::nif_material::ADD_DISPLAY_ENV).as_deref());
+    nvf_assets::nif_material::set_add_display_aid(add_display_aid);
+    if add_display_aid != nvf_assets::nif_material::AddDisplayAid::Off {
+        app.add_systems(Startup, move || info!("additive shapes: developer aid {}={add_display_aid:?}", nvf_assets::nif_material::ADD_DISPLAY_ENV));
+    }
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
     app.add_systems(Startup, move || info!("physical PBR: {physical_words}"));
     // The ray-traced lighting rows (rt_settings.rs, #3009): the run's choice by the same rule,
