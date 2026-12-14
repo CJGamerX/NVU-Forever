@@ -34,6 +34,9 @@
 //!   braces (`crate::dialogue::shown_text`). A line said where the player does not hear
 //!   it (another cell, or too faint to be heard: `crate::voice::SUBTITLE_MIN_GAIN`) has no
 //!   subtitle.
+//!   With Overheard subtitles off (on by default, #7527) a line outside the conversation is
+//!   logged, not drawn, unless a script forces it; with Talk subtitles off the dialogue
+//!   menu leaves its response out (`crate::voice`, the two switches, #7519).
 //!   While the player is in a conversation no other line is drawn: the actors' lines to
 //!   each other stay in the log only [owner's playtest list 5, item 74:
 //!   Joe Cobb's line to Trudy over the player's conversation with her].
@@ -306,22 +309,28 @@ fn view(hud: &ScriptHud, script: &ScriptState, sim: &SimState, player: Option<&c
 
 /// The adapter reads the drawing's subtitle selection before scripts [design].
 pub(crate) fn hud_subtitles_shown(hud: &ScriptHud, game: &fnv_game::Game<'_>, sim: &SimState, player: Option<&crate::player::Player>) -> bool {
+    crate::hud_probe::add(crate::hud_probe::K::SubFromTiles, 1);
     !hud_subtitle_texts(hud, game, sim, player).is_empty()
 }
 
 /// The subtitles drawn, one text each, for the tile-drawn HUD (`crate::tiles::notices`)
 /// [design: the drawing's own selection].
 pub(crate) fn hud_subtitle_texts(hud: &ScriptHud, game: &fnv_game::Game<'_>, sim: &SimState, player: Option<&crate::player::Player>) -> Vec<String> {
+    crate::hud_probe::add(crate::hud_probe::K::SubFromTiles, 1);
     subtitles(hud, game, sim, player).on_screen
 }
 
 fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Option<&crate::player::Player>) -> Subtitles {
+    let t0 = crate::hud_probe::start();
+    crate::hud_probe::add(crate::hud_probe::K::SubCalls, 1);
     let mut subs = Vec::new();
     let mut on_screen = Vec::new();
     // In a conversation with the player only the dialogue menu's own line is on screen.
     let talking = g.dialogue.is_some();
     let mut wheel = None;
+    let general = crate::voice::general_subtitles();
     for s in &g.speech {
+        crate::hud_probe::add(crate::hud_probe::K::SubSpeech, 1);
         // A line the player does not hear has no subtitle (`crate::voice::audible`),
         // unless a script asked for the speaker's subtitles always
         // (AlwaysShowActorSubtitles), or for this line's (Say's ForceSubtitles), or said
@@ -331,33 +340,66 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
         // Heard where it is said: through a talking activator, at the activator, with no
         // distance attenuation (`crate::voice::subtitle_in_reach`).
         let heard = crate::voice::audible_line(sim, player, s.place(), s.through.is_some(), (reach > 0.0).then_some(reach));
-        if !heard && !g.always_subtitles(s.speaker) && !s.force_subtitles && !s.two_d {
+        let forced = g.always_subtitles(s.speaker) || s.force_subtitles;
+        if !heard && !forced && !s.two_d {
             continue;
         }
+        crate::hud_probe::add(crate::hud_probe::K::SubHeard, 1);
         let Some(texts) = hud.lines.get(&s.info.0) else { continue };
         let i = crate::voice::speech_response(g, sim, s);
         let Some(text) = texts.get(i).or_else(|| texts.last()) else { continue };
         let who = sim.ref_name(Some(g), s.speaker.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| g.data.name(s.speaker));
-        let text = crate::dialogue::shown_text(&g.expand_codes(text));
+        let expanded = g.expand_codes(text);
+        let text = crate::dialogue::shown_text(&expanded);
+        // The speaker's name, the codes expanded and the text shown: three strings.
+        crate::hud_probe::add(crate::hud_probe::K::SubStrings, 3);
+        crate::hud_probe::add(crate::hud_probe::K::SubBytes, (who.len() + expanded.len() + text.len()) as u64);
         if text.is_empty() {
             continue;
         }
         // The companion wheel's companion: drawn in the wheel (`crate::companion_wheel`).
         if g.wheel_companion() == Some(s.speaker) {
             subs.push(format!("{who}: {text} (in the companion wheel)"));
+            crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
+            crate::hud_probe::add(crate::hud_probe::K::SubBytes, subs.last().map_or(0, String::len) as u64);
             wheel = Some(text);
             continue;
         }
-        subs.push(format!("{who}: {text}{}", if talking { " (not drawn: in dialogue)" } else { "" }));
-        if !talking {
+        // Overheard subtitles off: heard, logged, not drawn (#7519, `crate::voice::overheard_drawn`).
+        let drawn = crate::voice::overheard_drawn(general, forced);
+        let held = if talking {
+            " (not drawn: in dialogue)"
+        } else if !drawn {
+            " (not drawn: overheard subtitles off)"
+        } else {
+            ""
+        };
+        subs.push(format!("{who}: {text}{held}"));
+        crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
+        crate::hud_probe::add(crate::hud_probe::K::SubBytes, subs.last().map_or(0, String::len) as u64);
+        if !talking && drawn {
+            if g.tweaks.subtitle_names {
+                crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
+                crate::hud_probe::add(crate::hud_probe::K::SubBytes, (who.len() + 2 + text.len()) as u64);
+            }
             // The player's tweak names the speaker [design: docs/design/tweaks.md].
             on_screen.push(if g.tweaks.subtitle_names { format!("{who}: {text}") } else { text });
         }
     }
     // The response being said in the conversation with the player: drawn by the dialogue
-    // menu (`crate::dialogue_menu`), logged with the others.
-    subs.extend(crate::dialogue::subtitle(g, sim));
-    Subtitles { logged: subs.join("\n"), on_screen, wheel }
+    // menu (`crate::dialogue_menu`), logged with the others; with Talk subtitles off the
+    // menu leaves it out (`crate::dialogue::view_named`, #7519).
+    let talk = crate::voice::dialogue_subtitles();
+    let before = subs.len();
+    subs.extend(crate::dialogue::subtitle(g, sim).map(|line| if talk { line } else { format!("{line} (not drawn: talk subtitles off)") }));
+    let logged = subs.join("\n");
+    if crate::hud_probe::on() {
+        // The dialogue menu's line and the joined log text.
+        crate::hud_probe::add(crate::hud_probe::K::SubStrings, (subs.len() - before) as u64 + 1);
+        crate::hud_probe::add(crate::hud_probe::K::SubBytes, (subs[before..].iter().map(String::len).sum::<usize>() + logged.len()) as u64);
+    }
+    crate::hud_probe::time(crate::hud_probe::K::SubNs, t0);
+    Subtitles { logged, on_screen, wheel }
 }
 
 /// The subtitles: all of them for the log ("Speaker: text"), those drawn here for the
@@ -403,6 +445,7 @@ fn draw(
         }
         spawn_frame(&mut commands);
     }
+    crate::hud_probe::add(crate::hud_probe::K::SubFromView, 1);
     let (p, front, mut subs) = view(&hud, &script, &sim, player.as_deref(), creator.is_some());
     // No subtitles over the character creator; they are still logged [owner 2026-10-17].
     if creator_menu.is_some_and(|c| c.is_open()) {
@@ -420,6 +463,9 @@ fn draw(
     let revision = crate::cjk_font::revision();
     let font_changed = std::mem::replace(&mut *font_revision, revision) != revision;
     if subs != *shown || font_changed {
+        if subs != *shown {
+            crate::hud_probe::add(crate::hud_probe::K::SubChanged, 1);
+        }
         if let Some(line) = subs.log_change(&shown) {
             info!("{line}");
         }

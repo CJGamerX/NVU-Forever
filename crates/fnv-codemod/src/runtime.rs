@@ -637,6 +637,15 @@ impl Host {
         self.dev_mode
     }
 
+    /// Tests only: the visual tick's interrupt deadline, in epochs of
+    /// [`EPOCH_PERIOD`] (2 in play, about 1 ms of wall clock). A test that checks
+    /// scheduling rather than the deadline lifts it, so a loaded CI runner that
+    /// pauses the thread for a millisecond does not stop the tier mid-test (#7461).
+    #[doc(hidden)]
+    pub fn set_visual_epochs(&mut self, epochs: u64) {
+        self.visual_epochs = epochs;
+    }
+
     /// Install the API 0.2 scope adapter before loading any guest instances.
     /// The default keeps layers and handles in the host's in-memory registries.
     pub fn set_scope_adapter(&mut self, adapter: Box<dyn ScopeAdapter>) -> Result<()> {
@@ -2242,6 +2251,14 @@ impl Host {
 
     pub fn gameplay_active(&self, id: &str) -> bool {
         self.loaded.read().unwrap().contains_key(id)
+    }
+
+    /// Lets every visual tick run without its wall-clock limit ([`VISUAL_EPOCHS`]), for a
+    /// test in another crate that checks something other than time: the epoch is the one
+    /// engine's every parallel test advances, so a busy machine stops the tick (#7120, #7906).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_visual_time_limit(&mut self) {
+        self.visual_epochs = u64::MAX / 2;
     }
 
     pub fn visual_active(&self, id: &str) -> bool {

@@ -113,7 +113,7 @@ contract identifies which newly visible assets a distance edit must await. That 
 of #1820 remains open; this change does not fully close the issue. Runtime compilation
 timing and the two smoke setups remain unverified until run. State tests use synthetic
 settings and controlled gate samples; smoke scenarios are `settings-resume-pipelines`
-and `settings-resume-unchanged` in `tools/smoke/scenarios.toml`.
+and `settings-resume-unchanged` in `tools/smoke/scenarios/`.
 
 The ambient occlusion runs between the depth prepass and the main pass, which reads it inside the lighting (§3.1.2; its picture placement, `NVF_PLAY_DEBUG_AO=post`, comes after tonemapping, or before FSR or DLSS under them, §3.1).
 Pass order after the main pass: tonemapping → (the ambient occlusion's picture placement) → temporal anti-aliasing, FXAA or
@@ -6066,76 +6066,146 @@ that turn RTGI on; no player's game reaches it until RTGI gets its row.
   6.49 ms). The trace was 87-89 % of the cost before, 60-65 % after.
 - **Screenshots**: before and after, posted on #4264.
 
-### 3.28 Thin surface buffer (#6151; no row, a developer aid in slice S1)
+### 3.28 Thin surface buffer (#6151; no row, a developer aid in slices S1 and S2)
 
 [design, #6151] An addition of NVForever's own, not a fact about the original. Extra colour
 targets that the world camera's main opaque pass writes beside the picture, for screen-space
 passes that need what the depth alone cannot give. The first reader is to be a screen-space
-reflection pass (a later slice); none reads the buffer yet. The plan and its milestone 0
-(method (a), extra targets on the opaque pass) are on #6151.
+reflection pass (the next slice); none reads the buffer yet but a developer view. The plan and
+its milestone 0 (method (a), extra targets on the opaque pass) are on #6151. Slice S1 is the
+plumbing; slice S2 the reflection pass's targets, their encoding and their writers.
 
-**Slice S1, the plumbing** (`surface_buffer.rs`; vendored `bevy_core_pipeline` and
-`bevy_pbr`, engine/vendor/README.md):
+**The plumbing** (`surface_buffer.rs`; vendored `bevy_core_pipeline` and `bevy_pbr`,
+engine/vendor/README.md):
 
-- **One list of targets**: bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`, today one
-  `Rgb10a2Unorm` target (`nvf_surface_0`, 4 bytes a pixel: 8.3 MB at 1920 x 1080), at fragment
-  location 1. A later slice adds a target there and a member in `FragmentOutput`; the test
-  `the_targets_match_forward_io` holds the two together.
+- **One list of targets**: bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`, since S2 two
+  targets at fragment locations 1 and 2 (below). A slice that adds one adds a member to
+  `FragmentOutput` (and to the first-person shapes' `FirstPersonOutput`); the test
+  `the_targets_match_forward_io` holds them together.
 - **Attached** by the main opaque pass, cleared to 0 ("no data") each frame, on a view with
   `NvfSurfaceBuffer`: the world camera's view, HDR and perspective, inserted at extraction
-  while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` is set (builds with `dev-aids`,
-  §3.23). Under an upscaler the buffer is the main texture's size and written inside the main
-  pass's rectangle alone.
+  while the developer aid `NVF_PLAY_DEBUG_SURFACE_BUFFER=1` (or the developer view's aid,
+  below) is set (builds with `dev-aids`, §3.23). Under an upscaler the buffer is the main
+  texture's size and written inside the main pass's rectangle alone.
 - **Single-sample and multisampled views alike** [design]: a played game starts with 4x
   multisampling whatever the look (`--msaa`'s default, main.rs), so an effect that worked on
-  single-sample views alone would be hidden from most players. Every colour attachment of a pass shares its sample count, so on a view with N
-  samples each target is drawn with N samples and resolved at the end of the opaque pass into a
+  single-sample views alone would be hidden from most players. Every colour attachment of a
+  pass shares its sample count, so on a view with N
+  samples each target is drawn with N samples and resolved after the opaque pass into a
   single-sample texture; on a single-sample view the target is that texture. A reader binds
   `NvfSurfaceBuffer::reader_view` and does not see which case it is in. A view whose sample
-  count a target's format cannot take on the adapter (8x is not guaranteed for every format),
-  or cannot resolve, stays off and says so.
-- **The resolve** is chosen in one place, the target's `NvfSurfaceResolve` in the list. In S1
-  every target uses `Average`, the pass's own attachment resolve (the samples are averaged and
-  then discarded), which is right for a colour and costs no pass of its own. It is wrong for an
-  encoded value: an octahedral normal or packed fields averaged across an edge give a value no
-  surface had. Such a target needs another variant, with its samples stored and a small pass
-  after the opaque pass that keeps one of them (sample 0), added by the slice whose writers
-  encode them.
+  count a target's format cannot take on the adapter (8x is not guaranteed for every format)
+  stays off and says so.
+- **The resolve** is chosen in one place, the target's `NvfSurfaceResolve` in the list.
+  `Average` is the pass's own attachment resolve (the samples averaged, then discarded): right
+  for a colour, wrong for an encoded value, which an average across an edge turns into a value
+  no surface had. `FirstSample` (S2) stores the samples, and a pass of nvforever's own right
+  after the opaque pass and before the transmissive pass (`surface_buffer/resolve.rs`, one
+  full-screen triangle a target) copies sample 0 of each pixel into the single-sample texture;
+  the multisampled texture is then a texture binding as well. Both targets use `FirstSample`:
+  the normal and mark are encoded, and the weight must stay the same surface's as the normal
+  beside it. With an average, a silhouette pixel would carry one surface's normal (sample 0)
+  with a weight half of another's, or half of "no data" (0), and a reflection would be traced
+  along one surface and weighed by a blend. The cost of keeping sample 0 rather than averaging:
+  the reflection's change at an edge pixel is the whole of sample 0's surface's, where the
+  picture's colour is the average of the samples.
 - **One key bit**, `MeshPipelineKey::NVF_SURFACE_BUFFER` (35), whatever the number of targets:
   with it a mesh pipeline gets the targets after the main one and the def
   `NVF_SURFACE_BUFFER`, under which `FragmentOutput` gains its `nvf_surface_<n>` members. The
   bit is taken off every draw the transmissive or transparent pass makes (water, refraction,
   blended shapes, the sky, clouds, distant lights), by the queue's own phase rule, so only the
   opaque and alpha-tested draws carry it; prepass, shadow and wireframe pipelines never do.
-- **Writers**: none of its own yet. A shader that returns `FragmentOutput` writes zero there (a
-  WGSL `var` is zero-initialised; nvf-shader-tests `surface_buffer` checks what Naga writes on
-  SPIR-V, HLSL and MSL). The first-person shapes' entry point returns its own struct, so their
-  pipelines keep the targets with their writes off (`nvf_surface_buffer_writes_off`): the
-  pixels under the arms and weapon keep what the world wrote there, which the first writing
-  slice has to settle.
+
+**The targets and their encoding** (S2; nvf-assets `surface_buffer.wesl`, the one place that
+encodes and decodes). Every value 0 means "no data".
+
+| Target | Format | Channels |
+|---|---|---|
+| `nvf_surface_0` | `Rgb10a2Unorm` | r, g: the world-space normal, octahedral (10 + 10 bits); b: the perceptual roughness (10 bits); a: the mark (2 bits) |
+| `nvf_surface_1` | `Rgba8Unorm` | r, g, b: the square root of the cube weight W, per channel; a: 0, kept |
+
+- **The normal** is the one the forward shading lit with (`pbr_input.N`, normal map, mesh
+  terrain blend and macro variation included), in world space: the space the shading's
+  reflection direction and the cube's lookup are in, so the reader rebuilds the very direction
+  the cube was read along, and turns it into view space once for the march. Octahedral
+  (Cigolle et al. 2014, JCGT 3(2)), each axis from [-1, 1] to [0, 1].
+- **The roughness** is the perceptual roughness the shading used, after every change the NIF
+  fragment makes (outfit, desert specular anti-aliasing, mesh terrain blend, macro variation).
+- **The mark**, 2 bits (k / 3): 0 no data (the normal and roughness mean nothing); 1 the view's
+  reflection cube alone; 2 Bevy's light-probe array with room probes in the view (nvforever
+  `reflection_sky/room_probes.rs`): the view's cube, or a room probe whose box holds
+  the fragment, blended over it; 3 kept for a later writer (Physical lighting's pairing gives
+  the materials that are not authored the sky's diffuse cube along the reflection).
+- **The weight W** is the factor the forward shading multiplied the cube's radiance by on its
+  way into the picture, so that a reader can add `trust x exposure x W x (hit - cube sample)`
+  and change nothing where the hit is the cube sample: bevy_pbr's split-sum weight
+  `(F0 F_ab.x + F_ab.y) x saturate(dot(F0, 16.5))` (environment_map.wesl `environment_map_light`,
+  FssEss: F0 from `calculate_F0`, F_ab from `F_AB(roughness, N.V)`), times the fragment's
+  specular occlusion (the reflection gate's weight: the authored mark, the ORM's occlusion, the
+  mesh's share under the mesh terrain blend), times what the colour keeps of it on the way out
+  (1 - the holes' edge band, and the fog's transmittance: the post-lighting step on white less on
+  black, affine in the colour on an HDR view). Computed by the NIF fragment from the very inputs
+  of its `apply_pbr_lighting` call (nif_material.wesl `nvf_surface_cube_weight`), not read back
+  from inside it. Left out: the view's exposure (one number a view; the reader applies it), and
+  the screen-space ambient occlusion's factor on the cube's light where the ambient occlusion
+  row is on (read inside the lighting call from its own texture, a function of the occlusion,
+  N.V and the roughness, which the reader can apply the same way). Stored as its square root: a
+  dielectric's F0 of 0.04 gets about 51 steps of 8 bits instead of 10.
+- **Writers**: only the NIF main pass of an opaque or alpha-tested shape writes data, and only
+  where the reflection gate lets it read the view's cube (the run's reflections on, the view with
+  a cube of its own, the fragment's weight above 0: an authored material, the rule of §3.25).
+  Skin, eyes and hair (whose sky reflection is the subsurface hook's own, or whose
+  F0 the hair hook changes) and clearcoat or anisotropic layers are left out. The landscape
+  base (`terrain.wesl`) writes zero: it has no authored roughness in this version (a constant,
+  nvf-assets `LAND_PERCEPTUAL_ROUGHNESS` 0.95, varied to 0.82-0.99 by the macro variation; no
+  pack gives the landscape an ORM), and it reads no cube. Grass, trees and Bevy's own material
+  write zero. A shader that returns `FragmentOutput` and writes nothing writes zero (a WGSL
+  `var` is zero-initialised; nvf-shader-tests `surface_buffer` checks what Naga writes on SPIR-V,
+  HLSL and MSL).
+- **First-person shapes** (the arms and weapon) return their own struct, which has the buffer's
+  members under the def and writes them 0: "no data" under the arms and weapon, which so mask the
+  world's values there and keep a reflection pass from reflecting "through" the gun. (S1 kept
+  their targets unwritten, which left the world's values under them.)
 - **Memory** [design: arithmetic; 1 MB = 10^6 bytes; allocations, before any compression a
-  driver does]: an `Rgb10a2Unorm` and an `Rgba8Unorm` target both take 4 bytes a sample. A
-  multisampled target holds N samples a pixel plus its single-sample resolve texture.
+  driver does]: an `Rgb10a2Unorm` and an `Rgba8Unorm` target both take 4 bytes a sample, 8 the
+  two. A multisampled target holds N samples a pixel plus its single-sample texture.
 
-  | One 4-byte target (`Rgb10a2Unorm` or `Rgba8Unorm`) | 1920 x 1080 | 3840 x 2160 |
+  | Two 4-byte targets | 1920 x 1080 | 3840 x 2160 |
   |---|---|---|
-  | 1x (the target is what readers bind) | 8.3 MB | 33.2 MB |
-  | 4x: samples + resolve | 33.2 + 8.3 = 41.5 MB | 132.7 + 33.2 = 165.9 MB |
-  | 8x: samples + resolve | 66.4 + 8.3 = 74.6 MB | 265.4 + 33.2 = 298.6 MB |
+  | 1x (the targets are what readers bind) | 16.6 MB | 66.4 MB |
+  | 2x: samples + resolve | 33.2 + 16.6 = 49.8 MB | 132.7 + 66.4 = 199.1 MB |
+  | 4x: samples + resolve | 66.4 + 16.6 = 82.9 MB | 265.4 + 66.4 = 331.8 MB |
+  | 8x: samples + resolve | 132.7 + 16.6 = 149.3 MB | 530.8 + 66.4 = 597.2 MB |
 
-  S1 has one target. Two (an `Rgb10a2Unorm` and an `Rgba8Unorm`, as the reflection slice
-  plans) double each figure: 82.9 MB at 1080p with 4x, 597.2 MB at 2160p with 8x. The start
-  line gives the figure for the running view.
-- **Off is main**: without the aid (every release build) one start line,
+  The start line gives the figure for the running view.
+- **Off is main**: without the aids (every release build) one start line,
   `surface buffer: off: no reader`, and nothing else: no system, component, key bit, def, target
-  or texture; every world material composes to the text it had before (nvf-shader-tests
-  `no_def_composes_as_main`). With the aid, one line says on and which case
-  (`on (single-sample; ...` or `on (MSAA 4x with resolve; ...`, with the targets and their
-  memory) or off and why (`off: its formats cannot take 8x multisampling on this adapter`,
-  `off: the view is not HDR`, `off: the view is not perspective`), again when that or the sample
-  count changes, as when multisampling is switched while playing.
-- **Cost**: it sits inside the `main_opaque_pass_3d` span; not measured yet. Smoke:
-  `surface-buffer-off`, `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`.
+  or texture; every world material composes to the text it had before the buffer (nvf-shader-tests
+  `no_def_composes_as_main`, the NIF writer's lines taken out too). With the aid, one line says
+  on and which case (`on (single-sample; targets Rgb10a2Unorm, Rgba8Unorm; ...` or
+  `on (MSAA 4x with resolve; ...`, with the memory) or off and why (`off: its formats cannot take
+  8x multisampling on this adapter`, `off: the view is not HDR`, `off: the view is not
+  perspective`), again when that or the sample count changes.
+- **The developer view** (`surface_buffer/view.rs`), `NVF_PLAY_DEBUG_SURFACE_BUFFER_VIEW`, which
+  puts the buffer on too: `normal`, `roughness`, `mark` or `weight` draws that channel over the
+  whole screen after the post-processing (a pixel without data dark purple), `stats` draws
+  nothing. Either way a compute pass after the resolve counts, every frame, the pixels the main
+  pass drew, those with data and those of them with a roughness under 0.3 and under 0.45, and
+  every 3 s one line says it: `surface buffer stats: 12.3% of 921600 pixels with data; roughness
+  under 0.3: 4.0%, under 0.45: 7.9%`. That count is what the reader's tuning starts from.
+- **Cost**: the targets sit inside the `main_opaque_pass_3d` span; the resolve has its span
+  `nvf_surface_resolve`. Not measured yet. Smoke: `surface-buffer-off`,
+  `surface-buffer-on-single-sample`, `surface-buffer-on-msaa`, `surface-buffer-view-msaa`.
+
+**What the reflection pass (the next slice) takes from this**: `reader_view(0)` and
+`reader_view(1)` after `surface_buffer/resolve.rs`'s pass, both single-sample whatever the view;
+the decode functions of `surface_buffer.wesl`; the mark to skip pixels without data (0) and to
+know whether its cube sample is exact (1) or the room probes may have been read (2); the
+roughness to pick the pixels it traces (the count above) and the cube's mip level (Bevy's
+`perceptual_roughness x smallest_specular_mip_level_for_view` and the direction
+`radiance_sample_direction(N, R, perceptualRoughnessToRoughness(roughness))`, as
+`environment_map.wesl` reads it, times `intensity_for_view`); W squared back and the view's
+exposure for the amount; the ambient occlusion row's specular factor if it wants it exact there.
 
 ## 4. Tried and dropped
 

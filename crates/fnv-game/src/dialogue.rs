@@ -788,7 +788,19 @@ impl<'a> Game<'a> {
         // choices, which trade, play and change chips only (`crate::coop`).
         if self.coop_guest {
             if forced {
-                return Err(format!("{} does not start conversations with a co-op guest", data.name(actor)));
+                // Party mode: a script's force greet (StartConversation) is asked of the
+                // host, with its topic, as the player's own talk is: the host's world runs
+                // it for this player, so a story that opens with a forced talk (Old World
+                // Blues' Think Tank, #7518) goes on from a guest's seat too [design].
+                if self.party.remote {
+                    tracing::info!("party mode: {}'s force greet is asked of the host", data.name(actor));
+                    return self.party_ask_open_topic(actor, Some(topic).filter(|t| Some(*t) != data.greeting));
+                }
+                // Without it the talk is the host's: the host's game runs the same script
+                // with the host's player. E on the actor says to wait for the host
+                // (`Game::host_holds_talk`), not nothing (#7518).
+                self.coop_host_talks.insert(self.talker(actor).0, self.time);
+                return Err(format!("{} does not start conversations with a co-op guest: the host's game holds this talk", data.name(actor)));
             }
             // Party mode: the host's world runs the conversation (`crate::coop_party`).
             if self.party.remote {

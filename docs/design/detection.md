@@ -112,7 +112,13 @@ colours mixed on their bytes: the brightest channel of the mix of (255, 173, 83)
 directional (101, 99, 58)) and the two Goodsprings rooms of o11 read 99–100, so their lamps
 must make up the rest [hypothesis: the point lights are added]. NVForever measures it so
 since 2026-11-06 (engine/nvforever/src/detection.rs `light_at`): no daylight factor, and
-the lights' brightest channel instead of their luminance.
+the lights' brightest channel instead of their luminance. That channel is the colour byte
+÷ 255 as the light stores it; until #7045 a second sRGB curve raised every channel below
+255 (a lamp of 38/255 counted as 108/255) and lights at intensity 0 (a grass fire's or a
+muzzle flash's before it lights) counted in full. The RedLight below, brightest channel
+255, reads the same either way. Only the game's lights count (the placed ones and the
+world's muzzle flashes, explosions, grass fires and attached lights); the lamps of our own
+scenes (the minigames, the creator view, photo mode) do not [design, #7045].
 
 A lamp's share [observed: job o29_light, 2026-11-08, `nvfairport`]: in SLGoodspringsCave
 INT (ambient alone 36.08), the player moved by `MoveTo` to set offsets in x and y from one
@@ -193,7 +199,7 @@ The light level decides most of the visual term, and its measure is a hypothesis
   observer check 200]. Still open here: GetDetected at night with the Pip-Boy light
   on and off.
 
-  [design, #2573; tools/smoke/scenarios.toml] `detection-combat-target-sneak` uses
+  [design, #2573; tools/smoke/scenarios/] `detection-combat-target-sneak` uses
   the cleared Searchlight Airport runway at hour 12 with god mode. The player sneaks
   from 2 s and stands still. Fighter GoodspringsSettler01Ref (00104F03) and watcher
   GoodspringsSettler03Ref (00104F0A) have Perception 5 and Assistance 0; the watcher

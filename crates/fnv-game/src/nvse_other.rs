@@ -10,20 +10,28 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// xNVSE's outer list contains one path array per current objective target; each
 /// path ends with the target (GECK wiki GetCurrentQuestObjectiveTeleportLinks).
 /// SUP's Alt interface instead returns the first visible marker of each path.
+///
+/// The targets share one search of the door graph from the player's place
+/// ([`crate::quest_targets::DoorWays`]), with the same paths as one search per target
+/// gives, and the quest's state is read in place instead of copied [observed:
+/// 2026-12-12, the script profiler, 244 plugins: about 540 µs a call on average, up to
+/// 31 ms; hypothesis: the 31 ms is the first call, which builds the door graph from
+/// every placed reference once].
 pub(crate) fn objective_teleport_links(g: &mut Game, flat: bool) -> XVal {
-    use crate::quest_targets::{DoorGraph, Place};
+    use crate::quest_targets::{DoorGraph, DoorWays, Place};
     let mut paths = Vec::new();
     if let Some(quest) = g.ui.active_quest {
-        let current = g.quest_state(quest).objectives.iter()
-            .find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i);
+        let current = g.quests.get(&quest).and_then(|s| s.objectives.iter()
+            .find(|(_, o)| o.displayed && !o.completed).map(|(&i, _)| i));
         let here = g.cell_of(FormId::PLAYER_REF).map(|c| Place::of_cell(g.world.placed, c));
         if let (Some(current), Some(here)) = (current, here) {
             let targets = g.check_quest_targets(quest);
             g.other.objective_doors.get_or_insert_with(|| DoorGraph::build(g.world.placed));
             let graph = g.other.objective_doors.as_ref().expect("initialized above");
+            let mut ways = DoorWays::new(graph, here);
             for target in targets.into_iter().filter(|t| t.objective == current && t.shown) {
                 let Some(there) = g.cell_of(target.target).map(|c| Place::of_cell(g.world.placed, c)) else { continue; };
-                let Some(mut path) = graph.path(&g.world, here, there, target.ignores_locks) else { continue; };
+                let Some(mut path) = ways.path(&g.world, there, target.ignores_locks) else { continue; };
                 path.push(target.target);
                 paths.push(path);
             }

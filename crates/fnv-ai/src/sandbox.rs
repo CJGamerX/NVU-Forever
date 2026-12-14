@@ -79,6 +79,11 @@ fn marker_fits(game: &Game, skeleton: &str, base: FormId) -> bool {
 /// the default sandbox packages use 512].
 pub const DEFAULT_RADIUS: f32 = 512.0;
 
+/// How far above or below its area's centre a sandboxer with a radius counts as off the
+/// area ([`Sandbox::off_area`]): a floor or two, twice the 256 units a walk's arrival
+/// allows (`Ai::within`) [our choice, #5543: what the original does is not measured].
+pub const OFF_AREA_HEIGHT: f32 = 512.0;
+
 /// The behaviours a package leaves on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Allowed {
@@ -238,7 +243,8 @@ pub struct Sandbox {
     /// Start hour and duration in hours.
     sleep: (f32, f32),
     meals: [(f32, f32); 3],
-    /// Energy level, 0 to 1.
+    /// The actor's Energy level (`Game::energy_level`), 0 to 1, as the package started; the live
+    /// `fAIEnergyLevelBase` is added where it is used ([`Sandbox::energy`]).
     energy: f32,
     pub doing: Doing,
     until: Until,
@@ -302,6 +308,32 @@ impl ActivityTuning {
         let activity = live_setting(game, name).max(0.0);
         let jitter = (1.0 + (2.0 * f64::from(sample) - 1.0) * range).max(0.0);
         (base / sandbox_default("fSandboxDurationBase")) * (activity / sandbox_default(name)) * jitter
+    }
+
+    /// How strongly energy leans the choice towards this kind: the live
+    /// `fSandboxEnergyMult` and the kind's `fSandboxEnergyMult*`, each against its default,
+    /// so the default settings keep the previous lean and a setting of the other sign turns
+    /// it round [hypothesis: docs/spec-notes/sandbox-game-settings.md].
+    fn energy_scale(self, game: &Game) -> f64 {
+        let name = match self {
+            Self::Furniture => "fSandboxEnergyMultFurniture",
+            Self::IdleMarker => "fSandboxEnergyMultIdleMarker",
+            Self::Wandering => "fSandboxEnergyMultWandering",
+        };
+        (live_setting(game, "fSandboxEnergyMult") / sandbox_default("fSandboxEnergyMult")) * (live_setting(game, name) / sandbox_default(name))
+    }
+
+    /// The weight factor of this kind for an actor of energy `e` (0 to 1): 1 at middle
+    /// energy, moved by `(e - 0.5)` times [`Self::energy_scale`] against the default
+    /// multiplier's sign (low energy sits; high energy idles and wanders), never below 0.
+    /// At the defaults: furniture `1.5 - e`, idle markers and wandering `0.5 + e`, the
+    /// lean before #5552.
+    fn energy_lean(self, game: &Game, e: f32) -> f32 {
+        let sign = match self {
+            Self::Furniture => -1.0,
+            Self::IdleMarker | Self::Wandering => 1.0,
+        };
+        (1.0 + sign * (f64::from(e) - 0.5) * self.energy_scale(game)).max(0.0) as f32
     }
 }
 
@@ -400,6 +432,15 @@ impl Sandbox {
         self.seatless_meals
     }
 
+    /// The energy the sandbox chooses by, 0 to 1: the actor's Energy as GetAV reads it
+    /// (`Game::energy_level`, #7378: AI data, templates, spawns, SetAV/ModAV; 50 when
+    /// nothing gives one) plus the live `fAIEnergyLevelBase`, taken in the same 0–100
+    /// units [hypothesis: its default is 0, so with it unchanged this is that Energy, as
+    /// before #5552].
+    fn energy(&self, game: &Game) -> f32 {
+        (self.energy + (live_setting(game, "fAIEnergyLevelBase") / 100.0) as f32).clamp(0.0, 1.0)
+    }
+
     /// Whether the behaviour in hand is over.
     pub fn due(&self, game: &Game) -> bool {
         match self.until {
@@ -431,22 +472,38 @@ impl Sandbox {
         (since < hours).then_some(hours - since)
     }
 
-    /// The objects of the area: references of the centre's cell within the radius, at
-    /// about the actor's height unless the area is the whole cell (every floor of it,
-    /// #7367), present, not waiting out a failed way to them, not given
-    /// to another actor.
+    /// The objects of the area: references of the cells round the centre within the
+    /// radius (the centre's own cell in an interior, and for an area that is the whole
+    /// cell; outdoors the exterior cells the circle reaches, so a sandbox across a cell
+    /// border sees both sides, and references created at run time there too:
+    /// `errand::cells_around`), at about the actor's height unless the area is the whole
+    /// cell (every floor of it, #7367), present, not waiting out a failed way to them, not
+    /// given to another actor, and not flagged Ignored By Sandbox (XIBS: Nipton's captives'
+    /// restraint markers, #7351; `fnv_sim::refs::PlacedRef::ignored_by_sandbox`). None
+    /// while the actor is in another space than the area's: the area's coordinates mean
+    /// nothing there (#5543).
     fn objects(&self, game: &Game, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
+        if at.space != self.centre.space {
+            return Vec::new();
+        }
         let refs = game.world.placed;
-        let Some(cell) = goal::cell_of_place(refs, &self.centre) else { return Vec::new() };
-        refs.by_cell
-            .get(&cell)
+        let cells: Vec<FormId> = if self.radius.is_infinite() {
+            // The whole cell: the centre's own, as before #5543.
+            let Some(cell) = goal::cell_of_place(refs, &self.centre) else { return Vec::new() };
+            refs.by_cell.get(&cell).into_iter().flatten().copied().collect()
+        } else {
+            crate::errand::cells_around(game, self.centre, self.radius)
+        };
+        cells
             .into_iter()
-            .flatten()
             .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
             .filter_map(|r| {
-                let p = refs.get(*r)?;
+                let p = refs.get(r)?;
+                if p.ignored_by_sandbox {
+                    return None;
+                }
                 let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
-                (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(*r)).then_some((*r, p.pos, p.rot[2]))
+                (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(r)).then_some((r, p.pos, p.rot[2]))
             })
             .collect()
     }
@@ -454,6 +511,10 @@ impl Sandbox {
     /// A spot of the navmesh to wander to: a triangle of the actor's walkable area
     /// within the radius, picked at random.
     fn wander_spot(&mut self, nav: &NavGraph, at: Place) -> Option<Place> {
+        // In another space the centre's coordinates name no spot there (#5543).
+        if at.space != self.centre.space {
+            return None;
+        }
         let here = nav.locate(at.space, at.pos, 256.0).or_else(|| nav.nearest(at.space, at.pos, 256.0).map(|n| n.0))?;
         let area = nav.area[here as usize];
         if area == NONE {
@@ -572,9 +633,10 @@ impl Sandbox {
         let seats: Vec<_> = seats.into_iter().filter(|o| again || fresh(o)).collect();
         let markers: Vec<_> = markers.into_iter().filter(|o| again || fresh(o)).collect();
         let spot = if self.allowed.wandering { self.wander_spot(nav, at) } else { None };
-        // Energy: the less of it, the more sitting; the more, the more walking about.
-        let e = self.energy;
-        let lean = [1.5 - e, 0.5 + e, 0.5 + e];
+        // Energy: the less of it, the more sitting; the more, the more walking about
+        // [documented: GECK wiki, Sandbox Package], by the live sandbox energy settings.
+        let e = self.energy(game);
+        let lean = [ActivityTuning::Furniture, ActivityTuning::IdleMarker, ActivityTuning::Wandering].map(|k| k.energy_lean(game, e));
         let open = [self.allowed.furniture && !seats.is_empty(), self.allowed.idle_markers && !markers.is_empty(), spot.is_some()];
         let mut w = [0.0f32; 3];
         for k in 0..3 {
@@ -740,10 +802,17 @@ impl Sandbox {
         self.points.then(|| self.min_step() * 0.5)
     }
 
-    /// Whether `at` is off a guard's area: in another space (through a door) or outside
-    /// its circle. False for every other sandbox.
-    pub(crate) fn off_guard_area(&self, at: Place) -> bool {
-        self.points && (at.space != self.centre.space || hdist(at.pos, self.centre.pos) > self.radius)
+    /// Whether `at` is off the area: in another space (through a door, or chasing a
+    /// target into another cell), or, for an area with a radius, outside its circle or
+    /// more than [`OFF_AREA_HEIGHT`] above or below its centre. A sandboxer found so
+    /// when it goes back to its package gives the sandbox up and walks back to the area
+    /// before it sandboxes again (`Ai::back_to_package`) [design, #2027 for a guard's
+    /// wander, #5543 for every sandbox].
+    pub(crate) fn off_area(&self, at: Place) -> bool {
+        if at.space != self.centre.space {
+            return true;
+        }
+        self.radius.is_finite() && (hdist(at.pos, self.centre.pos) > self.radius || (at.pos[2] - self.centre.pos[2]).abs() > OFF_AREA_HEIGHT)
     }
 }
 
@@ -765,6 +834,11 @@ mod game_settings_tests {
     const AT: Place = Place { space: Space::Interior(0x800), pos: [0.0; 3] };
 
     fn with_game(test: impl FnOnce(&mut Game, &mut Sandbox)) {
+        with_records(FormStore::default(), test);
+    }
+
+    /// As [`with_game`], with `forms` as the load order's records (its GMSTs).
+    fn with_records(forms: FormStore, test: impl FnOnce(&mut Game, &mut Sandbox)) {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let functions = root.join("schemas/script/functions.json");
         let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();
@@ -772,7 +846,6 @@ mod game_settings_tests {
         let refs = RefTable::default();
         let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(),
             &serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap(), &refs);
-        let forms = FormStore::default();
         let mut game = Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig::default());
         let mut sandbox = Sandbox::start(&game, ACTOR, FormId(0x802), &PackageDef::default(), &Goal::Inside { space: AT.space, at: AT }, AT);
         test(&mut game, &mut sandbox);
@@ -815,6 +888,99 @@ mod game_settings_tests {
             for (kind, _, _) in kinds {
                 assert_eq!((kind.duration_scale(game, 0.0), kind.duration_scale(game, 0.75)), (0.5, 1.25));
             }
+        });
+    }
+
+    /// Off the area (#5543): another space for any sandbox; for one with a radius, also
+    /// outside the circle or the height band round its centre.
+    #[test]
+    fn off_the_area_in_another_space_or_outside_the_circle_or_band() {
+        with_game(|game, sandbox| {
+            let elsewhere = Place { space: Space::Interior(0x900), pos: [0.0; 3] };
+            // "In cell": anywhere in the cell is on it.
+            assert!(!sandbox.off_area(Place { pos: [5000.0, 5000.0, 2000.0], ..AT }));
+            assert!(sandbox.off_area(elsewhere));
+            let def = PackageDef::default();
+            let near = Sandbox::start(game, ACTOR, FormId(0x802), &def, &Goal::Near { place: AT, radius: 300.0, reference: None }, AT);
+            let at = |pos| Place { space: AT.space, pos };
+            assert!(!near.off_area(at([200.0, 200.0, 0.0])));
+            assert!(near.off_area(at([250.0, 250.0, 0.0])));
+            assert!(!near.off_area(at([0.0, 0.0, OFF_AREA_HEIGHT])));
+            assert!(near.off_area(at([0.0, 0.0, -OFF_AREA_HEIGHT - 1.0])));
+            assert!(near.off_area(elsewhere));
+        });
+    }
+
+    /// In another space than its area's a sandbox chooses no object and no spot there:
+    /// the area's coordinates name nothing in that space (#5543).
+    #[test]
+    fn in_another_space_it_chooses_no_target() {
+        with_game(|game, sandbox| {
+            let elsewhere = Place { space: Space::Interior(0x900), pos: [0.0; 3] };
+            for _ in 0..8 {
+                let next = sandbox.next(game, &NavGraph::default(), &BTreeMap::new(), ACTOR, elsewhere, &mut Eligibility::default());
+                assert_eq!((next.doing, next.target), (Doing::Standing, None));
+            }
+        });
+    }
+
+    fn leans(game: &Game, e: f32) -> [f32; 3] {
+        [ActivityTuning::Furniture, ActivityTuning::IdleMarker, ActivityTuning::Wandering].map(|k| k.energy_lean(game, e))
+    }
+
+    #[test]
+    fn default_energy_settings_keep_the_previous_lean() {
+        with_game(|game, _| {
+            for e in [0.0, 0.25, 0.5, 1.0] {
+                assert_eq!(leans(game, e), [1.5 - e, 0.5 + e, 0.5 + e]);
+            }
+        });
+    }
+
+    #[test]
+    fn live_energy_multipliers_scale_and_turn_the_lean() {
+        with_game(|game, _| {
+            // The overall multiplier doubles every kind's lean away from 1.
+            game.world.change_setting("fSandboxEnergyMult", Setting::Float(0.10)).unwrap();
+            assert_eq!(leans(game, 0.25), [1.5, 0.5, 0.5]);
+            assert_eq!(leans(game, 1.0), [0.0, 2.0, 2.0]);
+            game.world.change_setting("fSandboxEnergyMult", Setting::Float(0.0)).unwrap();
+            assert_eq!(leans(game, 0.0), [1.0; 3]);
+            game.world.change_setting("fSandboxEnergyMult", Setting::Float(0.05)).unwrap();
+            // A kind's own multiplier moves that kind alone.
+            game.world.change_setting("fSandboxEnergyMultWandering", Setting::Float(0.40)).unwrap();
+            assert_eq!(leans(game, 0.75), [0.75, 1.25, 1.5]);
+            game.world.change_setting("fSandboxEnergyMultWandering", Setting::Float(0.20)).unwrap();
+            // The other sign turns it round: a tired actor no longer favours seats.
+            game.world.change_setting("fSandboxEnergyMultFurniture", Setting::Float(0.10)).unwrap();
+            assert_eq!(leans(game, 0.0), [0.5, 0.5, 0.5]);
+            assert_eq!(leans(game, 1.0), [1.5, 1.5, 1.5]);
+        });
+    }
+
+    #[test]
+    fn live_energy_level_base_shifts_the_actors_energy() {
+        with_game(|game, sandbox| {
+            // No AIDT record for the actor: middle energy.
+            assert_eq!(sandbox.energy(game), 0.5);
+            game.world.change_setting("fAIEnergyLevelBase", Setting::Float(25.0)).unwrap();
+            assert_eq!(sandbox.energy(game), 0.75);
+            game.world.change_setting("fAIEnergyLevelBase", Setting::Float(-80.0)).unwrap();
+            assert_eq!(sandbox.energy(game), 0.0);
+            // The stored level (what a save keeps) is the actor's own, unchanged.
+            assert_eq!(sandbox.schedule().energy, 0.5);
+        });
+    }
+
+    #[test]
+    fn the_load_orders_energy_setting_wins_over_the_default() {
+        let mut forms = FormStore::default();
+        forms.settings.insert("fsandboxenergymult".into(), Setting::Float(0.10));
+        with_records(forms, |game, _| {
+            assert_eq!(leans(game, 1.0), [0.0, 2.0, 2.0]);
+            // A run-time change wins over the record.
+            game.world.change_setting("fSandboxEnergyMult", Setting::Float(0.05)).unwrap();
+            assert_eq!(leans(game, 1.0), [0.5, 1.5, 1.5]);
         });
     }
 
