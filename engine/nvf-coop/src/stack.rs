@@ -828,7 +828,7 @@ mod tests {
     #[test]
     #[cfg_attr(windows, ignore = "opens a TCP listener on Windows")]
     fn a_host_restarting_for_a_load_keeps_its_online_lobby() {
-        let cfg = nvf_signal_server::deployment_config(crate::net::VERSION as u32, Vec::new());
+        let cfg = nvf_signal_server::deployment_config(crate::net::FAMILY, Vec::new());
         let server = nvf_signal_server::Server::start(SocketAddr::from(([127, 0, 0, 1], 0)), cfg).unwrap();
         let service = format!("http://{}", server.addr);
 
@@ -899,7 +899,7 @@ mod tests {
         let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         // A plaintext Hello of the game's protocol: never opened, never passed up.
         let mut hello = crate::net::MAGIC.to_vec();
-        hello.extend_from_slice(&[crate::net::VERSION, 1]);
+        hello.extend_from_slice(&[1]);
         hello.extend_from_slice(&[0; 24]);
         raw.send_to(&hello, at).unwrap();
         std::thread::sleep(Duration::from_millis(50));

@@ -338,7 +338,7 @@ location, in cell (radius ignored), near reference; the radius is editable.
     the supplied conjunctions/order for both guards, including attack, death, flee and
     saferoom transitions: no condition-evaluation bug is established. The selected
     SpeechIdle destination is each guard's linked stage marker; retaining its heading
-    fixes the demonstrated facing defect. [design: tools/smoke/scenarios.toml]
+    fixes the demonstrated facing defect. [design: tools/smoke/scenarios/]
     `scene-kimball-guard-natural-heading` stages these quest variables and asserts both
     natural SpeechIdle selections and arrival headings without AddScriptPackage;
     `scene-kimball-guard-heading` remains the focused forced-package arrival check.
@@ -813,8 +813,18 @@ different thing: `fnv_ai::alert`); ForceFlee]:
   has one it runs: to location 1
   when the package has one, else to a spot the flee distance plus 256 beyond the threat,
   straight away from it (turning up to 90° when the navmesh ends) [our choice: as the
-  combat flight's third try]. Arrived, or out of reach of the threat, its goal is met and
-  it stands; a threat that comes near again sends it off again. It never starts combat.
+  combat flight's third try]. Already inside location 1's radius with the threat near, it
+  runs to a spot of that area away from the threat, found the same way and pulled in to
+  the area, when that is at least 128 farther from the threat than where it stands (#7049)
+  [documented: GECK wiki Flee not Combat Package, "The actor will continue to try to
+  maintain the distance from the flee target", Radius "The area around the target location
+  that I can flee to"; our choice: the spot and the 128]; in an interior cell location the
+  area is the cell's navmesh, without a radius [design, #7049]. With no such spot, or at a
+  location without an area (a marker's radius within the arrival distance) it is there.
+  There, or out of reach of the threat, its goal is met and it stands; arrived with the
+  threat still within the flee distance it looks again at once and runs on instead [design,
+  #7049: meeting the goal would end a script or Once Per Day package with the threat at
+  hand]; a threat that comes near again sends it off again. It never starts combat.
 - Nothing threatens it: it stands and its goal is met [observed: §4, Easy Pete].
 - What scripts read: while it has a threat (running, or standing at location 1 facing
   it) the original runs a flee package of its own (a run-time form, 0xFF…): IsFleeing 1,

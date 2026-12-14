@@ -368,7 +368,7 @@ epairmenuPlayer, Repair 17]:
   Regression coverage: `repair_keys_closing_the_list_preserve_worn_state` drives the
   real handlers with Enter, NumpadEnter and Space on synthetic inventories; smoke
   `pipboy-repair-enter` injects real Enter through `NVF_PLAY_TEST_KEYS` [design:
-  `engine/nvf-play/src/pipboy/repair.rs`, `tools/smoke/scenarios.toml`].
+  `engine/nvf-play/src/pipboy/repair.rs`, `tools/smoke/scenarios/`].
 - The hint: "Maintain R)" from 75 % (weapons) or 50 % (apparel), "Repair R)" below;
   dim when R would do nothing. "Mod X)" is drawn under it for weapons with mod slots
   (pipboy.md §5); the mod menu itself is not built.

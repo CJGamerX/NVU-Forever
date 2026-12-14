@@ -3,4 +3,4 @@
 # `python tools/smoke plan --uncovered` lists them. A new source file belongs in the `paths`
 # of the scenarios that test it; lower this number when the count falls, never raise it to
 # make the test pass without saying why in the pull request.
-source_files_without_scenario = 369
+source_files_without_scenario = 368

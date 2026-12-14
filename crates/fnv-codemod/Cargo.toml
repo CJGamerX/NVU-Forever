@@ -32,6 +32,11 @@ tracing = "0.1"
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
 
+[features]
+# Test aids for downstream crates' tests (nvf-play's `test-support` turns it on): no effect on
+# a build without it.
+test-support = []
+
 [dev-dependencies]
 fnv-esm = { path = "../fnv-esm" }
 proptest = "1"

@@ -590,7 +590,7 @@ each frame. The `in_vats` flag in `fnv_combat::damage::Attacker` is the hit side
   - `vats mode: off (<n> shots fired, <ap> AP spent; <why>)`
   - at exit: `vats mode summary: entered <e> times, <m> marks, <s> shots, <ap> AP spent, <r> refused, <h> hit, <x> missed`
   - the hit chance's lines: §17.6
-- Scenarios in `tools/smoke/scenarios.toml`: `vats-mode-two-marks` (the Goodsprings dogs,
+- Scenarios in `tools/smoke/scenarios/`: `vats-mode-two-marks` (the Goodsprings dogs,
   a .357: enter, mark both, accept, two shots, 52 AP), `vats-mode-unmark` (mark, unmark,
   right click again: off with nothing fired or spent) and `vats-mode-ammo-limit` (one
   round loaded: the second mark is refused), `vats-mode-aim-realtime` and
