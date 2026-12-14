@@ -23,8 +23,11 @@ Details: [design/install-layout.md](design/install-layout.md).
 
 ## Build and test
 
-Install Rust from https://rustup.rs (a stock stable toolchain; tested with 1.99) and
-Python 3.11+.
+Install Rust from https://rustup.rs and Python 3.11+. The Rust version is pinned in
+`rust-toolchain.toml` at the root (#7907): rustup fetches it on the first `cargo` call in
+the repository (the engine workspace follows the same file), and CI, releases and nightlies
+build with it. A newer version is taken in a pull request of its own that fixes its lints
+and changes every workflow's `toolchain:` with it (`tools/release/check_workflows.py`).
 
 ```bash
 cargo build --release -p fnvtool            # the command-line tool: target/release/fnvtool(.exe)

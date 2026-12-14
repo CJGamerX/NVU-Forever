@@ -41,6 +41,37 @@ class CheckWorkflows(unittest.TestCase):
             self.assertEqual(cw.problems_in(f.name, f.read_text(encoding="utf-8")), [], f.name)
         self.assertEqual(cw.main(ROOT), 0)
 
+    def test_the_workflows_build_with_the_pinned_toolchain(self):
+        pinned = cw.pinned_toolchain(ROOT)
+        self.assertIsNotNone(pinned)
+        self.assertNotEqual(pinned, "stable")
+        seen = 0
+        for f in sorted((ROOT / ".github" / "workflows").glob("*.yml")):
+            text = f.read_text(encoding="utf-8")
+            seen += sum(1 for line in text.splitlines() if cw.TOOLCHAIN.match(line))
+            self.assertEqual(cw.toolchain_problems(f.name, text, pinned), [], f.name)
+        self.assertGreater(seen, 0)
+
+    def test_a_floating_or_other_toolchain_is_refused(self):
+        step = "      - uses: dtolnay/rust-toolchain@{} # stable\n        with:\n          toolchain: {}\n"
+        self.assertEqual(cw.toolchain_problems("ci.yml", step.format(SHA, '"1.2.3"'), "1.2.3"), [])
+        self.assertEqual(cw.toolchain_problems("ci.yml", step.format(SHA, "1.2.3 # pinned"), "1.2.3"), [])
+        p = cw.toolchain_problems("ci.yml", step.format(SHA, "stable"), "1.2.3")
+        self.assertEqual(p, ["ci.yml:3: toolchain 'stable', not '1.2.3' as rust-toolchain.toml names"])
+        p = cw.toolchain_problems("ci.yml", step.format(SHA, "'1.2.4'"), "1.2.3")
+        self.assertEqual(len(p), 1, p)
+        p = cw.toolchain_problems("ci.yml", step.format(SHA, "stable"), None)
+        self.assertTrue(p and "names no channel" in p[0], p)
+
+    def test_the_pinned_toolchain_is_read_from_the_file(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            self.assertIsNone(cw.pinned_toolchain(root))
+            (root / "rust-toolchain.toml").write_text('# c\n[toolchain]\nchannel = "1.2.3"\n', encoding="utf-8")
+            self.assertEqual(cw.pinned_toolchain(root), "1.2.3")
+
     def test_a_good_release_workflow_passes(self):
         self.assertEqual(cw.problems_in("release.yml", GOOD), [])
 

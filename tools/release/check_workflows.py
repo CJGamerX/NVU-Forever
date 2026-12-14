@@ -9,7 +9,10 @@ Rules, for every file in .github/workflows:
   OTHER_WRITERS names the job and the permission (main-red.yml's alarm: `issues`);
 - every action outside GitHub's own `actions/` owner is pinned to a full 40-character
   commit SHA, with its tag or branch in a comment after it (`@<sha> # v2`), which
-  Dependabot reads and updates with the SHA.
+  Dependabot reads and updates with the SHA;
+- every `toolchain:` given to a Rust toolchain step names the version in the root
+  `rust-toolchain.toml` (#7907), so CI, releases and nightlies build with the compiler
+  the pull requests were checked with, never a floating `stable`.
 
 Standard library only (no YAML parser): the workflows are read line by line by their
 indentation, which is all these rules need. Run from the repository root:
@@ -36,6 +39,31 @@ FIRST_PARTY = {"actions"}
 USES = re.compile(r"^\s*(?:-\s+)?uses:\s*([^\s#]+)\s*(?:#\s*(\S.*))?$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 KEY = re.compile(r"^( *)([A-Za-z0-9_-]+):\s*(.*?)\s*$")
+TOOLCHAIN = re.compile(r"^\s*toolchain:\s*[\"']?([^\"'#\s]+)[\"']?\s*(?:#.*)?$")
+CHANNEL = re.compile(r"^\s*channel\s*=\s*\"([^\"]+)\"\s*(?:#.*)?$", re.M)
+
+
+def pinned_toolchain(root: Path) -> str | None:
+    """The `channel` of the root rust-toolchain.toml, or None when there is none."""
+    f = root / "rust-toolchain.toml"
+    if not f.is_file():
+        return None
+    m = CHANNEL.search(f.read_text(encoding="utf-8"))
+    return m.group(1) if m else None
+
+
+def toolchain_problems(name: str, text: str, pinned: str | None) -> list[str]:
+    """Each `toolchain:` in workflow `name` that is not the pinned version (#7907)."""
+    out: list[str] = []
+    for n, raw in enumerate(text.splitlines(), 1):
+        m = TOOLCHAIN.match(raw)
+        if not m:
+            continue
+        if pinned is None:
+            out.append(f"{name}:{n}: toolchain {m.group(1)!r}, but rust-toolchain.toml names no channel")
+        elif m.group(1) != pinned:
+            out.append(f"{name}:{n}: toolchain {m.group(1)!r}, not {pinned!r} as rust-toolchain.toml names")
+    return out
 
 
 def problems_in(name: str, text: str) -> list[str]:
@@ -115,7 +143,14 @@ def main(root: Path) -> int:
     if not files:
         print(f"no workflows under {root / '.github' / 'workflows'}")
         return 1
-    found = [p for f in files for p in problems_in(f.name, f.read_text(encoding="utf-8"))]
+    pinned = pinned_toolchain(root)
+    if pinned is None:
+        print("rust-toolchain.toml: missing, or it names no channel (#7907)")
+        return 1
+    found = []
+    for f in files:
+        text = f.read_text(encoding="utf-8")
+        found += problems_in(f.name, text) + toolchain_problems(f.name, text, pinned)
     for p in found:
         print(p)
     print(f"workflows: {len(files)} checked, {len(found)} problem(s)")

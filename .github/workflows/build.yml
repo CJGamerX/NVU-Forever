@@ -80,7 +80,7 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
       # The same libraries as the engine job: the launcher's window (eframe) links some.
       - name: Linux system libraries
         if: runner.os == 'Linux'
@@ -121,7 +121,7 @@ jobs:
           ref: ${{ inputs.ref }}
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
-          toolchain: stable
+          toolchain: "1.100.1"
       - name: Linux system libraries for Bevy
         if: runner.os == 'Linux'
         run: bash .github/scripts/linux-libs.sh

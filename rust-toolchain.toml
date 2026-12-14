@@ -1,0 +1,12 @@
+# The one Rust version NVForever is built and checked with (#7907): CI, the release and
+# nightly builds, and every machine with rustup (the engine workspace in engine/ follows
+# this file too). With `-D warnings`, a floating `stable` would turn main and every open
+# pull request red at once when a new release adds lints.
+#
+# Bump it in a pull request of its own that fixes the new version's lints, and change
+# every `toolchain:` in .github/workflows/ in the same change
+# (tools/release/check_workflows.py fails when one differs).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy"]
