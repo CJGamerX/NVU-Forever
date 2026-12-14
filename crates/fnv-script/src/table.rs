@@ -487,6 +487,29 @@ impl FunctionTable {
     pub fn enum_name(&self, kind: &str, code: u16) -> Option<&str> {
         self.enums.get(kind)?.get(&code).map(String::as_str)
     }
+
+    /// The code of the enumeration value `name` names, in any case: the spellings of
+    /// `encodings.json` first; for an actor value, then the names the compiler also takes
+    /// (`compile::gen`, the same lists): [`AV_NAMES`] without spaces and
+    /// [`SCRIPT_AV_NAMES`]. A string given at run time is looked up here, so a name the
+    /// compiler takes bare is also taken from a string variable [observed: a Nuclear Sunset
+    /// script trace, NS.esp SCPT 0xF600D853 `let iTot := player.GetActorValue svAVName`
+    /// refused "no actor_value named \"dehydration\"" about 12 times a second, as
+    /// `encodings.json` has no name for 73-75: vanilla source never spells them].
+    pub fn enum_code(&self, kind: &str, name: &str) -> Option<u16> {
+        if let Some(c) = self.enums.get(kind).and_then(|m| m.iter().find(|(_, n)| n.eq_ignore_ascii_case(name)).map(|(&c, _)| c)) {
+            return Some(c);
+        }
+        if kind != "actor_value" {
+            return None;
+        }
+        let want = name.replace(' ', "");
+        AV_NAMES
+            .iter()
+            .position(|n| n.replace(' ', "").eq_ignore_ascii_case(&want))
+            .map(|c| c as u16)
+            .or_else(|| SCRIPT_AV_NAMES.iter().find(|(_, n)| n.eq_ignore_ascii_case(&want)).map(|&(c, _)| c))
+    }
 }
 
 /// The names of the actor value codes 0–76 [documented: xEdit `ActorValue`,
@@ -530,6 +553,22 @@ pub const AV_NAMES: [&str; 77] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enum_code_takes_every_actor_value_name_the_compiler_takes() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let table = FunctionTable::load(&path).expect("functions.json loads");
+        assert_eq!(table.enum_code("actor_value", "strength"), Some(5));
+        assert_eq!(table.enum_code("actor_value", "Dehydration"), Some(73));
+        assert_eq!(table.enum_code("actor_value", "hunger"), Some(74));
+        assert_eq!(table.enum_code("actor_value", "SleepDeprivation"), Some(75));
+        assert_eq!(table.enum_code("actor_value", "Sleep Deprivation"), Some(75));
+        assert_eq!(table.enum_code("actor_value", "IgnoreCrippledLimbs"), Some(72));
+        assert_eq!(table.enum_code("actor_value", "CritChance"), Some(14));
+        assert_eq!(table.enum_code("actor_value", "NoSuchAV"), None);
+        // The fallback is the actor values' only.
+        assert_eq!(table.enum_code("anim_group", "Dehydration"), None);
+    }
 
     #[test]
     fn nvse_script_functions_in_console_category_stay_unnumbered() {
