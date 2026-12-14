@@ -9,6 +9,8 @@ use std::collections::HashSet;
 
 const W: Space = Space::World(0x3C);
 
+mod reach;
+
 /// A navmesh over a grid of `nx` × `ny` squares of side `size` from `origin`, each
 /// square two counter-clockwise triangles (south-east and north-west of its diagonal),
 /// except the squares in `holes`. Heights follow `z(x, y)`.

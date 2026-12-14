@@ -1,41 +1,68 @@
-//! Code Mods 0.3 render-to-texture and material adapter.
-//!
-//! `render.shader` is reserved (owner decision 2026-12-11): mod WGSL is never
-//! compiled. Shader validation and post-processing are not part of this cut.
+//! Code Mods 0.3 Pillar 3 (`render-fx` / `render.shader`) engine adapter (`engine/nvforever`).
 //!
 //! Implements:
-//! 1. **Secondary Render-to-Texture (RTT) `Camera3d`s** rendering into bounded
+//! 1. **Naga-validated sandboxed WGSL post-process shaders** executed in a real Bevy
+//!    `Core3dSystems::PostProcess` render pass on the main gameplay camera ONLY (never
+//!    recursively on RTT cameras). The host admits only sandboxed, re-emitted WGSL
+//!    for both depth variants before assigning an owned handle.
+//! 2. **Secondary Render-to-Texture (RTT) `Camera3d`s** rendering into bounded
 //!    `64..=512` `Rgba8UnormSrgb` `Image`s throttled at `update-hz`, wired live to both
 //!    2D PiP HUD frames (`bind-render-camera-to-hud`) and in-world `.glb`/`procedural:*`
 //!    mesh materials (`bind-render-camera-to-mesh`).
-//! 2. **Layered PBR Material Overrides** folding deterministically from per-entity
+//! 3. **Layered PBR Material Overrides** folding deterministically from per-entity
 //!    unpatched `StandardMaterial` snapshots (never compounding across frames/re-folds)
 //!    and restoring exact original materials on clear or `OwnerRetired`.
 
-use bevy::asset::RenderAssetUsages;
+use bevy::asset::{AssetId, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{Hdr, ImageRenderTarget, RenderTarget};
+use bevy::core_pipeline::fullscreen_material::fullscreen_material_system;
+use bevy::core_pipeline::prepass::ViewPrepassTextures;
+use bevy::core_pipeline::tonemapping::tonemapping;
+use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::prelude::*;
-use bevy::render::render_resource::{
-    Extent3d, TextureDimension, TextureFormat, TextureUsages,
+use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::render_resource::binding_types::{
+    sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized,
 };
-#[cfg(test)]
+use bevy::render::render_resource::{
+    AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
+    BufferDescriptor, BufferUsages, CachedRenderPipelineId, ColorTargetState, ColorWrites,
+    Extent3d, FilterMode, FragmentState, Operations, PipelineCache, RenderPassColorAttachment,
+    RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
+    ShaderStages, TextureAspect, TextureDescriptor, TextureDimension, TextureFormat,
+    TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
+};
+use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery};
+use bevy::render::view::{ExtractedView, ViewTarget};
+use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
+use bevy::window::PrimaryWindow;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b1::Rgba;
-use fnv_codemod::phase3c::{MaterialOverrideSpec, MaterialTarget};
+use fnv_codemod::phase3c::{
+    MaterialOverrideSpec, MaterialTarget, MAX_GLOBAL_POST_SHADERS,
+};
 use nvf_play::codemod_p2a::fnv_codemod;
 use nvf_play::codemod_p3c::{ActiveMaterialLayer, Phase3cBridge, Phase3cEngineOp};
 use nvf_play::hud::HudView;
 use nvf_play::RefVisual;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::codemod_vfx::CodemodVfxState;
 use crate::fly::FlyCam;
+use crate::imagespace::ImageSpaceGrade;
 use crate::reflection::{ReflectionCamera, WATER_LAYER};
 use crate::volumetric_clouds::FLAT_CLOUD_LAYER;
 
+/// Uniform buffer size in bytes for `ModPostUniforms`:
+/// `time: f32` (4) + `dt: f32` (4) + `resolution: vec2<f32>` (8) + `params: array<vec4<f32>, 8>` (128) = 144.
+const MOD_POST_UNIFORM_BYTES: u64 = 144;
+
+/// Uniform buffer size in bytes for `ModPostCamera` [design, #6713]:
+/// `forward` (16) + `right` (16) + `up` (16) + `position` (16) = 64.
+const MOD_POST_CAMERA_BYTES: u64 = 64;
 
 /// Marker component on secondary RTT cameras spawned by `render-fx`.
 #[derive(Component)]
@@ -45,6 +72,337 @@ pub struct CodemodRttCamera;
 #[derive(Component)]
 pub struct CodemodHudRttRoot;
 
+// ---------------------------------------------------------------------------
+// 2. Extracted Component & Render World Post-Process Pass
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct ActivePostPass {
+    shader: Handle<Shader>,
+    shader_msaa: Handle<Shader>,
+    params: [f32; 32],
+    time: f32,
+    dt: f32,
+    resolution: [f32; 2],
+}
+
+/// Extracted onto the main gameplay camera ONLY (`With<FlyCam>`, `Without<ReflectionCamera>`,
+/// `Without<CodemodRttCamera>`).
+#[derive(Component, Clone, Default, ExtractComponent)]
+#[extract_app(RenderApp)]
+struct CodemodPostShaders {
+    passes: Vec<ActivePostPass>,
+}
+
+#[derive(Resource)]
+struct CodemodPostPipelines {
+    layout_single: BindGroupLayoutDescriptor,
+    layout_msaa: BindGroupLayoutDescriptor,
+    sampler: Sampler,
+    fallback_depth_view: TextureView,
+    vertex: bevy::render::render_resource::VertexState,
+    by_shader_format: HashMap<(AssetId<Shader>, TextureFormat, bool), CachedRenderPipelineId>,
+    uniform_bufs: Vec<Buffer>,
+    camera_buf: Buffer,
+}
+
+fn init_codemod_post_pipeline(
+    mut commands: Commands,
+    device: Res<RenderDevice>,
+    fullscreen: Res<FullscreenShader>,
+) {
+    let layout_single = BindGroupLayoutDescriptor::new(
+        "codemod_post_fx_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer_sized(false, std::num::NonZeroU64::new(MOD_POST_UNIFORM_BYTES)),
+                texture_depth_2d(),
+                uniform_buffer_sized(false, std::num::NonZeroU64::new(MOD_POST_CAMERA_BYTES)),
+            ),
+        ),
+    );
+    let layout_msaa = BindGroupLayoutDescriptor::new(
+        "codemod_post_fx_layout_msaa",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer_sized(false, std::num::NonZeroU64::new(MOD_POST_UNIFORM_BYTES)),
+                texture_depth_2d_multisampled(),
+                uniform_buffer_sized(false, std::num::NonZeroU64::new(MOD_POST_CAMERA_BYTES)),
+            ),
+        ),
+    );
+    let sampler = device.create_sampler(&SamplerDescriptor {
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        ..default()
+    });
+    // 1x1 Depth32Float fallback (zero-initialized -> reversed-Z sky = 0.0) for views without a prepass.
+    let fallback_depth_tex = device.create_texture(&TextureDescriptor {
+        label: Some("codemod_post_fx_fallback_depth"),
+        size: Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: TextureDimension::D2,
+        format: TextureFormat::Depth32Float,
+        usage: TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let fallback_depth_view = fallback_depth_tex.create_view(&TextureViewDescriptor {
+        aspect: TextureAspect::DepthOnly,
+        ..default()
+    });
+    let mut uniform_bufs = Vec::with_capacity(MAX_GLOBAL_POST_SHADERS);
+    for idx in 0..MAX_GLOBAL_POST_SHADERS {
+        uniform_bufs.push(device.create_buffer(&BufferDescriptor {
+            label: Some("codemod_post_fx_uniform"),
+            size: MOD_POST_UNIFORM_BYTES,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        }));
+        let _ = idx;
+    }
+    let camera_buf = device.create_buffer(&BufferDescriptor {
+        label: Some("codemod_post_fx_camera"),
+        size: MOD_POST_CAMERA_BYTES,
+        usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    commands.insert_resource(CodemodPostPipelines {
+        layout_single,
+        layout_msaa,
+        sampler,
+        fallback_depth_view,
+        vertex: fullscreen.to_vertex_state(),
+        by_shader_format: HashMap::new(),
+        uniform_bufs,
+        camera_buf,
+    });
+}
+
+fn prepare_codemod_post_pipelines(
+    cache: Res<PipelineCache>,
+    mut pipelines: ResMut<CodemodPostPipelines>,
+    views: Query<(&ExtractedView, &CodemodPostShaders, Option<&ViewPrepassTextures>)>,
+) {
+    let mut live_ids: BTreeSet<AssetId<Shader>> = BTreeSet::new();
+    for (view, post, prepass) in &views {
+        let format = view.target_format;
+        let multisampled = prepass
+            .and_then(crate::ssao::depth_multisampled)
+            .unwrap_or(false);
+        for pass in post.passes.iter().take(MAX_GLOBAL_POST_SHADERS) {
+            let shader = if multisampled {
+                &pass.shader_msaa
+            } else {
+                &pass.shader
+            };
+            let shader_id = shader.id();
+            live_ids.insert(shader_id);
+            let key = (shader_id, format, multisampled);
+            if !pipelines.by_shader_format.contains_key(&key) {
+                let layout = if multisampled {
+                    pipelines.layout_msaa.clone()
+                } else {
+                    pipelines.layout_single.clone()
+                };
+                let desc = RenderPipelineDescriptor {
+                    label: Some("codemod_post_fx_pipeline".into()),
+                    layout: vec![layout],
+                    vertex: pipelines.vertex.clone(),
+                    fragment: Some(FragmentState {
+                        shader: shader.clone(),
+                        entry_point: Some("fs_main".into()),
+                        targets: vec![Some(ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: ColorWrites::ALL,
+                        })],
+                        ..default()
+                    }),
+                    ..default()
+                };
+                let pid = cache.queue_render_pipeline(desc);
+                pipelines.by_shader_format.insert(key, pid);
+            }
+        }
+    }
+    // Hot-remove stale cached pipeline entries when shaders are unloaded/reloaded.
+    pipelines
+        .by_shader_format
+        .retain(|(id, _, _), _| live_ids.contains(id));
+}
+
+fn build_mod_post_camera_bytes(
+    extracted: &ExtractedView,
+    has_depth: bool,
+) -> [u8; MOD_POST_CAMERA_BYTES as usize] {
+    let xf = extracted.world_from_view;
+    let fwd = crate::world::bevy_to_game(xf.forward().as_vec3()).normalize_or_zero();
+    let right = crate::world::bevy_to_game(xf.right().as_vec3()).normalize_or_zero();
+    let up = crate::world::bevy_to_game(xf.up().as_vec3()).normalize_or_zero();
+    let pos = crate::world::bevy_to_game(xf.translation());
+    let m = extracted.clip_from_view;
+    let py = m.y_axis.y.abs();
+    let px = m.x_axis.x.abs();
+    let tan_half_fov = if py > 1e-5 {
+        (1.0 / py).clamp(0.05, 4.0)
+    } else {
+        0.57735027
+    };
+    let aspect = if px > 1e-5 && py > 1e-5 {
+        (py / px).clamp(0.25, 8.0)
+    } else {
+        let w = extracted.viewport.z.max(1) as f32;
+        let h = extracted.viewport.w.max(1) as f32;
+        (w / h).clamp(0.25, 8.0)
+    };
+    let near = m.w_axis.z.abs();
+    let vals = [
+        fwd.x,
+        fwd.y,
+        fwd.z,
+        tan_half_fov,
+        right.x,
+        right.y,
+        right.z,
+        aspect,
+        up.x,
+        up.y,
+        up.z,
+        if has_depth { 1.0 } else { 0.0 },
+        pos.x,
+        pos.y,
+        pos.z,
+        near,
+    ];
+    let mut bytes = [0u8; MOD_POST_CAMERA_BYTES as usize];
+    for (i, v) in vals.iter().enumerate() {
+        let off = i * 4;
+        bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    bytes
+}
+
+fn codemod_post_pass(
+    view: ViewQuery<(
+        &ViewTarget,
+        &ExtractedView,
+        &CodemodPostShaders,
+        Option<&ViewPrepassTextures>,
+    )>,
+    pipelines: Res<CodemodPostPipelines>,
+    cache: Res<PipelineCache>,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    mut ctx: RenderContext,
+) {
+    let (target, extracted, post, prepass) = view.into_inner();
+    if post.passes.is_empty() {
+        return;
+    }
+    let format = extracted.target_format;
+    if !crate::ssao::format_matches(target, format) {
+        return;
+    }
+    let (depth_view, multisampled, has_depth) = match prepass
+        .and_then(|p| p.depth_only_view().zip(crate::ssao::depth_multisampled(p)))
+    {
+        Some((view, msaa)) => (view, msaa, true),
+        None => (&pipelines.fallback_depth_view, false, false),
+    };
+    let layout = cache.get_bind_group_layout(if multisampled {
+        &pipelines.layout_msaa
+    } else {
+        &pipelines.layout_single
+    });
+    let cam_bytes = build_mod_post_camera_bytes(extracted, has_depth);
+    queue.write_buffer(&pipelines.camera_buf, 0, &cam_bytes);
+
+    for (slot, pass_spec) in post.passes.iter().take(MAX_GLOBAL_POST_SHADERS).enumerate() {
+        let shader = if multisampled {
+            &pass_spec.shader_msaa
+        } else {
+            &pass_spec.shader
+        };
+        let Some(&pid) = pipelines
+            .by_shader_format
+            .get(&(shader.id(), format, multisampled))
+        else {
+            continue;
+        };
+        let Some(pipeline) = cache.get_render_pipeline(pid) else {
+            continue;
+        };
+        let Some(buf) = pipelines.uniform_bufs.get(slot) else {
+            continue;
+        };
+
+        let mut bytes = [0u8; MOD_POST_UNIFORM_BYTES as usize];
+        bytes[0..4].copy_from_slice(&pass_spec.time.to_le_bytes());
+        bytes[4..8].copy_from_slice(&pass_spec.dt.to_le_bytes());
+        bytes[8..12].copy_from_slice(&pass_spec.resolution[0].to_le_bytes());
+        bytes[12..16].copy_from_slice(&pass_spec.resolution[1].to_le_bytes());
+        for (i, v) in pass_spec.params.iter().enumerate() {
+            let off = 16 + i * 4;
+            bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        queue.write_buffer(buf, 0, &bytes);
+
+        let post_write = target.post_process_write();
+        let bind_group = device.create_bind_group(
+            "codemod_post_fx_bind_group",
+            &layout,
+            &BindGroupEntries::sequential((
+                post_write.source,
+                &pipelines.sampler,
+                buf.as_entire_binding(),
+                depth_view,
+                pipelines.camera_buf.as_entire_binding(),
+            )),
+        );
+        let mut rpass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some("codemod_post_fx_pass"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: post_write.destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations::default(),
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rpass.set_pipeline(pipeline);
+        rpass.set_bind_group(0, &bind_group, &[]);
+        rpass.draw(0..3, 0..1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Main-World State: Post Shaders, RTT Cameras, HUD/Mesh Bindings, PBR Overrides
+// ---------------------------------------------------------------------------
+
+struct LivePostShader {
+    shader_key: String,
+    priority: i32,
+    shader_handle: Handle<Shader>,
+    shader_handle_msaa: Handle<Shader>,
+    params: [f32; 32],
+    enabled: bool,
+}
 
 struct LiveRttCamera {
     camera_entity: Entity,
@@ -84,6 +442,7 @@ pub struct MaterialSnapshot {
 
 #[derive(Resource, Default)]
 pub struct CodemodRenderFxState {
+    post_shaders: BTreeMap<(OwnerScope, HandleToken), LivePostShader>,
     rtt_cameras: BTreeMap<(OwnerScope, HandleToken), LiveRttCamera>,
     hud_root: Option<Entity>,
     hud_rtts: BTreeMap<(OwnerScope, HandleToken), LiveHudRtt>,
@@ -94,6 +453,13 @@ pub struct CodemodRenderFxState {
     elapsed_secs: f32,
 }
 
+fn fill_params(src: &[f32]) -> [f32; 32] {
+    let mut out = [0.0f32; 32];
+    for (i, &v) in src.iter().take(32).enumerate() {
+        out[i] = if v.is_finite() { v } else { 0.0 };
+    }
+    out
+}
 
 fn rtt_camera_transform(pos: [f32; 3], rot: [f32; 4]) -> Transform {
     let translation = nvf_play::space::to_bevy(pos);
@@ -294,10 +660,12 @@ fn sync_render_fx(
         Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
     ),
     time: Res<Time>,
+    mut shaders: ResMut<Assets<Shader>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    main_cams: Query<
-        Option<&DistanceFog>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut main_cams: Query<
+        (Entity, Option<&mut CodemodPostShaders>, Option<&DistanceFog>),
         (With<FlyCam>, Without<ReflectionCamera>, Without<CodemodRttCamera>),
     >,
     mut rtt_cams: Query<
@@ -336,17 +704,51 @@ fn sync_render_fx(
     let main_fog = main_cams
         .iter()
         .next()
-        .flatten()
-        .cloned();
+        .and_then(|(_, _, f)| f.cloned());
 
     let ops = bridge.drain_engine_ops();
     for op in ops {
         match op {
-            Phase3cEngineOp::RegisterPostShader { owner, token, .. }
-            | Phase3cEngineOp::UpdatePostShaderUniforms { owner, token, .. }
-            | Phase3cEngineOp::RemovePostShader { owner, token } => {
-                warn!("render-fx[{}]: render.shader is reserved", owner.mod_id);
-                bridge.report_finished_handle(owner, token);
+            Phase3cEngineOp::RegisterPostShader { owner, token, spec } => {
+                let (wrapped_wgsl, wrapped_msaa) = std::sync::Arc::unwrap_or_clone(spec.program).into_sources();
+                let path = format!("codemod://{}/{}", owner.mod_id, spec.shader_key);
+                let path_msaa =
+                    format!("codemod://{}/{}_msaa", owner.mod_id, spec.shader_key);
+                let shader_handle = shaders.add(Shader::from_wgsl(wrapped_wgsl, path));
+                let shader_handle_msaa =
+                    shaders.add(Shader::from_wgsl(wrapped_msaa, path_msaa));
+                info!(
+                    "render-fx[{}]: registered Naga-validated post-shader {:?} (priority {})",
+                    owner.mod_id, spec.shader_key, spec.priority
+                );
+                state.post_shaders.insert(
+                    (owner, token),
+                    LivePostShader {
+                        shader_key: spec.shader_key,
+                        priority: spec.priority,
+                        shader_handle,
+                        shader_handle_msaa,
+                        params: fill_params(&spec.params),
+                        enabled: true,
+                    },
+                );
+            }
+            Phase3cEngineOp::UpdatePostShaderUniforms {
+                owner,
+                token,
+                params,
+                enabled,
+            } => {
+                if let Some(live) = state.post_shaders.get_mut(&(owner, token)) {
+                    live.params = fill_params(&params);
+                    live.enabled = enabled;
+                }
+            }
+            Phase3cEngineOp::RemovePostShader { owner, token } => {
+                if let Some(live) = state.post_shaders.remove(&(owner, token)) {
+                    shaders.remove(live.shader_handle.id());
+                    shaders.remove(live.shader_handle_msaa.id());
+                }
             }
             Phase3cEngineOp::CreateRenderCamera { owner, token, spec } => {
                 let image = create_rtt_image(&mut images, spec.width, spec.height);
@@ -579,6 +981,18 @@ fn sync_render_fx(
                 state.materials_dirty = true;
             }
             Phase3cEngineOp::RetireOwner { owner } => {
+                let shader_keys: Vec<_> = state
+                    .post_shaders
+                    .keys()
+                    .filter(|(o, _)| o == &owner)
+                    .cloned()
+                    .collect();
+                for k in shader_keys {
+                    if let Some(s) = state.post_shaders.remove(&k) {
+                        shaders.remove(s.shader_handle.id());
+                        shaders.remove(s.shader_handle_msaa.id());
+                    }
+                }
                 let hud_keys: Vec<_> = state
                     .hud_rtts
                     .keys()
@@ -691,6 +1105,50 @@ fn sync_render_fx(
         }
     }
 
+    // Update `CodemodPostShaders` on the main gameplay camera ONLY.
+    let res_px = windows
+        .iter()
+        .next()
+        .map_or([1280.0, 720.0], |w| [w.width().max(1.0), w.height().max(1.0)]);
+    let mut sorted_passes: Vec<(&OwnerScope, &LivePostShader)> = state
+        .post_shaders
+        .iter()
+        .filter(|(_, s)| s.enabled)
+        .map(|((o, _), s)| (o, s))
+        .collect();
+    sorted_passes.sort_by(|(oa, sa), (ob, sb)| {
+        sa.priority
+            .cmp(&sb.priority)
+            .then_with(|| oa.mod_id.cmp(&ob.mod_id))
+            .then_with(|| sa.shader_key.cmp(&sb.shader_key))
+    });
+    let active_passes: Vec<ActivePostPass> = sorted_passes
+        .into_iter()
+        .take(MAX_GLOBAL_POST_SHADERS)
+        .map(|(_, s)| ActivePostPass {
+            shader: s.shader_handle.clone(),
+            shader_msaa: s.shader_handle_msaa.clone(),
+            params: s.params,
+            time: state.elapsed_secs,
+            dt,
+            resolution: res_px,
+        })
+        .collect();
+
+    for (cam_entity, existing, _) in &mut main_cams {
+        match existing {
+            Some(mut comp) => {
+                comp.passes = active_passes.clone();
+            }
+            None => {
+                if !active_passes.is_empty() {
+                    commands.entity(cam_entity).insert(CodemodPostShaders {
+                        passes: active_passes.clone(),
+                    });
+                }
+            }
+        }
+    }
 
     // Always prune despawned entities from `material_snapshots` so cloned materials never leak.
     let dead_snapshots: Vec<Entity> = state
@@ -847,14 +1305,70 @@ pub struct CodemodRenderFxPlugin;
 impl Plugin for CodemodRenderFxPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CodemodRenderFxState>()
+            .add_plugins(ExtractComponentPlugin::<CodemodPostShaders>::default())
             .add_systems(PostUpdate, sync_render_fx);
 
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .add_systems(RenderStartup, init_codemod_post_pipeline)
+            .add_systems(
+                Render,
+                prepare_codemod_post_pipelines.in_set(RenderSystems::Prepare),
+            )
+            .add_systems(
+                Core3d,
+                codemod_post_pass
+                    .in_set(Core3dSystems::PostProcess)
+                    .after(tonemapping)
+                    .after(fullscreen_material_system::<ImageSpaceGrade>),
+            );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_mod_post_camera_bytes_matches_game_z_up_basis_and_fov() {
+        use bevy::camera::CameraProjection;
+        let proj = PerspectiveProjection {
+            fov: std::f32::consts::FRAC_PI_2,
+            aspect_ratio: 2.5,
+            near: 5.0,
+            ..default()
+        }
+        .get_clip_from_view();
+        let view = ExtractedView {
+            retained_view_entity: bevy::render::view::RetainedViewEntity::new(
+                Entity::PLACEHOLDER.into(),
+                None,
+                0,
+            ),
+            clip_from_view: proj,
+            world_from_view: GlobalTransform::from_translation(Vec3::new(10.0, 20.0, -30.0)),
+            clip_from_world: None,
+            viewport: UVec4::new(0, 0, 3440, 1376),
+            color_grading: default(),
+            invert_culling: false,
+            target_format: TextureFormat::Rgba8UnormSrgb,
+        };
+        let bytes = build_mod_post_camera_bytes(&view, true);
+        let f = |i: usize| f32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap());
+        // Bevy identity camera looks down -Z -> Game +Y (north), right = +X (east), up = +Z (up).
+        assert!((f(0) - 0.0).abs() < 1e-4 && (f(1) - 1.0).abs() < 1e-4 && (f(2) - 0.0).abs() < 1e-4);
+        assert!((f(3) - 1.0).abs() < 1e-3, "tan(45 deg) should be 1.0, got {}", f(3));
+        assert!((f(4) - 1.0).abs() < 1e-4 && (f(5) - 0.0).abs() < 1e-4 && (f(6) - 0.0).abs() < 1e-4);
+        assert!((f(7) - 2.5).abs() < 1e-3, "aspect should be 2.5, got {}", f(7));
+        assert!((f(8) - 0.0).abs() < 1e-4 && (f(9) - 0.0).abs() < 1e-4 && (f(10) - 1.0).abs() < 1e-4);
+        assert!((f(11) - 1.0).abs() < 1e-4, "has_depth flag should be 1.0");
+        // Position: bevy_to_game(10, 20, -30) = (10, 30, 20), near = 5.0
+        assert!((f(12) - 10.0).abs() < 1e-4 && (f(13) - 30.0).abs() < 1e-4 && (f(14) - 20.0).abs() < 1e-4);
+        assert!((f(15) - 5.0).abs() < 1e-4);
+    }
+
 
 
     #[test]
@@ -1008,38 +1522,5 @@ mod tests {
                 .is_none(),
             "despawned entity's cloned StandardMaterial must be removed from Assets"
         );
-    }
-
-    #[test]
-    fn reserved_shader_engine_command_never_creates_shader_assets_and_reclaims_handle() {
-        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
-        use fnv_codemod::phase3c::{Phase3cAction, Phase3cCommand, Phase3cHost, PostShaderSpec};
-
-        let mut app = App::new();
-        app.init_resource::<Time>()
-            .init_resource::<Assets<Shader>>()
-            .init_resource::<Assets<Image>>()
-            .init_resource::<Assets<StandardMaterial>>()
-            .init_resource::<CodemodRenderFxState>();
-        let bridge = Phase3cBridge::new();
-        let owner = OwnerScope::new(SessionEpoch::FIRST, "refused", InstanceGeneration(1), TierKind::Gameplay);
-        let token = HandleToken::new(1).unwrap();
-        bridge.apply_actions(&[Phase3cAction::Command {
-            owner: owner.clone(),
-            command: Phase3cCommand::RegisterPostShader {
-                token,
-                spec: PostShaderSpec {
-                    shader_key: "never-compiled".into(),
-                    wgsl_source: "fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> { return scene; }".into(),
-                    priority: 0,
-                    params: vec![],
-                },
-            },
-        }]);
-        app.insert_resource(bridge.clone());
-        app.add_systems(Update, sync_render_fx);
-        app.update();
-        assert!(app.world().resource::<Assets<Shader>>().is_empty());
-        assert_eq!(bridge.drain_finished_handles(), vec![(owner, token)]);
     }
 }

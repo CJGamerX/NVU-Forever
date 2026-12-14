@@ -104,7 +104,10 @@ function-prefix = "LuaTwo_"
     assert_eq!(Manifest::parse(script).unwrap().api_version().unwrap(), ApiVersion::V02);
     assert!(Manifest::parse(&script.replace("api = \"0.2\"", "api = \"0.1\"")).is_ok());
     assert_eq!(crate::API_VERSION, "0.1");
-    assert_eq!(crate::API_VERSIONS, ["0.1", "0.2", "0.3"]);
+    for spelling in crate::API_VERSIONS {
+        let manifest = Manifest::parse(&script.replace("api = \"0.2\"", &format!("api = {spelling:?}"))).unwrap();
+        assert_eq!(manifest.api_version().unwrap().as_str(), *spelling);
+    }
 }
 
 #[test]

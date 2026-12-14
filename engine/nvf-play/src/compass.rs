@@ -327,7 +327,7 @@ impl Plugin for CompassPlugin {
     }
 }
 
-const SAVE_HOOK: SaveHook = SaveHook {
+pub(crate) const SAVE_HOOK: SaveHook = SaveHook {
     key: "map_markers_found",
     save: |w| serde_json::to_value(w.get_resource::<DataState>()?.discovered()).ok(),
     load: |w, v| {

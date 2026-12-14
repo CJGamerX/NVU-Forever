@@ -172,6 +172,43 @@ function-prefix = "P3c_"
     Package::open(&mod_dir).unwrap()
 }
 
+#[test]
+fn p3c_v031_registration_is_atomic_and_permissions_are_separate() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p3c_package(tmp.path(), "shader-test", "0.3.1", r#""render.shader""#, GuestKind::Luau, Some(r#"
+function on_init()
+    local src = "fn mod_post(uv:vec2f,scene:vec4f,u:ModPostUniforms)->vec4f { %s return scene; }"
+    for i = 1, 5 do
+        local h,e = render_fx.register_post_shader({shader_key="demo", wgsl_source=string.format(src, "loop {}")})
+        assert(h == nil and e.code == "invalid-arg")
+    end
+    local h = assert(render_fx.register_post_shader({shader_key="demo", wgsl_source=string.format(src, "for(var i=0u;i<4u;i++) {}") }))
+    assert(render_fx.update_post_shader_uniforms(h, {0.5}, false))
+    local _,e = render_fx.clear_material_override_layer("wet")
+    assert(e.code == "denied")
+    local _,e2 = render_fx.create_render_camera({camera_key="cam",pos={x=0,y=0,z=0},rot={x=0,y=0,z=0,w=1},fov_deg=60,width=128,height=128,update_hz=10})
+    assert(e2.code == "denied")
+    assert(render_fx.remove_post_shader(h))
+end
+"#));
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let p3c = RecordingPhase3cHost::new();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.set_phase3c_host(Arc::clone(&p3c) as Arc<dyn Phase3cHost>).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    let actions = p3c.snapshot();
+    let commands: Vec<_> = actions.iter()
+        .filter(|action| matches!(action, Phase3cAction::Command { .. }))
+        .collect();
+    assert!(p3c.shaders.lock().unwrap().is_empty());
+    assert!(matches!(commands.as_slice(), [
+        Phase3cAction::Command { command: Phase3cCommand::RegisterPostShader { token: a, .. }, .. },
+        Phase3cAction::Command { command: Phase3cCommand::UpdatePostShaderUniforms { token: b, enabled:false, .. }, .. },
+        Phase3cAction::Command { command: Phase3cCommand::RemovePostShader { token: c }, .. },
+    ] if a == b && b == c), "{actions:?}");
+}
+
 fn run_p3c_parity(kind: GuestKind) -> Vec<String> {
     let tmp = tempdir().unwrap();
     let pkg = write_p3c_package(
@@ -507,7 +544,7 @@ end
 }
 
 #[test]
-fn p3c_reserved_shader_manifest_and_component_imports_fail_before_init() {
+fn p3c_older_api_shader_manifest_and_component_imports_fail_before_init() {
     for entry in [
         "component = \"mod.wasm\"",
         "runtime = \"luau\"\nscripts = [\"mod.luau\"]",
@@ -518,7 +555,7 @@ fn p3c_reserved_shader_manifest_and_component_imports_fail_before_init() {
         let error = Manifest::parse(&format!("{text}\npermissions = [\"render.shader\"]"))
             .unwrap_err();
         assert!(error.to_string().contains("render.shader"), "{error:#}");
-        assert!(error.to_string().contains("reserved"), "{error:#}");
+        assert!(error.to_string().contains("0.3.1"), "{error:#}");
     }
 
     for member in ["register-post-shader", "update-post-shader-uniforms", "remove-post-shader"] {
@@ -529,7 +566,7 @@ fn p3c_reserved_shader_manifest_and_component_imports_fail_before_init() {
         );
         let manifest = Manifest::parse(&format!(
             "{}\npermissions = [\"render.rtt\", \"render.material\"]",
-            super::tests::MANIFEST.replace("api = \"0.1\"", "api = \"0.3\"")
+            super::tests::MANIFEST.replace("api = \"0.1\"", "api = \"0.3.1\"")
         )).unwrap();
         let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
         let error = host.load(&manifest, &component).unwrap_err();
@@ -549,7 +586,7 @@ function on_init()
     local h, err = render_fx.register_post_shader({
         shader_key = "refused", wgsl_source = "not WGSL",
     })
-    assert(h == nil and err.code == "denied" and string.find(err.message, "reserved"))
+    assert(h == nil and err.code == "denied")
     local camera = assert(render_fx.create_render_camera({
         camera_key = "allowed", pos = { x = 0, y = 0, z = 0 },
         rot = { x = 0, y = 0, z = 0, w = 1 },
