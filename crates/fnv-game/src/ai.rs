@@ -70,6 +70,13 @@ pub enum AiPhase {
     /// VMS49MaxREF: runtime package 0xFF00130B, 10 / 16 / IsFleeing 1 on 160 of 160
     /// samples; docs/spec-notes/packages.md §4].
     Fleeing,
+    /// A spectator of a fight nearby (Observe Combat) runs from it, or watches it from
+    /// where it ran to, out of a combat state: GetCurrentAIProcedure reads 9
+    /// OBSERVE_COMBAT (`functions::ai_state`) [observed: onlookers in procedure
+    /// OBSERVE_COMBAT read IsInCombat 0, `hv_knights` and `geckos`, 606 samples,
+    /// docs/spec-notes/npc-behaviour-compare.md; documented: GECK wiki
+    /// GetCurrentAIProcedure, 9 OBSERVE_COMBAT]. Issue #7376.
+    ObservingCombat,
 }
 
 /// What a sandboxing actor does ([`AiPhase::Sandbox`]).
@@ -162,10 +169,11 @@ impl<'a> Game<'a> {
     /// in this order:
     /// 1. the schedule (`Schedule::allows`) [documented: the schedule is an implicit
     ///    condition and the conditions count only while it holds; observed];
-    /// 2. a package located at, or aimed at, the actor's linked reference needs one
-    ///    [documented for Patrol and Ambush; observed: two coyotes without one ran
-    ///    their sandbox past DefaultPatrolCasual, 15,518 samples; hypothesis for the
-    ///    other types];
+    /// 2. a package located at, or aimed at, the actor's linked reference needs one,
+    ///    except a Follow ([`PackageDef::needs_linked_ref`]) [documented for Patrol and
+    ///    Ambush; observed: two coyotes without one ran their sandbox past
+    ///    DefaultPatrolCasual, 15,518 samples; observed: a Primm trooper without one ran
+    ///    DefaultFollowLinkedClose, issue #6030; hypothesis for the other types];
     /// 3. a package whose location the actor found unreachable is left out for a while
     ///    ([`Game::block_package`]) [hypothesis: what the game does with a package it
     ///    cannot carry out is not documented];
@@ -185,7 +193,7 @@ impl<'a> Game<'a> {
         if self.package_clock().is_some_and(|c| !def.schedule.allows(&c)) {
             return PackageCheck::OutOfSchedule;
         }
-        if def.uses_linked_ref() && self.linked_ref(actor).is_none() {
+        if def.needs_linked_ref() && self.linked_ref(actor).is_none() {
             return PackageCheck::NoLinkedRef;
         }
         let now = self.world.calendar().map(|c| c.days_passed).unwrap_or(0.0);
@@ -415,7 +423,7 @@ impl<'a> Game<'a> {
         self.start_schedule_duration(actor);
         if self.runs_packages() {
             self.package_doors(actor, package, flags::LOCK_DOORS_AT_START, flags::UNLOCK_DOORS_AT_START);
-            self.package_doors(actor, package, flags::LOCK_DOORS_AT_LOCATION, flags::UNLOCK_DOORS_AT_LOCATION);
+            self.package_location_doors(actor, package);
             self.run_package_event(actor, package, 0);
         }
     }

@@ -3045,7 +3045,7 @@ impl Plugin for PhysPlugin {
             .add_message::<StageEvent>()
             .add_systems(
                 Update,
-                (stage_events, travel, ref_changed, destruction_models, stream, stream_staged, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
+                (stage_events, travel, ref_changed, destruction_models, stream, stream_staged, sync_land_friction, step_staged, pose_doors, pose_groups).chain().in_set(PhysSystems).in_set(crate::PlaySet::Physics),
             )
             .add_systems(PostUpdate, trace::trace);
         // The physics rate, the slow clock's pace and the cost guard (`crate::phys_rate`).
@@ -3091,6 +3091,34 @@ pub fn paced_step(full: f32, speed: f32) -> f32 {
         full * speed / FASTEST_PACED
     } else {
         full
+    }
+}
+
+/// [hypothesis] In the original game, `fLandFriction:Landscape` controls ground friction
+/// only on LAND terrain and changes take effect live.
+pub(crate) fn land_friction(game: &mut fnv_game::Game<'_>) -> f32 {
+    game.ini_number("flandfriction:landscape").unwrap_or(2.5) as f32
+}
+
+/// Apply writes on the next physics update, including the staged destination.
+/// While scripts load (or are disabled), use the startup INI layers once.
+fn sync_land_friction(
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+    mut phys: ResMut<PhysState>,
+    mut staged: ResMut<StagedPhys>,
+    mut startup: Local<Option<f32>>,
+) {
+    let value = match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        Some(rt) => land_friction(&mut rt.game),
+        None => *startup.get_or_insert_with(|| {
+            crate::script::ini_texts().iter().rev()
+                .find_map(|text| fnv_install::mo2::ini_value(text, "Landscape", "fLandFriction"))
+                .and_then(|s| s.parse().ok()).unwrap_or(2.5)
+        }),
+    };
+    phys.world.set_land_friction(value);
+    if let Some(destination) = staged.0.as_deref_mut() {
+        destination.world.set_land_friction(value);
     }
 }
 
