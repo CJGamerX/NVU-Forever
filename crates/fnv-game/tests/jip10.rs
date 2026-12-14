@@ -308,6 +308,33 @@ fn scripts_and_event_blocks_switched_off() {
     assert_eq!(hits(&mut g), 4.0);
 }
 
+/// The check before each block run (`Game::script_blocked`, its forms kept in place rather
+/// than in a vector) still looks at the reference itself and at its base, and at nothing
+/// else: a block switched off on the reference does not run, one switched off on another
+/// form does, and switching it back on runs it again.
+#[test]
+fn event_blocks_switched_off_on_the_reference_or_elsewhere() {
+    let f = fixture();
+    let mut g = game(&f);
+    let loaded = n(&mut g, "GetVariable \"iHits\" ActiRef");
+    let hits = |g: &mut Game| n(g, "GetVariable \"iHits\" ActiRef") - loaded;
+    // Another form's switch leaves this reference's block alone (the set of switched-off
+    // events is not empty, so the per-form check runs).
+    q(&mut g, "SetScriptEventDisabled TestStatic \"OnHit\" 1");
+    g.ref_event(FormId(ACTI_REF), fnv_game::game::event::ON_HIT, None, None);
+    assert_eq!(hits(&mut g), 1.0, "another form's switch");
+    // The reference's own switch stops it.
+    q(&mut g, "SetScriptEventDisabled ActiRef \"OnHit\" 1");
+    g.ref_event(FormId(ACTI_REF), fnv_game::game::event::ON_HIT, None, None);
+    assert_eq!(hits(&mut g), 1.0, "switched off on the reference");
+    // FakeScriptEvent runs it all the same [documented].
+    q(&mut g, "ActiRef.FakeScriptEvent \"OnHit\"");
+    assert_eq!(hits(&mut g), 2.0, "faked anyway");
+    q(&mut g, "SetScriptEventDisabled ActiRef \"OnHit\" 0");
+    g.ref_event(FormId(ACTI_REF), fnv_game::game::event::ON_HIT, None, None);
+    assert_eq!(hits(&mut g), 3.0, "back on");
+}
+
 #[test]
 fn children_extra_data_and_markers() {
     let f = fixture();

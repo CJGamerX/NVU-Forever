@@ -63,7 +63,9 @@ pub enum Msg {
     /// A guest's character for the conditions of the lines: values (actor value, number) and
     /// perks (form, rank), sent before each request.
     Stats { stats: Vec<(u16, f32)>, perks: Vec<(u32, u8)>, reps: Vec<(u32, f32, f32)> },
-    Open { seq: u32, actor: u32 },
+    /// Talk to `actor`; `topic` 0: the greeting, else the topic a script's force greet named
+    /// (sent as [`T_GREET`], so a no-topic open is the message it always was).
+    Open { seq: u32, actor: u32, topic: u32 },
     Pick { seq: u32, index: u8, info: u32 },
     Leave { seq: u32 },
     /// The host's answer to request `seq`.
@@ -75,6 +77,8 @@ const T_OPEN: u8 = 1;
 const T_PICK: u8 = 2;
 const T_LEAVE: u8 = 3;
 const T_STATS: u8 = 4;
+/// An open with a topic: a guest's script force greet (#7518).
+const T_GREET: u8 = 5;
 /// Values a [`Msg::Stats`] carries at most [design: S.P.E.C.I.A.L., karma and the skills are
 /// 21, so this leaves room for more].
 const STATS_MAX: usize = 40;
@@ -158,8 +162,11 @@ impl Msg {
                     w.u32(*rep).f32(*infamy).f32(*fame);
                 }
             }
-            Msg::Open { seq, actor } => {
+            Msg::Open { seq, actor, topic: 0 } => {
                 w.u8(T_OPEN).u32(*seq).u32(*actor);
+            }
+            Msg::Open { seq, actor, topic } => {
+                w.u8(T_GREET).u32(*seq).u32(*actor).u32(*topic);
             }
             Msg::Pick { seq, index, info } => {
                 w.u8(T_PICK).u32(*seq).u8(*index).u32(*info);
@@ -238,7 +245,11 @@ impl Msg {
                 }
                 Msg::Stats { stats, perks, reps }
             }
-            T_OPEN => Msg::Open { seq: r.u32()?, actor: r.u32()? },
+            T_OPEN => Msg::Open { seq: r.u32()?, actor: r.u32()?, topic: 0 },
+            T_GREET => match (r.u32()?, r.u32()?, r.u32()?) {
+                (_, _, 0) => return None,
+                (seq, actor, topic) => Msg::Open { seq, actor, topic },
+            },
             T_PICK => Msg::Pick { seq: r.u32()?, index: r.u8()?, info: r.u32()? },
             T_LEAVE => Msg::Leave { seq: r.u32()? },
             T_REPLY => {
@@ -393,10 +404,12 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             Msg::Open { seq, .. } | Msg::Pick { seq, .. } if held.items.get(&from).is_none_or(|(s, _, whole)| *s != seq || !*whole) => {
                 tables.send(u32::from(from), game::PARTY, reply(seq, Reply::refused(Refusal::Busy)));
             }
-            Msg::Open { seq, actor } => {
+            Msg::Open { seq, actor, topic } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
-                let r = g.party_open(from, at, &items, FormId(actor));
-                info!("party mode: {} asks to talk to {}: {}", tables.name(from), g.data.name(FormId(actor)), outcome(&r));
+                let topic = (topic != 0).then_some(FormId(topic));
+                let r = g.party_open_topic(from, at, &items, FormId(actor), topic);
+                let asked = topic.map_or(String::new(), |t| format!(" (its script's force greet, topic {})", g.data.name(t)));
+                info!("party mode: {} asks to talk to {}{asked}: {}", tables.name(from), g.data.name(FormId(actor)), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             Msg::Pick { seq, index, info } => {
@@ -493,7 +506,7 @@ fn guest_talks(
         }
         let leave = matches!(req, Request::Leave);
         let m = match req {
-            Request::Open { actor } => Msg::Open { seq, actor: actor.0 },
+            Request::Open { actor, topic } => Msg::Open { seq, actor: actor.0, topic: topic.map_or(0, |t| t.0) },
             Request::Pick { index, info } => Msg::Pick { seq, index: index.min(255) as u8, info: info.0 },
             Request::Leave => Msg::Leave { seq },
         };
@@ -519,7 +532,8 @@ mod tests {
             Msg::Items { seq: 7, last: true, entries: vec![] },
             Msg::Stats { stats: vec![(43, 61.0), (23, -250.0)], perks: vec![(0x1234, 2)], reps: vec![(0x55, 3.5, 120.0)] },
             Msg::Stats { stats: vec![], perks: vec![], reps: vec![] },
-            Msg::Open { seq: 8, actor: 0x0010_4C16 },
+            Msg::Open { seq: 8, actor: 0x0010_4C16, topic: 0 },
+            Msg::Open { seq: 8, actor: 0x0010_4C16, topic: 0x0300_1234 },
             Msg::Pick { seq: 9, index: 3, info: 0x0012_3456 },
             Msg::Leave { seq: 10 },
             Msg::Reply { seq: 8, reply: Reply { lines: vec![(FormId(1), FormId(2)), (FormId(3), FormId(4))], then: Then::Choices { choices: vec![choice(5, 6), challenge], topic_list: true }, items: vec![(FormId(0x0F), -30), (FormId(0x22), 1)] } },
@@ -652,7 +666,7 @@ mod tests {
 
         // 3. Stale snapshot (seq 2 complete, request is seq 3): still Busy.
         tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 2, last: true, entries: vec![] }.encode()));
-        tables.actions_in.push((1, 0, game::PARTY, Msg::Open { seq: 3, actor: 100 }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Open { seq: 3, actor: 100, topic: 0 }.encode()));
         host_talks(&mut g, &mut tables, true, &mut held);
         assert_eq!(tables.actions_out.len(), 1);
         let (_, _, blob) = tables.actions_out.remove(0);
