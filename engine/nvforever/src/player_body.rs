@@ -3958,6 +3958,29 @@ struct Posed<'a> {
     motion: Option<(ThirdMotionPose, f32)>,
 }
 
+/// The hand grip clip (`<prefix>handgrip<n>[_<name>].kf`) a rig plays over the aim of a
+/// weapon whose WEAP DNAM Hand Grip is `grip` (1 to 6, `None` for DEFAULT): the weapon's
+/// own grip, in the first-person arms rig as in the third-person body; `None` plays none.
+///
+/// - The GECK wiki calls the field "a hand pose animation for 3rd person" [documented:
+///   GECK wiki Weapons], but the arms rig's folder ships the same grip clips as the body's
+///   (`_1stperson\` beside `_male\`) [observed: Fallout - Meshes.bsa,
+///   weapon-data-fields.md §7], and the one first-person grip compared with the original
+///   is played there: the frag mine's frames show the left hand out of view and the right
+///   thumb over the rim as `_1stperson\1lmhandgrip1.kf` poses them [observed: the game's
+///   frames, owner 2026-10-23, animation.md §9.11]. [hypothesis: the original plays the
+///   weapon's grip clip in first person too; until #5443 only the body did, so a weapon
+///   with its own grip held its type's default left hand in first person: the pre-order
+///   Grenade Rifle's left forearm across the gun at the hip. Observer check
+///   `5443-first-person-hand-grip`.]
+/// - A Land Mine weapon with the default grip is held with its type's grip clip: it puts
+///   the left hand out of view and the right thumb over the mine's rim [observed: as
+///   above; `1lmhandgrip1.kf` is the type's only grip clip; hypothesis: the game plays it
+///   for the weapon's default grip].
+fn grip_clip(grip: Option<u8>, prefix: &str) -> Option<u8> {
+    grip.or_else(|| (prefix == "1lm").then_some(1))
+}
+
 /// The turn and offset (in the hand's frame, game units) a Land Mine weapon is given in
 /// the first-person hand over what its clips say [observed: fitted to the game's frames of
 /// the frag mine, docs/spec-notes/animation.md §9.11].
@@ -4222,21 +4245,8 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
             if let Some(c) = rig.clip(ctx, ClipKey::WeaponParts(f.stance, f.prefix)) {
                 want.push((c, TAG_WEAPON_PARTS, 1.0, Mode::Loop));
             }
-            // The weapon's hand grip clip over the aim: WEAP DNAM Hand Grip, "a hand pose
-            // animation for 3rd person" [documented: GECK wiki Weapons], so the body rig
-            // only (the arms rig's folder has the same files: whether the game plays them
-            // in first person is not known). A Land Mine weapon with the default grip is
-            // held with its type's grip clip in both views: it puts the left hand out of
-            // view and the right thumb over the mine's rim [observed: the game's
-            // first-person frames of the frag mine (owner 2026-10-23), which show no left
-            // hand; `1lmhandgrip1.kf` is the type's only grip clip; hypothesis: the game
-            // plays it for the weapon's default grip].
-            let grip = match (f.grip, rig.view) {
-                (Some(n), View::Third) => Some(n),
-                _ if f.prefix == "1lm" => Some(1),
-                _ => None,
-            };
-            if let Some(c) = grip.and_then(|n| rig.clip(ctx, ClipKey::Grip(f.prefix, n))) {
+            // The weapon's hand grip clip over the aim, in both rigs ([`grip_clip`], #5443).
+            if let Some(c) = grip_clip(f.grip, f.prefix).and_then(|n| rig.clip(ctx, ClipKey::Grip(f.prefix, n))) {
                 want.push((c, TAG_GRIP, 1.0, Mode::Loop));
             }
         }
@@ -6826,6 +6836,33 @@ fn should_suppress_first_person(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #5443: a weapon's own hand grip is played in the first-person arms rig as on the
+    /// body (the old rule kept it to the body, so the pre-order Grenade Rifle's left arm
+    /// held its type's default pose in first person); the default grip plays none, save
+    /// the Land Mine type's `1lmhandgrip1.kf`.
+    #[test]
+    fn the_weapons_hand_grip_is_played_in_both_rigs() {
+        // A rig asks for the same grip whichever view it is: the choice takes no view.
+        assert_eq!(grip_clip(Some(3), "2hr"), Some(3));
+        assert_eq!(grip_clip(Some(1), "2ha"), Some(1));
+        assert_eq!(grip_clip(Some(2), "1gt"), Some(2));
+        // The default grip: none, save the Land Mine's.
+        assert_eq!(grip_clip(None, "2hr"), None);
+        assert_eq!(grip_clip(None, "2hl"), None);
+        assert_eq!(grip_clip(None, "1hp"), None);
+        assert_eq!(grip_clip(None, "1lm"), Some(1));
+        // A Land Mine weapon with a grip of its own keeps it.
+        assert_eq!(grip_clip(Some(2), "1lm"), Some(2));
+    }
+
+    /// #5443: the grip clip for a weapon's number is the folder's `<prefix>handgrip<n>.kf`
+    /// (one with the weapon's name after the number is looked for when that is missing).
+    #[test]
+    fn the_grip_clip_is_named_by_prefix_and_number() {
+        assert_eq!(ClipKey::Grip("2hr", 3).candidates(), vec!["2hrhandgrip3.kf".to_string()]);
+        assert_eq!(ClipKey::Grip("1lm", 1).candidates(), vec!["1lmhandgrip1.kf".to_string()]);
+    }
 
     /// #6620: the player's third-person rig keeps the Pip-Boy light's glow shape that
     /// `part_uses` leaves out (spawned hidden, shown with the light), and leaves every
