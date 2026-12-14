@@ -573,7 +573,9 @@ pub(crate) fn track(
             // The level from the world played (`SimState::leveled_at`); without it, the game's.
             let r = FormId(rig.reference);
             let (seed, at) = sim.as_deref().map_or((rt.game.pick_seed(r), rt.game.leveled_at(r)), |s| s.pick(&rt.game, r));
-            rt.game.data.minor_flags(FormId(rig.base), seed, at).no_head_track
+            // The runtime view, so SetActorBaseFlagsHigh reaches it as it does pushing
+            // and dismemberment (#7380).
+            rt.game.runtime_minor_flags(FormId(rig.base), seed, at).no_head_track
         }));
         let active = settings.enabled && !off && !package_off && (forced.is_some() || near(g.translation(), ACTIVE_RADIUS));
         if !active && look.ease.at_rest() && !look.holds_bones() {

@@ -876,6 +876,7 @@ pub(crate) fn world_material_counts(device: &RenderDevice) -> (StageCounts, bool
         material_counts::<StandardMaterial>(device).0,
         material_counts::<crate::sky::SkyMaterial>(device).0,
         material_counts::<crate::grass::GrassMaterial>(device).0,
+        material_counts::<crate::grass::GrassInstancedMaterial>(device).0,
         material_counts::<crate::tree::LeafMaterial>(device).0,
         material_counts::<crate::tree::BarkMaterial>(device).0,
         material_counts::<crate::tree::BillboardMaterial>(device).0,

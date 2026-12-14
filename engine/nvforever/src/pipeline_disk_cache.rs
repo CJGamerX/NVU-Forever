@@ -597,13 +597,24 @@ fn driver_file(body: &[u8], hash: u64) -> Vec<u8> {
 
 /// `<cache>\pipelines` of this run's home, or `None` when this run keeps nothing (module notes).
 fn cache_dir() -> Option<PathBuf> {
-    // Unattended: a test aid drives this run (as nvf_play's test_aid::Unattended).
-    let unattended = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
-    if !keeps_cache(unattended, std::env::var_os(fnv_install::HOME_ENV).is_some_and(|h| !h.is_empty())) {
+    if !keeps() {
         info!("pipeline cache: off, an unattended run without its own home");
         return None;
     }
     Some(fnv_install::EngineHome::user()?.cache().join("pipelines"))
+}
+
+/// Whether this run keeps a cache folder (module notes).
+fn keeps() -> bool {
+    // Unattended: a test aid drives this run (as nvf_play's test_aid::Unattended).
+    let unattended = std::env::vars_os().any(|(k, _)| k.to_str().is_some_and(nvf_play::drives_run));
+    keeps_cache(unattended, std::env::var_os(fnv_install::HOME_ENV).is_some_and(|h| !h.is_empty()))
+}
+
+/// This run's cache folder, under the same rule as the pipelines' (an unattended run without its own
+/// home keeps none): for the bounce light's rooms that lost the device (rtgi_volume/entry/lost.rs).
+pub(crate) fn cache_root() -> Option<PathBuf> {
+    keeps().then(fnv_install::EngineHome::user).flatten().map(|h| h.cache())
 }
 
 /// An unattended run keeps a cache only in a home of its own, as its INI (module notes).
