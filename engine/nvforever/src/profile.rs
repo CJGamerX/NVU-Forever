@@ -393,6 +393,9 @@ impl Plugin for ProfilePlugin {
         // #7556: the mesh change sync and the occlusion layer pass count into these.
         app.insert_resource(MeshSyncCounts { every, ..default() }).add_systems(Last, report_mesh_sync);
         app.insert_resource(OcclusionLayerCounts { every, ..default() }).add_systems(Last, report_occlusion_layers);
+        // #7562: the Code Mods presentation counters.
+        crate::codemod_probe::enable();
+        app.insert_resource(CodemodWindow { every, ..default() }).add_systems(Last, (count_text_changes, report_codemods).chain());
         // #7558: the lamp, room probe and ray-traced shadow setup counters.
         crate::lamp_probe::enable();
         app.insert_resource(LampWindow { every, ..default() }).add_systems(Last, report_lamps);
@@ -869,6 +872,43 @@ fn report_lamps(time: Res<Time<Real>>, mut w: ResMut<LampWindow>) {
         per(c[20])
     );
     *w = LampWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile codemods:` (#7562).
+#[derive(Resource, Default)]
+struct CodemodWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// UI text entities marked changed since this system last ran (#7562).
+fn count_text_changes(changed: Query<(), Changed<Text>>) {
+    crate::codemod_probe::add(crate::codemod_probe::K::TextChanged, changed.iter().count() as u64);
+}
+
+/// `profile codemods:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters
+/// of `crate::codemod_probe::K`, in its order).
+fn report_codemods(time: Res<Time<Real>>, mut w: ResMut<CodemodWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = crate::codemod_probe::take();
+    let p = |i: usize| c[i] as f64 / f64::from(w.frames.max(1));
+    info!(
+        "profile codemods: {} frames; per frame: weather {:.3} passes, {:.2} layers, {:.3} override, {:.4} refresh, {:.4} phase-only, {:.5} ms; sky {:.3} passes, {:.4} changed, {:.5} ms; anim {:.3} passes, {:.2} handles; props {:.3} passes, {:.2} handles; rigs {:.3} resolves, {:.2} compared, {:.2} live, {:.4} misses, {:.5} ms; binds {:.4}, reuse {:.3}, anim {:.5} ms; bars {:.3} updates, {:.3} label writes, {:.3} same, {:.4} spawned, {:.4} removed; texts {:.3} updates, {:.3} same; ui text changed {:.3}",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4), p(5) / 1e6,
+        p(6), p(7), p(8) / 1e6,
+        p(9), p(10), p(11), p(12),
+        p(13), p(14), p(15), p(16), p(17) / 1e6,
+        p(18), p(19), p(20) / 1e6,
+        p(21), p(22), p(23), p(24), p(25),
+        p(26), p(27), p(28)
+    );
+    *w = CodemodWindow { every: w.every, ..default() };
 }
 
 /// The changed (modified) meshes and game materials of a window, by the source holding

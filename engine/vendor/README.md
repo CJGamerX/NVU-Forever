@@ -1541,6 +1541,13 @@ base material's 64-entry binding arrays. [observed: M5 Pro, PR #3092] `TerrainLa
 hit the same limit in the 9×9 full-detail view. On macOS and iOS, `NifSurface`,
 `NifSurfaceBlend` and `TerrainLayers` use the base material's default slab limit.
 
+[design, #6636] The game's GPU choice (the Display row GPU, nvforever `gpu_choice.rs`):
+`WgpuSettings::adapter_choice` (`src/settings.rs`) is a function given the adapters that can
+draw to the window, in wgpu's order, that returns the index of the one to use;
+`initialize_renderer` (`src/renderer/mod.rs`, `find_adapter_by_choice`) asks it when no
+adapter name is asked for (`WGPU_ADAPTER_NAME`, `adapter_name`), before wgpu's own pick. No
+function, or `None` from it, is upstream's path.
+
 [design] `src/view/window/screenshot.rs` clears the destination before the
 screenshot blit. Its fullscreen triangle replaces every pixel with all color
 channels enabled.
