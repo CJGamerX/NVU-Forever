@@ -9,7 +9,8 @@
 //!   hit volume.
 //! - **Joints.** The stored constraints with their limits ([`joint`]): a ragdoll
 //!   constraint is a ball joint limited about its twist axis, with two more joints for its
-//!   cone and its plane cones ([`cone_joints`]); a hinge is a revolute joint [design].
+//!   cone and its plane cones ([`cone_joints`]); a hinge is a revolute joint [design]. An
+//!   actor's joints hold their stored friction ([`joint_friction`]), an object's are damped.
 //! - **Contacts** [design]: with the world (terrain, references, other ragdolls); not
 //!   between two small ragdolls ([`SMALL_RAGDOLL_SPAN`]: a heap of small corpses would
 //!   cost the solver for nothing the eye sees; hypothesis that the original allows it); not
@@ -40,10 +41,33 @@ use std::sync::Arc;
 /// human pelvis) would glue a body to a slope].
 pub const MAX_FRICTION: f32 = 1.0;
 
-/// How fast a joint's relative turning dies out, per second [design: stands in for the
-/// constraints' stored `max_friction`, whose unit is unknown; without it limbs swing
-/// like chains].
+/// How fast a joint's relative turning dies out, per second, on a joint that has no
+/// stored friction ([`joint_friction`] is 0: an object's joints, a constraint without
+/// `max_friction`) [design: without it limbs swing like chains].
 pub const JOINT_DAMPING: f32 = 6.0;
+
+/// The stiffness of the motor that holds a joint's friction ([`joint_friction`]): high
+/// enough that the joint does not turn at all while the torque on it stays under its
+/// friction (acceleration-based damping per second; at 60 steps a second the motor lets
+/// through under 1 % of a turn it can hold) [design].
+pub const JOINT_FRICTION_STIFFNESS: f32 = 1.0e4;
+
+/// The friction torque (N·m, rapier's units: kg and metres) of a stored constraint whose
+/// `max_friction` is `max_friction`, on a ragdoll whose Havok unit is `havok_metres`
+/// metres (0.1 m times the actor's scale): the stored value read as a torque in kg·(Havok
+/// unit)²/s² [hypothesis: nif.xml gives no unit; with this reading the human skeleton's
+/// 100 is 1 N·m, about a third of the torque gravity puts on the head (3 kg) held out level
+/// on its neck (0.1 m), so limbs still
+/// flop under gravity and a blow while the creep a contact or the ground drives is held:
+/// ragdoll.md §4, #2083]. 0 for a missing, negative or non-finite value.
+pub fn joint_friction(max_friction: f32, havok_metres: f32) -> f32 {
+    let t = max_friction * havok_metres * havok_metres;
+    if t.is_finite() && t > 0.0 {
+        t
+    } else {
+        0.0
+    }
+}
 
 /// The damping (per second, on each body's linear and angular velocity, on top of its
 /// own) a settling ragdoll has at the end of its settle ([`PhysWorld::settle_ragdoll`])
@@ -328,7 +352,10 @@ pub fn joint_is_finite(j: &RagdollJoint, s: f32) -> bool {
 
 /// The rapier joint for a stored constraint: body 1 is the constraint's `b` (the body
 /// attached to), body 2 its `a`. `s` scales the pivots (actor scale × metres per unit).
-pub fn joint(j: &RagdollJoint, s: f32) -> GenericJoint {
+/// `friction`: hold each free angular axis with the constraint's friction
+/// ([`joint_friction`], an actor's ragdoll) instead of damping it ([`JOINT_DAMPING`], a
+/// placed object's: a swinging trap keeps swinging).
+pub fn joint(j: &RagdollJoint, s: f32, friction: bool) -> GenericJoint {
     let (pa, pb) = (vec3(j.pivot_a) * s, vec3(j.pivot_b) * s);
     let ball = || GenericJointBuilder::new(JointAxesMask::LOCKED_SPHERICAL_AXES).local_anchor1(pb).local_anchor2(pa).build();
     let mut out = match j.kind {
@@ -365,9 +392,21 @@ pub fn joint(j: &RagdollJoint, s: f32) -> GenericJoint {
     };
     // Joined bodies overlap by construction.
     out.set_contacts_enabled(false);
+    // A Havok unit is 7 game units (ragdoll.md §2); `s` is metres per game unit here.
+    let torque = if friction { joint_friction(j.max_friction, 7.0 * s) } else { 0.0 };
     for (axis, mask) in [(JointAxis::AngX, JointAxesMask::ANG_X), (JointAxis::AngY, JointAxesMask::ANG_Y), (JointAxis::AngZ, JointAxesMask::ANG_Z)] {
         if !out.locked_axes.contains(mask) && !matches!(j.kind, JointKind::Spring { .. }) {
-            out.set_motor_velocity(axis, 0.0, JOINT_DAMPING);
+            if torque > 0.0 {
+                // Friction: a stiff motor towards no relative turn whose force is capped at
+                // the friction torque, so it holds a joint pushed less than that and slows
+                // one pushed harder by just that much (#2083). Viscous damping alone let a
+                // light end body (the head, a hand) creep on for seconds under a small
+                // steady push: a near-round head rolling on the ground about its own axis.
+                out.set_motor_velocity(axis, 0.0, JOINT_FRICTION_STIFFNESS);
+                out.set_motor_max_force(axis, torque);
+            } else {
+                out.set_motor_velocity(axis, 0.0, JOINT_DAMPING);
+            }
         }
     }
     out
@@ -537,9 +576,9 @@ impl PhysWorld {
             let starts_outside = object && matches!((nodes.get(j.a), nodes.get(j.b)), (Some(Some(na)), Some(Some(nb))) if !j.within(&j.angles(na, nb), START_SLACK));
             let built = if starts_outside {
                 report.freed.push(ji);
-                joint(&RagdollJoint { kind: JointKind::Ball, ..j.clone() }, f * k)
+                joint(&RagdollJoint { kind: JointKind::Ball, ..j.clone() }, f * k, !object)
             } else {
-                joint(j, f * k)
+                joint(j, f * k, !object)
             };
             rag.joints[ji].push(self.w.insert_impulse_joint(*b, *a, built));
             if !starts_outside {

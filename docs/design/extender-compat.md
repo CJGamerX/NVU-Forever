@@ -284,7 +284,7 @@ render-state switches, the game's own caches. Each one is classified:
   Compiler parity (§5.2) is `L5.script.compile.vanilla`.
 - **Coverage tables**: `script-function-coverage.md`'s method extended with an origin column.
   Status per function as now: match / wrong / no-system / open.
-- **Smoke scenarios** (tools/smoke/scenarios.toml): one per phase, running a small test
+- **Smoke scenarios** (tools/smoke/scenarios/): one per phase, running a small test
   plugin (our own, written for the test, never a third-party mod) that uses the phase's
   functions and logs the results.
 - **Real mods** are only used on the owner's machine and are never committed. A list of
