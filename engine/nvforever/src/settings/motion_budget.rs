@@ -99,8 +99,10 @@ mod tests {
         assert!(set("codemod-motion-cache-mb", "128"));
         assert_eq!(bridge.budget(), std::time::Duration::from_millis(8));
         assert_eq!(bridge.motion_workers(), 1);
+        assert_eq!(bridge.cache_most(), 128 * MIB);
         let restarted = start();
         let bridge = restarted.world().resource::<Phase4aBridge>();
         assert_eq!((bridge.budget(), bridge.motion_workers()), (std::time::Duration::from_millis(8), 1));
+        assert_eq!(bridge.cache_most(), 128 * MIB);
     }
 }

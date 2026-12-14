@@ -251,6 +251,11 @@ impl Phase4aBridge {
         self.lock().cache_most = Some(bytes);
     }
 
+    /// The most a mod's cache folder holds, bytes: the player's pick, else the default.
+    pub fn cache_most(&self) -> u64 {
+        self.lock().cache_most.unwrap_or(fnv_codemod::mod_cache::MAX_CACHE_TOTAL_BYTES)
+    }
+
     /// The motion budget per frame, both stages and all mods.
     pub fn budget(&self) -> Duration {
         self.lock().budget.unwrap_or(MOTION_BUDGET)
