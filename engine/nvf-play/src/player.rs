@@ -426,6 +426,39 @@ pub(crate) fn sync_sneak_bounding_box(
     }
 }
 
+/// The game setting a jump out of the water multiplies the jump height by
+/// [observed: `fJumpSwimmingMult` reads 2 in FalloutNV.esm, physics.md §6.6].
+pub const SWIM_JUMP_SETTING: &str = "fJumpSwimmingMult";
+
+/// The swim jump multiplier the load order sets, as it is now (a script's or the console's
+/// SetGameSetting included): the running game's settings, else the plugins', else
+/// `fnv_phys`'s default (2, the value FalloutNV.esm sets) [design: #7377 gap 5].
+pub(crate) fn swim_jump_mult(game: Option<&fnv_sim::World>, plugins: Option<&fnv_sim::World>) -> f32 {
+    game.and_then(|w| w.setting_f32(SWIM_JUMP_SETTING))
+        .or_else(|| plugins.and_then(|w| w.setting_f32(SWIM_JUMP_SETTING)))
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or_else(|| fnv_phys::CharacterParams::default().swim_jump_mult)
+}
+
+/// Keep the player's and the actors' swim jump ([`fnv_phys::CharacterParams::swim_jump_mult`])
+/// on the load order's `fJumpSwimmingMult` ([`swim_jump_mult`]): it was the built-in 2
+/// whatever a mod or SetGameSetting set (#7377).
+pub(crate) fn sync_swim_jump(
+    sim: Option<Res<SimState>>,
+    script: Option<Res<crate::script::ScriptState>>,
+    mut phys: Option<ResMut<PhysState>>,
+) {
+    let Some(p) = phys.as_deref_mut() else { return };
+    let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.world);
+    let mult = swim_jump_mult(game, sim.as_deref().map(|s| &s.world));
+    if let Some(c) = p.player.as_mut() {
+        c.params.swim_jump_mult = mult;
+    }
+    for body in p.npcs.values_mut() {
+        body.ch.params.swim_jump_mult = mult;
+    }
+}
+
 pub struct PlayerPlugin;
 
 impl Plugin for PlayerPlugin {
@@ -471,7 +504,7 @@ impl Plugin for PlayerPlugin {
             .add_message::<crate::seamless::PlaceSwap>()
             .add_systems(
                 Update,
-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, step, crate::phys::settle_created, sync_sim, log_status)
+                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step, crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
                     .after(crate::phys::PhysSystems),
@@ -767,13 +800,20 @@ fn grab_cursor(
     mut wanted_before: Local<Option<(bool, bool)>>,
     switches: Option<Res<crate::script_switches::ScriptSwitches>>,
     pad_pointer: Option<Res<crate::pad::pointer::PadPointer>>,
-    glance: Option<Res<crate::pipboy::glance::Glance>>,
+    (glance, phase3f, phase3g): (
+        Option<Res<crate::pipboy::glance::Glance>>,
+        Option<Res<crate::codemod_p3f::Phase3fBridge>>,
+        Option<Res<crate::codemod_p3g::Phase3gBridge>>,
+    ),
     #[cfg(target_os = "ios")] mut ios_capture: ResMut<IosMouseCapture>,
 ) {
     let Ok((window, mut cursor)) = windows.single_mut() else { return };
     // The Pip-Boy glance has the pointer free while it is up (its screen is picked with it);
     // the view does not turn with the mouse then, the walk goes on.
     let glanced = glance.is_some_and(|g| g.open());
+    // A modal API 0.3 `ui-menus` panel or the Code Mod DevTools panel unlocks the cursor cleanly.
+    let codemod_modal = phase3f.is_some_and(|b| b.has_modal_open())
+        || phase3g.is_some_and(|b| b.is_devtools_open());
     // A script's HUD cursor (ToggleHUDCursor, `crate::script_switches`): the pointer shows
     // over the world, free.
     let hud_cursor = switches.is_some_and(|s| s.hud_cursor) && *state.get() == PlayState::Playing;
@@ -795,7 +835,7 @@ fn grab_cursor(
     // chosen with it [observed: the owner's screenshots of the original's VATS, 2026-11-10].
     let targeting = vats.is_some_and(|v| v.pointer_wanted());
     let sleeping = crate::pad::pointer::asleep(pad_pointer.as_deref());
-    let wanted = !sleeping && (creating || targeting || glanced || ((!playing || boxed) && !film && !scene));
+    let wanted = !sleeping && (creating || targeting || glanced || codemod_modal || ((!playing || boxed) && !film && !scene));
     // Logged when it changes, and when a film starts or ends over a pointer already hidden.
     if *wanted_before != Some((wanted, film)) {
         let why = if sleeping {
@@ -814,7 +854,7 @@ fn grab_cursor(
         info!("pointer: {}{why}", if wanted { "shown" } else { "hidden" });
         *wanted_before = Some((wanted, film));
     }
-    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced;
+    let grab = playing && !driven && !boxed && window.focused && !hud_cursor && !targeting && !glanced && !codemod_modal;
     // Windows cannot lock the cursor in place; confining it still gives raw motion.
     // NativeActivity has no desktop pointer-lock API. Touch supplies look deltas
     // directly; repeatedly requesting a lock makes winit retry/log every frame.
@@ -846,6 +886,13 @@ type MovementContext<'w> = (
     Option<Res<'w, crate::tweaks::TweakSettings>>,
 );
 
+type MoveGateContext<'w> = (
+    Option<Res<'w, ViewDriven>>,
+    Option<Res<'w, crate::codemod_p2b::CameraLayerState>>,
+    Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
+    Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+);
+
 /// The movement controls: Forward, Back, Slide Left and Right; running unless Run is held
 /// while Always Run is on (and the other way round); Auto Move walks forward until
 /// Forward or Back is pressed [hypothesis]; Jump.
@@ -855,7 +902,7 @@ pub fn read_input(
     mut control: ResMut<PlayerControl>,
     mut intent: ResMut<MoveIntent>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
-    (driven, cam_layers): (Option<Res<ViewDriven>>, Option<Res<crate::codemod_p2b::CameraLayerState>>),
+    (driven, cam_layers, phase3f, phase3g): MoveGateContext<'_>,
     (held_sneak, touch_switch, touch_move, tweaks): MovementContext<'_>,
 ) {
     // All early-return paths publish neutral Jump, including a loading/arm cover.
@@ -864,7 +911,11 @@ pub fn read_input(
         *intent = MoveIntent::default();
         return;
     }
-    if driven.is_some_and(|d| d.0) || cam_layers.as_deref().is_some_and(|c| c.locks_player_movement()) {
+    if driven.is_some_and(|d| d.0)
+        || cam_layers.as_deref().is_some_and(|c| c.locks_player_movement())
+        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
+        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+    {
         // An animation has the view: the player stays where it plays it.
         control.auto_move = false;
         *intent = MoveIntent::default();
@@ -1051,7 +1102,13 @@ impl Default for ReloadPace {
 /// The step's settings: the tweaks, the console's control of the player, and what the other
 /// co-op players are doing ([`crate::coop_hold`]).
 /// What takes the mouse look away from the player: the free camera, Photo Mode and a live tool.
-type LookHolds<'w> = (Option<Res<'w, crate::free_cam::FreeCam>>, Option<Res<'w, crate::photo_mode::PhotoMode>>, Option<Res<'w, crate::live_tool::LiveTool>>);
+type LookHolds<'w> = (
+    Option<Res<'w, crate::free_cam::FreeCam>>,
+    Option<Res<'w, crate::photo_mode::PhotoMode>>,
+    Option<Res<'w, crate::live_tool::LiveTool>>,
+    Option<Res<'w, crate::codemod_p3f::Phase3fBridge>>,
+    Option<Res<'w, crate::codemod_p3g::Phase3gBridge>>,
+);
 type StepSettings<'w> = (Option<Res<'w, crate::tweaks::TweakSettings>>, Option<ResMut<'w, PlayerControl>>, Option<Res<'w, crate::coop_hold::CoopHold>>);
 
 /// What slows or speeds the player's steps: crippled legs, a two-handed weapon's run, the
@@ -1197,7 +1254,7 @@ pub(crate) fn mouse_look(
     mut player: ResMut<Player>,
     mut seat: ResMut<crate::furniture::PlayerSeat>,
     driven: Option<Res<ViewDriven>>,
-    (free_cam, photo, live_tool): LookHolds<'_>,
+    (free_cam, photo, live_tool, phase3f, phase3g): LookHolds<'_>,
     kill_cam: Option<Res<crate::kill_cam::KillCam>>,
     assist: Option<Res<crate::aim_assist::AimAssistState>>,
     (talk, switches, mut mouse_guard, gyro, platform, touch_switch, controller_aim, ads): LookContext<'_, '_>,
@@ -1233,9 +1290,20 @@ pub(crate) fn mouse_look(
     // The console's free camera takes the mouse (`crate::free_cam`), and so do photo mode
     // (`crate::photo_mode`) and the weapon wheel while it is open (`crate::weapon_wheel`);
     // a playing kill camera holds it (`crate::kill_cam`). A script's HUD cursor has the
-    // mouse too (ToggleHUDCursor, `crate::script_switches`), and a live tool its panel
-    // (`crate::live_tool`; the right stick does not turn the view either).
-    if driven.is_some_and(|d| d.0) || free_cam.is_some_and(|f| f.on) || photo.is_some_and(|p| p.on) || live_tool.is_some_and(|t| t.holds()) || control.wheel || kill_cam.is_some_and(|k| k.active()) || switches.as_deref().is_some_and(|s| s.hud_cursor) {
+    // mouse too (ToggleHUDCursor, `crate::script_switches`), a live tool its panel
+    // (`crate::live_tool`; the right stick does not turn the view either), an open
+    // modal `ui-menus` panel (`crate::codemod_p3f`), and the Code Mod DevTools
+    // panel (`crate::codemod_p3g`).
+    if driven.is_some_and(|d| d.0)
+        || free_cam.is_some_and(|f| f.on)
+        || photo.is_some_and(|p| p.on)
+        || live_tool.is_some_and(|t| t.holds())
+        || control.wheel
+        || kill_cam.is_some_and(|k| k.active())
+        || switches.as_deref().is_some_and(|s| s.hud_cursor)
+        || phase3f.as_deref().is_some_and(|b| b.has_modal_open())
+        || phase3g.as_deref().is_some_and(|b| b.is_devtools_open())
+    {
         return;
     }
     // The right stick's turn this frame, as mouse counts of a thousandth of a radian
@@ -2361,6 +2429,36 @@ fn log_status(time: Res<Time>, phys: Res<PhysState>, player: Res<Player>, mut st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The swim jump reads the load order's `fJumpSwimmingMult`, a run-time change before
+    /// the plugins' value, and the built-in 2 without either (#7377 gap 5); the sync puts
+    /// it on the player's character.
+    #[test]
+    fn swim_jump_follows_the_load_order_setting() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_sim::settings::Setting;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+        let empty: &'static FormStore = Box::leak(Box::default());
+        let refs: &'static RefTable = Box::leak(Box::default());
+        let mut store = FormStore::default();
+        store.settings.insert(SWIM_JUMP_SETTING.to_ascii_lowercase(), Setting::Float(3.5));
+        let forms: &'static FormStore = Box::leak(Box::new(store));
+        let none = World::new(empty, refs, SimConfig::default());
+        let plugins = World::new(forms, refs, SimConfig::default());
+        let mut game = World::new(forms, refs, SimConfig::default());
+        assert_eq!(swim_jump_mult(None, Some(&none)), 2.0, "the built-in default");
+        assert_eq!(swim_jump_mult(None, Some(&plugins)), 3.5, "the plugins' value");
+        game.change_setting(SWIM_JUMP_SETTING, Setting::Float(0.5)).unwrap();
+        assert_eq!(swim_jump_mult(Some(&game), Some(&plugins)), 0.5, "a run-time change wins");
+
+        let mut app = App::new();
+        let mut phys = PhysState::default();
+        phys.place_player([0.0; 3], 1.0, 1.0);
+        assert_eq!(phys.player.as_ref().unwrap().params.swim_jump_mult, 2.0);
+        app.insert_resource(phys).insert_resource(crate::sim::SimState { forms, refs, world: plugins });
+        app.world_mut().run_system_once(sync_swim_jump).unwrap();
+        assert_eq!(app.world().resource::<PhysState>().player.as_ref().unwrap().params.swim_jump_mult, 3.5);
+    }
 
     #[test]
     fn player_ground_tracking_follows_live_subscriptions_on_move() {

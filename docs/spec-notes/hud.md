@@ -294,7 +294,7 @@ the compass the eight directions' letters in Bevy's font.
 
 - Smoke scenarios `hud-sneak-target` (the sneak word and a bighorner's health on the
   enemy bar) and `hud-dialogue` (Trudy's lines while Sunny talks to the player are logged
-  `(not drawn: in dialogue)`), `tools/smoke/scenarios.toml`.
+  `(not drawn: in dialogue)`), `tools/smoke/scenarios/`.
 
 ## 7. Not built, and open
 
@@ -477,6 +477,20 @@ same rule, observer-checks.md P3 16]. Other actors, hostile or not, still count
 [hypothesis: a neutral seeing the player is what theft and pickpocketing care about;
 not checked in the original, observer-checks.md P3 16]. An actor with the player that
 is in Combat with the player still gives `[DANGER]` [design].
+Who counts for `[DANGER]` and `[CAUTION]` (`Game::fights_player`,
+`Game::searches_for_player`; the level-up gate, `fnv_game::experience::hunters`, by the
+same rule) [design, #3139]: only an actor alive, present (enabled, not deleted), with its
+AI running (not SetActorsAI 0, not `tai`: such an actor detects nothing and searches for
+nobody [documented: GECK wiki SetActorsAI]) and neither a fixture nor combat-disabled
+(`Game::is_fixture`, `Game::combat_disabled`). A searcher must also be one that would
+attack the player at its last settle (`Game::would_attack`, kept in
+`Awarenesses::calm_to_player`): Alert and Lost are the states of an actor that noticed or
+lost "an actor it would attack" [documented: GECK wiki Category:Detection], so an
+Unaggressive creature's search carried over in a save, which held a player's `[CAUTION]`
+and level-up menu at the Mojave Pit Stop (#3139, dead-on-spawn.md §4.1), counts no more
+[hypothesis: the original's word leaves it out too; observer check
+3139-caution-from-calm-searchers]. A fight is still a fight: an actor in Combat with
+the player gives `[DANGER]` whether or not the rule would make it hostile now.
 Logged as `hud: sneak [WORD]` on each change. (`fnv_game::detection::Band::meter`
 names the bands HIDDEN, CAUTION, DANGER for the detection log; that older mapping is not
 what the HUD shows.)
@@ -1645,6 +1659,27 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   the crosshair reference (OnCrosshairOff/On). Before, the handler read the last frame's
   flag: a look from nothing to a door read 0 and DIP's prompt never showed. Test:
   `activate::tests::crosshair_prompt_tests::on_crosshair_on_handlers_read_the_new_targets_prompt_flag`.
+
+### 14.13 The meter-wrapper `NO_ORIGIN` gate (#7015)
+
+- **Stock shape** [documented: installed `Fallout - Misc.bsa`, sha256
+  `61A2FDCFF07EDA5A19CEEA6BB9CF661B250D36A231818E33D3D23BE94F9299C2`,
+  `menus/prefabs/hudtemplates.xml` extracted with `fnvtool`]: the stock
+  `template_meter` root is an `<image>`; both compass group rect templates
+  (`compass_icon_group`, `compass_npc_icon_group`) explicitly set
+  `<locus>1</locus>` with authored `y` 5. NVForever's runtime copies set
+  `y` 30 for the icon groups and 10 for the NPC group [observed: §14.4].
+  The installed Vanilla UI Plus meter template instead wraps
+  `<image name="meter">` in a `<rect name="meter">` that omits `<locus>`,
+  whose child copies the wrapper's parent `x`/`y` (zero DLL/source consulted).
+- **[design, #7014] Narrow NVForever policy:** only a `template_meter`
+  subtree whose rect wrapper omits `<locus>` and whose child copies the
+  wrapper's parent `x` and `y` receives `NO_ORIGIN`, so HUD additive layout
+  does not double-apply the wrapper. Explicit-locus rects keep their
+  authored behaviour, and every other copied rect — compass groups
+  included — is untouched. The HUD mod-overlay rule in `menu-xml.md`
+  §3.1.2 is unchanged. No claim is made about the original's omitted-locus
+  semantics; a native A/B fixture would be needed for that.
 
 ## 15. The grenade indicator (2026-11-13, #1891)
 

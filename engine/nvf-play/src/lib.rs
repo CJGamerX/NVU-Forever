@@ -21,6 +21,7 @@ pub mod aim_zoom;
 pub mod touch_action_presentation;
 pub mod touch_movement;
 pub mod ambient;
+pub mod audio_probe;
 pub mod audio_out;
 pub mod bindings;
 pub mod blocking;
@@ -41,6 +42,12 @@ pub mod codemod_p2b1;
 pub mod codemod_p2c;
 pub mod codemod_p2c1;
 pub mod codemod_p2d;
+pub mod codemod_p3b;
+pub mod codemod_p3c;
+pub mod codemod_p3e;
+pub mod codemod_p3f;
+pub mod codemod_p3g;
+pub mod codemod_p3h;
 pub mod console;
 pub mod soft_keyboard;
 pub mod editor;
@@ -70,6 +77,7 @@ pub mod cursor;
 pub mod crime;
 pub mod dialogue;
 pub mod dialogue_look;
+pub mod dialogue_orbit;
 pub mod dialogue_zoom;
 pub mod dialogue_menu;
 pub mod dialogue_device;
@@ -80,6 +88,7 @@ pub mod touch_ui_options;
 pub mod difficulty;
 pub mod hardcore;
 pub mod dismember;
+pub mod door_handoff;
 pub mod doors;
 pub mod created_spots;
 pub mod dropped;
@@ -97,11 +106,13 @@ pub mod flashlight;
 pub mod free_cam;
 pub mod script_camera;
 pub mod camera_path;
+pub mod photo_folder;
 pub mod photo_lights;
 pub mod photo_path;
 pub mod photo_path_tab;
 pub mod photo_mode;
 pub mod live_tool;
+pub mod tool_kit;
 pub mod shake;
 pub mod sprint;
 pub mod game_start;
@@ -123,6 +134,7 @@ pub mod marker_added;
 pub mod vanity;
 pub mod grenade_indicator;
 pub mod hud_needs;
+pub mod hud_probe;
 pub mod hud_target;
 pub mod aim_assist;
 pub mod knockouts;
@@ -167,6 +179,7 @@ pub mod full_screen_key;
 pub mod pause;
 pub mod vector_font;
 pub mod graphics_resume;
+pub mod perf_probe;
 pub mod phys;
 pub mod phys_load;
 pub mod phys_rate;
@@ -219,7 +232,7 @@ pub mod ui_pointer;
 pub mod credits;
 mod test_aid;
 pub use test_aid::melee_knockback::MeleeKnockbackAid;
-pub use test_aid::{drives_run, MEASURING_AIDS};
+pub use test_aid::{drives_run, AidPad, MEASURING_AIDS};
 pub mod sfx;
 pub mod start_read;
 pub mod sneak_gauges;
@@ -577,7 +590,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(script_texture_filter::ScriptTextureFilterPlugin)
             .add_plugins((chargen::ChargenPlugin, creator::CreatorPlugin, fade::FadePlugin))
             .add_plugins((levelup::LevelUpPlugin, sneak_gauges::SneakGaugesPlugin, sound_cover::SoundCoverPlugin))
-            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin))
+            .add_plugins((campfire::CampfirePlugin, seamless::SeamlessPlugin, door_handoff::ChildWorldHandoffPlugin))
             .add_plugins(perk_marks::PerkMarksPlugin)
             .add_plugins(softlock::SoftlockPlugin)
             .add_plugins(sup_screen::SupScreenPlugin)
@@ -603,6 +616,7 @@ impl Plugin for PlayPlugin {
             .add_plugins(collision_view::CollisionViewPlugin)
             .add_plugins(free_cam::FreeCamPlugin)
             .add_plugins(script_camera::ScriptCameraPlugin)
+            .add_plugins(dialogue_orbit::DialogueOrbitPlugin)
             .add_plugins(photo_mode::PhotoModePlugin)
             // Which live in-game tool (nvforever's visual preset editor) has the screen.
             .init_resource::<live_tool::LiveTool>()
