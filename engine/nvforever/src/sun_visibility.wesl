@@ -28,12 +28,13 @@ struct NvfSunVisibility {
     cloud: vec4<f32>,
     // World xz to terrain map uv: xy scale, zw offset (uv 0..1 inside the map).
     terrain_uv: vec4<f32>,
-    // x, y: unused (0); z: the map's texel size (world units); w: its side (texels).
+    // x, y: the far map's uv offset (mask bit 64; 0 without it); z: the map's texel size
+    // (world units); w: its side (texels).
     terrain: vec4<f32>,
     // x: feature mask (1 cloud, 2 terrain, 4 cloud from the light volume, 8 the volume alone:
     // no weather layers where it has no data, 16 / 32 the debug views of the reader's covered share
-    // / depth over 8 in place of K); y: debug view (0 off, 1 cloud K, 2 terrain T,
-    // 3 combined V).
+    // / depth over 8 in place of K, 64 the far terrain map); y: debug view (0 off, 1 cloud K,
+    // 2 terrain T, 3 combined V).
     mode: vec4<u32>,
     // The cloud from the light volume (mask bit 4): x its strength (the weather's, the same
     // setting), y, z the sine of the light's elevation from which its shadow starts and at which
@@ -49,7 +50,9 @@ struct NvfSunVisibility {
 @group(0) @binding(40) var nvf_cloud_texture: texture_2d<f32>;
 // Terrain shadow-height map (#2671, terrain_shadows.rs): Rgba32Float, R the shadow height
 // S, G the caster's horizontal distance, B the ground's relief around the texel (world
-// units). Unfilterable: read with textureLoad only, never with the sampler.
+// units). Unfilterable: read with textureLoad only, never with the sampler. With the far map
+// (mask bit 64, docs/design/far-shadows.md) rows side..2*side hold it: R S_out, G its caster's
+// distance, B the relief, A S_all.
 @group(0) @binding(41) var nvf_terrain_texture: texture_2d<f32>;
 @group(0) @binding(42) var nvf_sun_visibility_sampler: sampler;
 // The light volume's near and far front sets (R16Float arrays: the optical depth toward the
@@ -157,6 +160,9 @@ const NVF_TERRAIN_BIAS_RELIEF: f32 = 2.0;
 const NVF_TERRAIN_BIAS_MIN: f32 = 16.0;
 // T fades to 1 over this many texels at the map's edge.
 const NVF_TERRAIN_EDGE_TEXELS: f32 = 4.0;
+// The far map's texel is this many times the near map's (its side the near map's), so its uv
+// scale is the near's divided by it [design: docs/design/far-shadows.md §4].
+const NVF_TERRAIN_FAR_RATIO: f32 = 4.0;
 
 // How lit a receiver at height y (bias included) is against one texel `s` of the map (R the
 // shadow height, G the caster's distance), with `extra` added to the penumbra: lit at and
@@ -178,12 +184,25 @@ fn nvf_terrain_lit(s: vec4<f32>, y: f32, extra: f32, texel: f32) -> f32 {
 // a real shadow, and B is 0 for relief inside a texel between equal maxima:
 // terrain_shadows.wesl `relief`). Outside the map T = 1, and it fades to 1 over the last NVF_TERRAIN_EDGE_TEXELS
 // texels; invalid texels hold S = -1e30 and shade nothing. With no map published (mask
-// bit 2 clear: switched on, nothing yet) T = 1 before any read.
+// bit 2 clear: switched on, nothing yet) T = 1 before any read. With the far map (mask bit
+// 64) T is the darker of the near map's and the far map's (`nvf_terrain_far`); without it the
+// near map's alone, as before the far map.
 @if(NVF_TERRAIN_VISIBILITY)
 fn nvf_terrain_visibility(P: vec3<f32>, L: vec3<f32>) -> f32 {
     if (nvf_sun.mode.x & 2u) == 0u {
         return 1.0;
     }
+    let near = nvf_terrain_near(P, L);
+    if (nvf_sun.mode.x & 64u) == 0u {
+        return near.x;
+    }
+    return min(near.x, nvf_terrain_far(P, L, near.y));
+}
+
+// The near map's T at P (x) and its edge weight there (y: 1 inside, falling to 0 over the
+// last NVF_TERRAIN_EDGE_TEXELS texels, 0 outside).
+@if(NVF_TERRAIN_VISIBILITY)
+fn nvf_terrain_near(P: vec3<f32>, L: vec3<f32>) -> vec2<f32> {
     let texel = nvf_sun.terrain.z;
     let side = nvf_sun.terrain.w;
     // Texel-space position: texel (i, j) spans [i, i + 1] x [j, j + 1].
@@ -192,7 +211,7 @@ fn nvf_terrain_visibility(P: vec3<f32>, L: vec3<f32>) -> f32 {
     let e = saturate(inside / NVF_TERRAIN_EDGE_TEXELS);
     let edge = e * e * (3.0 - 2.0 * e);
     if edge <= 0.0 {
-        return 1.0;
+        return vec2<f32>(1.0, 0.0);
     }
     // The four texel centres around x, their indices held inside the map.
     let c = x - vec2<f32>(0.5, 0.5);
@@ -217,6 +236,62 @@ fn nvf_terrain_visibility(P: vec3<f32>, L: vec3<f32>) -> f32 {
         + w10 * nvf_terrain_lit(t10, y, extra, texel)
         + w01 * nvf_terrain_lit(t01, y, extra, texel)
         + w11 * nvf_terrain_lit(t11, y, extra, texel);
+    return vec2<f32>(mix(1.0, lit, edge), edge);
+}
+
+// One far texel's comparison (docs/design/far-shadows.md §4): against S_out (R, the casters
+// beyond the near window) where the near map shades (`inner` 1), against S_all (A, every
+// caster) where it does not (`inner` 0), mixed between, so a shadow crossing the near map's
+// edge band has no seam and inside the near window a near caster is not shaded a second time
+// by its coarse copy. G (the penumbra) is S_out's caster's distance for both.
+@if(NVF_TERRAIN_VISIBILITY)
+fn nvf_terrain_far_lit(s: vec4<f32>, y: f32, extra: f32, texel: f32, inner: f32) -> f32 {
+    let beyond = nvf_terrain_lit(s, y, extra, texel);
+    if inner >= 1.0 {
+        return beyond;
+    }
+    let every = nvf_terrain_lit(vec4<f32>(s.a, s.g, s.b, 0.0), y, extra, texel);
+    return mix(every, beyond, inner);
+}
+
+// The far map's T at P (mask bit 64): the near map's filter and bias on the far map's texels
+// (NVF_TERRAIN_FAR_RATIO times the near map's, the near map's side, its uv offset in
+// terrain.xy), read from rows side..2*side; `inner` the near map's edge weight at P. It fades
+// to 1 over its own last NVF_TERRAIN_EDGE_TEXELS texels and is 1 outside it.
+@if(NVF_TERRAIN_VISIBILITY)
+fn nvf_terrain_far(P: vec3<f32>, L: vec3<f32>, inner: f32) -> f32 {
+    let texel = nvf_sun.terrain.z * NVF_TERRAIN_FAR_RATIO;
+    let side = nvf_sun.terrain.w;
+    let x = (P.xz * (nvf_sun.terrain_uv.xy / NVF_TERRAIN_FAR_RATIO) + nvf_sun.terrain.xy) * side;
+    let inside = min(min(x.x, side - x.x), min(x.y, side - x.y));
+    let e = saturate(inside / NVF_TERRAIN_EDGE_TEXELS);
+    let edge = e * e * (3.0 - 2.0 * e);
+    if edge <= 0.0 {
+        return 1.0;
+    }
+    let c = x - vec2<f32>(0.5, 0.5);
+    let base = floor(c);
+    let f = c - base;
+    let last = vec2<i32>(i32(side) - 1, i32(side) - 1);
+    let i0 = clamp(vec2<i32>(base), vec2<i32>(0, 0), last);
+    let i1 = clamp(vec2<i32>(base) + vec2<i32>(1, 1), vec2<i32>(0, 0), last);
+    let row = vec2<i32>(0, i32(side));
+    let t00 = textureLoad(nvf_terrain_texture, i0 + row, 0);
+    let t10 = textureLoad(nvf_terrain_texture, vec2<i32>(i1.x, i0.y) + row, 0);
+    let t01 = textureLoad(nvf_terrain_texture, vec2<i32>(i0.x, i1.y) + row, 0);
+    let t11 = textureLoad(nvf_terrain_texture, i1 + row, 0);
+    let w00 = (1.0 - f.x) * (1.0 - f.y);
+    let w10 = f.x * (1.0 - f.y);
+    let w01 = (1.0 - f.x) * f.y;
+    let w11 = f.x * f.y;
+    let relief = w00 * t00.b + w10 * t10.b + w01 * t01.b + w11 * t11.b;
+    let y = P.y + NVF_TERRAIN_BIAS_MIN + NVF_TERRAIN_BIAS_RELIEF * relief;
+    let tan_e = clamp(L.y / max(length(L.xz), 1.0e-4), 0.0, NVF_TERRAIN_TAN_MAX);
+    let extra = NVF_TERRAIN_SOFT_TEXELS * texel * tan_e;
+    let lit = w00 * nvf_terrain_far_lit(t00, y, extra, texel, inner)
+        + w10 * nvf_terrain_far_lit(t10, y, extra, texel, inner)
+        + w01 * nvf_terrain_far_lit(t01, y, extra, texel, inner)
+        + w11 * nvf_terrain_far_lit(t11, y, extra, texel, inner);
     return mix(1.0, lit, edge);
 }
 
