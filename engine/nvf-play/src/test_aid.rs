@@ -78,7 +78,8 @@
 //!   unless carried, and equips it (`World::equip`; a weapon for the player body to draw).
 //! - `NVF_PLAY_TEST_MOVE=<seconds>:<forward>:<right>[:walk][,...]` holds the movement keys
 //!   from each time on: `forward` and `right` in −1..1 (W/S, D/A), `walk` as Shift held;
-//!   `<seconds>:0:0` stops.
+//!   `<seconds>:0:0` stops. Each change is logged with where the player's feet are then
+//!   (`test aid: movement keys forward 1 right 0, feet at (x, y, z)`).
 //! - `NVF_PLAY_TEST_CONTROL=<seconds>:<what>[,...]` presses a control at each time:
 //!   `sneak` (Left Ctrl), `weapon` (R), `aim` (the right mouse button, pressed or
 //!   released), `view` (F), `jump` (Space), `zoom=<units>` (the third-person distance),
@@ -967,7 +968,7 @@ pub(crate) fn setup(app: &mut App) {
     }
     app.insert_resource(aids).add_systems(
         Update,
-        (take_shots, face_reference, goto_and_look, keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
+        (take_shots, face_reference, goto_and_look.after(crate::player::mouse_look), keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
     );
 }
 
@@ -987,7 +988,9 @@ fn keys_and_controls(
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
-        info!("test aid: movement keys forward {} right {}{}", m.forward, m.right, if m.walk { " walking" } else { "" });
+        // Where the feet are when the keys change: a run can check how far each hold went.
+        let feet = phys.player.as_ref().map(|c| format!(", feet at ({:.0}, {:.0}, {:.0})", c.feet[0], c.feet[1], c.feet[2])).unwrap_or_default();
+        info!("test aid: movement keys forward {} right {}{}{feet}", m.forward, m.right, if m.walk { " walking" } else { "" });
         aids.held = Some(m);
     }
     if let Some(m) = aids.held {
@@ -1294,6 +1297,7 @@ fn goto_and_look(
     mut stats: ResMut<crate::control::LockStats>,
     (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
+    mut turned: Option<ResMut<crate::player::LookTurn>>,
 ) {
     let now = time.stage_secs().unwrap_or(f32::NEG_INFINITY);
     if phys.player.is_some() {
@@ -1341,7 +1345,12 @@ fn goto_and_look(
             continue;
         }
         info!("test aid: look heading {:.1} pitch {:.1}", h.to_degrees(), p.to_degrees());
+        let before = (player.heading, player.pitch);
         (player.heading, player.pitch) = (h, p);
+        // A mouse turn, as the scripts' GetCameraMovement sees it (`player::tell_look_turn`).
+        if let Some(t) = turned.as_deref_mut() {
+            t.0 = crate::player::look_turn(before, (h, p));
+        }
     }
 }
 

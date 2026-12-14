@@ -36,6 +36,9 @@ qrcodegen = "1.8"
 fnv-save = { path = "../fnv-save" }
 
 [dev-dependencies]
+# Finds the game data for the game-data tests: a counted skip line without it, a failure
+# with NVF_REQUIRE_GAME_DATA=1 (docs/game-data-tests.md).
+nvf-test-data = { path = "../nvf-test-data" }
 proptest = "1"
 tracing-subscriber = "0.3"
 
@@ -52,6 +55,10 @@ path = "tests/anim_sound_visibility.rs"
 [[test]]
 name = "anim_folders"
 path = "tests/anim_folders.rs"
+
+[[test]]
+name = "anim_form_folders"
+path = "tests/anim_form_folders.rs"
 
 [[test]]
 name = "mo2_mod_files"

@@ -340,6 +340,54 @@ fn own_body_back(pitch: f32) -> f32 {
     OWN_BODY_BACK + OWN_BODY_BACK_DOWN * t * t * (3.0 - 2.0 * t)
 }
 
+/// The body's open neck in first person, as the view straight down sees it: the top of the
+/// hole is about this far below the camera and this far ahead of the body's eyes (behind
+/// them, negative), in the skeleton's units [observed: frames at 89 degrees down with a
+/// 100 degree field of view in Goodsprings, the body stood 13, 16 and 19 units back: the
+/// hole's top edge moved down the picture as it does for a point 25 to 31 units down and
+/// 2 to 9 behind the eyes, in T-45d Power Armor, Leather Armor and the female Raider
+/// Blastmaster Armor, #5328; these are the deep, far-forward end of that].
+const NECK_HOLE_DOWN: f32 = 27.0;
+const NECK_HOLE_AHEAD: f32 = -2.0;
+/// How far past the view's lower edge the hole is kept, radians [engineering choice].
+const NECK_MARGIN: f32 = 2.0 * std::f32::consts::PI / 180.0;
+
+/// How far behind the camera the body's eyes must stand, in the skeleton's units, so its
+/// open neck stays out of the bottom of a view of vertical field `vfov` at pitch `pitch`
+/// (radians, negative looks down): the view's lower edge reaches `vfov / 2 - down` past
+/// straight down toward the back, and a point [`NECK_HOLE_DOWN`] below the camera is out
+/// of the view when it is further behind than that edge. [`own_body_back`]'s 16 units clear
+/// the default 75 degree setting's view; a wider one showed the hole (the rim and the
+/// ground through it) at the bottom of the picture, male and female, in most armours
+/// [observed: #5328, the frames above]. Zero while the edge does not reach behind.
+fn own_neck_clear(pitch: f32, vfov: f32) -> f32 {
+    let past = vfov / 2.0 - (std::f32::consts::FRAC_PI_2 + pitch.min(0.0)) + NECK_MARGIN;
+    if past <= 0.0 {
+        return 0.0;
+    }
+    NECK_HOLE_DOWN * past.min(1.4).tan() + NECK_HOLE_AHEAD
+}
+
+#[cfg(test)]
+mod own_neck_clear_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_wide_view_near_straight_down_needs_the_body_further_back() {
+        let d = |deg: f32| deg.to_radians();
+        // fov 75 at 4:3 and 100: vertical 59.8 and 83.6 degrees.
+        let (narrow, wide) = (d(59.8), d(83.6));
+        assert_eq!(own_neck_clear(0.0, wide), 0.0);
+        assert_eq!(own_neck_clear(-d(45.0), wide), 0.0);
+        // The default view straight down: #5354's curve already clears it.
+        assert!(own_neck_clear(-d(89.0), narrow) < own_body_back(-d(89.0)));
+        // The wide one needs more, and more the further down it looks.
+        let (w80, w89) = (own_neck_clear(-d(80.0), wide), own_neck_clear(-d(89.0), wide));
+        assert!(own_body_back(-d(89.0)) < w89 && w80 < w89, "{w80} {w89}");
+        assert!((w89 - (NECK_HOLE_DOWN * d(41.8 - 1.0 + 2.0).tan() + NECK_HOLE_AHEAD)).abs() < 0.05, "{w89}");
+    }
+}
+
 #[cfg(test)]
 mod own_body_back_tests {
     use super::*;
@@ -1856,6 +1904,8 @@ struct Motion {
     lower: WeaponLower,
     /// The first-person sprint pose's fade (`sprint_view.rs`).
     sprint: crate::sprint_view::SprintView,
+    /// A code mod's dip of the first-person view was last reported on (a smoke check).
+    mod_view_told: bool,
     /// The true iron sights were last reported on the eye (a smoke check).
     sights_told: bool,
     /// The weapon was last reported lowered (a smoke check).
@@ -1894,6 +1944,9 @@ struct Motion {
     third_told: Option<bool>,
     /// The body in first person as last logged (`None`: not yet; #5839).
     first_body_told: Option<bool>,
+    /// Whether the body in first person last stood further back for a wide view's open
+    /// neck (`own_neck_clear`), as logged (#5328).
+    neck_clear_told: bool,
     /// Seconds since the motion's last debug line.
     third_log: f32,
     /// A script moving the upper body by nodes holds the motion back
@@ -1954,6 +2007,7 @@ impl Default for Motion {
             moved_at: [None; 2],
             lower: WeaponLower::default(),
             sprint: crate::sprint_view::SprintView::default(),
+            mod_view_told: false,
             sights_told: false,
             lower_told: false,
             sights_share: 0.0,
@@ -1970,6 +2024,7 @@ impl Default for Motion {
             third_square: 0.0,
             third_told: None,
             first_body_told: None,
+            neck_clear_told: false,
             third_log: 0.0,
             third_stood_down: false,
         }
@@ -2210,6 +2265,18 @@ impl PlayerBody {
 
     /// Each built player rig separately, including a hidden rig, for script model
     /// selection. Its names and entities must stay with the same model (#2387).
+    /// Whether the first-person rig was built: `None` while no body was built yet (its
+    /// files still being read, or the world not there yet), `Some(false)` when the body
+    /// failed or was built without a first-person rig. What waits for the player's
+    /// first-person model ends on this, not on a frame count (#7900).
+    pub fn first_person_built(&self) -> Option<bool> {
+        match &self.body {
+            Some(b) => Some(b.first.is_some()),
+            None if self.failed.is_some() => Some(false),
+            None => None,
+        }
+    }
+
     pub fn script_rig(&self, first_person: bool) -> Option<(Entity, crate::limbs::ActorRig)> {
         let body = self.body.as_ref()?;
         let r = if first_person { body.first.as_ref()? } else { &body.third };
@@ -5124,7 +5191,7 @@ fn bed_clip_eye_guarded(lying: bool, looped: bool, third_view: bool) -> bool {
 /// their hit volumes or loose clutter (as the death camera's, `death_cam::clear`).
 fn bed_eye_filter() -> fnv_phys::Filter {
     fnv_phys::Filter {
-        exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
         no_dynamic: true,
         ..Default::default()
     }
@@ -5605,7 +5672,7 @@ fn drive_body(
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
         (Res<crate::weapon_lower::Ahead>, ResMut<nvf_play::player::Lunge>, Option<Res<nvf_play::console::ShowFirstPerson>>, Option<Res<nvf_play::vats_mode::VatsMode>>, Option<Res<nvf_play::inertia::MovementInertia>>, Option<ResMut<PlayerBlows>>, Option<Res<nvf_play::photo_mode::PhotoMode>>),
     ),
-    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>),
+    (mut driven, parents, sighting_nodes, sighting_changed, mut toddler, script_nodes, script_edited, location, free_turn, (posed_by_mod, root_by_mod)): (ResMut<nvf_play::player::ViewDriven>, Query<&ChildOf>, Query<(Option<&Name>, Option<&Children>)>, SightingChangedQuery, Option<ResMut<nvf_play::player::PlayerToddler>>, ScriptNodes, ScriptEditedQuery, Option<Res<nvf_play::Location>>, Option<Res<nvf_play::control::FreeTurn>>, (Option<Res<nvf_play::codemod_p4a::PlayerPosedByMod>>, Option<Res<nvf_play::codemod_p4a::RootMotionOverride>>)),
 ) {
     let state = &mut *state;
     // Third-person body motion's main switch, said at the start and when it changes.
@@ -6126,7 +6193,10 @@ fn drive_body(
     // under it. Furniture, lying down, death and a knockdown leave before this. The Detached
     // camera's lean into starts, stops and turns stands aside the same way but for the main
     // switch and the Global Toggle (`ThirdMotionInput::body_own`).
-    let settings = state.third_motion;
+    // A code mod that poses the player's body (`pose-control`) leans it itself: the lean
+    // into starts, stops and turns stands aside (`nvf_play::codemod_p4a::PlayerPosedByMod`).
+    let mut settings = state.third_motion;
+    settings.accel_lean &= !posed_by_mod.as_deref().is_some_and(|m| m.0);
     let scripted = (settings.on || settings.accel_lean) && script_moves_body(&body.third.animator, &parents, &script_nodes);
     let stood_down = settings.on && scripted;
     if stood_down != m.third_stood_down {
@@ -6317,6 +6387,16 @@ fn drive_body(
         });
         at = [at[0] + o.x, at[1] + o.y, at[2] + o.z];
         moved[1] = o != Vec3::ZERO;
+    }
+    // A code mod's dip of the first-person view (a slide's, `motion-out.view`): the whole
+    // arms rig lower, as the head bob moves it, and rolled below with the sprint's roll.
+    let mod_view = root_by_mod.as_deref().and_then(|r| r.player_view).filter(|_| !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none());
+    if let Some([drop, _]) = mod_view {
+        at[2] -= drop;
+    }
+    if mod_view.is_some() != m.mod_view_told {
+        m.mod_view_told = mod_view.is_some();
+        info!("player view: {}", if m.mod_view_told { "a code mod dips the first-person view" } else { "the code mod's dip is over" });
     }
     // Under the full Pip-Boy the sway and the bob fade out on its clock: say once when
     // they are out, and how far into the raise (#6141; smoke `pipboy-raise-rig-out`).
@@ -6534,7 +6614,7 @@ fn drive_body(
     let stride = stride_phase.unwrap_or(0.0);
     // None started in a conversation's close-up, whose view is upright ([`TalkZoom::view`]).
     let roll_on = advanced && state.head_bob && !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && !talk.aim;
-    let roll = m.sprint.roll(stride, sprint_share, roll_on, dt);
+    let roll = m.sprint.roll(stride, sprint_share, roll_on, dt) + mod_view.map_or(0.0, |[_, r]| r);
     if roll != 0.0 && player.body_view.is_none() && !third_view {
         player.body_view = Some(crate::sprint_view::rolled_view(player.heading, player.pitch, roll));
     }
@@ -6615,7 +6695,19 @@ fn drive_body(
     // The body in first person stands where its eyes are under the camera (and a little
     // behind), feet on the ground: the view is the arms rig's, the body is moved to it.
     if let (true, Some(cam), Some(head)) = (frame.upright, first_eye, third_eye) {
-        let back = root.rotation * Vec3::new(0.0, own_body_back(player.pitch) * root.scale.x, 0.0);
+        // Further back still where a wide view would show the open neck (#5328).
+        let vfov = cams.single().ok().and_then(|p| match p {
+            Projection::Perspective(p) => Some(p.fov),
+            _ => None,
+        });
+        let (curve, clear) = (own_body_back(player.pitch), vfov.map_or(0.0, |v| own_neck_clear(player.pitch, v)));
+        // Smoke tests read it (`first-person-body-neck-female`).
+        if (clear > curve) != m.neck_clear_told {
+            m.neck_clear_told = clear > curve;
+            info!("player body: first person, {} units behind the camera{}", clear.max(curve).round(), if clear > curve { " for the wide view's open neck" } else { "" });
+        }
+        let back_by = curve.max(clear) * root.scale.x;
+        let back = root.rotation * Vec3::new(0.0, back_by, 0.0);
         if let Ok(mut t) = transforms.get_mut(body.third.root) {
             t.translation += Vec3::new(cam.x - head.x - back.x, cam.y - head.y - back.y, 0.0);
         }

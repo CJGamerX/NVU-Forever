@@ -190,6 +190,12 @@ Off, everything above and the guest's limits are as they were.
   (`world_logic_off`, `script_trigger.rs`), and its `SetStage` of its own save is never sent to
   the host; stages reach it only as the host's offers (`Progress::Stage`, `coop_joint`).
 - A conversation is one NPC to one player (`coop_talk`, `Game::in_another_players_talk`).
+- No script of its own starts a conversation with it: a StartConversation (force greet) on a
+  guest is refused, because the host's game runs the same script with the host's player and
+  holds that talk. For `fnv_game::coop::HOST_TALK_HOLD` (60) game seconds after such a refusal, E on that actor
+  says "Wait for the host" instead of an empty prompt that does nothing (`Game::host_holds_talk`,
+  #7518: Old World Blues' Think Tank opening left a guest with Doctor Klein named and nothing
+  more) [design].
 
 **With it on**, for every guest:
 
@@ -202,6 +208,14 @@ Off, everything above and the guest's limits are as they were.
    lines (voice, subtitles, its own camera) and shows the host's choices; it runs no result script
    of them. A line the guest's own game always ran (trade, Caravan, chips) still runs there and
    brings the same choices back.
+   A script's force greet of the guest's player (StartConversation, the way a story opens a
+   talk: Old World Blues' Think Tank, #7518) is asked of the host the same way, with the topic
+   the script named (`Request::Open`'s `topic`, wire message `T_GREET`, declared as the
+   required wire feature 7518 in `engine/nvf-coop/features/party-force-greet.wire`, so builds
+   that differ on it do not join); the host runs that topic, not the greeting
+   (`Game::party_open_topic`). The host's refusal of it (busy: the host
+   or another player already talks to that NPC) is logged and not put on the guest's screen,
+   since the player asked for nothing; the script asks again as it would alone [design].
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
    player's place: a condition on the player's items is asked of what that guest carries, a script's
    RemoveItem and AddItem change the guest's items, and the change goes back to the guest in the
