@@ -229,6 +229,13 @@ pub trait Host {
     fn shared_steps(&mut self) -> Option<&mut u64> {
         None
     }
+    /// A larger step budget the host grants the run now, asked only when the count
+    /// passes [`RunOpts::max_steps`]; `None` keeps the budget and the run stops there.
+    /// The game grants one to a run that took a once-per-start branch (GetGameRestarted,
+    /// GetGameLoaded), whose loops over every loaded form are finite [design].
+    fn raised_step_budget(&mut self) -> Option<u64> {
+        None
+    }
     /// How a variable is stored (the extender's `string_var` and `array_var` hold ids).
     fn var_kind(&mut self, _var: &VarRef) -> VarKind {
         VarKind::Value
@@ -875,7 +882,10 @@ impl<'t, 'h> Vm<'t, 'h> {
             None => self.steps,
         };
         if used > self.opts.max_steps {
-            return Err(VmError::Budget(self.opts.max_steps));
+            match self.host.raised_step_budget() {
+                Some(raised) if raised >= used => self.opts.max_steps = raised,
+                _ => return Err(VmError::Budget(self.opts.max_steps)),
+            }
         }
         Ok(())
     }

@@ -564,8 +564,15 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   `Raw` pieces: strict runs fail; lenient runs skip the call (value 0) and trace
   `skipped`.
 - **Step budget**: each statement and call counts; a run stops after
-  `RunOpts::max_steps` (100,000) with a `script_error`. Scripts have no loops, so only a
-  runaway chain through the host (a stage result setting stages) can reach it. Nested
+  `RunOpts::max_steps` (100,000) with a `script_error`. Classic scripts have no loops, so
+  only a runaway chain through the host (a stage result setting stages) can reach it; the
+  extender's `while` and `foreach` can. Once-per-start setup gets the Script Runner's
+  budget (5,000,000): the files of `nvse\plugins\scripts`, and a run in which
+  GetGameRestarted or GetGameLoaded answered true, from that answer to the end of the
+  run, its nested runs included. Such setup loops over every loaded form (Vanilla SWEEP's
+  startup quest over each NPC, creature and container, about 150,000 statements on a
+  244-plugin load order) and is finite [design; the original has no budget at all,
+  hypothesis]. Nested
   runs (SetStage inside a script, Activate with the block flag) are limited to 256 levels
   [documented: GECK wiki SetStage, at least 250 recursive SetStage calls work].
 

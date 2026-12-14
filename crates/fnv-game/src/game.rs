@@ -2841,6 +2841,10 @@ pub struct Game<'a> {
     /// of [`GameConfig::max_steps`] for the whole call tree ([`Game::open_run`], #1991).
     runs_open: u32,
     run_steps: u64,
+    /// GetGameRestarted or GetGameLoaded answered true inside the open call tree: its
+    /// once-per-start setup may loop over every loaded form, so it gets the Script
+    /// Runner's budget ([`Game::opts`]); cleared when the next outermost run opens.
+    init_run: bool,
     /// Where the stack stood when the outermost run (or this thread's part of the nesting)
     /// began ([`Game::nested`]).
     stack_base: usize,
@@ -4075,6 +4079,7 @@ impl<'a> Game<'a> {
             depth: 0,
             runs_open: 0,
             run_steps: 0,
+            init_run: false,
             stack_base: 0,
             stack_hop: STACK_HOP,
             stop_run: false,
@@ -4617,11 +4622,14 @@ impl<'a> Game<'a> {
 
     /// VM run options: one-shot Script Runner files (`gr_`/`gl_`/`gn_`/`ln_`/`gx_`) get
     /// [`crate::script_runner::SCRIPT_RUNNER_MAX_STEPS`] so large finite init loops over
-    /// all loaded forms complete cleanly, while regular per-frame scripts, delayed calls,
-    /// queries, and console runs keep [`GameConfig::max_steps`] (`100_000` by default)
-    /// [design].
+    /// all loaded forms complete cleanly, as does a plugin script's run once
+    /// GetGameRestarted or GetGameLoaded answered true in it ([`Game::init_run`]: Vanilla
+    /// SWEEP's startup quest walks every NPC, creature and container, ~150k statements on
+    /// a 244-plugin load order, and stopping at 100k left its last handlers unset), while
+    /// regular per-frame scripts, delayed calls, queries, and console runs keep
+    /// [`GameConfig::max_steps`] (`100_000` by default) [design].
     fn opts(&self) -> RunOpts {
-        let max_steps = if self.sr.is_running() {
+        let max_steps = if self.sr.is_running() || self.init_run {
             self.cfg.max_steps.max(crate::script_runner::SCRIPT_RUNNER_MAX_STEPS)
         } else {
             self.cfg.max_steps
@@ -4637,6 +4645,7 @@ impl<'a> Game<'a> {
     fn open_run(&mut self) {
         if self.runs_open == 0 {
             self.run_steps = 0;
+            self.init_run = false;
             self.stack_base = stack_here();
         }
         self.runs_open += 1;
@@ -4650,6 +4659,9 @@ impl<'a> Game<'a> {
     fn close_run(&mut self) {
         self.runs_open = self.runs_open.saturating_sub(1);
         if self.runs_open == 0 {
+            // The raised budget ends with the run that raised it: the query, console and
+            // function paths read [`Game::opts`] before they open the next run.
+            self.init_run = false;
             self.settle_actor_sources();
         }
     }
@@ -11072,6 +11084,10 @@ impl Host for Exec<'_, '_> {
     fn shared_steps(&mut self) -> Option<&mut u64> {
         Some(&mut self.game.run_steps)
     }
+    fn raised_step_budget(&mut self) -> Option<u64> {
+        self.game.init_run.then(|| self.game.opts().max_steps)
+    }
+
     /// The declared type is borrowed, not cloned: the VM asks this on every read and write
     /// of a variable in an extended expression (`let`, `eval`, `if eval`, foreach), and a
     /// `string_var`/`array_var` type is a `String`, so each ask copied one [observed:
@@ -11848,7 +11864,9 @@ impl Host for Exec<'_, '_> {
     fn game_loaded(&mut self, restarted: bool) -> bool {
         let key = self.unit.key();
         let seen = if restarted { &mut self.game.restarted_seen } else { &mut self.game.loaded_seen };
-        seen.insert(key)
+        let first = seen.insert(key);
+        self.game.init_run |= first;
+        first
     }
 }
 
