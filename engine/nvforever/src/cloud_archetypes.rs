@@ -1192,7 +1192,9 @@ pub struct EdgeLab {
     /// their own means and re-centred on `carve.y` at contrast 1.35 (preserving the far-mip mean
     /// while averaging out both fine sheets and 12-cell Worley beads), and damps curl toward 0.45
     /// so edges read torn, uneven and translucent without hooks or popcorn beads
-    /// (cloud_archetype_march.wesl `arch_density_cells`). 0 off.
+    /// (cloud_archetype_march.wesl `arch_density_cells`). What it is for: the curled wisps
+    /// ("hooked tufts") at cloud edges seen from below. Shipped 1, "full edge fill" (chosen from
+    /// stills and in game, 13-14 Dec 2026: no hooked wisps, no beads) [design]. 0 off.
     pub fringe: f32,
     /// `overhaze`, 0..1: overhead aerial-haze relief for high clouds (medium_trace.wesl
     /// `medium_apply_aerial`, `OVER_HAZE_LO`..`OVER_HAZE_HI`). Reuses `deckfog`'s low-air path
@@ -1286,6 +1288,7 @@ impl EdgeLab {
         lidcap: 1.0,
         deckfog: 1.0,
         underlight: 1.0,
+        fringe: 1.0,
         ..EdgeLab::OFF
     };
 
@@ -4064,7 +4067,9 @@ mod tests {
             lidcap: 1.0,
             deckfog: 1.0,
             underlight: 1.0,
-            fringe: 0.0,
+            // The fair and broken edge fill against the hooked tufts seen from below ("full edge
+            // fill", 14 Dec 2026).
+            fringe: 1.0,
             overhaze: 0.0,
             highbreak: 0.0,
         };
@@ -4353,9 +4358,10 @@ mod tests {
         assert_eq!(under.edges.uniform_under_light(1.0), 2.0);
         under.apply("underlight=0");
         assert_eq!(under.edges.uniform_under_light(1.0), 0.0);
-        // fringe: read, held to 0..1 in the uniform, 0 at off and shipped.
+        // fringe: read, held to 0..1 in the uniform, 0 at off, 1 shipped.
         let mut fr = CloudLab::shipped();
-        assert_eq!(fr.edges.uniform_fringe(), EdgeLab::OFF.uniform_fringe());
+        assert_eq!(fr.edges.uniform_fringe(), 1.0);
+        assert_eq!(EdgeLab::OFF.uniform_fringe(), 0.0);
         fr.apply("fringe=0.6");
         assert_eq!(fr.edges.uniform_fringe(), 0.6);
         fr.apply("fringe=3");
@@ -4673,7 +4679,8 @@ mod tests {
         }
     }
 
-    /// fringe: off at 0 (bit-for-bit identical to the old path, matching OFF's uniform packing),
+    /// fringe: shipped at 1 (the full edge fill against the hooked tufts seen from below), off at 0
+    /// (bit-for-bit identical to the old path, matching OFF's uniform packing),
     /// active in the outer edge band (`raw1` below 0.28, full at or below 0), untouched in the
     /// cloud body (`raw1 >= 0.28`), blends coarser-mip (`+1.5`) wisp and billow channels (50/50,
     /// contrast 1.35, curl kept at 0.45) so neither mip-0 wisp sheets nor mip-0 Worley beads enter
@@ -4682,10 +4689,10 @@ mod tests {
     #[test]
     fn fringe_replaces_outer_wisps_without_moving_body_or_mean() {
         let mut lab = CloudLab::shipped();
-        assert_eq!(lab.edges.fringe, 0.0);
-        assert_eq!(lab.edges.uniform_fringe(), EdgeLab::OFF.uniform_fringe());
+        assert_eq!(lab.edges.fringe, 1.0);
+        assert_eq!(lab.edges.uniform_fringe(), 1.0);
         assert_eq!(EdgeLab::OFF.uniform_fringe(), 0.0);
-        assert_eq!(EdgeLab::SHIPPED.uniform_fringe(), 0.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_fringe(), 1.0);
         let pad13_off = Vec4::new(EdgeLab::OFF.uniform_soft_shade(), EdgeLab::OFF.uniform_fringe(), 0.0, 0.0);
         assert_eq!(pad13_off, Vec4::ZERO);
         lab.apply("fringe=0.5");

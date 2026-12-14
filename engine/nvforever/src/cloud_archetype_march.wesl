@@ -532,7 +532,8 @@ const ARCH_RAMP_FLOOR: f32 = 0.15;
 // The share of the profile D over which the LAB vapour fades in from the profile's contour [design:
 // a tenth, narrower than the vapour's own reach of about 0.2 of D at the shipped 0.3].
 const ARCH_VAPOUR_FADE: f32 = 0.1;
-// LAB fringe (pad13.y; 0 off) [design]: in the outer edge band (`raw1` below `ARCH_FRINGE_HI`,
+// LAB fringe (pad13.y; 0 off, 1 shipped: "full edge fill", against the curled wisps, hooked tufts,
+// at cloud edges seen from below) [design]: in the outer edge band (`raw1` below `ARCH_FRINGE_HI`,
 // full at or below `ARCH_FRINGE_LO`) replace the mip-0 wisp channels' thin |perlin| sheets with a
 // coarser-mip (`+ ARCH_FRINGE_MIP`) mix of the detail volume's wisp and billow channels
 // (`ARCH_FRINGE_BILLOW` billow share), each centred on its own mean (`carve.y`, `carve.z`) and
