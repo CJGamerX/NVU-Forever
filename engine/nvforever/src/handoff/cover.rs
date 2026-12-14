@@ -70,6 +70,7 @@ pub fn up_over(pid: u32, given: Option<OldWindow>) -> Result<String, String> {
 /// pixels), else the one read. With the reason for the log: the area and where it came
 /// from, and the read one when it differs (a read scaled by the display, #8040). None when
 /// no old window is showing: there is nothing to cover.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 pub fn area(given: Option<OldWindow>, found: Option<(IVec2, UVec2)>) -> Option<((IVec2, UVec2), String)> {
     let (fat, fsize) = found?;
     let text = |at: IVec2, size: UVec2| format!("{}x{} at {},{}", size.x, size.y, at.x, at.y);
