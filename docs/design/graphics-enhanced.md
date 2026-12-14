@@ -5283,8 +5283,9 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     High 1.5, Higher 2.5, Highest 4: a first proposal, to be chosen by look from stills at a plain and at
     a peak, not from real cloud-base heights. Only this march moves: the refined march (Volumetric
     clouds without Physical lighting) keeps the shadows' plane, and the row is greyed while the
-    archetype clouds are not drawn (Volumetric clouds Off, Physical lighting's row off or not in force
-    this run; settings.rs `cloud_height_status`, nvf-settings-layout `NEEDS`). What moves with the base:
+    archetype clouds are not drawn (Volumetric clouds Off, or Physical lighting not in force this run;
+    a run that has it keeps the row free even with no material pack or its row turned off since;
+    settings.rs `cloud_height_status`, nvf-settings-layout `NEEDS`). What moves with the base:
     the fair lift and the storm drop (offsets over it), the slab (its thickness unchanged), the cirrus
     veil and the high layer (their offsets above the slab, which the march measures from the base it is
     given), the bend (its radius from the whole height, so the base still meets the reference's

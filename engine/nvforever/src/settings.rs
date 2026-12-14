@@ -2316,13 +2316,23 @@ pub(crate) const CLOUD_HEIGHT_RESTART: &str = "After a restart (Physical Lightin
 
 /// The Cloud height row's availability in the game (#4727 part B; cloud_height.rs): it moves
 /// only the archetype clouds, drawn while Volumetric clouds is on (`clouds`) under this run's
-/// Physical lighting (`physical_run`), so it is greyed otherwise: by the shared rules' words
-/// (nvf-settings-layout `NEEDS`) while either row is off, by the pack's while the mount has
-/// none (Physical lighting is then held off, #7711), and as waiting for a restart while the
-/// Physical lighting row is on but this run started without it.
+/// Physical lighting (`physical_run`), so it is greyed otherwise. A run that has Physical
+/// lighting draws them whatever its row or the mount's pack say now (Physical lighting is
+/// fixed at the start, and the command line or `NVF_PHYSICAL_PBR=1` turn it on without a pack,
+/// #7711), so it is free then, as the Terrain parallax row follows the run's Authored materials.
+/// A run without it: by the shared rules' words (nvf-settings-layout `NEEDS`) while Physical
+/// lighting's row is off, by the pack's while the mount has none, and as waiting for a restart
+/// while the row is on with a pack.
+///
+/// Smoke `cloud-height-steps` (first run 14 Dec 2026): the pack was asked before the run, so a
+/// run started with `--graphics-only physical-pbr` and no pack drew the archetype clouds but
+/// greyed this row, and the pause menu dropped each choice without a word.
 pub(crate) fn cloud_height_status(clouds: bool, physical_row: bool, pack: bool, physical_run: bool) -> Option<&'static str> {
     if !clouds {
         return Some(CLOUD_HEIGHT_NEEDS_CLOUDS);
+    }
+    if physical_run {
+        return None;
     }
     if let Some(why) = sss_status(physical_row, pack) {
         return Some(why);
@@ -4498,14 +4508,20 @@ dlss-model=Preset K
     }
 
     /// #4727 part B: the Cloud height row moves the archetype clouds only, so it is greyed while
-    /// they are not drawn: Volumetric clouds Off, Physical lighting's row off, no material pack,
-    /// or this run started without Physical lighting.
+    /// they are not drawn: Volumetric clouds Off, or this run started without Physical lighting
+    /// (its row off, no material pack, or waiting for a restart). A run with Physical lighting
+    /// draws them whatever the row or the pack say now.
     #[test]
     fn the_cloud_height_row_greys_while_the_archetype_clouds_are_not_drawn() {
         assert_eq!(cloud_height_status(true, true, true, true), None);
         assert_eq!(cloud_height_status(false, true, true, true), Some("Needs Volumetric Clouds."));
         assert_eq!(cloud_height_status(false, false, false, false), Some("Needs Volumetric Clouds."), "the clouds' rule first, as the shared rules list it");
-        assert_eq!(cloud_height_status(true, false, true, true), Some("Needs Physical Lighting."));
+        // Smoke cloud-height-steps: Physical lighting asked on the command line with no material
+        // pack draws the archetype clouds, so the row is free (it was greyed, every choice lost).
+        assert_eq!(cloud_height_status(true, true, false, true), None, "the run's Physical lighting without a pack");
+        assert_eq!(cloud_height_status(true, false, true, true), None, "the run's Physical lighting, its row turned off since");
+        assert_eq!(cloud_height_status(true, false, false, true), None);
+        assert_eq!(cloud_height_status(true, false, true, false), Some("Needs Physical Lighting."));
         assert_eq!(cloud_height_status(true, true, false, false), Some(PHYSICAL_PBR_NEEDS));
         assert_eq!(cloud_height_status(true, true, true, false), Some(CLOUD_HEIGHT_RESTART));
         // The words are the shared rules' (the launcher's), in their order.

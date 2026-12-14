@@ -301,6 +301,28 @@ mod tests {
         );
     }
 
+    /// The row's choice, taken as the page takes it ([`take`]), reaches the height in force and
+    /// its log line through [`follow_cloud_height`]: at once while the archetype clouds are not
+    /// drawn (no march here), each step a change.
+    #[test]
+    fn a_choice_taken_reaches_the_height_in_force() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut w = World::new();
+        w.insert_resource(Time::<Real>::default());
+        w.init_resource::<CloudHeight>();
+        w.init_resource::<CloudHeightSetting>();
+        w.run_system_once(follow_cloud_height).unwrap();
+        assert_eq!(w.resource::<CloudHeight>().factor, 1.0, "Default at the start");
+        for (name, factor) in [("High", 1.5f32), ("Higher", 2.5), ("Highest", 4.0), ("Default", 1.0)] {
+            assert!(take(&mut w, name), "{name}");
+            let before = *w.resource::<CloudHeight>();
+            w.run_system_once(follow_cloud_height).unwrap();
+            let h = *w.resource::<CloudHeight>();
+            assert_ne!(before.target, h.target, "{name}: a new height asked for");
+            assert_eq!((h.target, h.factor), (factor, factor), "{name}: not drawn, taken at once");
+        }
+    }
+
     #[test]
     fn the_note_is_within_the_budget() {
         assert!(NOTE.chars().count() <= 200);
