@@ -123,7 +123,7 @@ use fnv_combat::shot::Seen;
 use fnv_combat::spread::{self, Kick, Stance};
 use fnv_combat::vec::{self, V3};
 use fnv_combat::{shot, CombatForms, CombatTuning, Rules};
-use fnv_phys::{layers, Filter, Key, Owner, Queries};
+use fnv_phys::{layers, Filter, Key, Owner, PhysWorld};
 use fnv_sim::FormId;
 use std::collections::{HashMap, HashSet};
 
@@ -757,6 +757,24 @@ pub const BLAST_KNOCKDOWN_SPEED: f32 = 300.0;
 pub const SHOT_PUSH: f32 = 140.0;
 pub const MELEE_PUSH: f32 = 220.0;
 pub const POWER_PUSH: f32 = 1.6;
+
+fn melee_push(dir: [f32; 3], power: bool) -> [f32; 3] {
+    vec::scale(dir, MELEE_PUSH * if power { POWER_PUSH } else { 1.0 })
+}
+
+const BIPED_IMPULSE: &str = "fGameplayImpulseMultBiped";
+
+/// [observed: fnvtool esm decode --schema schemas/fnv --edid fGameplayImpulseMultBiped FalloutNV.esm -> GMST 00018940 = 0.04]
+/// [hypothesis] In the original game, projectile push on a biped grows with
+/// `fGameplayImpulseMultBiped`. Zero means no push.
+/// [design] Normalize at impact
+/// against vanilla, even when a plugin replaces the record. Reject overflow.
+fn projectile_push(world: &fnv_sim::World<'_>, dir: [f32; 3]) -> Option<[f32; 3]> {
+    const STOCK: f32 = 0.04;
+    let speed = SHOT_PUSH * (world.setting_f32(BIPED_IMPULSE).unwrap_or(STOCK) / STOCK);
+    // Even a zero ActorPush wakes a resting ragdoll.
+    (speed.is_finite() && speed > 0.0).then(|| vec::scale(dir, speed))
+}
 
 /// A shot's push on a loose object [design]: the projectile's Impact Force (PROJ DATA)
 /// read as an impulse in the stored collision's units, mass × metres per second
@@ -3766,7 +3784,8 @@ static GHOST_PASSES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32
 /// The physics world as combat sees it: rays that skip the player's capsule and the
 /// layers nothing solid is on, and actor hit volumes.
 struct PhysView<'a> {
-    q: Queries<'a>,
+    // CombatWorld takes &self. Refresh the borrowed world only when a ray needs it.
+    physics: std::cell::RefCell<&'a mut PhysWorld>,
     player: Option<Key>,
     /// The characters of the actors another system walks (`PhysState::npcs`).
     npcs: Vec<Key>,
@@ -3777,9 +3796,6 @@ struct PhysView<'a> {
     /// their trunk's centre and the radius of their bodies' bounds: only blasts reach them
     /// ([`CombatWorld::blast_targets_near`], #2346).
     corpses: Vec<(ActorId, V3, f32)>,
-    /// Each actor's body part capsule centres, widest first; a corpse's ragdoll bodies'
-    /// centres, heaviest first.
-    aims: HashMap<ActorId, Vec<V3>>,
     /// The ghosts (SetGhost 1) other than the player: rays pass their hit volumes
     /// ([`ghosts`]).
     ghosts: Vec<ActorId>,
@@ -3840,9 +3856,10 @@ impl CombatWorld for PhysView<'_> {
         // wall, dust and no damage, and one past a flying or low creature's capsule
         // missed its body (the owner's playtest list 5 items 16 and 25) [design].
         f.exclude.extend(self.npcs.iter().copied());
+        let mut physics = self.physics.borrow_mut();
         // A ghost's hit volume is passed; counted when it would have been struck.
         if !self.ghosts.is_empty() {
-            let struck = self.q.ray(from, d, len, &f).map(|h| h.owner.key());
+            let struck = physics.queries_for_ray(from, d, len, &f).ray(from, d, len, &f).map(|h| h.owner.key());
             if struck.is_some_and(|k| self.ghosts.iter().any(|&a| k == Key::Actor(a as u32))) {
                 GHOST_PASSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3855,7 +3872,7 @@ impl CombatWorld for PhysView<'_> {
                 f.exclude.extend(self.player);
             }
         }
-        let h = self.q.ray(from, d, len, &f)?;
+        let h = physics.queries_for_ray(from, d, len, &f).ray(from, d, len, &f)?;
         let player_hit = can_hit_player && self.player == Some(h.owner.key());
         Some(WorldHit {
             point: h.point,
@@ -3885,7 +3902,7 @@ impl CombatWorld for PhysView<'_> {
         if len < 1e-4 {
             return None;
         }
-        let h = self.q.ray(from, d, len, &world_only())?;
+        let h = self.physics.borrow_mut().queries_no_hitvol().ray(from, d, len, &world_only())?;
         Some(WorldHit {
             point: h.point,
             normal: h.normal,
@@ -3924,11 +3941,18 @@ impl CombatWorld for PhysView<'_> {
     }
 
     fn aim_points(&self, actor: ActorId) -> Vec<V3> {
-        self.aims.get(&actor).cloned().unwrap_or_default()
+        let physics = self.physics.borrow();
+        if self.actors.iter().any(|&(id, ..)| id == actor) {
+            physics.actor_part_centers(actor as u32)
+        } else if self.corpses.iter().any(|&(id, ..)| id == actor) {
+            physics.ragdoll_body_centers(actor as u32)
+        } else {
+            Vec::new()
+        }
     }
 
     fn water_surface(&self, point: V3) -> Option<f32> {
-        self.q.water_surface_for(point)
+        self.physics.borrow().water_surface_for(point)
     }
 }
 
@@ -4024,11 +4048,8 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
         .collect();
     let player = phys.player.as_ref().map(|c| c.key());
     let npcs = phys.npcs.values().map(|b| b.ch.key()).collect();
-    let mut aims: HashMap<ActorId, Vec<V3>> = actors.iter().map(|&(id, ..)| (id, phys.world.actor_part_centers(id as u32))).filter(|(_, v)| !v.is_empty()).collect();
-    aims.extend(corpses.iter().map(|&(id, ..)| (id, phys.world.ragdoll_body_centers(id as u32))).filter(|(_, v)| !v.is_empty()));
     let held = phys.world.held_key();
-    phys.world.update_queries();
-    PhysView { q: phys.world.queries(), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, aims, ghosts, passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
+    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
 }
 
 /// An actor's current value as the formulas read it (within its range: S.P.E.C.I.A.L.
@@ -6549,7 +6570,7 @@ fn melee(
                 limb,
                 ..HitInfo::default()
             };
-            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: vec::scale(player.look_dir(), MELEE_PUSH * if power.is_some() { POWER_PUSH } else { 1.0 }) });
+            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: melee_push(player.look_dir(), power.is_some()) });
             let mut items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, Some(id), None);
             // A special move's effect goes on with the blow (Ranger Takedown's knockdown
             // spell, Khan Trick's head crippling: the DOBJ's).
@@ -7039,7 +7060,7 @@ fn actor_attacks(
             ..HitInfo::default()
         };
         if b.target != FormId::PLAYER_REF {
-            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: vec::scale(b.dir, MELEE_PUSH) });
+            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: melee_push(b.dir, false) });
         }
         if let Some(sound) = sfx.as_deref().and_then(|x| b.weapon.and_then(|w| x.forms.weapons.get(&w))).and_then(|f| f.shoot_3d.or(f.shoot_2d)) {
             sounds.write(PlaySound { sound, at: Some(b.point) });
@@ -8322,7 +8343,9 @@ fn fly(
             ..HitInfo::default()
         };
         if target != FormId::PLAYER_REF {
-            pushes.write(ActorPush { form_id: target.0, point: p.point, dv: vec::scale(p.dir, SHOT_PUSH) });
+            if let Some(dv) = projectile_push(&sim.world, p.dir) {
+                pushes.write(ActorPush { form_id: target.0, point: p.point, dv });
+            }
         }
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
         note_hit_point(script.as_deref_mut(), target, p.point);
@@ -8637,6 +8660,35 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projectile_push_tracks_native_setting_at_impact() {
+        use fnv_game::game::{GameConfig, RunCtx};
+        use fnv_script::vm::XVal;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World, settings::Setting};
+
+        let mut forms = FormStore::default();
+        forms.settings.insert(BIPED_IMPULSE.to_ascii_lowercase(), Setting::Float(0.08));
+        let refs = RefTable::default();
+        let fresh = || World::new(&forms, &refs, SimConfig::default());
+        let script = ScriptState::over_no_plugins();
+        let mut game = fnv_game::Game::new(script.rt.unwrap().game.data, fresh(), GameConfig::default());
+        let dir = [0.25, -0.75, 0.5];
+        assert_eq!(projectile_push(&game.world, dir), Some(vec::scale(dir, 280.0)));
+        for (value, expected) in [(0.04, SHOT_PUSH), (0.0, 0.0), (0.02, 70.0), (-1.0, 0.0), (f64::NAN, 0.0), (f64::INFINITY, 0.0)] {
+            let args = [XVal::Str(BIPED_IMPULSE.into()), XVal::Num(value)];
+            let result = fnv_game::nvse::call(&mut game, &RunCtx::default(), "setnumericgamesetting", None, &args).unwrap().unwrap();
+            assert!(matches!(result, XVal::Num(1.0)));
+            let want = (expected > 0.0).then(|| vec::scale(dir, expected).map(f32::to_bits));
+            assert_eq!(projectile_push(&game.world, dir).map(|v| v.map(f32::to_bits)), want);
+        }
+        assert_eq!(melee_push([1.0, 0.0, 0.0], false), [220.0, 0.0, 0.0]);
+        assert_eq!(melee_push([1.0, 0.0, 0.0], true), [352.0, 0.0, 0.0]);
+        let mut loaded = fresh();
+        loaded.put_session(game.world.take_session());
+        assert_eq!(projectile_push(&loaded, dir), None);
+        assert_eq!(projectile_push(&fresh(), dir), Some(vec::scale(dir, 280.0)));
+    }
+
     /// Ignore Crippled Limbs: no limping clips and no crippled-limb spread, the limbs still
     /// crippled [documented: GECK wiki Stats List] (issue #7380, gap 4).
     #[test]
@@ -9353,6 +9405,29 @@ mod tests {
         assert!(h.point[0] > -10.0, "struck at the body, not the character's side: {:?}", h.point);
         // Below the body, through the character's legs: nothing.
         assert!(world.ray([-300.0, 0.0, 10.0], [300.0, 0.0, 10.0], &[PLAYER]).is_none());
+    }
+
+    #[test]
+    fn combat_refreshes_dirty_hit_volumes_only_for_rays_that_may_strike_them() {
+        let mut phys = npc_world();
+        phys.world.update_queries();
+        phys.world.set_actor_volume(0x1234, fnv_phys::HitVolume {
+            feet: [20.0, 0.0, 30.0], radius: 8.0, height: 30.0, dead: false,
+        });
+        phys.world.set_water(fnv_phys::WaterArea::Interior, Some(10.0));
+
+        let before = phys.world.refresh_stats();
+        let world = view(&mut phys, None, None);
+        assert_eq!(world.water_surface([0.0; 3]), Some(10.0));
+        assert!(world.cover_ray([-100.0, 0.0, 45.0], [100.0, 0.0, 45.0]).is_none());
+        assert!(world.ray([-100.0, 100.0, 45.0], [100.0, 100.0, 45.0], &[PLAYER]).is_none());
+        assert_eq!(world.physics.borrow().refresh_stats(), before);
+        let hit = world.ray([-100.0, 0.0, 45.0], [100.0, 0.0, 45.0], &[PLAYER]).unwrap();
+        assert_eq!(hit.actor, Some(0x1234));
+        assert!(hit.point[0] > 10.0, "ray must see the moved volume");
+        let after = world.physics.borrow().refresh_stats();
+        assert_eq!(after.refreshes, before.refreshes + 1);
+        assert_eq!(after.hitvol_only.iter().sum::<u64>(), before.hitvol_only.iter().sum::<u64>() + 1);
     }
 
     /// A corpse lying along x at rest (its ragdoll held, so no ground is needed): a trunk,

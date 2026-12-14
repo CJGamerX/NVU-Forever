@@ -346,6 +346,15 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **A save made inside a trigger does not enter the trigger again on load (#7353).**
+  [design] Ours keeps who is inside each trigger with the save
+  ([script_trigger.rs](../engine/nvf-play/src/script_trigger.rs) `SAVE_HOOK`). The
+  original does not: a player saved inside the Boomers' artillery field before Volare!
+  read the field's ActorCount 1 before the save and 2 after the load [observed: o43g,
+  2026-12-13], which is how ours left the barrage aimed at the player for good before
+  #7353. If you rule for the original's way, saves stop keeping trigger occupancy and
+  the Nellis barrage bug can come back.
+
 - **A companion's stray shots are forgiven like your own in a fight, Neutrals included
   (#6310).** [design] A companion's hit on someone it is not fighting counts as your
   friendly fire, judged by how that actor stands to you, always with the in-combat
@@ -378,14 +387,6 @@ the bullet and note the ruling in the spec it links to.
   (Vilified), not ours. Observer check 6091-companions-scripted-fights-and-console-reputation
   asks the original ([followers §3](design/followers.md)).
 
-- **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take
-  through the Quick Loot box is said as a script's AddItem says it: "Stimpak added" for
-  each stack, or "N items added (M in all)" for four stacks or more in one take. Two
-  player reports (0.9.0) ask for no message: the Quick Loot mod shows none, and many
-  single takes queue messages that stay in the corner for minutes. Ways to go: (a) no
-  message for Quick Loot takes (an ordinary pick-up from the world still says it);
-  (b) one summary per take, as now for four or more; (c) a setting. Until you rule,
-  nothing changes ([Quick Loot](design/quick-loot.md) §3).
 - **Killing soldiers of a side you started a fight with costs karma (#3401).** [design:
   your earlier ask that killing innocents cost karma] A Neutral NPC killed in a fight the
   player started is a murder, −25 karma each (a quarter of `fKarmaModKillingEvilActor`).
@@ -427,7 +428,10 @@ the bullet and note the ruling in the spec it links to.
   In battle-50, 34 corpses were held still moving at their time limit: 26 shot corpses
   at the 1 s `MAX_AWAKE_SHOVED` (your item 51), 8 fresh ones (7 at the 3 s
   `MAX_AWAKE_CROWDED`, an engineering choice kept as a cost guard when `MAX_AWAKE` went
-  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Longer limits
+  to 8 s), with a head, hand or foot turning 0.7-4 rad/s. Neither changed. Since
+  2026-12-13 actors' joints hold their stored friction (the cause: a round head rolling on
+  the ground under viscous damping alone), and in battle-50 88 % of fresh corpses come to
+  rest by themselves (68 % before), 12.5 % are held at their limit (32 %). Longer limits
   would let more settle, at the solver cost they guard against. Keep both, or raise the
   crowded one? ([ragdoll §4](spec-notes/ragdoll.md), "Corpses in a crowd")
 - [design, #2659] **Selected-part mesh boundary:** mixed-mesh triangles are selected at
@@ -651,11 +655,6 @@ the bullet and note the ruling in the spec it links to.
    killed in one spot: if corpses lying inside each other look wrong, the size limit can
    come down or the rule go. [ragdoll.md](spec-notes/ragdoll.md), "Corpse against corpse".
 
-40. **Hotkeyed weapons come in holstered (your ruling, #1106).** A weapon picked by a
-   number key or the weapon wheel is equipped holstered; a weapon in hand is put away
-   first, and Ready Item draws the new one. The original may draw it. Kept here only so
-   it is on record as a difference; if you want a drawn weapon to stay drawn on a swap,
-   it is one function (`holster_for_new_weapon`). [weapon-wheel.md §4](design/weapon-wheel.md)
 42. **Cheaper moon shadows (#1369, #1371): a look by eye.** By night the moon's shadows
    reach 3,000 units in one cascade at 2048² (by day: the settings' cascades and reach,
    2048² since #1367), and while the light is under a tenth of its strength at the

@@ -671,7 +671,7 @@ fn save_plugin(
         lines.push("(MO2: into the overwrite folder)".into());
     }
     let on = match &target.mo2 {
-        Some(l) => l.turn_on(&name).map_err(|e| e.to_string()),
+        Some(l) => l.turn_on(&name, None).map_err(|e| e.to_string()),
         None => fnv_install::plugins::turn_on(&home, &name).map_err(|e| e.to_string()),
     };
     let list = target.list_name(&home);

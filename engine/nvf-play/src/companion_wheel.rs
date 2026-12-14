@@ -757,9 +757,15 @@ mod tests {
 
     #[test]
     fn the_smoke_scenarios_steps_parse() {
-        // Every NVF_PLAY_TEST_WHEEL value in tools/smoke/scenarios.toml (a bare `open` there
+        // Every NVF_PLAY_TEST_WHEEL value in tools/smoke/scenarios/ (a bare `open` there
         // once made the whole list fail at run time).
-        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/smoke/scenarios.toml")).unwrap();
+        let mut text = String::new();
+        for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tools/smoke/scenarios")).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                text += &std::fs::read_to_string(path).unwrap();
+            }
+        }
         let mut n = 0;
         for part in text.split("NVF_PLAY_TEST_WHEEL = \"").skip(1) {
             let value = part.split('"').next().unwrap();
