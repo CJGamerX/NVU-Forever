@@ -649,6 +649,12 @@ fn ibl_trace_clouds(origin: vec3<f32>, dir: vec3<f32>) -> vec4<f32> {
                     * mix(0.45, 0.14, smoothstep(0.55, 1.0, sunup));
                 let ground_amb = vc_arch.ground_bounce.rgb * (0.05 * (1.0 - h_norm));
                 let amb_gain = mix(2.2 * pow(0.13, sunup), 1.35, night_w) * vc_arch.lab1.y;
+                // Known limit: cloud_archetype_march.wesl's cells take their sky light times
+                // exp(-ambk tau) (lab5.y, shipped 0.18) and the ground bounce times `ground`
+                // (lab4.z, shipped 1.4) by 0.5..1; this light takes neither (no shade from below,
+                // a fixed 0.60 for the bounce) [code], so the scene's light from cloud bases is
+                // presumably somewhat brighter than the clouds drawn [hypothesis: not measured].
+                // Not matched: that would change the scene's lighting, not yet looked at [design].
                 let cell_lit = direct + (zenith_amb * 1.15 + ring_amb * 0.90 + ground_amb * 0.60) * amb_gain;
                 let ov_sky = mix(vc_arch.sky_horizon.rgb, vc_arch.sky_upper.rgb, 0.45 + 0.30 * h_norm);
                 let ov_occ = mix(0.28, 1.0, exp(-0.44 * tau_sun * 0.72)) * mix(0.42, 1.0, sky_ao);

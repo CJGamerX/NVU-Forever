@@ -5053,7 +5053,14 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     the sky and ground light and a tighter base; the clouds' shapes are unchanged. `att` and `w1`
     also light the overcast and storm deck and the cloud image-based light, `ambk` and `ground` the
     storm deck's share lit by the cells' model (0.65 of it), `edgebot` the fair and broken cells
-    only. The sky's share grows from about 24 degrees of sun elevation
+    only. Known limit: the cloud image-based light (cloud_ibl.wesl, the light the clouds give the
+    scene) reads `att` and `w1` but neither `ambk` nor `ground`: its cells' sky light has no
+    `exp(-0.18 tau)` and its ground bounce a fixed 0.60 where the march takes `ground` (1.4) times
+    0.5..1 [code]. The missing shade from below should make the light from cloud bases somewhat
+    brighter than the clouds drawn, the smaller bounce (at most a twentieth of the bounce colour)
+    a little darker [hypothesis: read from the shaders, not measured]; left as it is, since
+    matching it would change the scene's lighting, which nobody has looked at under these values
+    [design]. The sky's share grows from about 24 degrees of sun elevation
     down [design: tuned by eye, lab g2, g4]; the light left under the thickest cloud is 0.22 with a high
     sun, 0.50 low, 0.42 at night, 0.20 in the deck [design: tuned by eye, lab c1, k3, d2, n1]. The light's
     colours come from the sky model (`physical_cloud_light`, the sun's transmittance taken at cloud height
