@@ -1990,6 +1990,11 @@ impl Residents {
         self.core.ai.set_pace(actor, pace);
     }
 
+    /// `actor`'s body for the ways planned for it (`nav_bodies.rs`, #5547).
+    pub fn set_nav_body(&mut self, actor: FormId, body: Option<fnv_ai::NavBody>) {
+        self.core.ai.set_nav_body(actor, body);
+    }
+
     /// Give `actor` speeds of its own (`creature_pace.rs`).
     pub fn set_speeds(&mut self, actor: FormId, speeds: fnv_ai::ActorSpeeds) {
         self.core.ai.set_speeds(actor, speeds);

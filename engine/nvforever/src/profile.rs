@@ -389,6 +389,10 @@ impl Plugin for ProfilePlugin {
         );
         // The particle builds count into it when it is there (`profile particles:`).
         app.insert_resource(ParticleCull { every, ..default() }).add_systems(Last, report_particles);
+        // #7561: the HUD text and UI cache counters.
+        nvf_play::hud_probe::enable();
+        fnv_game::ui_cache::probe::enable();
+        app.insert_resource(HudWindow { every, ..default() }).add_systems(Last, report_hud);
         // #7560: the ambient audio counters.
         nvf_play::audio_probe::enable();
         app.insert_resource(AudioWindow { every, ..default() }).add_systems(Last, report_audio);
@@ -647,6 +651,39 @@ fn report_audio(time: Res<Time<Real>>, mut w: ResMut<AudioWindow>) {
         p(17), p(18), p(19), c[20]
     );
     *w = AudioWindow { every: w.every, ..default() };
+}
+
+/// The window of `profile hud:` (#7561).
+#[derive(Resource, Default)]
+struct HudWindow {
+    every: f32,
+    since: f32,
+    frames: u32,
+}
+
+/// `profile hud:` every `NVF_PLAY_TEST_PROFILE` real seconds, per frame (the counters of
+/// `nvf_play::hud_probe::K`, in its order, then `fnv_game::ui_cache::probe`'s; the cache's
+/// most is the window's largest).
+fn report_hud(time: Res<Time<Real>>, mut w: ResMut<HudWindow>) {
+    w.since += time.delta_secs();
+    w.frames += 1;
+    if w.since < w.every {
+        return;
+    }
+    let c = nvf_play::hud_probe::take();
+    let r = fnv_game::ui_cache::probe::take();
+    let f = f64::from(w.frames.max(1));
+    let p = |i: usize| c[i] as f64 / f;
+    let q = |i: usize| r[i] as f64 / f;
+    info!(
+        "profile hud: {} frames; per frame: subtitles {:.3} builds ({:.3} redraw check, {:.3} tiles), {:.2} lines, {:.2} heard, {:.2} strings, {:.1} bytes, {:.5} ms, {:.4} changed; needs {:.3} passes, {:.2} strings, {:.1} bytes, {:.5} ms, {:.4} changed; choices {:.3} passes, {:.2} labels, {:.1} bytes, {:.5} ms, {:.4} changed; ui cache {:.4} ranges, {:.2} scanned, {:.2} own, {:.2} out, {:.5} ms, most {}",
+        w.frames,
+        p(0), p(1), p(2), p(3), p(4), p(5), p(6), p(7) / 1e6, p(8),
+        p(9), p(10), p(11), p(12) / 1e6, p(13),
+        p(14), p(15), p(16), p(17) / 1e6, p(18),
+        q(0), q(1), q(2), q(3), q(4) / 1e6, r[5]
+    );
+    *w = HudWindow { every: w.every, ..default() };
 }
 
 /// The changed (modified) meshes and game materials of a window, by the source holding
@@ -1205,7 +1242,12 @@ pub(crate) fn process_cpu_secs() -> Option<f64> {
     (ok != 0).then(|| secs(&t[2]) + secs(&t[3]))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub(crate) fn process_cpu_secs() -> Option<f64> {
+    cpu_clock_secs(libc::CLOCK_PROCESS_CPUTIME_ID)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 pub(crate) fn process_cpu_secs() -> Option<f64> {
     None
 }
@@ -1224,7 +1266,20 @@ pub(crate) fn thread_cpu_secs() -> Option<f64> {
     (ok != 0).then(|| secs(&t[2]) + secs(&t[3]))
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "android")]
+pub(crate) fn thread_cpu_secs() -> Option<f64> {
+    cpu_clock_secs(libc::CLOCK_THREAD_CPUTIME_ID)
+}
+
+#[cfg(target_os = "android")]
+fn cpu_clock_secs(clock: libc::clockid_t) -> Option<f64> {
+    let mut time = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: time is a live timespec, and both callers use a CPU clock ID.
+    let status = unsafe { libc::clock_gettime(clock, &mut time) };
+    (status == 0).then_some(time.tv_sec as f64 + time.tv_nsec as f64 / 1e9)
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
 pub(crate) fn thread_cpu_secs() -> Option<f64> {
     None
 }

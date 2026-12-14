@@ -250,7 +250,7 @@ compilations. `NVF_PLAY_TEST_PIPBOY_DRAW=1` logs the first visible submission an
 thereafter, including opaque entries and material/binding readiness; no logging system
 is registered by default. `NVF_PLAY_TEST_NO_PIPBOY_WARM=1` remains the disabled twin.
 
-[design: `tools/smoke/scenarios.toml`, `engine/nvforever/src/pipboy_arm.rs`]
+[design: `tools/smoke/scenarios/`, `engine/nvforever/src/pipboy_arm.rs`]
 Compare the four first-open shots and the restored-pose readiness report. The startup
 hold is bounded by 250 ms plus teardown and scheduling; a cold first device opening
 has a separate three-second cap. Check save load, no device, screen-menu frame, key

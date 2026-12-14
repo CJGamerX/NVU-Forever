@@ -54,9 +54,10 @@
 //! - **Saves** ([`SAVE_HOOK`], #7353): who is inside which trigger is kept with the save
 //!   and put back on load, so an actor saved inside a trigger is not entered into it a
 //!   second time on the first frame after the load; one no longer touching it then
-//!   leaves it with a Leave [hypothesis: trigger occupancy lasting through a save is not
-//!   observed in the original, observer check
-//!   7353-trigger-occupancy-across-a-save; design: NellisArtilleryScript counts
+//!   leaves it with a Leave [design, not the original's: there a player saved inside
+//!   NellisArtilleryActivatorREF before VMS15 read ActorCount 1 before the save and 2
+//!   after the load, and still 2 after `SetPos` out past y 124200 (o43g, 2026-12-13,
+//!   observed; docs/owner-review.md); NellisArtilleryScript counts
 //!   the actors in its field in and out, and a player saved inside it before VMS15 was
 //!   counted twice by the load's Enter, so one Leave left the barrage aimed at the player
 //!   for good].
