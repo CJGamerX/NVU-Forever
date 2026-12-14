@@ -4,8 +4,8 @@ An API 0.4 example that the motion tier serves creatures as well as people
 ([docs/design/code-mods-0.4-animation.md](../../../docs/design/code-mods-0.4-animation.md) §21).
 
 - **Gameplay instance:** once a second it looks for actors within 2,000 units of the
-  player and claims the pose of each new one (all bones, the game's pose as input). It
-  never claims movement: the game's own walking and AI
+  player and claims the pose of each new one (all bones, the game's pose as input) and
+  asks for its physical rig. It never claims movement: the game's own walking and AI
   stay in charge.
 - **Motion instance:** logs each skeleton it is sent (its file, so a gecko's is told from
   a person's, and its bone count), then nods the first bone whose name contains `Head`

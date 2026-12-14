@@ -500,6 +500,7 @@ fn pose_finalize(
             bridge.set_motion_load(&mod_id, frame.load(&mod_id));
             let result = result.map(|mut f| {
                 frame.take_keys(&mod_id, std::mem::take(&mut f.keys));
+                frame.take_rig(&mod_id, std::mem::take(&mut f.rig));
                 f
             });
             match result {
