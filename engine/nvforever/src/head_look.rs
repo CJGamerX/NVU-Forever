@@ -519,6 +519,8 @@ pub(crate) fn track(
     mut stats: ResMut<HeadLookStats>,
     mut people: Local<Vec<Person>>,
     mut seen: Local<Vec<Seen>>,
+    bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
+    mut frame: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
 ) {
     let t0 = std::time::Instant::now();
     let dt = time.delta_secs();
@@ -544,6 +546,12 @@ pub(crate) fn track(
         people.push(Person { reference: rig.reference, npc: look.npc, eyes });
     }
 
+    // Heads a code mod poses are the mod's to turn (codemod_motion.rs): it is
+    // told where they look instead.
+    let modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 Head");
+    if let Some(f) = frame.as_deref_mut() {
+        f.npc_looks.clear();
+    }
     let mut now = 0;
     for (rig, g, vis, dying, corpse, off, forced, name, mut look) in &mut actors {
         let look = &mut *look;
@@ -651,6 +659,22 @@ pub(crate) fn track(
             }
         } else {
             look.chosen = None;
+        }
+
+        if modded.contains(&rig.reference) {
+            // A code mod turns this head: it is told the point, the bones are its own.
+            let point = chosen.as_ref().and_then(|(at, _)| match *at {
+                LookAt::Player => player_eyes,
+                LookAt::Actor(r) => people.iter().find(|p| p.reference == r).map(|p| p.eyes),
+                LookAt::Point(p) => Some(space::to_bevy(p)),
+            });
+            if let (Some(p), Some(f)) = (point, frame.as_deref_mut()) {
+                f.npc_looks.insert(rig.reference, space::to_game(p));
+            }
+            look.ease.reset();
+            look.target = chosen.map(|c| c.0);
+            look.written = [None; MAX_CHAIN];
+            continue;
         }
 
         // The turn wanted on top of the animation, eased.
