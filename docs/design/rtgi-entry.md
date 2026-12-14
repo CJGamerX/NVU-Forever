@@ -223,7 +223,7 @@ place: [The hold and its limit](#the-hold-and-its-limit)). A device lost or out 
 
 **A room whose bounce light lost the device** (#7974) [design]: a lost device cannot be given back,
 and the run ends. While the entry's worker has a room's work on the queue (from the structures'
-build to the volume's texture), a loss adds the room's cell, with the build, to
+build until the queue has done the last of it), a loss adds the room's cell, with the build, to
 `rtgi-lost-rooms.txt` in the cache folder (`entry/lost.rs`; only a run that keeps a cache folder,
 never an unattended one without a home of its own). Each later start of the same build refuses the
 entry there before anything is taken: the stock light in that room, one line, every other room as
@@ -232,6 +232,14 @@ before. An update reads none of the old lines and tries the room again. The deve
 The structures' build is also waited for before the first wave in every room, and said in a line
 (`the room's structures built: … done … ms after their submission`), so that a loss after that line
 was in the waves and one before it in the build.
+The room stays noted past the worker's return, however it returns (#8069) [design]: a worker past
+the give-up limit stops checking, but the waves it submitted stay on the queue, so the note is handed
+to the queue (`on_submitted_work_done`, which wgpu-core runs once the last submission made before it
+is done [documented: wgpu-core 30.0.1 `device/life.rs` `add_work_done_closure`]) and let go only
+then; a loss in between still marks the room. A loss with a second room's work queued behind the
+first marks both. On a Radeon 780M the device was lost about 4 s after the give-up with no
+"lost with …'s bounce light on the queue" line [observed, #8069's log]; that the note had gone with the worker is read from the code, not
+reproduced [hypothesis].
 
 ## What the player sees
 

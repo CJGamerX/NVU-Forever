@@ -3,9 +3,9 @@
 //!
 //! A lost device cannot be given back to the game: the run ends (crash.rs). What can be done is not
 //! to lose it again. While the entry's worker has GPU work of a room on the queue ([`on_gpu`], from
-//! the structures' build to the volume's texture), the room is noted here; if the device is lost
-//! meanwhile, crash.rs calls [`device_lost`], which adds the room's cell to [`FILE`] in this build's
-//! cache folder, with the build that wrote it. A later start of the same build refuses the entry in
+//! the structures' build until the queue has done the last of it: [`OnGpu::until`], #8069), the
+//! room is noted here; if the device is lost meanwhile, crash.rs calls [`device_lost`], which adds
+//! the room's cell to [`FILE`] in this build's cache folder, with the build that wrote it. A later start of the same build refuses the entry in
 //! those rooms before anything of them is taken ([`marked`]), one line a visit, the stock light
 //! there; every other room keeps the bounce light. A new build (an update) reads none of the old
 //! lines: it may carry the fix, so it tries the room again.
@@ -22,8 +22,8 @@ pub(crate) const FILE: &str = "rtgi-lost-rooms.txt";
 /// Developer aid: cells (hex, comma-separated) marked as if [`FILE`] named them for this build.
 pub(crate) const AID: &str = "NVF_PLAY_DEBUG_RTGI_LOST_ROOMS";
 
-/// The cell whose entry has GPU work on the queue now; none otherwise.
-static ON_GPU: Mutex<Option<u32>> = Mutex::new(None);
+/// The cells whose entry has GPU work on the queue now: one for each [`OnGpu`] not yet dropped.
+static ON_GPU: Mutex<Queued> = Mutex::new(Queued::new());
 /// The cells marked for this build, read once: the file's, and the aid's.
 static MARKED: LazyLock<Vec<u32>> = LazyLock::new(|| {
     let mut cells = folder().map(|f| read(&f.join(FILE), &this_build())).unwrap_or_default();
@@ -31,19 +31,85 @@ static MARKED: LazyLock<Vec<u32>> = LazyLock::new(|| {
     cells
 });
 
+/// The cells with entry work on the queue, one for each guard held [design]. Mostly one; a second
+/// room's worker may start while the first room's last work is still queued (#8069: a worker that
+/// gave up leaves its submitted work behind), and a loss then marks both.
+struct Queued(Vec<u32>);
+
+impl Queued {
+    const fn new() -> Self {
+        Queued(Vec::new())
+    }
+
+    fn armed(&mut self, cell: u32) {
+        self.0.push(cell);
+    }
+
+    /// One guard of the cell let go; the cell's other guards, and other cells, stay.
+    fn retired(&mut self, cell: u32) {
+        if let Some(i) = self.0.iter().position(|c| *c == cell) {
+            self.0.remove(i);
+        }
+    }
+
+    /// The cells on the queue, each once, in the order they were armed.
+    fn cells(&self) -> Vec<u32> {
+        let mut cells = self.0.clone();
+        let mut seen = Vec::with_capacity(cells.len());
+        cells.retain(|c| {
+            let new = !seen.contains(c);
+            seen.push(*c);
+            new
+        });
+        cells
+    }
+}
+
 /// While held, the cell's entry has GPU work on the queue.
-pub(super) struct OnGpu(());
+pub(super) struct OnGpu {
+    cell: u32,
+    queued: &'static Mutex<Queued>,
+}
 
 impl Drop for OnGpu {
     fn drop(&mut self) {
-        *ON_GPU.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        self.queued.lock().unwrap_or_else(PoisonError::into_inner).retired(self.cell);
+    }
+}
+
+impl OnGpu {
+    /// The guard for the worker's whole span, however it ends (a result, a refusal, cancelled, the
+    /// give-up limit): on its end, `hand` is given the guard to hold until the queue has done the
+    /// work submitted so far (entry.rs hands it to `on_submitted_work_done`) [design, #8069]. A
+    /// worker that gave up has returned while its last waves may still be on the queue; a device
+    /// lost behind them is still this room's.
+    pub(super) fn until<H: FnOnce(OnGpu)>(self, hand: H) -> UntilDone<H> {
+        UntilDone { guard: Some(self), hand: Some(hand) }
+    }
+}
+
+/// An [`OnGpu`] handed on when dropped ([`OnGpu::until`]).
+pub(super) struct UntilDone<H: FnOnce(OnGpu)> {
+    guard: Option<OnGpu>,
+    hand: Option<H>,
+}
+
+impl<H: FnOnce(OnGpu)> Drop for UntilDone<H> {
+    fn drop(&mut self) {
+        if let (Some(guard), Some(hand)) = (self.guard.take(), self.hand.take()) {
+            hand(guard);
+        }
     }
 }
 
 /// The cell's entry puts work on the queue until the guard is dropped.
 pub(super) fn on_gpu(cell: u32) -> OnGpu {
-    *ON_GPU.lock().unwrap_or_else(PoisonError::into_inner) = Some(cell);
-    OnGpu(())
+    on_gpu_in(&ON_GPU, cell)
+}
+
+fn on_gpu_in(queued: &'static Mutex<Queued>, cell: u32) -> OnGpu {
+    queued.lock().unwrap_or_else(PoisonError::into_inner).armed(cell);
+    OnGpu { cell, queued }
 }
 
 /// Whether the bounce light lost the device in this cell under this build.
@@ -60,13 +126,22 @@ pub(super) fn why() -> String {
 /// is marked for the next start. Never waits: a lock held now is the entry's own, and a loss that
 /// comes then is noted by the next call (crash.rs calls it from more than one place).
 pub(crate) fn device_lost() {
-    let Some(cell) = ON_GPU.try_lock().ok().and_then(|c| *c) else { return };
     let Some(folder) = folder() else { return };
-    match mark(&folder.join(FILE), &this_build(), cell) {
-        Ok(true) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light on the queue; the next start of this build gives that room the stock light ({FILE} in the cache folder)"),
-        Ok(false) => {}
-        Err(e) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light on the queue; {FILE} could not be written: {e}"),
+    lost_in(&ON_GPU, &folder.join(FILE), &this_build());
+}
+
+/// The cells with work on `queued` marked in the file at `path` for `build`, a line each; the cells.
+fn lost_in(queued: &Mutex<Queued>, path: &Path, build: &str) -> Vec<u32> {
+    // Copied out first: the lock is not held while the file is written.
+    let Some(cells) = queued.try_lock().ok().map(|q| q.cells()) else { return Vec::new() };
+    for &cell in &cells {
+        match mark(path, build, cell) {
+            Ok(true) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light on the queue; the next start of this build gives that room the stock light ({FILE} in the cache folder)"),
+            Ok(false) => {}
+            Err(e) => bevy::log::warn!("rtgi entry: the graphics device was lost with {cell:08X}'s bounce light on the queue; {FILE} could not be written: {e}"),
+        }
     }
+    cells
 }
 
 /// This build's cache folder, where it keeps one (pipeline_disk_cache.rs).
@@ -148,10 +223,109 @@ mod tests {
     /// queue marks nothing.
     #[test]
     fn the_guard_holds_the_cell_while_on_the_queue() {
+        static Q: Mutex<Queued> = Mutex::new(Queued::new());
+        let path = scratch("held").join(FILE);
         {
-            let _g = on_gpu(0x0010_3DF9);
-            assert_eq!(*ON_GPU.lock().unwrap(), Some(0x0010_3DF9));
+            let _g = on_gpu_in(&Q, 0x0010_3DF9);
+            assert_eq!(Q.lock().unwrap().cells(), vec![0x0010_3DF9]);
         }
-        assert_eq!(*ON_GPU.lock().unwrap(), None);
+        assert!(Q.lock().unwrap().cells().is_empty());
+        assert!(lost_in(&Q, &path, "b").is_empty(), "nothing on the queue: nothing marked");
+        assert!(!path.exists());
+    }
+
+    fn scratch(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("nvf-rtgi-lost-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// #8069: a worker that gives up (or is cancelled, or refused) returns while its last waves may
+    /// still be on the queue. The guard goes with them to the queue, not away: a loss before the
+    /// queue has done them marks the room; the queue done, the guard is let go.
+    #[test]
+    fn a_give_up_with_work_queued_keeps_the_room_until_the_queue_is_done() {
+        static Q: Mutex<Queued> = Mutex::new(Queued::new());
+        let dir = scratch("give-up");
+        let path = dir.join(FILE);
+        // What the queue still holds: here the guards handed to it (entry.rs: on_submitted_work_done).
+        let mut queue: Vec<OnGpu> = Vec::new();
+        {
+            let _on_gpu = on_gpu_in(&Q, 0x0010_6185).until(|g| queue.push(g));
+            // The worker past the give-up limit: it returns, its last waves still queued.
+        }
+        assert_eq!(queue.len(), 1, "handed to the queue on the worker's return");
+        assert_eq!(Q.lock().unwrap().cells(), vec![0x0010_6185], "given up with work queued: still held");
+        assert_eq!(lost_in(&Q, &path, "b"), vec![0x0010_6185], "a loss meanwhile is the room's");
+        assert_eq!(read(&path, "b"), vec![0x0010_6185], "and the room marked");
+        drop(queue); // the queue has done the work
+        assert!(Q.lock().unwrap().cells().is_empty(), "the queue done: let go");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The queue done with the room's work, a loss afterwards is not the room's.
+    #[test]
+    fn the_queue_done_releases_the_room() {
+        static Q: Mutex<Queued> = Mutex::new(Queued::new());
+        let path = scratch("drained").join(FILE);
+        let mut queue: Vec<OnGpu> = Vec::new();
+        drop(on_gpu_in(&Q, 0x0010_6185).until(|g| queue.push(g)));
+        queue.clear();
+        assert!(Q.lock().unwrap().cells().is_empty());
+        assert!(lost_in(&Q, &path, "b").is_empty(), "nothing marked");
+        assert!(!path.exists());
+    }
+
+    /// A room admitted: held from the build through the worker as before, a loss in that span marks
+    /// it; its result handed on and the queue done, it is let go.
+    #[test]
+    fn an_admitted_room_behaves_as_before() {
+        static Q: Mutex<Queued> = Mutex::new(Queued::new());
+        let dir = scratch("admitted");
+        let path = dir.join(FILE);
+        let mut queue: Vec<OnGpu> = Vec::new();
+        {
+            let _on_gpu = on_gpu_in(&Q, 0x0010_3DF9).until(|g| queue.push(g));
+            assert!(read(&path, "b").is_empty());
+            assert_eq!(Q.lock().unwrap().cells(), vec![0x0010_3DF9], "held while the worker is at work");
+        }
+        queue.clear();
+        assert!(Q.lock().unwrap().cells().is_empty());
+        assert!(lost_in(&Q, &path, "b").is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A second room's worker armed while the first room's work is still queued: each guard lets go
+    /// of its own cell alone, and a loss with both on the queue marks both.
+    #[test]
+    fn rooms_on_the_queue_together_are_each_kept() {
+        static Q: Mutex<Queued> = Mutex::new(Queued::new());
+        let dir = scratch("two");
+        let path = dir.join(FILE);
+        let mut queue: Vec<OnGpu> = Vec::new();
+        drop(on_gpu_in(&Q, 0x0000_0001).until(|g| queue.push(g)));
+        let second = on_gpu_in(&Q, 0x0000_0002);
+        assert_eq!(Q.lock().unwrap().cells(), vec![1, 2]);
+        assert_eq!(lost_in(&Q, &path, "b"), vec![1, 2]);
+        assert_eq!(read(&path, "b"), vec![1, 2]);
+        queue.clear();
+        assert_eq!(Q.lock().unwrap().cells(), vec![2], "the first room's queue done: the second still held");
+        drop(second);
+        assert!(Q.lock().unwrap().cells().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_queued_cells_count_each_guard() {
+        let mut q = Queued::new();
+        q.armed(5);
+        q.armed(5);
+        q.armed(7);
+        assert_eq!(q.cells(), vec![5, 7], "each cell once");
+        q.retired(5);
+        assert_eq!(q.cells(), vec![5, 7], "one guard of 5 left");
+        q.retired(5);
+        q.retired(9);
+        assert_eq!(q.cells(), vec![7]);
     }
 }
