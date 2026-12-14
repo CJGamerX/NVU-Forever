@@ -1210,7 +1210,8 @@ pub struct EdgeLab {
     /// margin the tufts come in mixed sizes, join and thin out instead of ending at a rim; in its
     /// interior the cells become smaller irregular flakes (where both fine layers are high) with
     /// sky between them (a wider gap, less haze). Cells too far to resolve (the horizon) are
-    /// unchanged; no extra read. 0 off.
+    /// unchanged; no extra read. Shipped 1 (chosen from stills at fixed views, 14 Dec 2026)
+    /// [design]. 0 off.
     pub highbreak: f32,
 }
 
@@ -1291,6 +1292,7 @@ impl EdgeLab {
         deckfog: 1.0,
         underlight: 1.0,
         fringe: 1.0,
+        highbreak: 1.0,
         ..EdgeLab::OFF
     };
 
@@ -4121,7 +4123,8 @@ mod tests {
             // fill", 14 Dec 2026).
             fringe: 1.0,
             overhaze: 0.0,
-            highbreak: 0.0,
+            // The high layer's cells as separate flakes seen from below (14 Dec 2026).
+            highbreak: 1.0,
         };
         assert_eq!(EdgeLab::SHIPPED, approved);
         let o = EdgeLab::OFF;
@@ -4433,9 +4436,10 @@ mod tests {
         assert_eq!(oh.edges.uniform_over_haze(), 1.0);
         oh.apply("overhaze=-1");
         assert_eq!(oh.edges.uniform_over_haze(), 0.0);
-        // highbreak: read, held to 0..1 in the uniform, 0 at off and shipped.
+        // highbreak: read, held to 0..1 in the uniform, 0 at off, 1 shipped.
         let mut hb = CloudLab::shipped();
-        assert_eq!(hb.edges.uniform_high_break(), EdgeLab::OFF.uniform_high_break());
+        assert_eq!(hb.edges.uniform_high_break(), 1.0);
+        assert_eq!(EdgeLab::OFF.uniform_high_break(), 0.0);
         hb.apply("highbreak=0.6");
         assert_eq!(hb.edges.uniform_high_break(), 0.6);
         hb.apply("highbreak=3");
@@ -4969,7 +4973,8 @@ mod tests {
         }
     }
 
-    /// highbreak: off at 0 (the old function, matching OFF's uniform packing in `pad13.w`); at 1
+    /// highbreak: shipped at 1; off at 0 (the old function, matching OFF's uniform packing in
+    /// `pad13.w`); at 1
     /// cells too far to resolve are the old function's exactly, at a margin and in the interior;
     /// in a resolved interior a flake stands where both fine layers are high, a disc of one layer
     /// alone fades and the haze between flakes thins; at a resolved margin a lone fine cell is
@@ -4979,10 +4984,10 @@ mod tests {
     #[test]
     fn highbreak_makes_the_high_cells_airy_when_resolved_and_nothing_when_not() {
         let mut lab = CloudLab::shipped();
-        assert_eq!(lab.edges.highbreak, 0.0);
-        assert_eq!(lab.edges.uniform_high_break(), EdgeLab::OFF.uniform_high_break());
+        assert_eq!(lab.edges.highbreak, 1.0);
+        assert_eq!(lab.edges.uniform_high_break(), 1.0);
         assert_eq!(EdgeLab::OFF.uniform_high_break(), 0.0);
-        assert_eq!(EdgeLab::SHIPPED.uniform_high_break(), 0.0);
+        assert_eq!(EdgeLab::SHIPPED.uniform_high_break(), 1.0);
         let pad13_off = Vec4::new(
             EdgeLab::OFF.uniform_soft_shade(),
             EdgeLab::OFF.uniform_fringe(),

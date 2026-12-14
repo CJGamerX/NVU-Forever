@@ -1673,7 +1673,8 @@ const ARCH_HIGH_CELL_SHEAR_ACROSS: f32 = 150.0;
 const ARCH_HIGH_CELL_ROUND_COARSE: f32 = 1.10;
 const ARCH_HIGH_CELL_ROUND_FINE: f32 = 1.05;
 const ARCH_HIGH_ALPHA_MAX: f32 = 0.35;
-// LAB highbreak (pad13.w; 0 off, the old path bit for bit, no extra read at any value) [design]:
+// LAB highbreak (pad13.w; 0 off, the old path bit for bit, 1 shipped; no extra read at any value)
+// [design]:
 // seen from below, the patches of the high layer's cells were overlapping round discs of one size
 // (each from one fine cell layer, eroded at the margin into a tuft of its own and squared to a
 // firm rim) on a continuous pale haze, which read as procedural noise. `arch_high_cell_density_soft`
