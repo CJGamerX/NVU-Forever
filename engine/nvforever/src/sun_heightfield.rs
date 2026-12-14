@@ -47,6 +47,14 @@
 //! (#6482): the grid keeps the LAND tile beside the merged one, and a publication takes the
 //! LAND alone in the cells an [`ObjectCut`] covers (docs/design/terrain-shadows.md).
 //!
+//! **The far map** (docs/design/far-shadows.md): a second heightfield of the same kind
+//! ([`FarSunHeightfield`], [`far_spec`]): the near map's side, [`FAR_TEXEL_RATIO`] times its
+//! texel (128 × 128 cells), moved past [`FAR_RECENTRE_CELLS`], its own loader thread and block
+//! cache, raised by the object blocks in both lighting modes and published under an
+//! [`ObjectRule`] that also keeps them within the blocks' drawn reach ([`far_object_rings`]).
+//! Behind [`FarHeightfieldWanted`] (the Terrain shadows row alone); its publications log at
+//! debug level, and one line once per build: `sun heightfield (far): built: span …`.
+//!
 //! **Validity**: a texel is valid only when its cell's LAND was read and has heights. A cell
 //! with no LAND, not loaded yet, or outside the worldspace (no cell record in its grid) is
 //! invalid: its heights are [`INVALID_HEIGHT`], far below any terrain, and `valid` is 0, so
@@ -120,6 +128,19 @@ pub const RESULTS_PER_FRAME: usize = 64;
 pub const PUBLISH_INTERVAL_SECS: f32 = 0.5;
 /// Threads reading LAND [engineering choice: one, at the lowest priority].
 pub const LOADER_THREADS: usize = 1;
+/// The far map's texel as a multiple of the near map's, in both lighting modes, its side the
+/// near map's: 1,024 units (display value) or 512 (Physical), 128 cells across
+/// (docs/design/far-shadows.md §4) [design: the receivers find the far map from the near
+/// map's uniform alone].
+pub const FAR_TEXEL_RATIO: u32 = 4;
+/// The far window moves when the camera's cell is more than this many cells from its centre
+/// cell [design: the camera stays at least 55 cells, 225,280 units, from the far map's edge (63 cells east and north of the centre cell less 8)].
+pub const FAR_RECENTRE_CELLS: i32 = 8;
+/// Threads reading the far map's cells [design: one, at the lowest priority].
+pub const FAR_LOADER_THREADS: usize = 1;
+/// Squares the far map's block cache keeps [design: its 128 × 128-cell window touches at most
+/// 33 × 33 = 1,089 Level-4 squares; at 4 or 8 texels a cell a square is 16² or 32² heights].
+pub const FAR_LOD_BLOCK_CACHE_SQUARES: usize = 1_200;
 /// Height of an invalid texel: no terrain is anywhere near it, and it is finite, so a
 /// march subtracting distances from it stays finite (no infinities in shaders).
 pub const INVALID_HEIGHT: f32 = -1.0e30;
@@ -162,6 +183,9 @@ pub struct HeightGrid {
     raised: Vec<bool>,
     /// Contents (or the origin) changed since the last [`HeightGrid::mark_published`].
     changed: bool,
+    /// The window moves when the camera's cell is more than this many cells from its centre
+    /// ([`RECENTRE_CELLS`]; the far map's [`FAR_RECENTRE_CELLS`]).
+    recentre: i32,
 }
 
 impl HeightGrid {
@@ -187,7 +211,19 @@ impl HeightGrid {
             state: vec![CellState::Pending; cells * cells],
             raised: vec![false; cells * cells],
             changed: false,
+            recentre: RECENTRE_CELLS,
         }
+    }
+
+    /// The same grid moving when the camera is more than `cells` cells from its centre.
+    pub fn with_recentre(mut self, cells: i32) -> HeightGrid {
+        self.recentre = cells.max(0);
+        self
+    }
+
+    /// Cells per window side.
+    pub fn cells(&self) -> usize {
+        self.cells
     }
 
     pub fn texel(&self) -> f32 {
@@ -254,11 +290,12 @@ impl HeightGrid {
     }
 
     /// Follow the camera's cell `at`: place the window around it, or move it there when
-    /// `at` is more than [`RECENTRE_CELLS`] cells from the centre. True when it was placed
-    /// or moved (new cells are pending).
+    /// `at` is more than [`RECENTRE_CELLS`] cells (the grid's own count,
+    /// [`HeightGrid::with_recentre`]) from the centre. True when it was placed or moved (new
+    /// cells are pending).
     pub fn follow(&mut self, at: Cell) -> bool {
         let half = (self.cells / 2) as i32;
-        if self.centre().is_some_and(|c| (at.0 - c.0).abs().max((at.1 - c.1).abs()) <= RECENTRE_CELLS) {
+        if self.centre().is_some_and(|c| (at.0 - c.0).abs().max((at.1 - c.1).abs()) <= self.recentre) {
             return false;
         }
         self.move_to((at.0 - half, at.1 - half));
@@ -357,12 +394,23 @@ impl HeightGrid {
     /// The heights to publish, into `out`: [`HeightGrid::heights`], except that every cell
     /// `cut` covers holds its LAND heights alone, without the object occluders (#6482:
     /// the cascades already shade the objects there).
+    #[cfg_attr(not(test), allow(dead_code))] // published through `heights_rule` since the far map
     pub fn heights_cut(&self, cut: Option<ObjectCut>, out: &mut Vec<f32>) {
+        self.heights_rule(ObjectRule { cut, reach: None }, out);
+    }
+
+    /// The heights to publish under `rule`, into `out`: [`HeightGrid::heights`], except that
+    /// every cell the rule leaves without objects ([`ObjectRule::land_only`]) holds its LAND
+    /// heights alone.
+    pub fn heights_rule(&self, rule: ObjectRule, out: &mut Vec<f32>) {
         out.clear();
         out.extend_from_slice(&self.heights);
-        let (Some(cut), Some(origin)) = (cut, self.origin_cell) else { return };
+        let Some(origin) = self.origin_cell else { return };
+        if rule == ObjectRule::default() {
+            return;
+        }
         let per = self.per_cell;
-        for slot in (0..self.raised.len()).filter(|&s| self.raised[s] && cut.covers(self.cell_of_slot(origin, s))) {
+        for slot in (0..self.raised.len()).filter(|&s| self.raised[s] && rule.land_only(self.cell_of_slot(origin, s))) {
             for row in self.rows_of_slot(slot) {
                 out[row..row + per].copy_from_slice(&self.land[row..row + per]);
             }
@@ -371,10 +419,16 @@ impl HeightGrid {
 
     /// Whether publishing with cut `b` instead of `a` changes any height: a cell raised by
     /// object occluders is covered by one and not the other.
+    #[cfg_attr(not(test), allow(dead_code))] // compared through `rule_differs` since the far map
     pub fn cut_differs(&self, a: Option<ObjectCut>, b: Option<ObjectCut>) -> bool {
+        self.rule_differs(ObjectRule { cut: a, reach: None }, ObjectRule { cut: b, reach: None })
+    }
+
+    /// Whether publishing with rule `b` instead of `a` changes any height: a cell raised by
+    /// object occluders keeps them under one and not the other.
+    pub fn rule_differs(&self, a: ObjectRule, b: ObjectRule) -> bool {
         let Some(origin) = self.origin_cell else { return false };
-        let covers = |cut: Option<ObjectCut>, cell| cut.is_some_and(|c| c.covers(cell));
-        a != b && (0..self.raised.len()).any(|s| self.raised[s] && covers(a, self.cell_of_slot(origin, s)) != covers(b, self.cell_of_slot(origin, s)))
+        a != b && (0..self.raised.len()).any(|s| self.raised[s] && a.land_only(self.cell_of_slot(origin, s)) != b.land_only(self.cell_of_slot(origin, s)))
     }
 
     /// Whether contents or origin changed since the last publication.
@@ -427,6 +481,22 @@ pub struct ObjectCut {
 impl ObjectCut {
     pub fn covers(&self, cell: Cell) -> bool {
         (cell.0 - self.at.0).abs().max((cell.1 - self.at.1).abs()) <= self.rings
+    }
+}
+
+/// Which cells of a publication keep their object occluders: not those `cut` covers (#6482,
+/// the cascades' cells), and, when `reach` is set, only those it covers (the far map: the
+/// object blocks' drawn reach, docs/design/far-shadows.md §4) [design].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ObjectRule {
+    pub cut: Option<ObjectCut>,
+    pub reach: Option<ObjectCut>,
+}
+
+impl ObjectRule {
+    /// Whether `cell` is published with its LAND heights alone.
+    pub fn land_only(&self, cell: Cell) -> bool {
+        self.cut.is_some_and(|c| c.covers(cell)) || self.reach.is_some_and(|r| !r.covers(cell))
     }
 }
 
@@ -543,13 +613,25 @@ type BlockHeights = Option<Arc<Vec<f32>>>;
 /// answers only for the texel size it was made at (another is a miss and is made again),
 /// and when full, the entry evicted is one of another worldspace if any, otherwise the
 /// one farthest (Chebyshev, in cells) from the square being added, so the squares around
-/// the camera stay.
-#[derive(Default)]
+/// the camera stay. It holds at most `cap` squares ([`LOD_BLOCK_CACHE_SQUARES`] by default;
+/// the far map's [`FAR_LOD_BLOCK_CACHE_SQUARES`]).
 struct BlockCache {
     entries: HashMap<BlockKey, (usize, BlockHeights)>,
+    cap: usize,
+}
+
+impl Default for BlockCache {
+    fn default() -> BlockCache {
+        BlockCache::with_cap(LOD_BLOCK_CACHE_SQUARES)
+    }
 }
 
 impl BlockCache {
+    /// An empty cache of at most `cap` squares (at least one).
+    fn with_cap(cap: usize) -> BlockCache {
+        BlockCache { entries: HashMap::new(), cap: cap.max(1) }
+    }
+
     /// The square's rasterised heights made at `side` texels a side: `Some(None)` for a
     /// square known to have no block, `None` when not cached at that side.
     pub fn get(&self, key: BlockKey, side: usize) -> Option<BlockHeights> {
@@ -558,7 +640,7 @@ impl BlockCache {
 
     /// Keep a square's heights (`None`: no block there), evicting first when full.
     pub fn insert(&mut self, key: BlockKey, side: usize, heights: BlockHeights) {
-        if !self.entries.contains_key(&key) && self.entries.len() >= LOD_BLOCK_CACHE_SQUARES {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.cap {
             let (world, x, y) = key;
             let victim = self
                 .entries
@@ -865,6 +947,11 @@ impl HeightTracker {
         HeightTracker { generation: 0, world: None, grid: HeightGrid::new(texel, side) }
     }
 
+    /// [`HeightTracker::new`] with a grid that moves past `recentre` cells.
+    pub fn with_recentre(texel: f32, side: usize, recentre: i32) -> HeightTracker {
+        HeightTracker { generation: 0, world: None, grid: HeightGrid::new(texel, side).with_recentre(recentre) }
+    }
+
     pub fn world(&self) -> Option<u32> {
         self.world
     }
@@ -1057,8 +1144,67 @@ fn grid_layout(physical: bool) -> (f32, usize, usize) {
     }
 }
 
+/// What a heightfield is built as: the near map's layout ([`grid_layout`]) or the far map's
+/// (docs/design/far-shadows.md §4).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridSpec {
+    pub texel: f32,
+    pub side: usize,
+    pub threads: usize,
+    /// [`HeightGrid::with_recentre`].
+    pub recentre: i32,
+    /// Whether the Level-4 object LOD blocks raise the cells.
+    pub objects: bool,
+    /// The block cache's size in squares.
+    pub cache_squares: usize,
+    /// The far map: its log lines are tagged, its objects kept within the blocks' drawn reach.
+    pub far: bool,
+}
+
+/// The near map's spec: [`grid_layout`], objects under Physical lighting only.
+pub fn near_spec(physical: bool) -> GridSpec {
+    let (texel, side, threads) = grid_layout(physical);
+    GridSpec { texel, side, threads, recentre: RECENTRE_CELLS, objects: physical, cache_squares: LOD_BLOCK_CACHE_SQUARES, far: false }
+}
+
+/// The far map's spec [design: docs/design/far-shadows.md §4]: the near map's side, its texel
+/// times [`FAR_TEXEL_RATIO`] (1,024 units display value, 512 Physical, 128 cells across), its
+/// own recentring, one loader thread, and the object blocks in both lighting modes.
+pub fn far_spec(physical: bool) -> GridSpec {
+    let (texel, side, _) = grid_layout(physical);
+    GridSpec {
+        texel: texel * FAR_TEXEL_RATIO as f32,
+        side,
+        threads: FAR_LOADER_THREADS,
+        recentre: FAR_RECENTRE_CELLS,
+        objects: true,
+        cache_squares: FAR_LOD_BLOCK_CACHE_SQUARES,
+        far: true,
+    }
+}
+
+impl GridSpec {
+    /// The log lines' tag.
+    fn tag(&self) -> &'static str {
+        if self.far {
+            "sun heightfield (far)"
+        } else {
+            "sun heightfield"
+        }
+    }
+}
+
+/// The far map keeps its object occluders within this many cells (Chebyshev) of the camera's
+/// cell: the object blocks' drawn reach, `fBlockLoadDistance` (`lod::DEFAULT_FAR`, 125,000
+/// units: 31 cells) [design: no shadow without its caster; a changed `--lod-distance` is not
+/// followed].
+pub fn far_object_rings() -> Option<i32> {
+    object_cut_rings(crate::lod::DEFAULT_FAR)
+}
+
 /// What runs while wanted outdoors.
 struct Work {
+    spec: GridSpec,
     tracker: HeightTracker,
     loader: Loader,
     /// Address of the world index the loader reads (a new one restarts it).
@@ -1066,30 +1212,55 @@ struct Work {
     /// When the footprint was placed or last moved (for the log).
     placed: Instant,
     last_publish: Option<Instant>,
-    /// The cells published without their object occluders ([`ObjectCut`]).
-    cut: Option<ObjectCut>,
+    /// The cells published without their object occluders ([`ObjectRule`]).
+    rule: ObjectRule,
+    /// The far map's "built" line was logged since the footprint was placed or moved.
+    built_told: bool,
 }
 
 impl Work {
-    fn new(world: &WorldData, game: Option<nvf_assets::GameData>) -> Work {
+    fn new(world: &WorldData, game: Option<nvf_assets::GameData>, far: bool) -> Work {
         let physical = nvf_assets::authored::physical_pbr();
-        let (texel, side, threads) = grid_layout(physical);
-        let tracker = HeightTracker::new(texel, side);
+        let spec = if far { far_spec(physical) } else { near_spec(physical) };
+        let tracker = HeightTracker::with_recentre(spec.texel, spec.side, spec.recentre);
         let source = Arc::new(RecordSource {
             lo: world.lo,
             schema: world.schema,
             index: world.index,
-            game: if physical { game } else { None },
+            game: if spec.objects { game } else { None },
             lod_worlds: Mutex::new(HashMap::new()),
-            lod_blocks: Mutex::new(BlockCache::default()),
+            lod_blocks: Mutex::new(BlockCache::with_cap(spec.cache_squares)),
         });
-        let loader = Loader::new(source, tracker.grid.step(), threads);
-        Work { tracker, loader, index: world.index as *const WorldIndex as usize, placed: Instant::now(), last_publish: None, cut: None }
+        let loader = Loader::new(source, tracker.grid.step(), spec.threads);
+        Work {
+            spec,
+            tracker,
+            loader,
+            index: world.index as *const WorldIndex as usize,
+            placed: Instant::now(),
+            last_publish: None,
+            rule: ObjectRule::default(),
+            built_told: false,
+        }
     }
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct HeightWork(Option<Work>);
+
+/// Whether the far map's heightfield is built (docs/design/far-shadows.md): off by default;
+/// terrain_shadows.rs `follow_far` sets it from the Terrain shadows row (never from the light
+/// in the air alone) unless the developer aid `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off` says no.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FarHeightfieldWanted(pub bool);
+
+/// The far map's last published heightfield: a [`SunHeightfield`] of the far layout
+/// ([`far_spec`]), with its own version and generation. Empty while off.
+#[derive(Resource, Default)]
+pub struct FarSunHeightfield(pub SunHeightfield);
+
+#[derive(Resource, Default)]
+pub(crate) struct FarHeightWork(Option<Work>);
 
 pub struct SunHeightfieldPlugin;
 
@@ -1106,6 +1277,15 @@ impl Plugin for SunHeightfieldPlugin {
                 .chain()
                 .after(crate::world::stream),
         );
+        app.init_resource::<FarHeightfieldWanted>().init_resource::<FarSunHeightfield>().init_resource::<FarHeightWork>().add_systems(
+            Update,
+            (
+                stop_far_heightfield.run_if(|w: Res<FarHeightfieldWanted>| w.is_changed() && !w.0),
+                update_far_heightfield.run_if(|w: Res<FarHeightfieldWanted>| w.0),
+            )
+                .chain()
+                .after(update_heightfield),
+        );
     }
 }
 
@@ -1115,6 +1295,37 @@ pub(crate) fn stop_heightfield(mut work: ResMut<HeightWork>, mut field: ResMut<S
         field.clear();
         info!("sun heightfield: off");
     }
+}
+
+/// The far map switched off: stop its loader, free everything.
+pub(crate) fn stop_far_heightfield(mut work: ResMut<FarHeightWork>, mut field: ResMut<FarSunHeightfield>) {
+    if work.0.take().is_some() || !field.0.is_empty() {
+        field.0.clear();
+        info!("sun heightfield (far): off");
+    }
+}
+
+/// What a heightfield's update reads of the frame.
+struct Frame<'a> {
+    world: &'a WorldData,
+    game: Option<&'a nvf_assets::GameData>,
+    interior: bool,
+    /// The camera's cell (the arrival's while travelling).
+    at: Option<Cell>,
+    /// The last cascade's far bound while the sun casts shadow maps.
+    reach: Option<f32>,
+}
+
+/// The camera's cell and the sun's cascade reach for this frame.
+fn frame_inputs(streamer: &Streamer, camera: &Query<&GlobalTransform, crate::fly::WorldCamera>, suns: &Query<(&DirectionalLight, &CascadeShadowConfig), With<crate::sky::Sun>>) -> (Option<Cell>, Option<f32>) {
+    let at = streamer.arrival.or_else(|| {
+        camera.single().ok().map(|cam| {
+            let g = bevy_to_game(cam.translation());
+            cell_of(g.x, g.y)
+        })
+    });
+    let reach = suns.iter().find(|(light, _)| light.shadow_maps_enabled).and_then(|(_, config)| config.bounds.last().copied());
+    (at, reach)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1129,36 +1340,61 @@ pub(crate) fn update_heightfield(
     mut images: ResMut<Assets<Image>>,
 ) {
     let (Some(world), Some(streamer)) = (world, streamer) else { return };
-    if streamer.interior.is_some() {
-        if work.0.take().is_some() || !field.is_empty() {
+    let (at, reach) = frame_inputs(&streamer, &camera, &suns);
+    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach };
+    drive(&mut work.0, &mut field, &mut images, false, &frame);
+}
+
+/// The far map's heightfield (docs/design/far-shadows.md): [`update_heightfield`]'s rules on
+/// the far layout.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update_far_heightfield(
+    world: Option<Res<WorldData>>,
+    game: Option<Res<nvf_assets::GameData>>,
+    streamer: Option<Res<Streamer>>,
+    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    suns: Query<(&DirectionalLight, &CascadeShadowConfig), With<crate::sky::Sun>>,
+    mut work: ResMut<FarHeightWork>,
+    mut field: ResMut<FarSunHeightfield>,
+    mut images: ResMut<Assets<Image>>,
+) {
+    let (Some(world), Some(streamer)) = (world, streamer) else { return };
+    let (at, reach) = frame_inputs(&streamer, &camera, &suns);
+    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach };
+    drive(&mut work.0, &mut field.0, &mut images, true, &frame);
+}
+
+/// One heightfield's update (the near map's or the far map's, `far`): interiors empty it, a
+/// new world index restarts the loader, a worldspace change starts over, the window follows
+/// the camera, finished cells are taken and the grid is published when due.
+fn drive(slot: &mut Option<Work>, field: &mut SunHeightfield, images: &mut Assets<Image>, far: bool, f: &Frame) {
+    let tag = if far { "sun heightfield (far)" } else { "sun heightfield" };
+    if f.interior {
+        if slot.take().is_some() || !field.is_empty() {
             field.clear();
-            info!("sun heightfield: interior, nothing kept");
+            info!("{tag}: interior, nothing kept");
         }
         return;
     }
-    let index = world.index as *const WorldIndex as usize;
-    if work.0.as_ref().is_none_or(|w| w.index != index) {
-        work.0 = Some(Work::new(&world, game.as_deref().cloned()));
+    let index = f.world.index as *const WorldIndex as usize;
+    if slot.as_ref().is_none_or(|w| w.index != index) {
+        *slot = Some(Work::new(f.world, f.game.cloned(), far));
     }
-    let Some(w) = work.0.as_mut() else { return };
-    if w.tracker.world() != Some(world.world) {
-        w.tracker.begin(world.world);
+    let Some(w) = slot.as_mut() else { return };
+    if w.tracker.world() != Some(f.world.world) {
+        w.tracker.begin(f.world.world);
         w.loader.schedule(Vec::new());
         w.last_publish = None;
+        w.built_told = false;
         // Always, even when nothing was published: the new generation tells the shadow
         // producer that whatever it holds or computes was of another worldspace, and this
         // same update can publish the new world's first heights before it runs.
         field.clear();
-        info!("sun heightfield: worldspace {:08X}, generation {}", world.world, w.tracker.generation());
+        info!("{tag}: worldspace {:08X}, generation {}", f.world.world, w.tracker.generation());
     }
-    let at = streamer.arrival.or_else(|| {
-        camera.single().ok().map(|cam| {
-            let g = bevy_to_game(cam.translation());
-            cell_of(g.x, g.y)
-        })
-    });
-    if let Some(requests) = at.and_then(|at| w.tracker.follow(at)) {
+    if let Some(requests) = f.at.and_then(|at| w.tracker.follow(at)) {
         w.placed = Instant::now();
+        w.built_told = false;
         w.loader.schedule(requests);
     }
     for _ in 0..RESULTS_PER_FRAME {
@@ -1166,22 +1402,25 @@ pub(crate) fn update_heightfield(
         w.tracker.accept(r);
     }
     // The object occluders stay out of the cells the sun's cascades reach (#6482): the
-    // last cascade's far bound, while the sun casts shadow maps.
-    let reach = suns.iter().find(|(light, _)| light.shadow_maps_enabled).and_then(|(_, config)| config.bounds.last().copied());
-    let cut = at.zip(reach.and_then(object_cut_rings)).map(|(at, rings)| ObjectCut { at, rings });
+    // last cascade's far bound, while the sun casts shadow maps. The far map keeps them only
+    // within the object blocks' drawn reach.
+    let cut = f.at.zip(f.reach.and_then(object_cut_rings)).map(|(at, rings)| ObjectCut { at, rings });
+    let reach = if w.spec.far { f.at.zip(far_object_rings()).map(|(at, rings)| ObjectCut { at, rings }) } else { None };
+    let rule = ObjectRule { cut, reach };
     let pending = w.tracker.grid.pending();
     let due = pending == 0 || w.last_publish.is_none_or(|t| t.elapsed().as_secs_f32() >= PUBLISH_INTERVAL_SECS);
-    if (w.tracker.grid.changed() || w.tracker.grid.cut_differs(w.cut, cut)) && due {
-        publish(w, pending, cut, &mut field, &mut images);
+    if (w.tracker.grid.changed() || w.tracker.grid.rule_differs(w.rule, rule)) && due {
+        publish(w, pending, rule, field, images);
     }
 }
 
 /// Copy the grid into [`SunHeightfield`] and its image, and log it.
-fn publish(w: &mut Work, pending: usize, cut: Option<ObjectCut>, field: &mut SunHeightfield, images: &mut Assets<Image>) {
+fn publish(w: &mut Work, pending: usize, rule: ObjectRule, field: &mut SunHeightfield, images: &mut Assets<Image>) {
     let started = Instant::now();
+    let tag = w.spec.tag();
     let g = &mut w.tracker.grid;
     let Some(origin) = g.origin() else { return };
-    g.heights_cut(cut, &mut field.heights);
+    g.heights_rule(rule, &mut field.heights);
     let (valid_texels, min, max) = height_stats(&field.heights, g.valid());
     field.valid.clear();
     field.valid.extend_from_slice(g.valid());
@@ -1196,12 +1435,13 @@ fn publish(w: &mut Work, pending: usize, cut: Option<ObjectCut>, field: &mut Sun
     // Replace the asset handle so Bevy uploads the full max-height mip pyramid cleanly via
     // `create_texture_with_data` (reusing an existing COPY_DST GpuImage only writes mip 0).
     field.image = Some(images.add(heightfield_image(bytes, field.side, mips)));
+    let cells = g.cells();
     g.mark_published();
-    w.cut = cut;
+    w.rule = rule;
     w.last_publish = Some(Instant::now());
     let percent = 100.0 * field.valid_texels as f32 / (field.side * field.side) as f32;
-    info!(
-        "sun heightfield: origin ({:.0},{:.0}) texel {} side {} valid {:.1}% min {:.0} max {:.0} version {} in {:.2} ms; {} cells pending, {:.0} ms since the footprint was placed{}",
+    let line = format!(
+        "{tag}: origin ({:.0},{:.0}) texel {} side {} valid {:.1}% min {:.0} max {:.0} version {} in {:.2} ms; {} cells pending, {:.0} ms since the footprint was placed{}{}",
         field.origin.x,
         field.origin.y,
         field.texel,
@@ -1213,8 +1453,28 @@ fn publish(w: &mut Work, pending: usize, cut: Option<ObjectCut>, field: &mut Sun
         started.elapsed().as_secs_f64() * 1000.0,
         pending,
         w.placed.elapsed().as_secs_f64() * 1000.0,
-        cut.map_or(String::new(), |c| format!("; no object occluders within {} cells of ({},{})", c.rings, c.at.0, c.at.1))
+        rule.cut.map_or(String::new(), |c| format!("; no object occluders within {} cells of ({},{})", c.rings, c.at.0, c.at.1)),
+        rule.reach.map_or(String::new(), |r| format!("; object occluders only within {} cells", r.rings))
     );
+    if !w.spec.far {
+        info!("{line}");
+        return;
+    }
+    // The far map: every publication at debug level, and one line once per build (the
+    // footprint placed or moved and every cell in) [design: docs/design/far-shadows.md §4].
+    debug!("{line}");
+    if pending == 0 && !w.built_told {
+        w.built_told = true;
+        info!(
+            "{tag}: built: span {:.0} units ({} cells), texel {}, side {}, valid {:.1}%, {:.0} ms since placed",
+            field.texel * field.side as f32,
+            cells,
+            field.texel,
+            field.side,
+            percent,
+            w.placed.elapsed().as_secs_f64() * 1000.0
+        );
+    }
 }
 
 /// Maximum exact power-of-two mip index for a `side x side` heightfield (`side >> max_mip` is exact).
@@ -2017,5 +2277,117 @@ mod tests {
             assert_eq!(texel * side as f32, 32.0 * CELL_SIZE);
             assert_eq!(HeightTracker::new(texel, side).grid.side(), side);
         }
+    }
+
+    /// The far map (docs/design/far-shadows.md §4): the near map's side, four times its texel,
+    /// 128 × 128 cells (524,288 units) in both lighting modes, the object blocks in both, its
+    /// own recentring and block cache.
+    #[test]
+    fn far_grid_spans_the_vista() {
+        for physical in [false, true] {
+            let near = near_spec(physical);
+            let far = far_spec(physical);
+            assert_eq!((far.side, far.texel), (near.side, near.texel * FAR_TEXEL_RATIO as f32), "physical {physical}");
+            assert_eq!(far.texel * far.side as f32, 128.0 * CELL_SIZE);
+            assert!(far.objects && far.far && !near.far);
+            assert_eq!((far.recentre, far.threads, far.cache_squares), (FAR_RECENTRE_CELLS, FAR_LOADER_THREADS, FAR_LOD_BLOCK_CACHE_SQUARES));
+            assert_eq!(near.objects, physical, "the near map keeps its rule: objects under Physical lighting only");
+            assert_eq!((near.texel, near.side, near.threads, near.recentre), {
+                let (t, s, n) = grid_layout(physical);
+                (t, s, n, RECENTRE_CELLS)
+            });
+            let t = HeightTracker::with_recentre(far.texel, far.side, far.recentre);
+            assert_eq!(t.grid.cells(), 128);
+            assert_eq!(t.grid.texel(), far.texel);
+        }
+        // 1,024 units (display value) and 512 (Physical): whole LAND steps that divide a cell.
+        assert_eq!(far_spec(false).texel, 1024.0);
+        assert_eq!(far_spec(true).texel, 512.0);
+        // The block cache holds the whole far window's squares (33 × 33 at most).
+        assert!(FAR_LOD_BLOCK_CACHE_SQUARES >= 33 * 33);
+        // The object reach: lod::DEFAULT_FAR, 125,000 units, 31 cells.
+        assert_eq!(far_object_rings(), Some(31));
+    }
+
+    /// The far window's recentring: placed around the camera's cell, kept while the camera is
+    /// within FAR_RECENTRE_CELLS cells of its centre, moved past that; so the camera stays at
+    /// least 55 cells (225,280 units, about 3.2 km) from the edge on every side.
+    #[test]
+    fn far_window_recentres_with_hysteresis() {
+        let far = far_spec(false);
+        let mut g = HeightGrid::new(far.texel, far.side).with_recentre(far.recentre);
+        assert!(g.follow((-3, 7)), "placed");
+        assert_eq!(g.centre(), Some((-3, 7)));
+        // 64 cells west and south of the camera's cell, 63 east and north.
+        assert_eq!(g.origin(), Some(Vec2::new(-67.0 * CELL_SIZE, -57.0 * CELL_SIZE)));
+        // Inside the hysteresis on every side: no move.
+        for at in [(-3 + 8, 7), (-3 - 8, 7), (-3, 7 + 8), (-3 + 8, 7 - 8)] {
+            assert!(!g.follow(at), "{at:?} is within 8 cells");
+            let o = g.origin().unwrap();
+            let c = g.cells() as f32 * CELL_SIZE;
+            // The camera's cell's nearest point to the edge (anywhere in its cell).
+            let (x0, y0) = (at.0 as f32 * CELL_SIZE, at.1 as f32 * CELL_SIZE);
+            let gap = (x0 - o.x).min(o.x + c - (x0 + CELL_SIZE)).min(y0 - o.y).min(o.y + c - (y0 + CELL_SIZE));
+            assert!(gap >= 55.0 * CELL_SIZE, "{at:?}: {gap} units to the edge");
+        }
+        // One cell further: moved, centred on the camera again, the overlap kept.
+        assert!(g.follow((-3 + 9, 7)));
+        assert_eq!(g.centre(), Some((6, 7)));
+        // The near grid keeps its own 4 cells.
+        let mut near = HeightGrid::new(TEXEL, SIDE);
+        near.follow((0, 0));
+        assert!(near.follow((5, 0)));
+    }
+
+    /// The far map's object rule: no objects in the cascades' cells (#6482's cut, kept) and
+    /// none beyond the object blocks' drawn reach; LAND alone there, the stand-ins between.
+    #[test]
+    fn far_objects_stay_within_the_blocks_reach() {
+        let rule = ObjectRule { cut: Some(ObjectCut { at: (0, 0), rings: 2 }), reach: Some(ObjectCut { at: (0, 0), rings: 31 }) };
+        assert!(rule.land_only((0, 0)) && rule.land_only((2, -2)), "the cascades' cells");
+        assert!(!rule.land_only((3, 0)) && !rule.land_only((-31, 31)), "between the cut and the reach");
+        assert!(rule.land_only((32, 0)) && rule.land_only((0, -40)), "beyond the drawn reach");
+        assert!(!ObjectRule::default().land_only((100, 100)), "no rule: objects everywhere");
+        let far = far_spec(true);
+        let mut t = HeightTracker::with_recentre(far.texel, far.side, far.recentre);
+        t.begin(1);
+        let reqs = t.follow((0, 0)).unwrap();
+        let step = t.grid.step();
+        let per = (LAND_SIDE - 1) / step;
+        let mut occ = vec![INVALID_HEIGHT; per * per];
+        occ[0] = 500.0;
+        let src = WithOccluders { land: Some(100.0), occ: Some(occ) };
+        for r in &reqs {
+            assert!(t.accept(run_request(&src, step, *r)));
+        }
+        let first = |g: &HeightGrid, (x, y): Cell| g.texel_index(x as f32 * CELL_SIZE + 1.0, y as f32 * CELL_SIZE + 1.0).unwrap();
+        let mut out = Vec::new();
+        t.grid.heights_rule(rule, &mut out);
+        for (cell, want) in [((0, 0), 100.0), ((3, 0), 500.0), ((31, -31), 500.0), ((32, 0), 100.0), ((-64, 63), 100.0)] {
+            assert_eq!(out[first(&t.grid, cell)], want, "cell {cell:?}");
+        }
+        // 63 × 63 cells within the reach less the 5 × 5 cut keep their stand-in.
+        let kept = out.iter().filter(|&&h| h == 500.0).count();
+        assert_eq!(kept, 63 * 63 - 25);
+        // The rule moves with the camera's cell: a new publication is due.
+        let moved = ObjectRule { cut: Some(ObjectCut { at: (1, 0), rings: 2 }), reach: Some(ObjectCut { at: (1, 0), rings: 31 }) };
+        assert!(t.grid.rule_differs(rule, moved));
+        assert!(!t.grid.rule_differs(rule, rule));
+        // The near rule (no reach) is heights_cut's, word for word.
+        let mut cut_out = Vec::new();
+        t.grid.heights_cut(rule.cut, &mut cut_out);
+        t.grid.heights_rule(ObjectRule { cut: rule.cut, reach: None }, &mut out);
+        assert_eq!(out, cut_out);
+    }
+
+    #[test]
+    fn far_block_cache_holds_its_cap() {
+        let mut c = BlockCache::with_cap(FAR_LOD_BLOCK_CACHE_SQUARES);
+        for i in 0..(FAR_LOD_BLOCK_CACHE_SQUARES as i32 + 10) {
+            c.insert((1, i * 4, 0), 32, None);
+        }
+        assert_eq!(c.len(), FAR_LOD_BLOCK_CACHE_SQUARES);
+        // The default is the near map's cap.
+        assert_eq!(BlockCache::default().cap, LOD_BLOCK_CACHE_SQUARES);
     }
 }

@@ -86,7 +86,8 @@ The same side and a fixed ratio let the receivers find the far map from the near
 uniform alone (below). The window is placed and moved by whole cells as the near map's is,
 64 cells west and south of the camera's cell and 63 east and north, and moved when the camera
 is more than `FAR_RECENTRE_CELLS` = 8 cells from its centre [design], so the camera stays at
-least 56 cells (229,376 units, about 3.3 km) from the far map's edge on every side. Texel
+least 55 cells (225,280 units, about 3.2 km) from the far map's edge on every side (63
+cells east and north of the centre cell, less 8). Texel
 edges are world-aligned (a texel divides a cell), so the map does not swim when it moves.
 
 **Heights** [design: the near map's rules]. Each far texel is the highest LAND vertex on its
@@ -195,7 +196,7 @@ variant or behind `params.far`, which only the far march sets.
   texel: an arch or overhang casts as solid rock to the ground, and nothing passes under it
   [documented: the representation]. Overhangs facing the sun look darker than they are.
 - **Popping when the map recentres.** The far map's texels are world-aligned, so a move does
-  not shift shadows; it adds new casters at the far edge (≥ 229,376 units away) and drops
+  not shift shadows; it adds new casters at the far edge (≥ 225,280 units away) and drops
   ones behind. The exclusion rectangle follows the near window's moves: the far half is
   marched again in the job after the near window moved; until it is published the old far
   half stays (at most one job's delay) [design].
@@ -219,7 +220,7 @@ variant or behind `params.far`, which only the far march sets.
   S_all's comparison inside the near window; there S_all's own caster can be nearer, so its
   band is a little wider than it should be, in the edge band only [design].
 - **The far map's own edge** fades T to 1 over its last 4 texels (2,048 or 4,096 units), at
-  least 3.3 km away.
+  least 3.2 km away.
 
 ## 7. Out of scope
 
