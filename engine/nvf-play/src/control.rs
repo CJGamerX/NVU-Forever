@@ -1788,7 +1788,7 @@ pub fn place_camera(
                 let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
                 let collides = switches.as_deref().is_none_or(|sw| sw.camera_collision);
                 if len > 1e-3 && collides {
-                    let filter = Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+                    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
                     let reach = match phys.ray(eye, d, len + WALL_MARGIN, filter) {
                         Some(h) => (h.distance - WALL_MARGIN).max(0.0).min(len),
                         None => len,
@@ -1849,7 +1849,7 @@ pub fn place_camera(
         }
     }
     // The camera is not pushed in by actors' hit volumes (combat C3).
-    let filter = Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+    let filter = Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     // From the pivot sideways to the shoulder, then back along the view.
     let mut from = pivot;
     let mut to = base;

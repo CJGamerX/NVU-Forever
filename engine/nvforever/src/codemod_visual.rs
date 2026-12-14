@@ -54,6 +54,7 @@ pub(crate) fn install(app: &mut App, launch: &mut nvf_play::codemods::Launch) {
         .map(|(i, id)| (id, i))
         .collect();
     launch.set_visual_host(Arc::new(adapter.clone()));
+    // The code-mod IK plugin and the 0.4 motion plugin may have added it already.
     add_bone_overrides(app);
     install_systems(
         app,
@@ -68,8 +69,9 @@ pub(crate) fn install(app: &mut App, launch: &mut nvf_play::codemods::Launch) {
     cape_probe::install(app);
 }
 
-/// Bone overrides are shared with the code-mod IK plugin, which adds them too: add
-/// them only if they aren't there yet (a second add stops the game, #8083).
+/// Bone overrides are shared with the code-mod IK plugin and the 0.4 motion plugin,
+/// which add them too: add them only if they aren't there yet (a second add stops the
+/// game, #8083).
 pub(crate) fn add_bone_overrides(app: &mut App) {
     if !app.is_plugin_added::<BoneOverridePlugin>() {
         app.add_plugins(BoneOverridePlugin);
