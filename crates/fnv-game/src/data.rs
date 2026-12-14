@@ -573,6 +573,10 @@ pub struct ActorDef {
     /// [documented: xEdit NPC_ and CREA INAM, hidden with the Traits flag;
     /// docs/spec-notes/death-items.md].
     pub death_item: Option<FormId>,
+    /// CREA LNAM, the creature's weapon list (a FLST) [documented: xEdit
+    /// wbDefinitionsFNV.pas CREA, "Melee Weapon List"]: the weapons it may fight with
+    /// (`Game::creature_may_fight_with`, docs/spec-notes/creature-weapon-list.md).
+    pub weapon_list: Option<FormId>,
     /// NPC_ ACBS "Auto-calc stats".
     pub autocalc: bool,
     /// ACBS "No VATS Melee", "No Blood Spray", "No Blood Decal"; CREA "Allow PC Dialogue"
@@ -4024,6 +4028,8 @@ fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usi
                     b"EAMT" => a.unarmed_anim = v.as_ref().and_then(Json::as_str).map(str::to_string),
                     b"ZNAM" => a.combat_style = fid(v).filter(|f| f.0 != 0),
                     b"INAM" => a.death_item = fid(v).filter(|f| f.0 != 0),
+                    // NPC_ LNAM is the hair length, a number.
+                    b"LNAM" if &sig == b"CREA" => a.weapon_list = fid(v).filter(|f| f.0 != 0),
                     b"RNAM" if &sig == b"NPC_" => a.race = fid(v),
                     b"NAM5" if &sig == b"CREA" => a.sound_level = v.as_ref().and_then(Json::as_str).map(str::to_string),
                     b"RNAM" if &sig == b"CREA" => a.attack_reach = v.as_ref().and_then(Json::as_u64).map(|n| n.min(255) as u8),

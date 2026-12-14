@@ -769,6 +769,35 @@ fn a_script_package_added_again_after_its_goal_begins_afresh() {
     }
 }
 
+/// A finished script package added again begins afresh as a newly given one does: its
+/// schedule duration counts again from the call. Added again while it still runs, its
+/// duration is left alone (#7046, #2424).
+#[test]
+fn a_script_package_added_again_after_its_goal_restarts_its_duration() {
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut g = game(&f, Some(10.0));
+    let a = id(REF_A);
+    let add = |g: &mut Game| {
+        let ctx = Ctx { unit: "test".into(), opcode: 0x1097, on: Some(a), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(P_SCRIPT_3H))]);
+    };
+    add(&mut g);
+    // Still running: the duration counts from the first call.
+    set(&mut g, G_DAYS_PASSED, 5.02);
+    add(&mut g);
+    let until = g.extra[&a].package_ends;
+    assert!(until.is_some_and(|(p, t)| p == id(P_SCRIPT_3H) && (t - (5.0 + 3.0 / 24.0)).abs() < 1e-4), "{until:?}");
+    // Done, then added again an hour on: it starts over.
+    set(&mut g, G_DAYS_PASSED, 5.04);
+    g.package_goal_met(a);
+    add(&mut g);
+    assert!(!g.extra[&a].package_goal_met);
+    let until = g.extra[&a].package_ends;
+    assert!(until.is_some_and(|(p, t)| p == id(P_SCRIPT_3H) && (t - (5.04 + 3.0 / 24.0)).abs() < 1e-4), "{until:?}");
+}
+
 /// A package type with no done state (Sandbox, Sleep, Eat, Guard, Wander, Follow,
 /// Accompany) does not meet its goal on arrival: no end event, the procedure never reads
 /// 17 DONE, a script package of that type stays through the choices, and Must Complete
@@ -1265,6 +1294,172 @@ fn package_change_script_switching_to_third_package_skips_superseded_begin() {
     assert_eq!(g.world.global(FormId(G_THIRD_BEGIN)), Ok(1.0), "P_THIRD Begin runs once");
     assert_eq!(g.world.global(FormId(G_SECOND_BEGIN)), Ok(0.0), "superseded P_SECOND Begin does not run");
     assert_eq!(g.extra[&actor].current_package, Some(FormId(P_THIRD)));
+}
+
+/// A timed list package that ends with nothing else valid (Once Per Day keeps it from
+/// being chosen again) goes on as one the actor never left: no change script, no begin
+/// script, no change traced. Chosen again (no Once Per Day), it starts afresh: its begin
+/// script runs and its schedule duration counts again (#7046).
+#[test]
+fn a_timed_package_kept_for_want_of_another_does_not_change_but_one_chosen_again_restarts() {
+    const G_CHANGE: u32 = 0x902;
+    const G_BEGIN: u32 = 0x903;
+    const G_DAYS: u32 = 0x925;
+    const P_TIMED: u32 = 0x910;
+
+    let change_scda = bc_inc_global(1);
+    let begin_scda = bc_inc_global(1);
+    for once_per_day in [true, false] {
+        let pack_flags = if once_per_day { flags::ONCE_PER_DAY } else { 0 };
+        let p_timed = Pack { id: P_TIMED, edid: "TimedFind1h", flags: pack_flags, ty: 0, location: (0, 0), hour: -1, duration: 1, dow: -1, global: None };
+        let (f, ref_id) = run_reentrancy_plugin(
+            vec![pack_with_scripts(&p_timed, Some((&begin_scda, &[G_BEGIN])), Some((&change_scda, &[G_CHANGE])))],
+            None,
+            &[P_TIMED],
+            &[
+                (G_CHANGE, "GChange", 0.0),
+                (G_BEGIN, "GBegin", 0.0),
+                (0x921, "GameYear", 2281.0),
+                (0x922, "GameMonth", 9.0),
+                (0x923, "GameDay", 19.0),
+                (0x924, "GameHour", 12.0),
+                (G_DAYS, "GameDaysPassed", 5.0),
+                (0x926, "TimeScale", 30.0),
+            ],
+        );
+        let world = World::new(&f.forms, &f.refs, SimConfig::default());
+        let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+        let actor = FormId(ref_id);
+
+        assert_eq!(g.evaluate_package(actor), Some(FormId(P_TIMED)));
+        assert_eq!(g.world.global(FormId(G_BEGIN)), Ok(1.0));
+        // Done, and past its hour: it ends.
+        g.package_goal_met(actor);
+        set(&mut g, G_DAYS, 5.05);
+        let from = g.events.len();
+        g.end_timed_packages();
+
+        let errors: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+        assert!(errors.is_empty(), "unexpected script errors: {errors:?}");
+        assert_eq!(g.extra[&actor].current_package, Some(FormId(P_TIMED)), "once per day: {once_per_day}");
+        if once_per_day {
+            assert_eq!(g.world.global(FormId(G_CHANGE)), Ok(0.0), "kept: no change script");
+            assert_eq!(g.world.global(FormId(G_BEGIN)), Ok(1.0), "kept: no begin script");
+            assert!(!g.events[from..].iter().any(|e| matches!(e.kind, EventKind::PackageChosen { .. })), "kept: no change traced");
+            assert!(!g.extra[&actor].package_goal_met, "kept: it goes on");
+        } else {
+            assert_eq!(g.world.global(FormId(G_BEGIN)), Ok(2.0), "chosen again: begins afresh");
+            let until = g.extra[&actor].package_ends;
+            assert!(until.is_some_and(|(p, t)| p == FormId(P_TIMED) && (t - (5.05 + 1.0 / 24.0)).abs() < 1e-4), "{until:?}");
+        }
+    }
+}
+
+const G_RESTART_BEGIN: u32 = 0x903;
+const P_RESTART_LIST: u32 = 0x910;
+const P_RESTART_SCRIPT: u32 = 0x911;
+
+/// Two Find packages whose begin scripts count in `G_RESTART_BEGIN`; the actor's list is
+/// `list`.
+fn restart_plugin(list: &[u32]) -> (Fixture, u32) {
+    let begin_scda = bc_inc_global(1);
+    let p_list = Pack { id: P_RESTART_LIST, edid: "RestartList", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: None };
+    let p_script = Pack { id: P_RESTART_SCRIPT, edid: "RestartScript", flags: 0, ty: 0, location: (0, 0), hour: -1, duration: 0, dow: -1, global: None };
+    run_reentrancy_plugin(
+        vec![
+            pack_with_scripts(&p_list, Some((&begin_scda, &[G_RESTART_BEGIN])), None),
+            pack_with_scripts(&p_script, Some((&begin_scda, &[G_RESTART_BEGIN])), None),
+        ],
+        None,
+        list,
+        &[(G_RESTART_BEGIN, "GBegin", 0.0)],
+    )
+}
+
+fn reset_ai_on(g: &mut Game, actor: FormId) {
+    use fnv_game::functions::Ctx;
+    let ctx = Ctx { unit: "test".into(), opcode: 0x11FA, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+    g.call_function(&ctx, &[]);
+}
+
+/// ResetAI that chooses a finished package again restarts it as a finished script package
+/// added again does: its begin script runs again. A package still running when ResetAI
+/// chooses it again is only taken up afresh by the AI: no second begin script (#7046).
+#[test]
+fn reset_ai_restarts_a_finished_package_chosen_again_but_not_a_running_one() {
+    let (f, ref_id) = restart_plugin(&[P_RESTART_LIST]);
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+
+    assert_eq!(g.evaluate_package(actor), Some(FormId(P_RESTART_LIST)));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0));
+    // Still running: chosen again, taken up afresh by the AI only.
+    reset_ai_on(&mut g, actor);
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_RESTART_LIST)));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0), "running: no second begin script");
+    assert!(g.take_ai_reset(actor));
+    // Finished: chosen again after ResetAI, it begins afresh.
+    g.package_goal_met(actor);
+    reset_ai_on(&mut g, actor);
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_RESTART_LIST)));
+    assert!(!g.extra[&actor].package_goal_met);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(2.0), "finished: begins afresh");
+
+    let errors: Vec<_> = g.events.iter().filter(|e| matches!(e.kind, EventKind::ScriptError { .. })).collect();
+    assert!(errors.is_empty(), "unexpected script errors: {errors:?}");
+}
+
+/// Co-op: a finished script package added again while a conversation holds its speaker
+/// begins afresh once the conversation closes, as it does at once outside one (#7046).
+#[test]
+fn a_finished_script_package_added_again_in_a_co_op_conversation_restarts_once_it_closes() {
+    use fnv_game::functions::Ctx;
+    use fnv_script::vm::{ArgValue, Value};
+    let (f, ref_id) = restart_plugin(&[]);
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+    let add = |g: &mut Game| {
+        let ctx = Ctx { unit: "test".into(), opcode: 0x1097, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(P_RESTART_SCRIPT))]);
+    };
+
+    add(&mut g);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0));
+    g.package_goal_met(actor);
+    g.coop_game = true;
+    g.coop_talking.insert(actor);
+    add(&mut g);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(1.0), "held while the conversation runs");
+    g.coop_talking.clear();
+    g.frames(2);
+    assert_eq!(g.extra[&actor].current_package, Some(FormId(P_RESTART_SCRIPT)));
+    assert!(!g.extra[&actor].package_goal_met);
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(2.0), "begun afresh once it closed");
+}
+
+/// An errand the AI finished as invalid (its end script ran) and chosen again begins afresh,
+/// its begin script too; with ResetAI between, it begins afresh once, not twice (#7046).
+#[test]
+fn an_invalidated_errand_chosen_again_begins_afresh_once() {
+    let (f, ref_id) = restart_plugin(&[P_RESTART_LIST]);
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = Game::new(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..Default::default() });
+    let actor = FormId(ref_id);
+    let package = FormId(P_RESTART_LIST);
+
+    assert_eq!(g.evaluate_package(actor), Some(package));
+    g.finish_invalidated_package(actor, package);
+    assert!(g.extra[&actor].package_goal_met);
+    assert_eq!(g.evaluate_package(actor), Some(package));
+    assert!(!g.extra[&actor].package_goal_met);
+    assert!(g.take_ai_reset(actor));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(2.0), "chosen again: begins afresh");
+    g.finish_invalidated_package(actor, package);
+    reset_ai_on(&mut g, actor);
+    assert_eq!(g.extra[&actor].current_package, Some(package));
+    assert_eq!(g.world.global(FormId(G_RESTART_BEGIN)), Ok(3.0), "after ResetAI: once, not twice");
 }
 
 /// Issue #3041: a package that is BOTH outside its schedule and failing its own

@@ -581,7 +581,7 @@ def launch_timeout(launch: Launch) -> float:
 
 def expand(arg: str, ctx: dict[str, str], masters: list[str] = ()) -> list[str] | None:
     """Placeholders in tool arguments: {data}, {repo}, {env:NAME}, and `{masters}` (the
-    scenario file's list of masters, one argument each); a result with `*` is a glob
+    list of masters in tools/smoke/suite.toml, one argument each); a result with `*` is a glob
     (one argument per file). None when an env placeholder is unset."""
     if arg == "{masters}":
         return list(masters)

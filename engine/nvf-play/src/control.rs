@@ -209,6 +209,10 @@ pub struct PlayerControl {
     /// camera has travelled from its place behind the player to the first-person eye, 0 to 1.
     /// [`Self::pov`] stays the player's own.
     pub talk_camera: f32,
+    /// A conversation's free camera stands clear of the eye (`crate::dialogue_orbit`, #6623):
+    /// counted as a third-person view, so the player's body is drawn. [`Self::pov`] stays
+    /// the player's own, and [`place_camera`] places the close-up under it as before.
+    pub talk_orbit: bool,
 }
 
 impl Default for PlayerControl {
@@ -238,6 +242,7 @@ impl Default for PlayerControl {
             cinematic: false,
             scene_cam: false,
             talk_camera: 0.0,
+            talk_orbit: false,
         }
     }
 }
@@ -274,7 +279,7 @@ impl PlayerControl {
     /// conversation's close-up has come so close that the body goes
     /// ([`TALK_CAMERA_CLOSE`]), or a camera that does (the creator's, a kill camera).
     pub fn third_person_view(&self) -> bool {
-        self.portrait.is_some() || self.cinematic || self.scene_cam || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
+        self.portrait.is_some() || self.cinematic || self.scene_cam || self.talk_orbit || (self.own_third_person() && self.talk_camera < TALK_CAMERA_CLOSE)
     }
 
     /// The heading the view looks along for a player facing `heading`: turned by the
@@ -543,7 +548,7 @@ pub fn tell_scripts(mut control: ResMut<PlayerControl>, mut script: Option<ResMu
     }
     g.gaps.always_run = control.always_run;
     // The player's own view: a conversation's close-up does not change what scripts see.
-    g.set_first_person(!PlayerControl { talk_camera: 0.0, ..*control }.third_person_view());
+    g.set_first_person(!PlayerControl { talk_camera: 0.0, talk_orbit: false, ..*control }.third_person_view());
     let mut m = g.motion(fnv_sim::FormId::PLAYER_REF);
     if m.sneaking != control.sneak {
         m.sneaking = control.sneak;
@@ -610,7 +615,7 @@ pub const SPOT_SLIDER_STEP: f32 = 5.0;
 pub const SHOULDER_STEP: f32 = 25.0;
 /// How close the third-person camera may come to what is behind it, game units
 /// [engineering choice].
-const WALL_MARGIN: f32 = 8.0;
+pub(crate) const WALL_MARGIN: f32 = 8.0;
 
 /// Speed while sneaking as a fraction of walking or running: `fMoveSneakMult`, 0.57 in
 /// FalloutNV.esm (used when the plugins lack it) [observed: the player sneaking forward
@@ -1749,7 +1754,9 @@ pub fn place_camera(
         control.crosshair = None;
         return;
     }
-    let third_view = control.third_person_view();
+    // The conversation's free camera starts from the close-up placed here, as if it were not
+    // there (`crate::dialogue_orbit`).
+    let third_view = PlayerControl { talk_orbit: false, ..*control }.third_person_view();
     // On its way to or from a conversation's close-up the camera is between the two places.
     let close = control.talk_camera;
     if !third_view && (close <= 0.0 || close >= 1.0) {

@@ -216,7 +216,8 @@ All three favour A. Rule used by `crates/fnv-vfs` (lowest precedence first):
    ships space-suffixed archives such as `NS A Content T 00.bsa` beside plugin `NS.esp`, and
    mounting them restored missing meshes and textures. [hypothesis] that the original game or
    MO2 profile mounts these via space-delimited prefix ownership (which original-game profile
-   or load-order file supplies their owner and exact order remains open on #3756); files
+   or load-order file supplies their owner and exact order remains open on #3756, observer
+   check 3756-nuclear-sunset-space-suffixed-bsas); files
    sharing the short prefix without a space boundary (`NSExtra.bsa`, `NS_Other.bsa`,
    `NS-Other.bsa`) stay unclaimed, the longest-stem rule still assigns `NS A Content T 00.bsa`
    to `NS A Content.esp` when both are loaded, and an archive already listed explicitly in
