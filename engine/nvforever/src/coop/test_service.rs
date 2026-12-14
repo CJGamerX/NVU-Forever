@@ -54,7 +54,7 @@ pub(super) fn service() -> Option<String> {
 
 fn start_local_service() -> Option<nvf_signal_server::Server> {
     // No STUN servers: loopback needs none, and a smoke run does not reach the internet.
-    let cfg = nvf_signal_server::deployment_config(nvf_coop::net::VERSION as u32, Vec::new());
+    let cfg = nvf_signal_server::deployment_config(nvf_coop::net::FAMILY, Vec::new());
     #[cfg(test)]
     LOCAL_BIND_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
     match nvf_signal_server::Server::start(std::net::SocketAddr::from(([127, 0, 0, 1], 0)), cfg) {

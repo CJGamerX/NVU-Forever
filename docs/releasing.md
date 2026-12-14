@@ -3,15 +3,26 @@
 How a stable release is built and published. The nightly channel is separate:
 [design/nightly-channel.md](design/nightly-channel.md).
 
+## Before the tag (#7892)
+
+CI runs unit tests only: it has no game data, so it runs no smoke scenario. A stable
+release is cut from a commit the run on main passed on (`tools/smoke/main_run.py`,
+[development.md](development.md), "The run on main"): its last record in
+`<state>/runs.jsonl` is for that commit and selection `all`, with no failed scenario, or
+each failure it lists is named in the release's notes as a known problem. A nightly needs
+no such run (design/nightly-channel.md: "CI green, nothing more").
+
 ## Steps
 
 1. Write the release's notes in `tools/release/notes/<tag>.md` (for example `v0.9.3.md`).
    They describe what changed; the note on code signing is not written there, the workflow
    appends it (below).
 2. Push the tag (`v*`), or run **release** by hand from the Actions tab and name the tag.
-   `.github/workflows/release.yml` builds `fnvtool` and the launcher (`tools` job) and
-   `nvforever` and `nvf-viewer` (`engine` job) for Windows and Linux, packs the archives
-   (`package` job) and publishes them as a pre-release with `SHA256SUMS.txt` (`publish` job).
+   `.github/workflows/release.yml` calls `.github/workflows/build.yml`, which builds
+   `fnvtool` and the launcher (`tools` job) and `nvforever` and `nvf-viewer` (`engine` job)
+   for Windows and Linux and packs the archives (`package` job); release.yml then publishes
+   them as a pre-release with `SHA256SUMS.txt` (`publish` job). The nightly workflow calls
+   the same `build.yml` (#7914), so a change to the build reaches both channels.
 3. The publish job's release body is the tag's notes followed by one of the footers in
    `tools/release/notes-footer/`: `windows-unsigned.md` when there is no signing
    certificate, `windows-signed.md` when there is one.
@@ -37,6 +48,8 @@ Repository settings (Settings → Secrets and variables → Actions):
 
 Notes:
 
+- `release.yml` and `nightly.yml` both pass the two secrets to `build.yml` by name, so
+  setting them signs nightlies too (docs/design/nightly-channel.md §4).
 - The secrets reach the package job's Windows signing step only, and the publish job sees
   whether `WINDOWS_CERT_PFX_BASE64` is set (to pick the notes footer), never its value. The
   build jobs, which run every dependency's build script, get neither (#1999).

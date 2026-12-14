@@ -41,6 +41,8 @@ pub struct Jip11State {
     pub stage_effects: BTreeMap<FormId, Option<FormId>>,
     /// SetConditionDamagePenalty's multiplier.
     pub condition_penalty: Option<f32>,
+    /// [design] Active Project Nevada gameplay override, independent of JIP readback.
+    pub pn_condition_penalty: Option<f32>,
 }
 
 fn num(args: &[XVal], k: usize) -> Option<f64> {
@@ -118,8 +120,13 @@ pub(crate) fn mod_effect(g: &Game, w: FormId, slot: u8) -> Option<String> {
 mod w6d12_getactiveeffects_tests;
 
 impl Game<'_> {
-    /// SetConditionDamagePenalty's multiplier, else the hard-coded 0.67 [documented].
+    /// [design] The most recent accepted setter controls gameplay.
     pub fn condition_damage_penalty(&self) -> f32 {
+        self.other.jip11.pn_condition_penalty.unwrap_or_else(|| self.jip_condition_damage_penalty())
+    }
+
+    /// JIP readback stays independent of PN writes [observed: wpn_05].
+    pub(crate) fn jip_condition_damage_penalty(&self) -> f32 {
         self.other.jip11.condition_penalty.unwrap_or(fnv_sim::inventory::CONDITION_DAMAGE_PENALTY)
     }
 
@@ -699,6 +706,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // the engine's damage reads it (`Game::condition_damage_penalty`).
         "setconditiondamagepenalty" => {
             if let Some(m) = num(args, 0) {
+                g.other.jip11.pn_condition_penalty = None;
                 g.other.jip11.condition_penalty = Some(m.max(0.0) as f32);
             }
             zero

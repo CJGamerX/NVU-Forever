@@ -855,7 +855,9 @@ fn the_volume_and_its_fit_are_published_together() {
     assert!(key.solved && key.revision == SOLVED && key.place == doc(0));
     assert_eq!(request.atlas().0, volume.atlas);
     let u = request.uniform();
-    assert_eq!((u.light.x, u.light.y, u.light.z), (made::FIT.b, made::FIT.g, 1.0), "the fit at full share");
+    // b as the room's kept ambient takes it after the fit (rt_settings.rs `KEPT_SCALE`, #7082, or its aid).
+    let (bounce, kept) = crate::rt_settings::room_scales();
+    assert_eq!((u.light.x, u.light.y, u.light.z), (made::FIT.b * kept, made::FIT.g * bounce, 1.0), "the fit at full share");
     assert_eq!(u.fit.x, made::FIT.pay);
     assert_eq!(Arc::strong_count(&charge), 2);
     drop(request);
