@@ -113,7 +113,7 @@ contract identifies which newly visible assets a distance edit must await. That 
 of #1820 remains open; this change does not fully close the issue. Runtime compilation
 timing and the two smoke setups remain unverified until run. State tests use synthetic
 settings and controlled gate samples; smoke scenarios are `settings-resume-pipelines`
-and `settings-resume-unchanged` in `tools/smoke/scenarios.toml`.
+and `settings-resume-unchanged` in `tools/smoke/scenarios/`.
 
 The ambient occlusion runs between the depth prepass and the main pass, which reads it inside the lighting (§3.1.2; its picture placement, `NVF_PLAY_DEBUG_AO=post`, comes after tonemapping, or before FSR or DLSS under them, §3.1).
 Pass order after the main pass: tonemapping → (the ambient occlusion's picture placement) → temporal anti-aliasing, FXAA or

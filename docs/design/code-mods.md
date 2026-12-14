@@ -942,7 +942,7 @@ interpreter and runs the script files in an author's code mod folder.
   and cycles, storage round trips, and re-entry refusal.
 - **Determinism test:** the same scenario run twice with the `bounty` example gives the
   same trace bit for bit.
-- **Smoke scenarios** (`tools/smoke/scenarios.toml`): `codemod-hello` (load, call from
+- **Smoke scenarios** (`tools/smoke/scenarios/`): `codemod-hello` (load, call from
   the console, save and load, counter kept) and `codemod-cape` (the cape test NIF on the
   player, bones move, no `stopped` line). Each lists the `codemod:` log lines it expects.
 - No lab goldens: code mods are not behaviour of the original game.

@@ -8,7 +8,7 @@ is unchanged. Duels and trade are accepted as described below (same ruling). Eve
 below is NVForever's own [design] unless a line says otherwise.
 
 The players' actions are reliable items of kind `nvf_coop::action::ACTION` (0x40), after
-shared progress's 0x30-0x3F; the protocol is version 141 for them (`nvf_coop::net::VERSION`).
+shared progress's 0x30-0x3F; legacy protocol 141 introduced them.
 
 ## Actions: how the games talk
 

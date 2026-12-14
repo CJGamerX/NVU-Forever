@@ -1982,9 +1982,30 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     spent, not worn. The Fists are not an item and do not wear.
   - The per-class multipliers (gun, energy, launcher, melee) and the weapon's damage
     play no part [hypothesis: with them the 10mm Pistol would not come out near 395].
-- **Armour wear.** A hit takes `fDamageToArmorPercentage` of its damage before armour
-  from the armour it lands on, as health points (`condition::armor_wear`)
-  [hypothesis: the setting's role, from its name].
+- **Armour wear.** Ours: a hit takes `fDamageToArmorPercentage` of its damage before
+  armour from the armour it lands on, as health points (`condition::armor_wear`)
+  [hypothesis: the setting's role, from its name]. Players report a full-condition
+  armour worn to nothing within one fight (#6157).
+  - **The original** loses `fDamageToArmorPercentage` (0.35) × min(D, DT) per hit,
+    where D is the hit's damage after DT and DR and before the body part multiplier,
+    and DT is the player's total DT (every worn piece); only the piece hit loses it
+    [observed: batch o41, #7739, campaign o41_armor_wear; observer check
+    6157-armour-wear-rate, answered on #7731]. A 10mm hit (16.06
+    before armour) took 1.75 off a settler's outfit (total DT 5) and 1.12 off combat
+    armour (total DT 18, D 3.21); larger hits on combat armour, a critical and a C4
+    blast, took 6.30 (0.35 × 18). Head hits took what body hits took, although their
+    Health damage was doubled. So ours wears about 3 times (settler's outfit) to 5
+    times (combat armour) faster. Building the rule into `condition::armor_wear` is
+    still to do (#6157).
+  - Open: a frag mine's blast took 0.37 off the body (0.35 × 1.06), which the rule
+    does not explain [observed: the same run]. Armour with DR was not tried.
+  - **The JIP cap** [documented: GECK wiki SetDamageToArmorMaxPercent, "the maximum
+    condition damage a single attack hit can inflict to any worn armor item, as a
+    percentage of the armor base health"]. Each piece struck loses at most that share of
+    its base health to one hit (`condition::armor_wear_capped`, `Rules::damage_to_armor_max`,
+    synced from `Game`'s `damage_to_armor_max` each frame). It is 1 until a script sets
+    it [observed: jip-records-7.md §5], so unmodded it caps nothing; a mod's call to
+    SetDamageToArmorMaxPercent now changes the wear (#6157).
   - Where it lands [design: the owner's rule]: a hit on a head part (Head 1, Head 2,
     Brain) wears what is worn on the head, any other hit what is worn on the upper
     body, an explosion both (`condition::Zone`, `CombatForms::armor_struck`).
