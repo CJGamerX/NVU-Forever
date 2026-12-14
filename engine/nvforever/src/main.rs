@@ -162,6 +162,7 @@ mod dlss;
 mod dlss_download;
 mod nv_low_latency;
 mod frame_pace;
+mod menu_pace;
 mod frame_telemetry;
 mod blit_warm;
 mod benchmark;
@@ -304,6 +305,7 @@ mod weather_fx;
 #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
 mod weather_preview;
 mod limping;
+mod nav_bodies;
 mod sneaking;
 mod swimming;
 mod ssao;
@@ -3207,6 +3209,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(swimming::SwimmingPlugin);
             // Actors limping on a crippled leg (limping.rs).
             app.add_plugins(limping::LimpingPlugin);
+            // Actors' sizes and slope limits for their paths (nav_bodies.rs, #5547).
+            app.add_plugins(nav_bodies::NavBodiesPlugin);
             // Actors drawn at a script's scale (actor_scale.rs).
             app.add_plugins(actor_scale::ActorScalePlugin);
             // Creatures' own speeds and alert stance (creature_pace.rs).

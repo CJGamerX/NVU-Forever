@@ -273,6 +273,8 @@ pub const SECTIONS: &[Section] = &[
             "controls:bind:Auto Move",
             // NVForever's own, greyed while its NVF Features switch is off (#3000).
             "controls:bind:Sprint",
+            // Its Hold or Toggle right after it, greyed the same way (#6634).
+            "sprint-mode",
         ],
     ),
     // The controller's split holds (`controls:padbind:`, nvf-play `bindings::SPLITS`) stand
@@ -1204,6 +1206,9 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("quick-loot-value", "quick-loot", "Needs Quick Loot."),
     ("quick-loot-value-per-weight", "quick-loot", "Needs Quick Loot."),
     ("aim-slowdown", "aim-assist", "Needs Aim Assist."),
+    // Sprint's Hold or Toggle (#6634): the Global Toggle first, then Sprint's own switch.
+    ("sprint-mode", "advanced-movement", "Needs Global Toggle."),
+    ("sprint-mode", "sprint", "Needs Sprint."),
     ("aim-lock", "aim-assist", "Needs Aim Assist."),
     ("shadow-filter", "sun-shadows", "Needs Sun Shadows."),
     ("shadow-distance", "sun-shadows", "Needs Sun Shadows."),

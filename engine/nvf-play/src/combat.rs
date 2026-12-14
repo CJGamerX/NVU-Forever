@@ -4218,7 +4218,7 @@ fn shown_dt_of(g: &mut fnv_game::Game, target: FormId, armour_dt: f32) -> f32 {
 
 /// [`shown_dt_of`] in the played world: the DT the Pip-Boy shows for `target`. Without a
 /// script runtime, its armour and DT actor value alone.
-pub(crate) fn shown_dt(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> f32 {
+pub fn shown_dt(c: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, target: FormId) -> f32 {
     let dt = target_armor(c, script.as_deref_mut(), sim, target).0;
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return dt };
     with_world(rt, sim, |rt| shown_dt_of(&mut rt.game, target, dt))

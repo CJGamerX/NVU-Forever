@@ -455,6 +455,7 @@ mod shared_table_tests {
         ("lip-sync", "Gameplay"),
         ("true-iron-sights", "Gameplay"),
         ("aim-down-sights", "Gameplay"),
+        ("sprint-mode", "Gameplay"),
         ("button-style", "Controller"),
         ("aim-assist", "Controller"),
         ("aim-slowdown", "Controller"),
