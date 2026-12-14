@@ -94,7 +94,10 @@ horizontal, two decimals, 1.00 as the game has it, on the same steps and floor [
 #2201]; an INI without them reads 1.00 and gets the lines written. `Mouse Aim Sensitivity` in
 `[Controls]` and `Stick Aim Sensitivity` in `[Controller]` is each device's look while
 aiming down the sights or through a scope as a multiple of its unzoomed look, kept and read
-the same way (1.00 leaves the look as unzoomed) [design: owner 2026-11-15].
+the same way (1.00 leaves the look as unzoomed) [design: owner 2026-11-15]. `Mouse Aim Pixel
+Velocity Match` (`[Controls]`) and `Stick Aim Pixel Velocity Match` (`[Controller]`) toggle
+Monitor Distance 0% dead-center pixel velocity scaling while aiming (`0` by default; `1`
+overrides and disables the device's Aim Sensitivity slider).
 
 [design, #2200; `nvf_play::bindings`] `[Controls]` also keeps `Input Device` as
 `Keyboard and Mouse` or `Controller` and `Automatic Input Switching` as `1` (default)

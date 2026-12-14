@@ -842,6 +842,25 @@ fn a_restrained_actor_stays_in_place_until_released() {
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
 }
 
+#[test]
+fn an_actor_let_go_of_its_seat_stays_a_while_then_walks_on() {
+    // The arm-wrestling opponent (`fnv_game::armwrestle_table`): sent to a seat over its
+    // package, then let go; it stays where it stood up for its reaction, then its package
+    // takes it on.
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let actor = FormId(R_TRAVEL);
+    s.game.extra.entry(actor).or_default().seat_override = Some(FormId(MARK_B));
+    s.run(1.0);
+    s.game.extra.get_mut(&actor).unwrap().seat_override = None;
+    s.run(0.1);
+    let up = s.feet(R_TRAVEL);
+    s.run(fnv_ai::carry::SEAT_LINGER - 1.0);
+    assert!(dist(s.feet(R_TRAVEL), up) < 1.0, "it walked off at once");
+    s.run(40.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "its package did not take it on: feet {:?}, up at {up:?}", s.feet(R_TRAVEL));
+}
+
 /// A conversation with `actor`, open and between lines.
 fn open_conversation(s: &mut Sim, actor: u32) {
     s.game.dialogue = Some(fnv_game::dialogue::Conversation { actor: FormId(actor), through: None, line: None, choices: Vec::new(), topic_list: false, lines: 0, then: None, ending: false });
@@ -3116,6 +3135,21 @@ fn a_sandbox_without_wandering_takes_turns_at_the_chair_and_the_idle_marker() {
     }).collect();
     assert!(furniture.len() >= 2 && furniture[0] == Some(CHAIR_C) && furniture[1].is_none(), "{furniture:?}");
     assert!(s.ai.agents[&FormId(R_SB_OBJECTS)].walker.travelled > 100.0);
+}
+
+/// #7351: a chair flagged Ignored By Sandbox (XIBS) is never used by a sandboxer; the
+/// idle marker it may also use still is (Nipton's captives' restraint markers, which a
+/// Legion decanus's sandbox took).
+#[test]
+fn a_sandboxer_leaves_furniture_flagged_ignored_by_sandbox() {
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(CHAIR_C)).expect("the chair").ignored_by_sandbox = true;
+    let mut s = sim(&f, &[R_SB_OBJECTS]);
+    s.run(600.0);
+    let did = doings(&s, R_SB_OBJECTS);
+    assert!(did.iter().any(|d| matches!(d, Doing::AtIdleMarker(m) if m.0 == IDLE_C)), "{did:?}");
+    assert!(!did.iter().any(|d| matches!(d, Doing::Sitting(_))), "{did:?}");
+    assert!(s.events(R_SB_OBJECTS).iter().all(|e| !matches!(e, AiEvent::Furniture { furniture: Some(_) })));
 }
 
 #[test]
