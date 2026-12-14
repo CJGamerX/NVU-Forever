@@ -1705,6 +1705,28 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
     worldspaces (Honest Hearts' archive is a lab holdout), the underwater fog (still
     linear, water.md).
 
+### Lamps above the water on the bed seen through it (#4829, 2026-12-13)
+
+Code: `engine/nvforever/src/water.wesl` (`lamps_through_water`, `water_transmission`), CPU
+mirror in `water.rs` (`lamp_transmission`, `lamps_kept`).
+
+- **What was seen** [observed: issue #4829, Boulder Beach, `--graphics vanilla`]: a shot
+  fired from the bank into the shallows brightened the lakebed seen through the water for
+  the muzzle flash's time; with `DisableMuzzleFlashLights 2` it did not.
+- **Why**: the bed behind the surface is the opaque pass's picture, lit there by every
+  lamp as if no water lay between them; the water's body takes the same lamp only at the
+  surface. A close lamp therefore lit the bed more than the water over it.
+- **Now** [design]: in the display-value lighting sum the light a lamp above the surface
+  gives a submerged receiver loses, on its straight path under the surface, what the view
+  ray loses over the same length (the above fog's opacity ramp and, for cell water, the
+  shallow tint). The receiver's colour is scaled by the share of its sum that is left
+  (the bed taken as facing up; no shadows in the estimate). The water's opacity, the
+  fog's transmission of the view ray, the sun and the ambient light are unchanged. The
+  Physical lighting row is left as it was (its ambient is image-based; not estimated).
+- **Not known** [hypothesis]: how strongly the original lights submerged terrain with a
+  lamp above the water. A same-shot comparison in the original (the issue's steps)
+  would settle the strength.
+
 ### Under-water colour (#2916, 2026-11-18)
 
 Code: `engine/nvforever/src/underwater.rs` (`fog_bytes`, `DEEP_AT`).

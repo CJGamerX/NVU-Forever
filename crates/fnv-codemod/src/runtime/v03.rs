@@ -659,22 +659,108 @@ impl world_builder::Host for Data {
 impl render_fx::Host for Data {
     fn register_post_shader(
         &mut self,
-        _spec: render_fx::PostShaderSpec,
+        spec: render_fx::PostShaderSpec,
     ) -> Result<render_fx::OwnedHandle, types::Error> {
-        Err(denied("render.shader is reserved and not yet available"))
+        self.v03_stage("render-fx", "render.shader", true)?;
+        let shader_key = phase3c::validate_render_key("shader-key", &spec.shader_key)
+            .map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        if state.has_effective_post_shader(&owner, &self.id, &shader_key) {
+            return Err(invalid_arg(format!(
+                "post-shader {:?} is already registered",
+                shader_key
+            )));
+        }
+        let owner_count = state
+            .handles()
+            .owner_kind_len(&owner, owned_handles::HandleKind::PostShader);
+        if owner_count >= phase3c::MAX_POST_SHADERS_PER_MOD {
+            return Err(failed(format!(
+                "post-shader quota exceeded (max {} per mod)",
+                phase3c::MAX_POST_SHADERS_PER_MOD
+            )));
+        }
+        let global_count = state
+            .handles()
+            .kind_len(owned_handles::HandleKind::PostShader);
+        if global_count >= phase3c::MAX_GLOBAL_POST_SHADERS {
+            return Err(failed(format!(
+                "global post-shader quota exceeded (max {})",
+                phase3c::MAX_GLOBAL_POST_SHADERS
+            )));
+        }
+        let budget = state.shader_budget();
+        let validated = phase3c::compile_post_shader(
+            shader_key, &spec.wgsl_source, spec.priority, &spec.params, budget,
+        ).map_err(invalid_arg)?;
+        let token = state
+            .insert_handle(
+                &owner,
+                OwnedResource::new(owned_handles::HandleKind::PostShader, 0),
+                std::collections::BTreeSet::new(),
+            )
+            .map_err(scope_error)?;
+        state.record_phase3c_command(
+            &owner,
+            Phase3cCommand::RegisterPostShader {
+                token,
+                spec: validated,
+            },
+        );
+        Ok(render_fx::OwnedHandle {
+            token: token.get(),
+            kind: render_fx::RenderFxHandleKind::PostShader,
+        })
     }
 
     fn update_post_shader_uniforms(
         &mut self,
-        _handle: render_fx::OwnedHandle,
-        _params: Vec<f32>,
-        _enabled: bool,
+        handle: render_fx::OwnedHandle,
+        params: Vec<f32>,
+        enabled: bool,
     ) -> Result<(), types::Error> {
-        Err(denied("render.shader is reserved and not yet available"))
+        self.v03_stage("render-fx", "render.shader", true)?;
+        if handle.kind != render_fx::RenderFxHandleKind::PostShader {
+            return Err(invalid_arg("handle is not a render-fx post-shader handle"));
+        }
+        let token = HandleToken::new(handle.token)
+            .ok_or_else(|| invalid_arg("handle token cannot be 0"))?;
+        let validated = phase3c::validate_params(&params).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state
+            .handles()
+            .get(&owner, token, owned_handles::HandleKind::PostShader)
+            .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        state.record_phase3c_command(
+            &owner,
+            Phase3cCommand::UpdatePostShaderUniforms {
+                token,
+                params: validated,
+                enabled,
+            },
+        );
+        Ok(())
     }
 
-    fn remove_post_shader(&mut self, _handle: render_fx::OwnedHandle) -> Result<(), types::Error> {
-        Err(denied("render.shader is reserved and not yet available"))
+    fn remove_post_shader(&mut self, handle: render_fx::OwnedHandle) -> Result<(), types::Error> {
+        self.v03_stage("render-fx", "render.shader", true)?;
+        if handle.kind != render_fx::RenderFxHandleKind::PostShader {
+            return Err(invalid_arg("handle is not a render-fx post-shader handle"));
+        }
+        let token = HandleToken::new(handle.token)
+            .ok_or_else(|| invalid_arg("handle token cannot be 0"))?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state.drain_finished_phase2a_handles();
+        state
+            .release_handle(&owner, token, owned_handles::HandleKind::PostShader)
+            .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        state.record_phase3c_command(&owner, Phase3cCommand::RemovePostShader { token });
+        Ok(())
     }
 
     fn create_render_camera(
