@@ -204,6 +204,11 @@ struct AlbedoPlaceholder {
     spec: TextureView,
 }
 
+/// The set of the pass that draws the blurred skin over the main texture, for the passes that read
+/// the picture after it (the screen-space reflections, surface_buffer/reflect.rs).
+#[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ScreenSssPass;
+
 pub struct ScreenSssPlugin;
 
 impl Plugin for ScreenSssPlugin {
@@ -233,6 +238,7 @@ impl Plugin for ScreenSssPlugin {
                 Core3d,
                 screen_sss_pass
                     .in_set(Core3dSystems::MainPass)
+                    .in_set(ScreenSssPass)
                     .after(main_opaque_pass_3d)
                     .before(bevy::pbr::main_transmissive_pass_3d)
                     .before(crate::fsr::capture_opaque),
