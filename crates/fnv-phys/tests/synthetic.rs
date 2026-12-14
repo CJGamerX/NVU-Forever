@@ -1096,7 +1096,7 @@ fn slow_bodies_far_from_the_origin_move_at_the_shortest_step() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "probe: prints how far slow bodies move per step size, run by hand with --nocapture"]
 fn probe_slow_steps_far_from_the_origin() {
     for (x0, label) in [(-68000.0f32, "goodsprings"), (-150000.0, "far")] {
         for dt in [1.0 / 60.0f32, 1.0 / 240.0, 1.0 / 500.0, 1.0 / 1000.0, 1.0 / 3000.0] {
