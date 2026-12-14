@@ -11288,8 +11288,8 @@ impl Host for Exec<'_, '_> {
         };
         if self.game.actor_sources_stale {
             let game = &mut *self.game;
-            let lists_only = game.data.table.get(opcode).is_some_and(|f| crate::nvse_leveled::edits_lists_only(&f.name));
-            if !lists_only {
+            let keeps = game.data.table.get(opcode).is_some_and(|f| crate::nvse_leveled::keeps_actor_sources(&f.name));
+            if !keeps {
                 game.settle_actor_sources();
             }
         }
@@ -11671,7 +11671,7 @@ impl Host for Exec<'_, '_> {
 
     fn ext_call(&mut self, name: &str, on: Option<Value>, args: &[fnv_script::vm::XVal]) -> Option<Result<fnv_script::vm::XVal, String>> {
         let _profiled = self.profile_command(name);
-        if self.game.actor_sources_stale && !crate::nvse_leveled::edits_lists_only(name) {
+        if self.game.actor_sources_stale && !crate::nvse_leveled::keeps_actor_sources(name) {
             self.game.settle_actor_sources();
         }
         // JGLegacyWorldToScreen writes into locals of the calling script named by its
