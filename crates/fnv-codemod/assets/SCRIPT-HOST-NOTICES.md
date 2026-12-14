@@ -28,11 +28,13 @@ The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
 The bundled API 0.3.1 `luau_host.wasm` was built on Linux for `wasm32-wasip2`
-with Rust 1.100.1 and WASI SDK 34.0. It contains 2,311,565 bytes (SHA-256
-`cad10977be368576866c7e39ff88cd44f8af202c542557ad10ae4e9317ce4554`). Two independent builds produced identical bytes.
-See <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1> and
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>
-(rebuilt for the 0.3 world's `pad-input` import, #8005; the earlier bytes came from
+with Rust 1.100.1 and WASI SDK 34.0. It contains 2,311,581 bytes (SHA-256
+`a2f155206e1fb9e73aae6027714d999201a811c9f85a9e226b3a45b38acc9b40`). Two independent builds produced identical bytes.
+See <https://github.com/LootJunkieAzza/NVForever/actions/runs/49287255955> and
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49305820647>
+(rebuilt for the 0.3 world's `player-facing` import, #8078; before that for its `pad-input`
+import, #8005, from <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1>
+and <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>; the earlier bytes came from
 <https://github.com/jojokengly/NVForever/actions/runs/49022519138> and
 <https://github.com/jojokengly/NVForever/actions/runs/49022515037>).
 The locked dependency graph is unchanged. The earlier link-map observations
