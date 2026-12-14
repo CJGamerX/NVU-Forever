@@ -24,6 +24,15 @@ rapier3d = { path = "vendor/rapier3d" }
 
 [profile.release]
 debug = 1
+# Integer overflow panics in the project's own crates instead of wrapping (#7913): CI tests
+# them with --release, which otherwise leaves overflow unchecked wherever tests run. Every
+# root test passed with it on (2026-12-14). Only this workspace's builds (its tests,
+# fnvtool, the launcher); the engine's release profile is unchanged until it is measured.
+overflow-checks = true
+
+# Dependencies keep the release default (unchecked).
+[profile.release.package."*"]
+overflow-checks = false
 
 # For iterating (#1956): release with incremental compilation, in target/release-quick, so it never
 # invalidates target/release (engine/Cargo.toml has the same profile and the numbers).
