@@ -168,6 +168,10 @@ pub enum Request {
     Open { actor: FormId, topic: Option<FormId> },
     Pick { index: usize, info: FormId },
     Leave,
+    /// Use a story object the host runs (`crate::coop_party_menu`).
+    Activate { reference: FormId },
+    /// The button picked on the box the host sent (`crate::coop_party_menu`).
+    Button { index: usize },
 }
 
 /// The host's record of one guest's conversation.
@@ -278,6 +282,9 @@ pub struct PartyState {
     pub out: Vec<Request>,
     /// A guest: the host refused the opening (the engine says so on screen).
     pub refused: Option<Refusal>,
+    /// A guest's use of a story object the host runs, and its message box
+    /// (`crate::coop_party_menu`).
+    pub menu: crate::coop_party_menu::MenuState,
     /// A guest: what else the engine says on screen about a request ([`Notice`]).
     pub notice: Option<Notice>,
     /// A guest: real seconds, set by the engine each frame; the waits ([`WAIT`],
@@ -429,7 +436,7 @@ impl Game<'_> {
     /// items and screen hook are put back after, the events that would show or play the
     /// talk on the host's screen are dropped, and what happened to the guest's items is
     /// returned as a change.
-    fn party_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, conv: Option<Conversation>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<Conversation>, Vec<(FormId, i32)>) {
+    pub(crate) fn party_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, conv: Option<Conversation>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<Conversation>, Vec<(FormId, i32)>) {
         let host_talk = std::mem::replace(&mut self.dialogue, conv);
         let hook = self.ui_dialogue_hook.take();
         let mark = self.events.len();
@@ -603,7 +610,7 @@ impl Game<'_> {
     /// Whether `place` is within `reach` of guest `guest`: no place known for the guest is
     /// [`Refusal::NoPlace`], not "out of reach". An out-of-reach refusal is logged with both
     /// places and where the guest's came from.
-    fn party_reach(&self, guest: u8, at: Option<FormId>, place: FormId, reach: f32) -> Result<(), Refusal> {
+    pub(crate) fn party_reach(&self, guest: u8, at: Option<FormId>, place: FormId, reach: f32) -> Result<(), Refusal> {
         let Some(from) = self.party_spot(guest, at) else {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
@@ -1039,7 +1046,7 @@ impl Game<'_> {
     /// The host's change to this player's items (a key item delivered, a reward): taken and
     /// given on this game's player as they are. They are the character's own, not the host's
     /// story's, so they are not undone when the guest leaves.
-    fn party_apply_items(&mut self, items: &[(FormId, i32)]) {
+    pub(crate) fn party_apply_items(&mut self, items: &[(FormId, i32)]) {
         for &(item, n) in items {
             let r = if n < 0 { self.world.remove_item(FormId::PLAYER_REF, item, -n).map(|_| ()) } else { self.world.add_item(FormId::PLAYER_REF, item, n).map(|_| ()) };
             if let Err(e) = r {

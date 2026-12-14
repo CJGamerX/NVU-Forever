@@ -4,6 +4,8 @@ use super::Reader;
 
 pub(super) const VOICE: u32 = 32;
 pub(super) const ITEM_USE: u32 = 7758;
+#[cfg(test)]
+pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -94,6 +96,10 @@ impl Offer {
 
     pub(crate) fn without_item_use(&mut self) {
         self.features.retain(|f| f.id != ITEM_USE);
+    }
+
+    pub(crate) fn without_feature(&mut self, id: u32) {
+        self.features.retain(|f| f.id != id);
     }
 
     pub(crate) fn bump_revision(&mut self, id: u32) {
