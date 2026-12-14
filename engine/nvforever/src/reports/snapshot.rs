@@ -4,7 +4,8 @@
 //! (crash.rs; `snapshot-<time>-<pid>.json`), and it is sent with that crash.
 //!
 //! What it holds:
-//! - the player: health and action points, limb conditions, S.P.E.C.I.A.L., the skills,
+//! - the player: health and action points, limb conditions, S.P.E.C.I.A.L., the skills, the
+//!   perks and traits held with their ranks,
 //!   the damage threshold the Pip-Boy shows, carry and inventory weight, rad and poison
 //!   resistance, critical chance, level, XP, karma, equipped items, active effects, faction
 //!   reputations, position and cell (#7995);
@@ -62,6 +63,17 @@ pub fn build(g: &mut fnv_game::game::Game, defaults: &[(FormId, f32)], dt: Optio
     let value = |g: &mut fnv_game::game::Game, code: u16| gf::actor_value(g, player, code).ok().map(|v| (v * 10.0).round() / 10.0);
     let special: Vec<Option<f64>> = av::SPECIALS.map(|c| value(g, c)).collect();
     let limbs: Vec<Option<f64>> = av::LIMB_CONDITIONS.map(|c| value(g, c)).collect();
+    // The perks held (traits included), by form ID, with the perk's own name, its rank and
+    // whether it is a trait or a hidden perk (#7995).
+    let perks: Vec<Value> = g
+        .held_perks(player)
+        .into_iter()
+        .map(|(id, rank)| {
+            let def = g.data.perks.get(&id);
+            let name = def.map(|d| d.name.clone()).filter(|n| !n.is_empty()).or_else(|| label(g, id));
+            json!({ "perk": hex(id), "name": name, "rank": rank, "trait": def.is_some_and(|d| d.is_trait), "hidden": def.is_some_and(|d| d.hidden) })
+        })
+        .collect();
     let skills: serde_json::Map<String, Value> = av::SKILL_FIELDS.iter().zip(av::SKILLS).map(|(name, c)| (name.to_string(), json!(value(g, c)))).collect();
     let me = g.world.peek(player).map(|r| (r.pos, r.cell));
     let equipped: Vec<Value> = g
@@ -153,7 +165,7 @@ pub fn build(g: &mut fnv_game::game::Game, defaults: &[(FormId, f32)], dt: Optio
             "pos": me.map(|(p, _)| [p[0].round(), p[1].round(), p[2].round()]),
             "cell": me.and_then(|(_, c)| c).map(hex),
             "health": value(g, av::HEALTH), "action_points": value(g, av::ACTION_POINTS),
-            "limbs": limbs, "special": special, "skills": skills,
+            "limbs": limbs, "special": special, "skills": skills, "perks": perks,
             "dt": dt.map(|v| (f64::from(v) * 10.0).round() / 10.0),
             "carry_weight": value(g, av::CARRY_WEIGHT), "inventory_weight": value(g, av::INVENTORY_WEIGHT),
             "rad_resistance": value(g, av::RAD_RESISTANCE), "poison_resistance": value(g, av::POISON_RESISTANCE),
