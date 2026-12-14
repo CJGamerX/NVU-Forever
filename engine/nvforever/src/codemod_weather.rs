@@ -429,6 +429,8 @@ pub fn sync_and_fold(
     mut point_lights: Query<&mut PointLight>,
     underwater: Option<Res<crate::underwater::CameraSubmerged>>,
 ) {
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::WxNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::WxPasses, 1);
     let dt = time.delta_secs().clamp(0.0, 0.25);
 
     if let Some(bridge) = bridge.as_deref() {
@@ -572,6 +574,23 @@ pub fn sync_and_fold(
         })
     };
 
+    if crate::codemod_probe::on() {
+        crate::codemod_probe::add(crate::codemod_probe::K::WxLayers, state.layers.len() as u64);
+        if next_override.is_some() {
+            crate::codemod_probe::add(crate::codemod_probe::K::WxOverride, 1);
+        }
+        if previous != next_override {
+            crate::codemod_probe::add(crate::codemod_probe::K::WxRefresh, 1);
+            // Only the cloud phase differs: the same override with last frame's phase.
+            if let (Some(p), Some(n)) = (&previous, &next_override) {
+                let mut p = (**p).clone();
+                p.cloud_phase = n.cloud_phase;
+                if p == **n {
+                    crate::codemod_probe::add(crate::codemod_probe::K::WxPhaseOnly, 1);
+                }
+            }
+        }
+    }
     if previous != next_override {
         sky.refresh();
     }

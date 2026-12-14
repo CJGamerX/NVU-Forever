@@ -416,7 +416,9 @@ pub struct Rig {
     pub door: Option<DoorClips>,
     /// Every named sequence that moves a node or drives a material of this file, in file
     /// order: the animation groups scripts play by name (PlayGroup, nvforever
-    /// `object_anims.rs`; docs/spec-notes/activators.md §5).
+    /// `object_anims.rs`; docs/spec-notes/activators.md §5). Sequences that drive only
+    /// the file's particle systems are among them when a script plays one (#7223,
+    /// `particle_only_groups`).
     pub groups: Vec<Clip>,
     /// What the model plays once from when it is put in the world as an effect (an
     /// explosion, an impact, a muzzle flash; `nvforever::shot_fx`): its `Idle` or
@@ -434,7 +436,7 @@ impl Rig {
     /// Whether the model has a sequence besides those played by themselves or by doors
     /// (Idle, SpecialIdle, Open, Close): one only a script plays.
     pub fn has_script_groups(&self) -> bool {
-        self.groups.iter().any(|c| !["idle", "specialidle", "open", "close"].iter().any(|n| c.name.eq_ignore_ascii_case(n)))
+        self.groups.iter().any(|c| !NOT_SCRIPT_GROUPS.iter().any(|n| c.name.eq_ignore_ascii_case(n)))
     }
 }
 
@@ -776,6 +778,40 @@ fn model_light(file: &NifFile, dec: &Decoded) -> Option<ModelLight> {
 
 /// `clip` when it can be played ([`Clip::check`]); a broken one is logged and dropped
 /// (once per model: prepared models are cached).
+/// The names of the groups a model's own idle and door logic plays, not a script
+/// (`Rig::has_script_groups`).
+const NOT_SCRIPT_GROUPS: [&str; 4] = ["idle", "specialidle", "open", "close"];
+
+/// Whether `seq` has a track on a particle system of the file (`systems`, their names):
+/// a `NiPSys…` controller, the emitter's birth rate and on/off or one of its speed,
+/// radius, life span or gravity [observed: #7223, `dlc04fxceilingcrashdebris.nif`'s
+/// `Forward`].
+fn drives_particles(seq: &fnv_nif::anim::Sequence, systems: &HashSet<String>) -> bool {
+    seq.tracks.iter().any(|t| t.controller_type.as_deref().is_some_and(|c| c.starts_with("NiPSys")) && t.node_name.as_ref().is_some_and(|n| systems.contains(n)))
+}
+
+/// [design, #7223] The named sequences of a model that drive its particle systems and
+/// nothing `moves` counts (no node, material, visibility, light or morph of the file),
+/// as clips: every one of them when at least one is a group only scripts play
+/// (`Forward`, not Idle, SpecialIdle, Open or Close), else none, so a model whose
+/// particle-only sequence is just its Idle keeps emitting on its own, unrigged, as before.
+fn particle_only_groups(seqs: &[fnv_nif::anim::Sequence], systems: &HashSet<String>, moves: impl Fn(&Clip) -> bool) -> Vec<Clip> {
+    let found: Vec<Clip> = seqs
+        .iter()
+        .filter(|s| s.name.as_deref().is_some_and(|n| !n.is_empty()) && drives_particles(s, systems))
+        .map(Clip::from_sequence)
+        .filter(|c| !moves(c))
+        .collect();
+    let scripted = found.iter().any(|c| !NOT_SCRIPT_GROUPS.iter().any(|n| c.name.eq_ignore_ascii_case(n)));
+    if scripted { found } else { Vec::new() }
+}
+
+/// The Idle among particle-only groups, else the SpecialIdle: what a rigged particle
+/// model plays from load, so its idle emitters keep running.
+fn particle_idle(groups: &[Clip]) -> Option<Clip> {
+    ["idle", "specialidle"].iter().find_map(|want| groups.iter().find(|c| c.name.eq_ignore_ascii_case(want)).cloned())
+}
+
 fn playable(path: &str, clip: Clip) -> Option<Clip> {
     match clip.check() {
         Ok(()) => Some(clip),
@@ -2158,7 +2194,10 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     let bytes: &[u8] = match given {
         Some(b) => b,
         None => {
-            read = game.read(path).ok_or("not in any archive")?;
+            read = game.read(path).ok_or_else(|| {
+                crate::data::note_absent(&game, path);
+                "not in any archive"
+            })?;
             &read
         }
     };
@@ -2231,6 +2270,24 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     // controllers no sequence drives.
     let special = || seqs.iter().filter(|s| s.name.as_deref().is_some_and(|n| n.to_ascii_lowercase().starts_with("specialidle"))).map(Clip::from_sequence).find(&moves);
     let effect = effect_clip(&file, &dec, idle.clone().or_else(special)).filter(moves);
+    // [design, #7223] Sequences that drive only the file's particle systems, kept when a
+    // script plays one of them (Point Lookout's collapse dust, `Forward`): the reference
+    // is rigged so `PlayGroup` finds them, and its emitters follow the one playing
+    // (particles.md §6.7). Its Idle or SpecialIdle of that kind plays from load.
+    let systems: HashSet<String> = file
+        .blocks
+        .iter()
+        .zip(&dec.blocks)
+        .filter(|(b, _)| matches!(b.type_name.as_str(), "NiParticleSystem" | "BSStripParticleSystem"))
+        .filter_map(|(_, d)| d.as_ref().ok().and_then(|s| s.text("name")).map(str::to_string))
+        .collect();
+    let particle_groups = particle_only_groups(&seqs, &systems, moves);
+    if !particle_groups.is_empty() {
+        info!("{path}: sequence(s) [{}] drive only its particle systems: rigged so scripts play them", particle_groups.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(", "));
+        if idle.is_none() {
+            idle = particle_idle(&particle_groups);
+        }
+    }
     // Controllers that run by themselves (scrolling smoke and dust textures) play
     // with the idle clip, each on its own cycle; a model without one gets a clip of
     // its own for them.
@@ -2272,6 +2329,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     let mut door = named("open").zip(named("close")).and_then(|(open, close)| Some(DoorClips { open: playable(path, open)?, close: playable(path, close)? }));
     // Every named sequence that animates this file (scripts' PlayGroup).
     let mut groups: Vec<Clip> = seqs.iter().filter(|s| s.name.is_some()).map(Clip::from_sequence).filter(&moves).filter_map(|c| playable(path, c)).collect();
+    groups.extend(particle_groups.into_iter().filter_map(|c| playable(path, c)));
     // [design, #2685] Prepare external idle targets before choosing material features
     // and rig nodes, including models whose own controllers only blend KF values.
     if let Some(clip) = external {
@@ -2622,6 +2680,97 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    fn psys_track(system: &str, controller: &str) -> fnv_nif::anim::Track {
+        fnv_nif::anim::Track {
+            node_name: Some(system.into()),
+            controller_type: Some(controller.into()),
+            priority: None,
+            data: fnv_nif::anim::TrackData::Other("NiFloatInterpolator".into()),
+            bools: None,
+            controller_id: None,
+            values: None,
+            interpolator_id: None,
+        }
+    }
+
+    fn sequence(name: &str, cycle_type: i64, stop: f32, tracks: Vec<fnv_nif::anim::Track>) -> fnv_nif::anim::Sequence {
+        fnv_nif::anim::Sequence { block: 0, name: Some(name.into()), start_time: 0.0, stop_time: stop, frequency: 1.0, cycle_type, accum_root_name: None, text_keys: Vec::new(), tracks }
+    }
+
+    fn systems(names: &[&str]) -> HashSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// #7223: a model whose only sequence, `Forward`, has particle tracks alone (Point
+    /// Lookout's ceiling-crash dust: the emitter's birth rate, speed and gravity) gets it
+    /// as a group a script can play, played once over the sequence's own time; nothing
+    /// plays it from load (no Idle among them).
+    #[test]
+    fn a_particle_only_forward_is_a_group_scripts_play() {
+        let seqs = [sequence("Forward", 2, 4.92, vec![
+            psys_track("PCloudRocks", "NiPSysEmitterCtlr"),
+            psys_track("PCloudRocks", "NiPSysEmitterSpeedCtlr"),
+            psys_track("PCloudSmokeCeiling", "NiPSysGravityStrengthCtlr"),
+        ])];
+        let groups = particle_only_groups(&seqs, &systems(&["PCloudRocks", "PCloudSmokeCeiling"]), |_: &Clip| false);
+        assert_eq!(groups.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Forward"]);
+        let forward = &groups[0];
+        assert_eq!((forward.start, forward.stop, forward.cycle_type), (0.0, 4.92, 2), "the sequence's own timing, played once");
+        assert!(forward.check().is_ok(), "a clip with no transform track still plays");
+        assert_eq!(forward.emitters.iter().map(|e| e.system.as_str()).collect::<Vec<_>>(), ["PCloudRocks"]);
+        assert!(particle_idle(&groups).is_none(), "silent until a script asks");
+        let rig = Rig { nodes: Vec::new(), shapes: Vec::new(), idle: None, door: None, groups, effect: None };
+        assert!(rig.has_script_groups(), "the reference is rigged for PlayGroup");
+    }
+
+    /// #7223: a model whose particle-only sequence is just its Idle (or SpecialIdle) is
+    /// left as it was: no group, so it stays unrigged and its emitters run from load on
+    /// their own.
+    #[test]
+    fn a_particle_only_idle_alone_is_left_unrigged() {
+        let set = systems(&["PFire01"]);
+        for name in ["Idle", "SpecialIdle", "idle"] {
+            let seqs = [sequence(name, 0, 2.0, vec![psys_track("PFire01", "NiPSysEmitterCtlr")])];
+            assert!(particle_only_groups(&seqs, &set, |_: &Clip| false).is_empty(), "{name}");
+        }
+    }
+
+    /// #7223: with a scripted particle-only group beside it, a particle-only Idle comes
+    /// along and is what the rig plays from load, so its emitters keep running.
+    #[test]
+    fn a_particle_only_idle_beside_a_scripted_group_plays_from_load() {
+        let set = systems(&["PSmoke", "PDust"]);
+        let seqs = [
+            sequence("Idle", 0, 3.0, vec![psys_track("PSmoke", "NiPSysEmitterCtlr")]),
+            sequence("Forward", 2, 9.9, vec![psys_track("PDust", "NiPSysEmitterCtlr")]),
+        ];
+        let groups = particle_only_groups(&seqs, &set, |_: &Clip| false);
+        assert_eq!(groups.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Idle", "Forward"]);
+        assert_eq!(particle_idle(&groups).map(|c| c.name), Some("Idle".to_string()));
+        // A SpecialIdle stands in for a missing Idle.
+        let seqs = [
+            sequence("SpecialIdle", 0, 3.0, vec![psys_track("PSmoke", "NiPSysEmitterCtlr")]),
+            sequence("Left", 2, 1.0, vec![psys_track("PDust", "NiPSysEmitterCtlr")]),
+        ];
+        assert_eq!(particle_idle(&particle_only_groups(&seqs, &set, |_: &Clip| false)).map(|c| c.name), Some("SpecialIdle".to_string()));
+    }
+
+    /// #7223: only tracks on a particle system of the file count, and only `NiPSys…`
+    /// controllers; a sequence the usual test already counts (it moves something) is
+    /// not taken twice.
+    #[test]
+    fn only_the_files_particle_tracks_make_a_particle_group() {
+        let set = systems(&["PCloudDoorDust"]);
+        let other_system = [sequence("Forward", 2, 1.0, vec![psys_track("NotInFile", "NiPSysEmitterCtlr")])];
+        assert!(particle_only_groups(&other_system, &set, |_: &Clip| false).is_empty(), "a system the file does not have");
+        let not_particles = [sequence("Forward", 2, 1.0, vec![psys_track("PCloudDoorDust", "NiFloatExtraDataController")])];
+        assert!(particle_only_groups(&not_particles, &set, |_: &Clip| false).is_empty(), "not a particle controller");
+        let unnamed = [sequence("", 2, 1.0, vec![psys_track("PCloudDoorDust", "NiPSysEmitterCtlr")])];
+        assert!(particle_only_groups(&unnamed, &set, |_: &Clip| false).is_empty(), "no name, nothing a script can ask for");
+        let moving = [sequence("Forward", 2, 1.0, vec![psys_track("PCloudDoorDust", "NiPSysEmitterCtlr")])];
+        assert!(particle_only_groups(&moving, &set, |c: &Clip| c.name == "Forward").is_empty(), "already a group");
+    }
 
     /// A key made ahead is the key `models_ready` makes for the same path and list, the
     /// path written in any case or separator.

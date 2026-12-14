@@ -93,6 +93,8 @@ pub enum Kind {
     Actors,
     /// Proximity voice (`crate::voice`): unreliable frames, guest to host.
     Voice,
+    /// Optional item-use animations (`crate::item_use`): unreliable kind-32 lane in both directions.
+    ItemUse,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
     Item(u8),
 }
@@ -130,6 +132,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Door => copies(8.0, 4.0),
         Kind::Revive | Kind::ReviveAnswer => copies(3.0, 1.0),
         Kind::Voice => Some(crate::voice::RATE),
+        Kind::ItemUse => Some(crate::item_use::RATE),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
         Kind::Rel => r(300.0, 1.5 * REL_PACKETS as f32 * TICKS),
@@ -478,6 +481,12 @@ impl Guard {
             // The sender is the guest its address belongs to; a frame naming another
             // player, or over the size, is dropped (`crate::voice::check`).
             Msg::Voice(f) => match peer.map(|id| crate::voice::check(id, f)) {
+                Some(Ok(())) | None => Ok(None),
+                Some(Err(_)) => Err(Reason::Bounds),
+            },
+            // The sender is the guest its address belongs to; a use naming another player
+            // or an unknown kind is dropped (`crate::item_use::check`).
+            Msg::ItemUse(u) => match peer.map(|id| crate::item_use::check(id, u)) {
                 Some(Ok(())) | None => Ok(None),
                 Some(Err(_)) => Err(Reason::Bounds),
             },
@@ -1111,5 +1120,32 @@ mod tests {
         let stats = g.stats();
         assert_eq!(stats.dropped, vec![(Kind::State, Reason::Bounds, 1), (Kind::State, Reason::Rule("falling"), 1), (Kind::Item(4), Reason::Rule("short"), 1)]);
         assert_eq!(stats.bad, vec![(1, 3)]);
+    }
+
+    #[test]
+    fn item_use_checks_sender_kind_and_rate() {
+        use crate::item_use::{use_kind, ItemUse};
+        let mut g = Guard::default();
+        let now = Instant::now();
+        let mut good = Msg::ItemUse(ItemUse { player: 1, seq: 0, kind: use_kind::EAT });
+        assert_eq!(check(&mut g, &mut good, now), Verdict::Accept);
+        for mut bad in [
+            Msg::ItemUse(ItemUse { player: 0, seq: 1, kind: use_kind::EAT }),
+            Msg::ItemUse(ItemUse { player: 2, seq: 2, kind: use_kind::DRINK }),
+            Msg::ItemUse(ItemUse { player: 1, seq: 3, kind: use_kind::NONE }),
+            Msg::ItemUse(ItemUse { player: 1, seq: 4, kind: use_kind::INJECT + 1 }),
+        ] {
+            assert_eq!(check(&mut g, &mut bad, now), refused(Reason::Bounds), "{bad:?}");
+        }
+        assert_eq!(g.bad(1), 4);
+        let mut limited = false;
+        for seq in 10..200 {
+            let mut m = Msg::ItemUse(ItemUse { player: 1, seq, kind: use_kind::INJECT });
+            if check(&mut g, &mut m, now) == refused(Reason::Rate) {
+                limited = true;
+                break;
+            }
+        }
+        assert!(limited, "item-use rate bucket must bound floods");
     }
 }

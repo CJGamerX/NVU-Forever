@@ -287,6 +287,10 @@ pub struct Graphics {
     /// switch; `NVF_SSGI=1`/`0`/`debug` overrides it in a build with the developer aids)
     /// [design, #3827].
     pub ssgi: bool,
+    /// Screen-space reflections on authored materials (surface_buffer/reflect.rs; off in every
+    /// preset, fixed at the start, the row on with a reflection cube puts the thin surface buffer
+    /// on and keeps the world view HDR) [design, #6151].
+    pub screen_space_reflections: bool,
     /// The sun's light in the air (medium_air_demand.rs; a prototype, off in every preset)
     /// [design, #3032 stage 3].
     pub volumetric_light: bool,
@@ -347,7 +351,7 @@ impl Reflections {
 /// The keys of `--graphics-only`: the settings page's switches and the anti-aliasing,
 /// shadow-filter, full-detail, distant-object, cloud-level, reflection and bounce-look choices
 /// that are not vanilla's, in the order of [`Graphics::describe`].
-pub const KEYS: [&str; 41] = [
+pub const KEYS: [&str; 42] = [
     "ambient-occlusion",
     "fine-shadows",
     "bloom",
@@ -382,6 +386,7 @@ pub const KEYS: [&str; 41] = [
     "physical-pbr",
     "subsurface-scattering",
     "ssgi",
+    "screen-space-reflections",
     "distant-lights",
     "authored-reflections-scene",
     "rt-bounce-light",
@@ -475,6 +480,9 @@ impl Graphics {
             physical_pbr: false,
             subsurface_scattering: false,
             ssgi: false,
+            // Off in every preset: an experiment of our own [design, #6151; the fork owner's
+            // decision, 2026-12-12].
+            screen_space_reflections: false,
             // Off in every preset: a prototype of our own [design, #3032 stage 3].
             volumetric_light: false,
             // Off in every preset: additions of our own that need ray tracing [design, #3009].
@@ -535,6 +543,7 @@ impl Graphics {
             "physical-pbr" => &mut self.physical_pbr,
             "subsurface-scattering" => &mut self.subsurface_scattering,
             "ssgi" => &mut self.ssgi,
+            crate::surface_buffer::reflect::KEY => &mut self.screen_space_reflections,
             AUTHORED_MATERIALS_KEY => &mut self.authored_materials,
             "distant-lights" => &mut self.distant_lights,
             "volumetric-light" => &mut self.volumetric_light,
@@ -635,6 +644,7 @@ impl Graphics {
             (self.physical_pbr, "physical PBR lighting"),
             (self.subsurface_scattering, "subsurface scattering"),
             (self.ssgi, "screen-space global illumination"),
+            (self.screen_space_reflections, "screen-space reflections on authored materials"),
             (self.distant_lights, "distant lights"),
             (self.rt_bounce_light, "ray-traced bounce light"),
             (self.rt_bounce_light && self.rt_bounce_outdoors, "ray-traced bounce light outdoors"),
@@ -1368,7 +1378,9 @@ fn apply(
         // the glow and the upscaler say [design, #3032 decision 10]; the light in the air of
         // stage 3 likewise.
         // Physical lighting works on linear light up to the tonemapper (§3.25).
-        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) {
+        // The screen-space reflections (#6151) read the surface buffer, which HDR views alone get
+        // (surface_buffer.rs `decide`), and add to the picture in linear light.
+        if temporal || g.volumetric_clouds || scale.is_some() || bilinear.is_some() || hdr || air || nvf_assets::authored::physical_pbr() || crate::ssgi::effective_enabled(g.ssgi) || crate::surface_buffer::reflect::running() {
             e.insert(bevy::camera::Hdr);
         }
         // Eye adaptation (eye_adapt.rs) and the bright pass need the HDR view; each has

@@ -152,6 +152,12 @@ pub struct Archive {
     /// `total_file_name_length`). Empty in canonical archives; 105 bytes in
     /// `Fallout - Voices1.bsa` [observed].
     pub name_block_tail: Vec<u8>,
+    /// The files (folder index, file index) whose stored names cannot give their path:
+    /// the archive has no folder or no file names (flag 0x1 or 0x2 clear), or the names
+    /// do not hash to the hashes stored beside them. Empty in every shipped archive
+    /// [observed: all names match their hashes, docs/spec-notes/bsa.md]. A reader finds
+    /// these by the hashes of the path asked for ([`Archive::find`], #6139).
+    pub hash_only: Vec<(usize, usize)>,
     file: ArchiveFile,
     file_len: u64,
 }
@@ -267,6 +273,20 @@ pub fn name_hash(name: &[u8], is_file: bool) -> u64 {
         h3 = h3.wrapping_mul(0x1003F).wrapping_add(c as u32);
     }
     ((h2.wrapping_add(h3) as u64) << 32) | lo as u64
+}
+
+/// The folder hash and the file hash of `path` (`folder\name`, either slash, any case;
+/// no folder for a file at the archive's top), as an archive's records store them: the
+/// key a file is found by when its stored names cannot give its path
+/// ([`Archive::hash_only`]). `None` when the path has a character the run's code page
+/// cannot write, so no archive can hold it.
+pub fn path_hashes(path: &str) -> Option<(u64, u64)> {
+    let p = path.replace('/', "\\");
+    let (dir, name) = match p.rfind('\\') {
+        Some(i) => (&p[..i], &p[i + 1..]),
+        None => ("", &p[..]),
+    };
+    Some((name_hash(&fnv_util::text::encode(dir)?, false), name_hash(&fnv_util::text::encode(name)?, true)))
 }
 
 fn read_bstring_z(c: &mut Cursor) -> Result<Vec<u8>, BsaError> {
@@ -424,19 +444,25 @@ impl Archive {
             }
         }
         // Consistency checks that drive the work queue; never fatal.
-        for f in &folders {
-            if has_dir_names && name_hash(&f.name, false) != f.hash {
+        let mut hash_only = Vec::new();
+        for (fi, f) in folders.iter().enumerate() {
+            let folder_named = has_dir_names && name_hash(&f.name, false) == f.hash;
+            if has_dir_names && !folder_named {
                 warnings.push(Warning {
                     code: "folder_hash_mismatch",
                     detail: format!("{} stored {:016x}", fnv_util::text::decode(&f.name), f.hash),
                 });
             }
-            for r in &f.files {
-                if has_file_names && name_hash(&r.name, true) != r.hash {
+            for (ri, r) in f.files.iter().enumerate() {
+                let file_named = has_file_names && name_hash(&r.name, true) == r.hash;
+                if has_file_names && !file_named {
                     warnings.push(Warning {
                         code: "file_hash_mismatch",
                         detail: format!("{} stored {:016x}", fnv_util::text::decode(&r.name), r.hash),
                     });
+                }
+                if !(folder_named && file_named) {
+                    hash_only.push((fi, ri));
                 }
                 if r.offset as u64 + r.stored_size() as u64 > file_len {
                     warnings.push(Warning {
@@ -502,7 +528,7 @@ impl Archive {
         for w in &warnings {
             tracing::debug!(code = w.code, detail = %w.detail, "BSA layout anomaly");
         }
-        Ok(Archive { header, folders, warnings, name_block_tail, file: ArchiveFile(file.into()), file_len })
+        Ok(Archive { header, folders, warnings, name_block_tail, hash_only, file: ArchiveFile(file.into()), file_len })
     }
 
     /// The tables' half of [`check`]: every file record's data lies inside the file. An
@@ -528,6 +554,13 @@ impl Archive {
 
     pub fn file_len(&self) -> u64 {
         self.file_len
+    }
+
+    /// Whether the archive stores folder and file names (flags 0x1 and 0x2), so a file's
+    /// path can be read from its tables; without them only the hashes say which file is
+    /// which ([`Archive::hash_only`]).
+    pub fn names_present(&self) -> bool {
+        self.header.archive_flags & flags::DIR_NAMES != 0 && self.header.archive_flags & flags::FILE_NAMES != 0
     }
 
     pub fn entries(&self) -> impl Iterator<Item = Entry<'_>> {
@@ -638,28 +671,29 @@ impl Archive {
         out
     }
 
-    /// Look up a file by full path (case-insensitive, either slash).
+    /// Look up a file by full path (case-insensitive, either slash): by its hashes, then by
+    /// its stored names, except for a file whose names cannot give its path
+    /// ([`Archive::hash_only`]), which the hashes alone find.
     pub fn find(&self, path: &str) -> Option<(usize, usize)> {
+        let (dh, fh) = path_hashes(path)?;
         let p = path.replace('/', "\\");
         let (dir, name) = match p.rfind('\\') {
             Some(i) => (&p[..i], &p[i + 1..]),
             None => ("", &p[..]),
         };
-        let dir_b = fnv_util::text::encode(dir)?;
-        let name_b = fnv_util::text::encode(name)?;
-        let dh = name_hash(&dir_b, false);
-        let fh = name_hash(&name_b, true);
-        let dir_lower: Vec<u8> = dir_b.iter().map(|b| b.to_ascii_lowercase()).collect();
-        let name_lower: Vec<u8> = name_b.iter().map(|b| b.to_ascii_lowercase()).collect();
+        let dir_lower: Vec<u8> = fnv_util::text::encode(dir)?.to_ascii_lowercase();
+        let name_lower: Vec<u8> = fnv_util::text::encode(name)?.to_ascii_lowercase();
         for (fi, f) in self.folders.iter().enumerate() {
             if f.hash != dh {
                 continue;
             }
-            if !f.name.is_empty() && f.name.to_ascii_lowercase() != dir_lower {
-                continue;
-            }
             for (ri, r) in f.files.iter().enumerate() {
-                if r.hash == fh && (r.name.is_empty() || r.name.to_ascii_lowercase() == name_lower) {
+                if r.hash != fh {
+                    continue;
+                }
+                let named = (f.name.is_empty() || f.name.to_ascii_lowercase() == dir_lower)
+                    && (r.name.is_empty() || r.name.to_ascii_lowercase() == name_lower);
+                if named || self.hash_only.contains(&(fi, ri)) {
                     return Some((fi, ri));
                 }
             }
@@ -1431,6 +1465,33 @@ mod tests {
                 }],
             },
         ]
+    }
+
+    /// A path's hashes are its folder's and its name's, in any case and with either slash;
+    /// an archive written with its names has no file found by hash only, one written
+    /// without them has every file so, and its own lookup finds them by hash (#6139).
+    #[test]
+    fn files_without_usable_names_are_found_by_hash() {
+        assert_eq!(path_hashes("Meshes/Clutter\\Cup.NIF"), Some((name_hash(b"meshes\\clutter", false), name_hash(b"cup.nif", true))));
+        assert_eq!(path_hashes("top.txt"), Some((0, name_hash(b"top.txt", true))));
+        let open = |archive_flags: u32| {
+            let mut bytes = Vec::new();
+            write_archive(&mut bytes, archive_flags, 0x3, 0, &sample()).unwrap();
+            let path = std::env::temp_dir().join(format!("fnv-bsa-hash-only-{archive_flags}-{}.bsa", std::process::id()));
+            std::fs::write(&path, &bytes).unwrap();
+            let a = Archive::open(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            a
+        };
+        let named = open(flags::DIR_NAMES | flags::FILE_NAMES);
+        assert!(named.names_present() && named.hash_only.is_empty());
+        let nameless = open(0);
+        assert!(!nameless.names_present());
+        assert_eq!(nameless.hash_only.len(), named.entries().count());
+        for e in named.entries() {
+            assert_eq!(nameless.find(&e.path()), Some((e.folder_index, e.file_index)), "{}", e.path());
+            assert_eq!(nameless.find(&e.path().to_uppercase().replace('\\', "/")), Some((e.folder_index, e.file_index)));
+        }
     }
 
     #[test]
