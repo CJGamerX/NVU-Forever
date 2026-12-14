@@ -1136,6 +1136,16 @@ pub fn pieces_with_fonts(
             };
             roots.iter().flat_map(|&r| lay_out(ui, r, measure, t15).into_iter().map(move |i| (Some(r), i))).collect()
         }
+        // The whole HUD: the mods' tiles are laid out as with the switch off
+        // (`layout_hud_overlay`, a tile's `<locus> &false;` kept), the file's own by
+        // `layout_visible` [design: a mod prompt whose rect turns its locus off and whose
+        // children copy the rect's `x` and `y` stood at twice its place, off the screen,
+        // with the whole menu drawn, and at its place with the switch off].
+        Select::Whole { .. } if ui.menu(HUD_MENU) == Some(menu) && !roots.is_empty() => {
+            let own = layout::layout_visible(ui, menu, measure, t15).into_iter().filter(|i| !under(ui, i.tile, &roots)).map(|i| (None, i));
+            let mods = roots.iter().flat_map(|&r| layout::layout_hud_overlay(ui, r, measure, t15).into_iter().map(move |i| (Some(r), i)));
+            own.chain(mods).collect()
+        }
         Select::Whole { .. } => layout::layout_visible(ui, menu, measure, t15).into_iter().map(|i| (roots.iter().copied().find(|&r| under(ui, i.tile, &[r])), i)).collect(),
     };
     let whole = matches!(select, Select::Whole { .. });
@@ -2955,9 +2965,9 @@ mod tests {
         assert_eq!(drawn["HUDMainMenu/Omitted/Prompt"], (200.0, 100.0));
         assert_eq!(drawn["HUDMainMenu/Outer/Inner/Prompt"], (130.0, 70.0));
 
+        // The mods' tiles stand at the same places with the whole menu drawn.
         let whole = positions(Select::Whole { kept: &[], strip: None });
-        assert_eq!(whole["HUDMainMenu/False/Prompt"], (200.0, 100.0));
-        assert_eq!(whole["HUDMainMenu/Outer/Inner/Prompt"], (230.0, 120.0));
+        assert_eq!(whole, drawn);
     }
 
     #[test]

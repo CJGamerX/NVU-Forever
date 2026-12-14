@@ -1,13 +1,16 @@
-//! The thin surface buffer (#6151, docs/design/graphics-enhanced.md §3.28), slice S1: the
-//! plumbing alone. [design] Extra colour targets that the main opaque pass of the world camera
-//! writes beside the picture, for screen-space passes that need what the depth cannot give
-//! (the first reader, a later slice, is a screen-space reflection pass). The targets are
-//! listed once, in vendored bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`.
+//! The thin surface buffer (#6151, docs/design/graphics-enhanced.md §3.28): slice S1, the
+//! plumbing, and slice S2, the reflection pass's targets and their writers. [design] Extra
+//! colour targets that the main opaque pass of the world camera writes beside the picture, for
+//! screen-space passes that need what the depth cannot give (the first reader, a later slice, is
+//! a screen-space reflection pass). The targets are listed once, in vendored
+//! bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`; their encoding is nvf_assets
+//! `surface_buffer.wesl`'s: the normal, roughness and a mark, and the weight the forward shading
+//! gave the view's reflection cube, written by the NIF main pass where it read the cube (an
+//! authored material, nvf_assets nif_material.wesl); every other shader writes zero ("no data").
 //!
-//! In this slice nothing reads the buffer and no shader writes a value of its own: every
-//! shader that returns bevy_pbr's `FragmentOutput` writes zero ("no surface data"). So it
-//! exists only behind the developer aid [`AID`] (builds with `dev-aids`, as every developer
-//! aid, crate::dev_aids), to measure what the targets cost and to see that nothing changes.
+//! Nothing reads the buffer yet but the developer view ([`view`]), so it exists only behind the
+//! developer aid [`AID`] (or the view's, [`view::AID`]; builds with `dev-aids`, as every
+//! developer aid, crate::dev_aids).
 //!
 //! - **Off** (the aid unset, and every release build): this module adds one start line and no
 //!   system, component, key bit, shader def, target or texture; the pipelines and the composed
@@ -20,9 +23,10 @@
 //!   single-sample view one texture a target, which readers bind; on a multisampled view
 //!   (the presets' default) a target with the view's sample count and a single-sample texture
 //!   it is resolved into, which readers bind (bevy_core_pipeline `NvfSurfaceBuffer::reader_view`
-//!   either way; how it is resolved is the target's `NvfSurfaceResolve`). A change of
-//!   multisampling while playing gives the textures of the new count at the next frame and
-//!   specialises the opaque pipelines again.
+//!   either way; how it is resolved is the target's `NvfSurfaceResolve`: both targets keep sample
+//!   0, copied by [`resolve`] right after the opaque pass). A change of multisampling while
+//!   playing gives the textures of the new count at the next frame and specialises the opaque
+//!   pipelines again.
 //! - **One line** says the decision and why, at the start and again when it changes.
 
 use bevy::camera::Hdr;
@@ -38,6 +42,9 @@ use bevy::render::view::ViewTarget;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
 use crate::fly::FlyCam;
+
+mod resolve;
+pub(crate) mod view;
 
 /// The developer aid: `1` puts the buffer on the world camera's view where [`decide`] allows;
 /// unset, empty or `0` leaves it off. Read once at the start.
@@ -92,19 +99,22 @@ pub(crate) fn decide(asked: bool, samples: u32, samples_supported: bool, hdr: bo
 }
 
 /// Whether every target's format can be drawn with `samples` samples a pixel and, past one,
-/// resolved, given what the adapter says of a format.
+/// resolved, given what the adapter says of a format: a target the pass resolves (`Average`)
+/// needs the format's resolve; one that keeps sample 0 (`FirstSample`) is read as a
+/// multisampled texture instead, which a format that can be multisampled allows.
 pub(crate) fn samples_supported(samples: u32, features: impl Fn(TextureFormat) -> TextureFormatFeatures) -> bool {
     samples <= 1
         || NVF_SURFACE_BUFFER_TARGETS.iter().all(|t| {
             let f = features(t.format).flags;
-            f.sample_count_supported(samples) && f.contains(TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE)
+            f.sample_count_supported(samples) && (t.resolve != NvfSurfaceResolve::Average || f.contains(TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE))
         })
 }
 
 /// The textures of target `target` at a main texture of `size` drawn with `samples` samples:
-/// the multisampled attachment (only past one sample; drawn into, its samples discarded after
-/// the resolve, so it is no texture binding) and the single-sample texture readers bind (the
-/// attachment itself at one sample, the resolve's result past one).
+/// the multisampled attachment (only past one sample; drawn into, and with `Average` its
+/// samples discarded after the pass's resolve, so it is no texture binding, with `FirstSample`
+/// stored and read by [`resolve`]) and the single-sample texture readers bind (the attachment
+/// itself at one sample, the resolve's result past one).
 pub(crate) fn descriptors(target: &NvfSurfaceTarget, size: Extent3d, samples: u32) -> (Option<TextureDescriptor<'static>>, TextureDescriptor<'static>) {
     let resolved = TextureDescriptor {
         label: Some(target.label),
@@ -118,6 +128,7 @@ pub(crate) fn descriptors(target: &NvfSurfaceTarget, size: Extent3d, samples: u3
     };
     let multisampled = (samples > 1).then(|| match target.resolve {
         NvfSurfaceResolve::Average => TextureDescriptor { sample_count: samples, usage: TextureUsages::RENDER_ATTACHMENT, ..resolved.clone() },
+        NvfSurfaceResolve::FirstSample => TextureDescriptor { sample_count: samples, usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING, ..resolved.clone() },
     });
     (multisampled, resolved)
 }
@@ -141,7 +152,7 @@ pub(crate) fn line(decision: Decision, size: Option<UVec2>, samples: u32) -> Str
                 Some(s) => format!("{:.1} MB at {}x{}", bytes_at(s.x, s.y, samples) as f64 / 1e6, s.x, s.y),
                 None => "the size not known yet".to_string(),
             };
-            format!("surface buffer: on ({case}; targets {}; {size}; readers: none yet, developer aid {AID})", formats.join(", "))
+            format!("surface buffer: on ({case}; targets {}; {size}; readers: the developer view alone, developer aids {AID}, {})", formats.join(", "), view::AID)
         }
         Decision::Off(Why::NoReader) => "surface buffer: off: no reader".to_string(),
         Decision::Off(Why::SamplesUnsupported(n)) => format!("surface buffer: off: its formats cannot take {n}x multisampling on this adapter"),
@@ -161,15 +172,38 @@ impl Plugin for SurfaceBufferPlugin {
                 false
             }
         };
+        // The developer view puts the buffer on too: it has nothing to show without it.
+        let shown = match view::asked(crate::dev_aids::var(view::AID).as_deref()) {
+            Ok(shown) => shown,
+            Err(warning) => {
+                warn!("{warning}");
+                None
+            }
+        };
+        let on = on || shown.is_some();
         if !on {
             // Off: the line and nothing else.
             app.add_systems(Startup, || info!("{}", line(Decision::Off(Why::NoReader), None, 1)));
             return;
         }
+        // The passes' shaders, loaded as `embedded://nvforever/<file>` (registered only where the
+        // asset plugin is, as scope_view.rs does for minimal test apps).
+        if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
+            bevy::asset::embedded_asset!(app, "surface_buffer_resolve.wesl");
+            bevy::asset::embedded_asset!(app, "surface_buffer_view.wesl");
+            bevy::asset::embedded_asset!(app, "surface_buffer_count.wesl");
+        }
+        if let Some(channel) = shown {
+            view::build_main(app, channel);
+        }
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .add_systems(ExtractSchedule, extract)
             .add_systems(Render, prepare.in_set(RenderSystems::PrepareResources));
+        resolve::build(render_app);
+        if let Some(channel) = shown {
+            view::build_render(render_app, channel);
+        }
     }
 }
 
@@ -267,16 +301,19 @@ mod tests {
         assert_eq!(decide(true, 4, true, true, false), Decision::Off(Why::NotPerspective));
     }
 
+    /// The two targets keep sample 0 (`FirstSample`): drawing with the sample count is enough,
+    /// no resolve of the format is needed.
     #[test]
     fn the_samples_need_drawing_and_resolving() {
         let with = |flags: TextureFormatFeatureFlags| move |_| TextureFormatFeatures { allowed_usages: TextureUsages::all(), flags };
         let x4 = TextureFormatFeatureFlags::MULTISAMPLE_X4;
         let resolve = TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE;
+        assert!(NVF_SURFACE_BUFFER_TARGETS.iter().all(|t| t.resolve == NvfSurfaceResolve::FirstSample));
         assert!(samples_supported(1, with(TextureFormatFeatureFlags::empty())), "one sample needs nothing");
         assert!(samples_supported(4, with(x4 | resolve)));
-        assert!(!samples_supported(4, with(x4)), "no resolve");
+        assert!(samples_supported(4, with(x4)), "sample 0 is kept by a pass of our own, not the format's resolve");
         assert!(!samples_supported(8, with(x4 | resolve)), "no 8x");
-        assert!(samples_supported(8, with(TextureFormatFeatureFlags::MULTISAMPLE_X8 | resolve)));
+        assert!(samples_supported(8, with(TextureFormatFeatureFlags::MULTISAMPLE_X8)));
     }
 
     #[test]
@@ -284,30 +321,33 @@ mod tests {
         assert_eq!(line(Decision::Off(Why::NoReader), None, 1), "surface buffer: off: no reader");
         assert_eq!(line(Decision::Off(Why::SamplesUnsupported(8)), None, 8), "surface buffer: off: its formats cannot take 8x multisampling on this adapter");
         let on = line(Decision::On, Some(UVec2::new(1920, 1080)), 1);
-        assert!(on.starts_with("surface buffer: on (single-sample; targets Rgb10a2Unorm; 8.3 MB at 1920x1080;"), "{on}");
+        assert!(on.starts_with("surface buffer: on (single-sample; targets Rgb10a2Unorm, Rgba8Unorm; 16.6 MB at 1920x1080;"), "{on}");
         let on = line(Decision::On, Some(UVec2::new(1920, 1080)), 4);
-        assert!(on.starts_with("surface buffer: on (MSAA 4x with resolve; targets Rgb10a2Unorm; 41.5 MB at 1920x1080;"), "{on}");
+        assert!(on.starts_with("surface buffer: on (MSAA 4x with resolve; targets Rgb10a2Unorm, Rgba8Unorm; 82.9 MB at 1920x1080;"), "{on}");
     }
 
-    /// The table in docs/design/graphics-enhanced.md §3.28, for today's one 4-byte target
-    /// (Rgb10a2Unorm; an Rgba8Unorm target takes the same): the samples, plus a resolve texture
-    /// past one sample.
+    /// The table in docs/design/graphics-enhanced.md §3.28, for today's two 4-byte targets
+    /// (Rgb10a2Unorm and Rgba8Unorm, 8 bytes a sample together): the samples, plus a resolve
+    /// texture past one sample.
     #[test]
     fn bytes_per_resolution() {
-        assert_eq!(NVF_SURFACE_BUFFER_TARGETS.len(), 1);
-        assert_eq!(TextureFormat::Rgb10a2Unorm.block_copy_size(None), TextureFormat::Rgba8Unorm.block_copy_size(None));
+        assert_eq!(NVF_SURFACE_BUFFER_TARGETS.len(), 2);
+        assert_eq!(TextureFormat::Rgb10a2Unorm.block_copy_size(None), Some(4));
+        assert_eq!(TextureFormat::Rgba8Unorm.block_copy_size(None), Some(4));
         let (hd, uhd) = (1920 * 1080u64, 3840 * 2160u64);
-        assert_eq!(bytes_at(1920, 1080, 1), 4 * hd); // 8.3 MB
-        assert_eq!(bytes_at(3840, 2160, 1), 4 * uhd); // 33.2 MB
-        assert_eq!(bytes_at(1920, 1080, 4), 4 * hd * 5); // 41.5 MB
-        assert_eq!(bytes_at(3840, 2160, 4), 4 * uhd * 5); // 165.9 MB
-        assert_eq!(bytes_at(1920, 1080, 8), 4 * hd * 9); // 74.6 MB
-        assert_eq!(bytes_at(3840, 2160, 8), 4 * uhd * 9); // 298.6 MB
+        assert_eq!(bytes_at(1920, 1080, 1), 8 * hd); // 16.6 MB
+        assert_eq!(bytes_at(3840, 2160, 1), 8 * uhd); // 66.4 MB
+        assert_eq!(bytes_at(1920, 1080, 2), 8 * hd * 3); // 49.8 MB
+        assert_eq!(bytes_at(1920, 1080, 4), 8 * hd * 5); // 82.9 MB
+        assert_eq!(bytes_at(3840, 2160, 4), 8 * uhd * 5); // 331.8 MB
+        assert_eq!(bytes_at(1920, 1080, 8), 8 * hd * 9); // 149.3 MB
+        assert_eq!(bytes_at(3840, 2160, 8), 8 * uhd * 9); // 597.2 MB
     }
 
     /// A single-sample view: one texture a target, drawn into and bound by readers. A
-    /// multisampled view: the attachment with the view's sample count (not bound) and a
-    /// single-sample resolve texture of the same size and format, which readers bind.
+    /// multisampled view: the attachment with the view's sample count, stored and bound by the
+    /// first-sample resolve, and a single-sample texture of the same size and format that the
+    /// resolve draws and readers bind.
     #[test]
     fn target_descriptors_per_sample_count() {
         let size = Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 };
@@ -315,35 +355,45 @@ mod tests {
             let (none, single) = descriptors(target, size, 1);
             assert!(none.is_none());
             assert_eq!((single.sample_count, single.size, single.format), (1, size, target.format));
-            assert!(single.usage.contains(TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING));
+            assert_eq!(single.usage, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING);
             for samples in [2, 4, 8] {
                 let (multisampled, resolved) = descriptors(target, size, samples);
                 let multisampled = multisampled.expect("an attachment with the view's samples");
                 assert_eq!((multisampled.sample_count, multisampled.size, multisampled.format), (samples, size, target.format));
-                assert_eq!(multisampled.usage, TextureUsages::RENDER_ATTACHMENT, "drawn into and resolved, never bound");
+                assert_eq!(multisampled.usage, TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING, "drawn into, then read by the resolve");
                 assert_eq!(resolved, single, "the resolve texture is the single-sample view's texture");
             }
         }
     }
 
     /// The list of targets and `FragmentOutput`'s members under the def agree: one
-    /// `nvf_surface_<n>` member a target, at locations 1, 2, ... in the list's order.
+    /// `nvf_surface_<n>` member a target, at locations 1, 2, ... in the list's order; and the
+    /// first-person shapes' own output struct (nvf-assets nif_material.wesl) has the same members.
     #[test]
     fn the_targets_match_forward_io() {
-        let source = include_str!("../../vendor/bevy_pbr/src/render/forward_io.wesl").replace("\r\n", "\n");
-        let start = source.find("struct FragmentOutput {").expect("FragmentOutput");
-        let body = &source[start..start + source[start..].find("\n}").expect("its end")];
-        let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.starts_with("//")).collect();
-        let members: Vec<&str> = lines.iter().copied().filter(|l| l.contains("nvf_surface_")).collect();
-        assert_eq!(members.len(), NVF_SURFACE_BUFFER_TARGETS.len(), "{members:?}");
-        for (n, member) in members.iter().enumerate() {
-            assert_eq!(*member, format!("@location({}) nvf_surface_{n}: vec4<f32>,", n + 1));
-            let at = lines.iter().position(|l| l == member).unwrap();
-            assert_eq!(lines[at - 1], format!("@if({NVF_SURFACE_BUFFER_DEF})"), "the member is under the def");
+        for (file, start_at) in [
+            (include_str!("../../vendor/bevy_pbr/src/render/forward_io.wesl"), "struct FragmentOutput {"),
+            (include_str!("../../nvf-assets/src/nif_material.wesl"), "struct FirstPersonOutput {"),
+        ] {
+            let source = file.replace("\r\n", "\n");
+            let start = source.find(start_at).expect(start_at);
+            let body = &source[start..start + source[start..].find("\n}").expect("its end")];
+            let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.starts_with("//")).collect();
+            let members: Vec<&str> = lines.iter().copied().filter(|l| l.contains("nvf_surface_")).collect();
+            assert_eq!(members.len(), NVF_SURFACE_BUFFER_TARGETS.len(), "{start_at} {members:?}");
+            for (n, member) in members.iter().enumerate() {
+                assert_eq!(*member, format!("@location({}) nvf_surface_{n}: vec4<f32>,", n + 1));
+                let at = lines.iter().position(|l| l == member).unwrap();
+                assert_eq!(lines[at - 1], format!("@if({NVF_SURFACE_BUFFER_DEF})"), "the member is under the def");
+            }
         }
         for (n, target) in NVF_SURFACE_BUFFER_TARGETS.iter().enumerate() {
             assert_eq!(target.label, format!("nvf_surface_{n}"));
         }
+        // The encoding's formats (nvf-assets surface_buffer.wesl): 10-10-10-2 for the normal,
+        // roughness and mark, 8 bits a channel for the weight.
+        assert_eq!(NVF_SURFACE_BUFFER_TARGETS[0].format, TextureFormat::Rgb10a2Unorm);
+        assert_eq!(NVF_SURFACE_BUFFER_TARGETS[1].format, TextureFormat::Rgba8Unorm);
     }
 
     fn fragment(key: MeshPipelineKey) -> (Vec<ShaderDefVal>, Vec<Option<ColorTargetState>>) {
@@ -368,8 +418,9 @@ mod tests {
         }
     }
 
-    /// The opt-out keeps the targets (a pipeline names every attachment of its pass) and writes
-    /// none of them; the main target is untouched, and without the bit nothing changes.
+    /// The opt-out (no caller since the first-person shapes write "no data" themselves) keeps the
+    /// targets (a pipeline names every attachment of its pass) and writes none of them; the main
+    /// target is untouched, and without the bit nothing changes.
     #[test]
     fn writes_off_keeps_the_targets_unwritten() {
         let descriptor = |key| {

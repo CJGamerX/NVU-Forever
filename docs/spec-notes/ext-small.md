@@ -216,8 +216,9 @@ conflicting INI, unknown/string/malformed fallback, current changes and restore
 rebinding; actual ammunition totals across parent, child and Hardcore-mode choices;
 actual Pip-Boy stack weight/value; and settings/startup/restored caches through
 the existing handoff. The opt-in selector requires a dedicated
-`NVF_STEWIE_PROFILE_HOME`, `--ignored` and `--test-threads=1`; skipping it supplies
-no validation evidence.
+`NVF_STEWIE_PROFILE_HOME`, `--ignored` and `--test-threads=1`; since #7904 the ordinary
+control `stewie_profile_controls_run_each_in_a_fresh_process` runs it that way in a
+process of its own on every test run.
 
 [implementation evidence: head `68a9c978`, 2026-11-17] The
 [natural hosted run](https://github.com/LootJunkieAzza/NVForever/actions/runs/44155882635)

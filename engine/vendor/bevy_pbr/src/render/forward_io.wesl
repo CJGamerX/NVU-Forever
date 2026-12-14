@@ -123,4 +123,6 @@ struct FragmentOutput {
     // mesh pipeline pushes with `MeshPipelineKey::NVF_SURFACE_BUFFER`. Unset, it is zero.
     @if(NVF_SURFACE_BUFFER)
     @location(1) nvf_surface_0: vec4<f32>,
+    @if(NVF_SURFACE_BUFFER)
+    @location(2) nvf_surface_1: vec4<f32>,
 }
