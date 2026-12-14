@@ -2260,17 +2260,11 @@ const PHYSICAL_PBR_NOTE: &str = "On: light, sky, fog and exposure follow physica
 pub(crate) enum PhysicalAsk {
     /// The developer aid `NVF_PHYSICAL_PBR=1` or `0`: taken as it is, for comparing.
     Forced(bool),
-    /// The INI's stored row (the settings page's choice), on or off.
-    Stored(bool),
-    /// The command line's state (`--graphics-only physical-pbr`, or no INI read).
-    CommandLine(bool),
-}
-
-impl PhysicalAsk {
-    /// Whether Physical lighting is asked on, wherever the ask came from.
-    fn on(self) -> bool {
-        matches!(self, Self::Forced(true) | Self::Stored(true) | Self::CommandLine(true))
-    }
+    /// The settings' own choice, on or off: the INI's stored row or the command line's
+    /// (`--graphics-only physical-pbr`), by `switch_after_ini`'s precedence. #7721 told the
+    /// two apart, as only the stored row was held off without a material pack; with that
+    /// undone they start alike, so they are one variant.
+    Asked(bool),
 }
 
 /// The run's asked-for Physical PBR lighting, before the start line says whether a material
@@ -2281,19 +2275,9 @@ pub(crate) fn physical_pbr_asked(command_line: bool, given: Option<&nvf_play::se
     if let Some(v) = crate::dev_aids::var("NVF_PHYSICAL_PBR") {
         return PhysicalAsk::Forced(v.trim() == "1");
     }
-    let Some(given) = given else { return PhysicalAsk::CommandLine(command_line) };
+    let Some(given) = given else { return PhysicalAsk::Asked(command_line) };
     let stored = stored_at_start("physical-pbr").and_then(|v| nvf_play::settings::parse_switch(&v));
-    physical_ask_of(command_line, stored, given)
-}
-
-/// [`physical_pbr_asked`]'s choice between the command line and the INI's `stored` row, by
-/// `switch_after_ini`'s precedence: the stored state unless the command line keeps its own
-/// (a test run that named `--graphics-only`).
-fn physical_ask_of(command_line: bool, stored: Option<bool>, given: &nvf_play::settings::GivenSwitches) -> PhysicalAsk {
-    match stored {
-        Some(v) if given.keeping("--graphics-only").is_none() => PhysicalAsk::Stored(v),
-        _ => PhysicalAsk::CommandLine(command_line),
-    }
+    PhysicalAsk::Asked(nvf_play::settings::switch_after_ini(command_line, stored, given, "--graphics-only"))
 }
 
 /// The run's Physical PBR lighting state and its log words: the asked-for state
@@ -2309,13 +2293,14 @@ fn physical_ask_of(command_line: bool, stored: Option<bool>, given: &nvf_play::s
 /// without one, and the issue's blow-out shows only in the picture taken under a visual
 /// preset [observed, #7711: the player's two pictures] [design].
 pub(crate) fn physical_pbr_start(ask: PhysicalAsk, pack: impl FnOnce() -> bool) -> (bool, &'static str) {
-    match (ask, ask.on() && pack()) {
-        (PhysicalAsk::Stored(false) | PhysicalAsk::CommandLine(false), _) => (false, "off"),
+    let pack = matches!(ask, PhysicalAsk::Forced(true) | PhysicalAsk::Asked(true)) && pack();
+    match (ask, pack) {
+        (PhysicalAsk::Asked(false), _) => (false, "off"),
         (PhysicalAsk::Forced(false), _) => (false, "off (NVF_PHYSICAL_PBR=0)"),
         (PhysicalAsk::Forced(true), true) => (true, "on (NVF_PHYSICAL_PBR=1; material pack under textures\\pbr\\)"),
         (PhysicalAsk::Forced(true), false) => (true, "on (NVF_PHYSICAL_PBR=1; no material pack: the game's own textures)"),
-        (_, true) => (true, PHYSICAL_PBR_ON_PACK),
-        (_, false) => (true, PHYSICAL_PBR_ON_NO_PACK),
+        (PhysicalAsk::Asked(true), true) => (true, PHYSICAL_PBR_ON_PACK),
+        (PhysicalAsk::Asked(true), false) => (true, PHYSICAL_PBR_ON_NO_PACK),
     }
 }
 
@@ -4597,36 +4582,21 @@ dlss-model=Preset K
     #[test]
     fn physical_lighting_starts_as_asked_with_or_without_a_material_pack() {
         use PhysicalAsk::*;
-        for ask in [Stored(true), CommandLine(true)] {
-            assert_eq!(physical_pbr_start(ask, || true), (true, "on (material pack under textures\\pbr\\)"), "{ask:?} with a pack");
-            assert_eq!(physical_pbr_start(ask, || false), (true, "on (no material pack: the game's own textures)"), "{ask:?} without a pack: still on");
-        }
+        assert_eq!(physical_pbr_start(Asked(true), || true), (true, "on (material pack under textures\\pbr\\)"), "with a pack");
+        assert_eq!(physical_pbr_start(Asked(true), || false), (true, "on (no material pack: the game's own textures)"), "without a pack: still on");
         assert_eq!(physical_pbr_start(Forced(true), || false), (true, "on (NVF_PHYSICAL_PBR=1; no material pack: the game's own textures)"), "the developer aid forces it on");
         assert_eq!(physical_pbr_start(Forced(true), || true), (true, "on (NVF_PHYSICAL_PBR=1; material pack under textures\\pbr\\)"));
         assert_eq!(physical_pbr_start(Forced(false), || true), (false, "off (NVF_PHYSICAL_PBR=0)"), "the developer aid forces it off");
-        assert_eq!(physical_pbr_start(Stored(false), || true), (false, "off"));
-        for ask in [Stored(false), CommandLine(false), Forced(false)] {
+        assert_eq!(physical_pbr_start(Asked(false), || true), (false, "off"));
+        for ask in [Asked(false), Forced(false)] {
             assert!(!physical_pbr_start(ask, || panic!("the pack is asked only for an on")).0, "{ask:?}");
         }
         // Every on line still holds the words the smoke scenarios look for.
-        for ask in [Stored(true), CommandLine(true), Forced(true)] {
+        for ask in [Asked(true), Forced(true)] {
             for pack in [true, false] {
                 assert!(physical_pbr_start(ask, || pack).1.starts_with("on"), "{ask:?} {pack}");
             }
         }
-    }
-
-    /// Where the asked-for state comes from (#7711): the INI's stored row over the command
-    /// line, unless a test run named `--graphics-only` (it keeps the command line's), as
-    /// `switch_after_ini` decides for the other start-time rows.
-    #[test]
-    fn physical_lightings_ask_is_the_stored_row_unless_the_command_line_keeps_its_own() {
-        let given = |given: &[&str], win| GivenSwitches { given: given.iter().map(|g| g.to_string()).collect(), win };
-        assert_eq!(physical_ask_of(false, Some(true), &given(&[], false)), PhysicalAsk::Stored(true));
-        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics-only"], false)), PhysicalAsk::Stored(false), "a player's run: the INI wins");
-        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics-only"], true)), PhysicalAsk::CommandLine(true), "a test run keeps the command line");
-        assert_eq!(physical_ask_of(true, Some(false), &given(&["--graphics"], true)), PhysicalAsk::Stored(false), "another switch keeps nothing of this row");
-        assert_eq!(physical_ask_of(true, None, &given(&[], false)), PhysicalAsk::CommandLine(true), "nothing stored");
     }
 
     /// #7711 undone: the game's page no longer greys Physical lighting for a missing material
