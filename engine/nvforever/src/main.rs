@@ -49,6 +49,7 @@ mod reports;
 mod native_crash;
 mod exit_watch;
 mod log_queue;
+mod lost_exit;
 mod run_end;
 mod stall_watch;
 #[cfg(target_os = "linux")]
