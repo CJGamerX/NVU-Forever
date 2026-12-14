@@ -477,6 +477,8 @@ mod shared_table_tests {
         ("pipboy-blue", "Interface"),
         ("language", "Interface"),
         ("menu-font", "Interface"),
+        ("box-background", "Interface"),
+        ("subtitle-position", "Interface"),
         ("settings-view", "Interface"),
         ("location-load-screens", "Interface"),
         ("head-tracking", "World"),

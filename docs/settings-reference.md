@@ -1097,8 +1097,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `menu-font`: Menu font
 
-- On the page: The menus' letters. Original: the game's own font (Sharp for a language it
-  has no letters for). Sharp: Roboto Condensed, sharp at any resolution, titles bold.
+- On the page: Menus, HUD and minigames, not the Pip-Boy or terminals. Original: the game's font
+  (Sharp for a language it lacks). Sharp: Roboto Condensed, vector lines.
 - In full: Sharp draws the main menu's entries and the pause menu's text (the column, the
   settings page, the load page) with Roboto Condensed (SIL Open Font License 1.1, Fallout 4's
   own interface font), laid out by Bevy's text at the screen's resolution, without kerning or
@@ -1106,15 +1106,62 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   the small print at 24, the titles (the column, the categories, the tab rail, Defaults and
   Back) bold (weight 700, measured from the font's `HVAR` table), each line over a dark glow
   and a drop shadow as the game's own fonts have in their pictures. Original keeps the game's
-  raster font, whose letters are stretched at high resolutions. Default Original [design: owner
-  2026-11-15, the menu overhaul and its second test; 2026-11-16: the vanilla font by default].
-  The game's font has only its code page's 256 letters: where the chosen language's are not
-  among them (Russian on an English install, whose page is Windows-1252) Original draws
-  sharp too, else the words would read as `?`; Sharp draws every letter the font has
-  (Latin and Cyrillic), whatever the install's code page (owner 2026-11-16). The other
-  menus keep the game's font.
+  raster font, whose letters are stretched at high resolutions. Default Original [design: the
+  menu overhaul, #2803]. The game's font has only its code page's 256 letters: where the
+  chosen language's are not among them (Russian on an English install, whose page is
+  Windows-1252) the main and pause menus and Quick Loot draw sharp under Original too, else
+  the words would read as `?`.
+  Sharp also covers the rest of what is drawn over the view (`vector_font::screen_face`):
+  the HUD, the dialogue, message boxes, container and barter (and their "How many?" prompt,
+  drawn from the game's QuantityMenu file by default), crafting, repair, wait, lockpick,
+  character creation, level-up, the character creator, the tutorial, the loading screens'
+  tips, the credits, classic VATS, the weapon and companion wheels, photo mode, the co-op
+  banner and name tags, the frame rate overlay and the minigames (blackjack, roulette, slots,
+  Caravan, poker). Each game font is drawn at the em that gives its capitals font 7's size
+  relation (31 units for font 7's 30-unit 'H'), Futura Caps (font 8) bold and in capitals,
+  each line moved right by as much as the game font's letters start into their pictures
+  (their glow's margin, read from the pictures: about 6 units in font 7, 8 in font 8) so it
+  starts where the game's did [observed: the fonts' pictures in Fallout - Textures2.bsa].
+  Their decorations are drawn in vector at the screen's pixels (`crate::vector_hud`,
+  `crate::vector_menu`): lines 3 units thick (3 pixels at 4K and 50% scale), square ends,
+  one 90-degree triangle for every arrow, edges on the pixel grid, the letters' dark glow,
+  and backings that end on the lines' pixels; the game's pictures come back with Original
+  [design, docs/design/sharp-interface.md]. Original draws every one of these screens as the
+  game's font and pictures always have; only scaling fixes act in both. Left in the game's
+  font: the Pip-Boy's pages and the terminals (their letters are on a screen in the world),
+  the menus drawn from the game's menu files (`[UI] TileMenus`) but the quantity prompt and
+  VATS, and the controller buttons' labels (pictures) [design: menus, HUD and minigames only].
 - Registered in `engine/nvf-play/src/pause.rs` (`MenuFont`), the font in
   `engine/nvf-play/src/vector_font.rs`
+
+### `box-background`: Box background
+
+- On the page: With Menu Font Sharp: how dark the box behind message boxes, the dialogue and
+  the menus is. Quick Loot has its own.
+- A slider: 0% to 100% in steps of 5%; 70% by default, as Quick Loot's. With Menu Font Sharp
+  the message boxes', the dialogue's and the menus' backing is plain black at this darkness
+  with sharp edges, set over the frame only (the game's is a soft dark picture, wider than
+  the box); the dialogue's spoken line and its Goodbye hint have none, only boxes with lines
+  round them do [design, docs/design/sharp-interface.md].
+- Greyed unless Menu Font is Sharp: with Original every box keeps the game's backing (its
+  picture at its own darkness).
+- Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
+
+### `subtitle-position`: Subtitle position
+
+- On the page: With Menu Font Sharp: where the subtitles and the dialogue's words stand, 0%
+  the bottom of the screen, 50% the middle, 100% the top.
+- A slider: 0% to 100% in steps of 1%; 20% by default. With Menu Font Sharp the middle of
+  the HUD's subtitles (their first line's capitals to their last line's foot) and of the
+  dialogue menu's line or choices stands that part of the view's height up from its foot,
+  the whole block, the speaker's name included, kept 15 units (the safe zone) inside the
+  view; the name is bold, centred over the spoken line with an empty line under it, and
+  over the choices box's left end [design, docs/design/sharp-interface.md]. The dialogue's
+  spoken line is centred line by line, as the HUD's subtitles are.
+- Greyed unless Menu Font is Sharp: with Original the subtitles and the dialogue menu keep
+  the game's places.
+- Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
+
 ### `settings-view`: Settings view
 
 - On the page: Simple lists the settings most players change, Advanced every one; the rail's
