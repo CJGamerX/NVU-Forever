@@ -56,12 +56,15 @@ mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
+mod codemod_motion;
+mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
 mod codemod_content;
 mod codemod_hud;
+mod codemod_probe;
 mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
@@ -132,6 +135,7 @@ mod knockouts;
 mod coop;
 mod emote_play;
 mod puppet_pipboy;
+mod puppet_use;
 mod mate_heads;
 mod split;
 mod player_knockdown;
@@ -1908,8 +1912,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(exit) = benchmark.as_ref().and_then(|job| job.skip_if_missing_ttw(&args.plugins)) {
         return exit;
     }
-    // Co-op's lobbies compare load orders by their hash (coop/connect.rs).
-    coop::set_load_order(&args.plugins);
+    // Co-op's lobbies compare load orders by their hash (coop/connect.rs), without a store
+    // edition's own record-less files (coop/edition.rs, #8026): a plugin holds no records
+    // when it has nothing but its header.
+    coop::set_load_order(&opened.plugins.iter().map(|p| coop::LoadOrderEntry { name: p.name.clone(), record_less: p.nodes.len() <= 1 }).collect::<Vec<_>>());
     // No setting names the code page: the plugins' own text says it, else the language
     // Steam installed the game in (a translation mod on an English install keeps its
     // Cyrillic text) (#1443).
@@ -2522,11 +2528,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     nvf_assets::authored::set_enabled(authored);
     // Physical PBR lighting (graphics-enhanced.md §3.25): the run's state by the same rule,
     // fixed before the first shader hook and material; the page's row changes the next start's.
-    // The row's stored choice is held off while the mount has no material pack (#7711,
-    // settings.rs `physical_pbr_start`), and the game's page greys the row for it.
-    let material_pack = game.has_material_pack();
-    app.insert_resource(settings::MaterialPack(material_pack));
-    let (physical_pbr, physical_words) = settings::physical_pbr_start(settings::physical_pbr_asked(graphics.physical_pbr, start_given.as_ref()), || material_pack);
+    // With or without a material pack (settings.rs `physical_pbr_start`); the start line says
+    // which, the pack looked for only when the run asks for Physical lighting.
+    let (physical_pbr, physical_words) = settings::physical_pbr_start(settings::physical_pbr_asked(graphics.physical_pbr, start_given.as_ref()), || game.has_material_pack());
     nvf_assets::authored::set_physical_pbr(physical_pbr);
     let sss = settings::sss_after_ini(graphics.subsurface_scattering, start_given.as_ref());
     nvf_assets::authored::set_sss_enabled(sss);
@@ -3166,6 +3170,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(emote_play::EmotePlayPlugin);
             // The other players' raised Pip-Boy arm on their puppets (puppet_pipboy.rs).
             app.add_plugins(puppet_pipboy::PuppetPipboyPlugin);
+            // The other players' eating, drinking and injecting on their puppets (puppet_use.rs).
+            app.add_plugins(puppet_use::PuppetUsePlugin);
             // The other players' name tags over their drawn heads, seated or not (mate_heads.rs).
             app.add_plugins(mate_heads::MateHeadsPlugin);
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
@@ -3858,6 +3864,18 @@ fn install_code_mods(
         launch.set_phase3h_bridge(bridge3h.clone());
         app.insert_resource(bridge3h);
         app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
+        let bridge4a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p4a::Phase4aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(home) = fnv_install::EngineHome::user() {
+            bridge4a.set_cache_root(home.cache_root.join("codemods").join("mods"));
+        }
+        launch.set_phase4a_bridge(bridge4a.clone());
+        app.insert_resource(bridge4a);
+        app.add_plugins(codemod_motion::CodemodMotionPlugin);
+        app.add_plugins(codemod_rig::CodemodRigPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }

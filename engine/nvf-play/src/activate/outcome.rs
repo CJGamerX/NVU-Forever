@@ -156,7 +156,7 @@ impl Action {
 pub fn prompt(name: &str, action: &Action) -> (String, String) {
     match action {
         Action::Take { count } if *count > 1 => (action.label(), format!("{name} ({count})")),
-        Action::Travel { to: Some(to) } => ("Open".into(), to.clone()),
+        Action::Travel { to: Some(to) } => (verb("sTargetTypeOpenDoor", "Open").into(), to.clone()),
         // [design: "E) Revive <name> (Stimpak)"]
         Action::Revive { with: Some(with) } => (action.label(), format!("{name} ({with})")),
         _ => (action.label(), name.to_string()),

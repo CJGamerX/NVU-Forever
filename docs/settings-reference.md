@@ -1097,8 +1097,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `menu-font`: Menu font
 
-- On the page: The menus' letters. Original: the game's own font (Sharp for a language it
-  has no letters for). Sharp: Roboto Condensed, sharp at any resolution, titles bold.
+- On the page: Menus, HUD and minigames, not the Pip-Boy or terminals. Original: the game's font
+  (Sharp for a language it lacks). Sharp: Roboto Condensed, vector lines.
 - In full: Sharp draws the main menu's entries and the pause menu's text (the column, the
   settings page, the load page) with Roboto Condensed (SIL Open Font License 1.1, Fallout 4's
   own interface font), laid out by Bevy's text at the screen's resolution, without kerning or
@@ -1106,15 +1106,62 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   the small print at 24, the titles (the column, the categories, the tab rail, Defaults and
   Back) bold (weight 700, measured from the font's `HVAR` table), each line over a dark glow
   and a drop shadow as the game's own fonts have in their pictures. Original keeps the game's
-  raster font, whose letters are stretched at high resolutions. Default Original [design: owner
-  2026-11-15, the menu overhaul and its second test; 2026-11-16: the vanilla font by default].
-  The game's font has only its code page's 256 letters: where the chosen language's are not
-  among them (Russian on an English install, whose page is Windows-1252) Original draws
-  sharp too, else the words would read as `?`; Sharp draws every letter the font has
-  (Latin and Cyrillic), whatever the install's code page (owner 2026-11-16). The other
-  menus keep the game's font.
+  raster font, whose letters are stretched at high resolutions. Default Original [design: the
+  menu overhaul, #2803]. The game's font has only its code page's 256 letters: where the
+  chosen language's are not among them (Russian on an English install, whose page is
+  Windows-1252) the main and pause menus and Quick Loot draw sharp under Original too, else
+  the words would read as `?`.
+  Sharp also covers the rest of what is drawn over the view (`vector_font::screen_face`):
+  the HUD, the dialogue, message boxes, container and barter (and their "How many?" prompt,
+  drawn from the game's QuantityMenu file by default), crafting, repair, wait, lockpick,
+  character creation, level-up, the character creator, the tutorial, the loading screens'
+  tips, the credits, classic VATS, the weapon and companion wheels, photo mode, the co-op
+  banner and name tags, the frame rate overlay and the minigames (blackjack, roulette, slots,
+  Caravan, poker). Each game font is drawn at the em that gives its capitals font 7's size
+  relation (31 units for font 7's 30-unit 'H'), Futura Caps (font 8) bold and in capitals,
+  each line moved right by as much as the game font's letters start into their pictures
+  (their glow's margin, read from the pictures: about 6 units in font 7, 8 in font 8) so it
+  starts where the game's did [observed: the fonts' pictures in Fallout - Textures2.bsa].
+  Their decorations are drawn in vector at the screen's pixels (`crate::vector_hud`,
+  `crate::vector_menu`): lines 3 units thick (3 pixels at 4K and 50% scale), square ends,
+  one 90-degree triangle for every arrow, edges on the pixel grid, the letters' dark glow,
+  and backings that end on the lines' pixels; the game's pictures come back with Original
+  [design, docs/design/sharp-interface.md]. Original draws every one of these screens as the
+  game's font and pictures always have; only scaling fixes act in both. Left in the game's
+  font: the Pip-Boy's pages and the terminals (their letters are on a screen in the world),
+  the menus drawn from the game's menu files (`[UI] TileMenus`) but the quantity prompt and
+  VATS, and the controller buttons' labels (pictures) [design: menus, HUD and minigames only].
 - Registered in `engine/nvf-play/src/pause.rs` (`MenuFont`), the font in
   `engine/nvf-play/src/vector_font.rs`
+
+### `box-background`: Box background
+
+- On the page: With Menu Font Sharp: how dark the box behind message boxes, the dialogue and
+  the menus is. Quick Loot has its own.
+- A slider: 0% to 100% in steps of 5%; 70% by default, as Quick Loot's. With Menu Font Sharp
+  the message boxes', the dialogue's and the menus' backing is plain black at this darkness
+  with sharp edges, set over the frame only (the game's is a soft dark picture, wider than
+  the box); the dialogue's spoken line and its Goodbye hint have none, only boxes with lines
+  round them do [design, docs/design/sharp-interface.md].
+- Greyed unless Menu Font is Sharp: with Original every box keeps the game's backing (its
+  picture at its own darkness).
+- Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
+
+### `subtitle-position`: Subtitle position
+
+- On the page: With Menu Font Sharp: where the subtitles and the dialogue's words stand, 0%
+  the bottom of the screen, 50% the middle, 100% the top.
+- A slider: 0% to 100% in steps of 1%; 20% by default. With Menu Font Sharp the middle of
+  the HUD's subtitles (their first line's capitals to their last line's foot) and of the
+  dialogue menu's line or choices stands that part of the view's height up from its foot,
+  the whole block, the speaker's name included, kept 15 units (the safe zone) inside the
+  view; the name is bold, centred over the spoken line with an empty line under it, and
+  over the choices box's left end [design, docs/design/sharp-interface.md]. The dialogue's
+  spoken line is centred line by line, as the HUD's subtitles are.
+- Greyed unless Menu Font is Sharp: with Original the subtitles and the dialogue menu keep
+  the game's places.
+- Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
+
 ### `settings-view`: Settings view
 
 - On the page: Simple lists the settings most players change, Advanced every one; the rail's
@@ -2089,14 +2136,15 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   Reflections on authored materials, every surface keeps the sky's light, the pack's
   materials keep their reflections, and every other surface reflects a blurred sky (the
   sky's diffuse light along the reflection) in place of the sky's sharp reflection; without
-  a pack (asked on the command line) the sky's light, its reflection too, reaches every
-  surface. Needs a material pack (any file under `textures\pbr\`, loose or in an archive): without
-  one the row's choice is held off at the start (the log says
-  `physical PBR: off (no material pack under textures\pbr\)`), and the game's page greys
-  the row ("Needs a material pack (textures\pbr\).") with the choice kept in the INI, so
-  installing a pack brings it back (#7711). The launcher cannot see the load order's
-  archives, so it keeps the row live. `--graphics-only physical-pbr` still turns it on
-  without a pack, and the log says so.
+  a pack the sky's light, its reflection too, reaches every surface. Outfits and armour
+  without a pack's materials are shaded as leather, cloth or metal by their texture's path
+  and their normal map's specular mask (the game's own maps), buckles and metal plates
+  metallic; their cloth sheen comes with Subsurface scattering. Works without a
+  material pack: surfaces keep the game's own textures, and the sky, clouds, air and
+  exposure are the same. The start line in the log says whether a pack (any file under
+  `textures\pbr\`, loose or in an archive) is there:
+  `physical PBR: on (material pack under textures\pbr\)` or
+  `physical PBR: on (no material pack: the game's own textures)`.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.25
 
@@ -2107,9 +2155,9 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - In full: Skin takes pre-integrated scattering with per-vertex curvature and a warm shadow
   edge, and its diffuse light is blurred on the screen; eyes take a cornea clear coat, iris
   depth and lid occlusion; hair takes a strand BSDF along the texture's painted strands;
-  outfits and armour are shaded as leather, cloth or metal by their texture's path and
-  their normal map's specular mask. Greyed while Physical lighting is off, and in the game
-  while the load order has no material pack (Physical lighting is held off then).
+  outfits and armour (shaded as leather, cloth or metal by Physical lighting itself) take
+  a cloth sheen (the game's own maps: no material pack needed).
+  Greyed while Physical lighting is off.
   Read at the start. Off by default and in every preset.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.26
@@ -3211,11 +3259,28 @@ Higher limits can reduce frame rates. Choose a number in
 - Choices: 512, 1024, 2048, 4096, 8192.
 - Registered in `engine/nvforever/src/settings/shader_budget.rs`
 
+## Code Mods › Motion budget
+
+[design, after #7468] Limits of the API 0.4 motion tier (docs/design/code-mods-0.4-animation.md),
+not permissions. Choose a number in `[Settings]`. Asset presets never change these limits.
+
+### `codemod-motion-frame-ms`: Frame time (ms)
+
+- On the page: Most time per frame for all motion mods together. Past it, actors fall back to the game's own animation that frame. Higher can lower frame rates.
+- Choices: 2, 3, 4, 6, 8; 4 by default.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
+### `codemod-motion-cache-mb`: Cache per mod (MiB)
+
+- On the page: Most disk space each motion mod's cache folder may use for data it builds once and keeps. Applies to new cache writes.
+- Choices: 128, 256, 512, 1024, 2048; 512 by default.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
 ## Code Mods
 
 [design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. Only the asset and shader budget
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset, shader and motion budget
 rows belong to the game-wide settings registry.

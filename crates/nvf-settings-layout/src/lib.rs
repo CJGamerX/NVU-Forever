@@ -201,7 +201,7 @@ pub const SECTIONS: &[Section] = &[
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate", "adaptive-quality"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen", "pipboy-native-res"]),
     section("Display", Some("Frame Generation and Latency"), &["frame-generation", "frame-generation-frames", "latency-reduction", "deferred-present"]),
-    section("Display", Some("Interface"), &["language", "menu-font", SETTINGS_VIEW_KEY, "sneak-gauges", "caravan-tips", "location-load-screens", "ui-scale", "menu-scale"]),
+    section("Display", Some("Interface"), &["language", "menu-font", "box-background", "subtitle-position", SETTINGS_VIEW_KEY, "sneak-gauges", "caravan-tips", "location-load-screens", "ui-scale", "menu-scale"]),
     // The crosshair's own category (#6663): the switch first, the style right after it;
     // the look's lists, Own opacity with its Opacity right after it; what shows in each
     // situation; how the spread moves it; then the switches.
@@ -1150,6 +1150,10 @@ pub const SECTIONS: &[Section] = &[
         "codemod-shader-max-statements",
         "codemod-shader-max-expressions",
     ]),
+    section("Code Mods", Some("Motion budget"), &[
+        "codemod-motion-frame-ms",
+        "codemod-motion-cache-mb",
+    ]),
 ];
 
 /// Rows that cannot apply while another row is off: (the row, the row it needs, why), the
@@ -1477,6 +1481,10 @@ pub const NEEDS_CHOICE: &[(&str, &str, &[&str], &str)] = &[
     ("dialogue-hints-v1", "dialogue-theme-v1", &["Field Notes"], "Available with the Field Notes theme."),
     ("coop-router-port", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
     ("coop-relay", "coop-connection", &["Automatic", "Direct only"], "Not with LAN only."),
+    // The game's font keeps upstream's boxes and places: these two apply to the sharp
+    // letters' screens only [design: Menu Font Original draws as upstream].
+    ("box-background", "menu-font", &["Sharp"], "Menu Font Sharp only."),
+    ("subtitle-position", "menu-font", &["Sharp"], "Menu Font Sharp only."),
     // (#7343: the terrain parallax rows are no longer greyed under Terrain anti-tiling; the
     // march runs over its taps, engine terrain.wesl `parallax_shift_taps`. #5135 greyed them
     // while no march ran there.)

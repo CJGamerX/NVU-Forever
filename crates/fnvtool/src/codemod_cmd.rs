@@ -332,6 +332,9 @@ fn scaffold_rust_guest(api: ApiVersion, prefix: &str) -> String {
             )
             .replace("impl CodeMod for MyMod", "impl CodeModV03 for MyMod")
             .replace("export_codemod!(MyMod);", "export_codemod_v03!(MyMod);"),
+        // Not offered by `codemod new` (`ScaffoldRuntime::supported_apis`); `resolve_api`
+        // refuses it before a scaffold is written.
+        ApiVersion::V04 => unreachable!("codemod new does not scaffold API 0.4"),
     }
 }
 
@@ -417,6 +420,7 @@ fn scaffold_in(
         ApiVersion::V03 | ApiVersion::V031 => {
             "path = \"sdk\", version = \"0.1.0\", default-features = false, features = [\"v03\"]"
         }
+        ApiVersion::V04 => unreachable!("codemod new does not scaffold API 0.4"),
     };
     let cargo = include_str!("../../../templates/codemod-rust-template/Cargo.toml").replace(
         "git = \"https://github.com/LootJunkieAzza/NVForever\", branch = \"main\", version = \"0.1.0\", default-features = false",

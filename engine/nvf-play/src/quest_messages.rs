@@ -13,7 +13,7 @@
 //!   `PlayState::Playing`) the area is hidden and its clock stands still, as the corner
 //!   messages' (`crate::corner_messages::held`).
 
-use crate::interface::{amber, at, bc_supported, face, plain_font, set_text, Face, Pictures, Set};
+use crate::interface::{amber, at, bc_supported, plain_font, set_text, Face, Pictures, Set};
 use crate::message_menu::MessagePanel;
 use crate::script_events::{Objective, QuestNotice};
 use crate::sfx::{PlaySound, Sfx};
@@ -27,8 +27,17 @@ use std::collections::{HashMap, VecDeque};
 
 // ---- measured on the owner's screenshots [observed, §4] --------------------------------
 
-/// Where the text starts, from the view's left edge, in the interface's units.
+/// Where the text starts in the original, from the view's left edge, in the interface's
+/// units: `QuestReminder`'s x (hud.md §14), where the tile-drawn copies stand
+/// (`crate::tiles::notices`).
 pub(crate) const TEXT_X: f32 = 45.0;
+/// Where the hand-built lines start in the sharp font ([`sharp_layout`]; the game's font keeps
+/// [`TEXT_X`]): where the health piece's "HP" starts, so they start where it does and the
+/// objectives' boxes stand where its bracket's upright does [design:
+/// the quest lines stood nearer the view's edge than
+/// the health piece; observed: at [`TEXT_X`] the boxes' squares stood 18 units left of the
+/// upright and the letters level with it, on the playtest's screenshot].
+pub(crate) const LINE_X: f32 = crate::hud::MARGIN_X + crate::hud::HP_LABEL_X;
 /// The name's letters carry more glow before them: it starts this much further left.
 pub(crate) const TITLE_X: f32 = -1.5;
 /// The line "Quest added" stands on, and the quest's name.
@@ -287,13 +296,25 @@ pub enum Piece {
     Box { completed: bool, rect: [f32; 4] },
 }
 
-/// The pieces of a line, from the view's top left corner.
+/// The pieces of a line, from the view's top left corner: the game's font's places, from
+/// [`TEXT_X`].
 pub fn layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piece> {
+    layout_from(n, label_font, title_font, TEXT_X)
+}
+
+/// The sharp font's places: from [`LINE_X`], where the health piece's "HP" starts (the game's
+/// font keeps [`layout`]'s).
+pub fn sharp_layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piece> {
+    layout_from(n, label_font, title_font, LINE_X)
+}
+
+/// [`layout`] with the lines starting at `x0`.
+fn layout_from(n: &QuestNotice, label_font: &Font, title_font: &Font, x0: f32) -> Vec<Piece> {
     let mut out = Vec::new();
     match n {
         QuestNotice::Added(name) | QuestNotice::Completed(name) | QuestNotice::Failed(name) | QuestNotice::Discovered(name) => {
             if let Some(line) = label_font.lines(label(n).unwrap_or_default(), None).into_iter().next() {
-                out.push(Piece::Text { set: Set { line, x: TEXT_X, base: LABEL_BASE }, title: false, from: 0.0 });
+                out.push(Piece::Text { set: Set { line, x: x0, base: LABEL_BASE }, title: false, from: 0.0 });
             }
             // The name in capitals (the font has no small letters), set letter by letter
             // so that each can come at its own time.
@@ -301,7 +322,7 @@ pub fn layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piec
             let width = line.width.max(1.0);
             for p in &line.glyphs {
                 let one = Line { glyphs: vec![Placed { x: 0.0, ..*p }], width: title_font.bitmap_glyph(p).advance() };
-                out.push(Piece::Text { set: Set { line: one, x: TEXT_X + TITLE_X + p.x, base: TITLE_BASE }, title: true, from: SWEEP * p.x / width });
+                out.push(Piece::Text { set: Set { line: one, x: x0 + TITLE_X + p.x, base: TITLE_BASE }, title: true, from: SWEEP * p.x / width });
             }
         }
         QuestNotice::Objectives(list) => {
@@ -309,9 +330,9 @@ pub fn layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piec
             let mut base = LIST_BASE;
             for o in list {
                 let [x, y, w, h] = BOX;
-                out.push(Piece::Box { completed: o.completed, rect: [TEXT_X + x, base + y, w, h] });
+                out.push(Piece::Box { completed: o.completed, rect: [x0 + x, base + y, w, h] });
                 for line in label_font.lines(&objective_text(o), Some(WRAP)) {
-                    out.push(Piece::Text { set: Set { line, x: TEXT_X, base }, title: false, from: 0.0 });
+                    out.push(Piece::Text { set: Set { line, x: x0, base }, title: false, from: 0.0 });
                     base += pitch;
                 }
             }
@@ -332,8 +353,8 @@ struct Kit {
 impl Kit {
     fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
         Kit {
-            label: face(LABEL_FONT, plain_font(36.0, 14.0), data, images, bc),
-            title: face(TITLE_FONT, plain_font(52.0, 22.0), data, images, bc),
+            label: crate::interface::screen_face(LABEL_FONT, plain_font(36.0, 14.0), data, images, bc),
+            title: crate::interface::screen_face(TITLE_FONT, plain_font(52.0, 22.0), data, images, bc),
             pictures: Pictures::load(data),
         }
     }
@@ -374,7 +395,8 @@ pub fn over_menus(on: bool, state: Option<crate::PlayState>, pipboy_up: bool, te
 
 fn spawn_area(commands: &mut Commands, n: &QuestNotice, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) {
     let clear = amber(255.0).with_alpha(0.0);
-    let pieces = layout(n, &kit.label.font, &kit.title.font);
+    // The game's font: upstream's places; the sharp letters start where "HP" does.
+    let pieces = if kit.label.vector.is_some() { sharp_layout(n, &kit.label.font, &kit.title.font) } else { layout(n, &kit.label.font, &kit.title.font) };
     let root = Node { position_type: PositionType::Absolute, left: Val::Px(0.0), top: Val::Px(0.0), ..default() };
     commands.spawn((AreaRoot, root, GlobalZIndex(AREA_Z))).with_children(|a| {
         for piece in &pieces {
@@ -387,7 +409,9 @@ fn spawn_area(commands: &mut Commands, n: &QuestNotice, kit: &mut Kit, data: Opt
                     let file = if *completed { DONE_BOX_FILE } else { OPEN_BOX_FILE };
                     match kit.pictures.picture(file, data, images, bc) {
                         Some((image, rect)) => {
-                            a.spawn((at(*x, *y, *w, *h), ImageNode { rect, color: clear, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, Part(0.0)));
+                            // In vector while Sharp (`crate::vector_hud`).
+                            let shape = if *completed { crate::vector_hud::Decoration::QuestBoxDone } else { crate::vector_hud::Decoration::QuestBoxOpen };
+                            a.spawn((at(*x, *y, *w, *h), ImageNode { rect, color: clear, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, Part(0.0), crate::vector_hud::Decor::new(shape)));
                         }
                         // Without the game's picture: a small square where its square is,
                         // faint when open.
@@ -417,7 +441,7 @@ fn draw(
     mut pictures: Query<(&mut ImageNode, &Part)>,
     mut texts: Query<(&mut TextColor, &Part)>,
     mut fills: Query<(&mut BackgroundColor, &Fill)>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
     (state, script, driven, kill_cam, vats, real, tweaks, pipboy, terminal, mut rebuild): (
         Option<Res<State<crate::PlayState>>>,
         Option<Res<crate::script::ScriptState>>,
@@ -467,14 +491,18 @@ fn draw(
     // The HUD's scale changed (split screen): the line on screen is drawn again at it,
     // without its sound again.
     let rebuilt = rebuild.stale();
+    // The Menu Font row changed the letters (`crate::interface::Kept`): the line on screen is
+    // drawn again in the new ones, without its sound [design: a smoke tour,
+    // a line shown before the switch stayed in the old letters].
+    let relettered = kit.get().is_some() && kit.stale();
     let stepped = quests.bypass_change_detection().step(dt);
-    if stepped || rebuilt {
+    if stepped || rebuilt || relettered {
         for (e, _, _) in &roots {
             commands.entity(e).try_despawn();
         }
         if let Some(n) = quests.showing() {
             let bc = bc_supported(formats.as_deref());
-            let kit = kit.get_or_insert_with(|| Kit::load(data.as_deref(), &mut images, bc));
+            let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
             if !stepped {
                 spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc);
                 return;
@@ -604,6 +632,27 @@ mod tests {
             ]
         );
         assert_eq!(p[3], Piece::Box { completed: false, rect: [TEXT_X - 16.0, LIST_BASE + 2.0 * pitch - 21.0, 26.0, 26.0] });
+    }
+
+    /// The sharp letters start where the health piece's "HP" does: the same pieces as the
+    /// game font's, moved across by [`LINE_X`] - [`TEXT_X`].
+    #[test]
+    fn the_sharp_lines_start_where_hp_does() {
+        let (l, t) = fonts();
+        assert_eq!(LINE_X, 63.0);
+        for n in [QuestNotice::Added("Come Fly With Me".into()), objectives(&[("Meet Sunny.", false)])] {
+            let moved: Vec<Piece> = layout(&n, &l, &t)
+                .into_iter()
+                .map(|p| match p {
+                    Piece::Text { mut set, title, from } => {
+                        set.x += LINE_X - TEXT_X;
+                        Piece::Text { set, title, from }
+                    }
+                    Piece::Box { completed, rect: [x, y, w, h] } => Piece::Box { completed, rect: [x + LINE_X - TEXT_X, y, w, h] },
+                })
+                .collect();
+            assert_eq!(sharp_layout(&n, &l, &t), moved);
+        }
     }
 
     #[test]

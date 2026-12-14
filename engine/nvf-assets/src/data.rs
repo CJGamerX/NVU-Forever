@@ -57,8 +57,9 @@ impl GameData {
 
     /// Whether the VFS holds a material pack: any file under `textures\pbr\` (what
     /// `fnv_pbr::PbrIndex::is_empty` says of the index), asked of the built index when there
-    /// is one, else of the VFS's paths without building it (Physical lighting's start rule,
-    /// #7711, asks with Authored materials off too, when the index is never built).
+    /// is one, else of the VFS's paths without building it (Physical lighting's start line,
+    /// nvforever settings.rs `physical_pbr_start`, asks with Authored materials off too, when
+    /// the index is never built).
     pub fn has_material_pack(&self) -> bool {
         match self.pbr.index.get() {
             Some(index) => !index.is_empty(),

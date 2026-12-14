@@ -3622,6 +3622,8 @@ pub fn update_sky(
     ),
     mut last_fair_sun: Local<([f32; 2], Option<[f32; 6]>)>,
 ) {
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::SkyNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::SkyPasses, 1);
     let mut cam = cam;
     // What the image space modifiers on the screen do to the Sunlight Dimmer and the
     // Emissive Mult (image-modifiers.md §11), on top of the image space's.
@@ -3668,6 +3670,9 @@ pub fn update_sky(
         last_fair_sun.1 = Some(preset_key);
     }
     let changed = std::mem::take(&mut sky.changed) || preset_changed;
+    if changed {
+        crate::codemod_probe::add(crate::codemod_probe::K::SkyChanged, 1);
+    }
     if let Some(l) = sky.interior {
         if !changed {
             return;
