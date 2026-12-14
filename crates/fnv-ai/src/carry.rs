@@ -3562,7 +3562,7 @@ impl Ai {
         }
     }
 
-    fn within(&self, feet: Place, place: Place, radius: f32) -> bool {
+    pub(crate) fn within(&self, feet: Place, place: Place, radius: f32) -> bool {
         feet.space == place.space && hdist(feet.pos, place.pos) <= radius.max(self.cfg.arrive) && (feet.pos[2] - place.pos[2]).abs() <= 256.0
     }
 
