@@ -88,7 +88,13 @@ pub const VISUAL_HOSTCALL_FUEL: usize = 16 * 1024;
 /// Per canonical transfer, with room for the full code-mod storage budget.
 const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
-const VISUAL_EPOCHS: u64 = 2;
+/// A visual tick's target (about 1 ms): the frame's visual budget starts a mod's
+/// tick only with this much left.
+const VISUAL_TARGET_EPOCHS: u64 = 2;
+/// Where a visual tick is stopped (about 8 ms of wall time). Wall time includes time
+/// the OS runs other work, so a tick past the target on a busy machine is not stopped:
+/// only a runaway one (#8093).
+const VISUAL_EPOCHS: u64 = 16;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GameTime {
@@ -2782,7 +2788,7 @@ impl Host {
             let Some(tier) = visual.as_mut() else {
                 continue;
             };
-            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_EPOCHS as u32 {
+            if budget.saturating_sub(elapsed()) < EPOCH_PERIOD * VISUAL_TARGET_EPOCHS as u32 {
                 break;
             }
             tier.set_time(self.time);
