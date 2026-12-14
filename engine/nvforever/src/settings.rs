@@ -1760,6 +1760,19 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
         Setting { key: CLOUDS_KEY, group: GROUP_GRAPHICS, label: "Volumetric clouds (experimental)", note: CLOUDS_NOTE, switches: "--graphics-only", get: |_| false, set: |_, _| {}, slider: None },
         ChoiceList { names: |_| CLOUD_CHOICES.iter().map(|c| (*c).to_string()).collect(), chosen: clouds_chosen, pick: take_clouds, save: clouds_chosen, load: take_clouds, ask_keep: false },
     );
+    // Cloud height (#4727 part B; cloud_height.rs): the archetype clouds' base, Default first,
+    // applied at once (eased while they draw); greyed while they are not drawn
+    // ([`cloud_height_status`]; the launcher by the shared rules, which name the same two rows).
+    app.init_resource::<crate::cloud_height::CloudHeightSetting>();
+    add_choice_list(
+        app,
+        Setting { key: crate::cloud_height::KEY, group: GROUP_GRAPHICS, label: crate::cloud_height::LABEL, note: crate::cloud_height::NOTE, switches: "", get: |_| false, set: |_, _| {}, slider: None },
+        ChoiceList { names: |_| crate::cloud_height::names(), chosen: crate::cloud_height::chosen, pick: crate::cloud_height::take, save: crate::cloud_height::chosen, load: crate::cloud_height::take, ask_keep: false },
+    );
+    nvf_play::settings::set_needs_in_game(app, crate::cloud_height::KEY, |w| {
+        let g = w.get_resource::<Graphics>();
+        cloud_height_status(g.is_some_and(|g| g.volumetric_clouds), g.is_some_and(|g| g.physical_pbr), material_pack(w), nvf_assets::authored::physical_pbr())
+    });
     let switches: [Switch; 27] = [
         (
             "fine-shadows",
@@ -2293,6 +2306,29 @@ pub(crate) fn sss_status(physical_row: bool, pack: bool) -> Option<&'static str>
 
 /// The NEEDS words of the Subsurface scattering row (nvf_settings_layout `NEEDS`).
 pub(crate) const SSS_NEEDS: &str = "Needs Physical Lighting.";
+
+/// The NEEDS words of the Cloud height row while Volumetric clouds is Off (nvf_settings_layout
+/// `NEEDS`).
+pub(crate) const CLOUD_HEIGHT_NEEDS_CLOUDS: &str = "Needs Volumetric Clouds.";
+
+/// What the Cloud height row says while Physical lighting is on but waits for the next start.
+pub(crate) const CLOUD_HEIGHT_RESTART: &str = "After a restart (Physical Lighting)";
+
+/// The Cloud height row's availability in the game (#4727 part B; cloud_height.rs): it moves
+/// only the archetype clouds, drawn while Volumetric clouds is on (`clouds`) under this run's
+/// Physical lighting (`physical_run`), so it is greyed otherwise: by the shared rules' words
+/// (nvf-settings-layout `NEEDS`) while either row is off, by the pack's while the mount has
+/// none (Physical lighting is then held off, #7711), and as waiting for a restart while the
+/// Physical lighting row is on but this run started without it.
+pub(crate) fn cloud_height_status(clouds: bool, physical_row: bool, pack: bool, physical_run: bool) -> Option<&'static str> {
+    if !clouds {
+        return Some(CLOUD_HEIGHT_NEEDS_CLOUDS);
+    }
+    if let Some(why) = sss_status(physical_row, pack) {
+        return Some(why);
+    }
+    (!physical_run).then_some(CLOUD_HEIGHT_RESTART)
+}
 
 /// Where a run's asked-for Physical lighting came from ([`physical_pbr_asked`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4276,6 +4312,7 @@ dlss-model=Preset K
             ("heat-haze", &["--graphics-only"]),
             ("desert-haze", &["--graphics", "--graphics-only"]),
             ("volumetric-clouds", &["--graphics-only"]),
+            (crate::cloud_height::KEY, &[]),
             ("aerial-perspective", &["--graphics", "--graphics-only"]),
             ("night-sky-detail", &["--graphics", "--graphics-only"]),
             ("physical-pbr", &["--graphics-only"]),
@@ -4431,6 +4468,50 @@ dlss-model=Preset K
         let again = ini_app(&path, &ini, UpscalerChoice::Off, GivenSwitches::default());
         assert_eq!(*again.world().resource::<AirStrengthSetting>(), AirStrengthSetting(0.5), "50 % at the next start");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4727 part B: the Cloud height row is a list of its four steps, Default first, kept in
+    /// the INI by name, its note within the page's limit and naming no switch.
+    #[test]
+    fn the_cloud_height_row_is_a_list_kept_by_name() {
+        use crate::cloud_height::{CloudHeightSetting, KEY, LABEL, NOTE};
+        let _offer_probe = crate::dlss_download::TestOfferProbe::new(Some(false));
+        let mut app = rows_app();
+        let i = row(&app, KEY);
+        let s = app.world().resource::<Settings>().list()[i];
+        assert_eq!((s.group, s.label, s.note, s.switches), (GROUP_GRAPHICS, LABEL, NOTE, ""));
+        assert!(NOTE.chars().count() <= 200 && NOTE.ends_with("Not in the original."));
+        let list = app.world().resource::<Settings>().choices(i).expect("a list");
+        assert_eq!((list.names)(app.world()), ["Default", "High", "Higher", "Highest"]);
+        assert_eq!((list.chosen)(app.world()), "Default", "Default at the start");
+        for name in ["High", "Higher", "Highest", "Default"] {
+            assert!((list.pick)(app.world_mut(), name), "{name}");
+            assert_eq!((list.save)(app.world()), name);
+        }
+        let dir = std::env::temp_dir().join(format!("nvf-cloud-height-row-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        let app = ini_app(&path, "[Settings]\ncloud-height=higher\n", UpscalerChoice::Off, GivenSwitches::default());
+        assert_eq!(*app.world().resource::<CloudHeightSetting>(), CloudHeightSetting(2), "the stored choice at the start, any case");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #4727 part B: the Cloud height row moves the archetype clouds only, so it is greyed while
+    /// they are not drawn: Volumetric clouds Off, Physical lighting's row off, no material pack,
+    /// or this run started without Physical lighting.
+    #[test]
+    fn the_cloud_height_row_greys_while_the_archetype_clouds_are_not_drawn() {
+        assert_eq!(cloud_height_status(true, true, true, true), None);
+        assert_eq!(cloud_height_status(false, true, true, true), Some("Needs Volumetric Clouds."));
+        assert_eq!(cloud_height_status(false, false, false, false), Some("Needs Volumetric Clouds."), "the clouds' rule first, as the shared rules list it");
+        assert_eq!(cloud_height_status(true, false, true, true), Some("Needs Physical Lighting."));
+        assert_eq!(cloud_height_status(true, true, false, false), Some(PHYSICAL_PBR_NEEDS));
+        assert_eq!(cloud_height_status(true, true, true, false), Some(CLOUD_HEIGHT_RESTART));
+        // The words are the shared rules' (the launcher's), in their order.
+        let rules = nvf_play::settings_layout::needs(crate::cloud_height::KEY);
+        let words: Vec<(&str, &str)> = rules.iter().map(|r| (r.parent, r.why)).collect();
+        assert_eq!(words, [("volumetric-clouds", CLOUD_HEIGHT_NEEDS_CLOUDS), ("physical-pbr", SSS_NEEDS)]);
     }
 
     /// #3322 review: in the game the Terrain parallax row follows the run's Authored
