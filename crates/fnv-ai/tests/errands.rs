@@ -759,6 +759,104 @@ fn a_flee_package_with_a_location_runs_there_and_one_with_no_threat_stands() {
     assert_eq!(reads(&mut s, "CalmRef"), [18.0, 17.0, 0.0], "nothing to flee: DONE, not fleeing");
 }
 
+/// The homebody's package with a location radius of 500 around the home marker
+/// (150, 1850), the homebody standing at `feet` and the guest, its enemy, at `guest`.
+fn flee_inside_its_area(f: &mut Fixture, feet: [f32; 3], guest: [f32; 3]) -> Sim<'_> {
+    f.data.package_defs.get_mut(&FormId(P_FLEE_HOME)).unwrap().location.as_mut().unwrap().radius = 500;
+    let mut s = sim(f, &[R_HOMEBODY]);
+    s.put(R_HOMEBODY, feet);
+    s.ai.agents.get_mut(&FormId(R_HOMEBODY)).unwrap().walker.feet = feet;
+    s.put(R_GUEST, guest);
+    s.game.start_combat(FormId(R_GUEST), FormId(R_HOMEBODY));
+    s
+}
+
+/// Already inside its location's radius, with an enemy within the flee distance, it
+/// keeps away from the threat within that area instead of stopping there (#7049)
+/// [documented: GECK wiki Flee not Combat Package, "The actor will continue to try to
+/// maintain the distance from the flee target"].
+#[test]
+fn a_flee_package_inside_its_location_area_runs_away_within_it() {
+    let mut f = fixture();
+    let home = [150.0, 1850.0, 0.0];
+    let guest = [50.0, 1950.0, 0.0];
+    let mut s = flee_inside_its_area(&mut f, home, guest);
+    s.run(2.0);
+    let ev = s.events(R_HOMEBODY);
+    let runs = ev.iter().position(|e| matches!(e, AiEvent::FleeRuns { from, .. } if from.0 == R_GUEST)).unwrap_or_else(|| panic!("it runs: {ev:?}"));
+    assert!(!ev[..runs].iter().any(|e| matches!(e, AiEvent::FleeSafe { .. })), "not there at once: {ev:?}");
+    s.run(10.0);
+    let at = s.feet(R_HOMEBODY);
+    assert!(dist(at, guest) > 500.0, "{at:?}");
+    assert!(dist(at, home) <= 500.0, "it stays in the area: {at:?}");
+    assert!(s.goal_met(R_HOMEBODY));
+    // At the far side of the area it stands: no second run.
+    s.run(5.0);
+    let runs = s.events(R_HOMEBODY).iter().filter(|e| matches!(e, AiEvent::FleeRuns { .. })).count();
+    assert_eq!(runs, 1, "{:?}", s.events(R_HOMEBODY));
+}
+
+/// Inside its location's area with no spot of it farther from the threat (the threat
+/// at the area's middle, the actor near its edge), it stands where it is, its goal met.
+#[test]
+fn a_flee_package_boxed_in_its_location_area_stands_and_its_goal_is_met() {
+    let mut f = fixture();
+    let feet = [475.0, 1525.0, 0.0];
+    let mut s = flee_inside_its_area(&mut f, feet, [150.0, 1850.0, 0.0]);
+    s.run(3.0);
+    let ev = s.events(R_HOMEBODY);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::FleeRuns { .. })), "{ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::FleeSafe { from: Some(from), .. } if from.0 == R_GUEST)), "{ev:?}");
+    assert!(dist(s.feet(R_HOMEBODY), feet) < 1.0);
+    assert_eq!(s.ai.agents[&FormId(R_HOMEBODY)].activity, Activity::There);
+    assert!(s.goal_met(R_HOMEBODY));
+}
+
+/// A flee package whose location is its own interior cell keeps away from the threat
+/// within the cell, as inside a location's radius, instead of standing with its goal met
+/// next to it (#7049).
+#[test]
+fn a_flee_package_in_its_location_cell_runs_away_within_it() {
+    let mut f = fixture();
+    f.data.package_defs.get_mut(&FormId(P_FLEE_HOME)).unwrap().location.as_mut().unwrap().kind = fnv_game::package::LocationKind::InCell(Some(FormId(CELL)));
+    let (feet, guest) = ([450.0, 250.0, 0.0], [350.0, 250.0, 0.0]);
+    let mut s = flee_inside_its_area(&mut f, feet, guest);
+    s.run(2.0);
+    let ev = s.events(R_HOMEBODY);
+    let runs = ev.iter().position(|e| matches!(e, AiEvent::FleeRuns { from, .. } if from.0 == R_GUEST)).unwrap_or_else(|| panic!("it runs: {ev:?}"));
+    assert!(!ev[..runs].iter().any(|e| matches!(e, AiEvent::FleeSafe { .. })), "not there at once: {ev:?}");
+    s.run(10.0);
+    let at = s.feet(R_HOMEBODY);
+    assert!(dist(at, guest) > 600.0, "{at:?}");
+    assert_eq!(s.ai.agents[&FormId(R_HOMEBODY)].walker.space, C);
+    assert!(s.goal_met(R_HOMEBODY));
+}
+
+/// Arriving at its spot with the threat still within the flee distance (the guest stands
+/// beside it), it runs on and its goal is not met until it is out of reach (#7049).
+#[test]
+fn a_flee_package_arriving_with_the_threat_near_runs_on() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_COWARD]);
+    s.game.start_combat(FormId(R_GUEST), FormId(R_COWARD));
+    // It runs from the guest at (150, 150) towards (1006, 150); the guest waits beside
+    // that spot.
+    s.run(1.0);
+    assert!(s.events(R_COWARD).iter().any(|e| matches!(e, AiEvent::FleeRuns { .. })), "{:?}", s.events(R_COWARD));
+    let guest = [1006.0, 400.0, 0.0];
+    s.put(R_GUEST, guest);
+    for _ in 0..40 {
+        s.run(0.5);
+        if s.goal_met(R_COWARD) {
+            assert!(dist(s.feet(R_COWARD), guest) > 600.0, "goal met with the threat near: {:?} {:?}", s.feet(R_COWARD), s.events(R_COWARD));
+        }
+    }
+    let runs = s.events(R_COWARD).iter().filter(|e| matches!(e, AiEvent::FleeRuns { .. })).count();
+    assert!(runs >= 2, "{:?}", s.events(R_COWARD));
+    assert!(dist(s.feet(R_COWARD), guest) > 600.0, "{:?}", s.feet(R_COWARD));
+    assert!(s.goal_met(R_COWARD));
+}
+
 #[test]
 fn use_item_at_takes_the_furniture_nearest_its_location_not_the_actor() {
     // The package's location is the first chair (1000, 1000); the far chair (1100, 1000)

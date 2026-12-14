@@ -283,7 +283,9 @@ unknown opcode and value parameters.
 `unmatched_elseif`, `unmatched_endif`, `unknown_opcode`, `raw_params`, `raw_token`,
 `raw_statement`, `misplaced_scriptname`, `begin_inside_block`, `if_open_at_begin`,
 `if_open_at_end`, `end_without_begin`, `statements_outside_blocks`, `unterminated_block`,
-`unterminated_if`. `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
+`unterminated_if`, `nested_too_deep` (a block opened inside `fnv_script::MAX_NESTING` = 128
+open ones: kept as one Raw statement and what it holds left out, so the tree stays shallow
+enough to walk [decision: #7909]). `check::check` adds `ref_count_mismatch`, `compiled_size_mismatch`,
 `duplicate_variable_index`, `undeclared_variable`, `variable_letter_mismatch`,
 `ref_index_out_of_range`, `scrv_undeclared_variable`; `fnvtool script decode` adds
 `remote_variable_unresolved`, `remote_variable_on_local_ref`,
@@ -1286,7 +1288,7 @@ stays open. See [message-menu.md §4](message-menu.md#4-what-nvforever-does).
 `noTargetLookFlag` (4th parameter) is read for who turns to whom (the original turns a
 standing speaker to the target with the flag 1 as with 0 [observed 2026-11-25, observer
 check 218]; ours turns nobody with 1, a difference)
-(docs/design/dialogue-play.md §9); `forceSubtitleFlag` is not (subtitles always show). Since 2026-10-10 the
+(docs/design/dialogue-play.md §9); `forceSubtitleFlag` shows the subtitle out of hearing and with Overheard subtitles off (#7519) [hypothesis: the flag's meaning; observer check 7519-subtitle-defaults]. Since 2026-10-10 the
 choice of the line is shared with conversations (`Game::select_line`,
 docs/spec-notes/dialogue.md §4: quest priority, then stored order, Random stacks picked
 at random, Say Once a Day), and a response is timed in one place

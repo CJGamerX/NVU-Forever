@@ -1081,6 +1081,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679):
         // `PROBE|w4d_06_player_setpersistent_0|p0=1,after0=0,after1=1`; no DLL or source
         // consulted]. The explicit override belongs to the save [design, #3705].
+        // Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+        // contested-rule: set-persistent [observed: w4d_06_player_setpersistent_0] [hypothesis: the save keeps the change; the return value 0]
         "setpersistent" => {
             if let Some(r) = subject {
                 g.set_record_flag_bits(r, fnv_sim::refs::FLAG_PERSISTENT, num(args, 0, 0.0) != 0.0);

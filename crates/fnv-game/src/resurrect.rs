@@ -155,7 +155,7 @@ impl Game<'_> {
             }
             return added.iter().map(|(_, n)| *n as u32).sum();
         }
-        let source = self.runtime_template_source(base, roll_seed(r, rolls), self.leveled_at(r), |d| d.template_inventory).map(|(s, _)| s).filter(|&s| s != base);
+        let source = self.runtime_template_source_id(base, roll_seed(r, rolls), self.leveled_at(r), |d| d.template_inventory).filter(|&s| s != base);
         self.world.set_inventory_source(r, source);
         // A source with no carried items: it carries nothing (but a planted explosive's
         // live unit, `Extra::live`, #1640).
