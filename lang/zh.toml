@@ -2896,3 +2896,8 @@ name = "简体中文"
 "Confirm delete? [Enter/A]   Cancel [Esc/B]" = "确认删除？[Enter/A]   取消 [Esc/B]"
 "CONFIRM" = "确认"
 "CANCEL" = "取消"
+# [design, #6009; engine/nvf-play/src/coop_skip.rs] Co-op: the line under a scene or film the party can skip. Jump is the jump key. {votes} and {needed} are filled in.
+"Jump: skip for everyone" = "跳跃：为所有人跳过"
+"Only the host can skip" = "只有主机可以跳过"
+"Skip: {votes} of {needed}" = "跳过：{votes}/{needed}"
+"(Jump to vote)" = "（跳跃以投票）"

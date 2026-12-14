@@ -1685,3 +1685,8 @@ name = "Русский"
 "Confirm delete? [Enter/A]   Cancel [Esc/B]" = "Удалить шаблон? [Enter/A]   Отмена [Esc/B]"
 "CONFIRM" = "ПОДТВЕРДИТЬ"
 "CANCEL" = "ОТМЕНА"
+# [design, #6009; engine/nvf-play/src/coop_skip.rs] Co-op: the line under a scene or film the party can skip. Jump is the jump key. {votes} and {needed} are filled in.
+"Jump: skip for everyone" = "Прыжок: пропустить для всех"
+"Only the host can skip" = "Пропустить может только хост"
+"Skip: {votes} of {needed}" = "Пропуск: {votes} из {needed}"
+"(Jump to vote)" = "(Прыжок — голосовать)"

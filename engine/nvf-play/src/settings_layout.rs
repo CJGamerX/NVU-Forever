@@ -626,6 +626,8 @@ mod shared_table_tests {
         ("coop-voice-threshold", "Gameplay"),
         ("coop-voice-mic", "Gameplay"),
         ("coop-voice-volume", "Gameplay"),
+        // Who can skip scenes in co-op (`coop_skip.rs`).
+        ("coop-skip-scenes", "Gameplay"),
         // The co-op connection rows (nvforever `coop/net_settings.rs`).
         ("coop-connection", "Gameplay"),
         ("coop-router-port", "Gameplay"),

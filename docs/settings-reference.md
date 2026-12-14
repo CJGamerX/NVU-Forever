@@ -651,7 +651,8 @@ The name-tag rows are what only a co-op game uses; each is greyed while the
 Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.", the shared `NEEDS`
 table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
 
-The host's choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
+Who can skip scenes (`coop-skip-scenes`, below) is the one host's choice on this page: the host's row decides
+for its session. The host's other choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
 players join, the difficulty lock, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
 Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-op and Photo Mode, with Co-op on), and are kept in `coop-lobby.ini` beside
 `NVForever.ini` (module notes of `engine/nvf-play/src/lobby_settings.rs`).
@@ -751,6 +752,23 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   game (at most 2, about 15 KB/s each). Their traffic stays encrypted.
 - Greyed with LAN only.
 - Registered in `engine/nvforever/src/coop/net_settings.rs`
+
+### `coop-skip-scenes`: Who can skip scenes
+
+- On the page: In co-op, Jump skips a scene or film for everyone. Anyone: any player. Vote:
+  most players. Host only: the host. The host's choice is the lobby's.
+- Its choices: Anyone, Vote, Host only (the default). A list of three.
+- In full: what can be skipped is the host's: a film (a script's PlayBink, or the intro) or a
+  script scene that holds the host's movement (an add-on's opening slideshow, the endings'
+  slides). Anyone: the first player's press skips it for the whole party. Vote: each press is
+  a vote and it is skipped once more than half the players in the session have pressed; every
+  player sees the count ("Skip: 1 of 2"), and a player who leaves takes its vote with it.
+  Host only: only the host's press. The press is Jump while the scene holds the player (Esc
+  too, on the host's own film). A film ends at once; a script scene is not cut but runs ten
+  times as fast until it lets the players go, so the game ends up where the scene would have
+  left it. The host's row decides for its session; a guest's row is kept for when it hosts.
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/coop_skip.rs`
 
 ## Display › Screen
 

@@ -194,8 +194,9 @@ pub const SECTIONS: &[Section] = &[
     section("Gameplay", Some("Bug Reports"), &["send-reports", "reports-delete"]),
     // Co-op: its switch, its networking (docs/design/coop-networking.md §10), then what only
     // a co-op game uses: the name tags (their switch first, its two distances right after),
-    // (the host's lobby choices are rows of the Lobby menu, not here).
-    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far", "coop-voice", "coop-voice-input", "coop-voice-mode", "coop-voice-threshold", "coop-voice-mic", "coop-voice-volume"]),
+    // the voice rows, then who can skip scenes (#6009: the host's choice applies to its
+    // session) (the host's other lobby choices are rows of the Lobby menu, not here).
+    section("Gameplay", Some("Co-op"), &["coop", "coop-connection", "coop-router-port", "coop-relay", "name-tags", "name-tag-near", "name-tag-far", "coop-voice", "coop-voice-input", "coop-voice-mode", "coop-voice-threshold", "coop-voice-mic", "coop-voice-volume", "coop-skip-scenes"]),
     section("Display", Some("Screen"), &["monitor", "resolution", "hdr-output", "borderless", "split-layout"]),
     section("Display", Some("Frame Rate"), &["display-sync", "frame-cap", "physics-rate", "adaptive-quality"]),
     section("Display", Some("Upscaling and Anti-Aliasing"), &["upscaler", "upscaler-quality", "dlss-model", "fsr-library", "anti-aliasing", "sharpen", "pipboy-native-res"]),
@@ -1178,6 +1179,7 @@ pub const NEEDS: &[(&str, &str, &str)] = &[
     ("coop-voice-threshold", "coop-voice", "Needs Voice chat."),
     ("coop-voice-mic", "coop-voice", "Needs Voice chat."),
     ("coop-voice-volume", "coop-voice", "Needs Voice chat."),
+    ("coop-skip-scenes", "coop", "Needs Co-op."),
     ("volume-music", "music", "Needs Play Music."),
     ("volume-voice", "voice", "Needs Dialogue Voice."),
     ("crosshair-style", "dynamic-crosshair", "Needs Dynamic Crosshair."),

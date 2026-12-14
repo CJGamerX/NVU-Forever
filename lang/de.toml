@@ -1663,3 +1663,8 @@ name = "Deutsch"
 "Confirm delete? [Enter/A]   Cancel [Esc/B]" = "Löschen bestätigen? [Enter/A]   Abbrechen [Esc/B]"
 "CONFIRM" = "BESTÄTIGEN"
 "CANCEL" = "ABBRECHEN"
+# [design, #6009; engine/nvf-play/src/coop_skip.rs] Co-op: the line under a scene or film the party can skip. Jump is the jump key. {votes} and {needed} are filled in.
+"Jump: skip for everyone" = "Springen: für alle überspringen"
+"Only the host can skip" = "Nur der Gastgeber kann überspringen"
+"Skip: {votes} of {needed}" = "Überspringen: {votes} von {needed}"
+"(Jump to vote)" = "(Springen zum Abstimmen)"

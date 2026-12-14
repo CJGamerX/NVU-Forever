@@ -313,6 +313,21 @@ impl GameRule for Companions {
     }
 }
 
+/// A guest's skip of the host's scene (`nvf_play::coop_skip`): only a press, and only to
+/// the host (table 0); the offers, skips and ends are the host's alone.
+struct Skip;
+
+impl GameRule for Skip {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        match nvf_play::coop_skip::Msg::decode(blob) {
+            None => Verdict::Drop(Reason::Rule("skip: unreadable")),
+            Some(nvf_play::coop_skip::Msg::Press { .. }) if table == 0 => Verdict::Accept,
+            Some(nvf_play::coop_skip::Msg::Press { .. }) => Verdict::Drop(Reason::Rule("skip: a press is for the host")),
+            Some(_) => Verdict::Drop(Reason::Rule("skip: only the host offers")),
+        }
+    }
+}
+
 /// The host's checks on actions, for its guard ([`Actions::kind`]).
 pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
@@ -346,6 +361,8 @@ pub(super) fn host_rules(open: Open) -> Actions {
     // up to eight items messages: burst 40 / 24 per sec leaves room for normal inventories
     // and short rapid-click bursts without dropping an ask unanswered.]
     a.register(game::PARTY, Rate { burst: 40.0, per_sec: 24.0 }, Box::new(Party));
+    // [design: a guest presses once a scene; a few for a run of short scenes.]
+    a.register(game::SKIP, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Skip));
     // The co-op matches' asks (`super::matches`).
     super::matches::register(&mut a);
     a
@@ -434,6 +451,20 @@ mod tests {
     fn check(acts: &Actions, from: u8, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
         let item = Action { game: g, from: ANYONE, table, blob }.encode().unwrap();
         acts.check(&Ctx { from_id: Some(from), kind: Actions::kind(), now, last: None, forms: None }, &Subject::Item(&item))
+    }
+
+    #[test]
+    fn the_host_takes_a_guests_skip_press_only_for_itself() {
+        use nvf_play::coop_skip::{Msg as SkipMsg, SkipRule};
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let press = SkipMsg::Press { scene: 3 }.encode();
+        assert_eq!(check(&acts, 1, game::SKIP, 0, press.clone(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::SKIP, game::EVERYONE, press, now), Verdict::Drop(Reason::Rule("skip: a press is for the host")));
+        let offer = SkipMsg::Offer { scene: 3, rule: SkipRule::Anyone, film: false, votes: 0, needed: 1 }.encode();
+        assert_eq!(check(&acts, 2, game::SKIP, game::EVERYONE, offer, now), Verdict::Drop(Reason::Rule("skip: only the host offers")));
+        assert_eq!(check(&acts, 2, game::SKIP, 0, SkipMsg::Skip { scene: 3, film: true }.encode(), now), Verdict::Drop(Reason::Rule("skip: only the host offers")));
+        assert_eq!(check(&acts, 2, game::SKIP, 0, vec![2, 1], now), Verdict::Drop(Reason::Rule("skip: unreadable")));
     }
 
     const NO_SUCH: Verdict = Verdict::Drop(Reason::Rule("social: no such duel or trade"));

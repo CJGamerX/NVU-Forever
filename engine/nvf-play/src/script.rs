@@ -2387,7 +2387,7 @@ fn time_multiplier(
     sound: Option<ResMut<crate::audio_out::SoundSpeed>>,
     mut clock: ResMut<Time<Virtual>>,
     mut player_scale: ResMut<PlayerTimeScale>,
-    mod_time: Option<Res<crate::codemod_p2b::TimeScaleLayerState>>,
+    (mod_time, coop_skip): (Option<Res<crate::codemod_p2b::TimeScaleLayerState>>, Option<Res<crate::coop_skip::CoopSkip>>),
     (mut told, mut told_turbo): (Local<Option<f32>>, Local<Option<f32>>),
 ) {
     let Some(rt) = script.rt.as_mut() else { return };
@@ -2423,7 +2423,9 @@ fn time_multiplier(
     let vats_sound = kill_scale.unwrap_or_else(|| vats.as_deref().map_or(1.0, |v| v.sound_scale()));
     let others = scale.as_deref().map_or(1.0, |s| s.0.max(0.0)) * wheel.as_deref().map_or(1.0, |w| w.time_scale()) * turbo * mod_world;
     let engine = others * vats_scale;
-    let want = asked * engine;
+    // A co-op host's skipped script scene runs fast until it lets the player go
+    // (`crate::coop_skip`); not the sounds' speed: the lines end with their time.
+    let want = asked * engine * coop_skip.as_deref().map_or(1.0, |s| s.fast_forward());
     if (clock.relative_speed() - want).abs() > 1e-6 {
         // A jump back towards full speed in one frame is no ease: say who asked for it (#6015).
         if want - clock.relative_speed() > 0.3 {
