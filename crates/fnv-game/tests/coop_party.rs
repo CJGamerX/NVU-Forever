@@ -44,12 +44,17 @@ const I_REPAIR: u32 = 0xA06;
 const I_TRADE: u32 = 0xA07;
 const I_ASK: u32 = 0xA08;
 const I_YES: u32 = 0xA09;
+const T_FAREWELL: u32 = 0x939;
+const I_FAREWELL: u32 = 0xA0A;
+const T_HIRE: u32 = 0x93A;
+const I_HIRE: u32 = 0xA0B;
 
 const ADD_ITEM: u16 = 0x1002;
 const REMOVE_ITEM: u16 = 0x1052;
 const SET_STAGE: u16 = 0x1039;
 const SHOW_REPAIR_MENU: u16 = 0x117A;
 const SHOW_BARTER_MENU: u16 = 0x1173;
+const SET_PLAYER_TEAMMATE: u16 = 0x11C5;
 const GET_ITEM_COUNT: u16 = 47;
 const GET_ACTOR_VALUE: u16 = 14;
 const SPEECH: u32 = 43;
@@ -124,10 +129,14 @@ struct Opts {
     hello_needs_key: bool,
     /// An intercom (a talking activator) beside the clerk.
     intercom: bool,
+    /// A top-level farewell of the clerk's own: flagged Goodbye, no script, no choices.
+    farewell: bool,
+    /// The clerk is a companion: a hire line whose result is `ClerkREF.SetPlayerTeammate 1`.
+    companion: bool,
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, farewell, companion } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -153,7 +162,10 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     } else {
         Vec::new()
     };
+    let hire = unit(0, &[le16(0x1C), le16(1), st(SET_PLAYER_TEAMMATE, &[le16(1), vec![b'n'], 1i32.to_le_bytes().to_vec()].concat())].concat(), &[], &[CLERK_REF]);
+    let hire_topic = if companion { topic(T_HIRE, "TestHire", topic_type::TOPIC, 2, info(I_HIRE, 0, "Come with me", vec![], hire)) } else { Vec::new() };
     let top_level = 2u8;
+    let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
     let dial = [
         topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", if hello_needs_key { vec![carries(KEY)] } else { vec![] }, unit(0, &[], &[], &[]))),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]))),
@@ -163,6 +175,8 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         topic(T_REPAIR, "TestRepair", topic_type::TOPIC, top_level, info(I_REPAIR, 0, "I can repair that", vec![], repair)),
         trade_topic,
         ask,
+        farewell,
+        hire_topic,
     ]
     .concat();
     let placed = record(b"ACHR", 0, CLERK_REF, &[sub(b"EDID", z("ClerkREF")), sub(b"NAME", u32b(CLERK)), sub(b"DATA", vec![0; 24])]);
@@ -435,6 +449,51 @@ fn the_guests_game_says_the_hosts_lines_asks_for_its_picks_and_takes_the_items()
     guest.party.out.clear();
     guest.end_dialogue();
     assert_eq!(guest.party.out, vec![Request::Leave]);
+}
+
+#[test]
+fn without_party_mode_a_guest_gets_no_talk_where_only_a_way_out_is_left() {
+    // A clerk with nothing for a guest: no Talk, and no conversation opens.
+    let f = fixture();
+    let mut guest = game(&f, true);
+    assert!(!guest.guest_can_talk(clerk()));
+    assert!(guest.start_dialogue(clerk(), None).is_err());
+    assert!(guest.dialogue.is_none());
+    // A farewell alone must not open a guest conversation [design, #7757].
+    let f = fixture_opts(Opts { farewell: true, ..Opts::default() });
+    let mut guest = game(&f, true);
+    assert!(!guest.guest_can_talk(clerk()));
+    assert!(guest.start_dialogue(clerk(), None).is_err());
+    assert!(guest.dialogue.is_none() && guest.party.out.is_empty());
+    // The host's own conversation is not changed.
+    let mut host = game(&f, false);
+    assert!(host.start_dialogue(clerk(), None).is_ok() && host.dialogue.is_some());
+}
+
+#[test]
+fn without_party_mode_a_vendor_keeps_talk_and_its_trade_beside_its_own_farewell() {
+    let f = fixture_opts(Opts { trade: true, farewell: true, ..Opts::default() });
+    let mut guest = game(&f, true);
+    assert!(guest.guest_can_talk(clerk()));
+    assert!(guest.start_dialogue(clerk(), None).is_ok());
+    let offered: Vec<FormId> = guest.dialogue.as_ref().unwrap().choices.iter().map(|c| c.info).collect();
+    assert!(offered.contains(&FormId(I_TRADE)) && offered.contains(&FormId(I_FAREWELL)), "{offered:?}");
+    assert!(!offered.contains(&FormId(I_CHAT)) && !offered.contains(&FormId(I_DELIVER)), "{offered:?}");
+}
+
+#[test]
+fn with_party_mode_on_a_guest_is_offered_the_hosts_talk_with_nothing_of_its_own() {
+    // Party mode: the host's world runs the talk, quest topics included, so a clerk with
+    // nothing for a default guest still talks to a party guest.
+    let f = fixture_opts(Opts { farewell: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let offered = choices(&open(&mut host, guest, &[]));
+    assert!(offered.contains(&FormId(I_CHAT)), "{offered:?}");
+    // On the guest's side E asks the host, as ever.
+    let mut party_guest = game(&f, true);
+    party_guest.party.remote = true;
+    assert_eq!(party_guest.start_dialogue(clerk(), None), Ok(FormId(0)));
+    assert_eq!(party_guest.party.out, vec![Request::Open { actor: clerk() }]);
 }
 
 #[test]
@@ -853,4 +912,83 @@ fn clicks_while_the_host_answers_are_not_taken_and_a_paused_world_does_not_hold_
     guest.party.notice = None;
     guest.party_reply(Reply::refused(Refusal::Busy));
     assert_eq!(guest.party.notice, None);
+}
+
+// ---- a companion in Party mode (#7801) ----------------------------------------------------
+
+/// The characters of the two guests (their stable IDs, `coop_companions::CharacterId`).
+const HIRER: u64 = 0xA1;
+const OTHER: u64 = 0xB2;
+
+/// A host's world with the clerk a companion and two guests: guest 1 (character [`HIRER`])
+/// beside the clerk, guest 2 (character [`OTHER`]) across the shop; both in the session,
+/// so the host knows each one's stand-in.
+fn host_with_two_guests(f: &Fixture) -> (Game<'_>, FormId, FormId) {
+    let (mut g, hirer) = host_with_guest(f, 100.0);
+    let other = g.world.place(FormId::PLAYER_BASE, Some(FormId(CELL)), [-300.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(other, "Other".into());
+    g.coop_companions_tick(true, [(HIRER, hirer), (OTHER, other)].into_iter().collect());
+    (g, hirer, other)
+}
+
+fn companion_fixture() -> Fixture {
+    fixture_opts(Opts { companion: true, ..Opts::default() })
+}
+
+#[test]
+fn a_companion_hired_in_party_mode_joins_the_guest_and_stays_friendly_to_every_player() {
+    let f = companion_fixture();
+    let (mut host, hirer, other) = host_with_two_guests(&f);
+    let r = open(&mut host, hirer, &[]);
+    let offered = choices(&r);
+    let at = offered.iter().position(|i| *i == FormId(I_HIRE)).expect("the hire line is offered");
+    let r = host.party_pick(1, Some(hirer), &items(&[]), at, FormId(I_HIRE));
+    assert_eq!(r.then, Then::Ended, "the hire ends the talk, as without Party mode");
+    assert!(!host.party.talks.contains_key(&1));
+    // The guest leads it, not the host: its stand-in is the follow target.
+    assert!(host.is_teammate(clerk()), "hired");
+    assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER), "the hiring guest leads it");
+    assert_eq!(host.follow_target(clerk()), hirer);
+    // Every player is on its side: the other guest, the hirer and the host.
+    for p in [other, hirer, FormId::PLAYER_REF] {
+        assert!(!host.would_attack(clerk(), p), "the companion would attack {p}: {:?}", host.hostility_text(clerk(), p));
+        assert!(!host.would_attack(p, clerk()));
+        assert_eq!(host.reaction_to(clerk(), p), fnv_game::provocation::ALLY, "{p}");
+    }
+    // The hit of another player is a stray one, never a reason to turn.
+    assert!(!host.attacked_by(clerk(), other), "a stray hit by the other player");
+    assert!(!host.would_attack(clerk(), other));
+}
+
+#[test]
+fn a_companion_line_of_a_guest_the_host_cannot_name_is_not_run_as_the_hosts() {
+    let f = companion_fixture();
+    // A guest whose character is not in the session (no stand-in the host knows).
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let r = open(&mut host, guest, &[]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_HIRE)).unwrap();
+    let r = host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_HIRE));
+    assert_eq!(r.then, Then::Refused(Refusal::NotAvailable));
+    assert!(!host.is_teammate(clerk()), "not hired as the host's companion");
+    assert!(host.coop_party.leader_of(clerk()).is_none());
+    assert!(host.party.talks.contains_key(&1), "the talk goes on");
+}
+
+#[test]
+fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
+    let f = companion_fixture();
+    let (mut host, hirer, _other) = host_with_two_guests(&f);
+    let mut guest = talking(&f, &mut host, hirer);
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_HIRE)).expect("the hire line is shown");
+    // The host offers this guest the clerk's hire line (`Game::coop_offers_for`).
+    assert_eq!(host.coop_offers_for(HIRER, clerk()), vec![FormId(I_HIRE)]);
+    guest.coop_view.offers.insert(clerk(), vec![FormId(I_HIRE)]);
+    guest.choose(at).unwrap();
+    assert_eq!(guest.coop_view.out, vec![fnv_game::coop_companions::Request::Line { actor: clerk(), info: FormId(I_HIRE) }]);
+    assert!(!guest.party.out.iter().any(|r| matches!(r, Request::Pick { .. })), "not a party pick: {:?}", guest.party.out);
+    assert!(guest.party.out.contains(&Request::Leave), "the host's talk is let go");
+    assert!(guest.dialogue.is_none(), "the talk ends, as without Party mode");
+    // The host runs it as the companions' wire does: the guest leads the clerk.
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
+    assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
 }

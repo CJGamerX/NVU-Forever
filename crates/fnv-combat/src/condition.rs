@@ -18,7 +18,10 @@
 //!   before armour as health points [hypothesis: the setting's role, from its name]. A
 //!   hit on the head wears what is worn on the head, any other hit what is worn on the
 //!   upper body, a hit with no place (an explosion) both; pieces struck together share
-//!   the loss evenly [design: the owner's rule, 2026-10-11].
+//!   the loss evenly [design: the owner's rule, 2026-10-11]. Each piece loses at most
+//!   [`Rules::damage_to_armor_max`] of its base health to one hit (JIP's
+//!   SetDamageToArmorMaxPercent, no cap until a script sets it) ([`armor_wear_capped`])
+//!   [documented: GECK wiki SetDamageToArmorMaxPercent].
 //! - **A weapon that is struck** loses the hit's damage as health points [design: the
 //!   owner's rule].
 //! - **At zero** a weapon is broken (`fnv_sim::World::equip` refuses it). Armour below
@@ -43,6 +46,16 @@ pub fn weapon_wear(r: &Rules, w: &WeaponStats, ammo_effects: &[&AmmoEffect]) -> 
 /// Health points the armour struck loses, together, for a hit of `damage` before armour.
 pub fn armor_wear(r: &Rules, damage: f32) -> f32 {
     (damage * r.damage_to_armor_percentage).max(0.0)
+}
+
+/// The health points one piece of armour of base `health` loses from its share `points`
+/// of a hit's wear: at most [`Rules::damage_to_armor_max`] × `health` [documented: GECK
+/// wiki SetDamageToArmorMaxPercent, "the maximum condition damage a single attack hit can
+/// inflict to any worn armor item, as a percentage of the armor base health"]. The share
+/// is 1 until a script sets it [observed: docs/spec-notes/jip-records-7.md §5], so
+/// unmodded it caps nothing a piece still has.
+pub fn armor_wear_capped(r: &Rules, points: f32, health: i32) -> f32 {
+    points.max(0.0).min(r.damage_to_armor_max.clamp(0.0, 1.0) * health.max(0) as f32)
 }
 
 /// Armour condition at and above which a piece gives all its DT and DR [documented:

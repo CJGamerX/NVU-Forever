@@ -1510,7 +1510,7 @@ fn a_cowardly_ally_stays_out_of_fights() {
 /// radius, as the engine's combat AI runs it (nvforever `npc_combat`), and then cornered
 /// again where it stands (`fnv_ai` `flee_from`, no way out): whether it was boosted.
 fn cornered_update(g: &mut Game, actor: FormId, hurt: bool) -> bool {
-    let boosted = g.cornered_anew(actor, true, hurt);
+    let boosted = g.cornered_anew(actor, true, true, hurt);
     if boosted {
         g.boost_confidence(actor);
         if g.flee_check(actor, 0.0).flees {
@@ -1542,7 +1542,7 @@ fn a_cornered_coward_is_boosted_once_until_the_wait_or_a_hit() {
     g.awareness.tactics.strengths.insert(FormId::PLAYER_REF, Strength { health: 1000.0, dps: 100.0 });
     assert!(g.always_flees(coward));
     g.start_flight(coward, FormId::PLAYER_REF, [0.0; 3]);
-    assert!(!g.cornered_anew(coward, true, false), "running to its spot it is not cornered");
+    assert!(!g.cornered_anew(coward, true, true, false), "running to its spot it is not cornered");
     let now = g.time;
     g.awareness.tactics.flights.get_mut(&coward).expect("fleeing").arrived = Some(now);
     let boosts = |g: &Game| g.awareness.tactics.boosts.get(&coward).copied().unwrap_or(0);
@@ -1569,9 +1569,88 @@ fn a_cornered_coward_is_boosted_once_until_the_wait_or_a_hit() {
     assert!(g.awareness.tactics.flights.contains_key(&coward), "Brave, outmatched: still fleeing");
     // The foe leaves the radius and comes back: a new cornering.
     g.time += 0.5;
-    assert!(!g.cornered_anew(coward, false, false));
+    assert!(!g.cornered_anew(coward, false, false, false));
     g.time += 0.5;
-    assert!(g.cornered_anew(coward, true, false));
+    assert!(g.cornered_anew(coward, true, true, false));
+}
+
+/// A coward fleeing the player, outmatched, at its flee spot (arrived now) and not yet
+/// cornered there.
+fn cornered_coward_at_its_spot(g: &mut Game) -> FormId {
+    use fnv_game::combat_group::Strength;
+    let coward = FormId(COWARD_REF);
+    fighting(g, COWARD_REF, PLAYER);
+    g.awareness.tactics.strengths.insert(coward, Strength { health: 10.0, dps: 1.0 });
+    g.awareness.tactics.strengths.insert(FormId::PLAYER_REF, Strength { health: 1000.0, dps: 100.0 });
+    g.start_flight(coward, FormId::PLAYER_REF, [0.0; 3]);
+    let now = g.time;
+    g.awareness.tactics.flights.get_mut(&coward).expect("fleeing").arrived = Some(now);
+    coward
+}
+
+#[test]
+fn a_one_update_loss_of_sight_within_the_radius_is_no_new_cornering() {
+    // #7930: the foe stayed within the boost radius, out of sight for one update (a
+    // pillar); the unseen update ended the cornering and the next seen one cornered the
+    // coward again at once, well inside fCombatFleeWaitTime and with no hit.
+    let f = fixture();
+    let mut g = game(&f);
+    let coward = cornered_coward_at_its_spot(&mut g);
+    g.time += 0.5;
+    assert!(g.cornered_anew(coward, true, true, false), "first sight within the radius corners it");
+    g.time += 0.5;
+    assert!(!g.cornered_anew(coward, true, false, false), "unseen, it is not cornered");
+    assert!(g.awareness.tactics.flights[&coward].cornered.is_some(), "the last cornering stands");
+    g.time += 0.5;
+    assert!(!g.cornered_anew(coward, true, true, false), "sight back, same distance: no new cornering");
+    // A run of updates flickering in and out of sight: none of them corners it.
+    for i in 0..10 {
+        g.time += 0.5;
+        assert!(!g.cornered_anew(coward, true, i % 2 == 0, false));
+    }
+    // Unseen, even a fresh hit is no cornering (the hit's own recheck is the caller's,
+    // `spot_check`); seen, a fresh hit is one.
+    g.time += 0.5;
+    assert!(!g.cornered_anew(coward, true, false, true));
+    g.time += 0.5;
+    assert!(g.cornered_anew(coward, true, true, true));
+    // The flee wait, counted from that hit, still runs out while the foe stays.
+    let wait = g.group_settings().flee_wait;
+    g.time += wait;
+    assert!(g.cornered_anew(coward, true, true, false));
+}
+
+#[test]
+fn the_foe_truly_leaving_ends_the_cornering() {
+    // #7930: out of the radius, or the fight gone Lost (`Game::threat_gone`), the
+    // cornering ends and the foe coming back corners it anew at once.
+    let f = fixture();
+    let mut g = game(&f);
+    let coward = cornered_coward_at_its_spot(&mut g);
+    g.time += 0.5;
+    assert!(g.cornered_anew(coward, true, true, false));
+    // It leaves the radius (seen or not) and comes back.
+    g.time += 0.5;
+    assert!(!g.cornered_anew(coward, false, true, false));
+    assert_eq!(g.awareness.tactics.flights[&coward].cornered, None);
+    g.time += 0.5;
+    assert!(g.cornered_anew(coward, true, true, false), "back within the radius: cornered anew");
+    // Out of the radius unseen, then back but still unseen: not cornered until seen.
+    g.time += 0.5;
+    assert!(!g.cornered_anew(coward, false, false, false));
+    g.time += 0.5;
+    assert!(!g.cornered_anew(coward, true, false, false));
+    g.time += 0.5;
+    assert!(g.cornered_anew(coward, true, true, false));
+    // Lost for longer than its detection's memory: gone, though last within the radius.
+    g.threat_gone(coward);
+    assert_eq!(g.awareness.tactics.flights[&coward].cornered, None);
+    g.time += 0.5;
+    assert!(g.cornered_anew(coward, true, true, false), "found again: cornered anew");
+    // Not fleeing at all: never cornered, and nothing to end.
+    g.end_flight(coward);
+    g.threat_gone(coward);
+    assert!(!g.cornered_anew(coward, true, true, true));
 }
 
 #[test]

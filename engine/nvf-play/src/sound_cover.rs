@@ -87,6 +87,7 @@ impl SoundCover {
         if !gain.is_finite() || gain <= 0.0 || !distance.is_finite() {
             return;
         }
+        crate::audio_probe::add(crate::audio_probe::K::CoverNoted, 1);
         self.notes += 1;
         if distance < OWN_REACH {
             self.own += 1;
@@ -111,9 +112,19 @@ impl SoundCover {
 
     /// The loudest gain still heard at `now`; the notes no longer heard are let go.
     pub fn loudest(&mut self, now: Instant) -> f32 {
+        let started = crate::audio_probe::on().then(std::time::Instant::now);
+        let before = (self.one_shots.len() + self.loops.len()) as u64;
         self.one_shots.retain(|&(_, t)| t > now);
         self.loops.retain(|_, &mut (_, t)| t > now);
-        self.one_shots.iter().chain(self.loops.values()).map(|&(g, _)| g).fold(0.0, f32::max)
+        let loudest = self.one_shots.iter().chain(self.loops.values()).map(|&(g, _)| g).fold(0.0, f32::max);
+        if let Some(t) = started {
+            use crate::audio_probe::{add, K};
+            add(K::CoverNs, t.elapsed().as_nanos() as u64);
+            add(K::CoverScans, 1);
+            add(K::CoverNotes, before);
+            add(K::CoverExpired, before - (self.one_shots.len() + self.loops.len()) as u64);
+        }
+        loudest
     }
 
     /// The cover at `now`, in the noise's units (0 with the switch off), and the

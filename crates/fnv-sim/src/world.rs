@@ -1372,6 +1372,8 @@ impl<'a> World<'a> {
             }
         }
         // A weapon held in the hands before one thrown or laid, then the highest damage.
+        // One that can hurt nothing (the binoculars, `Item::can_hurt`) is never taken: an
+        // actor carrying only such leaves its hands empty and fights unarmed (#7803).
         // A 0%-condition broken weapon is skipped as broken armour is (#7054): outfitting
         // sets it equipped without `World::equip`'s broken check, and a review would pick
         // it, have `equip` refuse it and try nothing else [design: the owner's rule,
@@ -1380,7 +1382,7 @@ impl<'a> World<'a> {
         // so a stack with a sound unit stays a choice and one with no condition is whole.
         let mut weapon: Option<((bool, f32), FormId)> = None;
         for &i in &carried {
-            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs) else { continue };
+            let Some(it) = self.forms.item(i).filter(|it| it.kind == ItemKind::Weapon && it.drawable && !it.not_for_npcs && it.can_hurt()) else { continue };
             if inv.condition_in_use(i).is_none_or(|c| c <= 0.0) {
                 continue;
             }
