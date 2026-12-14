@@ -162,7 +162,7 @@ As blackjack.md §2, and [observed: all five casinos]:
 
 - `fnv_game::roulette` and `fnv_game::casino` unit tests: the strip, every bet point, the
   payouts, placing, limits and paying.
-- Smoke `roulette` (tools/smoke/scenarios.toml): The Tops' table activated with 500
+- Smoke `roulette` (tools/smoke/scenarios/): The Tops' table activated with 500
   chips, the help the first time, 25 on 17 and 10 on red, the ball made to stop in 17;
   screenshots of the help, the bets, the wheel turning and the result.
 - Test aid `NVF_PLAY_TEST_ROULETTE` (nvf-play `roulette.rs`).
