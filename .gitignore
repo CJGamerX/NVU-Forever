@@ -50,3 +50,7 @@ nvf-screenshot-*.png
 /native-libs/
 *.apk
 *.aab
+
+# nix build output (flake.nix)
+/result
+/result-*
