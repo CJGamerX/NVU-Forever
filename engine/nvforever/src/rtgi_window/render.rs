@@ -411,31 +411,11 @@ fn run(mut gpu: ResMut<WindowGpu>, link: Res<Link>, aids: Res<Aids>, state: Opti
     let at = schedule::anchor(schedule.low, schedule.dims, (aids.shape.below / spacing).round() as i32);
     let eye = eye.map_or(Vec3::new(at[0] as f32, at[1] as f32, at[2] as f32), |e| e / spacing);
     let per = c.live.batch_points();
-    let batches = schedule.due(eye, per, aids.points.div_ceil(per));
-    if !schedule.written {
-        let words = 4 * schedule.order.len() as u64;
-        match budget.reserve("window order", words) {
-            Ok(write) => match c.live.set_order(queue, &schedule.order) {
-                Ok(()) => {
-                    queue.on_submitted_work_done(move || drop(write));
-                    schedule.written = true;
-                }
-                Err(why) => say(&mut g.said, format!("rtgi window: the order: {why}")),
-            },
-            Err(why) => {
-                let line = format!("rtgi window: the order not written ({why}); no points solved until it is");
-                say(&mut g.said, line);
-            }
-        }
-    }
-    // The batches go to the device, and count as solved, only with their order on it: else the
-    // device would solve the last order's points while these were counted.
-    let batches = if schedule.written {
-        schedule.solved(batches.clone(), per);
-        batches
-    } else {
-        batches.start..batches.start
-    };
+    let batches = prepare_batches(schedule, eye, per, aids.points.div_ceil(per), &budget, &mut g.said, |order, write| {
+        c.live.set_order(queue, order)?;
+        queue.on_submitted_work_done(move || drop(write));
+        Ok(())
+    });
     let (count, len) = (batches.end - batches.start, schedule.len() as u32);
     let points: u32 = batches.clone().map(|b| per.min(len.saturating_sub(b * per))).sum();
     let mut stamps = g.stamps.get_or_insert_with(|| Stamps::new(device, queue)).as_mut();
@@ -490,17 +470,8 @@ fn take_on(g: &mut WindowGpu, i: Install, held: &crate::rtgi_volume::Held, kerne
         }
     }
     // The schedule: the states of the places kept; all stale after another scene.
-    let mut schedule = match g.schedule.take() {
-        Some(s) if g.written.as_ref().is_some_and(|w| w.place == i.place) => {
-            if s.low == i.low { s } else { s.moved(i.low) }
-        }
-        _ => Schedule::new(i.low, dims),
-    };
-    if g.schedule_gen != i.scene.gen && schedule.counts()[2] > 0 {
-        schedule.stale_all();
-    }
-    g.schedule_gen = i.scene.gen;
-    g.schedule = Some(schedule);
+    let same_place = g.written.as_ref().is_some_and(|w| w.place == i.place);
+    g.schedule = Some(rebuild_schedule(g.schedule.take(), same_place, i.scene.gen, &mut g.schedule_gen, i.low, dims));
     g.written = Some(Written { place: i.place, low: i.low, raw: raw.clone() });
     // The last points' buffers let go before these are admitted.
     g.current = None;
@@ -553,6 +524,58 @@ fn take_on(g: &mut WindowGpu, i: Install, held: &crate::rtgi_volume::Held, kerne
             say(&mut g.said, format!("rtgi window: {:08X} visit {}: the points refused ({why}); tried again in {RETRY_FRAMES} frames", i.place.cell, i.place.travels));
             g.retry = Some((i, RETRY_FRAMES));
         }
+    }
+}
+
+/// Rebuilds the window schedule when a fresh `Live` is taken on, keeping point states for the same
+/// visit/scene and forcing the retained order to be uploaded to the new `Live` buffer.
+pub(super) fn rebuild_schedule(existing: Option<Schedule>, same_place: bool, scene_gen: u64, schedule_gen: &mut u64, low: schedule::Place, dims: [u32; 3]) -> Schedule {
+    let mut schedule = match existing {
+        Some(s) if same_place => {
+            if s.low == low { s } else { s.moved(low) }
+        }
+        _ => Schedule::new(low, dims),
+    };
+    if *schedule_gen != scene_gen && schedule.counts()[2] > 0 {
+        schedule.stale_all();
+    }
+    // A freshly constructed Live initializes its order buffer to identity (`Points::words`).
+    schedule.written = false;
+    *schedule_gen = scene_gen;
+    schedule
+}
+
+/// Uploads the schedule order when dirty and returns the batches to encode for this frame.
+pub(super) fn prepare_batches(
+    schedule: &mut Schedule,
+    eye: Vec3,
+    per: u32,
+    batch_count: u32,
+    budget: &Budget,
+    said: &mut Option<Instant>,
+    upload: impl FnOnce(&[u32], Reservation) -> Result<(), String>,
+) -> std::ops::Range<u32> {
+    let batches = schedule.due(eye, per, batch_count);
+    if !schedule.written {
+        let words = 4 * schedule.order.len() as u64;
+        match budget.reserve("window order", words) {
+            Ok(write) => match upload(&schedule.order, write) {
+                Ok(()) => schedule.written = true,
+                Err(why) => say(said, format!("rtgi window: the order: {why}")),
+            },
+            Err(why) => {
+                let line = format!("rtgi window: the order not written ({why}); no points solved until it is");
+                say(said, line);
+            }
+        }
+    }
+    // The batches go to the device, and count as solved, only with their order on it: else the
+    // device would solve the last order's points while these were counted.
+    if schedule.written {
+        schedule.solved(batches.clone(), per);
+        batches
+    } else {
+        batches.start..batches.start
     }
 }
 
