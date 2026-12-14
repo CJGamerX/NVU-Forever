@@ -556,6 +556,33 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Command-line switches: `--no-lip`
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `dialogue-subtitles`: Talk subtitles
+
+- On the page: On: in a conversation the dialogue box shows what is said to you. Off: the
+  line is only heard; your choices still show.
+- In full: On by default. Off: the dialogue menu leaves out the response being said; its
+  voice plays and the log's `subtitle:` line ends `(not drawn: talk subtitles off)`
+  (#7519). The original keeps the same switch as `bDialogueSubtitles` under [Interface],
+  on in its shipped default file
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+- Command-line switches: `--no-dialogue-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
+### `general-subtitles`: Overheard subtitles
+
+- On the page: On: lines said near you outside your conversation show at the bottom of the
+  screen. Off: they are only heard.
+- In full: On by default [design: owner decision 2026-12-13, #7527], until observer check 7519-subtitle-defaults is
+  answered whole; the original's shipped default file has it off
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+  Off: a line said outside the player's conversation is heard but not drawn, and the log's
+  `subtitle:` line ends `(not drawn: overheard subtitles off)`; a line a script forces
+  (Say's ForceSubtitles, AlwaysShowActorSubtitles) still shows [hypothesis]. Stewie's
+  Tweaks' subtitle rows are greyed while it is off. The original keeps the same switch as
+  `bGeneralSubtitles` under [Interface] [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739] (#7519).
+- Command-line switches: `--no-general-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
 ## Gameplay › Saving
 
 ### `autosave-travel`: Autosave after travel
@@ -3131,6 +3158,19 @@ brightness, beam and shadows), on their body, and see it change as they change t
 - Command-line switches: `--terrain-wireframe`
 - More: docs/spec-notes/world.md §3 "Smoothing"
 - Registered in `engine/nvforever/src/settings.rs` (drawn by `engine/nvforever/src/terrain_wireframe.rs`)
+
+### `phys-step-off-chain`: Physics step off the frame (experimental)
+
+- On the page: Experimental, for testing: the frame's last physics step runs on its own
+  thread. Results stay the same; logs what waits for it. Changes immediately.
+- In full: Off by default. On: the last fixed physics step of each frame starts on a thread
+  of its own and the frame goes on; anything that reads or changes the physics world waits
+  for it first, so the steps and their results are the same as with it off, and only when
+  the step is waited for changes. Every 10 seconds of steps the log says how long the step
+  took, how long the frame went on beside it, how long the wait was and which code waited
+  first (`physics: step off the chain: …`). For checking parity and measuring #2081; it
+  saves frame time only once the first readers run later. Not in the original.
+- Registered in `engine/nvforever/src/settings.rs` (the step: `engine/nvf-play/src/phys/deferred.rs`)
 
 ## Code Mods › Asset budget
 

@@ -1045,6 +1045,27 @@ with the pistol drawn and three quick shots. Names from `hudtemplates.xml` and
   original's crosshair does not spread** with the 9mm pistol [observed]. NVForever's
   spreading crosshair is the owner's design, on by default, with the original's look
   when "Dynamic crosshair" is off (reticle.md §6).
+- **The crosshair copy's `alpha`** is not in the template (vanilla's
+  `template_reticle_center` and the HUD mods' copies of it leave it out) and was not
+  among the traits read in the captures above. Three mods' scripts use
+  `HUDMainMenu\ReticleCenter\reticle_center\alpha` [documented: each script's source text
+  in its plugin, read with a plugin reader, not quoted]:
+  - Just Assorted Mods (JAM), Nexus `#66666`, version 4.6, `JustAssortedMods.esp`, script
+    `JDCMainLoopEventHandler`: its crosshair reads the number every frame, copies it to its
+    own tiles' alpha and sets the copy's `visible` 0.
+  - Quick Select (the Nuclear Sunset merge, version d2026.1.24, no Nexus page of its own),
+    `NS QuickSelect.esp`, scripts `QuickSelectShowMenu` and `QuickSelectCloseMenu`: opening
+    its menu stores the number and sets it 0, and closing it puts the number back.
+  - Nuclear Sunset Hardercore (part of the Nuclear Sunset list, version d2026.1.24),
+    `NS Hardercore.esp`, script `JWHMainLoopEventHandler`: its weapon wheel puts a stored
+    number back when it closes.
+
+  So the original must give a usable number there, or JAM's crosshair would never show and
+  the other two would put an unusable number back [hypothesis: 255 while the
+  crosshair shows; whether the original fades it, with the HUD opacity or otherwise, is
+  not captured]. NVForever gives the copy an `alpha` of 255 when it is built and the
+  template has none [design]; before that the read gave -999 and, with such a mod, no
+  crosshair was drawn at all.
 
 
 ### 14.5 The compass's scale and centre (2026-10-29)

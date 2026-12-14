@@ -340,6 +340,28 @@ fn revive_key(target: u8, by: u8, perks: u8) -> (u8, u32, u8) {
     (2, u32::from(target) | u32::from(by) << 8, perks)
 }
 
+fn answer_key(target: u8, by: u8, answer: u8) -> (u8, u32, u8) {
+    (3, u32::from(target) | u32::from(by) << 8, answer)
+}
+
+/// [`Msg::ReviveAnswer`]'s `answer`: what the downed player's game made of a revive
+/// [design, #7747: the reviver used its item and said "You revived" before this game had
+/// taken it, and a refused revive told the reviver nothing]. Kind 15 is the required co-op
+/// feature 7747 (`features/revive-answer.wire`): a reviver waits for the answer, so a game
+/// that would never send one does not join a lobby that has it.
+pub mod revive_answer {
+    /// Taken: the player is getting up.
+    pub const UP: u8 = 0;
+    /// Refused: the player is not down in that game.
+    pub const NOT_DOWN: u8 = 1;
+    /// Refused: the reviver is not at the body as that game sees it.
+    pub const REACH: u8 = 2;
+    /// Refused: that game could not check it (no state for the reviver or the body).
+    pub const NO_STATE: u8 = 3;
+    /// The highest answer this build knows; the guard drops a higher one.
+    pub const MAX: u8 = NO_STATE;
+}
+
 /// [`Msg::Revive`]'s `perks` bits: the reviver's co-op perks that act on the revived.
 pub mod revive_perk {
     /// Healing Hands: the revived is cured of all radiation.
@@ -670,6 +692,10 @@ pub enum Msg {
     /// Player `by` revived player `target` (who is down); `perks`: the reviver's co-op
     /// perks that act on the revived ([`revive_perk`]). The host takes the sender as `by`.
     Revive { target: u8, by: u8, perks: u8 },
+    /// Player `target`'s game answers player `by`'s revive of it ([`revive_answer`]): a
+    /// guest's to the host (the host takes the sender as `target`, and passes one for
+    /// another guest on, [`Session::relay_revive_answer`]), the host's to the reviver.
+    ReviveAnswer { target: u8, by: u8, answer: u8 },
     /// The host's moving actors, for one guest (the compact stream, [`ActorPose`]); all
     /// packets of one round share `seq`. `ms`: the host's clock when the round went (its
     /// session's milliseconds), so a guest can tell how late each round is.
@@ -704,6 +730,7 @@ impl Msg {
             Msg::Wear { .. } => Kind::Wear,
             Msg::Door { .. } => Kind::Door,
             Msg::Revive { .. } => Kind::Revive,
+            Msg::ReviveAnswer { .. } => Kind::ReviveAnswer,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
         }
@@ -777,6 +804,11 @@ pub enum Event {
     /// reaches the target until the game's own checks pass and it calls
     /// [`Session::relay_revive`]. Each comes once ([`COPY_WINDOW`]).
     ReviveAsked { by: u8, target: u8, perks: u8 },
+    /// Player `target`'s game answered player `by`'s revive ([`revive_answer`]). On a
+    /// guest, only the answers to this player's own revives; on the host, a guest's answer
+    /// to the host (`by` 0) or to another guest, which the game passes on
+    /// ([`Session::relay_revive_answer`]). Each comes once ([`COPY_WINDOW`]).
+    ReviveAnswered { target: u8, by: u8, answer: u8 },
     /// Some of the host's moving actors (guests only), with the host's clock when they
     /// went (milliseconds) and this game's when they came.
     Actors { ms: u32, here_ms: u32, poses: Vec<ActorPose> },
@@ -794,7 +826,7 @@ impl Event {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
             Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice(_) => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) => None,
         }
     }
 
@@ -1331,6 +1363,40 @@ impl Session {
             for _ in 0..COPIES {
                 self.sock_send(&msg, addr);
             }
+        }
+    }
+
+    /// This player's game answers player `by`'s revive of it ([`revive_answer`]): to that
+    /// guest from the host, or to the host from a guest (the host's game passes it on to
+    /// another guest, [`Session::relay_revive_answer`]), [`COPIES`] times.
+    pub fn send_revive_answer(&mut self, by: u8, answer: u8) {
+        let Some(target) = self.id() else { return };
+        if by == target {
+            return;
+        }
+        let to = match &self.role {
+            Role::Host => self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr),
+            Role::Guest { host, .. } => *host,
+        };
+        if let Some(addr) = to {
+            let msg = Msg::ReviveAnswer { target, by, answer };
+            for _ in 0..COPIES {
+                self.sock_send(&msg, addr);
+            }
+        }
+    }
+
+    /// Player `target`'s answer to guest `by`'s revive (host only): another guest's
+    /// answer ([`Event::ReviveAnswered`]), or the host's own refusal of a revive it did
+    /// not pass on ([`Event::ReviveAsked`]). To guest `by` only ([`COPIES`] times).
+    pub fn relay_revive_answer(&mut self, target: u8, by: u8, answer: u8) {
+        if !self.is_host() || by == 0 || target == by {
+            return;
+        }
+        let Some(addr) = self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr) else { return };
+        let msg = Msg::ReviveAnswer { target, by, answer };
+        for _ in 0..COPIES {
+            self.sock_send(&msg, addr);
         }
     }
 
@@ -1918,6 +1984,18 @@ impl Session {
                     self.push_event(Event::ReviveAsked { by, target, perks });
                 }
             }
+            Msg::ReviveAnswer { by, answer, .. } => {
+                // The answering player is the sender, whatever `target` says
+                // (`crate::world` drops one that names another).
+                let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else { return };
+                if !p.copies.first(answer_key(p.id, by, answer), now) {
+                    return;
+                }
+                let target = p.id;
+                if by != target && (by == 0 || self.peers.iter().any(|p| p.id == by)) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
+                }
+            }
             // Dropped by the guard: only the host sends these.
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
@@ -2206,6 +2284,11 @@ impl Session {
             Msg::Revive { target, by, perks } => {
                 if Some(target) == me && self.world.heard_copies.first(revive_key(target, by, perks), now) {
                     self.push_event(Event::Revived { by, perks });
+                }
+            }
+            Msg::ReviveAnswer { target, by, answer } => {
+                if Some(by) == me && self.world.heard_copies.first(answer_key(target, by, answer), now) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
                 }
             }
             // From the host: the speaker is another player (never this one).
@@ -2512,6 +2595,16 @@ impl Link {
         self.with(|s| s.relay_revive(target, by, perks));
     }
 
+    /// [`Session::send_revive_answer`].
+    pub fn send_revive_answer(&self, by: u8, answer: u8) {
+        self.with(|s| s.send_revive_answer(by, answer));
+    }
+
+    /// [`Session::relay_revive_answer`].
+    pub fn relay_revive_answer(&self, target: u8, by: u8, answer: u8) {
+        self.with(|s| s.relay_revive_answer(target, by, answer));
+    }
+
     /// [`Session::note_bad`].
     pub fn note_bad(&self, id: u8) {
         self.with(|s| s.note_bad(id));
@@ -2729,6 +2822,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             }
         }
         Msg::Revive { target, by, perks } => b.extend_from_slice(&[14, *target, *by, *perks]),
+        Msg::ReviveAnswer { target, by, answer } => b.extend_from_slice(&[15, *target, *by, *answer]),
         Msg::Lines { seq, lines } => {
             b.push(17);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -2958,6 +3052,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         12 => Msg::Unlock { reference: r.u32()?, terminal: r.u8()? != 0 },
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
         14 => Msg::Revive { target: r.u8()?, by: r.u8()?, perks: r.u8()? },
+        15 => Msg::ReviveAnswer { target: r.u8()?, by: r.u8()?, answer: r.u8()? },
         17 => {
             let seq = r.u32()?;
             let n = r.u8()? as usize;
@@ -3242,6 +3337,7 @@ mod tests {
             Msg::Wear { npcs: vec![(1, vec![2; WEAR_ITEMS]); WEAR_PAGE] },
             Msg::Door { reference: 0x0010_C0DE, open: true },
             Msg::Revive { target: 2, by: 0, perks: revive_perk::CURE_RADS },
+            Msg::ReviveAnswer { target: 0, by: 3, answer: revive_answer::REACH },
             Msg::Actors { seq: 4, ms: 123_456, poses: Vec::new() },
             Msg::Voice(VoiceFrame { player: 2, seq: 65_535, data: vec![9; 120] }),
             Msg::Voice(VoiceFrame { player: 0, seq: 0, data: Vec::new() }),
@@ -3464,6 +3560,45 @@ mod tests {
         seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
         assert!(seen[2].contains(&Event::Revived { by: ida, perks: revive_perk::KNOWN }), "{:?}", seen[2]);
         assert!(!seen[1].iter().any(|e| matches!(e, Event::Revived { .. })), "{:?}", seen[1]);
+    }
+
+    /// A downed player's answer to a revive reaches its reviver only (#7747): the host's
+    /// to a guest at once, a guest's to the host, and a guest's to another guest only once
+    /// the host's game passes it on.
+    #[test]
+    fn a_revives_answer_reaches_its_reviver() {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut a = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let mut b = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "B", 2);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        let (ida, idb) = (a.id().unwrap(), b.id().unwrap());
+        let answered = |seen: &[Event]| seen.iter().filter(|e| matches!(e, Event::ReviveAnswered { .. })).cloned().collect::<Vec<_>>();
+        // The host refuses guest A's revive of it: A hears why, once; B nothing.
+        host.send_revive_answer(ida, revive_answer::REACH);
+        let mut seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: 0, by: ida, answer: revive_answer::REACH }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // Guest B takes the host's revive: the host hears it, once.
+        b.send_revive_answer(0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: 0, answer: revive_answer::UP }]);
+        assert!(answered(&seen[1]).is_empty(), "{:?}", seen[1]);
+        // Guest B answers guest A's revive: through the host's game only.
+        b.send_revive_answer(ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[1]).is_empty(), "not before the host passes it on: {:?}", seen[1]);
+        host.relay_revive_answer(idb, ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // A guest passes nothing on.
+        a.relay_revive_answer(idb, 0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert!(answered(&seen[0]).is_empty(), "{:?}", seen[0]);
     }
 
     /// What the host's game refuses counts against the guest as the guard's refusals do.

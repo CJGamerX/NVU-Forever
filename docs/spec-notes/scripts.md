@@ -508,6 +508,27 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   and neither arm's did, while `if GetStage <quest> == 0` ran its arm. So those lines' own
   SetStage / SetObjectiveDisplayed never run in the original either. That the in-game
   compiler makes the same bytes as the GECK for this text is a [hypothesis].
+  Mods ship more of the same, and the VM stopping there is that rule, not a decoding fault
+  [observed 2026-12-12: a 244-plugin Nuclear Sunset list logged two units at it]. Both
+  are in Nuclear Sunset's master patches (Nexus `#87798`, version d2025.9.19), as overrides
+  of other mods' scripts. The bytes were read with `fnvtool script decode --unit`: NS.esp
+  and its masters (158 plugins) in load order, each unit's key taken from `fnvtool script
+  units`.
+  - `aaDCNPCsQuestSCRIPT`, a quest script, NS.esm's override of D.C NPCs.esm's
+    `00007E28`: an `if` tests GetStage (one parameter) twice, each time given a surplus
+    number, joined by `||`. Its bytes are call, number, call, number, `||`, leaving three
+    values.
+  - `SOACommonSCRIPT`, an effect script, NS.esp's override of Securitrons On Alert.esm's
+    `000142CF`: an `if` gives IsInList (one parameter) a surplus argument after a comma,
+    leaving two values. Here the editor wrote the comma itself into the expression as a
+    token of its own (` ,`), between the call and the surplus operand [observed: the
+    decode shows one raw token after the call whose bytes start with space, comma,
+    space; not a form of the §2.3 table]. The decoder keeps it as a `raw_token` (§2.7;
+    the VM reads such an expression as 0 and the script goes on), so that unit runs from
+    its source (script-compiler.md §7), whose compile drops the comma and stops at the
+    `if` as with the first. What the original does with a ` ,` token is not observed;
+    that it is passed over, so the expression stops with two values left, is a
+    [hypothesis].
 - Comparisons give 1 or 0; `&&` and `||` test for non-zero; arithmetic is in double
   precision [hypothesis]; vanilla `/` by 0 and `%` by 0 return the left-hand dividend
   (`10 / 0 -> 10.0`, `10 % 0 -> 10.0`) and `%` truncates operands to integers
@@ -564,8 +585,15 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
   `Raw` pieces: strict runs fail; lenient runs skip the call (value 0) and trace
   `skipped`.
 - **Step budget**: each statement and call counts; a run stops after
-  `RunOpts::max_steps` (100,000) with a `script_error`. Scripts have no loops, so only a
-  runaway chain through the host (a stage result setting stages) can reach it. Nested
+  `RunOpts::max_steps` (100,000) with a `script_error`. Classic scripts have no loops, so
+  only a runaway chain through the host (a stage result setting stages) can reach it; the
+  extender's `while` and `foreach` can. Once-per-start setup gets the Script Runner's
+  budget (5,000,000): the files of `nvse\plugins\scripts`, and a run in which
+  GetGameRestarted or GetGameLoaded answered true, from that answer to the end of the
+  run, its nested runs included. Such setup loops over every loaded form (Vanilla SWEEP's
+  startup quest over each NPC, creature and container, about 150,000 statements on a
+  244-plugin load order) and is finite [design; the original has no budget at all,
+  hypothesis]. Nested
   runs (SetStage inside a script, Activate with the block flag) are limited to 256 levels
   [documented: GECK wiki SetStage, at least 250 recursive SetStage calls work].
 
@@ -1288,7 +1316,7 @@ stays open. See [message-menu.md §4](message-menu.md#4-what-nvforever-does).
 `noTargetLookFlag` (4th parameter) is read for who turns to whom (the original turns a
 standing speaker to the target with the flag 1 as with 0 [observed 2026-11-25, observer
 check 218]; ours turns nobody with 1, a difference)
-(docs/design/dialogue-play.md §9); `forceSubtitleFlag` is not (subtitles always show). Since 2026-10-10 the
+(docs/design/dialogue-play.md §9); `forceSubtitleFlag` shows the subtitle out of hearing and with Overheard subtitles off (#7519) [hypothesis: the flag's meaning; observer check 7519-subtitle-defaults]. Since 2026-10-10 the
 choice of the line is shared with conversations (`Game::select_line`,
 docs/spec-notes/dialogue.md §4: quest priority, then stored order, Random stacks picked
 at random, Say Once a Day), and a response is timed in one place

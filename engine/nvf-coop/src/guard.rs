@@ -22,6 +22,7 @@
 //! - **Voice**: the frame within [`crate::voice::VOICE_FRAME_MAX`] and naming the sender's
 //!   own id, at most [`crate::voice::RATE`] (a burst of 10, 60 a second).
 //! - **Revive**: its perks keep the bits this build knows ([`crate::net::revive_perk::KNOWN`]).
+//! - **ReviveAnswer**: an answer this build knows ([`crate::net::revive_answer::MAX`]).
 //! - **Rel**: each item within [`crate::rel::ITEM_MAX`], and the frame within
 //!   [`crate::rel::PACKET_BUDGET`] as a sender packs one.
 //! - **State**: every float finite, the feet within the world ([`WORLD_XY`], [`WORLD_Z`]),
@@ -56,7 +57,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::net::{attack, emote, flag, light_kind, more_flag, revive_perk, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
+use crate::net::{attack, emote, flag, light_kind, more_flag, revive_answer, revive_perk, LightLook, Msg, Place, PlayerState, COPIES, LOOK_MAX, MAX_WORN, NAME_MAX, REL_PACKETS, SEND_HZ, TICK};
 use crate::rel::{Frame, ITEM_MAX, PACKET_BUDGET};
 use crate::repl::kind as repl_kind;
 
@@ -80,6 +81,8 @@ pub enum Kind {
     Unlock,
     Door,
     Revive,
+    /// A downed player's game answering a revive ([`Msg::ReviveAnswer`]).
+    ReviveAnswer,
     /// The world's, from the host only.
     Npcs,
     Lines,
@@ -125,7 +128,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Hit => copies(40.0, 30.0),
         Kind::Unlock => copies(4.0, 2.0),
         Kind::Door => copies(8.0, 4.0),
-        Kind::Revive => copies(3.0, 1.0),
+        Kind::Revive | Kind::ReviveAnswer => copies(3.0, 1.0),
         Kind::Voice => Some(crate::voice::RATE),
         Kind::Npcs | Kind::Lines | Kind::Presence | Kind::Wear | Kind::Clock | Kind::Scene | Kind::Actors => r(10.0, 10.0),
         Kind::State | Kind::Ping => r(2.0 * SEND_HZ as f32, 3.0 * SEND_HZ as f32),
@@ -198,6 +201,11 @@ pub trait FormCheck: Send + Sync {
     /// WEAP, NOTE, CHIP, CMNY, IMOD; not one the data marks unplayable). By default every
     /// form passes.
     fn item(&self, form: u32) -> bool {
+        let _ = form;
+        true
+    }
+    /// A Caravan card (a CCRD) a player can hold in a deck. By default every form passes.
+    fn caravan_card(&self, form: u32) -> bool {
         let _ = form;
         true
     }
@@ -460,6 +468,7 @@ impl Guard {
                 *perks &= revive_perk::KNOWN;
                 Ok(None)
             }
+            Msg::ReviveAnswer { answer, .. } => bounded(*answer <= revive_answer::MAX),
             // Their checks are the world's rules (`crate::world`).
             Msg::Hit { .. } | Msg::Unlock { .. } | Msg::Door { .. } => Ok(None),
             Msg::Hello { name, .. } => {
@@ -903,6 +912,17 @@ mod tests {
         assert!(state_bounds(&mut s).is_ok());
         s.more = 0x80;
         assert_eq!(state_bounds(&mut s), Err(Reason::Bounds));
+    }
+
+    /// A revive's answer is one this build knows (#7747).
+    #[test]
+    fn a_revive_answer_is_a_known_one() {
+        let mut g = Guard::default();
+        let now = Instant::now();
+        let mut known = Msg::ReviveAnswer { target: 1, by: 0, answer: revive_answer::MAX };
+        assert_eq!(check(&mut g, &mut known, now), Verdict::Accept);
+        let mut unknown = Msg::ReviveAnswer { target: 1, by: 0, answer: revive_answer::MAX + 1 };
+        assert_eq!(check(&mut g, &mut unknown, now), refused(Reason::Bounds));
     }
 
     #[test]

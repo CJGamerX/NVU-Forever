@@ -1809,6 +1809,24 @@ animation.md §9.9.
 - A model is not shown until it has flown the length it reaches behind its origin
   [design]: the minigun round's streak (220 units behind the bullet) ran back through
   the gun and the shooter in its first frame [observed].
+- **Co-op: another player's game's shots** [design, issue #7764]. A projectile exists only
+  in the game that simulates it, so a guest drew an NPC's flame breath, beam or bolt as a
+  muzzle flash alone. The host sends each shot that leaves its game whose flight is worth
+  the bytes (a flame, a beam, a missile that is not found at once; not a hitscan bullet, a
+  lobbed grenade or a mine) to the guests in its place and within 9000 units: the PROJ,
+  the weapon, the shooter, where it left and which way (`nvf_coop::repl::Shot`, item
+  0x16, required feature 7764 revision 1), no more than 10 a second for one shooter and projectile. The
+  guest steps a copy of the flight through its own world by the same projectile rules
+  (`nvf_play::remote_shot`), draws it as its own shots are, and shows the weapon's impact
+  and its sound where it lands. The copy has no explosion and writes no hit, push or
+  damage: the blast, the damage and the burning are the host's world's. [hypothesis: ten
+  a second reads as the whole stream of a flamer; not compared with the original.]
+  [design] The host measures time from launch to collection, capped at 250 ms.
+  The reliable stream does not refresh this age on resend, so a lost packet
+  can still make a flight appear late. Audience selection uses the host
+  player's place. Guests in another interior receive no flights there.
+  Remote visuals do not contribute local detection sounds. A beam without
+  a fade is visible for its arrival frame only.
 - **Open:** whether the game draws a hitscan bullet at all outside its tracer chance,
   and at what speed; whether a billboard shows +z or −z (the flash glows and the beam
   show with +z); the flame's model has no shape of its own (add-on nodes only): its

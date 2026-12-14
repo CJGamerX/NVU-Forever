@@ -213,10 +213,11 @@ uGridsToLoad=5).
     time and 0.33-0.46 s on the main thread under the screen]. The mapping and its checks:
     docs/spec-notes/nif.md §6 "Stored tangents". A shape that stores none, or unusable ones
     (wrong length, not finite, a zero vector or a bitangent along the normal at a vertex a
-    triangle uses), generates them as before; so do actor parts (`nvf_assets::actor`), which
-    #3072 rewrites. Test aid `NVF_STORED_TANGENTS=0`: all generated. A run ends with
-    `models: normal-map tangents of <n> shapes read from their files (…), <n> generated
-    (…)`. Bench (a local probe, not in the repo: the 230 static models of the Novac start
+    triangle uses), generates them as before. Actor parts (`nvf_assets::actor`) take them
+    the same way (after #3087), with the same checks; whether
+    they shorten actor pop-in is not measured yet. Test aid `NVF_STORED_TANGENTS=0`: all
+    generated. A run ends with `models: normal-map tangents of <n> shapes read from their
+    files (…), <n> generated (…)` and the same line for `actor parts:`. Bench (a local probe, not in the repo: the 230 static models of the Novac start
     prepared without the game, on the calling thread and on the read pool, the time
     `generate_tangents` took counted apart; 7 alternating runs each, medians, a busy
     machine) [observed 2026-11-19]:
