@@ -1161,10 +1161,11 @@ pub struct EdgeLab {
     pub highwisp: f32,
     /// `softshade`, 0..1: how wide a footprint the medium-scale sun-ward light tap (1,400 units)
     /// reads the clouds at: 0 a point at the view's level of detail, as before, whose crossing of a
-    /// smooth lobe drew a crisp lit-to-shaded curve inside a cloud seen from below; 1 a footprint
-    /// as wide as the tap's distance (cloud_archetype_march.wesl `arch_light_tap_dist`), so the
-    /// light turns over about that distance [design]. 0 off. Kept as a lab key; shipped 0: no
-    /// visible difference in from-below sweeps, 13 Dec 2026 [design].
+    /// smooth lobe was taken to draw a crisp lit-to-shaded curve inside a cloud seen from below
+    /// [hypothesis]; 1 a footprint as wide as the tap's distance (cloud_archetype_march.wesl
+    /// `arch_light_tap_dist`), so the light turns over about that distance [design]. 0 off. Kept
+    /// as a lab key; shipped 0: no visible difference in from-below sweeps [observed: stills of
+    /// 13 Dec 2026, softshade 0 against 0.45].
     pub softshade: f32,
     /// `deckfog`, 0..1: how much less of the weather's distance fog the clouds take. The weather's
     /// fog stands for the low air: at 1 a cloud takes the fog of only the stretch of its ray that
@@ -1199,8 +1200,9 @@ pub struct EdgeLab {
     /// `overhaze`, 0..1: overhead aerial-haze relief for high clouds (medium_trace.wesl
     /// `medium_apply_aerial`, `OVER_HAZE_LO`..`OVER_HAZE_HI`). Reuses `deckfog`'s low-air path
     /// length (`DECK_FOG_DEPTH`) scaled by `smoothstep(0.22, 0.55, dir.y)` and combined via `max`
-    /// with `deck_fog`, so horizon rays (`dir.y <= 0.22`) and overcast/storm decks already handled
-    /// by `deckfog` are unchanged. 0 off.
+    /// with `deckfog`'s relief, so horizon rays (`dir.y <= 0.22`) are unchanged, and so is a deck
+    /// whose own relief (`deckfog` times the deck's share of the sky) is at least `over_w`; a
+    /// partial deck's rays above 0.22 take the overhaze's relief where it is the larger. 0 off.
     pub overhaze: f32,
     /// `highbreak`, 0..1: softens the margin of the high layer's cell patches, where seen from
     /// below each fine cell stood as a separate round disc of one size (a printed look)
@@ -2070,6 +2072,9 @@ pub fn cloud_body_terms(l11: Vec4, l14: Vec4, cw: [f32; 3], cmix: f32) -> [f32; 
 /// `rescale` `lab5.z`, `cv` the cloud's own values, `cw` its second set (density, carve, warp),
 /// `dens` the global density the floor of `vardens` is set for. The result includes the cloud's
 /// density multiplier (`vardens`). The CPU mirror of the shader's arithmetic, for the tests.
+/// `fringe` (`pad13.y`) is left out: the mirror takes `detail` as the one fine read the shader
+/// takes with `fringe` at 0, so at the shipped `fringe` 1 it is not the edge band's arithmetic
+/// (test `fringe_replaces_outer_wisps_without_moving_body_or_mean` covers that band).
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn cell_extinction_share(

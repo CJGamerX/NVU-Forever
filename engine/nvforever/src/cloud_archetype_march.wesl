@@ -1227,13 +1227,14 @@ fn arch_under_light(tau_above: f32, sky_top: vec3<f32>) -> vec3<f32> {
 }
 
 // LAB softshade (pad13.x; 0 the point tap as before, and shipped: no visible difference in
-// from-below sweeps, 13 Dec 2026) [design]: the footprint the
+// from-below sweeps [observed: stills of 13 Dec 2026, softshade 0 against 0.45]): the footprint the
 // medium-scale sun-ward light tap reads the clouds at. That tap stands for the light coming
 // through about ARCH_TAP_CONE of its 1,400 units of cloud, but read at the view's own level of
-// detail it was a point: where it crossed a smooth lobe's surface (its shape alone, no detail) the
-// light stepped from lit to fully shaded (its optical depth, times the billow gain, takes the
-// light to a few percent), and the step traced the lobe's surface as a long crisp curve inside a
-// cloud seen from below. Read at a footprint as wide as the tap's own distance (the shape volume a
+// detail it is a point. The cause the key was made for [hypothesis: read from the shader, not
+// isolated in a capture]: where the tap crosses a smooth lobe's surface (its shape alone, no
+// detail) the light steps from lit to fully shaded (its optical depth, times the billow gain,
+// takes the light to a few percent), and the step traces the lobe's surface as a long crisp curve
+// inside a cloud seen from below. Read at a footprint as wide as the tap's own distance (the shape volume a
 // level of about 2.5 coarser at 1,400 units, the maps' a level coarser), the tap's density changes
 // over about its own distance, so the terminator turns over some 1,400 units instead of a few
 // hundred. The detailed near tap (480 units) is not changed: it carries the fine billow relief.
