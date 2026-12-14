@@ -2794,9 +2794,14 @@ pub struct Game<'a> {
     pub unhandled: BTreeMap<u16, u64>,
     /// Calls per opcode that reached a Layer 6 stub.
     pub stubbed: BTreeMap<u16, u64>,
-    unhandled_seen: BTreeSet<(u16, String)>,
-    arg_unread_seen: BTreeSet<(u16, String, usize)>,
-    stubs_seen: BTreeSet<(u16, String, String)>,
+    /// Which unit's calls of an unimplemented function were traced (the unit by its key,
+    /// shared with the unit: an `Arc<str>` orders as its text does, and checking a call
+    /// against the set copies no text, where a `String` key was one copy per call of such
+    /// a function, every frame [observed: 2026-12-12, the script profiler, 244-plugin load
+    /// order: scripts average 2.1 ms a frame]).
+    unhandled_seen: BTreeSet<(u16, std::sync::Arc<str>)>,
+    arg_unread_seen: BTreeSet<(u16, std::sync::Arc<str>, usize)>,
+    stubs_seen: BTreeSet<(u16, std::sync::Arc<str>, String)>,
     pub rng: ChaCha8Rng,
     /// The random numbers of the idle tree's talking gestures (`crate::idles`), kept
     /// apart so that picking them does not move the scripts' `rng`. Not saved.
@@ -10226,7 +10231,7 @@ impl<'a> Game<'a> {
             }
             None => {
                 *self.unhandled.entry(ctx.opcode).or_default() += 1;
-                if self.unhandled_seen.insert((ctx.opcode, ctx.unit.to_string())) {
+                if self.unhandled_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit))) {
                     let n = name();
                     tracing::debug!(opcode = ctx.opcode, name = %n, unit = %ctx.unit, "unhandled script function");
                     self.emit(EventKind::Unhandled { opcode: format!("0x{:04X}", ctx.opcode), name: n, unit: ctx.unit.to_string() });
@@ -10245,7 +10250,7 @@ impl<'a> Game<'a> {
             Ok(v) => {
                 // Read wrong without failing: the call went on with a default.
                 for u in unread {
-                    if self.arg_unread_seen.insert((ctx.opcode, ctx.unit.to_string(), u.param)) {
+                    if self.arg_unread_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit), u.param)) {
                         let n = name();
                         self.emit(EventKind::ArgUnread {
                             opcode: format!("0x{:04X}", ctx.opcode),
@@ -10269,15 +10274,20 @@ impl<'a> Game<'a> {
 
     /// Trace a call to a function that is implemented for its Layer 5 part but whose
     /// effect belongs to Layer 6 (e.g. AddScriptPackage).
+    ///
+    /// A script calls a stub every frame; the function's name is copied only for a trace
+    /// line that is new, and the unit's key goes into the seen-set shared, not copied
+    /// (the note on `unhandled_seen`). The signature text is still built per call, as
+    /// the seen-set is keyed by it.
     pub fn stub_note(&mut self, ctx: &Ctx, args: &[ArgValue]) {
         let data = self.data;
-        let name = data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_default();
         let args: Vec<serde_json::Value> = args.iter().map(|a| arg_json(data, a)).collect();
         let on = ctx.on.or(ctx.self_ref);
         let sig = format!("{on:?}{args:?}");
-        if !self.stubs_seen.insert((ctx.opcode, ctx.unit.to_string(), sig)) {
+        if !self.stubs_seen.insert((ctx.opcode, std::sync::Arc::clone(&ctx.unit), sig)) {
             return;
         }
+        let name = data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_default();
         self.emit(EventKind::Stub { opcode: format!("0x{:04X}", ctx.opcode), name, unit: ctx.unit.to_string(), on, args });
     }
 
