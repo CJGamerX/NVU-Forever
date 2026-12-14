@@ -37,6 +37,8 @@
 //!   way; one that names another is a bad message). Another guest's revive is the host
 //!   game's [`crate::net::Event::ReviveAsked`]; its target has it only through
 //!   [`crate::net::Session::relay_revive`], after the game's checks.
+//! - **ReviveAnswer**: `target` is the sender (a guest answers only revives of itself;
+//!   the session takes the sender as the one answering either way).
 //! - **Unlock, Door**: nothing beyond the rate here; the game side checks the reference,
 //!   and only then passes it on ([`crate::net::Session::relay_unlock`],
 //!   [`crate::net::Session::relay_door`]; [`crate::net::Session::note_bad`] for a refusal).
@@ -92,6 +94,7 @@ pub mod why {
     pub const EFFECTS_ONE: &str = "effects item not one ask";
     pub const DIGEST_REFS: &str = "digest too long";
     pub const REVIVE_BY: &str = "revive by another";
+    pub const REVIVE_ANSWER_FOR: &str = "revive answer for another";
 }
 
 /// Register the world's checks: `add` is the host's [`crate::net::Link::add_rule`] (or
@@ -99,12 +102,14 @@ pub mod why {
 pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Hit, Box::new(HitRule));
     add(Kind::Revive, Box::new(ReviveRule));
+    add(Kind::ReviveAnswer, Box::new(ReviveAnswerRule));
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
     add(Kind::Item(kind::EFFECTS), Box::new(EffectsRule));
     add(Kind::Item(kind::DIGEST), Box::new(DigestRule));
     add(Kind::Item(kind::CHANGES), Box::new(HostOnlyItem));
+    add(Kind::Item(kind::SHOT), Box::new(HostOnlyItem));
 }
 
 fn rule(why: &'static str) -> Verdict {
@@ -239,6 +244,19 @@ impl Rule for ReviveRule {
         match subject {
             Subject::Msg(Msg::Revive { by, .. }) if ctx.from_id == Some(*by) => Verdict::Accept,
             Subject::Msg(Msg::Revive { .. }) => rule(why::REVIVE_BY),
+            _ => Verdict::Drop(Reason::Bounds),
+        }
+    }
+}
+
+/// A revive answer's `target` is its sender, on [`Kind::ReviveAnswer`].
+pub struct ReviveAnswerRule;
+
+impl Rule for ReviveAnswerRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        match subject {
+            Subject::Msg(Msg::ReviveAnswer { target, .. }) if ctx.from_id == Some(*target) => Verdict::Accept,
+            Subject::Msg(Msg::ReviveAnswer { .. }) => rule(why::REVIVE_ANSWER_FOR),
             _ => Verdict::Drop(Reason::Bounds),
         }
     }
@@ -547,6 +565,14 @@ mod tests {
         assert_eq!(g.check(addr(), Some(1), &mut Msg::Revive { target: 0, by: 1, perks: 0 }, now), Verdict::Accept);
         assert_eq!(g.check(addr(), Some(1), &mut Msg::Revive { target: 0, by: 2, perks: 0 }, now), refused(why::REVIVE_BY));
         assert_eq!(g.check(addr(), Some(1), &mut Msg::Revive { target: 2, by: 0, perks: 0 }, now), refused(why::REVIVE_BY));
+    }
+
+    #[test]
+    fn a_revive_answer_must_come_from_its_target() {
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        assert_eq!(g.check(addr(), Some(1), &mut Msg::ReviveAnswer { target: 1, by: 0, answer: 0 }, now), Verdict::Accept);
+        assert_eq!(g.check(addr(), Some(1), &mut Msg::ReviveAnswer { target: 2, by: 0, answer: 0 }, now), refused(why::REVIVE_ANSWER_FOR));
     }
 
     #[test]

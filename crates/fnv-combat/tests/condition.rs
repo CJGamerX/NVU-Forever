@@ -102,13 +102,38 @@ fn a_hit_wears_the_armour_where_it_lands() {
     assert_eq!(Zone::of(Some(&part("Brain"))), Zone::Head);
     assert_eq!(Zone::of(Some(&part("Left Leg 1"))), Zone::Body);
     assert_eq!(Zone::of(None), Zone::Body);
-    // 35% of the hit's damage, as health points.
-    assert!(close(condition::armor_wear(&r, 20.0), 7.0));
+    // 35% of the hit's damage through armour, up to the total DT, as health points.
+    assert!(close(condition::armor_wear(&r, 20.0, 30.0), 7.0));
     assert_eq!((f.item_health(SUIT), f.item_health(PISTOL), f.item_health(FormId(1))), (150, 80, 0));
     let mut inv = Inventory::new();
     inv.add(SUIT, 1);
-    let w = condition::wear_item(&mut inv, SUIT, condition::armor_wear(&r, 30.0), f.item_health(SUIT)).unwrap();
+    let w = condition::wear_item(&mut inv, SUIT, condition::armor_wear(&r, 30.0, 30.0), f.item_health(SUIT)).unwrap();
     assert!(close(w.after, 1.0 - 10.5 / 150.0));
+}
+
+/// The original's wear, measured on the player [observed: batch o41, #7739, campaign
+/// o41_armor_wear; combat-rules.md §17]: 0.35 × min(the damage after DT and DR, before
+/// the body part's multiplier; the player's total DT).
+#[test]
+fn armour_wears_by_the_damage_through_it_up_to_the_total_dt() {
+    let r = Rules::defaults();
+    assert!(close(r.damage_to_armor_percentage, 0.35));
+    let near = |a: f32, b: f32| (a - b).abs() < 0.006;
+    // A 10mm hit of 16.06 on a Wasteland Settler Outfit (total DT 5 with the helmet):
+    // 11.06 through, 1.75 off.
+    assert!(near(condition::armor_wear(&r, 16.06 - 5.0, 5.0), 1.75));
+    // The same hit on Combat Armor (total DT 18): 20 % of it gets through (3.21), 1.12 off.
+    assert!(near(condition::armor_wear(&r, 16.06 * 0.2, 18.0), 1.12));
+    // A critical (20.06 through) and a C4 blast (232) on Combat Armor: 0.35 × 18.
+    assert!(near(condition::armor_wear(&r, 20.06, 18.0), 6.30));
+    assert!(near(condition::armor_wear(&r, 232.0, 18.0), 6.30));
+    // A settler outfit (health 100) breaks on the 58th such hit, not the 18th.
+    assert_eq!((100.0 / condition::armor_wear(&r, 11.06, 5.0)).ceil() as u32, 58);
+    // No DT or nothing through: no wear; nothing negative.
+    assert_eq!(condition::armor_wear(&r, 16.06, 0.0), 0.0);
+    assert_eq!(condition::armor_wear(&r, 0.0, 18.0), 0.0);
+    assert_eq!(condition::armor_wear(&r, -3.0, 18.0), 0.0);
+    assert_eq!(condition::armor_wear(&r, 5.0, -2.0), 0.0);
 }
 
 #[test]
@@ -121,7 +146,7 @@ fn jip_caps_each_pieces_wear_from_one_hit() {
     assert!(close(condition::armor_wear_capped(&r, 500.0, 150), 150.0));
     // SetDamageToArmorMaxPercent 0.05: at most 5 % of the base health a hit.
     r.damage_to_armor_max = 0.05;
-    let points = condition::armor_wear(&r, 100.0);
+    let points = condition::armor_wear(&r, 100.0, 200.0);
     assert!(close(condition::armor_wear_capped(&r, points, 150), 7.5));
     assert!(close(condition::armor_wear_capped(&r, points, 1000), 35.0));
     assert!(close(condition::armor_wear_capped(&r, 2.0, 150), 2.0));

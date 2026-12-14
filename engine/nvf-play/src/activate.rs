@@ -145,6 +145,14 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
     let name = sim.name(base.id)?.to_string();
     let state = sim.world.peek(id);
     let placed = sim.refs.get(id);
+    // The drinking contest's prop (`fnv_game::drink_table`, an Extra co-op game): the bottle
+    // starts the contest ("Drink"), the bill under it is not offered. Made only with the
+    // games on; a bar's piece with them off is disabled and never gets here.
+    match fnv_game::drink_table::piece_of(id).map(|(_, p)| p) {
+        Some(fnv_game::drink_table::Piece::Bottle) => return Some((name, Action::Drink)),
+        Some(_) => return None,
+        None => {}
+    }
     // A primitive (XPRM) is a trigger volume or marker, not an object to use, whatever
     // name its activator has (docs/spec-notes/level-design.md §4.1).
     if placed.is_some_and(|p| p.primitive.is_some()) {
@@ -821,6 +829,11 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
                 t
             }
         };
+        // Its own scripts asked it to talk and the talk is the host's (`Game::host_holds_talk`):
+        // E says to wait for the host, not nothing (#7518).
+        if !talks && g.host_holds_talk(r) {
+            return Action::HostOnly { host: tr("the host").into() };
+        }
         return if talks { Action::Talk } else { Action::Name };
     }
     // Sneaking, the player picks pockets instead (`crate::pickpocket`); one that caught
@@ -1097,7 +1110,7 @@ pub(crate) fn activate(
     script: Option<ResMut<crate::script::ScriptState>>,
     locks: Option<Res<crate::control::ControlLocks>>,
     stats: Option<ResMut<crate::control::LockStats>>,
-    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), Local<SipPace>, SeamlessDoor),
+    (mut mines, mut disarm_rolls, mut hold, mut used, (match_tables, match_extra, p2c, p3b, player), mut bottles, mut sips, (mut staged, location, staged_phys, real, crossing_hold)): (Option<ResMut<crate::mines::Mines>>, Local<u64>, Local<Option<(u32, f32, bool)>>, Option<ResMut<Messages<crate::ItemUsed>>>, (Option<Res<crate::coop_tables::Tables>>, Option<Res<crate::extra_games::ExtraGames>>, Option<Res<crate::codemod_p2c::Phase2cBridge>>, Option<Res<crate::codemod_p3b::Phase3bBridge>>, Option<Res<Player>>), Option<MessageWriter<crate::drink_world::BottleUsed>>, Local<SipPace>, SeamlessDoor),
 ) {
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
@@ -1308,7 +1321,7 @@ pub(crate) fn activate(
         }
     }
     if let Action::HostOnly { host } = &t.action {
-        info!("activate 0x{:08X} {}: in another player's conversation: wait for {host}", t.form_id, t.name);
+        info!("activate 0x{:08X} {}: in another player's conversation, or its talk is the host's: wait for {host}", t.form_id, t.name);
         hud.show(trf("Wait for {host}", &[("host", host)]));
         return;
     }
@@ -1389,6 +1402,15 @@ pub(crate) fn activate(
     if crate::coop_tables::native_on(match_tables.as_deref(), match_extra.as_deref()) && crate::minigames::claims(&sim, t.form_id) {
         sounds.write(crate::world_sounds::Activated { reference: t.form_id });
         info!("activate 0x{:08X} {}: a co-op match table, played natively", t.form_id, t.name);
+        return;
+    }
+    // A drinking contest's bottle: the contest's stake page (`crate::drink_world`), never taken
+    // or drunk from.
+    if fnv_game::drink_table::bar_of_bottle(FormId(t.form_id)).is_some() {
+        info!("activate 0x{:08X} {}: a drinking contest's bottle", t.form_id, t.name);
+        if let Some(b) = bottles.as_mut() {
+            b.write(crate::drink_world::BottleUsed { bottle: t.form_id });
+        }
         return;
     }
     // The player's tweak: a Stimpak gets a knocked-out companion up [design: docs/design/tweaks.md].
@@ -1787,5 +1809,65 @@ mod guest_talk_tests {
         g.coop_guest = true;
         g.extra.entry(FormId(GUEST_NPC_REF)).or_default().dead = true;
         assert!(!guest_cannot_talk(Some(g), &sim, GUEST_NPC_REF), "dead NPCs are excluded");
+    }
+
+    #[test]
+    fn terminal_action_after_auto_unlock_stays_access_when_note_is_later_acquired() {
+        let hedr = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x2000u32.to_le_bytes()].concat();
+        let note_id = 0x180u32;
+        let term_id = 0x181u32;
+        let cell_id = 0x210u32;
+        let auto_ref = 0x320u32;
+        let sibling_ref = 0x321u32;
+        let refused_ref = 0x322u32;
+
+        let mut bytes = record(b"TES4", 0, 1, &[sub(b"HEDR", hedr)]);
+        bytes.extend(grup(*b"NOTE", 0, &record(b"NOTE", note_id, 0, &[sub(b"EDID", *b"TermNote\0")])));
+        bytes.extend(grup(
+            *b"TERM",
+            0,
+            &record(
+                b"TERM",
+                term_id,
+                0,
+                &[
+                    sub(b"EDID", *b"TestTerm\0"),
+                    sub(b"DNAM", [1u8, 0, 0, 0]),
+                    sub(b"PNAM", note_id.to_le_bytes()),
+                ],
+            ),
+        ));
+        let cell_rec = record(b"CELL", cell_id, 0, &[sub(b"EDID", *b"TermCell\0"), sub(b"DATA", [1u8])]);
+        let make_ref = |id: u32| record(b"REFR", id, 0x0400, &[sub(b"NAME", term_id.to_le_bytes()), sub(b"DATA", [0u8; 24])]);
+        let cell_children = grup(
+            cell_id.to_le_bytes(),
+            6,
+            &grup(cell_id.to_le_bytes(), 8, &[make_ref(auto_ref), make_ref(sibling_ref), make_ref(refused_ref)].concat()),
+        );
+        bytes.extend(grup(*b"CELL", 0, &grup(0u32.to_le_bytes(), 2, &grup(0u32.to_le_bytes(), 3, &[cell_rec, cell_children].concat()))));
+
+        let mut script = ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "TermAutoUnlockTest.esm".into()).unwrap()]);
+        let rt = script.rt.as_mut().unwrap();
+        let mut sim = SimState {
+            forms: rt.game.world.forms,
+            refs: rt.game.world.placed,
+            world: World::new(rt.game.world.forms, rt.game.world.placed, SimConfig::default()),
+        };
+        rt.game.tweaks.auto_unlock_terminals = true;
+        rt.game.tweaks.terminal_password_prompt = true;
+
+        assert_eq!(
+            crate::script::with_world(rt, &mut sim, |rt| fnv_game::terminal::opening(&mut rt.game, FormId(refused_ref), FormId(term_id), 0.0)),
+            Some(fnv_game::terminal::Opening::Refused(fnv_game::hacking::Refusal::Science { needed: 25.0 }))
+        );
+        assert_eq!(
+            crate::script::with_world(rt, &mut sim, |rt| fnv_game::terminal::opening(&mut rt.game, FormId(auto_ref), FormId(term_id), 25.0)),
+            Some(fnv_game::terminal::Opening::Menu)
+        );
+
+        rt.game.file_note(FormId(note_id));
+        assert_eq!(terminal_action(Some(rt), &mut sim, auto_ref), Action::Access);
+        assert_eq!(terminal_action(Some(rt), &mut sim, sibling_ref), Action::UsePassword);
+        assert_eq!(terminal_action(Some(rt), &mut sim, refused_ref), Action::UsePassword);
     }
 }

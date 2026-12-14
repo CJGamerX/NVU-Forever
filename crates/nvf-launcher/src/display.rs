@@ -126,6 +126,10 @@ pub fn steps(key: &str) -> Option<Vec<String>> {
         // The terrain parallax's contrast, 0 % to 100 % in steps of 10 (engine settings.rs
         // `parallax_contrast_slider`: the stored part is the contrast itself, #7403).
         "terrain-parallax-contrast" => Some((0..11).map(|i| format!("{}%", 10 * i)).collect()),
+        // The screen-space reflections' reach, the perceptual roughness 0.30 to 0.90 in steps of
+        // 0.05, shown with two decimals (engine surface_buffer/reflect.rs `ReflectionReach`: the
+        // stored part is (reach - 0.30) / 0.60).
+        "screen-space-reflections-reach" => Some((0..13).map(|i| format!("0.{:02}", 30 + 5 * i)).collect()),
         // The Custom difficulty's three: 50-300% in steps of 5 (nvf-play difficulty.rs).
         "difficulty-player-damage" | "difficulty-npc-damage" | "difficulty-kill-xp" => Some((0..51).map(|i| format!("{}%", 50 + 5 * i)).collect()),
         k if colour_of_part(k).is_some() => Some((0..=255).map(|i: u32| i.to_string()).collect()),
@@ -447,6 +451,15 @@ mod tests {
         assert_eq!((contrast.len(), contrast[0].as_str(), contrast[3].as_str(), contrast[10].as_str()), (11, "0%", "30%", "100%"));
         assert_eq!(contrast[(0.3f64 * 10.0).round() as usize], "30%");
         assert!(engine("settings.rs").contains("shown: Some(TerrainParallaxContrast::shown)") && engine("terrain.rs").contains("pub const PARALLAX_CONTRAST_STEPS: f32 = 10.0;"));
+        // The screen-space reflections' reach: 13 steps; a stored 0.5 reads 0.60, as the game's
+        // page shows it.
+        let reach = steps("screen-space-reflections-reach").unwrap();
+        assert_eq!((reach.len(), reach[0].as_str(), reach[3].as_str(), reach[12].as_str()), (13, "0.30", "0.45", "0.90"));
+        assert_eq!(reach[(0.5f64 * 12.0).round() as usize], "0.60");
+        let r = engine("surface_buffer/reflect.rs");
+        for c in ["pub(crate) const REACH_LEAST: f32 = 0.30;", "pub(crate) const REACH_MOST: f32 = 0.90;", "pub(crate) const REACH_STEP: f32 = 0.05;", "const STEPS: usize = 12;", "format!(\"{:.2}\", ReflectionReach::from_part(part).0)"] {
+            assert!(r.contains(c), "surface_buffer/reflect.rs no longer has {c}");
+        }
         assert_eq!(steps("pipboy-blue").unwrap().len(), 256);
         assert_eq!(colour_of_part("hud-green"), Some("hud-colour"));
         assert_eq!(preset_rgb("blue"), Some([46, 207, 255]));

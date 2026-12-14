@@ -18,8 +18,34 @@
 use fnv_game::game::Game;
 use fnv_sim::furniture_facts::{ActorKind, Fit, FurnitureFacts};
 use fnv_sim::FormId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+/// What others hold, for a choice of furniture or an idle marker (#5544): each object
+/// with the actors other than the one choosing that have it kept for them by the AI or
+/// that the game has on it, the player too ([`crate::Ai::held`]). One more actor may
+/// have an object while fewer than [`Eligibility::users_at_once`] hold it: one for an
+/// idle marker, a chair or a bed, a seat each on a bench [design: furniture.md §5,
+/// question 3; the engine seats by the same rule].
+#[derive(Debug, Clone, Default)]
+pub struct Held(BTreeMap<FormId, BTreeSet<FormId>>);
+
+impl Held {
+    /// `user` holds `object`.
+    pub fn add(&mut self, object: FormId, user: FormId) {
+        self.0.entry(object).or_default().insert(user);
+    }
+
+    /// How many hold `object`.
+    pub fn users(&self, object: FormId) -> usize {
+        self.0.get(&object).map_or(0, BTreeSet::len)
+    }
+
+    /// Whether one more actor may have `object`.
+    pub fn open(&self, game: &Game, eligibility: &Eligibility, object: FormId) -> bool {
+        self.users(object) < eligibility.users_at_once(game, object)
+    }
+}
 
 /// The marker ID of the crucifix (furniture.md §2).
 pub const CRUCIFIX_MARKER: u8 = 10;
@@ -109,6 +135,14 @@ impl Eligibility {
             }
         }
         out
+    }
+
+    /// How many actors may use `reference` at once ([`FurnitureFacts::users_at_once`]):
+    /// one for anything that is not furniture, and without facts.
+    pub fn users_at_once(&self, game: &Game, reference: FormId) -> usize {
+        let Some(facts) = self.facts.as_ref() else { return 1 };
+        let Some(base) = game.world.placed.get(reference).map(|p| p.base).filter(|b| game.data.furniture.contains_key(b)) else { return 1 };
+        facts.users_at_once(base).max(1)
     }
 
     /// What the actor is and the skeleton it has.
