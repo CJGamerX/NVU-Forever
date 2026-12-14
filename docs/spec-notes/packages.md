@@ -338,7 +338,7 @@ location, in cell (radius ignored), near reference; the radius is editable.
     the supplied conjunctions/order for both guards, including attack, death, flee and
     saferoom transitions: no condition-evaluation bug is established. The selected
     SpeechIdle destination is each guard's linked stage marker; retaining its heading
-    fixes the demonstrated facing defect. [design: tools/smoke/scenarios.toml]
+    fixes the demonstrated facing defect. [design: tools/smoke/scenarios/]
     `scene-kimball-guard-natural-heading` stages these quest variables and asserts both
     natural SpeechIdle selections and arrival headings without AddScriptPackage;
     `scene-kimball-guard-heading` remains the focused forced-package arrival check.
@@ -497,6 +497,23 @@ location, in cell (radius ignored), near reference; the radius is editable.
     CaptainParkerArrestKeith [observed: `fnvtool ai show`].
   - Must Complete: the package "will not reevaluate until actor has engaged in
     dialogue with the target".
+  - **When a Say To package is done**: not when its line starts but when it ends. The
+    actor stays in the package, held by Must Complete, while it says the line; on the
+    update the line ends its goal is met, Must Complete lets go and its end (POEA) runs
+    [observed: issue #7416, Fallout: New Vegas 1.4.0.525 with xNVSE 6.4.9 and JIP LN
+    57.30, 2EOVault21GiftShop sampled about 14 times a second: SarahWeintraubREF
+    0x00116598 running VVault21SarahStartTour 0x0011B63D (Say To, whose end (POEA)
+    gives her the package VVault21SarahTourTo00 0x0011B63E) kept that package (procedure
+    43) for the 61 samples, about 4.4 s, that IsTalking was 1, and changed to
+    0x0011B63E on the very sample IsTalking fell to 0]. The line's length is its voice
+    file's, or for a line with none its timed length, as for any said line
+    (`Game::say`); a line cut short ends the package too. A topic with no line to say
+    ends the package at once [our choice]. A Say To line to another actor that leads on
+    to a conversation (dialogue.md §5.1) holds the package for its own line only; the
+    conversation goes on after [hypothesis]. A Say To line starts no
+    `TRIGGER_AGAIN_SECONDS` wait (it opens no conversation) [design]. Before #7416 the
+    package was done the update its line started (`fnv_ai` `talk_start`), so a tour
+    hand-over such as Sarah's cut in while she still spoke.
   - **A wait location that is furniture**: the actor sits on it and talks from its
     seat; it does not go up to the target, even without a trigger location (case 3),
     and waits until the target is within the activate distance [observed: the owner's

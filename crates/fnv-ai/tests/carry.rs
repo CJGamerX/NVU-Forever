@@ -864,6 +864,27 @@ fn a_co_op_speaker_stays_in_place_until_the_conversation_closes() {
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "and it goes on once the conversation closed");
 }
 
+/// Co-op, #7792: a speaker already on its way when the conversation opens (Sunny, sent to the
+/// saloon by VCG02's EvaluatePackage as the geckos died, talked to on her way) stops where
+/// it is for the whole conversation, and walks on once it closes.
+#[test]
+fn a_co_op_speaker_on_its_way_stops_for_the_conversation() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    s.game.coop_game = true;
+    let start = s.feet(R_TRAVEL);
+    s.run(1.0);
+    assert!(dist(s.feet(R_TRAVEL), start) > 10.0, "it set off");
+    open_conversation(&mut s, R_TRAVEL);
+    s.run(0.1);
+    let held = s.feet(R_TRAVEL);
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), held) < 1.0, "the speaker walked on in the middle of its conversation");
+    s.game.dialogue = None;
+    s.run(30.0);
+    assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0, "and it goes on once the conversation closed");
+}
+
 /// Co-op: nobody pushes the speaker of a conversation: neither another actor's crowding
 /// (`Ai::keep_apart`) nor the player's push (`Ai::push`).
 #[test]

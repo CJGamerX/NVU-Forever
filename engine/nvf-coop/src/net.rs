@@ -52,7 +52,7 @@
 //! ([`EVENTS_MAX`]; a state or a look replaces the one before it), each reliable stream's
 //! queue ([`crate::rel::MAX_UNACKED`]) and every list on the wire.
 //!
-//! Packets are little-endian: the magic `NVCO`, the protocol version, a kind byte, then
+//! Packets are little-endian: the family magic NVFCO, a kind byte, then
 //! the kind's fields. A packet that does not parse is dropped.
 
 use std::cell::RefCell;
@@ -72,46 +72,53 @@ use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, Voice
 pub use crate::repl::ActorPose;
 use crate::repl::{ACTORS_PER_PACKET, ACTOR_BYTES};
 
-pub const MAGIC: [u8; 4] = *b"NVCO";
-/// The protocol's version: a packet of another is dropped. 138 is the core protocol on
-/// its own (players and the reliable stream; the Hello and the host's answers carry the
-/// lobby's proof), so no game of an earlier protocol joins it, nor it them. 139 adds the
-/// world's messages (kinds 9, 10, 12-14, 17, 19, 20, 23, 24, 31), with a hit carried as
-/// its fields ([`HitView`]) rather than the game's own bytes. 140 is the internet transport
-/// under it ([`crate::stack`]: every packet sealed with Noise, its own kinds 0xE0-0xE8 under
-/// the same magic and version) and the host's Kick ([`Msg::Kicked`], kind 40). 141 adds
-/// the players' actions for each other on the reliable stream (item kind
-/// [`crate::action::ACTION`], the social layer's duels and trades), which a 140 host refuses.
-/// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
-/// [`flag::LIGHT`] is set).
-/// 150: the explosion item (`repl::Blast`, item kind 0x13, both ways). A game joins only a
-/// host of exactly its own version, so a build with the item and one without it never meet.
-/// 156: a player's state carries whether it is in a menu
-/// ([`more_flag::IN_MENU`]); an older host drops it as an unknown bit, so 155 and 156 refuse
-/// each other.
-/// 162: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
-/// 164: the story page gains a death count ([`crate::progress::StoryEntry::Dead`], tag 3),
-/// which a 162 guest cannot read and would drop the whole page for, quest states included.
-/// 171: the companions' action game (`nvf_play::coop_companions`, game 61 on the action
-/// item): a guest's requests to the host and the host's party, offers and answers; a 164
-/// host refuses it as an action of no known game.
-/// 188 adds the host's extra-games choice to the reliable effects
-/// ([`crate::repl::Effect::Games`], tag 12), which an older guest cannot unpack.
-/// 189 adds the shared blackjack table (action game 1: its asks, tags 1-5, and its tells,
-/// tags 16-17), which an older host does not answer.
-/// 195 adds the co-op matches' actions (game bytes 20 to 23: darts, pool, fillet and the
-/// tables' views), which an older build would ignore without saying so.
-/// 198 adds the host's lobby settings, every row by key ([`crate::repl::Effect::Lobby`],
-/// tag 11), which an older guest cannot unpack.
-/// 199: the host's difficulty lock (`difficulty-lock`, and `difficulty-lock-custom` while it
-/// is Custom) is two more lobby rows; a 198 guest drops the keys it does not know, so a 198
-/// guest and a 199 host refuse each other.
-/// 200: the party talk's actions (`nvf_play::coop_tables::game::PARTY`, a game rule), which a
-/// 198 guest cannot unpack. The host's Party mode choice itself is the `party-mode` row of the
-/// lobby settings, carried by [`crate::repl::Effect::Lobby`] (tag 11), not an effect of its own.
-/// 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
-/// stream; an older host drops it as an unknown kind.
-pub const VERSION: u8 = 201;
+mod features;
+pub use features::{Mismatch, Offer};
+
+/// Stable negotiated family, disjoint from every NVCO + byte header [design].
+pub const MAGIC: [u8; 5] = *b"NVFCO";
+/// Directory discriminator outside the entire legacy byte space [design].
+pub const FAMILY: u32 = 256;
+
+// Legacy NVCO history (never reassign a distributed layout).
+// Legacy versions dropped packets of another version. 138 is the core protocol on
+// its own (players and the reliable stream; the Hello and the host's answers carry the
+// lobby's proof), so no game of an earlier protocol joins it, nor it them. 139 adds the
+// world's messages (kinds 9, 10, 12-14, 17, 19, 20, 23, 24, 31), with a hit carried as
+// its fields ([`HitView`]) rather than the game's own bytes. 140 is the internet transport
+// under it ([`crate::stack`]: every packet sealed with Noise, its own kinds 0xE0-0xE8 under
+// the same family magic) and the host's Kick ([`Msg::Kicked`], kind 40). 141 adds
+// the players' actions for each other on the reliable stream (item kind
+// [`crate::action::ACTION`], the social layer's duels and trades), which a 140 host refuses.
+// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
+// [`flag::LIGHT`] is set).
+// 150: the explosion item (`repl::Blast`, item kind 0x13, both ways). A game joins only a
+// host of exactly its own version, so a build with the item and one without it never meet.
+// 156: a player's state carries whether it is in a menu
+// ([`more_flag::IN_MENU`]); an older host drops it as an unknown bit, so 155 and 156 refuse
+// each other.
+// 162: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
+// 164: the story page gains a death count ([`crate::progress::StoryEntry::Dead`], tag 3),
+// which a 162 guest cannot read and would drop the whole page for, quest states included.
+// 171: the companions' action game (`nvf_play::coop_companions`, game 61 on the action
+// item): a guest's requests to the host and the host's party, offers and answers; a 164
+// host refuses it as an action of no known game.
+// 188 adds the host's extra-games choice to the reliable effects
+// ([`crate::repl::Effect::Games`], tag 12), which an older guest cannot unpack.
+// 189 adds the shared blackjack table (action game 1: its asks, tags 1-5, and its tells,
+// tags 16-17), which an older host does not answer.
+// 195 adds the co-op matches' actions (game bytes 20 to 23: darts, pool, fillet and the
+// tables' views), which an older build would ignore without saying so.
+// 198 adds the host's lobby settings, every row by key ([`crate::repl::Effect::Lobby`],
+// tag 11), which an older guest cannot unpack.
+// 199: the host's difficulty lock (`difficulty-lock`, and `difficulty-lock-custom` while it
+// is Custom) is two more lobby rows; a 198 guest drops the keys it does not know, so a 198
+// guest and a 199 host refuse each other.
+// 200: the party talk's actions (`nvf_play::coop_tables::game::PARTY`, a game rule), which a
+// 198 guest cannot unpack. The host's Party mode choice itself is the `party-mode` row of the
+// lobby settings, carried by [`crate::repl::Effect::Lobby`] (tag 11), not an effect of its own.
+// 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
+// stream; an older host drops it as an unknown kind.
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -609,9 +616,11 @@ pub enum Msg {
     /// `lobby` names the lobby the guest asks for (0 for none): a host that was given a
     /// lobby number ([`Session::set_lobby`]) answers only Hellos naming it, or none. `proof`
     /// is the guest's [`Admission::hello`].
-    Hello { token: u64, lobby: u32, proof: u64, name: String },
+    Hello { token: u64, lobby: u32, proof: u64, name: String, offer: Offer },
     /// The host lets the guest in as `id`; `proof` is the host's [`Admission::answer`].
-    Welcome { id: u8, proof: u64 },
+    Welcome { id: u8, proof: u64, agreed: Offer },
+    /// An admitted peer cannot play under this lobby's rules.
+    Incompatible { proof: u64, reason: Mismatch },
     /// The host has no free slot; `proof` as a Welcome's.
     Full { proof: u64 },
     /// The host does not know the sender: say Hello again.
@@ -676,7 +685,7 @@ impl Msg {
         match self {
             Msg::Hello { .. } => Kind::Hello,
             Msg::Welcome { .. } => Kind::Welcome,
-            Msg::Full { .. } => Kind::Full,
+            Msg::Full { .. } | Msg::Incompatible { .. } => Kind::Full,
             Msg::Who => Kind::Who,
             Msg::Kicked { .. } => Kind::Kicked,
             Msg::State { .. } => Kind::State,
@@ -708,6 +717,7 @@ pub enum Event {
     Welcomed(u8),
     /// The host had no free slot (guests only).
     Refused,
+    Incompatible(Mismatch),
     /// A peer joined (`name` is empty when only its state has been seen).
     Joined { id: u8, name: String },
     State { id: u8, state: PlayerState },
@@ -783,7 +793,7 @@ impl Event {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
-            Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
+            Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice(_) => None,
         }
     }
@@ -806,6 +816,7 @@ pub struct Traffic {
 
 /// A peer as one side sees it.
 struct Peer {
+    agreed: Option<Offer>,
     id: u8,
     /// The host's record of a guest: its address and token. Unused for a guest's peers.
     addr: Option<SocketAddr>,
@@ -828,7 +839,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
     }
 
     /// Keep `look`; whether it is new.
@@ -924,6 +935,8 @@ struct WorldWire {
 
 /// One side of the link, ticked by [`Link`]'s thread (or by hand in tests).
 pub struct Session {
+    offer: Offer,
+    host_agreement: Option<Offer>,
     transport: Box<dyn Transport>,
     admission: Box<dyn Admission>,
     role: Role,
@@ -989,6 +1002,8 @@ impl Session {
 
     fn with(transport: Box<dyn Transport>, admission: Box<dyn Admission>, role: Role) -> Self {
         Self {
+            offer: Offer::default(),
+            host_agreement: None,
             transport,
             admission,
             role,
@@ -1023,6 +1038,8 @@ impl Session {
         if *host == Some(to) || (host.is_none() && candidates.as_slice() == [to]) || *gone {
             return false;
         }
+        self.host_agreement = None;
+        self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
         *asked = true;
@@ -1191,6 +1208,9 @@ impl Session {
     /// answered, nor from the host).
     pub fn send_hit(&mut self, hit: HitView) {
         let Role::Guest { host: Some(host), id: Some(_), .. } = &self.role else { return };
+        if self.host_agreement.is_none() {
+            return;
+        }
         let host = *host;
         self.world.hit_seq = self.world.hit_seq.wrapping_add(1);
         let msg = Msg::Hit { id: self.world.hit_seq, by: 0, hit };
@@ -1211,7 +1231,7 @@ impl Session {
         // another game [design].
         let to_here = |c: &HitCopies| match &self.role {
             Role::Host => self.peers.iter().any(|p| p.addr == Some(c.to)),
-            Role::Guest { host, host_lost, gone, .. } => !*host_lost && !*gone && *host == Some(c.to),
+            Role::Guest { host, host_lost, gone, .. } => self.host_agreement.is_some() && !*host_lost && !*gone && *host == Some(c.to),
         };
         pending.retain(|c| to_here(c));
         pending.retain_mut(|c| {
@@ -1319,6 +1339,9 @@ impl Session {
     /// over the size or this player has no id yet.
     pub fn send_voice(&mut self, data: Vec<u8>) -> bool {
         let Some(id) = self.id() else { return false };
+        if !self.is_host() && self.host_agreement.is_none() {
+            return false;
+        }
         let Some(frame) = self.voice_out.frame(id, data) else { return false };
         self.to_all(&Msg::Voice(frame));
         true
@@ -1432,6 +1455,7 @@ impl Session {
             let silent = now.saturating_duration_since(*last_heard);
             if id.is_some() && !*host_lost && silent >= LOST_AFTER {
                 *host_lost = true;
+                self.host_agreement = None;
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostLost);
             }
@@ -1443,14 +1467,19 @@ impl Session {
             }
             // Hello until welcomed, and again while the host is lost or asks who this is:
             // the host may have dropped this address, or restarted and forgotten everyone.
-            if (id.is_none() || *host_lost || *asked) && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY) {
+            if (self.host_agreement.is_none() || *host_lost || *asked) && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY) {
                 *asked = false;
-                let hello = encode(&Msg::Hello { token: *token, lobby: *lobby, proof: self.admission.hello(), name: name.clone() });
+                let hello = encode(&Msg::Hello { token: *token, lobby: *lobby, proof: self.admission.hello(), name: name.clone(), offer: self.offer.clone() });
                 // Until one answers, every address the lobby gave; then that one.
                 for to in host.iter().chain(candidates.iter().filter(|_| host.is_none())) {
                     let _ = self.transport.send_to(&hello, *to);
                 }
                 *last_hello = Some(now);
+            }
+            // A returning guest still knows its id. Do not advance sequence
+            // numbers, send timers or reliable retries until the new Welcome.
+            if self.host_agreement.is_none() {
+                return;
             }
         }
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
@@ -1581,7 +1610,22 @@ impl Session {
         }
     }
 
+    fn supports(&self, addr: SocketAddr, feature: u32) -> bool {
+        let agreed = match &self.role {
+            Role::Host => self.peers.iter().find(|p| p.addr == Some(addr)).and_then(|p| p.agreed.as_ref()),
+            Role::Guest { host, .. } if *host == Some(addr) => self.host_agreement.as_ref(),
+            _ => None,
+        };
+        agreed.is_some_and(|a| a.has(feature))
+    }
+
     fn sock_send(&self, msg: &Msg, to: SocketAddr) {
+        if !self.is_host() && self.host_agreement.is_none() {
+            return;
+        }
+        if matches!(msg, Msg::Voice(_)) && !self.supports(to, features::VOICE) {
+            return;
+        }
         let bytes = encode(msg);
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
@@ -1599,6 +1643,11 @@ impl Session {
     fn handle(&mut self, bytes: &[u8], from: SocketAddr, now: Instant) {
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.heard, from, bytes.len() as u64 + UDP_OVERHEAD, known);
+        // Unknown optional lanes are inert. Malformed envelopes still count
+        // as bad packets, just like malformed core messages.
+        if extension(bytes).is_some_and(|(id, _)| !self.supports(from, id)) {
+            return;
+        }
         let Some(msg) = decode(bytes) else {
             if let (true, Some(id)) = (self.is_host(), self.peer_at(from)) {
                 self.guard.note_bad(id);
@@ -1678,7 +1727,7 @@ impl Session {
     /// A guest's message the guard accepted.
     fn host_take(&mut self, msg: Msg, peer: Option<u8>, from: SocketAddr, now: Instant) {
         match msg {
-            Msg::Hello { token, lobby, proof, name } => {
+            Msg::Hello { token, lobby, proof, name, offer } => {
                 // Another lobby's guest asking around its network.
                 if lobby != 0 && self.lobby.is_some_and(|k| k != lobby) {
                     return;
@@ -1696,11 +1745,19 @@ impl Session {
                         return;
                     }
                 }
+                let agreed = match self.offer.select(&offer) {
+                    Ok(agreed) => agreed,
+                    Err(reason) => {
+                        self.sock_send(&Msg::Incompatible { proof: self.admission.answer(token, None), reason }, from);
+                        return;
+                    }
+                };
                 // A known token is a guest coming back, from wherever it now is; a guest
                 // already at this address with a new token is the same guest started again
                 // (it keeps its slot: one address never holds two).
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
+                    p.agreed = Some(agreed.clone());
                     p.token = token;
                     p.addr = Some(from);
                     p.last_heard = now;
@@ -1724,7 +1781,7 @@ impl Session {
                     if back {
                         self.push_event(Event::Back(id));
                     }
-                    self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)) }, from);
+                    self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
                     return;
                 }
                 let Some(id) = (1..=MAX_GUESTS as u8).find(|i| self.peers.iter().all(|p| p.id != *i)) else {
@@ -1736,9 +1793,9 @@ impl Session {
                 // started again kept that one).
                 let epoch = ((token as u16) ^ (new_token() as u16)) | 1;
                 self.guard.drop_guest(id);
-                self.peers.push(Peer { addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
+                self.peers.push(Peer { agreed: Some(agreed.clone()), addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
                 self.last_names = None;
-                self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)) }, from);
+                self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
                 self.push_event(Event::Joined { id, name });
                 self.push_event(Event::RelReset { id });
             }
@@ -1862,7 +1919,7 @@ impl Session {
                 }
             }
             // Dropped by the guard: only the host sends these.
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
             // Checked by the guard (size, the sender's own id, rate); late and repeated
             // frames end here, the rest wait for [`Session::relay_voice`].
@@ -1928,8 +1985,12 @@ impl Session {
         }
         // An answer must prove the lobby's secret: one that does not is forged.
         let proven = match &msg {
-            Msg::Welcome { id: given, proof } => self.admission.answered(*token, Some(*given), *proof),
-            Msg::Full { proof } => self.admission.answered(*token, None, *proof),
+            Msg::Welcome { id: given, proof, agreed } => {
+                self.admission.answered(*token, Some(*given), *proof)
+                    && (1..=MAX_GUESTS as u8).contains(given)
+                    && agreed.select(&self.offer).as_ref() == Ok(agreed)
+            }
+            Msg::Full { proof } | Msg::Incompatible { proof, .. } => self.admission.answered(*token, None, *proof),
             _ => true,
         };
         if !proven {
@@ -1940,8 +2001,25 @@ impl Session {
         match *host {
             Some(h) if h != from => return,
             Some(_) => {}
-            None if matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Kicked { banned: true }) => *host = Some(from),
+            None if matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Kicked { banned: true }) => *host = Some(from),
             None => return,
+        }
+        match &msg {
+            Msg::Incompatible { reason, .. } => {
+                *gone = true;
+                *id = None;
+                self.host_agreement = None;
+                self.world.hit_copies.clear();
+                for p in std::mem::take(&mut self.peers) {
+                    self.push_event(Event::Left(p.id));
+                }
+                self.push_event(Event::Incompatible(*reason));
+                return;
+            }
+            Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
+            Msg::Full { .. } | Msg::Kicked { .. } => {}
+            _ if self.host_agreement.is_none() => return,
+            _ => {}
         }
         *last_heard = now;
         let back = std::mem::take(host_lost);
@@ -1977,6 +2055,8 @@ impl Session {
             }
             Msg::Who => {
                 let Role::Guest { asked, last_hello, .. } = &mut self.role else { return };
+                self.host_agreement = None;
+                self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
             }
@@ -2135,7 +2215,7 @@ impl Session {
                 }
             }
             // A guest's messages, for the host only.
-            Msg::Hello { .. } | Msg::Ping => {}
+            Msg::Incompatible { .. } | Msg::Hello { .. } | Msg::Ping => {}
         }
     }
 
@@ -2505,18 +2585,28 @@ fn put_name(b: &mut Vec<u8>, name: &str) {
 pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
     let mut b = Vec::with_capacity(64);
     b.extend_from_slice(&MAGIC);
-    b.push(VERSION);
     match msg {
-        Msg::Hello { token, lobby, proof, name } => {
+        Msg::Hello { token, lobby, proof, name, offer } => {
             b.push(1);
             b.extend_from_slice(&token.to_le_bytes());
             b.extend_from_slice(&lobby.to_le_bytes());
             b.extend_from_slice(&proof.to_le_bytes());
             put_name(&mut b, name);
+            offer.write(&mut b);
         }
-        Msg::Welcome { id, proof } => {
+        Msg::Welcome { id, proof, agreed } => {
             b.extend_from_slice(&[2, *id]);
             b.extend_from_slice(&proof.to_le_bytes());
+            agreed.write(&mut b);
+        }
+        Msg::Incompatible { proof, reason } => {
+            b.push(41);
+            b.extend_from_slice(&proof.to_le_bytes());
+            let id = match reason {
+                Mismatch::Core => 0,
+                Mismatch::Required(id) => *id,
+            };
+            b.extend_from_slice(&id.to_le_bytes());
         }
         Msg::Full { proof } => {
             b.push(3);
@@ -2709,6 +2799,8 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         Msg::Voice(f) => {
             if let Some(body) = voice::encode(f) {
                 b.push(32);
+                b.extend_from_slice(&features::VOICE.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
                 b.extend_from_slice(&body);
             }
         }
@@ -2726,22 +2818,34 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
     b
 }
 
+/// [design] One optional feature payload per datagram, with no trailing bytes.
+fn extension(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let mut r = Reader(bytes.strip_prefix(&MAGIC)?.strip_prefix(&[32])?);
+    let id = r.u32()?;
+    let len = usize::from(r.u16()?);
+    (id != 0 && len <= 1024 && r.0.len() == len).then_some((id, r.0))
+}
+
 /// A message as [`encode`] wrote it; None for anything else. Every list has its bound,
 /// and every float read must be finite.
 pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
     let rest = b.strip_prefix(&MAGIC)?;
-    let (&version, rest) = rest.split_first()?;
-    if version != VERSION {
-        return None;
-    }
     let (&kind, rest) = rest.split_first()?;
     let mut r = Reader(rest);
     let msg = match kind {
         1 => {
             let (token, lobby, proof) = (r.u64()?, r.u32()?, r.u64()?);
-            Msg::Hello { token, lobby, proof, name: r.name()? }
+            Msg::Hello { token, lobby, proof, name: r.name()?, offer: Offer::read(&mut r)? }
         }
-        2 => Msg::Welcome { id: r.u8()?, proof: r.u64()? },
+        2 => Msg::Welcome { id: r.u8()?, proof: r.u64()?, agreed: Offer::read(&mut r)? },
+        41 => {
+            let proof = r.u64()?;
+            let reason = match r.u32()? {
+                0 => Mismatch::Core,
+                id => Mismatch::Required(id),
+            };
+            Msg::Incompatible { proof, reason }
+        }
         3 => Msg::Full { proof: r.u64()? },
         4 => {
             let id = r.u8()?;
@@ -2937,7 +3041,8 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             Msg::Actors { seq, ms, poses }
         }
         32 => {
-            let f = voice::decode(r.0)?;
+            let (features::VOICE, body) = extension(b)? else { return None };
+            let f = voice::decode(body)?;
             r.0 = &[];
             Msg::Voice(f)
         }
@@ -3016,6 +3121,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod negotiation;
     use crate::seam::memory::{pair, Hub};
     use crate::seam::SharedSecret;
 
@@ -3060,8 +3166,8 @@ mod tests {
     #[test]
     fn messages_round_trip() {
         for msg in [
-            Msg::Hello { token: 0xDEAD_BEEF_0123, lobby: 0x1234_5678, proof: 0x0123_4567_89AB_CDEF, name: "Courier".into() },
-            Msg::Welcome { id: 2, proof: u64::MAX },
+            Msg::Hello { token: 0xDEAD_BEEF_0123, lobby: 0x1234_5678, proof: 0x0123_4567_89AB_CDEF, name: "Courier".into(), offer: Default::default() },
+            Msg::Welcome { id: 2, proof: u64::MAX, agreed: Default::default() },
             Msg::Full { proof: 7 },
             Msg::Names { names: vec![(0, "Alpha".into()), (2, "Bravo".into()), (3, String::new())] },
             Msg::Who,
@@ -3168,7 +3274,7 @@ mod tests {
     /// Every world list on the wire has its bound: one past it does not parse.
     #[test]
     fn world_lists_past_their_bounds_do_not_parse() {
-        let header = |kind: u8| [&MAGIC[..], &[VERSION, kind]].concat();
+        let header = |kind: u8| [&MAGIC[..], &[kind]].concat();
         // One NPC too many.
         let mut b = encode(&Msg::Npcs { seq: 1, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() });
         b[10] = NPCS_PER_PACKET as u8 + 1;
@@ -3384,7 +3490,7 @@ mod tests {
         host.tick(clock);
         assert_eq!(host.take_events().iter().filter(|e| matches!(e, Event::Hit { .. })).count(), 1);
         let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
-        raw.send_to(&encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into() }), addr(1)).unwrap();
+        raw.send_to(&encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() }), addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
         assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
@@ -3455,8 +3561,7 @@ mod tests {
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Voice(_))));
         assert_eq!(host.bad_messages(1), bad + 3);
         // The right id, the largest size: taken.
-        let mut max = encode(&Msg::Voice(VoiceFrame { player: 1, seq: 3, data: Vec::new() }));
-        max.extend_from_slice(&[5; voice::VOICE_FRAME_MAX]);
+        let max = encode(&Msg::Voice(VoiceFrame { player: 1, seq: 3, data: vec![5; voice::VOICE_FRAME_MAX] }));
         raw.send_to(&max, addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
@@ -3512,7 +3617,7 @@ mod tests {
             }
             loop {
                 let Some((n, from)) = self.inner.recv_from(buf)? else { return Ok(None) };
-                // A voice packet: the magic, the version, then kind 32.
+                // A voice packet: the family magic, then kind 32.
                 if n > 5 && buf[5] == 32 {
                     self.heard += 1;
                     match self.heard % 5 {
@@ -3767,8 +3872,8 @@ mod tests {
         long.push(0);
         assert!(decode(&long).is_none(), "trailing bytes");
         let mut wrong = good.clone();
-        wrong[4] = VERSION + 1;
-        assert!(decode(&wrong).is_none(), "other version");
+        wrong[..5].copy_from_slice(b"NVCO\xc9");
+        assert!(decode(&wrong).is_none(), "legacy wire 201");
         for bad in [f32::NAN, f32::INFINITY] {
             assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: state(bad) })).is_none(), "feet not finite");
             assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: PlayerState { yaw: bad, ..state(0.0) } })).is_none(), "yaw not finite");
@@ -3783,7 +3888,7 @@ mod tests {
     /// Every list on the wire has its bound: one past it does not parse.
     #[test]
     fn lists_past_their_bounds_do_not_parse() {
-        let header = |kind: u8| [&MAGIC[..], &[VERSION, kind]].concat();
+        let header = |kind: u8| [&MAGIC[..], &[kind]].concat();
         // A name one byte too long.
         let mut hello = header(1);
         hello.extend_from_slice(&[0; 20]);
@@ -3999,7 +4104,7 @@ mod tests {
         let other = SharedSecret::new(1).unwrap();
         let mut clock = Instant::now();
         for proof in [0, 12345, other.answer(77, Some(1)), secret().answer(78, Some(1))] {
-            forger.send_to(&encode(&Msg::Welcome { id: 1, proof }), addr(2)).unwrap();
+            forger.send_to(&encode(&Msg::Welcome { id: 1, proof, agreed: Default::default() }), addr(2)).unwrap();
             forger.send_to(&encode(&Msg::Full { proof }), addr(2)).unwrap();
             clock += Duration::from_millis(10);
             guest.tick(clock);
@@ -4008,11 +4113,11 @@ mod tests {
         assert_eq!(guest.host_addr(), None);
         assert!(guest.take_events().is_empty());
         // The real proof is taken.
-        forger.send_to(&encode(&Msg::Welcome { id: 1, proof: secret().answer(77, Some(1)) }), addr(2)).unwrap();
+        forger.send_to(&encode(&Msg::Welcome { id: 1, proof: secret().answer(77, Some(1)), agreed: Default::default() }), addr(2)).unwrap();
         guest.tick(clock + Duration::from_millis(10));
         assert_eq!(guest.id(), Some(1));
         // A known host's forged Welcome later is dropped too.
-        forger.send_to(&encode(&Msg::Welcome { id: 3, proof: 5 }), addr(2)).unwrap();
+        forger.send_to(&encode(&Msg::Welcome { id: 3, proof: 5, agreed: Default::default() }), addr(2)).unwrap();
         guest.tick(clock + Duration::from_millis(20));
         assert_eq!(guest.id(), Some(1));
     }
@@ -4026,14 +4131,14 @@ mod tests {
         let raw = hub.endpoint(addr(2));
         let mut clock = Instant::now();
         for token in 1..=(MAX_GUESTS as u64 + 3) {
-            raw.send_to(&encode(&Msg::Hello { token, lobby: 0, proof: secret().hello(), name: "A".into() }), addr(1)).unwrap();
+            raw.send_to(&encode(&Msg::Hello { token, lobby: 0, proof: secret().hello(), name: "A".into(), offer: Default::default() }), addr(1)).unwrap();
             clock += Duration::from_millis(10);
             host.tick(clock);
         }
         assert_eq!(host.peers.len(), 1);
         // Another address is another guest.
         let other = hub.endpoint(addr(3));
-        other.send_to(&encode(&Msg::Hello { token: 99, lobby: 0, proof: secret().hello(), name: "B".into() }), addr(1)).unwrap();
+        other.send_to(&encode(&Msg::Hello { token: 99, lobby: 0, proof: secret().hello(), name: "B".into(), offer: Default::default() }), addr(1)).unwrap();
         host.tick(clock + Duration::from_millis(10));
         assert_eq!(host.peers.len(), 2);
     }
@@ -4074,7 +4179,7 @@ mod tests {
         run(&mut [&mut host, &mut a, &mut b], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]) && welcomed(&seen[2]) && seen[2].iter().any(|e| matches!(e, Event::State { id: 1, .. })));
         // Guest 1's address now leads to this raw endpoint.
         let raw = hub.endpoint(addr(2));
-        for msg in [Msg::Welcome { id: 1, proof: 0 }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Me".into())] }] {
+        for msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Me".into())] }] {
             raw.send_to(&encode(&msg), addr(1)).unwrap();
         }
         raw.send_to(b"not a packet", addr(1)).unwrap();
