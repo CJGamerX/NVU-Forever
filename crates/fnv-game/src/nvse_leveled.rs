@@ -97,7 +97,7 @@ impl Game<'_> {
             .filter(|(_, p)| matches!(&p.sig, b"ACHR" | b"ACRE"))
             .filter(|(r, _)| include_generated || self.world.peek(**r).and_then(|s| s.inventory.as_ref()).is_none())
             .map(|(&r, p)| {
-                let source = self.template_source(p.base, r, |d| d.template_inventory).map(|(id, _)| id).filter(|&id| id != p.base);
+                let source = self.template_source_id(p.base, r, |d| d.template_inventory).filter(|&id| id != p.base);
                 (r, source)
             }).collect();
         for (r, source) in sources {
