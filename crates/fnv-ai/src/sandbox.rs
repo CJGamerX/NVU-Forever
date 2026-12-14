@@ -442,8 +442,10 @@ impl Sandbox {
     /// border sees both sides, and references created at run time there too:
     /// `errand::cells_around`), at about the actor's height unless the area is the whole
     /// cell (every floor of it, #7367), present, not waiting out a failed way to them, not
-    /// given to another actor. None while the actor is in another space than the area's:
-    /// the area's coordinates mean nothing there (#5543).
+    /// given to another actor, and not flagged Ignored By Sandbox (XIBS: Nipton's captives'
+    /// restraint markers, #7351; `fnv_sim::refs::PlacedRef::ignored_by_sandbox`). None
+    /// while the actor is in another space than the area's: the area's coordinates mean
+    /// nothing there (#5543).
     fn objects(&self, game: &Game, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
         if at.space != self.centre.space {
             return Vec::new();
@@ -461,6 +463,9 @@ impl Sandbox {
             .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
             .filter_map(|r| {
                 let p = refs.get(r)?;
+                if p.ignored_by_sandbox {
+                    return None;
+                }
                 let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
                 (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(r)).then_some((r, p.pos, p.rot[2]))
             })
