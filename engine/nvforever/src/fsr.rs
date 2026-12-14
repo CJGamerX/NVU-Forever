@@ -1226,7 +1226,7 @@ mod tests {
             main_pass_store_ops, PreserveMainPassAttachments, TransparentSortingInfo3d,
         };
         use bevy::render::render_phase::{
-            CachedRenderPipelinePhaseItem, Draw, DrawFunctions, PhaseItemExtraIndex,
+            Draw, DrawFunctions, PhaseItemExtraIndex,
             SortedRenderPhase, TrackedRenderPass,
         };
 
@@ -1243,7 +1243,7 @@ mod tests {
             }
         }
 
-        let mut draws = DrawFunctions::<Transparent3d>::default();
+        let draws = DrawFunctions::<Transparent3d>::default();
         let draw_fn = draws.write().add(DummyDraw);
         let pipeline = bevy::render::render_resource::CachedRenderPipelineId::INVALID;
 
