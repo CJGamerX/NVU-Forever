@@ -258,7 +258,10 @@ fn worker_texture_key(
     let usage = key.1;
     workers.load_once(key, images, |key_path| {
         let (path, cube) = split_cube(key_path);
-        let bytes = data.read(path).ok_or_else(|| "not in any archive".to_string())?;
+        let bytes = data.read(path).ok_or_else(|| {
+            crate::data::note_absent(data, path);
+            "not in any archive".to_string()
+        })?;
         let mut decoded = decode(path, &bytes, cube, usage, bc_supported)?;
         decoded.image.texture_descriptor.label = Some(folder_label(path));
         crate::authored::srgb_warning(&workers.authored, path, usage, decoded.srgb_code);
@@ -1364,7 +1367,10 @@ impl TextureCache {
         drop(read_span);
         let decode_span = bevy::log::info_span!("texture::decode").entered();
         let result = match read {
-            None => Err("not in any archive".to_string()),
+            None => {
+                crate::data::note_absent(data, file);
+                Err("not in any archive".to_string())
+            }
             Some(bytes) => decode(file, &bytes, cube, usage, bc),
         };
         drop(decode_span);
