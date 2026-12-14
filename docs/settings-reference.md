@@ -2089,14 +2089,15 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   Reflections on authored materials, every surface keeps the sky's light, the pack's
   materials keep their reflections, and every other surface reflects a blurred sky (the
   sky's diffuse light along the reflection) in place of the sky's sharp reflection; without
-  a pack (asked on the command line) the sky's light, its reflection too, reaches every
-  surface. Needs a material pack (any file under `textures\pbr\`, loose or in an archive): without
-  one the row's choice is held off at the start (the log says
-  `physical PBR: off (no material pack under textures\pbr\)`), and the game's page greys
-  the row ("Needs a material pack (textures\pbr\).") with the choice kept in the INI, so
-  installing a pack brings it back (#7711). The launcher cannot see the load order's
-  archives, so it keeps the row live. `--graphics-only physical-pbr` still turns it on
-  without a pack, and the log says so.
+  a pack the sky's light, its reflection too, reaches every surface. Outfits and armour
+  without a pack's materials are shaded as leather, cloth or metal by their texture's path
+  and their normal map's specular mask (the game's own maps), buckles and metal plates
+  metallic; their cloth sheen comes with Subsurface scattering. Works without a
+  material pack: surfaces keep the game's own textures, and the sky, clouds, air and
+  exposure are the same. The start line in the log says whether a pack (any file under
+  `textures\pbr\`, loose or in an archive) is there:
+  `physical PBR: on (material pack under textures\pbr\)` or
+  `physical PBR: on (no material pack: the game's own textures)`.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.25
 
@@ -2107,9 +2108,9 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - In full: Skin takes pre-integrated scattering with per-vertex curvature and a warm shadow
   edge, and its diffuse light is blurred on the screen; eyes take a cornea clear coat, iris
   depth and lid occlusion; hair takes a strand BSDF along the texture's painted strands;
-  outfits and armour are shaded as leather, cloth or metal by their texture's path and
-  their normal map's specular mask. Greyed while Physical lighting is off, and in the game
-  while the load order has no material pack (Physical lighting is held off then).
+  outfits and armour (shaded as leather, cloth or metal by Physical lighting itself) take
+  a cloth sheen (the game's own maps: no material pack needed).
+  Greyed while Physical lighting is off.
   Read at the start. Off by default and in every preset.
 - Command-line switches: `--graphics-only`
 - More: docs/design/graphics-enhanced.md §3.26
@@ -3215,11 +3216,28 @@ Higher limits can reduce frame rates. Choose a number in
 - Choices: 512, 1024, 2048, 4096, 8192.
 - Registered in `engine/nvforever/src/settings/shader_budget.rs`
 
+## Code Mods › Motion budget
+
+[design, after #7468] Limits of the API 0.4 motion tier (docs/design/code-mods-0.4-animation.md),
+not permissions. Choose a number in `[Settings]`. Asset presets never change these limits.
+
+### `codemod-motion-frame-ms`: Frame time (ms)
+
+- On the page: Most time per frame for all motion mods together. Past it, actors fall back to the game's own animation that frame. Higher can lower frame rates.
+- Choices: 2, 3, 4, 6, 8; 4 by default.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
+### `codemod-motion-cache-mb`: Cache per mod (MiB)
+
+- On the page: Most disk space each motion mod's cache folder may use for data it builds once and keeps. Applies to new cache writes.
+- Choices: 128, 256, 512, 1024, 2048; 512 by default.
+- Registered in `engine/nvforever/src/settings/motion_budget.rs`
+
 ## Code Mods
 
 [design, M3b] The game adds package rows below the budget when it discovers code-mod packages. Each package
 shows its ID, version, author, declared permissions and on/off setting. The first enable
 asks for consent to the permission list. Load a game or start a new game to apply the
 selection. Config rows for enabled packages come from their `config.toml`. Values are
-saved to `codemods.ini` and delivered to running mods when changed. Only the asset and shader budget
+saved to `codemods.ini` and delivered to running mods when changed. Only the asset, shader and motion budget
 rows belong to the game-wide settings registry.

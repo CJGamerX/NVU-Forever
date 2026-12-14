@@ -80,6 +80,19 @@ const fn v031(
     }
 }
 
+const fn v04(
+    token: &'static str,
+    label: &'static str,
+    interfaces: &'static [&'static str],
+) -> CapabilityDescriptor {
+    CapabilityDescriptor {
+        token,
+        since: ApiVersion::V04,
+        label,
+        interfaces,
+    }
+}
+
 /// Every capability, 0.1 tokens first, in a stable order.
 pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01(
@@ -199,6 +212,26 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Control live audio acoustics, declarative category rules, and batched sound hooks",
         &["audio-live"],
     ),
+    v04(
+        "anim.pose",
+        "Animate characters in place of the game",
+        &["pose-control", "motion-kernels", "anim-events"],
+    ),
+    v04(
+        "anim.movement",
+        "Move characters in place of the game",
+        &["movement-control"],
+    ),
+    v04(
+        "physics.rig",
+        "Drive physical bodies on living characters",
+        &["physical-rig"],
+    ),
+    v04(
+        "anim.assets",
+        "Read its own animation data files",
+        &["anim-assets"],
+    ),
 ];
 
 /// Look up a token regardless of API version.
@@ -300,6 +333,20 @@ const V031_GATED: &[&str] = &[
     "audio-live",
 ];
 
+/// Interfaces in `nvforever:api@0.4.0` that need no manifest token
+/// (`motion-types` holds only types).
+const V04_UNGATED: &[&str] = &["motion-types"];
+
+/// Gated interfaces in `nvforever:api@0.4.0`.
+const V04_GATED: &[&str] = &[
+    "pose-control",
+    "movement-control",
+    "anim-assets",
+    "motion-kernels",
+    "anim-events",
+    "physical-rig",
+];
+
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImportRule {
@@ -351,6 +398,16 @@ pub(crate) fn import_rule(
         ),
         (0, 3, 1) if V031_GATED.contains(&interface) => Ok(ImportRule::Gated),
         (0, 3, 1) => bail!(
+            "interface {interface} is unavailable in code-mod API {}",
+            api.as_str()
+        ),
+        (0, 4, 0) if api < ApiVersion::V04 => bail!(
+            "nvforever:api/{interface}@0.4 requires api = \"0.4\" (manifest declares api = \"{}\")",
+            api.as_str()
+        ),
+        (0, 4, 0) if V04_UNGATED.contains(&interface) => Ok(ImportRule::Ungated),
+        (0, 4, 0) if V04_GATED.contains(&interface) => Ok(ImportRule::Gated),
+        (0, 4, 0) => bail!(
             "interface {interface} is unavailable in code-mod API {}",
             api.as_str()
         ),
@@ -431,6 +488,12 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "spatial-query-ext" => Some("game.read"),
         "world-sim-ext" => Some("world.sim"),
         "audio-live" => Some("audio.control"),
+        "pose-control" => Some("anim.pose"),
+        "movement-control" => Some("anim.movement"),
+        "anim-assets" => Some("anim.assets"),
+        "motion-kernels" => Some("anim.pose"),
+        "anim-events" => Some("anim.pose"),
+        "physical-rig" => Some("physics.rig"),
         _ => None,
     }
 }
@@ -482,6 +545,11 @@ mod tests {
             validate_permission(ApiVersion::V031, token).unwrap();
         }
         assert_eq!(tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(), ["render.shader", "assets.preload", "audio.control"]);
+        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(34).collect();
+        assert_eq!(
+            added_v04,
+            ["anim.pose", "anim.movement", "physics.rig", "anim.assets"]
+        );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -595,6 +663,23 @@ mod tests {
             assert!(capability(token).unwrap().interfaces.contains(interface));
         }
         assert!(import_rule(ApiVersion::V03, (0, 3, 0), "mod-scope").is_err());
+        for interface in V04_GATED {
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(),
+                ImportRule::Gated
+            );
+            assert!(import_rule(ApiVersion::V03, (0, 4, 0), interface).is_err());
+            let token = import_permission(interface, None).unwrap();
+            assert!(capability(token).unwrap().interfaces.contains(interface));
+        }
+        assert_eq!(
+            import_rule(ApiVersion::V04, (0, 4, 0), "motion-types").unwrap(),
+            ImportRule::Ungated
+        );
+        assert!(import_rule(ApiVersion::V03, (0, 4, 0), "motion-types").is_err());
+        let pose_err = validate_permission(ApiVersion::V03, "anim.pose").unwrap_err();
+        assert!(pose_err.to_string().contains("requires api = \"0.4\""));
+        validate_permission(ApiVersion::V04, "anim.pose").unwrap();
         assert!(import_rule(ApiVersion::V03, (1, 0, 0), "forms").is_err());
         assert_eq!(
             import_rule(ApiVersion::V02, (0, 1, 0), "storage").unwrap(),

@@ -1893,6 +1893,9 @@ pub struct Game<'a> {
     pub(crate) clone_seq: u32,
     /// Saved retired identities only; these do not participate in clone lookup.
     pub(crate) retired_scene_bases: BTreeMap<FormId, RetiredSceneBase>,
+    /// The placed corpses (Base Health 0) this game has laid out, or found laid out in the
+    /// save it loaded ([`Game::lay_out_corpses`], issue #7984). Saved.
+    pub(crate) corpses_laid_out: BTreeSet<FormId>,
     /// Lines for the console: what scripts print (PrintC, Print …) and script errors;
     /// the engine's console takes them each frame.
     pub console_out: Vec<String>,
@@ -3160,6 +3163,11 @@ pub struct GameSnapshot {
     /// with the above so it still leaves at the way out after a load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub coop_checkpoint_gear: BTreeMap<FormId, Vec<(FormId, i32)>>,
+    /// The placed corpses laid out so far ([`Game::corpses_laid_out`]): a load lays out
+    /// those of plugins added since (issue #7984); absent in older saves, whose new game's
+    /// corpses are known by their `extra` entries.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub corpses_laid_out: BTreeSet<FormId>,
 }
 
 /// The sections of `listed` that did not load: unknown, or `held` says empty or unreadable.
@@ -3771,6 +3779,7 @@ impl<'a> Game<'a> {
             clones: std::collections::HashMap::new(),
             clone_seq: 0,
             retired_scene_bases: BTreeMap::new(),
+            corpses_laid_out: BTreeSet::new(),
             playable_overrides: std::collections::HashMap::new(),
             player_magazine: None,
             console_out: Vec::new(),
@@ -10464,6 +10473,7 @@ impl<'a> Game<'a> {
             coop_presence: self.coop_presence.clone(),
             coop_party: self.coop_party.clone(),
             coop_checkpoint_gear: self.coop_checkpoint_gear.clone(),
+            corpses_laid_out: self.corpses_laid_out.clone(),
         };
         snap.mark_extender_saved();
         snap
@@ -10513,6 +10523,13 @@ impl<'a> Game<'a> {
             g.start_quest(q);
         }
         g.extra = ExtraState { refs: s.extra.clone(), ..ExtraState::default() };
+        // Placed corpses the save does not know (a plugin added since) are laid out now,
+        // as a new game lays out its own (issue #7984).
+        let known: BTreeSet<FormId> = s.extra.keys().copied().collect();
+        let added = g.lay_out_corpses_except(&s.corpses_laid_out, &known);
+        if added > 0 {
+            tracing::info!("load: laid out {added} placed corpses the save did not know (dead-on-spawn.md §3.1)");
+        }
         g.stand_everyone_up();
         g.player = s.player.clone();
         // The world does not save the level it rolls at.
