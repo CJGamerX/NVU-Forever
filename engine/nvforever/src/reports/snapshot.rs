@@ -4,11 +4,11 @@
 //! (crash.rs; `snapshot-<time>-<pid>.json`), and it is sent with that crash.
 //!
 //! What it holds:
-//! - the player: health and action points, limb conditions, S.P.E.C.I.A.L., the skills, the
-//!   perks and traits held with their ranks,
-//!   the damage threshold the Pip-Boy shows, carry and inventory weight, rad and poison
-//!   resistance, critical chance, level, XP, karma, equipped items, active effects, faction
-//!   reputations, position and cell (#7995);
+//! - the player: health and action points, limb conditions, S.P.E.C.I.A.L., the skills,
+//!   the perks and traits held with their ranks, the damage threshold the Pip-Boy shows,
+//!   carry and inventory weight, rad and poison resistance, critical chance, rads, whether
+//!   Hardcore is on and its three needs, level, XP, karma, equipped items, active effects,
+//!   faction reputations, position and cell (#7995);
 //! - player-facing quests running, with their stage and the objectives shown (others counted);
 //! - global variables changed from their defaults (at most [`MAX_GLOBALS`]);
 //! - the [`MAX_ACTORS`] nearest actors: reference and base, position, dead or unconscious,
@@ -170,6 +170,9 @@ pub fn build(g: &mut fnv_game::game::Game, defaults: &[(FormId, f32)], dt: Optio
             "carry_weight": value(g, av::CARRY_WEIGHT), "inventory_weight": value(g, av::INVENTORY_WEIGHT),
             "rad_resistance": value(g, av::RAD_RESISTANCE), "poison_resistance": value(g, av::POISON_RESISTANCE),
             "critical_chance": value(g, av::CRITICAL_CHANCE),
+            "rads": value(g, fnv_game::aid::RAD_LEVEL), "hardcore": g.hardcore(),
+            "dehydration": value(g, fnv_game::aid::DEHYDRATION), "hunger": value(g, fnv_game::aid::HUNGER),
+            "sleep_deprivation": value(g, fnv_game::aid::SLEEP_DEPRIVATION),
             "level": g.player_level(), "xp": value(g, av::XP), "karma": value(g, av::KARMA),
             "equipped": equipped, "effects": effects, "reputations": reputations,
         },
