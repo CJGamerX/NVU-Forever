@@ -77,7 +77,8 @@ pub struct Appearance {
     pub skeleton: String,
     /// The race's height for the actor's sex (DATA).
     pub race_height: f64,
-    /// The NPC's own height (NAM6; 1 when 0 or absent), times the race's in the drawn
+    /// The NPC's own height (NAM6 of its Traits source [documented: GECK wiki Traits Tab -
+    /// NPC]; 1 when 0 or absent), times the race's in the drawn
     /// scale (docs/spec-notes/actor-flags.md §5) [hypothesis]. Not part of the appearance
     /// report.
     #[serde(skip)]
@@ -145,7 +146,8 @@ pub struct CreatureAppearance {
     #[serde(skip)]
     pub body: FormId,
     pub edid: Option<String>,
-    /// DATA type of the Model/Animation source.
+    /// DATA type (Creature Type) of the Traits source, the tab it is on [documented: GECK
+    /// wiki Traits Tab - Creatures; #7380].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     /// Skeleton, archive path.
@@ -208,6 +210,10 @@ impl std::fmt::Display for ResolveError {
         }
     }
 }
+
+/// Effective male and female worn-model paths for records changed by the session.
+/// Each entry already includes the authored and sex fallback for that record.
+pub type BipedModels = BTreeMap<FormId, [Option<String>; 2]>;
 
 /// Archive path of a model given relative to `meshes\` (or already under it).
 pub fn mesh_path(p: &str) -> String {
@@ -406,6 +412,11 @@ impl<'a> Resolver<'a> {
     /// the game, `fnv_sim::zones`; docs/spec-notes/encounter-zones.md §3) instead of the
     /// display level.
     pub fn resolve_changed_at(&self, base: FormId, reference: FormId, wearing: Option<&[FormId]>, look: Option<&Look>, change: Change, at: LevelAt) -> Result<Appearance, ResolveError> {
+        self.resolve_with_biped_models(base, reference, wearing, look, (change, at), &BipedModels::new())
+    }
+
+    /// Resolve worn models with the player's session paths, including armour addons.
+    pub fn resolve_with_biped_models(&self, base: FormId, reference: FormId, wearing: Option<&[FormId]>, look: Option<&Look>, (change, at): (Change, LevelAt), biped_models: &BipedModels) -> Result<Appearance, ResolveError> {
         let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), random: false };
         let npc = self.actor_base(base, &mut ch, 0)?;
         let traits = self.template_source(npc, template::TRAITS, &mut ch)?;
@@ -478,10 +489,14 @@ impl<'a> Resolver<'a> {
         //   no addon for them (below, #1523).
         let own_slots = |id: &FormId| self.actors.armors.get(id).map_or(0, |a| a.slots);
         let race_hands: Vec<String> = race.body[sex].iter().filter(|p| matches!(p.index, 1 | 2)).filter_map(|p| p.model.as_deref().map(mesh_path)).collect();
-        let bare_hand = |id: &FormId| {
-            let a = self.actors.armors.get(id);
-            a.and_then(|a| a.worn[sex].as_ref().or(a.worn[0].as_ref())).is_some_and(|m| race_hands.contains(&mesh_path(m)))
+        let armor_model = |id: &FormId| {
+            if let Some(paths) = biped_models.get(id) {
+                return paths[sex].as_deref();
+            }
+            let armor = self.actors.armors.get(id)?;
+            armor.worn[sex].as_deref().or(armor.worn[0].as_deref())
         };
+        let bare_hand = |id: &FormId| armor_model(id).is_some_and(|m| race_hands.contains(&mesh_path(m)));
         // (piece, the worn item naming it when it is an addon)
         let mut pieces: Vec<(FormId, Option<FormId>)> = Vec::new();
         for w in &worn {
@@ -611,10 +626,7 @@ impl<'a> Resolver<'a> {
             }
         }
         for &w in &drawn {
-            let Some(a) = self.actors.armors.get(&w) else { continue };
-            // A female actor wears MOD3, falling back to the male model when the item has
-            // none.
-            if let Some(m) = a.worn[sex].as_ref().or(a.worn[0].as_ref()) {
+            if let Some(m) = armor_model(&w) {
                 parts.push(Part { role: "armor".into(), form: w, model: mesh_path(m), texture: None });
             }
         }
@@ -625,7 +637,8 @@ impl<'a> Resolver<'a> {
             race: race_id,
             skeleton,
             race_height: race.height[sex],
-            height: npc.height.filter(|h| *h > 0.0).unwrap_or(1.0),
+            // NAM6 sits on the Traits tab, so it comes from the Traits source (#7380).
+            height: traits.height.filter(|h| *h > 0.0).unwrap_or(1.0),
             parts,
             worn,
             hat,
@@ -736,6 +749,7 @@ impl<'a> Resolver<'a> {
         let crea = self.creature_base(base, &mut ch, 0)?;
         let model = self.creature_source(crea, template::MODEL_ANIMATION, &mut ch)?;
         let stats = self.creature_source(crea, template::STATS, &mut ch)?;
+        let traits = self.creature_source(crea, template::TRAITS, &mut ch)?;
         let skeleton =
             model.skeleton.as_deref().filter(|s| !is_editor_marker(s)).map(mesh_path).ok_or(ResolveError::NoSkeleton(model.id))?;
         let parts = model
@@ -747,7 +761,7 @@ impl<'a> Resolver<'a> {
             creature: crea.id,
             body: model.id,
             edid: crea.edid.clone(),
-            kind: model.kind.clone(),
+            kind: traits.kind.clone(),
             skeleton,
             base_scale: stats.base_scale.unwrap_or(1.0),
             parts,
@@ -805,7 +819,7 @@ impl<'a> Resolver<'a> {
     fn carried(&self, npc: FormId, ch: &mut Choices) -> Vec<FormId> {
         let Some(entries) = self.forms.entries(npc) else { return Vec::new() };
         let mut carried = Vec::new();
-        for e in entries {
+        for e in entries.iter() {
             ch.random |= e.count > 0 && leveled_item_random(self.forms, e.item, 0);
             // A leveled list that fails to resolve contributes nothing; the store
             // reports cycles when it loads.
@@ -818,7 +832,7 @@ impl<'a> Resolver<'a> {
     fn choose_armor(&self, carried: &[FormId]) -> Vec<FormId> {
         let mut candidates: Vec<(usize, FormId)> = Vec::new();
         for (order, &item) in carried.iter().enumerate() {
-            let is_armor = matches!(self.forms.get(item).map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor);
+            let is_armor = matches!(self.forms.get(item).as_deref().map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor);
             if is_armor && self.actors.armors.contains_key(&item) && !candidates.iter().any(|c| c.1 == item) {
                 candidates.push((order, item));
             }
@@ -931,7 +945,7 @@ fn yields_armor(forms: &FormStore, item: FormId, depth: u32, seen: &mut HashSet<
         let reachable = if list.use_all { eligible } else { pool };
         return depth <= MAX_DEPTH && reachable.iter().any(|e| yields_armor(forms, e.1, depth + 1, seen));
     }
-    matches!(forms.get(item).map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor)
+    matches!(forms.get(item).as_deref().map(|b| &b.data), Some(BaseData::Item(i)) if i.kind == ItemKind::Armor)
 }
 
 fn push_race_part(parts: &mut Vec<Part>, role: String, race: FormId, p: &RacePart, texture: Option<String>) {
@@ -959,6 +973,40 @@ pub fn head_part_name(index: u32) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A creature's kind (Creature Type) comes from its "Use Traits" source, its skeleton
+    /// from its "Use Model/Animation" one (#7380).
+    #[test]
+    fn a_creatures_kind_follows_its_traits_template() {
+        let crea = |id: u32, template: Option<(u32, u16)>, kind: &str, skeleton: &str| Creature {
+            id: FormId(id),
+            edid: None,
+            template: template.map(|(t, _)| FormId(t)),
+            template_flags: template.map_or(0, |(_, f)| f),
+            skeleton: Some(skeleton.into()),
+            models: Vec::new(),
+            anims: Vec::new(),
+            base_scale: None,
+            kind: Some(kind.into()),
+        };
+        let mut actors = ActorForms::default();
+        for c in [
+            crea(1, None, "Super Mutant", "creatures\\traits\\skeleton.nif"),
+            crea(2, None, "Robot", "creatures\\model\\skeleton.nif"),
+            crea(3, Some((1, template::TRAITS)), "Animal", "creatures\\own\\skeleton.nif"),
+            crea(4, Some((2, template::MODEL_ANIMATION)), "Animal", "creatures\\own\\skeleton.nif"),
+        ] {
+            actors.creatures.insert(c.id, c);
+        }
+        let forms = FormStore::default();
+        let r = Resolver { actors: &actors, forms: &forms };
+        let traits = r.resolve_creature(FormId(3), FormId(0x900)).unwrap();
+        assert_eq!(traits.kind.as_deref(), Some("Super Mutant"));
+        assert!(traits.skeleton.contains("own"), "{}", traits.skeleton);
+        let model = r.resolve_creature(FormId(4), FormId(0x901)).unwrap();
+        assert_eq!(model.kind.as_deref(), Some("Animal"), "Use Model/Animation does not bring the type");
+        assert!(model.skeleton.contains("model"), "{}", model.skeleton);
+    }
 
     fn armors(list: &[(u32, f32, i32, u32)]) -> BTreeMap<FormId, (f32, i32, u32)> {
         list.iter().map(|&(id, dt, dr, slots)| (FormId(id), (dt, dr, slots))).collect()

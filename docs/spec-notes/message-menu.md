@@ -99,6 +99,13 @@ at the left, three buttons one under the other about 50 apart, centred.
 
 ## 4. What NVForever does
 
+- [design] A script's modal message can cover the open Pip-Boy. The message
+  gets the input, and both its menu and the covered Pip-Boy page match
+  `MenuMode` queries and explicitly numbered blocks. Unqualified `Begin
+  MenuMode` blocks run once per scheduled tick. Answering the last queued
+  message returns input to the same page without firing a Pip-Boy close or
+  open event. A tutorial requested during the message waits for the queue.
+
 - Draws the box by §2 and §3 with the game's two fonts and three textures, read from
   the owner's archives at run time. Without them (no archives) the same layout is drawn
   with Bevy's font and plain lines.
@@ -167,11 +174,15 @@ default, §4 stands. The panels of the other script menus (§4's placeholder) st
     chooses the first row [design: Up as Down]; Enter with none chosen answers the first
     button, as §4's box [design: not captured]. §4's box keeps its first row chosen.
   - **An empty title is 14 x 38** (`visible` 0), so the text stands at y 43 and the box
-    keeps the title's room (167 high for one line and one button): the title, empty,
-    written one space wide (font 6's space advances 14) and one line high (its tallest
-    glyph, 38) (`draw::measure_written`) [observed: the title's values; hypothesis: the
-    rule]. Other empty texts of the tiled menus (the files', mods') are written 0 x 0, as
-    before [design: not captured].
+    keeps the title's room (167 high for one line and one button): every empty `<text>`
+    tile in a tiled menu is measured one space wide and one line high (its font's
+    tallest glyph) via `draw::measure_written` [observed: hud_menus capture 2026-10-31
+    for `MM_Title` (font 6) `14 x 38`; Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 +
+    JIP LN 57.30 + JohnnyGuitar 5.28, 2026-12-08, `GSDocMitchellHouse`, pure vanilla
+    `FalloutNV.esm`, isolated staging copy prepared via `fnvtool bsa extract` and
+    `tools/capture/text_metrics_probe.py`: `P6856_EmptyText` (font 3)
+    `w=14.000000 h=31.000000`, matching `P6856_FullText` (`A`, font 3)
+    `w=14.000000 h=31.000000`].
   - A box replaced by one alike in every word is a new box: it opens with no row chosen
     (`MessagePanel::showing`, the queued box's serial).
   - **Font 2's texts** (the message, the rows' "Ok") stand 16 under their tile's top, a
@@ -185,6 +196,15 @@ default, §4 stands. The panels of the other script menus (§4's placeholder) st
   here; the background's alpha is 193.8 there (237 here); the scroll bar's counts read 1
   and 1 for one button (2 and 2 here); the corner lines are the shared atlas's pieces.
 
+[design] The answer frame still belongs to the box, including when the scripts
+finish the answer before the hand-built Items page reads its keys. A tutorial
+opened immediately by a message-close handler keeps the restored page beneath
+it. If more message boxes are pending, the tutorial waits for them to finish.
+TogglePipBoy closes the covered Pip-Boy page without answering the box. The
+page's close event lowers the rendered Pip-Boy while the box still holds play.
+CloseAllMenus answers the front box as OK and also closes the Pip-Boy,
+including when another box is waiting.
+
 ## 5. Looking at one
 
 `NVF_PLAY_TEST_SCRIPT=<seconds>:message:<MESG Editor ID or FormID>` shows a message as
@@ -195,3 +215,8 @@ Checked this way on 2026-10-11: the "Vance's Gun" message drawn in a 1680 x 1050
 has the screenshot's line breaks, and its box, title, top line, text lines, button frame
 and bottom line are each within 2 pixels of the screenshot's when both are measured from
 the box's top left corner [observed].
+
+[design, #5265] A stack quantity prompt under a scripted box follows the
+Pip-Boy input gate for keys and pointer input, including the wheel, through
+the frame that finishes the box's answer. Wheel input during the gate is
+discarded. Fresh input can act on the uncovered prompt.

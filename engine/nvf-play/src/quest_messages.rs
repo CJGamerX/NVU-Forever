@@ -1,5 +1,5 @@
 //! The quest lines at the left of the view, drawn as the original draws them
-//! (docs/spec-notes/quest-messages.md): "New quest", "Quest done" or "Quest failed"
+//! (docs/spec-notes/quest-messages.md): "Quest added", "Quest done" or "Quest failed"
 //! over the quest's name in large capitals, and the objectives a script shows or
 //! completes, each behind a box (filled when completed).
 //!
@@ -13,7 +13,7 @@
 //!   `PlayState::Playing`) the area is hidden and its clock stands still, as the corner
 //!   messages' (`crate::corner_messages::held`).
 
-use crate::interface::{amber, at, bc_supported, face, plain_font, set_text, Face, Pictures, Set};
+use crate::interface::{amber, at, bc_supported, plain_font, set_text, Face, Pictures, Set};
 use crate::message_menu::MessagePanel;
 use crate::script_events::{Objective, QuestNotice};
 use crate::sfx::{PlaySound, Sfx};
@@ -27,11 +27,20 @@ use std::collections::{HashMap, VecDeque};
 
 // ---- measured on the owner's screenshots [observed, §4] --------------------------------
 
-/// Where the text starts, from the view's left edge, in the interface's units.
+/// Where the text starts in the original, from the view's left edge, in the interface's
+/// units: `QuestReminder`'s x (hud.md §14), where the tile-drawn copies stand
+/// (`crate::tiles::notices`).
 pub(crate) const TEXT_X: f32 = 45.0;
+/// Where the hand-built lines start in the sharp font ([`sharp_layout`]; the game's font keeps
+/// [`TEXT_X`]): where the health piece's "HP" starts, so they start where it does and the
+/// objectives' boxes stand where its bracket's upright does [design:
+/// the quest lines stood nearer the view's edge than
+/// the health piece; observed: at [`TEXT_X`] the boxes' squares stood 18 units left of the
+/// upright and the letters level with it, on the playtest's screenshot].
+pub(crate) const LINE_X: f32 = crate::hud::MARGIN_X + crate::hud::HP_LABEL_X;
 /// The name's letters carry more glow before them: it starts this much further left.
 pub(crate) const TITLE_X: f32 = -1.5;
-/// The line "New quest" stands on, and the quest's name.
+/// The line "Quest added" stands on, and the quest's name.
 pub(crate) const LABEL_BASE: f32 = 247.0;
 pub(crate) const TITLE_BASE: f32 = 311.0;
 /// The line the first objective stands on; the next lines are the font's size and
@@ -60,7 +69,7 @@ const TITLE_FONT: &str = "textures\\fonts\\glow_futura_caps_large.fnt";
 
 // ---- NVForever's own [design, §5] -------------------------------------------------------
 
-/// The seconds "New quest" and the name stay.
+/// The seconds "Quest added" and the name stay.
 const BANNER_SECONDS: f32 = 4.0;
 /// The seconds a list of objectives stays: this for the first, and more for each other.
 const LIST_SECONDS: f32 = 4.0;
@@ -68,18 +77,20 @@ const LIST_SECONDS_MORE: f32 = 1.5;
 /// The seconds a line takes to come and, after its time, to go.
 const FADE: f32 = 0.25;
 /// The name comes in from left to right over this many seconds [hypothesis: the
-/// screenshot of "New quest" shows the name's right end fainter, §4].
+/// screenshot of "Quest added" shows the name's right end fainter, §4].
 const SWEEP: f32 = 0.6;
 const MAX_WAITING: usize = 32;
 
-/// The words over the name [design: NVForever's own words, #2984].
+/// The words over the name: "Quest added" and "You have discovered" as the original shows
+/// them [observed: docs/spec-notes/screen-strings-observed.md, #5566]; "Quest done" and "Quest failed" NVForever's own until
+/// the original's are seen on its screen [design, #2984].
 pub(crate) fn label(n: &QuestNotice) -> Option<&'static str> {
     match n {
-        QuestNotice::Added(_) => Some(tr("New quest")),
+        QuestNotice::Added(_) => Some(tr("Quest added")),
         QuestNotice::Completed(_) => Some(tr("Quest done")),
         QuestNotice::Failed(_) => Some(tr("Quest failed")),
-        // [design: our own words, #2984; the same place and fonts as "New quest"].
-        QuestNotice::Discovered(_) => Some(tr("Place found")),
+        // The same place and fonts as "Quest added".
+        QuestNotice::Discovered(_) => Some(tr("You have discovered")),
         QuestNotice::Objectives(_) => None,
     }
 }
@@ -137,11 +148,12 @@ pub(crate) fn objective_text(o: &Objective) -> String {
     }
 }
 
-/// A line for the log.
+/// A line for the log. Each objective is followed by its quest's FormID and its index
+/// ("[quest 0010A214, objective 3]"), so a check can name the objective without its text.
 pub fn describe(n: &QuestNotice) -> String {
     match n {
         QuestNotice::Added(name) | QuestNotice::Completed(name) | QuestNotice::Failed(name) | QuestNotice::Discovered(name) => format!("{}: {}", label(n).unwrap_or_default(), name.to_uppercase()),
-        QuestNotice::Objectives(list) => list.iter().map(objective_text).collect::<Vec<_>>().join(" | "),
+        QuestNotice::Objectives(list) => list.iter().map(|o| format!("{} [quest {:08X}, objective {}]", objective_text(o), o.quest, o.index)).collect::<Vec<_>>().join(" | "),
     }
 }
 
@@ -284,13 +296,25 @@ pub enum Piece {
     Box { completed: bool, rect: [f32; 4] },
 }
 
-/// The pieces of a line, from the view's top left corner.
+/// The pieces of a line, from the view's top left corner: the game's font's places, from
+/// [`TEXT_X`].
 pub fn layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piece> {
+    layout_from(n, label_font, title_font, TEXT_X)
+}
+
+/// The sharp font's places: from [`LINE_X`], where the health piece's "HP" starts (the game's
+/// font keeps [`layout`]'s).
+pub fn sharp_layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piece> {
+    layout_from(n, label_font, title_font, LINE_X)
+}
+
+/// [`layout`] with the lines starting at `x0`.
+fn layout_from(n: &QuestNotice, label_font: &Font, title_font: &Font, x0: f32) -> Vec<Piece> {
     let mut out = Vec::new();
     match n {
         QuestNotice::Added(name) | QuestNotice::Completed(name) | QuestNotice::Failed(name) | QuestNotice::Discovered(name) => {
             if let Some(line) = label_font.lines(label(n).unwrap_or_default(), None).into_iter().next() {
-                out.push(Piece::Text { set: Set { line, x: TEXT_X, base: LABEL_BASE }, title: false, from: 0.0 });
+                out.push(Piece::Text { set: Set { line, x: x0, base: LABEL_BASE }, title: false, from: 0.0 });
             }
             // The name in capitals (the font has no small letters), set letter by letter
             // so that each can come at its own time.
@@ -298,7 +322,7 @@ pub fn layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piec
             let width = line.width.max(1.0);
             for p in &line.glyphs {
                 let one = Line { glyphs: vec![Placed { x: 0.0, ..*p }], width: title_font.bitmap_glyph(p).advance() };
-                out.push(Piece::Text { set: Set { line: one, x: TEXT_X + TITLE_X + p.x, base: TITLE_BASE }, title: true, from: SWEEP * p.x / width });
+                out.push(Piece::Text { set: Set { line: one, x: x0 + TITLE_X + p.x, base: TITLE_BASE }, title: true, from: SWEEP * p.x / width });
             }
         }
         QuestNotice::Objectives(list) => {
@@ -306,9 +330,9 @@ pub fn layout(n: &QuestNotice, label_font: &Font, title_font: &Font) -> Vec<Piec
             let mut base = LIST_BASE;
             for o in list {
                 let [x, y, w, h] = BOX;
-                out.push(Piece::Box { completed: o.completed, rect: [TEXT_X + x, base + y, w, h] });
+                out.push(Piece::Box { completed: o.completed, rect: [x0 + x, base + y, w, h] });
                 for line in label_font.lines(&objective_text(o), Some(WRAP)) {
-                    out.push(Piece::Text { set: Set { line, x: TEXT_X, base }, title: false, from: 0.0 });
+                    out.push(Piece::Text { set: Set { line, x: x0, base }, title: false, from: 0.0 });
                     base += pitch;
                 }
             }
@@ -329,8 +353,8 @@ struct Kit {
 impl Kit {
     fn load(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Kit {
         Kit {
-            label: face(LABEL_FONT, plain_font(36.0, 14.0), data, images, bc),
-            title: face(TITLE_FONT, plain_font(52.0, 22.0), data, images, bc),
+            label: crate::interface::screen_face(LABEL_FONT, plain_font(36.0, 14.0), data, images, bc),
+            title: crate::interface::screen_face(TITLE_FONT, plain_font(52.0, 22.0), data, images, bc),
             pictures: Pictures::load(data),
         }
     }
@@ -371,7 +395,8 @@ pub fn over_menus(on: bool, state: Option<crate::PlayState>, pipboy_up: bool, te
 
 fn spawn_area(commands: &mut Commands, n: &QuestNotice, kit: &mut Kit, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) {
     let clear = amber(255.0).with_alpha(0.0);
-    let pieces = layout(n, &kit.label.font, &kit.title.font);
+    // The game's font: upstream's places; the sharp letters start where "HP" does.
+    let pieces = if kit.label.vector.is_some() { sharp_layout(n, &kit.label.font, &kit.title.font) } else { layout(n, &kit.label.font, &kit.title.font) };
     let root = Node { position_type: PositionType::Absolute, left: Val::Px(0.0), top: Val::Px(0.0), ..default() };
     commands.spawn((AreaRoot, root, GlobalZIndex(AREA_Z))).with_children(|a| {
         for piece in &pieces {
@@ -384,7 +409,9 @@ fn spawn_area(commands: &mut Commands, n: &QuestNotice, kit: &mut Kit, data: Opt
                     let file = if *completed { DONE_BOX_FILE } else { OPEN_BOX_FILE };
                     match kit.pictures.picture(file, data, images, bc) {
                         Some((image, rect)) => {
-                            a.spawn((at(*x, *y, *w, *h), ImageNode { rect, color: clear, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, Part(0.0)));
+                            // In vector while Sharp (`crate::vector_hud`).
+                            let shape = if *completed { crate::vector_hud::Decoration::QuestBoxDone } else { crate::vector_hud::Decoration::QuestBoxOpen };
+                            a.spawn((at(*x, *y, *w, *h), ImageNode { rect, color: clear, image_mode: NodeImageMode::Stretch, ..ImageNode::new(image) }, Part(0.0), crate::vector_hud::Decor::new(shape)));
                         }
                         // Without the game's picture: a small square where its square is,
                         // faint when open.
@@ -414,7 +441,7 @@ fn draw(
     mut pictures: Query<(&mut ImageNode, &Part)>,
     mut texts: Query<(&mut TextColor, &Part)>,
     mut fills: Query<(&mut BackgroundColor, &Fill)>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
     (state, script, driven, kill_cam, vats, real, tweaks, pipboy, terminal, mut rebuild): (
         Option<Res<State<crate::PlayState>>>,
         Option<Res<crate::script::ScriptState>>,
@@ -464,14 +491,18 @@ fn draw(
     // The HUD's scale changed (split screen): the line on screen is drawn again at it,
     // without its sound again.
     let rebuilt = rebuild.stale();
+    // The Menu Font row changed the letters (`crate::interface::Kept`): the line on screen is
+    // drawn again in the new ones, without its sound [design: a smoke tour,
+    // a line shown before the switch stayed in the old letters].
+    let relettered = kit.get().is_some() && kit.stale();
     let stepped = quests.bypass_change_detection().step(dt);
-    if stepped || rebuilt {
+    if stepped || rebuilt || relettered {
         for (e, _, _) in &roots {
             commands.entity(e).try_despawn();
         }
         if let Some(n) = quests.showing() {
             let bc = bc_supported(formats.as_deref());
-            let kit = kit.get_or_insert_with(|| Kit::load(data.as_deref(), &mut images, bc));
+            let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
             if !stepped {
                 spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc);
                 return;
@@ -528,7 +559,7 @@ mod tests {
     }
 
     fn objectives(list: &[(&str, bool)]) -> QuestNotice {
-        QuestNotice::Objectives(list.iter().map(|(t, c)| Objective { quest: 1, text: t.to_string(), completed: *c }).collect())
+        QuestNotice::Objectives(list.iter().enumerate().map(|(i, (t, c))| Objective { quest: 1, index: i as i32, text: t.to_string(), completed: *c }).collect())
     }
 
     /// Letters 14 wide and lines of 36, about font 7; capitals 22 wide, about font 8.
@@ -539,18 +570,18 @@ mod tests {
     #[test]
     fn auto_display_holds_the_objectives_until_another_line_waits() {
         let mut q = QuestMessages { hold_objectives: true, ..default() };
-        q.push(objectives(&[("Follow Doc Mitchell", false)]));
+        q.push(objectives(&[("Follow the tinker", false)]));
         assert!(q.step(0.0));
         q.step(60.0);
         assert!(matches!(q.showing(), Some(QuestNotice::Objectives(_))));
         assert_eq!(q.strength(0.0), 1.0);
         // A banner waits: the list goes after its time.
-        q.push(QuestNotice::Added("Back in the Saddle".into()));
+        q.push(QuestNotice::Added("Dust on the Boots".into()));
         q.step(LIST_SECONDS + FADE);
         assert!(matches!(q.showing(), Some(QuestNotice::Added(_))));
         // Off: a list goes after its time as before.
         let mut q = QuestMessages::default();
-        q.push(objectives(&[("Follow Doc Mitchell", false)]));
+        q.push(objectives(&[("Follow the tinker", false)]));
         q.step(0.0);
         q.step(60.0);
         assert!(q.showing().is_none());
@@ -559,9 +590,9 @@ mod tests {
     #[test]
     fn a_banner_is_the_label_over_the_name_in_capitals() {
         let (l, t) = fonts();
-        let p = layout(&QuestNotice::Added("Come Fly With Me".into()), &l, &t);
+        let p = layout(&QuestNotice::Added("Cold Soup On Ice".into()), &l, &t);
         let Piece::Text { set, title: false, from } = &p[0] else { panic!("{p:?}") };
-        assert_eq!((set.line.glyphs.len(), set.x, set.base, *from), (8, TEXT_X, LABEL_BASE, 0.0));
+        assert_eq!((set.line.glyphs.len(), set.x, set.base, *from), (10, TEXT_X, LABEL_BASE, 0.0));
         // One piece a letter, coming from left to right.
         assert_eq!(p.len(), 1 + 13);
         let letters: Vec<(u8, f32, f32)> = p[1..]
@@ -580,7 +611,7 @@ mod tests {
     #[test]
     fn objectives_are_listed_with_their_boxes() {
         let (l, t) = fonts();
-        let p = layout(&objectives(&[("Talk to Sunny Smiles in the Prospector Saloon.", true), ("Meet Sunny.", false)]), &l, &t);
+        let p = layout(&objectives(&[("Take my Spare Wrench to the Blackwater Garage.", true), ("Meet Wanda.", false)]), &l, &t);
         // "COMPLETED: " and the text, broken at the wrap width: 40 letters fit a line.
         let pitch = 36.0 + LEADING;
         assert_eq!(p[0], Piece::Box { completed: true, rect: [TEXT_X - 16.0, LIST_BASE - 21.0, 26.0, 26.0] });
@@ -595,21 +626,42 @@ mod tests {
         assert_eq!(
             texts,
             vec![
-                ("COMPLETED:TalktoSunnySmilesinthe".to_string(), LIST_BASE),
-                ("ProspectorSaloon.".to_string(), LIST_BASE + pitch),
-                ("MeetSunny.".to_string(), LIST_BASE + 2.0 * pitch),
+                ("COMPLETED:TakemySpareWrenchtothe".to_string(), LIST_BASE),
+                ("BlackwaterGarage.".to_string(), LIST_BASE + pitch),
+                ("MeetWanda.".to_string(), LIST_BASE + 2.0 * pitch),
             ]
         );
         assert_eq!(p[3], Piece::Box { completed: false, rect: [TEXT_X - 16.0, LIST_BASE + 2.0 * pitch - 21.0, 26.0, 26.0] });
     }
 
+    /// The sharp letters start where the health piece's "HP" does: the same pieces as the
+    /// game font's, moved across by [`LINE_X`] - [`TEXT_X`].
+    #[test]
+    fn the_sharp_lines_start_where_hp_does() {
+        let (l, t) = fonts();
+        assert_eq!(LINE_X, 63.0);
+        for n in [QuestNotice::Added("Come Fly With Me".into()), objectives(&[("Meet Sunny.", false)])] {
+            let moved: Vec<Piece> = layout(&n, &l, &t)
+                .into_iter()
+                .map(|p| match p {
+                    Piece::Text { mut set, title, from } => {
+                        set.x += LINE_X - TEXT_X;
+                        Piece::Text { set, title, from }
+                    }
+                    Piece::Box { completed, rect: [x, y, w, h] } => Piece::Box { completed, rect: [x + LINE_X - TEXT_X, y, w, h] },
+                })
+                .collect();
+            assert_eq!(sharp_layout(&n, &l, &t), moved);
+        }
+    }
+
     #[test]
     fn kill_quest_updates_drops_the_lines_waiting() {
         let mut q = QuestMessages::default();
-        q.push(QuestNotice::Added("Growing Up Fast".into()));
+        q.push(QuestNotice::Added("Paper Kites".into()));
         q.step(0.0);
-        q.push(QuestNotice::Completed("Growing Up Fast".into()));
-        q.push(objectives(&[("Go to the party", false)]));
+        q.push(QuestNotice::Completed("Paper Kites".into()));
+        q.push(objectives(&[("Go to the picnic", false)]));
         assert_eq!(q.waiting(), 2);
         assert_eq!(q.kill_waiting(), 2);
         assert_eq!(q.waiting(), 0);
@@ -620,16 +672,16 @@ mod tests {
     #[test]
     fn lines_come_one_at_a_time_and_objectives_join_a_waiting_list() {
         let mut q = QuestMessages::default();
-        q.push(QuestNotice::Added("Back in the Saddle".into()));
-        q.push(objectives(&[("Talk to Sunny.", false)]));
-        q.push(objectives(&[("Talk to Sunny.", false), ("Follow Sunny.", false)]));
-        q.push(objectives(&[("Talk to Sunny.", true)]));
-        q.push(objectives(&[("Talk to Sunny.", false)]));
-        q.push(QuestNotice::Completed("Back in the Saddle".into()));
-        q.push(QuestNotice::Completed("Back in the Saddle".into()));
+        q.push(QuestNotice::Added("Dust on the Boots".into()));
+        q.push(objectives(&[("Talk to Wanda.", false)]));
+        q.push(objectives(&[("Talk to Wanda.", false), ("Follow Wanda.", false)]));
+        q.push(objectives(&[("Talk to Wanda.", true)]));
+        q.push(objectives(&[("Talk to Wanda.", false)]));
+        q.push(QuestNotice::Completed("Dust on the Boots".into()));
+        q.push(QuestNotice::Completed("Dust on the Boots".into()));
         assert_eq!(q.waiting(), 3);
         assert!(q.step(0.0));
-        assert_eq!(q.showing(), Some(&QuestNotice::Added("Back in the Saddle".into())));
+        assert_eq!(q.showing(), Some(&QuestNotice::Added("Dust on the Boots".into())));
         assert_eq!(q.strength(0.0), 0.0);
         assert!(!q.step(0.125));
         assert_eq!((q.strength(0.0), q.strength(0.125)), (0.5, 0.0));
@@ -637,14 +689,14 @@ mod tests {
         assert_eq!(q.strength(SWEEP), 1.0);
         assert!(q.step(FADE));
         // The two objectives in one list, which stays longer.
-        assert_eq!(q.showing(), Some(&objectives(&[("Talk to Sunny.", false), ("Follow Sunny.", false)])));
+        assert_eq!(q.showing(), Some(&objectives(&[("Talk to Wanda.", false), ("Follow Wanda.", false)])));
         assert!(!q.step(LIST_SECONDS + LIST_SECONDS_MORE));
         assert!(q.step(FADE));
-        assert_eq!(q.showing(), Some(&QuestNotice::Completed("Back in the Saddle".into())));
+        assert_eq!(q.showing(), Some(&QuestNotice::Completed("Dust on the Boots".into())));
         // Another quest's objectives wait in a list of their own.
-        let other = QuestNotice::Objectives(vec![Objective { quest: 2, text: "Find the caravan master.".into(), completed: false }]);
+        let other = QuestNotice::Objectives(vec![Objective { quest: 2, index: 0, text: "Find the stable hand.".into(), completed: false }]);
         q.push(other.clone());
-        q.push(objectives(&[("Go and meet Trudy.", false)]));
+        q.push(objectives(&[("Go and meet Orrin.", false)]));
         assert_eq!(q.waiting(), 2);
         assert!(q.step(BANNER_SECONDS + FADE));
         assert_eq!(q.showing(), Some(&other));
@@ -652,7 +704,7 @@ mod tests {
         q.push(other.clone());
         assert_eq!(q.waiting(), 2);
         assert!(q.step(LIST_SECONDS + FADE));
-        assert_eq!(q.showing(), Some(&objectives(&[("Go and meet Trudy.", false)])));
+        assert_eq!(q.showing(), Some(&objectives(&[("Go and meet Orrin.", false)])));
         assert!(q.step(LIST_SECONDS + FADE));
         assert_eq!(q.showing(), Some(&other));
         assert!(q.step(LIST_SECONDS + FADE));
@@ -661,8 +713,8 @@ mod tests {
 
     #[test]
     fn log_lines() {
-        assert_eq!(describe(&QuestNotice::Added("Ring-a-Ding-Ding!".into())), "New quest: RING-A-DING-DING!");
-        assert_eq!(describe(&objectives(&[("A.", true), ("B.", false)])), "COMPLETED: A. | B.");
+        assert_eq!(describe(&QuestNotice::Added("Hop-Skip-Jump!".into())), "Quest added: HOP-SKIP-JUMP!");
+        assert_eq!(describe(&objectives(&[("A.", true), ("B.", false)])), "COMPLETED: A. [quest 00000001, objective 0] | B. [quest 00000001, objective 1]");
     }
 
     #[test]

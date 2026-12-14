@@ -53,6 +53,13 @@
 //!   late tail of an impulse carries its level's energy. Density scales the comb lengths
 //!   (half to whole), Diffusion the all-pass gain (up to [`ALLPASS_GAIN`]). Room Rolloff
 //!   Factor is 0 in every preset and not used.
+//! - **The level** [design, #5830]: everything reflected plays [`LEVEL_TRIM_MB`] (10 dB)
+//!   under the preset's own levels. Taken as written, the presets are very wet (Small
+//!   Room's late reverb is 5 dB under the dry sound and rings 1.1 s, louder than Large
+//!   Room's), and the owner heard Doc Mitchell's small house as a large open space. The
+//!   original plays no reverb on PC as shipped (`bEnableEnviroEffectsOnPC=0`,
+//!   docs/spec-notes/audio.md §14.6), so the level is NVForever's own choice; the
+//!   presets' levels relative to one another, their delays and decay times are kept.
 //!
 //! Switched off by the Sound tab's Reverb switch (`reverb`, kept in the INI) or
 //! `nvforever --no-reverb`. A `reverb summary` line at the end.
@@ -158,6 +165,9 @@ pub const SPREAD: usize = 23;
 pub const ALLPASS_GAIN: f32 = 0.5;
 /// The longest tail played after a sound ends, seconds [design].
 pub const MAX_TAIL: f32 = 6.0;
+/// Millibels taken off everything reflected, early and late, below the preset's own
+/// levels (module notes, "The level") [design, #5830].
+pub const LEVEL_TRIM_MB: i32 = -1000;
 
 /// Millibels as a linear gain.
 pub fn gain_of_mb(mb: i32) -> f32 {
@@ -284,8 +294,21 @@ impl RoomSend {
     pub fn reverb(&self, rate: u32) -> Reverb {
         let r = Reverb::new(self.preset, rate);
         let tail = if self.cut_at_end { 0 } else { r.tail };
-        Reverb { send: self.send.clamp(0.0, 1.0), tail, ..r }
+        Reverb { send: self.send.clamp(0.0, 2.0), tail, ..r }
     }
+}
+
+/// Scale a [`RoomSend`] by a mod reverb zone's `wet_scale * blend_factor` (`0.0..=2.0`).
+/// Leaves vanilla sends (`wet_scale == 1.0`) unchanged.
+pub fn scale_room_send(send: Option<RoomSend>, wet_scale: f32) -> Option<RoomSend> {
+    if !wet_scale.is_finite() || wet_scale <= 0.0 {
+        return None;
+    }
+    let mut r = send?;
+    if (wet_scale - 1.0).abs() > 1e-6 {
+        r.send = (r.send * wet_scale).clamp(0.0, 2.0);
+    }
+    Some(r)
 }
 
 /// `fDialogReverbAttenuation` of the [Audio] section of the install's
@@ -324,7 +347,7 @@ impl Reverb {
         let allpasses = [0, SPREAD].map(|spread| {
             std::array::from_fn(|i| Allpass { buf: vec![0.0; ((((ALLPASSES[i] + spread) as f32) * scale).round() as usize).max(1)], at: 0, gain: ap_gain })
         });
-        let room = gain_of_mb(preset.room);
+        let room = gain_of_mb(preset.room + LEVEL_TRIM_MB);
         let tail = ((preset.reflections_delay + preset.reverb_delay + preset.decay_time).min(MAX_TAIL) * r) as usize;
         let line_len = late_delay.max(early_delay) + 1;
         let hf_a = lowpass_coefficient(gain_of_mb(preset.room_hf), preset.hf_reference, r);
@@ -424,12 +447,40 @@ pub struct RoomReverb {
     /// The acoustic space (ASPC) and its preset.
     pub space: Option<u32>,
     pub preset: Option<&'static Preset>,
+    /// Exact vanilla `XCAS` preset for the current cell, preserved across mod reverb overrides.
+    pub vanilla_preset: Option<&'static Preset>,
+    /// Active Code Mods 0.3 Pillar 8 spatial reverb zone override `(preset, wet_scale)`.
+    pub mod_override: Option<(Option<&'static Preset>, f32)>,
     outside: bool,
     /// CELL `XCAS` by cell.
     spaces: HashMap<u32, Option<u32>>,
     pub changes: u32,
     /// The environments the listener has been in, by name.
     pub heard: std::collections::BTreeSet<&'static str>,
+}
+
+impl RoomReverb {
+    /// Apply a Code Mods 0.3 spatial reverb zone override on top of the vanilla `XCAS` environment.
+    /// Works in both interiors and exteriors; [`Self::clear_mod_override`] restores exact vanilla state.
+    pub fn set_mod_override(&mut self, sfx: &mut Sfx, preset: Option<&'static Preset>, wet_scale: f32) {
+        let scale = if wet_scale.is_finite() { wet_scale.clamp(0.0, 2.0) } else { 1.0 };
+        self.mod_override = Some((preset, scale));
+        self.preset = preset;
+        sfx.room_reverb = preset;
+        sfx.room_reverb_wet_scale = scale;
+        if let Some(p) = preset {
+            self.heard.insert(p.name);
+        }
+    }
+
+    /// Clear any active Code Mods 0.3 spatial reverb override and restore exact vanilla `XCAS` reverb.
+    pub fn clear_mod_override(&mut self, sfx: &mut Sfx) {
+        if self.mod_override.take().is_some() {
+            self.preset = self.vanilla_preset;
+            sfx.room_reverb = self.vanilla_preset;
+            sfx.room_reverb_wet_scale = 1.0;
+        }
+    }
 }
 
 fn follow(mut room: ResMut<RoomReverb>, d: Res<PlayWorld>, loc: Res<Location>, places: Option<Res<AudioPlaces>>, player: Option<Res<Player>>, sfx: Option<ResMut<Sfx>>) {
@@ -449,8 +500,12 @@ fn follow(mut room: ResMut<RoomReverb>, d: Res<PlayWorld>, loc: Res<Location>, p
     let preset = named.filter(|p| !outside || p.outdoor());
     room.space = space;
     room.outside = outside;
-    room.preset = preset;
-    sfx.room_reverb = preset;
+    room.vanilla_preset = preset;
+    if room.mod_override.is_none() {
+        room.preset = preset;
+        sfx.room_reverb = preset;
+        sfx.room_reverb_wet_scale = 1.0;
+    }
     room.changes += 1;
     if let Some(p) = preset {
         room.heard.insert(p.name);
@@ -539,12 +594,12 @@ mod tests {
         let early = (p.reflections_delay * rate as f32).round() as usize;
         assert!(out[1..early].iter().all(|f| f.0 == 0.0 && f.1 == 0.0));
         let room_hf = lowpass_coefficient(gain_of_mb(p.room_hf), p.hf_reference, rate as f32);
-        let expect = gain_of_mb(p.room) * gain_of_mb(p.reflections) * (1.0 - room_hf);
+        let expect = gain_of_mb(p.room + LEVEL_TRIM_MB) * gain_of_mb(p.reflections) * (1.0 - room_hf);
         assert!((out[early].0 - expect).abs() < 1e-4, "{:?} vs {expect}", out[early]);
         // The late energy is near its level's (the combs' damping and the input
         // low-pass take some off), and the two ears differ.
         let late: f32 = out[early + 1..].iter().map(|f| f.0 * f.0).sum();
-        let level = (gain_of_mb(p.room) * gain_of_mb(p.reverb)).powi(2);
+        let level = (gain_of_mb(p.room + LEVEL_TRIM_MB) * gain_of_mb(p.reverb)).powi(2);
         assert!(late > 0.1 * level && late < 1.5 * level, "late energy {late} vs {level}");
         assert!(out.iter().any(|f| (f.0 - f.1).abs() > 1e-6));
         // Faded by the end: the last 50 ms are 50 dB under the first after the onset.
@@ -620,6 +675,47 @@ mod tests {
         };
         let (long, short) = (left_after("Auditorium", 0.4), left_after("Small Room", 0.4));
         assert!(long > 10.0 * short, "{long} vs {short}");
+    }
+
+    /// #5830: a sound sent whole into Small Room (Doc Mitchell's house) keeps its
+    /// reflections well under the dry sound, and its ringing a third of a second after
+    /// the sound stops is faint.
+    #[test]
+    fn small_room_stays_under_the_dry_sound() {
+        let p = preset(Some("Small Room")).unwrap();
+        let rate = 22050u32;
+        let mut r = Reverb::new(p, rate);
+        // Half a second of noise (a voice or a shot's body), then the tail.
+        let mut seed = 0x2545_f491u32;
+        let mut noise = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f32 / u32::MAX as f32 * 2.0 - 1.0
+        };
+        let n = rate as usize / 2;
+        let (mut dry, mut wet) = (0.0f64, 0.0f64);
+        for _ in 0..n {
+            let x = noise();
+            let (l, _) = r.process(x, x);
+            dry += (x * x) as f64;
+            wet += ((l - x) * (l - x)) as f64;
+        }
+        let db = |e: f64| 10.0 * e.log10();
+        let under = db(dry) - db(wet);
+        assert!(under >= 13.0, "the reflections are only {under:.1} dB under the dry sound");
+        // After the sound: the tail 0.3 s on is at least 30 dB under the dry level.
+        let skip = (0.3 * rate as f32) as usize;
+        let mut after = 0.0f64;
+        for i in 0..rate as usize / 10 + skip {
+            let Some((l, _)) = r.tail() else { break };
+            if i >= skip {
+                after += (l * l) as f64;
+            }
+        }
+        let dry_per_frame = dry / n as f64;
+        let after_per_frame = after / (rate as f64 / 10.0);
+        assert!(db(dry_per_frame) - db(after_per_frame.max(1e-30)) >= 30.0, "the tail is still {:.1} dB under", db(dry_per_frame) - db(after_per_frame));
     }
 
     #[test]

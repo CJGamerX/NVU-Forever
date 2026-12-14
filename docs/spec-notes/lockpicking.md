@@ -162,6 +162,24 @@ has them.
   it wears out (health 1 to 0), two sines of 23 and 37 Hz; none while the lock turns
   freely or rests. The original's amount is not measured.
 
+### 2.2 A controller (#5255)
+
+What the original's controller does in this menu is not in the files NVForever reads: the
+help message names the keyboard's movement controls only (§2.0), and the menu file's
+buttons are PC buttons [documented: lockpick_menu.xml]. Players expected the right stick
+to turn the pin and the left stick to turn the screwdriver [observed: issue #5255 and its
+comments, three players on 0.8.1 to 0.9.2]. Observer check 5255-lockpick-controller-sticks
+asks the original.
+
+NVForever [design, #5255; `engine/nvf-play/src/lockpick/stick.rs`]: the right stick's push
+left or right turns the pin at a rate, the push squared, a full push 90° a second (the
+arrow keys' rate); let go, the pin stays. The right trigger past 0.55 holds torque, as do
+the movement controls (the left stick). The right stick's dead zone is the game's for that
+stick (the Controller Dead Zones tweak's, else 0.12). After the menu opens or its help box
+closes, the stick and trigger do nothing until both have been let go once. The D-pad's
+Left and Right turn the pin as the arrow keys. On Android, besides, left-stick X turns the
+pin and the left stick holds no torque (the touch controls, #2436).
+
 ## 3. The rules
 
 | What | Value | Source |
@@ -194,6 +212,16 @@ has them.
   below what the level needs, or with no bobby pin [the owner; the words are
   NVForever's, the original's are executable settings: §2]. `DRSLocked` plays
   [hypothesis].
+- A script's `Activate` with the player as action ref goes the same way (#6146):
+  a door whose OnActivate ends in `Activate` (a common pattern, e.g. Fallout3.esm's
+  `CG04OverseerOfficeDoorSCRIPT`, which checks for the key and for bobby pins and then
+  calls `Activate`) asks for the menu, with the same refusals, rather than only showing
+  the "is locked" line (`nvf-play script_events`, `ScriptEffect::OpenLockpick`)
+  [documented: GECK wiki Activate, "performs the default activation"; hypothesis: the
+  original opens the lockpicking menu here, as the script's own no-pins message
+  implies]. When the menu closes with the lock open, the door is activated again as by
+  hand, so its script runs again and finds it unlocked. Another actor's scripted
+  `Activate` of a locked lock opens no menu.
 - When the lock turns all the way (or is forced open) it is unlocked for good
   (`World::unlock`; as with a key, [hypothesis] for a picked lock) and the menu starts to
   leave 1.5 s later [design]. When the menu has closed, the door or container is
@@ -233,7 +261,7 @@ when forcing breaks it; `DRSLocked` when the menu does not open [hypothesis]. Th
 ## 7. Checks
 
 Test aid `NVF_PLAY_TEST_LOCKPICK` (`nvf-play/src/lockpick.rs`). The smoke scenario
-`lockpick` (`tools/smoke/scenarios.toml`): the wall safe 0x00105229 in GSHouseInterior02
+`lockpick` (`tools/smoke/scenarios/`): the wall safe 0x00105229 in GSHouseInterior02
 (level 50, its key `VZKeyDirtyGSHome2SafeKey` not carried, simulation.md §5), the player
 given three bobby pins and standing at it: at Lockpick 30 the activation is refused, at
 55 the menu opens; a pin 20° off the sweet spot strains and breaks; the next, in the

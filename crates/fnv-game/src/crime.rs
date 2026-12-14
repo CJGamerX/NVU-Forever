@@ -337,6 +337,15 @@ impl Settings {
 /// murder's was timed. Owner's ruling on #2498 (owner-review item 65): "Short-lived flag".
 pub const FACTION_FLAG_DAYS: f64 = 0.18 / 24.0;
 
+/// Game days the player's enemy flag with a murdered NPC's crime-tracking faction lasts
+/// when nobody who cares saw the murder: 0.05 game hours. In the original, Sgt. Kilborn
+/// killed in NCR armour 3,000 units from any trooper (nobody detecting the player, no
+/// infamy) still flagged NCRFactionNV, for about 0.06 game hours after a silent kill and
+/// 0.03 after a frag grenade; the troopers, too far off, never fought [observed:
+/// disguises.md §3 "The Mojave Outpost captures", 2026-12-08]. That every unseen murder flags is a
+/// [hypothesis] from this one victim.
+pub const UNSEEN_FACTION_FLAG_DAYS: f64 = 0.05 / 24.0;
+
 /// The slack of [`Game::expire_crimes`]: GameDaysPassed is an f32, a few seconds' worth
 /// of a day at a few hundred days [design].
 const EXPIRY_SLACK_DAYS: f64 = 1e-4;
@@ -388,6 +397,12 @@ pub struct Crimes {
     pub no_alarm_cell: Option<FormId>,
     /// The current crime victim (IsActorAVictim).
     pub victim: Option<FormId>,
+    itr_dispatching_witnesses: bool,
+    itr_trespass_reported_at: BTreeMap<FormId, f64>,
+    /// A drink from owned water has been counted as a crime in the hold of Activate that
+    /// is going on (#5911, [`Game::player_drinks_owned_water`]); the engine clears it when
+    /// Activate comes up or a new press starts ([`Game::end_drink_hold`]).
+    pub drink_hold_counted: bool,
 }
 
 impl Crimes {
@@ -557,6 +572,7 @@ impl Game<'_> {
                 turned += 1;
                 self.crimes.notes.push(Note::Crime { kind: Kind::Trespass, victim: Some(o.owner), seen_by: vec![w], hostile: vec![w] });
             }
+            self.itr_witnessed(Kind::Trespass, Some(o.owner), &[w]);
         }
         turned
     }
@@ -573,6 +589,14 @@ impl Game<'_> {
         let against = factions_of(self, actor);
         self.crime_blows_disguise(&against, &[actor]);
         self.turn_on_player(actor, kind)
+    }
+
+    /// The factions `merchant` is in now ([`factions_of`]) whose Allow Sell flag is set:
+    /// "vendors of the faction may sell items the faction owns" [documented: GECK
+    /// Category:Factions; docs/spec-notes/actor-behaviour.md §3]. The barter menu sells
+    /// from the containers they own beside the merchant (#6167).
+    pub fn allow_sell_factions(&self, merchant: FormId) -> Vec<FormId> {
+        factions_of(self, merchant).into_iter().filter(|&f| self.faction_flags(f) & faction_flags::ALLOW_SELL != 0).collect()
     }
 
     /// Effective 16-bit FACT flags for `faction`, checking saved `FormChanges::faction_flags`
@@ -610,7 +634,12 @@ impl Game<'_> {
             .filter(|((w, t), (d, at))| *t == FormId::PLAYER_REF && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
             .map(|((w, _), _)| *w)
             .chain(planted)
-            .filter(|&w| self.present(w) && !self.is_dead(w) && !self.extra.get(&w).is_some_and(|e| e.teammate || e.ignore_crime || e.out_cold()))
+            .filter(|&w| {
+                self.present(w)
+                    && !self.is_dead(w)
+                    && !self.has_teammate_flag(w)
+                    && !self.extra.get(&w).is_some_and(|e| e.ignore_crime || e.out_cold())
+            })
             .collect()
     }
 
@@ -623,7 +652,12 @@ impl Game<'_> {
             .iter()
             .filter(|((w, t), (d, at))| *t == FormId::PLAYER_REF && *w != FormId::PLAYER_REF && d.band == Band::Detected && now - at <= 1.0)
             .map(|((w, _), _)| *w)
-            .filter(|&w| self.present(w) && !self.is_dead(w) && self.extra.get(&w).is_some_and(|e| e.ignore_crime && !e.teammate && !e.out_cold()))
+            .filter(|&w| {
+                self.present(w)
+                    && !self.is_dead(w)
+                    && !self.has_teammate_flag(w)
+                    && self.extra.get(&w).is_some_and(|e| e.ignore_crime && !e.out_cold())
+            })
             .collect()
     }
 
@@ -667,12 +701,79 @@ impl Game<'_> {
 
     // ---- the crimes ----------------------------------------------------------------
 
-    /// The player took `count` of `item`: the reference `reference` from the world, or
-    /// from the container `container`. Theft when someone else owns it (§3.1): karma
-    /// unless the owner is Evil, and the owner's side turns on the player when it sees
-    /// it. Returns whether it was theft.
+    /// ITR's per-witness notification over the crime's existing detection snapshot.
+    pub(crate) fn itr_witnessed(&mut self, kind: Kind, victim: Option<FormId>, witnesses: &[FormId]) {
+        if witnesses.is_empty() || self.crimes.itr_dispatching_witnesses || !self.handled("itr:onwitnessed") {
+            return;
+        }
+        use fnv_script::vm::XVal;
+        let crime_type = match kind {
+            Kind::Theft => 0.0,
+            Kind::Pickpocket => 1.0,
+            Kind::Trespass | Kind::Lock => 2.0,
+            Kind::Assault => 3.0,
+            Kind::Murder => 4.0,
+        };
+        let player = FormId::PLAYER_REF;
+        let detected: Vec<_> = witnesses.iter().map(|&witness| {
+            let value = self.detection.get(witness, player).map_or(0, |d| d.value as i32);
+            (witness, value)
+        }).collect();
+        self.crimes.itr_dispatching_witnesses = true;
+        for (witness, detection) in detected {
+            if kind == Kind::Trespass {
+                let now = self.time;
+                let times = &mut self.crimes.itr_trespass_reported_at;
+                if times.get(&witness).is_some_and(|&last| now >= last && now - last < 3.0) {
+                    continue;
+                }
+                times.insert(witness, now);
+            }
+            self.dispatch_event(
+                "ITR:OnWitnessed",
+                vec![XVal::Ref(witness.0), XVal::Ref(player.0), XVal::Num(crime_type), XVal::Ref(victim.map_or(0, |v| v.0)), XVal::Num(f64::from(detection))],
+                Some(witness),
+            );
+        }
+        self.crimes.itr_dispatching_witnesses = false;
+    }
+
+    pub(crate) fn itr_steal(&mut self, target: Option<FormId>, item: FormId, owner: Option<FormId>, count: i32) {
+        if count <= 0 || !self.handled("itr:onsteal") {
+            return;
+        }
+        use fnv_script::vm::XVal;
+        let thief = FormId::PLAYER_REF;
+        let target = target.filter(|&r| self.world.placed.get(r).is_some() || self.world.peek(r).is_some());
+        self.dispatch_event(
+            "ITR:OnSteal",
+            vec![XVal::Ref(thief.0), XVal::Ref(target.map_or(0, |r| r.0)), XVal::Ref(item.0), XVal::Ref(owner.map_or(0, |r| r.0)), XVal::Num(f64::from(count))],
+            Some(thief),
+        );
+    }
+
+    /// Report a theft for crime and karma, including when grabbing counts as theft.
+    /// Returns whether the reference or container is owned by someone else.
     pub fn player_stole(&mut self, reference: Option<FormId>, container: Option<FormId>, item: FormId, count: i32) -> bool {
-        let Some(o) = container.or(reference).and_then(|r| self.owned_by_other(r)) else { return false };
+        container.or(reference).and_then(|r| self.report_stealing_alarm(r, item, count)).is_some()
+    }
+
+    /// Report theft after a pickup or container transfer into the player's inventory.
+    pub fn player_transferred_theft(&mut self, reference: Option<FormId>, container: Option<FormId>, item: FormId, count: i32) -> bool {
+        let Some(owner) = container.or(reference).and_then(|r| self.report_stealing_alarm(r, item, count)) else { return false };
+        self.itr_steal(container, item, Some(owner), count);
+        true
+    }
+
+    /// A scripted alarm during a witness callback belongs to the current dispatch.
+    pub(crate) fn send_stealing_alarm(&mut self, reference: FormId, item: FormId) {
+        if !self.crimes.itr_dispatching_witnesses {
+            self.report_stealing_alarm(reference, item, 1);
+        }
+    }
+
+    fn report_stealing_alarm(&mut self, reference: FormId, item: FormId, count: i32) -> Option<FormId> {
+        let o = self.owned_by_other(reference)?;
         let s = self.crime_settings();
         if self.karma_for_theft(&o) {
             let name = self.data.name(item);
@@ -682,7 +783,7 @@ impl Game<'_> {
         if !self.tweaks.stealing_no_alarm {
             self.witnessed(Kind::Theft, &o);
         }
-        true
+        Some(o.owner)
     }
 
     /// The player picked or forced the lock of `reference` open (lockpicking's crime
@@ -696,6 +797,48 @@ impl Game<'_> {
         }
         self.witnessed(Kind::Lock, &o);
         Some(o)
+    }
+
+    /// The owner of `r` by its own record or by a script (XOWN, `SetOwnership`), never its
+    /// cell's, when that is someone other than the player: whom an activator, a switch or
+    /// a water valve answers to [design: the owned prompt of activators, #5911; a cell's
+    /// owner is left out, as every door, switch and talker in the cell would turn red
+    /// without a source saying they do: hypothesis].
+    pub fn own_owner_in(&self, world: &World<'_>, r: FormId) -> Option<Ownership> {
+        self.ownership_in(world, r).filter(|o| !o.from_cell && !self.counts_as_owner(FormId::PLAYER_REF, o))
+    }
+
+    /// The player drinks from `reference`, a water activator (ACTI WNAM), before its script
+    /// runs. When someone other than the player owns it (its own owner,
+    /// [`Game::own_owner_in`]) the drink is a theft from that owner: the owner's people who
+    /// see it turn on the player and add infamy, and an unseen one is counted against the
+    /// owner as any minor crime is, with **no karma** [observed: the original's seen and
+    /// unpaid drinks at the Kings' pump cost no karma, though a theft from the same faction
+    /// would, docs/handoff/observer-checks/5911-owned-water-valve.md]. It is judged before
+    /// the script because the valve's own script gives the valve back to the Kings after a
+    /// paid drink. That it is a theft and not another kind, and that an unseen drink is
+    /// counted against the owner, are [hypothesis]. Returns the owner when it was a crime.
+    ///
+    /// **One crime per hold of Activate** [hypothesis: how many crimes a held drink counts
+    /// in the original was not measured; chosen so that holding the button is not a crime
+    /// a second]: Activate held on the water drinks again every sip (#5896), and only the
+    /// first sip of a hold that is a crime counts. A sip that is no crime (paid for) does
+    /// not use the hold's crime up, so an unpaid sip later in the same hold still counts.
+    /// [`Game::end_drink_hold`] starts the next hold.
+    pub fn player_drinks_owned_water(&mut self, reference: FormId) -> Option<Ownership> {
+        self.drink_water(reference)?;
+        let o = self.own_owner_in(&self.world, reference)?;
+        if std::mem::replace(&mut self.crimes.drink_hold_counted, true) {
+            return None;
+        }
+        self.witnessed(Kind::Theft, &o);
+        Some(o)
+    }
+
+    /// A hold of Activate on water ended, or a new press began: the next crime-worthy drink
+    /// counts again ([`Game::player_drinks_owned_water`]).
+    pub fn end_drink_hold(&mut self) {
+        self.crimes.drink_hold_counted = false;
     }
 
     /// A minor crime against `o`: every witness that speaks for the owner turns on the
@@ -729,6 +872,7 @@ impl Game<'_> {
         let against: Vec<FormId> = if self.is_faction(o.owner) { owners.iter().flat_map(|&w| factions_of(self, w)).collect() } else { factions_of(self, o.owner) };
         self.crime_blows_disguise(&against, &owners);
         let seen = !seen_by.is_empty();
+        self.itr_witnessed(kind, Some(o.owner), &seen_by);
         self.crimes.notes.push(Note::Crime { kind, victim: Some(o.owner), seen_by, hostile });
         self.crime_infamy(kind, o.owner, seen);
     }
@@ -756,10 +900,6 @@ impl Game<'_> {
         if victim == FormId::PLAYER_REF || self.is_dead(victim) {
             return 0.0;
         }
-        // Its Evil faction's members in the area turn on the player (`crate::provocation`).
-        if !self.provocations.holds(victim, FormId::PLAYER_REF) && !self.would_attack(victim, FormId::PLAYER_REF) {
-            self.evil_area_alert(victim);
-        }
         let s = self.crime_settings();
         let alignment = self.alignment(victim);
         let npc = base_of(self, victim).and_then(|b| self.data.actors.get(&b)).is_some_and(|d| &d.sig == b"NPC_");
@@ -770,6 +910,13 @@ impl Game<'_> {
         let fights_player = self.awareness.get(victim).is_some_and(|a| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF));
         let aggressor = self.awareness.forced.contains(&(victim, FormId::PLAYER_REF)) || (!grudge && (fights_player || self.would_attack(victim, FormId::PLAYER_REF)));
         let murder = npc && !alignment.evil() && (!aggressor || self.player.crime_enemies.contains(&victim));
+        // Its Evil faction's members in the area turn on the player (`crate::provocation`),
+        // after the self-defence above is judged: the alert's own faction flag must not
+        // make the victim look like the aggressor (a flag outranks a disguise's friendship
+        // when its faction comes first, `player_enemy_of_factions`).
+        if !self.provocations.holds(victim, FormId::PLAYER_REF) && !self.would_attack(victim, FormId::PLAYER_REF) {
+            self.evil_area_alert(victim);
+        }
         // Killing one of a disguise's people seen by another ends the disguise, whatever
         // its alignment (`crime_blows_disguise`); self-defence does not.
         if !aggressor {
@@ -817,14 +964,17 @@ impl Game<'_> {
         // [documented: GECK wiki SetPCEnemyOfFaction; hypothesis: when a witness who
         // cares saw it]. Seen by witnesses already hostile, it is still a crime: the flag's
         // count restarts (§3.7, #2467).
-        if cared {
-            for f in factions_of(self, victim) {
-                let tracks = self.faction_flags(f) & faction_flags::TRACK_CRIME != 0;
-                if tracks {
-                    self.make_player_enemy_of(f);
-                }
+        // Unseen by anyone who cares, the original flags them too, only briefly
+        // ([`UNSEEN_FACTION_FLAG_DAYS`]).
+        for f in factions_of(self, victim) {
+            let tracks = self.faction_flags(f) & faction_flags::TRACK_CRIME != 0;
+            if tracks && cared {
+                self.make_player_enemy_of(f);
+            } else if tracks {
+                self.make_player_enemy_of_briefly(f);
             }
         }
+        self.itr_witnessed(Kind::Murder, Some(victim), &seen_by);
         self.crimes.notes.push(Note::Crime { kind: Kind::Murder, victim: Some(victim), seen_by, hostile });
         change
     }
@@ -864,6 +1014,19 @@ impl Game<'_> {
     pub(crate) fn make_player_enemy_of(&mut self, faction: FormId) {
         let day = self.crime_day();
         self.player.enemy_of_crimes.insert(faction, day);
+        if self.player.enemy_of.insert(faction) {
+            self.crimes.notes.push(Note::FactionEnemy { faction });
+            crate::functions::actor::forget_relations(self);
+        }
+    }
+
+    /// [`Game::make_player_enemy_of`] for an unseen murder: the flag lasts
+    /// [`UNSEEN_FACTION_FLAG_DAYS`], or what is left of a longer one already up.
+    fn make_player_enemy_of_briefly(&mut self, faction: FormId) {
+        // Dated back so that the expiry's span ([`FACTION_FLAG_DAYS`]) runs out sooner.
+        let day = self.crime_day() - (FACTION_FLAG_DAYS - UNSEEN_FACTION_FLAG_DAYS);
+        let kept = self.player.enemy_of_crimes.get(&faction).copied();
+        self.player.enemy_of_crimes.insert(faction, kept.map_or(day, |k| k.max(day)));
         if self.player.enemy_of.insert(faction) {
             self.crimes.notes.push(Note::FactionEnemy { faction });
             crate::functions::actor::forget_relations(self);
@@ -1047,6 +1210,7 @@ impl Game<'_> {
         }
         let against = factions_of(self, victim);
         self.crime_blows_disguise(&against, &seen_by);
+        self.itr_witnessed(Kind::Assault, Some(victim), &seen_by);
     }
 
     /// The player ate `victim`'s corpse (Cannibal, `crate::activate_choices`): "a crime
@@ -1057,6 +1221,7 @@ impl Game<'_> {
         let hostile: Vec<FormId> = seen_by.iter().copied().filter(|&w| self.turn_on_player(w, Kind::Assault)).collect();
         let n = hostile.len();
         if !seen_by.is_empty() {
+            self.itr_witnessed(Kind::Assault, Some(victim), &seen_by);
             self.crimes.notes.push(Note::Crime { kind: Kind::Assault, victim: Some(victim), seen_by, hostile });
         }
         n
@@ -1120,7 +1285,11 @@ impl Game<'_> {
             }
         }
         for w in self.crime_witnesses() {
-            if !self.speaks_for(w, &o) || self.player.crime_enemies.contains(&w) {
+            if !self.speaks_for(w, &o) {
+                continue;
+            }
+            if self.player.crime_enemies.contains(&w) {
+                self.itr_witnessed(Kind::Trespass, Some(o.owner), &[w]);
                 continue;
             }
             let (level, last) = self.crimes.warnings.get(&w).copied().unwrap_or((0, f64::NEG_INFINITY));
@@ -1139,6 +1308,7 @@ impl Game<'_> {
                     turned += 1;
                     self.crimes.notes.push(Note::Crime { kind: Kind::Trespass, victim: Some(o.owner), seen_by: vec![w], hostile: vec![w] });
                 }
+                self.itr_witnessed(Kind::Trespass, Some(o.owner), &[w]);
             }
         }
         turned
@@ -1264,75 +1434,110 @@ pub fn send_trespass_alarm(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     none()
 }
 
+/// How far from the player `SendAssaultAlarm Player <faction>` reaches the faction's
+/// members, game units [observed: observer check 241, Techatticup: the 9 members that
+/// turned stood 145-1,872 units from the player, none of the 8 at 2,038 and more joined;
+/// the value, inside that gap, is the check's "about 1,900": design; that a fixed reach
+/// from the player decides who turns is a hypothesis from that one scene] (#7055).
+pub const ASSAULT_ALARM_REACH: f32 = 1900.0;
+
 /// `[criminal.]SendAssaultAlarm [victim] [faction]`: the victim reacts as to an assault;
-/// with the player (or none) as the victim, a present member of the faction does
-/// [documented: GECK wiki SendAssaultAlarm, "it will pick an NPC in the BigTown faction
-/// to use instead"]. It says Assault "even if … already in combat" [documented: notes].
+/// with the player (or none) as the victim, members of the faction do [documented: GECK
+/// wiki SendAssaultAlarm, "it will pick an NPC in the BigTown faction to use instead"].
+/// It says Assault "even if … already in combat" [documented: notes].
 ///
-/// With a faction given and no member present and alive, nobody is the victim and
-/// nothing happens: the caller is no member, so it is never picked [documented: the
-/// wiki's "an NPC in the … faction"; hypothesis: the original does nothing then,
-/// observer check 241] (#2926: a freed Techatticup hostage's alarm on the Legion turned
-/// the hostage). Only the form without a faction falls back to the calling actor
-/// [design, #2926].
+/// With a faction, every member near the player turns, not one: in a loaded cell, present,
+/// alive, not ignoring crime and within [`ASSAULT_ALARM_REACH`] of the player, placed or
+/// made by PlaceAtMe [observed: observer check 241, 9 of 17 members, all within about
+/// 1,900 units; hypothesis: the same for other factions] (#7055: the first member in
+/// FormID order could stand in an unloaded cell across the map, or ignore crime, and the
+/// members by the player stayed calm). The first of them is the crime's victim and says
+/// Assault; the others turn with it. The combat-group alarm is not relied on to reach
+/// them: it spreads [`crate::combat_group::ALARM_RADIUS`] (9,216 units) from a fighter
+/// in the high process, far past the members check 241 saw stay out, and only once that
+/// fighter starts fighting.
+///
+/// With a faction given and no such member, nobody is the victim and nothing happens:
+/// the caller is no member, so it is never picked [documented: the wiki's "an NPC in the
+/// … faction"; hypothesis: the original does nothing then, observer check 241] (#2926: a
+/// freed Techatticup hostage's alarm on the Legion turned the hostage). Only the form
+/// without a faction falls back to the calling actor [design, #2926].
 pub fn send_assault_alarm(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let named = a.opt_form(0).filter(|&f| f != FormId::PLAYER_REF);
     let caller = ctx.on.or(ctx.self_ref).filter(|&f| f != FormId::PLAYER_REF);
-    let victim = match named {
-        Some(v) => Some(v),
+    let victims = match named {
+        Some(v) => vec![v],
         // A faction parameter is given (it may read as no form: an empty reference).
         None if a.len() > 1 => {
-            let picked = a.opt_form(1).map(|f| faction_member_victim(g, f));
-            match picked {
+            let picked = a.opt_form(1).map(|f| faction_members_near(g, f));
+            match &picked {
                 Some(p) => tracing::info!(
-                    "assault alarm: faction {} from {}: victim {}; {} member(s) present and alive, {} not present, {} dead",
+                    "assault alarm: faction {} from {}: victim {}, {} member(s) turned; {} present and alive ({} away from the player, {} ignoring crime), {} not present, {} dead",
                     p.faction,
                     caller.map_or_else(|| "no caller".to_string(), |c| c.to_string()),
-                    p.victim.map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    p.victims.first().map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    p.victims.len(),
                     p.alive,
+                    p.away,
+                    p.ignoring,
                     p.absent,
                     p.dead
                 ),
                 None => tracing::info!("assault alarm: faction parameter is no form; no victim"),
             }
-            let (victim, alive, absent, dead) = picked.map_or((None, 0, 0, 0), |p| (p.victim, p.alive, p.absent, p.dead));
-            g.emit(crate::trace::EventKind::AssaultAlarm { caller, faction: picked.map(|p| p.faction), victim, alive, absent, dead });
-            victim
+            let (faction, victims, alive, absent, dead) = match picked {
+                Some(p) => (Some(p.faction), p.victims, p.alive, p.absent, p.dead),
+                None => (None, Vec::new(), 0, 0, 0),
+            };
+            g.emit(crate::trace::EventKind::AssaultAlarm { caller, faction, victim: victims.first().copied(), turned: victims.len(), alive, absent, dead });
+            victims
         }
-        None => Some(caller.ok_or("no victim")?),
+        None => vec![caller.ok_or("no victim")?],
     };
-    let Some(victim) = victim else {
+    let Some(&victim) = victims.first() else {
         return none();
     };
     g.count_crime(victim, Kind::Assault);
-    g.mark_crime_enemy(victim);
+    for &v in &victims {
+        g.mark_crime_enemy(v);
+    }
     g.detection_bark(victim, Some(FormId::PLAYER_REF), "Assault");
-    g.crimes.notes.push(Note::Crime { kind: Kind::Assault, victim: Some(victim), seen_by: Vec::new(), hostile: vec![victim] });
+    g.crimes.notes.push(Note::Crime { kind: Kind::Assault, victim: Some(victim), seen_by: Vec::new(), hostile: victims });
     none()
 }
 
-/// The member of a faction SendAssaultAlarm picks, and why the others were not.
-#[derive(Debug, Clone, Copy)]
+/// The members of a faction SendAssaultAlarm turns, and why the others were not.
+#[derive(Debug, Clone)]
 struct FactionPick {
     faction: FormId,
-    /// The first placed actor (FormID order) in the faction, present and alive.
-    victim: Option<FormId>,
-    /// Members present and alive.
+    /// The members turned: present, alive, in a loaded cell within
+    /// [`ASSAULT_ALARM_REACH`] of the player and not ignoring crime; placed ones in
+    /// FormID order, then those made at run time.
+    victims: Vec<FormId>,
+    /// Members present and alive, anywhere.
     alive: usize,
+    /// Of those, the ones in an unloaded cell or out of reach of the player.
+    away: usize,
+    /// Of those, the ones near that ignore crime (IgnoreCrime): they would not turn.
+    ignoring: usize,
     /// Members disabled or deleted.
     absent: usize,
     /// Members present but dead.
     dead: usize,
 }
 
-/// The victim of `SendAssaultAlarm Player <faction>`: the first placed actor in the faction
-/// (rank 0 or more, `faction_rank`) that is present and alive, in FormID order [design:
-/// the order the pick had before #2926].
-fn faction_member_victim(g: &Game, faction: FormId) -> FactionPick {
-    let mut pick = FactionPick { faction, victim: None, alive: 0, absent: 0, dead: 0 };
+/// The victims of `SendAssaultAlarm Player <faction>` (#7055): the actors in the faction
+/// (rank 0 or more, `faction_rank`), placed (FormID order) and made by PlaceAtMe
+/// ([`Game::created_actors`]), that are present, alive, in a loaded cell, within
+/// [`ASSAULT_ALARM_REACH`] of the player and do not ignore crime ([`Game::crime_enemy`]
+/// would never hold for them, so one of them as the victim would turn nobody).
+fn faction_members_near(g: &Game, faction: FormId) -> FactionPick {
+    let mut pick = FactionPick { faction, victims: Vec::new(), alive: 0, away: 0, ignoring: 0, absent: 0, dead: 0 };
+    let player = place_of(g, FormId::PLAYER_REF);
     // `refs` is a BTreeMap: FormID order.
-    for (&r, p) in &g.world.placed.refs {
-        if !matches!(&p.sig, b"ACHR" | b"ACRE") || faction_rank(g, r, faction) < 0 {
+    let placed = g.world.placed.refs.iter().filter(|(_, p)| matches!(&p.sig, b"ACHR" | b"ACRE")).map(|(&r, _)| r);
+    for r in placed.chain(g.created_actors()) {
+        if faction_rank(g, r, faction) < 0 {
             continue;
         }
         if !g.present(r) {
@@ -1341,10 +1546,32 @@ fn faction_member_victim(g: &Game, faction: FormId) -> FactionPick {
             pick.dead += 1;
         } else {
             pick.alive += 1;
-            pick.victim.get_or_insert(r);
+            if !crate::functions::refs::in_loaded_cell(g, r) || !within_reach(g, player, r) {
+                pick.away += 1;
+            } else if g.extra.get(&r).is_some_and(|e| e.ignore_crime) {
+                pick.ignoring += 1;
+            } else {
+                pick.victims.push(r);
+            }
         }
     }
     pick
+}
+
+/// A reference's cell and position.
+fn place_of(g: &Game, r: FormId) -> Option<(Option<FormId>, [f32; 3])> {
+    g.world.peek(r).map(|s| (s.cell, s.pos)).or_else(|| g.world.placed.get(r).map(|p| (p.cell, p.pos)))
+}
+
+/// Whether `r` is in the same space as the player (`player`, [`place_of`]) and within
+/// [`ASSAULT_ALARM_REACH`] of it (straight-line distance, as GetDistance measures).
+fn within_reach(g: &Game, player: Option<(Option<FormId>, [f32; 3])>, r: FormId) -> bool {
+    let (Some((c1, p1)), Some((c2, p2))) = (player, place_of(g, r)) else { return false };
+    let space = |c: Option<FormId>| c.map(|c| g.world.placed.world_of(c).unwrap_or(c));
+    if c1.is_none() || space(c1) != space(c2) {
+        return false;
+    }
+    (0..3).map(|i| (p1[i] - p2[i]).powi(2)).sum::<f32>().sqrt() <= ASSAULT_ALARM_REACH
 }
 
 #[cfg(test)]

@@ -148,6 +148,11 @@ shot    u32 length + PNG/WebP  thumbnail for the load menu (optional, may be 0)
 body    u32 length + zstd(JSON or postcard) of SaveBody
 ```
 
+[design] The save container is limited to 1 GiB, with a 4 MiB header and a
+16 MiB thumbnail limit. Both save-list and full-load reads check container and
+section sizes before reading their contents. The header can list up to 256 code
+mods, with up to 1,024 UTF-8 bytes apiece for IDs and versions.
+
 - `SaveHeader` (serde): save format version, NVForever version and git hash, real time
   saved, play time, game date and hour, player name, level, karma title, location name,
   current cell/worldspace, the plugin list (file names and sizes or hashes) and a slot kind
@@ -384,7 +389,9 @@ and Lonesome Road dropped, 36 more by the game layer; the base game's changes ba
   new run's whole command line. The new run gets none of the old run's test aids
   (`NVF_PLAY_TEST_*`) except `NVF_PLAY_TEST_HANDOFF_EXIT=1` (end once it has taken over
   and its world or main menu is in; smoke `load-handoff`; the smoke runner waits for the
-  processes a launch starts).
+  processes a launch starts) and `NVF_PLAY_TEST_HANDOFF_HOLD=<s>` (once the old run has ended,
+  its main thread stops that long, as on a slow machine; smoke
+  `split-screen-p2-stays-through-load`).
 - **A save that cannot be loaded** [owner 2026-11-01] (made with plugins that cannot be
   loaded now, damaged, of another format; nvforever `start_from_save`): the run opens the
   main menu instead, and once its window is up a message box says the save could not be
@@ -467,17 +474,38 @@ Not built: renaming saves from the menu, in-place loading
 without a new run (by design, see above), AI agent progress, corpse poses beyond their position, the sitting or
 lying pose (the player and every NPC stand up, #1573, #2797), playback positions of music and radio.
 
+### 6.1.1 Repairs on load (2026-12-05)
+
+A save an earlier NVForever left in a state the original's rules cannot reach, where the
+game's own scripts would then keep the player stuck, is put right once as it loads
+(`crates/fnv-game/src/save_repairs.rs`, run by `restore_save` after the game state is
+back; each repair writes a `save repair:` line in the run log and its changed references
+are drawn again). A save the original could have made is never touched [design].
+
+- **The Lucky 38's outer door** (#6059). Before v0.7.0 the door did not block (#1541), so
+  a player could go in past Victor without his lines opening `Lucky38EntranceDoorActor`
+  and setting `VDialogueLucky38Entrance.L38EntranceOpen`; once House is neutralized his
+  scripts disable him without opening it, and nothing else does [observed: FalloutNV.esm
+  scripts, `fnvtool script decompile`]. A save with `VStoryEventVisitsLucky38` ≥ 1 and
+  the variable not 1 gets both set, as Victor's lines set them. Smoke
+  `lucky38-door-repair-write` / `-load`.
+
 ### 6.2 Import original game saves
 
 [design, #4974] Load Game is available from the main and pause menus, including an empty
 save list. Import original game save opens a separate list. It checks the Documents known
 folder and Windows profile/OneDrive Documents fallbacks, and on Linux and macOS it checks
-conventional Steam/Proton, Wine, Lutris and Heroic prefixes. Only the metadata and headers
+conventional Steam/Proton, Wine, Lutris and Heroic prefixes and CrossOver's bottles
+(`~/Library/Application Support/CrossOver/Bottles/*`). Only the metadata and headers
 of readable `.fos` files are used here. Entries are ordered by file modification time
-with the newest first. On Windows with a native window, Browse for save file opens the
-native picker on either page, including for mod-manager profiles and backups. Cancelling
-returns to the same page. Browse shows an unavailable notice on other platforms and in
-headless sessions. The standard-location scan still works on Linux and macOS.
+with the newest first. On Windows and macOS with a native window, Browse for save file
+opens the native picker on either page, including for mod-manager profiles and backups
+(Mod Organizer 2's profile-local saves are not scanned: its folder can be anywhere).
+Cancelling returns to the same page. On macOS the picker is AppKit's open panel as a
+sheet on the game's window (rfd begins it on the main thread from the import worker), so it
+opens in the game's full-screen Space and the game keeps drawing; an application-modal
+panel opened on the desktop's Space instead and left the player there. Browse shows an unavailable notice on other platforms
+and in headless sessions. The standard-location scan still works on Linux and macOS.
 
 On Load Game, the import status wraps within the selected save's thumbnail area.
 Selecting a different save or opening the delete confirmation clears the status and

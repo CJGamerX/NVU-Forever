@@ -10,6 +10,8 @@ use fnv_world::land::SIDE;
 use fnv_world::WorldIndex;
 use prepare::{Entry, RefShapes};
 
+mod travel;
+
 fn sim() -> SimState {
     let forms: &'static FormStore = Box::leak(Box::default());
     let refs: &'static RefTable = Box::leak(Box::default());
@@ -209,6 +211,74 @@ fn an_enable_parents_children_collide_by_the_parents_state() {
     assert!(p.has_collision(child));
     assert!(!p.has_collision(opposite));
     assert!(untouched(&sim));
+}
+
+/// A save of [`parented_sim`]'s world with its enable parent enabled as `enabled`. The
+/// parent has state of its own in the save (set off and back for `true`); its children
+/// have none.
+fn parented_save(rt: &mut crate::script::Runtime, enabled: bool) -> fnv_game::game::GameSnapshot {
+    let mut played = parented_sim();
+    played.world.set_enabled(FormId(ENABLE_PARENT), false).unwrap();
+    if enabled {
+        played.world.set_enabled(FormId(ENABLE_PARENT), true).unwrap();
+    }
+    let save = crate::script::with_world(rt, &mut played, |rt| rt.game.snapshot());
+    for i in [0, 1, 3] {
+        assert!(!save.sim.refs.contains_key(&FormId(fake_ref(0, 0, i))), "child {i} has no state of its own");
+    }
+    assert!(save.sim.refs.contains_key(&FormId(ENABLE_PARENT)));
+    save
+}
+
+/// Issue #7225: a load builds the cell's collision before the save is put back, as the
+/// plugins place the world; after the restore the children of an enable parent the save
+/// changed collide by the parent's saved state, though only the parent has state in it
+/// (Point Lookout's bookcase, hidden through its parent, kept blocking a doorway).
+#[test]
+fn after_a_load_an_enable_parents_children_collide_by_its_saved_state() {
+    let d = play_data();
+    let (child, opposite, alone, plain) = (fake_ref(0, 0, 0), fake_ref(0, 0, 1), fake_ref(0, 0, 2), fake_ref(0, 0, 3));
+    let cell = PhysCell::Exterior(0, 0);
+    let load = |sim: &mut SimState, save: fnv_game::game::GameSnapshot| {
+        let mut rt = crate::script::ScriptState::over_no_plugins().rt.unwrap();
+        rt.index_enable_children(sim.refs);
+        // The cell as the plugins place it, before the save goes back.
+        let mut p = PhysState { fake: Some(parented_cell), loader: loader::Loader::manual(), ..Default::default() };
+        p.load(&LoadCtx { d: &d, sim, data: None }, cell);
+        let before = [child, opposite, plain].map(|r| p.has_collision(r));
+        let changed = rt.restore_save(sim, save).unwrap();
+        // What `crate::script` sends as `RefChanged::restored`, and `ref_changed` does.
+        for r in &changed {
+            p.sync_ref(&LoadCtx { d: &d, sim, data: None }, r.0);
+        }
+        (before, changed, p)
+    };
+
+    // The parent enabled in the plugins, disabled in the save.
+    let mut sim = parented_sim();
+    let mut rt = crate::script::ScriptState::over_no_plugins().rt.unwrap();
+    let save = parented_save(&mut rt, false);
+    let (before, changed, p) = load(&mut sim, save);
+    assert_eq!(before, [true, false, true], "built by the plugins' state");
+    for r in [child, opposite, plain] {
+        assert!(changed.contains(&FormId(r)), "{r:08X} is named for the redraw and the collision");
+    }
+    assert!(!changed.contains(&FormId(alone)), "no parent, no state: not named");
+    assert!(!p.has_collision(child), "hidden through its parent: no collision");
+    assert!(p.has_collision(opposite), "shown through its parent: solid");
+    assert!(!p.has_collision(plain));
+    assert!(!p.has_collision(alone));
+
+    // The other way round: the parent disabled where the cell was built, enabled in the save.
+    let mut sim = parented_sim();
+    sim.world.set_enabled(FormId(ENABLE_PARENT), false).unwrap();
+    let save = parented_save(&mut rt, true);
+    let (before, _, p) = load(&mut sim, save);
+    assert_eq!(before, [false, true, false]);
+    assert!(p.has_collision(child), "shown through its parent: solid");
+    assert!(!p.has_collision(opposite));
+    assert!(p.has_collision(plain));
+    assert!(!p.has_collision(alone));
 }
 
 #[test]
@@ -565,7 +635,7 @@ fn sim_with_placed(id: u32, pos: [f32; 3], rot: [f32; 3]) -> SimState {
             open_by_default: false,
             primitive: None,
             activate_parents: Vec::new(),
-            parent_activate_only: false,
+            parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None,
             radiation: None,
             radius: None,
@@ -849,9 +919,36 @@ fn a_skeleton_part_poses_its_collision_from_the_first_entries() {
     assert!(prepare::pose_stored(&tree, &bones, &mut objects));
     assert_eq!(objects[0].node_transform.translation, [5.0, 0.0, 0.0], "entry 0");
     assert_eq!(objects[1].node_transform.translation, [15.0, 0.0, 0.0], "entry 0 + entry 1");
-    // A single body with several entries is refused (which one is meant is ambiguous).
+    // A single body below the root with several entries is refused (which one is meant is
+    // ambiguous).
     let mut one = vec![standing[0].clone()];
     assert!(!prepare::pose_stored(&tree, &bones, &mut one));
+}
+
+/// A body on the mesh root keeps the reference's place; the bodies below it take their
+/// entries (issue #6068: the globe, whose first entry holds the reference's own world
+/// place). A model whose only body is on the root is left as the file has it.
+#[test]
+fn a_body_on_the_root_stays_with_the_reference() {
+    use fnv_collide::nif::{NodeTree, Similarity};
+    use fnv_world::xrgd::Bone;
+    let at = |t: [f32; 3]| Similarity { iso: Iso { translation: t, rotation: Iso::IDENTITY.rotation }, scale: 1.0 };
+    // Root 0 (the stand's body) → ball 1, 17 up.
+    let tree = NodeTree::from_nodes([(0, None, Similarity::IDENTITY), (1, Some(0), at([0.0, 0.0, 17.0]))]);
+    let body = |block: usize, z: f32| CollisionObject { node: Some(format!("n{block}")), node_block: block, node_transform: Iso { translation: [0.0, 0.0, z], rotation: Iso::IDENTITY.rotation }, ..object(4.0, Motion::Dynamic) };
+    let file = vec![body(0, 0.0), body(1, 17.0)];
+    let world = Bone { position: [1000.0, -2000.0, 500.0], angles: [0.0, 0.0, 0.7] };
+    let tilted = Bone { position: [0.0, 0.0, 17.0], angles: [0.5, 0.0, 0.0] };
+    let mut objects = file.clone();
+    assert!(prepare::pose_stored(&tree, &[world, tilted], &mut objects));
+    assert_eq!(objects[0].node_transform, Iso::IDENTITY, "the stand stays at the reference");
+    assert_eq!(objects[1].node_transform.translation, [0.0, 0.0, 17.0]);
+    assert_eq!(objects[1].node_transform.rotation, tilted.rotation(), "the ball takes its entry under the root");
+    // One body on the root with three entries (the unlit office light): nothing to pose,
+    // left as the file has it.
+    let mut lone = vec![file[0].clone()];
+    assert!(!prepare::pose_stored(&tree, &[world, tilted, tilted], &mut lone));
+    assert_eq!(lone, vec![file[0].clone()]);
 }
 
 /// A small creature's character is its own size, a person's the player's (playtest list
@@ -1018,6 +1115,28 @@ fn a_place_near_loaded_collision_only_is_refused_and_a_character_goes_exactly_wh
     // The player takes up room.
     p.place_player(feet, 48.0, 400.0);
     assert_eq!(p.npc_spot(7, [at[0] + 5.0, at[1], at[2]]), Err(NpcSpotRefused::NoRoom));
+}
+
+/// #5397: adding an actor read the drawn ground under it with a ray after the character had
+/// joined the world, and that ray rebuilt the whole broad and narrow phase for a ground it
+/// leaves characters out of. The ray now comes first, and the body sits where it did.
+#[test]
+fn adding_an_actor_reads_the_drawn_ground_without_a_query_rebuild() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = PhysState { fake: Some(fake_cell), loader: loader::Loader::manual(), ..Default::default() };
+    let start = centre(0, 0);
+    p.stream(&ctx, start, CELLS_PER_FRAME);
+    let at = [start[0] + 200.0, start[1] + 200.0, 200.0];
+    let ground = p.ground_below(at, 0.0, 400.0).expect("terrain under the place").point[2];
+    let before = p.world.refresh_stats().refreshes;
+    assert!(p.add_npc(7, [at[0], at[1], ground + 1.0]));
+    assert_eq!(p.world.refresh_stats().refreshes, before, "adding an actor rebuilt the world's queries");
+    let ch = p.npcs[&7].ch.clone();
+    let sink = p.npcs[&7].sink;
+    let later = super::drawn_sink(&ch, p.drawn_ground(&ch));
+    assert_eq!(p.world.refresh_stats().refreshes, before + 1, "the same ray after the add rebuilds the world: what the old order ran");
+    assert!((sink - later).abs() < 1e-4, "the sink is the drawn ground's: {sink} against {later}");
 }
 
 /// #3428: a placed item of several dynamic bodies (the teddy bear) becomes one dynamic
@@ -1410,4 +1529,153 @@ fn swapping_equal_ref_count_cells_advances_ref_cell_rev_and_invalidates_mines_id
     assert!(p.ref_cell_or_created_rev() > rev_a);
     let key_b = crate::mines::mines_idle_key(&sim, &p, None);
     assert_ne!(key_a, key_b);
+}
+
+/// A seamless crossing (#5771), with the staged place in another part of the made-up
+/// worldspace: it streams around its arrival from its own loader alone and is ready for
+/// that arrival only; a crossing hands the player's character to the world it arrives in,
+/// put down at the arrival standing still, and out of the one it left, takes the actors'
+/// characters out of the place left while its cells stay loaded, and keeps the step clock
+/// with the player; going back loads nothing.
+#[test]
+fn a_seamless_crossing_hands_the_player_over_and_the_place_left_stays_loaded() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut here = state(true);
+    let start = centre(0, 0);
+    here.load(&ctx, PhysCell::Exterior(0, 0));
+    here.place_player(start, 200.0, 1000.0).expect("ground under the start");
+    let npc = [start[0] + 200.0, start[1] + 200.0];
+    let ground = here.ground_below([npc[0], npc[1], 500.0], 0.0, 1000.0).expect("terrain").point[2];
+    assert!(here.add_npc(7, [npc[0], npc[1], ground + 1.0]));
+    here.stepper.accumulated = f64::from(here.world.params.dt) * 0.5;
+    let clock = here.stepper;
+
+    let mut there = here.staged_like(&d, here.location());
+    assert!(Arc::ptr_eq(&there.models, &here.models), "one model cache for both places");
+    there.loader = loader::Loader::manual();
+    let far = centre(5, 5);
+    there.stream_ahead(&ctx, far, CELLS_PER_FRAME);
+    assert!(there.cells.is_empty() && !there.ready_around(far), "nothing is prepared on the main thread for a staged place");
+    there.loader.run_manual(false);
+    for _ in 0..9 {
+        there.stream_ahead(&ctx, far, CELLS_PER_FRAME);
+    }
+    let staged = StagedPhys(Some(Box::new(there)));
+    assert!(staged_ready(&staged, far));
+    assert!(!staged_ready(&staged, centre(9, 9)), "streamed around another arrival");
+    let mut staged = staged.0.expect("staged");
+
+    // Through, to the arrival a little above the ground: put down on it, standing still.
+    let t = staged.terrain_z(far[0], far[1]).expect("terrain at the arrival");
+    let feet = here.swap_place(&mut staged, SwapArrival { feet: [far[0], far[1], t + 20.0], heading_deg: 90.0 });
+    assert_eq!(here.placed_at, Some(feet), "the crossing's arrival is where the game put the player (#6805)");
+    let c = here.player.as_ref().expect("the player's character");
+    assert!(c.velocity == [0.0, 0.0] && feet[2] > t && feet[2] < t + 10.0, "put down by the arrival rule: {feet:?}, terrain {t}");
+    assert_eq!(here.stepper, clock, "the step clock stays with the player");
+    assert!(here.ready_around(feet) && staged.player.is_none() && staged.npcs.is_empty());
+    assert!(staged.cells.contains_key(&PhysCell::Exterior(0, 0)), "the place left stays loaded");
+    let down = [0.0, 0.0, -1.0];
+    let hit = here.world.queries().ray([feet[0], feet[1], feet[2] + 300.0], down, 600.0, &Filter::default()).expect("the player");
+    assert_eq!(hit.owner, Owner::Character { id: 0 });
+    for at in [start, [npc[0], npc[1], ground]] {
+        let hit = staged.world.queries().ray([at[0], at[1], at[2] + 300.0], down, 600.0, &Filter::default()).expect("the ground");
+        assert!(!matches!(hit.owner, Owner::Character { .. }), "no character left behind: {hit:?}");
+    }
+
+    // And back.
+    let back = here.swap_place(&mut staged, SwapArrival { feet: start, heading_deg: 0.0 });
+    assert!(here.cells.contains_key(&PhysCell::Exterior(0, 0)) && staged.cells.contains_key(&PhysCell::Exterior(5, 5)), "going back loads nothing");
+    let floor = here.terrain_z(start[0], start[1]).expect("terrain at the start");
+    let c = here.player.as_ref().expect("the player's character");
+    assert!(c.grounded && c.velocity == [0.0, 0.0] && back[2] > floor && back[2] < floor + 10.0, "put down on the ground by the arrival rule: {back:?}, terrain {floor}");
+}
+
+/// #6805: a character at the world origin under the terrain before the game has placed
+/// the player is left to the placement (the fall-through rule waits); once the game has
+/// put the player elsewhere, it goes back there instead of onto the origin's terrain.
+#[test]
+fn a_character_at_the_origin_waits_for_the_placement() {
+    use crate::player::{fall_rule, FallRule};
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = state(false);
+    assert_eq!(p.placed_at, None, "nothing placed in a new physics state");
+    p.load(&ctx, PhysCell::Exterior(0, 0));
+    let t = p.terrain_z(0.0, 0.0).expect("terrain at the origin");
+    p.place_player([0.0, 0.0, t - 5000.0], 0.0, 0.0);
+    let feet = p.player.as_ref().expect("a character").feet;
+    assert!(p.ready_at(feet), "its cell is in: only the placement holds the rule back");
+    assert_eq!(fall_rule(feet, p.terrain_z(feet[0], feet[1]), p.placed_at), FallRule::Stay);
+    let start = centre(0, 0);
+    p.placed_at = Some(start);
+    assert_eq!(fall_rule(feet, p.terrain_z(feet[0], feet[1]), p.placed_at), FallRule::BackToPlaced(start, t));
+}
+
+/// The panic of #6655, as it happened: an index past the end of a node array of 32767
+/// entries (`len 32767, index 32769`, parry's BVH refit while a cell was prepared).
+fn bvh_overflow() -> ! {
+    let nodes = vec![0u32; 32767];
+    let i = std::hint::black_box(32769usize);
+    std::hint::black_box(nodes[i]);
+    unreachable!("index {i} is past the end")
+}
+
+/// [`fake_cell`], but preparing the cell east of the origin panics as #6655 did.
+fn overflowing_cell(job: &Job) -> Prepared {
+    if job.cell == PhysCell::Exterior(1, 0) {
+        bvh_overflow();
+    }
+    fake_cell(job)
+}
+
+#[test]
+fn a_panic_preparing_a_cell_skips_it_and_the_loader_lives_6655() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let bad = PhysCell::Exterior(1, 0);
+    // On the loader thread.
+    let mut p = PhysState { fake: Some(overflowing_cell), loader: loader::Loader::default(), ..Default::default() };
+    p.stream(&ctx, centre(0, 0), CELLS_PER_FRAME);
+    p.finish_loading(&ctx);
+    assert!(!p.loader.is_dead(), "the loader thread survives the panic");
+    assert_eq!(p.cells.len(), 9, "every cell around is in, the bad one skipped");
+    assert!(p.cells[&bad].refs.is_empty() && p.cells[&bad].surface.is_none(), "the bad cell holds nothing");
+    assert!(!p.cells[&PhysCell::Exterior(0, 0)].refs.is_empty());
+    // The loader still serves the cells asked for later.
+    p.stream(&ctx, centre(2, 0), CELLS_PER_FRAME);
+    p.finish_loading(&ctx);
+    assert!(!p.loader.is_dead());
+    assert!(p.cells.contains_key(&PhysCell::Exterior(3, 0)));
+    // On the main thread (the player standing in the cell): skipped too, not a crash.
+    let mut q = PhysState { fake: Some(overflowing_cell), loader: loader::Loader::manual(), ..Default::default() };
+    q.load(&ctx, bad);
+    assert!(q.cells[&bad].refs.is_empty());
+}
+
+#[test]
+fn a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655() {
+    let heights: Vec<f32> = (0..SIDE * SIDE).map(|i| ((i % SIDE) as f32 * 0.7).sin() * 90.0 + (i / SIDE) as f32 * 4.0).collect();
+    let mut block: fnv_world::land_surface::Block = [[None; 3]; 3];
+    block[1][1] = Some(&heights);
+    let smoothed = || fnv_world::land_surface::Surface::smoothed(&block, fnv_world::land_surface::SmoothParams::DEFAULT).expect("heights");
+    assert!(smoothed().side() > SIDE, "the default surface is subdivided");
+    let params = PhysParams::default();
+    let cell = PhysCell::Exterior(0, 0);
+    // The smoothed mesh's build panics: the stored grid's goes in instead.
+    let only_stored = |s: &fnv_world::land_surface::Surface| {
+        if s.side() != SIDE {
+            bvh_overflow();
+        }
+        PreparedTerrain::from_surface(&params, (0, 0), s)
+    };
+    let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), only_stored);
+    assert_eq!(surface.expect("a surface").side(), SIDE, "built on the LAND grid as stored");
+    assert!(terrain.is_some());
+    // Both panic: no ground, and no panic out of it.
+    let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), |_| bvh_overflow());
+    assert!(surface.is_none() && terrain.is_none());
+    // A build that works is used as it is.
+    let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), |s| PreparedTerrain::from_surface(&params, (0, 0), s));
+    assert!(surface.expect("a surface").side() > SIDE && terrain.is_some());
 }

@@ -1129,7 +1129,7 @@ fn dispatch(
                         let aid = hotkeys.0[slot]
                             .and_then(|s| sim.forms.item(fnv_sim::FormId(s.item)))
                             .is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Aid);
-                        if slot != AMMO_SWAP && aid {
+                        if !hotkeys.is_ammo_swap(slot) && aid {
                             bar.placement.pins[slot] = !bar.placement.pins[slot];
                             bar.placement.save();
                         } else {
@@ -1137,7 +1137,7 @@ fn dispatch(
                         }
                     }
                     1 => {
-                        if slot != AMMO_SWAP {
+                        if !hotkeys.is_ammo_swap(slot) {
                             hotkeys.0[slot] = None;
                             bar.placement.pins[slot] = false;
                             bar.placement.save();
@@ -1238,11 +1238,13 @@ fn draw(
     previous.no_room = false;
     let mut entries = Vec::new();
     for (slot, _) in &g.slots {
-        let (name, count, aid) = if *slot == AMMO_SWAP {
+        // Slot 2 is Ammo Swap unless the Hotkey 2 tweak is on (#6527).
+        let (name, count, aid) = if hotkeys.is_ammo_swap(*slot) {
             ("Ammo Swap".into(), 1, false)
         } else if let Some(s) = hotkeys.0[*slot] {
             let name = sim
                 .name(fnv_sim::FormId(s.item))
+                .as_deref()
                 .unwrap_or("Unknown")
                 .chars()
                 .take(24)
@@ -2041,7 +2043,7 @@ mod binding_release_tests {
             app.world_mut().write_message(bevy::input::keyboard::KeyboardInput{window:w,key_code:KeyCode::F12,
                 logical_key:bevy::input::keyboard::Key::F12,state:ButtonState::Pressed,text:None,repeat:false});
             app.update();
-            let assigned=nvf_play::hotkeys::Slot{item:0xF203,mods:0};
+            let assigned=nvf_play::hotkeys::Slot::new(0xF203,0);
             app.world_mut().resource_mut::<Hotkeys>().assign(0,assigned,Some(fnv_sim::forms::ItemKind::Aid)).unwrap();
             app.world_mut().resource_mut::<Bar>().placement.pins[0]=true;
             let saved_hotkeys=app.world().resource::<Hotkeys>().0;

@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from .expect import Outcome, check_forbid, check_one, check_order, clean
+from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
@@ -27,6 +27,11 @@ AID_PREFIXES = ("NVF_PLAY_TEST_", "NVF_PLAY_DEBUG_", "NVF_PLAY_AIDS_")
 # before the world can take them (engine/nvf-play/src/pause.rs WorldAidClock). Set for
 # every `--play` launch; a scenario can set it to "0" for the old clock.
 FROM_SCRIPTS = "NVF_PLAY_AIDS_FROM_SCRIPTS"
+# Every game launch plays silence (the owner, 2026-12-05: the tests start with the game
+# muted): the game gives its output device zeros while every sound still plays, ends, is
+# logged and is measured as heard (engine/nvf-play/src/audio_out.rs). `run --audible`
+# (Env.audible) leaves it out; a scenario can set it to "0" to be heard.
+MUTE = "NVF_PLAY_TEST_MUTE"
 OWNER = "smoke-owner.txt"
 
 
@@ -482,6 +487,7 @@ class Verdict:
     failures: list[Outcome] = field(default_factory=list)
     xpass: list[str] = field(default_factory=list)  # known-failing marks that now pass
     manual: str = ""
+    xpass_note: str = ""  # said beside each pass to drop (the scenario's `xpass_note`)
     reason: str = ""  # for SKIP / launch errors
 
 
@@ -491,8 +497,11 @@ def judge(s: Scenario, lines: list[str], exit_code: int | None, launch_error: st
     if launch_error:
         outs.append(Outcome(False, None, "launch", launch_error))
     elif exit_code != s.exit:
-        outs.append(Outcome(False, None, "exit", f"exit code {exit_code}, want {s.exit}",
+        known = reason_on(s.exit_known_failing, platform) if exit_code == s.known_exit else None
+        outs.append(Outcome(False, known, "exit", f"exit code {exit_code}, want {s.exit}",
                             context=[ln for ln in lines if "error" in ln.lower() or "panicked" in ln][-3:]))
+    elif reason_on(s.exit_known_failing, platform):
+        outs.append(Outcome(True, reason_on(s.exit_known_failing, platform), "ok", f"exit code {s.exit}"))
     outs += [check_one(e, lines, platform) for e in s.expect]
     for seq in s.order:
         outs += check_order(seq, lines, platform)
@@ -501,7 +510,7 @@ def judge(s: Scenario, lines: list[str], exit_code: int | None, launch_error: st
     known = [o for o in outs if not o.ok and o.known]
     xpass = [o.label for o in outs if o.ok and o.known]
     status = "FAIL" if hard else ("KNOWN" if known else "PASS")
-    return Verdict(s.name, status, hard + known, xpass, s.manual)
+    return Verdict(s.name, status, hard + known, xpass, s.manual, xpass_note=s.xpass_note)
 
 
 def read_lines(path: Path) -> list[str]:
@@ -520,6 +529,12 @@ class Env:
     fnvtool: Path | None
     say: object = print
     masters: list[str] = field(default_factory=list)
+    # `run --audible`: the games are heard (no MUTE).
+    audible: bool = False
+    # The homes this run prepared (`fresh_home`): the fixture's path under the fixtures ->
+    # its copy, and `out:<relative home>` -> the output folder's home it emptied; each is
+    # shared by every launch of the run that uses it.
+    homes: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 LOCKED_NOTE = ("the Windows session was locked (LogonUI.exe running): frames wait 300-500 ms to be shown "
@@ -548,11 +563,14 @@ def aid_free_environ(extra: dict[str, str]) -> dict[str, str]:
     return env
 
 
-def game_env(launch: Launch) -> dict[str, str]:
-    """The test aids a game launch runs with: its own, and FROM_SCRIPTS on for `--play`."""
+def game_env(launch: Launch, audible: bool = False) -> dict[str, str]:
+    """The test aids a game launch runs with: its own, FROM_SCRIPTS on for `--play`, and
+    MUTE on unless the run is `audible`."""
     env = dict(launch.env)
     if "--play" in launch.args:
         env.setdefault(FROM_SCRIPTS, "1")
+    if not audible:
+        env.setdefault(MUTE, "1")
     return env
 
 
@@ -563,7 +581,7 @@ def launch_timeout(launch: Launch) -> float:
 
 def expand(arg: str, ctx: dict[str, str], masters: list[str] = ()) -> list[str] | None:
     """Placeholders in tool arguments: {data}, {repo}, {env:NAME}, and `{masters}` (the
-    scenario file's list of masters, one argument each); a result with `*` is a glob
+    list of masters in tools/smoke/suite.toml, one argument each); a result with `*` is a glob
     (one argument per file). None when an env placeholder is unset."""
     if arg == "{masters}":
         return list(masters)
@@ -596,6 +614,56 @@ def expand_game_value(value: str) -> str | None:
         parts.extend((value[:i], replacement))
         value = value[j + 1:]
     return "".join(parts) + value
+
+
+FIXTURES = Path("tools") / "smoke" / "fixtures"
+
+
+_HOMES_LOCK = threading.Lock()
+
+
+def fresh_home(home: str, env: Env) -> str:
+    """A game launch's NVFOREVER_HOME: a home kept in the repository's fixtures
+    (`{repo}/tools/smoke/fixtures/<home>`) is copied to `out/homes/<home>` once per run,
+    before the first launch that uses it, and every launch of the run with that home runs in
+    the one copy (#7260). So a run never writes into the checked-in fixture, every run starts
+    from the fixture as committed, and a launch still reads what an earlier launch of the run
+    wrote there (pickpocket-save-write's save, which pickpocket-save-load loads: the runner
+    keeps launches sharing a home in order, `cli.chains`).
+
+    A relative home (`gore-shake-on-home`) is a folder of the output folder, the games'
+    working directory: it is emptied once per run, before the first launch that uses it, so a
+    run never starts from the settings or saves the last run left there (#7338); later
+    launches of the run with that home still read what earlier ones wrote. The value handed
+    to the game stays as the scenario wrote it. An empty home (no custom home) and any other
+    home (an absolute path, such as one named by `{env:…}`) are used as they are."""
+    src = Path(home)
+    if home and not src.is_absolute() and ".." not in src.parts:
+        with _HOMES_LOCK:
+            key = f"out:{src.as_posix()}"
+            if key not in env.homes:
+                dst = env.out / src
+                if dst.is_dir() and dst.resolve() != env.out.resolve():
+                    shutil.rmtree(dst)
+                elif dst.is_file():
+                    dst.unlink()
+                env.homes[key] = dst
+        return home
+    fixtures = (env.repo / FIXTURES).resolve()
+    try:
+        rel = src.resolve().relative_to(fixtures)
+    except ValueError:
+        return home
+    if not src.is_dir() or not rel.parts:
+        return home
+    with _HOMES_LOCK:
+        dst = env.homes.get(str(rel))
+        if dst is None:
+            dst = env.out / "homes" / rel
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+            env.homes[str(rel)] = dst
+    return str(dst)
 
 
 def launch_serve(launch: Launch) -> dict:
@@ -642,22 +710,34 @@ def serving(serve: dict):
         thread.join(timeout=5)
 
 
+# The modes that end by themselves and refuse `--run-seconds`: a benchmark and the settings
+# sweep's driver (docs/design/benchmark-mode.md).
+SELF_ENDING_MODES = ("--benchmark", "--benchmark-sweep")
+
+
+def ends_by_itself(args: list[str]) -> bool:
+    """Whether a launch's arguments choose a mode that ends by itself (no `--run-seconds`)."""
+    return any(a == m or a.startswith(m + "=") for a in args for m in SELF_ENDING_MODES)
+
+
 def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | None, str, float]:
     """Run one launch; its log goes to out/<name>.log. (exit code, error, seconds)."""
     log = env.out / f"{launch.name}.log"
     started = time.monotonic()
     if launch.kind == GAME:
         aids = {}
-        for key, value in game_env(launch).items():
+        for key, value in game_env(launch, env.audible).items():
             expanded = expand_game_value(value)
             if expanded is None:
                 return None, f"{key}: needs {value}", 0.0
             aids[key] = expanded.replace("{repo}", str(env.repo))
+        if "NVFOREVER_HOME" in aids:
+            aids["NVFOREVER_HOME"] = fresh_home(aids["NVFOREVER_HOME"], env)
         with serving(launch_serve(launch)) as served:
             # `{repo}` in an argument: the repository (a fixture's path).
             args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
             cmd = [str(env.exe), "--data", str(env.data), *args]
-            if not any(a == "--benchmark" or a.startswith("--benchmark=") for a in args):
+            if not ends_by_itself(args):
                 cmd.extend(["--run-seconds", fmt(launch.run_seconds)])
             # Environment values stay scalar: filenames, XML and script source are not
             # tool arguments, so they must not be split or globbed by expand().
@@ -750,15 +830,32 @@ def missing_requirements(s: Scenario) -> list[str]:
 
 def missing_data_files(s: Scenario, data: str | Path | None) -> list[str]:
     """The `data_files` the Data folder does not hold: a mod's plugin the scenario loads
-    that the repository cannot ship. Names are compared without case, as Windows finds
-    them. With no Data folder given none are missing (nothing is launched then)."""
+    that the repository cannot ship. A name may be a path under Data with `/` between its
+    folders (a mod's loose files: `NVSE/user_defined_functions/…`). Names are compared
+    without case, as Windows finds them. With no Data folder given none are missing
+    (nothing is launched then)."""
     if not s.data_files or not data:
         return []
-    try:
-        here = {n.lower() for n in os.listdir(data)}
-    except OSError:
-        here = set()
-    return [f for f in s.data_files if f.lower() not in here]
+    listed: dict[Path, dict[str, str]] = {}
+
+    def names(folder: Path) -> dict[str, str]:
+        if folder not in listed:
+            try:
+                listed[folder] = {n.lower(): n for n in os.listdir(folder)}
+            except OSError:
+                listed[folder] = {}
+        return listed[folder]
+
+    def held(f: str) -> bool:
+        folder = Path(data)
+        for part in [p for p in f.replace("\\", "/").split("/") if p]:
+            match = names(folder).get(part.lower())
+            if match is None:
+                return False
+            folder = folder / match
+        return True
+
+    return [f for f in s.data_files if not held(f)]
 
 
 def platform_name() -> str:
@@ -791,7 +888,7 @@ def report(v: Verdict, launch: Launch, secs: float | None, log: Path, say=print,
             for c in o.context[:context]:
                 say(f"        > {c}")
     for x in v.xpass:
-        say(f"      now passes, drop its known_failing: {x!r}")
+        say(f"      now passes, drop its known_failing: {x!r}" + (f" ({v.xpass_note})" if v.xpass_note else ""))
     if v.manual and v.status != "PASS":
         say(f"      by hand: {v.manual}")
 

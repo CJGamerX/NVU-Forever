@@ -107,12 +107,39 @@ impl std::ops::Index<&(FormId, String)> for FieldOverrides {
 #[path = "weapon_model_stamp_tests.rs"]
 mod weapon_model_stamp_tests;
 
+thread_local! {
+    /// The `(form, "SUB/path")` key [`field_override`] looks up, kept so a lookup builds
+    /// it in place instead of allocating a `String` (it keeps its capacity).
+    static FIELD_KEY: std::cell::RefCell<(FormId, String)> = std::cell::RefCell::new((FormId(0), String::with_capacity(32)));
+}
+
+/// What a setter put in `form`'s `sub`/`path` field this session (`g.field_overrides`,
+/// key `"SUB/path"`), without allocating: the map is skipped when empty, and the key is
+/// built in [`FIELD_KEY`]. The same answer as `g.field_overrides.get(&(form,
+/// format!("{sub}/{path}")))`, which cost one `String` a lookup and up to two a [`field`]
+/// [observed: 2026-12-12, the script profiler, 244-plugin load order: GetEquippedObject
+/// (a lookup per worn item) 3.7–4.5 µs × 34–66 calls a frame, GetModelPath 3 µs × 49].
+fn field_override(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
+    if g.field_overrides.is_empty() {
+        return None;
+    }
+    FIELD_KEY.with(|key| {
+        let mut key = key.borrow_mut();
+        key.0 = form;
+        key.1.clear();
+        key.1.push_str(sub);
+        key.1.push('/');
+        key.1.push_str(path);
+        g.field_overrides.get(&*key).cloned()
+    })
+}
+
 /// A record field of `form`: a number, a form or a string (`GameData::record_field`),
 /// or what a setter put there this session.
 fn field(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
     use serde_json::Value as Json;
-    if let Some(v) = g.field_overrides.get(&(form, format!("{sub}/{path}"))) {
-        return Some(v.clone());
+    if let Some(v) = field_override(g, form, sub, path) {
+        return Some(v);
     }
     // A clone reads its original's fields (TempCloneForm).
     // Cloned PROJ records snapshot all active overrides at clone creation time
@@ -123,8 +150,8 @@ fn field(g: &Game, form: FormId, sub: &str, path: &str) -> Option<XVal> {
     // post-clone source edits.
     let orig = g.unclone(form);
     if orig != form && g.data.sig(orig) != Some(*b"PROJ") && sub != "MODL" {
-        if let Some(v) = g.field_overrides.get(&(orig, format!("{sub}/{path}"))) {
-            return Some(v.clone());
+        if let Some(v) = field_override(g, orig, sub, path) {
+            return Some(v);
         }
     }
     Some(match g.data.record_field(orig, sub, path)? {
@@ -193,7 +220,7 @@ fn form_of(v: Option<XVal>) -> XVal {
     }
 }
 
-fn as_form(v: Option<&XVal>) -> Option<FormId> {
+pub(crate) fn as_form(v: Option<&XVal>) -> Option<FormId> {
     match v? {
         XVal::Ref(0) => None,
         XVal::Ref(r) => Some(FormId(*r)),
@@ -251,7 +278,9 @@ fn weapon_field(name: &str) -> Option<(&'static str, &'static str)> {
         "getweaponrumbleleftmotor" => ("DNAM", "rumble_left_motor_strength"),
         "getweaponrumblerightmotor" => ("DNAM", "rumble_right_motor_strength"),
         "getweaponrumblewavelength" => ("DNAM", "rumble_wavelength"),
-        "getweaponsightfov" => ("DNAM", "sight_fov"),
+        // FOSE / NVSE aliases `GetSightFOV` / `SetSightFOV` for `WEAP` `DNAM/sight_fov`
+        // [documented: GECK Wiki GetWeaponSightFOV / SetWeaponSightFOV (aliases GetSightFOV / SetSightFOV); schemas/script/functions.json].
+        "getsightfov" | "getweaponsightfov" => ("DNAM", "sight_fov"),
         "getweaponsightusage" => ("DNAM", "sight_usage"),
         "getweaponskill" => ("DNAM", "skill"),
         "getweaponspread" => ("DNAM", "spread"),
@@ -261,6 +290,27 @@ fn weapon_field(name: &str) -> Option<(&'static str, &'static str)> {
 }
 
 impl Game<'_> {
+    /// The session's male (MODL) and female (MOD3) worn-model paths. World models
+    /// (MOD2 and MOD4) are separate fields. An empty string clears that sex's override
+    /// for appearance, while script getters continue to read back the written value.
+    pub fn biped_model_path_overrides(&self, armor: FormId) -> [Option<&str>; 2] {
+        let original = self.unclone(armor);
+        ["MODL/", "MOD3/"].map(|sub| {
+            let key = (armor, sub.to_owned());
+            let value = self.field_overrides.get(&key).or_else(|| {
+                if original != armor && sub == "MOD3/" {
+                    self.field_overrides.get(&(original, key.1))
+                } else {
+                    None
+                }
+            });
+            match value {
+                Some(XVal::Str(path)) if !path.trim().is_empty() => Some(path.as_str()),
+                _ => None,
+            }
+        })
+    }
+
     /// Session critical damage used by both scripts and engine hit calculations.
     /// See ext-last-core.md, critical weapon damage. Authored data stays in the
     /// combat loader; this view supplies only script changes to that data.
@@ -327,6 +377,62 @@ impl Game<'_> {
         }
     }
 
+    /// Session `DNAM/flags2` override for a `WEAP` (clone-first, original fallback),
+    /// from `SetWeaponFlag` (bits 8-31), `SetWeaponFlags2`, or `SetWeaponLongBursts`.
+    /// Returns `None` for non-weapons, absent edits, or non-finite values [design, #5680].
+    pub fn weapon_flags2_override(&self, weapon: FormId) -> Option<u32> {
+        let original = self.unclone(weapon);
+        if self.data.sig(original) != Some(*b"WEAP") {
+            return None;
+        }
+        let key = "DNAM/flags2";
+        let value = self.field_overrides.get(&(weapon, key.into()))
+            .or_else(|| self.field_overrides.get(&(original, key.into())))?;
+        match value {
+            XVal::Num(n) if n.is_finite() => Some((n.trunc() as i64 as u64 & 0xFFFF_FFFF) as u32),
+            _ => None,
+        }
+    }
+
+    /// Session `DNAM/sight_fov` override for a `WEAP` (clone-first, original fallback),
+    /// from `SetSightFOV` / `SetWeaponSightFOV` [documented: GECK Wiki GetWeaponSightFOV /
+    /// SetWeaponSightFOV (aliases GetSightFOV / SetSightFOV); schemas/script/functions.json;
+    /// design: #6867]. Returns `None` for non-weapons, absent edits, or non-finite values,
+    /// leaving unmodded weapons unchanged.
+    pub fn weapon_sight_fov_override(&self, weapon: FormId) -> Option<f32> {
+        let original = self.unclone(weapon);
+        if self.data.sig(original) != Some(*b"WEAP") {
+            return None;
+        }
+        let key = "DNAM/sight_fov";
+        let value = self.field_overrides.get(&(weapon, key.into()))
+            .or_else(|| self.field_overrides.get(&(original, key.into())))?;
+        match value {
+            XVal::Num(n) if n.is_finite() => Some(*n as f32),
+            _ => None,
+        }
+    }
+
+    /// Session `MOD3` scope-model path override for a `WEAP` (clone-first, original
+    /// fallback), from `SetScopeModelPath` or `RemoveScopeModelPath` (which stores an
+    /// empty string). Returns `None` for non-weapons or absent edits [design, #5680].
+    pub fn weapon_scope_model_override(&self, weapon: FormId) -> Option<&str> {
+        let original = self.unclone(weapon);
+        if self.data.sig(original) != Some(*b"WEAP") {
+            return None;
+        }
+        for key in ["MOD3/", "MOD3/model"] {
+            if let Some(XVal::Str(s)) = self
+                .field_overrides
+                .get(&(weapon, key.into()))
+                .or_else(|| self.field_overrides.get(&(original, key.into())))
+            {
+                return Some(s.as_str());
+            }
+        }
+        None
+    }
+
     /// Effective `DNAM/flags1` bitmask for a `WEAP` (session override first, else
     /// authored record; `0` when the weapon has no `DNAM`), or `None` for non-weapons.
     pub fn weapon_flags1(&self, weapon: FormId) -> Option<u8> {
@@ -346,7 +452,7 @@ impl Game<'_> {
         if let Some(flags1) = self.weapon_flags1_override(weapon) {
             return flags1 & (1 << 1) != 0;
         }
-        self.world.forms.item(self.unclone(weapon)).and_then(|i| i.weapon_traits.as_ref()).is_some_and(|t| t.automatic)
+        self.world.forms.item(self.unclone(weapon)).as_deref().and_then(|i| i.weapon_traits.as_ref()).is_some_and(|t| t.automatic)
     }
 
     /// Effective weapon `Can't Drop` state (`DNAM/flags1` bit 3), honoring live session
@@ -548,6 +654,7 @@ const NVSE_DISPATCHERS: &[NvseDispatchFn] = &[
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg4::call(g, ctx, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg5::call(g, ctx, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg6::call(g, ctx, name, subject, args) },
+    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::drivables::call(g, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg7::call(g, ctx, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg8::call(g, name, subject, args) },
     |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg9::call(g, name, subject, args) },
@@ -621,6 +728,31 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::with_capacity(256));
 }
 
+/// Names [`call`]'s own arms answer (below the dispatchers) and that no dispatcher of
+/// [`NVSE_DISPATCHERS`] takes, so [`call`] skips the dispatcher walk for them. The
+/// [`NVSE_DISPATCH_CACHE`] only remembers a dispatcher that answered, so before this each
+/// call of these names asked all 92 dispatchers by name first [observed: 2026-12-12, the
+/// script profiler, 244-plugin load order: GetEquippedObject 3.7–4.5 µs × 34–66 calls a
+/// frame, GetVariable 4.7–5.1 µs × 13–18, GetModelPath 3 µs × 49 (NS.esp
+/// SOAMainSCRIPT), where SetUIFloatAlt, cached to its dispatcher, took 0.9 µs;
+/// hypothesis: the walk was most of their time, the arms themselves read a field]. A name
+/// may only be listed while no dispatcher answers it (`nvse_dispatch_tests` checks each
+/// against every dispatcher); skipping a walk that ends in `None` changes nothing.
+const OWN_NAMES: [&str; 12] = [
+    "getequippedobject",
+    "getvariable",
+    "getrefvariable",
+    "hasvariable",
+    "getstringvariable",
+    "getarrayvariable",
+    "setvariable",
+    "setrefvariable",
+    "setstringvariable",
+    "getmodelpath",
+    "geticonpath",
+    "gettexturepath",
+];
+
 pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let subject = on.or(ctx.self_ref);
     let cached = NVSE_DISPATCH_CACHE.with(|c| c.borrow().get(name).copied());
@@ -629,15 +761,17 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
             return Some(r);
         }
     }
-    for (idx, dispatch) in NVSE_DISPATCHERS.iter().enumerate() {
-        if let Some(r) = dispatch(g, ctx, name, on, subject, args) {
-            NVSE_DISPATCH_CACHE.with(|c| {
-                let mut m = c.borrow_mut();
-                if m.len() < 4096 {
-                    m.insert(name.to_string(), idx);
-                }
-            });
-            return Some(r);
+    if !OWN_NAMES.contains(&name) {
+        for (idx, dispatch) in NVSE_DISPATCHERS.iter().enumerate() {
+            if let Some(r) = dispatch(g, ctx, name, on, subject, args) {
+                NVSE_DISPATCH_CACHE.with(|c| {
+                    let mut m = c.borrow_mut();
+                    if m.len() < 4096 {
+                        m.insert(name.to_string(), idx);
+                    }
+                });
+                return Some(r);
+            }
         }
     }
     // The item a getter reads: its argument, else the calling reference's base form.
@@ -718,7 +852,7 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
                 Some(XVal::Str(t)) => t.clone(),
                 _ => String::new(),
             };
-            g.name_overrides.insert(f, text);
+            g.set_name_override(f, text);
             return Some(Ok(XVal::Num(0.0)));
         }
     }
@@ -826,10 +960,17 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
                 XVal::Ref(crate::functions::items::equipped_weapon(g, a).map_or(0, |w| w.0))
             } else {
                 let worn = g.world.inventory_mut(a).map(|inv| inv.equipped()).unwrap_or_default();
-                let hit = worn.into_iter().find(|&i| match field(g, i, "BMDT", "biped_flags") {
-                    Some(XVal::Num(bits)) => (0..32).contains(&slot) && (bits as u64) & (1 << slot) != 0,
-                    _ => false,
-                });
+                // A slot outside 0–31 matches no item, so its fields are not read; each
+                // read is `field`'s allocation-free override lookup, then the record's
+                // decoded BMDT (`field_override`).
+                let hit = if (0..32).contains(&slot) {
+                    worn.into_iter().find(|&i| match field(g, i, "BMDT", "biped_flags") {
+                        Some(XVal::Num(bits)) => (bits as u64) & (1 << slot) != 0,
+                        _ => false,
+                    })
+                } else {
+                    None
+                };
                 XVal::Ref(hit.map_or(0, |f| f.0))
             }
         }
@@ -839,13 +980,14 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
         // argument, else the calling reference.
         "getvariable" | "getrefvariable" | "hasvariable" | "getstringvariable" | "getarrayvariable" | "setvariable" | "setrefvariable" | "setstringvariable" => {
             let setter = name.starts_with("set");
-            let var = match args.first() {
-                Some(XVal::Str(v)) => v.clone(),
-                _ => String::new(),
+            // Borrowed from the arguments, not copied: one `String` a call less.
+            let var: &str = match args.first() {
+                Some(XVal::Str(v)) => v.as_str(),
+                _ => "",
             };
             let parent = as_form(args.get(if setter { 2 } else { 1 })).or(subject).unwrap_or(FormId(0));
             // AddScriptVariable's variables too (`crate::nvse_jip10`).
-            let slot = g.instance_of(parent).and_then(|(key, script)| Some((key, script, g.data.script(script).and_then(|u| u.var_index(&var)).or_else(|| g.added_var_index(script, &var))?)));
+            let slot = g.instance_of(parent).and_then(|(key, script)| Some((key, script, g.data.script(script).and_then(|u| u.var_index(var)).or_else(|| g.added_var_index(script, var))?)));
             let Some((key, script, i)) = slot else {
                 return Some(Ok(match name {
                     "getstringvariable" => XVal::Str(String::new()),
@@ -1167,9 +1309,43 @@ fn attack_animation_index(code: i64) -> f64 {
 /// GetName's name of a form (module notes at its arm): the base's full name, as set
 /// names change it; "<no name>" for a static without one; empty otherwise.
 pub(crate) fn shown_name(g: &Game, f: FormId) -> String {
-    let named = |x: FormId| g.name_overrides.get(&x).or_else(|| g.forms.saved_names.get(&x)).or_else(|| g.data.full_names.get(&g.unclone(x))).cloned();
+    let named = |x: FormId| g.renamed(x).map(str::to_string).or_else(|| g.data.full_names.get(&g.unclone(x)).cloned());
     let b = crate::functions::base_of(g, f).filter(|&b| b != f).unwrap_or(f);
     named(b).or_else(|| (g.data.sig(b) == Some(*b"STAT")).then(|| "<no name>".to_string())).unwrap_or_default()
+}
+
+impl Game<'_> {
+    /// The name a script gave `form` (SetName, SetNameEx, SetFullNameAlt, LNSetName: the
+    /// session's) or a save baked in, which GetName reads before the record's FULL
+    /// ([`shown_name`]). `None`: the record's name stands.
+    pub fn renamed(&self, form: FormId) -> Option<&str> {
+        self.name_overrides.get(&form).or_else(|| self.forms.saved_names.get(&form)).map(String::as_str)
+    }
+
+    /// Sets the session's name of `form` (SetName and its family).
+    pub(crate) fn set_name_override(&mut self, form: FormId, name: String) {
+        self.name_overrides.insert(form, name);
+        self.names_changed();
+    }
+
+    /// Notes a change to the set names (`name_overrides` or `forms.saved_names`) for
+    /// [`Game::sync_world_names`].
+    pub(crate) fn names_changed(&mut self) {
+        self.names_stamp += 1;
+    }
+
+    /// Gives the world a copy of [`Game::renamed`]'s names when it does not hold the
+    /// latest (`fnv_sim::World::renamed`): the menus read names from the world (#7305).
+    /// Each frame runs it; a caller that builds a menu right after a script renamed
+    /// something may run it first.
+    pub fn sync_world_names(&mut self) {
+        if self.world.renamed_stamp() == self.names_stamp {
+            return;
+        }
+        let mut names = self.forms.saved_names.clone();
+        names.extend(self.name_overrides.iter().map(|(&f, n)| (f, n.clone())));
+        self.world.set_renamed(self.names_stamp, std::sync::Arc::new(names));
+    }
 }
 
 #[cfg(test)]
@@ -1179,3 +1355,89 @@ mod w6d11_listremoventh_tests;
 #[cfg(test)]
 #[path = "nvse_dispatch_tests.rs"]
 mod dispatch_tests;
+
+#[cfg(test)]
+mod sight_fov_tests {
+    use super::*;
+    use crate::data::GameData;
+    use crate::game::{Game, GameConfig};
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+    fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(6 + data.len());
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+        out
+    }
+
+    fn record(sig: &[u8; 4], fid: u32, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + body.len());
+        out.extend_from_slice(sig);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&fid.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn grup(label: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(24 + body.len());
+        out.extend_from_slice(b"GRUP");
+        out.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+        out.extend_from_slice(label);
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[test]
+    fn get_and_set_sight_fov_override_weap_dnam_and_ignore_non_weapons() {
+        const WEAP_ID: u32 = 0x0001_0001;
+        const MISC_ID: u32 = 0x0001_0002;
+        let mut dnam = vec![0u8; 204];
+        // WEAP DNAM sight_fov sits at offset 28 (f32) in the FNV schema.
+        dnam[28..32].copy_from_slice(&45.0f32.to_le_bytes());
+        let mut weap_body = Vec::new();
+        weap_body.extend(sub(b"EDID", b"SyntheticRifle\0"));
+        weap_body.extend(sub(b"DNAM", &dnam));
+        let misc_body = sub(b"EDID", b"SyntheticMisc\0");
+
+        let mut raw = Vec::new();
+        raw.extend(record(b"TES4", 0, &sub(b"HEDR", &[0u8; 12])));
+        raw.extend(grup(b"WEAP", &record(b"WEAP", WEAP_ID, &weap_body)));
+        raw.extend(grup(b"MISC", &record(b"MISC", MISC_ID, &misc_body)));
+
+        let plugin = Plugin::parse(&raw, "SyntheticTest.esp".into()).unwrap();
+        let plugins = [plugin];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let world = World::new(&forms, &refs, SimConfig::default());
+        let mut g = Game::new(&data, world, GameConfig::default());
+        let ctx = RunCtx::default();
+
+        assert_eq!(g.weapon_sight_fov_override(FormId(WEAP_ID)), None);
+        assert_eq!(g.weapon_sight_fov_override(FormId(MISC_ID)), None);
+
+        let before = call(&mut g, &ctx, "getsightfov", None, &[XVal::Ref(WEAP_ID)]);
+        assert_eq!(before, Some(Ok(XVal::Num(45.0))));
+
+        let _ = call(&mut g, &ctx, "setsightfov", None, &[XVal::Num(72.5), XVal::Ref(WEAP_ID)]);
+        assert_eq!(g.weapon_sight_fov_override(FormId(WEAP_ID)), Some(72.5));
+        assert_eq!(call(&mut g, &ctx, "getsightfov", None, &[XVal::Ref(WEAP_ID)]), Some(Ok(XVal::Num(72.5))));
+        assert_eq!(call(&mut g, &ctx, "getweaponsightfov", None, &[XVal::Ref(WEAP_ID)]), Some(Ok(XVal::Num(72.5))));
+        assert_eq!(g.weapon_sight_fov_override(FormId(MISC_ID)), None);
+    }
+}

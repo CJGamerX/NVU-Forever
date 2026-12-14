@@ -349,6 +349,22 @@ names [hypothesis] unless tagged otherwise.
   `simulate`). Log: the model's line ends `; <n> driven by the sequences [<names>]`, and
   `particles: <ref> <path> emits as its <sequence> says: <k> of <n> systems` when a
   sequence begins. Smoke `repconn-rocket-launch`.
+- **Sequences that drive only particles** [2026-12-14, #7223]: Point Lookout's
+  `dlc04fxceilingcrashdebris.nif` and `dlc04fxdoordustblast01.nif` have one sequence,
+  `Forward` (4.92 s and 9.90 s, clamped), whose tracks are all particle controllers
+  (`NiPSysEmitterCtlr` and the emitter speed, radius, life span and gravity ones) and move
+  no node [observed: #7223, from the Fallout 3 GOTY `PointLookout.esm` meshes]; a script
+  plays it (`DLC04MansionWingBlockFX01SCRIPT`, `PlayGroup Forward 0`). Such a model had no
+  rig (the groups were the sequences that move, show, light or morph something), so
+  `PlayGroup` found nothing to play and its emitters ran the sequence once on their own
+  age, from the cell's load [observed: the player's log in #7223]. Now [design]: a named
+  sequence with a `NiPSys…` track on one of the file's particle systems, and nothing else
+  that counts, is a group of the rig when at least one such sequence is not Idle,
+  SpecialIdle, Open or Close (`nvf_assets::model::particle_only_groups`); its Idle (else
+  SpecialIdle) of that kind is then the rig's idle and plays from load. A model whose only
+  particle-only sequence is its Idle stays unrigged, emitting from load as before. Log:
+  `<path>: sequence(s) [<names>] drive only its particle systems: rigged so scripts play
+  them`.
 - A mesh emitter's meshes, and the bombs under a moved node, move by the node's keys on the same sequence time (§6.8, `Mover`, 2026-10-25). Not built: gravity strength keys
   come from the first sequence only.
 
@@ -496,6 +512,16 @@ fields are the collider's (§6.4) and a `radius` [documented: nif.xml]. Reading
 particle crossing its surface either way dies when `die_on_collide`, else is put back on
 the surface with the part of its velocity along the normal turned round and multiplied
 by `bounce`: the flakes stay in the globe.
+
+Put back how far (2026-12-07, #6192): particles move in world coordinates, so far from
+the world's origin an `f32` step is coarse (about 0.004 units at the Goodsprings globe,
+x about -62,552). Put back a thousandth of a unit from the glass, a flake could round
+onto the wrong side, then leave the globe with no crossing to bounce it; a planar
+collider put it back exactly on its plane. Both now put a bounced particle back on the
+side it came from by a thousandth of a unit or four `f32` steps at its place,
+whichever is larger (`put_back`) [observed: a logged run at that globe, every escape
+began on the glass's surface; after the change a placed globe tipped on its side keeps
+its snow]. A test runs flakes in a globe placed there, upright and tilted.
 
 ### 7.4 References a script enables (97 references; fixed)
 

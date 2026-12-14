@@ -253,6 +253,12 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let Some(XVal::Array(id)) = args.get(4) else { return Some(Ok(minus)) };
             let vals: Vec<XVal> = g.ext.array(*id).map(|a| a.entries.iter().map(|(_, v)| v.clone()).collect()).unwrap_or_default();
             let horizontal = num(args, 5, 0.0) != 0.0;
+            if let Some(last_offset) = vals.len().checked_sub(1) {
+                let (start, limit) = if horizontal { (c0 as usize, usize::from(u8::MAX)) } else { (r0 as usize, usize::from(u16::MAX)) };
+                if start.checked_add(last_offset).is_none_or(|end| end > limit) {
+                    return Some(Ok(minus));
+                }
+            }
             let Ok(mut b) = book_for_write(g, &path) else { return Some(Ok(minus)) };
             let cells: Vec<Option<Cell>> = vals
                 .iter()
@@ -266,7 +272,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let s = b.sheet_mut(sheet);
             for (k, c) in cells.into_iter().enumerate() {
                 let at = if horizontal { (r0, c0 + k as u32) } else { (r0 + k as u32, c0) };
-                if let (Some(c), true) = (c, at.0 < 65536 && at.1 < 256) {
+                if let Some(c) = c {
                     s.cells.insert(at, c);
                 }
             }
@@ -367,14 +373,22 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             XVal::Str(t.map(|t| t.strftime(fmt).to_string()).unwrap_or_default())
         }
         // The load order into SUPNVSE.log in the game's folder [documented: DumpLoadOrder]
-        // (NVForever's copy of it, appended to this session's lines): one line a plugin,
-        // its index in hex and its name (see docs/spec-notes/ext-sup5.md §3).
+        // (NVForever's copy, appended in blocks). The block markers, index formatting, and
+        // CRLF line endings match live SUP NVSE 855 output [observed 2026-12-07:
+        // wave6d14_sup_dump_load_order in docs/spec-notes/ext-sup5.md §3]; the leading
+        // CRLF separator guard is [design].
         "dumploadorder" => {
-            let old = g.mod_files.read_root_text("SUPNVSE.log").unwrap_or_default();
-            let mut out = old;
-            for (i, p) in g.data.load_order.iter().enumerate() {
-                out += &format!("{i:02X} {p}\r\n");
+            use std::fmt::Write as _;
+
+            let mut out = g.mod_files.read_root_text("SUPNVSE.log").unwrap_or_default();
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str("\r\n");
             }
+            out.push_str("---Load order---\r\n");
+            for (i, p) in g.data.load_order.iter().enumerate() {
+                let _ = write!(out, "{i:02X} ({i}):{p}\r\n");
+            }
+            out.push_str("---Load order end---\r\n");
             g.mod_files.write_root_text("SUPNVSE.log", out);
             zero
         }

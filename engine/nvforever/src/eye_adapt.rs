@@ -31,14 +31,14 @@ use bevy::prelude::*;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer, BufferInitDescriptor, BufferUsages, CachedRenderPipelineId,
-    ColorTargetState, ColorWrites, Extent3d, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
-    RenderPipelineDescriptor, ShaderStages, TextureDimension, TextureFormat, TextureUsages,
+    BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindGroupLayoutId, Buffer, BufferId, BufferInitDescriptor, BufferUsages,
+    CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
+    RenderPipelineDescriptor, ShaderStages, TextureDimension, TextureFormat, TextureUsages, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::texture::GpuImage;
 use bevy::render::view::ExtractedView;
-use bevy::render::{RenderApp, RenderStartup};
+use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
 use fnv_world::imagespace::{HDR_EYE_ADAPT_SPEED, HDR_TARGET_LUM};
 
 /// The average log2 luminance below which a picture is brightened, at Target LUM 1.4
@@ -134,12 +134,15 @@ impl Plugin for EyeAdaptPlugin {
         app.add_plugins(AutoExposurePlugin).init_resource::<EyeCurve>().add_systems(PostUpdate, follow_target_lum);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         // Before the post-processing, where Bevy's auto exposure reads the mask.
-        render_app.add_systems(RenderStartup, init_mask_pipelines).add_systems(
-            Core3d,
-            // FSR restores the depth prepass to display resolution before this
-            // mask meters the complete screen.
-            mask_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass).after(crate::upscaler::sgsr2::sgsr2_pass),
-        );
+        render_app
+            .add_systems(RenderStartup, init_mask_pipelines)
+            .add_systems(Render, prune_mask_bind_groups.in_set(RenderSystems::PrepareBindGroups))
+            .add_systems(
+                Core3d,
+                // FSR restores the depth prepass to display resolution before this
+                // mask meters the complete screen.
+                mask_pass.in_set(Core3dSystems::EarlyPostProcess).after(crate::fsr::fsr_pass).after(crate::upscaler::sgsr2::sgsr2_pass),
+            );
     }
 }
 
@@ -254,33 +257,72 @@ pub fn auto_exposure(eye: &EyeCurve) -> AutoExposure {
     }
 }
 
+#[derive(Default)]
+struct AdaptLogState {
+    logged: bool,
+    base_step: f32,
+    speed: f32,
+    base_speed: f32,
+    preset_step: f32,
+    preset_active: bool,
+}
+
 /// Keep the curve on the image space's Target LUM and the modifiers' change to it, and
 /// the cameras' speed on its Eye Adapt Speed (modifiers included). The cameras get the
 /// adaptation with the HDR view (graphics.rs `apply`), in the same command, so no frame
 /// has one without the other.
+#[allow(clippy::too_many_arguments)]
 fn follow_target_lum(
     sky: Option<Res<crate::sky::SkyState>>,
     screen: Option<Res<crate::imagespace::ScreenModifiers>>,
+    presets: Option<Res<crate::tone_presets::TonePresets>>,
+    creator: Option<Res<nvf_play::creator::CreatorMenu>>,
     mut eye: ResMut<EyeCurve>,
     mut curves: ResMut<Assets<AutoExposureCompensationCurve>>,
     mut cameras: Query<&mut AutoExposure>,
-    mut told: Local<(bool, f32, f32)>,
+    mut told: Local<AdaptLogState>,
 ) {
     let hdr = screen.as_deref().and_then(|s| s.graded_hdr()).or_else(|| sky.as_deref().map(|s| s.cinematic().hdr));
     let physical = nvf_assets::authored::physical_pbr();
+    let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
+    let (interior, sun_elev) = sky.as_deref().map_or((false, 0.0), |s| (s.interior.is_some(), s.sun_elevation()));
+    let adapt_preset = presets.as_deref().map_or(
+        crate::tone_presets::AdaptationSlot::default(),
+        |t| t.effective_adaptation(in_studio, interior, sun_elev),
+    );
     let mut target = sky.as_deref().map_or(BASE_TARGET_LUM, |s| s.cinematic().hdr.v[HDR_TARGET_LUM]);
-    if physical && sky.as_deref().is_some_and(|s| s.interior.is_some()) && target > 0.0 {
+    if physical && interior && target > 0.0 {
         target = target.min(BASE_TARGET_LUM);
     }
-    let extra = modifier_ev(screen.as_deref().map_or(1.0, |s| s.hdr_ratio(HDR_TARGET_LUM)));
-    if (eye.target - target).abs() > 1e-3 || (eye.extra - extra).abs() > 1e-3 || eye.physical != physical || !told.0 {
-        // A modifier's change is logged in quarter-EV steps, not every frame.
-        let step = (extra * 4.0).round() / 4.0;
-        if (eye.target - target).abs() > 1e-3 || !told.0 || step != told.1 {
-            info!("eye adaptation: Target LUM {target:.2}, brightens pictures averaging under {:.1} EV, modifiers {step:+.2} EV", reference_ev(target));
+    let base_extra = modifier_ev(screen.as_deref().map_or(1.0, |s| s.hdr_ratio(HDR_TARGET_LUM)));
+    let preset_active = adapt_preset.ev_bias != 0.0;
+    let extra = if !preset_active { base_extra } else { base_extra + adapt_preset.ev_bias };
+    if (eye.target - target).abs() > 1e-3
+        || (eye.extra - extra).abs() > 1e-3
+        || eye.physical != physical
+        || preset_active != told.preset_active
+        || !told.logged
+    {
+        // Modifier and per-period preset EV changes are logged in quarter-EV steps (and on
+        // exact zero transitions), not every frame of a twilight blend.
+        let base_step = (base_extra * 4.0).round() / 4.0;
+        let preset_step = (adapt_preset.ev_bias * 4.0).round() / 4.0;
+        let preset_changed = preset_step != told.preset_step || preset_active != told.preset_active;
+        if (eye.target - target).abs() > 1e-3 || !told.logged || base_step != told.base_step || preset_changed {
+            if !preset_active {
+                info!("eye adaptation: Target LUM {target:.2}, brightens pictures averaging under {:.1} EV, modifiers {base_step:+.2} EV", reference_ev(target));
+            } else {
+                info!(
+                    "eye adaptation: Target LUM {target:.2}, brightens pictures averaging under {:.1} EV, modifiers {base_step:+.2} EV, preset {:+.2} EV",
+                    reference_ev(target),
+                    adapt_preset.ev_bias
+                );
+            }
         }
-        told.0 = true;
-        told.1 = step;
+        told.logged = true;
+        told.base_step = base_step;
+        told.preset_step = preset_step;
+        told.preset_active = preset_active;
         eye.target = target;
         eye.extra = extra;
         eye.physical = physical;
@@ -295,16 +337,71 @@ fn follow_target_lum(
         (_, Some(h)) => h.v[HDR_EYE_ADAPT_SPEED],
         (_, None) => BASE_EYE_ADAPT_SPEED,
     };
-    let speed = adapt_speed(eye_speed);
-    if (told.2 - speed).abs() > 1e-3 {
+    let base_speed = adapt_speed(eye_speed);
+    let speed = if adapt_preset.speed == 1.0 || base_speed >= INSTANT_ADAPT_SPEED {
+        base_speed
+    } else {
+        (base_speed * adapt_preset.speed).clamp(SLOWEST_ADAPT_SPEED, INSTANT_ADAPT_SPEED)
+    };
+    // Throttle continuous twilight speed blends to 0.25 EV/s log steps while always logging
+    // IMGS base-speed changes and exact transitions to/from base or instant speed.
+    let speed_logged = told.speed <= 0.0
+        || (told.speed - speed).abs() >= 0.25
+        || (told.base_speed - base_speed).abs() > 1e-3
+        || (told.speed == told.base_speed) != (speed == base_speed)
+        || (told.speed >= INSTANT_ADAPT_SPEED) != (speed >= INSTANT_ADAPT_SPEED);
+    if speed_logged {
         info!("eye adaptation: speed {speed:.2} EV/s (Eye Adapt Speed {eye_speed:.2})");
-        told.2 = speed;
+        told.speed = speed;
+        told.base_speed = base_speed;
     }
     for mut a in &mut cameras {
         if a.speed_brighten != speed || a.speed_darken != speed {
             a.speed_brighten = speed;
             a.speed_darken = speed;
         }
+    }
+}
+
+/// 2-slot ping-pong bind-group cache cleared whenever `scope` changes or the pass is inactive.
+struct PingPongCache<S, K, T> {
+    scope: Option<S>,
+    slots: [Option<(K, T)>; 2],
+    next_slot: usize,
+}
+
+impl<S, K, T> Default for PingPongCache<S, K, T> {
+    fn default() -> Self {
+        Self { scope: None, slots: [None, None], next_slot: 0 }
+    }
+}
+
+impl<S: Copy + PartialEq, K: Copy + PartialEq, T> PingPongCache<S, K, T> {
+    fn clear(&mut self) {
+        self.scope = None;
+        self.slots = [None, None];
+        self.next_slot = 0;
+    }
+
+    fn get_or_insert_with(&mut self, scope: S, key: K, create: impl FnOnce() -> T) -> &T {
+        if self.scope != Some(scope) {
+            self.scope = Some(scope);
+            self.slots = [None, None];
+            self.next_slot = 0;
+        }
+        let slot_idx = match self.slots.iter().position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key)) {
+            Some(idx) => idx,
+            None => {
+                let idx = self.slots.iter().position(Option::is_none).unwrap_or_else(|| {
+                    let i = self.next_slot;
+                    self.next_slot = (i + 1) & 1;
+                    i
+                });
+                self.slots[idx] = Some((key, create()));
+                idx
+            }
+        };
+        &self.slots[slot_idx].as_ref().unwrap().1
     }
 }
 
@@ -318,6 +415,8 @@ struct MaskPipelines {
     /// change. A new buffer every frame was GPU memory made and freed every frame, one of
     /// the per-frame allocations behind the night stalls (#897).
     params: Option<([f32; 4], Buffer)>,
+    /// 2-slot ping-pong cache for the depth-prepass bind group (cleared on size/mode/buffer/layout change or camera removal).
+    bind_groups: PingPongCache<(bool, Extent3d, BufferId, BindGroupLayoutId), TextureViewId, BindGroup>,
 }
 
 fn init_mask_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
@@ -338,7 +437,19 @@ fn init_mask_pipelines(mut commands: Commands, assets: Res<AssetServer>, fullscr
         }),
         ..default()
     };
-    commands.insert_resource(MaskPipelines { layouts: [layout(false), layout(true)], base, ids: HashMap::default(), params: None });
+    commands.insert_resource(MaskPipelines {
+        layouts: [layout(false), layout(true)],
+        base,
+        ids: HashMap::default(),
+        params: None,
+        bind_groups: PingPongCache::default(),
+    });
+}
+
+fn prune_mask_bind_groups(mut pipelines: ResMut<MaskPipelines>, views: Query<(), (With<AutoExposure>, With<ViewPrepassTextures>)>) {
+    if views.is_empty() {
+        pipelines.bind_groups.clear();
+    }
 }
 
 /// Draw the metering mask: per mask pixel the share of the world (not the sky dome) in
@@ -352,9 +463,18 @@ fn mask_pass(
     mut ctx: RenderContext,
 ) {
     let (exposure, prepass, extracted) = view.into_inner();
-    let Some(multi) = crate::ssao::depth_multisampled(prepass) else { return };
-    let Some(depth) = prepass.depth_only_view() else { return };
-    let Some(mask) = images.get(&exposure.metering_mask) else { return };
+    let Some(multi) = crate::ssao::depth_multisampled(prepass) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
+    let Some(depth) = prepass.depth_only_view() else {
+        pipelines.bind_groups.clear();
+        return;
+    };
+    let Some(mask) = images.get(&exposure.metering_mask) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
     let id = match pipelines.ids.get(&multi) {
         Some(id) => *id,
         None => {
@@ -370,7 +490,10 @@ fn mask_pass(
             id
         }
     };
-    let Some(pipeline) = cache.get_render_pipeline(id) else { return };
+    let Some(pipeline) = cache.get_render_pipeline(id) else {
+        pipelines.bind_groups.clear();
+        return;
+    };
     // Bevy's infinite reverse-depth projection keeps the near plane here.
     let near = extracted.clip_from_view.w_axis.z;
     let params = [crate::sky::SKY_DEPTH_FROM, near, SKY_WEIGHT, 0.0];
@@ -379,9 +502,16 @@ fn mask_pass(
         let buffer = device.create_buffer_with_data(&BufferInitDescriptor { label: Some("eye_mask_params"), contents: &bytes, usage: BufferUsages::UNIFORM });
         pipelines.params = Some((params, buffer));
     }
-    let Some((_, buffer)) = pipelines.params.as_ref() else { return };
+    let pipelines = &mut *pipelines;
+    let Some((_, buffer)) = pipelines.params.as_ref() else {
+        pipelines.bind_groups.clear();
+        return;
+    };
     let layout = cache.get_bind_group_layout(&pipelines.layouts[multi as usize]);
-    let bg = device.create_bind_group("eye_mask", &layout, &BindGroupEntries::sequential((depth, buffer.as_entire_binding())));
+    let scope = (multi, prepass.size, buffer.id(), layout.id());
+    let bg = pipelines.bind_groups.get_or_insert_with(scope, depth.id(), || {
+        device.create_bind_group("eye_mask", &layout, &BindGroupEntries::sequential((depth, buffer.as_entire_binding())))
+    });
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let span = bevy::render::diagnostic::RecordDiagnostics::time_span(&diagnostics, ctx.command_encoder(), "nvf_eye_mask");
@@ -395,7 +525,7 @@ fn mask_pass(
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bg, &[]);
+        pass.set_bind_group(0, bg, &[]);
         pass.draw(0..3, 0..1);
     }
     span.end(ctx.command_encoder());
@@ -404,6 +534,29 @@ fn mask_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_pong_cache_reuses_two_views_and_clears_on_scope_or_reset() {
+        let mut cache = PingPongCache::<(bool, u32, u32), u32, u32>::default();
+        let mut builds = 0u32;
+        let scope_a = (false, 1080, 1);
+
+        assert_eq!(*cache.get_or_insert_with(scope_a, 10, || { builds += 1; 100 }), 100);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 11, || { builds += 1; 101 }), 101);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 10, || panic!("expected ping-pong hit")), 100);
+        assert_eq!(*cache.get_or_insert_with(scope_a, 11, || panic!("expected ping-pong hit")), 101);
+        assert_eq!(builds, 2);
+
+        // Resize / MSAA / buffer / layout scope change drops both slots immediately.
+        let scope_b = (true, 1080, 1);
+        assert_eq!(*cache.get_or_insert_with(scope_b, 10, || { builds += 1; 200 }), 200);
+        assert!(cache.slots[1].is_none());
+        assert_eq!(builds, 3);
+
+        // Explicit clear (inactive pass / camera despawn) drops all cached handles.
+        cache.clear();
+        assert!(cache.scope.is_none() && cache.slots.iter().all(Option::is_none));
+    }
 
     #[test]
     fn lifts_only_dark_pictures() {
@@ -549,6 +702,26 @@ mod tests {
         app.update();
         let ae = app.world().get::<AutoExposure>(cam).unwrap();
         assert!((ae.speed_brighten - INSTANT_ADAPT_SPEED).abs() < 1e-5, "explicit IMGS 0.0 speed: {}", ae.speed_brighten);
+
+        // A preset with slow speed (0.1) must not slow down an instant (0.0) IMGS, and on a
+        // normal IMGS must respect SLOWEST_ADAPT_SPEED rather than dropping below it.
+        let slow = crate::tone_presets::TonePreset::from_toml("format = 1\nname = \"Slow\"\n[adaptation]\nspeed = 0.1\n", "slow").unwrap();
+        let mut presets = crate::tone_presets::TonePresets::default();
+        presets.presets.push(slow);
+        assert!(presets.pick("Slow"));
+        app.insert_resource(presets);
+        app.update();
+        let ae = app.world().get::<AutoExposure>(cam).unwrap();
+        assert!((ae.speed_brighten - INSTANT_ADAPT_SPEED).abs() < 1e-5, "instant IMGS stays instant: {}", ae.speed_brighten);
+
+        let mut slow_hdr = fnv_world::imagespace::Hdr::default();
+        slow_hdr.v[HDR_EYE_ADAPT_SPEED] = 0.2;
+        let mut mods = crate::imagespace::ScreenModifiers::default();
+        mods.set_hdr_for_test(slow_hdr, slow_hdr);
+        app.insert_resource(mods);
+        app.update();
+        let ae = app.world().get::<AutoExposure>(cam).unwrap();
+        assert!((ae.speed_brighten - SLOWEST_ADAPT_SPEED).abs() < 1e-5, "clamped at SLOWEST_ADAPT_SPEED: {}", ae.speed_brighten);
     }
 
     #[test]

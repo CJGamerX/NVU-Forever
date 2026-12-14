@@ -74,15 +74,23 @@ impl Game<'_> {
             return Some(v.clone());
         }
         Some(match code {
-            0 => ids(self.data.record_field(target, "HNAM", "")),
-            1 => ids(self.data.record_field(target, "ENAM", "")),
+            0 => self
+                .data
+                .race_hair_eye
+                .hairs_for(target, self.tweaks.race_hair_eye_merge())
+                .unwrap_or_else(|| ids(self.data.record_field(target, "HNAM", ""))),
+            1 => self
+                .data
+                .race_hair_eye
+                .eyes_for(target, self.tweaks.race_hair_eye_merge())
+                .unwrap_or_else(|| ids(self.data.record_field(target, "ENAM", ""))),
             // From the template's list where GetBasePackages and GetBaseSpellListSpells
             // read it (actors.md §2.2).
             5 => match self.other.package_lists.get(&target) {
                 Some(l) => l.clone(),
                 None => self.data.actors.get(&self.data.base_template_source(target, |d| d.template_packages)).map(|d| d.packages.clone()).unwrap_or_default(),
             },
-            6 => self.data.actors.get(&self.data.base_template_source(target, |d| d.template_spells)).map(|d| d.spells.clone()).unwrap_or_default(),
+            6 => self.base_spell_list(target),
             7 => Vec::new(),
             // In GetHeadParts' order [observed: nvse-fourth, the record's order reversed].
             10 => {
@@ -160,6 +168,8 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         // `code target [new] index`: -2 adds at the end (GenericAddForm); the delete and
         // replace give the form taken out [documented].
+        // Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+        // contested-rule: generic-add-form-index [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst] [hypothesis: which entry a negative GenericDeleteForm takes out]
         "genericgetform" | "genericaddform" | "genericdeleteform" | "genericreplaceform" => {
             let code = num(args, 0, -1.0) as i64;
             let miss = || if name == "genericaddform" { XVal::Num(-1.0) } else { XVal::Ref(0) };

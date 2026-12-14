@@ -54,6 +54,17 @@ const GANG_TRINKET_REF: u32 = 0x331;
 const HEIR_TRINKET_REF: u32 = 0x332;
 const BARRACKS_TRINKET_REF: u32 = 0x333;
 const SHOP_DOOR: u32 = 0x860;
+/// #5911: the player's own faction (the base is in it, as FalloutNV.esm's player is in
+/// PlayerFaction), a water valve and the water it gives, and a plain owned activator.
+const PLAYER_FACTION: u32 = 0x906;
+const VALVE: u32 = 0x870;
+const WATER: u32 = 0x871;
+const SWITCH: u32 = 0x872;
+/// The valve owned by the town (XOWN), the valve with no owner of its own in the town's
+/// shop (the shopkeeper's cell), and the switch owned by the town.
+const VALVE_REF: u32 = 0x334;
+const SHOP_VALVE_REF: u32 = 0x335;
+const SWITCH_REF: u32 = 0x336;
 /// Two teleport doors into the shop: the first flagged No Alarm (XTEL), the second not.
 const QUIET_DOOR_REF: u32 = 0x340;
 const LOUD_DOOR_REF: u32 = 0x341;
@@ -170,6 +181,7 @@ fn plugin_bytes() -> Vec<u8> {
         // Evil (first byte, bit 1) and Track Crime.
         record(b"FACT", 0, GANG, &[sub(b"EDID", z("Gang")), sub(b"DATA", vec![2, 1, 0, 0]), wmi1(REP_GANG)]),
         record(b"FACT", 0, MARKET, &[sub(b"EDID", z("Market")), sub(b"DATA", vec![0, 1, 0, 0]), wmi1(REP_TOWN)]),
+        record(b"FACT", 0, PLAYER_FACTION, &[sub(b"EDID", z("PlayerFaction")), sub(b"DATA", vec![1, 0, 0, 0])]),
         record(b"FACT", 0, LEGION, &[sub(b"EDID", z("Legion")), sub(b"DATA", vec![0, 1, 0, 0])]),
         // XNAM: faction, modifier, reaction (1 Enemy, 3 Friend).
         record(b"FACT", 0, REPUBLIC, &[sub(b"EDID", z("Republic")), sub(b"DATA", vec![0, 1, 0, 0]), sub(b"XNAM", [LEGION.to_le_bytes(), 0i32.to_le_bytes(), 1u32.to_le_bytes()].concat())]),
@@ -177,7 +189,7 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     let npcs = [
-        record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), acbs(0.0)]),
+        record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), acbs(0.0), snam(PLAYER_FACTION)]),
         record(b"NPC_", 0, SHOPKEEPER, &[sub(b"EDID", z("Shopkeeper")), acbs(0.0), snam(TOWN), aidt(0)]),
         record(b"NPC_", 0, TOWNSMAN, &[sub(b"EDID", z("Townsman")), acbs(500.0), snam(TOWN), aidt(0)]),
         record(b"NPC_", 0, FIEND, &[sub(b"EDID", z("Fiend")), acbs(-500.0), snam(GANG), aidt(0)]),
@@ -197,6 +209,13 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     let misc = record(b"MISC", 0, TRINKET, &[sub(b"EDID", z("Trinket")), sub(b"DATA", [5i32.to_le_bytes(), 1f32.to_le_bytes()].concat())]);
+    let water = record(b"WATR", 0, WATER, &[sub(b"EDID", z("ValveWater"))]);
+    // ACTI WNAM: the water the valve gives.
+    let activators = [
+        record(b"ACTI", 0, VALVE, &[sub(b"EDID", z("Valve")), sub(b"WNAM", WATER.to_le_bytes().to_vec())]),
+        record(b"ACTI", 0, SWITCH, &[sub(b"EDID", z("Switch"))]),
+    ]
+    .concat();
     let door = record(b"DOOR", 0, SHOP_DOOR, &[sub(b"EDID", z("ShopDoor"))]);
     // XTEL: destination door, position and rotation, No Alarm (u32) [xEdit REFR XTEL].
     let xtel = |to: u32, no_alarm: u32| sub(b"XTEL", [to.to_le_bytes().to_vec(), vec![0; 24], no_alarm.to_le_bytes().to_vec()].concat());
@@ -218,6 +237,9 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"REFR", TRINKET_REF, TRINKET, vec![sub(b"EDID", z("TrinketRef"))]),
         placed(b"REFR", GANG_TRINKET_REF, TRINKET, vec![sub(b"EDID", z("GangTrinketRef")), sub(b"XOWN", GANG.to_le_bytes().to_vec()), sub(b"XRNK", 1i32.to_le_bytes().to_vec())]),
         placed(b"REFR", HEIR_TRINKET_REF, TRINKET, vec![sub(b"XOWN", HEIR.to_le_bytes().to_vec())]),
+        placed(b"REFR", VALVE_REF, VALVE, vec![sub(b"EDID", z("ValveRef")), sub(b"XOWN", TOWN.to_le_bytes().to_vec())]),
+        placed(b"REFR", SHOP_VALVE_REF, VALVE, vec![sub(b"EDID", z("ShopValveRef"))]),
+        placed(b"REFR", SWITCH_REF, SWITCH, vec![sub(b"EDID", z("SwitchRef")), sub(b"XOWN", TOWN.to_le_bytes().to_vec())]),
         placed(b"REFR", QUIET_DOOR_REF, SHOP_DOOR, vec![xtel(LOUD_DOOR_REF, 1)]),
         placed(b"REFR", LOUD_DOOR_REF, SHOP_DOOR, vec![xtel(QUIET_DOOR_REF, 0)]),
     ]
@@ -257,6 +279,8 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"DIAL", &dial),
         top(b"NPC_", &npcs),
         top(b"MISC", &misc),
+        top(b"WATR", &water),
+        top(b"ACTI", &activators),
         top(b"DOOR", &door),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children, barracks, barracks_children].concat()))),
     ]
@@ -733,6 +757,34 @@ fn a_seen_murders_flag_ends_in_minutes_and_the_witnesss_grudge_in_three_days() {
     assert!(g.player.enemy_of_crimes.is_empty() && g.player.crime_enemy_since.is_empty());
 }
 
+/// crime-karma.md §3.4 (#6699): a murder nobody saw still flags the victim's crime-tracking
+/// factions, for minutes only (0.06 game hours after a silent kill, 0.03 after a grenade
+/// in the original), and turns no witness. A seen one before it keeps its full span.
+#[test]
+fn an_unseen_murder_flags_the_victims_factions_briefly() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.crimes.take_notes();
+    assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+    assert!(g.player.enemy_of.contains(&FormId(TOWN)), "flagged though unseen");
+    assert!(g.player.crime_enemies.is_empty(), "no witness");
+    assert!(g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "the town's flag");
+    pass_hours(&mut g, 0.04);
+    assert!(g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF));
+    assert_eq!(ended(&mut g).0, vec![]);
+    pass_hours(&mut g, 0.02);
+    assert!(!g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "cleared after 0.05 h");
+    assert_eq!(ended(&mut g).0, vec![FormId(TOWN)]);
+    // An unseen murder does not shorten a seen one's flag.
+    let mut g = game(&f);
+    sees(&mut g, TOWNSMAN2_REF);
+    murder_townsman(&mut g);
+    g.detection.pairs.clear();
+    assert!(g.kill(FormId(SHOPKEEPER_REF), Some(FormId::PLAYER_REF)));
+    pass_hours(&mut g, 0.1);
+    assert!(g.would_attack(FormId(WATCHMAN_REF), FormId::PLAYER_REF), "the seen murder's span holds");
+}
+
 #[test]
 fn a_script_jumping_the_clock_or_the_wait_menus_check_ends_crimes_too() {
     let f = fixture();
@@ -950,12 +1002,18 @@ fn alarm_on_gang(g: &mut Game) {
     call(g, SEND_ASSAULT_ALARM, Some(STRANGER_REF), &[ArgValue::Value(Value::Ref(0x14)), ArgValue::Value(Value::Ref(GANG))]);
 }
 
-/// The trace's last `assault_alarm` event: (victim, alive, absent, dead).
-fn last_alarm(g: &Game) -> Option<(Option<FormId>, usize, usize, usize)> {
+/// The trace's last `assault_alarm` event, on Gang: (victim, turned, alive, absent, dead).
+fn last_alarm(g: &Game) -> Option<(Option<FormId>, usize, usize, usize, usize)> {
+    last_alarm_on(g, GANG)
+}
+
+/// The trace's last `assault_alarm` event, called by the stranger on `on`: (victim,
+/// turned, alive, absent, dead).
+fn last_alarm_on(g: &Game, on: u32) -> Option<(Option<FormId>, usize, usize, usize, usize)> {
     g.events.iter().rev().find_map(|e| match &e.kind {
-        fnv_game::trace::EventKind::AssaultAlarm { caller, faction, victim, alive, absent, dead } => {
-            assert_eq!((*caller, *faction), (Some(FormId(STRANGER_REF)), Some(FormId(GANG))));
-            Some((*victim, *alive, *absent, *dead))
+        fnv_game::trace::EventKind::AssaultAlarm { caller, faction, victim, turned, alive, absent, dead } => {
+            assert_eq!((*caller, *faction), (Some(FormId(STRANGER_REF)), Some(FormId(on))));
+            Some((*victim, *turned, *alive, *absent, *dead))
         }
         _ => None,
     })
@@ -973,7 +1031,7 @@ fn an_assault_alarm_on_a_faction_turns_a_member_not_the_caller() {
     assert_eq!(crimes(&mut g), vec![(Kind::Assault, vec![FormId(FIEND_REF)])]);
     assert!(g.crime_enemy(FormId(FIEND_REF)));
     assert!(!g.crime_enemy(FormId(STRANGER_REF)));
-    assert_eq!(last_alarm(&g), Some((Some(FormId(FIEND_REF)), 1, 0, 0)));
+    assert_eq!(last_alarm(&g), Some((Some(FormId(FIEND_REF)), 1, 1, 0, 0)));
 }
 
 /// #2926: with no member present (disabled) or alive, nobody is the victim: no crime, and
@@ -987,7 +1045,7 @@ fn an_assault_alarm_on_a_faction_with_no_member_turns_nobody() {
     alarm_on_gang(&mut g);
     assert_eq!(crimes(&mut g), vec![]);
     assert!(!g.crime_enemy(FormId(STRANGER_REF)) && !g.crime_enemy(FormId(FIEND_REF)));
-    assert_eq!(last_alarm(&g), Some((None, 0, 1, 0)));
+    assert_eq!(last_alarm(&g), Some((None, 0, 0, 1, 0)));
 
     let mut g = game(&f);
     assert!(g.kill(FormId(FIEND_REF), None));
@@ -995,7 +1053,7 @@ fn an_assault_alarm_on_a_faction_with_no_member_turns_nobody() {
     alarm_on_gang(&mut g);
     assert_eq!(crimes(&mut g), vec![]);
     assert!(!g.crime_enemy(FormId(STRANGER_REF)));
-    assert_eq!(last_alarm(&g), Some((None, 0, 0, 1)));
+    assert_eq!(last_alarm(&g), Some((None, 0, 0, 0, 1)));
 }
 
 /// The form with no faction keeps the calling actor as the victim (SCPT 0x0002A43C's
@@ -1027,6 +1085,70 @@ fn an_assault_alarm_after_the_factions_members_were_killed_turns_nobody() {
     alarm_on_gang(&mut g);
     assert_eq!(crimes(&mut g), vec![]);
     assert!(!g.crime_enemy(FormId(STRANGER_REF)));
+}
+
+const PLACE_AT_ME: u16 = 0x1025;
+
+/// `stranger.SendAssaultAlarm Player Legion`.
+fn alarm_on_legion(g: &mut Game) {
+    call(g, SEND_ASSAULT_ALARM, Some(STRANGER_REF), &[ArgValue::Value(Value::Ref(0x14)), ArgValue::Value(Value::Ref(LEGION))]);
+}
+
+/// A Legionary made by `decanus.PlaceAtMe Legionary`.
+fn spawn_legionary(g: &mut Game) -> FormId {
+    let r = FormId(call(g, PLACE_AT_ME, Some(DECANUS_REF), &[ArgValue::Value(Value::Ref(LEGIONARY))]) as u32);
+    assert!(g.created_actors().contains(&r));
+    r
+}
+
+/// #7055: the faction's first member by FormID stands in an unloaded cell; the members
+/// near the player in its loaded cell turn instead, one made by PlaceAtMe among them, and
+/// one in the cell beyond the reach does not [observed: observer check 241].
+#[test]
+fn an_assault_alarm_on_a_faction_turns_the_members_near_the_player_not_an_unloaded_one() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world.get(FormId(LEGIONARY_REF)).unwrap().cell = Some(FormId(BARRACKS));
+    let near = spawn_legionary(&mut g);
+    let far = spawn_legionary(&mut g);
+    g.world.get(far).unwrap().pos = [fnv_game::crime::ASSAULT_ALARM_REACH * 2.0, 0.0, 0.0];
+    g.crimes.take_notes();
+    alarm_on_legion(&mut g);
+    assert_eq!(crimes(&mut g), vec![(Kind::Assault, vec![FormId(DECANUS_REF), near])]);
+    assert!(g.crime_enemy(FormId(DECANUS_REF)) && g.crime_enemy(near));
+    assert!(!g.crime_enemy(FormId(LEGIONARY_REF)), "the member in the unloaded cell stays calm");
+    assert!(!g.crime_enemy(far), "the member out of reach stays calm");
+    assert!(!g.crime_enemy(FormId(STRANGER_REF)));
+    let (victim, turned, ..) = last_alarm_on(&g, LEGION).expect("an assault_alarm event");
+    assert_eq!((victim, turned), (Some(FormId(DECANUS_REF)), 2), "the event counts the two members turned");
+}
+
+/// #7055: a member that ignores crime, the first by FormID, does not take the alarm and
+/// turn nobody: the other member near the player turns.
+#[test]
+fn an_assault_alarm_on_a_faction_skips_a_member_that_ignores_crime() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.extra.entry(FormId(LEGIONARY_REF)).or_default().ignore_crime = true;
+    g.crimes.take_notes();
+    alarm_on_legion(&mut g);
+    assert_eq!(crimes(&mut g), vec![(Kind::Assault, vec![FormId(DECANUS_REF)])]);
+    assert!(g.crime_enemy(FormId(DECANUS_REF)));
+    assert!(!g.player.crime_enemies.contains(&FormId(LEGIONARY_REF)));
+}
+
+/// #7055 with #2926: the faction's one member alive is in an unloaded cell, so none is
+/// near the player: nobody turns, and the calling actor, no member, is not the stand-in.
+#[test]
+fn an_assault_alarm_on_a_faction_with_no_member_near_turns_nobody_not_the_caller() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world.get(FormId(FIEND_REF)).unwrap().cell = Some(FormId(BARRACKS));
+    g.crimes.take_notes();
+    alarm_on_gang(&mut g);
+    assert_eq!(crimes(&mut g), vec![]);
+    assert!(!g.crime_enemy(FormId(STRANGER_REF)) && !g.crime_enemy(FormId(FIEND_REF)));
+    assert_eq!(last_alarm(&g), Some((None, 0, 1, 0, 0)));
 }
 
 fn restore<'a>(f: &'a Fixture, snap: &fnv_game::game::GameSnapshot) -> Game<'a> {
@@ -1164,4 +1286,139 @@ fn live_ownership_edits_flow_to_get_owner_is_owned_and_get_owner_of_cell() {
     let mut restored = restore(&f, &snap);
     assert_eq!(eval_ref(&mut restored, "TrinketRef.GetOwner"), FormId::PLAYER_BASE.0);
     assert_eq!(eval_ref(&mut restored, "GetOwnerOfCell Shop"), TOWN);
+}
+
+// ---- #5911: drinking from water someone else owns ----------------------------------------
+
+fn minor_crimes(g: &mut Game) -> Vec<(Kind, Vec<FormId>, Vec<FormId>)> {
+    g.crimes.take_notes().into_iter().filter_map(|n| if let Note::Crime { kind, seen_by, hostile, .. } = n { Some((kind, seen_by, hostile)) } else { None }).collect()
+}
+
+/// A drink the owner's people see: they turn on the player and the town's infamy rises, and
+/// it costs no karma (the Kings' valve, observed), though a theft from the same faction does.
+#[test]
+fn a_seen_drink_from_water_the_town_owns_turns_the_town_and_adds_infamy_but_no_karma() {
+    let f = fixture();
+    let mut g = game(&f);
+    sees(&mut g, SHOPKEEPER_REF);
+    let o = g.player_drinks_owned_water(FormId(VALVE_REF)).expect("a crime");
+    assert_eq!(o.owner, FormId(TOWN));
+    assert_eq!(minor_crimes(&mut g), vec![(Kind::Theft, vec![FormId(SHOPKEEPER_REF)], vec![FormId(SHOPKEEPER_REF)])]);
+    assert!(g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert_eq!(g.player.reputation[&FormId(REP_TOWN)], [2.0, 0.0]);
+    assert_eq!(karma(&mut g), 0.0);
+    // The same faction's goods cost karma when stolen [the rule the drink does not follow].
+    let mut g2 = game(&f);
+    g2.world.get(FormId(TRINKET_REF)).unwrap().extra.owner = Some(FormId(TOWN));
+    assert!(g2.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1));
+    assert!(karma(&mut g2) < 0.0);
+}
+
+/// Nobody sees it: no hostility and no infamy; the crime is counted against the owner as an
+/// unseen minor crime is [hypothesis that the original does so for a drink].
+#[test]
+fn an_unseen_drink_turns_nobody_and_adds_no_infamy() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_some());
+    assert_eq!(minor_crimes(&mut g), vec![(Kind::Theft, vec![], vec![])]);
+    assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
+    assert!(g.player.reputation.get(&FormId(REP_TOWN)).is_none_or(|r| *r == [0.0, 0.0]));
+    assert_eq!(karma(&mut g), 0.0);
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(TOWN), &[]), 1.0);
+}
+
+/// Paying gives the valve to the player's faction (Tapper's line: `SetOwnership PlayerFaction`),
+/// so the drink is not a crime, and the valve's script gives it back afterwards.
+#[test]
+fn a_drink_from_water_the_players_faction_owns_is_no_crime_until_it_is_given_back() {
+    let f = fixture();
+    let mut g = game(&f);
+    sees(&mut g, SHOPKEEPER_REF);
+    g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId(PLAYER_FACTION));
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
+    assert!(g.own_owner_in(&g.world, FormId(VALVE_REF)).is_none());
+    assert!(minor_crimes(&mut g).is_empty());
+    assert_eq!(g.player.reputation.get(&FormId(REP_TOWN)), None);
+    // Given back to the town: the next unpaid drink is a crime again.
+    g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId(TOWN));
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_some());
+}
+
+/// The player's own base as owner (SetOwnership with no owner) is the player's too.
+#[test]
+fn a_drink_from_water_the_player_owns_is_no_crime() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId::PLAYER_BASE);
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
+}
+
+/// Only the reference's own owner counts: water in a cell the shopkeeper owns is not
+/// judged, and neither is anything that gives no water [hypothesis for the cell's].
+#[test]
+fn only_the_references_own_owner_is_judged_and_only_for_water() {
+    let f = fixture();
+    let mut g = game(&f);
+    sees(&mut g, SHOPKEEPER_REF);
+    assert_eq!(g.ownership(FormId(SHOP_VALVE_REF)).map(|o| o.from_cell), Some(true));
+    assert!(g.player_drinks_owned_water(FormId(SHOP_VALVE_REF)).is_none());
+    assert!(g.own_owner_in(&g.world, FormId(SHOP_VALVE_REF)).is_none());
+    // An owned switch is owned (its prompt shows it) but gives no water to drink.
+    assert_eq!(g.own_owner_in(&g.world, FormId(SWITCH_REF)).map(|o| o.owner), Some(FormId(TOWN)));
+    assert!(g.player_drinks_owned_water(FormId(SWITCH_REF)).is_none());
+    assert!(minor_crimes(&mut g).is_empty());
+}
+
+// ---- #5911: one crime per hold of Activate on the water [hypothesis] -----------------------
+
+/// Activate held on the water drinks again every sip: only the first sip of the hold is a
+/// crime. A new press is a new hold.
+#[test]
+fn a_held_drink_counts_one_crime_and_a_new_press_counts_another() {
+    let f = fixture();
+    let mut g = game(&f);
+    sees(&mut g, SHOPKEEPER_REF);
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_some());
+    // Held on: three more sips, none a crime.
+    for _ in 0..3 {
+        assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
+    }
+    assert_eq!(minor_crimes(&mut g).len(), 1);
+    assert_eq!(g.player.reputation[&FormId(REP_TOWN)], [2.0, 0.0]);
+    // A new press (the engine ends the hold): the next drink counts again.
+    g.end_drink_hold();
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_some());
+    assert_eq!(minor_crimes(&mut g).len(), 1);
+}
+
+/// A hold that starts with a paid sip goes on into unpaid ones: the first unpaid sip counts,
+/// and the ones after it in the same hold do not.
+#[test]
+fn a_hold_that_starts_paid_counts_its_first_unpaid_sip() {
+    let f = fixture();
+    let mut g = game(&f);
+    sees(&mut g, SHOPKEEPER_REF);
+    g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId(PLAYER_FACTION));
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
+    assert!(minor_crimes(&mut g).is_empty());
+    // The valve's script gives it back; the same hold drinks again, unpaid.
+    g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId(TOWN));
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_some());
+    assert_eq!(minor_crimes(&mut g).len(), 1);
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
+    assert!(minor_crimes(&mut g).is_empty());
+}
+
+/// A paid sip in the middle of a hold does not use up or restart the hold's one crime.
+#[test]
+fn a_paid_sip_after_the_holds_crime_does_not_count_another() {
+    let f = fixture();
+    let mut g = game(&f);
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_some());
+    g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId(PLAYER_FACTION));
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
+    g.world.get(FormId(VALVE_REF)).unwrap().extra.owner = Some(FormId(TOWN));
+    assert!(g.player_drinks_owned_water(FormId(VALVE_REF)).is_none());
+    assert_eq!(call(&mut g, GET_MINOR_CRIME_COUNT, Some(TOWN), &[]), 1.0);
 }

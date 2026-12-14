@@ -72,6 +72,24 @@ actors retain their saved source until an actual reroll replaces it.
 [hypothesis] The original game's source after restoring a save with additions
 has not been observed.
 
+[design] When an NPC or creature list changes (these two functions, or a
+leveled-list setter on an actor list), the placed actors' effective inventory
+sources are worked out again by one walk over every placed actor. Inside a script
+run that walk waits: it runs once when the outermost run ends, or earlier, just
+before the run calls any command that may read a source. A leveled-list function
+does not, nor does a command that only looks up a form, a plugin or a form list,
+prints, or works on arrays or strings (EditorIDToFormID, GetModIndex, ar_…, sv_…;
+`nvse_leveled::keeps_actor_sources`): mods wrap each list edit in such lookups, and
+a walk before each one cost 11.7 ms, about 2 s for one Script Runner file in a
+244-plugin load order [observed: 2026-12-12, the script profiler]. The walk
+reads only the lists' final state, and only another command or code outside the
+run can read a source, so one walk after many edits gives what a walk after each
+edit gave. Outside a script (the console) an edit is followed at once. A setter
+that leaves the list as it was (removing a form the list does not hold, clearing an
+empty list) stores nothing and walks nothing. [observed: 2026-12-05, a
+1665-mod load order: one start script that removes a form from every LVLC list
+took 25.4 s with a walk per call; the start menu's frames took 27.2 s in all]
+
 [hypothesis] Both functions return 0, whether or not an entry was added; no
 cited source or capture establishes their return value.
 

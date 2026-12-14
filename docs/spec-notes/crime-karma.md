@@ -160,6 +160,12 @@ a terminal that opens at its menu (unlocked, hacked before, password held) is no
   enter combat"; Combat Tab, GuardTrespass "when the player is trespassing"; hypothesis:
   the same count for owned cells]. GetTrespassWarningLevel reads the warnings. Leaving
   the cell clears them [design].
+- Goodsprings' gas station (GSGasStation, where the player meets Ringo) is no one's in
+  the base game: no XOWN on its CELL, no script that sets one, and no owner for it in
+  the original's saves [observed: FalloutNV.esm, the add-on masters, 28 original saves;
+  #6692]. A load order that gives it to GoodspringsRingoFaction makes Ringo warn as
+  above; whether the original's owners warn in such a cell at all is observer check 297.
+  Smoke: `ringo-gas-station-calm` (base game, no trespass) and `ringo-gas-station-owned`.
 - SendTrespassAlarm turns the actor at once ("all the way to fully trespassed on one
   call") [documented: notes].
 - The doors' "No Alarm" flag (REFR XTEL): "No trespass alarm will be sent when the
@@ -199,6 +205,17 @@ a terminal that opens at its menu (unlocked, hacked before, password held) is no
   does; the flag is short-lived (owner's ruling on #2498, owner-review item 65). The
   rule #2498 first had, never flagging a faction that is no side, is dropped: the
   original sets that flag.
+- **Unseen, the flag still goes up, briefly** [observed: disguises.md §3 "The
+  Mojave Outpost captures", `kilborn_disguise_unseen` and `kilborn_disguise_loud`, 2026-12-08]: Sgt.
+  Kilborn killed 3,000 units east of the Mojave Outpost with nobody detecting the
+  player (a silent kill, and a frag grenade) made IsPCAMurderer 1 and flagged
+  NCRFactionNV with no infamy, for about 0.06 game hours after the silent kill and 0.03
+  after the grenade; the troopers read Enemy meanwhile but were too far off to fight.
+  NVForever flags the victim's crime-tracking factions for 0.05 game hours after a
+  murder no witness who cares saw (`crime::UNSEEN_FACTION_FLAG_DAYS`); a longer flag
+  already up keeps its span. That every unseen murder does so is a [hypothesis]: one
+  victim's was timed. Seen, the flag held at least 0.23 game hours there (against
+  0.18 at Cottonwood Cove, §3.7); the constant is left as check 203 timed it.
 
 ### 3.5 Assault
 
@@ -206,16 +223,26 @@ The player's hit turning an actor on the player (combat-ai.md §10.1) is a major
 against it (GetMajorCrimeCount) [documented: HelpCrime]. Its friends join through
 assistance (§10.3); the faction enemy flag is **not** set for an assault [design: one
 punch would make a whole town hostile everywhere; owner to decide]. SendAssaultAlarm
-turns the named victim (or, with the player named, the first present member of the
-faction given) on the player and makes it say Assault [documented]. With a faction given
-and no member present and alive, nobody turns and no crime is counted: the calling actor
-is no member of the faction, so it is never the stand-in [documented: the wiki's "it will
-pick an NPC in the … faction"; observed 2026-11-25, observer check 241: in Techatticup
-with all 17 members killed, nobody went into combat for 10 s and the second hostage's box
-still opened]. With members alive the original turned every member within about 1,900
-units on the player (9 of 17, within 1.5 s), not one [observed, same check]. Only the form with no faction falls back to the calling actor [design,
-#2926]; a freed Techatticup hostage's `SendAssaultAlarm Player
-CaesarsLegionTechMineFaction` turned the hostage itself before.
+turns the named victim on the player and makes it say Assault [documented]. With the
+player named and a faction given, the members of the faction near the player turn
+[documented: the wiki's "it will pick an NPC in the … faction"]: with members alive the
+original turned every member within about 1,900 units on the player (9 of 17, within
+1.5 s), not one [observed 2026-11-25, observer check 241]. Ours turns every member that
+is present, alive, in a loaded cell (placed or made by PlaceAtMe), within
+`ASSAULT_ALARM_REACH` (1,900 units, inside the check's gap between 1,872 and 2,038) of
+the player and does not ignore crime; the first of them (placed ones by FormID, then
+made ones) is the crime's victim and says Assault (#7055) [observed for Techatticup;
+that a fixed reach from the player decides it everywhere: hypothesis]. Before #7055 it
+turned only the faction's first member in FormID order, wherever it stood, and left the
+rest to the combat-group alarm (combat-groups.md §1), which reaches 9,216 units, not the
+check's 1,900, and only from a fighter that starts fighting; a first member in an
+unloaded cell or ignoring crime turned nobody. With a faction given and no such member,
+nobody turns and no crime is counted: the calling actor is no member of the faction, so
+it is never the stand-in [documented: the wiki's "an NPC in the … faction"; observed,
+same check: in Techatticup with all 17 members killed, nobody went into combat for 10 s
+and the second hostage's box still opened]. Only the form with no faction falls back to
+the calling actor [design, #2926]; a freed Techatticup hostage's `SendAssaultAlarm
+Player CaesarsLegionTechMineFaction` turned the hostage itself before.
 
 Techatticup (#2926): each NCR hostage (TechMineNCRHostage2REF 0x0012319C,
 TechMineNCRHostage1REF 0x0012319B, SCPT 0x00123191) ends its "Untie him." branch with
@@ -224,7 +251,9 @@ FalloutNV.esm, script decompile and fnvtool esm decode]. With the mine's raiders
 pick works: in a headless run of the untie path, 17 members of the faction are present and
 alive and the victim is TecLegionaryRaider5REF (ACHR 0x0011F654, base 0x00123192)
 [observed: our headless walkthrough techatticup-hostages-2926, its `assault alarm:` log
-line; the reference from fnvtool esm decode]. The reporter's hostage turned because the
+line; the reference from fnvtool esm decode]. That run predates #7055; since then the
+victim is the first of the members within reach of the player, which is raider 5 only if
+it stands within 1,900 units of the player at the hostage (not yet rerun). The reporter's hostage turned because the
 mine had been cleared first, the usual order: no member was alive and the old fallback
 picked the caller [hypothesis, fits the reporter's log]. The walkthrough
 techatticup-hostages-dead-2926 kills the faction's actors first and expects nobody to
@@ -268,7 +297,7 @@ turn.
   murder's was timed.
 - **What NVForever keeps** [design: the wiki's crime list reduced to what it decides]:
   for each faction a crime made the player an enemy of (a seen murder, §3.4, also one
-  seen only by witnesses already hostile; the Evil faction's area alert, combat-ai.md),
+  seen only by witnesses already hostile, an unseen one for its shorter span; the Evil faction's area alert, combat-ai.md),
   the game day (GameDaysPassed) of the last such crime; for each crime enemy (§3.6: theft, opened lock, trespass, murder witnessed,
   SendTrespassAlarm, SendAssaultAlarm), the day of the last crime that made it one. A
   later crime restarts the count. The faction flag is cleared 0.18 game hours after the
@@ -329,6 +358,51 @@ turn.
   every crime until a check times it [hypothesis]. Whether a murder of a member while the
   faction's flag is up is a new crime (the wiki's BOS example) or self-defence (§3.4, as
   NVForever has it) is open too.
+
+### 3.8 Drinking from water someone else owns (#5911)
+
+The Kings' water valve in Freeside (VFSWaterPumpREF 0x00123C83, ACTI WNAM) is owned by
+KingsFaction (0x00111484), which has Track Crime and not Evil, and whose reputation is
+RepNVFreeside [observed: `fnvtool esm decode`, FalloutNV.esm, 2026-12-05]. Its script
+gives the valve back to the Kings after a paid drink; Tapper's pay line takes 10 caps,
+sets `iPaid` and calls `SetOwnership 0x0001B2A4` (PlayerFaction) on the valve
+[observed: `fnvtool script decompile`, same file]. The original, by hand (observer
+check 5911-owned-water-valve, 2026-12-05, 1.4.0.525, no mods, no xNVSE) [observed]:
+
+- an unpaid drink, seen: the prompt red, Freeside infamy, Tapper shot at the player,
+  karma 0.00; again unpaid, the same;
+- an unpaid drink, hidden (Sneak 100): no infamy, no detection, no shooting, karma 0.00;
+- a paid drink: the prompt yellow, no infamy, no shooting, karma 0.00; red again after
+  that one drink.
+
+NVForever (`Game::player_drinks_owned_water`, judged before the activator's script runs,
+as the script gives the valve back afterwards): a drink from a water activator whose
+**own** owner (XOWN or `SetOwnership`, never its cell's) is someone other than the player
+is a theft from that owner without karma: the owner's people who see it turn on the
+player and the victim's reputations gain the theft's infamy (§3.1, §3.6); the player's
+own faction counts as the owner, so a paid drink is no crime [design, after the
+observations]. Open [hypothesis]: that the original counts the crime as a theft and not
+another kind; that an unseen drink is counted against the owner as an unseen minor crime
+is (the hidden run shows nothing either way); the infamy amount (the theft's); the
+number of witnesses that shoot; and that the same holds for other owned water, or for a
+cell-owned one (left out).
+
+One crime per hold [hypothesis: the original's count for a held drink was not measured;
+chosen after review of #6022]. Activate held on the water drinks again every sip (#5896,
+activators.md §9), and every sip would be a separate theft. The crime is counted once per
+hold of Activate: the first sip that is a crime counts, the later sips of the same hold do
+not, and Activate coming up or a new press starts a new hold (`Game::end_drink_hold`, called
+by `activate.rs`). A sip that is no crime (paid for) does not use the hold's crime up, so a
+hold that starts with a paid sip and goes on into unpaid ones counts its first unpaid sip.
+
+The prompt (`activate::owned_by_other`): a water source to drink from (`Action::Drink`)
+shows in the crime colour when its own owner is someone other than the player. That is
+the case seen in the original (the valve) and the one the engine judges as a crime. Not
+marked: any other activator (Activate, talk, doors that travel or open, furniture,
+terminals, bodies) and anything a cell's owner owns, since the engine treats using them
+as no crime and a red prompt would claim a theft that does not happen [hypothesis that
+the original marks them or not; to be checked in the original, observer check
+5911-owned-water-valve, "Still open"].
 
 ## 4. Karma
 
@@ -406,7 +480,8 @@ highway patrol station; "should be good"). AI observer campaigns `functions_roun
 - Theft: an item reference that leaves the world as the player picks it up, and items
   taken in the container menu; the lock hook; trespass checked four times a second.
 - The crosshair and its prompt are drawn in the crime colour over an owned item,
-  container or lock (a terminal still to hack among them), and an owned item's action
+  container or lock (a terminal still to hack among them) and, by the reference's own
+  owner (§3.8), an owned activator, and an owned item's action
   reads **Steal** [documented: IsCrimeOrEnemy,
   "red color of the crosshair or the activation prompt"; HudBarSetSystemColor, the
   "Crime" system colour of the prompt; hypothesis: the colour is the HUD's alternative
@@ -460,6 +535,7 @@ inventory; the karma title; saving the trespass warnings.
 ## Wave 6D-8 Live Observations (2026-11-25)
 
 - **`StopCombatAlarmOnActor` & `GetShouldAttack` observation** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8p2_20_stop_combat_alarm_active`: `PROBE|w6d8p2_20_stop_combat_alarm_active|sa0=100 ch0=0 in1=1 al1=0 cr1=0 sa1=100 ch1=1 hn1=1 in2=1 al2=0 cr2=0 ch2=1 in3=1 al3=0`]: in vanilla FNV, `GetShouldAttack` returned `100` on an `Aggression=2` NPC (`sa0=100 sa1=100`); recorded for reference while preserving NVForever's existing `0.0`/`1.0` predicate convention until evaluated separately.
+- **`StopCombatAlarmOnActor` also ends the caller's own combat** [observed 2026-12-11, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN 57.30`, issue #7390]: an `LvlFiendGun` fighting both the player and a spawned `GSSettlerAAM` (`combat_targets_n == 2`, `IsInCombat == 1`, `IsCombatTarget player == 1`) called `StopCombatAlarmOnActor`. On the call's sample (`n=68`) the caller itself dropped to `IsInCombat == 0`, `GetCombatTarget == 0`, `IsCombatTarget player == 0`; on the next (`n=69`) both actors' combat target lists were empty (`combat_targets_n == -1`) and the settler, its opponent, was out of combat too. So the function stops the calling actor as well as every actor fighting or alarmed about it (the GECK wiki names only the latter [documented: GECK wiki StopCombatAlarmOnActor]). NVForever (`awareness::stop_combat_alarm_on_actor`) stops the caller and then its hunters; the player as caller stops only its hunters [design: the capture had an NPC caller].
 - **Karma alignment code boundaries and `[-1000, +1000]` clamp** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8_29_karma_alignment_codes_and_exact_boundaries`: `PROBE|w6d8_29_karma_alignment_codes_and_exact_boundaries|min=-1000 min2=-1000 m750=1,0 m749=0,1 m250=1,0 m249=0,1 p250=0,1 p750=0,1 max=1000`]: confirms exact `GetIsAlignment` thresholds at `-750`/`-749`, `-250`/`-249`, `+250`, and `+750` and clamping to `[-1000, +1000]`.
 - **Ownership (`SetOwnership` / `IsOwner`) and cell ownership** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probes `w6d8p5_35_ownership_base_faction_clear_and_ref_abort` (`PROBE|w6d8p5_35_ownership_base_faction_clear_and_ref_abort|bed=1,1 itm0=0 refSet=1(v=0) base=1,1,1,1 refIs=2 fac=1 rk=0 plr=1,1 clr=0`), `w6d8_37_cell_ownership_public_flag_trespassing` (`PROBE|w6d8_37_cell_ownership_public_flag_trespassing|stOwn=1 h2Own=1 tr0=0 docIn0=0 trPub=0 docIn1=1 plrIn1=0 trPriv=0 rk0=0 plrIn2=1 trOwn=0 trEnd=0`), and `w6d8p2_37_trespassing_after_ticks` (`PROBE|w6d8p2_37_trespassing_after_ticks|oB=0 oR=0 tr=0 trEnd=0`)]: base `NPC_`/`FACT` ownership, `ClearOwnership`, and `Player` ownership all match (`base=1,1,1,1 fac=1 rk=0 plr=1,1 clr=0`); vanilla `SetOwnership` / `IsOwner` reject actor REFs (`refSet=1(v=0)`, `refIs=2`), whereas ShowOff `SetOwnershipTemp` normalizes actor REFs to base (see `ext-showoff.md`).
 - **Trespass warning baseline (`GetTrespassWarningLevel`)** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `JohnnyGuitarNVSE 528`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d8_ai_crime_followers_pickpocket.json`; no DLL, PDB, or third-party source consulted, probe `w6d8p2_38_trespass_alarm_fixed`: `PROBE|w6d8p2_38_trespass_alarm_fixed|w0=-1 mc0=0 ce0=0 al0=0 co0=0 w1=-1 mc1=0 ce1=0 al1=0 co1=0 mc2=0 ce2=0`]: outside an active guard trespass sequence, `GetTrespassWarningLevel` returned `-1` (`w0=-1 w1=-1`); recorded for reference while preserving existing NVForever quiet-door `0.0` coverage until guard-warning thresholds are revised.

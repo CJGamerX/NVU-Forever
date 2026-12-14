@@ -23,6 +23,7 @@ use nvf_play::coop_social::duel::DELAY_MS;
 use nvf_play::coop_social::trade::{cost, PRICE_MAX};
 use nvf_play::coop_social::wire::Msg;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use nvf_play::coop_tables::{game, Tables, R};
@@ -39,7 +40,7 @@ fn a_player(id: u32) -> bool {
 /// guard's rule ([`Social`]) and [`pump`] (the host's own invitations) [design: a guest
 /// cannot speak for a duel or a trade it is not in].
 #[derive(Clone, Default)]
-pub(super) struct Open(Arc<Mutex<OpenInner>>);
+pub(super) struct Open(Arc<Mutex<OpenInner>>, Arc<AtomicBool>, Arc<AtomicU32>);
 
 #[derive(Default)]
 struct OpenInner {
@@ -54,6 +55,34 @@ const OPEN_PER_INVITER: usize = 2;
 const INVITE_GAP: Duration = Duration::from_secs(1);
 
 impl Open {
+    /// The host's "Extra co-op games" row (`nvf_play::extra_games`), told each frame by
+    /// [`pump`]: off, the host takes no Caravan invitation or message from a guest.
+    pub(super) fn set_extra(&self, on: bool) {
+        self.1.store(on, Ordering::Relaxed);
+    }
+
+    fn extra(&self) -> bool {
+        self.1.load(Ordering::Relaxed)
+    }
+
+    /// The host's "Extra co-op games" row as [`pump`] last told it (for the other games'
+    /// rules, `arm.rs`).
+    pub(super) fn extra_on(&self) -> bool {
+        self.extra()
+    }
+
+    /// The key arm wrestling matches go under in the host's game (the saloon's cell, found
+    /// by editor ID: `nvf_play::armwrestle_coop::ArmBodies::table`), told each frame by
+    /// [`pump`]; `None` while the host is not at the table. A guest's message for any other
+    /// table is dropped (`arm.rs`).
+    pub(super) fn set_arm_table(&self, key: Option<u32>) {
+        self.2.store(key.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    pub(super) fn arm_table(&self) -> Option<u32> {
+        Some(self.2.load(Ordering::Relaxed)).filter(|k| *k != 0)
+    }
+
     fn lock(&self) -> MutexGuard<'_, OpenInner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -115,6 +144,13 @@ impl GameRule for Social {
         }
         let to = table as u8;
         let nonce = m.nonce();
+        // Play Caravan is a game NVForever adds: with the Extra co-op games off nobody may
+        // start one on this host's party; a game already begun is carried on, and its messages
+        // still pass, whatever the row says now [design].
+        let caravan = matches!(m, Msg::Invite { kind: nvf_play::coop_social::wire::Kind::Caravan, .. });
+        if caravan && !self.0.extra() {
+            return Verdict::Drop(Reason::Rule("social: the extra co-op games are off"));
+        }
         let known = match m {
             Msg::Invite { .. } => {
                 if nonce >> 12 != u16::from(from & 0xF) {
@@ -144,6 +180,13 @@ impl GameRule for Social {
             Msg::DuelFreeze { delay_ms, .. } => (DELAY_MS.0..=DELAY_MS.1).contains(&delay_ms),
             Msg::DuelOver { winner, .. } => winner == from || winner == to || winner == u8::MAX, // 255: nobody
             Msg::Thrown { velocity, .. } => velocity.iter().all(|v| v.abs() <= THROW_MAX),
+            // A Caravan deck: card forms this load order has, at most what a deck holds.
+            Msg::CaravanDeck { cards, .. } => cards.len() <= nvf_play::coop_social::wire::DECK_PAGE && cards.iter().all(|&c| ctx.forms.is_none_or(|f| f.caravan_card(c))),
+            // A move's side is one of the two, its track and cards within the board's.
+            Msg::CaravanMove { mv, .. } => nvf_play::coop_social::wire::CaravanMove::in_bounds(&mv),
+            // A stake offer is no more than the caps the sender says it holds, and only the
+            // inviter (whose id is in the nonce) announces the stake as agreed.
+            Msg::CaravanBet { funds, offer, agreed, .. } => offer.is_none_or(|o| o <= funds) && (!agreed || nonce >> 12 == u16::from(from & 0xF)),
             // The rest carry nothing to bound: a session's own words.
             Msg::Invite { .. } | Msg::Answer { .. } | Msg::Quit { .. } | Msg::DuelReady { .. } | Msg::DuelHit { .. } | Msg::TradeBrowse { .. } => true,
         };
@@ -228,22 +271,157 @@ impl GameRule for Talk {
     }
 }
 
+/// A guest's party-mode request (`nvf_play::coop_party`): table 0, a message that parses, one
+/// the guest sends (its items and its three requests; the host's answers are never a guest's),
+/// and an opened actor a placed one. The reach, who else is talking and the choice are the host's
+/// game's to check (`fnv_game::coop_party`).
+struct Party;
+
+impl GameRule for Party {
+    fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        use nvf_play::coop_party::Msg;
+        if table != 0 {
+            return Verdict::Drop(Reason::Rule("party: not for the host"));
+        }
+        match Msg::decode(blob) {
+            Some(Msg::Open { actor, .. }) => match ctx.forms {
+                Some(forms) if !forms.actor(actor) && actor >> 24 != 0xFF => Verdict::Drop(Reason::Rule("party: not a placed actor")),
+                _ => Verdict::Accept,
+            },
+            Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. }) => Verdict::Accept,
+            Some(Msg::Reply { .. }) => Verdict::Drop(Reason::HostOnly),
+            None => Verdict::Drop(Reason::Rule("party: unreadable")),
+        }
+    }
+}
+
+/// A guest's companion request (`nvf_play::coop_companions`): a line or a wheel command, for
+/// the host (table 0), naming a placed actor the host knows. Only a guest's requests are
+/// taken: the party, the offers and the answers are the host's to tell. What the line is, who leads the
+/// companion and whether the guest is near enough are the host's game's to judge: it knows
+/// the world and the party; this is the parse and the names [design].
+struct Companions;
+
+impl GameRule for Companions {
+    fn check(&self, ctx: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        use nvf_play::coop_companions::Msg as C;
+        let Some(m) = C::decode(blob) else {
+            return Verdict::Drop(Reason::Rule("companions: unreadable"));
+        };
+        if table != 0 {
+            return Verdict::Drop(Reason::Rule("companions: not for the host"));
+        }
+        let item_ok = |item: u32| item != 0 && ctx.forms.is_none_or(|f| f.item(item));
+        let actor = match m {
+            C::Line { actor, info } if info != 0 => actor,
+            C::Wheel { actor, command }
+                if usize::from(command) < fnv_game::companion_wheel::Command::ALL.len() =>
+            {
+                actor
+            }
+            C::Stimpak { actor, item } | C::Spent { actor, item, .. } if item_ok(item) => actor,
+            C::InvOpen { actor } => actor,
+            // The moves are of at least one and of items the game has: what the companion
+            // holds and what it may be given is the host's game's to judge.
+            C::InvMoves { actor, moves }
+                if !moves.is_empty()
+                    && moves.len() <= fnv_game::coop_companions::MOVES_MAX
+                    && moves.iter().all(|&(item, count, _)| count >= 1 && item_ok(item)) =>
+            {
+                actor
+            }
+            // What the guest is: no actor, within bounds when it parses.
+            C::Stats { .. } => return Verdict::Accept,
+            C::Line { .. }
+            | C::Wheel { .. }
+            | C::Stimpak { .. }
+            | C::Spent { .. }
+            | C::InvMoves { .. } => return Verdict::Drop(Reason::Bounds),
+            _ => return Verdict::Drop(Reason::Rule("companions: only the host tells the party")),
+        };
+        if actor == 0 {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        let Some(forms) = ctx.forms else {
+            return Verdict::Accept;
+        };
+        if forms.actor(actor) {
+            return Verdict::Accept;
+        }
+        // As a talk: a reference made at run time is in no plugin, and no fault of the guest's.
+        if actor >> 24 == 0xFF {
+            return Verdict::Drop(Reason::Unknown);
+        }
+        Verdict::Drop(Reason::Rule("companions: not a placed actor"))
+    }
+}
+
+/// A guest's skip of the host's scene (`nvf_play::coop_skip`): only a press, and only to
+/// the host (table 0); the offers, skips and ends are the host's alone.
+struct Skip;
+
+impl GameRule for Skip {
+    fn check(&self, _: &Ctx, _: u8, table: u32, blob: &[u8]) -> Verdict {
+        match nvf_play::coop_skip::Msg::decode(blob) {
+            None => Verdict::Drop(Reason::Rule("skip: unreadable")),
+            Some(nvf_play::coop_skip::Msg::Press { .. }) if table == 0 => Verdict::Accept,
+            Some(nvf_play::coop_skip::Msg::Press { .. }) => Verdict::Drop(Reason::Rule("skip: a press is for the host")),
+            Some(_) => Verdict::Drop(Reason::Rule("skip: only the host offers")),
+        }
+    }
+}
+
 /// The host's checks on actions, for its guard ([`Actions::kind`]).
 pub(super) fn host_rules(open: Open) -> Actions {
     let mut a = Actions::default();
     // [design: a wheel's exchange is a few messages a second; a trade's stock pages come
     // in a burst.]
-    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open)));
+    a.register(game::SOCIAL, Rate { burst: 24.0, per_sec: 12.0 }, Box::new(Social(open.clone())));
     // [design: a ping a second is plenty; a few at once to place one and clear it.]
     a.register(game::PING, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Ping));
     // [design: told on a change and again every few seconds.]
-    a.register(game::TALK, Rate { burst: 4.0, per_sec: 2.0 }, Box::new(Talk));
+    a.register(
+        game::TALK,
+        Rate {
+            burst: 4.0,
+            per_sec: 2.0,
+        },
+        Box::new(Talk),
+    );
+    // [design: a hire or a command now and then; a few at once to give several.]
+    a.register(
+        game::COMPANION,
+        Rate {
+            burst: 6.0,
+            per_sec: 3.0,
+        },
+        Box::new(Companions),
+    );
+    // The shared blackjack table's asks (`super::tables`).
+    super::tables::register(&mut a);
+    // [design: a request is a few messages (its character, its items, then the ask), a guest
+    // asks at most one each `fnv_game::coop_party::MIN_GAP` (0.35 s), and a big inventory is
+    // up to eight items messages: burst 40 / 24 per sec leaves room for normal inventories
+    // and short rapid-click bursts without dropping an ask unanswered.]
+    a.register(game::PARTY, Rate { burst: 40.0, per_sec: 24.0 }, Box::new(Party));
+    // [design: a guest presses once a scene; a few for a run of short scenes.]
+    a.register(game::SKIP, Rate { burst: 4.0, per_sec: 1.0 }, Box::new(Skip));
+    // The co-op matches' asks (`super::matches`).
+    super::matches::register(&mut a);
+    // [design: a drinking contest's steering goes 12 times a second; answers, a leave and the rest are a
+    // few a minute.]
+    a.register(game::DRINK, Rate { burst: 30.0, per_sec: 20.0 }, Box::new(super::drink::Drink::new(open.clone())));
+    // [design: the count of taps goes every 0.08 s while tapping and again every few seconds; a
+    // seat, a leave and a call for the opponent are a few a minute.]
+    a.register(game::ARMWRESTLE, Rate { burst: 20.0, per_sec: 14.0 }, Box::new(super::arm::ArmWrestle::new(open)));
     a
 }
 
 /// The actions out and in (module notes), and the session [`Tables`] shows.
-pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>) {
+pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard: Local<Vec<u8>>, arm: Option<Res<nvf_play::armwrestle_coop::ArmBodies>>) {
     let coop = &mut *coop;
+    coop.social_open.set_extra(coop.extra_games);
+    coop.social_open.set_arm_table(arm.and_then(|a| a.table));
     let inbox = std::mem::take(&mut coop.actions_in);
     let Some(link) = coop.link.as_ref() else {
         if tables.on {
@@ -258,10 +436,21 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
     if tables.on != on || tables.me != me || tables.host != host || tables.names != names {
         (tables.on, tables.me, tables.host, tables.names) = (on, me, host, names);
     }
+    // The guests' actors in this world, for the host's party-mode reach checks.
+    let actors: std::collections::HashMap<u8, u32> = if host { coop.peers.iter().filter_map(|(&id, p)| Some((id, p.actor?.0))).collect() } else { Default::default() };
+    if tables.actors != actors {
+        tables.actors = actors;
+    }
+    let spots: std::collections::HashMap<u8, (u32, [f32; 3])> = if host { coop.peers.iter().filter_map(|(&id, p)| p.newest().map(|s| (id, (super::space_of(s.place), s.feet)))).collect() } else { Default::default() };
+    if tables.spots != spots {
+        tables.spots = spots;
+    }
     if !on {
         tables.actions_out.clear();
         return;
     }
+    // The host's own drinking contest messages, noted for its checks before they go.
+    super::drink::note_own(&tables);
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
@@ -275,7 +464,9 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
-        if !link.send_reliable(None, item) {
+        // A party-mode answer is for the one guest it names (its items are its own).
+        let to = (host && g == game::PARTY).then(|| u8::try_from(table).ok()).flatten();
+        if !link.send_reliable(to, item) {
             warn!("co-op actions: the stream refused an action of game {g} (full)");
         }
     }
@@ -284,7 +475,8 @@ pub(super) fn pump(mut coop: ResMut<Coop>, mut tables: ResMut<Tables>, mut heard
         let a = if host {
             // Admitted by the guard already; to the other guests, the sender stamped.
             let a = action::relay(id, a);
-            if let Some(item) = a.encode() {
+            // A guest's party-mode request is the host's alone to take.
+            if let Some(item) = a.encode().filter(|_| a.game != game::PARTY) {
                 for &guest in coop.peers.keys().filter(|&&g| g != id && g != 0) {
                     if !link.send_reliable(Some(guest), item.clone()) {
                         warn!("co-op actions: player {}'s stream refused a relayed action (full)", guest + 1);
@@ -312,6 +504,20 @@ mod tests {
     fn check(acts: &Actions, from: u8, g: u8, table: u32, blob: Vec<u8>, now: Instant) -> Verdict {
         let item = Action { game: g, from: ANYONE, table, blob }.encode().unwrap();
         acts.check(&Ctx { from_id: Some(from), kind: Actions::kind(), now, last: None, forms: None }, &Subject::Item(&item))
+    }
+
+    #[test]
+    fn the_host_takes_a_guests_skip_press_only_for_itself() {
+        use nvf_play::coop_skip::{Msg as SkipMsg, SkipRule};
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        let press = SkipMsg::Press { scene: 3 }.encode();
+        assert_eq!(check(&acts, 1, game::SKIP, 0, press.clone(), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::SKIP, game::EVERYONE, press, now), Verdict::Drop(Reason::Rule("skip: a press is for the host")));
+        let offer = SkipMsg::Offer { scene: 3, rule: SkipRule::Anyone, film: false, votes: 0, needed: 1 }.encode();
+        assert_eq!(check(&acts, 2, game::SKIP, game::EVERYONE, offer, now), Verdict::Drop(Reason::Rule("skip: only the host offers")));
+        assert_eq!(check(&acts, 2, game::SKIP, 0, SkipMsg::Skip { scene: 3, film: true }.encode(), now), Verdict::Drop(Reason::Rule("skip: only the host offers")));
+        assert_eq!(check(&acts, 2, game::SKIP, 0, vec![2, 1], now), Verdict::Drop(Reason::Rule("skip: unreadable")));
     }
 
     const NO_SUCH: Verdict = Verdict::Drop(Reason::Rule("social: no such duel or trade"));
@@ -377,6 +583,9 @@ mod tests {
         }
         fn item(&self, form: u32) -> bool {
             (0x100..0x200).contains(&form) || form == 0xF
+        }
+        fn caravan_card(&self, form: u32) -> bool {
+            (0x300..0x400).contains(&form)
         }
         fn actor(&self, reference: u32) -> bool {
             matches!(reference, 0x0010_C1DB | 0x0010_C1DC)
@@ -454,6 +663,278 @@ mod tests {
     }
 
     #[test]
+    fn a_companion_request_names_a_placed_actor_for_the_host() {
+        use nvf_play::coop_companions::{Answer, Msg as C};
+        let acts = host_rules(Open::default());
+        let now = Instant::now();
+        // Each a few seconds on from the last: this is the rule's test, not the rate's.
+        let n = std::cell::Cell::new(0u64);
+        let ask = |table: u32, m: C| {
+            n.set(n.get() + 1);
+            check_forms(
+                &acts,
+                1,
+                game::COMPANION,
+                table,
+                m.encode(),
+                now + Duration::from_secs(5 * n.get()),
+            )
+        };
+        let (boone, hire) = (0x0010_C1DB, 0x0015_F30D);
+        assert_eq!(
+            ask(
+                0,
+                C::Line {
+                    actor: boone,
+                    info: hire
+                }
+            ),
+            Verdict::Accept,
+            "a placed companion's line"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Wheel {
+                    actor: boone,
+                    command: 2
+                }
+            ),
+            Verdict::Accept,
+            "a wheel command"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Stimpak {
+                    actor: boone,
+                    item: 0x150
+                }
+            ),
+            Verdict::Accept,
+            "a stimpak on a placed companion"
+        );
+        assert_eq!(
+            ask(0, C::InvOpen { actor: boone }),
+            Verdict::Accept,
+            "open the companion's inventory"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::InvMoves {
+                    actor: boone,
+                    moves: vec![(0x150, 2, true), (0x151, 1, false)]
+                }
+            ),
+            Verdict::Accept,
+            "a take and a give"
+        );
+        for moves in [
+            vec![],
+            vec![(0x150, 0, true)],
+            vec![(0, 1, false)],
+        ] {
+            assert_eq!(
+                ask(
+                    0,
+                    C::InvMoves {
+                        actor: boone,
+                        moves
+                    }
+                ),
+                Verdict::Drop(Reason::Bounds),
+                "no moves, none of an item, no item"
+            );
+        }
+        // Too many moves never reaches the rule: the encoder cuts a list short, so the
+        // oversized request is raw bytes, and it does not parse.
+        let mut raw = vec![9];
+        raw.extend(boone.to_le_bytes());
+        raw.push((fnv_game::coop_companions::MOVES_MAX + 1) as u8);
+        raw.extend(vec![0u8; (fnv_game::coop_companions::MOVES_MAX + 1) * 7]);
+        assert_eq!(
+            check_forms(&acts, 1, game::COMPANION, 0, raw, now + Duration::from_secs(900)),
+            Verdict::Drop(Reason::Rule("companions: unreadable")),
+            "too many moves"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Spent {
+                    actor: boone,
+                    item: 0x150,
+                    ok: true
+                }
+            ),
+            Verdict::Accept,
+            "the guest's game says it spent the item"
+        );
+        for m in [
+            C::Spend {
+                actor: boone,
+                item: 0x150,
+            },
+            C::InvList {
+                actor: boone,
+                open: true,
+                items: vec![],
+            },
+            C::InvRefused {
+                actor: boone,
+                moves: vec![],
+            },
+        ] {
+            assert_eq!(
+                ask(0, m),
+                Verdict::Drop(Reason::Rule("companions: only the host tells the party")),
+                "the host's to tell"
+            );
+        }
+        assert_eq!(
+            ask(
+                0,
+                C::Stats {
+                    stats: vec![(5, 7.0)],
+                    perks: vec![]
+                }
+            ),
+            Verdict::Accept,
+            "what the guest is"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Stimpak {
+                    actor: boone,
+                    item: 0
+                }
+            ),
+            Verdict::Drop(Reason::Bounds),
+            "no item"
+        );
+        assert_eq!(
+            ask(
+                2,
+                C::Line {
+                    actor: boone,
+                    info: hire
+                }
+            ),
+            Verdict::Drop(Reason::Rule("companions: not for the host")),
+            "for another player"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Line {
+                    actor: boone,
+                    info: 0
+                }
+            ),
+            Verdict::Drop(Reason::Bounds),
+            "no line"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Line {
+                    actor: 0,
+                    info: hire
+                }
+            ),
+            Verdict::Drop(Reason::Bounds),
+            "no companion"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Wheel {
+                    actor: boone,
+                    command: 8
+                }
+            ),
+            Verdict::Drop(Reason::Bounds),
+            "no such button"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Line {
+                    actor: 0xDEAD_BEEF,
+                    info: hire
+                }
+            ),
+            Verdict::Drop(Reason::Rule("companions: not a placed actor")),
+            "not an actor the host knows"
+        );
+        assert_eq!(
+            ask(
+                0,
+                C::Line {
+                    actor: 0xFF00_0123,
+                    info: hire
+                }
+            ),
+            Verdict::Drop(Reason::Unknown),
+            "made at run time"
+        );
+        // The party, the offers and the answers are the host's to tell, never a guest's.
+        for m in [
+            C::Party {
+                led: vec![(boone, 1, 0)],
+                perks: vec![1],
+            },
+            C::Offers {
+                actor: boone,
+                infos: vec![hire],
+            },
+            C::Answer {
+                actor: boone,
+                info: hire,
+                answer: Answer::Joined,
+            },
+        ] {
+            assert_eq!(
+                ask(0, m),
+                Verdict::Drop(Reason::Rule("companions: only the host tells the party"))
+            );
+        }
+        assert_eq!(
+            check_forms(
+                &acts,
+                1,
+                game::COMPANION,
+                0,
+                vec![1, 2, 3],
+                now + Duration::from_secs(900)
+            ),
+            Verdict::Drop(Reason::Rule("companions: unreadable"))
+        );
+        // A flood is kept to the rate.
+        let flood = |i: u64| {
+            check_forms(
+                &acts,
+                3,
+                game::COMPANION,
+                0,
+                C::Wheel {
+                    actor: boone,
+                    command: 1,
+                }
+                .encode(),
+                now + Duration::from_millis(i),
+            )
+        };
+        let verdicts: Vec<Verdict> = (0..8).map(flood).collect();
+        assert!(
+            verdicts[..6].iter().all(|v| *v == Verdict::Accept),
+            "the burst"
+        );
+        assert_eq!(verdicts[7], Verdict::Drop(Reason::Rate), "past it");
+    }
+
+    #[test]
     fn an_unknown_reference_is_not_a_bad_message() {
         let mut g = nvf_coop::guard::Guard::default();
         g.note(nvf_coop::guard::Kind::State, Reason::Unknown, Some(1));
@@ -483,6 +964,67 @@ mod tests {
         assert_eq!(check(&acts, 2, game::SOCIAL, 0, thrown([-226, 226, 180]), now), Verdict::Accept);
         assert_eq!(check(&acts, 2, game::SOCIAL, 0, thrown([0, 0, 50_000]), now), Verdict::Drop(Reason::Bounds), "faster than a duel throws");
         assert_eq!(check(&acts, 3, game::SOCIAL, 0, thrown([0, 0, 10]), now), NO_SUCH, "not in the duel");
+    }
+
+    #[test]
+    fn a_caravan_deck_is_checked_as_caravan_cards_not_as_inventory_items() {
+        let open = Open::default();
+        open.set_extra(true);
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 6;
+        open.invited(nonce, 1, 2);
+        let deck = |cards: Vec<u32>| Msg::CaravanDeck { nonce, page: 0, pages: 1, cards }.encode();
+        // 0x300..0x400 are cards in the test's load order, and are not items.
+        assert_eq!(check_forms(&acts, 1, game::SOCIAL, 2, deck(vec![0x300, 0x301, 0x3FF]), now), Verdict::Accept, "cards the load order has");
+        assert_eq!(check_forms(&acts, 1, game::SOCIAL, 2, deck(vec![0x300, 0x100]), now + Duration::from_secs(5)), Verdict::Drop(Reason::Bounds), "an item is no card");
+        assert_eq!(check_forms(&acts, 1, game::SOCIAL, 2, deck(vec![0x300, 0x9999]), now + Duration::from_secs(10)), Verdict::Drop(Reason::Bounds), "a form it does not have");
+    }
+
+    #[test]
+    fn a_caravan_move_may_go_deep_and_only_the_inviter_announces_the_stake() {
+        use nvf_play::coop_social::wire::CaravanMove;
+        let open = Open::default();
+        open.set_extra(true);
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 5;
+        open.invited(nonce, 1, 2);
+        let mv = |on| Msg::CaravanMove { nonce, mv: CaravanMove::Play { card: 3, side: 1, track: 2, on } }.encode();
+        for on in [None, Some(0), Some(16), Some(17), Some(60)] {
+            assert_eq!(check(&acts, 1, game::SOCIAL, 2, mv(on), now), Verdict::Accept, "a legal place {on:?}");
+        }
+        let off_board = Msg::CaravanMove { nonce, mv: CaravanMove::Play { card: 9, side: 1, track: 2, on: None } }.encode();
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, off_board, now), Verdict::Drop(Reason::Bounds));
+        let bet = |funds, offer, agreed| Msg::CaravanBet { nonce, funds, offer, agreed }.encode();
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, bet(100, Some(40), true), now), Verdict::Accept, "the inviter agrees");
+        assert_eq!(check(&acts, 2, game::SOCIAL, 1, bet(100, Some(40), true), now), Verdict::Drop(Reason::Bounds), "the other cannot announce");
+        assert_eq!(check(&acts, 2, game::SOCIAL, 1, bet(100, Some(40), false), now), Verdict::Accept, "but may offer");
+        assert_eq!(check(&acts, 2, game::SOCIAL, 1, bet(30, Some(40), false), now), Verdict::Drop(Reason::Bounds), "more than it holds");
+    }
+
+    #[test]
+    fn a_caravan_invitation_is_dropped_while_the_extra_games_are_off() {
+        use nvf_play::coop_social::wire::{CaravanMove, Kind};
+        let open = Open::default();
+        let acts = host_rules(open.clone());
+        let now = Instant::now();
+        let nonce = 1 << 12 | 7;
+        let invite = |kind| Msg::Invite { kind, nonce }.encode();
+        let off = Verdict::Drop(Reason::Rule("social: the extra co-op games are off"));
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Caravan), now), off, "off by default");
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Duel), now + Duration::from_secs(2)), Verdict::Accept, "duels are not gated: they are NVForever's own");
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Trade), now + Duration::from_secs(4)), Verdict::Accept, "trades too");
+        open.invited(nonce, 1, 2);
+        let mv = Msg::CaravanMove { nonce, mv: CaravanMove::Play { card: 3, side: 1, track: 2, on: None } }.encode();
+        let bet = Msg::CaravanBet { nonce, funds: 10, offer: None, agreed: false }.encode();
+        // A game already begun carries on whatever the row says now.
+        for blob in [mv.clone(), bet] {
+            assert_eq!(check(&acts, 1, game::SOCIAL, 2, blob, now), Verdict::Accept);
+        }
+        open.set_extra(true);
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, mv, now), Verdict::Accept, "on: the host lets it through");
+        assert_eq!(check(&acts, 1, game::SOCIAL, 2, invite(Kind::Caravan), now + Duration::from_secs(6)), Verdict::Accept);
     }
 
     #[test]

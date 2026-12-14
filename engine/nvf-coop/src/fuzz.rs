@@ -19,7 +19,7 @@ use proptest::prelude::*;
 
 use crate::action::Action;
 use crate::guard::Guard;
-use crate::net::{self, MAGIC, VERSION};
+use crate::net::{self, MAGIC};
 use crate::noise::{Identity, Opened, Secure};
 use crate::online::parse_probe;
 use crate::progress::{self, Item};
@@ -70,6 +70,9 @@ fn check_item(item: &[u8], guard: &mut Guard, now: Instant) -> Result<(), TestCa
     if let Some(l) = repl::unpack_loose(item) {
         prop_assert_eq!(repl::unpack_loose(&repl::pack_loose(&l)), Some(l));
     }
+    if let Some(b) = repl::unpack_blast(item) {
+        prop_assert_eq!(repl::unpack_blast(&repl::pack_blast(&b)), Some(b));
+    }
     if let Some(es) = repl::unpack_effects(item) {
         let back: Vec<_> = repl::pack_effects(&es, usize::MAX).iter().flat_map(|i| repl::unpack_effects(i).unwrap()).collect();
         prop_assert_eq!(back, es);
@@ -110,7 +113,6 @@ proptest! {
     fn session_messages_take_any_bytes(raw in prop::collection::vec(any::<u8>(), 0..200)) {
         let _ = net::decode(&raw);
         let mut b = MAGIC.to_vec();
-        b.push(VERSION);
         b.extend_from_slice(&raw);
         let _ = net::decode(&b);
     }
@@ -120,7 +122,7 @@ proptest! {
     #[test]
     fn session_messages_round_trip(body in body(), at in any::<prop::sample::Index>(), x in 1u8..=255) {
         for kind in 0..=255u8 {
-            let head = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], VERSION, kind];
+            let head = [MAGIC[0], MAGIC[1], MAGIC[2], MAGIC[3], MAGIC[4], kind];
             for b in prefixes(&head, &body) {
                 let Some(m) = net::decode(&b) else { continue };
                 let enc = net::encode(&m);
@@ -240,7 +242,6 @@ proptest! {
     fn probes_take_any_bytes(raw in prop::collection::vec(any::<u8>(), 0..40), kind in any::<u8>()) {
         let _ = parse_probe(&raw);
         let mut b = MAGIC.to_vec();
-        b.push(VERSION);
         b.push(kind);
         b.extend_from_slice(&raw);
         if let Some((k, _, _)) = parse_probe(&b) {

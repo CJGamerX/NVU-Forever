@@ -47,8 +47,8 @@ order (and the targets of the `"first"`/`"second"` filters, §3).
 | OnCombatEnd | target (actor) | ender (actor) | |
 | OnDeath | killed (actor) | killer (actor) | |
 | OnDrop | dropper | the dropped world reference | fires with `GetSelfAlt == 0`, `(dropper, worldRef)` [observed: 2026-11-24, Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, ShowOffNVSE 184, `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters, `tools/capture/nvse/catalogs/wave6d1_showoff_xnvse_events_observed.json` probe `w6d1_09_on_drop_and_xnvse_on_add`: `drp(n=1,a1P=1,a2Ref=1,sP=0,s0=1)`; no DLL, PDB, or third-party source consulted]; not when moving items between containers in the inventory menu, unlike the OnDrop block |
-| OnHit | target (any reference) | attacker: an actor, or the projectile when the target is not an actor and the weapon is not melee/unarmed | runs **before damage**, unlike the OnHit block |
-| OnHitWith | target | weapon (base form) | runs before damage |
+| OnHit | target (any reference) | attacker: an actor, or the projectile when the target is not an actor and the weapon is not melee/unarmed | runs **before damage**, unlike the OnHit block; NVForever: after JIP's hit handlers, before the damage (`Game::hit`, #7373) [hypothesis: that order]; also on a hit on a corpse, as the block [documented: GECK wiki OnHit, "Still runs on dead actors"] (#7374) |
+| OnHitWith | target | weapon (base form) | runs before damage; as OnHit (#7373, #7374) |
 | OnLoad | the reference | the same | |
 | OnMagicEffectHit | target | base effect | |
 | OnMurder | murdered (actor) | murderer (actor) | |
@@ -352,6 +352,17 @@ another acquisition; leaving to no target updates the getter without an On event
 acquiring a reference after that gap produces a new event. The callback sees the
 new reference through GetCrosshairRef. None of this per-transition behaviour has
 been observed in the original game; the page only says a new reference raises it.
+
+[design, #5901] Before OnCrosshairOn for an item, the activation ray's own
+reference supplies the formatted HUDMainMenu/Info value and weight strings.
+The pending HUD snapshot is applied first so a synchronous query sees the new
+figures. OnCrosshairOff runs before that preview and reads the outgoing HUD
+values. Visibility and ordinary prompt rendering stay with the HUD writer.
+If the settled HUD writes no prompt (including disabled interaction, scope or
+true-sights suppression, and rollover suppression), it restores the prior
+retained value and weight strings. An explicit intervening script write to
+either string survives suppression, even if it wrote the same text as the
+preview. When a prompt is written, it supplies the ordinary HUD strings.
 
 [design] The existing JohnnyGuitar callback remains before getter publication. The
 newly added event runs before the normal Scripts set. Plain then type-qualified

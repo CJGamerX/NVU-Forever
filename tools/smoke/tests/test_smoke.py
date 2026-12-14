@@ -20,7 +20,7 @@ sys.path.insert(0, str(HERE))
 from smoke import choose, cli, front  # noqa: E402
 from smoke.expect import Expect, ScenarioError, check_forbid, check_one, check_order  # noqa: E402
 from smoke.plan import merge, plan, shift  # noqa: E402
-from smoke.runner import FROM_SCRIPTS, Locks, Queue, aid_free_environ, game_env, judge  # noqa: E402
+from smoke.runner import FROM_SCRIPTS, MUTE, Locks, Queue, aid_free_environ, game_env, judge  # noqa: E402
 from smoke.scenarios import Timed, load, load_text  # noqa: E402
 
 LOG = [
@@ -200,7 +200,7 @@ class ScenarioFileTests(unittest.TestCase):
             load_text(text)
 
     def test_repo_scenario_file(self):
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         self.assertGreater(len(suite.scenarios), 40)
         for s in suite.scenarios:
             self.assertTrue(s.source, s.name)
@@ -216,7 +216,7 @@ class ScenarioFileTests(unittest.TestCase):
             return r.stdout.split()
 
         files = ls() + ls("--others", "--exclude-standard")
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         dead = [(s.name, g) for s in suite.scenarios for g in s.paths if not any(choose.matches(f, [g]) for f in files)]
         dead += [(c.name, g) for c in suite.checks for g in c.paths if not any(choose.matches(f, [g]) for f in files)]
         self.assertEqual(dead, [])
@@ -481,6 +481,55 @@ class JudgeTests(unittest.TestCase):
         v = judge(s, LOG, 0, platform="windows")
         self.assertEqual((v.status, v.xpass), ("PASS", []))
 
+    def test_exit_code_mark_is_known_only_where_named(self):
+        # #5282: a crash at exit (-11) that is a known bug must not fail the run where marked.
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11')
+        v = judge(s, LOG, -11, platform="linux")
+        self.assertEqual((v.status, [(o.what, o.known) for o in v.failures]), ("KNOWN", [("exit", "bug 2")]))
+        v = judge(s, LOG, -11, platform="windows")
+        self.assertEqual((v.status, [o.known for o in v.failures]), ("FAIL", [None]))
+
+    def test_exit_code_mark_reports_a_pass_where_named(self):
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11')
+        v = judge(s, LOG, 0, platform="linux")
+        self.assertEqual((v.status, v.xpass), ("PASS", ["exit code 0"]))
+        v = judge(s, LOG, 0, platform="windows")
+        self.assertEqual((v.status, v.xpass), ("PASS", []))
+
+    def test_exit_code_mark_does_not_cover_a_launch_error(self):
+        s = self.suite('exit_known_failing = "bug 2"\nknown_exit = -11')
+        self.assertEqual(judge(s, LOG, None, "timed out", platform="linux").status, "FAIL")
+
+    def test_xpass_note_is_printed_beside_a_pass_to_drop(self):
+        # #5282: a mark that passes by chance (1 run in 10) says how many passes it needs.
+        import types
+        from smoke.runner import report
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11\nxpass_note = "only after 10 passes in a row"')
+        v = judge(s, LOG, 0, platform="linux")
+        out = []
+        report(v, types.SimpleNamespace(name="a", shared=False), 1.0, Path("x.log"), say=out.append)
+        self.assertIn("      now passes, drop its known_failing: 'exit code 0' (only after 10 passes in a row)", out)
+        v = judge(s, LOG, -11, platform="linux")
+        out = []
+        report(v, types.SimpleNamespace(name="a", shared=False), 1.0, Path("x.log"), say=out.append)
+        self.assertFalse(any("10 passes" in line for line in out), out)
+
+    def test_exit_code_mark_covers_only_the_known_code(self):
+        # Another failing code under the mark (an error exit after the clean-exit line) fails.
+        s = self.suite('exit_known_failing = { linux = "bug 2" }\nknown_exit = -11')
+        v = judge(s, LOG, 1, platform="linux")
+        self.assertEqual((v.status, [o.known for o in v.failures]), ("FAIL", [None]))
+        v = judge(s, LOG, -6, platform="linux")
+        self.assertEqual(v.status, "FAIL")
+
+    def test_exit_code_mark_syntax(self):
+        with self.assertRaises(ScenarioError):
+            self.suite('exit_known_failing = { linnux = "why" }\nknown_exit = -11')
+        with self.assertRaises(ScenarioError):
+            self.suite('exit_known_failing = "why"')
+        with self.assertRaises(ScenarioError):
+            self.suite('known_exit = -11')
+
     def test_plain_string_is_known_on_every_platform(self):
         s = self.suite('expect = [{ text = "music summary: 9 started", known_failing = "bug 1" }]')
         for platform in ("linux", "windows", "macos"):
@@ -500,12 +549,12 @@ class JudgeTests(unittest.TestCase):
 
 class RoySayPauseTests(unittest.TestCase):
     def setUp(self):
-        self.scenario = load(HERE / "scenarios.toml").by_name()["roy-say-pause-resume"]
+        self.scenario = load(HERE / "scenarios").by_name()["roy-say-pause-resume"]
 
     def test_say_and_pause_inputs_share_the_world_clock(self):
         # [design, #2714: nvf-play/script.rs, test_aid.rs] SCRIPT and KEYS use
         # world_secs; PAUSE uses elapsed_secs and can open before a late Say.
-        launch, = plan(load(HERE / "scenarios.toml"), [self.scenario])
+        launch, = plan(load(HERE / "scenarios"), [self.scenario])
         env = game_env(launch)
         self.assertEqual(env[FROM_SCRIPTS], "1")
         self.assertNotIn("NVF_PLAY_TEST_PAUSE", env)
@@ -533,10 +582,26 @@ class GameEnvTests(unittest.TestCase):
                           + game("v", env='{ NVF_PLAY_TEST_SHOTS = "3" }')
                           + game("old", args='["--play"]', env=f'{{ {FROM_SCRIPTS} = "0" }}'))
         p, v, old = plan(suite, suite.scenarios)
-        self.assertEqual(game_env(p), {"NVF_PLAY_TEST_CONSOLE": "3:tgm", FROM_SCRIPTS: "1"})
+        self.assertEqual(game_env(p), {"NVF_PLAY_TEST_CONSOLE": "3:tgm", FROM_SCRIPTS: "1", MUTE: "1"})
         self.assertNotIn(FROM_SCRIPTS, game_env(v))  # no --play: no scripts to wait for
         self.assertEqual(game_env(old)[FROM_SCRIPTS], "0")  # a scenario keeps the old clock
         self.assertNotIn(FROM_SCRIPTS, p.env)  # the plan itself is unchanged
+
+    def test_every_game_launch_starts_muted_unless_the_run_or_the_scenario_is_audible(self):
+        suite = load_text(game("p", args='["--play"]') + game("v", env='{ NVF_PLAY_TEST_SHOTS = "3" }')
+                          + game("heard", args='["--play"]', env=f'{{ {MUTE} = "0" }}'))
+        p, v, heard = plan(suite, suite.scenarios)
+        self.assertEqual(game_env(p)[MUTE], "1")  # a `--play` launch
+        self.assertEqual(game_env(v)[MUTE], "1")  # and any other game launch
+        self.assertNotIn(MUTE, game_env(p, audible=True))  # `run --audible`
+        self.assertEqual(game_env(p, audible=True)[FROM_SCRIPTS], "1")  # the rest is the same
+        self.assertEqual(game_env(heard)[MUTE], "0")  # a scenario that is to be heard keeps it
+        self.assertNotIn(MUTE, p.env)  # the plan itself is unchanged
+        # The switch reaches the launches: `run --audible` makes the run's Env audible.
+        with tempfile.TemporaryDirectory() as d:
+            base = ["run", "--only", "p", "--repo", d, "--out", d, "--exe", "x.exe", "--data", "D", "--fnvtool", "t.exe"]
+            self.assertFalse(cli.resolve(cli.parser().parse_args(base), suite, print).audible)
+            self.assertTrue(cli.resolve(cli.parser().parse_args([*base, "--audible"]), suite, print).audible)
 
     def test_the_callers_switch_does_not_leak_in(self):
         os.environ[FROM_SCRIPTS] = "1"
@@ -594,7 +659,7 @@ class PlatformTests(unittest.TestCase):
         """The signal line is Linux's, the minidump Windows': on the owner's Windows smoke
         machine the Linux one would end with 0xC0000005 and fail both its expectations, and
         every later change to crash.rs would select it there again."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         by_name = suite.by_name()
         self.assertEqual(by_name["native-crash-signal"].platforms, ["linux"])
         self.assertEqual(by_name["native-crash-dump"].requires, ["WINDIR"])
@@ -691,7 +756,7 @@ class RequiresTests(unittest.TestCase):
     def test_repo_developer_aid_scenarios(self):
         """A scenario of the volumetric clouds or the light in the air that sets a developer aid (a debug variable a release
         build does not read: engine/nvforever/src/dev_aids.rs) says which build it is for."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         aids = ("NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS", "NVF_PLAY_DEBUG_MEDIUM", "NVF_PLAY_DEBUG_FAIR_SUN", "NVF_PLAY_DEBUG_CLOUD_SHADOWS_SOURCE",
                 "NVF_PLAY_DEBUG_SOLID_CORES", "NVF_PLAY_TEST_SHOT_DIFF")
         using = [s for s in suite.scenarios if any(k.startswith(aids) for k in s.env)]
@@ -710,7 +775,7 @@ class RequiresTests(unittest.TestCase):
     def test_repo_dlss_scenarios(self):
         """Every DLSS hardware scenario waits for NVF_DLSS_DIR and inherits it; dlss-no-files
         runs everywhere on the empty fixture, which holds none of DLSS's four files."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         # The download's scenarios name folders of their own (test_repo_dlss_download_scenarios).
         dlss = {s.name: s for s in suite.scenarios if s.name.startswith("dlss-") and not s.name.startswith("dlss-download-")}
         self.assertIn("dlss-no-files", dlss)
@@ -734,7 +799,7 @@ class RequiresTests(unittest.TestCase):
         whose name starts smoke-dlss- (the only folders the aid's clear empties); the ones
         that need no network download from this machine only, the real ones wait for
         NVF_DLSS_DOWNLOAD_REAL."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         down = {s.name: s for s in suite.scenarios if s.name.startswith("dlss-download-")}
         self.assertEqual(set(down), {"dlss-download-decline", "dlss-download-offline", "dlss-download-404",
                                      "dlss-download-real", "dlss-download-real-restart"})

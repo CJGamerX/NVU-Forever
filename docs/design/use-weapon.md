@@ -28,7 +28,10 @@ no damage off.
   stand reference (at walking pace), or puts it in place at once when it is there, has
   no stand, or has no way there. While a script's use lasts it holds the actor: its
   package's doings, its search and its fight wait (`alert_step` is skipped). When the
-  use is gone, the actor takes up its package again (`AiEvent::WeaponUseOver`).
+  use is gone, the actor takes up its package again (`AiEvent::WeaponUseOver`). Put
+  elsewhere by a script (`Ai::relocate`), or its package changed or taken up afresh, the
+  actor sees its use afresh and walks to its stand again, holding its shots meanwhile
+  (#7057) [design].
 - **In place** the actor turns to its target at the standing turn rate (a package's use
   only out of combat, unless the package has Continue During Combat).
 - **A rooted actor** (`Ai::root`: an Immobile turret, a creature without movement
@@ -223,7 +226,7 @@ melee fighters (docs/design/combat-ai.md §14.4, §15; `npc_combat`):
 - Unit tests: `fnv_game::use_weapon` (volleys and pauses), `crates/fnv-ai/tests/carry.rs`
   (a package walks to its place, faces its target, meets its goal when spent; the function
   walks the actor to its stand reference and back to its package after).
-- Smoke scenario `use-weapon` (tools/smoke/scenarios.toml): Violet fires three always-hit,
+- Smoke scenario `use-weapon` (tools/smoke/scenarios/): Violet fires three always-hit,
   harmless shots at the player from her own place; all three land, the player is not hurt,
   she goes back to her package.
 - Unit test `a_melee_use_closes_in_on_its_target_within_its_reach` (`crates/fnv-ai/tests/carry.rs`):

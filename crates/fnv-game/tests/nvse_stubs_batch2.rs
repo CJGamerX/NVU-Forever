@@ -5,6 +5,9 @@
 
 use crate::common;
 
+#[path = "nvse_stubs_batch2/setpersistent_save.rs"]
+mod setpersistent_save;
+
 use common::*;
 use fnv_esm::raw::Subrecord;
 use fnv_esm::{LoadOrder, Plugin, Schema};
@@ -240,7 +243,11 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let plugins = vec![Plugin::parse(&plugin_bytes(), "NvseStubsBatch2.esm".into()).unwrap()];
-    let lo = LoadOrder::new(&plugins).unwrap();
+    fixture_from_plugins(&plugins)
+}
+
+fn fixture_from_plugins(plugins: &[Plugin]) -> Fixture {
+    let lo = LoadOrder::new(plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
     let j: Json = serde_json::from_str(&std::fs::read_to_string(&p).unwrap()).unwrap();
@@ -295,7 +302,7 @@ fn set_persistent_toggles_flag_and_reaches_all_consumers() {
 
     // Set another flag bit first to ensure SetPersistent preserves unrelated record flags.
     q(&mut g, "TempCrateRef.SetReferenceFlag 64 1");
-    assert_eq!(num(&mut g, "TempCrateRef.SetPersistent 1"), 0.0, "SetPersistent returns 0 [observed: gaps6]");
+    assert_eq!(num(&mut g, "TempCrateRef.SetPersistent 1"), 0.0, "NVForever keeps the legacy zero return");
     assert_eq!(num(&mut g, "TempCrateRef.IsPersistent"), 1.0);
     assert_eq!(num(&mut g, "TempCrateRef.GetReferenceFlag 1024"), 1.0);
     assert_eq!(num(&mut g, "TempCrateRef.GetReferenceFlag 64"), 1.0, "unrelated flag bit preserved");
@@ -388,10 +395,10 @@ fn set_persistent_ignores_unrelated_flag_writes_on_persistent_group_ref() {
     assert_eq!(num(&mut g, "PersistGroupOnlyRef.GetReferenceFlag 64"), 1.0);
 }
 
+// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+// contested-rule: set-persistent [observed: w4d_06_player_setpersistent_0] [hypothesis: the save keeps the change; the return value 0]
 #[test]
 fn player_set_persistent_zero_preserves_all_consumers() {
-    use fnv_game::functions::console::{persistent_ref_count, ConsoleCtx};
-
     let f = fixture();
     let mut g = game(&f);
 
@@ -399,7 +406,7 @@ fn player_set_persistent_zero_preserves_all_consumers() {
     assert_eq!(num(&mut g, "player.IsPersistent"), 1.0);
     assert_eq!(num(&mut g, "player.GetPermanent"), 1.0);
     assert_eq!(num(&mut g, "GetPermanent player"), 1.0);
-    let prc_before = persistent_ref_count(&mut g, &ConsoleCtx::default(), &[]).unwrap();
+    let prc_before = prc(&mut g);
     let walk_before = num(&mut g, "GetNumRefsInCell TestCell 200");
     let form_refs_before = num(&mut g, "Ar_Size (GetFormRefs TestCrate)");
 
@@ -412,10 +419,9 @@ fn player_set_persistent_zero_preserves_all_consumers() {
     assert_eq!(num(&mut g, "GetPermanent player"), 0.0);
     assert_eq!(num(&mut g, "GetNumRefsInCell TestCell 200"), walk_before, "ref walk already excludes player");
     assert_eq!(num(&mut g, "Ar_Size (GetFormRefs TestCrate)"), form_refs_before, "GetFormRefs unaffected");
-    let prc_after = persistent_ref_count(&mut g, &ConsoleCtx::default(), &[]).unwrap();
-    assert_eq!(prc_after, prc_before, "PersistentRefCount stays valid");
+    assert_eq!(prc(&mut g), prc_before - 1, "the nonpersistent player is excluded");
 
-    // Snapshot + restore resets session-only SetPersistent override back to default 1 (see docs/spec-notes/nvse-stubs-persistent-fall-spread-unique.md).
+    // An explicit clear of the player's default persistence is saved.
     let snap = g.snapshot();
     let mut restored = Game::restore(
         &f.data,
@@ -424,7 +430,9 @@ fn player_set_persistent_zero_preserves_all_consumers() {
         &snap,
     )
     .unwrap();
-    assert_eq!(num(&mut restored, "player.IsPersistent"), 1.0, "session-only override resets on load");
+    assert_eq!(num(&mut restored, "player.IsPersistent"), 0.0);
+    assert_eq!(num(&mut restored, "player.GetReferenceFlag 1024"), 0.0);
+    assert_eq!(prc(&mut restored), prc_before - 1);
 
     // Restore player persistence in the live session.
     assert_eq!(num(&mut g, "player.SetPersistent 1"), 0.0);
@@ -619,6 +627,36 @@ fn get_calculated_actor_spread_crippled_arms_across_anim_types() {
         let b = num(&mut g, "player.GetCalculatedActorSpread");
         assert!((b - want_b).abs() < 1e-6, "{weap_name} both arms = {b}, want {want_b}");
     }
+}
+
+/// Ignore Crippled Limbs (72) non-zero: crippled arms add no gun spread and crippled legs
+/// do not slow the actor, while the limbs still count as crippled [documented: GECK wiki
+/// Stats List] (issue #7380, gap 4).
+#[test]
+fn ignore_crippled_limbs_drops_spread_and_leg_penalties_but_keeps_the_limbs_crippled() {
+    use fnv_game::combat::{LEFT_ARM, LEFT_MOBILITY, RIGHT_ARM, RIGHT_MOBILITY};
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "player.SetActorValue Strength 6\nplayer.SetActorValue Guns 35\nplayer.AddItem TestRifle 1\nplayer.EquipItem TestRifle");
+    q(&mut g, "player.CrippleLimb 2\nplayer.CrippleLimb 3\nplayer.CrippleLimb 4\nplayer.CrippleLimb 5");
+    let p = FormId::PLAYER_REF;
+    // Both arms on a two-handed gun: +0.6 (0.225 + 0.75 * 0.6 = 0.675); both legs 0.75.
+    assert!((num(&mut g, "player.GetCalculatedActorSpread") - 0.675).abs() < 1e-6);
+    assert_eq!(g.leg_speed_mult(p), 0.75);
+    assert!(!g.ignores_crippled_limbs(p));
+    q(&mut g, "player.SetActorValue IgnoreCrippledLimbs 1");
+    assert!(g.ignores_crippled_limbs(p));
+    let spread = num(&mut g, "player.GetCalculatedActorSpread");
+    assert!((spread - 0.225).abs() < 1e-6, "no crippled-arm spread, got {spread}");
+    assert_eq!(g.leg_speed_mult(p), 1.0);
+    for limb in [LEFT_ARM, RIGHT_ARM, LEFT_MOBILITY, RIGHT_MOBILITY] {
+        assert!(g.is_crippled(p, limb), "limb {limb} still crippled");
+    }
+    assert_eq!(num(&mut g, "player.IsLimbCrippled 4"), 1.0);
+    // Back to 0: the penalties return.
+    q(&mut g, "player.SetActorValue IgnoreCrippledLimbs 0");
+    assert_eq!(g.leg_speed_mult(p), 0.75);
+    assert!((num(&mut g, "player.GetCalculatedActorSpread") - 0.675).abs() < 1e-6);
 }
 
 #[test]

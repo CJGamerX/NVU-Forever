@@ -460,6 +460,15 @@ impl FullDetailRing {
         self.radius == 0 || (self.spawning.is_empty() && !self.ahead.busy() && ring_cells(centre, loaded, self.radius).iter().all(|c| self.cells.contains_key(c)))
     }
 
+    /// Nothing of the ring is loading, fading or unloading: [`Self::idle`] around `centre`
+    /// (none indoors), every ring cell fully drawn and staying, none being spawned or
+    /// despawned, nothing read ahead. The benchmark's settings sweep waits for it before it
+    /// measures (#5229); the distant objects take the same cells' fades as movement
+    /// (distant_objects.rs `ring_moving`).
+    pub fn at_rest(&self, centre: Option<Grid>, loaded: i32) -> bool {
+        self.spawning.is_empty() && self.dying.is_empty() && !self.ahead.busy() && self.cells.values().all(RingCellState::full) && centre.is_none_or(|c| self.idle(c, loaded))
+    }
+
     /// Hide a ring cell and despawn it over the next frames; its idle rigs are stilled
     /// ([`fade_ring`]).
     fn retire(&mut self, commands: &mut Commands, e: Entity) {
@@ -646,7 +655,11 @@ pub fn stream(
     let tile = terrain.settings.tile;
     {
         let FullDetailRing { cells, spawning, ahead, .. } = ring;
-        let area = AheadArea { centre, inner: loaded + 1, ring: outer, start: idle && !streamer.ahead.busy(), deadline: Some(deadline) };
+        // [design] The ring's reads are far ones, behind the loaded cells' (`near: loaded`
+        // puts every cell of the ring beyond it). What its cells left behind still wait for
+        // is not given up here: the loaded cells' read-ahead may want the same models, and
+        // what it wants is not seen from here.
+        let area = AheadArea { centre, inner: loaded + 1, ring: outer, near: loaded, give_up: false, start: idle && !streamer.ahead.busy(), deadline: Some(deadline) };
         world::read_ahead_cells(&world, ahead, area, |c| cells.contains_key(c) || spawning.contains_key(c), &streamer.hide, ring_models, tile, &mut models);
     }
     if !idle {
@@ -693,7 +706,9 @@ pub fn stream(
     let mut missing: Vec<Grid> = want.into_iter().filter(|c| !ring.cells.contains_key(c) && !ring.spawning.contains_key(c)).collect();
     missing.sort_by_key(|&c| (streamer.loaded.contains_key(&c), order_key(c, centre)));
     for c in missing {
-        if Instant::now() >= deadline || !world::cell_ready(&world, &mut ring.ahead, c, &mut models) {
+        // Its models keep the far class the ring read them in (moved up within it).
+        let far = world::cell_priority(c, centre, loaded);
+        if Instant::now() >= deadline || !world::cell_ready(&world, &mut ring.ahead, c, &mut models, far) {
             // Drawn once read ahead (nearest first: a farther cell does not jump the queue).
             break;
         }

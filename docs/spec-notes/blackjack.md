@@ -64,6 +64,10 @@ Laid out in `schemas/fnv/objects.json` [documented: xEdit wbDefinitionsFNV.pas]:
 - **The shoe**: the casino's number of decks, shuffled; before a deal, when the dealt
   share has reached the casino's share, it is shuffled again [documented: §2; hypothesis:
   checked between rounds only].
+- **Luck**: away from 5, a card that would bust the player's hand (high Luck) or the
+  dealer's (low Luck) may go back into the shoe for another ([casino-luck.md](casino-luck.md)
+  §6; the Luck loading screen gives Luck a small effect on gambling [observed:
+  `fnvtool esm decode --edid LuckLoadScreen09`, LSCR 0x0002B39D]).
 - **Betting**: the bet starts at the table's minimum and moves by the steps of §5 between
   the minimum and the smaller of the maximum and the chips carried. The bet is taken from
   the chips as the cards are dealt [hypothesis].
@@ -166,6 +170,33 @@ numeric encoding.
   (625/1250/1875/2500), Atomic Wrangler (5000), and The Tops (5000/10000)].
 - A round that takes the earnings to the max ends the game: the menu closes after the round
   [hypothesis].
+
+### The winnings quest (comps)
+
+- Each casino's DATA names its winnings quest (`casino_winnings_quest`): Gomorrah
+  `vCasinoCompsGomorrah` 0x001607FF, The Tops `vCasinoCompsTheTops` 0x00145F88, the
+  Ultra-Luxe `VCasinoCompsUltraLuxe` 0x00160301, Vikki & Vance `vCasinoCompsVikkiAndVance`
+  0x00161E96, the Atomic Wrangler `vCasinoCompsAtomicWrangler` 0x001614E9 [observed:
+  `fnvtool esm decode` of the five CSNO records].
+- Each quest's script gives the comp of each level once: on `GetCasinoWinningsLevel` 1, 2,
+  3 and 4, with its own `smallfry`, `bigwinner`, `whale` and `banned` flags, it adds the
+  floor manager's Dialogue package (target the player, topic GREETING), whose GREETING
+  lines of the quest are conditioned on `GetCasinoWinningStage` == the level; the Atomic
+  Wrangler's adds the items itself [observed: decompiled SCPT 0x001614D4, 0x001607FE,
+  0x00145F89, 0x00161E90, 0x00161510].
+- The comp lines' end scripts set `bFloorManagerIncoming` to 0 and **stop** their quest
+  (`StopQuest`; the Ultra-Luxe's three, Gomorrah's four, The Tops' first two; Vikki &
+  Vance's lines too). No script in FalloutNV.esm starts any of the five again, sets
+  `bFloorManagerIncoming` to 1, or starts the Atomic Wrangler's and Vikki & Vance's at all
+  (neither is Start Game Enabled) [observed: every decompiled unit searched for
+  StartQuest/StopQuest of the five, #7219].
+- So the game itself starts the casino's winnings quest: NVForever starts it whenever the
+  player's winnings level there is 1 or more and it is not running, after a round or a
+  script's SetCasinoWinnings, SetCasinoWinningsLevel or SetCasinoBan
+  (`fnv_game::casino::start_winnings_quest`) [hypothesis, #7219: the data needs it for the
+  second and later comps and for the two quests nothing starts; when the original starts it
+  is observer check 7219-comp-quest-restart]. Starting it while the level stays is
+  harmless: the script's flags give each comp once and the lines are Say Once.
 
 ## 5. The menu (`menus\black_jack_menu.xml`)
 

@@ -388,6 +388,10 @@ fn follow_inventory(
         for e in &spawned.drawn {
             commands.entity(*e).insert(RefVisual(rig.reference));
         }
+        crate::codemod_visual::worn_model_extras(&mut commands, &spawned, rig.reference, &uses, |i| {
+            let part = &put_on.parts[part_index[i]];
+            world.actors.armors.contains_key(&part.form).then_some(part.form)
+        });
         let added = grouped(&put_on, &part_index, &spawned, pipboy);
         stats.parts_on += added.len();
         kept.extend(added);
@@ -532,7 +536,7 @@ pub(crate) mod tests {
             dt: 0.0, dr_raw: 0, power_armor: false, ragdoll_template: None, addons: vec![],
         });
         actors.weapons.insert(WEAPON, Weapon {
-            edid: None, model: None, anim_type: None, damage: 0, projectile: None,
+            edid: None, model: None, anim_type: None, damage: 10, projectile: None,
             explosion_damage: 0.0, skill: None, embedded: false, non_playable: false, not_for_npcs: false,
             first_person: None, first_person_model: None, mod_models: Default::default(),
             mod_first_person: Default::default(), mod_first_person_models: Default::default(),
@@ -642,12 +646,12 @@ pub(crate) mod tests {
         assert_eq!((a.weapon, a.weapon_mods), (Some(WEAPON), 5));
     }
 
-    fn words(out: &mut Vec<u8>, values: &[u32]) { out.extend(values.iter().flat_map(|v| v.to_le_bytes())); }
-    fn floats(out: &mut Vec<u8>, values: &[f32]) { out.extend(values.iter().flat_map(|v| v.to_le_bytes())); }
+    pub(crate) fn words(out: &mut Vec<u8>, values: &[u32]) { out.extend(values.iter().flat_map(|v| v.to_le_bytes())); }
+    pub(crate) fn floats(out: &mut Vec<u8>, values: &[f32]) { out.extend(values.iter().flat_map(|v| v.to_le_bytes())); }
 
     /// Synthetic NIF/KF containers using `schemas/nif` and the layout in
     /// `crates/fnv-nif/tests/synthetic.rs`; no game data or original binaries.
-    fn nif(blocks: &[(&str, Vec<u8>)], strings: &[&str]) -> Vec<u8> {
+    pub(crate) fn nif(blocks: &[(&str, Vec<u8>)], strings: &[&str]) -> Vec<u8> {
         fn string(out: &mut Vec<u8>, s: &str) { words(out, &[s.len() as u32]); out.extend(s.as_bytes()); }
         let mut out = b"Gamebryo File Format, Version 20.2.0.7\n".to_vec();
         words(&mut out, &[0x1402_0007]);
@@ -668,7 +672,7 @@ pub(crate) mod tests {
         out
     }
 
-    fn av_object(name: u32) -> Vec<u8> {
+    pub(crate) fn av_object(name: u32) -> Vec<u8> {
         let mut out = vec![];
         words(&mut out, &[name, 0, u32::MAX, 14]); // name, extras, controller, flags
         floats(&mut out, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0]);
@@ -744,6 +748,10 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn asset_fixture() -> (App, TestFiles) {
+        asset_fixture_with(|_| {})
+    }
+
+    pub(crate) fn asset_fixture_with(add_files: impl FnOnce(&std::path::Path)) -> (App, TestFiles) {
         use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
         use nvf_assets::{GameData, NifMaterial};
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
@@ -757,6 +765,7 @@ pub(crate) mod tests {
         for name in ["mtidle", "1hpholster", "2hrholster", "h2hholster"] {
             std::fs::write(dir.0.join("meshes").join(format!("{name}.kf")), idle_kf()).unwrap();
         }
+        add_files(&dir.0);
         let data = GameData::new(
             Arc::new(fnv_vfs::Vfs::open(&dir.0, &[]).unwrap()),
             Arc::new(fnv_nif::Schema::load_dir(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif")).unwrap()),
@@ -1004,7 +1013,7 @@ pub(crate) mod tests {
             in_persistent_group: false, pos: [0.0; 3], rot: [0.0; 3], scale: None, count: None, ammo: None,
             health: None, owner: None, lock: None, teleport: None, enable_parent: None, linked: None,
             patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
-            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false,
+            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None, radiation: None, radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         }
     }

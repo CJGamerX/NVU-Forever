@@ -5,10 +5,11 @@
 //!   [`refusal`]) and puts up the
 //!   question box ([`Popup`]): "Travel to …?" with Yes and No, or the
 //!   refusal's text with OK. The DATA page draws the box over the map and takes its keys
-//!   and clicks (`super::take_input`); Yes is a [`FastTravelGo`].
+//!   and clicks (`super::take_input`); Yes is a [`FastTravelConfirmed`].
 //! - [`go`] puts the Pip-Boy away and keeps the trip; once the game runs again
 //!   ([`depart`]) the trip goes out as a door's does (`crate::loading::TravelRequest`),
-//!   the clock moves on by the travel time ([`travel_hours`]) and the player's teammates
+//!   the clock moves on by the travel time ([`travel_hours`]; none in a co-op game,
+//!   [`trip_hours`]) and the player's teammates
 //!   come along (`fnv_game::Game::bring_teammates`).
 
 use super::{read, DataState};
@@ -31,7 +32,11 @@ use fnv_sim::FormId;
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct FastTravelAsk(pub u32);
 
-/// The player answered Yes: travel to this marker.
+/// The player answered Yes to the world map's travel question.
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
+pub struct FastTravelConfirmed(pub u32);
+
+/// A confirmed trip cleared the pre-travel callbacks and may now start.
 #[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct FastTravelGo(pub u32);
 
@@ -71,11 +76,11 @@ impl Refusal {
     }
 
     /// NVForever's own text where no plugin sets the setting [design: our own words,
-    /// #2984]; the script one is FalloutNV.esm's `sNoFastTravelScriptBlock` [observed].
+    /// #2984]; the script one stands in for `sNoFastTravelScriptBlock`, which FalloutNV.esm sets [observed].
     fn own_text(self) -> &'static str {
         match self {
             Refusal::Undiscovered => "That place has not been found yet.",
-            Refusal::Script => "Fast travel is currently unavailable from this location.",
+            Refusal::Script => "Fast travel is blocked here for now.",
             Refusal::Place => "Fast travel cannot start from here.",
             Refusal::InAir => "Fast travel needs ground under your feet.",
             Refusal::Combat => "Fast travel waits until the fight is over.",
@@ -166,6 +171,18 @@ pub fn travel_hours(distance: f32, walk: f32, time_scale: f64) -> f64 {
     distance as f64 / walk as f64 * time_scale / 3600.0
 }
 
+/// The game hours a fast travel takes on the clock: [`travel_hours`], but none when the
+/// player's tweak says so, and none in a co-op game (host or guest) [design: one shared
+/// clock for every player, so one player's trip never moves the others' day on; waits and
+/// sleep still do].
+pub fn trip_hours(no_travel_time: bool, co_op: bool, distance: f32, walk: f32, time_scale: f64) -> f64 {
+    if no_travel_time || co_op {
+        0.0
+    } else {
+        travel_hours(distance, walk, time_scale)
+    }
+}
+
 /// The game's TimeScale when the plugins lack the global [documented: GECK wiki
 /// TimeScale, default 30].
 const OWN_TIME_SCALE: f64 = 30.0;
@@ -236,6 +253,9 @@ fn setting_f32(sim: &SimState, name: &str) -> Option<f32> {
 /// Whether the player may travel to `m` by the scripts' and the markers' word: found,
 /// flagged Can Travel To, or made a target by ShowMap or ShowAllMapMarkers.
 fn travel_target(st: &DataState, script: Option<&ScriptState>, m: &read::Marker) -> bool {
+    if super::is_codemod_marker(m.form) {
+        return st.discovered.contains(&m.form) && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0);
+    }
     if let Some(rt) = script.and_then(|s| s.rt.as_ref()) {
         let id = FormId(m.form);
         if rt.game.marker_flags(id).is_some() {
@@ -269,7 +289,7 @@ pub fn answer(
     if st.markers.is_none() {
         st.markers = Some(read::markers(world.lo, world.schema, sim.refs));
     }
-    let Some(m) = st.markers.iter().flatten().find(|m| m.form == marker).cloned() else {
+    let Some(m) = st.find_marker(marker).cloned() else {
         warn!("fast travel: {} is not a named map marker", FormId(marker));
         return;
     };
@@ -362,7 +382,68 @@ struct Trip {
     hours: f64,
 }
 
-/// Yes: work out where the player arrives and how long it takes; put the Pip-Boy away.
+pub(in crate::pipboy) fn systems() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    (answer, approve_confirmed, go, depart).chain()
+}
+
+/// Resolve the linked arrival before offering the confirmed trip to ITR.
+fn approve_confirmed(
+    mut confirmed: MessageReader<FastTravelConfirmed>,
+    state: Option<Res<DataState>>,
+    mut sim: ResMut<SimState>,
+    phys: Res<PhysState>,
+    location: Res<Location>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut approved: MessageWriter<FastTravelGo>,
+) {
+    let Some(&FastTravelConfirmed(marker)) = confirmed.read().last() else { return };
+    let Some(st) = state.as_deref() else { return };
+    let Some(m) = st.find_marker(marker) else {
+        return;
+    };
+    let (world, pos) = if super::is_codemod_marker(marker) {
+        (Some(FormId(m.world)), m.pos)
+    } else {
+        let Some(dest) = destination(&mut sim, script.as_deref_mut(), marker) else {
+            warn!("fast travel: {} has no placed reference", FormId(marker));
+            return;
+        };
+        (dest.cell.and_then(|c| sim.refs.world_of(c)), dest.pos)
+    };
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        let distance = distance_to(st, &phys, &location, world.map(|w| w.0), pos);
+        if !crate::script::with_world(rt, &mut sim, |rt| rt.game.itr_pre_fast_travel_allows(FormId(marker), world, distance)) {
+            return;
+        }
+    }
+    approved.write(FastTravelGo(marker));
+}
+
+fn destination(sim: &mut SimState, script: Option<&mut ScriptState>, marker: u32) -> Option<&'static fnv_sim::refs::PlacedRef> {
+    let refs: &'static fnv_sim::RefTable = sim.refs;
+    let placed = refs.get(FormId(marker))?;
+    // The marker's linked reference is where the player arrives [documented: GECK wiki
+    // SetOnFastTravelEventHandler], else the marker [hypothesis]. SetLinkedReference's
+    // link comes first, as `fnv_game::Game::fast_travel` and GetLinkedRef read it, so the
+    // player and the teammates brought beside them land where the scripts said (#7058).
+    let linked = match script.and_then(|s| s.rt.as_mut()) {
+        Some(rt) => crate::script::with_world(rt, sim, |rt| rt.game.linked_ref(FormId(marker))),
+        None => placed.linked,
+    };
+    Some(linked.and_then(|l| refs.get(l)).unwrap_or(placed))
+}
+
+fn distance_to(state: &DataState, phys: &PhysState, location: &Location, world: Option<u32>, pos: [f32; 3]) -> f32 {
+    // Outdoors start at the player's feet. Indoors use their last outdoor position
+    // in the destination worldspace [design].
+    let from = match location.interior {
+        None => phys.player.as_ref().map(|c| c.feet),
+        Some(_) => state.outdoors.filter(|o| Some(o.0) == world).map(|o| o.1),
+    };
+    from.map_or(0.0, |f| (pos[0] - f[0]).hypot(pos[1] - f[1]))
+}
+
+/// Work out where the player arrives and how long it takes, then put the Pip-Boy away.
 #[allow(clippy::too_many_arguments)]
 pub fn go(
     mut goes: MessageReader<FastTravelGo>,
@@ -370,52 +451,51 @@ pub fn go(
     mut sim: ResMut<SimState>,
     phys: Res<PhysState>,
     location: Res<Location>,
+    mut script: Option<ResMut<ScriptState>>,
     mut pending: ResMut<Pending>,
     mut menu: MessageWriter<MenuInput>,
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, coop): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::coop_progress::CoopProgress>>),
 ) {
     let Some(&FastTravelGo(marker)) = goes.read().last() else { return };
-    let Some(m) = state.as_ref().and_then(|st| st.markers.iter().flatten().find(|m| m.form == marker).cloned()) else { return };
-    let placed = sim.refs.refs.get(&FormId(marker));
-    // The marker's linked reference is where the player arrives [documented: GECK wiki
-    // SetOnFastTravelEventHandler], else the marker [hypothesis].
-    let dest = placed.and_then(|r| r.linked).and_then(|l| sim.refs.refs.get(&l)).or(placed);
-    let Some(dest) = dest else {
-        warn!("fast travel: {} has no placed reference", FormId(marker));
-        return;
+    let Some(st) = state.as_deref() else { return };
+    let Some(m) = st.find_marker(marker) else { return };
+    let (world, interior, dest_pos, dest_rot, dest_id, dest_cell) = if super::is_codemod_marker(marker) {
+        let cell = sim.refs.world_cell_at(FormId(m.world), m.pos).map(|c| c.0);
+        (Some(m.world), None, m.pos, [0.0; 3], marker, cell)
+    } else {
+        let Some(dest) = destination(&mut sim, script.as_deref_mut(), marker) else { return };
+        let world = dest.cell.and_then(|c| sim.refs.world_of(c)).map(|w| w.0);
+        let interior = if world.is_some() { None } else { dest.cell.map(|c| c.0) };
+        (world, interior, dest.pos, dest.rot, dest.id.0, dest.cell.map(|c| c.0))
     };
-    let world = dest.cell.and_then(|c| sim.refs.cell_world.get(&c)).map(|w| w.0);
-    let interior = if world.is_some() { None } else { dest.cell.map(|c| c.0) };
-    // Where the walk starts: the player's feet outdoors, indoors where they were last
-    // outdoors in the destination's worldspace [design]; across worldspaces the places
-    // are compared as they stand [design].
-    let from = match location.interior {
-        None => phys.player.as_ref().map(|c| c.feet),
-        Some(_) => state.as_ref().and_then(|st| st.outdoors).filter(|o| Some(o.0) == world).map(|o| o.1),
-    };
-    let distance = from.map_or(0.0, |f| (dest.pos[0] - f[0]).hypot(dest.pos[1] - f[1]));
+    let distance = distance_to(st, &phys, &location, world, dest_pos);
     let scale = sim.world.time_scale().unwrap_or(OWN_TIME_SCALE);
     // The player's tweak: no time passes on the trip (and so no needs) [design: docs/design/tweaks.md].
-    let hours = if tweaks.as_ref().is_some_and(|t| t.no_travel_time) { 0.0 } else { travel_hours(distance, crate::player::MoveSpeeds::OBSERVED.walk, scale) };
-    let travel = Travel { world, interior, feet: dest.pos, heading_deg: crate::activate::outcome::heading_deg(dest.rot), pitch_deg: None };
+    // In a co-op game no time passes either: the clock is every player's (host or guest).
+    let co_op = coop.as_ref().is_some_and(|c| c.role != crate::coop_progress::Role::Solo);
+    let hours = trip_hours(tweaks.as_ref().is_some_and(|t| t.no_travel_time), co_op, distance, crate::player::MoveSpeeds::OBSERVED.walk, scale);
+    let travel = Travel { world, interior, feet: dest_pos, heading_deg: crate::activate::outcome::heading_deg(dest_rot), pitch_deg: None };
     info!(
         "fast travel: to {} ({}): arrive at {} {:?}, {:.0} units away, {hours:.2} hours on the clock",
         m.name,
         FormId(marker),
-        if dest.id.0 == marker { "the marker".to_string() } else { format!("its linked reference {}", dest.id) },
-        dest.pos,
+        if dest_id == marker { "the marker".to_string() } else { format!("its linked reference {}", FormId(dest_id)) },
+        dest_pos,
         distance
     );
     // The player's tweak: the trip takes a bottle [design: docs/design/tweaks.md].
     if tweaks.as_ref().is_some_and(|t| t.game.travel_costs_bottle) {
         if let Some(b) = travel_bottle(&mut sim) {
             let _ = sim.world.remove_item(FormId::PLAYER_REF, b, 1);
-            info!("fast travel: one {} taken for the trip (tweak)", sim.name(b).unwrap_or("bottle"));
+            info!("fast travel: one {} taken for the trip (tweak)", sim.name(b).as_deref().unwrap_or("bottle"));
         }
     }
-    pending.0 = Some(Trip { travel, distance, to: dest.id.0, cell: dest.cell.map(|c| c.0), rot: dest.rot, hours });
+    pending.0 = Some(Trip { travel, distance, to: dest_id, cell: dest_cell, rot: dest_rot, hours });
     menu.write(MenuInput(Command::Close));
 }
+
+#[cfg(test)]
+mod itr_pre_fast_travel_tests;
 
 /// Once the game runs again: the trip goes out behind the loading screen, the clock moves
 /// on and the teammates come along.
@@ -531,6 +611,10 @@ mod tests {
     fn travel_time_is_the_walk_at_timescale() {
         // 86.8 units a second for 3600 real seconds is one game hour at TimeScale 1.
         assert!((travel_hours(86.8 * 3600.0, 86.8, 1.0) - 1.0).abs() < 1e-5);
+        // Co-op (host or guest) and the player's tweak: none; single player: as walked.
+        assert_eq!(trip_hours(false, true, 86.8 * 3600.0, 86.8, 1.0), 0.0);
+        assert_eq!(trip_hours(true, false, 86.8 * 3600.0, 86.8, 1.0), 0.0);
+        assert!((trip_hours(false, false, 86.8 * 3600.0, 86.8, 1.0) - 1.0).abs() < 1e-5);
         assert!((travel_hours(86.8 * 120.0, 86.8, 30.0) - 1.0).abs() < 1e-5);
         assert_eq!(travel_hours(1000.0, 86.8, 30.0), 0.0);
     }
