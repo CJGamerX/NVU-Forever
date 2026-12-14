@@ -74,7 +74,7 @@ python -m unittest discover -s tools/release/tests
 With the game installed, two more checks run against your own data:
 
 ```bash
-# Smoke tests: short game runs described as data in tools/smoke/scenarios.toml; picks the
+# Smoke tests: short game runs described as data in tools/smoke/scenarios/; picks the
 # scenarios your branch's changed files call for and prints one line per scenario.
 python tools/smoke plan
 python tools/smoke run --exe engine/target/release/nvforever.exe --data "$D" --fnvtool target/release/fnvtool.exe
@@ -129,6 +129,25 @@ schtasks /Create /TN "NVForever main smoke" /SC DAILY /ST 02:00 /TR "python C:\p
 ```
 
 A stable release is cut only from a commit this run passed on (releasing.md).
+
+### Tests that need game data (#7913)
+
+About two dozen Rust test files check the engine against the game's own data (dialogue,
+caravan, radio, crippled limbs, quest markers, hit effects, the `coop_*_data` tests, the
+voice and head files). They are listed, with the command for each, in
+[game-data-tests.md](game-data-tests.md). Without game data each prints
+`game-data test skipped: <test>: <reason>` and passes, so the push checks and CI run them
+as skips. On a machine with the game, run them all with `NVF_REQUIRE_GAME_DATA=1`, which
+lets a skip fail: the commands are in [game-data-tests.md](game-data-tests.md#running-them)
+(kept there, out of this page's command blocks, which list only the push checks).
+
+**Nothing runs them on a schedule yet.** A scheduled GitHub Actions job cannot: the hosted
+runners have no game data, and the data may not be uploaded to them (the charter). The
+route proposed is the owner's machine: the nightly run on main above (`main_run.py`)
+gets a step that runs the first command of game-data-tests.md, with `NVF_REQUIRE_GAME_DATA=1`, in its worktree
+and reports a failure the way it reports a new smoke failure. A self-hosted runner on a
+machine with the game installed would do the same from a workflow; either is the owner's
+decision.
 
 ## Running
 
@@ -305,7 +324,7 @@ schemas/nif/    NIF block layouts as data (fnv.nif.schema/1)
 schemas/script/ script function catalogue as data
 parity-lab/     oracle-vs-candidate differential testing (Python stdlib)
 tools/capture/  independent readers, in-game capture plugin and jobs, xEdit export
-tools/smoke/    smoke runner: game-run scenarios as data (scenarios.toml)
+tools/smoke/    smoke runner: game-run scenarios as data (scenarios/, one file each)
 tools/stress/   stress tests: long runs looking for crashes, hangs, leaks, slow frames
 tools/play/     playtest launchers (Play.ps1: the game at named places)
 tools/release/  launchers and notes packed into the release archives (cutting a release: docs/releasing.md)

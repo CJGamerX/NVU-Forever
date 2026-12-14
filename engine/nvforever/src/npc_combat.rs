@@ -1997,6 +1997,10 @@ pub(crate) fn fight(
                         still.push(id);
                     }
                 }
+                // Lost (its detection's memory over) or its foe gone from the drawn
+                // area, a flight's last cornering ends: the foe coming back corners it
+                // anew (`Game::threat_gone`, #7930).
+                g.threat_gone(me);
                 continue;
             };
             if let Some(x) = f.fighters.get_mut(&id) {
@@ -2229,12 +2233,15 @@ pub(crate) fn fight(
                 Some(fl) => {
                     // Its foe, seen, within the boost radius corners it once, not on every
                     // update it stays there: again after the flee wait, a fresh hit or the
-                    // foe leaving the radius (`Game::cornered_anew`, #7053).
-                    let near = sees_now && away <= gs.flee_boost_radius;
+                    // foe leaving the radius (`Game::cornered_anew`, #7053). Out of sight
+                    // but still within the radius it is not cornered anew, and the last
+                    // cornering stands (#7930): the radius is the foe's distance, sight
+                    // only whether it corners now.
+                    let in_radius = away <= gs.flee_boost_radius;
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
                         let hurt = health < at_spot - 0.5;
-                        let cornered = g.cornered_anew(me, near, hurt);
+                        let cornered = g.cornered_anew(me, in_radius, sees_now, hurt);
                         let waited = g.time - arrived >= gs.flee_wait;
                         // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
                         // checks again; only hurt or cornered raise its confidence first
@@ -2261,7 +2268,7 @@ pub(crate) fn fight(
                     } else {
                         // On its way: never cornered, but the foe out of the radius ends
                         // the last cornering.
-                        g.cornered_anew(me, near, false);
+                        g.cornered_anew(me, in_radius, sees_now, false);
                     }
                 }
                 // A coward or a child checks at once, hurt or not (`Game::always_flees`,
