@@ -178,9 +178,12 @@ pub const GLANCE_SWAY: f32 = 0.35;
 pub const GLANCE_SCALE: f32 = 0.46;
 pub const GLANCE_SHIFT: Vec2 = Vec2::new(-7.2, -1.9);
 
-/// [`GLANCE_SCALE`] and [`GLANCE_SHIFT`].
-fn glance_frame() -> (f32, Vec2) {
-    (GLANCE_SCALE, GLANCE_SHIFT)
+/// [`GLANCE_SCALE`] and [`GLANCE_SHIFT`] for the first-person glance size chosen (Gameplay: Pip-Boy glance
+/// size, first person, #6621) and the view's vertical field of view `vfov` (radians, the camera's own): the
+/// screen drawn that much bigger, and kept in the lower left at any field of view
+/// (`nvf_play::pipboy::glance::first_person_frame`). As before at size 1 and the default field of view.
+fn glance_frame(size: f32, vfov: f32) -> (f32, Vec2) {
+    nvf_play::pipboy::glance::first_person_frame(GLANCE_SCALE, GLANCE_SHIFT, size, vfov)
 }
 
 /// Whether the arms' sway runs this frame: as it always did (`advanced` movement inertia, the
@@ -5589,7 +5592,7 @@ fn drive_body(
         ResMut<nvf_play::furniture::PlayerSeat>,
         (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
-        (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>),
+        (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>, Option<Res<nvf_play::pipboy::glance::GlanceSize>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
         (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
         (Option<Res<nvf_play::aim_zoom::AimZoom>>, Option<Res<nvf_play::combat::Combat>>, Option<Res<ScriptState>>, Option<ResMut<nvf_play::aim_zoom::TrueSights>>, Option<Res<nvf_play::aim_zoom::Scope>>, Option<Res<crate::scope_view::ScopeCompositeTargets>>, Option<ResMut<nvf_play::aim_zoom::Scope3d>>, Option<Res<nvf_play::aim_zoom::LensSway>>),
@@ -6464,10 +6467,11 @@ fn drive_body(
         // Sized for the view the arms are drawn in: a wide split-screen half's
         // (`crate::split::view::HalfAspect::arms_vfov`).
         let arms_vfov = |v: f32| first_fov.3.as_deref().map_or(v, |h| h.arms_vfov(v));
-        let vfov = cams.single().ok().and_then(|p| match p {
-            Projection::Perspective(p) => Some(arms_vfov(p.fov)),
+        let camera_vfov = cams.single().ok().and_then(|p| match p {
+            Projection::Perspective(p) => Some(p.fov),
             _ => None,
         });
+        let vfov = camera_vfov.map(arms_vfov);
         // Down the true iron sights the gun zooms with the view (`iron_sights.rs`, the
         // zoom): drawn as at the unzoomed view, the share of the way the sights are up.
         let sights_zoom = sights_in.filter(|_| !lens_aim).zip(zoom.as_deref().and_then(|z| z.base())).map(|(s, base)| (s, arms_vfov(base)));
@@ -6475,6 +6479,7 @@ fn drive_body(
         // the screen; the glance widens it, the arm drawn smaller and lower with the world
         // seen past it.
         let pip_size = &first_fov.2;
+        let glance_size = first_fov.4.as_deref().map_or(1.0, |s| s.first_person);
         let first_fov = viewmodel_fov;
         let mut shift = Vec2::ZERO;
         let mut turn = Quat::IDENTITY;
@@ -6486,7 +6491,9 @@ fn drive_body(
                 let (to, ease) = if full { (pip_size.as_deref().map_or(PIPBOY_FOV, |s| s.device_fov(PIPBOY_FOV)), pipboy_ease(t)) } else { (GLANCE_FOV, glance_ease(t)) };
                 // The live Pip-Boy sits small in the lower left corner (`GLANCE_SCALE`,
                 // `GLANCE_SHIFT`), the full one as before.
-                let (scale, at) = if full { (1.0, Vec2::ZERO) } else { glance_frame() };
+                // Its size and its place for the field of view (#6621): the shift is across the view the
+                // camera draws, so it is the camera's own angle, not the arms' (`arms_vfov`).
+                let (scale, at) = if full { (1.0, Vec2::ZERO) } else { glance_frame(glance_size, camera_vfov.unwrap_or(v)) };
                 shift = at * ease;
                 if !full {
                     turn = Quat::IDENTITY.slerp(Quat::from_rotation_z(glance_face.yaw) * Quat::from_rotation_x(glance_face.pitch), ease);
@@ -7264,6 +7271,32 @@ mod tests {
         assert!(walking > still, "it bobs more walking: {walking} against {still}");
         assert!(walking < full, "and less than the weapon's sway: {walking} against {full}");
         assert!(walking < 2.0, "slightly: {walking} units at most");
+    }
+
+    /// The first-person glance on the screen (#6621): at size 1 and the default field of view its lens is as
+    /// before; at any field of view its screen takes the same share of the view (the lens divides the view's
+    /// angle out) and its shift lands at the same place; the size chosen scales the share it takes.
+    #[test]
+    fn the_glance_is_one_size_and_place_on_screen_at_any_fov() {
+        let tuned = nvf_play::free_cam::vertical_fov(75.0);
+        assert_eq!(glance_frame(1.0, tuned), (GLANCE_SCALE, GLANCE_SHIFT));
+        // What the screen shows of a thing across the view at one depth: its size over the half-view's tangent.
+        let shown = |size: f32, fov: f32| {
+            let v = nvf_play::free_cam::vertical_fov(fov);
+            let (scale, shift) = glance_frame(size, v);
+            (arms_magnification(v, GLANCE_FOV) * scale / (v / 2.0).tan(), shift / (v / 2.0).tan())
+        };
+        let (k0, at0) = shown(1.0, 75.0);
+        for fov in [50.0, 60.0, 90.0, 100.0, 120.0] {
+            let (k, at) = shown(1.0, fov);
+            assert!((k / k0 - 1.0).abs() < 1e-4, "{fov} degrees: drawn {k} against {k0}");
+            assert!((at - at0).length() / at0.length() < 1e-4, "{fov} degrees: placed {at} against {at0}");
+            for size in nvf_play::pipboy::glance::SIZES {
+                let (k, at) = shown(size, fov);
+                assert!((k / k0 - size).abs() < 1e-4, "{fov} degrees, size {size}: {k} against {k0}");
+                assert!((at - at0).length() / at0.length() < 1e-4, "the size leaves the shift");
+            }
+        }
     }
 
     #[test]
