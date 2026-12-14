@@ -292,6 +292,12 @@ pub struct ModFiles {
     /// `&Game` readers stay allocation-free and `Send + Sync`; cleared on session writes)
     /// [design].
     ttw_karma_titles: OnceLock<crate::karma_titles::TtwKarmaTitles>,
+    /// `StewieGetValue`'s merged `nvse_stewie_tweaks.ini` + `Tweaks\INIs\*.ini` map
+    /// (`crate::stewie_inis::query_value`) with the session write [`Self::generation`] and
+    /// the [`roots_generation`] it was read at; read again when either moves [observed:
+    /// 2026-12-12, the script profiler, 244-plugin load order: `StewieGetValue` 2.9 ms a
+    /// call, every call reading and parsing every file again].
+    stewie_merged: Mutex<Option<StewieMerged>>,
     /// The INI readers' file texts as read from disk or the host ([`ModFiles::read_ini`]).
     /// A `Mutex` so `&self` readers can fill it and `Game` stays `Send + Sync`.
     ini_texts: Mutex<IniTexts>,
@@ -305,6 +311,9 @@ struct IniTexts {
     stamp: (u64, u64),
     texts: HashMap<String, Option<String>>,
 }
+
+/// `ModFiles::stewie_merged`: (session write generation, roots generation, the map).
+type StewieMerged = (u64, u64, Arc<crate::stewie_inis::StewieIniMap>);
 
 /// The folder of NVForever's layer standing for the game's own folder.
 const GAME_ROOT: &str = "GameRoot";
@@ -815,6 +824,29 @@ impl ModFiles {
                 .map(|text| crate::karma_titles::TtwKarmaTitles::parse(&text))
                 .unwrap_or_default()
         })
+    }
+
+    /// The merged Stewie INI map `build` makes from these files, kept until a session
+    /// write or delete ([`Self::generation`]) or a change of the read roots
+    /// ([`roots_generation`]); `crate::stewie_inis::query_value` reads through it. A file
+    /// changed on disk by another program while the session runs is seen after the next
+    /// such change [design: the same rule as the other file caches here].
+    pub(crate) fn stewie_merged(&self, build: impl FnOnce(&Self) -> crate::stewie_inis::StewieIniMap) -> Arc<crate::stewie_inis::StewieIniMap> {
+        let key = (self.generation, roots_generation());
+        if let Ok(cached) = self.stewie_merged.lock() {
+            if let Some((generation, roots, map)) = cached.as_ref() {
+                if (*generation, *roots) == key {
+                    return Arc::clone(map);
+                }
+            }
+        }
+        // Read with the lock released (the build reads files); the key taken before it,
+        // so roots changed meanwhile make the next call read again.
+        let map = Arc::new(build(self));
+        if let Ok(mut cached) = self.stewie_merged.lock() {
+            *cached = Some((key.0, key.1, Arc::clone(&map)));
+        }
+        map
     }
 
     /// [`ModFiles::read_root`] for the other files of the crate.

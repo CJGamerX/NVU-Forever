@@ -78,7 +78,8 @@
 //!   unless carried, and equips it (`World::equip`; a weapon for the player body to draw).
 //! - `NVF_PLAY_TEST_MOVE=<seconds>:<forward>:<right>[:walk][,...]` holds the movement keys
 //!   from each time on: `forward` and `right` in −1..1 (W/S, D/A), `walk` as Shift held;
-//!   `<seconds>:0:0` stops.
+//!   `<seconds>:0:0` stops. Each change is logged with where the player's feet are then
+//!   (`test aid: movement keys forward 1 right 0, feet at (x, y, z)`).
 //! - `NVF_PLAY_TEST_CONTROL=<seconds>:<what>[,...]` presses a control at each time:
 //!   `sneak` (Left Ctrl), `weapon` (R), `aim` (the right mouse button, pressed or
 //!   released), `view` (F), `jump` (Space), `zoom=<units>` (the third-person distance),
@@ -987,7 +988,9 @@ fn keys_and_controls(
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
-        info!("test aid: movement keys forward {} right {}{}", m.forward, m.right, if m.walk { " walking" } else { "" });
+        // Where the feet are when the keys change: a run can check how far each hold went.
+        let feet = phys.player.as_ref().map(|c| format!(", feet at ({:.0}, {:.0}, {:.0})", c.feet[0], c.feet[1], c.feet[2])).unwrap_or_default();
+        info!("test aid: movement keys forward {} right {}{}{feet}", m.forward, m.right, if m.walk { " walking" } else { "" });
         aids.held = Some(m);
     }
     if let Some(m) = aids.held {
