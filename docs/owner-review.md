@@ -202,6 +202,17 @@ the bullet and note the ruling in the spec it links to.
   spot) now takes about 2 frames, close to a cut; about 0.4 s would glide instead, but
   lag behind a quick aim. Which do you want?
 
+- **A stair's taller riser (#5797).** [design, #5797] The neoclassical stairs (Tenpenny
+  Tower, the Museum of Technology, Hoover Dam's observation deck stairs, The Pitt) end in a
+  32-unit riser, over the 24-unit step height. Now, while you are walking up a stair (a
+  step up of at least 12 within the last 64 units walked), a riser up to 34 is climbed
+  onto a top deep enough to stand on; ledges met from level ground, thin walls and
+  railings stay as they were. NPCs and followers get the same rule. The alternative is a
+  step height of 34 everywhere, which also walks you onto knee-high counters and walls of
+  25-34 (the thin-wall limit of #2511 would change). Observer check
+  `5797-step-height-ledges` can say which the original does.
+  ([physics §6.9.6](spec-notes/physics.md))
+
 - **Harmless authored drops without Allow Falls (#2532).** [design, #2532]
   Use `fJumpFallHeightMin` (`SAFE_DROP_HEIGHT` fallback 600) as the per-link safety
   limit when the ordinary route is unavailable; no invented ledge links. A lower
