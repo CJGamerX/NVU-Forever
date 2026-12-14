@@ -146,6 +146,8 @@ pub fn named_choices(key: &str) -> Option<Vec<Choice>> {
         "fsr-library" => &["Built-in", "Game folder"],
         "frame-generation-frames" => &["2x", "3x", "4x"],
         "decal-limit" => &["100", "200", "300", "500"],
+        // nvforever cloud_height.rs `CHOICES` (#4727 part B), kept by name.
+        "cloud-height" => &["Default", "High", "Higher", "Highest"],
         // nvforever texture_size.rs `CHOICES`.
         "texture-size" => &["Full", "Half", "Quarter"],
         // nvforever quality_governor.rs `Mode`, kept by name.
