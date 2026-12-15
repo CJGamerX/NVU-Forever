@@ -666,7 +666,12 @@ fn put_on_air(radio: &mut Radio, places: &RadioPlaces, g: &fnv_game::Game, sfx: 
 }
 
 /// Whether the placed station `station_ref` is enabled now.
+/// Synthetic Code Mods 0.4 station IDs live outside placed-reference space and never
+/// query `sim.world`.
 fn enabled(sim: &SimState, places: &RadioPlaces, station_ref: u32) -> bool {
+    if is_codemod_radio_synth_id(station_ref) {
+        return false;
+    }
     let initially = places.sites.get(&station_ref).is_some_and(|s| s.initially_disabled);
     sim.world.is_enabled(FormId(station_ref)).unwrap_or(!initially)
 }
@@ -893,8 +898,13 @@ fn play(
     // whole at `RADS_FOR_FULL_STATIC` a second, never all of it [design: docs/design/tweaks.md].
     let rad_static = if rt.game.tweaks.radiation_radio_static { (rt.game.radiation().rate / RADS_FOR_FULL_STATIC).clamp(0.0, 1.0) as f32 * MAX_RAD_STATIC } else { 0.0 };
     let pip = &mut rt.game.radio.pipboy;
+    // Defensive guard: a synthetic Code Mods 0.4 station ID is UI-only and must never
+    // remain in vanilla Pip-Boy state or reach `sim.world` / save persistence.
+    if pip.station.is_some_and(|s| is_codemod_radio_synth_id(s.0)) {
+        pip.station = None;
+    }
     if let Some(t) = pip.tune.take() {
-        if received(&sim, &places, t.0, &listener).is_some() {
+        if !is_codemod_radio_synth_id(t.0) && received(&sim, &places, t.0, &listener).is_some() {
             pip.station = Some(t);
             radio.script_tunes += 1;
         } else {
@@ -1423,33 +1433,65 @@ fn load_aids(mut radio: ResMut<Radio>) {
     }
 }
 
-const CODEMOD_RADIO_SYNTH_START: u32 = 0xFF00_0001;
+/// Dedicated engine-local UI-only ID window for Zero-ESP Code Mods 0.4 radio stations
+/// (`0xFE7F_FE00..0xFE80_0000`, 512 slots) [design].
+///
+/// Strictly below `LAMBDA_BASE` (`0xFE80_0000`) and `FormId::FIRST_DYNAMIC` (`0xFF00_0000`,
+/// created `PlaceAtMe` / co-op stand-in references), above `CODEMOD_SCULPT_COLLIDER_FORM_END`
+/// (`0xFE7F_F000`) and the Cut 4C collider sub-windows (`0xFE7F_F000..0xFE7F_FE00`), and
+/// disjoint from plugin indices `0x00..=0xFD` and internal receiver keys (`PIPBOY`/`TABLE`).
+/// These IDs exist solely to identify code-mod station rows in the Pip-Boy UI; they never
+/// enter `sim.world`, `PipBoyRadio.station`, or save hooks.
+pub const CODEMOD_RADIO_SYNTH_START: u32 = 0xFE7F_FE00;
+/// Exclusive upper bound of the Code Mods 0.4 synthetic radio station ID window.
+pub const CODEMOD_RADIO_SYNTH_END: u32 = 0xFE80_0000;
+
+const _: () = {
+    assert!(CODEMOD_RADIO_SYNTH_START < CODEMOD_RADIO_SYNTH_END);
+    assert!(CODEMOD_RADIO_SYNTH_START >= fnv_codemod::phase3b::CODEMOD_SCULPT_COLLIDER_FORM_END);
+    assert!(CODEMOD_RADIO_SYNTH_END <= fnv_game::game::LAMBDA_BASE);
+    assert!(CODEMOD_RADIO_SYNTH_END <= FormId::FIRST_DYNAMIC.0);
+    assert!(CODEMOD_RADIO_SYNTH_END <= TABLE);
+};
+
+/// Returns `true` when `id` belongs to the engine-local Code Mods 0.4 synthetic radio
+/// station UI window (never a vanilla FormID, placed reference, or save-persisted station).
+pub const fn is_codemod_radio_synth_id(id: u32) -> bool {
+    id >= CODEMOD_RADIO_SYNTH_START && id < CODEMOD_RADIO_SYNTH_END
+}
 
 impl Radio {
-    /// Allocate or return a collision-proof Pip-Boy station ID for a full 64-bit Code Mod
+    /// Allocate or return a collision-proof Pip-Boy UI station ID in
+    /// `[CODEMOD_RADIO_SYNTH_START, CODEMOD_RADIO_SYNTH_END)` for a full 64-bit Code Mod
     /// `HandleToken`, skipping all loaded vanilla station FormIDs and already-allocated IDs.
+    /// Returns `None` if every slot in the window is occupied.
     pub fn allocate_codemod_station_id(
         &mut self,
         handle: fnv_codemod::owned_handles::HandleToken,
         vanilla_used: impl Fn(u32) -> bool,
-    ) -> u32 {
+    ) -> Option<u32> {
         if let Some(&existing) = self.codemod_synthetic_ids.get(&handle) {
-            return existing;
+            return Some(existing);
         }
-        let mut candidate = self.next_codemod_synthetic.max(CODEMOD_RADIO_SYNTH_START);
-        while candidate == 0
-            || vanilla_used(candidate)
-            || self.synthetic_to_codemod.contains_key(&candidate)
-        {
-            candidate = candidate.wrapping_add(1);
-            if candidate < CODEMOD_RADIO_SYNTH_START {
-                candidate = CODEMOD_RADIO_SYNTH_START;
+        let span = CODEMOD_RADIO_SYNTH_END - CODEMOD_RADIO_SYNTH_START;
+        let start = if is_codemod_radio_synth_id(self.next_codemod_synthetic) {
+            self.next_codemod_synthetic
+        } else {
+            CODEMOD_RADIO_SYNTH_START
+        };
+        for step in 0..span {
+            let offset = (start - CODEMOD_RADIO_SYNTH_START + step) % span;
+            let candidate = CODEMOD_RADIO_SYNTH_START + offset;
+            if vanilla_used(candidate) || self.synthetic_to_codemod.contains_key(&candidate) {
+                continue;
             }
+            let next_offset = (offset + 1) % span;
+            self.next_codemod_synthetic = CODEMOD_RADIO_SYNTH_START + next_offset;
+            self.codemod_synthetic_ids.insert(handle, candidate);
+            self.synthetic_to_codemod.insert(candidate, handle);
+            return Some(candidate);
         }
-        self.next_codemod_synthetic = candidate.wrapping_add(1).max(CODEMOD_RADIO_SYNTH_START);
-        self.codemod_synthetic_ids.insert(handle, candidate);
-        self.synthetic_to_codemod.insert(candidate, handle);
-        candidate
+        None
     }
 
     /// Return the allocated collision-proof Pip-Boy station ID for a Code Mod station handle.
@@ -1511,11 +1553,22 @@ pub fn sync_codemod_radio_stations(
             false
         }
     });
+    if radio
+        .tuned_codemod_station
+        .is_some_and(|h| !live_handles.contains(&h))
+    {
+        radio.tuned_codemod_station = None;
+    }
     for &(handle, _, _, _) in &active_list {
         let places_ref = places.as_deref();
-        radio.allocate_codemod_station_id(handle, |id| {
-            places_ref.is_some_and(|p| p.forms.stations.contains_key(&id))
-        });
+        if radio
+            .allocate_codemod_station_id(handle, |id| {
+                places_ref.is_some_and(|p| p.forms.stations.contains_key(&id))
+            })
+            .is_none()
+        {
+            warn!("codemod_p4b[radio]: synthetic station ID window exhausted; skipping handle {}", handle.get());
+        }
     }
     radio.codemod_stations = active_list
         .into_iter()
@@ -1606,15 +1659,36 @@ impl Plugin for RadioPlugin {
 /// dropped. A save without them leaves none.
 pub const RECEIVED_SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
     key: "radio_received",
-    save: |w| w.get_resource::<Radio>().filter(|r| !r.received_once.is_empty()).map(|r| serde_json::Value::from(r.received_once.iter().copied().collect::<Vec<u32>>())),
+    save: |w| {
+        let list: Vec<u32> = w
+            .get_resource::<Radio>()?
+            .received_once
+            .iter()
+            .copied()
+            .filter(|&id| !is_codemod_radio_synth_id(id))
+            .collect();
+        (!list.is_empty()).then(|| serde_json::Value::from(list))
+    },
     load: |w, v| {
         if let Some(mut r) = w.get_resource_mut::<Radio>() {
-            r.received_once = v.as_array().into_iter().flatten().filter_map(|n| n.as_u64().map(|n| n as u32)).collect();
+            r.received_once = v
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_u64().map(|n| n as u32))
+                .filter(|&id| !is_codemod_radio_synth_id(id))
+                .collect();
         }
     },
     remap: Some(|v, r| {
         if let Some(list) = v.as_array_mut() {
-            *list = list.iter().filter_map(|n| n.as_u64().and_then(|n| r.map(n as u32))).map(serde_json::Value::from).collect();
+            *list = list
+                .iter()
+                .filter_map(|n| n.as_u64().map(|n| n as u32))
+                .filter(|&id| !is_codemod_radio_synth_id(id))
+                .filter_map(|id| r.map(id))
+                .map(serde_json::Value::from)
+                .collect();
         }
     }),
 };
@@ -1761,5 +1835,80 @@ mod tests {
         assert!(parse_aids("3:louder").is_err());
         assert!(parse_aids("x:next").is_err());
         assert!(parse_aids("3:tune=").is_err());
+    }
+
+    #[test]
+    fn codemod_station_ids_use_non_reference_window_and_never_hit_sim_world() {
+        let mut radio = Radio::default();
+        let tok_a = fnv_codemod::owned_handles::HandleToken::new(1).unwrap();
+        let tok_b = fnv_codemod::owned_handles::HandleToken::new(2).unwrap();
+        let id_a = radio.allocate_codemod_station_id(tok_a, |_| false).unwrap();
+        let id_b = radio.allocate_codemod_station_id(tok_b, |_| false).unwrap();
+        assert!(is_codemod_radio_synth_id(id_a));
+        assert!(is_codemod_radio_synth_id(id_b));
+        assert_ne!(id_a, id_b);
+        assert!(id_a < FormId::FIRST_DYNAMIC.0, "must never overlap created-reference range 0xFF00_0000+");
+        assert!(id_a < fnv_game::game::LAMBDA_BASE, "must stay below LAMBDA_BASE");
+
+        // Even if sim.world and RadioPlaces somehow contained an enabled placed ref at `id_a`,
+        // `enabled` and `received` refuse synthetic code-mod station IDs without querying sim.world,
+        // while an identically placed vanilla station FormID is enabled and received.
+        let vanilla_ref = 0x0010_0001u32;
+        let mut sim = SimState::over_placed([
+            crate::activate::tests::placed(id_a, id_a, 0x100),
+            crate::activate::tests::placed(vanilla_ref, vanilla_ref, 0x100),
+        ]);
+        sim.world.set_enabled(FormId(id_a), true).unwrap();
+        sim.world.set_enabled(FormId(vanilla_ref), true).unwrap();
+        let mut places = RadioPlaces::default();
+        let everywhere = Broadcast {
+            range: fnv_world::radio::BroadcastRange::Everywhere,
+            radius: 0.0,
+            static_percent: 0.0,
+            cell: 0x100,
+            world: None,
+            exterior: None,
+        };
+        places.sites.insert(
+            id_a,
+            Site { base: id_a, initially_disabled: false, broadcast: Some(everywhere.clone()) },
+        );
+        places.sites.insert(
+            vanilla_ref,
+            Site { base: vanilla_ref, initially_disabled: false, broadcast: Some(everywhere) },
+        );
+        let listener = Listener { world: 0, interior: None, position: [0.0; 3], parent: None };
+        assert!(enabled(&sim, &places, vanilla_ref));
+        assert_eq!(received(&sim, &places, vanilla_ref, &listener), Some(0.0));
+        assert!(!enabled(&sim, &places, id_a));
+        assert_eq!(received(&sim, &places, id_a, &listener), None);
+
+        // Exhausting all slots in the window returns None cleanly instead of looping.
+        let tok_full = fnv_codemod::owned_handles::HandleToken::new(999).unwrap();
+        assert_eq!(radio.allocate_codemod_station_id(tok_full, |_| true), None);
+    }
+
+    #[test]
+    fn codemod_station_ids_never_leak_into_save_hooks() {
+        let mut w = World::new();
+        w.init_resource::<Radio>();
+        let tok = fnv_codemod::owned_handles::HandleToken::new(42).unwrap();
+        let synth = w
+            .resource_mut::<Radio>()
+            .allocate_codemod_station_id(tok, |_| false)
+            .unwrap();
+        let vanilla = 0x0011_2233u32;
+        w.resource_mut::<Radio>().received_once.extend([vanilla, synth]);
+
+        let saved = (RECEIVED_SAVE_HOOK.save)(&w).expect("vanilla station saved");
+        assert_eq!(saved, serde_json::json!([vanilla]));
+
+        // A crafted save containing a synthetic ID is also stripped on load.
+        let mut fresh = World::new();
+        fresh.init_resource::<Radio>();
+        let injected = serde_json::json!([vanilla, synth]);
+        (RECEIVED_SAVE_HOOK.load)(&mut fresh, &injected);
+        assert_eq!(fresh.resource::<Radio>().received_once, BTreeSet::from([vanilla]));
+        assert!(!fresh.resource::<Radio>().received_once.contains(&synth));
     }
 }

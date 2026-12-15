@@ -2016,13 +2016,22 @@ mod tests {
             .unwrap();
         // Collision-proof Pip-Boy radio station IDs:
         // 1) Two 64-bit handles whose low 24 bits match must receive distinct synthetic IDs.
-        // 2) An existing vanilla station FormID at 0xFF00_0001 must be skipped, never shadowed.
+        // 2) IDs live strictly in the non-reference 0xFE7F_FE00..0xFE80_0000 window (< 0xFF00_0000).
+        // 3) An existing station FormID occupying the first slot must be skipped, never shadowed.
         let mut radio = crate::radio::Radio::default();
         let tok_a = HandleToken::new(0x0000_0001_0000_0070).unwrap();
         let tok_b = HandleToken::new(0x0000_0002_0000_0070).unwrap();
-        let vanilla_collision_id = 0xFF00_0001u32;
-        let id_a = radio.allocate_codemod_station_id(tok_a, |id| id == vanilla_collision_id);
-        let id_b = radio.allocate_codemod_station_id(tok_b, |id| id == vanilla_collision_id);
+        let vanilla_collision_id = crate::radio::CODEMOD_RADIO_SYNTH_START;
+        let id_a = radio
+            .allocate_codemod_station_id(tok_a, |id| id == vanilla_collision_id)
+            .unwrap();
+        let id_b = radio
+            .allocate_codemod_station_id(tok_b, |id| id == vanilla_collision_id)
+            .unwrap();
+        assert!(crate::radio::is_codemod_radio_synth_id(id_a));
+        assert!(crate::radio::is_codemod_radio_synth_id(id_b));
+        assert!(id_a < fnv_sim::FormId::FIRST_DYNAMIC.0);
+        assert!(id_b < fnv_sim::FormId::FIRST_DYNAMIC.0);
         assert_ne!(id_a, vanilla_collision_id);
         assert_ne!(id_b, vanilla_collision_id);
         assert_ne!(id_a, id_b);
