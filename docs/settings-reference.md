@@ -990,10 +990,14 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `anti-aliasing`: Anti-aliasing
 
-- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or
-  FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA).
+- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer per step; 2x and
+  8x only where the device supports them) or FXAA, SMAA or TAA afterwards. Shown with
+  Upscaler Off or Bilinear (FXAA/SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
-  edges of plants too), or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
+  edges of plants too; 2x and 8x only where the device's adapter lists that sample count
+  for the view's colour and depth formats — WebGPU guarantees only 1 and 4 — and a saved
+  or --msaa count the device lacks is lowered to the nearest it supports, logged once),
+  or the picture smoothed afterwards: FXAA (cheapest, softest), SMAA
   (sharper, a little dearer) or TAA (over the frames; plants too, soft while moving;
   --graphics-only fxaa, smaa or taa). Multisampling is the dearest, more at each step: at
   1920x1080 on an RTX 4070, 2x added about 0.8 ms a frame, 4x about 1.3 ms and 8x about 2.3

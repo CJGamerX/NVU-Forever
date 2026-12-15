@@ -573,7 +573,7 @@ name = "简体中文"
 "How far from you the sun casts shadows, as a part of the farthest shadow distance; 0%: none." = "设置阳光阴影的覆盖距离，占最大阴影距离的比例。0% 表示关闭阴影。"
 "FSR library" = "FSR 库"
 "What FSR upscales with: NVForever's built-in FSR 3.1, or a FidelityFX library in the game's folder (for tools that replace the upscaler)." = "选择用于 FSR 超分辨率的组件。可使用 NVForever 内置的 FSR 3.1，也可使用游戏文件夹中的 FidelityFX 库，供替换超分辨率组件的工具使用。"
-"How edges are smoothed: multisampling 2x, 4x or 8x (dearer at each step) or FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA and SMAA)." = "设置抗锯齿方式。可用 2x、4x 或 8x 多重采样，倍率越高开销越大，也可在渲染后用 FXAA、SMAA 或 TAA 处理。超分辨率关闭或选择双线性时显示此项（双线性下仅 FXAA、SMAA 生效）。"
+"How edges are smoothed: multisampling 2x, 4x or 8x (dearer per step; 2x and 8x only where the device supports them) or FXAA, SMAA or TAA afterwards. Shown with Upscaler Off or Bilinear (FXAA/SMAA)." = "设置抗锯齿方式。可用 2x、4x 或 8x 多重采样（倍率越高开销越大；2x 和 8x 仅在支持时可用），也可在渲染后用 FXAA、SMAA 或 TAA 处理。超分辨率关闭或选择双线性时显示此项（双线性下仅 FXAA、SMAA 生效）。"
 "Latency reduction" = "降低输入延迟"
 "The graphics driver keeps the game from preparing frames ahead (AMD Anti-Lag, NVIDIA low latency), meant to show what you do sooner. Not in the original." = "显卡驱动会限制游戏提前准备帧，尽早显示输入后的画面。对应 AMD Anti-Lag 或 NVIDIA 低延迟模式。此功能为 NVForever 新增。"
 
