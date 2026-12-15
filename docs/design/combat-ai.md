@@ -1491,6 +1491,9 @@ rules hold for every player:
   unarmed blows as the host's own player does: from within 90 degrees of where it
   faces, 60 % is stopped; a power attack breaks through, is dealt whole, and keeps that
   guest's block down for `guard_break` seconds;
+- the host's player blocks a guest's frontal melee or unarmed blow with the same
+  ready stance and recovery time as against an NPC. Only the host decides the block.
+  Damage sent back to a guest is not reduced again on receipt;
 - a guest's melee or unarmed blow on one of the host's NPCs that blocks is reduced the
   same way on the host (the guest's own game knows no NPC's guard), a power attack
   breaking through; the guest's hit message carries whether it was a power attack.

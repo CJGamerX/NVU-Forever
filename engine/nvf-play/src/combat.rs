@@ -1203,6 +1203,9 @@ pub const OBJECT_LOCATION: i32 = -1000;
 /// A hit from another game (a co-op guest's, [`RelayedHit`]) to apply here as `by`'s.
 #[derive(Message, Debug, Clone, Copy)]
 pub struct RemoteHit {
+    /// Only a hit arriving from a guest still needs the host's guard decision.
+    /// Damage the host sends back to a player has already met its guard.
+    pub from_guest: bool,
     pub by: FormId,
     pub hit: RelayedHit,
 }
@@ -5842,9 +5845,9 @@ fn remote_hits(
     mut script: Option<ResMut<ScriptState>>,
     mut feedback: ResMut<HitFeedback>,
     mut messages: MessageWriter<ActorHit>,
-    (mut combat, mut phys): (Option<ResMut<Combat>>, Option<ResMut<PhysState>>),
+    (mut combat, mut phys, guard): (Option<ResMut<Combat>>, Option<ResMut<PhysState>>, Guard),
 ) {
-    for RemoteHit { by, hit } in remote.read().copied() {
+    for RemoteHit { by, hit, from_guest } in remote.read().copied() {
         // A shot on a placed object (not an actor): its hit blocks run, as `by`'s, and it
         // takes the damage, as a shot of this game's own does (the projectile branch).
         if hit.location == OBJECT_LOCATION && !sim.is_actor(hit.target.0) {
@@ -5869,25 +5872,31 @@ fn remote_hits(
         }
         let mut info = HitInfo { attacker: Some(by), weapon: hit.weapon, location: hit.location, critical: hit.critical, limb: hit.limb, ..HitInfo::default() };
         let mut dealt = hit.dealt;
-        // A guest's melee blow on one of this world's people who blocks, from its front: the
-        // block stops part of it, or a power attack breaks through and the blocker staggers, as
-        // for this player's own blows (docs/design/combat-ai.md §14.3). The guest's own game
-        // knows no one's guard.
         let mut guard_broken = false;
-        if hit.target != FormId::PLAYER_REF {
-            if let Some(c) = combat.as_deref_mut() {
-                if let Some(after) = remote_blow_blocked(c, &sim, by, hit) {
-                    (dealt, guard_broken) = after;
-                    info.blocking = !guard_broken;
-                }
-            }
-        }
         // A hit on this player in the host's world, dealt against an actor that wears
         // nothing there: this player's armour takes its part here, as an explosion's
         // damage meets it (`fly`).
         if let (FormId::PLAYER_REF, Some(c)) = (hit.target, combat.as_deref()) {
             let (dt, dr) = target_armor(c, script.as_deref_mut(), &mut sim, FormId::PLAYER_REF);
             dealt = (dealt - dt).max(dealt * c.tuning.dt_floor) * (1.0 - dr.clamp(0.0, c.rules.max_armor_rating) / 100.0);
+        }
+        if from_guest {
+            if let Some(c) = combat.as_deref_mut() {
+                if let Some((left, broken)) = remote_blow_blocked(c, &sim, by, RelayedHit { dealt, ..hit }, &guard) {
+                    if hit.target == FormId::PLAYER_REF {
+                        if broken {
+                            stats.blocks_broken += 1;
+                            info!("combat: {by}'s power attack breaks {}'s block ({dealt:.1}, all dealt)", hit.target);
+                        } else {
+                            stats.blows_blocked += 1;
+                            info!("combat: {} blocks {by}'s blow: {:.1} of {dealt:.1} stopped", hit.target, dealt - left);
+                        }
+                    }
+                    dealt = left;
+                    guard_broken = broken;
+                    info.blocking = !broken;
+                }
+            }
         }
         apply_hit(script.as_deref_mut(), &mut sim, hit.target, dealt, info, &mut stats, &mut feedback, None, &mut messages, &[], guard_broken, None);
     }
@@ -5898,19 +5907,37 @@ fn remote_hits(
 /// is no melee or unarmed one, or it does not come from the blocker's front. The blow
 /// goes from where `by` stands to where the target does. Records the stopped blow
 /// (`Combat::blocked_blows`) so the attacker recoils and the blocker plays its block hit.
-fn remote_blow_blocked(c: &mut Combat, sim: &SimState, by: FormId, hit: RelayedHit) -> Option<(f32, bool)> {
-    let facing = *c.guarding.get(&hit.target)?;
+fn remote_blow_blocked(c: &mut Combat, sim: &SimState, by: FormId, hit: RelayedHit, guard: &Guard) -> Option<(f32, bool)> {
+    let (facing, to) = if hit.target == FormId::PLAYER_REF {
+        let (control, anim, player) = guard;
+        if c.time < c.guard_down_until || !c.player_blocks(control.as_deref()?.aiming, anim.as_deref()?.ready) {
+            return None;
+        }
+        let player = player.as_deref()?;
+        let look = player.look_dir();
+        ([look[0], look[1]], player.feet)
+    } else {
+        (*c.guarding.get(&hit.target)?, sim.world.peek(hit.target)?.pos)
+    };
     // No weapon is fists.
     let melee = hit.weapon.is_none_or(|w| c.forms.weapons.get(&w).is_some_and(|w| AttackKind::of(w) != AttackKind::Gun));
     if !melee {
         return None;
     }
-    let (from, to) = (sim.world.peek(by)?.pos, sim.world.peek(hit.target)?.pos);
+    let from = sim.world.peek(by)?.pos;
     let dir = vec::sub(to, from);
     if !damage::from_front(facing, dir) {
         return None;
     }
     let (left, broken) = damage::against_block(&c.tuning, hit.dealt, hit.power);
+    if hit.target == FormId::PLAYER_REF {
+        if broken {
+            c.guard_down_until = c.time + c.tuning.guard_break;
+        } else {
+            c.player_blocked_at = Some(c.time);
+            c.coop_guards.player_hits = c.coop_guards.player_hits.wrapping_add(1);
+        }
+    }
     if !broken {
         c.blocked_blows.push(BlockedBlow { attacker: by, blocker: hit.target, damage: hit.dealt, dealt: left });
     }
@@ -11185,7 +11212,7 @@ mod tests {
                     edid: Some("Fists".into()),
                     base_damage: 10,
                     reach: 1.0,
-                    anim_type: Some("Hand to Hand Melee".into()),
+                    anim_type: Some("Hand to Hand".into()),
                     ..Default::default()
                 },
             );
@@ -11324,6 +11351,37 @@ mod tests {
             let sounds = app.world_mut().resource_mut::<Messages<PlaySound>>().drain().collect();
             let impacts = app.world_mut().resource_mut::<Messages<ImpactFx>>().drain().collect();
             (hits, sounds, impacts)
+        }
+
+        #[test]
+        fn host_blocks_guest_blows_once_and_a_power_attack_opens_the_guard() {
+            let mut app = make_app(false, false);
+            app.add_message::<RemoteHit>().add_systems(Update, remote_hits.after(melee));
+            app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);
+            let blow = |app: &mut App, from_guest, power, y| {
+                app.world_mut().resource_mut::<SimState>().world.get(TARGET_REF).unwrap().pos = [0.0, y, 0.0];
+                let hit = RelayedHit { target: FormId::PLAYER_REF, dealt: 20.0, weapon: Some(FISTS), location: -1, critical: false, power, limb: None };
+                app.world_mut().write_message(RemoteHit { by: TARGET_REF, hit, from_guest });
+                step(app, 0.05);
+            };
+            // No second reduction for a hit already decided by the host, nor for a rear hit.
+            blow(&mut app, false, false, 75.0);
+            blow(&mut app, true, false, -75.0);
+            assert_eq!(app.world().resource::<Combat>().coop_guards.player_hits, 0);
+            blow(&mut app, true, false, 75.0);
+            let c = app.world().resource::<Combat>();
+            assert_eq!(c.coop_guards.player_hits, 1);
+            assert_eq!(c.player_blocked_at, Some(c.time));
+            assert_eq!(c.blocked_blows.len(), 1);
+            assert_eq!(c.blocked_blows[0].dealt, damage::against_block(&c.tuning, 20.0, false).0);
+            assert!(c.blocked_blows[0].dealt < 20.0);
+            blow(&mut app, true, true, 75.0);
+            let c = app.world().resource::<Combat>();
+            assert!(c.guard_down_until > c.time);
+            blow(&mut app, true, false, 75.0);
+            assert_eq!(app.world().resource::<Combat>().coop_guards.player_hits, 1);
+            let stats = app.world().resource::<CombatStats>();
+            assert_eq!((stats.blows_blocked, stats.blocks_broken), (1, 1));
         }
 
         fn attack_lines(app: &App) -> usize {

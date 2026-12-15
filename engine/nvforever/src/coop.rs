@@ -2461,13 +2461,13 @@ fn take_events(
                     h = clamp_limb(h, checks::limb_cap(&w, hit.weapon, hit.dealt));
                 }
                 info!("co-op: player {} ({by}) hit {} for {:.1}", id + 1, h.target, h.dealt);
-                remote_hits.write(RemoteHit { by, hit: h });
+                remote_hits.write(RemoteHit { by, hit: h, from_guest: true });
             }
             // One of the host's actors hit this player there.
             Event::Hit { by, hit, .. } => {
                 let h = relayed_hit(&hit);
                 info!("co-op: {} hit this player for {:.1} in the host's world", if by == 0 { "something".to_string() } else { FormId(by).to_string() }, h.dealt);
-                remote_hits.write(RemoteHit { by: FormId(by), hit: RelayedHit { target: FormId::PLAYER_REF, ..h } });
+                remote_hits.write(RemoteHit { from_guest: false, by: FormId(by), hit: RelayedHit { target: FormId::PLAYER_REF, ..h } });
             }
             // A guest's revive of another guest, on the host: checked against the
             // target's actor here (down, the reviver at its body), then passed on to it.
