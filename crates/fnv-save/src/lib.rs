@@ -86,6 +86,18 @@ pub struct PluginEntry {
     pub size: u64,
 }
 
+/// NVU-F local change 1: a plugin of the load order whose forms share a FormID slot with
+/// other plugins' (a load order of more than 255, `fnv_esm::slots`): its index in the
+/// plugin list and the runs of its own records' FormIDs, `[first own object ID, first
+/// FormID, count]`, sorted by object ID (none for a plugin with no records of its own).
+/// A plugin not listed has a slot of its own: its index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackedPlugin {
+    pub index: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<[u32; 3]>,
+}
+
 /// Where the player stood, for starting the world there before the body is applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Place {
@@ -145,6 +157,10 @@ pub struct SaveHeader {
     #[serde(default)]
     pub weather: Option<String>,
     pub plugins: Vec<PluginEntry>,
+    /// NVU-F local change 1: the plugins of `plugins` whose forms share a slot; empty
+    /// (and not written) for a load order of 255 plugins or fewer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub packed: Vec<PackedPlugin>,
     /// Code mods whose state is recorded in the save body, in ID order.
     #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "codemod_limits::header_records")]
     pub codemods: Vec<(String, String)>,
@@ -173,6 +189,7 @@ impl SaveHeader {
             place: Place::default(),
             weather: None,
             plugins: Vec::new(),
+            packed: Vec::new(),
             codemods: Vec::new(),
             coop: Vec::new(),
         }
@@ -1303,32 +1320,110 @@ pub enum Remapped {
 /// order"; GECK wiki GetFormIDString: "FormIDs may change on game load, dependent on load
 /// order"; observed: the original's saves hold their plugin list and resolve form IDs by
 /// position in it, docs/spec-notes/save-files.md §4, §6.3].
+///
+/// NVU-F local change 1: a plugin whose forms share a slot ([`PackedPlugin`]) is found
+/// by its runs instead: a saved form ID is first turned into its plugin and the
+/// object ID the plugin gives the record, then into the current FormID of that record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginRemap {
     /// Per saved index: the current index, or `None` for a plugin no longer loaded.
-    map: Vec<Option<u8>>,
+    map: Vec<Option<u16>>,
     /// The save's plugin names, by saved index.
     saved: Vec<String>,
+    /// Per saved index: its runs when it shared a slot ([`PackedPlugin`]).
+    saved_runs: Vec<Option<Vec<[u32; 3]>>>,
+    /// The saved shared-slot FormIDs: (first FormID, count, saved index, first object
+    /// ID), sorted by FormID.
+    saved_globals: Vec<(u32, u32, usize, u32)>,
+    /// Per current index: its runs when it shares a slot now.
+    current_runs: Vec<Option<Vec<[u32; 3]>>>,
 }
 
 impl PluginRemap {
     pub fn new(saved: &[PluginEntry], current: &[PluginEntry]) -> PluginRemap {
-        let names: Vec<String> = current.iter().map(|p| p.name.clone()).collect();
-        PluginRemap::from_names(saved, &names)
+        PluginRemap::with_packing(saved, &[], current, &[])
     }
 
-    /// The same from the current plugins' file names.
+    /// The same for load orders with plugins that share slots: the save's
+    /// (`SaveHeader::packed`) and the current one's.
+    pub fn with_packing(saved: &[PluginEntry], saved_packed: &[PackedPlugin], current: &[PluginEntry], current_packed: &[PackedPlugin]) -> PluginRemap {
+        let names: Vec<String> = current.iter().map(|p| p.name.clone()).collect();
+        PluginRemap::build(saved, saved_packed, &names, current_packed)
+    }
+
+    /// The same from the current plugins' file names (none of them sharing a slot).
     pub fn from_names(saved: &[PluginEntry], current: &[String]) -> PluginRemap {
+        PluginRemap::build(saved, &[], current, &[])
+    }
+
+    /// The same from the current plugins' file names and those of them that share a
+    /// slot, for a saved list that shares none (an original game's save).
+    pub fn from_names_packed(saved: &[PluginEntry], current: &[String], current_packed: &[PackedPlugin]) -> PluginRemap {
+        PluginRemap::build(saved, &[], current, current_packed)
+    }
+
+    fn build(saved: &[PluginEntry], saved_packed: &[PackedPlugin], current: &[String], current_packed: &[PackedPlugin]) -> PluginRemap {
+        let runs_of = |n: usize, packed: &[PackedPlugin]| {
+            let mut v: Vec<Option<Vec<[u32; 3]>>> = vec![None; n];
+            for p in packed {
+                if let Some(slot) = v.get_mut(p.index as usize) {
+                    let mut runs = p.runs.clone();
+                    runs.sort_unstable();
+                    *slot = Some(runs);
+                }
+            }
+            v
+        };
+        let (saved_runs, current_runs) = (runs_of(saved.len(), saved_packed), runs_of(current.len(), current_packed));
+        // A plugin with a slot of its own is at an index below the created forms'; past
+        // 255 plugins the later ones share slots and may be anywhere in the list.
         let map = saved
             .iter()
-            .map(|p| current.iter().position(|c| c.eq_ignore_ascii_case(&p.name)).and_then(|i| u8::try_from(i).ok()).filter(|&i| i < DYNAMIC_INDEX))
+            .map(|p| {
+                current
+                    .iter()
+                    .position(|c| c.eq_ignore_ascii_case(&p.name))
+                    .filter(|&i| i < usize::from(DYNAMIC_INDEX) || current_runs.get(i).is_some_and(Option::is_some))
+                    .and_then(|i| u16::try_from(i).ok())
+            })
             .collect();
-        PluginRemap { map, saved: saved.iter().map(|p| p.name.clone()).collect() }
+        let mut saved_globals: Vec<(u32, u32, usize, u32)> =
+            saved_runs.iter().enumerate().flat_map(|(si, r)| r.iter().flatten().map(move |&[local, global, len]| (global, len, si, local))).collect();
+        saved_globals.sort_unstable();
+        PluginRemap { map, saved: saved.iter().map(|p| p.name.clone()).collect(), saved_runs, saved_globals, current_runs }
     }
 
-    /// Every saved form ID means what it meant (same list, or plugins only appended).
+    /// Every saved form ID means what it meant (same list, or plugins only appended, and
+    /// every plugin that shared a slot has the same FormIDs now).
     pub fn is_identity(&self) -> bool {
-        self.map.iter().enumerate().all(|(i, m)| *m == Some(i as u8))
+        self.map.iter().enumerate().all(|(i, m)| *m == Some(i as u16))
+            && self.saved_runs.iter().enumerate().all(|(i, r)| self.current_runs.get(i).map_or(r.is_none(), |c| c == r))
+    }
+
+    /// The saved plugin (by saved index) of a saved form ID and the object ID that plugin
+    /// gives the record: the slot's plugin and the low 24 bits, or for a shared slot the
+    /// plugin whose runs hold the ID.
+    fn saved_owner(&self, id: u32) -> Option<(usize, u32)> {
+        let slot = (id >> 24) as usize;
+        if self.saved_runs.get(slot).is_some_and(Option::is_none) {
+            return Some((slot, id & 0x00FF_FFFF));
+        }
+        let i = self.saved_globals.partition_point(|&(g, ..)| g <= id).checked_sub(1)?;
+        let (global, len, si, local) = self.saved_globals[i];
+        (id - global < len).then_some((si, local + (id - global)))
+    }
+
+    /// The current FormID of object `low` of the plugin at current index `c`; `None`
+    /// when the plugin shares a slot now and has no such record.
+    fn current_global(&self, c: usize, low: u32) -> Option<u32> {
+        match self.current_runs.get(c) {
+            Some(Some(runs)) => {
+                let i = runs.partition_point(|&[l, ..]| l <= low).checked_sub(1)?;
+                let [local, global, len] = runs[i];
+                (low - local < len).then_some(global + (low - local))
+            }
+            _ => Some(((c as u32) << 24) | low),
+        }
     }
 
     /// The save's plugins no longer loaded.
@@ -1337,25 +1432,29 @@ impl PluginRemap {
     }
 
     /// The saved plugins that moved: (name, saved index, current index).
-    pub fn moved(&self) -> Vec<(String, u8, u8)> {
-        self.map.iter().enumerate().zip(&self.saved).filter_map(|((i, m), n)| m.filter(|&c| c != i as u8).map(|c| (n.clone(), i as u8, c))).collect()
+    pub fn moved(&self) -> Vec<(String, u16, u16)> {
+        self.map.iter().enumerate().zip(&self.saved).filter_map(|((i, m), n)| m.filter(|&c| c != i as u16).map(|c| (n.clone(), i as u16, c))).collect()
     }
 
-    /// The saved plugin of an ID's index, if the save had one there.
+    /// The saved plugin of an ID's index (or, for a shared slot, of its runs), if the
+    /// save had one there.
     pub fn plugin_of(&self, id: u32) -> Option<&str> {
-        self.saved.get((id >> 24) as usize).map(String::as_str)
+        self.saved_owner(id).and_then(|(si, _)| self.saved.get(si)).map(String::as_str)
     }
 
     /// One saved form ID in the current load order. Created forms (0xFF) and 0 ("none")
-    /// stay; an ID whose index the save's list does not have (one already gone) is gone.
+    /// stay; an ID whose index the save's list does not have (one already gone) is gone,
+    /// and so is a record a plugin that shares a slot no longer has.
     pub fn form(&self, id: u32) -> Remapped {
         let index = (id >> 24) as u8;
         if id == 0 || index == DYNAMIC_INDEX || is_codemod_runtime_form(id) {
             return Remapped::Kept(id);
         }
-        match self.map.get(index as usize).copied().flatten() {
-            Some(c) => Remapped::Kept(((c as u32) << 24) | (id & 0x00FF_FFFF)),
-            None => Remapped::Gone(((GONE_INDEX as u32) << 24) | (id & 0x00FF_FFFF)),
+        let gone = |low: u32| Remapped::Gone(((GONE_INDEX as u32) << 24) | (low & 0x00FF_FFFF));
+        let Some((si, low)) = self.saved_owner(id) else { return gone(id) };
+        match self.map.get(si).copied().flatten().and_then(|c| self.current_global(usize::from(c), low)) {
+            Some(n) => Remapped::Kept(n),
+            None => gone(low),
         }
     }
 
@@ -1873,6 +1972,45 @@ mod tests {
         assert_eq!(r.moved(), vec![("A.esm".to_string(), 1, 3), ("B.esp".to_string(), 2, 1)]);
         // Appended plugins leave every saved ID as it is.
         assert!(PluginRemap::new(&saved, &plugins(&["FalloutNV.esm", "A.esm", "B.esp", "C.esp", "D.esp"])).is_identity());
+    }
+
+    #[test]
+    fn shared_slot_form_ids_follow_their_plugin_and_record() {
+        let packed = |index: u32, runs: &[[u32; 3]]| PackedPlugin { index, runs: runs.to_vec() };
+        // P and Q shared slot FD in the save; P is gone now, R is new, and Q's two records
+        // took other numbers there.
+        let saved = plugins(&["FalloutNV.esm", "A.esm", "P.esp", "Q.esp"]);
+        let saved_packed = [packed(2, &[[0x800, 0xFD00_0800, 2]]), packed(3, &[[0x800, 0xFD00_0802, 1], [0x900, 0xFD00_0803, 1]])];
+        let current = plugins(&["FalloutNV.esm", "A.esm", "Q.esp", "R.esp"]);
+        let current_packed = [packed(2, &[[0x800, 0xFD00_0800, 1], [0x900, 0xFD00_0801, 1]]), packed(3, &[[0x800, 0xFD00_0802, 5]])];
+        let r = PluginRemap::with_packing(&saved, &saved_packed, &current, &current_packed);
+        assert!(!r.is_identity());
+        assert_eq!(r.form(0xFD00_0802), Remapped::Kept(0xFD00_0800));
+        assert_eq!(r.form(0xFD00_0803), Remapped::Kept(0xFD00_0801));
+        assert_eq!(r.form(0xFD00_0801), Remapped::Gone(0xFE00_0801));
+        assert_eq!(r.plugin_of(0xFD00_0801), Some("P.esp"));
+        assert_eq!(r.plugin_of(0xFD00_0803), Some("Q.esp"));
+        assert_eq!(r.form(0xFD00_0804), Remapped::Gone(0xFE00_0804), "no plugin had that FormID");
+        assert_eq!(r.form(0x0100_0ABC), Remapped::Kept(0x0100_0ABC));
+        assert_eq!(r.missing(), vec!["P.esp".to_string()]);
+        // The same packing on both sides is the same FormIDs.
+        assert!(PluginRemap::with_packing(&saved, &saved_packed, &saved, &saved_packed).is_identity());
+        // A plugin that had a slot of its own and shares one now: its records by number.
+        let before = plugins(&["FalloutNV.esm", "A.esm", "Q.esp"]);
+        let r = PluginRemap::with_packing(&before, &[], &before, &[packed(2, &[[0x800, 0xFD00_0800, 1]])]);
+        assert!(!r.is_identity());
+        assert_eq!(r.form(0x0200_0800), Remapped::Kept(0xFD00_0800));
+        assert_eq!(r.form(0x0200_0801), Remapped::Gone(0xFE00_0801), "Q has no such record now");
+        // A packed plugin past index 255 is still found.
+        let mut long: Vec<PluginEntry> = (0..300).map(|i| PluginEntry { name: format!("M{i}.esp"), size: 0 }).collect();
+        let tail: Vec<PackedPlugin> = (253..300).map(|i| packed(i, &[[0x800, 0xFD00_0800 + (i - 253), 1]])).collect();
+        let r = PluginRemap::with_packing(&long, &tail, &long, &tail);
+        assert!(r.is_identity());
+        long.swap(298, 299);
+        let in_order: Vec<PluginEntry> = (0..300).map(|i| PluginEntry { name: format!("M{i}.esp"), size: 0 }).collect();
+        let r = PluginRemap::with_packing(&long, &tail, &in_order, &tail);
+        assert_eq!(r.form(0xFD00_0800 + 45), Remapped::Kept(0xFD00_0800 + 46), "M299 saved at 298");
+        assert_eq!(r.moved(), vec![("M299.esp".to_string(), 298, 299), ("M298.esp".to_string(), 299, 298)]);
     }
 
     #[test]

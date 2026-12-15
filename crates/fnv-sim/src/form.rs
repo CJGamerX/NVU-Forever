@@ -3,6 +3,10 @@
 //! Every FormID inside `fnv-sim` is *global*: its top byte is the load-order index of
 //! the plugin that owns the form, as produced by [`fnv_esm::LoadOrder::to_global`].
 //! File-local FormIDs never leave the loaders (`forms`, `refs`).
+//!
+//! NVU-F local change 1: past 255 plugins the later ones share slots ending at 0xFD
+//! (`fnv_esm::slots`); there the top byte is not a load-order index, and the plugin and
+//! its own object ID come from the slot plan (`GameData::form_owner`).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
@@ -51,10 +55,12 @@ impl FormId {
     pub const PLAYER_BASE: FormId = FormId(0x7);
     /// First FormID handed out to references created at run time (`PlaceAtMe`, dropped
     /// items). The 0xFF load-order slot is never used by a plugin (at most 255 load,
-    /// indices 0x00–0xFE). [hypothesis: the original engine uses the same slot for
+    /// indices 0x00–0xFE; NVU-F: more share slots up to 0xFD). [hypothesis: the original engine uses the same slot for
     /// created forms; to be confirmed by a savegame or xNVSE capture]
     pub const FIRST_DYNAMIC: FormId = FormId(0xFF00_0000);
 
+    /// The top byte: the owning plugin's load-order index for the first 255 plugins (past
+    /// that, NVU-F's shared slot; `GameData::form_owner` names the plugin).
     pub fn plugin_index(self) -> u8 {
         (self.0 >> 24) as u8
     }

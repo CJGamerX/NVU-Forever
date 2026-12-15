@@ -664,7 +664,7 @@ fn load(g: &Game) -> Vec<FolderEntry> {
                         tracing::warn!("AnimGroupOverride: {file}: an entry for {m} without a form");
                         continue;
                     }
-                    ids.iter().map(|id| FormId(((index as u32) << 24) | (id & 0x00FF_FFFF))).collect()
+                    ids.iter().map(|id| g.data.form_in_plugin(index, *id)).collect()
                 }
                 None if ids.is_empty() => Vec::new(),
                 // A form with no plugin: a full ID [hypothesis].

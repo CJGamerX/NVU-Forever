@@ -949,6 +949,29 @@ fn a_bare_activate_in_gamemode_uses_the_last_activator() {
     assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::Activated { reference, by, .. } if reference == FormId(INTERCOM_REF) && by == P)));
 }
 
+/// GetActionRef and IsActionRef outside OnActivate answer with the reference's last
+/// activator, as a bare `Activate` does (NVU-F local change 11: Workbench Repairs reads
+/// GetActionRef in GameMode after its message box). A reference nobody activated has none.
+#[test]
+fn get_action_ref_in_gamemode_is_the_last_activator() {
+    const GET_ACTION_REF: u16 = 0x10CD;
+    const IS_ACTION_REF: u16 = 0x1069;
+    let f = fixture();
+    let mut g = game(&f);
+    let sink = FormId(SINK_REF);
+    let intercom = FormId(INTERCOM_REF);
+    let player = [ArgValue::Value(Value::Ref(P.0))];
+    assert_eq!(call(&mut g, sink, GET_ACTION_REF, &[]), 0.0, "nobody has activated it yet");
+    assert_eq!(call(&mut g, sink, IS_ACTION_REF, &player), 0.0);
+    g.activate(P, sink, fnv_game::game::ActMode::Hand).unwrap();
+    assert_eq!(call(&mut g, sink, GET_ACTION_REF, &[]), P.0 as f64, "the player activated it last");
+    assert_eq!(call(&mut g, sink, IS_ACTION_REF, &player), 1.0);
+    assert_eq!(call(&mut g, intercom, GET_ACTION_REF, &[]), 0.0, "another reference keeps its own");
+    // Inside a block that has an action reference, that one answers.
+    let ctx = Ctx { unit: "test".into(), opcode: GET_ACTION_REF, on: Some(sink), self_ref: Some(sink), action_ref: Some(FormId(BENNY_REF)), quest: None, inst: None, in_condition: false };
+    assert_eq!(g.call_function(&ctx, &[]), Value::Ref(BENNY_REF));
+}
+
 /// The runner opens the conversation a talking activator's GameMode starts with a bare
 /// `Activate` in the frames an activation op waits after the player's activation (the
 /// Sink's appliances, issue #1111), once.

@@ -806,6 +806,13 @@ pub fn plugin_list(d: &crate::PlayData) -> Vec<PluginEntry> {
     d.lo.plugins.iter().map(|p| PluginEntry { name: p.name.clone(), size: p.file_size }).collect()
 }
 
+/// NVU-F local change 1: the plugins of a slot plan whose forms share a slot, with the
+/// runs of their own FormIDs, for a save's header (`SaveHeader::packed`); empty for a load
+/// order of 255 plugins or fewer.
+pub fn packed_list(slots: &fnv_esm::slots::SlotPlan) -> Vec<fnv_save::PackedPlugin> {
+    fnv_game::data::packed_plugins(slots)
+}
+
 /// A followed save taken now, at quit or load, for [`flush_on_exit`] to write
 /// (`coop_progress`).
 pub(crate) fn save_now_for_exit(world: &mut World, r: &SaveRequest) -> Result<(), String> {
@@ -1456,6 +1463,7 @@ fn header(world: &World, kind: SaveKind, game: &fnv_game::game::GameSnapshot, en
     let d = &world.resource::<PlayWorld>().0;
     let sim = world.resource::<SimState>();
     h.plugins = plugin_list(d);
+    h.packed = packed_list(d.lo.slots());
     h.play_seconds = game.time;
     if let Ok(c) = sim.world.calendar() {
         (h.game_year, h.game_month, h.game_day, h.game_hour) = (c.year as u32, c.month as u32, c.day as u32, c.hour);
@@ -1607,8 +1615,14 @@ pub fn missing_content_text(missing: &[String]) -> String {
 /// when the remap would move its lambda index (callable-identity.md). Called before the log
 /// is set up: its lines go straight to the output, as nvforever's first `load:` line.
 pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<(SaveHeader, SaveBody, Option<OrderChange>), String> {
+    read_for_load_packed(path, current, &[])
+}
+
+/// [`read_for_load`] for a current load order with plugins that share a FormID slot
+/// (`current_packed`, [`packed_list`]; NVU-F local change 1).
+pub fn read_for_load_packed(path: &std::path::Path, current: &[PluginEntry], current_packed: &[fnv_save::PackedPlugin]) -> Result<(SaveHeader, SaveBody, Option<OrderChange>), String> {
     let mut f = fnv_save::read(path).map_err(|e| e.to_string())?;
-    let remap = fnv_save::PluginRemap::new(&f.header.plugins, current);
+    let remap = fnv_save::PluginRemap::with_packing(&f.header.plugins, &f.header.packed, current, current_packed);
     let with_path = |e: String| format!("{}: {e}", path.display());
     // Number fields a NaN or an infinity was written into as `null` (#7649): read as 0.
     let mut repaired = Vec::new();
@@ -1647,7 +1661,8 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         return Err(format!("{} contains runtime lambda definitions and cannot be loaded while its plugin at index FE moves", path.display()));
     }
     let missing = remap.missing();
-    if !missing.is_empty() && current.len() > fnv_save::GONE_INDEX as usize {
+    // NVU-F local change 1: a load order that packs its later plugins keeps slot FE free.
+    if !missing.is_empty() && current.len() > fnv_save::GONE_INDEX as usize && current_packed.is_empty() {
         return Err(format!("{} was made with plugins that are not loaded now ({missing:?}) and the load order has 255 plugins: unload one to load it", path.display()));
     }
     let added: Vec<&str> = current.iter().filter(|c| !f.header.plugins.iter().any(|p| p.name.eq_ignore_ascii_case(&c.name))).map(|c| c.name.as_str()).collect();

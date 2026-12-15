@@ -985,6 +985,72 @@ fn set_actors_ai_0_keeps_a_walking_actor_going_straight_on_until_switched_back_o
     assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
 }
 
+/// A caller whose character movement carries an actor the way it is told
+/// (`Mover::walk_by`), as the engine's character controller does on open ground; the
+/// speeds it was told, in order.
+struct WalksBy(Vec<f32>);
+
+impl fnv_ai::Mover for WalksBy {
+    fn walk_by(&mut self, _actor: FormId, walker: &mut fnv_nav::Walker, way: [f32; 2], speed: f32, dt: f32) -> bool {
+        self.0.push(speed);
+        walker.feet = [walker.feet[0] + way[0] * speed * dt, walker.feet[1] + way[1] * speed * dt, walker.feet[2]];
+        speed > 0.0
+    }
+}
+
+/// NVU-F local change 25: a movement group a script plays walks the actor the group's way
+/// from its heading (its rotation in the game) at its gait's speed times the group's
+/// share, restrained or with its AI off, the game told; when the group ends its
+/// character is stopped once and nothing walks it after.
+#[test]
+fn a_movement_group_a_script_plays_walks_the_actor() {
+    use fnv_game::anims::ScriptMove;
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let f = fixture();
+    let mut s = sim(&f, &[R_HERE]);
+    let actor = FormId(R_HERE);
+    s.run(1.0);
+    assert_eq!(s.ai.agents[&actor].activity, Activity::There);
+    assert_eq!(s.feet(R_HERE), START);
+    // Facing east, restrained (Illyism's mount): Forward at the walk, 100 units/s.
+    s.game.world.get(actor).unwrap().rot[2] = FRAC_PI_2;
+    s.game.extra.entry(actor).or_default().restrained = true;
+    s.game.anims.set_script_move(actor, Some(ScriptMove { bearing: 0.0, fast: false, share: 1.0 }));
+    let mut m = WalksBy(Vec::new());
+    let update = |s: &mut Sim, m: &mut WalksBy, n: usize| {
+        for _ in 0..n {
+            s.game.tick();
+            s.ai.update_moved(&mut s.game, &s.nav, 0.5, m);
+        }
+    };
+    update(&mut s, &mut m, 4);
+    let at = s.feet(R_HERE);
+    assert!((at[0] - (START[0] + 200.0)).abs() < 1e-3 && (at[1] - START[1]).abs() < 1e-3, "{at:?}");
+    assert_eq!(m.0, vec![100.0; 4]);
+    assert_eq!(s.ai.agents[&actor].walker.heading, FRAC_PI_2);
+    assert!(dist(s.game.world.peek(actor).unwrap().pos, at) < 1e-3, "the game is told");
+    assert_eq!(s.ai.agents[&actor].scripted.map(|x| x.fast), Some(false));
+    // FastBackward at half the run's pace: 200 units/s west, back to the start in 1 s.
+    s.game.anims.set_script_move(actor, Some(ScriptMove { bearing: PI, fast: true, share: 0.5 }));
+    update(&mut s, &mut m, 2);
+    assert!(dist(s.feet(R_HERE), START) < 1e-2, "{:?}", s.feet(R_HERE));
+    assert_eq!(m.0[4..], [200.0, 200.0]);
+    // Its AI off, a turn to the north by SetAngle, Left: west.
+    s.game.extra.get_mut(&actor).unwrap().ai_off = true;
+    s.game.world.get(actor).unwrap().rot[2] = 0.0;
+    s.game.anims.set_script_move(actor, Some(ScriptMove { bearing: -FRAC_PI_2, fast: false, share: 0.5 }));
+    update(&mut s, &mut m, 2);
+    let at = s.feet(R_HERE);
+    assert!((at[0] - (START[0] - 50.0)).abs() < 1e-2 && (at[1] - START[1]).abs() < 1e-2, "{at:?}");
+    // The group ends: its character is stopped once, then nothing walks it.
+    s.game.anims.set_script_move(actor, None);
+    update(&mut s, &mut m, 3);
+    assert_eq!(m.0.len(), 9, "{:?}", m.0);
+    assert_eq!(m.0[8], 0.0);
+    assert!(s.ai.agents[&actor].scripted.is_none());
+    assert!(dist(s.feet(R_HERE), at) < 1e-3);
+}
+
 #[test]
 fn time_passed_in_a_menu_takes_the_actor_to_its_packages_place() {
     let f = fixture();

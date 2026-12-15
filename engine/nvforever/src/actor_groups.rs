@@ -20,6 +20,16 @@
 //!   animation takes over when it moves]. Flag 0 waits for what plays in the slot (a
 //!   loop leaves its loop at the end of its pass); flags 1 and 2 start at once
 //!   [documented flag meanings, as for objects; flag 2 is taken as 1, design].
+//! - **Movement groups walk** (NVU-F local change 25): `Forward`, `Backward`, `Left`,
+//!   `Right` and their `Fast` runs, asked of an actor whose locomotion set has that clip
+//!   (with root motion), do not play in the slot: what plays there fades out and the actor
+//!   walks that way from its heading at that clip's pace (`fnv_game::anims::ScriptMove`,
+//!   walked by `fnv_ai`, drawn by its own locomotion), restrained or not, until another
+//!   group or `Idle` is asked or it is no longer drawn [hypothesis: the original moves an
+//!   actor by its movement clip's root motion; rideable-creature mods move their mounts
+//!   with nothing else]. Of an actor's requests taken in a frame only the last counts:
+//!   a script asking `Idle` and then `Forward` in one pass walks [hypothesis: each call
+//!   replaces the one before at once].
 //! - **What the rules see**: a group counts as playing from the call on
 //!   (`ObjectAnims::driven`) until its clip ends or is replaced, or it cannot be played
 //!   (no clip, the actor not drawn); `IsAnimPlaying` answers from that. An actor's idles
@@ -35,13 +45,13 @@ use crate::weapons::WeaponHold;
 use bevy::prelude::*;
 use fnv_actor::idle_play::{IdleKeys, IdlePlay};
 use fnv_actor::locomotion::Move;
-use fnv_game::anims::{AnimRequest, Start};
+use fnv_game::anims::{AnimRequest, ScriptMove, Start};
 use fnv_sim::FormId;
 use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::anim_play::BoundClip;
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// NIF cycle type "clamp": played once [documented: nif.xml CycleType].
@@ -75,6 +85,10 @@ struct Stats {
     ended: u32,
     not_drawn: u32,
     no_clip: u32,
+    /// NVU-F local change 25: walks started by movement groups, and requests a later one
+    /// of the same actor in the same frame replaced.
+    walks: u32,
+    replaced: u32,
     by_group: BTreeMap<String, u32>,
     by_source: BTreeMap<&'static str, u32>,
 }
@@ -91,7 +105,38 @@ pub struct ActorGroups {
     found: HashMap<(String, String, u16), Option<Found>>,
     /// The last request logged per actor (a script repeating it is not logged again).
     logged: HashMap<u32, (u16, i32)>,
+    /// NVU-F local change 25: the actors a movement group walks, by the group's code.
+    walking: HashMap<u32, u16>,
     stats: Stats,
+}
+
+/// NVU-F local change 25: the walk of movement group `name` for an actor whose locomotion
+/// clips have the root-motion paces `pace` gives (units a second at the clip's own scale):
+/// its way and gait, at the share of its gait's forward pace its own clip has. `None` for
+/// another group, or a clip the actor has not or that does not move it.
+pub fn script_move_of(name: &str, pace: impl Fn(Move) -> Option<f32>) -> Option<ScriptMove> {
+    let (bearing, fast) = ScriptMove::of_group(name)?;
+    let mv = Move::ALL.into_iter().find(|m| m.is_moving() && m.group().eq_ignore_ascii_case(name))?;
+    let own = pace(mv).filter(|p| p.is_finite() && *p > MIN_PACE)?;
+    let ahead = pace(if fast { Move::FastForward } else { Move::Forward }).filter(|p| p.is_finite() && *p > MIN_PACE);
+    let share = ahead.map_or(1.0, |a| (own / a).clamp(MIN_SHARE, MAX_SHARE));
+    Some(ScriptMove { bearing, fast, share })
+}
+
+/// A clip moving its actor slower than this (units a second) plays in place [design].
+const MIN_PACE: f32 = 1.0;
+/// Bounds of a walk's share of its gait's forward pace [design].
+const MIN_SHARE: f32 = 0.05;
+const MAX_SHARE: f32 = 8.0;
+
+/// NVU-F local change 25: of the requests taken in a frame, each actor's last, in order.
+pub fn last_per_actor(requests: Vec<AnimRequest>) -> (Vec<AnimRequest>, u32) {
+    let all = requests.len();
+    let mut seen = HashSet::new();
+    let mut out: Vec<AnimRequest> = requests.into_iter().rev().filter(|r| seen.insert(r.on)).collect();
+    out.reverse();
+    let replaced = (all - out.len()) as u32;
+    (out, replaced)
 }
 
 /// A clip found for a group, with where it came from.
@@ -164,6 +209,18 @@ pub fn drive(
     let game = &mut rt.game;
     let by_ref: HashMap<u32, Entity> = actors.iter().map(|(e, r, ..)| (r.reference, e)).collect();
 
+    // NVU-F local change 25: a walk by a movement group ends when its actor is no longer
+    // drawn; one the rules stopped (Reset3DState, SkipAnim) is forgotten.
+    st.walking.retain(|a, _| game.anims.script_move(FormId(*a)).is_some());
+    let gone: Vec<(u32, u16)> = st.walking.iter().filter(|(a, _)| !by_ref.contains_key(a)).map(|(a, g)| (*a, *g)).collect();
+    for (actor, group) in gone {
+        end_walk(st, game, actor);
+        if game.anims.playing(FormId(actor)) == Some(group) {
+            game.anims.set_playing(FormId(actor), None);
+        }
+        info!("actor group: {} stops walking by {}: the actor is not drawn", game.data.name(FormId(actor)), game.anim_group_name(group).unwrap_or_default());
+    }
+
     // Groups that ended, were replaced, or that the actor walked out of; flag-0 requests
     // whose turn came.
     let told: Vec<(u32, (u16, u32))> = st.told.iter().map(|(a, t)| (*a, *t)).collect();
@@ -209,8 +266,9 @@ pub fn drive(
         info!("actor group: {} plays {}, its turn come", game.data.name(r.on), describe(&clip, "queue"));
     }
 
-    // New requests.
-    let requests = std::mem::take(&mut st.queue);
+    // New requests: each actor's last of the frame (NVU-F local change 25).
+    let (requests, replaced) = last_per_actor(std::mem::take(&mut st.queue));
+    st.stats.replaced += replaced;
     if requests.is_empty() {
         return;
     }
@@ -232,6 +290,7 @@ pub fn drive(
             if fresh {
                 info!("actor group: {who} plays {group} (flag {}): the actor is not drawn", r.start.flag());
             }
+            end_walk(st, game, r.on.0);
             game.anims.set_playing(r.on, None);
             continue;
         };
@@ -246,9 +305,39 @@ pub fn drive(
             st.waiting.remove(&r.on.0);
             st.told.remove(&r.on.0);
             st.stats.to_normal += 1;
+            let walked = end_walk(st, game, r.on.0);
             game.anims.set_playing(r.on, None);
-            if fresh {
-                info!("actor group: {who} plays Idle (flag {}): back to its own animation", r.start.flag());
+            if fresh || walked {
+                info!("actor group: {who} plays Idle (flag {}): back to its own animation{}", r.start.flag(), if walked { ", its walk stops" } else { "" });
+            }
+            continue;
+        }
+        // NVU-F local change 25: a movement group of its locomotion set walks it (module
+        // notes).
+        if let Some(m) = lo.and_then(|l| script_move_of(&group, |mv| l.set.info(mv).map(|c| c.speed))) {
+            if let Some(mut i) = idle {
+                if let Some(c) = i.0.cur.as_mut() {
+                    c.play.stop();
+                }
+            }
+            st.waiting.remove(&r.on.0);
+            st.told.remove(&r.on.0);
+            let was = game.anims.script_move(r.on);
+            game.anims.set_script_move(r.on, Some(m));
+            game.anims.set_playing(r.on, Some(r.group));
+            st.walking.insert(r.on.0, r.group);
+            if was == Some(m) {
+                st.stats.already += 1;
+            } else {
+                st.stats.walks += 1;
+                info!(
+                    "actor group: {who} plays {group} (flag {}): walks {} its heading{} at {:.2} of its {} pace, by its own locomotion",
+                    r.start.flag(),
+                    way_of(m.bearing),
+                    if game.extra.get(&r.on).is_some_and(|x| x.restrained) { " (restrained)" } else { "" },
+                    m.share,
+                    if m.fast { "running" } else { "walking" }
+                );
             }
             continue;
         }
@@ -297,6 +386,7 @@ pub fn drive(
         let serial = start(&mut commands, e, idle.map(|i| i.into_inner()), r.group, clip.clone());
         st.waiting.remove(&r.on.0);
         st.told.insert(r.on.0, (r.group, serial));
+        end_walk(st, game, r.on.0);
         game.anims.set_playing(r.on, Some(r.group));
         st.stats.started += 1;
         if fresh {
@@ -319,6 +409,27 @@ fn start(commands: &mut Commands, e: Entity, idle: Option<&mut ActorIdle>, group
     }
 }
 
+/// NVU-F local change 25: `actor`'s walk by a movement group ends (if it walked); returns
+/// whether it did.
+fn end_walk(st: &mut ActorGroups, game: &mut fnv_game::Game, actor: u32) -> bool {
+    let walked = st.walking.remove(&actor).is_some();
+    game.anims.set_script_move(FormId(actor), None);
+    walked
+}
+
+/// The way a walk goes from its heading, for the log.
+fn way_of(bearing: f32) -> &'static str {
+    if bearing.abs() < 0.1 {
+        "ahead of"
+    } else if bearing.abs() > 3.0 {
+        "back from"
+    } else if bearing < 0.0 {
+        "left of"
+    } else {
+        "right of"
+    }
+}
+
 /// `actor group summary: …` at exit.
 pub fn report(mut exit: MessageReader<AppExit>, st: Res<ActorGroups>) {
     if exit.read().last().is_none() {
@@ -328,14 +439,16 @@ pub fn report(mut exit: MessageReader<AppExit>, st: Res<ActorGroups>) {
     let list = |m: &BTreeMap<String, u32>| if m.is_empty() { "-".to_string() } else { m.iter().map(|(g, n)| format!("{g} {n}")).collect::<Vec<_>>().join(", ") };
     let from = if s.by_source.is_empty() { "-".to_string() } else { s.by_source.iter().map(|(g, n)| format!("{g} {n}")).collect::<Vec<_>>().join(", ") };
     info!(
-        "actor group summary: {} asked ({}); {} started (clips from: {from}), {} loops already playing, {} waited for what played, {} back to normal by Idle, {} ended or replaced, {} for actors not drawn, {} without a clip",
+        "actor group summary: {} asked ({}); {} started (clips from: {from}), {} walks by movement groups, {} loops or walks already playing, {} waited for what played, {} back to normal by Idle, {} ended or replaced, {} replaced in the same frame, {} for actors not drawn, {} without a clip",
         s.asked,
         list(&s.by_group),
         s.started,
+        s.walks,
         s.already,
         s.queued,
         s.to_normal,
         s.ended,
+        s.replaced,
         s.not_drawn,
         s.no_clip
     );
@@ -344,6 +457,78 @@ pub fn report(mut exit: MessageReader<AppExit>, st: Res<ActorGroups>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn req(on: u32, group: u16) -> AnimRequest {
+        AnimRequest { on: FormId(on), group, name: None, start: Start::Normal }
+    }
+
+    /// NVU-F local change 25: Um Mounts III asks Idle and then Forward of its mount every
+    /// frame W is held: Forward counts. Each actor's last request keeps its place in the
+    /// order.
+    #[test]
+    fn an_actors_last_request_of_a_frame_counts() {
+        let (out, replaced) = last_per_actor(vec![req(1, 0), req(2, 5), req(1, 7), req(3, 9), req(2, 6)]);
+        assert_eq!(out, vec![req(1, 7), req(3, 9), req(2, 6)]);
+        assert_eq!(replaced, 2);
+        let (out, replaced) = last_per_actor(vec![req(4, 1)]);
+        assert_eq!((out, replaced), (vec![req(4, 1)], 0));
+        assert_eq!(last_per_actor(Vec::new()), (Vec::new(), 0));
+    }
+
+    /// NVU-F local change 25: movement groups walk at their clip's share of the gait's
+    /// forward pace; turns, Idle, clips the set has not and clips without root motion do
+    /// not.
+    #[test]
+    fn movement_groups_walk_at_their_clips_pace() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        // A brahmin-like set: walk 44, run 178, back 30, sides 40; no FastBackward; a
+        // FastLeft that does not move.
+        let pace = |m: Move| match m {
+            Move::Forward => Some(44.0),
+            Move::FastForward => Some(178.0),
+            Move::Backward => Some(30.0),
+            Move::Left | Move::Right => Some(40.0),
+            Move::FastLeft => Some(0.0),
+            Move::FastRight => Some(178.0),
+            _ => None,
+        };
+        assert_eq!(script_move_of("Forward", pace), Some(ScriptMove { bearing: 0.0, fast: false, share: 1.0 }));
+        assert_eq!(script_move_of("fastforward", pace), Some(ScriptMove { bearing: 0.0, fast: true, share: 1.0 }));
+        let back = script_move_of("Backward", pace).unwrap();
+        assert_eq!((back.bearing, back.fast), (PI, false));
+        assert!((back.share - 30.0 / 44.0).abs() < 1e-6);
+        let left = script_move_of("Left", pace).unwrap();
+        assert_eq!(left.bearing, -FRAC_PI_2);
+        assert!((left.share - 40.0 / 44.0).abs() < 1e-6);
+        assert_eq!(script_move_of("FastRight", pace), Some(ScriptMove { bearing: FRAC_PI_2, fast: true, share: 1.0 }));
+        assert_eq!(script_move_of("FastBackward", pace), None);
+        assert_eq!(script_move_of("FastLeft", pace), None);
+        for g in ["Idle", "TurnLeft", "TurnRight", "DodgeForward", "AttackLeft"] {
+            assert_eq!(script_move_of(g, pace), None, "{g}");
+        }
+        // No forward clip of the gait: the clip's own pace.
+        let only_back = |m: Move| (m == Move::Backward).then_some(30.0);
+        assert_eq!(script_move_of("Backward", only_back).map(|m| m.share), Some(1.0));
+        // Bounds.
+        let odd = |m: Move| match m {
+            Move::Forward => Some(1000.0),
+            Move::Backward => Some(2.0),
+            Move::FastForward => Some(10.0),
+            Move::FastBackward => Some(500.0),
+            _ => None,
+        };
+        assert_eq!(script_move_of("Backward", odd).map(|m| m.share), Some(MIN_SHARE));
+        assert_eq!(script_move_of("FastBackward", odd).map(|m| m.share), Some(MAX_SHARE));
+    }
+
+    #[test]
+    fn ways_for_the_log() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        assert_eq!(way_of(0.0), "ahead of");
+        assert_eq!(way_of(PI), "back from");
+        assert_eq!(way_of(-FRAC_PI_2), "left of");
+        assert_eq!(way_of(FRAC_PI_2), "right of");
+    }
 
     #[test]
     fn files_tried_for_a_group() {

@@ -300,7 +300,7 @@ impl<'a> Game<'a> {
         }
         let f = self.unclone(f);
         let own = self.data.form_flags.get(&f).copied().unwrap_or(0);
-        let master = self.data.load_order.get((f.0 >> 24) as usize).is_some_and(|p| p.to_ascii_lowercase().ends_with(".esm"));
+        let master = self.data.plugin_of_form(f).is_some_and(|p| p.to_ascii_lowercase().ends_with(".esm"));
         let talked = self.extra.get(&f).is_some_and(|e| e.talked_to_pc);
         own | if master { 0x9 } else { 0 } | if talked { 0x40 } else { 0 }
     }

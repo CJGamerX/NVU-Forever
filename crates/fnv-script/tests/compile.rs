@@ -1929,6 +1929,12 @@ fn a_comma_may_follow_a_functions_name() {
     }
     let (_, p) = build("array_var a\nbegin GameMode\nlet a := ar_List GetActiveFactions, 2\nend");
     assert_eq!(call_args(&p, "GetActiveFactions"), Some(0));
+    // A `set` line has no lists: the comma comes before an optional first argument too
+    // [observed: Universal Item Sorter.esp 1.2.5, GetWeaponSkill on a `set` line, with
+    // compiled bytes; NVU-F local change 2].
+    let (c, p) = build("ref r\nshort n\nbegin GameMode\nset n to GetWeaponSkill, r\nend");
+    assert_eq!(c.errors().count(), 0, "{:?}", c.errors().collect::<Vec<_>>());
+    assert_eq!(call_args(&p, "GetWeaponSkill"), Some(1));
 }
 
 #[test]
@@ -3172,5 +3178,103 @@ fn pipboy_anim_group_names_compile_with_xedit_codes() {
         assert_eq!(check.errors().count(), 0, "{group}: {:?}", check.diags);
         assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
         assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
+    }
+}
+
+#[test]
+fn a_testexpr_line_may_declare_without_parentheses() {
+    // [documented: TestExpr takes any line; Inline variable declaration. Observed:
+    // SD_RadiantInfinium.esp ships `TestExpr array_var <name> = Call <function> <ref>`
+    // with compiled bytes; NVU-F local change 3.]
+    for src in [
+        "ref r\nbegin Function { }\ntestexpr array_var aC = GetSelf\nend",
+        "ref r\nbegin Function { }\ntestexpr (array_var aC = GetSelf)\nend",
+    ] {
+        let (c, _) = mod_source(src);
+        assert_eq!(c.errors().count(), 0, "{src}: {:?}", c.diags);
+        assert!(c.variables.iter().any(|v| v.name == "aC"), "{src}: {:?}", c.variables);
+    }
+}
+
+#[test]
+fn a_renamed_record_is_found_by_the_units_reference_list() {
+    // NVU-F local change 4. [observed: DMT (Dead Money Tweaks).esm 12.09 names a quest and
+    // a perk by Editor IDs no plugin has; the scripts' reference lists hold the records,
+    // since renamed.] The source's old names, in order of first use, are the reference
+    // list's forms no name took, in list order.
+    let t = table();
+    let src = "begin Function { }\nset OldQuestName.bDone to 1\nplayer.additem OldCapsName 1\nend";
+    let refs = [fnv_script::unit::RefSlot::Form(QUEST), fnv_script::unit::RefSlot::Form(CAPS)];
+    let c = compile(src, &t, &World, Some(Seed { variables: &[], refs: &refs, unknown_calls: true }));
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert_eq!(warnings(&c, "stale_name").len(), 2, "{:?}", c.diags);
+    assert_eq!(c.refs.len(), 3, "the two seeded forms and the player: {:?}", c.refs);
+    // Not when the counts differ: one old name, two forms no name took.
+    let c = compile("begin Function { }\nset OldQuestName.bDone to 1\nend", &t, &World, Some(Seed { variables: &[], refs: &refs, unknown_calls: true }));
+    assert!(c.errors().any(|d| d.kind == "unresolved_name"), "{:?}", c.diags);
+    // Nor in the editor-parity compile.
+    let c = compile(src, &t, &World, Some(Seed { variables: &[], refs: &refs, unknown_calls: false }));
+    assert!(c.errors().any(|d| d.kind == "unresolved_name"), "{:?}", c.diags);
+}
+
+#[test]
+fn a_set_of_a_variable_the_quests_script_no_longer_has_is_left_out() {
+    // NVU-F local change 5. [observed: ClaimtheMojaveFPGE.esp 2.03 sets a Functional Post
+    // Game Ending quest variable that the quest's script no longer declares.]
+    let t = table();
+    let src = "short a\nbegin GameMode\nset TestQuest.bGone to 2\nset a to 1\nend";
+    let c = compile(src, &t, &World, Some(Seed { variables: &[], refs: &[], unknown_calls: true }));
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert_eq!(warnings(&c, "set_of_a_gone_variable_left_out"), ["TestQuest.bGone"]);
+    // The editor-parity compile still refuses it.
+    let c = compile(src, &t, &World, None);
+    assert!(c.errors().any(|d| d.kind == "unresolved_remote_variable"), "{:?}", c.diags);
+}
+
+#[test]
+fn a_variable_where_an_actor_value_goes_is_read_for_its_code() {
+    // NVU-F local change 7. [observed: Vanilla UI Plus.esp and Legendary NPCs and Weapons
+    // - Updt.esp pass int variables to GetActorValue and GetPermanentActorValue on `set`,
+    // `if` and `let` lines; their compiled bytes read the variable there.]
+    let t = table();
+    let src = "int iS\nfloat n\nbegin GameMode\nset iS to 5\nset n to player.GetAV iS\nlet n := player.GetPermAV iS\nif player.GetAV iS > 1\nset n to 2\nendif\nset n to player.GetAV Strength\nend";
+    let c = compile(src, &t, &World, Some(Seed { variables: &[], refs: &[], unknown_calls: true }));
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    assert!(warnings(&c, "unknown_enum_name").is_empty(), "{:?}", c.diags);
+    let d = decode(&c.bytes, &t);
+    let mut calls = Vec::new();
+    d.program.walk(&mut |s| match s {
+        Stmt::Let { expr } => calls.push(x(expr)),
+        Stmt::If { arms, .. } => {
+            for a in arms {
+                if let [Token::X { e }] = &a.cond.0[..] {
+                    calls.push(format!("if {}", x(e)));
+                }
+            }
+        }
+        _ => {}
+    });
+    // GetActorValue 0x100E, GetPermanentActorValue 0x11EF; `iS` is local 1.
+    assert!(calls.iter().any(|c| c.contains("100E(v1)")), "{calls:?}");
+    assert!(calls.iter().any(|c| c.contains("11EF(v1)")), "{calls:?}");
+    assert!(calls.iter().all(|c| !c.contains("#65535")), "{calls:?}");
+    // A name stays the name: the vanilla line keeps its vanilla form.
+    let c = compile("float n\nbegin GameMode\nset n to player.GetAV Strength\nend", &t, &World, Some(Seed { variables: &[], refs: &[], unknown_calls: true }));
+    assert!(c.errors().count() == 0 && warnings(&c, "unknown_enum_name").is_empty(), "{:?}", c.diags);
+    // The editor-parity compile still knows no such actor value.
+    let c = compile("int iS\nfloat n\nbegin GameMode\nset n to player.GetAV iS\nend", &t, &World, None);
+    assert!(c.errors().any(|d| d.kind == "unknown_enum_name"), "{:?}", c.diags);
+}
+
+#[test]
+fn names_no_master_compiles_take_the_codes_mods_were_compiled_with() {
+    // NVU-F local change 7. [observed: the GECK-compiled bytes of Working Vending Machines
+    // Animated.esp (DodgeForward 11), RC-MalcolmMoleRat.esp and
+    // IllyismRideableCreaturesNV.esp (TurnRight 16, after TurnLeft 15) and Uncut Locked
+    // Door Sound.esm (Door 28, beside Container 27), lined up with their source.]
+    let (_, p) = build("ref r\nshort n\nbegin GameMode\nr.PlayGroup TurnRight 1\nr.PlayGroup DodgeForward 1\nset n to r.GetIsObjectType Door\nend");
+    let text = format!("{:?}", body(&p));
+    for code in ["Enum(16)", "Enum(11)", "Enum(28)"] {
+        assert!(text.contains(code), "{code}: {text}");
     }
 }

@@ -6423,6 +6423,9 @@ fn built_in_plugins_report_installed() {
     assert_eq!(q(&mut g, "GetPluginVersion \"SUP NVSE Plugin\" >= 250"), Ok(XVal::Num(1.0)));
     assert_eq!(q(&mut g, "GetPluginVersion \"CUI\""), Ok(XVal::Num(120.0)));
     assert_eq!(q(&mut g, "GetPluginVersion \"Improved Console\""), Ok(XVal::Num(3.0)));
+    // NVU-F local change 17: itr-NVSE at Fallout 4 Power Armor Features' minimum.
+    assert_eq!(q(&mut g, "GetPluginVersion \"itr-nvse\" < 10100"), Ok(XVal::Num(0.0)));
+    assert_eq!(q(&mut g, "IsPluginInstalled \"itr-NVSE\""), Ok(XVal::Num(1.0)));
     // No script functions; the engine does their work itself (#4491).
     assert_eq!(q(&mut g, "GetPluginVersion \"Engine Optimizations\""), Ok(XVal::Num(100.0)));
     assert_eq!(q(&mut g, "GetPluginVersion \"HighResLocalMaps\""), Ok(XVal::Num(12.0)));
@@ -6509,4 +6512,34 @@ fn energy_level_follows_ai_data_templates_spawns_and_scripts() {
     let mut g = game(&f);
     g.extra.entry(me).or_default().actor_values.insert(ENERGY, 70.0);
     assert_eq!(g.energy_level(me), Some(70.0));
+}
+
+/// NVU-F local change 26: the place SynchronizePosition keeps the player at, frame after
+/// frame, is no MoveTo: taken into another cell that way, the player brings no teammate
+/// (Um Mounts III's rider crossing the exterior cells while a companion follows on foot).
+/// MoveTo there does bring the teammate.
+#[test]
+fn a_place_the_player_is_kept_at_brings_no_teammate() {
+    use fnv_game::nif_blocks::SceneNode;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let (npc, player) = (FormId(NPC_REF), FormId::PLAYER_REF);
+    g.run_source("player.MoveTo TestNpcREF", Default::default()).unwrap();
+    assert_eq!(g.world.get(player).unwrap().cell, Some(FormId(CELL)));
+    g.run_source("TestNpcREF.SetPlayerTeammate 1", Default::default()).unwrap();
+    assert!(g.is_teammate(npc));
+    let node = |name: &str, parent: Option<usize>, translation: [f32; 3]| SceneNode { name: name.into(), parent, translation, rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
+    g.scene.set_tree(FormId(OTHER_REF), vec![node("Scene Root", None, [0.0; 3]), node("Seat", Some(0), [0.0, 0.0, 50.0])]);
+    g.run_source("player.SynchronizePosition TestOtherREF 0 0 \"Seat\"", Default::default()).unwrap();
+    g.tick();
+    let p = g.world.get(player).unwrap();
+    assert_eq!((p.cell, p.pos), (Some(FormId(OTHER_CELL)), [0.0, 0.0, 50.0]));
+    assert_eq!(g.world.get(npc).unwrap().cell, Some(FormId(CELL)), "the teammate stays behind");
+    // Let go, back with the teammate, and moved there by MoveTo: brought along.
+    g.run_source("player.SynchronizePosition", Default::default()).unwrap();
+    g.run_source("player.MoveTo TestNpcREF", Default::default()).unwrap();
+    assert_eq!(g.world.get(player).unwrap().cell, Some(FormId(CELL)));
+    g.run_source("player.MoveTo TestOtherREF", Default::default()).unwrap();
+    assert_eq!(g.world.get(npc).unwrap().cell, Some(FormId(OTHER_CELL)), "MoveTo brings the teammate");
 }

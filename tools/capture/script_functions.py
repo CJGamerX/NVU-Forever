@@ -677,6 +677,22 @@ PAGELESS += [
     _x("GetVATSRightAreaFree", "GECK1", "float", ref="reference", cat="VATS Functions"),
 ]
 
+# NVU-F local change 6 (docs/new-vegas-uncut/LOCAL-CHANGES.md): the other six names of
+# the same condition-function family [documented: xEdit wbDefinitionsFNV.pas
+# wbCTDAFunctions 520/521 GetVATSBack/FrontAreaFree and 525-528
+# GetVATSRight/Left/Back/FrontTargetVisible, a reference parameter each; observed:
+# ClimbingNV.esp calls GetVATSFrontAreaFree with an explicit reference and no
+# arguments, Another-Kick-in-the-Head.esm calls GetVATSFrontTargetVisible with one
+# reference argument, and both ship the original GECK's compiled data for those calls].
+# Source-only rows like the two above: no opcode is recorded.
+PAGELESS += [
+    _x("GetVATSBackAreaFree", "GECK1", "float", ref="reference", cat="VATS Functions"),
+    _x("GetVATSFrontAreaFree", "GECK1", "float", ref="reference", cat="VATS Functions"),
+] + [
+    _x(f"GetVATS{side}TargetVisible", "GECK1", "float", [_p("target", "reference", "ref", True)], ref="reference", cat="VATS Functions")
+    for side in ("Right", "Left", "Back", "Front")
+]
+
 # NVSE degree trig functions inherited from OBSE [documented:
 # https://obse.silverlock.org/obse_command_doc.html (`dsin`, `dcos`, `dtan`, `dasin`,
 # `dacos`, `datan`, and `datan2`: "All of the trig functions now use degrees" / "ATan2

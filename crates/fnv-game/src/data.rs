@@ -1036,15 +1036,32 @@ struct GameDataRuntimeOverlay {
     recipes: HashMap<FormId, crate::crafting::RecipeDef>,
 }
 
+/// The mod index of the plugins that share a FormID slot is this plus their load position
+/// (NVU-F local change 1; [`GameData::mod_index_of_position`]). Past 255, so no plugin of
+/// a short list and no slot ever answers it.
+pub const PACKED_MOD_INDEX_BASE: u32 = 0x100;
+
+/// NVU-F local change 1: the plugins of a slot plan whose forms share a FormID slot, with
+/// the runs of their own FormIDs, as a save's header lists them
+/// (`fnv_save::SaveHeader::packed`); empty for a load order of 255 plugins or fewer.
+pub fn packed_plugins(slots: &fnv_esm::slots::SlotPlan) -> Vec<fnv_save::PackedPlugin> {
+    slots.first_packed().map_or_else(Vec::new, |first| (first..slots.plugins()).map(|pi| fnv_save::PackedPlugin { index: pi as u32, runs: slots.runs(pi) }).collect())
+}
+
 pub struct GameData {
     pub table: FunctionTable,
     pub param_types: ParamTypes,
     pub(crate) itr_cover_source: crate::itr_cover::CoverMeshSource,
     pub(crate) itr_cover_meshes: std::sync::OnceLock<crate::itr_cover::CoverMeshes>,
     pub load_order: Vec<String>,
+    /// Which FormID slot each plugin's forms take: slot = load position for 255 plugins
+    /// or fewer; past that the tail shares slots (NVU-F local change 1, `fnv_esm::slots`).
+    /// Ask [`GameData::form_owner`], [`GameData::plugin_of_form`] and the mod-index
+    /// helpers instead of reading a FormID's top byte as a load position.
+    pub slots: fnv_esm::slots::SlotPlan,
     /// The plugins (load-order indices) that hold each form more than one plugin
     /// defines or overrides, in load order (LU's GetFormMods, [`GameData::form_plugins`]).
-    pub form_overrides: HashMap<FormId, Vec<u8>>,
+    pub form_overrides: HashMap<FormId, Vec<u16>>,
     /// Each plugin's TES4 HEDR version, in load order (GetPluginHeaderVersion).
     pub plugin_versions: Vec<f32>,
     /// Each plugin's author and description, TES4 CNAM and SNAM, `None` where the header
@@ -1126,10 +1143,10 @@ pub struct GameData {
     pub form_flags: HashMap<FormId, u32>,
     /// Where each inventory item form was first defined: (plugin, place among its records),
     /// for GetLoadedTypeArray's order.
-    pub item_order: HashMap<FormId, (u8, u32)>,
+    pub item_order: HashMap<FormId, (u16, u32)>,
     /// Where each actor base (NPC_, CREA) was first defined: (plugin, place among its
     /// records), for GetFactionMembers' order (`nvse_jg4`).
-    pub actor_order: HashMap<FormId, (u8, u32)>,
+    pub actor_order: HashMap<FormId, (u16, u32)>,
     /// OBND of the base forms that have one ([`BOUNDS_SIGS`]): min x, y, z, max x, y, z.
     pub object_bounds: HashMap<FormId, [i16; 6]>,
     /// The name the player sees (FULL) of every winning record that has one.
@@ -2140,7 +2157,7 @@ impl GameData {
             .map(|&(g, pi, r)| (g, Box::new(read_one(lo, schema, &param_types, g, pi, r))))
             .collect();
         clock.lap(&format!("{} records with script units read", unit_reads.len()));
-        let item_order: HashMap<FormId, (u8, u32)> = lo
+        let item_order: HashMap<FormId, (u16, u32)> = lo
             .index
             .iter()
             .filter_map(|(&g, defs)| {
@@ -2150,7 +2167,7 @@ impl GameData {
             })
             .collect();
         clock.lap("item order");
-        let actor_order: HashMap<FormId, (u8, u32)> = lo
+        let actor_order: HashMap<FormId, (u16, u32)> = lo
             .index
             .iter()
             .filter_map(|(&g, defs)| {
@@ -2198,6 +2215,7 @@ impl GameData {
             itr_cover_source: crate::itr_cover::CoverMeshSource::default(),
             itr_cover_meshes: std::sync::OnceLock::new(),
             load_order: lo.plugins.iter().map(|p| p.name.clone()).collect(),
+            slots: lo.slots().clone(),
             form_overrides: lo.index.iter().filter(|(_, d)| d.len() > 1).map(|(&id, d)| (FormId(id), d.iter().map(|x| x.plugin).collect())).collect(),
             plugin_versions: lo.plugins.iter().map(|p| p.header.version).collect(),
             plugin_texts: lo.plugins.iter().map(|p| (p.header.author.clone(), p.header.description.clone())).collect(),
@@ -2669,6 +2687,7 @@ impl GameData {
         let (mut lines, order, first_plugin, cover_navms) = topic_lines(lo);
         d.itr_cover_source = crate::itr_cover::CoverMeshSource::new(
             (0..lo.plugins.len()).map(|pi| lo.master_map(pi).to_vec()).collect(),
+            lo.slots().clone(),
             cover_navms,
         );
         clock.lap("dialogue lines listed");
@@ -2794,12 +2813,90 @@ impl GameData {
     /// The file names of the plugins that hold `form`, defining it or overriding it, in
     /// load order; none for a form of no plugin (made in play).
     pub fn form_plugins(&self, form: FormId) -> Vec<String> {
-        let idx: Vec<u8> = match self.form_overrides.get(&form) {
+        let idx: Vec<u16> = match self.form_overrides.get(&form) {
             Some(v) => v.clone(),
-            None if self.sig(form).is_some() => vec![(form.0 >> 24) as u8],
+            None if self.sig(form).is_some() => self.form_owner(form).map(|(pi, _)| pi as u16).into_iter().collect(),
             None => Vec::new(),
         };
         idx.into_iter().filter_map(|i| self.load_order.get(usize::from(i)).cloned()).collect()
+    }
+
+    /// The plugin (load position) a form belongs to and its object ID in that plugin (the
+    /// low 24 bits it has in the plugin's own file). `None` for a form made in play.
+    pub fn form_owner(&self, form: FormId) -> Option<(usize, u32)> {
+        self.slots.owner(form.0).filter(|(pi, _)| *pi < self.load_order.len())
+    }
+
+    /// The file name of the plugin a form belongs to.
+    pub fn plugin_of_form(&self, form: FormId) -> Option<&str> {
+        self.form_owner(form).and_then(|(pi, _)| self.load_order.get(pi)).map(String::as_str)
+    }
+
+    /// The load position of a plugin by file name, any case.
+    pub fn plugin_position(&self, name: &str) -> Option<usize> {
+        let name = name.trim();
+        self.load_order.iter().position(|p| p.eq_ignore_ascii_case(name))
+    }
+
+    /// What GetModIndex and GetSourceModIndex say for the plugin at load position `pi`:
+    /// the top byte of its forms, which is its position up to 255 plugins. A plugin of a
+    /// longer list's tail shares its top byte (NVU-F), so it answers
+    /// [`PACKED_MOD_INDEX_BASE`] plus its position, a number [`GameData::form_in_mod`],
+    /// GetModName and GetFormFromMod take back.
+    pub fn mod_index_of_position(&self, pi: usize) -> u32 {
+        match self.slots.own_slot(pi) {
+            Some(slot) => u32::from(slot),
+            None => PACKED_MOD_INDEX_BASE + pi as u32,
+        }
+    }
+
+    /// The load position a mod index names: a position (the same as the slot before the
+    /// packed tail) or a packed plugin's [`PACKED_MOD_INDEX_BASE`] number.
+    pub fn position_of_mod_index(&self, index: u32) -> Option<usize> {
+        let pi = if index >= PACKED_MOD_INDEX_BASE { (index - PACKED_MOD_INDEX_BASE) as usize } else { index as usize };
+        (pi < self.load_order.len() && (index < PACKED_MOD_INDEX_BASE || self.slots.is_packed(pi))).then_some(pi)
+    }
+
+    /// The form with object ID `low` (low 24 bits, as in the plugin's file) of the plugin
+    /// at load position `pi`.
+    pub fn form_in_plugin(&self, pi: usize, low: u32) -> FormId {
+        FormId(self.slots.global(pi, low))
+    }
+
+    /// The form a mod index and object ID name (BuildRef, GetFormFromMod): through the
+    /// plugin a mod index names; a slot no plugin holds (0xFF: made in play) as it is.
+    pub fn form_in_mod(&self, index: u32, low: u32) -> Option<FormId> {
+        match self.position_of_mod_index(index) {
+            Some(pi) => Some(self.form_in_plugin(pi, low)),
+            None if index < 0x100 => Some(FormId((index << 24) | (low & 0x00FF_FFFF))),
+            None => None,
+        }
+    }
+
+    /// GetSourceModIndex of a form of a plugin; `None` for a form made in play.
+    pub fn source_mod_index(&self, form: FormId) -> Option<u32> {
+        self.form_owner(form).map(|(pi, _)| self.mod_index_of_position(pi))
+    }
+
+    /// Whether `form` belongs to the plugin a mod index names (a type array's mod filter).
+    /// A form of no plugin matches only the raw slot it carries (0xFF: made in play).
+    pub fn form_is_of_mod_index(&self, form: FormId, index: u32) -> bool {
+        match (self.form_owner(form), self.position_of_mod_index(index)) {
+            (Some((pi, _)), want) => want == Some(pi),
+            (None, None) => form.0 >> 24 == index,
+            (None, Some(_)) => false,
+        }
+    }
+
+    /// NVU-F local change 1: [`packed_plugins`] of this load order when `names` is it
+    /// (case ignored), for remapping a save's FormIDs into it; else none.
+    pub fn packed_plugins_for(&self, names: &[String]) -> Vec<fnv_save::PackedPlugin> {
+        let same = names.len() == self.load_order.len() && names.iter().zip(&self.load_order).all(|(a, b)| a.eq_ignore_ascii_case(b));
+        if same {
+            packed_plugins(&self.slots)
+        } else {
+            Vec::new()
+        }
     }
 
     /// Whether `form` is overridden by at least one plugin after its defining plugin in
@@ -2829,12 +2926,12 @@ impl GameData {
     /// The load-order index of the winning (last) plugin that defines or overrides
     /// `form` (`GetFormOverrideIndex`), or `None` when `form` is not known from any
     /// plugin in `GameData`.
-    pub fn form_override_index(&self, form: FormId) -> Option<u8> {
+    pub fn form_override_index(&self, form: FormId) -> Option<u32> {
         if let Some(last) = self.form_overrides.get(&form).and_then(|v| v.last().copied()) {
-            return Some(last);
+            return Some(self.mod_index_of_position(usize::from(last)));
         }
         if (form.0 >> 24) < 0xFE && self.sig(form).is_some() {
-            return Some((form.0 >> 24) as u8);
+            return self.source_mod_index(form);
         }
         None
     }
@@ -2888,7 +2985,7 @@ impl GameData {
         let mut out: Vec<FormId> = self.sigs.iter().filter(|(_, s)| loaded_type_code(s) == Some(code)).map(|(&f, _)| f).collect();
         out.sort_by_key(|f| {
             if f.0 < 0x800 {
-                (0u8, u8::MAX - (f.0 >> 8) as u8, u64::from(u32::MAX - f.0))
+                (0u8, u16::from(u8::MAX - (f.0 >> 8) as u8), u64::from(u32::MAX - f.0))
             } else {
                 match self.item_order.get(f).or_else(|| self.actor_order.get(f)) {
                     Some(&(p, o)) => (1, p, u64::from(o)),

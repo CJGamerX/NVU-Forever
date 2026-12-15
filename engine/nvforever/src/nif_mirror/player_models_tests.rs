@@ -1093,3 +1093,53 @@ fn pipboy_glow_preserves_script_nif_hidden_change_via_nif_mirror() {
     assert!(app.world().get::<NifHidden>(data_node).is_some());
     assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Hidden);
 }
+
+/// NVU-F local change 26: an ordinary actor's rig root stands in the game's space under a
+/// world root and a cell's entity, at its reference's place, turned and scaled 2. Its
+/// node's world place is that place once, plus the node as drawn from there; the place
+/// counted twice put Um Mounts III's rider in the sky [observed: play log 2026-12-14].
+#[test]
+fn an_actors_node_in_the_world_counts_its_place_once() {
+    use fnv_sim::forms::{ActorBase, BaseData, BaseForm};
+    let (mut app, _files) = crate::outfits::tests::asset_fixture();
+    let mount = FormId(0x912);
+    let mut forms = fnv_sim::FormStore::default();
+    let base = BaseForm { id: mount, sig: *b"CREA", edid: Some("AuthoredMount".into()), name: None, script: None, prompt: None, voice_filter: false, data: BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None }) };
+    forms.sigs.insert(base.id, base.sig);
+    forms.bases.insert(base.id, base);
+    let forms = Box::leak(Box::new(forms));
+    let refs = Box::leak(Box::<fnv_sim::RefTable>::default());
+    let mut world = fnv_sim::World::new(forms, refs, Default::default());
+    let (place, angles) = ([-69943.0, 3469.0, 8356.0], [0.2, -0.1, 1.0]);
+    let reference = world.place(mount, None, place, angles, 1).unwrap();
+    let game = crate::outfits::tests::game(world);
+    let cell_corner = Vec3::new(-69632.0, 0.0, 0.0);
+    let drawn = Quat::from_mat3(&crate::authored_pose::rotation(angles));
+    let world_root = app.world_mut().spawn((crate::world::game_to_bevy(), crate::place_layers::PlaceRoot { slot: crate::place_layers::Slot::A })).id();
+    let cell = app.world_mut().spawn((Transform::from_translation(cell_corner), ChildOf(world_root))).id();
+    let (root, mut actor) = rig(app.world_mut(), "Bip01", 50.0);
+    actor.reference = reference.0;
+    let at = Transform { translation: Vec3::from(place) - cell_corner, rotation: drawn, scale: Vec3::splat(2.0) };
+    app.world_mut().entity_mut(root).insert((actor, at, ChildOf(cell)));
+    app.insert_resource(TestGame(game)).init_resource::<TestMemory>().add_systems(Update, produce);
+    let world_at = |app: &mut App, node: &str| {
+        let mut v = [f32::NAN; 3];
+        for (k, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
+            match call_ref(app, reference, "getnifblocktranslation", &[XVal::Str(node.into()), XVal::Str(axis.into()), XVal::Num(1.0)]) {
+                XVal::Num(x) => v[k] = x as f32,
+                XVal::Array(_) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        Vec3::from(v)
+    };
+    // The first call only registers the watch, as an installed script's would.
+    world_at(&mut app, "SharedBone");
+    app.update();
+    let got = world_at(&mut app, "SharedBone");
+    let expected = Vec3::from(place) + drawn * Vec3::new(100.0, 0.0, 0.0);
+    assert!(got.distance(expected) < 0.05, "{got} != {expected}");
+    // Its root's own place is the reference's.
+    let root_at = world_at(&mut app, "Bip01");
+    assert!(root_at.distance(Vec3::from(place)) < 0.05, "{root_at}");
+}

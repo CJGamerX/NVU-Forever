@@ -516,7 +516,8 @@ fn plugin_at(g: &Game, index: f64) -> Option<String> {
     if index as i64 == 0xFF {
         return Some("runtime:ff".into());
     }
-    g.data.load_order.get(index.max(0.0) as usize).map(|p| p.to_ascii_lowercase())
+    let pi = g.data.position_of_mod_index(index.max(0.0) as u32)?;
+    g.data.load_order.get(pi).map(|p| p.to_ascii_lowercase())
 }
 
 /// Writes a bar into the tree, making its tiles in the HUD when they are not there; false
@@ -741,7 +742,7 @@ pub(crate) fn call(g: &mut Game, lname: &str, args: &[XVal]) -> Option<Result<XV
             let names = list(g, bars.iter().map(|b| XVal::Str(b.name.clone())).collect());
             if all {
                 let mods = list(g, bars.iter().map(|b| XVal::Str(b.owner.clone())).collect());
-                let numbers: Vec<XVal> = bars.iter().map(|b| XVal::Num(g.data.load_order.iter().position(|p| p.eq_ignore_ascii_case(&b.owner)).map_or(-1.0, |n| n as f64))).collect();
+                let numbers: Vec<XVal> = bars.iter().map(|b| XVal::Num(g.data.plugin_position(&b.owner).map_or(-1.0, |n| f64::from(g.data.mod_index_of_position(n))))).collect();
                 let numbers = list(g, numbers);
                 list(g, vec![names, mods, numbers])
             } else {

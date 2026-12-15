@@ -1,0 +1,12 @@
+id = "nvuf-core"
+name = "NVU-F Core"
+version = "0.1.0"
+api = "0.1"
+runtime = "script-host"
+scripts = ["main.lua"]
+authors = ["NVU-F"]
+license = "MIT OR Apache-2.0"
+description = "Says in the log that NVU-F's code mods are running and answers NVUF_Build in the console."
+permissions = ["events", "script.functions"]
+script-permissions = ["events", "script.functions"]
+function-prefix = "NVUF_"

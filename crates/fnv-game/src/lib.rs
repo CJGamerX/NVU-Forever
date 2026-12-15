@@ -215,6 +215,7 @@ pub mod nvse_leveled;
 mod nvse_actor_queries;
 pub mod nvse_jip2;
 pub mod nvse_gaps;
+pub mod optional_patches;
 pub mod nvse_jip3;
 pub mod nvse_jip4;
 pub mod nvse_proj;

@@ -42,6 +42,9 @@ pub struct Line {
 pub struct VoiceIndex {
     /// Plugin file names in load order.
     pub plugins: Vec<String>,
+    /// Which plugin and which of its own FormIDs a global FormID is (identity up to 255
+    /// plugins; NVU-F slot packing past that, `fnv_esm::slots`).
+    pub slots: fnv_esm::slots::SlotPlan,
     pub lines: HashMap<u32, Line>,
     /// Editor IDs of quests (QUST) and topics (DIAL).
     pub edids: HashMap<u32, String>,
@@ -75,7 +78,11 @@ fn zstring_len(data: &[u8]) -> usize {
 impl VoiceIndex {
     /// Read a load order: later plugins replace earlier definitions of the same record.
     pub fn build(lo: &LoadOrder) -> VoiceIndex {
-        let mut ix = VoiceIndex { plugins: lo.plugins.iter().map(|p| p.name.clone()).collect(), ..VoiceIndex::default() };
+        let mut ix = VoiceIndex {
+            plugins: lo.plugins.iter().map(|p| p.name.clone()).collect(),
+            slots: lo.slots().clone(),
+            ..VoiceIndex::default()
+        };
         for (pi, p) in lo.plugins.iter().enumerate() {
             visit_records(p.nodes.get(1..).unwrap_or_default(), &mut |r, groups| {
                 let sig = &r.header.sig;
@@ -158,9 +165,28 @@ impl VoiceIndex {
         ix
     }
 
-    /// File name of the plugin that owns a FormID (its load-order byte).
+    /// File name of the plugin that owns a FormID (its load-order byte; for a packed
+    /// plugin, the slot plan's owner).
     pub fn plugin_of(&self, form: u32) -> Option<&str> {
-        self.plugins.get((form >> 24) as usize).map(String::as_str)
+        self.owner(form).map(|(p, _)| p)
+    }
+
+    /// The plugin that owns a FormID and the FormID's low 24 bits as that plugin numbers
+    /// the record: what a voice file's folder and name are built from (voice.md §2). The
+    /// same as the global FormID's low bits unless the plugin is packed.
+    pub fn owner(&self, form: u32) -> Option<(&str, u32)> {
+        let (pi, low) = self.owner_at(form)?;
+        Some((self.plugins.get(pi)?.as_str(), low))
+    }
+
+    /// [`VoiceIndex::owner`] by the plugin's place. An index made without a load order
+    /// (its plan not covering `plugins`) gives every plugin its own slot.
+    pub fn owner_at(&self, form: u32) -> Option<(usize, u32)> {
+        if self.slots.plugins() == self.plugins.len() {
+            self.slots.owner(form)
+        } else {
+            Some(((form >> 24) as usize, form & 0x00FF_FFFF))
+        }
     }
 
     /// The voice type an actor base or talking activator speaks with: its template's
@@ -186,7 +212,8 @@ impl VoiceIndex {
     pub fn stem(&self, info: u32, response: usize) -> Option<String> {
         let line = self.lines.get(&info)?;
         let r = line.responses.get(response)?;
-        Some(voice_stem(self.edids.get(&line.quest?)?, self.edids.get(&line.topic?)?, info, r.number))
+        let (_, low) = self.owner(info)?;
+        Some(voice_stem(self.edids.get(&line.quest?)?, self.edids.get(&line.topic?)?, low, r.number))
     }
 
     /// The paths a response's sound can have for a voice type, one per extension of
@@ -194,7 +221,7 @@ impl VoiceIndex {
     /// sounds of base-game lines that a DLC plugin overrides are in the base game's
     /// folder; hypothesis: the game never looks in the overriding plugin's, voice.md §3].
     pub fn paths(&self, info: u32, response: usize, voice_type: u32) -> Vec<String> {
-        let (Some(line), Some(plugin), Some(voice)) = (self.lines.get(&info), self.plugin_of(info), self.voice_types.get(&voice_type)) else {
+        let (Some(line), Some((plugin, low)), Some(voice)) = (self.lines.get(&info), self.owner(info), self.voice_types.get(&voice_type)) else {
             return Vec::new();
         };
         let (Some(r), Some(quest), Some(topic)) =
@@ -202,6 +229,6 @@ impl VoiceIndex {
         else {
             return Vec::new();
         };
-        SOUND_EXTENSIONS.iter().map(|ext| voice_path(plugin, voice, quest, topic, info, r.number, ext)).collect()
+        SOUND_EXTENSIONS.iter().map(|ext| voice_path(plugin, voice, quest, topic, low, r.number, ext)).collect()
     }
 }

@@ -296,7 +296,27 @@ impl<'a> Gen<'a> {
             self.text = s.text.clone();
             self.statement(&s.kw);
         }
+        // NVU-F local change 4: in a mod's source that names something nothing has, the
+        // forms of the unit's own reference list that no name took, for `compile`'s second
+        // pass (`super::stale_aliases`).
+        if self.seeded && self.unknown_calls && self.diags.iter().any(|d| d.error && d.kind == "unresolved_name") {
+            self.claims.resize(self.refs.len(), None);
+            for i in 0..self.refs.len() {
+                if let (RefSlot::Form(f), None) = (self.refs[i], &self.claims[i]) {
+                    self.diags.push(Diag { line: 0, kind: "unclaimed_reference", error: false, detail: format!("{f:08X}") });
+                }
+            }
+        }
         (Compiled { bytes: self.out, variables: self.vars, refs: self.refs, diags: self.diags }, self.ref_vars)
+    }
+
+    /// NVU-F local change 4: names the source uses for forms of the unit's reference list
+    /// whose Editor IDs have changed since it was compiled (`super::stale_aliases`).
+    pub(super) fn alias_stale(&mut self, aliases: &[(String, u32)]) {
+        for (name, form) in aliases {
+            self.seed_edids.insert(name.to_ascii_lowercase(), *form);
+            self.diags.push(Diag { line: 0, kind: "stale_name", error: false, detail: format!("{name} as {form:08X}") });
+        }
     }
 
     /// Take the block-form lambdas (`(begin function {…}` … `end)`, which span lines
@@ -605,6 +625,32 @@ impl<'a> Gen<'a> {
         // a short form argument (script-compiler.md §4). Other widths stay unchanged.
         let f = self.form(name).or_else(|| if name.len() == 5 { self.short_form_id(name) } else { None })?;
         Some(self.ref_index(RefSlot::Form(f.form), name))
+    }
+
+    /// NVU-F local change 5: in a mod's source compiled by the engine, a `set` of
+    /// `Head.var` where `Head` runs a script that has no such variable is left out with a
+    /// warning, and the rest of the unit compiles [decision: NVU-F. The editor compiled
+    /// the line when the variable existed and the bytes name it by number, so the original
+    /// writes whatever variable now has that number, or nothing; refusing the line costs
+    /// the whole unit its extender calls instead. Observed: ClaimtheMojaveFPGE.esp 2.03
+    /// sets a Functional Post Game Ending quest variable that its 26 variables no longer
+    /// include; Another-Kick-in-the-Head.esm a variable of its own quest's script that it
+    /// no longer declares].
+    fn gone_remote_variable(&mut self, target: &str) -> bool {
+        if !self.unknown_calls {
+            return false;
+        }
+        let Some((head, tail)) = target.split_once('.') else { return false };
+        if tail.contains('.') || self.var(head).is_some() {
+            return false;
+        }
+        let Some(f) = self.form(head) else { return false };
+        let Some(vars) = self.env.script_vars(f.form) else { return false };
+        if vars.iter().any(|v| v.name.eq_ignore_ascii_case(tail)) {
+            return false;
+        }
+        self.diag("set_of_a_gone_variable_left_out", false, target.to_string());
+        true
     }
 
     /// `Head.var`: a variable of the script that `Head` runs.
@@ -1140,7 +1186,8 @@ impl<'a> Gen<'a> {
         // an inline declaration (`if rItem.GetBaseObject == rGun`,
         // `if TestExpr ref r = …`) [observed: the peer's nvse-inv probes compile in
         // the original with xNVSE; documented: Inline variable declaration].
-        if self.co || (matches!(kw, Kw::If(_) | Kw::ElseIf(_) | Kw::Set { .. }) && (self.calls_extender() || self.calls_unknown() || self.has_inline_decl())) {
+        // NVU-F local change 7: so does one passing a variable as an actor value.
+        if self.co || (matches!(kw, Kw::If(_) | Kw::ElseIf(_) | Kw::Set { .. }) && (self.calls_extender() || self.calls_unknown() || self.has_inline_decl() || self.passes_av_variable())) {
             let mut x = lex::xtokens(&self.text);
             parse::inline_decls(&mut x);
             let mapped = match kw {
@@ -1194,6 +1241,39 @@ impl<'a> Gen<'a> {
         function.as_ref().and_then(|(_, info)| self.table.get(info.opcode)).is_some_and(|f| {
             f.native_decode_deferred && f.params.iter().any(|p| p.kind == "string")
         }) || ((self.extended || self.unknown_calls) && (function.is_none() || toks.iter().any(|t| t.kind == lex::Kind::Open)))
+            // NVU-F local change 3: a TestExpr line declaring a variable (parse.rs).
+            || ((self.extended || self.unknown_calls) && parse::is_test_expr(toks) && self.has_inline_decl())
+            // NVU-F local change 7: a call passing a variable as an actor value.
+            || self.passes_av_variable()
+    }
+
+    /// NVU-F local change 7: in a mod's source compiled by the engine, whether `word` is a
+    /// variable of the script and no actor value's name [observed: Vanilla UI Plus.esp
+    /// and Legendary NPCs and Weapons - Updt.esp pass int variables to GetActorValue,
+    /// GetPermanentActorValue and DamageActorValue, and their compiled bytes hold, where
+    /// the code goes, 2049 or 2050 and then a reference to that local variable; the
+    /// original reads the variable for the code].
+    pub(super) fn actor_value_variable(&self, word: &str) -> bool {
+        self.unknown_calls
+            && self.var(word).is_some()
+            && !self.enums.get("actor_value").is_some_and(|m| m.contains_key(&word.to_ascii_lowercase()))
+    }
+
+    /// Whether the line has a function whose first parameter is an actor value followed
+    /// by a variable of the script ([`Self::actor_value_variable`]): such a line takes the
+    /// extender's grammar, where that argument is the variable's value.
+    fn passes_av_variable(&self) -> bool {
+        if !self.unknown_calls {
+            return false;
+        }
+        let x = lex::xtokens(&self.text);
+        x.windows(2).any(|w| {
+            w[0].kind == lex::XKind::Word && w[1].kind == lex::XKind::Word && {
+                let name = w[0].text.rsplit('.').next().unwrap_or(&w[0].text);
+                self.numbered(name).is_some_and(|op| matches!(self.table.param_enc(op, 0), crate::table::ParamEnc::Enum(ref k) if k == "actor_value"))
+                    && self.actor_value_variable(&w[1].text)
+            }
+        })
     }
 
     /// In a mod's source compiled by the engine ([`super::Seed::unknown_calls`]): whether
@@ -1430,6 +1510,9 @@ impl<'a> Gen<'a> {
                     },
                     None => None,
                 };
+                if on.is_none() && target.len() == 1 && self.gone_remote_variable(&target[0].text) {
+                    return;
+                }
                 let mut body = Vec::new();
                 let tv = if target.len() == 1 { self.atom(&target[0]) } else { None };
                 match tv {
@@ -1448,7 +1531,11 @@ impl<'a> Gen<'a> {
             Kw::Call(toks) if self.co || self.x_call_line(toks) => {
                 // An inline expression among the arguments, or an extender function: the
                 // whole line is an extended expression run for what it does.
-                let x = lex::xtokens(&self.text);
+                let mut x = lex::xtokens(&self.text);
+                if parse::is_test_expr(toks) {
+                    // The type word of what the line declares (parse.rs, NVU-F local change 3).
+                    parse::inline_decls(&mut x);
+                }
                 self.call_line = true;
                 let e = self.xcall_line(&x);
                 self.call_line = false;

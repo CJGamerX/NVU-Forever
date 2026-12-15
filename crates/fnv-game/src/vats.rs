@@ -144,10 +144,42 @@ impl Game<'_> {
 /// Native range/measurement policy remains unverified (vats-script-clearance.md).
 pub const AREA_REACH: f32 = 1024.0;
 
+/// A side of a reference, level, in the order of [`CameraRoom`]: right, left, back, front.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Side {
+    Right,
+    Left,
+    Back,
+    Front,
+}
+
+/// The named area queries the source host answers: side, and whether the name asks
+/// whether a target can be seen (…TargetVisible) rather than for free room (…AreaFree).
+/// NVU-F local change 6 added Back/Front and the TargetVisible four (LOCAL-CHANGES.md):
+/// the names are the condition functions 518–521 and 525–528 below [documented: xEdit];
+/// the original GECK compiled the two that this list's scripts call [observed:
+/// ClimbingNV.esp's and Another-Kick-in-the-Head.esm's compiled data hold 0x1209 and
+/// 0x1210, 0x1000 + 521 and + 528, once per call in their source].
+const AREA_QUERIES: [(&str, Side, bool); 8] = [
+    ("GetVATSRightAreaFree", Side::Right, false),
+    ("GetVATSLeftAreaFree", Side::Left, false),
+    ("GetVATSBackAreaFree", Side::Back, false),
+    ("GetVATSFrontAreaFree", Side::Front, false),
+    ("GetVATSRightTargetVisible", Side::Right, true),
+    ("GetVATSLeftTargetVisible", Side::Left, true),
+    ("GetVATSBackTargetVisible", Side::Back, true),
+    ("GetVATSFrontTargetVisible", Side::Front, true),
+];
+
+/// The side and kind of a named area query; `None` for any other name.
+pub(crate) fn area_query(name: &str) -> Option<(Side, bool)> {
+    AREA_QUERIES.iter().find(|(n, ..)| n.eq_ignore_ascii_case(name)).map(|&(_, side, visible)| (side, visible))
+}
+
 /// Named area queries implemented by the source host (also reached by the
 /// console's existing unnumbered-function compiler fallback).
 pub(crate) fn handles_area_query(name: &str) -> bool {
-    name.eq_ignore_ascii_case("GetVATSLeftAreaFree") || name.eq_ignore_ascii_case("GetVATSRightAreaFree")
+    area_query(name).is_some()
 }
 
 /// The VATS area condition functions, by condition index [documented: xEdit
@@ -179,29 +211,78 @@ pub fn area_value(g: &Game, f: u16) -> f64 {
     v as f64
 }
 
-/// Named source-query mapping for ordinary lateral clearance. This is independent
-/// of the CPTH/kill-camera room above; see vats-script-clearance.md.
-pub(crate) fn script_area(g: &Game, subject: Option<FormId>, left: bool) -> f64 {
-    let Some(r) = subject else { return 0.0 };
-    let Some(base) = crate::functions::base_of(g, r) else { return 0.0 };
-    if g.template_source(base, r, |_| false).is_none() || crate::ray::lent().is_none() {
-        return 0.0;
-    }
-    let pose = g.world.peek(r).map(|s| (s.pos, s.rot))
-        .or_else(|| g.world.placed.get(r).map(|p| (p.pos, p.rot)));
-    let Some((pos, rot)) = pose else { return 0.0 };
+/// A reference's eye point (the `GetRayCastPos` height above its feet) and heading;
+/// `None` without a finite pose.
+fn eye_and_heading(g: &Game, r: FormId) -> Option<([f32; 3], f32)> {
+    let (pos, rot) = g.world.peek(r).map(|s| (s.pos, s.rot))
+        .or_else(|| g.world.placed.get(r).map(|p| (p.pos, p.rot)))?;
     if !pos.iter().chain(rot.iter()).all(|x| x.is_finite()) {
-        return 0.0;
+        return None;
     }
-    let (sin, cos) = rot[2].sin_cos();
-    let sign = if left { -1.0 } else { 1.0 };
-    let from = [pos[0], pos[1], pos[2] + crate::ray::ACTOR_RAY_EYE_HEIGHT];
-    let to = [from[0] + sign * cos * AREA_REACH, from[1] - sign * sin * AREA_REACH, from[2]];
+    Some(([pos[0], pos[1], pos[2] + crate::ray::ACTOR_RAY_EYE_HEIGHT], rot[2]))
+}
+
+/// The level unit vector of `side` for `heading`: right `(cos, -sin)` and left its
+/// opposite (upstream's lateral mapping); front `(sin, cos)`, the heading's forward,
+/// and back its opposite (NVU-F local change 6) [design].
+fn side_axis(heading: f32, side: Side) -> [f32; 2] {
+    let (sin, cos) = heading.sin_cos();
+    match side {
+        Side::Right => [cos, -sin],
+        Side::Left => [-cos, sin],
+        Side::Back => [-sin, -cos],
+        Side::Front => [sin, cos],
+    }
+}
+
+/// The subject's eye and heading when it qualifies for a named area query: an actor
+/// (a template source) with a pose, and a lent caster; `None` answers zero.
+fn qualified_eye(g: &Game, subject: Option<FormId>) -> Option<([f32; 3], f32)> {
+    let r = subject?;
+    let base = crate::functions::base_of(g, r)?;
+    if g.template_source(base, r, |_| false).is_none() || crate::ray::lent().is_none() {
+        return None;
+    }
+    eye_and_heading(g, r)
+}
+
+/// Named source-query mapping for ordinary clearance on one side of the subject. This
+/// is independent of the CPTH/kill-camera room above; see vats-script-clearance.md.
+pub(crate) fn script_area(g: &Game, subject: Option<FormId>, side: Side) -> f64 {
+    let Some((from, heading)) = qualified_eye(g, subject) else { return 0.0 };
+    let [x, y] = side_axis(heading, side);
+    let to = [from[0] + x * AREA_REACH, from[1] + y * AREA_REACH, from[2]];
     let distance = crate::ray::cast(from, to, crate::ray::CastKind::CameraClearance).unwrap_or(AREA_REACH);
     if distance.is_finite() && (0.0..=AREA_REACH).contains(&distance) {
         f64::from(distance)
     } else {
         0.0
+    }
+}
+
+/// Named source-query mapping for …TargetVisible (NVU-F local change 6) [design]: the
+/// eye-to-eye distance from the subject to `target` when the target stands on that side
+/// of the subject (within 45° of the side's level axis), no farther than [`AREA_REACH`],
+/// and the same static-world cast between the two eyes meets nothing short of the
+/// target; zero otherwise, and for a missing target, pose or caster [hypothesis: the
+/// original tells whether the target can be seen from that side, as a distance;
+/// nothing states it].
+pub(crate) fn script_target_visible(g: &Game, subject: Option<FormId>, target: Option<FormId>, side: Side) -> f64 {
+    let Some((from, heading)) = qualified_eye(g, subject) else { return 0.0 };
+    let Some((to, _)) = target.and_then(|t| eye_and_heading(g, t)) else { return 0.0 };
+    let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    let level = d[0].hypot(d[1]);
+    let distance = level.hypot(d[2]);
+    if !(distance.is_finite() && level > 0.0 && distance <= AREA_REACH) {
+        return 0.0;
+    }
+    let [x, y] = side_axis(heading, side);
+    if (d[0] * x + d[1] * y) / level < std::f32::consts::FRAC_1_SQRT_2 {
+        return 0.0;
+    }
+    match crate::ray::cast(from, to, crate::ray::CastKind::CameraClearance) {
+        Some(hit) if hit.is_finite() && hit < distance - 1.0 => 0.0,
+        _ => f64::from(distance),
     }
 }
 

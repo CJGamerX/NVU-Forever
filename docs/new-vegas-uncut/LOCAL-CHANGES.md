@@ -1,0 +1,1361 @@
+# Local changes to NVForever for New Vegas Uncut Forever
+
+Base: upstream `main` at `82dd533` (2026-12-13, the nightly, version 0.9.2). Changes 1 to 7
+were made on `fed199e` (2026-12-11) and moved over (see "Moved to the nightly" below).
+
+Each change gets a number and four things: what was changed (with the file and function),
+why, the evidence (tagged `[documented]`, `[observed]` or `[hypothesis]`, as the charter
+asks), and how it was checked. What was tried and taken back out is written down too.
+Sources are the game data, the run logs and NVForever's own notes only: no extender or
+plugin source code.
+
+The number is the one used in [CODE-MODS.md](CODE-MODS.md)'s last column.
+
+## Changes
+
+### 1. More than 255 plugins: the tail shares FormID slots
+
+**What.** The load order keeps up to 4096 plugins instead of dropping everything past the
+255th. Up to 255 plugins nothing changes: a plugin's forms take its load-order index as
+their top byte. Past that, the plugins from the 254th on (`first_packed`, 253 counted from
+0) share slot 0xFD (more slots below it, up to eight, only for a tail of over 16 million
+new records). Each of those plugins' own new records gets a FormID there in load order and
+then file order, from object ID 0x000800; overrides of a master's records keep the master's
+FormID, as before. Slot 0xFE stays the engine's (clones, compiled forms, lambdas, code-mod
+forms, the save's gone slot) and 0xFF the forms made in play.
+
+- `crates/fnv-esm/src/slots.rs` (new): `SlotPlan`: which slot and object ID each plugin's
+  record takes (`global`, `to_global`), which plugin a global FormID belongs to (`owner`),
+  and the runs a save records (`runs`).
+- `crates/fnv-esm/src/loadorder.rs`: `LoadOrder::new` builds the plan; `to_global` and
+  `to_local` go through it; `loadable` keeps up to `MAX_PLUGINS`; plugin indices are `u16`;
+  `slot_plan` gives the plan before a load order is built.
+- `crates/fnv-game/src/data.rs`: `GameData::slots`; `form_owner`, `plugin_of_form`,
+  `plugin_position`, `form_in_plugin`, `form_in_mod`, `source_mod_index`,
+  `form_is_of_mod_index`, `mod_index_of_position` / `position_of_mod_index`. A packed
+  plugin's mod index, as scripts see it, is `0x100` plus its place
+  (`PACKED_MOD_INDEX_BASE`).
+- Script functions that take or give a mod index or a plugin's FormID go through those
+  instead of the top byte: GetModIndex, GetSourceModIndex, BuildRef, GetFormFromMod,
+  RefToString, GetSelfModIndex, GetFormOverrideIndex, GetLoadedTypeArray's plugin filter,
+  `SplitStringToRef`, kNVSE animation folders, SUP's form strings and log, JSON form
+  strings (`mod_files.rs`), the HUD bar, Sound Extender, JIP CCC's mod-index global, sorting
+  icon rules (`ysi_filename.rs`), dialogue voice file paths (`fnv-voice`). Files:
+  `fnv-script/src/vm.rs`, `vm/jip.rs`, `fnv-game/src/game.rs`, `nvse_*.rs`, `mod_files.rs`,
+  `ui_hudbar.rs`, `sound_extender.rs`, `jip_ccc.rs`, `ysi_filename.rs`, `itr_cover.rs`,
+  `fnv-voice/src/index.rs`, `coverage.rs`.
+- Saves: `fnv_save::SaveHeader::packed` lists the packed plugins and their runs (written only
+  when there are any); `PluginRemap` turns a saved shared-slot FormID into its plugin and
+  object ID and then into the current FormID, so a save survives a changed load order.
+  Original-game saves and co-saves converted into a packing load order go the same way
+  (`fos_convert.rs`, `ext_save.rs`). Engine: `nvf-play/src/save.rs` (`packed_list`,
+  `read_for_load_packed`), `save/death_recovery.rs`, `nvforever/src/main.rs`, `split.rs`.
+- The launcher's Mods page shows `FD` for a packed plugin instead of "past the 255th".
+
+**Why.** The list's profile has 344 plugins on; upstream loads the first 255 and drops the
+rest, and with them their dependents.
+
+**Evidence.**
+
+- [observed] The MO2 profile `NVU-F` has 344 plugins on; 343 can load
+  (`RideableCreatureFO3.esp` needs `Fallout3.esm`, which is not installed).
+- [observed] Upstream at `fed199e` dropped 89 of them: 86 past the 255th, then
+  `RideableCreatureFO3.esp`, and `NeutralWeathers.esp` and
+  `DNW-SierraMadreGrandEntrancePatch.esp` for their master `DNWeathers.esp`, which was
+  past the 255th. Among those dropped: ClimbingNV, Universal Item Sorter, Vanilla UI Plus,
+  Wakey-Wakey, Working Vending Machines Animated, SPECIALReassignment, Unarmed And Melee
+  Revolution. Scripts of the plugins that stayed then named forms of the dropped ones, which
+  read as functions "not working".
+- [observed] The `plugins.txt` the load-order tool wrote for NVForever put
+  `The Mod Configuration Menu.esp` past the 255th, so it was dropped and every MCM-using
+  mod showed "Required mod files missing! The Mod Configuration Menu.esp". In the profile's
+  own order it is 81st (index 80).
+- [observed] With 343 plugins the tail from index 253 is 90 plugins: 25 add no record of
+  their own, the others 1,483 new records together, none of them dialogue (INFO, DIAL).
+- [documented] A FormID's first two hex digits are its plugin's place in the load order,
+  "up to 255 data files" (GECK wiki, FormID). Past 255 the original has nothing to copy:
+  how the tail shares a slot, the 0x000800 start, the `0x100` mod indices and the 4096 cap
+  are [hypothesis: our choice].
+
+**Known limits.**
+
+- JIP's calling-mod check (`nvse_jip10.rs`) compares top bytes: for scripts of packed
+  plugins it cannot tell them apart.
+- `NVF_PLAY_TEST_START_FOS` (a test aid) and some reports and tools
+  (`coverage.rs`, `coop*.rs`, `reports/`, `table_spots.rs`, `pilot.rs`) still name a form's
+  plugin by its top byte: for a packed plugin's form they name the plugin at index 253 or
+  later.
+- `disarmed_weapon` (`fnv-sim/src/forms.rs`) prefers a weapon "from the projectile's own
+  plugin" by top byte: packed plugins count as one plugin there.
+- A save made with packing records the runs; an upstream build ignores them and may
+  misplace the packed plugins' forms.
+
+**Checked.**
+
+- `cargo test --release --locked -p fnv-esm`: the slot plan (identity up to 255, packing,
+  a tail too big for one slot, owner and runs) and `loadable` keeping more than 255.
+- `cargo test --release --locked -p fnv-save`: `shared_slot_form_ids_follow_their_plugin_and_record`
+  (a packed plugin gone, one renumbered, one newly packed, one past index 255 moved).
+- `cargo check --workspace --all-targets --release --locked`, and the same in `engine/`.
+
+**Tried and taken back.** Writing the runs into each `PluginEntry` of a save: every test that
+builds a plugin list would have needed changing, so they went into the header instead.
+Trimming the list to 255 plugins was not tried: the list is the point.
+
+## Script units that kept their bytes, and calls that read nothing
+
+The engine runs a mod's script unit from its source when its bytes call an extender
+(`fnv_game::source_compile`). When the source does not compile the unit keeps its bytes,
+and then none of its extender calls can run: NVForever has no table of the opcodes the
+extenders gave out. `fnvtool ext report` over the list's 343 plugins found 1,804 such
+units: 1,798 compiled and 6 kept their bytes. Changes 2 to 5 are those 6. Changes 6 and 7
+are calls that compiled but read nothing at run time: functions the catalogue lacked and
+enumeration names the compiler did not know.
+
+Changes 4 and 5, and change 7's variables, apply only to a mod's source compiled by the
+engine (`Seed::unknown_calls`); their tests check that the editor-parity compile still
+refuses what it refused. Changes 2 and 3 apply to lines read with the extender's grammar,
+and change 7's three names everywhere: the shipped masters use neither, so their compile,
+which the parity lab compares with their bytes, is unchanged.
+
+### 2. A comma after a function's name on a `set` line
+
+**What.** `crates/fnv-script/src/compile/gen/x.rs`, `xargs`: a comma right after a
+function's name is read as the separator before its first argument on a `set` line too,
+not only when the first parameter is required.
+
+**Why.** Universal Item Sorter.esp's unit `SCPT 0xFD0009B1` (this load order's FormID)
+stopped at line 27 with "syntax: unexpected ,".
+
+**Evidence.** [observed] Universal Item Sorter.esp 1.2.5 calls GetWeaponSkill with a comma
+after its name on a `set` line, and ships compiled bytes for that unit, so the editor with
+xNVSE accepted it. A `set` line holds no list, so the comma cannot end one, which is the
+case upstream's rule guards (`ar_List GetActiveFactions, 2`).
+
+**Checked.** `fnv-script` `a_comma_may_follow_a_functions_name` gained the `set` case.
+
+### 3. `TestExpr` declaring a variable without parentheses
+
+**What.** `crates/fnv-script/src/compile/parse.rs` (`is_test_expr`; a `TestExpr` line's
+inline declarations are taken out like an `if` line's) and `gen.rs` (`x_call_line`, the
+statement's declarations).
+
+**Why.** SD_RadiantInfinium.esp's unit `SCPT 0x8E007C42` stopped at line 12 with a syntax
+error.
+
+**Evidence.** [documented] TestExpr's one parameter is any line (the wiki page's
+`AnyLine`, in the catalogue); an extender line may declare a variable inline (GECK wiki,
+Inline variable declaration). [observed] SD_RadiantInfinium.esp ships a `TestExpr` line
+that declares an array variable without parentheses, with compiled bytes, in a function
+its radiant quests call.
+
+**Checked.** `fnv-script` `a_testexpr_line_may_declare_without_parentheses` (with and
+without parentheses).
+
+### 4. A record renamed after its script was compiled
+
+**What.** `crates/fnv-script/src/compile/mod.rs` (`compile` runs a second pass,
+`stale_aliases`) and `gen.rs` (`unclaimed_reference`, `alias_stale`). When a mod's source
+names things nothing has, and as many forms of the unit's own reference list (SCRO) were
+taken by no name, the names in order of first use are given those forms in list order,
+and the unit is compiled again. The second pass is kept only when it has fewer errors.
+Each pairing is a `stale_name` warning.
+
+**Why.** Two units of DMT _Dead Money Tweaks_.esm (`SCPT 0x0E028C45` line 14 and
+`SCPT 0x0E03644C` line 7) stopped on names no plugin has.
+
+**Evidence.** [observed] DMT 12.09: the two names (an `sDM…` perk and quest) exist in no
+plugin of the list; the units' reference lists hold a PERK and a QUST that the esm now gives
+other Editor IDs. The editor adds a form to the list the first time the source names it
+and keeps the source as written, and the original game runs the bytes, which name the
+FormID. [hypothesis] The pairing by order: it holds when exactly as many names as unclaimed
+forms are left, which is all the second pass accepts.
+
+**Known limits.** Plain identifiers only; nothing is paired when the counts differ.
+
+**Checked.** `fnv-script` `a_renamed_record_is_found_by_the_units_reference_list` (also: not
+when the counts differ, not in the editor-parity compile).
+
+### 5. A `set` of a variable the target's script no longer has
+
+**What.** `crates/fnv-script/src/compile/gen.rs` (`gone_remote_variable`): a plain `set` of
+`Head.var`, where `Head` runs a script with no such variable, is left out with a
+`set_of_a_gone_variable_left_out` warning, and the rest of the unit compiles.
+
+**Why.** Two units kept their bytes: Another-Kick-in-the-Head.esm `SCPT 0x1A0070D5` line 8
+(`RobarDreamCompanionQuest.rLocation`) and ClaimtheMojaveFPGE.esp `SCPT 0x5500149B` line 98
+(`AEndingVariableQuest.ChoicemakerRiot`). The same rule also lets the Script Runner file
+`gr_p20voraciousreader.txt` compile (`NVDLC04GenericPerkQUEST.VRcountdown`); upstream
+refuses the whole file.
+
+**Evidence.** [observed] ClaimtheMojaveFPGE.esp 2.03 sets a Functional Post Game Ending
+quest variable that the quest's 26 variables no longer include; Another Kick in the Head
+sets a variable of its own quest's script that it no longer declares. [decision: NVU-F]
+The editor compiled the line when the variable existed, and the bytes name it by number;
+[hypothesis] the original then writes whichever variable now has that number, or nothing.
+Leaving the one line out costs less than refusing it, which costs the whole unit its
+extender calls.
+
+**Known limits.** A `set` whose value calls an extender function still keeps the unit's
+bytes (upstream's `an_unresolved_set_destination_is_reported_as_a_variable_even_with_an_extender_rhs`
+is unchanged); no unit of this list needs that.
+
+**Checked.** `fnv-script` `a_set_of_a_variable_the_quests_script_no_longer_has_is_left_out`.
+Upstream's `fnv-game` test `source_metadata::stale_or_nonvisible_remote_names_keep_the_original_bytes`
+asserts the opposite and was replaced by `stale_or_nonvisible_remote_names_leave_the_set_out`
+(the same four cases; each now compiles with the `set` left out).
+
+**Tried and taken back.** Keeping upstream's rule: the two units then run none of their
+extender calls.
+
+### 6. The VATS area functions Back/Front and TargetVisible, from scripts
+
+**What.** `crates/fnv-game/src/vats.rs`: `Side`, the eight names (`AREA_QUERIES`,
+`area_query`), `side_axis`, `qualified_eye`, `script_area` by side, and
+`script_target_visible`; `nvse_gaps.rs` dispatches all eight by name. Six catalogue rows,
+`GetVATSBackAreaFree`, `GetVATSFrontAreaFree` and `GetVATS{Right,Left,Back,Front}TargetVisible`
+(one optional reference), in `tools/capture/script_functions.py` and in the
+`schemas/script/functions.json` it generates. The generator reads the GECK wiki, which
+answered 403 here, so it was not run again: the six rows were put in the file by hand, in
+the generator's form and order.
+
+**Why.** Two scripts called functions the engine did not have, which read 0:
+ClimbingNV.esp's `aaaClimbScript` tests `GetVATSFrontAreaFree` twice, its check for a wall
+in front of the player; Another-Kick-in-the-Head.esm's `AKHDreamAndersSunnyScript` waits for
+`GetVATSFrontTargetVisible` before its NPC starts a conversation, so the conversation never
+started.
+
+**Evidence.**
+
+- [documented] Condition functions 518 to 521 are GetVATSRight/Left/Back/FrontAreaFree and
+  525 to 528 GetVATSRight/Left/Back/FrontTargetVisible, each with a reference parameter
+  (xEdit `wbDefinitionsFNV.pas`, already cited by upstream in `vats.rs`).
+- [observed] The original editor compiled both calls: ClimbingNV.esp's compiled data holds
+  opcode 0x1209 (0x1000 + 521) twice and Another-Kick-in-the-Head.esm's 0x1210
+  (0x1000 + 528) once, one per call in their source.
+- [observed] They are the only callers of the eight names in the list: the 343 plugins'
+  source and the active mods' loose script files.
+- [design] Back/Front cast from the eye like upstream's Left/Right, along the heading
+  (front `(sin h, cos h)`, back its opposite). TargetVisible gives the eye-to-eye distance
+  when the target stands within 45° of that side's axis, no farther than 1024 units, and the
+  static-world cast between the eyes meets nothing before it; otherwise 0.
+- [hypothesis] What the original measures for scripts. Nothing documents it.
+
+**Known limits.** No opcode is recorded, as upstream's Left/Right rows: a unit that ran from
+its bytes and called one would still not run it (no unit in this list). The kill camera's
+CPTH conditions keep upstream's CameraRoom.
+
+**Checked.** `fnv-game` `nvu_vats_sides` (3 tests: front/back follow the heading, the
+side wedge and line of sight, no target/reach/non-actor) and upstream's `em_clearance`;
+`nvf-play`'s physics clearance tests; the console census
+(`named_area_source_queries_are_handled_but_unknown_vanilla_names_are_not` and its 33/90
+pin) are unchanged.
+
+### 7. Enumeration names no master compiles, and variables as actor values
+
+**What.**
+
+- `crates/fnv-script/data/encodings.json`: `anim_group` 11 `DodgeForward` and 16
+  `TurnRight`, `form_type` 28 `Door`, with their source in the file's note.
+- `crates/fnv-script/src/compile/gen.rs` (`actor_value_variable`, `passes_av_variable`)
+  and `gen/x.rs` (`xarg`): a variable of the script where an actor value's name goes is
+  read for its value, and a vanilla `if`, `set` or call line that passes one takes the
+  extender's grammar to do it. The functions already take a number as the code
+  (`Args::code`).
+
+**Why.** Six plugins' units compiled with "unknown enum name", so those calls looked for
+a code nothing has and found nothing: Uncut Locked Door Sound.esm (`GetIsObjectType Door`),
+RC-MalcolmMoleRat.esp and IllyismRideableCreaturesNV.esp (`PlayGroup TurnRight`), Working
+Vending Machines Animated.esp (`PlayGroup DodgeForward`), Legendary NPCs and Weapons -
+Updt.esp and Vanilla UI Plus.esp (an int variable given to GetActorValue,
+GetPermanentActorValue and DamageActorValue).
+
+**Evidence.**
+
+- [observed] The encodings table holds only codes the shipped masters' compiled scripts
+  use. These mods' compiled data, decoded and lined up with their source (`fnvtool script
+  decompile`), gives DodgeForward 11, TurnRight 16 (after the masters' TurnLeft 15) and Door
+  28 (beside the masters' Container 27). The table already took GetIsAlignment's codes from
+  mods' compiled data the same way.
+- [observed] Where Vanilla UI Plus.esp and Legendary NPCs pass a variable, the original
+  editor with xNVSE wrote 2049 or 2050 and then a reference to that local variable in place
+  of the code: the original reads the variable for the code.
+
+**Known limits.** Variables only where an actor value goes (the only kind observed), and a
+vanilla line switches grammar only when the function's first parameter is the actor value.
+
+**Checked.** `fnv-script` `a_variable_where_an_actor_value_goes_is_read_for_its_code` and
+`names_no_master_compiles_take_the_codes_mods_were_compiled_with`.
+
+### 8. A recipe menu a script opens from the Pip-Boy
+
+**What.** `engine/nvf-play/src/crafting.rs` (`scripts_open`): when a script asks for the
+recipe menu while the Pip-Boy's inventory is open and the game's menu has become the recipe
+menu (1077), the inventory closes (its menu roots go, `Game::engine_menu_closed` for it) and
+the recipe menu opens in the same frame over the same menu state. The Pip-Boy goes down
+after its inventory, as `pipboy::follow_menu` has it. `engine/nvf-play/src/menu.rs`:
+`MenuRoot` is `pub(crate)` for it.
+
+**Why.** Psyker.esp's Psionic Research item (an aid item; its effect's
+`PsykerPsionicResearchEffectScript` calls ShowRecipeMenu in its ScriptEffectStart block)
+opened a blank menu. `scripts_open` opened a script's recipe menu only while playing or in
+a conversation, so the request waited behind the Pip-Boy; the game's menu was already 1077,
+so the tiles built an empty RecipeMenu; closing the Pip-Boy then dropped the request
+(`Game::drop_menu_requests`, #6144), and no recipe menu ever opened. Any item that opens
+its own crafting menu when used from the Pip-Boy (portable workbenches, research items) did
+the same.
+
+**Evidence.**
+
+- [observed] The owner's run log of 2026-12-12: "the player used
+  PsykerPsionicResearchWorkbench", then "menu 1077 open" and "built RecipeMenu", and no
+  "recipe menu: open" line from `nvf_play::crafting` after it.
+- [hypothesis] In the original game the menu such an item opens takes the Pip-Boy's
+  place: the mods are written for it (the research item has no other way to show its
+  recipes).
+
+**Known limits.** Only the recipe menu. ShowRepairMenu and ShowBarterMenu from the Pip-Boy
+still wait for it to close (no mod in the list was seen to need them).
+
+**Checked.** `nvf-play` `crafting::tests::scripts_open_consumes_same_category_reopen_while_open_and_syncs_recipe_menu`,
+extended: an inventory open over the game's menu 1077 gives way, the recipe menu opens, the
+state stays the menu's and no request is left.
+
+### 9. A script's small move of the player is made, not dropped
+
+**What.** `engine/nvf-play/src/script.rs` (the travel effects in `run_scripts`) and
+`engine/nvf-play/src/phys.rs` (`PhysState::nudge_player`, `nudge_kind`, `Nudge`): a script
+move of the player to the place it stands (same cell, under 32 units across and 64 up or
+down) was dropped as "where they stand". It is now made at once, with no travel: up or
+across, the character goes exactly there (placed in the air, so a step up is not pulled
+back to the floor it left); down by more than a unit, it is set on the floor under there
+(`place_player`, 64 units down), never into it; under a unit, nothing happens, as before
+(VCG00's MoveTo to the new game's start). A door's travel is left as it was.
+
+**Why.** The Climbing mod (no plugin: a Script Runner file, `ln_climbing.txt`, and one
+user-defined function, `Climbing\MainLoop.gek`, run every 0.011 s by CallWhilePerSeconds)
+raises the player with SetPos Z a few units each call while forward and activate are held
+against a wall. Each of those moves was under the 64-unit limit, so every one was dropped
+and the player never rose. Jetpack, dash and ledge-grab mods move the player the same way.
+
+**Evidence.**
+
+- [observed] The owner's run log of 2026-12-12: 37 lines "the player is moved to where they
+  stand … no travel" in Goodsprings, and the mod's climb sound, which its loop plays only
+  after its SetPos, played three times: the loop reached its climb step.
+- [hypothesis] The original game applies SetPos at once (`fnv_game`
+  `functions/refs.rs` `placed_by_script` says the same for every other reference).
+
+**Known limits.** Not yet played. The move is not tested for walls on the way, as SetPos is
+not in the original [hypothesis].
+
+**Checked.** `nvf-play` `phys::nudge_tests::a_climb_step_is_made_exactly_and_a_drop_rests_on_the_floor`.
+
+### 10. Armour with no body slots runs its OnEquip from the inventory
+
+**What.** `engine/nvf-play/src/menu/model.rs` (`MenuModel::apply`, the inventory's equip,
+and `Applied::slotless_equipped`), `engine/nvf-play/src/menu.rs` (the command's outcome)
+and `engine/nvf-play/src/script.rs` (`Runtime::slotless_equips`, `observe_inventory`): when
+the player puts on an armour whose body-slot mask is 0, `fnv_sim` still refuses to wear it,
+but the item's OnEquip (and the player's OnActorEquip) runs at the next script run, as for
+an item worn. The menu says "Used" and the item stays carried until its script takes it.
+
+**Why.** NV Animated Portable Bed's inventory item is such an armour (BMDT biped flags 0);
+its script places the bed and takes the item in its OnEquip block. The sim refuses armour
+with a zero mask (upstream, `fnv_sim` `equip_check_inner`), so the click did nothing that a
+script could see and the bed never came out (the owner's report, 2026-12-12: a blank menu
+and no bed when the item was used from the Pip-Boy).
+Portable campfires, workbenches and the like in other mods use the same kind of item.
+
+**Evidence.**
+
+- [observed] NVxAnimatedPortableBed.esp: its item is an ARMO with biped flags 0 and an
+  object script with an OnEquip block (record and block names only).
+- [observed] Upstream's own rule, from a capture: armour whose mask a script set to 0 with
+  SetEquipmentSlotsMask cannot be equipped (`w6d7p2_31_set_equipment_slots_mask_settled`).
+  It stays: the item is still not worn.
+- [hypothesis] The original runs OnEquip for the player's click on such an item: the mods
+  are written for it and work there.
+
+**Known limits.** Only the player's own click in the inventory. A script's EquipItem of such
+an item still does nothing, as upstream's capture has it.
+
+**Checked.** `nvf-play` `menu::model::tests::armour_with_no_body_slots_is_not_worn_but_runs_its_on_equip`.
+
+### 11. GetActionRef outside OnActivate: the reference's last activator
+
+**What.** `crates/fnv-game/src/functions/refs.rs` (`action_ref_of`, `get_action_ref`,
+`is_action_ref`): inside OnActivate or a trigger block nothing changes; outside them,
+GetActionRef and IsActionRef answer with the reference that activated the calling reference
+last (`Game::action_refs`), as upstream's bare `Activate` already does. A reference nobody
+activated still has none.
+
+**Why.** Workbench Repairs replaces the workbench's script (FalloutNV.esm's
+CraftingWorkbenchRecipesScript, SCPT 0x0013E11C) with one that shows a message box in
+OnActivate and opens the recipe menu or the repair menu in GameMode, once a button was
+pressed, for whoever GetActionRef names. GameMode has no action reference here, so the
+script called `Activate` on an empty reference and neither menu opened: the blank workbench
+the owner reported on 2026-12-12.
+
+**Evidence.**
+
+- [documented] GECK wiki GetActionRef: "the reference that most recently interacted with
+  the calling scripted object". `docs/spec-notes/script-functions-catalogue.md` quotes it.
+- [observed] `fnvtool script decompile` of WorkbenchRepairs.esp: the button handling is in
+  GameMode and reads GetActionRef there (block and function names only).
+- [observed] Upstream's capture `w6d9_31` (`docs/spec-notes/cells-refs.md`): GetActionRef
+  run with no activation reads 0. That still holds: only an activated reference has one.
+- [observed] The ten masters call GetActionRef and IsActionRef 952 times, all in OnActivate
+  and trigger blocks (`fnvtool script decompile`), where the block's own action reference
+  answers first. No master script takes the new path, and no record condition (CTDA) of
+  FalloutNV.esm or the five add-on masters tests either function.
+- [hypothesis] The original keeps the action reference after the block: the mod works there.
+  When the original forgets it (upstream saw a container's HasActionRef go back to 0 after
+  its menu closed) is not known, and NVForever keeps it until the next activation.
+
+**Checked.**
+
+- `fnv-game` `perk_talk::get_action_ref_in_gamemode_is_the_last_activator`.
+- Headless, `fnvtool script run` with FalloutNV.esm and WorkbenchRepairs.esp (activate a
+  workbench, press Repair; again, press Crafting):
+  - before: `call_failed Activate "called on an empty reference"`, and no menu;
+  - after: the repair services menu (1058) opens for Repair, the recipe menu (1077) for
+    Crafting, and nothing fails.
+
+### 12. A restrained NPC keeps an idle that holds it in place
+
+**What.** `engine/nvforever/src/idles.rs` (`hold_break`, used in `drive`) and
+`engine/nvforever/src/residents.rs` (`think`, `breaking`): an NPC whose legs a script's idle
+poses no longer breaks out of that idle while it is restrained (SetRestrained 1), either for
+combat or to walk. Anyone else breaks out as before (idles.md §15).
+
+**Why.** Ezekiel Project's takedowns restrain both actors, play a paired idle on each, and
+give up the moment either idle stops: the victim is let go without the knockdown that ends
+the move. The takedowns also raise an assault alarm when the player is seen, and the
+victim's package may have somewhere to walk. Both broke the victim's idle in NVForever, so
+the takedown ended with no knockdown (the owner's report, 2026-12-12: no knockback).
+
+**Evidence.**
+
+- [observed] `docs/spec-notes/actor-behaviour.md`, captures run15b_t1 and run15b_t2:
+  `SetRestrained 1` on a fighter ended its combat in the original. NVForever's own AI stops a
+  restrained character's walk (`residents.rs`).
+- [observed] EzekielProject.esp (script and record names only): the takedown effects
+  (OpComTakedown* scripts) restrain the victim and test IsIdlePlayingEx on both actors before
+  their last push, PushActorAwayAlt with force 0. The kick casts a keel-over spell
+  (OpComKeelOverAnimScpt) on a standing target, which knocks it out after 2 s.
+- [hypothesis] That the broken idle is what stops the takedowns in play. Headless runs cannot
+  show it: the takedown waits on IsPC1stPerson, which only the engine's camera changes.
+
+**Known limits.** Not seen in play yet. If the takedowns still let go, the play log's
+`idle hold: … breaks out of its idle` lines (gone for restrained NPCs now) and the
+`idle_asked` events say where to look next.
+
+**Checked.**
+
+- `nvforever` `idles::tests::a_restrained_actor_keeps_its_held_idle_in_combat`.
+- Headless (game side only), with the ten masters and EzekielProject.esp:
+  - the kick's keel-over spell on Doc Mitchell knocked him out (`knocked_out`, cause fatigue;
+    GetKnockedState −1);
+  - upstream's PushActorAwayAlt knocks down at force 0 too (`Game::knock_down` with no
+    shove).
+
+### 13. `bool` variables in NVSEScript
+
+**What.** `crates/fnv-script/src/compile/nvsescript.rs` (`TYPES`, `ty_word`): the
+extender's second script language (`name X;`, braces) may declare `bool` variables and
+parameters. Each becomes an `int` in the first grammar, which the compiler builds.
+
+**Why.** Fallout 4 Power Armor Features writes all 29 of its scripts, and its 4 Script
+Runner files, in that language. Six of the scripts declare `bool`s, and the compiler stopped
+at them ("bool is not a variable type", or "expected ;" / "expected {" where a `bool`
+declaration opens a line). Those six kept their bytes, so none of their extender calls ran
+(see "Script units that kept their bytes" above): the Pain Train cripple, the equipped-item
+list, the on-equip handling, underwater walking and two pre-activation handlers.
+
+**Evidence.**
+
+- [observed] FO4PowerArmor.esm's SCPT records: the editor's compile gave every `bool` the
+  integer type (SLSD flags 1), as it did the `int`s (variable names and flags only).
+- Upstream's type list cites the GECK wiki's NVSEScript page and has no `bool`. Whether the
+  page lists it was not checked here: the wiki refused this session's earlier requests.
+- [hypothesis] A `bool` behaves as an `int` at run time (0 or not 0): the editor declared it
+  as one.
+
+**Checked.** `fnv-script` `compile::nvsescript::tests::bool_is_an_integer`, and
+`fnvtool ext report` over the list (below).
+
+### 14. VATS's target outline reads a mesh the render world already holds
+
+**What.** `engine/nvforever/src/vats_highlight.rs` (`mesh_is_skinned`, `put_copy`): the copy
+of the target's shapes that VATS outlines asks whether each mesh still holds its vertices
+in the main world, and reads one that does not as unskinned instead of panicking.
+
+**Why.** Marking a target in VATS and firing crashed the game (the owner's report,
+2026-12-13). The crash file named `mesh_is_skinned` in `put_copy`: a mesh whose data had
+moved to the render world was read for its joint attributes, and Bevy panics on that read.
+
+**Evidence.**
+
+- [observed] The play log's crash file (2026-12-13, GSGeneralStore): Bevy's message that the
+  mesh "has been extracted to RenderWorld", raised in `mesh_is_skinned` under `put_copy`.
+- [documented] Bevy 0.20's `Mesh::try_attribute_option` returns an error for a mesh that
+  has been extracted, where `attribute` panics (bevy_mesh 0.20.1, `MeshAccessError`).
+
+**Checked.** `nvforever` `vats_highlight::tests::a_mesh_given_to_the_render_world_is_read_without_a_panic`
+(a mesh moved out with `take_gpu_data` reads as not skinned), and the other VATS outline
+tests.
+
+### 15. The player's contacts: what its capsule touches
+
+**What.** `engine/nvf-play/src/jip_physics.rs` (`view_of`, `CONTACT_REACH`): a character's
+contacts (JIP's GetContactRefs, and everything else that reads `PhysView::contacts`) are the
+references a capsule 5 units larger than the character's overlaps: the floor it stands on,
+the wall it presses against, a person beside it. A placed reference's contacts are read as
+before.
+
+**Why.** The Climbing mod (ESP-less) lifts the player 2.5 units a step while forward and
+jump are held against a wall, but only after it asks for the player's contacts and gets a
+list. A character is not a placed reference, so the list came from nothing and was always
+the null array: the mod stopped every step before its SetPos (the owner's report,
+2026-12-13: no lift and no animation when holding space).
+
+**Evidence.**
+
+- [observed] Headless, with the mod's files: the hold timer reached its threshold and the run
+  ended at the contact check every time, before SetPos and the idle.
+- [observed] Upstream's JIP list getters give the null array for no items (jip10 probes), so
+  the empty list is read as "none" by the mod as written.
+- [hypothesis] The game's character controller reports what it touches, the floor and a wall
+  included: the mod could not climb in the original otherwise. 5 units is past the 3.5-unit
+  rest gap a character keeps over terrain (physics.md §6.2) [design].
+- Terrain has no reference and is never listed.
+
+**Checked.** `nvf-play` `jip_physics::contact_tests::the_player_touches_its_floor_and_wall`
+(floor and wall listed, a wall 300 units away not). Change 9 already makes the lift itself.
+
+**Tried and taken out.** A flag on `fnv-phys`'s character marking a script's lift, on the
+idea that the physics undid it: a test showed the lift held without it, so it went.
+
+### 16. Script Runner files written in NVSEScript
+
+**What.** `crates/fnv-script/src/compile/mod.rs` (`compile_mod_runtime`) and
+`crates/fnv-game/src/game.rs` (`run_statements`): a mod's text compiled at run time (a
+Script Runner file, CompileScript's) that is written in NVSEScript (`name X;` then braces) is
+translated to the first grammar first, as the console's line already was. A unit with no
+statements outside its blocks and a Function block (a Script Runner file written as
+`fn () { … }`) runs that block.
+
+**Why.** Fallout 4 Power Armor Features' four Script Runner files are written so. The first
+grammar read them as they were and stopped at the first `//` or `fn ()`: none ran, so the
+mod never wrote its MCM page list, and MCM Extender showed its menu blank (the owner's
+report, 2026-12-13).
+
+**Evidence.**
+
+- [observed] The play log: the four files "skipped" at game restart and load, "syntax:
+  unexpected /" and "unexpected )"; "MCM Extender: Loaded 2 mod menus".
+- [observed] Headless: calling the mod's MCM function wrote its menu file with 2 pages, the
+  first of 31 options. The files themselves are not quoted here.
+- [hypothesis] The original runs a Script Runner file's `fn ()` body when it runs the file:
+  the mod ships them so and its menu works in the game.
+
+**Checked.**
+
+- `fnv-script` tests `nvsescript_runner` (a runner-shaped NVSEScript file compiles to a
+  Function block with nothing outside it; a first-grammar file is unchanged).
+- `fnvtool ext script-runner --udf --run` over the list, before and after: 82 Script Runner
+  files, 78 compiled before and 82 after (the four are FO4PA's); none stops when run; 72
+  user-defined function files compile both times.
+- `fnv-game` integration 1,903 passed and library 845 passed (`run_statements` runs every
+  result script and console line).
+
+### 17. itr-NVSE reported installed
+
+**What.** `crates/fnv-script/src/vm/jip.rs` (`PLUGINS`): `IsPluginInstalled "itr-nvse"` gives 1
+and `GetPluginVersion "itr-nvse"` gives 10100. The engine already runs itr-NVSE's `ITR:`
+events and functions.
+
+**Why.** With change 16, Fallout 4 Power Armor Features' start-up check ran for the first
+time. It asks for itr-NVSE at 1.1.0 or above and showed its "install itr-NVSE" message,
+because the plugin was not in the list of plugins NVForever reports (the owner's report and
+screenshot, 2026-12-13).
+
+**Evidence.**
+
+- [observed] FO4PowerArmor.esm's start-up script compares `GetPluginVersion "itr-nvse"` with
+  10100 for "1.1.0". Its six other plugin checks already pass. No other plugin in the list
+  asks about itr-NVSE (a scan of every plugin and script file in the 545 folders).
+- [design] `UNOBSERVED_VERSION` (9999) is below 10100, so the lowest number the list asks
+  for is reported instead.
+
+**Checked.** `fnv-game` `synthetic::built_in_plugins_report_installed` (itr-NVSE installed and
+not below 10100).
+
+### 18. A scripted shot passes a body it starts inside
+
+**What.** `crates/fnv-combat/src/projectile.rs` (`Projectile::pass_through`) and
+`engine/nvf-play/src/combat.rs` (`PhysView::bodies_at`, the scripted-shot loop): a
+FireWeapon shot passes the bodies that hold its starting point (an NPC's hit volume, the
+player's capsule), as it passes its shooter. Other shots are unchanged.
+
+**Why.** B42 Melee Bash moves a marker to the player's head and fires a fan of short
+"attack rays" from it. Each ray struck the player at its start: 0 damage, the player's hit
+line and the red screen flash, and no ray reached the target, so there was no stagger and
+no damage (the owner's report, 2026-12-13).
+
+**Evidence.**
+
+- [observed] The owner's play log (2026-12-13 05:14): `B42BashAttackerREF` moved to 121
+  units above the player's feet, then FireWeapon of `B42BashAttackRayWeapon` four times,
+  each "hits the player for 0.0" on the head.
+- [hypothesis] In the original a ray does not strike a shape it starts inside (ray casts
+  report the shapes they enter): the mod's bash works there.
+
+**Checked.** `nvf-play` `combat::tests::a_shot_from_inside_a_body_passes_it` (a point in the
+player's capsule names the player, one in an NPC's volume names the NPC, one in the air
+none; a ray from the player's head that passes the player strikes the NPC in front). Not
+yet played.
+
+### 19. The player uses furniture a script created
+
+**What.** `engine/nvforever/src/furniture.rs` (`created_pose`, `Furnishings::plan`): when the
+load order does not place the furniture the player uses, its base, position, turn and
+scale come from the reference's state in play.
+
+**Why.** NV Animated Portable Bed's bed, set down from the inventory with PlaceAtMe, shows
+its "Sleep / Pick up" menu. Its Sleep button activates the bed, and the player's use
+stopped at "no such reference": nothing happened (the owner's report, 2026-12-13). "Pick up"
+already worked.
+
+**Evidence.**
+
+- [observed] The owner's play log (2026-12-13 05:15): the menu answered with button 0, "the
+  player uses furniture FF000033 (a script's Activate)", then "the player cannot use
+  FF000033: no such reference".
+- [design] A created reference's state holds its base, place and turn; its scale is
+  SetScale's (`fnv_game::functions::scale_of`).
+
+**Checked.** `nvforever` `furniture::tests::a_created_bed_has_a_pose_for_the_plan` (a bed
+placed at run time from an authored FURN record gives its base, place, turn and scale; an
+unknown reference, or no game, gives nothing), the other furniture tests, and clippy. Not
+yet played.
+
+### 20. A reference put at the player's eye or in the player's body passes the player
+
+**What.** `crates/fnv-game/src/nvse_jip13.rs` (`Game::note_player_stand_in`,
+`Game::stands_in_for_player`, MoveToReticle), `crates/fnv-game/src/nvse_jip2.rs`
+(MoveToCell), FireWeapon (`functions/fighting.rs`) and FireWeaponEx (`nvse_jip14.rs`),
+`crates/fnv-game/src/combat.rs` (`CombatRequest::Fire`'s `passes_player`), and
+`engine/nvf-play/src/combat.rs` (`Combat::player_stand_ins`, the scripted-shot loop).
+
+A script can put a reference that is not an actor in one of two places:
+
+- at the player's eye: MoveToReticle, within 16 units of the reticle's start;
+- inside the player's body: MoveToReticle or MoveToCell, in the player's interior cell or
+  worldspace, within 22 units of the player's feet across and up to 128.9 above them (the
+  engine's player capsule).
+
+That reference then stands in for the player for as long as it stays where it was put
+(within 1 unit), even after the player moves on. Its FireWeapon and FireWeaponEx shots
+pass the player's body. Once it is moved elsewhere, they no longer do. Other shots are
+unchanged.
+
+**Why.** After change 18 the bash "just damages the player" (the owner's report,
+2026-12-13). B42 Melee Bash puts its ray caster at the start of a bash:
+
+- first person: at the eye;
+- third person: on the player's own x and y, 90 units above the feet (50 when sneaking).
+
+It then fires one ray a frame from there for five frames. The rays struck the player's
+head for 0 damage, and the player died right after (see CODE-MODS.md, Critical Damage
+Overhaul). Change 18 passes only a body that holds the ray's start, and these rays started
+outside the player's body.
+
+**Evidence.**
+
+- [observed] The owner's play log (2026-12-13 14:08–14:09) shows four bashes by
+  `B42BashAttackerREF` (`FD000F26`), which the engine did not draw. Each bash fired its
+  `B42BashAttackRayWeapon` rays from one point, one ray a frame. In the fourth bash, two
+  rays "hit the player for 0.0". After them the log reads "the player died (no hit: an
+  effect's drain or a script)", in first person.
+- [observed] B42's script, decompiled with `fnvtool script decompile` (not quoted here),
+  places its caster as described above.
+- [hypothesis] In the original the bash does not strike the player. Two ways this could
+  happen: a ray does not meet a body it starts inside, or the player's body does not stop
+  the shots of a marker put in it. Either way, such a marker stands in for the player here.
+
+**Checked.**
+
+- `fnv-game` `jip13::a_caster_standing_in_for_the_player_fires_past_it_along_its_node`:
+  - MoveToReticle 0 at the eye, even an eye outside the body: the caster stands in, and
+    still does after the player walks on;
+  - MoveToCell into the body: it stands in;
+  - moved back to its holding cell, moved with SetPos, or put out at what the reticle
+    meets: it does not;
+  - an NPC put in the body does not stand in;
+  - FireWeapon's request carries the result.
+- `nvf-play` `combat::tests::a_stand_in_shot_passes_the_player_who_walked_on`: a ray from
+  behind a player who walked on strikes the player unless passed; passed, it strikes the
+  NPC ahead.
+- `combat::tests::a_shot_from_inside_a_body_passes_it` now also checks B42's third-person
+  points.
+- Not yet played.
+
+### 21. FireWeapon from a reference not drawn leaves its model's ProjectileNode
+
+**What.** `crates/fnv-game/src/nif_blocks.rs` (`SceneMirror::untold_sets`,
+`untold_shot_node`, `ask_model_nodes`, SetNifBlockTranslation and SetNifBlockRotation),
+`crates/fnv-game/src/nvse_amata.rs` (Update3D), FireWeapon (`functions/fighting.rs`), and
+`engine/nvf-play/src/combat.rs` (`script_shot`).
+
+When the engine draws no model for a reference that is not an actor, the scripts'
+SetNifBlockTranslation and SetNifBlockRotation on its nodes are kept. FireWeapon then
+starts the shot at the model file's ProjectileNode, with those sets in place of the file's
+values. The node is placed through the nodes above it, leaving out the root's own
+transform, then by the reference's place, turn and scale. When a script turned a node on
+the way, the shot goes along the node's +Y; otherwise it goes along the reference's
+heading, as before.
+
+The kept sets are dropped on Update3D and when the engine draws the reference. A reference
+put to stand in for the player (change 20) has its model file read at once, ahead of its
+first shot. Drawn references are unchanged: they use their node's place only.
+
+**Why.** B42's caster is a hidden marker that the engine did not draw. So every bash ray
+left its centre level, along its heading. The script's per-ray settings did nothing:
+
+- the node's offset: a fan from 20 units right to 20 units left;
+- the node's turn: pitched at the target's head (first person) or with the look (third
+  person), and ±4° across the fan.
+
+Rays at a target below or above eye level missed: no stagger, no damage.
+
+**Evidence.**
+
+- [observed] The play log: "nif mirror: 1 more watched reference(s) not drawn, first
+  FD000F26", and each bash's rays all "from" one point.
+- [observed] `B42\Bash\AttackRayCaster.nif`, read with `fnvtool nif decode`: a root
+  `Weapon` at (0, 35, 0), its child `ProjectileNode` at rest, and a hidden shape.
+- [observed] world.md §4: the reference's transform replaces the model root's own, and it
+  turns by `Rx(−x)·Ry(−y)·Rz(−z)`. A node's angles follow `SceneNode::rotation`.
+- [hypothesis] A shot leaves along its node's +Y. B42 turns the reference to the heading,
+  pitches the node about X and turns it about Z.
+- [design] A file's own turn of the node is not taken as the aim:
+  `traps\pitchingmachine01.nif` turns its ProjectileNode about 90° in the file.
+
+**Checked.**
+
+- `fnv-game` `jip13::a_caster_standing_in_for_the_player_fires_past_it_along_its_node`:
+  - the caster turned east, with its node 20 to the right and pitched 30° down: the shot
+    leaves 20 units south of the caster, aimed east and 30° down, and the root's 35 is
+    left out;
+  - after Update3D: the caster's own place and heading.
+- `nvf-play` `combat::tests::a_script_shot_takes_its_nodes_aim`: the node's aim, made a unit
+  vector; none, zero or not a number gives the heading.
+- Not yet played.
+
+### 22. A script's shot from a reference that is not an actor hits with no attacker
+
+**What.** `engine/nvf-play/src/combat.rs`: `By::not_actor`, and the hit of a shot on an
+actor. FireWeapon or FireWeaponEx from a reference that is not an actor (an activator, a
+static, a marker) now hits an actor with no attacker, unless a script made an actor the
+shot's source. Scripts see the difference:
+
+- an OnHit event handler gets 0 as the attacker;
+- OnHit blocks run with no attacker;
+- GetHitAttacker gives 0, and the target's last hit names nobody.
+
+The ray itself credits no kill and no XP; a script's KillActor still names its own killer.
+The struck actor no longer turns on the reference. Unchanged: the shot's source (still the
+reference), hits on objects, harmless shots, and every shot an actor fires.
+
+**Why.** After changes 20 and 21 the bash damages the NPC, but the NPC neither staggers nor
+turns hostile (the owner's report, 2026-12-13). B42's stagger does not come from the ray. It
+comes from B42's own OnHit event handler, which the mod sets only while a bash runs:
+
+- a hit whose attacker is a valid form, it takes for a door or a container struck (its lock
+  bashing). It plays a sound and does nothing to an actor;
+- a hit with no valid attacker, on an actor, gets the actor branch: its own damage, a
+  hit-reaction idle (the stagger), a push back, a knockdown on a roll, and its perks.
+
+Here the hidden caster was the attacker, so every bash took the door branch. The NPC also
+fought the caster, not the player.
+
+**Evidence.**
+
+- [observed] The owner's play log (2026-12-14 00:37 UTC): five rays struck Easy Pete for 2,
+  1, 2, 1 and 1. The log reads "EasyPeteRef 0x00104C80 (neutral) is attacked by
+  B42BashAttackerREF 0xFD000F26 and fights back". It also shows one sound of the handler's
+  door branch at the player (`0x000A5D43`), and no hit reaction on him.
+- [observed] B42's handler, decompiled with `fnvtool script decompile` (not quoted here),
+  first asks its list of 25 ray projectiles (`B42BashHitProjList`). It asks about the hit's
+  projectile, or else the attacker. Then it branches on whether the attacker is a valid form,
+  as above. The actor branch plays `B42HitReactionA`, whose `HitReaction\HitA.kf` ships with
+  the mod.
+- [documented] For a ranged hit on a reference that is not an actor, OnHit's subject is the
+  projectile (the GECK wiki, as cited at `Game::hit_object`). That is why B42 asks about the
+  attacker as well.
+- [observed] A vanilla call on an empty reference gives 0 and the script goes on (the o5_00
+  capture, `Host::call` in `fnv-game` `game.rs`). IsInList is among those calls, so the
+  handler's question about an empty attacker does not stop it.
+- [hypothesis] The original gives OnHit an actor as the attacker, and none for a shot from
+  a reference that is not one. Only then do B42's own rays reach its actor branch, and the
+  mod staggers in the original.
+
+**Checked.** `nvf-play`
+`combat::script_shot_attacker_tests::a_static_s_shot_hits_with_no_attacker`:
+
+- a placed static's FireWeapon strikes an NPC with no attacker: in the hit message, in the
+  last hit and for GetHitAttacker;
+- an OnHit handler shaped like B42's takes its actor branch;
+- an NPC's own shot, the control, keeps the NPC as attacker and takes the other branch.
+
+Not yet played.
+
+### 23. A hit by a reference standing in for the player is held against the player
+
+**What.** `engine/nvf-play/src/combat.rs`: `By::for_player` and `apply_hit_blamed`. Take
+the reference of change 22 when it stood in for the player as it fired (change 20). The
+message of its hit on an actor (`ActorHit`) names the player as who hit, and what reads it
+reacts as to the player's own hit:
+
+- provocation (`Game::attacked_by`, fed by nvforever `detection`):
+  - a neutral actor turns on the player, and the assault is a crime;
+  - a friend turns at once out of combat; in combat, and for an ally, the usual number
+    of friendly hits pass first (hits under 0.5 s apart count once, so one bash's five
+    rays are one hit);
+  - one that ignores friendly hits ignores it;
+- the alarm (`Game::hurt_by`);
+- the target's health bar and the battle's sides.
+
+Scripts still see no attacker (change 22).
+
+**Why.** The owner asked that a bash make a friendly NPC hostile (2026-12-13). With change 22
+alone, the struck actor would blame nobody. B42's caster acts for the player.
+
+**Evidence.**
+
+- [design] The owner's request.
+- [observed] B42's handler names the player in its own calls: as the killer (KillActor),
+  the one the target is pushed away from (PushActorNoRagdoll) and the one who cripples a
+  limb (CrippleLimb). It sends an assault alarm itself only for its knockout perk.
+- [hypothesis] Whether the original's bash turns a friendly NPC hostile was not observed.
+
+**Checked.** `nvf-play`
+`combat::script_shot_attacker_tests::a_stand_in_s_hit_is_held_against_the_player`:
+
+- the static, put in the player's body with MoveToCell as B42's third person does, strikes
+  the NPC, and its hit message names the player;
+- GetHitAttacker still gives none, and the handler still takes its actor branch.
+
+The provocation rules are upstream's, with their own tests. Not yet played.
+
+### 24. GetOptionalPatch answers what NVForever does
+
+**What.** `GetOptionalPatch` answered 0 for every name. It now answers whether NVForever does
+what JIP LN's patch of that name does:
+
+- `uNPCPerks`: 1. NVForever's actors already hold the perks scripts give them: AddPerk,
+  HasPerk and RemovePerk work on any actor (`fnv-game` `functions::player`). That is what
+  the patch's first mode unlocks.
+- The five patches NVForever has as named options of its own answer that option's setting:
+  `bNPCWeaponMods` (`npc-weapon-mods`), `bLocalizedDTDR` (`localized-dt-dr`),
+  `bSneakBoundingBoxFix` (`sneak-bounding-box`), `bLoadScreenFix` (`location-load-screens`)
+  and `bQttSelectShortKeys` (`quantity-select-short-keys`).
+- Any other name: 0, as before.
+
+`SetOptionalPatch` changes nothing; it writes a log line naming the patch.
+
+Where:
+
+- `crates/fnv-game/src/optional_patches.rs` (new): `PatchOptions`, `Game::optional_patch`;
+  the field `Game::patch_options`; the two functions in `nvse_gaps.rs`.
+- `engine/nvf-play/src/optional_patches.rs` (new): `PatchOptionSettings` and `sync`. Four of
+  the options are kept outside the tweak settings. They reach the scripts' game before any
+  script runs (`script.rs` `run_scripts`), they stay when a save is loaded
+  (`Runtime::restore_save`), and they follow a change made in the pause menu (`sync`, each
+  frame).
+
+NVForever still reads nothing from `jip_nvse.ini`. Upstream's ruling
+(`docs/design/extender-compat.md` §8.4) makes each wanted patch a named NVForever option.
+
+**Why.** Fallout 4 Power Armor Features stopped at every start and every load with a message
+box asking for JIP LN NVSE's uNPCPerks option, though the owner's `jip_nvse.ini` sets
+`uNPCPerks=2` (reported 2026-12-13). Its game-restart and load-game functions ask
+GetOptionalPatch about uNPCPerks before anything else, and stop when the answer is under 1.
+The rest of their set-up never ran.
+
+**Evidence.**
+
+- [observed] FO4PowerArmor.esm's script source: both functions make that check first. The
+  load-game one also asks SetOptionalPatch to turn the patch on before it stops.
+- [observed] Play log `nvforever-20261214-024117-2816.log`: the restart function printed
+  the requirement to the console and the load-game function showed the message box. Headless
+  with the build before this change (`fnvtool ext script-runner --run --detail` over
+  FalloutNV.esm and FO4PowerArmor.esm): the four Script Runner files ran, and the only
+  diagnostic was that printed requirement.
+- [observed] Other plugins of the list ask too, in their script source:
+  - Titans of The New West asks `bLocalizedDTDR` and keeps the answer in an aux variable;
+  - Unofficial Patch NVSE Plus asks `bEnableFO3Repair`;
+  - Vanilla UI Plus asks `bEnableBigGunsSkill`;
+  - More Perks v3 asks SetOptionalPatch to turn `uNPCPerks` on at every load.
+
+  With the owner's settings (`localized-dt-dr` off), each of those gets 0 as before.
+- [documented] The answer is 0 or 1 (GECK wiki GetOptionalPatch). The patch names, and what
+  `uNPCPerks` does, come from the comments in JIP LN NVSE's `jip_nvse.ini` (the owner's
+  copy).
+- [observed] A name the original does not know answers 0 (probes gaps2 and gaps4).
+- [design] Answering for NVForever's own behaviour, not for JIP's INI, follows upstream's
+  ruling §8.4.
+- Not built: uNPCPerks's second mode, which gives human NPCs a random trait and a perk for
+  every three levels. The owner's INI asks for it. It would be a named option of its own.
+
+**Checked.**
+
+- `fnv-game` `optional_patches::tests`, 4 passed:
+  - uNPCPerks answers 1, whatever its case, and a check of FO4PA's shape passes;
+  - names with no option answer 0;
+  - each of the five options answers its own setting and no other;
+  - SetOptionalPatch changes nothing.
+
+  With the old answer (0 for every name), three of the four fail.
+- `nvf-play` `optional_patches::tests`, 3 passed:
+  - the game takes the settings and follows a change;
+  - a setting that is not there is off;
+  - a save's load keeps them.
+
+  Without the carry across a load, the last fails.
+- Headless over FalloutNV.esm and FO4PowerArmor.esm, the build before this change and this
+  one side by side [observed]:
+  - `fnvtool ext script-runner --run --detail`: the four Script Runner files run with both.
+    The printed requirement, the only diagnostic before, is gone, and nothing else is
+    reported.
+  - `fnvtool script run`, a new game that then calls FO4PA's two set-up functions, as its
+    Script Runner files do. Before, the load-game function left its quest's string empty,
+    and the restart function wrote no version number: both stopped at the check. Now the
+    string is set and the version number written: both run past it. GetOptionalPatch for
+    uNPCPerks gives 0 before and 1 now.
+
+Not yet played.
+
+### 25. Rideable creatures: movement groups walk, and riders stay on their mount
+
+**What.** Five parts, for mods that ride creatures:
+
+1. **A movement group walks its actor.** `PlayGroup` with `Forward`, `Backward`, `Left`,
+   `Right` or their `Fast` runs, on an actor whose locomotion set has that clip with root
+   motion, no longer plays the clip in place in the idle slot. The actor walks that way from
+   its heading:
+   - at its stance's walking or running speed (the speeds its AI walks at), times that
+     clip's pace against the gait's forward clip;
+   - restrained or not, and with its AI on or off; its package waits meanwhile;
+   - by the character controller, so it collides and follows the ground;
+   - drawn by its own locomotion: a backward or sideways walk plays the clip its step
+     calls for.
+
+   The walk lasts until `Idle`, another group or `SkipAnim` is asked, `Reset3DState` runs,
+   or the actor is no longer drawn. Then its character stops once and its AI goes on.
+   `IsAnimPlaying` answers the group meanwhile.
+2. **Of an actor's group requests taken in a frame, only the last counts.** Before, a script
+   asking `Idle` and then `Forward` in one pass made `Forward` wait behind the fading `Idle`,
+   every frame.
+3. **A SetAngle of an actor such a group walks turns the walk.** Before, every SetAngle of an
+   actor counted as a move by script, which sets the actor's AI afresh and drops its
+   character; a rider's turn keys call it every frame. SetPos, and SetAngle of any other
+   actor, are as before.
+4. **The player travels only to the last place a frame's scripts put them.** `SetPos` moves one
+   axis a call, and each call made its own travel, through places that mix the old and the
+   new axes.
+5. **A rider a script keeps on a mount stays on it** (`nvf-play` `ride.rs`, new). A script's
+   move of the player, in the same place and within 256 units of them, onto a living actor's
+   block is made exactly and at once, with no travel and no loading screen. The block test:
+   from 8 units over the block's bottom to 32 over its top, within 16 units of its radius.
+   Until the first physics step after a frame with no such move:
+   - the player's character is carried by the mount's character, at the offset the script
+     gave from the mount's place (held where put when the mount has no character);
+   - it does not fall, play the jump loop, get pushed out of the mount's block, or move by
+     the controls.
+
+   A move within a second of the last one onto a mount, within the same reach, puts the
+   player on the ground under it at once (a mod's dismount).
+
+Where:
+
+- `crates/fnv-game/src/anims.rs`: `ScriptMove`, `ObjectAnims::set_script_move` and
+  `script_move`; `reset` and `SkipAnim` clear it.
+- `crates/fnv-game/src/functions/refs.rs` `placed_by_script`: part 3.
+- `crates/fnv-ai/src/carry.rs`: `Mover::walk_by`, `Agent::scripted`, `Ai::scripted_walk` (at
+  the top of `step_actor_inner`, after the dead and rooted checks), `scripted_speed`.
+- `engine/nvforever/src/actor_groups.rs`: parts 1 and 2 (`script_move_of`, `last_per_actor`).
+- `engine/nvforever/src/residents.rs`: `PhysMover::walk_by`. A walking actor keeps its
+  character when restrained or not travelling, and is drawn moving, as a strafe when its way
+  is not ahead.
+- `engine/nvf-play/src/script_events.rs`: part 4.
+- `engine/nvf-play/src/ride.rs` (new), `script.rs` `run_scripts` (the travel branch) and
+  `player.rs` `step` (the hold, after the furniture's): part 5.
+
+**Why.** The owner asked for the list's two riding mods to work: Um Mounts III
+(`UmMountsIII.esp`) and Illyism's rideable creatures ported to New Vegas
+(`IllyismRideableCreaturesNV.esp`). Headless, both mods' scripts run through. The engine
+did not do what their scripts ask [observed: NVForever's own source, read for this]:
+
+- the mount never moved: a movement group played in place;
+- Um Mounts III asks `Idle` and then `Forward` of its mount every frame W is held, so even
+  the clip never played;
+- turning the mount set its AI afresh every frame;
+- the rider fell between the scripts' moves, was pushed out of the mount's block, and a move
+  down dropped them through the mount to the ground;
+- getting on and Um Mounts III's dismount went past the 32 units of change 9, so each was a
+  travel behind a loading screen.
+
+**Evidence.**
+
+- [observed headless] `fnvtool script run` over FalloutNV.esm and the two plugins:
+  - Illyism: activating the mount and choosing to ride restrains it, puts the player 30
+    units over it, and asks `FastForward` while W is held. A and D turn the mount and the
+    player together; Space ends the ride. Its first riding frame put the player at six
+    places in turn, x 0 then y 0 and z 0, before the mount's.
+  - Um Mounts III: buying a mount places it at the stable's marker. Activating it disables
+    the controls and puts the player on its spine with `SynchronizePosition`. While W is
+    held, it asks `Idle` and then `Forward` of the mount every frame. D turns mount and
+    player. Space puts the player 105 units beside the mount and gives back the controls.
+  - Neither mod calls a function the engine lacks or has as a stub (`fnvtool script stubs`).
+- [hypothesis] The original moves an actor playing a movement group by the clip's root
+  motion, restrained or not. Both mods move their mounts with nothing else, and the original's
+  creatures move at their clips' root-motion pace (docs/spec-notes/actors.md §8.10). The
+  pace of a group other than `Forward` and `FastForward` is the share its clip has [design].
+- [hypothesis] Each `PlayGroup` replaces the one before at once; the last of a frame is what
+  shows.
+- [hypothesis] SetPos is applied at once (as for change 9), and an actor's collision holds up
+  whoever stands on it; the mods are made for that. The rider's hold stands in for that
+  collision [design].
+- [design] The reach (256), the block margins, the one-second dismount window and the
+  bounds on a group's share.
+
+**Checked.**
+
+- `fnv-game`:
+  - `anims::tests::script_move_groups` and `script_moves_kept_and_reset` (new). The six
+    movement groups give their ways in any case; `Idle`, the turns and other groups are not
+    moves; a move is kept per actor until cleared or reset.
+  - `functions::script_function_audit_fixes` now also turns, with SetAngle, an actor a group
+    walks: its AI is not set afresh. A SetPos still sets it afresh.
+  - All 35 test binaries pass, 3,125 tests (4 ignored): the library 851 (2 ignored),
+    integration tests 1,904 (1 ignored).
+- `fnv-ai` `a_movement_group_a_script_plays_walks_the_actor` (new): a restrained actor facing
+  east walks east at its walk (200 units in 2 s), back west at half its run, then left of
+  north with its AI off. The game is told each place. When the group ends, its character is
+  stopped once and nothing walks it after. All of fnv-ai's 381 tests pass.
+- `nvforever` `actor_groups::tests` (3 new):
+  - an actor's last request of a frame counts, in the order the last requests came;
+  - movement groups walk at their clip's share of the gait's forward pace, within bounds;
+  - turns, `Idle`, other groups, clips the set has not and clips without root motion do
+    not walk.
+
+  With `residents::`, 51 passed.
+- `nvf-play`:
+  - `ride::tests` (6 new). Feet over a block (Illyism's 30 units up, Um's spine) are on it.
+    Feet on the ground beside it, under it, past its margin or high over it are not, nor
+    feet over the player's own block. The nearest of two mounts is taken. A hold lasts while
+    scripts renew it and lets go the step after. The dismount window, reach and carry are
+    checked too.
+  - `script_events::tests::the_player_travels_only_to_the_batchs_last_place` (new).
+
+  With the other `script_events::` tests, 27 passed.
+- Mutation checks. Each fix was taken out in turn, and its test then failed:
+  - SetAngle always sets the actor afresh: the fnv-game test;
+  - no scripted walk in the AI: the fnv-ai test;
+  - every request of a frame kept: `an_actors_last_request_of_a_frame_counts`;
+  - every player move a travel: `the_player_travels_only_to_the_batchs_last_place`;
+  - feet at a block's foot counted as on it: `feet_beside_or_under_or_far_over_it_are_not`.
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
+
+Headless runs neither draw nor walk actors, so the walk and the hold are checked only by the
+tests above.
+
+Not yet played.
+
+### 26. An actor's node in the world, a rider kept at it, and a vendor's stash from another plugin
+
+**What.** Four parts:
+
+1. **The world place of an NPC's or a creature's node counts its place once.** The mirror
+   (`engine/nvforever/src/nif_mirror.rs`, `mirror_game_impl`) now tells an actor's rig root
+   in the reference's own frame, as it already did the player's. The root's place in the
+   game's space comes from its entity and those above it, up to the world root (`World` or
+   `Staged world`, `game_space`). The script side then adds the reference's place
+   (`fnv_game::nif_blocks::node_place`). Before, the root was told at its entity's own
+   transform, which already holds the reference's place, so the place was counted twice.
+   That was wrong in every world answer about an actor's nodes:
+   - GetNifBlockTranslation, GetNifBlockTranslationAlt and GetNifBlockRotationAlt in
+     world space;
+   - SynchronizePosition and MoveToNode to an actor's node;
+   - FireWeaponEx from an actor's node, PlaySound3DNode at one;
+   - JohnnyGuitar's node distances.
+2. **A rider kept at a living actor's node rides it.** When the last tick's
+   SynchronizePosition kept the player at the node of a living NPC or creature, the game
+   tells which actor and where (`fnv_game::Game::player_synced_to`, set in `jip13_tick`).
+   The player's move to that place (within `ride::KEPT_AT`, 0.5 units) is onto that actor,
+   with no block test and no reach: change 25's hold and carry follow.
+   (`engine/nvf-play/src/script.rs` `run_scripts`, the travel branch; `ride.rs` `kept_at`.)
+3. **A place SynchronizePosition keeps the player at brings no teammate.**
+   `fnv_game::functions::refs::put_ref_kept` moves the reference as `put_ref` does, without
+   `Game::bring_teammates`. Before, each exterior cell a rider crossed brought the player's
+   companions beside them.
+4. **A vendor sells from a container another plugin put in its cell and gave it.**
+   `engine/nvf-play/src/menu/model.rs` `owned_stock_with` and `another_plugin`;
+   `menu.rs`, the barter branch. The container must be:
+   - owned by the merchant (its base or its reference);
+   - now in the merchant's cell;
+   - from a plugin other than the merchant's own (`GameData::form_owner` of each).
+
+   Upstream's two kinds are kept: a container of an Allow Sell faction, and one a script
+   moved there. A container the merchant's own plugin placed in its cell is still left out
+   (#6193).
+
+**Why.** The owner played change 25 on 2026-12-14. They bought Um Mounts III's giant
+cazador and got on it. They were "spawned somewhere random up high and then dropped". Chet
+did not sell the mount deeds (the misc items).
+
+**Evidence.**
+
+- [observed: play log 2026-12-14, the Windows build under Proton]
+  - The cazador was placed at (-69925, 3448, 8358) and stood at (-69943, 3469, 8356).
+  - On getting on, SynchronizePosition moved the player to (-1436, -11008, 16828). That is
+    the cazador's place turned by its heading and added to itself, 116 units up. The move
+    was out of the loaded area, so it went behind a loading screen. The player fell from
+    there.
+  - The log has no `ride:` line: change 25's hold never took the player.
+- [observed: `fnvtool` on UmMountsIII.esp]
+  - The cazador's script keeps the rider at its tail bone with SynchronizePosition.
+  - Its dismount first syncs the player to a node the cazador does not have. In the engine
+    that moves nothing, so the dismount's SetPos is a plain move.
+  - Its deeds are in a sack (`UmMountSaleContainerChet`). The sack is owned by Chet's NPC
+    (`GSChet`) and placed, locked, in his store (GSGeneralStore). Nothing else in the
+    plugin links it to Chet: no faction, merchant container or script.
+- [observed: the giant cazador's skeleton] At the mount's scale 2, its tail bone is about
+  60 units behind and 105 up from its root. [hypothesis] A rider kept there need not be
+  over the mount's block, which change 25's test asks for.
+- [observed: a scan of the profile's 398 active plugins, 2026-12-14] Containers owned by a
+  vendor in the vendor's cell:
+  - from a plugin other than the vendor's: 72 containers at 31 vanilla vendors, from eight
+    mods (Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic
+    Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats,
+    Um Mounts III);
+  - from the vendor's own plugin: 37, among them the vanilla toolboxes and cash registers,
+    Blake's stand boxes, Claim the Mojave's shop crates.
+- [hypothesis] The original sells from a container its vendor owns in the vendor's cell.
+  The eight mods stock their vendors this way, and those goods are sold nowhere else.
+- [hypothesis] Kept places are not a MoveTo, so they bring no teammates. A rider crosses the
+  exterior cells while a companion follows on foot.
+- [design] The 0.5-unit match, and leaving the vendor's own plugin's containers out (as
+  #6193 decided).
+
+**Checked.**
+
+- `fnv-game`:
+  - `jip13::a_player_kept_at_a_living_actors_node_rides_it` (new):
+    - kept 10 over an NPC's node: the player is there and told as its rider, at that place;
+    - at a node it lacks: not moved, no rider;
+    - dead: no rider;
+    - a static's node: moved there, no rider;
+    - let go: nothing.
+  - `synthetic::a_place_the_player_is_kept_at_brings_no_teammate` (new): kept at a node in
+    another cell, the teammate stays; a MoveTo there brings it.
+  - All 35 test binaries pass, 3,127 tests (4 ignored): the library 851 (2 ignored),
+    integration tests 1,905 (1 ignored), `synthetic` 193 (1 ignored).
+- `nvforever` `nif_mirror::player_models_tests::an_actors_node_in_the_world_counts_its_place_once`
+  (new). A creature's rig sits under a world root and a cell's entity, turned on three axes
+  and scaled 2. GetNifBlockTranslation's world answer for its root is its place, and for its
+  bone the place plus the bone as drawn. With the other `nif_mirror::` tests (the
+  attachments' and the camera overlay's among them), `actor_groups::` and `residents::`,
+  145 passed.
+- `nvf-play`:
+  - `ride::tests::the_syncs_own_move_only` (new): the sync's own place matches; the
+    dismount's 105 aside and 25 up, 1 unit up, or NaN do not.
+  - `menu::model::tests::barter_sells_from_another_plugins_stash_of_its_own` (new):
+    - only the merchant's own stash from another plugin is added;
+    - its goods show in the merchant's column;
+    - the same plugin, or a container or merchant made in play, are not "another plugin".
+  - With the other `ride::` and `menu::model::` tests, 91 passed.
+- Mutation checks. Each fix was taken out in turn, and its test then failed:
+  - the actor's root told at its entity's transform again:
+    `an_actors_node_in_the_world_counts_its_place_once`;
+  - a kept place bringing the teammates: `a_place_the_player_is_kept_at_brings_no_teammate`;
+  - no actor check, no death check, nothing cleared each tick, or the place told without
+    the sync's offset: `a_player_kept_at_a_living_actors_node_rides_it`;
+  - the match widened to 200 units: `the_syncs_own_move_only`;
+  - another plugin's stash not counted: `barter_sells_from_another_plugins_stash_of_its_own`.
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
+
+The travel branch (part 2) and the barter menu's plugin lookup (part 4) run only in the
+game, so they are checked through the functions above, not on their own.
+
+Played on 2026-12-14 [observed: play log, 18:39 local time]:
+- Chet's barter sold from six containers, Um Mounts III's sack (`0xC3001937`) among them.
+  The owner bought the giant cazador, and the mod placed it.
+- Getting on kept the player at the cazador's tail, not in the sky.
+- Riding it hit a loading screen at each step (change 27).
+
+### 27. A rider on a bought mount: told after the scripts' frame, and carried from its character
+
+**What.** Two parts, for mounts that scripts make. Each Um Mounts III mount is one: buying
+it places it with PlaceAtMe.
+
+1. **The game says which actor SynchronizePosition keeps the player on, without reading its
+   world.** Change 26 asked after the scripts' frame, in `nvf-play`'s travel branch. By
+   then the played world is back with the engine (`script.rs` `with_world`), and the game
+   holds a stand-in world that has none of the references scripts made. The question found
+   no base for a bought mount, so the move was not taken as riding it. The game now decides
+   in its tick, with the played world (`fnv_game` `nvse_jip13.rs`: `jip13_tick` and
+   `living_actor`). `Game::player_synced_to` reads no world.
+2. **The rider is carried from the mount's character.** The ride's offset now comes from the
+   feet of the mount's character, which the physics step carries the rider from
+   (`engine/nvf-play/src/ride.rs` `hold_on`, called from the travel branch). Before, it came
+   from the mount's place in that stand-in world. A bought mount had no place there, so
+   between the scripts' moves the rider was carried at the mount's feet, inside its body.
+
+**Why.** The owner played change 26 on 2026-12-14. Getting on the giant cazador now worked,
+but every move forward hit a loading screen. They asked for one more pass, for all the
+mounts.
+
+**Evidence.**
+
+- [observed: play log 2026-12-14 18:39 (local time), the Windows build under Proton]
+  - Getting on: `ride: the player is on 0xFF0000BE … no travel`. While the cazador stood,
+    the sync kept the player at its tail each frame.
+  - Each time W was pressed, the frame after the mount began to walk (`plays Forward …
+    walks`), the sync's move was taken for a dismount (`ride: the player is put off …`).
+    That happened 17 times in 78 seconds: 15 on the cazador, 2 on the mole rat
+    (0xFF0000BF). In 13 of them the player was put on the ground, 103 to 119 units below,
+    and the next frame's sync move, 104 to 129 units from them, was a travel behind the
+    loading screen. In the third, the move taken for a dismount was 0.3 units from the
+    frame before's.
+  - So change 26's sync test never matched a bought mount. The ride stood on change 25's
+    block test, which the tail passes while the cazador stands and fails once it walks.
+- [observed: NVForever's own source] The travel branch runs after `with_world` has given
+  the played world back. `rt.game.world` is then the world `Runtime::new` made, which has
+  no reference a script created: `World::peek` finds only references a world holds, and
+  `base_of`'s fallbacks find only the plugins' placed references.
+- [observed: `fnvtool script decompile` over UmMountsIII.esp] All four mounts keep their
+  rider the same way, each at its own bone:
+  - the mole rat at `Bip01 Spine1`;
+  - the bighorner at `Bip01 Spine2`;
+  - the giant ant at `Bip01 Tail`, 15 units under it;
+  - the giant cazador at `Bip01 Tail3`.
+
+  Each skeleton has its bone [observed: `fnvtool nif decode`, the mod's own skeletons and
+  the vanilla ones]. So part 1 is the fix for all four.
+- [observed: `fnvtool script decompile` over IllyismRideableCreaturesNV.esp] Illyism's
+  mounts put the rider 30 units over the mount's place with SetPos, each frame. They ride
+  by the block test, over the mount's middle, which holds while it walks. Part 2 was their
+  bug too.
+- [design] The offset from the mount's character's feet, since the carry reads those feet.
+
+**Checked.**
+
+- `fnv-game`:
+  - `jip13::a_rider_kept_at_a_made_mount_is_told_outside_the_played_world` (new). A mount
+    made with PlaceAtMe, the player kept at its tail, ticked in the played world. Then the
+    question is asked with a stand-in world swapped in, as the engine has it: the rider is
+    told, at the tail. Dead, it is not.
+  - Change 26's `jip13::a_player_kept_at_a_living_actors_node_rides_it` still passes.
+  - All 35 test binaries pass, 3,128 tests (4 ignored): the library 851 (2 ignored),
+    integration tests 1,906 (1 ignored), `synthetic` 193 (1 ignored).
+- `nvf-play` `ride::tests::the_rider_rides_where_put_on_the_mounts_character` (new). A
+  giant cazador's character, and the rider put at its tail: the ride's offset is the
+  tail's from the character's feet, and the rider walks with it. A mount with no character
+  holds the rider where put. With the other `ride::`, `script_events::`, `script::` and
+  `menu::model::` tests, 162 passed (4 ignored).
+- Mutation checks. Each fix was taken out in turn, and its test then failed:
+  - change 26's question put back (read from the game's world when asked):
+    `a_rider_kept_at_a_made_mount_is_told_outside_the_played_world`, which then says no
+    rider, as in play;
+  - no living-actor check in the tick: both `jip13` tests (a dead actor told as a mount);
+  - `hold_on` without the character's feet:
+    `the_rider_rides_where_put_on_the_mounts_character`. The offset then comes out zero,
+    as in play, where the rider was carried at the mount's feet.
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
+
+The travel branch runs only in the game, so it is checked through the two functions above,
+not on its own.
+
+Not yet played.
+
+## Moved to the nightly (2026-12-13)
+
+The base moved from `fed199e` (2026-12-11) to upstream `main` at `82dd533` (2026-12-13,
+288 commits later, still version 0.9.2). `nvu-f.patch` applied with one conflict, in
+`engine/nvf-play/src/save.rs` `read_for_load`: upstream added the repair of number fields
+saved as `null` (#7649) where change 1 split the function for packed load orders. Both are
+kept: `read_for_load_packed` reads with the repair.
+
+Upstream's own code at `82dd533` did not build its tests: #7684 added an argument to
+`nvforever` `codemod_projectiles::spawn_projectile_visual` and its test did not pass it.
+The test passes `None` for it here; nothing else changed.
+
+## The list, checked as a whole
+
+On the nightly with changes 1 to 16, over the profile's 349 loadable plugins
+(RideableCreatureFO3.esp needs Fallout3.esm and is left out) and its 545 active mod folders:
+
+- `fnvtool ext report`: 2,025 of 2,025 units from source, none with their bytes kept
+  (before change 13, the six FO4PowerArmor.esm scripts with `bool`s kept theirs). Functions
+  still unknown, 34:
+  - 26 bare words in Ezekiel Project's helmet-overlay quest script (see CODE-MODS.md, open
+    items);
+  - seven names in SD_RadiantInfinium.esp's `SDProcessAllActorsOld`, a function nothing
+    calls, which reads variables its quest's script no longer has;
+  - `GenericCheckForm` in HairPatcher.esp (2 calls). It sits beside xNVSE's documented
+    GenericAddForm/GetForm/DeleteForm/ReplaceForm, and the mod tests it against -1, but no
+    page or capture says what it does. Until one does, the statement is skipped, the mod
+    finds every hair "already there", and changes nothing.
+- `fnvtool ext script-runner --udf --run`: 82 Script Runner files and 72 user-defined
+  function files, all compiled; the game restart, new game and exit files ran, none stopping
+  (change 16).
+
+## The whole fork, checked (2026-12-13 to 14, Linux)
+
+With changes 1 to 27 in place, on nightly upstream `82dd533`:
+
+- `cargo clippy --workspace --all-targets -- -D warnings`, at the root and in `engine/`:
+  pass. The only warnings are upstream's vendored `gilrs`.
+- `-p fnv-game`: integration tests 1,903 passed (1 ignored); library 845 passed (2 ignored).
+- `-p fnv-script`: all tests pass, including the two new `nvsescript_runner` tests
+  (change 16).
+- `nvf-play`: `jip_physics::contact_tests` passes (change 15).
+- `nvforever` library: `vats_highlight::` and `idles::` tests (change 14): 46 passed, including the new mesh test.
+- After changes 17 to 19: `-p fnv-combat` 104 passed; `fnv-game` `synthetic` 192 passed
+  (1 ignored), with the itr-NVSE check; `nvf-play` `combat::` and `jip_physics::` 140
+  passed, with the new shot test; `nvforever` `furniture::` and `vats_highlight::` 18
+  passed, and the created bed's test after; clippy at the root and in `engine/` again
+  clean.
+- After changes 20 and 21: `-p fnv-game` integration tests 1,904 passed (1 ignored), with
+  the new B42 caster test; library 845 passed (2 ignored). `nvf-play` `combat::` 141
+  passed, with the two new shot tests. Clippy at the root and in `engine/` clean again.
+- After changes 22 and 23: `nvf-play` `combat::` 143 passed, with the two new script-shot
+  tests; both fail with change 22 turned off. Clippy in `engine/` clean again. Nothing at
+  the root changed.
+- After change 24: `-p fnv-game` all 35 test binaries pass, 3,123 tests (4 ignored): the
+  library 849 (2 ignored), with the four new `optional_patches` tests; integration tests
+  1,904 (1 ignored). `nvf-play` `optional_patches::` 3 passed. Clippy at the root and in
+  `engine/` clean again.
+- After change 25: `-p fnv-game` all 35 test binaries pass, 3,125 tests (4 ignored);
+  `-p fnv-ai` 381 passed; `nvforever` `actor_groups::` and `residents::` 51 passed;
+  `nvf-play` `ride::` and `script_events::` 27 passed. Clippy at the root and in `engine/`
+  clean again.
+- After change 26: `-p fnv-game` all 35 test binaries pass, 3,127 tests (4 ignored);
+  `nvforever` `nif_mirror::`, `actor_groups::` and `residents::` 145 passed; `nvf-play`
+  `ride::` and `menu::model::` 91 passed. Clippy at the root and in `engine/` clean again.
+- After change 27: `-p fnv-game` all 35 test binaries pass, 3,128 tests (4 ignored);
+  `nvf-play` `ride::`, `script_events::`, `script::` and `menu::model::` 162 passed (4
+  ignored). Clippy at the root and in `engine/` clean again.
+- `fnvtool ext report` over the list's 349 plugins: 2,025 of 2,025 script units compiled
+  from source, none kept as bytes. `fnvtool ext script-runner --run --udf` over the list's
+  545 folders: 82 of 82 Script Runner files and 72 of 72 UDF files compile and run (78 of
+  82 before change 16). [observed]
+- The Linux and Windows dists were built from this tree with `tools/new-vegas-uncut/`.
+- Not done: playing the list. Nothing above starts the game with the list's data. The B42
+  Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played, and
+  Fallout 4 Power Armor Features' uNPCPerks report until change 24 is, and the riding
+  mods' until changes 25 to 27 are.

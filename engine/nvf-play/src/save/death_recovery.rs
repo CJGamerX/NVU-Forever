@@ -83,10 +83,10 @@ pub(super) struct DeathRecovery {
 /// `fnv_save::list` already orders manual, quick, auto and system saves by saved time.
 /// Use the same complete format/plugin/body preflight as an ordinary load. A header
 /// alone cannot establish that a file is loadable, or that its player is alive.
-fn latest_living(dir: Option<&Path>, plugins: &[fnv_save::PluginEntry]) -> Option<PathBuf> {
+fn latest_living(dir: Option<&Path>, plugins: &[fnv_save::PluginEntry], packed: &[fnv_save::PackedPlugin]) -> Option<PathBuf> {
     let dir = dir?;
     for (path, _) in fnv_save::list(dir) {
-        match super::read_for_load(&path, plugins) {
+        match super::read_for_load_packed(&path, plugins, packed) {
             Ok((_, body, _)) if !body.game.extra.get(&FormId::PLAYER_REF).is_some_and(|e| e.dead) => return Some(path),
             Ok(_) => info!("death recovery: skipping {}: its player is already dead", path.display()),
             Err(why) => warn!("death recovery: skipping {}: {why}", path.display()),
@@ -163,8 +163,8 @@ pub(super) fn update(world: &mut World) {
         return;
     }
     let cfg = world.resource::<SaveConfig>();
-    let plugins = world.get_resource::<PlayWorld>().map(|p| super::plugin_list(&p.0));
-    let path = plugins.and_then(|plugins| latest_living(cfg.dir.as_deref(), &plugins));
+    let plugins = world.get_resource::<PlayWorld>().map(|p| (super::plugin_list(&p.0), super::packed_list(p.0.lo.slots())));
+    let path = plugins.and_then(|(plugins, packed)| latest_living(cfg.dir.as_deref(), &plugins, &packed));
     match path {
         Some(path) => {
             info!("death recovery: loading {} after {delay} real unpaused seconds", path.display());

@@ -3594,7 +3594,9 @@ fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, s
     };
     let path = cfg.path_of(name)?;
     let plugins: Vec<fnv_save::PluginEntry> = opened.plugins.iter().map(|p| fnv_save::PluginEntry { name: p.name.clone(), size: p.file_size }).collect();
-    let (mut header, body, order) = nvf_play::save::read_for_load(&path, &plugins).map_err(|e| format!("--load {name}: {e}"))?;
+    // NVU-F local change 1: past 255 plugins the later ones share FormID slots.
+    let packed = fnv_esm::loadorder::slot_plan(&opened.plugins).map(|s| nvf_play::save::packed_list(&s)).unwrap_or_default();
+    let (mut header, body, order) = nvf_play::save::read_for_load_packed(&path, &plugins, &packed).map_err(|e| format!("--load {name}: {e}"))?;
     // A save made with another load order: the place's FormIDs move to the current one; a
     // place in a plugin no longer loaded cannot be started in.
     if let Some(o) = &order {

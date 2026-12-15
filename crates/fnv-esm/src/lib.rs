@@ -4,6 +4,7 @@
 //! - [`raw`]: lossless container structure (records, groups, subrecords) and writer
 //! - [`plugin`]: one file plus its TES4 header
 //! - [`loadorder`]: master resolution, FormID remapping, overrides
+//! - [`slots`]: which FormID top byte each plugin takes (more than 255 plugins: NVU-F)
 //! - [`schema`]: record layouts loaded from JSON at runtime
 //! - [`decode`]: schema-driven decoding and coverage accounting
 //! - [`survey`]: observational statistics used to write and check schemas
@@ -14,6 +15,7 @@ pub mod edit;
 pub mod encode;
 pub mod inventory;
 pub mod loadorder;
+pub mod slots;
 pub mod plugin;
 pub mod raw;
 pub mod schema;

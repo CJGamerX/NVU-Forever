@@ -513,13 +513,15 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
 /// line's result script, as the repair services, #2308; `crate::repair::after_close`).
 #[allow(clippy::too_many_arguments)]
 fn scripts_open(
+    mut commands: Commands,
     script: Option<ResMut<ScriptState>>,
     mut sim: ResMut<SimState>,
     state: Res<State<PlayState>>,
     mut next: ResMut<NextState<PlayState>>,
     mut menu: ResMut<RecipeMenu>,
     memory: Res<ImprovedRecipeMemory>,
-    active: Res<crate::menu::ActiveMenu>,
+    mut active: ResMut<crate::menu::ActiveMenu>,
+    inventory_roots: Query<Entity, With<crate::menu::MenuRoot>>,
     mut sounds: MessageWriter<UiSound>,
 ) {
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
@@ -545,7 +547,25 @@ fn scripts_open(
         rt.game.set_recipe_menu(Some((Some(open.category), v.rows.get(v.selected).map(|r| r.recipe))));
         return;
     }
-    let here = matches!(*state.get(), PlayState::Playing | PlayState::Dialogue);
+    // NVU-F local change 8: an item used in the Pip-Boy whose script asks for the recipe
+    // menu (`ScriptEffectStart` → `ShowRecipeMenu`, Psyker's Psionic Research) had the
+    // game's menu move to 1077 while the inventory stayed open: the request waited behind
+    // the Pip-Boy, the tiles drew an empty RecipeMenu, and closing the Pip-Boy dropped it.
+    // The Pip-Boy now gives way to the recipe menu in the same frame (it goes down after
+    // its inventory, `pipboy::follow_menu`), as the original game's research and portable
+    // workbench items have it [hypothesis: the menu such an item opens replaces the
+    // Pip-Boy, mods are written for it].
+    let pipboy = active.0.as_ref().is_some_and(|m| m.mode == crate::menu::Mode::Inventory);
+    let made_way = pipboy && matches!(*state.get(), PlayState::Menu | PlayState::Playing) && rt.game.menu == Some(RECIPE_MENU);
+    if made_way {
+        active.0 = None;
+        for e in &inventory_roots {
+            commands.entity(e).despawn();
+        }
+        rt.game.engine_menu_closed(crate::script::MENU_INVENTORY);
+        info!("recipe menu: the Pip-Boy gives way to the recipe menu a script asked for");
+    }
+    let here = made_way || matches!(*state.get(), PlayState::Playing | PlayState::Dialogue);
     if !here || active.0.is_some() {
         return;
     }
@@ -565,7 +585,11 @@ fn scripts_open(
         first.join(", ")
     );
     menu.0 = Some(open);
-    next.set(PlayState::Menu);
+    // Over the Pip-Boy the state is already the menu's (change 8): no transition, so the
+    // menus' `OnExit(PlayState::Menu)` does not close what just opened.
+    if *state.get() != PlayState::Menu {
+        next.set(PlayState::Menu);
+    }
     sounds.write(UiSound { menu: UiMenu::Recipe, event: UiEvent::Opened });
 }
 
@@ -1781,6 +1805,23 @@ mod tests {
         assert!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.recipe_requests.is_empty(), "same-category re-open request must be consumed while menu is open");
         assert!(app.world().resource::<RecipeMenu>().is_open());
         assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.other.jip12.recipe_menu, Some((Some(FormId(CAT)), Some(FormId(RCPE_A)))));
+
+        // NVU-F local change 8: an item used in the Pip-Boy asks for the recipe menu
+        // (ShowRecipeMenu in its ScriptEffectStart, the game's menu now 1077): the
+        // inventory gives way and the recipe menu opens over the same menu state.
+        app.world_mut().resource_mut::<RecipeMenu>().0 = None;
+        app.world_mut().insert_resource(crate::menu::ActiveMenu(Some(crate::menu::model::MenuModel::test_empty(crate::menu::Mode::Inventory))));
+        let rt = app.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap();
+        rt.game.open_menu(crate::script::MENU_INVENTORY);
+        rt.game.recipe_requests.push(fnv_game::crafting::RecipeRequest { station: Some(FormId::PLAYER_REF), category: FormId(CAT) });
+        rt.game.open_menu(RECIPE_MENU);
+        app.update();
+        assert!(app.world().resource::<crate::menu::ActiveMenu>().0.is_none(), "the Pip-Boy's inventory gives way");
+        assert!(app.world().resource::<RecipeMenu>().is_open(), "the recipe menu opens over the Pip-Boy");
+        assert_eq!(*app.world().resource::<State<PlayState>>().get(), PlayState::Menu);
+        let rt = app.world().resource::<ScriptState>().rt.as_ref().unwrap();
+        assert!(rt.game.recipe_requests.is_empty());
+        assert_eq!(rt.game.menu, Some(RECIPE_MENU), "the game's open menu stays the recipe menu");
     }
 
     #[test]

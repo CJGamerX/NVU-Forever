@@ -146,7 +146,7 @@ pub const JIP_NAMES: [&str; 1] = ["JIP NVSE Plugin"];
 /// `Host::dynamic_plugin_version` reports `"yUI"` at `140.0` only when yUI/ySI Data files
 /// are installed. Still not reported: the plugins whose registered name no page gives
 /// (ITR, One111, ppNVSE, vheyes-nvse and the smaller ones): ext-version.md §6.
-pub const PLUGINS: [(&str, f64); 21] = [
+pub const PLUGINS: [(&str, f64); 22] = [
     ("JIP NVSE Plugin", JIP_VERSION),
     ("JIP LN NVSE", JIP_VERSION),
     // Legacy Lutana NVSE alias: Lutana NVSE was merged into JIP LN NVSE in v40.00
@@ -185,6 +185,13 @@ pub const PLUGINS: [(&str, f64); 21] = [
     // correspondence with `ppNVSE` is [hypothesis]). Reports `UNOBSERVED_VERSION`
     // pending an original-game capture [design].
     ("Plugins+", UNOBSERVED_VERSION),
+    // NVU-F local change 17: itr-NVSE, whose `ITR:` events and functions the engine runs
+    // (`Vm::itr_function`; fnv_game's `ITR:On*` handlers). Fallout 4 Power Armor Features
+    // asks `GetPluginVersion "itr-nvse"` for at least 10100, its "1.1.0", and stops with
+    // its "install itr-NVSE" message otherwise [observed: FO4PowerArmor.esm's start-up
+    // script and the owner's play log, 2026-12-13]. [`UNOBSERVED_VERSION`] is below that
+    // figure, so the lowest number the load order asks for is reported [design].
+    ("itr-nvse", 10100.0),
 ];
 
 /// The version reported for a plugin the engine builds whose own number is neither
@@ -343,8 +350,8 @@ impl Vm<'_, '_> {
                     },
                 };
                 let Some(f) = f else { return Ok(Some(XVal::Str(String::new()))) };
-                let plugin = self.host.mod_name(f >> 24).unwrap_or_default();
-                Ok(Some(XVal::Str(format!("{plugin}:{:X}", f & 0x00FF_FFFF))))
+                let (plugin, low) = self.host.form_label(f);
+                Ok(Some(XVal::Str(format!("{plugin}:{low:X}"))))
             }
             // What NVForever reports for JIP LN (task J4) [observed: GetLNVersion 57.3 on the
             // owner's install, though its page says 0; GetNVSEVersionFull 6.49 on xNVSE
@@ -1309,7 +1316,7 @@ impl Vm<'_, '_> {
     fn plugin_form(&mut self, name: &str, hex: &str) -> Option<u32> {
         let i = self.host.mod_index(name.trim())?;
         let low = u32::from_str_radix(hex.trim(), 16).ok()? & 0x00FF_FFFF;
-        let f = (i << 24) | low;
+        let f = self.host.form_in_mod(i, low)?;
         self.host.form_sig(f).map(|_| f)
     }
 }

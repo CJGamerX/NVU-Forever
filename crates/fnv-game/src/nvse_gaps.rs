@@ -657,8 +657,12 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
     let v = match name {
         // Ordinary source calls use the current physical caster, never a stale
         // CPTH room (vats-script-clearance.md). Generic receiver policy is unchanged.
-        name if crate::vats::handles_area_query(name) =>
-            XVal::Num(crate::vats::script_area(g, subject, name == "getvatsleftareafree")),
+        // Back/Front and the TargetVisible four: NVU-F local change 6.
+        name if crate::vats::handles_area_query(name) => XVal::Num(match crate::vats::area_query(name) {
+            Some((side, true)) => crate::vats::script_target_visible(g, subject, form(args, 0), side),
+            Some((side, false)) => crate::vats::script_area(g, subject, side),
+            None => 0.0,
+        }),
         // ---- magic items and effects ----
         // The item's effects in record order [observed: gaps2, the stimpak 4, the first
         // RestoreHealth, past the end 0].
@@ -1637,7 +1641,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             if code == 57 {
                 forms.retain(|c| g.world.placed.world_of(*c).is_none() || g.loaded_cells.contains(c));
             }
-            let forms: Vec<FormId> = forms.into_iter().filter(|f| plugin.is_none_or(|p| f.0 >> 24 == p)).collect();
+            let forms: Vec<FormId> = forms.into_iter().filter(|f| plugin.is_none_or(|p| g.data.form_is_of_mod_index(*f, p))).collect();
             let forms = forms.into_iter().map(|f| XVal::Ref(f.0)).collect();
             list(g, forms)
         }
@@ -2077,8 +2081,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // Return 0 [observed: gaps4].
         "stopsoundalt" => zero,
-        // An unknown patch [observed: gaps2 and gaps4, 0 for both].
-        "getoptionalpatch" | "setoptionalpatch" => zero,
+        // NVU-F local change 24: whether NVForever does what the patch does
+        // (`crate::optional_patches`); an unknown patch 0 [observed: gaps2].
+        "getoptionalpatch" => yes(g.optional_patch(&text(args, 0))),
+        // Changes nothing: the options are the player's settings [design]. 0 as for an
+        // unknown patch [observed: gaps4].
+        "setoptionalpatch" => {
+            let name = text(args, 0);
+            tracing::info!(
+                "optional patches: a script asks SetOptionalPatch {name:?} {}; NVForever keeps its own setting, and GetOptionalPatch stays {}",
+                num(args, 1, 0.0),
+                u8::from(g.optional_patch(&name))
+            );
+            zero
+        }
         _ => return None,
     };
     Some(Ok(v))

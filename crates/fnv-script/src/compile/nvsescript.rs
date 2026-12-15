@@ -273,8 +273,11 @@ enum Item {
 }
 
 /// The variable types [documented: NVSEScript, Variable types; `short`/`long` as in the
-/// first grammar, hypothesis].
-const TYPES: [&str; 8] = ["int", "float", "double", "ref", "string", "array", "short", "long"];
+/// first grammar, hypothesis]. `bool` too, an integer: FO4PowerArmor.esm declares `bool`
+/// variables and parameters in six NVSEScript units, and the editor's compile gave every
+/// one of them the integer type, as its `int`s (SLSD flags 1) [observed: the plugin's
+/// SCPT records; NVU-F local change 13].
+const TYPES: [&str; 9] = ["int", "float", "double", "ref", "string", "array", "short", "long", "bool"];
 
 fn is_type(w: &str) -> bool {
     TYPES.iter().any(|t| t.eq_ignore_ascii_case(w))
@@ -752,10 +755,11 @@ struct Out {
 }
 
 /// The first grammar's type word for a variable type [documented: NVSEScript, Variable
-/// types: array = array_var, string = string_var, double = float].
+/// types: array = array_var, string = string_var, double = float]; bool = int [observed:
+/// see [`TYPES`]].
 fn ty_word(t: &str) -> &'static str {
     match t.to_ascii_lowercase().as_str() {
-        "int" => "int",
+        "int" | "bool" => "int",
         "short" => "short",
         "long" => "long",
         "ref" => "ref",
@@ -1178,6 +1182,17 @@ mod tests {
         assert_eq!(at("begin GameMode"), Some(3));
         assert_eq!(at("let x := 1"), Some(4));
         assert_eq!(at("let x += 1"), Some(5));
+    }
+
+    /// NVU-F local change 13: `bool` declares an integer, as a parameter, in a block and
+    /// at the top of the unit.
+    #[test]
+    fn bool_is_an_integer() {
+        let t = tr("name B;\n\nfn (bool bOn, float f) {\n  bool bSeen = bOn;\n}\n");
+        assert_eq!(t.lines().take(5).collect::<Vec<_>>(), ["scn B", "int bOn", "float f", "int bSeen", "begin function {bOn, f}"], "{t}");
+        assert!(t.contains("let bSeen := bOn"), "{t}");
+        let t = tr("name U;\n\nbool bForce;\n\nScriptEffectStart {\n  bForce = 1;\n}\n");
+        assert!(t.starts_with("scn U\nint bForce\nbegin ScriptEffectStart\n"), "{t}");
     }
 
     #[test]

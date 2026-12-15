@@ -66,8 +66,11 @@ pub enum CombatRequest {
     /// Set off the placed explosives of this actor that detonate
     /// (`DetonatePlacedExplosives`).
     Detonate(FormId),
-    /// `from` fires one shot of `weapon` from its centre, straight ahead (`FireWeapon`).
-    Fire { from: FormId, weapon: FormId, muzzle: Option<[f32; 3]> },
+    /// `from` fires one shot of `weapon` from its centre, straight ahead (`FireWeapon`):
+    /// from `muzzle` when its model's node is known, along `aim` when a script turned that
+    /// node (NVU-F local change 21), passing the player's body when `passes_player` (it
+    /// stands at the player's eye, NVU-F local change 20).
+    Fire { from: FormId, weapon: FormId, muzzle: Option<[f32; 3]>, aim: Option<[f32; 3]>, passes_player: bool },
     /// Dismember the part at `location` (GetHitLocation's numbering) of a dead actor:
     /// KillActor's limb argument. The engine knows the actor's body parts
     /// (docs/spec-notes/dismemberment.md §5).

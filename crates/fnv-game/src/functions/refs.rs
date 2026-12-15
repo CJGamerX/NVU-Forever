@@ -204,6 +204,19 @@ pub(crate) fn start_fade_move(g: &mut Game, r: FormId, marker: FormId, offset: [
 /// Put `r` at `pos` in `cell` (with `angles` in radians, else its own), told as MoveTo
 /// tells a move ([`move_ref`]); JIP's moves and rotations (`crate::nvse_jip13`).
 pub(crate) fn put_ref(g: &mut Game, r: FormId, cell: Option<FormId>, pos: [f32; 3], angles: Option<[f32; 3]>) {
+    put_ref_with(g, r, cell, pos, angles, true);
+}
+
+/// NVU-F local change 26: [`put_ref`] for a reference a script keeps at a place frame
+/// after frame (SynchronizePosition's): the player's teammates are not brought along when
+/// the player's cell changes [hypothesis: the original's MoveTo brings them, as
+/// `Game::bring_teammates` has it; a kept place is not a MoveTo, and Um Mounts III's rider
+/// crosses the exterior cells on its mount while a companion follows on foot].
+pub(crate) fn put_ref_kept(g: &mut Game, r: FormId, cell: Option<FormId>, pos: [f32; 3], angles: Option<[f32; 3]>) {
+    put_ref_with(g, r, cell, pos, angles, false);
+}
+
+fn put_ref_with(g: &mut Game, r: FormId, cell: Option<FormId>, pos: [f32; 3], angles: Option<[f32; 3]>, bring: bool) {
     let from = (r == FormId::PLAYER_REF).then(|| g.world.peek(r).map(|p| (p.cell, p.pos))).flatten();
     let cell = cell.map(|c| g.world.placed.exterior_cell_at(c, pos).unwrap_or(c));
     let Ok(s) = g.world.get(r) else { return };
@@ -230,7 +243,9 @@ pub(crate) fn put_ref(g: &mut Game, r: FormId, cell: Option<FormId>, pos: [f32; 
     g.emit(EventKind::Moved { reference: r, cell, pos });
     if r == FormId::PLAYER_REF && moved_cell {
         g.player_entered(cell);
-        g.bring_teammates(from);
+        if bring {
+            g.bring_teammates(from);
+        }
     }
 }
 
@@ -458,7 +473,14 @@ fn placed_by_script(g: &mut Game, r: FormId, moved: bool) {
             }
         }
     } else if crate::ai::is_actor_base(g.world.forms, base_of(g, r).unwrap_or(FormId(0))) {
-        g.teleported.insert(r);
+        // NVU-F local change 25: a SetAngle of an actor a movement group walks
+        // (`crate::anims::ScriptMove`) turns its walk, which reads its heading each update
+        // (`fnv_ai`): not a move that starts its AI afresh and stops the walk. A rider's
+        // turn keys turn mount and rider together every frame [observed: Um Mounts III and
+        // IllyismRideableCreaturesNV turn the mount with SetAngle Z while it walks].
+        if moved || g.anims.script_move(r).is_none() {
+            g.teleported.insert(r);
+        }
     } else {
         g.turned.insert(r);
     }
@@ -664,12 +686,29 @@ pub fn activate(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     none()
 }
 
-pub fn get_action_ref(_g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
-    Ok(ctx.action_ref.map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))
+/// The calling reference's action reference: inside OnActivate or a trigger block, the
+/// reference the block runs for; outside them, the one that activated the calling
+/// reference last ([`Game::action_refs`]), as a bare [`activate`] uses it. "The reference
+/// that most recently interacted with the calling scripted object" [documented: GECK wiki
+/// GetActionRef]. Outside activation with no activation kept, none [observed:
+/// cells-refs.md, `w6d9_31` `act(0,0,hc=0)`]. Keeping it past the block is [hypothesis]:
+/// Workbench Repairs (WorkbenchRepairs.esp's CraftingWorkbenchRecipesScript, SCPT
+/// 0x0013E11C) shows its message box in OnActivate and reads GetActionRef in GameMode once
+/// a button is pressed, to open the recipe or repair menu for whoever used the bench
+/// [observed: `fnvtool script decompile`]; the ten masters call GetActionRef and
+/// IsActionRef only in OnActivate and trigger blocks (952 calls) [observed: `fnvtool
+/// script decompile`], so they never take this path (NVU-F local change 11).
+fn action_ref_of(g: &Game, ctx: &Ctx) -> Option<FormId> {
+    ctx.action_ref.or_else(|| ctx.on.or(ctx.self_ref).and_then(|r| g.action_refs.get(&r).copied()))
 }
 
-pub fn is_action_ref(_g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
-    yes(ctx.action_ref.is_some() && ctx.action_ref == a.opt_form(0))
+pub fn get_action_ref(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    Ok(action_ref_of(g, ctx).map(|r| Value::Ref(r.0)).unwrap_or(Value::NONE))
+}
+
+pub fn is_action_ref(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let held = action_ref_of(g, ctx);
+    yes(held.is_some() && held == a.opt_form(0))
 }
 
 fn base_sig(g: &Game, r: FormId) -> Option<[u8; 4]> {

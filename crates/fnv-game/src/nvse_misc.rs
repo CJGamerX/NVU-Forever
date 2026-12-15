@@ -91,7 +91,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // jip-getters headerversion.fnv]); 0 for a plugin not loaded [hypothesis].
         "getpluginheaderversion" => {
             let n = text(args, 0);
-            let i = g.data.load_order.iter().position(|p| p.eq_ignore_ascii_case(&n));
+            let i = g.data.plugin_position(&n);
             XVal::Num(i.and_then(|i| g.data.plugin_versions.get(i)).map_or(0.0, |&v| f64::from(v)))
         }
         // `fontType`: the font's .fnt path, for fonts 1-8 and 10-89 [documented:

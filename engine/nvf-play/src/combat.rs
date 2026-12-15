@@ -163,6 +163,8 @@ mod showoff_combat_tests;
 mod destruction_blast_tests;
 #[cfg(test)]
 mod idle_no_attacking_tests;
+#[cfg(test)]
+mod script_shot_attacker_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
@@ -342,6 +344,15 @@ pub struct By {
     /// ([`shot_level`]): its flight and its impacts are heard at it (nvforever
     /// `detection`, #7418, #7364).
     pub sound: Option<SoundLevel>,
+    /// NVU-F local change 22: a script's FireWeapon from a reference that is not an actor
+    /// (an activator, a static, B42 Melee Bash's ray caster). Its hit on an actor has no
+    /// attacker, unless a script made an actor the shot's source; `actor` stays the
+    /// reference, the shot's source.
+    pub not_actor: bool,
+    /// NVU-F local change 23: that reference stood in for the player as it fired (local
+    /// change 20, `Combat::player_stand_ins`). The actor it hits holds the hit against
+    /// the player.
+    pub for_player: bool,
 }
 
 /// The sound level a shot of `weapon` makes with the mod flags `mods` on (slots 1-3 as
@@ -1424,6 +1435,9 @@ pub struct Combat {
     pending: Vec<Pending>,
     /// Shots scripts asked for (`FireWeapon`), fired with the actors' shots next frame.
     script_shots: Vec<ActorFire>,
+    /// NVU-F local change 20: the shooters of `script_shots` that stand at the player's
+    /// eye (`CombatRequest::Fire::passes_player`): their shots pass the player's body.
+    player_stand_ins: Vec<FormId>,
     /// People blocking now and the way each faces (horizontal, game space): the engine's
     /// combat AI says each frame (docs/design/combat-ai.md §14.3).
     pub guarding: HashMap<FormId, [f32; 2]>,
@@ -1571,6 +1585,7 @@ impl Combat {
             next_visual: 0,
             pending: Vec::new(),
             script_shots: Vec::new(),
+            player_stand_ins: Vec::new(),
             guarding: HashMap::new(),
             blocked_blows: Vec::new(),
             fresh_reload: false,
@@ -1722,7 +1737,7 @@ impl Combat {
         let stats = fnv_combat::data::ProjectileStats { kind: Some("Missile".into()), speed, range: 4000.0, ..Default::default() };
         let mut p = Projectile::spawn(&stats, None, pos, dir, Some(PLAYER), 0.0, &self.tuning);
         p.vel = vel;
-        let by = By { actor: FormId::PLAYER_REF, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: true, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        let by = By { actor: FormId::PLAYER_REF, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: true, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None, not_actor: false, for_player: false };
         self.flying.push(Flying {
             p,
             vats_aim: None,
@@ -1762,7 +1777,7 @@ impl Combat {
         };
         let dir = [1.0, 0.0, 0.0];
         let p = Projectile::spawn(&stats, Some(explosion), pos, dir, Some(thrower.0 as ActorId), 0.0, &self.tuning);
-        let by = By { actor: thrower, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        let by = By { actor: thrower, weapon: FormId(0x600), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None, not_actor: false, for_player: false };
         self.flying.push(Flying {
             p,
             vats_aim: None,
@@ -3740,6 +3755,39 @@ fn excludes_player(ignore: &[ActorId]) -> bool {
     ignore.is_empty() || ignore.contains(&PLAYER)
 }
 
+impl PhysView<'_> {
+    /// NVU-F local change 18: the actors whose body (an NPC's hit volume, the player's
+    /// capsule) holds `point`, by the same filter as [`CombatWorld::ray`]'s. A scripted shot
+    /// passes them: B42 Melee Bash fires its attack rays from a marker it moves to the
+    /// player's head, and each ray struck the player at its start (0 damage, the player's
+    /// hit line and screen flash) and never reached the target [observed: the owner's
+    /// play log, 2026-12-13]. That a shot passes a body it starts inside follows ray casts
+    /// that report only shapes they enter [hypothesis].
+    fn bodies_at(&self, point: V3) -> Vec<ActorId> {
+        let mut f = Filter { exclude_layers: self.passes, ..Default::default() };
+        f.exclude.extend(self.npcs.iter().copied());
+        let probe = fnv_collide::Shape::Sphere { radius: BODY_PROBE };
+        let at = fnv_collide::Iso { translation: point, ..fnv_collide::Iso::IDENTITY };
+        let mut out: Vec<ActorId> = self
+            .q
+            .overlap(&probe, &at, &f)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|o| match o {
+                Owner::Actor { form_id, .. } => Some(form_id as ActorId),
+                o if self.player == Some(o.key()) => Some(PLAYER),
+                _ => None,
+            })
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// The radius of [`PhysView::bodies_at`]'s probe: a point, with room for rounding [design].
+const BODY_PROBE: f32 = 0.5;
+
 impl CombatWorld for PhysView<'_> {
     fn ray(&self, from: V3, to: V3, ignore: &[ActorId]) -> Option<WorldHit> {
         let d = vec::sub(to, from);
@@ -4903,6 +4951,8 @@ pub(crate) fn fire(
                         vats_crit_roll: if first_vats_pellet { vats_crit } else { None },
                         vats_dismember_roll: if first_vats_pellet { vats_dismember } else { None },
                         sound,
+                        not_actor: false,
+                        for_player: false,
                     };
                     let vats_aim = vats_shot.filter(|_| p.explosion.is_some() && !p.mine);
                     c.flying.push(Flying { p, vats_aim, nearest: f32::INFINITY, told_off: false, id: c.next_visual, proj, shown, dir, from_muzzle, origin: leaving.origin, seen: leaving.seen, tracer, projectiles_per_shot: chain.projectiles_per_shot, force, by, rref: None, registered: false, speed_mult: 1.0, ended_at: None, gassed: Vec::new(), proj_zones_hit: Vec::new() });
@@ -5663,9 +5713,37 @@ fn apply_hit_in_vats(
     crit: Option<(FormId, bool)>,
     in_vats: bool,
 ) -> Option<HitResult> {
+    apply_hit_blamed(script, sim, target, dealt, info, stats, feedback, hud, messages, effects, guard_broken, crit, in_vats, None)
+}
+
+/// [`apply_hit_in_vats`] with the struck actor holding the hit against `blame` when
+/// given (NVU-F local change 23). Its [`ActorHit`] names `blame` as who hit it, for the
+/// reactions that read it: provocation and the alarm (nvforever `detection`), the target's
+/// health bar, the battle's sides. The hit itself (`info`, what scripts see) keeps its own
+/// attacker [design].
+#[allow(clippy::too_many_arguments)]
+fn apply_hit_blamed(
+    script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    target: FormId,
+    dealt: f32,
+    info: HitInfo,
+    stats: &mut CombatStats,
+    feedback: &mut HitFeedback,
+    hud: Option<&mut HudMessage>,
+    messages: &mut MessageWriter<ActorHit>,
+    effects: &[FormId],
+    guard_broken: bool,
+    crit: Option<(FormId, bool)>,
+    in_vats: bool,
+    blame: Option<FormId>,
+) -> Option<HitResult> {
     let mut reflected = Vec::new();
     let (r, hit) = hit_actor_inner(script, sim, target, dealt, info, stats, feedback, hud, effects, guard_broken, crit, &[], in_vats, true, Some(&mut reflected))?;
-    if let Some(h) = hit {
+    if let Some(mut h) = hit {
+        if blame.is_some() {
+            h.by = blame;
+        }
         messages.write(h);
     }
     for rh in reflected {
@@ -6765,6 +6843,7 @@ fn actor_attacks(
     // NPC blows from its front are then blocked as an NPC's are (combat-ai.md §14.3).
     let player_guard = (c.melee && control.as_deref().is_some_and(|k| k.aiming) && anim.as_deref().is_some_and(|a| a.ready)).then(|| player.as_deref().map(|p| p.look_dir())).flatten().map(|d| [d[0], d[1]]);
     let script_shots = std::mem::take(&mut c.script_shots);
+    let stand_ins = std::mem::take(&mut c.player_stand_ins);
     for (s, scripted) in shots.read().map(|s| (s, false)).chain(script_shots.iter().map(|s| (s, true))) {
         if let Some(probe) = launch_probe.as_deref_mut() { probe.request(s, scripted); }
         let probe_request = grenade_probe.request(s, &sim.world);
@@ -6824,10 +6903,27 @@ fn actor_attacks(
         }
         let (tracer_chance, force) = projectile.map_or((0.0, 0.0), |p| (p.tracer_chance, p.impact_force));
         let sound = shot_level(c.forms.weapons.get(&s.weapon), mods);
-        let by = By { actor: s.shooter, weapon: s.weapon, ammo, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound };
+        // NVU-F local changes 22 and 23 (`By::not_actor`, `By::for_player`).
+        let not_actor = scripted && s.shooter != FormId::PLAYER_REF && !sim.is_actor(s.shooter.0);
+        let for_player = not_actor && stand_ins.contains(&s.shooter);
+        let by = By { actor: s.shooter, weapon: s.weapon, ammo, harmless: s.harmless, sure: s.sure, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound, not_actor, for_player };
         let rng = &mut c.rng;
         let mut rand = || rng.next_f32();
         let mut ps = projectile.map_or_else(Vec::new, |p| shot::fire_projectile(p, &chain, leaving.origin, leaving.aim, s.cone, Some(own), gravity, &c.tuning, &mut rand));
+        // NVU-F local change 18: a script's shot passes the bodies it starts inside.
+        if scripted {
+            let mut inside = view(&mut phys, script.as_deref(), Some(&sim)).bodies_at(leaving.origin);
+            // NVU-F local change 20: one standing at the player's eye passes the player.
+            if stand_ins.contains(&s.shooter) && !inside.contains(&PLAYER) {
+                inside.push(PLAYER);
+            }
+            if !inside.is_empty() {
+                debug!("combat: FireWeapon: {} starts inside {inside:?}: passed", s.shooter);
+            }
+            for p in &mut ps {
+                inside.iter().for_each(|&a| p.pass_through(a));
+            }
+        }
         // The mods on the unit it uses: Increase Projectile Speed (weapon-data-fields.md §5).
         let mods = sim.world.peek(s.shooter).and_then(|st| st.inventory.as_ref()).map_or(0, |i| i.mods_in_use(s.weapon));
         if let Some(m) = c.forms.weapons.get(&s.weapon).filter(|_| mods != 0).and_then(|w| w.modded(mods).projectile_speed_mult) {
@@ -6858,8 +6954,11 @@ fn actor_attacks(
         grenade_probe.finish_request(probe_request, probe_created);
         let wname = c.forms.weapons.get(&s.weapon).and_then(|w| w.edid.as_deref()).unwrap_or("?");
         if scripted {
-            // A script's FireWeapon (a rigged shotgun, a turret): worth a line.
-            info!("combat: FireWeapon: {} fires {wname} from ({:.0}, {:.0}, {:.0})", s.shooter, leaving.origin[0], leaving.origin[1], leaving.origin[2]);
+            // A script's FireWeapon (a rigged shotgun, a turret): worth a line. NVU-F local
+            // changes 20 and 21: its way, and whether it passes the player.
+            let (o, a) = (leaving.origin, leaving.aim);
+            let passing = if stand_ins.contains(&s.shooter) { ", passing the player (stands in for it)" } else { "" };
+            info!("combat: FireWeapon: {} fires {wname} from ({:.0}, {:.0}, {:.0}) along ({:.2}, {:.2}, {:.2}){passing}", s.shooter, o[0], o[1], o[2], a[0], a[1], a[2]);
         } else {
             debug!("combat: {} fires {wname} (cone {:.1}°)", s.shooter, s.cone);
         }
@@ -7049,9 +7148,10 @@ pub fn wobble(script: Option<&ScriptState>, actor: FormId) -> f32 {
 /// is the reference's origin, an actor's raised to its middle (half of 128 units)
 /// [hypothesis]; ahead is its heading (z, clockwise from north) tilted by its x angle,
 /// a positive x looking down [hypothesis: the game turns both clockwise]. The model's
-/// projectile node is not used yet; FireWeaponEx's node (`fnv_game::nvse_jip14`) gives
-/// the start when its place is known.
-fn script_shot(sim: &SimState, from: FormId, weapon: FormId, muzzle: Option<[f32; 3]>) -> Option<ActorFire> {
+/// projectile node, or FireWeaponEx's node (`fnv_game::nvse_jip14`), gives the start
+/// when its place is known (`muzzle`); NVU-F local change 21: a node a script turned
+/// gives the way too (`aim`, `fnv_game::nif_blocks::untold_shot_node`).
+fn script_shot(sim: &SimState, from: FormId, weapon: FormId, muzzle: Option<[f32; 3]>, aim: Option<[f32; 3]>) -> Option<ActorFire> {
     // A reference nothing has moved yet (a rigged shotgun) stands where it was placed.
     let (pos, rot) = match sim.world.peek(from) {
         Some(s) => (s.pos, s.rot),
@@ -7059,7 +7159,11 @@ fn script_shot(sim: &SimState, from: FormId, weapon: FormId, muzzle: Option<[f32
     };
     let actor = from == FormId::PLAYER_REF || sim.is_actor(from.0);
     let [x, _, z] = rot;
-    let aim = [z.sin() * x.cos(), z.cos() * x.cos(), -x.sin()];
+    let ahead = [z.sin() * x.cos(), z.cos() * x.cos(), -x.sin()];
+    let aim = aim.filter(|a| a.iter().all(|v| v.is_finite()) && a.iter().map(|v| v * v).sum::<f32>() > 1e-6).map_or(ahead, |a| {
+        let n = a.iter().map(|v| v * v).sum::<f32>().sqrt();
+        a.map(|v| v / n)
+    });
     let origin = muzzle.unwrap_or([pos[0], pos[1], pos[2] + if actor { 64.0 } else { 0.0 }]);
     Some(ActorFire { shooter: from, weapon, origin, aim, cone: 0.0, muzzle: None, harmless: false, sure: None })
 }
@@ -7210,9 +7314,14 @@ fn fly(
         for req in requests {
             let actor = match req {
                 CombatRequest::Detonate(actor) => actor,
-                CombatRequest::Fire { from, weapon, muzzle } => {
-                    match script_shot(&sim, from, weapon, muzzle) {
-                        Some(shot) => c.script_shots.push(shot),
+                CombatRequest::Fire { from, weapon, muzzle, aim, passes_player } => {
+                    match script_shot(&sim, from, weapon, muzzle, aim) {
+                        Some(shot) => {
+                            if passes_player && !c.player_stand_ins.contains(&from) {
+                                c.player_stand_ins.push(from);
+                            }
+                            c.script_shots.push(shot);
+                        }
                         None => debug!("combat: FireWeapon on {from}: no such reference in the world"),
                     }
                     continue;
@@ -8234,8 +8343,16 @@ fn fly(
         // [design] Missing body part data keeps the whole-capsule fallback (location 0).
         let location = bp.as_ref().map_or(0, BodyPart::location);
         let limb = limb_hit(bp.as_ref(), &d, &w);
+        // NVU-F local change 22: the hit of a script's shot from a reference that is not an
+        // actor has no attacker, unless a script made an actor the shot's source
+        // ([`By::not_actor`]). OnHit events and blocks, GetHitAttacker and the like see
+        // none [hypothesis: the attacker the original gives them is an actor; B42 Melee
+        // Bash's OnHit handler reaches its actor branch (stagger, damage, knockdown) only
+        // when that attacker is no valid form, and treats a valid one as a door or a
+        // container struck; docs/new-vegas-uncut/LOCAL-CHANGES.md §22].
+        let unowned = p.by.not_actor && shooter != FormId::PLAYER_REF && !sim.is_actor(shooter.0);
         let info = HitInfo {
-            attacker: Some(shooter),
+            attacker: (!unowned).then_some(shooter),
             weapon: Some(id),
             projectile: p.rref,
             location,
@@ -8248,14 +8365,22 @@ fn fly(
             limb,
             ..HitInfo::default()
         };
+        // NVU-F local change 23: the actor such a shot hits holds it against the player
+        // when the reference stood in for the player ([`By::for_player`]): provoked,
+        // alarmed and assaulted as by the player's own hit [design: the owner's request,
+        // 2026-12-13: B42's bash makes a friendly NPC hostile].
+        let blame = (unowned && p.by.for_player).then_some(FormId::PLAYER_REF);
         if target != FormId::PLAYER_REF {
             pushes.write(ActorPush { form_id: target.0, point: p.point, dv: vec::scale(p.dir, SHOT_PUSH) });
         }
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
         note_hit_point(script.as_deref_mut(), target, p.point);
         note_armour(script.as_deref_mut(), target, &d);
-        let r = apply_hit_in_vats(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats);
-        armour_lines(script.as_deref_mut(), Some(shooter), target, &d, c.tuning.dt_floor);
+        let r = apply_hit_blamed(script.as_deref_mut(), &mut sim, target, d.dealt, info, &mut stats, &mut feedback, hud.as_deref_mut(), &mut messages, &items, false, crit_effect(c, Some(id)), p.by.vats, blame);
+        if unowned {
+            info!("combat: {shooter} is not an actor: its hit on {target} has no attacker{}", if blame.is_some() { ", held against the player (it stood in for the player)" } else { "" });
+        }
+        armour_lines(script.as_deref_mut(), info.attacker, target, &d, c.tuning.dt_floor);
         spread_hit_areas(script.as_deref_mut(), &mut sim, &mut stats, target, &items, info.attacker);
         if fatigue > 0.0 && r.as_ref().is_some_and(|r| !r.immune) {
             if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
@@ -9127,7 +9252,7 @@ mod tests {
 
     #[test]
     fn a_blast_hit_is_its_causes_not_the_players() {
-        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None };
+        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, sound: None, not_actor: false, for_player: false };
         let expl = FormId(0xFF00_0042);
         let info = blast_hit_info(Some(Cause::of(&by)), Some(expl), 125.0);
         assert_eq!(
@@ -9233,6 +9358,72 @@ mod tests {
                 let world = view(&mut phys, None, None).for_melee();
                 assert!(swing_reaching(&world, &tuning, eye, 0.0, [1.0, 0.0, 0.0], reach, PLAYER).iter().all(|h| h.0 != id as ActorId));
             }
+        }
+    }
+
+    /// NVU-F local change 18: a point in the player's capsule or an NPC's hit volume names
+    /// that body, a point in the air none; a ray from inside the player that passes it
+    /// strikes the NPC ahead (B42 Melee Bash's attack rays) [design].
+    #[test]
+    fn a_shot_from_inside_a_body_passes_it() {
+        let mut phys = PhysState::default();
+        let ch = phys.world.add_character(0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 0.0]);
+        let head = [0.0, 0.0, ch.params.height - ch.params.radius];
+        phys.player = Some(ch);
+        let npc = 0x4242;
+        phys.world.set_actor_volume(npc, fnv_phys::HitVolume { feet: [100.0, 0.0, 0.0], radius: 15.0, height: 150.0, dead: false });
+        let world = view(&mut phys, None, None);
+        assert_eq!(world.bodies_at(head), vec![PLAYER]);
+        assert_eq!(world.bodies_at([100.0, 0.0, 60.0]), vec![npc as ActorId]);
+        assert!(world.bodies_at([0.0, 0.0, 1000.0]).is_empty());
+        let marker = 0x00FD_0001;
+        let ahead = [200.0, 0.0, head[2].min(140.0)];
+        assert_eq!(world.ray(head, ahead, &[marker]).and_then(|h| h.actor), Some(PLAYER), "the player, without the change");
+        assert_eq!(world.ray(head, ahead, &[marker, PLAYER]).and_then(|h| h.actor), Some(npc as ActorId));
+        // B42's third person: on the axis 90 up (50 sneaking), its node up to 20 aside.
+        for p in [[0.0, 0.0, 90.0], [0.0, 0.0, 50.0], [0.0, 20.0, 90.0]] {
+            assert_eq!(world.bodies_at(p), vec![PLAYER], "{p:?}");
+        }
+    }
+
+    /// NVU-F local change 20: B42 fires one bash ray a frame from where it put its caster.
+    /// The player walks on towards the target; a later ray starts behind the player's body,
+    /// outside it (not passed by change 18), and meets the player's back unless the caster
+    /// stands in for the player (`Combat::player_stand_ins`), which passes it [design].
+    #[test]
+    fn a_stand_in_shot_passes_the_player_who_walked_on() {
+        let mut phys = PhysState::default();
+        let ch = phys.world.add_character(0, fnv_phys::CharacterParams::default(), [30.0, 0.0, 0.0]);
+        phys.player = Some(ch);
+        let npc = 0x4242;
+        phys.world.set_actor_volume(npc, fnv_phys::HitVolume { feet: [150.0, 0.0, 0.0], radius: 15.0, height: 150.0, dead: false });
+        let world = view(&mut phys, None, None);
+        let caster = [0.0, 0.0, 120.0];
+        assert!(world.bodies_at(caster).is_empty(), "the player has walked off the caster");
+        let ahead = [300.0, 0.0, 100.0];
+        let marker = 0x00FD_0F26;
+        assert_eq!(world.ray(caster, ahead, &[marker]).and_then(|h| h.actor), Some(PLAYER));
+        assert_eq!(world.ray(caster, ahead, &[marker, PLAYER]).and_then(|h| h.actor), Some(npc as ActorId));
+    }
+
+    /// NVU-F local change 21: FireWeapon's node aim, when it has one, is the shot's way
+    /// (made a unit); without one, or with a useless one, the reference's heading.
+    #[test]
+    fn a_script_shot_takes_its_nodes_aim() {
+        let id = 0x00FD_0F26;
+        let mut caster = crate::sim::placed_ref(id);
+        caster.pos = [0.0, 0.0, 100.0];
+        caster.rot = [0.0, 0.0, std::f32::consts::FRAC_PI_2];
+        let sim = SimState::over_placed([caster]);
+        let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-5);
+        let from = FormId(id);
+        let shot = script_shot(&sim, from, FormId(0x123), Some([1.0, -20.0, 100.0]), Some([0.0, 0.0, -2.0])).unwrap();
+        assert_eq!(shot.origin, [1.0, -20.0, 100.0]);
+        assert!(near(shot.aim, [0.0, 0.0, -1.0]), "{:?}", shot.aim);
+        for aim in [None, Some([0.0; 3]), Some([f32::NAN, 0.0, 1.0])] {
+            let shot = script_shot(&sim, from, FormId(0x123), None, aim).unwrap();
+            assert_eq!(shot.origin, [0.0, 0.0, 100.0]);
+            assert!(near(shot.aim, [1.0, 0.0, 0.0]), "{aim:?}: {:?}", shot.aim);
         }
     }
 
@@ -9729,6 +9920,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
+                player_stand_ins: Vec::new(),
                 guarding: HashMap::new(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
@@ -9959,6 +10151,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
+                player_stand_ins: Vec::new(),
                 guarding: HashMap::new(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
@@ -10330,6 +10523,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
+                player_stand_ins: Vec::new(),
                 guarding: HashMap::new(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,
@@ -10674,6 +10868,7 @@ mod tests {
                 next_visual: 0,
                 pending: Vec::new(),
                 script_shots: Vec::new(),
+                player_stand_ins: Vec::new(),
                 guarding: HashMap::new(),
                 blocked_blows: Vec::new(),
                 fresh_reload: false,

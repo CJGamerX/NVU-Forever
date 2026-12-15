@@ -15,20 +15,21 @@ use crate::game::Game;
 /// without decompressing any `NAVM` records or walking plugin groups at startup.
 #[derive(Default)]
 pub(crate) struct CoverMeshSource {
-    master_maps: Vec<Vec<u8>>,
+    master_maps: Vec<Vec<u16>>,
+    slots: fnv_esm::slots::SlotPlan,
     raw: Vec<RawCoverMesh>,
 }
 
 pub(crate) struct RawCoverMesh {
     form: FormId,
-    plugin: u8,
+    plugin: u16,
     containing_cell: Option<FormId>,
     record: Record,
 }
 
 impl CoverMeshSource {
-    pub(crate) fn new(master_maps: Vec<Vec<u8>>, raw: Vec<RawCoverMesh>) -> Self {
-        Self { master_maps, raw }
+    pub(crate) fn new(master_maps: Vec<Vec<u16>>, slots: fnv_esm::slots::SlotPlan, raw: Vec<RawCoverMesh>) -> Self {
+        Self { master_maps, slots, raw }
     }
 
     pub(crate) fn raw_entry(
@@ -42,7 +43,7 @@ impl CoverMeshSource {
         }
         Some(RawCoverMesh {
             form,
-            plugin: u8::try_from(plugin).ok()?,
+            plugin: u16::try_from(plugin).ok()?,
             containing_cell,
             record: record.clone(),
         })
@@ -50,9 +51,7 @@ impl CoverMeshSource {
 
     fn to_global(&self, plugin: usize, local: u32) -> Option<u32> {
         let masters = self.master_maps.get(plugin)?;
-        let idx = (local >> 24) as usize;
-        let target = if idx < masters.len() { masters[idx] } else { plugin as u8 };
-        Some(((target as u32) << 24) | (local & 0x00FF_FFFF))
+        Some(self.slots.to_global(masters, plugin, local))
     }
 }
 

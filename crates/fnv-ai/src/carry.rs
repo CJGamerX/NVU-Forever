@@ -222,6 +222,13 @@ impl Default for AiConfig {
     }
 }
 
+/// NVU-F local change 25: the speed a movement group walks an actor at
+/// ([`Ai::scripted_walk`]): its stance's walking or running speed times the group's share.
+pub fn scripted_speed(speeds: Speeds, m: fnv_game::anims::ScriptMove) -> f32 {
+    let base = if m.fast { speeds.run } else { speeds.walk };
+    (base * m.share).max(0.0)
+}
+
 /// An actor's walking and running speeds, game units per second.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Speeds {
@@ -662,6 +669,16 @@ pub trait Mover {
     fn coast(&mut self, _actor: FormId, _walker: &mut Walker, _dt: f32) -> bool {
         false
     }
+
+    /// NVU-F local change 25: a script plays a movement group on `actor`
+    /// (`fnv_game::anims::ScriptMove`): move it along `way` (a unit direction, x and y) at
+    /// `speed` units a second for `dt` seconds by the caller's character movement, which
+    /// collides and follows the ground (`speed` 0: it stops), and update the walker's
+    /// place. `false`: it cannot be moved here (no character movement where it is), and it
+    /// stands ([`Ai::scripted_walk`]).
+    fn walk_by(&mut self, _actor: FormId, _walker: &mut Walker, _way: [f32; 2], _speed: f32, _dt: f32) -> bool {
+        false
+    }
 }
 
 /// [`Ai::pass_time`]'s mover: the walker's own steps, every door open.
@@ -754,6 +771,9 @@ pub struct Agent {
     /// Its package's Continue During Combat flag held it at its last update in a combat
     /// state (`crate::alert`): a change is logged.
     pub(crate) held: bool,
+    /// NVU-F local change 25: the movement group a script plays on it and it walks by, as
+    /// last walked ([`Ai::scripted_walk`]).
+    pub scripted: Option<fnv_game::anims::ScriptMove>,
 }
 
 /// Movement pace for a Code Mods 0.2 `ai-patrols` directive.
@@ -1564,7 +1584,7 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false });
+        self.agents.insert(actor, Agent { walker, activity: Activity::None, package: None, goal: None, route_at: 0, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, scripted: None });
         Ok(())
     }
 
@@ -2044,6 +2064,11 @@ impl Ai {
                 game.weapon_use_in_place(actor);
             }
             self.rooted_turn(game, actor, dt);
+            return;
+        }
+        // NVU-F local change 25: a movement group a script plays on it walks it, its AI on
+        // or off, restrained or not; its package's doings wait meanwhile.
+        if self.scripted_walk(game, actor, dt, open) {
             return;
         }
         if game.ai_off(actor) {
@@ -3719,6 +3744,43 @@ impl Ai {
     /// [hypothesis]. When the AI comes back on, its walk steers from where it got to back
     /// to its path's next point (`fnv_nav::Follower::steer`) [observed: the settler turned
     /// and walked back].
+    /// NVU-F local change 25: walk `actor` by the movement group a script plays on it
+    /// (`fnv_game::anims::ScriptMove`, told by the engine): from its heading (its
+    /// rotation in the game, which SetAngle turns) the group's way, at its stance's
+    /// walking or running speed ([`Ai::calm_speeds`], [`Ai::alert_speeds`]) times the
+    /// group's share, by the caller's character movement ([`Mover::walk_by`]); where
+    /// there is none it stands. When the group ends, its character is stopped once and
+    /// its AI goes on. Returns whether a group walks it.
+    ///
+    /// [hypothesis: the original moves an actor playing a movement group by the clip's
+    /// root motion, restrained or not (both rideable-creature mods restrain or idle their
+    /// mount and move it with nothing else); its creatures move at their clips' pace
+    /// (docs/spec-notes/actors.md §8.10).]
+    fn scripted_walk(&mut self, game: &mut Game, actor: FormId, dt: f32, mover: &mut dyn Mover) -> bool {
+        let m = game.anims.script_move(actor);
+        let speeds = if game.alert_stance(actor) { self.alert_speeds(actor) } else { self.calm_speeds(actor) };
+        let heading = game.world.peek(actor).map(|s| s.rot[2]);
+        let a = self.agents.get_mut(&actor).expect("listed");
+        let Some(m) = m else {
+            if a.scripted.take().is_some() {
+                let way = fnv_nav::follow::dir_of(a.walker.heading);
+                mover.walk_by(actor, &mut a.walker, way, 0.0, dt);
+            }
+            return false;
+        };
+        a.scripted = Some(m);
+        let heading = heading.filter(|h| h.is_finite()).unwrap_or(a.walker.heading);
+        a.walker.heading = heading;
+        a.walker.turning = false;
+        let speed = scripted_speed(speeds, m);
+        if mover.walk_by(actor, &mut a.walker, fnv_nav::follow::dir_of(heading + m.bearing), speed, dt) {
+            let feet = Place { space: a.walker.space, pos: a.walker.feet };
+            let cell = goal::cell_of_place(game.world.placed, &feet);
+            let _ = game.set_actor_place(actor, cell, feet.pos, heading);
+        }
+        true
+    }
+
     fn coast(&mut self, game: &mut Game, actor: FormId, dt: f32, mover: &mut dyn Mover) {
         let a = self.agents.get_mut(&actor).expect("listed");
         if a.activity != Activity::Travelling || !a.walker.moving {

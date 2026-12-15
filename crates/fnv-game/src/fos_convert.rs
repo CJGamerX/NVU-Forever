@@ -483,7 +483,7 @@ pub fn convert_fos_with_cosave(
         .map(|name| PluginEntry { name: name.clone(), size: 0 })
         .collect();
     let current_names: Vec<String> = opts.plugins.iter().map(|p| p.name.clone()).collect();
-    let remap = PluginRemap::from_names(&saved_plugins, &current_names);
+    let remap = PluginRemap::from_names_packed(&saved_plugins, &current_names, &data.packed_plugins_for(&current_names));
     let missing_plugins = remap.missing();
 
     let map_id = |id: u32| -> Result<FormId, &'static str> {
@@ -2481,7 +2481,7 @@ fn apply_nvse_cosave(
         .iter()
         .map(|name| PluginEntry { name: name.clone(), size: 0 })
         .collect();
-    let cosave_remap = PluginRemap::from_names(&saved_entries, current_names);
+    let cosave_remap = PluginRemap::from_names_packed(&saved_entries, current_names, &g.data.packed_plugins_for(current_names));
 
     let map_cosave_form = |raw: u32| -> Result<FormId, &'static str> {
         if raw == 0 {

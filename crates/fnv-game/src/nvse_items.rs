@@ -253,7 +253,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // resolves loaded plugin records, PlayerRef, and dynamic 0xFF world references.
         "buildref" => {
             let m = int(args, 0, -1);
-            let id = ((m as u32) << 24) | (int(args, 1, 0) as u32 & 0x00FF_FFFF);
+            let low = int(args, 1, 0) as u32 & 0x00FF_FFFF;
+            // Through the plugin the index names: the top byte up to 255 plugins, a packed
+            // plugin's own number past that (NVU-F local change 1, `GameData::form_in_mod`).
+            let id = if m >= 0 { g.data.form_in_mod(m as u32, low).map_or(0, |f| f.0) } else { ((m as u32) << 24) | low };
             let fid = FormId(id);
             let ok = m >= 0
                 && (g.data.sig(fid).is_some()

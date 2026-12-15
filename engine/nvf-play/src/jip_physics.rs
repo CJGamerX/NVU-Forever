@@ -10,6 +10,7 @@ use crate::script::ScriptState;
 use crate::PlaySet;
 use bevy::prelude::*;
 use fnv_game::nvse_jip13::{PhysBody, PhysRequest, PhysView};
+use fnv_collide::{Iso, Shape};
 use fnv_phys::script::BodyProperty;
 use fnv_phys::world::{Filter, Owner};
 use fnv_sim::FormId;
@@ -81,6 +82,10 @@ fn apply(script: Option<ResMut<ScriptState>>, phys: Option<ResMut<PhysState>>, m
 }
 
 /// A reference's physics as the scripts see it; `None` when it has none.
+/// How far past a character's capsule something still counts as touching it, game units
+/// (change 15): past the rest gap a character keeps over terrain, 3.5 units [design].
+const CONTACT_REACH: f32 = 5.0;
+
 fn view_of(p: &mut PhysState, r: FormId) -> Option<PhysView> {
     let ch = if r == FormId::PLAYER_REF { p.player.as_ref() } else { p.npcs.get(&r.0).map(|n| &n.ch) };
     let ground = ch.and_then(|c| {
@@ -134,8 +139,50 @@ fn view_of(p: &mut PhysState, r: FormId) -> Option<PhysView> {
             _ => None,
         })
         .collect();
+    // NVU-F local change 15: a character (the player, an NPC) is not a placed reference, so
+    // `ref_contacts` never holds it and its list came back empty: GetContactRefs on the
+    // player was always a null array, and a script that needs something touching the
+    // player (an ESP-less climbing mod) stopped there. Its contacts are what a probe
+    // CONTACT_REACH larger than its capsule overlaps [hypothesis: the game's character
+    // proxy reports what it touches, the floor and a wall it presses against].
+    if let Some(c) = ch {
+        let (radius, height) = (c.params.radius + CONTACT_REACH, c.params.height + 2.0 * CONTACT_REACH);
+        let probe = Shape::Capsule { a: [0.0, 0.0, radius], b: [0.0, 0.0, (height - radius).max(radius)], radius };
+        let at = Iso { translation: [c.feet[0], c.feet[1], c.feet[2] - CONTACT_REACH], ..Iso::IDENTITY };
+        let filter = Filter::excluding(c.key());
+        contacts.extend(p.world.queries().overlap(&probe, &at, &filter).unwrap_or_default().into_iter().filter_map(|o| match o {
+            Owner::Ref { form_id, .. } | Owner::Actor { form_id, .. } if form_id != r.0 => Some(FormId(form_id)),
+            _ => None,
+        }));
+    }
     contacts.sort();
     contacts.dedup();
     let grabbable = ch.is_none() && bodies.iter().any(|b| b.dynamic) && p.world.ref_mass(r.0).is_some_and(|m| m <= GRAB_MAX_MASS);
     Some(PhysView { bodies, contacts, grabbable, ground, phantom: false })
+}
+
+#[cfg(test)]
+mod contact_tests {
+    use super::*;
+    use fnv_phys::CharacterParams;
+
+    /// NVU-F change 15: the player's contacts (GetContactRefs) hold the floor it stands on
+    /// and the wall it stands against, not only references' own bodies.
+    #[test]
+    fn the_player_touches_its_floor_and_wall() {
+        const FLOOR: u32 = 0x0100_0001;
+        const WALL: u32 = 0x0100_0002;
+        const FAR: u32 = 0x0100_0003;
+        let mut p = PhysState::default();
+        assert!(p.world.add_static_box(FLOOR, [0.0, 0.0, -10.0], [500.0, 500.0, 10.0]));
+        let params = CharacterParams::default();
+        // A wall whose face is a skin's width past the capsule, ahead along +X.
+        let face = params.radius + params.skin;
+        assert!(p.world.add_static_box(WALL, [face + 10.0, 0.0, 100.0], [10.0, 200.0, 100.0]));
+        assert!(p.world.add_static_box(FAR, [300.0, 0.0, 100.0], [10.0, 200.0, 100.0]));
+        let feet = [0.0, 0.0, params.rest_gap(f32::NAN)];
+        p.player = Some(p.world.add_character(0, params, feet));
+        let view = view_of(&mut p, FormId::PLAYER_REF).expect("the player has a view");
+        assert_eq!(view.contacts, vec![FormId(FLOOR), FormId(WALL)], "contacts: {:?}", view.contacts);
+    }
 }

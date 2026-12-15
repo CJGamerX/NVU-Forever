@@ -348,6 +348,10 @@ pub struct Runtime {
     closing: Option<(u16, Option<fnv_game::game::BoxIdentity>)>,
     /// A pause/main-menu message box owned this frame's inputs, even if its answer closed it.
     pause_message_input: bool,
+    /// NVU-F local change 10: armour with no body slots the player put on from the
+    /// inventory (`crate::menu::model::Applied::slotless_equipped`): not worn, but its
+    /// OnEquip runs at the next script run ([`Runtime::observe_inventory`]).
+    pub(crate) slotless_equips: Vec<FormId>,
     /// The game in place is a save's, not a new game's: its clock is the save's (the
     /// residents leave it alone, `Core::prepare` in `nvforever::residents`). A restore that
     /// fails installs no runtime ([`run_scripts`]), so `false` is always a new game.
@@ -819,6 +823,7 @@ impl Runtime {
             skip: BTreeSet::new(),
             closing: None,
             pause_message_input: false,
+            slotless_equips: Vec::new(),
             restored_from_save: false,
             session_epoch: 0,
             opening_pending: new_game,
@@ -902,6 +907,9 @@ impl Runtime {
         // calling `GetCursorPos` / `SetCursorPos` (`nvse_jip9::window`) see the current
         // window bounds immediately before the next frame's refresh [design].
         restored.other.jip9.window = self.game.other.jip9.window;
+        // NVU-F local change 24: settings, not the save's; the load's own scripts run
+        // before the next frame's sync (`crate::optional_patches`).
+        restored.patch_options = self.game.patch_options;
         self.game = restored;
         self.pause_message_input = false;
         // Saves an earlier build left where the game's scripts would hold the player for
@@ -1037,6 +1045,13 @@ impl Runtime {
         let g = &mut self.game;
         let now = InvView::of(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
         let changes = script_events::inventory_changes(&self.inventory, &now);
+        // NVU-F local change 10: OnEquip of armour with no body slots the player put on
+        // from the inventory (the portable-bed, -campfire and -workbench items: their
+        // OnEquip places the object and takes the item) [hypothesis: the original runs
+        // OnEquip for it, as those mods are written for; `fnv_sim` refuses to wear it].
+        for item in std::mem::take(&mut self.slotless_equips) {
+            g.equip_events(FormId::PLAYER_REF, item, false);
+        }
         if changes.is_empty() {
             return;
         }
@@ -2262,6 +2277,8 @@ impl Plugin for ScriptPlugin {
             .init_resource::<ClockScale>()
             .init_resource::<PlayerTimeScale>()
             .add_plugins((crate::script_hud::ScriptHudPlugin, crate::script_draw::ScriptDrawPlugin, crate::dialogue::DialoguePlugin))
+            // NVU-F local change 24 (`crate::optional_patches`).
+            .add_systems(Update, crate::optional_patches::sync.in_set(PlaySet::Input))
             .add_systems(Update, (take_pending_game, crate::script_hud::menu_keys, crate::tutorial_menu::keys, (crate::book_menu::keys, crate::book_menu::consume_keys).chain(), (sync_player_heading_to_sim, run_scripts, apply_script_player_heading).chain(), start_world_aids, sync_locks, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done).chain().in_set(PlaySet::Scripts))
             .add_systems(
                 Last,
@@ -2693,7 +2710,7 @@ pub(crate) fn run_scripts(
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame): UsesAndLoads,
-    (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
+    (paused, hold, (mut seamless, staged_phys, real), patch_options, (mut ride, actor_blocks)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts, crate::optional_patches::PatchOptionSettings, crate::ride::RideScripts),
     (mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
@@ -2724,6 +2741,9 @@ pub(crate) fn run_scripts(
                 st.loader = None;
                 let tweaks = tweak_settings.as_deref().map(|settings| &settings.game);
                 let mut rt = Runtime::new(data, &mut sim, st.new_game, play.0.packages, tweaks);
+                // NVU-F local change 24: before any script runs, as the tweaks
+                // (`crate::optional_patches`).
+                rt.game.patch_options = patch_options.now();
                 // A save loaded later keeps the game's configuration (`Runtime::restore_save`).
                 rt.game.cfg.answer_ok_boxes = st.no_messages;
                 rt.game.cfg.fast_silent_voice = voice.is_some_and(|settings| settings.fast_silent);
@@ -3335,12 +3355,62 @@ pub(crate) fn run_scripts(
                 info!("test aid NVF_PLAY_TEST_STRESS: a script's move of the player to {:?} / {:?} at {:?} left out", t.interior, t.world, t.feet);
             }
             ScriptEffect::Travel(t) | ScriptEffect::DoorTravel(t, _) => {
+                // NVU-F local change 25: onto a mount, held there, or off it just after, at
+                // once and with no travel (`crate::ride`).
+                // NVU-F local change 26: kept at a living actor's node by SynchronizePosition,
+                // the player is on that actor, wherever its block is and however far the
+                // first such move takes them (onto a big mount's back). Change 27: the game
+                // tells it without its world, which is a stand-in here.
+                let synced = rt.game.player_synced_to().filter(|&(_, at)| crate::ride::kept_at(at, t.feet)).map(|(m, _)| m.0);
+                if door.is_none() && t.destination(*location) == *location && phys.ready_at(t.feet) && (synced.is_some() || feet.is_some_and(|f| crate::ride::within_reach(f, t.feet))) {
+                    if let Some(h) = ride.as_deref_mut() {
+                        let now = rt.game.time;
+                        if let Some(m) = synced.or_else(|| actor_blocks.as_deref().and_then(|b| crate::ride::mount_at(&b.list, t.feet))) {
+                            phys.nudge_player(t.feet);
+                            // NVU-F local change 27: the ride's offset from the mount's
+                            // character, not from `rt.game.world`, a stand-in out here
+                            // (`with_world`) without the mounts scripts made.
+                            if crate::ride::hold_on(h, &phys.npcs, m, t.feet, now) {
+                                info!(
+                                    "ride: the player is on {} ({m:08X}) at ({:.0}, {:.0}, {:.0}): a script keeps them on it; held there and carried by its character, no travel",
+                                    rt.game.data.name(FormId(m)),
+                                    t.feet[0],
+                                    t.feet[1],
+                                    t.feet[2]
+                                );
+                            }
+                            continue;
+                        }
+                        if h.just_off(now) {
+                            let off = h.release().map_or_else(|| "a mount".to_string(), |r| rt.game.data.name(FormId(r.mount)));
+                            h.last = None;
+                            phys.place_player(t.feet, 64.0, 128.0);
+                            info!("ride: the player is put off {off} by a script, to ({:.0}, {:.0}, {:.0}): on the ground there, no travel", t.feet[0], t.feet[1], t.feet[2]);
+                            continue;
+                        }
+                    }
+                }
                 // A move to where the player already stands (VCG00 stage 0's MoveTo to the
                 // new game's start) needs no loading.
                 let here = t.destination(*location) == *location
                     && feet.is_some_and(|f| (f[0] - t.feet[0]).hypot(f[1] - t.feet[1]) < 32.0 && (f[2] - t.feet[2]).abs() < 64.0);
                 if here {
-                    info!("script: the player is moved to where they stand ({:?}); no travel", t.feet);
+                    // NVU-F local change 9: a small move where the player stands (SetPos
+                    // Z a few units up each frame: the Climbing mod's loop, jetpacks, ledge
+                    // grabs) was dropped here, so the player never rose. It is made at once,
+                    // with no travel [hypothesis: the original applies SetPos at once, as
+                    // `fnv_game` `placed_by_script` has it; mods climb that way].
+                    match feet.filter(|_| door.is_none()).map(|f| crate::phys::nudge_kind(f, t.feet)) {
+                        Some(crate::phys::Nudge::Exact) => {
+                            phys.nudge_player(t.feet);
+                            debug!("script: the player is moved by a script where they stand, to {:?}", t.feet);
+                        }
+                        Some(crate::phys::Nudge::Down) => {
+                            phys.place_player(t.feet, 0.0, 64.0);
+                            debug!("script: the player is moved down by a script where they stand, to the floor under {:?}", t.feet);
+                        }
+                        _ => info!("script: the player is moved to where they stand ({:?}); no travel", t.feet),
+                    }
                 } else {
                     // `+ 0.0` prints a level -0.0 as 0.0.
                     let pitch = t.pitch_deg.map_or_else(|| "kept".to_string(), |p| format!("{:.1}", p + 0.0));
@@ -3783,6 +3853,7 @@ impl ScriptState {
             skip: BTreeSet::new(),
             closing: None,
             pause_message_input: false,
+            slotless_equips: Vec::new(),
             restored_from_save: false,
             session_epoch: 0,
             opening_pending: false,

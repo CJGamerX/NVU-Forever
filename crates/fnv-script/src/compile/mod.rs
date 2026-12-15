@@ -95,11 +95,52 @@ impl Compiled {
 /// Compile one unit's source. With a `seed`, names resolve against the unit's own
 /// reference list first and keep its indices; new ones are added after them.
 pub fn compile(src: &str, table: &FunctionTable, env: &dyn Env, seed: Option<Seed<'_>>) -> Compiled {
-    either(src, |s, nvse| {
-        let mut g = gen::Gen::new(table, env, seed);
-        g.declared_types_win = nvse;
-        g.unit(s)
-    })
+    let run = |aliases: &[(String, u32)]| {
+        either(src, |s, nvse| {
+            let mut g = gen::Gen::new(table, env, seed);
+            g.declared_types_win = nvse;
+            g.alias_stale(aliases);
+            g.unit(s)
+        })
+    };
+    let first = run(&[]);
+    // NVU-F local change 4: a second pass for a mod's source that names forms by Editor
+    // IDs they no longer have, when it compiles with fewer errors.
+    match seed.filter(|s| s.unknown_calls).and_then(|_| stale_aliases(&first)) {
+        Some(aliases) => {
+            let second = run(&aliases);
+            if second.errors().count() < first.errors().count() {
+                second
+            } else {
+                first
+            }
+        }
+        None => first,
+    }
+}
+
+/// NVU-F local change 4: the names a mod's source uses that nothing has, paired in order
+/// of first use with the forms of the unit's own reference list (`SCRO`) that no name took,
+/// in list order, when there are as many of each. The editor adds a form to the list
+/// the first time the source names it and keeps the source text as written, so a record
+/// renamed after the script was compiled leaves its old name in the text and its FormID in
+/// the list; the original game runs the bytes, which name the FormID [observed: DMT (Dead
+/// Money Tweaks).esm 12.09: two scripts name `sDM…` Editor IDs no plugin has, and their
+/// reference lists hold the PERK and QUST the esm now names otherwise; hypothesis: the
+/// pairing by order].
+fn stale_aliases(c: &Compiled) -> Option<Vec<(String, u32)>> {
+    let mut names: Vec<String> = Vec::new();
+    for d in c.diags.iter().filter(|d| d.error && d.kind == "unresolved_name") {
+        let ok = !d.detail.is_empty() && d.detail.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if !ok {
+            return None;
+        }
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&d.detail)) {
+            names.push(d.detail.clone());
+        }
+    }
+    let forms: Vec<u32> = c.diags.iter().filter(|d| d.kind == "unclaimed_reference").filter_map(|d| u32::from_str_radix(&d.detail, 16).ok()).collect();
+    (!names.is_empty() && names.len() == forms.len()).then(|| names.into_iter().zip(forms).collect())
 }
 
 /// A unit in NVSEScript is compiled from its text in the first grammar
@@ -189,10 +230,17 @@ pub fn compile_runtime_with_locals(
 /// built" when it runs, instead of costing the whole file [decision, #2275: the owner's Blue
 /// Moon list skipped whole Script Runner files over one plugin function the catalogue has
 /// no page for (EnableImprovedRecipeMenu, GetExtraAccuracyPenaltyMult, …)].
+///
+/// NVU-F local change 16: a file in NVSEScript (`name X;` then `fn () { … }`) is translated
+/// first, as [`compile_runtime`] translates one; before, the first grammar read it and
+/// stopped at its `//` comment or its `fn ()` [observed: Fallout 4 Power Armor Features'
+/// four Script Runner files, "syntax: unexpected /" and "unexpected )" in the play log].
 pub fn compile_mod_runtime(src: &str, table: &FunctionTable, env: &dyn Env) -> Compiled {
-    let mut g = gen::Gen::new(table, env, Some(Seed { variables: &[], refs: &[], unknown_calls: true }));
-    g.runtime = true;
-    g.unit(src)
+    either(src, |s, _| {
+        let mut g = gen::Gen::new(table, env, Some(Seed { variables: &[], refs: &[], unknown_calls: true }));
+        g.runtime = true;
+        g.unit(s)
+    })
 }
 
 /// The player reference, which source may call `player` or `playerref`

@@ -85,6 +85,7 @@ const PLAIN_BOOK: u32 = 0x183; // BOOK "Paradise Lost", teaches nothing
 const CARD: u32 = 0x184; // CCRD "Ace of Hearts" (no DATA here)
 const VEST: u32 = 0x185; // ARMO "Leather Vest", upper body
 const KEY_VALUED: u32 = 0x186; // KEYM "Valued Key", non-quest, value 50
+const BED_ITEM: u32 = 0x187; // ARMO "Portable Bed", no body slots (NVU-F local change 10)
 const CELL: u32 = 0x200;
 const BOX_REF: u32 = 0x300;
 const CAN_REF: u32 = 0x301;
@@ -170,6 +171,9 @@ fn plugin_bytes() -> Vec<u8> {
     // ARMO BMDT: biped flags (upper body), general flags; DATA: value, health, weight.
     let [e, f] = named("TestVest", "Leather Vest");
     let vest = record(b"ARMO", 0, VEST, &[e, f, sub(b"BMDT", cat(&[&0x4u32.to_le_bytes(), &[0u8, 0, 0, 0]])), sub(b"DATA", cat(&[&10i32.to_le_bytes(), &50i32.to_le_bytes(), &3f32.to_le_bytes()]))]);
+    // An armour with no body slots, as the portable-item mods make their items.
+    let [e, f] = named("TestBedItem", "Portable Bed");
+    let bed = record(b"ARMO", 0, BED_ITEM, &[e, f, sub(b"BMDT", cat(&[&0u32.to_le_bytes(), &[0u8, 0, 0, 0]])), sub(b"DATA", cat(&[&200i32.to_le_bytes(), &100i32.to_le_bytes(), &0f32.to_le_bytes()]))]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let label = CELL.to_le_bytes();
     let persistent = group(label, 8, &owned_refr(CHIP_LOOSE_REF, CHIP, CAN));
@@ -191,7 +195,7 @@ fn plugin_bytes() -> Vec<u8> {
         &top(b"KEYM", &keys),
         &top(b"BOOK", &books),
         &top(b"CCRD", &card),
-        &top(b"ARMO", &vest),
+        &top(b"ARMO", &cat(&[&vest, &bed])),
         &top(b"NPC_", &npc),
         &cells,
     ])
@@ -462,6 +466,27 @@ fn inventory_equip_use_drop_and_errors() {
     // Container commands in the inventory menu say so.
     m.apply(&mut w, Command::TakeAll);
     assert_eq!(m.status.as_deref(), Some("No container open"));
+}
+
+/// NVU-F local change 10: armour with no body slots (NV Animated Portable Bed's item) is
+/// not worn, but the command says its OnEquip is to run.
+#[test]
+fn armour_with_no_body_slots_is_not_worn_but_runs_its_on_equip() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(FormId::PLAYER_REF, FormId(BED_ITEM), 1).unwrap();
+    let mut m = MenuModel::open_inventory(&mut w).unwrap();
+    select(&mut m, Side::Player, "Portable Bed");
+    let a = m.apply(&mut w, Command::One);
+    assert_eq!(a.slotless_equipped, Some(FormId(BED_ITEM)));
+    assert_eq!(m.status.as_deref(), Some("Used Portable Bed"));
+    assert!(!m.list(Side::Player).rows.iter().any(|r| r.name == "Portable Bed" && r.equipped), "not worn");
+    assert_eq!(count(&mut w, 0x14, BED_ITEM), 1, "the item's own script takes it");
+    // A weapon is worn as before, with nothing for the scripts beyond the inventory's change.
+    select(&mut m, Side::Player, "Pistol");
+    let a = m.apply(&mut w, Command::One);
+    assert_eq!(a.slotless_equipped, None);
+    assert_eq!(m.status.as_deref(), Some("Equipped Pistol"));
 }
 
 #[test]
@@ -777,6 +802,36 @@ fn barter_does_not_sell_from_an_unmoved_personally_owned_container() {
     assert!(!owned_stock(&w, can, stock, &[FormId(SELL_FACTION)]).contains(&FormId(OWNED_BOX_REF)));
     // The holding cell's chest, never moved, is not in the merchant's cell at all.
     assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(MOVED_BOX_REF)));
+}
+
+/// NVU-F local change 26: a container the merchant owns in its cell that another plugin
+/// put there is sold from (a mod's vendor stash: Um Mounts III's sack of mount deeds in
+/// Chet's store); one its own plugin put there is not, nor another plugin's it does not own,
+/// nor its stock twice.
+#[test]
+fn barter_sells_from_another_plugins_stash_of_its_own() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (can, stock) = (FormId(CAN_REF), FormId(BOX_REF));
+    let added = |c: FormId, m: FormId| m == can && [OWNED_BOX_REF, FACTION_BOX_REF, BOX_REF].contains(&c.0);
+    assert_eq!(owned_stock_with(&w, can, stock, &[], added), vec![FormId(OWNED_BOX_REF)]);
+    assert!(owned_stock_with(&w, can, stock, &[], |_, _| false).is_empty());
+    // Its goods are in the merchant's column.
+    w.add_item(PLAYER, FormId(CAPS), 100).unwrap();
+    let mut m = MenuModel::open_barter(&mut w, can, stock, FormId(CAPS), 100.0, 0).unwrap();
+    let also = owned_stock_with(&w, can, stock, &[], added);
+    m.set_also_from(&mut w, also).unwrap();
+    assert!(names(m.list(Side::Container)).contains(&("tin can", 4)), "{:?}", names(m.list(Side::Container)));
+    // Which plugin each comes from: the load position of its own.
+    let origin = |f: FormId| match f.0 {
+        OWNED_BOX_REF => Some(7),
+        CAN_REF => Some(0),
+        _ => None,
+    };
+    assert!(another_plugin(origin, FormId(OWNED_BOX_REF), can));
+    assert!(!another_plugin(|_| Some(0), FormId(OWNED_BOX_REF), can));
+    assert!(!another_plugin(origin, FormId(0xFF00_0001), can), "made in play");
+    assert!(!another_plugin(origin, FormId(OWNED_BOX_REF), FormId(0xFF00_0002)), "a merchant made in play");
 }
 
 /// A moved chest still counts after a save and load: its cell now is in the saved

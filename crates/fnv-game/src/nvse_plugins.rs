@@ -200,7 +200,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // compare it with MCM's `_ActiveMod` (menu-xml.md §10).
         "getselfmodindex" => {
             let p = &g.other.plugin;
-            XVal::Num(if p.is_empty() { 0.0 } else { g.data.load_order.iter().position(|l| l.eq_ignore_ascii_case(p)).map_or(0.0, |i| i as f64) })
+            XVal::Num(if p.is_empty() { 0.0 } else { g.data.plugin_position(p).map_or(0.0, |i| f64::from(g.data.mod_index_of_position(i))) })
         }
         // The rank the actor has, 0 without [observed: plugins1, the player without
         // Toughness 0].
@@ -302,7 +302,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             } else if f.0 >> 24 >= 0xFE {
                 255.0
             } else if g.world.placed.get(f).is_some() {
-                f64::from(f.0 >> 24)
+                g.data.source_mod_index(f).map_or(f64::from(f.0 >> 24), f64::from)
             } else {
                 0.0
             };

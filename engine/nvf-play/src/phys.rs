@@ -2776,6 +2776,18 @@ impl PhysState {
         }
     }
 
+    /// NVU-F local change 9: a script's small move of the player where it stands
+    /// ([`nudge_kind`] said [`Nudge::Exact`]): the character goes to `feet` as it is, with
+    /// no search for a floor, and is drawn there at once (no interpolation from where it
+    /// was). Placed characters start in the air (`fnv_phys`), so a climb a few units at a
+    /// time is not pulled back to the ground it left. False with no character yet.
+    pub fn nudge_player(&mut self, feet: [f32; 3]) -> bool {
+        let Some(c) = self.player.as_mut() else { return false };
+        self.world.place_character(c, feet);
+        self.prev_feet = feet;
+        true
+    }
+
     /// Put the player's character (created on first use) with its feet on whatever is
     /// under `feet`, searching from `up` above to `down` below, on that support's contact
     /// shell (`CharacterParams::rest_gap`, where the controller keeps it and where
@@ -2836,6 +2848,47 @@ impl PhysState {
         self.prev_feet = a.feet;
         self.stepper = Stepper::default();
         a
+    }
+}
+
+/// How a script's move of the player to where it already stands is made (NVU-F local
+/// change 9, `crate::script`'s travel effects).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nudge {
+    /// Less than a unit from the feet: nothing to do (VCG00's MoveTo to the new game's start).
+    Stay,
+    /// Up or across: the feet go exactly there ([`PhysState::nudge_player`]).
+    Exact,
+    /// Down by more than a unit: onto the floor under there, never into it.
+    Down,
+}
+
+/// [`Nudge`] for a move from `feet` to `to`.
+pub fn nudge_kind(feet: [f32; 3], to: [f32; 3]) -> Nudge {
+    let d = [to[0] - feet[0], to[1] - feet[1], to[2] - feet[2]];
+    if !d.iter().all(|v| v.is_finite()) || (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() < 1.0 {
+        Nudge::Stay
+    } else if d[2] < -1.0 {
+        Nudge::Down
+    } else {
+        Nudge::Exact
+    }
+}
+
+#[cfg(test)]
+mod nudge_tests {
+    use super::{nudge_kind, Nudge};
+
+    #[test]
+    fn a_climb_step_is_made_exactly_and_a_drop_rests_on_the_floor() {
+        // The Climbing mod's step: SetPos Z 2.5 units up.
+        assert_eq!(nudge_kind([100.0, 200.0, 7360.0], [100.0, 200.0, 7362.5]), Nudge::Exact);
+        // A dash across.
+        assert_eq!(nudge_kind([100.0, 200.0, 7360.0], [120.0, 200.0, 7360.0]), Nudge::Exact);
+        assert_eq!(nudge_kind([100.0, 200.0, 7360.0], [100.0, 200.0, 7340.0]), Nudge::Down);
+        // VCG00's MoveTo to where the new game put the player.
+        assert_eq!(nudge_kind([100.0, 200.0, 7360.0], [100.2, 200.0, 7360.3]), Nudge::Stay);
+        assert_eq!(nudge_kind([100.0, 200.0, 7360.0], [f32::NAN, 200.0, 7360.0]), Nudge::Stay);
     }
 }
 

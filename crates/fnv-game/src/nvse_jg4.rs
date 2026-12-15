@@ -304,7 +304,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             };
             members.sort_by_key(|m| {
                 let creature = g.data.actors.get(m).is_some_and(|a| a.sig != *b"NPC_");
-                (creature, g.data.actor_order.get(m).copied().unwrap_or((u8::MAX, u32::MAX)), m.0)
+                (creature, g.data.actor_order.get(m).copied().unwrap_or((u16::MAX, u32::MAX)), m.0)
             });
             list(g, members.into_iter().map(|m| XVal::Ref(m.0)))
         }

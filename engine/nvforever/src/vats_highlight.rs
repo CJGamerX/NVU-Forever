@@ -305,7 +305,8 @@ pub fn copy_draw(mesh_skinned: Option<bool>, skin_joints: Option<usize>) -> Copy
 }
 
 fn mesh_is_skinned(m: &Mesh) -> bool {
-    m.attribute(Mesh::ATTRIBUTE_JOINT_INDEX).is_some() && m.attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT).is_some()
+    let has = |a: bevy::mesh::MeshVertexAttribute| m.try_attribute_option(a).is_ok_and(|v| v.is_some());
+    has(Mesh::ATTRIBUTE_JOINT_INDEX) && has(Mesh::ATTRIBUTE_JOINT_WEIGHT)
 }
 
 /// A copy of one of the target's shapes for the mask.
@@ -323,7 +324,11 @@ struct Overlay<'a> {
 /// Spawn a copy (the module's notes) drawn as [`copy_draw`] says; `None` when it is not.
 /// A copy that cannot use its shape's skin is told of once per mesh.
 fn put_copy(commands: &mut Commands, meshes: &mut Assets<Mesh>, warned: &mut std::collections::HashSet<AssetId<Mesh>>, o: Overlay) -> Option<Entity> {
-    let seen = meshes.get(&o.mesh).or(o.layout);
+    // A mesh whose data went to the render world (asset usage without the main world)
+    // cannot be read: its first copy stands in (NVU-F local change 14: Bevy panicked
+    // reading it, on VATS's mark and fire).
+    let readable = |m: &&Mesh| m.try_attribute_option(Mesh::ATTRIBUTE_POSITION).is_ok();
+    let seen = meshes.get(&o.mesh).filter(readable).or(o.layout.filter(readable));
     let how = copy_draw(seen.map(mesh_is_skinned), o.skin.map(|s| s.joints.len()));
     if matches!(how, CopyDraw::Unskinned | CopyDraw::Skip) && warned.insert(o.mesh.id()) {
         warn!(
@@ -890,5 +895,21 @@ mod tests {
         let u = app.world().resource::<Assets<PartMaskMaterial>>().get(&material).unwrap().u;
         let expected = mask_uniform((1280, 720), nvf_play::interface::hud_rgb(), u.more.z, 1.0);
         assert_eq!(u.shape, expected.shape, "view must use VatsMode::style() (Classic), not Res<VatsStyle> (DeadEye)");
+    }
+
+    /// NVU-F local change 14: a mesh already handed to the render world reads as not
+    /// skinned, where it panicked (the crash of VATS's mark-and-fire in GSGeneralStore).
+    #[test]
+    fn a_mesh_given_to_the_render_world_is_read_without_a_panic() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
+        let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0.0, 0.0]; 3]);
+        m.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(vec![[0, 0, 0, 0]; 3]));
+        m.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[1.0f32, 0.0, 0.0, 0.0]; 3]);
+        assert!(mesh_is_skinned(&m));
+        let _gpu = m.take_gpu_data().expect("the mesh's data moves out");
+        assert!(m.try_attribute_option(Mesh::ATTRIBUTE_POSITION).is_err(), "the main world no longer holds it");
+        assert!(!mesh_is_skinned(&m));
     }
 }

@@ -454,6 +454,25 @@ pub fn holds_in_place(source: IdleSource, section: u8, idle: &Clip, walk: Option
         }
 }
 
+/// Why an idle that holds its actor in place ([`holds_in_place`]) ends now, if it does:
+/// the actor's AI has somewhere to go (`walk`: [`IdleHolds::breaking`], which leaves the
+/// restrained out), or it is in combat [design: owner 2026-10-31, idles.md §15]. A
+/// restrained actor does not break out for combat: restraint ends its combat [observed:
+/// run15b captures, docs/spec-notes/actor-behaviour.md; NVForever at the next
+/// settling], and a script that restrains it holds it in the idle [hypothesis: Ezekiel
+/// Project's takedowns (EzekielProject.esp) restrain the victim, play a paired idle on
+/// both actors and give up, before their knockdown, once either idle stops; NVU-F local
+/// change 12].
+fn hold_break(walk: bool, combat: bool, restrained: bool) -> Option<&'static str> {
+    if walk {
+        Some("to walk")
+    } else if combat && !restrained {
+        Some("for combat")
+    } else {
+        None
+    }
+}
+
 /// The clip an actor walks on: its stance's forward walk, else its run.
 fn walk_clip(lo: &Locomotion) -> Option<&Clip> {
     use fnv_actor::locomotion::Move;
@@ -1239,16 +1258,11 @@ pub fn drive(
         }
         // An idle that poses its actor's legs ends when the actor has somewhere to go
         // (`residents.rs`), or goes into combat (alerted, fighting or searching): it
-        // breaks out of it [design: owner 2026-10-31, idles.md §15].
+        // breaks out of it [design: owner 2026-10-31, idles.md §15]; not when restrained
+        // ([`hold_break`]).
         if let Some(c) = idle.0.cur.as_mut().filter(|c| c.holds && !c.play.ended()) {
-            let why = if holds.breaking.contains(&v.0) {
-                Some("to walk")
-            } else if game.awareness.state(FormId(v.0)).in_combat() {
-                Some("for combat")
-            } else {
-                None
-            };
-            if let Some(why) = why {
+            let restrained = game.extra.get(&FormId(v.0)).is_some_and(|e| e.restrained);
+            if let Some(why) = hold_break(holds.breaking.contains(&v.0), game.awareness.state(FormId(v.0)).in_combat(), restrained) {
                 info!("idle hold: {} ({:08X}) breaks out of its idle {why}", game.data.name(FormId(v.0)), v.0);
                 c.play.stop();
             }
@@ -2192,6 +2206,17 @@ pub fn report(mut exit: MessageReader<AppExit>, st: Res<Idles>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// NVU-F local change 12: a restrained actor keeps an idle that holds it in place
+    /// through combat; anyone else breaks out of it to walk or for combat.
+    #[test]
+    fn a_restrained_actor_keeps_its_held_idle_in_combat() {
+        assert_eq!(hold_break(true, false, false), Some("to walk"));
+        assert_eq!(hold_break(false, true, false), Some("for combat"));
+        assert_eq!(hold_break(false, true, true), None);
+        assert_eq!(hold_break(false, false, false), None);
+        assert_eq!(hold_break(false, false, true), None);
+    }
 
     #[test]
     fn a_creature_plays_only_its_own_folders_clips() {

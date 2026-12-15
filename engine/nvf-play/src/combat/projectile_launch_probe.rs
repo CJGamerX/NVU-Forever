@@ -152,7 +152,7 @@ impl Probe {
     }
     fn one_queued_request(&self, game: &Game<'_>) -> Result<(), String> {
         let b = self.backup.as_ref().ok_or("probe has no field/inventory backup")?;
-        if !matches!(game.combat_requests.as_slice(), [fnv_game::combat::CombatRequest::Fire { from, weapon, muzzle: None }] if *from == FormId::PLAYER_REF && *weapon == b.weapon) {
+        if !matches!(game.combat_requests.as_slice(), [fnv_game::combat::CombatRequest::Fire { from, weapon, muzzle: None, .. }] if *from == FormId::PLAYER_REF && *weapon == b.weapon) {
             return Err("compiled source did not queue exactly its one real FireWeapon request".into());
         }
         Ok(())

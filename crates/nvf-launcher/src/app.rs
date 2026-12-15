@@ -5688,8 +5688,9 @@ impl App {
                             let place = if sorted { "Load position. A higher number loads later." } else { "Priority. A plugin lower in this list loads later." };
                             ui.label(RichText::new(format!("{i:02}")).small().monospace().color(theme::p().weak)).on_hover_text(place);
                             match load_index.get(i).copied().flatten() {
+                                Some(index) if index >= crate::modlist::PACKED_MOD_INDEX_BASE => ui.label(RichText::new("FD").monospace().color(theme::p().weak)).on_hover_text(format!("Shares form ID slot FD with the other plugins past the 253rd (more than 255 load; NVU-F). Scripts see its mod index as {index:X}.")),
                                 Some(index) => ui.label(RichText::new(format!("{index:02X}")).monospace().color(theme::p().weak)).on_hover_text("Mod index: the plugin's place among the plugins that load, the first two digits of its form IDs in a save."),
-                                None => ui.label(RichText::new("—").monospace().color(theme::p().weak)).on_hover_text("No mod index: this plugin does not load (it is off, its file is not found or cannot be read, it is left out for its masters, or it is past the 255th)."),
+                                None => ui.label(RichText::new("—").monospace().color(theme::p().weak)).on_hover_text("No mod index: this plugin does not load (it is off, its file is not found or cannot be read, or it is left out for its masters)."),
                             };
                             if ui.add_enabled(!base, egui::Checkbox::without_text(&mut e.active)).changed() {
                                 self.mods_dirty = true;

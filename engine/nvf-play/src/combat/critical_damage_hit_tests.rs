@@ -20,7 +20,12 @@ pub(super) fn query(a: &mut App, body: &str) -> XVal {
     })
 }
 pub(super) fn app() -> App {
-    let plugins = Box::leak(vec![plugin()].into_boxed_slice());
+    app_over(plugin())
+}
+/// [`app`] over another plugin that places the same shooter and target (`SHOOTER`,
+/// `TARGET`) in the same cell (`CELL`).
+pub(super) fn app_over(plugin: fnv_esm::Plugin) -> App {
+    let plugins = Box::leak(vec![plugin].into_boxed_slice());
     let script = ScriptState::over_plugins(plugins);
     let game = &script.rt.as_ref().unwrap().game;
     let (forms, refs) = (game.world.forms, game.world.placed);

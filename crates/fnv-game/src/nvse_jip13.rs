@@ -109,7 +109,28 @@ pub struct Jip13State {
     pub turns: Vec<(FormId, f32)>,
     /// Travel packages made for TravelToRef and MoveAwayFrom.
     pub made_packages: u32,
+    /// NVU-F local change 20: the references scripts put at the player's eye or inside the
+    /// player's body, and where ([`Game::stands_in_for_player`]).
+    pub player_stand_ins: BTreeMap<FormId, [f32; 3]>,
+    /// NVU-F local change 26: the actor whose node the last tick's SynchronizePosition put
+    /// the player at, and where ([`Game::player_synced_to`]); only a living NPC or creature
+    /// (change 27: told so at the tick).
+    pub player_synced: Option<(FormId, [f32; 3])>,
 }
+
+/// NVU-F local change 20: how near the reticle's start (the player's eye) MoveToReticle
+/// must put a reference for it to stand at the player's eye: about a head's size [design].
+pub const EYE_STAND_IN: f32 = 16.0;
+
+/// NVU-F local change 20: the player's body for a reference put inside it: the radius and
+/// standing height of the engine's player capsule [hypothesis: fnv-phys `character.rs`,
+/// 22 and 128.9 units, about the feet].
+pub const PLAYER_BODY_RADIUS: f32 = 22.0;
+pub const PLAYER_BODY_HEIGHT: f32 = 128.9;
+
+/// How far a reference standing in for the player may have moved since and still stand
+/// there: rounding only, as a move by a script puts it elsewhere [design].
+const STILL_THERE: f32 = 1.0;
 
 /// The first FormID of the travel packages made for scripts [hypothesis: past any
 /// reference the world creates, as NVForever's own temporary forms are].
@@ -276,6 +297,70 @@ impl Game<'_> {
         self.bodies_at(r, node).into_iter().find(|(_, b)| b.dynamic)
     }
 
+    /// NVU-F local change 20: whether `r` stands where a script put it at the player's eye
+    /// or inside the player's body ([`Game::note_player_stand_in`]): not moved since, by a
+    /// script or otherwise, though the player may have. A shot it fires passes the player's
+    /// body (`CombatRequest::Fire`'s `passes_player`) [hypothesis: a ray cast from inside a
+    /// body does not meet it, and the player's body moves on without the shooter; B42 Melee
+    /// Bash puts its ray caster at the eye (first person) or in the body (third person),
+    /// then fires one bash ray a frame from there, and the rays struck the player in
+    /// NVForever once the player had moved on, play log 2026-12-13].
+    pub fn stands_in_for_player(&mut self, r: FormId) -> bool {
+        let Some(&at) = self.other.jip13.player_stand_ins.get(&r) else { return false };
+        let Some((pos, _)) = self.ref_pos_rot(r) else { return false };
+        let d = [pos[0] - at[0], pos[1] - at[1], pos[2] - at[2]];
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() <= STILL_THERE
+    }
+
+    /// NVU-F local change 26: the living actor (NPC or creature) whose node the last tick's
+    /// SynchronizePosition kept the player at, and where it put the player's feet: a rider
+    /// on a mount, for the engine to carry (`nvf-play` `ride.rs`). Um Mounts III keeps its
+    /// rider at a bone of the mount's this way, a giant cazador's tail, whose block it is
+    /// not always over.
+    ///
+    /// NVU-F local change 27: decided in the tick ([`Game::jip13_tick`]), so this reads no
+    /// world. The engine asks after its scripts' frame, with the played world handed back
+    /// (`nvf-play` `script::with_world`), where a reference a script made (each mount Um
+    /// Mounts III sells is one) is not found.
+    pub fn player_synced_to(&self) -> Option<(FormId, [f32; 3])> {
+        self.other.jip13.player_synced
+    }
+
+    /// NVU-F local change 27: whether `r` is a living NPC or creature, in this game's world.
+    fn living_actor(&self, r: FormId) -> bool {
+        crate::functions::base_of(self, r).is_some_and(|b| crate::ai::is_actor_base(self.world.forms, b)) && !self.is_dead(r)
+    }
+
+    /// NVU-F local change 20: a script has just put `r` at `pos` (MoveToReticle, with the
+    /// reticle's start as `eye`; MoveToCell). Not an actor, it stands in for the player
+    /// ([`Game::stands_in_for_player`]) when that is within [`EYE_STAND_IN`] of the eye,
+    /// or inside the player's body, in the player's interior cell or worldspace
+    /// ([`PLAYER_BODY_RADIUS`] about the player's feet, up to [`PLAYER_BODY_HEIGHT`] above
+    /// them); otherwise it no longer does. A stand-in's model file is asked for at once,
+    /// for its shots' node (`crate::nif_blocks::ask_model_nodes`).
+    pub(crate) fn note_player_stand_in(&mut self, r: FormId, pos: [f32; 3], eye: Option<[f32; 3]>) {
+        let near = |a: [f32; 3], b: [f32; 3], reach: f32| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f32>().sqrt() <= reach;
+        let at_eye = eye.is_some_and(|e| near(pos, e, EYE_STAND_IN));
+        let feet = self.ref_pos_rot(FormId::PLAYER_REF).map(|(p, _)| p);
+        let space = |c: FormId| self.world.placed.world_of(c).unwrap_or(c);
+        let in_body = match (self.cell_of(r), self.cell_of(FormId::PLAYER_REF), feet) {
+            (Some(cell), Some(here), Some(feet)) => {
+                space(cell) == space(here)
+                    && near([pos[0], pos[1], 0.0], [feet[0], feet[1], 0.0], PLAYER_BODY_RADIUS)
+                    && (0.0..=PLAYER_BODY_HEIGHT).contains(&(pos[2] - feet[2]))
+            }
+            _ => false,
+        };
+        let actor = r == FormId::PLAYER_REF || matches!(crate::functions::base_of(self, r).and_then(|b| self.data.sig(b)).as_ref(), Some(b"NPC_") | Some(b"CREA"));
+        if !actor && (at_eye || in_body) {
+            let at = self.ref_pos_rot(r).map_or(pos, |(p, _)| p);
+            self.other.jip13.player_stand_ins.insert(r, at);
+            crate::nif_blocks::ask_model_nodes(self, r);
+        } else {
+            self.other.jip13.player_stand_ins.remove(&r);
+        }
+    }
+
     /// Each frame (`Game::tick`): MoveToFadeDelay's moves come due, SynchronizePosition's
     /// references follow their nodes, the gravity of an interior left goes back.
     pub(crate) fn jip13_tick(&mut self) {
@@ -286,12 +371,21 @@ impl Game<'_> {
             crate::functions::refs::start_fade_move(self, r, marker, [0.0; 3]);
         }
         let syncs: Vec<(FormId, Sync)> = self.other.jip13.syncs.iter().map(|(r, s)| (*r, s.clone())).collect();
+        self.other.jip13.player_synced = None;
         for (r, s) in syncs {
             let Some((pos, rot)) = node_place(self, s.target, &s.node, true) else { continue };
             let cell = self.cell_of(s.target);
             let pos = [pos[0], pos[1], pos[2] + s.z];
             let angles = if s.rotation { Some(angles_of(&rot)) } else { None };
-            crate::functions::refs::put_ref(self, r, cell, pos, angles);
+            // NVU-F local change 26: kept at the node frame after frame, not a MoveTo: the
+            // player's teammates are not brought along each time the player's cell changes
+            // (a rider crossing the exterior cells).
+            crate::functions::refs::put_ref_kept(self, r, cell, pos, angles);
+            // NVU-F local change 27: a mount is told here, while this world is the played one
+            // ([`Game::player_synced_to`]).
+            if r == FormId::PLAYER_REF && self.living_actor(s.target) {
+                self.other.jip13.player_synced = Some((s.target, pos));
+            }
         }
         if let Some((_, Some(cell))) = self.other.jip13.gravity {
             if self.cell_of(FormId::PLAYER_REF) != Some(cell) {
@@ -664,6 +758,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             let pos = [p[0] + num(args, 1).unwrap_or(0.0) as f32, p[1] + num(args, 2).unwrap_or(0.0) as f32, p[2] + num(args, 3).unwrap_or(0.0) as f32];
             let cell = g.cell_of(FormId::PLAYER_REF);
             crate::functions::refs::put_ref(g, r, cell, pos, None);
+            g.note_player_stand_in(r, pos, Some(ret.start));
             yes(true)
         }
         // MoveToMarkerWithFade after the delay [documented].

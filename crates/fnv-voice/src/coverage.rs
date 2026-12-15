@@ -101,7 +101,7 @@ pub fn coverage(bank: &VoiceBank, lengths: bool) -> Value {
     ids.sort_unstable();
     for id in ids {
         let line = &ix.lines[&id];
-        let pi = (id >> 24) as usize;
+        let pi = ix.owner_at(id).map_or(usize::MAX, |(pi, _)| pi);
         let plugin = ix.plugin_of(id).unwrap_or("?").to_ascii_lowercase();
         total.lines += 1;
         per_plugin.entry(pi).or_default().lines += 1;
@@ -166,7 +166,7 @@ pub fn coverage(bank: &VoiceBank, lengths: bool) -> Value {
 
     // ---- sounds no line names ----------------------------------------------------------
     let line_ids: HashSet<(String, u32)> =
-        ix.lines.keys().map(|id| (ix.plugin_of(*id).unwrap_or("?").to_ascii_lowercase(), id & 0x00FF_FFFF)).collect();
+        ix.lines.keys().map(|id| ix.owner(*id).map_or(("?".to_string(), id & 0x00FF_FFFF), |(p, low)| (p.to_ascii_lowercase(), low))).collect();
     let mut unclaimed: BTreeMap<String, u64> = BTreeMap::new();
     for ((plugin, stem), voices) in &by_name {
         if claimed.contains(&(plugin.clone(), stem.clone())) {

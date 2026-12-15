@@ -202,6 +202,28 @@ pub struct SceneMirror {
     /// literal ones ([`attach_model_literals`]) from the start, others from their first
     /// attachment on [design].
     wanted_models: HashSet<String>,
+    /// NVU-F local change 21: the translations and rotations scripts set on the nodes of
+    /// a reference whose tree the engine has not told (it is not drawn), by reference and
+    /// lower-case node name, for FireWeapon's node ([`untold_shot_node`]). Forgotten when
+    /// the engine tells the reference's tree (its drawn model has them then) and on
+    /// Update3D (the model is read from its file again) [design].
+    untold_sets: HashMap<(FormId, String), UntoldSet>,
+}
+
+/// NVU-F local change 21: what scripts set on one node of a reference not drawn
+/// ([`SceneMirror::untold_sets`]), in the mirror's units (`SceneNode`).
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+struct UntoldSet {
+    translation: Option<[f32; 3]>,
+    rotation: Option<[f32; 3]>,
+}
+
+/// NVU-F local change 21: where a shot of a reference not drawn leaves and, when a script
+/// turned its node, which way ([`untold_shot_node`]), game space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShotNode {
+    pub origin: [f32; 3],
+    pub aim: Option<[f32; 3]>,
 }
 
 /// A runtime node in one drawn model ([`SceneMirror::inserted`]).
@@ -312,6 +334,48 @@ impl SceneMirror {
         let key = model_key(model);
         self.wanted_models.remove(&key);
         self.model_nodes.insert(key, nodes);
+    }
+
+    /// NVU-F local change 21: a model file's nodes as the engine read them
+    /// ([`SceneMirror::set_model_nodes`]); `None` until then, asked for now [design].
+    fn file_nodes(&mut self, model: &str) -> Option<Vec<SceneNode>> {
+        let key = model_key(model);
+        match self.model_nodes.get(&key) {
+            Some(nodes) => Some(nodes.clone()),
+            None => {
+                self.wanted_models.insert(key);
+                None
+            }
+        }
+    }
+
+    /// NVU-F local change 21: asks the engine for a model file's nodes unless known
+    /// ([`SceneMirror::file_nodes`]).
+    fn ask_file_nodes(&mut self, model: &str) {
+        let key = model_key(model);
+        if !self.model_nodes.contains_key(&key) {
+            self.wanted_models.insert(key);
+        }
+    }
+
+    /// NVU-F local change 21: a script's translation or rotation of a node of `r` while the
+    /// engine tells no tree of it ([`SceneMirror::untold_sets`]).
+    fn note_untold_set(&mut self, r: FormId, node: &str, translation: Option<[f32; 3]>, rotation: Option<[f32; 3]>) {
+        let set = self.untold_sets.entry((r, node.to_ascii_lowercase())).or_default();
+        if translation.is_some() {
+            set.translation = translation;
+        }
+        if rotation.is_some() {
+            set.rotation = rotation;
+        }
+    }
+
+    /// NVU-F local change 21: the node sets of `r` are gone: its model is read again
+    /// (Update3D) or the engine tells its tree.
+    pub(crate) fn forget_untold_sets(&mut self, r: FormId) {
+        if !self.untold_sets.is_empty() {
+            self.untold_sets.retain(|(x, _), _| *x != r);
+        }
     }
 
     /// AttachModel's model shown in `r`'s `view` tree at once under `target`: its nodes
@@ -458,6 +522,10 @@ impl SceneMirror {
     /// Publish one model without replacing the other player rig's tree.
     pub fn set_tree_for(&mut self, r: FormId, view: ModelView, mut nodes: Vec<SceneNode>) {
         let view = self.resolve_view(r, view);
+        // NVU-F local change 21: drawn now, its tree holds what scripts set.
+        if view == ModelView::Reference {
+            self.forget_untold_sets(r);
+        }
         // An explicit legacy publication deliberately opts this host back out.
         self.identified.remove(&(r, view));
         for ((ir, iv, name), (_, state)) in self.inserted.iter_mut() {
@@ -701,6 +769,13 @@ impl SceneMirror {
                     SceneEdit::Scale { v, .. } => t[i].scale = *v,
                     _ => {}
                 }
+            }
+        } else if self.resolve_view(r, view) == ModelView::Reference {
+            // NVU-F local change 21: kept for FireWeapon's node of one not drawn.
+            match &e {
+                SceneEdit::Translation { v, .. } => self.note_untold_set(r, &node, Some(*v), None),
+                SceneEdit::Rotation { v, .. } => self.note_untold_set(r, &node, None, Some(*v)),
+                _ => {}
             }
         }
         self.queue_for(view, e);
@@ -1099,6 +1174,57 @@ pub(crate) fn node_world(g: &mut Game, r: FormId, node: &str) -> Option<[f32; 3]
     node_place(g, r, node, true).map(|(p, _)| p)
 }
 
+/// NVU-F local change 21: asks the engine now for the nodes of `r`'s model file, ahead of a
+/// FireWeapon from `r` ([`untold_shot_node`]): a reference put to stand in for the player
+/// fires in a later frame (B42 Melee Bash), and the engine reads a file asked for by then.
+pub(crate) fn ask_model_nodes(g: &mut Game, r: FormId) {
+    if let Some(model) = model_of(g, r) {
+        g.scene.ask_file_nodes(&model);
+    }
+}
+
+/// NVU-F local change 21: FireWeapon's node of a reference the engine tells no tree of (it
+/// is not drawn): the node of the model file ([`SceneMirror::file_nodes`]), with what
+/// scripts set on the nodes ([`SceneMirror::untold_sets`]) over the file's values, placed
+/// through the nodes above it, the root's own transform left out (the reference's replaces
+/// it [observed: docs/spec-notes/world.md §4]), then by the reference's position, angles
+/// ([`drawn`], world.md §4) and scale. The aim is the node's +Y [hypothesis], and only when
+/// a script turned a node on the way: a file's own turn is not taken as an aim (the
+/// pitching machine's ProjectileNode is turned about 90° in its file) [design]. `None` when
+/// the engine tells the tree (the caller's [`node_place`] then), or the model's nodes are
+/// not read yet (asked for now), or the model has no such node below its root.
+pub(crate) fn untold_shot_node(g: &mut Game, r: FormId, node: &str) -> Option<ShotNode> {
+    if g.scene.tree_for(r, ModelView::Reference).is_some() {
+        return None;
+    }
+    let model = model_of(g, r)?;
+    let nodes = g.scene.file_nodes(&model)?;
+    let mut i = find(&nodes, node)?;
+    nodes[i].parent?;
+    let local = |k: usize| {
+        let n = &nodes[k];
+        let set = g.scene.untold_sets.get(&(r, n.name.to_ascii_lowercase())).copied().unwrap_or_default();
+        let angles = set.rotation.unwrap_or(n.rotation);
+        (set.translation.unwrap_or(n.translation), drawn(angles.map(f32::to_radians)), n.scale, set.rotation.is_some())
+    };
+    let (mut pos, mut rot, _, mut turned) = local(i);
+    for _ in 0..nodes.len() {
+        let Some(p) = nodes[i].parent.filter(|&p| p != i && nodes.get(p).is_some_and(|n| n.parent.is_some())) else { break };
+        let (pt, pr, ps, set) = local(p);
+        pos = apply(&pr, pos.map(|x| x * ps));
+        pos = [pos[0] + pt[0], pos[1] + pt[1], pos[2] + pt[2]];
+        rot = mul(&pr, &rot);
+        turned |= set;
+        i = p;
+    }
+    let (rp, ra) = g.ref_pos_rot(r)?;
+    let s = crate::functions::scale_of(g, r) as f32;
+    let rr = drawn(ra);
+    let off = apply(&rr, pos.map(|x| x * s));
+    let aim = turned.then(|| apply(&mul(&rr, &rot), [0.0, 1.0, 0.0]));
+    Some(ShotNode { origin: [rp[0] + off[0], rp[1] + off[1], rp[2] + off[2]], aim })
+}
+
 /// Shows only the `show`th child of the node of that name (none for a place past the
 /// children), each child addressed by its place under the node, not by its name; the
 /// engine gets one [`SceneEdit::ChildFlags`] per child. `false` without the tree or the
@@ -1390,6 +1516,10 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 if let Some(i) = find(t, &node) {
                     if name == "setnifblocktranslation" { t[i].translation = v } else { t[i].rotation = v }
                 }
+            } else if g.scene.resolve_view(r, view) == ModelView::Reference {
+                // NVU-F local change 21: kept for FireWeapon's node of one not drawn.
+                let translation = name == "setnifblocktranslation";
+                g.scene.note_untold_set(r, &node, translation.then_some(v), (!translation).then_some(v));
             }
             g.scene.queue_for(view, if name == "setnifblocktranslation" { SceneEdit::Translation { r, node, v } } else { SceneEdit::Rotation { r, node, v } });
             zero

@@ -98,6 +98,50 @@ pub struct ObjectAnims {
     /// the engine finds the newer one is not in the object's model
     /// ([`ObjectAnims::not_in_model`]). Not saved.
     replaced: HashMap<FormId, (u16, String)>,
+    /// NVU-F local change 25: the actors a movement group played by a script walks, as
+    /// the engine found it in their clips ([`ScriptMove`]). Not saved: the engine tells it
+    /// again from the group asked.
+    moves: HashMap<FormId, ScriptMove>,
+}
+
+/// NVU-F local change 25: a movement group (`Forward`, `FastBackward`, …) a script plays on
+/// an actor walks the actor the way the group goes, at its clip's pace, until the actor
+/// plays something else (`fnv_ai` walks it; `nvforever` actor_groups.rs tells it)
+/// [hypothesis: the original moves an actor by its movement clip's root motion; its
+/// creatures move at their clips' root-motion pace (docs/spec-notes/actors.md §8.10), and
+/// rideable-creature mods move their mounts with nothing but `PlayGroup Forward` and
+/// `SetAngle`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScriptMove {
+    /// The way it goes from its heading, radians clockwise: 0 ahead, π behind, −π/2 to
+    /// its left, π/2 to its right.
+    pub bearing: f32,
+    /// A run (`Fast…`), else a walk.
+    pub fast: bool,
+    /// The group's clip pace against its stance's forward clip of the same gait (1 for
+    /// `Forward` and `FastForward`).
+    pub share: f32,
+}
+
+impl ScriptMove {
+    /// The movement group spelt `name` (any case): its bearing and whether it runs.
+    /// `None` for any other group (`Idle`, the turns, attacks …).
+    pub fn of_group(name: &str) -> Option<(f32, bool)> {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        let n = name.to_ascii_lowercase();
+        let (fast, way) = match n.strip_prefix("fast") {
+            Some(rest) => (true, rest),
+            None => (false, n.as_str()),
+        };
+        let bearing = match way {
+            "forward" => 0.0,
+            "backward" => PI,
+            "left" => -FRAC_PI_2,
+            "right" => FRAC_PI_2,
+            _ => return None,
+        };
+        Some((bearing, fast))
+    }
 }
 
 impl ObjectAnims {
@@ -118,6 +162,7 @@ impl ObjectAnims {
     /// yet are dropped and the engine is told to stop its group.
     pub fn reset(&mut self, on: FormId) {
         self.playing.remove(&on);
+        self.moves.remove(&on);
         self.traced.remove(&on);
         self.asked.remove(&on);
         self.replaced.remove(&on);
@@ -178,6 +223,25 @@ impl ObjectAnims {
     /// The group `on` plays, as last told.
     pub fn playing(&self, on: FormId) -> Option<u16> {
         self.playing.get(&on).copied()
+    }
+
+    /// NVU-F local change 25: the engine says actor `on` walks by a movement group a script
+    /// plays on it (`None`: it no longer does).
+    pub fn set_script_move(&mut self, on: FormId, m: Option<ScriptMove>) {
+        match m {
+            Some(m) => {
+                self.moves.insert(on, m);
+            }
+            None => {
+                self.moves.remove(&on);
+            }
+        }
+    }
+
+    /// NVU-F local change 25: the movement group a script plays on actor `on` and walks it
+    /// by, as the engine last told ([`ScriptMove`]).
+    pub fn script_move(&self, on: FormId) -> Option<ScriptMove> {
+        self.moves.get(&on).copied()
     }
 }
 
@@ -289,6 +353,8 @@ pub fn play_group(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 pub fn skip_anim(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let on = ctx.subject()?;
     g.anims.set_playing(on, None);
+    // NVU-F local change 25: a walk by a movement group stops with its group.
+    g.anims.set_script_move(on, None);
     g.anims.requests.retain(|r| r.on != on);
     g.set_idle_playing(on, None);
     g.idle_requests.retain(|r| r.actor != on);
@@ -395,5 +461,37 @@ mod tests {
         assert_eq!(a.playing(FormId(5)), Some(3));
         a.set_playing(FormId(5), None);
         assert_eq!(a.playing(FormId(5)), None);
+    }
+
+    /// NVU-F local change 25: the movement groups and their ways; others are not moves.
+    #[test]
+    fn script_move_groups() {
+        use std::f32::consts::{FRAC_PI_2, PI};
+        assert_eq!(ScriptMove::of_group("Forward"), Some((0.0, false)));
+        assert_eq!(ScriptMove::of_group("forward"), Some((0.0, false)));
+        assert_eq!(ScriptMove::of_group("FastForward"), Some((0.0, true)));
+        assert_eq!(ScriptMove::of_group("Backward"), Some((PI, false)));
+        assert_eq!(ScriptMove::of_group("FASTBACKWARD"), Some((PI, true)));
+        assert_eq!(ScriptMove::of_group("Left"), Some((-FRAC_PI_2, false)));
+        assert_eq!(ScriptMove::of_group("FastRight"), Some((FRAC_PI_2, true)));
+        for not in ["Idle", "TurnLeft", "TurnRight", "Fast", "", "DodgeForward", "AttackLeft", "JumpForward"] {
+            assert_eq!(ScriptMove::of_group(not), None, "{not}");
+        }
+    }
+
+    /// NVU-F local change 25: a script move is kept per actor until cleared or reset.
+    #[test]
+    fn script_moves_kept_and_reset() {
+        let mut a = ObjectAnims::default();
+        let m = ScriptMove { bearing: 0.0, fast: true, share: 1.0 };
+        assert_eq!(a.script_move(FormId(7)), None);
+        a.set_script_move(FormId(7), Some(m));
+        assert_eq!(a.script_move(FormId(7)), Some(m));
+        assert_eq!(a.script_move(FormId(8)), None);
+        a.set_script_move(FormId(7), None);
+        assert_eq!(a.script_move(FormId(7)), None);
+        a.set_script_move(FormId(7), Some(m));
+        a.reset(FormId(7));
+        assert_eq!(a.script_move(FormId(7)), None);
     }
 }

@@ -336,17 +336,24 @@ impl Furnishings {
 
     /// Decide how `who`, standing at `from` (game space), uses `furniture`. `game`
     /// answers the idle conditions that are about the game's state ([`game_value`]).
-    fn plan(&mut self, world: &WorldData, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
+    ///
+    /// `created`: the reference's pose in play when the load order does not place it (a
+    /// bed set down from the inventory by `PlaceAtMe`), [`created_pose`].
+    #[allow(clippy::too_many_arguments)]
+    fn plan(&mut self, world: &WorldData, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World, created: Option<CreatedPose>) -> Result<Plan, PlanError> {
         let missing = |what: &str| refused(Refusal::MissingContent, what);
-        let placed = world.index.placement(world.lo, world.schema, furniture).ok_or_else(|| missing("no such reference"))?;
-        let base = placed.base.ok_or_else(|| missing("no base"))?;
+        let placed = match world.index.placement(world.lo, world.schema, furniture) {
+            Some(p) => CreatedPose { base: p.base.ok_or_else(|| missing("no base"))?, position: p.position, rotation_z: p.rotation[2], scale: p.scale },
+            None => created.ok_or_else(|| missing("no such reference"))?,
+        };
+        let base = placed.base;
         let record = self.bases.get(&base).ok_or_else(|| missing("not furniture"))?.clone();
         let model = record.model.clone().ok_or_else(|| missing("the furniture has no model"))?;
         let markers = self.markers(&ctx.models.data, &model);
         if markers.is_empty() {
             return Err(missing(&format!("{model} has no furniture markers")));
         }
-        let points = furn::entry_points(&markers, placed.position, placed.rotation[2], placed.scale);
+        let points = furn::entry_points(&markers, placed.position, placed.rotation_z, placed.scale);
         // One user per reference, except where every marker is a seat of its own
         // (benches, stools around a table) [design, furniture.md §5].
         let seats = points.len() > 1 && points.iter().all(|p| matches!(p.marker_id, 14 | 15));
@@ -700,7 +707,7 @@ pub fn drive_actors(
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
         let game = GameAnswers::new(&mut script, who.reference);
-        let plan = f.plan(&world, &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
+        let plan = f.plan(&world, &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p), None).and_then(|p| {
             // A clip that does not fit is refused here rather than posed wrongly, before
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
@@ -996,6 +1003,29 @@ fn root_at(frame: &Frame, clip: &Clip, t: f32) -> [f32; 3] {
     frame.point([p[0], p[1], 0.0])
 }
 
+/// Where a piece of furniture stands, for [`Furnishings::plan`]: its base, place, turn
+/// about the up axis (radians) and scale.
+#[derive(Clone, Copy, Debug)]
+struct CreatedPose {
+    base: u32,
+    position: [f32; 3],
+    rotation_z: f32,
+    scale: f32,
+}
+
+/// NVU-F local change 19: the pose in play of a reference the load order does not place
+/// (one a script created, such as NV Animated Portable Bed's bed set down from the
+/// inventory by `PlaceAtMe`). Its "Sleep" button activates the bed, and the player's use
+/// stopped at "no such reference": nothing happened [observed: the owner's play log,
+/// 2026-12-13]. The reference's state holds its base, place, turn and SetScale's scale
+/// (`fnv_game::functions::scale_of`) [design].
+fn created_pose(script: Option<&ScriptState>, reference: u32) -> Option<CreatedPose> {
+    let g = &script?.rt.as_ref()?.game;
+    let r = FormId(reference);
+    let s = g.world.peek(r)?;
+    Some(CreatedPose { base: s.base.0, position: s.pos, rotation_z: s.rot[2], scale: fnv_game::functions::scale_of(g, r) as f32 })
+}
+
 /// The player's use of furniture: start it on activation, advance it, end it.
 #[allow(clippy::too_many_arguments)]
 pub fn drive_player(
@@ -1021,13 +1051,14 @@ pub fn drive_player(
     let who = Who { reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, female: body_state.female().unwrap_or(false) };
     let st = &mut *state_;
     for UseFurniture { reference } in asked.read().copied() {
+        let created = created_pose(script.as_deref(), reference);
         let game = GameAnswers::new(&mut script, who.reference);
         match &mut st.using {
             // Activating the furniture one is on: get up (not under the player's Activate
             // Doesn't Stand Up tweak, docs/design/tweaks.md).
             Some(u) if u.plan.furniture == reference => seat.leave |= !nvf_play::tweaks::SEAT_KEEPS_ON_ACTIVATE.load(std::sync::atomic::Ordering::Relaxed),
             Some(_) => {}
-            None => match f.plan(&world, &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)) {
+            None => match f.plan(&world, &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p), created) {
                 // Beds as seats: the player lies down as a sleeping actor does [owner
                 // request 2026-10-10], and once lying the Sleep menu opens (below).
                 Ok(plan) => {
@@ -1198,6 +1229,32 @@ pub fn report(mut exit: MessageReader<AppExit>, f: Res<Furnishings>) {
 mod tests {
     use super::*;
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+    /// NVU-F local change 19: a bed a script set down (PlaceAtMe, as NV Animated Portable
+    /// Bed's) gives the furniture plan its base, place, turn and SetScale's scale; a
+    /// reference the game does not hold, or no game, gives nothing [design].
+    #[test]
+    fn a_created_bed_has_a_pose_for_the_plan() {
+        use nvf_play::script::ScriptState;
+        const BED: u32 = 0x0000_0900;
+        let record = |sig: &[u8], flags: u32, id: u32, payload: &[u8]| {
+            [sig, &(payload.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], payload].concat()
+        };
+        let header = [b"HEDR".as_slice(), &12u16.to_le_bytes(), &1.34f32.to_le_bytes(), &0i32.to_le_bytes(), &0x800u32.to_le_bytes()].concat();
+        let mut bytes = record(b"TES4", 1, 0, &header);
+        let bed = record(b"FURN", 0, BED, &[]);
+        bytes.extend([b"GRUP".as_slice(), &((24 + bed.len()) as u32).to_le_bytes(), b"FURN", &0i32.to_le_bytes(), &[0; 8], &bed].concat());
+        let plugin = fnv_esm::Plugin::parse(&bytes, "BedFixture.esm".into()).unwrap();
+        let mut script = ScriptState::over_plugins(&[plugin]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let placed = game.world.place(FormId(BED), None, [10.0, 20.0, 30.0], [0.0, 0.0, 1.5], 1).unwrap();
+        game.world.get(placed).unwrap().scale = Some(1.3);
+        let pose = created_pose(Some(&script), placed.0).expect("a pose for the created bed");
+        assert_eq!((pose.base, pose.position, pose.rotation_z), (BED, [10.0, 20.0, 30.0], 1.5));
+        assert!((pose.scale - 1.3).abs() < 1e-6, "{}", pose.scale);
+        assert!(created_pose(Some(&script), 0x00AB_CDEF).is_none());
+        assert!(created_pose(None, placed.0).is_none());
+    }
 
     /// The idle picker asks the game about the actor itself (#5844): its factions and its
     /// procedure come from the game's own condition functions; without a game nothing is

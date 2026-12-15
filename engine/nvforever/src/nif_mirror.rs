@@ -385,7 +385,27 @@ fn compute_node_bounds(
 /// and the particle systems.
 /// With the simulation: the played world, where the references stand (outside a game turn
 /// the game's own world is a stand-in, `nvf_play::script::with_world`).
-type Extra<'w, 's> = (Query<'w, 's, &'static GlobalTransform>, Query<'w, 's, &'static Aabb>, Option<ResMut<'w, crate::particles::Particles>>, Option<Res<'w, crate::world::WorldData>>, Option<Res<'w, nvf_play::sim::SimState>>);
+type Extra<'w, 's> = (Query<'w, 's, &'static GlobalTransform>, Query<'w, 's, &'static Aabb>, Option<ResMut<'w, crate::particles::Particles>>, Option<Res<'w, crate::world::WorldData>>, Option<Res<'w, nvf_play::sim::SimState>>, PlaceRoots<'w, 's>);
+
+/// NVU-F local change 26: the world roots (`World`, `Staged world`), under which the game's
+/// space is.
+type PlaceRoots<'w, 's> = Query<'w, 's, (), With<crate::place_layers::PlaceRoot>>;
+
+/// NVU-F local change 26: an entity's place in the game's space from this frame's
+/// transforms: its own and its parents' up to a world root (`crate::world::setup_root`);
+/// `None` when it does not hang under one.
+fn game_space(e: Entity, nodes: &NodeQuery, parents: &Query<&ChildOf>, place_roots: &PlaceRoots) -> Option<bevy::math::Affine3A> {
+    let mut m = bevy::math::Affine3A::IDENTITY;
+    let mut at = e;
+    for _ in 0..256 {
+        if place_roots.contains(at) {
+            return Some(m);
+        }
+        m = nodes.get(at).ok()?.1.compute_affine() * m;
+        at = parents.get(at).ok()?.parent();
+    }
+    None
+}
 
 /// Each named shape's NiMaterialProperty values in a model file (under meshes), in
 /// GetMaterialPropertyValue's order: specular R G B, emissive R G B, glossiness, alpha,
@@ -1237,7 +1257,7 @@ fn mirror_game_impl(
     mem: &mut Memory,
     (data, drawn, mut assets): Materials,
     (shapes, meshes): Shapes,
-    (globals, boxes, mut particles, world, sim): Extra,
+    (globals, boxes, mut particles, world, sim, place_roots): Extra,
     dropped: Dropped,
     visual_cache: Option<&VisualRootCache>,
 ) {
@@ -1744,12 +1764,27 @@ fn mirror_game_impl(
             // first-person node's world position was the player's feet [observed: B42
             // True Leaning's `B42TLCamB` at the feet, its sideways ray along the ground].
             let posed = rigs.1.as_deref().filter(|_| r == FormId::PLAYER_REF).and_then(|p| p.posed_root(view == ModelView::FirstPerson));
-            let placed = sim.as_deref().and_then(|s| s.world.peek(r)).map(|s| (s.pos, s.rot));
-            let root_told = posed.zip(placed).map(|(p, (rp, ra))| {
-                let rr = Quat::from_euler(EulerRot::ZYX, ra[2], ra[1], ra[0]);
-                Transform { translation: rr.inverse() * (p.translation - Vec3::from(rp)), rotation: rr.inverse() * p.rotation, scale: p.scale }
-            });
+            // NVU-F local change 26: without the simulation (tests), the game's own world.
+            let placed = match sim.as_deref() {
+                Some(s) => s.world.peek(r).map(|s| (s.pos, s.rot)),
+                None => game.world.peek(r).map(|s| (s.pos, s.rot)),
+            };
             let rig = index.rig_names_ref(r.0, view);
+            // NVU-F local change 26: an NPC's or a creature's rig root is told in the
+            // reference's own frame too. Its entity stands in the game's space under a world
+            // root (or a cell's entity under it) at the reference's place, and the node's world
+            // position added that place again: SynchronizePosition put Um Mounts III's rider
+            // at about twice the giant cazador's place, 8,500 units up in the sky
+            // [observed: play log 2026-12-14, the cazador at (-69943, 3469, 8356), the player
+            // put at (-1436, -11008, 16828)].
+            let actor_root = (r != FormId::PLAYER_REF && rig.root == Some(root)).then(|| game_space(root, &nodes, &parents, &place_roots)).flatten();
+            let root_told = posed.map(|p| (p.translation, p.rotation, p.scale)).or_else(|| actor_root.map(|g| {
+                let (scale, rotation, translation) = g.to_scale_rotation_translation();
+                (translation, rotation, scale)
+            })).zip(placed).map(|((t, q, s), (rp, ra))| {
+                let rr = Quat::from_euler(EulerRot::ZYX, ra[2], ra[1], ra[0]);
+                Transform { translation: rr.inverse() * (t - Vec3::from(rp)), rotation: rr.inverse() * q, scale: s }
+            });
             let walked = walk_ref(root, &nodes, &rig);
             // Fast path: when no edits/holds touched `r`, no particle systems live on `r`,
             // the same root/root_told/node-count/data-availability were already published to

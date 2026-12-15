@@ -284,15 +284,34 @@ pub(super) fn get_armor_rating_upper_body(g: &mut Game, ctx: &Ctx, _a: &Args) ->
 /// ProjectileNode is 70 units up at the wheels [observed: Traps\PitchingMachine01.NIF])
 /// [hypothesis: the original starts the shot there, as the node's name says].
 /// The shot is the engine's: the request waits in `Game::combat_requests`
-/// (`CombatRequest::Fire`). Not done [engineering choice, noted]: the node's aim, the
-/// player's ammunition and spread; the fired weapon's enchantments and on-hit blocks do
-/// not take effect [documented], and none run here.
+/// (`CombatRequest::Fire`). Not done [engineering choice, noted]: the player's ammunition
+/// and spread; the fired weapon's enchantments and on-hit blocks do not take effect
+/// [documented], and none run here.
+///
+/// NVU-F local change 21: a reference the engine does not draw (no tree told) fires from
+/// the node as its model file has it, with the transforms scripts set on its nodes over
+/// the file's (`nif_blocks::untold_shot_node`), and along the node when a script turned
+/// it [hypothesis: B42 Melee Bash moves and turns its ray caster's ProjectileNode before
+/// each FireWeapon, to fan its bash rays and pitch them at what the player looks at; the
+/// caster, a hidden marker, was never drawn, so its rays all left its centre level,
+/// play log 2026-12-13]. A drawn one's node keeps its place only, as before.
+///
+/// NVU-F local change 20: a reference standing in for the player, put at the player's eye
+/// or inside the player's body (`Game::stands_in_for_player`), fires a shot that passes
+/// the player's body.
 pub fn fire_weapon(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let from = ctx.subject()?;
     let weapon = a.form(0)?;
     let actor = from == FormId::PLAYER_REF || matches!(super::base_of(g, from).and_then(|b| g.data.sig(b)).as_ref(), Some(b"NPC_") | Some(b"CREA"));
-    let muzzle = (!actor).then(|| crate::nif_blocks::node_place(g, from, PROJECTILE_NODE, true).map(|(p, _)| p)).flatten();
-    g.combat_requests.push(crate::combat::CombatRequest::Fire { from, weapon, muzzle });
+    let (muzzle, aim) = if actor {
+        (None, None)
+    } else if let Some((p, _)) = crate::nif_blocks::node_place(g, from, PROJECTILE_NODE, true) {
+        (Some(p), None)
+    } else {
+        crate::nif_blocks::untold_shot_node(g, from, PROJECTILE_NODE).map_or((None, None), |n| (Some(n.origin), n.aim))
+    };
+    let passes_player = !actor && g.stands_in_for_player(from);
+    g.combat_requests.push(crate::combat::CombatRequest::Fire { from, weapon, muzzle, aim, passes_player });
     none()
 }
 

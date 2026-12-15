@@ -1048,8 +1048,8 @@ fn json_form(g: &Game, s: &str) -> Option<u32> {
     let rest = s.strip_prefix('@')?;
     let (file, id) = rest.rsplit_once(':')?;
     let id = u32::from_str_radix(id.trim(), 16).ok()?;
-    let index = g.data.load_order.iter().position(|p| p.eq_ignore_ascii_case(file.trim()));
-    Some(index.map_or(0, |i| ((i as u32) << 24) | (id & 0x00FF_FFFF)))
+    let index = g.data.plugin_position(file);
+    Some(index.map_or(0, |i| g.data.form_in_plugin(i, id).0))
 }
 
 /// A JSON value as a script value: an object a string map, an array an array, numbers
@@ -1087,8 +1087,8 @@ fn xval_to_json(g: &Game, v: &XVal, depth: usize) -> serde_json::Value {
         XVal::Num(x) => serde_json::Number::from_f64(*x).map_or(J::Null, J::Number),
         XVal::Str(s) => J::String(s.clone()),
         XVal::Ref(0) => J::Null,
-        XVal::Ref(r) => match g.data.load_order.get((r >> 24) as usize) {
-            Some(p) => J::String(format!("@{p}:{:08X}", r & 0x00FF_FFFF)),
+        XVal::Ref(r) => match g.data.form_owner(fnv_sim::FormId(*r)).and_then(|(pi, low)| Some((g.data.load_order.get(pi)?, low))) {
+            Some((p, low)) => J::String(format!("@{p}:{low:08X}")),
             None => J::Null,
         },
         XVal::Array(id) => {

@@ -284,9 +284,13 @@ pub fn statement(l: &Line) -> Result<Statement, ParseError> {
     // in an event handler's lambda and `xkR = ar_null` after it], and an `if` / `elseif` /
     // `set` line that uses extender syntax (`if TestExpr ref r = …`) [documented: Inline
     // variable declaration].
+    // NVU-F local change 3: so may a TestExpr line's expression without parentheses
+    // (`TestExpr array_var a = Call …`) [documented: TestExpr takes any line; Inline
+    // variable declaration; observed: SD_RadiantInfinium.esp ships such a line with
+    // compiled bytes in a function its radiant quests call].
     let mut kw = kw;
     let decls = match &mut kw {
-        Kw::Call(_) if toks.iter().any(|t| t.kind == Kind::Open) => inline_decls(&mut xtokens(&l.text)),
+        Kw::Call(_) if toks.iter().any(|t| t.kind == Kind::Open) || is_test_expr(toks) => inline_decls(&mut xtokens(&l.text)),
         Kw::Decl { init: Some(x), .. } => {
             if x.len() > 2 {
                 let mut rhs = x.split_off(2);
@@ -301,6 +305,11 @@ pub fn statement(l: &Line) -> Result<Statement, ParseError> {
         _ => Vec::new(),
     };
     Ok(Statement { line: l.no, kw, text: l.text.clone(), decls })
+}
+
+/// A `TestExpr` call line, whose one parameter is a whole expression (NVU-F local change 3).
+pub(crate) fn is_test_expr(toks: &[Tok]) -> bool {
+    toks.first().is_some_and(|t| t.text.eq_ignore_ascii_case("testexpr"))
 }
 
 /// The inline declarations of an extender line, taken out of its tokens: a type word right

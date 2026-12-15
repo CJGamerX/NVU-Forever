@@ -322,6 +322,22 @@ pub trait Host {
     fn mod_name(&mut self, _index: u32) -> Option<String> {
         None
     }
+    /// The form with object ID `low` of the plugin a mod index names (BuildRef,
+    /// GetFormFromMod). The index is the top byte of the plugin's forms up to 255 plugins;
+    /// a host whose load order packs its tail (NVU-F) maps it through the plugin.
+    fn form_in_mod(&mut self, index: u32, low: u32) -> Option<u32> {
+        (index < 0x100).then_some((index << 24) | (low & 0x00FF_FFFF))
+    }
+    /// GetSourceModIndex of a form below the run-time slots (0xFE, 0xFF): its top byte up
+    /// to 255 plugins.
+    fn source_mod_index(&mut self, form: u32) -> u32 {
+        form >> 24
+    }
+    /// A form's plugin file name and its object ID in that plugin's file (RefToString):
+    /// the top byte's plugin and the low 24 bits up to 255 plugins.
+    fn form_label(&mut self, form: u32) -> (String, u32) {
+        (self.mod_name(form >> 24).unwrap_or_default(), form & 0x00FF_FFFF)
+    }
     /// A decoded record field (JIP's trait getters, jip-records.md): subrecord `sub`,
     /// field path `path`; a number, a form or a string.
     fn record_field(&mut self, _form: u32, _sub: &str, _path: &str) -> Option<XVal> {
@@ -3629,7 +3645,7 @@ impl Vm<'_, '_> {
                 // TempCloneForm].
                 // No form: -1 [observed: nvse-fourth, GetSourceModIndex of a runtime query's
                 // GetCurrentScript].
-                XVal::Num(f.map_or(-1.0, |f| if f >> 24 >= 0xFE { 255.0 } else { f64::from(f >> 24) }))
+                XVal::Num(f.map_or(-1.0, |f| if f >> 24 >= 0xFE { 255.0 } else { f64::from(self.host.source_mod_index(f)) }))
             }
             // The extender's math [documented: each page; the trigonometric functions in
             // degrees, observed: `Sin 90 > 0.5` is 1 in the original game].

@@ -96,10 +96,10 @@ fn form_text(g: &Game, s: &str) -> XVal {
         if plugin.is_empty() {
             return None;
         }
-        let Some(i) = g.data.load_order.iter().position(|p| p.eq_ignore_ascii_case(plugin)) else {
+        let Some(i) = g.data.plugin_position(plugin) else {
             return Some(0);
         };
-        let id = ((i as u32) << 24) | local;
+        let id = g.data.form_in_plugin(i, local).0;
         (g.data.sig(FormId(id)).is_some() || id == FormId::PLAYER_REF.0).then_some(id)
     });
     match parsed {
@@ -380,7 +380,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             out.push_str("---Load order---\r\n");
             for (i, p) in g.data.load_order.iter().enumerate() {
-                let _ = write!(out, "{i:02X} ({i}):{p}\r\n");
+                let m = g.data.mod_index_of_position(i);
+                let _ = write!(out, "{m:02X} ({m}):{p}\r\n");
             }
             out.push_str("---Load order end---\r\n");
             g.mod_files.write_root_text("SUPNVSE.log", out);

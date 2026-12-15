@@ -1375,7 +1375,7 @@ fn p1_session(
                         (Some(data), Some(sim), Some(play)) => {
                             let opening = fnv_game::split_premade::Opening::find(data, sim.refs);
                             let location = opening.outside.map(|o| nvf_play::console::place_name(&play.0, o.cell.0));
-                            Some(PremadeData { data, forms: sim.forms, plugins: nvf_play::save::plugin_list(&play.0), opening, location })
+                            Some(PremadeData { data, forms: sim.forms, plugins: nvf_play::save::plugin_list(&play.0), packed: nvf_play::save::packed_list(play.0.lo.slots()), opening, location })
                         }
                         _ => None,
                     };
@@ -1538,6 +1538,8 @@ struct PremadeData {
     data: &'static fnv_game::GameData,
     forms: &'static fnv_sim::FormStore,
     plugins: Vec<fnv_save::PluginEntry>,
+    /// Its plugins that share a FormID slot (NVU-F local change 1).
+    packed: Vec<fnv_save::PackedPlugin>,
     /// Doc Mitchell's opening done, for the premades' defaults.
     opening: fnv_game::split_premade::Opening,
     /// The name of the place outside Doc Mitchell's house, for the load list.
@@ -1765,7 +1767,7 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
     let saves = p2_home.join("saves");
     let Some(game) = game else { return Err("the game's data is not loaded yet".into()) };
     // The base of them all: this game's newest save, read once.
-    let b = read_base(host_saves, &game.plugins)?;
+    let b = read_base(host_saves, &game.plugins, &game.packed)?;
     let mut made = Vec::new();
     let mut out = Vec::new();
     for (n, p) in PREMADES.iter().enumerate() {
@@ -1785,6 +1787,7 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
         h.player_name = p.name.to_string();
         h.level = 1;
         h.plugins = game.plugins.clone();
+        h.packed = game.packed.clone();
         // Its place: right outside Doc Mitchell's house (where a load starts it).
         if let Some(o) = game.opening.outside {
             h.place = fnv_save::Place { world: o.world.map(|w| w.0).or(h.place.world), interior: None, feet: o.pos, heading_deg: o.rot[2].to_degrees(), pitch_deg: 0.0 };
@@ -1803,6 +1806,7 @@ fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) 
     let mut h = b.header.clone();
     h.kind = fnv_save::SaveKind::Manual;
     h.plugins = game.plugins.clone();
+    h.packed = game.packed.clone();
     let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
     made.push(format!("{} ({})", continue_stem(), h.player_name));
     out.push(Generated { stem: continue_stem(), header: h, shot: b.shot.clone(), body: bytes });
@@ -1818,10 +1822,10 @@ struct Base {
 }
 
 /// This game's newest save, remapped to the load order running now.
-fn read_base(host_saves: &Path, plugins: &[fnv_save::PluginEntry]) -> Result<Base, String> {
+fn read_base(host_saves: &Path, plugins: &[fnv_save::PluginEntry], packed: &[fnv_save::PackedPlugin]) -> Result<Base, String> {
     let path = newest_save(host_saves).ok_or("no save for player 2's characters yet: save once first")?;
     let shot = fnv_save::read(&path).map(|f| f.shot).unwrap_or_default();
-    let (header, body, _) = nvf_play::save::read_for_load(&path, plugins)?;
+    let (header, body, _) = nvf_play::save::read_for_load_packed(&path, plugins, packed)?;
     Ok(Base { header, shot, body })
 }
 

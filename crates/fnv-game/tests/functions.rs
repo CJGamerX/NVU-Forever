@@ -1958,6 +1958,19 @@ fn script_function_audit_fixes() {
     call(&mut g, 0x1007, Some(ADULT_REF), &[ax('X'), n(120.0)]);
     assert_eq!(g.world.get(adult).unwrap().pos[0], 120.0);
     assert!(g.teleported.contains(&adult));
+    // NVU-F local change 25: SetAngle of an actor a movement group walks turns its walk
+    // and does not start it again; without a walk, or by SetPos, it starts again as before.
+    g.teleported.clear();
+    call(&mut g, 0x1009, Some(ADULT_REF), &[ax('Z'), n(45.0)]);
+    assert!(g.teleported.contains(&adult));
+    g.teleported.clear();
+    g.anims.set_script_move(adult, Some(fnv_game::anims::ScriptMove { bearing: 0.0, fast: false, share: 1.0 }));
+    call(&mut g, 0x1009, Some(ADULT_REF), &[ax('Z'), n(50.0)]);
+    assert!(!g.teleported.contains(&adult), "a walking actor's turn is its walk's");
+    assert!((g.world.get(adult).unwrap().rot[2] - 50f32.to_radians()).abs() < 1e-5);
+    call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Y'), n(10.0)]);
+    assert!(g.teleported.contains(&adult), "a SetPos still starts it again");
+    g.anims.set_script_move(adult, None);
     call(&mut g, 0x1009, Some(ACTI_REF), &[ax('Z'), n(90.0)]);
     assert!(g.turned.contains(&FormId(ACTI_REF)));
     g.turned.clear();

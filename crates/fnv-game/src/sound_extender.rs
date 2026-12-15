@@ -364,7 +364,7 @@ impl<'a> Resolver<'a> {
         // index) [design].
         let local24 = local_raw & 0x00FF_FFFF;
         if local24 != 0 {
-            let primary = ((pi as u32) << 24) | local24;
+            let primary = self.lo.slots().global(pi, local24);
             if self.is_live_record(primary) {
                 return Ok(FormId(primary));
             }

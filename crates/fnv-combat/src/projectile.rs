@@ -252,6 +252,15 @@ impl Projectile {
         }
     }
 
+    /// The projectile passes `actor` for the rest of its flight, as it passes its shooter.
+    /// NVU-F local change 18: a scripted shot that starts inside a body (B42 Melee Bash's
+    /// attack rays, fired from a marker at the player's head) passes that body [design].
+    pub fn pass_through(&mut self, actor: ActorId) {
+        if self.shooter != Some(actor) && !self.hit_actors.contains(&actor) {
+            self.hit_actors.push(actor);
+        }
+    }
+
     fn ignore(&self) -> Vec<ActorId> {
         self.shooter.iter().copied().chain(self.hit_actors.iter().copied()).collect()
     }

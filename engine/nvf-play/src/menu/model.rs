@@ -1117,6 +1117,9 @@ pub struct Applied {
     /// Power armour the player has no training for was refused: the runtime shows the
     /// game's message (`fnv_game::functions::refuse_power_armor`).
     pub power_armor_refused: bool,
+    /// NVU-F local change 10: armour with no body slots the player put on: not worn
+    /// (`fnv_sim` refuses it), but its OnEquip runs (`crate::script::Runtime::slotless_equips`).
+    pub slotless_equipped: Option<FormId>,
     /// Pickpocketing: items the player put into the victim's pocket, with their counts.
     pub given: Vec<(FormId, i32)>,
     /// Pickpocketing: the roll for this item failed, the victim noticed (the menu closes).
@@ -1199,6 +1202,25 @@ pub fn owned_loose(world: &World<'_>, merchant: FormId) -> Vec<FormId> {
 /// answers]. The reach, the merchant's cell, is as for [`owned_loose`] [hypothesis: the
 /// same observer check].
 pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions: &[FormId]) -> Vec<FormId> {
+    owned_stock_with(world, merchant, stock, factions, |_, _| false)
+}
+
+/// NVU-F local change 26: [`owned_stock`], with the containers the merchant owns in its
+/// cell that another plugin put there: `added(container, merchant)` tells whether the
+/// container comes from a plugin other than the merchant's own (`another_plugin`).
+///
+/// That is how mods stock a vendor with no script, faction or merchant container of
+/// their own [observed: a scan of the owner's 398 plugins, 2026-12-14: Um Mounts III's
+/// sack of mount deeds `UmMountSaleContainerChet`, owned by Chet (`GSChet`) and placed
+/// locked in his store, with nothing else that links it to him; Another Kick in the
+/// Head's, Ammo Crafting Schematics', Cowboy Coffee's, Classic Fallout Weapons
+/// Remastered's, Dragonskin Tactical Outfit's, Cyberware's and AQS Sackful of Hats' vendor
+/// containers, each owned by its vendor and placed in the vendor's cell: 72 containers at
+/// 31 vanilla vendors]. So the original sells from such a container [hypothesis: those
+/// mods' goods are sold nowhere else]. A container the merchant's own plugin placed in its cell
+/// (Blake's stand boxes, Claim the Mojave's shop crates) stays out, as #6193 decided
+/// [design].
+pub fn owned_stock_with(world: &World<'_>, merchant: FormId, stock: FormId, factions: &[FormId], added: impl Fn(FormId, FormId) -> bool) -> Vec<FormId> {
     let placed = world.placed;
     let (cell, base) = match world.peek(merchant) {
         Some(s) => (s.cell, s.base),
@@ -1225,10 +1247,17 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
         };
         // Moved: its cell now is not the one the plugin places it in.
         let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
-        let sold = owner.is_some_and(|o| factions.contains(&o) || (moved && (o == base || o == merchant)));
+        let sold = owner.is_some_and(|o| factions.contains(&o) || ((moved || added(r, merchant)) && (o == base || o == merchant)));
         sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
     });
     here
+}
+
+/// NVU-F local change 26: whether `container` comes from another plugin than `merchant`,
+/// by `origin` (the load position of the plugin a form belongs to: `GameData::form_owner`);
+/// not when either has none (made in play).
+pub fn another_plugin(origin: impl Fn(FormId) -> Option<usize>, container: FormId, merchant: FormId) -> bool {
+    matches!((origin(container), origin(merchant)), (Some(c), Some(m)) if c != m)
 }
 
 /// Add `container`'s rows ([`listing`]) to the merchant's column: each to a row of the
@@ -2782,6 +2811,12 @@ impl MenuModel {
                     Err(SimError::NoPowerArmorTraining(_)) => {
                         out.power_armor_refused = true;
                         return Ok(format!("Cannot wear {} without Power Armor Training", name(&r)));
+                    }
+                    // NVU-F local change 10: armour with no body slots (the portable-item
+                    // mods' bed, campfire, workbench) is not worn, but its OnEquip runs.
+                    Err(SimError::NotEquippable(item)) if item == r.item && r.kind == Some(ItemKind::Armor) => {
+                        out.slotless_equipped = Some(r.item);
+                        return Ok(format!("Used {}", name(&r)));
                     }
                     other => other?,
                 };

@@ -429,7 +429,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let keep = num(args, 3, 0.0) != 0.0;
             let mut forms = g.data.forms_of_type(code);
             if index >= 0 {
-                forms.retain(|f| i64::from(f.0 >> 24) == index);
+                forms.retain(|f| u32::try_from(index).is_ok_and(|i| g.data.form_is_of_mod_index(*f, i)));
             }
             if code == 57 {
                 forms.retain(|c| g.world.placed.world_of(*c).is_none());

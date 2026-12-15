@@ -25,11 +25,12 @@ pub const PLUGIN: &str = "JIP Companions Command & Control.esp";
 /// The global CCC's MCM script compares MCM's `_ActiveMod` with [observed: its source].
 pub const MOD_INDEX_GLOBAL: &str = "iJIPCCCModIndex";
 
-/// Writes `iJIPCCCModIndex` as CCC's load index when CCC is in `load_order` and has the
-/// global; the index written, if any.
-pub fn write_globals(load_order: &[String], world: &mut World<'_>) -> Option<u32> {
-    let index = load_order.iter().position(|p| p.eq_ignore_ascii_case(PLUGIN))?;
+/// Writes `iJIPCCCModIndex` as CCC's mod index (its load index up to 255 plugins; a
+/// packed plugin's number past that, `GameData::mod_index_of_position`) when CCC is in
+/// the load order and has the global; the index written, if any.
+pub fn write_globals(data: &crate::GameData, world: &mut World<'_>) -> Option<u32> {
+    let index = data.mod_index_of_position(data.plugin_position(PLUGIN)?);
     let (id, _) = world.forms.global_by_edid(MOD_INDEX_GLOBAL)?;
     world.set_global(id, index as f32).ok()?;
-    Some(index as u32)
+    Some(index)
 }

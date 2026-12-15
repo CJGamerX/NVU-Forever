@@ -498,13 +498,17 @@ mod rename_tests {
 
 /// Each plugin's mod index, in list order: its place among the plugins that load (on, and not
 /// `left_out`: missing, unreadable or left out for its masters), counted from 0, which is the first byte of the form IDs it adds.
-/// `None` for a plugin that does not load, and for one past the 255th: 0xFE is the last index a
-/// plugin can get, since IDs starting FF are the forms made at run time (the mod index is a
-/// loaded form ID's top byte: docs/spec-notes/esm.md "FormIDs and load order",
-/// ext-forms.md §3; loading more than 255 plugins is #1758). `active` and `left_out` are the
-/// same length as the list.
-pub fn load_indices(active: &[bool], left_out: &[bool]) -> Vec<Option<u8>> {
-    let mut next: usize = 0;
+/// `None` for a plugin that does not load. 0xFE is the last index a plugin can get, since IDs
+/// starting FF are the forms made at run time (the mod index is a loaded form ID's top byte:
+/// docs/spec-notes/esm.md "FormIDs and load order", ext-forms.md §3). NVU-F local change 1:
+/// when more than 255 load, those from the 254th on share FormID slot FD
+/// (`fnv_esm::slots`) and their mod index, as scripts see it, is
+/// [`PACKED_MOD_INDEX_BASE`] plus their place (`fnv_game::data::PACKED_MOD_INDEX_BASE`; the
+/// engine shares more slots only for a tail of over 16 million new records). `active` and
+/// `left_out` are the same length as the list.
+pub fn load_indices(active: &[bool], left_out: &[bool]) -> Vec<Option<u16>> {
+    let loading = active.iter().enumerate().filter(|&(i, &on)| on && !left_out.get(i).copied().unwrap_or(false)).count();
+    let mut next: u16 = 0;
     active
         .iter()
         .enumerate()
@@ -513,11 +517,17 @@ pub fn load_indices(active: &[bool], left_out: &[bool]) -> Vec<Option<u8>> {
                 return None;
             }
             let here = next;
-            next += 1;
-            u8::try_from(here).ok().filter(|&b| b <= 0xFE)
+            next = next.saturating_add(1);
+            Some(if loading > 255 && here >= FIRST_PACKED { PACKED_MOD_INDEX_BASE + here } else { here })
         })
         .collect()
 }
+
+/// NVU-F local change 1: the place from which plugins share FormID slot FD when more than
+/// 255 load (`fnv_esm::slots`, one shared slot).
+pub const FIRST_PACKED: u16 = 0xFD;
+/// A packed plugin's mod index is this plus its place (`fnv_game::data::PACKED_MOD_INDEX_BASE`).
+pub const PACKED_MOD_INDEX_BASE: u16 = 0x100;
 
 #[cfg(test)]
 mod load_index_tests {
@@ -532,13 +542,16 @@ mod load_index_tests {
     }
 
     #[test]
-    fn past_the_last_index_there_is_none() {
+    fn past_255_the_tail_shares_a_slot() {
+        let left_out = vec![false; 255];
+        let got = load_indices(&[true; 255], &left_out);
+        assert_eq!(got[254], Some(0xFE));
         let active = vec![true; 257];
         let left_out = vec![false; 257];
         let got = load_indices(&active, &left_out);
-        assert_eq!(got[254], Some(0xFE));
-        assert_eq!(got[255], None);
-        assert_eq!(got[256], None);
+        assert_eq!(got[252], Some(0xFC));
+        assert_eq!(got[253], Some(0x100 + 253));
+        assert_eq!(got[256], Some(0x100 + 256));
     }
 }
 

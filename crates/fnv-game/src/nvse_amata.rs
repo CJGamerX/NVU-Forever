@@ -168,7 +168,14 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         // [documented: Update3D] the 3D is rebuilt [hypothesis: the engine redraws an
         // actor's look from the game state each time it loads; nothing to do here].
-        "update3d" => XVal::Num(0.0),
+        // NVU-F local change 21: the model is read from its file again, so the node sets
+        // kept for one not drawn are gone (`nif_blocks::untold_shot_node`) [hypothesis].
+        "update3d" => {
+            if let Some(r) = subject {
+                g.scene.forget_untold_sets(r);
+            }
+            XVal::Num(0.0)
+        }
         // [documented: IsSpellTargetAlt] the reference is under an effect of that form.
         "isspelltargetalt" => {
             let (Some(r), Some(s)) = (subject, form(args, 0)) else { return Some(Ok(XVal::Num(0.0))) };

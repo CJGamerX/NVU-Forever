@@ -466,6 +466,7 @@ impl Plugin for PlayerPlugin {
         #[cfg(target_os = "ios")]
         app.init_resource::<IosMouseCapture>();
         app.init_resource::<MoveIntent>()
+            .init_resource::<crate::ride::RideHold>()
             .init_resource::<SneakBoundingBox>()
             .add_message::<crate::rumble::Landed>()
             .add_message::<jump_event::JumpStarted>()
@@ -1129,6 +1130,14 @@ type Sprinting<'w> = (Option<Res<'w, crate::stance::StanceMotion>>, Option<Res<'
 /// Turbo's clock for the player, and where the steps' cost is measured: `--log-frame-times`'
 /// counts and the physics rate's guard (`crate::phys_load::Meter`).
 type Meters<'w> = (Option<Res<'w, crate::script::PlayerTimeScale>>, Option<ResMut<'w, crate::phys_load::PhysLoad>>, Option<ResMut<'w, crate::phys_rate::PhysRate>>);
+/// What holds the player in [`step`]: furniture, and a mount a script keeps them on (NVU-F
+/// local change 25, `crate::ride`); with the landings and the code mods' hooks.
+type Holds<'w> = (
+    ResMut<'w, crate::furniture::PlayerSeat>,
+    MessageWriter<'w, crate::rumble::Landed>,
+    Option<ResMut<'w, crate::codemod_p2b::Phase2bEventQueue>>,
+    Option<ResMut<'w, crate::ride::RideHold>>,
+);
 
 /// The player's Speed Mult and body armour's factor on its movement, walking, running
 /// and sneaking, as people's (`fnv_game::Game::move_speed_mult`, `crate::combat`'s
@@ -1809,7 +1818,7 @@ fn step(
     mut status: ResMut<Status>,
     (limbs, pace, perk_pace, reload_pace, stat_pace, toddler, sprinting): Paces,
     (turbo, mut load, mut rate): Meters,
-    (mut seat, mut landed, mut p2b_hooks): (ResMut<crate::furniture::PlayerSeat>, MessageWriter<crate::rumble::Landed>, Option<ResMut<crate::codemod_p2b::Phase2bEventQueue>>),
+    (mut seat, mut landed, mut p2b_hooks, mut ride): Holds,
     (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
     (tweaks, mut control, hold): StepSettings,
@@ -1862,6 +1871,53 @@ fn step(
         p.prev_feet = at;
         p.player_lift.reset();
         player.feet = at;
+        inertia.reset();
+        return;
+    }
+    // NVU-F local change 25: held on a mount by a script (`crate::ride`): the world steps
+    // on, the rider is carried by the mount's character (where it has none, held where the
+    // script put it), not falling, pushed or moved by the controls. Let go at the first
+    // step after a frame in which no script put the player on the mount.
+    let riding = match ride.as_deref_mut().filter(|_| phys.player.is_some() && !noclip.0).map(crate::ride::RideHold::take_step) {
+        Some(Ok(Some(r))) => Some(*r),
+        Some(Err(r)) => {
+            info!("ride: the player is off {:08X}: no script put them on it since the last step; on their own from ({:.0}, {:.0}, {:.0})", r.mount, r.at[0], r.at[1], r.at[2]);
+            None
+        }
+        _ => None,
+    };
+    if let Some(r) = riding {
+        lunge.knock = None;
+        intent.jump = false;
+        let p = &mut *phys;
+        let n = p.stepper.advance(&p.world.params, time.delta_secs());
+        for _ in 0..n {
+            let _tick = info_span!("phys::tick").entered();
+            let began = meter.now();
+            // The rider's body is no block for the mount walking under it [design].
+            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
+            p.world.step();
+            meter.tick(began, p.npcs.len(), listed);
+        }
+        let (prev, now) = match p.npcs.get(&r.mount) {
+            Some(b) => (crate::ride::carried(b.prev_feet, r.offset), crate::ride::carried(b.ch.feet, r.offset)),
+            None => (r.at, r.at),
+        };
+        if let Some(h) = ride.as_deref_mut().and_then(|h| h.on.as_mut()) {
+            h.at = now;
+        }
+        if let Some(c) = p.player.as_mut() {
+            p.world.place_character(c, now);
+            if let Some(f) = falls.as_deref_mut() {
+                f.forget(c.id);
+            }
+            // Sitting on the mount: not in the air (the body's fall and landing).
+            c.grounded = true;
+            c.ground_gap = Some(0.0);
+        }
+        p.prev_feet = prev;
+        p.player_lift.reset();
+        player.feet = lerp3(prev, now, p.draw_alpha());
         inertia.reset();
         return;
     }

@@ -559,9 +559,9 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let mut out = Vec::new();
             for p in parts.iter().map(|p| p.trim()).filter(|p| !p.is_empty()) {
                 let f = match p.split_once(':') {
-                    Some((plugin, hex)) => g.data.load_order.iter().position(|m| m.eq_ignore_ascii_case(plugin.trim())).and_then(|i| {
+                    Some((plugin, hex)) => g.data.plugin_position(plugin).and_then(|i| {
                         let low = u32::from_str_radix(hex.trim(), 16).ok()? & 0x00FF_FFFF;
-                        let f = FormId(((i as u32) << 24) | low);
+                        let f = g.data.form_in_plugin(i, low);
                         g.data.sigs.contains_key(&f).then_some(f)
                     }),
                     None if p.eq_ignore_ascii_case("player") || p.eq_ignore_ascii_case("playerref") => Some(FormId::PLAYER_REF),

@@ -687,8 +687,13 @@ impl Gen<'_> {
             // Unofficial Patch NVSE Plus ships `rForm = ListGetNthForm, <list>, iPos`
             // with compiled bytes; hypothesis: the original's compiler takes a comma
             // there as it takes a space]. Before a first argument the function can go
-            // without, or none, the comma ends the call (a list's next element).
-            let leading = args.is_empty() && self.first_param_required(f) && starts_operand(p.peek2());
+            // without, or none, the comma ends the call (a list's next element). NVU-F
+            // local change 2: a `set` line has no lists (its grammar is the vanilla one,
+            // where a comma separates as a space does), so there the comma also comes
+            // before a first argument the function can go without [observed: Universal
+            // Item Sorter.esp 1.2.5 ships a `set` line with a comma between GetWeaponSkill
+            // and its one optional argument, with compiled bytes].
+            let leading = args.is_empty() && (self.first_param_required(f) || self.set_line) && starts_operand(p.peek2());
             if (!args.is_empty() || leading) && p.peek().is_some_and(|t| t.kind == XKind::Comma) {
                 p.next();
                 comma = true;
@@ -1021,7 +1026,11 @@ impl Gen<'_> {
         // (`Health + 50`) is not part of it.
         let single = p.peek().is_some_and(|t| matches!(t.kind, XKind::Word | XKind::Str))
             && !p.peek2().is_some_and(|n| n.kind == XKind::LBracket || n.is(XKind::Op, "->"));
-        if single && *enc != ParamEnc::Value {
+        // NVU-F local change 7: a variable of the script where an actor value's name goes
+        // is read for its value, the code (`Args::code` takes a number).
+        let av_variable = matches!(enc, ParamEnc::Enum(kind) if kind == "actor_value")
+            && p.peek().is_some_and(|t| t.kind == XKind::Word && self.actor_value_variable(&t.text));
+        if single && *enc != ParamEnc::Value && !av_variable {
             let t = p.next()?;
             return match enc {
                 ParamEnc::Enum(kind) => {

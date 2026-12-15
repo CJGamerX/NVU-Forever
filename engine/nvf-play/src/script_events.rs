@@ -353,6 +353,19 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
             out.push(ScriptEffect::RefChanged(c.0));
         }
     };
+    // NVU-F local change 25: the player travels only to the last place the batch put them.
+    // `SetPos` moves one axis a call, each call its own `Moved`: a script setting x, y and
+    // z in turn (a rideable-creature mod keeping its rider on the mount every frame) passed
+    // through places that mix the old and the new axes, each made a travel of its own, and
+    // a far one a loading screen [observed headless: IllyismRideableCreaturesNV's first
+    // riding frame put the player at x 0 then y 0 and z 0 before the mount's place]. The
+    // game's state holds only the last place [design].
+    let last_player_move = events
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(i, e)| !skip.contains(i) && matches!(&e.kind, EventKind::Moved { reference, .. } if *reference == player))
+        .map(|(i, _)| i);
     for (i, e) in events.iter().enumerate() {
         if skip.contains(&i) {
             continue;
@@ -386,6 +399,8 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
                 }
             }
             EventKind::Scaled { reference, .. } => changed(&mut out, *reference),
+            // A place the player was put at and moved on from in the same batch (above).
+            EventKind::Moved { reference, .. } if *reference == player && last_player_move != Some(i) => {}
             EventKind::Moved { reference, cell, pos } if *reference == player => {
                 let (world, interior) = match ctx.destination(*cell) {
                     Destination::Interior(c) => (None, Some(c)),
@@ -1114,6 +1129,30 @@ mod tests {
             run(vec![EventKind::Moved { reference: FormId::PLAYER_REF, cell: None, pos: [0.0; 3] }]).as_slice(),
             [ScriptEffect::Notify(_)]
         ));
+    }
+
+    /// NVU-F local change 25: `SetPos` x, y and z in turn travel once, to the last place;
+    /// another reference's move between them changes nothing, and a skipped event does
+    /// not count as the last.
+    #[test]
+    fn the_player_travels_only_to_the_batchs_last_place() {
+        let at = |pos: [f32; 3]| EventKind::Moved { reference: FormId::PLAYER_REF, cell: Some(FormId(EXTERIOR)), pos };
+        let travel = |feet: [f32; 3]| ScriptEffect::Travel(Travel { world: Some(WORLD), interior: None, feet, heading_deg: 90.0, pitch_deg: Some(0.0) });
+        let e = run(vec![
+            at([3229.0, 0.0, 0.0]),
+            EventKind::Moved { reference: FormId(0x77), cell: Some(FormId(EXTERIOR)), pos: [0.0; 3] },
+            at([3229.0, 57519.0, 0.0]),
+            at([3229.0, 57519.0, 4236.0]),
+        ]);
+        assert_eq!(e, vec![travel([3229.0, 57519.0, 4236.0])]);
+        // The last of the batch skipped (the caller applies it): the one before is the
+        // last left.
+        let events: Vec<Event> = vec![at([1.0, 0.0, 0.0]), at([1.0, 2.0, 0.0]), at([1.0, 2.0, 3.0])].into_iter().map(ev).collect();
+        let e = effects(&events, &BTreeSet::from([2]), &Fake);
+        assert_eq!(e, vec![travel([1.0, 2.0, 0.0])]);
+        // An unknown cell last: only its note.
+        let e = run(vec![at([1.0, 2.0, 3.0]), EventKind::Moved { reference: FormId::PLAYER_REF, cell: None, pos: [0.0; 3] }]);
+        assert!(matches!(e.as_slice(), [ScriptEffect::Notify(_)]), "{e:?}");
     }
 
     #[test]

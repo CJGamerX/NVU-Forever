@@ -120,6 +120,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         next_visual: 0,
         pending: Vec::new(),
         script_shots: Vec::new(),
+        player_stand_ins: Vec::new(),
         guarding: HashMap::new(),
         blocked_blows: Vec::new(),
         fresh_reload: false,

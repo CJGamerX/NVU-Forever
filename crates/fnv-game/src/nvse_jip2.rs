@@ -704,7 +704,10 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 destination
             };
             let rot = g.ref_pos_rot(r).map_or([0.0; 3], |x| x.1);
-            yes(g.place_ref(r, Some(cell), pos, rot))
+            let placed = g.place_ref(r, Some(cell), pos, rot);
+            // NVU-F local change 20: put inside the player's body, it stands in for the player.
+            g.note_player_stand_in(r, pos, None);
+            yes(placed)
         }
         // ---- N9: JohnnyGuitar, ShowOff ----
         // Not clamped [observed: t 1.5 gives 15 between 0 and 10].

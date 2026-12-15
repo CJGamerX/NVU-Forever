@@ -2033,6 +2033,10 @@ pub struct Game<'a> {
     /// The settings row "Light campfires" (`crate::campfire`): while it is off,
     /// [`Game::light_campfire`] does nothing. Off by default; the engine sets it.
     pub light_campfires: bool,
+    /// NVU-F local change 24: the named options that stand in for JIP LN patches and live
+    /// outside [`Game::tweaks`], as `GetOptionalPatch` reports them
+    /// (`crate::optional_patches`). All off by default; the engine sets them.
+    pub patch_options: crate::optional_patches::PatchOptions,
     /// What scripts asked of the engine's combat (`crate::combat::CombatRequest`), for
     /// the engine to take.
     pub combat_requests: Vec<crate::combat::CombatRequest>,
@@ -3568,7 +3572,7 @@ impl<'a> Game<'a> {
         let sources = data.inventory_sources_at(world.placed, |r| (r, world.level_at(r, player_level)));
         world.set_inventory_sources(sources);
         // JIP LN's write for JIP Companions Command & Control's MCM page (`crate::jip_ccc`).
-        crate::jip_ccc::write_globals(&data.load_order, &mut world);
+        crate::jip_ccc::write_globals(data, &mut world);
         // Stewie Tweaks modular override folders (`Data\NVSE\Plugins\Tweaks\INIs\*.ini`
         // and `Data\NVSE\Plugins\Tweaks\GameSettings\*.ini`): no-op when absent or empty.
         let mut tweaks = crate::tweaks::Tweaks::default();
@@ -3706,6 +3710,7 @@ impl<'a> Game<'a> {
             difficulty_request: None,
             tweaks,
             light_campfires: false,
+            patch_options: Default::default(),
             combat_requests: Vec::new(),
             pending_scripted_kills: Vec::new(),
             destruction_changes: Vec::new(),
@@ -4744,7 +4749,15 @@ impl<'a> Game<'a> {
     /// on an error (traced as `ScriptError`).
     pub(crate) fn run_statements(&mut self, unit: &'a Compiled, ctx: RunCtx) -> bool {
         let errors = self.events.len();
-        self.exec(unit, &unit.program.top, Locals::Temp(BTreeMap::new()), ctx);
+        // NVU-F local change 16: a unit with no statements outside its blocks but a Function
+        // block (a Script Runner file in NVSEScript, `fn () { … }`) runs that block
+        // [hypothesis: Fallout 4 Power Armor Features ships its Script Runner files so, and
+        // they work in the game].
+        let body = match unit.program.blocks.iter().find(|b| b.event == fnv_script::ir::FUNCTION_BLOCK) {
+            Some(b) if unit.program.top.is_empty() => &b.body,
+            _ => &unit.program.top,
+        };
+        self.exec(unit, body, Locals::Temp(BTreeMap::new()), ctx);
         let key = unit.key();
         !self.events[errors..].iter().any(|e| matches!(&e.kind, EventKind::ScriptError { unit, .. } if *unit == key))
     }
@@ -11174,7 +11187,10 @@ impl Host for Exec<'_, '_> {
 
     fn debug_mode(&mut self, set: Option<bool>, plugin: Option<u32>) -> bool {
         let name = match plugin {
-            Some(i) => self.game.data.load_order.get(i as usize).cloned().unwrap_or_default(),
+            Some(i) => {
+                let data = &self.game.data;
+                data.position_of_mod_index(i).and_then(|pi| data.load_order.get(pi).cloned()).unwrap_or_default()
+            }
             None => self.unit.unit.plugin.clone(),
         }
         .to_ascii_lowercase();
@@ -11522,7 +11538,24 @@ impl Host for Exec<'_, '_> {
     }
 
     fn mod_name(&mut self, index: u32) -> Option<String> {
-        self.game.data.load_order.get(index as usize).cloned()
+        let data = &self.game.data;
+        data.position_of_mod_index(index).and_then(|pi| data.load_order.get(pi).cloned())
+    }
+
+    fn form_in_mod(&mut self, index: u32, low: u32) -> Option<u32> {
+        self.game.data.form_in_mod(index, low).map(|f| f.0)
+    }
+
+    fn source_mod_index(&mut self, form: u32) -> u32 {
+        self.game.data.source_mod_index(FormId(form)).unwrap_or(form >> 24)
+    }
+
+    fn form_label(&mut self, form: u32) -> (String, u32) {
+        let data = &self.game.data;
+        match data.form_owner(FormId(form)) {
+            Some((pi, low)) => (data.load_order.get(pi).cloned().unwrap_or_default(), low),
+            None => (String::new(), form & 0x00FF_FFFF),
+        }
     }
 
     fn actor_value_code(&mut self, name: &str) -> Option<u16> {
@@ -11530,7 +11563,8 @@ impl Host for Exec<'_, '_> {
     }
 
     fn mod_index(&mut self, name: &str) -> Option<u32> {
-        self.game.data.load_order.iter().position(|p| p.eq_ignore_ascii_case(name)).map(|i| i as u32)
+        let data = &self.game.data;
+        data.load_order.iter().position(|p| p.eq_ignore_ascii_case(name)).map(|pi| data.mod_index_of_position(pi))
     }
 
     fn game_loaded(&mut self, restarted: bool) -> bool {

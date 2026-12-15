@@ -833,10 +833,11 @@ impl Rule {
             if local > 0x00ff_ffff {
                 return Match::No;
             }
-            if index > 255 {
+            // Through the plugin's slot (NVU-F local change 1: a packed plugin's records).
+            if index >= g.data.load_order.len() {
                 return Match::Unknown;
             }
-            if item.0 == (((index as u32) << 24) | local) {
+            if item == g.data.form_in_plugin(index, local) {
                 Match::Yes
             } else {
                 Match::No
@@ -866,10 +867,10 @@ impl Rule {
             let Some(local) = parse_local_form(v) else {
                 return Match::Unknown;
             };
-            if index > 255 {
+            if index >= g.data.load_order.len() {
                 return Match::Unknown;
             }
-            let target = FormId(((index as u32) << 24) | local);
+            let target = g.data.form_in_plugin(index, local);
             match g.data.sig(target) {
                 Some(sig) if &sig == b"FLST" => {
                     if crate::functions::refs::list_members_contains(g, target, item)

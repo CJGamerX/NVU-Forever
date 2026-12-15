@@ -24,6 +24,9 @@ const OTHER_REF: u32 = 0x93B;
 const NPC: u32 = 0x93F;
 const NPC_REF: u32 = 0x940;
 const FLST: u32 = 0x941;
+const CASTER: u32 = 0x942;
+const CASTER_REF: u32 = 0x943;
+const WEAP: u32 = 0x944;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -40,7 +43,13 @@ fn placed(sig: &[u8; 4], fid: u32, name: &str, base: u32, pos: [f32; 3], rot: [f
 
 fn plugin_bytes() -> Vec<u8> {
     let npcs = [record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]), edid(b"NPC_", NPC, "TestNpc", &[])].concat();
-    let stat = [edid(b"STAT", STAT, "TestStatic", &[]), edid(b"STAT", XMARKER, "XMarker", &[])].concat();
+    let stat = [
+        edid(b"STAT", STAT, "TestStatic", &[]),
+        edid(b"STAT", XMARKER, "XMarker", &[]),
+        edid(b"STAT", CASTER, "TestCaster", &[sub(b"MODL", z("Test\\Caster.nif"))]),
+    ]
+    .concat();
+    let weap = edid(b"WEAP", WEAP, "TestGun", &[]);
     let flst = edid(b"FLST", FLST, "TestList", &[sub(b"LNAM", u32s(&[OTHER_REF]))]);
     let wrld = edid(b"WRLD", WRLD, "TestWorld", &[]);
     let ext = edid(b"CELL", EXT, "TestExterior", &[sub(b"DATA", vec![0]), sub(b"XCLC", u32s(&[0, 0]))]);
@@ -48,11 +57,12 @@ fn plugin_bytes() -> Vec<u8> {
         placed(b"REFR", BOX_REF, "BoxRef", STAT, [100.0, 0.0, 0.0], [0.0; 3]),
         placed(b"REFR", OTHER_REF, "OtherRef", STAT, [0.0, 100.0, 0.0], [0.0; 3]),
         placed(b"ACHR", NPC_REF, "NpcRef", NPC, [0.0, 0.0, 0.0], [0.0; 3]),
+        placed(b"REFR", CASTER_REF, "CasterRef", CASTER, [500.0, 0.0, 0.0], [0.0; 3]),
     ]
     .concat();
     let ext_children = group(EXT.to_le_bytes(), 6, &group(EXT.to_le_bytes(), 9, &refs));
     let world_children = group(WRLD.to_le_bytes(), 1, &group(0i32.to_le_bytes(), 4, &group(0i32.to_le_bytes(), 5, &[ext, ext_children].concat())));
-    [tes4(), top(b"NPC_", &npcs), top(b"STAT", &stat), top(b"FLST", &flst), top(b"WRLD", &[wrld, world_children].concat())].concat()
+    [tes4(), top(b"NPC_", &npcs), top(b"STAT", &stat), top(b"WEAP", &weap), top(b"FLST", &flst), top(b"WRLD", &[wrld, world_children].concat())].concat()
 }
 
 struct Fixture {
@@ -301,4 +311,160 @@ fn moves_and_rotations() {
 
 fn s_of(g: &mut Game, body: &str) -> String {
     s(g, body)
+}
+
+/// NVU-F local changes 20 and 21: B42 Melee Bash's ray caster, a hidden marker the engine
+/// does not draw. Put at the player's eye (first person) or inside the player's body (third
+/// person), its shots pass the player for as long as it stays put, though the player moves
+/// on; put elsewhere, or moved since, they do not. They leave from its model's
+/// ProjectileNode as scripts set it (the root's own place left out), and along the node
+/// once a script turned it; Update3D forgets the sets.
+#[test]
+fn a_caster_standing_in_for_the_player_fires_past_it_along_its_node() {
+    use fnv_game::combat::CombatRequest;
+    use fnv_game::functions::senses::Reticle;
+    use fnv_game::nif_blocks::SceneNode;
+    let f = fixture();
+    let mut g = game(&f);
+    let caster = FormId(CASTER_REF);
+    let fire = |g: &mut Game| {
+        g.combat_requests.clear();
+        q(g, "CasterRef.FireWeapon TestGun");
+        match g.combat_requests.as_slice() {
+            [CombatRequest::Fire { from, weapon, muzzle, aim, passes_player }] if *from == caster && *weapon == FormId(WEAP) => (*muzzle, *aim, *passes_player),
+            other => panic!("{other:?}"),
+        }
+    };
+    let near = |a: [f32; 3], b: [f32; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-3);
+    let asked = |g: &Game| g.scene.wanted_models().iter().any(|m| m.contains("caster.nif"));
+    // Not standing in: its own place; its model's nodes asked for.
+    {
+        let mut g = game(&f);
+        assert!(!asked(&g));
+        assert_eq!(fire(&mut g), (None, None, false));
+        assert!(asked(&g), "{:?}", g.scene.wanted_models());
+    }
+    // First person: at the eye, even an eye outside the body (a lean); the model's nodes
+    // asked for at once, ahead of the shot.
+    assert!(!asked(&g));
+    g.senses.reticle = Some(Reticle { start: [40.0, 0.0, 120.0], dir: [0.0, 1.0, 0.0], hit: Some(300.0), limb: None });
+    assert_eq!(n(&mut g, "CasterRef.MoveToReticle 0"), 1.0);
+    assert!(g.stands_in_for_player(caster));
+    assert!(asked(&g));
+    assert_eq!(fire(&mut g), (None, None, true));
+    // The model read: B42's sets turn the caster east and move its node 20 to the right,
+    // pitched 30 down. The node leaves the caster's right (south) and aims east and down.
+    let node = |name: &str, parent: Option<usize>, translation: [f32; 3]| SceneNode { name: name.into(), parent, translation, rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
+    g.scene.set_model_nodes("Test\\Caster.nif", vec![node("Weapon", None, [0.0, 35.0, 0.0]), node("ProjectileNode", Some(0), [0.0; 3])]);
+    q(&mut g, "CasterRef.SetAngleEx 0 0 90\nCasterRef.SetNifBlockTranslation \"ProjectileNode\" 20 0 0\nCasterRef.SetNifBlockRotation \"ProjectileNode\" 30 0 0");
+    let (muzzle, aim, passes) = fire(&mut g);
+    assert!(near(muzzle.unwrap(), [40.0, -20.0, 120.0]), "{muzzle:?}");
+    let (c, s) = (30f32.to_radians().cos(), 30f32.to_radians().sin());
+    assert!(near(aim.unwrap(), [c, 0.0, -s]), "{aim:?}");
+    assert!(passes);
+    // The player walks on; the caster stays: still passed.
+    g.world.get(FormId::PLAYER_REF).unwrap().pos = [0.0, 60.0, 0.0];
+    assert!(fire(&mut g).2);
+    // Back to its holding place: no longer; Update3D forgets the node's sets.
+    assert_eq!(n(&mut g, "CasterRef.MoveToCell TestExterior 500 0 0"), 1.0);
+    q(&mut g, "CasterRef.Update3D");
+    let (muzzle, aim, passes) = fire(&mut g);
+    assert!(near(muzzle.unwrap(), [500.0, 0.0, 0.0]), "{muzzle:?}");
+    assert_eq!((aim, passes), (None, false));
+    // Third person: put inside the body, 90 up; then moved by something else: not. An
+    // actor put there does not stand in.
+    assert_eq!(n(&mut g, "CasterRef.MoveToCell TestExterior 0 60 90"), 1.0);
+    assert!(fire(&mut g).2);
+    assert_eq!(n(&mut g, "NpcRef.MoveToCell TestExterior 0 60 90"), 1.0);
+    assert!(!g.stands_in_for_player(FormId(NPC_REF)));
+    q(&mut g, "CasterRef.SetPos Z 300");
+    assert!(!fire(&mut g).2);
+    // MoveToReticle out at what the reticle meets: not at the eye.
+    assert_eq!(n(&mut g, "CasterRef.MoveToReticle 1000"), 1.0);
+    assert!(!fire(&mut g).2);
+}
+
+/// NVU-F local change 26: Um Mounts III keeps its rider at a bone of the mount with
+/// SynchronizePosition. The player kept at a living actor's node is told as that actor's
+/// rider, at the place the sync put the player; at a node the actor does not have (its
+/// "Null"), the player stays put and rides nothing; at a dead actor's node, or a thing's,
+/// the player is kept there but rides nothing; let go, nothing is told.
+#[test]
+fn a_player_kept_at_a_living_actors_node_rides_it() {
+    use fnv_game::nif_blocks::SceneNode;
+    let f = fixture();
+    let mut g = game(&f);
+    let (npc, player) = (FormId(NPC_REF), FormId::PLAYER_REF);
+    let node = |name: &str, parent: Option<usize>, translation: [f32; 3]| SceneNode { name: name.into(), parent, translation, rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
+    g.scene.set_tree(npc, vec![node("Scene Root", None, [0.0; 3]), node("Bip01 Tail3", Some(0), [0.0, -60.0, 105.0])]);
+    g.scene.set_tree(FormId(BOX_REF), vec![node("Scene Root", None, [0.0; 3]), node("Lid", Some(0), [0.0, 0.0, 40.0])]);
+    assert_eq!(g.player_synced_to(), None);
+    // Kept 10 above the tail: there, riding the NPC; told where the player was put.
+    q(&mut g, "player.SynchronizePosition NpcRef 0 10 \"Bip01 Tail3\"");
+    g.tick();
+    assert_eq!(g.world.get(player).unwrap().pos, [0.0, -60.0, 115.0]);
+    assert_eq!(g.player_synced_to(), Some((npc, [0.0, -60.0, 115.0])));
+    let tail = [0.0, -60.0, 105.0];
+    q(&mut g, "player.SynchronizePosition NpcRef 0 0 \"Bip01 Tail3\"");
+    g.tick();
+    assert_eq!(g.world.get(player).unwrap().pos, tail);
+    // Its "Null": no such node, so not moved, and riding nothing.
+    q(&mut g, "player.SynchronizePosition NpcRef 0 0 \"Null\"");
+    g.tick();
+    assert_eq!(g.world.get(player).unwrap().pos, tail);
+    assert_eq!(g.player_synced_to(), None);
+    // Dead, the NPC is no mount, though the player is kept at its tail.
+    q(&mut g, "player.SynchronizePosition NpcRef 0 0 \"Bip01 Tail3\"");
+    g.extra.entry(npc).or_default().dead = true;
+    g.tick();
+    assert_eq!(g.world.get(player).unwrap().pos, tail);
+    assert_eq!(g.player_synced_to(), None);
+    // A thing's node: kept there, riding nothing.
+    q(&mut g, "player.SynchronizePosition BoxRef 0 0 \"Lid\"");
+    g.tick();
+    assert_eq!(g.world.get(player).unwrap().pos, [100.0, 0.0, 40.0]);
+    assert_eq!(g.player_synced_to(), None);
+    // Let go: nothing kept, nothing told.
+    q(&mut g, "player.SynchronizePosition");
+    g.tick();
+    assert_eq!(g.player_synced_to(), None);
+}
+
+/// NVU-F local change 27: the mounts Um Mounts III sells are made by its scripts
+/// (PlaceAtMe). The engine asks whom the player rides after its scripts' frame, with the
+/// played world handed back to the engine (`nvf-play` `script::with_world`): the game then
+/// holds a stand-in world, where no reference a script made is found. The rider is still
+/// told, as it was decided in the tick; a dead one is still not.
+#[test]
+fn a_rider_kept_at_a_made_mount_is_told_outside_the_played_world() {
+    use fnv_game::nif_blocks::SceneNode;
+    let f = fixture();
+    let mut g = game(&f);
+    let player = FormId::PLAYER_REF;
+    let mount = match q(&mut g, "set rItem to NpcRef.PlaceAtMe TestNpc 1\nplayer.SynchronizePosition rItem 0 0 \"Bip01 Tail3\"\nSetFunctionValue rItem") {
+        XVal::Ref(r) => FormId(r),
+        v => panic!("PlaceAtMe gave {v:?}"),
+    };
+    assert!(f.refs.get(mount).is_none(), "made by a script, not placed in a plugin");
+    let node = |name: &str, parent: Option<usize>, translation: [f32; 3]| SceneNode { name: name.into(), parent, translation, rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
+    g.scene.set_tree(mount, vec![node("Scene Root", None, [0.0; 3]), node("Bip01 Tail3", Some(0), [0.0, -60.0, 105.0])]);
+    let (p, rot) = g.world.peek(mount).map(|s| (s.pos, s.rot)).expect("in the played world");
+    assert_eq!(rot, [0.0; 3]);
+    let tail = [p[0], p[1] - 60.0, p[2] + 105.0];
+    g.tick();
+    assert_eq!(g.world.get(player).unwrap().pos, tail);
+    fn asked_outside<'a>(g: &mut Game<'a>, f: &'a Fixture, mount: FormId) -> Option<(FormId, [f32; 3])> {
+        let mut stand_in = World::new(&f.forms, &f.refs, SimConfig::default());
+        std::mem::swap(&mut g.world, &mut stand_in);
+        assert!(g.world.peek(mount).is_none(), "the stand-in world has no made reference");
+        let told = g.player_synced_to();
+        std::mem::swap(&mut g.world, &mut stand_in);
+        told
+    }
+    assert_eq!(asked_outside(&mut g, &f, mount), Some((mount, tail)));
+    // Dead, it is no mount, asked from anywhere.
+    g.extra.entry(mount).or_default().dead = true;
+    g.tick();
+    assert_eq!(g.world.get(player).unwrap().pos, tail);
+    assert_eq!(asked_outside(&mut g, &f, mount), None);
 }

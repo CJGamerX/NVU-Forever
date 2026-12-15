@@ -152,7 +152,7 @@ pub struct MenuSystems;
 pub struct OpenNearestContainer;
 
 #[derive(Component)]
-struct MenuRoot;
+pub(crate) struct MenuRoot;
 
 /// A clickable row.
 #[derive(Component, Clone, Copy)]
@@ -491,8 +491,12 @@ pub(crate) fn open_menus(
             let barter_hidden = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.barter_hidden_for(merchant)).unwrap_or_default();
             // Containers in its cell its Allow Sell factions own, or it owns and a script moved
             // there (#6167); not its own still where they were placed.
+            // NVU-F local change 26: and its own that another plugin put there (a mod's vendor
+            // stash, `model::owned_stock_with`).
             let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
-            let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
+            let data = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.data);
+            let origin = |f: FormId| data.and_then(|d| d.form_owner(f)).map(|(pi, _)| pi);
+            let also_from = model::owned_stock_with(&sim.world, merchant, stock, &factions, |c, m| model::another_plugin(origin, c, m));
             MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
@@ -1593,6 +1597,14 @@ fn apply_input(
             }
             if let Some(item) = a.used {
                 used.write(ItemUsed { item: item.0, limb: None });
+            }
+            // NVU-F local change 10: armour with no body slots: its OnEquip at the next
+            // script run (`crate::script::Runtime::observe_inventory`).
+            if let Some(item) = a.slotless_equipped {
+                if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+                    rt.slotless_equips.push(item);
+                    info!("menu: {item} has no body slots: not worn; its OnEquip runs");
+                }
             }
             // Power armour without the training: the game's message, once the Pip-Boy is
             // closed (`fnv_game::functions::refuse_power_armor`).

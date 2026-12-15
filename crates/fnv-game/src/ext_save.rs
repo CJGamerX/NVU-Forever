@@ -29,6 +29,12 @@ pub trait Lookup {
     fn is_reference(&self, id: u32) -> bool;
     /// An interior cell, or a worldspace with a cell at the position.
     fn is_place(&self, at: u32, pos: [f32; 3]) -> bool;
+    /// NVU-F local change 1: the plugins of `plugins` (the load order) that share a
+    /// FormID slot (`GameData::packed_plugins_for`).
+    fn packed(&self, plugins: &[String]) -> Vec<fnv_save::PackedPlugin> {
+        let _ = plugins;
+        Vec::new()
+    }
 }
 
 /// The load order's data and forms.
@@ -39,6 +45,9 @@ pub struct Loaded<'a> {
 }
 
 impl Lookup for Loaded<'_> {
+    fn packed(&self, plugins: &[String]) -> Vec<fnv_save::PackedPlugin> {
+        self.data.packed_plugins_for(plugins)
+    }
     fn is_global(&self, id: u32) -> bool {
         self.forms.globals.contains_key(&FormId(id))
     }
@@ -61,7 +70,7 @@ impl Lookup for Loaded<'_> {
 /// The `given` entries for a save, and what was left out (counts by reason).
 pub fn save_given(fos: &Fos, look: &dyn Lookup, plugins: &[String]) -> Result<(Vec<Value>, Value), String> {
     let saved: Vec<PluginEntry> = fos.plugins.iter().map(|n| PluginEntry { name: n.clone(), size: 0 }).collect();
-    let remap = PluginRemap::from_names(&saved, plugins);
+    let remap = PluginRemap::from_names_packed(&saved, plugins, &look.packed(plugins));
     // A form of the load order, or why not: a form the save created exists only in it.
     let map = |id: u32| -> Result<u32, &'static str> {
         if id >> 24 == 0xFF {

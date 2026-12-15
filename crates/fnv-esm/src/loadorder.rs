@@ -6,15 +6,23 @@
 //! refers to. Later files in the load order override earlier definitions of the same
 //! (global) FormID. [documented: UESP "Tes4Mod:Mod File Format", FormID section;
 //! behaviour consistent with every shipped master, observed]
+//!
+//! The original loads at most 255 plugins, one top byte each. NVU-F loads longer lists:
+//! the load-order index of a plugin and the top byte of its forms are then two things,
+//! and [`SlotPlan`] says which top byte (slot) each plugin's forms take
+//! (`crate::slots`; NVU-F local change 1). For 255 plugins or fewer they are one.
 
 use crate::plugin::Plugin;
 use crate::raw::{visit_records, Record};
+pub use crate::slots::{PlanError, SlotPlan, MAX_PLUGINS};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LoadOrderError {
-    #[error("{0} plugins; at most 255 can be loaded")]
+    #[error("{0} plugins; at most 4096 can be loaded")]
     TooManyPlugins(usize),
+    #[error("the plugins past the 253rd define {0} new records; the shared FormID slots hold at most 134 million")]
+    TooManyPackedForms(u64),
     #[error("{plugin} requires master {master}, which is not in the load order")]
     MissingMaster { plugin: String, master: String },
     #[error("{plugin} requires master {master}, which loads after it")]
@@ -26,7 +34,7 @@ pub enum LoadOrderError {
 /// Location of one record definition: (plugin load index, ordinal in that plugin).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DefRef {
-    pub plugin: u8,
+    pub plugin: u16,
     pub ordinal: u32,
 }
 
@@ -38,19 +46,54 @@ pub type Defs = smallvec::SmallVec<[DefRef; 1]>;
 pub struct LoadOrder<'a> {
     pub plugins: &'a [Plugin],
     /// For each plugin, maps its master-list index -> load-order index.
-    master_map: Vec<Vec<u8>>,
+    master_map: Vec<Vec<u16>>,
+    /// Which FormID slot each plugin's own forms take.
+    slots: SlotPlan,
     /// Records of each plugin in file order.
     pub records: Vec<Vec<&'a Record>>,
     /// Global FormID -> every definition in load order (last one wins).
     pub index: HashMap<u32, Defs>,
     /// Records whose own FormID could not be mapped (none since an out-of-range master
     /// index means the plugin itself; kept for reports).
-    pub unmappable: Vec<(u8, u32)>,
+    pub unmappable: Vec<(u16, u32)>,
+}
+
+/// A plugin's own record: its FormID's top byte is at or past the plugin's master count
+/// (`LoadOrder::to_global`).
+fn is_own(p: &Plugin, form_id: u32) -> bool {
+    form_id >> 24 >= p.header.masters.len() as u32
+}
+
+impl From<PlanError> for LoadOrderError {
+    fn from(e: PlanError) -> LoadOrderError {
+        match e {
+            PlanError::TooManyPlugins(n) => LoadOrderError::TooManyPlugins(n),
+            PlanError::TooManyPackedForms(n) => LoadOrderError::TooManyPackedForms(n),
+        }
+    }
+}
+
+/// The slot plan [`LoadOrder::new`] makes for `plugins`, without the rest of the load
+/// order: for what needs the FormIDs before it is built (a save's plugin list at start).
+pub fn slot_plan(plugins: &[Plugin]) -> Result<SlotPlan, LoadOrderError> {
+    if plugins.len() > MAX_PLUGINS {
+        return Err(LoadOrderError::TooManyPlugins(plugins.len()));
+    }
+    Ok(SlotPlan::new(plugins.len(), |pi| {
+        let p = &plugins[pi];
+        let mut own = Vec::new();
+        visit_records(p.nodes.get(1..).unwrap_or_default(), &mut |r, _| {
+            if is_own(p, r.header.form_id) {
+                own.push(r.header.form_id & 0x00FF_FFFF);
+            }
+        });
+        own
+    })?)
 }
 
 impl<'a> LoadOrder<'a> {
     pub fn new(plugins: &'a [Plugin]) -> Result<LoadOrder<'a>, LoadOrderError> {
-        if plugins.len() > 255 {
+        if plugins.len() > MAX_PLUGINS {
             return Err(LoadOrderError::TooManyPlugins(plugins.len()));
         }
         let lower: Vec<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
@@ -65,7 +108,7 @@ impl<'a> LoadOrder<'a> {
             for mr in &p.header.masters {
                 let ml = mr.name.to_ascii_lowercase();
                 match lower.iter().position(|n| *n == ml) {
-                    Some(j) if j < i => m.push(j as u8),
+                    Some(j) if j < i => m.push(j as u16),
                     Some(_) => {
                         return Err(LoadOrderError::MasterAfterDependent {
                             plugin: p.name.clone(),
@@ -79,10 +122,32 @@ impl<'a> LoadOrder<'a> {
             }
             master_map.push(m);
         }
-        let mut lo = LoadOrder { plugins, master_map, records: Vec::new(), index: HashMap::new(), unmappable: Vec::new() };
-        for (pi, p) in plugins.iter().enumerate() {
-            let mut recs: Vec<&'a Record> = Vec::new();
-            visit_records(&p.nodes[1..], &mut |r, _| recs.push(r));
+        let records: Vec<Vec<&'a Record>> = plugins
+            .iter()
+            .map(|p| {
+                let mut recs: Vec<&'a Record> = Vec::new();
+                visit_records(&p.nodes[1..], &mut |r, _| recs.push(r));
+                recs
+            })
+            .collect();
+        // Only a packed plugin's own records are asked for.
+        let slots = SlotPlan::new(plugins.len(), |pi| {
+            records[pi].iter().filter(|r| is_own(&plugins[pi], r.header.form_id)).map(|r| r.header.form_id & 0x00FF_FFFF).collect()
+        })
+        .map_err(LoadOrderError::from)?;
+        if let Some(first) = slots.first_packed() {
+            tracing::info!(
+                plugins = plugins.len(),
+                packed = plugins.len() - first,
+                "load order: {} plugins; the {} from {} on share FormID slots (NVU-F)",
+                plugins.len(),
+                plugins.len() - first,
+                plugins[first].name
+            );
+        }
+        let mut lo = LoadOrder { plugins, master_map, slots, records: Vec::new(), index: HashMap::new(), unmappable: Vec::new() };
+        for (pi, recs) in records.into_iter().enumerate() {
+            let p = &plugins[pi];
             for (ord, r) in recs.iter().enumerate() {
                 match lo.to_global(pi, r.header.form_id) {
                     Some(g) => {
@@ -92,7 +157,7 @@ impl<'a> LoadOrder<'a> {
                         // the message's editor ID names nothing [observed: #2276 job B].
                         let defs = lo.index.entry(g).or_default();
                         if defs.last().is_none_or(|d| d.plugin as usize != pi) {
-                            defs.push(DefRef { plugin: pi as u8, ordinal: ord as u32 });
+                            defs.push(DefRef { plugin: pi as u16, ordinal: ord as u32 });
                         }
                     }
                     None => {
@@ -101,7 +166,7 @@ impl<'a> LoadOrder<'a> {
                             form_id = format_args!("{:08X}", r.header.form_id),
                             "FormID's master index is outside this plugin's master list"
                         );
-                        lo.unmappable.push((pi as u8, r.header.form_id))
+                        lo.unmappable.push((pi as u16, r.header.form_id))
                     }
                 }
             }
@@ -117,20 +182,21 @@ impl<'a> LoadOrder<'a> {
     /// GRA's own; a mod whose own records all carry 0x12 with one master loads them in
     /// the game; docs/spec-notes/esm.md]. So every FormID maps; `None` is kept for callers.
     pub fn to_global(&self, pi: usize, local: u32) -> Option<u32> {
-        let idx = (local >> 24) as usize;
-        let masters = &self.master_map[pi];
-        let target = if idx < masters.len() { masters[idx] } else { pi as u8 };
-        Some(((target as u32) << 24) | (local & 0x00FF_FFFF))
+        Some(self.slots.to_global(&self.master_map[pi], pi, local))
     }
 
     /// Convert a global FormID into one local to plugin `pi`, if `pi` can refer to it.
     pub fn to_local(&self, pi: usize, global: u32) -> Option<u32> {
-        let target = (global >> 24) as u8;
-        let low = global & 0x00FF_FFFF;
-        if target as usize == pi {
+        let (target, low) = self.slots.owner(global)?;
+        if target == pi {
             return Some(((self.master_map[pi].len() as u32) << 24) | low);
         }
-        self.master_map[pi].iter().position(|&m| m == target).map(|i| ((i as u32) << 24) | low)
+        self.master_map[pi].iter().position(|&m| usize::from(m) == target).map(|i| ((i as u32) << 24) | low)
+    }
+
+    /// Which FormID slot each plugin's own forms take ([`SlotPlan`]).
+    pub fn slots(&self) -> &SlotPlan {
+        &self.slots
     }
 
     /// The winning (last-loaded) definition of a global FormID.
@@ -143,7 +209,7 @@ impl<'a> LoadOrder<'a> {
         self.index.contains_key(&global)
     }
 
-    pub fn master_map(&self, pi: usize) -> &[u8] {
+    pub fn master_map(&self, pi: usize) -> &[u16] {
         &self.master_map[pi]
     }
 }
@@ -157,7 +223,8 @@ pub struct DroppedPlugin {
 
 /// The plugins [`LoadOrder::new`] accepts, in their order, and the ones left out: a
 /// plugin whose master is missing or loads after it, a second copy of a name, and any
-/// past the 255th. Nothing is reordered. A plugin dropped here takes its dependents with
+/// past the [`MAX_PLUGINS`]th (the original stops at the 255th; NVU-F packs the tail,
+/// [`SlotPlan`]). Nothing is reordered. A plugin dropped here takes its dependents with
 /// it (masters load first, so one pass in load order is enough). For the game, which
 /// must start with a broken mod in the list; tools keep `LoadOrder::new`'s errors.
 pub fn drop_unloadable(plugins: Vec<Plugin>) -> (Vec<Plugin>, Vec<DroppedPlugin>) {
@@ -178,7 +245,7 @@ fn loadable(names: &[&str], masters: &[Vec<&str>]) -> (Vec<bool>, Vec<DroppedPlu
         let is_kept = |n: &str| (0..i).any(|j| keep[j] && lower[j] == n);
         let reason = if is_kept(&lower[i]) {
             Some(LoadOrderError::Duplicate(names[i].to_string()))
-        } else if kept >= 255 {
+        } else if kept >= MAX_PLUGINS {
             Some(LoadOrderError::TooManyPlugins(names.len()))
         } else {
             masters[i].iter().find(|m| !is_kept(&m.to_ascii_lowercase())).map(|m| {
@@ -234,12 +301,16 @@ mod tests {
     }
 
     #[test]
-    fn no_more_than_255_plugins() {
+    fn more_than_255_plugins_stay_up_to_the_most_a_load_order_takes() {
         let names: Vec<String> = (0..300).map(|i| format!("P{i}.esp")).collect();
         let list: Vec<(&str, &[&str])> = names.iter().map(|n| (n.as_str(), &[][..])).collect();
         let (keep, why) = run(&list);
-        assert_eq!(keep.iter().filter(|k| **k).count(), 255);
-        assert_eq!(why.len(), 45);
-        assert!(keep[254] && !keep[255]);
+        assert!(keep.iter().all(|k| *k), "NVU-F packs the tail instead of dropping it");
+        assert!(why.is_empty());
+        let names: Vec<String> = (0..MAX_PLUGINS + 5).map(|i| format!("P{i}.esp")).collect();
+        let list: Vec<(&str, &[&str])> = names.iter().map(|n| (n.as_str(), &[][..])).collect();
+        let (keep, why) = run(&list);
+        assert_eq!(keep.iter().filter(|k| **k).count(), MAX_PLUGINS);
+        assert_eq!(why.len(), 5);
     }
 }

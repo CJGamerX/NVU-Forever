@@ -101,18 +101,24 @@ fn a_visible_override_uses_its_own_remote_index() {
     assert_targets(&data, &[(1, 3, VarLetter::Short), (2, 3, VarLetter::Short)]);
 }
 
+// NVU-F local change 5 (docs/new-vegas-uncut/LOCAL-CHANGES.md) replaced upstream's
+// `stale_or_nonvisible_remote_names_keep_the_original_bytes` (same four cases): a plain
+// `set` of a variable that the visible script does not have, a visible override with no
+// script unit included, is left out and the unit runs from source. A `set` whose value
+// calls an extender function still keeps the original bytes (the next test).
 #[test]
-fn stale_or_nonvisible_remote_names_keep_the_original_bytes() {
+fn stale_or_nonvisible_remote_names_leave_the_set_out() {
     for (sees_override, source, override_has_unit) in [
         (true, "set TargetQuest.masterFlag to 1", true),
         (false, "set TargetRef.overrideFlag to 1", true),
         (false, "set TargetQuest.neverDeclared to 1", true),
         (true, "set TargetQuest.shared to 1", false),
     ] {
-        let (plugins, original) = plugins(source, sees_override, override_has_unit);
+        let (plugins, _) = plugins(source, sees_override, override_has_unit);
         let data = build(&plugins);
-        assert_eq!(source_result(&data).error.as_ref().map(|e| e.kind), Some("unresolved_remote_variable"), "{source}");
-        assert_eq!(data.unit(data.scripts[&FormId(VIEWER_SCRIPT)]).unit.bytes, original, "a genuine source error retains SCDA: {source}");
+        assert!(source_result(&data).error.is_none(), "the unit runs from source: {source}: {:?}", source_result(&data).error);
+        let compiled = data.unit(data.scripts[&FormId(VIEWER_SCRIPT)]);
+        assert!(compiled.program.blocks[0].body.is_empty(), "the set is left out: {source}");
     }
 }
 
