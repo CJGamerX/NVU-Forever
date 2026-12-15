@@ -1310,15 +1310,29 @@ mod lamp_tests {
         let on = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(on.contains("lamps_through_water"), "the lamps' loss is drawn");
         assert!(on.contains("water_seen"), "Desktop water keeps visibility counter SSBO");
-        if let Some(frag_idx) = on.find("fn fragment(") {
-            let frag_body = &on[frag_idx..];
-            if let Some(discard_idx) = frag_body.find("discard;") {
-                let after_discard = &frag_body[discard_idx..];
-                assert!(!after_discard.contains("dpdx("), "no dpdx() allowed after discard");
-                assert!(!after_discard.contains("dpdy("), "no dpdy() allowed after discard");
-                assert!(!after_discard.contains("apply_pbr_lighting("), "no apply_pbr_lighting() allowed after discard");
+        let frag_idx = on.find("fn fragment(").expect("Desktop WGSL defines fn fragment");
+        let open_brace = on[frag_idx..].find('{').expect("fn fragment opening brace") + frag_idx;
+        let mut depth = 0usize;
+        let mut frag_end = on.len();
+        for (offset, ch) in on[open_brace..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        frag_end = open_brace + offset + 1;
+                        break;
+                    }
+                }
+                _ => {}
             }
         }
+        let frag_body = &on[frag_idx..frag_end];
+        let discard_idx = frag_body.find("discard;").expect("Desktop variant emits discard");
+        let after_discard = &frag_body[discard_idx..];
+        assert!(!after_discard.contains("dpdx("), "no dpdx() allowed after discard");
+        assert!(!after_discard.contains("dpdy("), "no dpdy() allowed after discard");
+        assert!(!after_discard.contains("apply_pbr_lighting("), "no apply_pbr_lighting() allowed after discard");
         desktop_defs.push(WATER_PHYSICAL_DEF.into());
         let off = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(!off.contains("lamps_through_water"), "the Physical row keeps the bed's lamps");
