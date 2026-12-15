@@ -211,12 +211,7 @@ pub(crate) fn fit_layout(
     Some((draw_scale, pad))
 }
 
-/// Where the Ok word stands in its button (`ok_x`, `ok_y`, `ok_w`, `ok_h`): its ink in
-/// the middle across, its capitals' middle on the button's down, in either font
-/// (`draw::ink_centre_x`, `draw::cap_base`; the creator's buttons do the same,
-/// `crate::creator::view::button_title`). The nominal top (`ok_y + BUTTON_PAD`) stood
-/// the capitals about 11 units high in the 51-high button, baseline 15 under the top
-/// being the capitals' middle less half their height (#8183).
+/// Centre Sharp's Ok by its ink across and its capitals down (#8183).
 fn ok_label_place(face: &crate::interface::Face, ok: &str, ok_x: f32, ok_y: f32, ok_w: f32, ok_h: f32) -> (f32, f32) {
     let line = first_line(&face.font, ok);
     let x = ink_centre_x(face, &line, ok_x + ok_w / 2.0, 1.0);
@@ -267,10 +262,14 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
         if m.hover_ok && m.can_finish() {
             c.outline(p, ok_x, ok_y, ok_w, ok_h, amber(200.0));
         }
-        // The word centred in its button in either font (#8183): the hover outline
-        // above is the button's own rect, so the word stands in the middle of it.
-        let (ok_label_x, ok_top) = ok_label_place(c.face(Which::Body), &m.ok, ok_x, ok_y, ok_w, ok_h);
-        c.text(p, Which::Body, &m.ok, ok_label_x, ok_top, Align::Left, color);
+        // Sharp centres the ink in the hover outline. The game font keeps
+        // texteditmenu.xml's right alignment and top padding (chargen §5).
+        if c.sharp() {
+            let (x, top) = ok_label_place(c.face(Which::Body), &m.ok, ok_x, ok_y, ok_w, ok_h);
+            c.text(p, Which::Body, &m.ok, x, top, Align::Left, color);
+        } else {
+            c.text(p, Which::Body, &m.ok, ok_x + ok_w - BUTTON_PAD, ok_y + BUTTON_PAD, Align::Right, color);
+        }
         p.spawn((Button, OkButton, at(ok_x, ok_y, ok_w, ok_h)));
     });
 }
