@@ -261,7 +261,7 @@ when forcing breaks it; `DRSLocked` when the menu does not open [hypothesis]. Th
 ## 7. Checks
 
 Test aid `NVF_PLAY_TEST_LOCKPICK` (`nvf-play/src/lockpick.rs`). The smoke scenario
-`lockpick` (`tools/smoke/scenarios.toml`): the wall safe 0x00105229 in GSHouseInterior02
+`lockpick` (`tools/smoke/scenarios/`): the wall safe 0x00105229 in GSHouseInterior02
 (level 50, its key `VZKeyDirtyGSHome2SafeKey` not carried, simulation.md §5), the player
 given three bobby pins and standing at it: at Lockpick 30 the activation is refused, at
 55 the menu opens; a pin 20° off the sweet spot strains and breaks; the next, in the

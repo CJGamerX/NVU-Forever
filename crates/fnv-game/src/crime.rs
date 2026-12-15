@@ -542,7 +542,8 @@ impl Game<'_> {
 
     /// The owner of `r` when it is someone other than the player: taking it is theft.
     pub fn owned_by_other(&self, r: FormId) -> Option<Ownership> {
-        self.ownership(r).filter(|o| !self.counts_as_owner(FormId::PLAYER_REF, o))
+        // A co-op player's stand-in is a player too: its things are not another's.
+        self.ownership(r).filter(|o| !self.counts_as_owner(FormId::PLAYER_REF, o) && !self.coop_actors.contains_key(&o.owner))
     }
 
     /// Whether `witness` stands for the owner: it is the owning NPC, or a member of the

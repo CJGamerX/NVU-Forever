@@ -8,7 +8,7 @@ is unchanged. Duels and trade are accepted as described below (same ruling). Eve
 below is NVForever's own [design] unless a line says otherwise.
 
 The players' actions are reliable items of kind `nvf_coop::action::ACTION` (0x40), after
-shared progress's 0x30-0x3F; the protocol is version 141 for them (`nvf_coop::net::VERSION`).
+shared progress's 0x30-0x3F; legacy protocol 141 introduced them.
 
 ## Actions: how the games talk
 
@@ -127,7 +127,8 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   (`ExplosionFx.own` false) and does not send it on.
 - Limits: a guest's blasts are rate-limited by the host's guard to a burst of 24 and
   12 a second (a volley or a thrown handful, each with a water splash beside it).
-- Known limits: mines', destructibles' stage blasts and gas clouds' blasts stay in their own
+- A placed mine goes off in the host's world alone, so its blast is sent like any other. For a guest's stand-in, the host trusts the guest's own clamped Explosives skill and Light Step flag (`Trap::Skills`, `CoopSkills::clamped`) rather than verifying them as a cheat check, since a guest's character is its own [design].
+- Known limits: destructibles' stage blasts and gas clouds' blasts stay in their own
   game, as they do outside co-op: each game runs the destructible stages its own shots and
   fires cause (nothing replays them), so sharing a stage blast would show it twice. The missile and Meltdown legs are covered by unit tests only.
 - A guest's Meltdown: the guest's stand-in holds no perks, so the guest's state carries
@@ -177,8 +178,8 @@ way: its progression switch (`coop-lobby.ini`) and its emotes (`emote-slots.txt`
 tags stay where they are (the Settings page). The rows that were Settings rows on main (killing in
 conversation, asking before joining) start from their old `[Settings]` line, once.
 - **Extra co-op games** (`extra-coop-games`, off by default): the host's switch for every game NVForever
-  adds that the original does not have. **Nothing reads it yet**: no added game is in this build (a player
-  against player Caravan is planned), so the row has no effect today. The host's choice will count for the party: the host sends it
+  adds that the original does not have (player against player Caravan, arm
+  wrestling, drinking; later table and wheel games). The host's choice counts for the party: the host sends it
   (`Effect::Games`, when it changes and when a guest's stream starts), a guest sees it greyed and its
   own game follows it, and it is back to its own row when the session ends. Each added game gates on
   `nvf_play::extra_games::enabled` or `on`: with it off, its wheel entry, table props and prompts do not

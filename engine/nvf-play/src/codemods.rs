@@ -125,6 +125,23 @@ pub fn dispatch_event_v03(
     });
 }
 
+/// Dispatch an API 0.3.1 extension event (`events-v031`) to loaded API 0.3.1 mods.
+pub fn dispatch_event_v031(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    event: fnv_codemod::phase3_1_world::ExtensionEvent,
+) {
+    let Some(host) = rt.codemods.as_deref().and_then(|s| s.host.as_ref()).cloned() else {
+        return;
+    };
+    let Ok(mut guard) = host.try_lock() else {
+        return;
+    };
+    crate::script::with_world(rt, sim, |rt| {
+        guard.dispatch_event_v031(Some(&mut rt.game), event);
+    });
+}
+
 mod preferences;
 mod ui_xml;
 pub(crate) use preferences::display as config_value_text;
@@ -161,12 +178,15 @@ pub struct Launch {
     phase2c: Option<crate::codemod_p2c::Phase2cBridge>,
     phase2c1: Option<crate::codemod_p2c1::Phase2c1Bridge>,
     phase2d: Option<crate::codemod_p2d::Phase2dBridge>,
+    phase3_1_assets: Option<crate::codemod_p3_1_assets::Phase3_1AssetsBridge>,
     phase3b: Option<crate::codemod_p3b::Phase3bBridge>,
     phase3c: Option<crate::codemod_p3c::Phase3cBridge>,
     phase3e: Option<crate::codemod_p3e::Phase3eBridge>,
     phase3f: Option<crate::codemod_p3f::Phase3fBridge>,
     phase3g: Option<crate::codemod_p3g::Phase3gBridge>,
     phase3h: Option<crate::codemod_p3h::Phase3hBridge>,
+    audio_live: Option<crate::codemod_audio_live::AudioLiveBridge>,
+    phase4a: Option<crate::codemod_p4a::Phase4aBridge>,
 }
 
 impl Launch {
@@ -268,12 +288,15 @@ impl Launch {
             phase2c: None,
             phase2c1: None,
             phase2d: None,
+            phase3_1_assets: None,
             phase3b: None,
             phase3c: None,
             phase3e: None,
             phase3f: None,
             phase3g: None,
             phase3h: None,
+            audio_live: None,
+            phase4a: None,
         };
         launch.resolve();
         Some(launch)
@@ -335,6 +358,13 @@ impl Launch {
         self.phase2d = Some(bridge);
     }
 
+    pub fn set_phase3_1_assets_bridge(
+        &mut self,
+        bridge: crate::codemod_p3_1_assets::Phase3_1AssetsBridge,
+    ) {
+        self.phase3_1_assets = Some(bridge);
+    }
+
     pub fn set_phase3b_bridge(&mut self, bridge: crate::codemod_p3b::Phase3bBridge) {
         self.phase3b = Some(bridge);
     }
@@ -381,6 +411,27 @@ impl Launch {
 
     pub fn phase3h_bridge(&self) -> Option<&crate::codemod_p3h::Phase3hBridge> {
         self.phase3h.as_ref()
+    }
+
+    pub fn set_audio_live_bridge(&mut self, bridge: crate::codemod_audio_live::AudioLiveBridge) {
+        self.audio_live = Some(bridge);
+    }
+
+    pub fn audio_live_bridge(&self) -> Option<&crate::codemod_audio_live::AudioLiveBridge> {
+        self.audio_live.as_ref()
+    }
+
+    /// Attach the Code Mods 0.4 motion bridge before the play session starts,
+    /// registering every discovered package root for `anim-assets`.
+    pub fn set_phase4a_bridge(&mut self, bridge: crate::codemod_p4a::Phase4aBridge) {
+        for (id, package) in &self.discovery.packages {
+            bridge.register_package_root(id.clone(), package.folder().to_path_buf());
+        }
+        self.phase4a = Some(bridge);
+    }
+
+    pub fn phase4a_bridge(&self) -> Option<&crate::codemod_p4a::Phase4aBridge> {
+        self.phase4a.as_ref()
     }
 
     pub(crate) fn phase2d_bridge(&self) -> Option<&crate::codemod_p2d::Phase2dBridge> {
@@ -646,7 +697,7 @@ struct ModStatus {
 }
 
 pub(crate) struct Session {
-    host: Option<Arc<Mutex<Host>>>,
+    pub(crate) host: Option<Arc<Mutex<Host>>>,
     parked: Records,
     status: BTreeMap<String, ModStatus>,
     dev: Option<(String, PinnedPackage)>,
@@ -759,6 +810,10 @@ impl Session {
                             host.set_phase2d_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
+                        if let Some(bridge) = &launch.phase3_1_assets {
+                            host.set_phase3_1_assets_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
                         if let Some(bridge) = &launch.phase3b {
                             host.set_phase3b_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
@@ -780,6 +835,15 @@ impl Session {
                         }
                         if let Some(bridge) = &launch.phase3h {
                             host.set_phase3h_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.audio_live {
+                            host.set_audio_live_host(Arc::new(bridge.clone()))
+                                .expect("fresh code-mod host has no guests");
+                        }
+                        if let Some(bridge) = &launch.phase4a {
+                            host.set_motion_workers(bridge.motion_workers());
+                            host.set_phase4a_host(Arc::new(bridge.clone()))
                                 .expect("fresh code-mod host has no guests");
                         }
                         host.begin_frame(game_time(game, &game.world));

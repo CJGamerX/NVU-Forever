@@ -149,6 +149,17 @@ opcode keys come from the opcode table if one is available (§5.2). The same `Ki
 `Kind::Stub` / `Kind::NoOp` statuses apply, so `script-stubs` and the coverage tooling work
 unchanged.
 
+As built, the extender functions are dispatched by name through the script VM,
+`Game::ext_call` and the ordered dispatchers of `fnv_game::nvse` (`NVSE_DISPATCHERS`, each
+named by its module). The registry of what is implemented is the checked-in list
+`crates/fnv-game/data/extender_registry.tsv` (#7895): every extender name and alias of the
+catalogue that reaches a handler, with the dispatcher (or `call`, `script`) that answers
+it. `nvse::call` reads it to go straight to the dispatcher; the test
+`crates/fnv-game/tests/extender_registry.rs` probes every catalogue name and fails when a
+listed name stops reaching its owner, an unlisted one starts, or two dispatchers answer one
+name. A new function needs its line added (the test's header gives the command that writes
+the list); dropping one needs the line removed in the same change.
+
 ### 5.2 Getting the scripts: compile from source
 
 Mods ship both `SCDA` (compiled bytes) and, usually, `SCTX` (source text)
@@ -284,7 +295,7 @@ render-state switches, the game's own caches. Each one is classified:
   Compiler parity (§5.2) is `L5.script.compile.vanilla`.
 - **Coverage tables**: `script-function-coverage.md`'s method extended with an origin column.
   Status per function as now: match / wrong / no-system / open.
-- **Smoke scenarios** (tools/smoke/scenarios.toml): one per phase, running a small test
+- **Smoke scenarios** (tools/smoke/scenarios/): one per phase, running a small test
   plugin (our own, written for the test, never a third-party mod) that uses the phase's
   functions and logs the results.
 - **Real mods** are only used on the owner's machine and are never committed. A list of

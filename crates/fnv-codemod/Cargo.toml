@@ -25,12 +25,18 @@ rand_chacha = { version = "0.9", features = ["serde"] }
 rand_core = "0.9"
 semver = { version = "1", features = ["serde"] }
 serde.workspace = true
+postcard = { version = "1.2", default-features = false, features = ["alloc"] }
 sha2 = "0.10"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 tokio = { version = "1", features = ["io-util"] }
 tracing = "0.1"
 wasmtime.workspace = true
 wasmtime-wasi.workspace = true
+
+[features]
+# Test aids for downstream crates' tests (nvf-play's `test-support` turns it on): no effect on
+# a build without it.
+test-support = []
 
 [dev-dependencies]
 fnv-esm = { path = "../fnv-esm" }

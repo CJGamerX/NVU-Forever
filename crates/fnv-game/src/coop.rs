@@ -20,6 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_PLAYERS: u8 = 4;
 /// The first slot a [`CoopPlayer`] takes (slot 1 is the game's own player).
 pub const FIRST_COOP_SLOT: u8 = 2;
+/// How long (game seconds) a guest's refused force greet keeps the actor's E on "wait for
+/// the host" ([`Game::host_holds_talk`]) [design: a story's scripts ask again every few
+/// seconds while their talk waits; a minute after the last ask it is forgotten].
+pub const HOST_TALK_HOLD: f64 = 60.0;
 
 /// ShowBarterMenu and ShowCaravanMenu (`crate::functions`).
 const SHOW_BARTER_MENU: u16 = 0x1173;
@@ -1096,6 +1100,15 @@ impl Game<'_> {
     /// The distance from `t` to the nearest player ([`Game::nearest_player`]).
     pub fn nearest_player_distance(&self, t: FormId) -> Option<f32> {
         self.nearest_player(t).map(|(_, d)| d)
+    }
+
+    /// A co-op guest without Party mode: a script of this game asked `actor` (or the actor
+    /// that speaks for it) to talk to this player in the last [`HOST_TALK_HOLD`] game
+    /// seconds and was refused, the talk being the host's ([`Game::coop_host_talks`]). E on it
+    /// says to wait for the host instead of nothing (#7518) [design].
+    pub fn host_holds_talk(&self, actor: FormId) -> bool {
+        let actor = self.talker(actor).0;
+        self.coop_guest && !self.party.remote && self.coop_host_talks.get(&actor).is_some_and(|&at| (self.time - at).abs() <= HOST_TALK_HOLD)
     }
 
     /// Whether `is_in` holds for any player, the host's own or another player's actor.

@@ -172,8 +172,8 @@ Settings]. A tagged skill gains `fAVDTagSkillBonus` (15) [documented].
   PROBE|w6d7p2_05b_healrate_all_end_and_melee_dmg_odd_str|hr(5..10=5.0,10.0,10.0,10.0,10.0,10.0)|md(1,3,5,6,7,9,10=2.00,3.00,4.00,4.00,5.00,5.00,5.00)|cre(e=3,l=1,g=25.0,u=25.0,snk=0.0,sci=0.0)
   ```
   The second line's `md(…)` part (2 to 5 for Strength 1 to 10) is not the base value
-  of §4 and is not explained here [hypothesis: a value with modifiers]; observer check
-  4363-melee-damage-rounding asks for it again.
+  of §4 and is not explained here [hypothesis: a value with modifiers]. Asked again
+  (o43a, 2026-12-13), the original read 0 to 5, the rounded-down form of §4 [observed].
 - "Stealth Skill" is its Sneak [hypothesis from the field name and the radroach's
   reported Sneak 0 above; every creature of FalloutNV.esm has 50, observed]. "Magic Skill" (50 everywhere) is not used.
 - The other skills are 0, not the formula: the radroach reads Science 0 [hypothesis:
@@ -196,7 +196,7 @@ Settings]. A tagged skill gains `fAVDTagSkillBonus` (15) [documented].
 | 14 | Critical Chance | `fAVDCritLuckBase` (0) + `fAVDCritLuckMult` (1) × Luck | [documented: Critical Hit Chance Formula] |
 | 15 | Heal Rate | `fAVDHealRateBase` (0) + `fAVDHealRateEndurance<6..10>Bonus` (0 for END 1–5; 5 for END 6–8; 10 for END 9–10) | values [observed: `FalloutNV.esm` holds `fAVDHealRateEndurance6Bonus` to `…10Bonus` (5, 5, 5, 10, 10)]; `fAVDHealRateBase` [documented: Complete_List_of_GameSettings]; the form [hypothesis] |
 | 16 | Health | the maximum health of combat-rules.md §9 | as there |
-| 17 | Melee Damage | `fAVDMeleeDamageStrengthMult` (0.5) × (`fAVDMeleeDamageStrengthOffset` (0) + Strength) | [documented: Weapon Damage Formula]; not rounded: #4363 reports Strength 3 reading 1.0, but its probe line reads two ways and a second probe fits neither, so whether the original rounds is observer check 4363-melee-damage-rounding [hypothesis] |
+| 17 | Melee Damage | `fAVDMeleeDamageStrengthMult` (0.5) × (`fAVDMeleeDamageStrengthOffset` (0) + Strength), rounded down | the form [documented: Weapon Damage Formula]; the rounding [observed: o43a, 2026-12-13, #4363: on the player, Strength 1 to 10 read 0, 1, 1, 2, 2, 3, 3, 4, 4, 5 with GetAV and GetPermanentActorValue alike; Strength 6 damaged by 3 read 1, restored 3; settings 0.5 and 0] |
 | 56 | Unarmed Damage | `fAVDUnarmedDamageBase` (0.5) + `fAVDUnarmedDamageMult` (0.05) × Unarmed | [documented: Weapon Damage Formula] |
 | 19 | Poison Resistance | (Endurance − 1) × 5 | "derived from Endurance" [documented: Stats Tab - NPC]; the figures [documented: the Fallout Wiki's derived statistics table, END × 5 − 5; no setting in the masters] |
 | 20 | Rad Resistance | (Endurance − 1) × 2 | as Poison Resistance (the table: END × 2 − 2) |
@@ -336,13 +336,19 @@ PROBE|w6d6p3_10b_armor_rating_dr1000|getAR=1000.0|100(ar=10.00,dr=10.00)|+mod15(
 ```
 
 NVForever (`functions::fighting::get_armor_rating`): each worn piece's DR times its
-condition's share (`Game::armor_condition_mult`; 25 % gives 10 × 0.75 = 7.5), plus the
-Damage Resistance actor value, rounded to the nearest whole number [hypothesis: the
-reported 7.5 → 8 case; rounding up fits it too]. The combat AI's armour rating
+condition's share (`Game::armor_condition_mult`; 25 % gives 10 × (1 − 0.25 × 0.8) = 8.0
+at the original's armour condition slope [observed: #7272, docs/spec-notes/combat-rules.md
+§ item condition], which matches the reported 8.00 with no rounding; the documented
+formula without the 0.8 gave 7.5), plus the Damage Resistance actor value, rounded to the
+nearest whole number [hypothesis: kept from the earlier 7.5 → 8 reading; the reported
+case no longer needs it, and no case the probe printed tells rounding apart]. The combat AI's armour rating
 (`Game::armour_rating`) reads the same condition-scaled sum [design]. In the same session
 #4363's probe `w6d7_05_derived_stats_damaged_special_and_heal_rate` printed
 `md(3.0->d=1.0,m=4.0,t=4.0,rT=16.0)` (Melee Damage, §4): read either as Strength 3
 giving 1.0 or as Melee Damage 3.0 becoming 1.0 after Strength is damaged, the line's
-other parts using the same `before->after` form (observer check
-4363-melee-damage-rounding). Not yet followed: that
+other parts using the same `before->after` form. Asked again (o43a, 2026-12-13), Strength
+3 reads 1 and Strength 6 damaged by 3 reads 1 too, both the rounded-down base of §4
+[observed]; `ModAV MeleeDamage 0.5` at Strength 3 left GetAV at 1, so the rounding may
+take in a script's change as well [observed: o43a; hypothesis: the whole value rounded
+down, not followed: ours adds the change to the rounded base]. Not yet followed: that
 `GetAV DamageResist` itself counts worn armour (the table in §4 still says the armour stays outside the actor value).

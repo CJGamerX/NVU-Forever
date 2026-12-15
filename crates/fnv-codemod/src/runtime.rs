@@ -22,6 +22,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use wasmtime::component::types::{ComponentItem, Type};
@@ -37,6 +39,12 @@ mod persistence;
 mod script_host;
 mod v02;
 mod v03;
+mod v031;
+mod v04;
+mod motion;
+pub(crate) mod motion_workers;
+pub use motion::{MotionCallError, MotionPrepared, PoseFinalized};
+pub use motion_workers::MAX_MOTION_WORKERS;
 use bridge::{Bridge, GuestCall};
 pub use ownership::{
     NullScopeAdapter, RecordingScopeAdapter, RetireReason, ScopeAdapter, ScopeError, ScopeEvent,
@@ -87,8 +95,14 @@ pub const FRAME_FUEL: u64 = 20_000_000;
 pub const VISUAL_HOSTCALL_FUEL: usize = 16 * 1024;
 /// Per canonical transfer, with room for the full code-mod storage budget.
 const GAMEPLAY_HOSTCALL_FUEL: usize = 2 * 1024 * 1024;
+/// Per canonical transfer on the 0.4 motion tier: batches of actor poses and
+/// uploaded feature matrices (docs/design/code-mods-0.4-animation.md §5.2).
+pub const MOTION_HOSTCALL_FUEL: usize = 4 * 1024 * 1024;
 pub const EPOCH_PERIOD: Duration = Duration::from_micros(500);
 const VISUAL_EPOCHS: u64 = 2;
+/// Cooperative epoch budget (`4 * 500 us`, guaranteed `>= 1.5 ms`, max `2 ms`) in `AudioDecideSet`
+/// so a 50-sound batch completes even at phase boundary while infinite loops trap promptly.
+const AUDIO_EPOCHS: u64 = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct GameTime {
@@ -247,6 +261,8 @@ struct Data {
     wasi: wasi::State,
     visual_log: Option<SharedLog>,
     visual_state: Option<visual::State>,
+    /// The 0.4 motion instance: no game access, epoch-budgeted.
+    motion: bool,
     bridge: Bridge,
     permissions: std::collections::BTreeSet<String>,
     prefix: String,
@@ -257,8 +273,16 @@ struct Data {
     extensions: extensions::State,
     in_hook: bool,
     in_shutdown: bool,
+    in_audio_decide: bool,
+    audio_hook_registered: bool,
+    audio_hook_categories: std::collections::BTreeSet<String>,
+    audio_clamp_warned: bool,
     api: ApiVersion,
     scope: ownership::TierScope,
+    /// `motion-kernels` matrices this instance uploaded.
+    kernels: crate::motion_kernels::Matrices,
+    /// `anim-events` keys of the motion call running now; `None` outside one.
+    keys: Option<crate::phase4a::CallBuffer>,
 }
 
 impl types::Host for Data {}
@@ -375,6 +399,40 @@ fn v02_linker(engine: &Engine) -> Result<Linker<Data>> {
 fn v03_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
     v03::CodeModHostV03::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
+    finish_interop_linker(linker)
+}
+
+fn v031_linker(engine: &Engine) -> Result<Linker<Data>> {
+    let mut linker = Linker::new(engine);
+    v031::CodeModHostV031::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
+    finish_interop_linker(linker)
+}
+
+fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
+    linker.allow_shadowing(true);
+    linker
+        .instance("nvforever:api/mod-interop@0.3.0")?
+        .func_wrap_async(
+            "call-mod",
+            |mut store: wasmtime::StoreContextMut<'_, Data>,
+             (target_mod_id, fn_name, payload): (String, String, Vec<u8>)| {
+                Box::new(async move {
+                    let result =
+                        v03::call_mod_with_fuel(&mut store, target_mod_id, fn_name, payload).await;
+                    Ok((result,))
+                })
+            },
+        )?;
+    linker.allow_shadowing(false);
+    wasi::link(&mut linker)?;
+    Ok(linker)
+}
+
+/// The 0.4 motion tier's linker: the 0.3 world (with its fuel-accounted `call-mod`)
+/// and the motion interfaces (docs/design/code-mods-0.4-animation.md).
+fn v04_linker(engine: &Engine) -> Result<Linker<Data>> {
+    let mut linker = Linker::new(engine);
+    v04::CodeModHostV04::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
     linker.allow_shadowing(true);
     linker
         .instance("nvforever:api/mod-interop@0.3.0")?
@@ -397,10 +455,13 @@ fn v03_linker(engine: &Engine) -> Result<Linker<Data>> {
 /// A linked, export-checked component for one manifest API version.
 /// Each variant comes from its own linker; the 0.1 legacy void
 /// `storage.remove` shim exists only on the `V01` path.
+#[derive(Clone)]
 enum Prepared {
     V01(CodeModHostPre<Data>),
     V02(v02::CodeModHostV02Pre<Data>),
     V03(v03::CodeModHostV03Pre<Data>),
+    V031(v031::CodeModHostV031Pre<Data>),
+    V04(v04::CodeModHostV04Pre<Data>),
 }
 
 impl Prepared {
@@ -409,6 +470,8 @@ impl Prepared {
             Self::V01(pre) => pre.instance_pre(),
             Self::V02(pre) => pre.instance_pre(),
             Self::V03(pre) => pre.instance_pre(),
+            Self::V031(pre) => pre.instance_pre(),
+            Self::V04(pre) => pre.instance_pre(),
         }
     }
 }
@@ -427,7 +490,9 @@ pub struct Host {
     linker: Linker<Data>,
     linker_v02: Linker<Data>,
     linker_v03: Linker<Data>,
-    script_linker_v03: Linker<Data>,
+    script_linker_v031: Linker<Data>,
+    linker_v031: Linker<Data>,
+    linker_v04: Linker<Data>,
     cache: Option<Cache>,
     loaded: Loaded,
     loaded_api: LoadedApi,
@@ -447,12 +512,22 @@ pub struct Host {
     /// other than time raises it, as the tests share one engine whose epoch every
     /// parallel test's frame advances (#7120).
     visual_epochs: u64,
+    #[cfg(test)]
+    audio_epochs: u64,
+    #[cfg(test)]
+    audio_epoch_gate: Option<Arc<AtomicBool>>,
     ticker: Option<TickerLease<'static>>,
     visual_host: Option<Arc<dyn VisualHost>>,
     scope: ownership::SharedScope,
     session: SessionEpoch,
     generations: BTreeMap<String, InstanceGeneration>,
     dev_mode: bool,
+    /// The motion host's tape (`set_phase4a_host`), and the capture it is
+    /// filling (`start_motion_capture`).
+    tape: Option<Arc<crate::motion_capture::TapeHost>>,
+    capture: Option<crate::motion_capture::Capture>,
+    /// The most motion instances a mod runs (the player's Code Mods › Motion budget › Motion instances).
+    motion_workers: usize,
 }
 
 /// Owns the host borrow while a store runs. The active frame always ends
@@ -500,12 +575,13 @@ impl Drop for GameplayStore<'_> {
                 index: self.index,
                 id: tier.store.data().instance_id,
             });
-            let module = &host.mods[self.index];
+            let module = &mut host.mods[self.index];
             host.saved.insert(
                 module.id.clone(),
                 persistence::snapshot_tier(&module.version, &tier),
             );
             *module.visual.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            module.motion = None;
             host.loaded
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
@@ -586,7 +662,9 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v03 = v03_linker(script_engine)?;
+        let script_linker_v031 = v031_linker(script_engine)?;
+        let linker_v031 = v031_linker(engine)?;
+        let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
             Ok(cache) => Some(cache),
             Err(e) => {
@@ -601,7 +679,9 @@ impl Host {
             linker,
             linker_v02,
             linker_v03,
-            script_linker_v03,
+            script_linker_v031,
+            linker_v031,
+            linker_v04,
             cache,
             save_seed,
             start_time,
@@ -618,12 +698,19 @@ impl Host {
             saved: BTreeMap::new(),
             visual_start: 0,
             visual_epochs: VISUAL_EPOCHS,
+            #[cfg(test)]
+            audio_epochs: AUDIO_EPOCHS,
+            #[cfg(test)]
+            audio_epoch_gate: None,
             ticker: None,
             visual_host: None,
             scope: Arc::default(),
             session: SessionEpoch::FIRST,
             generations: BTreeMap::new(),
             dev_mode: false,
+            tape: None,
+            capture: None,
+            motion_workers: 1,
         })
     }
 
@@ -635,6 +722,15 @@ impl Host {
 
     pub fn dev_mode(&self) -> bool {
         self.dev_mode
+    }
+
+    /// Tests only: the visual tick's interrupt deadline, in epochs of
+    /// [`EPOCH_PERIOD`] (2 in play, about 1 ms of wall clock). A test that checks
+    /// scheduling rather than the deadline lifts it, so a loaded CI runner that
+    /// pauses the thread for a millisecond does not stop the tier mid-test (#7461).
+    #[doc(hidden)]
+    pub fn set_visual_epochs(&mut self, epochs: u64) {
+        self.visual_epochs = epochs;
     }
 
     /// Install the API 0.2 scope adapter before loading any guest instances.
@@ -785,6 +881,22 @@ impl Host {
     }
 
     /// Install the API 0.3 Pillar 8 (Phase 3H) engine bridge (`world-sim`).
+    /// Attach the engine's 0.4 motion bridge (claims, spatial batches, package reads).
+    pub fn set_phase4a_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4a::Phase4aHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4A host must be configured before loading mods"
+        );
+        // Every motion host has a tape, for record and replay (`motion_capture`).
+        let tape = Arc::new(crate::motion_capture::TapeHost::new(adapter));
+        self.tape = Some(Arc::clone(&tape));
+        ownership::lock(&self.scope).set_phase4a(tape);
+        Ok(())
+    }
+
     pub fn set_phase3h_host(
         &mut self,
         adapter: Arc<dyn crate::phase3h::Phase3hHost>,
@@ -795,6 +907,41 @@ impl Host {
         );
         ownership::lock(&self.scope).set_phase3h(adapter);
         Ok(())
+    }
+
+    /// Install the API 0.3.1 background asset preparation host (`assets@0.3.1`).
+    pub fn set_phase3_1_assets_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase3_1_world::Phase3_1AssetsHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 3.1 assets host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase3_1_assets(adapter);
+        Ok(())
+    }
+
+    /// Install the Code Mods 0.3.1 live audio control engine bridge (`audio-live`).
+    pub fn set_audio_live_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase3_1_audio::AudioLiveHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "audio-live host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_audio_live(adapter);
+        Ok(())
+    }
+
+    /// Drain queued API 0.3.1 extension events (`travel-finished`, `asset-finished`)
+    /// and deliver each to its owning subscribed API 0.3.1 mod.
+    pub fn drain_phase3_1_events(&mut self, mut game: Option<&mut Game<'_>>) {
+        let events = ownership::lock(&self.scope).drain_phase3_1_events();
+        for ev in events {
+            self.dispatch_event_v031(game.as_deref_mut(), ev);
+        }
     }
 
     /// Drain queued Phase 3H `sim-agent-*` events and deliver each to its owning API 0.3 mod.
@@ -869,7 +1016,7 @@ impl Host {
         // Trusted bundled script hosts import the unified 0.3 world and gate 0.2/0.3
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
-        let import_api = if is_script_host { ApiVersion::V03 } else { api };
+        let import_api = if is_script_host { ApiVersion::V031 } else { api };
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
@@ -886,7 +1033,7 @@ impl Host {
                 version.pre.is_empty(),
                 "{name} is incompatible with code-mod API {api}"
             );
-            let rule = capabilities::import_rule(import_api, (version.major, version.minor), interface)?;
+            let rule = capabilities::import_rule(import_api, (version.major, version.minor, version.patch), interface)?;
             if rule == ImportRule::Ungated {
                 continue;
             }
@@ -958,6 +1105,18 @@ impl Host {
             }
             exports.push(name.to_owned());
         }
+        let motion_exports = ["on-motion-prepare", "on-pose-finalize"]
+            .map(|name| exports.iter().any(|e| e == name));
+        if motion_exports.contains(&true) {
+            ensure!(
+                api >= ApiVersion::V04,
+                "on-motion-prepare and on-pose-finalize need api = \"0.4\""
+            );
+            ensure!(
+                motion_exports == [true, true],
+                "a motion mod exports both on-motion-prepare and on-pose-finalize"
+            );
+        }
         // Check required lifecycle signatures without executing the component
         // or its core start functions during `fnvtool codemod check`.
         let pre = match (api, is_script_host) {
@@ -994,13 +1153,9 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V03 | ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02, true) => {
-                let linker = if is_script_host {
-                    &self.script_linker_v03
-                } else {
-                    &self.linker_v03
-                };
-                let pre = linker
+            (ApiVersion::V03, false) => {
+                let pre = self
+                    .linker_v03
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V03(
@@ -1008,6 +1163,27 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
+            (ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02 | ApiVersion::V03, true) => {
+                let linker = if is_script_host { &self.script_linker_v031 } else { &self.linker_v031 };
+                let pre = linker
+                    .instantiate_pre(&component)
+                    .map_err(|e| e.context("link component imports"))?;
+                Prepared::V031(
+                    v031::CodeModHostV031Pre::new(pre)
+                        .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
+                )
+            }
+            (ApiVersion::V04, false) => {
+                let pre = self
+                    .linker_v04
+                    .instantiate_pre(&component)
+                    .map_err(|e| e.context("link component imports"))?;
+                Prepared::V04(
+                    v04::CodeModHostV04Pre::new(pre)
+                        .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
+                )
+            }
+            (ApiVersion::V04, true) => bail!("api = \"0.4\" requires a compiled component"),
         };
         Ok((
             pre,
@@ -1045,6 +1221,8 @@ impl Host {
                     scripts: Some(scripts),
                     check_only: true,
                     generation: InstanceGeneration(1),
+                    tier: TierKind::Gameplay,
+                    worker: 0,
                 },
             )?;
         }
@@ -1215,6 +1393,9 @@ impl Host {
                 tier.store.data().scope.retire(RetireReason::Reload);
             }
             drop(old_visual);
+            if let Some(tier) = module.motion.take() {
+                tier.store.data().scope.retire(RetireReason::Reload);
+            }
             self.loaded.write().unwrap().remove(id);
             self.loaded_api.write().unwrap().remove(id);
             self.registry.remove_mod(index);
@@ -1252,6 +1433,8 @@ impl Host {
                     scripts: source.scripts(),
                     check_only: false,
                     generation,
+                    tier: TierKind::Gameplay,
+                    worker: 0,
                 },
             )
         });
@@ -1267,14 +1450,79 @@ impl Host {
                 return Err(e).with_context(|| format!("codemod[{id}]: init failed"));
             }
         };
-        if source.scripts().is_none()
+        let wants_audio = manifest.permissions.contains("audio.control");
+        let wants_visual = source.scripts().is_none()
             && manifest.permissions.contains("visual.bones")
-            && info.exports.iter().any(|name| name == "on-visual-tick")
-        {
-            let start = || -> Result<Tier> {
-                if self.ticker.is_none() {
-                    self.ticker = Some(acquire(self.engine)?);
+            && info.exports.iter().any(|name| name == "on-visual-tick");
+        let wants_motion = source.scripts().is_none()
+            && api_version >= ApiVersion::V04
+            && manifest.permissions.contains("anim.pose")
+            && info.exports.iter().any(|name| name == "on-motion-prepare");
+        // Audio, visual, and motion stores are budgeted by epoch interruption.
+        let ticker_ready = if (wants_audio || wants_visual || wants_motion) && self.ticker.is_none() {
+            match contain_host_panic(|| acquire(self.engine)) {
+                Ok(ticker) => {
+                    self.ticker = Some(ticker);
+                    true
                 }
+                Err(e) => {
+                    tracing::warn!("codemod[{id}]: epoch ticker unavailable: {e:?}");
+                    false
+                }
+            }
+        } else {
+            true
+        };
+        if wants_visual && ticker_ready {
+            let start = || -> Result<Tier> {
+                self.instantiate(
+                    &pre,
+                    manifest,
+                    Limits {
+                        used: 0,
+                        total: Arc::clone(&total),
+                        reclaim: None,
+                    },
+                    None,
+                    gameplay.store.data().extensions.visual_config(),
+                    script_host::GuestStart {
+                        identity: InstanceIdentity {
+                            index,
+                            id: next_instance_id()?,
+                        },
+                        scripts: None,
+                        check_only: false,
+                        generation,
+                        tier: TierKind::Visual,
+                        worker: 0,
+                    },
+                )
+            };
+            match contain_host_panic(start) {
+                Ok(tier) => *visual.lock().unwrap() = Some(tier),
+                Err(e) => tracing::warn!("codemod[{id}]: visual init failed: {e:?}"),
+            }
+        } else if source.scripts().is_some() && manifest.permissions.contains("visual.bones") {
+            // Once per successful load/reload admission (this branch runs
+            // only after the gameplay tier instantiated; it is not a frame
+            // path). Script guests keep their permission and gameplay tier
+            // (the raw Wasm path above is unchanged); no visual tier.
+            tracing::warn!(
+                "codemod[{id}]: visual.bones requested by a script mod; script mods \
+                 run without a visual tier, so bone animation is not applied"
+            );
+        }
+        let mut motion = None;
+        let mut motion_start = None;
+        if wants_motion && ticker_ready {
+            motion_start = Some(MotionStart {
+                pre: pre.clone(),
+                manifest: Arc::new(manifest.clone()),
+                total: Arc::clone(&total),
+                index,
+                generation,
+            });
+            let start = || -> Result<Tier> {
                 self.instantiate(
                     &pre,
                     manifest,
@@ -1293,22 +1541,15 @@ impl Host {
                         scripts: None,
                         check_only: false,
                         generation,
+                        tier: TierKind::Motion,
+                        worker: 0,
                     },
                 )
             };
             match contain_host_panic(start) {
-                Ok(tier) => *visual.lock().unwrap() = Some(tier),
-                Err(e) => tracing::warn!("codemod[{id}]: visual init failed: {e:?}"),
+                Ok(tier) => motion = Some(tier),
+                Err(e) => tracing::warn!("codemod[{id}]: motion init failed: {e:?}"),
             }
-        } else if source.scripts().is_some() && manifest.permissions.contains("visual.bones") {
-            // Once per successful load/reload admission (this branch runs
-            // only after the gameplay tier instantiated; it is not a frame
-            // path). Script guests keep their permission and gameplay tier
-            // (the raw Wasm path above is unchanged); no visual tier.
-            tracing::warn!(
-                "codemod[{id}]: visual.bones requested by a script mod; script mods \
-                 run without a visual tier, so bone animation is not applied"
-            );
         }
         let mut telemetry = existing
             .map(|i| self.mods[i].telemetry.clone())
@@ -1322,16 +1563,28 @@ impl Host {
             runtime: manifest.runtime,
             gameplay: Some(gameplay),
             visual,
+            audio_faulted: false,
+            motion,
+            motion_start,
+            motion_restarts: 0,
+            motion_overruns: 0,
+            motion_workers: Vec::new(),
             frame_fuel: existing.map_or(FRAME_FUEL, |i| self.mods[i].frame_fuel),
             frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].frame_time),
             last_frame_time: existing.map_or(Duration::ZERO, |i| self.mods[i].last_frame_time),
             telemetry,
         };
-        if let Some(index) = existing {
-            self.mods[index] = module;
-        } else {
-            self.mods.push(module);
-        }
+        let at = match existing {
+            Some(index) => {
+                self.mods[index] = module;
+                index
+            }
+            None => {
+                self.mods.push(module);
+                self.mods.len() - 1
+            }
+        };
+        self.start_motion_workers(at);
         Ok(())
     }
 
@@ -1345,9 +1598,13 @@ impl Host {
         start: script_host::GuestStart<'_>,
     ) -> Result<Tier> {
         let id = &manifest.id;
-        let visual = limits.reclaim.is_none();
-        let visual_log = visual.then(SharedLog::default);
-        let initial = initial_rngs(self.save_seed, id, manifest.runtime, visual);
+        let tier = start.tier;
+        debug_assert_eq!(tier == TierKind::Gameplay, limits.reclaim.is_some());
+        // Visual and motion stores: no game, no saved state, log budget.
+        let side = tier != TierKind::Gameplay;
+        let visual = tier == TierKind::Visual;
+        let visual_log = side.then(SharedLog::default);
+        let initial = initial_rngs(self.save_seed, id, manifest.runtime, side);
         let rng = Arc::new(Mutex::new(initial.guest));
         let wasi_rng = initial
             .wasi
@@ -1360,7 +1617,7 @@ impl Host {
             visual_log.clone(),
         );
         let bridge = Bridge::default();
-        let saved = if visual { None } else { self.saved.get(id) };
+        let saved = if side { None } else { self.saved.get(id) };
         let storage = match saved {
             Some(saved) => {
                 *rng.lock().unwrap() = persistence::restore_rng(&saved.rng)?;
@@ -1375,22 +1632,17 @@ impl Host {
                 api: manifest.api_version()?,
                 scope: ownership::TierScope::new(
                     Arc::clone(&self.scope),
-                    OwnerScope::new(
-                        self.session,
-                        id.as_str(),
-                        start.generation,
-                        if visual {
-                            TierKind::Visual
-                        } else {
-                            TierKind::Gameplay
-                        },
-                    ),
+                    OwnerScope::new(self.session, id.as_str(), start.generation, tier)
+                        .with_worker(start.worker),
                 ),
                 time: self.time,
                 wasi,
                 visual_log,
                 visual_state: visual
                     .then(|| visual::State::new(self.visual_host.clone(), id.clone())),
+                motion: tier == TierKind::Motion,
+                kernels: Default::default(),
+                keys: None,
                 rng,
                 loaded: Arc::clone(&self.loaded),
                 loaded_api: Arc::clone(&self.loaded_api),
@@ -1404,15 +1656,19 @@ impl Host {
                 extensions,
                 in_hook: false,
                 in_shutdown: false,
+                in_audio_decide: false,
+                audio_hook_registered: false,
+                audio_hook_categories: std::collections::BTreeSet::new(),
+                audio_clamp_warned: false,
                 limits,
             },
         );
         store.limiter(|data| &mut data.limits);
         store.set_epoch_deadline(u64::MAX / 2);
-        store.set_hostcall_fuel(if visual {
-            VISUAL_HOSTCALL_FUEL
-        } else {
-            GAMEPLAY_HOSTCALL_FUEL
+        store.set_hostcall_fuel(match tier {
+            TierKind::Gameplay => GAMEPLAY_HOSTCALL_FUEL,
+            TierKind::Motion => MOTION_HOSTCALL_FUEL,
+            TierKind::Visual => VISUAL_HOSTCALL_FUEL,
         });
         store.set_fuel(INIT_FUEL)?;
         let instance = bridge.drive(
@@ -1439,6 +1695,10 @@ impl Host {
             .transpose()?;
         let on_event_v03 = instance
             .get_func(&mut store, "on-event-v03")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_event_v031 = instance
+            .get_func(&mut store, "on-event-v031")
             .map(|f| f.typed(&store))
             .transpose()?;
         let on_interop_call = instance
@@ -1474,6 +1734,34 @@ impl Host {
             .get_func(&mut store, "eval-repl")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_sounds_start = instance
+            .get_func(&mut store, "on-sounds-start")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_audio_tick = instance
+            .get_func(&mut store, "on-audio-tick")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_sounds_stop = instance
+            .get_func(&mut store, "on-sounds-stop")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let (on_motion_prepare, on_pose_finalize) = if store.data().api >= ApiVersion::V04 {
+            (
+                instance
+                    .get_func(&mut store, "on-motion-prepare")
+                    .map(|f| f.typed(&store))
+                    .transpose()
+                    .map_err(|e| e.context("on-motion-prepare export signature"))?,
+                instance
+                    .get_func(&mut store, "on-pose-finalize")
+                    .map(|f| f.typed(&store))
+                    .transpose()
+                    .map_err(|e| e.context("on-pose-finalize export signature"))?,
+            )
+        } else {
+            (None, None)
+        };
         store.data_mut().init = true;
         store.data().scope.begin();
         let outcome = {
@@ -1518,6 +1806,7 @@ impl Host {
             on_event,
             on_event_v02,
             on_event_v03,
+            on_event_v031,
             on_interop_call,
             on_pre_damage,
             on_dialogue_choice,
@@ -1526,6 +1815,12 @@ impl Host {
             game_loaded,
             tick,
             eval_repl,
+            on_sounds_start,
+            on_audio_tick,
+            on_sounds_stop,
+            on_motion_prepare,
+            on_pose_finalize,
+            motion_calls: 0,
         })
     }
 
@@ -1738,7 +2033,7 @@ impl Host {
         let component = script_host::component(self.script_engine)
             .map_err(|e| format!("failed to load {} REPL host: {e:#}", runtime.label()))?;
         let pre = self
-            .script_linker_v03
+            .script_linker_v031
             .instantiate_pre(&component)
             .map_err(|e| format!("failed to link {} REPL host: {e:#}", runtime.label()))?;
         let scratch_id = format!("__devtools_repl_{}", runtime.label().to_ascii_lowercase());
@@ -1763,7 +2058,7 @@ impl Host {
             self.script_engine,
             Data {
                 id: scratch_id.clone(),
-                api: ApiVersion::V03,
+                api: ApiVersion::V031,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),
                     OwnerScope::new(
@@ -1777,6 +2072,9 @@ impl Host {
                 wasi,
                 visual_log: None,
                 visual_state: None,
+                motion: false,
+                kernels: Default::default(),
+                keys: None,
                 rng,
                 loaded: Arc::clone(&self.loaded),
                 loaded_api: Arc::clone(&self.loaded_api),
@@ -1790,6 +2088,10 @@ impl Host {
                 extensions: extensions::State::default(),
                 in_hook: false,
                 in_shutdown: false,
+                in_audio_decide: false,
+                audio_hook_registered: false,
+                audio_hook_categories: std::collections::BTreeSet::new(),
+                audio_clamp_warned: false,
                 limits: Limits {
                     used: 0,
                     total,
@@ -2026,6 +2328,43 @@ impl Host {
         }
     }
 
+    /// Deliver one API 0.3.1 (`events-v031`) event to its owning subscribed API 0.3.1 mod.
+    pub fn dispatch_event_v031(
+        &mut self,
+        game: Option<&mut Game<'_>>,
+        event: crate::phase3_1_world::ExtensionEvent,
+    ) {
+        if !self.call_stack.is_empty() {
+            return;
+        }
+        let kind_bit = event.kind().bit();
+        let owner_mod = event.owner_mod_id();
+        let mut game = game;
+        for index in 0..self.mods.len() {
+            let Some(tier) = self.mods[index].gameplay.as_ref() else {
+                continue;
+            };
+            if tier.on_event_v031.is_none() {
+                continue;
+            }
+            let data = tier.store.data();
+            if data.api < ApiVersion::V031 || !data.permissions.contains("events") {
+                continue;
+            }
+            if data.id != owner_mod {
+                continue;
+            }
+            if (data.extensions.events_v031_mask & kind_bit) == 0 {
+                continue;
+            }
+            let _ = self.run_gameplay(
+                index,
+                game.as_deref_mut(),
+                GuestCall::EventV031(v031::to_wit_event_v031(&event)),
+            );
+        }
+    }
+
     /// Drain committed interop pub-sub topic deliveries and deliver each to its
     /// subscribed API 0.3 mod (`events` + `interop.call`).
     pub fn drain_interop_topic_events(&mut self, mut game: Option<&mut Game<'_>>) {
@@ -2215,6 +2554,7 @@ impl Host {
 
     pub fn begin_frame(&mut self, time: GameTime) {
         self.drain_finished_phase2a_handles();
+        ownership::lock(&self.scope).reset_frame_sound_rate();
         if time.frame != self.time.frame {
             for module in &mut self.mods {
                 module.frame_fuel = FRAME_FUEL;
@@ -2242,6 +2582,24 @@ impl Host {
 
     pub fn gameplay_active(&self, id: &str) -> bool {
         self.loaded.read().unwrap().contains_key(id)
+    }
+
+    /// Lets every visual tick run without its wall-clock limit ([`VISUAL_EPOCHS`]), for a
+    /// test in another crate that checks something other than time: the epoch is the one
+    /// engine's every parallel test advances, so a busy machine stops the tick (#7120, #7906).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn lift_visual_time_limit(&mut self) {
+        self.visual_epochs = u64::MAX / 2;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_audio_epoch_limit(&mut self) {
+        self.audio_epochs = u64::MAX / 2;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_audio_epoch_gate(&mut self, gate: Option<Arc<AtomicBool>>) {
+        self.audio_epoch_gate = gate;
     }
 
     pub fn visual_active(&self, id: &str) -> bool {
@@ -2688,7 +3046,10 @@ impl Host {
         let is_event = !is_tick
             && matches!(
                 call,
-                GuestCall::Event(_) | GuestCall::EventV02(_) | GuestCall::EventV03(_)
+                GuestCall::Event(_)
+                    | GuestCall::EventV02(_)
+                    | GuestCall::EventV03(_)
+                    | GuestCall::EventV031(_)
             );
         let start = Instant::now();
         let result = contain_host_panic(|| {
@@ -2786,11 +3147,180 @@ impl Host {
             }
         }
     }
+
+    /// Whether any active loaded API 0.3.1 mod has `audio.control` permission and is not faulted.
+    pub fn has_audio_control_mods(&self) -> bool {
+        self.mods.iter().any(|m| {
+            !m.audio_faulted
+                && m.api >= ApiVersion::V031
+                && m.gameplay
+                    .as_ref()
+                    .is_some_and(|t| t.store.data().permissions.contains("audio.control"))
+        })
+    }
+
+    /// Execute Code Mods 0.3.1 `AudioDecideSet` pass in deterministic load order:
+    /// 1. Batched `on-sounds-start(items)` once per frame per subscribed mod (chained).
+    /// 2. Batched `on-sounds-stop(ids)` once per frame.
+    /// 3. `on-audio-tick(dt)` once per frame.
+    ///
+    /// Runs on the gameplay store that registered the hook, bounded by the dedicated
+    /// per-mod cooperative epoch budget (`AUDIO_EPOCHS`).
+    pub fn run_audio_decide(
+        &mut self,
+        dt: f32,
+        mut started: Vec<crate::phase3_1_audio::SoundStartItem>,
+        stopped: Vec<u64>,
+    ) -> Vec<(u64, crate::phase3_1_audio::AudioDecision)> {
+        if !self.call_stack.is_empty() || !self.has_audio_control_mods() {
+            return Vec::new();
+        }
+        let Some(ticker) = &self.ticker else {
+            return Vec::new();
+        };
+        let mut modified_ids = std::collections::BTreeSet::new();
+        let mod_count = self.mods.len();
+        for index in 0..mod_count {
+            if self.mods[index].audio_faulted || self.mods[index].api < ApiVersion::V031 {
+                continue;
+            }
+            let mod_id = self.mods[index].id.clone();
+            let has_perm = self.mods[index]
+                .gameplay
+                .as_ref()
+                .is_some_and(|t| t.store.data().permissions.contains("audio.control"));
+            if !has_perm {
+                continue;
+            }
+
+            #[cfg(test)]
+            let audio_epochs = self.audio_epochs;
+            #[cfg(test)]
+            let epoch_gate = self.audio_epoch_gate.clone();
+            let run_on_tier = |tier: &mut Tier| -> Result<_> {
+                let prev_fuel = tier.store.get_fuel().unwrap_or(CALL_FUEL);
+                tier.set_time(self.time);
+                tier.store.set_fuel(u64::MAX)?;
+                #[cfg(test)]
+                if let Some(gate) = epoch_gate.clone() {
+                    tier.store.set_epoch_deadline(1);
+                    tier.store.epoch_deadline_callback(move |_| {
+                        if gate.load(Ordering::Acquire) {
+                            Err(wasmtime::Error::msg("audio epoch deadline exceeded"))
+                        } else {
+                            Ok(wasmtime::UpdateDeadline::Continue(1))
+                        }
+                    });
+                } else {
+                    tier.store.set_epoch_deadline(audio_epochs);
+                }
+                #[cfg(not(test))]
+                tier.store.set_epoch_deadline(AUDIO_EPOCHS);
+                tier.store.data_mut().in_audio_decide = true;
+                tier.store.data().scope.begin();
+                let outcome = contain_host_panic(|| {
+                    let mut edits = Vec::new();
+                    if !started.is_empty() && tier.store.data().audio_hook_registered {
+                        if let Some(func) = tier.on_sounds_start {
+                            let cats = tier.store.data().audio_hook_categories.clone();
+                            let mut matching_indices = Vec::new();
+                            let mut batch = Vec::new();
+                            for (idx, item) in started.iter().enumerate() {
+                                if cats.is_empty() || cats.contains(&item.info.category) {
+                                    matching_indices.push(idx);
+                                    batch.push(v031::to_wit_sound_start_item(item));
+                                }
+                            }
+                            if !batch.is_empty() {
+                                let (decisions,) = Bridge::without_game(
+                                    func.call_async(&mut tier.store, (batch,)),
+                                )?;
+                                for (slot, raw_dec) in
+                                    matching_indices.into_iter().zip(decisions)
+                                {
+                                    let input = &started[slot].built_in;
+                                    let dec = v031::from_wit_audio_decision(raw_dec)
+                                        .validated_against(input);
+                                    if &dec != input {
+                                        edits.push((slot, dec));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !stopped.is_empty() {
+                        if let Some(func) = tier.on_sounds_stop {
+                            Bridge::without_game(
+                                func.call_async(&mut tier.store, (stopped.to_vec(),)),
+                            )?;
+                        }
+                    }
+                    if dt > 0.0 && dt.is_finite() {
+                        if let Some(func) = tier.on_audio_tick {
+                            Bridge::without_game(func.call_async(&mut tier.store, (dt,)))?;
+                        }
+                    }
+                    Ok(edits)
+                });
+                tier.store.data_mut().in_audio_decide = false;
+                #[cfg(test)]
+                if epoch_gate.is_some() {
+                    tier.store.epoch_deadline_trap();
+                }
+                tier.store.set_epoch_deadline(u64::MAX / 2);
+                let _ = tier.store.set_fuel(prev_fuel);
+                match outcome {
+                    Ok(edits) => {
+                        tier.store.data().scope.commit();
+                        Ok(edits)
+                    }
+                    Err(e) => {
+                        tier.store.data().scope.rollback();
+                        Err(e)
+                    }
+                }
+            };
+
+            let Some(tier) = self.mods[index].gameplay.as_mut() else { continue };
+            let result = {
+                let _epoch = ticker.enter();
+                contain_host_panic(|| run_on_tier(tier))
+            };
+            match result {
+                Ok(edits) => {
+                    for (slot, decision) in edits {
+                        started[slot].built_in = decision;
+                        modified_ids.insert(started[slot].info.id);
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        "codemod[{mod_id}]: audio-decide fault/overrun (2ms budget); disabling audio callbacks and releasing overrides: {err:?}"
+                    );
+                    self.mods[index].audio_faulted = true;
+                    self.mods[index]
+                        .telemetry
+                        .record_fault(format!("audio-decide: {err:#}"));
+                    ownership::lock(&self.scope).retire_audio_live_mod(&mod_id);
+                }
+            }
+        }
+
+        started
+            .into_iter()
+            .filter(|item| modified_ids.contains(&item.info.id))
+            .map(|item| (item.info.id, item.built_in))
+            .collect()
+    }
 }
 
 type InteropCallFunc =
     TypedFunc<(String, String, Vec<u8>), (std::result::Result<Vec<u8>, types::Error>,)>;
 type EvalReplFunc = TypedFunc<(String,), (std::result::Result<String, String>,)>;
+type OnSoundsStartFunc = TypedFunc<
+    (Vec<v031::audio_live::SoundStartItem>,),
+    (Vec<v031::audio_live::AudioDecision>,),
+>;
 
 struct Tier {
     store: Store<Data>,
@@ -2799,6 +3329,7 @@ struct Tier {
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
+    on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<
         TypedFunc<
@@ -2819,6 +3350,14 @@ struct Tier {
     game_loaded: Option<TypedFunc<(), ()>>,
     tick: Option<TypedFunc<(), ()>>,
     eval_repl: Option<EvalReplFunc>,
+    on_sounds_start: Option<OnSoundsStartFunc>,
+    on_audio_tick: Option<TypedFunc<(f32,), ()>>,
+    on_sounds_stop: Option<TypedFunc<(Vec<u64>,), ()>>,
+    on_motion_prepare: Option<v04::MotionPrepareFunc>,
+    on_pose_finalize: Option<v04::PoseFinalizeFunc>,
+    /// Motion calls made on this instance (the first gets
+    /// [`crate::phase4a::FIRST_MOTION_CALL_BUDGET_MS`]).
+    motion_calls: u64,
 }
 
 impl Tier {
@@ -2846,6 +3385,16 @@ impl Tier {
     }
 }
 
+/// The inputs of a motion instance's start, kept for a restart.
+#[derive(Clone)]
+struct MotionStart {
+    pre: Prepared,
+    manifest: Arc<Manifest>,
+    total: Arc<MemoryBudget>,
+    index: usize,
+    generation: InstanceGeneration,
+}
+
 struct RunningMod {
     id: String,
     name: String,
@@ -2854,6 +3403,18 @@ struct RunningMod {
     runtime: Runtime,
     gameplay: Option<Tier>,
     visual: Arc<VisualSlot>,
+    audio_faulted: bool,
+    /// The 0.4 motion instance, when the mod exports the motion stages.
+    motion: Option<Tier>,
+    /// What started the motion instance, to start it again after it stopped.
+    motion_start: Option<MotionStart>,
+    /// Motion instances started again for this generation ([`MAX_MOTION_RESTARTS`]).
+    motion_restarts: u32,
+    /// Motion calls that ran past the frame's budget but within the hard
+    /// limit (they finish; logged now and then).
+    motion_overruns: u32,
+    /// The mod's other motion instances, workers 1.. (`motion_workers`).
+    motion_workers: Vec<Tier>,
     frame_fuel: u64,
     frame_time: Duration,
     last_frame_time: Duration,
@@ -2867,6 +3428,9 @@ impl RunningMod {
             tier.store.data().scope.retire(reason);
         }
         if let Some(tier) = self.visual.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            tier.store.data().scope.retire(reason);
+        }
+        if let Some(tier) = &self.motion {
             tier.store.data().scope.retire(reason);
         }
     }
@@ -2906,6 +3470,16 @@ mod phase3f_tests;
 mod phase3g_tests;
 #[cfg(test)]
 mod phase3h_tests;
+#[cfg(test)]
+mod phase4a_tests;
+#[cfg(test)]
+mod motion_bench_tests;
+
+#[cfg(test)]
+mod phase3_1_world_tests;
+
+#[cfg(test)]
+mod phase3_1_audio_tests;
 
 #[cfg(test)]
 mod tests;
@@ -2924,3 +3498,8 @@ mod script_host_tests;
 
 #[cfg(test)]
 mod visual_tests;
+#[cfg(test)]
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<Tier>();
+};

@@ -848,6 +848,8 @@ fn reset_quest_keeps_the_set_quest_delay() {
 /// External ResetQuest leaves Start Game Enabled quests running, a stopped one too, and
 /// stops the manual-start control (observed, scripts.md §5, #3916). Self-reset keeping an
 /// already running quest alive, and a self-reset of a stopped one, remain hypotheses.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: reset-quest-external [observed: o41, w6d9_02_quest_reset_stages_objs_delay_and_vars, w6d_reset_quest_sge_external, o36e_reset_stopped_3916] [hypothesis: a self-reset; a mod's Start Game Enabled quest (MCM)]
 #[test]
 fn reset_quest_runs_start_enabled_quests_and_keeps_a_self_reset_running() {
     const RESET_QUEST: u16 = 0x11DB;
@@ -5519,6 +5521,8 @@ fn generic_form_lists_and_animation_lists_change_for_the_session() {
     assert_eq!(nth(&mut g, 0), XVal::Str(String::new()));
 }
 
+// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+// contested-rule: generic-add-form-index [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst] [hypothesis: which entry a negative GenericDeleteForm takes out]
 #[test]
 fn generic_form_lists_validate_target_type_and_past_end_index() {
     // [observed: 2026-11-23, GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas
@@ -5761,7 +5765,7 @@ SetFunctionValue (Ar_DeepEquals aC aA)")), Ok(XVal::Num(0.0)));
 /// lists; the statements (`let`, `while`, …) are syntax and skipped. A name the compiler
 /// does not know at all is listed apart, with what the compiler said.
 #[test]
-#[ignore]
+#[ignore = "census report, run by hand: writes target/tmp/extender-census.txt"]
 fn extender_census() {
     const STATEMENTS: [&str; 8] = ["let", "while", "loop", "foreach", "break", "continue", "eval", "search"];
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -5917,6 +5921,27 @@ fn jip_batch_four_reads_and_sets_record_traits() {
     assert_eq!(n(&mut g, "GetTextureSetTexture TestTextures 1"), XVal::Str(String::new()), "no TX01");
     q(&mut g, "SetTextureSetTexture TestTextures 1 \"n.dds\"");
     assert_eq!(n(&mut g, "GetTextureSetTexture TestTextures 1"), XVal::Str("n.dds".into()));
+}
+
+/// A global's name in quotes given to GetGlobalValue is the global, as the bare name is
+/// [hypothesis: PSRO's ToD onADS.gek `if GetGlobalValue "GameHour" >= 6` and Lumen's
+/// LumenPoll.gek `fHour = GetGlobalValue "GameHour"` rely on it]; a comparison after it
+/// applies to the value. A string that names no global stays a string (refused).
+#[test]
+fn get_global_value_takes_a_global_name_in_quotes() {
+    use fnv_script::vm::XVal;
+    let f = jip4_fixture();
+    let mut g = game(&f);
+    let ctx = fnv_game::game::RunCtx::default;
+    let q = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), ctx());
+    q(&mut g, "let TestRefGlobal := 7").unwrap();
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalValue TestRefGlobal)").unwrap(), XVal::Num(7.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalValue \"TestRefGlobal\")").unwrap(), XVal::Num(7.0));
+    assert_eq!(q(&mut g, "float f\nlet f := GetGlobalValue \"testrefglobal\"\nSetFunctionValue f").unwrap(), XVal::Num(7.0), "any case");
+    assert_eq!(q(&mut g, "if GetGlobalValue \"TestRefGlobal\" >= 6\nSetFunctionValue 1\nelse\nSetFunctionValue 2\nendif").unwrap(), XVal::Num(1.0));
+    // Not a global: still refused (an error in a strict run, else the `let` skipped).
+    let other = q(&mut g, "float f\nlet f := -1\nlet f := GetGlobalValue \"TestClass\"\nSetFunctionValue f");
+    assert!(other.as_ref().ok().is_none_or(|v| *v == XVal::Num(-1.0)), "{other:?}");
 }
 
 #[test]

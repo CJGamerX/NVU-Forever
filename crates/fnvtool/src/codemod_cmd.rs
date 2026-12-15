@@ -4,7 +4,8 @@ use crate::{install_cmd::home_from, HomeArg};
 use anyhow::{ensure, Context, Result};
 use clap::{Subcommand, ValueEnum};
 use fnv_codemod::{
-    discover, resolve, validate_id, DiscoveryOptions, Host, Manifest, Package, Plan, Settings,
+    discover, resolve, validate_id, ApiVersion, DiscoveryOptions, Host, Manifest, Package, Plan,
+    Settings,
 };
 use fnv_install::{guard_write, plugins::PluginList, Config, GameInstall};
 use fnv_vfs::{
@@ -29,6 +30,26 @@ pub enum ScaffoldRuntime {
     #[default]
     Wasm,
     Luau,
+}
+
+impl ScaffoldRuntime {
+    const fn cli_name(self) -> &'static str {
+        match self {
+            Self::Wasm => "wasm",
+            Self::Luau => "luau",
+        }
+    }
+
+    const fn supported_apis(self) -> &'static [ApiVersion] {
+        match self {
+            Self::Wasm | Self::Luau => &[
+                ApiVersion::V01,
+                ApiVersion::V02,
+                ApiVersion::V03,
+                ApiVersion::V031,
+            ],
+        }
+    }
 }
 
 #[derive(Subcommand)]
@@ -62,6 +83,9 @@ pub enum Cmd {
         id: String,
         #[arg(long, value_enum, default_value_t = ScaffoldRuntime::Wasm)]
         runtime: ScaffoldRuntime,
+        /// Code-mod API version (0.1, 0.2, 0.3, or 0.3.1; defaults to latest supported).
+        #[arg(long, value_name = "VERSION")]
+        api: Option<String>,
     },
     /// Build the guest in release mode and run codemod check on the result.
     Build {
@@ -79,6 +103,20 @@ pub enum Cmd {
         folder: PathBuf,
         #[arg(long)]
         once: bool,
+    },
+    /// Feed a motion capture (recorded in the game, F9 profiler) to a code
+    /// mod without a game and compare its results with the captured ones.
+    MotionReplay {
+        /// The code mod's folder.
+        folder: PathBuf,
+        /// The capture file (`.nvfmotion`).
+        capture: PathBuf,
+        /// Time allowed for each call, milliseconds.
+        #[arg(long, default_value_t = 1000)]
+        budget_ms: u64,
+        /// The engine home whose `codemods.ini` settings the mod reads.
+        #[command(flatten)]
+        home: HomeArg,
     },
 }
 
@@ -100,11 +138,38 @@ pub fn run(cmd: Cmd) -> Result<Value> {
             },
         ),
         Cmd::Doctor { install } => doctor(install),
-        Cmd::New { id, runtime } => scaffold(&id, runtime),
+        Cmd::New { id, runtime, api } => scaffold(&id, runtime, api.as_deref()),
         Cmd::Build { folder } => build(&folder),
         Cmd::Package { folder, out } => package::package(&folder, out.as_deref()),
         Cmd::Watch { folder, once } => watch::watch(&folder, once),
+        Cmd::MotionReplay { folder, capture, budget_ms, home } => {
+            motion_replay(&folder, &capture, Duration::from_millis(budget_ms), &home)
+        }
     }
+}
+
+/// `codemod motion-replay`: load the mod with no game and a host that gives
+/// it only its package files, then replay the capture.
+fn motion_replay(folder: &Path, capture: &Path, budget: Duration, home: &HomeArg) -> Result<Value> {
+    let bytes = std::fs::read(capture).with_context(|| format!("reading {}", capture.display()))?;
+    let capture = fnv_codemod::motion_capture::Capture::from_bytes(&bytes)
+        .with_context(|| format!("{} is not a motion capture", capture.display()))?;
+    let package = Package::open(folder)?;
+    let mut host = Host::new(None, 0, Duration::ZERO)?;
+    let home = home_from(home)?;
+    host.set_phase4a_host(std::sync::Arc::new(fnv_codemod::motion_capture::PackageFiles {
+        root: package.folder().to_owned(),
+        cache: Some(fnv_codemod::mod_cache::ModCache::new(home.cache_root.join("codemods").join("mods"))),
+    }))?;
+    host.load_package(&package, &home.root)?;
+    let id = package.manifest.id.clone();
+    ensure!(host.motion_mods().contains(&id), "{id} has no motion tier");
+    let report = host.replay_motion(&capture, budget);
+    Ok(json!({
+        "mod": id,
+        "reproduced": report.reproduced(),
+        "report": report,
+    }))
 }
 
 fn check(folder: &Path) -> Result<Value> {
@@ -248,12 +313,85 @@ fn doctor(install: bool) -> Result<Value> {
     }))
 }
 
-fn scaffold(id: &str, runtime: ScaffoldRuntime) -> Result<Value> {
-    scaffold_in(&std::env::current_dir()?, id, runtime)
+fn api_hint(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    match trimmed {
+        "1" | "0.1" | "0.1.0" => Some("0.1"),
+        "2" | "0.2" | "0.2.0" => Some("0.2"),
+        "3" | "0.3" | "0.3.0" => Some("0.3"),
+        "0.3.1" => Some("0.3.1"),
+        _ => None,
+    }
 }
 
-fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Value> {
+fn resolve_api(runtime: ScaffoldRuntime, requested: Option<&str>) -> Result<ApiVersion> {
+    let supported = runtime.supported_apis();
+    let Some(raw) = requested else {
+        return Ok(*supported
+            .last()
+            .expect("each scaffold runtime supports at least one API"));
+    };
+    let valid: Vec<_> = supported.iter().map(|v| v.as_str()).collect();
+    let valid_list = valid.join(", ");
+    match ApiVersion::parse(raw) {
+        Ok(api) if supported.contains(&api) => Ok(api),
+        Ok(api) => anyhow::bail!(
+            "API version {} is not supported by runtime {}; valid values: {valid_list}",
+            api.as_str(),
+            runtime.cli_name()
+        ),
+        Err(_) => match api_hint(raw).filter(|hint| valid.contains(hint)) {
+            Some(hint) => anyhow::bail!(
+                "unsupported API version {raw:?} for runtime {}; valid values: {valid_list} (use {hint})",
+                runtime.cli_name()
+            ),
+            None => anyhow::bail!(
+                "unsupported API version {raw:?} for runtime {}; valid values: {valid_list}",
+                runtime.cli_name()
+            ),
+        },
+    }
+}
+
+fn scaffold_rust_guest(api: ApiVersion, prefix: &str) -> String {
+    let base = include_str!("../../../templates/codemod-rust-template/src/lib.rs")
+        .replace("MyMod_", prefix);
+    match api {
+        ApiVersion::V01 => base,
+        ApiVersion::V02 => base
+            .replace(
+                "export_codemod, log, script, storage, CallCtx, CodeMod, Event, Value,",
+                "export_codemod_v02, log, script, storage, v02::CodeModV02, CallCtx, Event, Value,",
+            )
+            .replace("impl CodeMod for MyMod", "impl CodeModV02 for MyMod")
+            .replace("export_codemod!(MyMod);", "export_codemod_v02!(MyMod);"),
+        ApiVersion::V03 | ApiVersion::V031 => base
+            .replace(
+                "export_codemod, log, script, storage, CallCtx, CodeMod, Event, Value,",
+                "export_codemod_v03, log, script, storage, v03::CodeModV03, CallCtx, Event, Value,",
+            )
+            .replace("impl CodeMod for MyMod", "impl CodeModV03 for MyMod")
+            .replace("export_codemod!(MyMod);", "export_codemod_v03!(MyMod);"),
+        // Not offered by `codemod new` (`ScaffoldRuntime::supported_apis`); `resolve_api`
+        // refuses it before a scaffold is written.
+        ApiVersion::V04 => unreachable!("codemod new does not scaffold API 0.4"),
+    }
+}
+
+fn scaffold(id: &str, runtime: ScaffoldRuntime, api: Option<&str>) -> Result<Value> {
+    scaffold_in(&std::env::current_dir()?, id, runtime, api)
+}
+
+fn scaffold_in(
+    parent: &Path,
+    id: &str,
+    runtime: ScaffoldRuntime,
+    api: Option<&str>,
+) -> Result<Value> {
     validate_id(id)?;
+    let api = resolve_api(runtime, api)?;
+    let api_str = api.as_str();
     let folder = parent.join(id);
     guard_write(&folder, None)?;
     // Prefix with an ASCII letter and encode hyphens for the script identifier.
@@ -264,7 +402,7 @@ fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Valu
                 "id = \"{id}\"\n\
                  name = \"{id}\"\n\
                  version = \"0.1.0\"\n\
-                 api = \"0.2\"\n\
+                 api = \"{api_str}\"\n\
                  runtime = \"luau\"\n\
                  scripts = [\"main.luau\"]\n\
                  authors = [\"Code mod author\"]\n\
@@ -302,7 +440,7 @@ fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Valu
             std::fs::write(folder.join("codemod.toml"), manifest)?;
             std::fs::write(folder.join("main.luau"), main_luau)?;
             std::fs::write(folder.join("nvforever.d.luau"), d_luau)?;
-            return Ok(json!({ "id": id, "runtime": "luau", "folder": folder }));
+            return Ok(json!({ "id": id, "api": api_str, "runtime": "luau", "folder": folder }));
         }
         ScaffoldRuntime::Wasm => {}
     }
@@ -310,18 +448,28 @@ fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Valu
     let manifest = template
         .replace("\"my-codemod\"", &format!("\"{id}\""))
         .replace("\"My Code Mod\"", &format!("\"{id}\""))
+        .replace("api = \"0.1\"", &format!("api = \"{api_str}\""))
         .replace("MyMod_", &prefix);
     Manifest::parse(&manifest)?;
     // Ship the matching SDK with fnvtool so new projects do not depend on a Git
     // revision or on the SDK already being available in a registry.
+    let sdk_dep = match api {
+        ApiVersion::V01 => "path = \"sdk\", version = \"0.1.0\", default-features = false",
+        ApiVersion::V02 => {
+            "path = \"sdk\", version = \"0.1.0\", default-features = false, features = [\"v02\"]"
+        }
+        ApiVersion::V03 | ApiVersion::V031 => {
+            "path = \"sdk\", version = \"0.1.0\", default-features = false, features = [\"v03\"]"
+        }
+        ApiVersion::V04 => unreachable!("codemod new does not scaffold API 0.4"),
+    };
     let cargo = include_str!("../../../templates/codemod-rust-template/Cargo.toml").replace(
-        "git = \"https://github.com/LootJunkieAzza/NVForever\", branch = \"main\"",
-        "path = \"sdk\"",
+        "git = \"https://github.com/LootJunkieAzza/NVForever\", branch = \"main\", version = \"0.1.0\", default-features = false",
+        sdk_dep,
     );
-    let guest = include_str!("../../../templates/codemod-rust-template/src/lib.rs")
-        .replace("MyMod_", &prefix);
+    let guest = scaffold_rust_guest(api, &prefix);
     let readme = format!(
-        "# {id}\n\nRun `fnvtool codemod doctor --install`, then `fnvtool codemod build .`.\n\n\
+        "# {id}\n\nTarget API: `{api_str}`.\n\nRun `fnvtool codemod doctor --install`, then `fnvtool codemod build .`.\n\n\
          Enable the mod and run `{prefix}Add 2 3` in the console. Use `fnvtool codemod package .` to create a Mod Organizer 2 ZIP.\n\n\
          See the [Rust SDK guide](https://github.com/LootJunkieAzza/NVForever/blob/main/docs/codemods/rust-sdk.md).\n",
     );
@@ -359,12 +507,48 @@ fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Valu
             include_str!("../../nvforever-codemod/src/hook.rs"),
         ),
         (
+            "sdk/src/v02.rs",
+            include_str!("../../nvforever-codemod/src/v02.rs"),
+        ),
+        (
+            "sdk/src/v03.rs",
+            include_str!("../../nvforever-codemod/src/v03.rs"),
+        ),
+        (
             "sdk/wit/world.wit",
             include_str!("../../nvforever-codemod/wit/world.wit"),
         ),
         (
             "sdk/wit/sdk.wit",
             include_str!("../../nvforever-codemod/wit/sdk.wit"),
+        ),
+        (
+            "sdk/wit-v02/world.wit",
+            include_str!("../../nvforever-codemod/wit-v02/world.wit"),
+        ),
+        (
+            "sdk/wit-v02/sdk.wit",
+            include_str!("../../nvforever-codemod/wit-v02/sdk.wit"),
+        ),
+        (
+            "sdk/wit-v02/deps/api-0.1.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v02/deps/api-0.1.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v03/world.wit",
+            include_str!("../../nvforever-codemod/wit-v03/world.wit"),
+        ),
+        (
+            "sdk/wit-v03/sdk.wit",
+            include_str!("../../nvforever-codemod/wit-v03/sdk.wit"),
+        ),
+        (
+            "sdk/wit-v03/deps/api-0.1.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v03/deps/api-0.1.0/world.wit"),
+        ),
+        (
+            "sdk/wit-v03/deps/api-0.2.0/world.wit",
+            include_str!("../../nvforever-codemod/wit-v03/deps/api-0.2.0/world.wit"),
         ),
     ];
     std::fs::create_dir(&folder).with_context(|| folder.display().to_string())?;
@@ -373,7 +557,7 @@ fn scaffold_in(parent: &Path, id: &str, runtime: ScaffoldRuntime) -> Result<Valu
         std::fs::create_dir_all(path.parent().context("scaffold has no parent")?)?;
         std::fs::write(path, contents)?;
     }
-    Ok(json!({ "id": id, "folder": folder }))
+    Ok(json!({ "id": id, "api": api_str, "folder": folder }))
 }
 
 fn build(folder: &Path) -> Result<Value> {

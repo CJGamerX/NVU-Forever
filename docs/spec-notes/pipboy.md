@@ -496,8 +496,11 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   - The selected item (the row under the pointer is selected) at the right
     [documented: places, `inventory_menu.xml`, `item_stats_display.xml`]: its picture
     (ICON) in `IM_ItemIcon` (450, 10, 380 square); its figures in `IM_ItemInfoRect`
-    (385, 340, 446 × 150), cards a third of it wide and high, 10 apart: DAM (WEAP base
-    damage) or DT (ARMO DNAM) at the left, WG and VAL; a weapon's STR (its Strength
+    (385, 340, 446 × 150), cards a third of it wide and high, 10 apart: DAM (the damage
+    a shot does: WEAP base damage at the item's condition and the player's skill, as
+    combat counts it, combat-rules.md §17; observed: the 9mm Pistol's 9, 9, 8, 5 at 100,
+    75, 50, 10 %, #7273) or DT (ARMO DNAM at the item's condition, the share the heading
+    adds up; observed: 10, 8, 6 at 50, 24.8, 0.4 %, #7256, #7272) at the left, WG and VAL; a weapon's STR (its Strength
     requirement) over VAL; the second row CND (a bar 62 in, 15 down, 20 high, 72 short
     of the card) and beside it, two cards and 10 wide, the ammunition ("20ga (2/30)":
     the AMMO short name, then what a clip holds of what is carried over what is
@@ -517,7 +520,9 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
       hypothesis: formula]: the damage a shot does at the item's condition
       (combat-rules.md §17) times its shots a second (an automatic weapon's fire rate,
       else its attack shots a second, else one), rounded [hypothesis: the GECK wiki's
-      Weapons page names damage and fire rate as the DPS calculator's inputs]. Shown in
+      Weapons page names damage and fire rate as the DPS calculator's inputs]. Since
+      #7273 the card's DPS is (DAM + the critical's share a shot) times its shots a
+      second, as `GetCalculatedWeaponDPS` counts it (combat-rules.md §17). Shown in
       the container and barter figures only: the original's ITEMS page has no DPS card
       (2026-10-24, below) [observed: the owner's ITEMS screenshots].
     - **The weapon's skill badge** (2026-10-24; replaces the ammunition's picture and
@@ -805,7 +810,7 @@ is the top left 85 × 92 of `head.dds`) [observed].
   `perk=<FormID>` / `fame=<FormID>=<n>` to give the player something to show; each step and each selection is logged ("pipboy stats:
   Skills: Science 15 selected"), and a summary when a tab is drawn ("pipboy stats: LVL 1,
   HP 200/200, AP 80/80, XP 0/200; 7 S.P.E.C.I.A.L., 13 skills, …").
-  [design: `tools/smoke/scenarios.toml`, `engine/nvf-play/src/test_aid.rs`]
+  [design: `tools/smoke/scenarios/`, `engine/nvf-play/src/test_aid.rs`]
   `pipboy-stats-rad-radaway` presses real keyboard A on RAD with RadAway carried,
   requires its use and forbids a General-tab log. `pipboy-stats-cnd-limb-pad`
   uses `NVF_PLAY_TEST_KEYS=24:pad-X,25:pad-X`: a synthetic controller's West button
@@ -2282,7 +2287,7 @@ and the disabled-warm path keep their opening-frame sound. A cancelled hidden op
 has no access sound.
 The treatment's visible log is independent of when its layers were prepared.
 
-[design: `tools/smoke/scenarios.toml`, `engine/nvforever/src/pipboy_ready.rs`]
+[design: `tools/smoke/scenarios/`, `engine/nvforever/src/pipboy_ready.rs`]
 Run `pipboy-first-open` and `pipboy-first-open-no-warm`, then the unchanged
 `pipboy-screen-menu` and `pipboy-screen-menu-unworn`. `NVF_PLAY_TEST_PIPBOY_DRAW=1`
 installs the logging system only for the aid. Its first visible render report is
@@ -2301,7 +2306,7 @@ actual queued main entries and prepass cache, excluding the world's. IDs are loc
 each run. Both scenarios enable shader definitions and the submission report.
 
 [design: `engine/nvforever/src/pipboy_ready.rs`, `engine/nvf-play/src/pipboy.rs`,
-`ui_sounds.rs`, `tools/smoke/scenarios.toml`]
+`ui_sounds.rs`, `tools/smoke/scenarios/`]
 `pipboy-first-open` asserts that the first report after pose restoration has every
 shape prepared, bound and uploaded (shapes still out of view aren't queued yet), that a
 later report has at least 15 queued and all of those ready, and forbids the first-raise

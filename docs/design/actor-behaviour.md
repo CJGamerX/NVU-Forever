@@ -537,7 +537,7 @@ Wander packages in the masters):
 | No Idle Anims | general bit 24 | 7 | the package's idle collection is not played |
 | Package idles | IDLA on the package | 8 | played while the actor stands with nothing else to do, each idle only if its own conditions pass (idles.md §5) |
 | Must Complete | general bit 2 | 0 | "invalid" for a sandbox [documented]; none has it |
-| Always Run / Always Sneak / Weapon Drawn | general bits | 31 / 6 / 36 | sandbox walks are walked; the three are not acted on |
+| Always Run / Always Sneak / Weapon Drawn | general bits | 31 / 6 / 36 | sandbox walks are run with Always Run (#4487) and at the package's walking pace otherwise (`Ai::pace`: Always Sneak's fMoveSneakMult, the drawn walk, #5543); Weapon Drawn is not acted on |
 | Location radius | PLDT | median 512, 71 "in cell" | objects and wander spots come from within it; the whole cell for "in cell"; 512 when it is 0 |
 
 The six behaviour flags are the record's type-specific bits, read only for Sandbox and
@@ -564,9 +564,11 @@ packages.md §2). Wander packages are treated as sandboxes with their own flags
    original's sandbox eats on a seat at all is observer check 113].
 3. Otherwise one of: a seat, an idle marker, a wander. Each kind has a weight that drops
    to zero when the kind was just chosen and grows back by half each time another is;
-   the object just used is not chosen again at once [documented]. Low energy (AIDT
-   energy level) leans towards sitting, high towards idle markers and wandering
-   [documented idea]. The energy is read when the sandbox starts as GetAV Energy reads
+   the object just used is not chosen again at once [documented]. Low energy (the
+   actor's Energy, read as below, plus `fAIEnergyLevelBase`) leans towards sitting, high towards idle
+   markers and wandering [documented idea]; how strongly, by the live
+   `fSandboxEnergyMult*` settings [hypothesis, #5552:
+   docs/spec-notes/sandbox-game-settings.md]. The energy is read when the sandbox starts as GetAV Energy reads
    it: "Use AI Data" templates followed, spawned actors' bases, SetAV/ModAV included;
    50 when neither the AI data nor a script gives one (`Game::energy_level`, #7378)
    [design]. Within a kind nearer objects are likelier [ours]. A seat lasts about
@@ -579,9 +581,21 @@ in a headless run without a player) [observed: the sandboxers of unloaded cells 
 owner's captures stood on one spot for hours]; package changes and the walks they bring
 still happen elsewhere.
 
-Objects are references of the area's cell, present, at about the actor's height, not
-given to another actor (a seat is kept for an actor from the moment it chooses it), and
-not waiting out a failed way to them. Random numbers are the sandbox's own (seeded by
+Objects are references of the area's cells (the cell in an interior; outdoors every
+exterior cell the circle reaches, at most two each way, references created at run time
+included, so an area across a cell border sees both sides [design, #5543]), present, at
+about the actor's height, not given to another actor (a seat is kept for an actor from
+the moment it chooses it), and not waiting out a failed way to them.
+
+**Off the area** [design, #5543; #2027 for a guard's wander]: a sandboxer found off its
+area when a search, flight, push or conversation ends (in another space after fleeing
+through a door or chasing a target into another cell; with a radius, outside the circle
+or more than 512 units (`OFF_AREA_HEIGHT`) above or below its centre) gives the sandbox
+up, with any seat or marker kept for its next choice, and walks back to the area (its
+goal from then on: near the centre within the radius, or into the cell for "in cell");
+there it sandboxes again. While it is in another space the sandbox chooses no object and
+no wander spot, so it never pairs the area's coordinates with another cell. A walk-up or
+a script's weapon use that ends a sandbox gives up its kept seat or marker too. Random numbers are the sandbox's own (seeded by
 actor and package), so runs repeat and the script runtime's are not disturbed.
 
 **An object with no way to it** [design; issue #1504; the numbers are ours, neither the
@@ -1015,7 +1029,7 @@ Now (`fnv_ai::process`, the residents' `process_levels`):
 
 Checked by the `far-actors` (camera flying north at 400 units/s: Mid-High updates) and
 `far-actors-low` (1500 units/s for 150 s: actors falling out of the buffer, updates every
-120 s) smoke scenarios (tools/smoke/scenarios.toml); the "process summary" line counts
+120 s) smoke scenarios (tools/smoke/scenarios/); the "process summary" line counts
 who left the loaded area, who fell out of the buffer and the updates at each rate. Tests
 in `crates/fnv-ai/tests/carry.rs` ("process levels") and `cell_buffer.rs`.
 

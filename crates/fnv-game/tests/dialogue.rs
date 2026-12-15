@@ -3513,6 +3513,8 @@ fn lines_said_to_someone_turn_the_two_to_each_other() {
 /// SayTo with `noTargetLookFlag` 1 turns the speaker to its target, and the target does
 /// not look back, whoever the target is (observer check 218, #3989,
 /// docs/design/dialogue-play.md §9.2).
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: say-to-no-target-look [observed: o31_218_sayto_flag, o31_218b_sayto_flag] [documented: GECK wiki SayTo, the target not made to look]
 #[test]
 fn say_to_with_no_target_look_turns_the_speaker_alone() {
     let f = fixture();

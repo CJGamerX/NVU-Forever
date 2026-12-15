@@ -253,8 +253,8 @@ pub fn get_killing_blow_limb(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value
 /// probe, `w6d6p3_10b_armor_rating_dr1000`: a DR 10 piece reads 10.00 at full
 /// condition, 25.00 after `ModAV DamageResist 15`, 8.00 at 25 % condition;
 /// docs/spec-notes/actor-values.md]. The result is a whole number, rounded to the
-/// nearest (the 25 % case's 7.5 reads 8) [hypothesis: the same report; rounding up
-/// fits it too]. New Vegas armour protects by its DT, and
+/// nearest [hypothesis: the same report]; at the observed 0.8 condition slope (#7272) the
+/// 25 % case is 8.0 before rounding. New Vegas armour protects by its DT, and
 /// most armour has DR 0 [observed: `fnvtool esm decode`]; the one shipped use scales
 /// the target's rating by 0.15 (FalloutNV.esm `SCPT 0x0011D9EF`) [observed]. Equipped
 /// is the world's equipped flags.
