@@ -19,6 +19,36 @@ fn empty_game() -> (GameData, FormStore, RefTable) {
 }
 
 #[test]
+fn discovery_distinguishes_setters_aliases_and_literal_text() {
+    let (data, forms, refs) = empty_game();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+
+    // Field setters need a value, even through a forwarding dispatcher or a compiler alias.
+    for (name, owner) in [
+        ("SetWeight", OWNER_CALL),
+        ("setBASEitemValue", OWNER_CALL),
+        ("SetWeaponIsAutomatic", OWNER_CALL),
+        ("SetArmorARAlt", "nvse_anh"),
+        ("SetValue", OWNER_SCRIPT),
+        ("SetAmmo", OWNER_SCRIPT),
+    ] {
+        assert_eq!(probe_handler(&mut g, name).owner(), Some(owner), "{name}");
+    }
+    let op = crate::nvse_debug::opcode_of("SetWeight").unwrap();
+    assert!(reaches_handler(&mut g, &data.table, u16::try_from(op).unwrap()));
+
+    // A bare word that compiles as a string has no script handler. Direct dispatch
+    // still takes precedence for the two message-time spellings.
+    for name in ["GetFOSEVersion", "GetFOSERevision", "GetFOSEBeta", "SetUnknownFieldXYZ", "UnknownCommandXYZ"] {
+        assert_eq!(probe_handler(&mut g, name).owner(), None, "{name}");
+    }
+    for name in ["GetMessageDisplayTime", "GetMDT"] {
+        assert_eq!(probe_handler(&mut g, name).owner(), Some("nvse_lutana"), "{name}");
+    }
+    assert_eq!(probe_handler(&mut g, "While").owner(), Some(OWNER_SCRIPT));
+}
+
+#[test]
 fn dispatch_cache_hits_and_preserves_precedence_and_unknown_miss() {
     let (data, forms, refs) = empty_game();
     let world = World::new(&forms, &refs, SimConfig::default());

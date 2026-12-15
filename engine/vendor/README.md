@@ -884,7 +884,8 @@ the component only where something asks for a volume, which a developer aid alon
   group was made with (`MeshViewBindGroup::nvf_rtgi_texture`, set where the group is made: the
   group bound, not the component, which a view whose group was not made again could disagree
   with). nvforever's bounce light on entry (`rtgi_volume/entry`, behind its row or developer aid) inserts
-  the resource once and fills its pipelines only while a volume waits for its first draw; without
+  the resource once and fills its pipelines only while a volume waits for its first draw and for
+  its first seconds of steady frames after it (`entry/lost.rs` `SHOWN_SECS`, #8069); without
   the resource the command does nothing and draws are upstream's.
 
 Bevy inserts no such component; without it the layouts and shader defs are upstream's, and the
@@ -1763,7 +1764,9 @@ docs/design/frame-generation.md "Presentation and pacing", h9x000/NVForever#1). 
   `present`). `create_surfaces` reconfigures under the same lock, so never while that thread
   holds an image (wgpu allows one per surface).
 - `SWAPCHAIN_WAITS`: the time spent in the swapchain's acquires and presents, for frame
-  generation's log line.
+  generation's log line; and (2026-12-14, #8069) `misses()`, the takes through
+  `SurfaceGuard::acquire` that gave no image, so that nvforever's bounce light counts only frames a
+  presenter thread really presented (`rtgi_volume/entry/lost.rs` `Present`).
 
 Review fixes (2026-11-09, h9x000/NVForever#6), marked `NVForever (2026-11-09)`:
 
@@ -2008,6 +2011,40 @@ Weak `GpuImage` sampler deduplication ([design, #5819 / #5926]):
 fields except `label`) so textures with identical sampler settings share one GPU
 sampler per device without retaining handles after the last owning `GpuImage`
 unloads, pruning dead entries on cache misses (covered by noop-renderer unit tests).
+
+Texture view swap ([design]; nvf-assets `texture/view_swap.rs`, `TextureCache::reload_at`),
+two changes, each part marked `NVForever texture view swap`, so a texture reloaded in place
+at another size (the same `Handle<Image>`, a new `GpuImage` texture and view) is drawn by
+every material at once:
+
+- `src/render_asset.rs`: `RenderAsset::keep_previous_while_deferred` (default `false`), and
+  `prepare_assets` leaves the previous prepared asset in `RenderAssets` for a type that says
+  `true` until the new one is prepared (the per-frame byte budget or a retry may defer it a
+  frame or more); the queued path then finds it with `get` and passes it to `prepare_asset`,
+  and `insert` replaces it. `src/texture/gpu_image.rs`: `GpuImage` says `true`. Upstream
+  removes the previous asset as soon as a new version is extracted, so a replaced image had
+  no `GpuImage` while its upload waited, and every material prepared in the gap waited and
+  its meshes vanished. Every other asset type keeps upstream's order. One difference for
+  `GpuImage` alone: a version deferred and then prepared is handed the previous `GpuImage`
+  (upstream: none), so one of the same descriptor is written into the previous texture, as
+  an upload not deferred always was. Noop-device unit test
+  `a_deferred_image_keeps_its_previous_gpu_image_until_the_new_one_is_prepared`.
+- `src/material_bind_groups.rs`: `MaterialBindGroupAllocators::replace_texture_view(old,
+  &new)` puts the new view into every slot of every bindless slab's texture binding arrays
+  that holds the old view id, keeping each slot's reference count, re-keys the id-to-slot
+  map, marks each changed slab's bind group to be made again (as an allocation does) and
+  returns the slots changed. A bindless slab keeps its own clone of each view a material
+  bound when it was prepared, so upstream draws the old texture until every material using
+  it is prepared again. Non-bindless allocators are left unchanged (their prepared bind
+  groups keep the old view until the material is prepared again). Because the new view may
+  already have a slot of its own (a material prepared after it existed), two slots can hold
+  the same view for a while: `MaterialBindlessBindingArray::remove` now deletes an id's map
+  entry only when it points at the slot removed. GPU-free unit tests
+  (`tests::slab_accounting::texture_view_swap`, the noop backend), run like the slab
+  accounting ones. Nothing calls it unless the game reloads a texture in place: the texture
+  streaming system (nvforever `texture_streaming.rs`, off by default) and the test aid
+  `NVF_PLAY_TEST_TEXTURE_SWAP`. Drop both when upstream follows a
+  changed image's view in material bind groups.
 
 Present mode choice (marked `NVForever (2026-12-13, #7875)`, `src/view/window/mod.rs`): when
 a window's present mode changes, `create_surfaces` logs the mode asked, the one taken and the

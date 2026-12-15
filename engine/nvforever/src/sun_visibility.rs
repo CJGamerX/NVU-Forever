@@ -264,18 +264,33 @@ pub fn terrain_visibility(u: &SunVisibilityUniform, load: impl Fn(IVec2) -> Vec4
     if u.mode.x & MASK_TERRAIN == 0 {
         return 1.0;
     }
-    let (near, inner) = terrain_near(u, &load, p, l);
+    let tan_e = terrain_tan_e(l);
+    let (near, inner) = terrain_near_with_tan(u, &load, p, tan_e);
     if u.mode.x & MASK_TERRAIN_FAR == 0 {
         return 1.0 + (near - 1.0) * inner;
     }
-    let (all, out) = terrain_far(u, &load, p, l, inner);
+    if inner >= 1.0 && near <= 0.0 {
+        return 0.0;
+    }
+    let (all, out) = terrain_far_with_tan(u, &load, p, inner, tan_e);
     all + (near.min(out) - all) * inner
+}
+
+/// CPU mirror of the light elevation's clamped tangent (`tan_e` in sun_visibility.wesl).
+#[cfg_attr(not(test), allow(dead_code))]
+fn terrain_tan_e(l: Vec3) -> f32 {
+    (l.y / Vec2::new(l.x, l.z).length().max(1.0e-4)).clamp(0.0, TERRAIN_TAN_MAX)
 }
 
 /// CPU mirror of sun_visibility.wesl `nvf_terrain_near`: the near map's filtered comparisons
 /// at `p`, unfaded (1 outside the map), and its edge weight there.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn terrain_near(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: Vec3, l: Vec3) -> (f32, f32) {
+    terrain_near_with_tan(u, load, p, terrain_tan_e(l))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn terrain_near_with_tan(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: Vec3, tan_e: f32) -> (f32, f32) {
     let (texel, side) = (u.terrain.z, u.terrain.w);
     let x = (Vec2::new(p.x, p.z) * Vec2::new(u.terrain_uv.x, u.terrain_uv.y) + Vec2::new(u.terrain_uv.z, u.terrain_uv.w)) * side;
     let inside = x.x.min(side - x.x).min(x.y.min(side - x.y));
@@ -293,7 +308,6 @@ pub fn terrain_near(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: 
     let (w00, w10, w01, w11) = ((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
     let relief = w00 * t00.z + w10 * t10.z + w01 * t01.z + w11 * t11.z;
     let y = p.y + TERRAIN_BIAS_MIN + TERRAIN_BIAS_RELIEF * relief;
-    let tan_e = (l.y / Vec2::new(l.x, l.z).length().max(1.0e-4)).clamp(0.0, TERRAIN_TAN_MAX);
     let extra = TERRAIN_SOFT_TEXELS * texel * tan_e;
     let lit = w00 * terrain_lit(t00, y, extra, texel) + w10 * terrain_lit(t10, y, extra, texel) + w01 * terrain_lit(t01, y, extra, texel) + w11 * terrain_lit(t11, y, extra, texel);
     (lit, edge)
@@ -301,9 +315,15 @@ pub fn terrain_near(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: 
 
 /// CPU mirror of sun_visibility.wesl `nvf_terrain_far`: the far map's terms at `p` (T_all from
 /// S_all, T_out from S_out), each faded at the far map's own edge; `inner` the near map's edge
-/// weight there (at 1, T_all repeats T_out). Its texels are read from rows `side..2·side`.
+/// weight there (at 1, T_all repeats T_out; at 0, T_out stays 1). Its texels are read from
+/// rows `side..2·side`.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn terrain_far(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: Vec3, l: Vec3, inner: f32) -> (f32, f32) {
+    terrain_far_with_tan(u, load, p, inner, terrain_tan_e(l))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn terrain_far_with_tan(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: Vec3, inner: f32, tan_e: f32) -> (f32, f32) {
     let (texel, side) = (u.terrain.z * TERRAIN_FAR_RATIO, u.terrain.w);
     let x = (Vec2::new(p.x, p.z) * (Vec2::new(u.terrain_uv.x, u.terrain_uv.y) / TERRAIN_FAR_RATIO) + Vec2::new(u.terrain.x, u.terrain.y)) * side;
     let inside = x.x.min(side - x.x).min(x.y.min(side - x.y));
@@ -322,12 +342,14 @@ pub fn terrain_far(u: &SunVisibilityUniform, load: &impl Fn(IVec2) -> Vec4, p: V
     let w = [(1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y];
     let relief: f32 = (0..4).map(|i| w[i] * t[i].z).sum();
     let y = p.y + TERRAIN_BIAS_MIN + TERRAIN_BIAS_RELIEF * relief;
-    let tan_e = (l.y / Vec2::new(l.x, l.z).length().max(1.0e-4)).clamp(0.0, TERRAIN_TAN_MAX);
     let extra = TERRAIN_SOFT_TEXELS * texel * tan_e;
-    let beyond: f32 = (0..4).map(|i| w[i] * terrain_lit(t[i], y, extra, texel)).sum();
-    let out = 1.0 + (beyond - 1.0) * edge;
-    if inner >= 1.0 {
-        return (out, out);
+    let mut out = 1.0;
+    if inner > 0.0 {
+        let beyond: f32 = (0..4).map(|i| w[i] * terrain_lit(t[i], y, extra, texel)).sum();
+        out = 1.0 + (beyond - 1.0) * edge;
+        if inner >= 1.0 {
+            return (out, out);
+        }
     }
     let every: f32 = (0..4).map(|i| w[i] * terrain_lit(Vec4::new(t[i].w, t[i].y, t[i].z, 0.0), y, extra, texel)).sum();
     (1.0 + (every - 1.0) * edge, out)
@@ -2733,6 +2755,13 @@ pub(crate) mod tests {
             let line = format!("const NVF_TERRAIN_{name}: f32 = {value:?};");
             assert!(source.contains(&line), "{line}");
         }
+        // Fast-path guards in sun_visibility.wesl (#8226 slice 1): skip far loads when near is
+        // already fully shadowed, skip T_out outside the near window, skip terrain loads when
+        // cascade_shadow is already 0 (outside the terrain debug view), and compute tan_e once.
+        assert!(source.contains("if near_t.y >= 1.0 && near_t.x <= 0.0 {"));
+        assert!(source.contains("if inner > 0.0 {"));
+        assert!(source.contains("if cascade_shadow > 0.0 || nvf_sun.mode.y == 2u {"));
+        assert_eq!(source.matches("NVF_TERRAIN_TAN_MAX").count(), 2, "tan_e declaration + single use");
     }
 
     use crate::sun_heightfield::TEXEL;
@@ -3106,5 +3135,34 @@ pub(crate) mod tests {
             assert!(terrain_visibility(&u, beyond, p, light) < 1.0e-3);
             assert!(terrain_visibility(&u, none, p, light) > 1.0 - 1.0e-5);
         }
+    }
+
+    /// #8226 slice 1: inside the near window (`inner >= 1`) when the near map already gives full
+    /// shadow (`T_near == 0`), `terrain_visibility` returns 0 without reading any far-map texel;
+    /// outside the near window (`inner == 0`), `terrain_far` skips `T_out` (`out == 1`) and
+    /// returns `T_all` alone.
+    #[test]
+    fn terrain_fast_paths_skip_unused_far_work() {
+        let (side, far_texel) = (16usize, TEXEL * TERRAIN_FAR_RATIO);
+        let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
+        let (_, far_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::splat(-6_144.0), far_texel, side as u32);
+        let terrain = TerrainVisibility { image: Handle::default(), uv_scale, uv_offset, texel: TEXEL, side: side as u32, far_offset: Some(far_offset) };
+        let u = SunVisibilityUniform::pack(&SunVisibility { terrain_enabled: true, terrain: Some(terrain), ..default() });
+        let light = bevy_axes(toward_game(0.3, 1.0));
+        let centre = bevy_axes(Vec3::new(2_048.0, 2_048.0, 0.0));
+        // Inside the near window with full near shadow: zero far-row loads.
+        let near_dark_no_far = |c: IVec2| -> Vec4 {
+            assert!((c.y as usize) < side, "unexpected far load {c} when near map is already 0");
+            Vec4::new(10_000.0, 0.0, 0.0, 0.0)
+        };
+        assert_eq!(terrain_visibility(&u, near_dark_no_far, centre, light), 0.0);
+        // Outside the near window (inner == 0): T_out is skipped (stays 1), T_all drives the result.
+        let outside = bevy_axes(Vec3::new(-2_000.0, 2_048.0, 0.0));
+        let far_only_all = |c: IVec2| -> Vec4 {
+            assert!((c.y as usize) >= side, "unexpected near load outside the near window: {c}");
+            Vec4::new(10_000.0, 0.0, 0.0, crate::terrain_shadows::NO_SHADOW)
+        };
+        assert_eq!(terrain_far(&u, &far_only_all, outside, light, 0.0), (1.0, 1.0));
+        assert_eq!(terrain_visibility(&u, far_only_all, outside, light), 1.0);
     }
 }

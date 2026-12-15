@@ -10,7 +10,7 @@ a lighting term, and draws on the generated LOD only as one possible height sour
 over with the row on, in both lighting modes: the far map of [far-shadows.md](far-shadows.md)
 (the same side, four times the texel, 128 × 128 cells, objects from the Level-4 blocks within
 their drawn reach; marched by the same pass into rows `side..2·side` of the same target, and
-read by the same receivers as `T = min(T_near, T_far)`). This page describes the near map; what
+read by the same receivers as `T = mix(T_all, min(T_near, T_out), w)`). This page describes the near map; what
 it says of the map's edge is the near map's edge. `NVF_PLAY_DEBUG_TERRAIN_SHADOWS_FAR=off`
 (dev-aids builds) leaves the far map out. With the row on the near map's cells are also raised by
 the placed statics' full models, in both lighting modes (far-shadows.md §9, with the same cut
@@ -361,10 +361,12 @@ would shorten every shadow by its factor times a texel. The relief costs the pro
 more loads a texel per map and widens the output from `Rg32Float` to `Rgba32Float` (4 MB a
 target at 512 × 512, two targets).
 
-**Edges.** The near term fades to 1 over the map's last 4 texels (1,024 units; smoothstep of the
-distance to the nearest edge) and is 1 outside the map, before any texture read; with the
-far map published that same weight blends the far term from S_all to S_out, and past the near
-map the far term alone shades (far-shadows.md §4)
+**Edges.** Without a far map, the near term fades to 1 over the map's last 4 texels (1,024
+units; smoothstep of the distance to the nearest edge) and is 1 outside the map, before any
+texture read; with the far map published, that same edge weight `w` combines the two maps as
+`T = mix(T_all, min(T_near, T_out), w)`, so near shadows fade toward the far map's
+every-caster term rather than toward 1, and past the near map `T_all` alone shades
+(far-shadows.md §4)
 [engineering choice: marches end at the edge, so near it nothing is known]. Texels with no
 terrain hold S = −1e30 and shade nothing (test `invalid_texels_shade_nothing`); the bilinear
 filter fades a shadow into such a hole over one texel. Test `map_edge_fades_out`.

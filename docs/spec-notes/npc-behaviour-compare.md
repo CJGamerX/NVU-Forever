@@ -1083,7 +1083,8 @@ front of Chet, was activated with the player as actor.
 - The item was not taken back. The player stood still, and any menu was closed by the
   campaign.
 - **So.** This owner did not attack at once: he spent about 20 s in a take-back procedure
-  first. NVForever goes straight to the fight (crime-karma.md §3.1, take-back not built).
+  first. NVForever now does the same: a 20 s take-back reading procedure 47 before the
+  fight (crime-karma.md §3.1, #5551).
 - **Not seen.** The take-back when the player answers or drops the item; warnings counted
   against iStealWarnings; a second theft.
 

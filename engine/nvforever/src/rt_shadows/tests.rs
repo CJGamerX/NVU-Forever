@@ -195,6 +195,7 @@ fn the_admission_needs_ray_queries_and_every_limit() {
     assert!(Refusal::NoRayQueries.text().contains("no ray queries"));
     assert!(Refusal::Room("x".into()).text().contains("room was refused"));
     assert!(Refusal::Limit("y".into()).text().contains("limit is short"));
+    assert!(Refusal::KnownCrash.text().contains("known crash") && Refusal::KnownCrash.text().contains("#8069"), "the bounce light's rule, said the same way");
 }
 
 #[test]
