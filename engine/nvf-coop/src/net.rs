@@ -1988,8 +1988,16 @@ impl Session {
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
                     // Each item passes the host's rules for its kind before the game has it.
-                    if self.guard.admit_item(id, &item, now) == Verdict::Accept {
-                        self.push_event(Event::Reliable { id, item });
+                    match self.guard.admit_item(id, &item, now) {
+                        Verdict::Accept => self.push_event(Event::Reliable { id, item }),
+                        // A thrown mine dropped here (no state yet, too far, too fast) is the
+                        // guest's mine lost: the game side is told which, to give it back.
+                        Verdict::Drop(reason) if reason != Reason::Bounds => {
+                            if let Some(crate::repl::Trap::Lay { proj, .. }) = crate::repl::unpack_trap(&item) {
+                                self.push_event(Event::Reliable { id, item: crate::repl::pack_trap(&crate::repl::Trap::Returned { item: proj }) });
+                            }
+                        }
+                        Verdict::Drop(_) => {}
                     }
                 }
             }

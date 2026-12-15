@@ -633,8 +633,9 @@ pub struct ExplosionFx {
     /// How it is drawn.
     pub look: ExplosionLook,
     /// Co-op sends it to the other players' games: any blast this game's simulation makes,
-    /// a script's (no cause) included. Each game keeps its own destructibles' stage blasts
-    /// and mines' (see `blast_is_shared`). The water's splash follows its blast.
+    /// a script's (no cause) included, and a placed mine's, which goes off in the host's
+    /// world alone. Each game keeps its own destructibles' stage blasts (see
+    /// `blast_is_shared`). The water's splash follows its blast.
     pub shared: bool,
     /// Its cause is this game's player (a splash takes its blast's).
     pub own: bool,
@@ -1175,6 +1176,10 @@ pub struct CombatStats {
     /// A co-op host's: hits on the other players' actors (`fnv_game::Game::coop_actors`),
     /// each with who dealt it, for their own games to take; they do nothing here.
     pub coop_hits: Vec<(Option<FormId>, RelayedHit)>,
+    /// A co-op host's, with the lobby's Friendly Fire off: a blast or hit dealt by another
+    /// player's stand-in (a guest's mine, say) hurts the host's player no more than a guest's
+    /// own hits do (`coop::apply_guest_hits`) [design].
+    pub coop_friendly_fire_off: bool,
     /// The player's shots that rolled for their ammo's spent item (a case, hull or
     /// drained cell), and the items given, by item.
     pub spent_rolls: u32,
@@ -2026,7 +2031,7 @@ impl Combat {
     }
 
     /// A placed mine goes off (`crate::mines`): as [`Self::mine_explodes`], and marked a
-    /// mine, so its blast stays in this game.
+    /// mine, so its blast goes to the other games whoever set it off.
     pub(crate) fn mine_goes_off(&mut self, explosion: FormId, at: V3, by: Option<(FormId, FormId)>) {
         self.mine_blasts.push((explosion, at));
         self.mine_explodes(explosion, at, by);
@@ -6026,6 +6031,10 @@ fn hit_actor_inner(
         }
     }
     let rt = script.and_then(|s| s.rt.as_mut())?;
+    if target == FormId::PLAYER_REF && info.attacker.is_some_and(|a| friendly_fire_spares(stats.coop_friendly_fire_off, rt.game.is_coop_actor(a))) {
+        info!("combat: a hit on the player by {} dropped: friendly fire is off", info.attacker.map_or(String::new(), |a| a.to_string()));
+        return Some((HitResult { immune: true, ..HitResult::default() }, None));
+    }
     if target == FormId::PLAYER_REF {
         // While the classic VATS style plays its queued attacks the player takes a share
         // of a hit, `fVATSPlayerDamageMult` (`crate::vats_mode`, vats-classic.md §7).
@@ -6777,16 +6786,25 @@ fn take_mine_mark(marks: &mut Vec<(FormId, V3)>, id: FormId, at: V3) -> bool {
     marks.iter().position(|(m, p)| *m == id && *p == at).map(|i| marks.swap_remove(i)).is_some()
 }
 
+/// Whether a hit on the host's player is dropped: another player's (a stand-in's) with
+/// Friendly Fire off. The player's own hits on themselves, and anything an NPC deals, are not
+/// (the original game's rules stand).
+pub(crate) fn friendly_fire_spares(friendly_fire_off: bool, attacker_is_other_player: bool) -> bool {
+    friendly_fire_off && attacker_is_other_player
+}
+
 /// Whether a blast goes to the other games: every blast this game's simulation makes,
 /// caused or not (a script's `PlaceAtMe` of an explosion has no cause), except a
-/// destructible's stage blast and a placed mine's. A guest runs no world scripts, so the
-/// host's scripted blasts (an artillery barrage) exist only there and reach the guests this
-/// way. Each game still runs the destructible stages it damages by itself, so a stage blast
-/// stays in its game, or a guest would see it twice [design]. Mines stay too: the guest
-/// sees the thrown mine's reference and sets it off itself.
-fn blast_is_shared(has_emitter: bool, mine: bool) -> bool {
-    !has_emitter && !mine
+/// destructible's stage blast. A guest runs no world scripts, so the host's scripted blasts
+/// (an artillery barrage) exist only there and reach the guests this way. Each game still
+/// runs the destructible stages it damages by itself, so a stage blast stays in its game, or
+/// a guest would see it twice [design]. A placed mine goes off in the host's world alone (a
+/// guest's game only shows its fuse, `crate::mines`), whoever put it down and with or
+/// without an owner, so its blast is the one the others see [design].
+fn blast_is_shared(has_emitter: bool) -> bool {
+    !has_emitter
 }
+
 /// How far above and below an explosion the ground is looked for to show the impact of
 /// its data set there, game units [design].
 const EXPLOSION_GROUND_UP: f32 = 32.0;
@@ -8030,7 +8048,8 @@ fn fly(
             c.boom.push(blast_req);
             break;
         }
-        let mine = take_mine_mark(&mut c.mine_blasts, id, at);
+        // A mine's blast is shared like any other; its mark is only cleared here.
+        take_mine_mark(&mut c.mine_blasts, id, at);
         stats.explosions += 1;
         let Some(mut x) = c.forms.explosions.get(&id).cloned() else { continue };
         let ground = phys.ground_below(at, EXPLOSION_GROUND_UP, EXPLOSION_GROUND_REACH);
@@ -8051,10 +8070,9 @@ fn fly(
             water_thrown_up(at, Some(surface), ground.as_ref().map(|g| g.point[2]), reach).is_some()
         });
         let look = if water.is_some() { ExplosionLook::Hidden } else { ExplosionLook::Own };
-        // Mines (whoever placed them) stay in their game: a thrown mine's reference reaches
-        // the other games, which set it off too [design]. A blast without a cause (a
-        // script's) goes as any other [design].
-        let shared = blast_is_shared(emitter.is_some(), mine);
+        // A blast without a cause (a script's) goes as any other, and so does a placed
+        // mine's: it goes off in the host's world alone [design].
+        let shared = blast_is_shared(emitter.is_some());
         let own = cause.is_some_and(|c| c.actor == FormId::PLAYER_REF);
         effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), look, gore: false, shared, own, remote: false });
         if let Some((surface, receiver)) = water {
@@ -8905,28 +8923,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_placed_mines_blast_is_unshared() {
+    fn friendly_fire_off_spares_the_player_from_another_players_hit_only_when_off() {
+        // Off: another player's mine or hit hurts nobody; on: the original game's rules.
+        assert!(friendly_fire_spares(true, true));
+        assert!(!friendly_fire_spares(false, true));
+        // An NPC's, or the player's own (not another player's), is never dropped.
+        assert!(!friendly_fire_spares(true, false));
+        assert!(!friendly_fire_spares(false, false));
+    }
+
+    #[test]
+    fn a_placed_mines_blast_is_shared_with_the_other_games_with_or_without_an_owner() {
         use super::*;
         let (e, at) = (FormId(0x100), [1.0, 2.0, 3.0]);
         let mut c = Combat::from_forms(CombatForms::default());
         c.mine_goes_off(e, at, Some((FormId::PLAYER_REF, FormId(7))));
         assert_eq!(c.mine_blasts.len(), 1);
         let mine = take_mine_mark(&mut c.mine_blasts, e, at);
-        assert!(mine && !blast_is_shared(false, mine));
-        // A Meltdown's or a reverse pickpocket's blast carries no mark: shared.
+        assert!(mine && blast_is_shared(false), "a mine's blast goes, with or without an owner");
+        // A Meltdown's or a reverse pickpocket's blast carries no mark: shared all the same.
         c.mine_explodes(e, at, Some((FormId::PLAYER_REF, FormId(7))));
         assert!(c.mine_blasts.is_empty());
-        assert!(blast_is_shared(false, take_mine_mark(&mut c.mine_blasts, e, at)));
-        assert!(!blast_is_shared(true, false), "a destructible's stage blast stays in its game");
+        assert!(!take_mine_mark(&mut c.mine_blasts, e, at));
+        // A destructible's stage blast (a shot mine's) stays in its game.
+        assert!(!blast_is_shared(true));
     }
 
     #[test]
     fn a_scripts_blast_without_a_cause_is_shared() {
-        use super::*;
-        // A script's PlaceAtMe of an explosion (the Boomers' artillery) has no cause and no emitter.
-        let (e, at) = (FormId(0x100), [1.0, 2.0, 3.0]);
-        let mut c = Combat::from_forms(CombatForms::default());
-        assert!(blast_is_shared(false, take_mine_mark(&mut c.mine_blasts, e, at)));
+        // A script's PlaceAtMe of an explosion (the Boomers' artillery) has no cause and no
+        // emitter.
+        assert!(super::blast_is_shared(false));
     }
 
     #[test]

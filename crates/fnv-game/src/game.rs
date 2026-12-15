@@ -2272,6 +2272,8 @@ pub struct Game<'a> {
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
     pub coop_guest: bool,
+    /// Guest requests awaiting the next network tick. Only the host creates the item.
+    pub coop_disarms: BTreeSet<FormId>,
     /// The host's "Extra co-op games" row is on for this game (`nvf_play::extra_games`),
     /// written by nvf-play each frame: the arm-wrestling table exists only while it is
     /// (`crate::armwrestle_table`). Not saved.
@@ -3924,6 +3926,7 @@ impl<'a> Game<'a> {
             coop: Vec::new(),
             coop_actors: BTreeMap::new(),
             coop_guest: false,
+            coop_disarms: BTreeSet::new(),
             extra_games: false,
             arm_opponent: std::sync::OnceLock::new(),
             party: Default::default(),
@@ -9222,6 +9225,9 @@ impl<'a> Game<'a> {
         if !self.activation_begins(player, target) {
             return Ok(None);
         }
+        if self.request_guest_disarm(target) {
+            return Ok(None);
+        }
         self.run_default_activation(player, target, true, false, defer_door).map(Some)
     }
 
@@ -9233,8 +9239,31 @@ impl<'a> Game<'a> {
     /// have its inventory accessed by the player until the actor gets up again"]. An ash
     /// or goo pile opens the inventory of the actor it came from (`crate::ash_piles`).
     pub fn default_activation(&mut self, actor: FormId, target: FormId, by_hand: bool) -> Result<serde_json::Value, String> {
+        if by_hand && actor == FormId::PLAYER_REF && self.request_guest_disarm(target) {
+            return Ok(serde_json::json!({"result": "pending"}));
+        }
         let done = self.run_default_activation(actor, target, by_hand, true, false)?;
         serde_json::to_value(&done.activation).map_err(|e| e.to_string())
+    }
+
+    /// [design] A hand activation on a guest asks the host instead of predicting
+    /// a reward. Scripted activation keeps the original PROJ no-default behavior.
+    fn request_guest_disarm(&mut self, target: FormId) -> bool {
+        if !self.coop_guest || !functions::base_of(self, target).and_then(|b| self.world.forms.get(b))
+            .is_some_and(|b| matches!(b.data, fnv_sim::forms::BaseData::Projectile { item: Some(_), .. }))
+            || !self.present(target)
+        {
+            return false;
+        }
+        self.coop_disarms.insert(target);
+        true
+    }
+
+    /// Credit the player once the disarm succeeds locally or the host confirms it.
+    pub fn credit_disarm(&mut self) {
+        self.count_stat(crate::misc_stats::MINES_DISARMED, 1.0);
+        let x = crate::experience::mine_disarm_xp(self);
+        crate::experience::award(self, crate::experience::Source::DisarmMine, x);
     }
 
     /// [`Game::default_activation`]; `enter_cell`: a player sent through a door enters the
@@ -9316,9 +9345,7 @@ impl<'a> Game<'a> {
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
             Outcome::Disarmed { .. } if actor == FormId::PLAYER_REF => {
-                self.count_stat(crate::misc_stats::MINES_DISARMED, 1.0);
-                let x = crate::experience::mine_disarm_xp(self);
-                crate::experience::award(self, crate::experience::Source::DisarmMine, x);
+                self.credit_disarm();
                 // The player's tweak picks the disarmed mine up [design: docs/design/tweaks.md].
                 if let (true, Outcome::Disarmed { placed: Some(p), .. }) = (self.tweaks.pick_up_disarmed, &act.outcome) {
                     let p = *p;

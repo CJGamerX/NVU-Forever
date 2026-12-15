@@ -9,6 +9,13 @@
 // imports, no shader defs), so the module test validates exactly this text.
 // terrain_shadows.rs `march_texel` mirrors `march` line for line and `texel_relief`
 // mirrors `relief`; change both together.
+//
+// The far map (docs/design/far-shadows.md, `params.far_map` 1): the same pass on the far
+// heightfield, written `out_row` rows down (under the near map in the same target). Its R and
+// G are S_out and its caster's distance, from the casters outside the near window
+// (`skip_min`..`skip_max`, in this map's texels): for a receiver texel whose centre is inside
+// it, a second march starts where the ray leaves it. Its A is S_all, from every caster (the
+// first march). With `far_map` 0 and `out_row` 0 (the near map) nothing of this runs.
 
 struct Params {
     // Unit horizontal direction towards the light in texel space: x east (+column), y north (+row).
@@ -28,8 +35,13 @@ struct Params {
     step_min: f32,
     // Highest exact max-height mip index (0..=9 for 512x512).
     max_mip: u32,
-    _pad1: f32,
-    _pad2: f32,
+    // The output row this map's row 0 is written to (0 the near map; the side for the far map).
+    out_row: u32,
+    // 1 for the far map: A holds S_all, and receivers inside the skip rectangle march twice.
+    far_map: u32,
+    // The near window in this map's texels (min, max corners); empty (max <= min) for the near map.
+    skip_min: vec2<f32>,
+    skip_max: vec2<f32>,
 }
 
 const NO_SHADOW: f32 = -1.0e30;
@@ -80,16 +92,44 @@ fn edge_distance(p: vec2<f32>, d: vec2<f32>, side: f32) -> f32 {
     return t;
 }
 
+// Whether texel `own`'s centre lies inside the skip rectangle (never for the near map).
+fn inside_skip(own: vec2<i32>) -> bool {
+    let p = vec2<f32>(own) + vec2<f32>(0.5, 0.5);
+    return all(params.skip_max > params.skip_min) && all(p > params.skip_min) && all(p < params.skip_max);
+}
+
+// Horizontal distance (texels) from p, inside the box [lo, hi], along d to where it leaves it.
+fn box_exit(p: vec2<f32>, d: vec2<f32>, lo: vec2<f32>, hi: vec2<f32>) -> f32 {
+    var t = 1.0e30;
+    if d.x > 1.0e-6 {
+        t = min(t, (hi.x - p.x) / d.x);
+    } else if d.x < -1.0e-6 {
+        t = min(t, (lo.x - p.x) / d.x);
+    }
+    if d.y > 1.0e-6 {
+        t = min(t, (hi.y - p.y) / d.y);
+    } else if d.y < -1.0e-6 {
+        t = min(t, (lo.y - p.y) / d.y);
+    }
+    return t;
+}
+
 // Hierarchical Tevs 2008 maximum-mipmap DDA march from texel `own`'s centre: skips empty or
 // provably below-`best` 2^level super-cells in O(1) load while descending to mip 0 around
-// real occluders so narrow distant ridges are never missed.
-fn march(own: vec2<i32>) -> vec2<f32> {
+// real occluders so narrow distant ridges are never missed. With `skip` (the far map's S_out)
+// the walk starts where the ray leaves the skip rectangle, so no caster inside it is scored
+// (a coarse cell reaching back into it only makes the skip test more cautious: its entry is
+// earlier, its fall smaller).
+fn march(own: vec2<i32>, skip: bool) -> vec2<f32> {
     let side = i32(params.side);
     let p = vec2<f32>(own) + vec2<f32>(0.5, 0.5);
     let d = params.dir;
     let reach = min(edge_distance(p, d, f32(params.side)), max(params.top - params.bottom, 0.0) / params.tan_texel);
     let own_ee = cell_entry_exit(vec2<f32>(own), 1.0, p, d);
     var t = own_ee.y + CELL_EPS;
+    if skip {
+        t = max(t, box_exit(p, d, params.skip_min, params.skip_max) + CELL_EPS);
+    }
     var level = 0u;
     var best = NO_SHADOW;
     var best_t = 0.0;
@@ -203,10 +243,20 @@ fn produce(@builtin(global_invocation_id) id: vec3<u32>) {
         result.z = relief(own, h0.r);
         result.w = h0.r;
         if params.steps > 0u {
-            let m = march(own);
+            let m = march(own, false);
             result.x = m.x;
             result.y = m.y;
         }
+        // The far map: A is S_all (every caster); R and G become S_out for a receiver inside
+        // the near window (only the casters beyond it; the near map has the others).
+        if params.far_map != 0u {
+            result.w = result.x;
+            if params.steps > 0u && inside_skip(own) {
+                let o = march(own, true);
+                result.x = o.x;
+                result.y = o.y;
+            }
+        }
     }
-    textureStore(shadow_out, own, result);
+    textureStore(shadow_out, own + vec2<i32>(0, i32(params.out_row)), result);
 }
