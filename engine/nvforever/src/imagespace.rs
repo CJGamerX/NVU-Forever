@@ -1163,7 +1163,21 @@ fn reads_main_depth(usage: bevy::render::render_resource::TextureUsages, samples
 /// Lets the main passes' depth of a graded camera be read by the blur passes
 /// ([`reads_main_depth`]); Bevy's default depth texture is a render attachment only. Set
 /// once: the camera is changed only while the flag is missing.
-fn readable_scene_depth(mut cams: Query<&mut Camera3d, With<ImageSpaceGrade>>) {
+///
+/// Views opting into [`bevy::core_pipeline::core_3d::DiscardUnusedMainPassAttachments`]
+/// (Android TBDR) are skipped so main depth keeps attachment-only usage and can resolve
+/// with `StoreOp::Discard`; [`blur_pass`] already falls back to the depth prepass copy
+/// (`prepass.depth_only_view()`) whenever main depth is not shader-readable [design, #5101].
+#[allow(clippy::type_complexity)]
+fn readable_scene_depth(
+    mut cams: Query<
+        &mut Camera3d,
+        (
+            With<ImageSpaceGrade>,
+            Without<bevy::core_pipeline::core_3d::DiscardUnusedMainPassAttachments>,
+        ),
+    >,
+) {
     let binding = bevy::render::render_resource::TextureUsages::TEXTURE_BINDING;
     for mut cam in &mut cams {
         let usage = bevy::render::render_resource::TextureUsages::from(cam.depth_texture_usages);
@@ -1362,6 +1376,94 @@ mod tests {
         app.update();
         app.update();
         assert_eq!(app.world().resource::<Changes>().0, 0, "set once, not touched every frame");
+    }
+
+    /// #5101: a TBDR-discard camera (`Msaa::Off` + `ImageSpaceGrade` + `DepthPrepass` +
+    /// `DiscardUnusedMainPassAttachments`) must not receive `TEXTURE_BINDING` on main depth,
+    /// so `main_pass_store_ops` selects `StoreOp::Discard` unless `PreserveMainPassAttachments`
+    /// requests preservation (while cameras without `DiscardUnusedMainPassAttachments` keep
+    /// `TEXTURE_BINDING` and `StoreOp::Store`).
+    #[test]
+    fn tbdr_discard_camera_keeps_main_depth_discardable_and_preserves_when_requested() {
+        use bevy::core_pipeline::core_3d::{
+            main_pass_store_ops, DiscardUnusedMainPassAttachments, PreserveMainPassAttachments,
+        };
+        use bevy::core_pipeline::prepass::DepthPrepass;
+        use bevy::render::render_resource::{StoreOp, TextureUsages as U};
+
+        let mut app = App::new();
+        app.add_systems(Update, super::readable_scene_depth);
+        let android_cam = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Msaa::Off,
+                ImageSpaceGrade::default(),
+                DepthPrepass,
+                DiscardUnusedMainPassAttachments,
+            ))
+            .id();
+        let desktop_cam = app
+            .world_mut()
+            .spawn((Camera3d::default(), ImageSpaceGrade::default(), DepthPrepass))
+            .id();
+        app.update();
+
+        // Mirror `prepare_core_3d_depth_textures`, which adds `COPY_SRC` when `DepthPrepass` is present.
+        let android_depth_usage =
+            U::from(app.world().get::<Camera3d>(android_cam).unwrap().depth_texture_usages)
+                | U::COPY_SRC;
+        let desktop_depth_usage =
+            U::from(app.world().get::<Camera3d>(desktop_cam).unwrap().depth_texture_usages)
+                | U::COPY_SRC;
+
+        assert!(
+            !android_depth_usage.contains(U::TEXTURE_BINDING),
+            "DiscardUnusedMainPassAttachments camera must not receive TEXTURE_BINDING on main depth"
+        );
+        assert_eq!(
+            main_pass_store_ops(
+                true,
+                false,
+                android_depth_usage,
+                false,
+                false,
+                false,
+                PreserveMainPassAttachments::default(),
+            ),
+            (StoreOp::Discard, StoreOp::Store),
+            "Android Msaa::Off TBDR camera must discard main depth when no downstream pass preserves it"
+        );
+        assert_eq!(
+            main_pass_store_ops(
+                true,
+                false,
+                android_depth_usage,
+                false,
+                false,
+                false,
+                PreserveMainPassAttachments { depth: true, msaa_color: false },
+            ),
+            (StoreOp::Store, StoreOp::Store),
+            "PreserveMainPassAttachments::depth must still force StoreOp::Store"
+        );
+        assert!(
+            desktop_depth_usage.contains(U::TEXTURE_BINDING),
+            "camera without DiscardUnusedMainPassAttachments keeps readable main depth"
+        );
+        assert_eq!(
+            main_pass_store_ops(
+                false,
+                false,
+                desktop_depth_usage,
+                false,
+                false,
+                false,
+                PreserveMainPassAttachments::default(),
+            ),
+            (StoreOp::Store, StoreOp::Store),
+            "camera without DiscardUnusedMainPassAttachments keeps StoreOp::Store"
+        );
     }
 
     /// The Pip-Boy's near depth stays sharp under the menu's blur, and a scope's lens keeps its
