@@ -13,7 +13,9 @@ Template repository** to make your own copyable template.
 2. Put one or more Rust code mods in `mods/<id>/`. Start with the NVForever SDK's
    M1-compatible `hello` example. Each folder needs a `Cargo.toml` with one
    `cdylib` target, a committed `Cargo.lock`, and an M1 `codemod.toml` with the same
-   ID as the folder. A package may also contain `config.toml`, `ui/`, a
+   ID as the folder. A package may also contain `config.toml`, `ui/`, `assets/`
+   (the mod's own models, textures and sounds; hidden files, OS clutter and
+   `.blend`/`.blend1`/`.psd`/`.bak` working files are left out and reported), a
    `README.md` and license files. `[dependencies]` that aren't
    optional are listed as required code mods. Use forward slashes in the manifest's
    `component` path. The component must fit in 32 MiB after extraction. List expected
