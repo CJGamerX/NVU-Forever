@@ -405,8 +405,8 @@ pub struct App {
     plugin_ticks: HashMap<String, HashSet<String>>,
     /// The mod list before the last drag.
     drag_undo: Option<Vec<ModRow>>,
-    /// Mods in the multi-select. Ctrl-click adds one.
-    mod_selected: HashSet<String>,
+    /// Mods in the multi-select and the anchor a Shift+click range grows from (click, Ctrl+click, Shift+click).
+    mod_selected: crate::mod_select::ModSelection,
     /// Plugins in the multi-select. Ctrl-click adds one.
     plugin_selected: HashSet<String>,
     /// 0 all, 1 ticked, 2 unticked, 3 has an overwrite, 4 has a plugin.
@@ -700,6 +700,8 @@ enum ModAct {
     Colour(usize),
     /// Put the mod list back to how it was before the last drag.
     Undo,
+    /// Show only this mod's plugins on the Plugins tab, or every plugin again.
+    FilterPlugins(usize),
     /// Enable or disable every mod in the multi-select.
     SetSelected(bool),
     /// A dated copy of the mod list and the load order. Not a copy of the mod files.
@@ -1065,7 +1067,7 @@ impl App {
             saved_lists: String::new(),
             plugin_ticks: HashMap::new(),
             drag_undo: None,
-            mod_selected: HashSet::new(),
+            mod_selected: crate::mod_select::ModSelection::default(),
             plugin_selected: HashSet::new(),
             mod_filter: 0,
             play_dirty_ask: false,
@@ -4030,6 +4032,8 @@ impl App {
         self.mods = std::fs::read_to_string(home.plugins_file()).ok().map(|t| plugins::PluginList::parse(&t));
         self.drop_gone_plugins();
         self.mod_rows = load_mod_rows(&home);
+        let known: HashSet<String> = self.mod_rows.iter().map(|r| r.name.clone()).collect();
+        self.mod_selected.retain_known(&known);
         let listed = std::fs::read_to_string(home.root.join("mod-order.txt")).unwrap_or_default();
         for row in fnv_install::mod_order::read_mod_order(&listed) {
             if !row.separator && fnv_install::plugins::not_a_mod_folder(&row.name) && self.not_mods_logged.insert(row.name.to_ascii_lowercase()) {
@@ -4536,16 +4540,14 @@ impl App {
             ui.label(RichText::new("Winner").small().color(theme::p().winner));
             ui.label(RichText::new("beats").small().color(theme::p().weak)).on_hover_text("A lower mod in the list wins a loose file it shares with a higher one. Expand a line for the files.");
             ui.label(RichText::new("losers").small().color(theme::p().loser));
-            ui.checkbox(&mut self.conflicts_selected_only, "Selected mods only").on_hover_text("Only the mods selected in the list (Ctrl-click picks more than one).");
+            ui.checkbox(&mut self.conflicts_selected_only, "Selected mods only").on_hover_text("Only the mods selected in the list (Ctrl-click adds one, Shift-click picks a range).");
         });
         let order: Vec<&str> = self.mod_rows.iter().map(|r| r.name.as_str()).collect();
         let place = |m: &str| order.iter().position(|n| *n == m).unwrap_or(usize::MAX);
         let mut winners: Vec<&String> = self.clashes.iter().filter(|(_, notes)| notes.iter().any(|n| n.wins)).map(|(name, _)| name).collect();
         winners.sort_by_key(|m| place(m));
         let only: Option<HashSet<String>> = self.conflicts_selected_only.then(|| {
-            let mut picked = self.mod_selected.clone();
-            picked.extend(self.plugin_only_folder.clone());
-            picked
+            self.mod_selected.selected.clone()
         });
         let mut copied: Option<String> = None;
         egui::ScrollArea::both().id_salt("conflict-rows").auto_shrink([false, false]).show(ui, |ui| {
@@ -5704,26 +5706,18 @@ impl App {
                 let folded = self.mod_rows[i].collapsed;
                 let fold_all = (self.mod_rows.iter().any(|r| r.separator && !r.collapsed), self.mod_rows.iter().any(|r| r.separator && r.collapsed));
                 resp.container_context_menu(|ui| {
-                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, fold_all, &shared, self.drag_undo.is_some(), &mut menu);
+                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, fold_all, self.plugin_only_folder.as_deref() == Some(name.as_str()), &shared, self.drag_undo.is_some(), &mut menu);
                 });
-                if resp.secondary_clicked() && !separator && !self.mod_selected.contains(&name) {
-                    self.mod_selected.clear();
-                    self.mod_selected.insert(name.clone());
+                if resp.secondary_clicked() && !separator {
+                    self.mod_selected.right_click(&name);
                 }
                 if separator && resp.double_clicked() {
                     menu = Some(ModAct::RenameSeparator(i));
                 }
                 if resp.clicked() && !separator {
-                    let ctrl = ui.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                    if ctrl {
-                        if !self.mod_selected.insert(name.clone()) {
-                            self.mod_selected.remove(&name);
-                        }
-                    } else if self.plugin_only_folder.as_deref() == Some(name.as_str()) {
-                        self.plugin_only_folder = None;
-                    } else {
-                        self.plugin_only_folder = Some(name.clone());
-                    }
+                    let (ctrl, shift) = ui.input(|i| (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift));
+                    let visible: Vec<&str> = (0..n).filter(|&j| !self.mod_rows[j].separator && self.mod_row_visible(j, &mod_find)).map(|j| self.mod_rows[j].name.as_str()).collect();
+                    self.mod_selected.click(crate::mod_select::ClickKind::from_modifiers(ctrl, shift), &name, &visible);
                 }
                 if resp.drag_started_by(egui::PointerButton::Primary) && mod_find.is_empty() && self.mod_filter == 0 && !locked {
                     self.mod_drag = Some(i);
@@ -6998,7 +6992,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, fold_all: (bool, bool), paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
+    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, fold_all: (bool, bool), filtering: bool, paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
         if can_undo && ui.button("Undo last drag").clicked() {
             *act = Some(ModAct::Undo);
             ui.close();
@@ -7041,6 +7035,10 @@ impl App {
         }
         if ui.button("Disable selected").clicked() {
             *act = Some(ModAct::SetSelected(false));
+            ui.close();
+        }
+        if ui.button(if filtering { "Show all plugins" } else { "Show only its plugins" }).on_hover_text("Limits the Plugins tab to the plugins in this mod's folder.").clicked() {
+            *act = Some(ModAct::FilterPlugins(index));
             ui.close();
         }
         if ui.button("Rename mod…").clicked() {
@@ -7122,6 +7120,11 @@ impl App {
     fn apply_mod_act(&mut self, act: ModAct) {
         match act {
             ModAct::Open(index) => self.open_mod_folder(index),
+            ModAct::FilterPlugins(index) => {
+                if let Some(name) = self.mod_rows.get(index).map(|r| r.name.clone()) {
+                    self.plugin_only_folder = if self.plugin_only_folder.as_deref() == Some(name.as_str()) { None } else { Some(name) };
+                }
+            }
             ModAct::Top(index) => self.move_mod_row(index, 0),
             ModAct::Bottom(index) => {
                 let last = self.mod_rows.len().saturating_sub(1);
@@ -7350,6 +7353,7 @@ impl App {
                 }
                 let not_rewritten = self.rename_in_saved_lists(&home, &from, &to);
                 self.mod_rows[index].name = to.clone();
+                self.mod_selected.rename(&from, &to);
                 if self.plugin_only_folder.as_deref() == Some(from.as_str()) {
                     self.plugin_only_folder = Some(to.clone());
                 }
@@ -8203,7 +8207,7 @@ impl App {
     }
 
     fn remove_selected_mods(&mut self) {
-        let names = self.mod_selected.clone();
+        let names = self.mod_selected.selected.clone();
         let indexes: Vec<usize> = self.mod_rows.iter().enumerate().filter(|(_, r)| names.contains(&r.name)).map(|(i, _)| i).collect();
         for index in indexes.into_iter().rev() {
             self.recycle_mod_at(index);
