@@ -836,7 +836,7 @@ pub struct Game<'w> {
     world: Option<Res<'w, PlayWorld>>,
     location: Option<Res<'w, Location>>,
     player: Option<Res<'w, Player>>,
-    radio: Option<Res<'w, Radio>>,
+    radio: Option<ResMut<'w, Radio>>,
     places: Option<Res<'w, RadioPlaces>>,
     phys: Option<ResMut<'w, crate::phys::PhysState>>,
     holotape: Option<ResMut<'w, crate::holotape::Holotape>>,
@@ -1901,8 +1901,21 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
                 (b, s.and_then(|s| s.name.clone().or_else(|| s.edid.clone())).unwrap_or_else(|| FormId(b).to_string()))
             })
             .collect();
+        for cm in &radio.codemod_stations {
+            if let Some(id) = radio.codemod_station_id(cm.handle) {
+                out.stations.push((id, cm.name.clone()));
+            }
+        }
         let p = &g.radio.pipboy;
-        out.playing = p.station.filter(|_| p.on).and_then(|s| places.sites.get(&s.0)).map(|s| s.base);
+        out.playing = radio
+            .tuned_codemod_station
+            .and_then(|h| radio.codemod_station_id(h))
+            .or_else(|| {
+                p.station
+                    .filter(|_| p.on)
+                    .and_then(|s| places.sites.get(&s.0))
+                    .map(|s| s.base)
+            });
     }
     out
 }
@@ -2305,7 +2318,24 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
             }
         }
         RADIO => {
-            let (Some((base, name)), Some(places)) = (l.stations.get(i), game.places.as_ref()) else { return };
+            let Some((base, name)) = l.stations.get(i) else { return };
+            if let Some(radio) = game.radio.as_deref_mut() {
+                if let Some(cm_handle) = radio.find_codemod_station_by_id(*base) {
+                    if l.playing == Some(*base) {
+                        radio.tune_codemod_station(None);
+                        info!("pipboy data: codemod radio off");
+                    } else {
+                        radio.tune_codemod_station(Some(cm_handle));
+                        if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
+                            rt.game.radio.pipboy.on = false;
+                        }
+                        info!("pipboy data: codemod radio tuned to {name}");
+                    }
+                    return;
+                }
+                radio.tune_codemod_station(None);
+            }
+            let Some(places) = game.places.as_ref() else { return };
             let Some(&station) = places.station_ref.get(base) else { return };
             let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) else { return };
             let p = &mut rt.game.radio.pipboy;

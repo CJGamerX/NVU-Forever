@@ -114,7 +114,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Change the game world",
         &["refs", "actors", "inventory", "quests", "globals", "script"],
     ),
-    v01("events", "Receive game events", &["events", "events-v02", "events-v03", "events-v031"]),
+    v01(
+        "events",
+        "Receive game events",
+        &["events", "events-v02", "events-v03", "events-v031", "events-v04"],
+    ),
     v01("script.functions", "Add script functions", &["script"]),
     v01("hooks", "Adjust game calculations", &["hooks"]),
     v01("save", "Store data in saves", &["storage"]),
@@ -237,7 +241,35 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         "Read its own animation data files",
         &["anim-assets"],
     ),
+    v04(
+        "audio.radio",
+        "Register Zero-ESP Pip-Boy radio stations, DJ hooks, and adaptive multi-stem music",
+        &["radio-audio"],
+    ),
+    v04(
+        "combat.vats",
+        "Register custom VATS weakpoints on actors, vehicles, and glTF rigs",
+        &["combat-vats"],
+    ),
+    v04(
+        "camera.cinematic",
+        "Play declarative multi-track cutscenes with guaranteed state restore",
+        &["camera-cinematic"],
+    ),
+    v04(
+        "world.destruct",
+        "Register destructible props, fracture stages, and bounded physics debris",
+        &["world-destruct"],
+    ),
 ];
+
+/// Whether a permission token belongs to the compiled-Wasm-only 0.4 motion tier.
+pub fn is_motion_tier_token(token: &str) -> bool {
+    matches!(
+        token,
+        "anim.pose" | "anim.movement" | "physics.rig" | "debug.draw" | "anim.assets"
+    )
+}
 
 /// Look up a token regardless of API version.
 pub fn capability(token: &str) -> Option<&'static CapabilityDescriptor> {
@@ -353,6 +385,11 @@ const V04_GATED: &[&str] = &[
     "anim-events",
     "physical-rig",
     "motion-debug",
+    "radio-audio",
+    "combat-vats",
+    "camera-cinematic",
+    "world-destruct",
+    "events-v04",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -504,6 +541,11 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "anim-events" => Some("anim.pose"),
         "physical-rig" => Some("physics.rig"),
         "motion-debug" => Some("debug.draw"),
+        "radio-audio" => Some("audio.radio"),
+        "combat-vats" => Some("combat.vats"),
+        "camera-cinematic" => Some("camera.cinematic"),
+        "world-destruct" => Some("world.destruct"),
+        "events-v04" => Some("events"),
         _ => None,
     }
 }
@@ -554,11 +596,33 @@ mod tests {
         for token in v03 {
             validate_permission(ApiVersion::V031, token).unwrap();
         }
-        assert_eq!(tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(), ["render.shader", "assets.preload", "audio.control"]);
+        assert_eq!(
+            tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(),
+            ["render.shader", "assets.preload", "audio.control"]
+        );
+        for token in ["render.shader", "assets.preload", "audio.control"] {
+            validate_permission(ApiVersion::V04, token).unwrap();
+        }
+        for interface in V031_GATED {
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 3, 1), interface).unwrap(),
+                ImportRule::Gated
+            );
+        }
         let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(34).collect();
         assert_eq!(
             added_v04,
-            ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"]
+            [
+                "anim.pose",
+                "anim.movement",
+                "physics.rig",
+                "debug.draw",
+                "anim.assets",
+                "audio.radio",
+                "combat.vats",
+                "camera.cinematic",
+                "world.destruct",
+            ]
         );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();

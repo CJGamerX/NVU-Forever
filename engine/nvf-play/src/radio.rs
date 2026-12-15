@@ -434,6 +434,15 @@ pub fn parse_aids(v: &str) -> Result<Vec<(f32, RadioAid)>, String> {
     Ok(out)
 }
 
+/// One Zero-ESP Code Mods 0.4 station visible in Pip-Boy `DATA -> Radio`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodemodPipboyStation {
+    pub handle: fnv_codemod::owned_handles::HandleToken,
+    pub key: String,
+    pub name: String,
+    pub signal_strength: f32,
+}
+
 #[derive(Resource, Default)]
 pub struct Radio {
     /// Seconds the programmes have run (stands still while held).
@@ -454,6 +463,22 @@ pub struct Radio {
     /// Under the player's Select Unavailable Radios tweak it also holds the stations it
     /// has received before ([`Radio::received_once`]) that are out of range now.
     pub pipboy_list: Vec<u32>,
+    /// Active Zero-ESP Code Mods 0.4 stations in range (or all when `select_unavailable_radios`).
+    pub codemod_stations: Vec<CodemodPipboyStation>,
+    /// Currently tuned Zero-ESP Code Mods 0.4 station handle, if any.
+    pub tuned_codemod_station: Option<fnv_codemod::owned_handles::HandleToken>,
+    /// Collision-checked bijective map between full 64-bit Code Mod station handles and
+    /// unique Pip-Boy UI station IDs (guaranteed disjoint from all loaded vanilla FormIDs).
+    codemod_synthetic_ids: std::collections::BTreeMap<fnv_codemod::owned_handles::HandleToken, u32>,
+    synthetic_to_codemod: std::collections::BTreeMap<u32, fnv_codemod::owned_handles::HandleToken>,
+    next_codemod_synthetic: u32,
+    /// Live Bevy audio entity playing the tuned Zero-ESP station `(handle, asset, entity, levels)`.
+    codemod_playing: Option<(
+        fnv_codemod::owned_handles::HandleToken,
+        String,
+        Entity,
+        Arc<[std::sync::atomic::AtomicU32; 3]>,
+    )>,
     /// The Pip-Boy's stations (bases) it has ever received, kept with the save
     /// ([`RECEIVED_SAVE_HOOK`]) [design: docs/design/tweaks.md].
     pub received_once: BTreeSet<u32>,
@@ -1398,6 +1423,161 @@ fn load_aids(mut radio: ResMut<Radio>) {
     }
 }
 
+const CODEMOD_RADIO_SYNTH_START: u32 = 0xFF00_0001;
+
+impl Radio {
+    /// Allocate or return a collision-proof Pip-Boy station ID for a full 64-bit Code Mod
+    /// `HandleToken`, skipping all loaded vanilla station FormIDs and already-allocated IDs.
+    pub fn allocate_codemod_station_id(
+        &mut self,
+        handle: fnv_codemod::owned_handles::HandleToken,
+        vanilla_used: impl Fn(u32) -> bool,
+    ) -> u32 {
+        if let Some(&existing) = self.codemod_synthetic_ids.get(&handle) {
+            return existing;
+        }
+        let mut candidate = self.next_codemod_synthetic.max(CODEMOD_RADIO_SYNTH_START);
+        while candidate == 0
+            || vanilla_used(candidate)
+            || self.synthetic_to_codemod.contains_key(&candidate)
+        {
+            candidate = candidate.wrapping_add(1);
+            if candidate < CODEMOD_RADIO_SYNTH_START {
+                candidate = CODEMOD_RADIO_SYNTH_START;
+            }
+        }
+        self.next_codemod_synthetic = candidate.wrapping_add(1).max(CODEMOD_RADIO_SYNTH_START);
+        self.codemod_synthetic_ids.insert(handle, candidate);
+        self.synthetic_to_codemod.insert(candidate, handle);
+        candidate
+    }
+
+    /// Return the allocated collision-proof Pip-Boy station ID for a Code Mod station handle.
+    pub fn codemod_station_id(
+        &self,
+        handle: fnv_codemod::owned_handles::HandleToken,
+    ) -> Option<u32> {
+        self.codemod_synthetic_ids.get(&handle).copied()
+    }
+
+    /// Look up a currently active Code Mod 0.4 radio station by its collision-proof Pip-Boy ID.
+    pub fn find_codemod_station_by_id(
+        &self,
+        id: u32,
+    ) -> Option<fnv_codemod::owned_handles::HandleToken> {
+        let handle = *self.synthetic_to_codemod.get(&id)?;
+        self.codemod_stations
+            .iter()
+            .any(|st| st.handle == handle)
+            .then_some(handle)
+    }
+
+    /// Tune the Pip-Boy to a Zero-ESP Code Mods 0.4 radio station (or `None` to untune).
+    pub fn tune_codemod_station(
+        &mut self,
+        handle: Option<fnv_codemod::owned_handles::HandleToken>,
+    ) {
+        self.tuned_codemod_station = handle;
+    }
+}
+
+/// Live consumer connecting `Phase4bBridge` Zero-ESP radio stations into `Radio`
+/// (Pip-Boy station listing, `AnchoredDir`-confined `.ogg`/`.wav` playback, and
+/// transmitter distance/static gain attenuation).
+pub fn sync_codemod_radio_stations(
+    mut commands: Commands,
+    settings: Res<crate::sfx::SfxSettings>,
+    mut radio: ResMut<Radio>,
+    places: Option<Res<RadioPlaces>>,
+    phase4b: Option<Res<crate::codemod_p4b::Phase4bBridge>>,
+    mut layered_assets: ResMut<Assets<crate::music::LayeredMusic>>,
+    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+) {
+    let Some(bridge) = phase4b else {
+        return;
+    };
+    let allow_unavailable = tweaks
+        .as_deref()
+        .is_some_and(|t| t.game.select_unavailable_radios);
+    let active_list = bridge.active_radio_stations();
+    let live_handles: HashSet<_> = active_list.iter().map(|(h, _, _, _)| *h).collect();
+    // Prune retired station handles from the bijective ID maps.
+    let r = &mut *radio;
+    r.codemod_synthetic_ids.retain(|h, id| {
+        if live_handles.contains(h) {
+            true
+        } else {
+            r.synthetic_to_codemod.remove(id);
+            false
+        }
+    });
+    for &(handle, _, _, _) in &active_list {
+        let places_ref = places.as_deref();
+        radio.allocate_codemod_station_id(handle, |id| {
+            places_ref.is_some_and(|p| p.forms.stations.contains_key(&id))
+        });
+    }
+    radio.codemod_stations = active_list
+        .into_iter()
+        .filter(|(_, _, _, sig)| allow_unavailable || *sig > 0.0)
+        .map(|(handle, key, name, signal_strength)| CodemodPipboyStation {
+            handle,
+            key,
+            name,
+            signal_strength,
+        })
+        .collect();
+
+    let desired = radio
+        .tuned_codemod_station
+        .and_then(|tok| bridge.active_radio_playback(tok).map(|pb| (tok, pb)));
+
+    let Some((tok, (owner_mod_id, asset, signal))) = desired else {
+        if let Some((_, _, entity, _)) = radio.codemod_playing.take() {
+            commands.entity(entity).despawn();
+        }
+        return;
+    };
+
+    let gain = (signal * settings.volume.max(0.0)).clamp(0.0, 2.0);
+    if let Some((cur_tok, cur_asset, entity, levels)) = &radio.codemod_playing {
+        if *cur_tok == tok && *cur_asset == asset {
+            levels[0].store(gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            if gain > 0.0 {
+                radio.pipboy_playing = true;
+            }
+            return;
+        }
+        commands.entity(*entity).despawn();
+        radio.codemod_playing = None;
+    }
+
+    match bridge.read_package_asset(&owner_mod_id, &asset) {
+        Ok(bytes) => {
+            let arc: Arc<[u8]> = Arc::from(bytes);
+            if let Some((source, levels)) = crate::music::LayeredMusic::single(arc, false) {
+                levels[0].store(gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                let handle = layered_assets.add(source);
+                let entity = commands
+                    .spawn((
+                        AudioPlayer::<crate::music::LayeredMusic>(handle),
+                        PlaybackSettings::DESPAWN,
+                        RadioEntity,
+                        SoundCategory::Radio,
+                    ))
+                    .id();
+                radio.codemod_playing = Some((tok, asset, entity, levels));
+                if gain > 0.0 {
+                    radio.pipboy_playing = true;
+                }
+            }
+        }
+        Err(err) => {
+            warn!("codemod_p4b[radio]: failed to load track {asset:?} for {owner_mod_id}: {err}");
+        }
+    }
+}
+
 pub struct RadioPlugin;
 
 /// Let go of the radio's files nothing plays ([`crate::file_bytes`]).
@@ -1415,7 +1595,7 @@ impl Plugin for RadioPlugin {
             .add_audio_source::<RadioSound>()
             .add_audio_source::<Panned<RadioSound>>()
             .add_systems(Startup, (init, load_aids))
-            .add_systems(Update, (pipboy_controls, play).chain().after(crate::PlaySet::Scripts))
+            .add_systems(Update, (pipboy_controls, play, sync_codemod_radio_stations).chain().after(crate::PlaySet::Scripts))
             .add_systems(Last, (release_files, report));
         crate::save::add_save_hook(app, RECEIVED_SAVE_HOOK);
     }

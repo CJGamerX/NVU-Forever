@@ -62,6 +62,10 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("physics.rig", "Drives characters' bodies with physics"),
     ("debug.draw", "Draws debug shapes (development only)"),
     ("anim.assets", "Reads its own animation files"),
+    ("audio.radio", "Adds Pip-Boy radio stations and adaptive music"),
+    ("combat.vats", "Adds custom VATS weakpoints"),
+    ("camera.cinematic", "Plays scripted camera cutscenes"),
+    ("world.destruct", "Makes props destructible with physics debris"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

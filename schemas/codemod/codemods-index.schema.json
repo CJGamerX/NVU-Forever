@@ -137,7 +137,11 @@
               "anim.movement",
               "physics.rig",
               "debug.draw",
-              "anim.assets"
+              "anim.assets",
+              "audio.radio",
+              "combat.vats",
+              "camera.cinematic",
+              "world.destruct"
             ]
           },
           "uniqueItems": true
