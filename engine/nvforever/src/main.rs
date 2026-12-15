@@ -443,10 +443,14 @@ struct Args {
     #[arg(long, value_name = "NAME")]
     profile: Option<String>,
     /// An enabled mod folder, lowest priority first. Repeat for each folder. The launcher
-    /// passes these. The game does not read `mod-order.txt`. With none, every mod folder
-    /// is a layer in name order, and folder on/off is not applied.
+    /// passes these. The game does not read `mod-order.txt`. With neither this nor
+    /// `--no-mod-layers`, every mod folder is a layer in name order, and folder on/off is
+    /// not applied.
     #[arg(long = "mod-layer")]
     mod_layers: Vec<PathBuf>,
+    /// Layer none of the launcher's mod folders (used when the launcher has all folders off).
+    #[arg(long)]
+    no_mod_layers: bool,
     /// Disable all code mods for this run.
     #[arg(long)]
     no_codemods: bool,
@@ -1892,17 +1896,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // turned-off folder's plugin is not opened and the list order picks between two copies.
     let t0 = std::time::Instant::now();
     let mods_dir = mods.first().cloned().unwrap_or_default();
-    let launcher_layers: Vec<PathBuf> = if mo2.is_some() {
-        Vec::new()
-    } else if !args.mod_layers.is_empty() {
-        args.mod_layers.clone()
-    } else if mods_dir.is_dir() {
-        fnv_install::plugins::mod_folder_layers(&mods_dir)
-    } else {
-        Vec::new()
-    };
+    let launcher_layers = setup::resolve_launcher_layers(mo2.is_some(), &args.mod_layers, args.no_mod_layers, &mods_dir);
     if mo2.is_none() && !stock_benchmark {
-        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, !args.mod_layers.is_empty(), launcher_layers.len()));
+        let mod_layers_given = !args.mod_layers.is_empty() || args.no_mod_layers;
+        eprintln!("{}", setup::launcher_mods_line(launcher_mods, mo2_start, mod_layers_given, launcher_layers.len()));
     }
     let mut opened = if stock_benchmark {
         world::open_plugins(&args.plugins, |n| fnv_install::plugins::plugin_path_in(args.data(), &[], n))
