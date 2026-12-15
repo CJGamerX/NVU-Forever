@@ -186,6 +186,8 @@ pub mod pad;
 pub mod full_screen_key;
 pub mod pause;
 pub mod vector_font;
+pub mod vector_hud;
+pub mod vector_menu;
 pub mod graphics_resume;
 pub mod perf_probe;
 pub mod phys;

@@ -25,6 +25,9 @@ mod nav_presence;
 #[path = "carry/use_weapon_heading.rs"]
 mod use_weapon_heading;
 
+#[path = "carry/door_swing_goal.rs"]
+mod door_swing_goal;
+
 // ---- plugin builders ---------------------------------------------------------------
 
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
@@ -3440,7 +3443,7 @@ fn scheduled_meals_keep_their_configured_duration_bounds() {
         assert_eq!(rolled, hours);
         let mut choose = |hour| {
             set_clock(&mut s, hour, 5.7);
-            sandbox.next(&s.game, &s.nav, &BTreeMap::new(), actor, at, &mut Eligibility::default()).doing
+            sandbox.next(&s.game, &s.nav, &fnv_ai::furniture::Held::default(), actor, at, &mut Eligibility::default()).doing
         };
         assert_eq!(choose(start + hours - 0.01), Doing::Eating(Some(FormId(CHAIR_C))));
         assert!(!matches!(choose(start + hours + 0.01), Doing::Eating(_)));
@@ -8836,6 +8839,151 @@ fn a_target_moving_on_the_ground_is_never_out_of_reach() {
         reach_fight(&mut s, at, 0.5);
     }
     assert!(reach_events(&s).is_empty(), "{:?}", s.events(R_SB_NOTHING));
+}
+
+// ---- #5544: what others hold, and idle markers off the sandbox ---------------------
+
+/// The player on `chair` (state 3, seated), or up again.
+fn player_on(s: &mut Sim, chair: Option<u32>) {
+    use fnv_game::game::FurnitureUse;
+    let using = chair.map(|c| FurnitureUse { reference: FormId(c), marker_id: 14, state: 3 });
+    s.game.set_furniture_use(FormId::PLAYER_REF, using);
+}
+
+/// The chair the player sits in is not a sandboxer's to choose (#5544: it walked to it,
+/// was refused, and stood by the player asking again for the whole meal). Once the
+/// player is up, the meal is on it.
+#[test]
+fn a_sandboxer_does_not_choose_the_chair_the_player_sits_in() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_ALL]);
+    set_clock(&mut s, 16.5, 5.7);
+    s.run(20.0);
+    let at = lunch(&s, R_SB_ALL);
+    player_on(&mut s, Some(CHAIR_C));
+    set_clock(&mut s, at, 5.7);
+    let did = through_a_seatless_meal(&mut s, R_SB_ALL, 300);
+    assert!(!did.iter().any(|d| d.furniture() == Some(FormId(CHAIR_C))), "{did:?}");
+    assert_eq!(s.ai.furniture_of(FormId(R_SB_ALL)), None);
+    player_on(&mut s, None);
+    let actor = FormId(R_SB_ALL);
+    for _ in 0..240 {
+        if s.ai.agents[&actor].using.is_some() {
+            break;
+        }
+        s.run(1.0);
+    }
+    assert_eq!(s.ai.agents[&actor].using, Some(FormId(CHAIR_C)), "{:?}", doings(&s, R_SB_ALL));
+}
+
+/// A package that names the chair the player sits in does not give it (Sleep and Eat
+/// search through the same `Ai::held`).
+#[test]
+fn an_arriving_actor_is_not_given_the_chair_the_player_sits_in() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TO_CHAIR]);
+    player_on(&mut s, Some(CHAIR_C));
+    let arr = s.ai.arrive(&mut s.game, &s.nav, FormId(R_TO_CHAIR), &|_| true).expect("put at its place");
+    assert_eq!(arr.furniture, None);
+    assert_eq!(s.ai.furniture_of(FormId(R_TO_CHAIR)), None);
+}
+
+/// Every marker of the chair's model a seat of its own: a bench of `seats`.
+struct Bench(usize);
+
+impl FurnitureFacts for Bench {
+    fn marker_ids(&self, _: FormId) -> Option<&[u8]> {
+        Some(&[14, 14, 14][..self.0])
+    }
+    fn fit(&self, _: ActorKind, _: &str, _: FormId) -> Fit {
+        Fit::Supported
+    }
+    fn users_at_once(&self, _: FormId) -> usize {
+        self.0
+    }
+}
+
+/// A bench takes as many as it has seats (#5544: one actor locked every bench): the
+/// sandboxer eats beside the one on it; the player taking the second seat fills it.
+#[test]
+fn a_bench_is_shared_up_to_its_seats() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TO_CHAIR]);
+    s.ai.set_furniture_facts(Arc::new(Bench(2)));
+    set_clock(&mut s, 16.5, 5.7);
+    s.run(30.0);
+    assert_eq!(s.ai.agents[&FormId(R_TO_CHAIR)].using, Some(FormId(CHAIR_C)));
+    let actor = FormId(R_SB_ALL);
+    s.ai.add(&s.game, actor).unwrap();
+    s.run(20.0);
+    let at = lunch(&s, R_SB_ALL);
+    // The player in the second seat: full, no meal.
+    player_on(&mut s, Some(CHAIR_C));
+    set_clock(&mut s, at, 5.7);
+    let did = through_a_seatless_meal(&mut s, R_SB_ALL, 120);
+    assert!(!did.iter().any(|d| d.furniture() == Some(FormId(CHAIR_C))), "{did:?}");
+    // Up again: the second seat is the sandboxer's, beside the one still on the bench.
+    player_on(&mut s, None);
+    for _ in 0..240 {
+        if s.ai.agents[&actor].using.is_some() {
+            break;
+        }
+        s.run(1.0);
+    }
+    assert_eq!(s.ai.agents[&actor].using, Some(FormId(CHAIR_C)), "{:?}", doings(&s, R_SB_ALL));
+    assert_eq!(s.ai.agents[&FormId(R_TO_CHAIR)].using, Some(FormId(CHAIR_C)));
+}
+
+/// Two sandboxers whose only choice is one idle marker never hold it together, through
+/// their choices as well as on arrival (#5499's reservation; #5544 asked for it).
+#[test]
+fn two_sandboxers_never_hold_one_idle_marker_together() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_MARKERS_1, R_SB_MARKERS_2]);
+    let marker = FormId(IDLE_C);
+    let mut held_by = Vec::new();
+    for _ in 0..480 {
+        s.run(0.5);
+        let at: Vec<u32> = [R_SB_MARKERS_1, R_SB_MARKERS_2].into_iter().filter(|r| s.ai.idle_marker(&s.game, FormId(*r)) == Some(marker)).collect();
+        assert!(at.len() < 2, "both hold the marker");
+        held_by.extend(at);
+    }
+    assert!(!held_by.is_empty(), "nobody used the marker");
+}
+
+/// A patrol point that is an idle marker, with an idle time: waiting there the actor
+/// faces the marker's way and stands at it for the engine's idles (`Ai::idle_marker`);
+/// walking on, it no longer does (#5544).
+#[test]
+fn a_patrol_waiting_at_an_idle_marker_stands_at_it() {
+    let mut f = fixture();
+    let m2 = f.refs.refs.get_mut(&FormId(M2)).unwrap();
+    m2.base = FormId(IDLE_MARKER);
+    m2.rot[2] = 0.75;
+    let mut s = sim(&f, &[R_PATROL]);
+    let actor = FormId(R_PATROL);
+    let mut heading = None;
+    for _ in 0..120 {
+        s.run(0.5);
+        if let Some(m) = s.ai.idle_marker(&s.game, actor) {
+            assert_eq!(m, FormId(M2));
+            heading = Some(s.ai.agents[&actor].walker.heading);
+        } else if heading.is_some() {
+            break;
+        }
+    }
+    // Turned to the marker's way by the end of the wait (`face_heading`).
+    let heading = heading.unwrap_or_else(|| panic!("never stood at the marker: {:?}", s.events(R_PATROL)));
+    assert!((heading - 0.75).abs() < 0.01, "{heading}");
+    assert!(s.events(R_PATROL).iter().any(|e| matches!(e, AiEvent::PatrolWait { patrol_point, .. } if patrol_point.0 == M2)));
+    assert_eq!(s.ai.idle_marker(&s.game, actor), None);
+    // A point that is no idle marker shows none while waited at.
+    let f = fixture();
+    let mut s = sim(&f, &[R_PATROL]);
+    for _ in 0..120 {
+        s.run(0.5);
+        assert_eq!(s.ai.idle_marker(&s.game, actor), None);
+    }
 }
 
 // ---- ITR's SetNoWeaponSearch and SetPreventWeaponSwitch (#7379) ---------------------
