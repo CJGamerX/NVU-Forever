@@ -94,7 +94,7 @@ original unless it carries a tag.
 | | Up / Down, W / S, mouse wheel | move the selection |
 | | Enter, Space, Activate (E) | pick the selected choice |
 | | left click on a choice (hovering selects it) | picks it |
-| | Tab | says goodbye: picks the offered Goodbye choice; the actor says its goodbye line and the conversation ends when it is over (§1 item 4); at a topic list (the top level) without one, leaves it (#1595); refused at a line's own choices without one; refused when no Goodbye choice is offered |
+| | Tab | says goodbye: picks the offered Goodbye choice; the actor says its goodbye line and the conversation ends when it is over (§1 item 4); at a topic list (the top level) without one that only leaves, leaves it (#1595, #6090); refused at a line's own choices without one that only leaves, so the player chooses and the chosen line's scripts run (#7006: Doc Mitchell's last choices) |
 | Any time | Esc | the pause menu (Resume goes back to the conversation) |
 
 - The original leaves a conversation with Tab [hypothesis: the coordinator's brief of
@@ -179,8 +179,9 @@ a third state beside `Playing` and `Menu`.
   - a topic's Editor ID or hex FormID: that topic's choice;
   - any other text: the choice that reads so, ignoring case; a part of it if exactly one
     choice contains it; quotes force text (`"3"`, `'leave'`);
-  - `leave`: as Tab; `skip`: skips the response being said (taken while the actor
-    speaks).
+  - `leave`: as Tab, breaking off where Tab is refused; `tab`: Tab as the player
+    presses it, refused where the player's is (#7006; the next step then chooses);
+    `skip`: skips the response being said (taken while the actor speaks).
 - When the steps run out, or a step names nothing that is offered (a warning), the aid
   leaves: by the Goodbye choice if one is offered, else by breaking off (this safety net
   exists only in aid-driven runs and does not need the debug switch below).
@@ -831,6 +832,15 @@ there, which could leave the speaker out of the picture.
   turn it and the cursor stays free; there is no timed hold expiry and no free look
   while zoomed [owner decision 2026-11-13, #2254, §8.2]. With `dialogue-look` off the
   zoom still locks, on the face: the actor does not turn, the view does.
+- **The face point is the face as drawn** (2026-12-10) [design, #7007]. `nvforever`
+  `dialogue_look.rs` works it out from the skeleton after the feet are put on the ground
+  (`foot_ik.rs`), which lowers the body of an actor whose root stands over the floor by
+  up to 28 units. Until then the two ran in no set order: Chris Haversam in the REPCONN
+  basement, his root 16 units over the floor, had his face drawn 16 units under the
+  point the view aimed at, its centre about 0.65 of the height from the top and his chest
+  in view [observed: smoke `dialogue-zoom-haversam`, 2026-12-10; player report in #7007].
+  Log at a conversation's end: `dialogue look: the face point given to the view for
+  <actor> was at most <n> units from the face as drawn (<frames> frames)`.
 - **Looking around as the zoom eases out** (after the conversation) is scaled by the zoom
   (`tan(v/2)` against the unzoomed view's), mouse and stick, so the picture moves as far
   as it does unzoomed, and is back to the usual rate as the zoom goes [design].
@@ -890,7 +900,7 @@ there, which could leave the speaker out of the picture.
 - Framing diagnostic [design, #2254]: at the end of a conversation lasting at least 6 seconds,
   `dialogue look: framing after <s> s: <actor> offset <degrees> degrees (locked=<bool>)`
   reports the last frame's larger heading/pitch error from the framing target after follow.
-- Smoke [design: `tools/smoke/scenarios.toml`]: `dialogue-zoom-lock-hold`,
+- Smoke [design: `tools/smoke/scenarios/`]: `dialogue-zoom-lock-hold`,
   `dialogue-zoom-lock-motion` (the look test aid obeys the same lock as the mouse; not
   raw mouse injection), `dialogue-zoom`, `dialogue-zoom-off`, `dialogue-zoom-no-look`,
   `dialogue-zoom-third`, `dialogue-zoom-frozen`, `dialogue-zoom-victor`, `dialogue-zoom-marcus`, `dialogue-zoom-house`, and `talking-activator-intercom` for the
@@ -923,6 +933,41 @@ there, which could leave the speaker out of the picture.
 - Open: not compared with
   the shots yet: the times, the blur's strength and range (its picture is the fixed radius of
   image-modifiers.md §8.5, which may be too little for the far hall view).
+
+### 8.9 The free camera (an option, off by default, #6623)
+
+The original holds the view on the speaker's face, with mouse look and the camera's zoom
+off, until the conversation ends [observed: as the issue describes the original, #6623].
+NVForever offers more as an option (`dialogue-free-camera`, Gameplay › Dialogue, after
+"Close In on the Speaker"; `nvforever --dialogue-free-camera`), in
+`engine/nvf-play/src/dialogue_orbit.rs`. Every number here is a design choice.
+
+- **Over the close-up only**: the camera can be moved while the close-up holds the view
+  (`dialogue_look::view_locked`); without the close-up the player looks around already.
+  The row is greyed while "Close In on the Speaker" is off (`settings_layout::NEEDS`).
+- **The input the dialogue screen leaves**: the mouse moved with the right button held
+  circles the camera round the face; the wheel with the right button held pulls back or
+  comes in (the screen then neither scrolls nor takes the pointer's hover); Page Up /
+  Page Down (a controller's bumpers) come in and pull back; the right stick circles; the
+  middle button or R3 puts it back on the close-up. The left button, the wheel without the
+  right button, the keys and the D-pad stay the screen's.
+- **Limits**: all the way round; from 30° under the face to 70° over it; from the
+  close-up's own distance (no nearer) to 300 units further back. A wall or floor between
+  the face and the camera brings it in front, as the third-person camera.
+- **The view widens as it pulls back**: `DialogueZoom::set_widen` gives back the close-up's
+  narrowing by the share pulled back, so all the way back the player's own field of view
+  shows; circling alone keeps the close-up's framing. The zoom keeps its ease and its
+  ownership of the field of view.
+- **The body**: once the camera is 30 units off the eye the player's body is drawn as in
+  third person (`PlayerControl::talk_orbit`, counted by `third_person_view`); scripts and
+  saves still see the player's own view, and `control::place_camera` places the close-up as
+  if the free camera were not there, the start and end of its ease.
+- **The return**: when the conversation ends, the close-up stops holding, the option goes
+  off or the middle button / R3 is pressed, the camera eases back onto the close-up over
+  0.5 s (real time, so `--menu-pause original` does not hold it; the Esc pause menu does),
+  the field of view with it; the close-up then eases out as before.
+- Log, starting `dialogue orbit:`: the camera leaves the close-up, and is back on it.
+- Not yet checked in a running game (the change was made without game data).
 
 ## 9. Turning to whom a line is said (2026-10-11, `claude/sayto-facing`)
 

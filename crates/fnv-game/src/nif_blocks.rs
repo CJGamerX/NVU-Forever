@@ -22,6 +22,17 @@ pub enum ModelView {
     FirstPerson,
 }
 
+/// Where a reference's model stands for what waits on it ([`SceneMirror::model_state`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelState {
+    /// The engine has not told it yet: it is still being read or built.
+    Loading,
+    /// Its tree is told.
+    Told,
+    /// The engine said it will not come.
+    Missing,
+}
+
 /// One node as the scripts see it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SceneNode {
@@ -166,8 +177,13 @@ impl SceneEdit {
 pub struct SceneMirror {
     code_mod_transitions: Option<Vec<(FormId, bool)>>,
     trees: HashMap<(FormId, ModelView), Vec<SceneNode>>,
+    /// Models the engine said will not come ([`SceneMirror::set_model_missing`]): a wait
+    /// for one ends on that, not on a frame count (#7900).
+    missing: HashSet<(FormId, ModelView)>,
     player_view: ModelView,
     watched: HashSet<FormId>,
+    /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
+    watched_stamp: u64,
     /// Whether the load order's scripts call a NIF block function
     /// ([`crate::data::GameData::scripts_use_nif_blocks`], or a unit compiled while the
     /// game runs did): the engine then tells the player's tree and those of created
@@ -255,7 +271,22 @@ impl SceneMirror {
         self.attachment_changes.push(AttachmentChange {
             reference: r, view: self.resolve_view(r, view), target: target.into(), model: model.into(), mode, captured,
         });
-        self.watched.insert(r);
+        self.note_watched(r);
+    }
+
+    fn note_watched(&mut self, r: FormId) {
+        if self.watched.insert(r) {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            self.watched_stamp = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// A number that differs whenever the watched references differ: 0 with none, else
+    /// one no other mirror or earlier state of this one has had, so the engine can keep
+    /// what it worked out from them between frames (a load order's scripts may watch
+    /// thousands of references that are not drawn) [design].
+    pub fn watched_stamp(&self) -> u64 {
+        self.watched_stamp
     }
 
     /// The references whose trees the engine should tell.
@@ -389,13 +420,73 @@ impl SceneMirror {
     /// Have the engine tell `r`'s trees from now on, before any script asks (the player:
     /// a new game's first script question would otherwise find no tree and read 0).
     pub fn watch(&mut self, r: FormId) {
-        self.watched.insert(r);
+        self.note_watched(r);
     }
 
     /// Whether the engine has told `r`'s tree for `view` (the player's first-person one
     /// with separate player models).
     pub fn has_tree(&self, r: FormId, view: ModelView) -> bool {
         self.trees.contains_key(&(r, self.resolve_view(r, view)))
+    }
+
+    /// The engine could not build `r`'s model for `view` (its files failed, or there is
+    /// none to build): it will tell no tree of it until it does build one, which
+    /// [`SceneMirror::set_tree_for`] then tells. What waits for the model stops waiting
+    /// ([`SceneMirror::model_state`], #7900).
+    pub fn set_model_missing(&mut self, r: FormId, view: ModelView) {
+        let view = self.resolve_view(r, view);
+        if !self.trees.contains_key(&(r, view)) {
+            self.missing.insert((r, view));
+        }
+    }
+
+    /// Where `r`'s model for `view` stands: its tree told, said missing, or neither yet
+    /// (still loading). A wait for a model ends on this, the asset's load state, so a slow
+    /// machine and a fast one see the same thing (#7900).
+    pub fn model_state(&self, r: FormId, view: ModelView) -> ModelState {
+        let key = (r, self.resolve_view(r, view));
+        if self.trees.contains_key(&key) {
+            ModelState::Told
+        } else if self.missing.contains(&key) {
+            ModelState::Missing
+        } else {
+            ModelState::Loading
+        }
+    }
+
+    /// The forms the mirror holds a tree of (any model), each once, into `out` (cleared
+    /// first): the drawn ones the runtime node lists are replayed into each frame
+    /// (`Game::insert_runtime_nodes`), a handful where the lists may hold thousands [design].
+    pub(crate) fn drawn_forms_into(&self, out: &mut Vec<FormId>) {
+        out.clear();
+        out.extend(self.trees.keys().map(|(r, _)| *r));
+        out.sort_unstable_by_key(|r| r.0);
+        out.dedup();
+    }
+
+    /// Whether [`SceneMirror::attach_nodes_now`] would change nothing for a model whose
+    /// [`attach_spec`] is `spec` (`None`: not a `.nif`, which it ignores): the model's
+    /// nodes are shown already, or it cannot show them yet and has asked for the file
+    /// already, or there is no tree or target to show them in. Reads only and allocates
+    /// nothing, so the equipped weapon's replay can skip a frame in which nothing changed
+    /// [design].
+    pub(crate) fn attach_settled(&self, r: FormId, view: ModelView, target: &str, spec: Option<&(String, String)>) -> bool {
+        let Some((suffix, path)) = spec else { return true };
+        let Some(nodes) = self.model_nodes.get(path) else { return self.wanted_models.contains(path) };
+        let view = self.resolve_view(r, view);
+        let Some(t) = self.trees.get(&(r, view)) else { return true };
+        let at = if target.is_empty() { t.iter().position(|n| n.parent.is_none()) } else { find(t, target) };
+        if at.is_none() {
+            return true;
+        }
+        let Some(root) = nodes.iter().find(|n| n.parent.is_none()) else { return true };
+        // `find(t, root + suffix).is_some()` without building the name: `find` matches
+        // exactly or else ignoring ASCII case, so a case-blind match is the same answer.
+        let (a, b) = (root.name.as_bytes(), suffix.as_bytes());
+        t.iter().any(|n| {
+            let n = n.name.as_bytes();
+            n.len() == a.len() + b.len() && n[..a.len()].eq_ignore_ascii_case(a) && n[a.len()..].eq_ignore_ascii_case(b)
+        })
     }
 
     /// The engine tells a watched reference's tree (parents before children).
@@ -406,6 +497,7 @@ impl SceneMirror {
     /// Publish one model without replacing the other player rig's tree.
     pub fn set_tree_for(&mut self, r: FormId, view: ModelView, mut nodes: Vec<SceneNode>) {
         let view = self.resolve_view(r, view);
+        self.missing.remove(&(r, view));
         // An explicit legacy publication deliberately opts this host back out.
         self.identified.remove(&(r, view));
         for ((ir, iv, name), (_, state)) in self.inserted.iter_mut() {
@@ -477,11 +569,17 @@ impl SceneMirror {
         self.inserted.retain(|(ir, _, _), (_, state)| *ir != r || *state != RuntimeNodeState::Taken);
     }
 
+    /// One model of the reference is gone. The engine calls it every frame for each watched
+    /// reference it does not draw, so without a tree it does no more than one lookup: a
+    /// `Taken` entry is made only in a tree the mirror holds ([`SceneMirror::taken_out`]
+    /// after `tree_for` found the node) and is dropped with that tree here or in
+    /// [`SceneMirror::forget`], so a model with no tree has none to drop [design].
     pub fn forget_model(&mut self, r: FormId, view: ModelView) {
         let view = self.resolve_view(r, view);
-        if self.trees.remove(&(r, view)).is_some() {
-            self.code_mod_transition(r, false);
+        if self.trees.remove(&(r, view)).is_none() {
+            return;
         }
+        self.code_mod_transition(r, false);
         self.inserted.retain(|(ir, iv, _), (_, state)| *ir != r || *iv != view || *state != RuntimeNodeState::Taken);
     }
 
@@ -519,7 +617,7 @@ impl SceneMirror {
     }
 
     fn tree_for(&mut self, r: FormId, view: ModelView) -> Option<&mut Vec<SceneNode>> {
-        self.watched.insert(r);
+        self.note_watched(r);
         let view = self.resolve_view(r, view);
         self.trees.get_mut(&(r, view))
     }
@@ -566,18 +664,24 @@ impl SceneMirror {
     /// two models both: shown in the mirror at once and queued for the engine. A model is
     /// given the node once ([`SceneMirror::inserted`]). Whether any drawn model has
     /// `target`.
+    ///
+    /// The models are looked up by key (the three views, in their declared order), not
+    /// by a scan of every tree, and nothing is allocated for a model that already shows
+    /// the node: `Game::insert_runtime_nodes` calls this each frame
+    /// for every drawn form with runtime nodes [design].
     pub(crate) fn insert_node(&mut self, r: FormId, target: &str, name: &str, as_parent: bool) -> bool {
-        self.watched.insert(r);
-        let mut views: Vec<ModelView> = self.trees.keys().filter(|(t, _)| *t == r).map(|(_, v)| *v).collect();
-        views.sort_by_key(|v| *v as u8);
+        self.note_watched(r);
         let mut any = false;
-        for view in views {
-            let model = self.identified.get(&(r, view)).copied().flatten();
-            let key = (r, view, name.to_ascii_lowercase());
+        for view in [ModelView::Reference, ModelView::ThirdPerson, ModelView::FirstPerson] {
             let Some(t) = self.trees.get_mut(&(r, view)) else { continue };
             let Some(i) = find(t, target) else { continue };
             any = true;
-            if find(t, name).is_some() || self.inserted.get(&key).is_some_and(|&(m, state)| m == model && state != RuntimeNodeState::Shown) {
+            if find(t, name).is_some() {
+                continue;
+            }
+            let model = self.identified.get(&(r, view)).copied().flatten();
+            let key = (r, view, name.to_ascii_lowercase());
+            if self.inserted.get(&key).is_some_and(|&(m, state)| m == model && state != RuntimeNodeState::Shown) {
                 continue;
             }
             let node = SceneNode { name: name.to_string(), parent: if as_parent { t[i].parent } else { Some(i) }, translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
@@ -803,7 +907,7 @@ fn model_key(model: &str) -> String {
 }
 
 /// AttachModel's `[*suffix*]path`: the suffix and the [`model_key`] of a `.nif` path.
-fn attach_spec(what: &str) -> Option<(String, String)> {
+pub(crate) fn attach_spec(what: &str) -> Option<(String, String)> {
     let (suffix, path) = match what.strip_prefix('*') {
         Some(rest) => rest.split_once('*')?,
         None => ("", what),
@@ -1580,15 +1684,65 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let published = if reference { g.scene.tree(f).map(|nodes| !want.is_empty() && nodes.iter().any(|node| node.name == want)) } else { None };
             let found = published.unwrap_or_else(|| {
                 (!want.is_empty() && g.jippp.has_inserted_node(f, &want))
-                    || model_of(g, f)
-                        .and_then(|m| crate::mod_files::read_data(&format!("meshes\\{m}")))
-                        .is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, &want))
+                    || model_of(g, f).is_some_and(|m| mesh_file_has_block(&format!("meshes\\{m}"), &want))
             });
             XVal::Num(f64::from(u8::from(found)))
         }
         _ => return None,
     };
     Some(Ok(v))
+}
+
+/// The most mesh-file answers [`mesh_file_has_block`] keeps; past it the table starts
+/// again empty, so a session asking about every model never grows it unbounded [design].
+const MESH_BLOCK_CACHE_LIMIT: usize = 4096;
+
+/// [`mesh_file_has_block`]'s answers for non-empty names: the read roots' generation they
+/// were read under ([`crate::mod_files::roots_generation`]) and, by (Data path, name),
+/// whether the file names the block.
+type MeshBlockCache = Option<(u64, HashMap<(String, String), bool>)>;
+
+static MESH_BLOCK_CACHE: std::sync::Mutex<MeshBlockCache> = std::sync::Mutex::new(None);
+
+/// Whether the mesh file at the Data path `path` names a block exactly `want`
+/// ([`crate::mod_files::nif_has_name`] over the file the host reads). ModelHasBlock's
+/// file fallback asked the host for the whole file each call, an archive read and
+/// decompression [observed: 2026-12-12, the script profiler, 244-plugin load order:
+/// `ModelHasBlock` 120 µs a call, up to 1 ms, from the start's Script Runner files]; the
+/// answer for a non-empty name is kept until the read roots change, which is when the
+/// host's files can (`mod_files::set_roots` / `update_roots`); this session's own file
+/// writes never reach the host reader. An empty name is never named, and is still asked
+/// of the host each time as before.
+fn mesh_file_has_block(path: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    }
+    let generation = crate::mod_files::roots_generation();
+    let key = (path.to_string(), want.to_string());
+    if let Ok(cache) = MESH_BLOCK_CACHE.lock() {
+        if let Some((cached, answers)) = cache.as_ref() {
+            if *cached == generation {
+                if let Some(&found) = answers.get(&key) {
+                    return found;
+                }
+            }
+        }
+    }
+    // Read with the lock released; kept under the generation taken before the read, so
+    // roots changed meanwhile make the next call read again.
+    let found = crate::mod_files::read_data(path).is_some_and(|bytes| crate::mod_files::nif_has_name(&bytes, want));
+    if let Ok(mut cache) = MESH_BLOCK_CACHE.lock() {
+        let (cached, answers) = cache.get_or_insert_with(|| (generation, HashMap::new()));
+        if *cached != generation {
+            *cached = generation;
+            answers.clear();
+        }
+        if answers.len() >= MESH_BLOCK_CACHE_LIMIT {
+            answers.clear();
+        }
+        answers.insert(key, found);
+    }
+    found
 }
 
 #[cfg(test)]

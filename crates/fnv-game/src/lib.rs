@@ -72,6 +72,8 @@ mod common;
 #[cfg(test)]
 mod faction_modifier_tests;
 #[cfg(test)]
+mod settings_change_tests;
+#[cfg(test)]
 mod extender_ctda_tests;
 #[cfg(test)]
 mod base_functions_tests;
@@ -84,6 +86,7 @@ pub mod coop_prereqs;
 pub mod coop_questlines;
 pub mod coop_uniques;
 pub mod coop_perks;
+pub mod coop_party;
 pub mod coop_story;
 pub mod coop_rewards;
 pub mod coop_kills;
@@ -93,7 +96,12 @@ pub mod drivables;
 pub mod coverage;
 pub mod connections;
 pub mod crafting;
+pub mod creature_weapons;
 pub mod crime;
+pub mod armwrestle;
+pub mod armwrestle_table;
+pub mod drink_contest;
+pub mod drink_table;
 pub mod data;
 pub mod yui_ini;
 mod ysi_filename;
@@ -157,10 +165,12 @@ pub mod nvse_itr1;
 mod itr_cover;
 pub mod nvse_itr2;
 pub mod nav_ask;
+pub mod phys_ask;
 pub mod nvse_jippp;
 pub mod nvse_pp_devkit;
 pub mod nvse_knvse;
 pub mod nvse_small;
+pub mod script_profile;
 pub mod script_runner;
 pub mod nvse_sup1;
 pub mod nvse_sup3;

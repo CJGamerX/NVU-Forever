@@ -102,8 +102,8 @@ pub struct Row {
     pub name: String,
     pub count: i32,
     /// Weight of one unit as authored (`None`: not decoded). Ammunition weighs nothing in
-    /// the totals outside Hardcore mode (the simulation's rule), but its row shows the
-    /// authored weight.
+    /// the totals outside Hardcore mode (the simulation's rule); the item figures show the
+    /// weight the player's rules count (`crate::pipboy::items::info_of`, #7396).
     pub weight: Option<f32>,
     /// Value of one unit.
     pub value: Option<i32>,
@@ -300,8 +300,28 @@ pub fn shown(forms: &FormStore, item: FormId, players: bool) -> bool {
     b.name.as_deref().is_some_and(|n| !n.trim().is_empty()) && forms.item(item).is_none_or(|i| i.listed(players))
 }
 
-/// Display name of a form: its FULL name, else its Editor ID, else its FormID.
-pub fn display_name(forms: &FormStore, id: FormId) -> String {
+/// Display name of a form: the name a script gave it at run time or a save baked in
+/// (SetName and its family, as GetName reads it: `World::renamed`, #7305), else its FULL
+/// name, else its Editor ID, else its FormID.
+pub fn display_name(world: &World<'_>, id: FormId) -> String {
+    renamed_or_record(world.renamed(id), world.forms, id)
+}
+
+/// [`display_name`] with the run-time names taken beforehand (`World::renames`).
+pub fn display_name_in(renames: &BTreeMap<FormId, String>, forms: &FormStore, id: FormId) -> String {
+    renamed_or_record(renames.get(&id).map(String::as_str), forms, id)
+}
+
+fn renamed_or_record(renamed: Option<&str>, forms: &FormStore, id: FormId) -> String {
+    match renamed.filter(|n| !n.trim().is_empty()) {
+        Some(n) => n.to_string(),
+        None => record_name(forms, id),
+    }
+}
+
+/// [`display_name`] from the records alone: their FULL name, else the Editor ID, else
+/// the FormID. Only for a form no script can rename.
+pub fn record_name(forms: &FormStore, id: FormId) -> String {
     match forms.get(id) {
         Some(b) => b.name.clone().filter(|n| !n.trim().is_empty()).or_else(|| b.edid.clone()).unwrap_or_else(|| id.to_string()),
         None => id.to_string(),
@@ -310,8 +330,9 @@ pub fn display_name(forms: &FormStore, id: FormId) -> String {
 
 /// A failed command in words for the player: items by name, not FormID. Starts with
 /// "Cannot" (the menu draws such lines as warnings).
-pub fn plain_error(forms: &FormStore, e: &SimError) -> String {
-    let name = |id: &FormId| forms.get(*id).and_then(|b| b.name.clone().or_else(|| b.edid.clone())).unwrap_or_else(|| "this item".into());
+pub fn plain_error(world: &World<'_>, e: &SimError) -> String {
+    let forms = world.forms;
+    let name = |id: &FormId| world.renamed(*id).filter(|n| !n.trim().is_empty()).map(str::to_string).or_else(|| forms.get(*id).and_then(|b| b.name.clone().or_else(|| b.edid.clone()))).unwrap_or_else(|| "this item".into());
     match e {
         SimError::NotEquippable(item) => format!("Cannot equip or use {}", name(item)),
         SimError::NotCarried { item, .. } => format!("Cannot find {} in the inventory", name(item)),
@@ -446,6 +467,7 @@ fn sort_rows(rows: &mut [Row]) {
 /// The rows of `holder`'s inventory, sorted by name.
 pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimError> {
     let forms = world.forms;
+    let renames = world.renames();
     let hardcore = world.config().hardcore;
     // The holder's perks (Pack Rat, Heavyweight) in the total (perk-entry-points.md §7).
     let rules = world.weight_rules(holder);
@@ -463,7 +485,7 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             hidden += 1;
             continue;
         }
-        let kind = it.map(|i| i.kind);
+        let kind = it.as_ref().map(|i| i.kind);
         let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| extra.condition_or_whole());
         // Groups of one item come together (`Inventory::groups`); live units are a row of
         // their own.
@@ -472,19 +494,19 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             r.equipped |= extra.equipped;
             continue;
         }
-        let name = modded_name(display_name(forms, item), extra.mods);
+        let name = modded_name(display_name_in(&renames, forms, item), extra.mods);
         rows.push(Row {
             item,
             at,
             name: if extra.live { live_name(name) } else { name },
             count,
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
             kind,
             equipped: extra.equipped,
             quest: false, // below, once the inventory is no longer borrowed
             condition: at,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
             bartered: false, loaded: false, dim: false,
             mods: extra.mods,
@@ -517,20 +539,20 @@ fn add_dropped_beside(world: &World<'_>, holder: FormId, l: &mut Listing) {
         if !shown(forms, s.base, false) {
             continue;
         }
-        let kind = it.map(|i| i.kind);
+        let kind = it.as_ref().map(|i| i.kind);
         let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| s.extra.condition_or_whole());
         let row = Row {
             item: s.base,
             at,
-            name: modded_name(display_name(forms, s.base), s.extra.mods),
+            name: modded_name(display_name(world, s.base), s.extra.mods),
             count: s.count.max(1),
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
             kind,
             equipped: false,
             quest: world.is_quest_item(s.base),
             condition: at,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
             bartered: false, loaded: false, dim: false,
             mods: s.extra.mods,
@@ -617,15 +639,20 @@ impl Category {
         Self::ORDER[(i + by).rem_euclid(n) as usize]
     }
 
-    /// The player's list title [observed: "ITEMS", "MISC"; the others hypotheses].
+    /// The player's list title [observed: "ITEMS", "MISC"; the others hypotheses]. A
+    /// localized install's language plugin names them (`sContainerItemsTitle`,
+    /// `sInventoryWeapons` … `sInventoryAmmo`) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956;
+    /// hypothesis: `sContainerItemsTitle` is the menus' word for all items, by its
+    /// name], and its words are shown; else ours in the language shown.
     pub fn title(self) -> &'static str {
+        use crate::pipboy::labels::word;
         match self {
-            Category::All => "ITEMS",
-            Category::Weapons => "WEAPONS",
-            Category::Apparel => "APPAREL",
-            Category::Aid => "AID",
-            Category::Misc => "MISC",
-            Category::Ammo => "AMMO",
+            Category::All => word("sContainerItemsTitle", "ITEMS"),
+            Category::Weapons => word("sInventoryWeapons", "WEAPONS"),
+            Category::Apparel => word("sInventoryApparel", "APPAREL"),
+            Category::Aid => word("sInventoryAid", "AID"),
+            Category::Misc => word("sInventoryMisc", "MISC"),
+            Category::Ammo => word("sInventoryAmmo", "AMMO"),
         }
     }
 }
@@ -774,6 +801,10 @@ pub struct Quantity {
     /// The row it is for.
     pub side: Side,
     pub row: usize,
+    /// Stable item identity when the list can reorder while the prompt is open (co-op barter).
+    pub item: Option<FormId>,
+    /// Stable row-units identity when multiple rows share `item` (condition/mods in co-op barter).
+    pub units: Option<Units>,
     /// The stack's size, the most it can move.
     pub max: i32,
     pub amount: i32,
@@ -963,6 +994,10 @@ pub struct MenuModel {
     /// Respects Companion Carry Cap tweak, set by `crate::menu` before a store): the
     /// quantity asked stops at what it can still carry.
     pub companion_carry: Option<f32>,
+    /// The container is a teammate whose Carry Weight this is (set by `crate::menu` before
+    /// every command that moves items, whatever the tweaks): what the player gives it stops
+    /// at that weight, with its name and the load order's `sTeammateOverencumbered` (#7067).
+    pub teammate_capacity: Option<f32>,
     /// Items went between the two lists since the menu opened (set by `crate::menu`):
     /// closing a container menu on a living actor then has him review his equipment
     /// (`fnv_game::functions::review_after_trade`, #6092).
@@ -1243,8 +1278,8 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
             continue;
         }
         let it = forms.item(item);
-        l.weight += f64::from(it.and_then(|i| i.weight).unwrap_or(0.0)) * f64::from(count);
-        l.value += it.and_then(|i| i.worth()).unwrap_or(0) as i64 * count as i64;
+        l.weight += f64::from(it.as_ref().and_then(|i| i.weight).unwrap_or(0.0)) * f64::from(count);
+        l.value += it.as_ref().and_then(|i| i.worth()).unwrap_or(0) as i64 * count as i64;
         if let Some(row) = l.rows.iter_mut().find(|row| row.item == item && row.at.is_none() && row.mods == 0) {
             row.count += count;
             continue;
@@ -1252,15 +1287,15 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
         l.rows.push(Row {
             item,
             at: None,
-            name: display_name(forms, item),
+            name: display_name(world, item),
             count,
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
-            kind: it.map(|i| i.kind),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
+            kind: it.as_ref().map(|i| i.kind),
             equipped: false,
             quest: world.is_quest_item(item),
             condition: None,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
             bartered: false,
             loaded: false,
@@ -1390,7 +1425,7 @@ impl MenuModel {
     /// Open the container menu. Fails when the reference has no inventory.
     pub fn open_container(world: &mut World<'_>, container: FormId) -> Result<MenuModel, SimError> {
         let base = world.get(container)?.base;
-        let title = display_name(world.forms, base);
+        let title = display_name(world, base);
         let mut m = MenuModel::empty(Mode::Container(container), title);
         m.focus = Side::Container;
         m.refresh(world)?;
@@ -1409,7 +1444,7 @@ impl MenuModel {
     /// when either has no inventory.
     pub fn open_barter(world: &mut World<'_>, merchant: FormId, stock: FormId, caps: FormId, skill: f32, discount: i32) -> Result<MenuModel, SimError> {
         let base = world.get(merchant)?.base;
-        let title = display_name(world.forms, base);
+        let title = display_name(world, base);
         let mut m = MenuModel::empty(Mode::Barter(merchant), title);
         m.trade = Some(Trade {
             merchant,
@@ -1486,6 +1521,7 @@ impl MenuModel {
             hide_misc_quest: false,
             sort: SortBy::Name,
             companion_carry: None,
+            teammate_capacity: None,
             moved_items: false,
             take_all_stays: false,
             take_all_confirm: None,
@@ -1579,7 +1615,7 @@ impl MenuModel {
                 }
                 let forms = world.forms;
                 let all = l.rows.len();
-                l.rows.retain(|r| self.category[side as usize].holds_item(r.kind, forms.item(r.item)));
+                l.rows.retain(|r| self.category[side as usize].holds_item(r.kind, forms.item(r.item).as_deref()));
                 self.filtered[side as usize] = all - l.rows.len();
                 if side == Side::Container && self.steal.as_ref().is_some_and(|s| !s.worn) {
                     l.rows.retain(|r| !r.equipped);
@@ -1643,7 +1679,7 @@ impl MenuModel {
                     if self.hide_misc_quest {
                         l.rows.retain(|r| !r.quest);
                     }
-                    self.fold(&mut l, forms);
+                    self.fold(&mut l, world);
                 }
                 self.lists[side as usize] = l;
             }
@@ -2043,7 +2079,7 @@ impl MenuModel {
                     // The player's Barter Prices by Kind tweak: the merchant's things are
                     // bought, the player's sold [design: docs/design/tweaks.md].
                     let kind = kind_mults.map_or(1.0, |k| {
-                        let water = world.forms.get(r.item).and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
+                        let water = world.forms.get(r.item).as_deref().and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
                         k.of(side == Side::Container, r.kind, water)
                     });
                     // The player's tweak puts a price on things that are worth nothing [design: docs/design/tweaks.md].
@@ -2084,7 +2120,7 @@ impl MenuModel {
         for side in [Side::Container, Side::Player] {
             let i = side as usize;
             let mut rows = std::mem::take(&mut shown[i]);
-            rows.retain(|r| self.category[i].holds_item(r.kind, world.forms.item(r.item)));
+            rows.retain(|r| self.category[i].holds_item(r.kind, world.forms.item(r.item).as_deref()));
             sort_rows(&mut rows);
             let value = rows.iter().map(|r| r.value.unwrap_or(0) as i64 * r.count as i64).sum();
             self.lists[i] = Listing { rows, weight: weights[i], value, hidden: 0 };
@@ -2097,7 +2133,8 @@ impl MenuModel {
     /// When ySI defines Misc-tab categories (`tab == 3`), Caravan cards from `AddCardToPlayer`
     /// are merged into `l.rows` and vanilla Keyring/Caravan Cards pre-folding is deferred to
     /// [`MenuModel::fold_ysi_categories`] so ySI's own Misc categories govern grouping.
-    fn fold(&self, l: &mut Listing, forms: &FormStore) {
+    fn fold(&self, l: &mut Listing, world: &World<'_>) {
+        let forms = world.forms;
         if self.has_ysi_categories_for_tab(3) {
             if !self.cards.is_empty() {
                 for &card in &self.cards {
@@ -2106,7 +2143,7 @@ impl MenuModel {
                         None => l.rows.push(Row {
                             item: card,
                             at: None,
-                            name: display_name(forms, card),
+                            name: display_name(world, card),
                             count: 1,
                             weight: None,
                             value: None,
@@ -2151,7 +2188,7 @@ impl MenuModel {
                             None => held.push(Row {
                                 item: card,
                                 at: None,
-                                name: display_name(forms, card),
+                                name: display_name(world, card),
                                 count: 1,
                                 weight: None,
                                 value: None,
@@ -2377,7 +2414,7 @@ impl MenuModel {
                 self.amount = None;
                 self.status = Some(match r {
                     Ok(msg) => msg,
-                    Err(e) => plain_error(world.forms, &e),
+                    Err(e) => plain_error(world, &e),
                 });
                 if out.changed {
                     if let Err(e) = self.refresh(world) {
@@ -2448,6 +2485,47 @@ impl MenuModel {
         r.weight.unwrap_or(0.0) <= 0.0
     }
 
+    /// What one unit of `r` adds to `holder`'s carried weight under `holder`'s weight rules
+    /// (ammo outside Hardcore mode and the weightless kinds weigh nothing), as the row's
+    /// authored weight gives it.
+    fn unit_weight_for(world: &World<'_>, holder: FormId, r: &Row) -> f32 {
+        let rules = world.weight_rules(holder);
+        let ammo_has_weight = rules.ammo_weight.unwrap_or(world.config().hardcore);
+        let w = r.weight.unwrap_or(0.0).max(0.0);
+        match r.kind {
+            Some(ItemKind::Ammo) if !ammo_has_weight => 0.0,
+            Some(k) => rules.effective_unit(w, k, false, false),
+            None => w,
+        }
+    }
+
+    /// How many of `want` units of `r` the teammate `c` still has room for under its Carry
+    /// Weight (`teammate_capacity`; all of them when it is not a teammate) (#7067). A
+    /// weightless item always fits, also on a teammate already over [hypothesis].
+    fn teammate_fits(&self, world: &mut World<'_>, c: FormId, r: &Row, want: i32) -> i32 {
+        let Some(cap) = self.teammate_capacity else { return want };
+        let unit = Self::unit_weight_for(world, c, r);
+        if unit <= 0.0 {
+            return want;
+        }
+        let Ok(carried) = world.carried_weight(c) else { return want };
+        // A load exactly at the Carry Weight still fits [hypothesis]; the small slack keeps
+        // a sum such as 0.1 × 10 from falling a unit short.
+        let room = f64::from(cap) - carried + 1e-4;
+        ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
+    }
+
+    /// The line shown when a teammate cannot take what it is given: its name and the load
+    /// order's `sTeammateOverencumbered` (#7067), our own words without it.
+    fn teammate_full_line(&self, world: &World<'_>) -> String {
+        let line = match world.setting_value("sTeammateOverencumbered") {
+            Some(fnv_sim::settings::Setting::Str(s)) if !s.trim().is_empty() => s.clone(),
+            // [design: our own words]
+            _ => "has no room for that.".into(),
+        };
+        format!("{} {line}", self.title)
+    }
+
     /// The prompt asked for by `cmd` on the selected row, if its stack is large enough
     /// (or, with `quantity-select-short-keys` enabled, when picking up a weightless stack
     /// of more than one unit from a container).
@@ -2469,10 +2547,22 @@ impl MenuModel {
             cmd,
             side: self.focus,
             row: self.selected[self.focus as usize],
+            item: None,
+            units: None,
             max,
             amount: max,
             label: None,
         })
+    }
+
+    /// The live row a quantity prompt targets, preferring its stable unit/item identity when set.
+    pub fn quantity_row(&self, q: &Quantity) -> Option<&Row> {
+        let rows = &self.list(q.side).rows;
+        match (q.units, q.item) {
+            (Some(units), _) => rows.iter().find(|r| r.units() == units),
+            (None, Some(item)) => rows.iter().find(|r| r.item == item),
+            (None, None) => rows.get(q.row),
+        }
     }
 
     /// The weapon units an inventory drop is about to commit, if any.
@@ -2526,7 +2616,6 @@ impl MenuModel {
 
     /// The commands that change inventories; returns the status message.
     fn act(&mut self, world: &mut World<'_>, cmd: Command, out: &mut Applied) -> Result<String, SimError> {
-        let forms = world.forms;
         let sel = self.selected_row(self.focus).cloned();
         let name = |r: &Row| r.name.clone();
         match (self.mode, cmd) {
@@ -2556,11 +2645,25 @@ impl MenuModel {
             (Mode::Container(c), Command::StoreAll) => {
                 let rows: Vec<Row> = self.lists[Side::Player as usize].rows.iter().filter(|r| r.folder.is_none() && !r.equipped && !r.quest).cloned().collect();
                 let mut n: i64 = 0;
+                // A teammate takes what fits under its Carry Weight, row by row in list
+                // order; what is left stays with the player and the line is said once
+                // [hypothesis] (#7067).
+                let mut left = false;
                 for r in &rows {
-                    n += world.transfer_at(PLAYER, c, r.item, r.count, r.pick())? as i64;
+                    let fits = self.teammate_fits(world, c, r, r.count);
+                    left |= fits < r.count;
+                    if fits > 0 {
+                        n += world.transfer_at(PLAYER, c, r.item, fits, r.pick())? as i64;
+                    }
                 }
                 out.changed = n > 0;
-                Ok(if n == 0 { "Nothing to store".into() } else { format!("Stored everything ({n} items)") })
+                Ok(if left {
+                    self.teammate_full_line(world)
+                } else if n == 0 {
+                    "Nothing to store".into()
+                } else {
+                    format!("Stored everything ({n} items)")
+                })
             }
             (Mode::Container(c), Command::One | Command::OneSingle | Command::Stack) => {
                 let Some(r) = sel else { return Ok("Nothing selected".into()) };
@@ -2587,6 +2690,21 @@ impl MenuModel {
                     }
                 }
                 let want = self.want(matches!(cmd, Command::One | Command::OneSingle), &r);
+                // Giving to a teammate, no more than its Carry Weight still holds (#7067):
+                // One and OneSingle (the prompt's amount too) are refused whole when they do
+                // not fit, the whole stack gives what fits [hypothesis].
+                let mut left = false;
+                let want = match self.focus {
+                    Side::Player => {
+                        let fits = self.teammate_fits(world, c, &r, want);
+                        if fits < want && (cmd != Command::Stack || fits == 0) {
+                            return Ok(self.teammate_full_line(world));
+                        }
+                        left = fits < want;
+                        fits
+                    }
+                    Side::Container => want,
+                };
                 if let Some(st) = self.steal.as_mut() {
                     let chance = st.chance(&r, want);
                     if !st.unnoticed(chance) {
@@ -2605,6 +2723,9 @@ impl MenuModel {
                 }
                 if self.focus == Side::Player && n > 0 && self.steal.is_some() {
                     out.given.push((r.item, n));
+                }
+                if left {
+                    return Ok(self.teammate_full_line(world));
                 }
                 let verb = if self.focus == Side::Container { "Took" } else { "Stored" };
                 Ok(format!("{verb} {} x{n}", name(&r)))
@@ -2678,7 +2799,7 @@ impl MenuModel {
                 }
                 let e = match world.equip_at(PLAYER, r.item, r.pick()) {
                     Err(SimError::EquipLocked { item, .. }) if item == r.item => return Ok(format!("{} can't be equipped", name(&r))),
-                    Err(SimError::EquipLocked { item, .. }) => return Ok(format!("{} can't be equipped while {} is worn", name(&r), display_name(forms, item))),
+                    Err(SimError::EquipLocked { item, .. }) => return Ok(format!("{} can't be equipped while {} is worn", name(&r), display_name(world, item))),
                     Err(SimError::NoPowerArmorTraining(_)) => {
                         out.power_armor_refused = true;
                         return Ok(format!("Cannot wear {} without Power Armor Training", name(&r)));
@@ -2688,7 +2809,7 @@ impl MenuModel {
                 if e.consumed {
                     out.used = Some(r.item);
                 }
-                let off: Vec<String> = e.unequipped.iter().map(|&i| display_name(forms, i)).collect();
+                let off: Vec<String> = e.unequipped.iter().map(|&i| display_name(world, i)).collect();
                 Ok(match (e.consumed, off.is_empty()) {
                     (true, _) => format!("Used {}", name(&r)),
                     (false, true) => format!("Equipped {}", name(&r)),
@@ -2805,7 +2926,7 @@ pub fn nearest_container(
                 Some(s) => (s.base, s.pos, s.deleted()),
                 None => (p.base, p.pos, false),
             };
-            let is_container = matches!(forms.get(base).map(|b| &b.data), Some(BaseData::Container(_)));
+            let is_container = matches!(forms.get(base).as_deref().map(|b| &b.data), Some(BaseData::Container(_)));
             let present = !gone && world.is_enabled(p.id).unwrap_or(true);
             let d = ((at[0] - pos[0]).powi(2) + (at[1] - pos[1]).powi(2) + (at[2] - pos[2]).powi(2)).sqrt();
             (is_container && present).then_some((p.id, d))
@@ -2868,6 +2989,9 @@ mod tests;
 #[cfg(test)]
 #[path = "model/ysi_categories_tests.rs"]
 mod ysi_categories_tests;
+#[cfg(test)]
+#[path = "model/rename_tests.rs"]
+mod rename_tests;
 /// [design, #2403] Synthetic list/quantity/confirmation states for detector regressions.
 #[cfg(feature = "report-test-support")]
 #[doc(hidden)]
@@ -2909,7 +3033,7 @@ pub fn report_progress_fixture(mode: Mode, step: usize) -> MenuModel {
         m.category[0] = Category::Weapons;
     }
     if step >= 4 {
-        m.quantity = Some(Quantity { cmd: Command::One, side: Side::Player, row: 0, max: 3, amount: 1, label: None });
+        m.quantity = Some(Quantity { cmd: Command::One, side: Side::Player, row: 0, item: None, units: None, max: 3, amount: 1, label: None });
     }
     if step >= 5 {
         m.quantity.as_mut().unwrap().amount = 2;

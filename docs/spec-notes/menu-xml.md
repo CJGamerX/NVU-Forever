@@ -67,6 +67,11 @@ own rules are not known]:
   `<_VUI+ScreenRatio>…</_VUI+ScreenHeight>`, `vats_menu.xml`'s `<add>…</suaddb>`, and Just
   Assorted Mods `jlm.xml`'s `<_JLMAction1..3>…</_JLMInteract1..3>` [observed: public XML
   files; no third-party DLL or source code consulted]]; with nothing open it is dropped.
+  A stray end tag that names no tile kind never closes a tile: with none of its name open
+  and a tile innermost, it is dropped [hypothesis, from what works in the original: True
+  Condition's `TrueCondition\ConditionLabel.xml` writes `</x>` twice inside its `<text>`
+  and the original shows its label in place; closing the `<text>` there moved the
+  injected-into `ConditionInfo` card over the CHC card];
   Both MCM spots need this pair of rules to come out as MCM evidently works in the
   original (one needs each rule);
 - [hypothesis] an attributeless non-empty start tag `<T>` that is neither a tile/template
@@ -378,7 +383,16 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   `layout_hud_overlay` (`Locus::ExplicitFalse`, fixing HUD overlays such as Loot Menu for
   FNV, Nexus `#61723`, `menus\prefabs\lootmenu\text_box.xml`, no DLL or source consulted)
   while leaving standard `layout()` (`Locus::Additive`) and `layout_by_locus()`
-  (`Locus::Full`) menus unchanged pending separate verification.
+  (`Locus::Full`) menus unchanged pending separate verification. With the whole
+  `HUDMainMenu` drawn from its tiles, the mods' tiles in it are laid out by
+  `layout_hud_overlay` too, the file's own tiles by `layout()` as before [design]: a mod
+  prompt (Dynamic Interaction Prompts, Nexus `#91449`, version 1.6,
+  `menus\prefabs\Naughtilus\DIP_Prompt.xml`, its `DIP_P` rect) whose `<rect>` sets
+  `<locus> &false;` and whose children copy that rect's `x` and
+  `y` (written for the screen's middle) stood at twice its place, off the screen, with
+  the whole menu drawn and at its place with only the mods' tiles drawn [hypothesis: the
+  original places such children from the nearest tile above with its locus on, as the
+  mod's files are written for it].
 - [hypothesis] A false `visible` hides the entire subtree; missing means true. A true
   child cannot override a hidden parent.
 - [hypothesis] True `clips` crops children to this tile's rectangle. Nested ancestor
@@ -688,6 +702,21 @@ stands unchanged: every picture stretched, the shared atlas only.
   kept as read (`layout::Text::zoom`). Note: the HUD's separate mod-width pass
   (`tiles::draw::FontKit::write_mod_widths`) retains its own `#5471`/`#5803` `[design]`
   zero-on-empty rule (hud.md §14.10).
+- [design] NVForever opts mod text into scaling with its
+  `_NVFZoomScaleText` marker. `layout::mark_zoom_scaled_texts` marks a text tile
+  under a `ConditionInfo` with a live `ConditionLabel`, `ConditionLabelDiv`, or
+  `ConditionLabelMax` child. For a marked tile, the base scale is positive
+  finite zoom / 100, otherwise 1.0. An unmarked tile keeps scale 1.0, including
+  the stock Hardcore words at zoom 75.
+- [design] For a direct condition-label child of `ConditionInfo` with a live
+  `ConditionMeter`, clamp the base scale to 0.01–1.0. Shrink the labels uniformly
+  when meter width minus 8 is positive and the measured runs exceed it.
+  The scaled measurement and drawn text help prevent the mod's condition
+  readout from overlapping adjacent content (#7024).
+- [design] The opted-in path writes scaled width/height and draws scaled
+  glyphs. P6856/T12e observed that `GetUIFloat` width/height stayed unchanged
+  at zoom 50, 100, and 200. That measurement did not capture glyph pixels.
+  The stock Hardcore zoom-75 visual observation was separate.
 - [design] The compass strip is the one picture moved by code with no trait (hud.md
   §14.4): `HUDMainMenu/HitPoints/compass_window`'s picture is drawn twice side by side
   and moved by the heading as the hand-built HUD moves its own (1024 units a turn, the

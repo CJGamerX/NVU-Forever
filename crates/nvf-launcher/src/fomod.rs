@@ -172,10 +172,6 @@ impl<R: std::io::Read> std::io::Read for Counted<R> {
     }
 }
 
-const LOOSE: &[&str] = &[
-    "meshes", "textures", "sound", "music", "video", "menus", "interface", "scripts", "facegen", "shaders", "lodsettings", "trees", "materials", "distantlod", "lsdata", "nvse", "config", "uio", "plugins",
-];
-
 #[allow(clippy::large_enum_variant)]
 pub enum Staged {
     Tree { name: String, from: PathBuf, temp: Option<PathBuf> },
@@ -1747,13 +1743,11 @@ fn has_game_files(root: &Path) -> bool {
 }
 
 fn loose_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    LOOSE.iter().any(|n| *n == l)
+    crate::modlist::is_data_folder(name)
 }
 
 fn is_game_file(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".bsa") || l.ends_with(".ba2")
+    crate::modlist::is_plugin_or_archive(name)
 }
 
 fn hoist(dir: &Path) -> PathBuf {
@@ -2554,7 +2548,17 @@ pub(crate) fn make_temp() -> Result<PathBuf, String> {
     #[cfg(not(unix))]
     let builder = std::fs::DirBuilder::new();
     builder.create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(test)]
+    MADE_HERE.with(|m| m.borrow_mut().push(dir.clone()));
     Ok(dir)
+}
+
+// The temporary folders `make_temp` made on this thread (#7155). A test runs on a thread of
+// its own, so it can tell its own folders from the ones the tests beside it make at the same
+// time in the same process.
+#[cfg(test)]
+thread_local! {
+    static MADE_HERE: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The prefix of every install's temporary folder (`make_temp`).
@@ -4405,18 +4409,18 @@ mod tests {
         zip_of(&zip_path, &[("Mod/Mod.esp", b"TES4")]);
         let progress = Progress::default();
         progress.stop.store(true, Ordering::Relaxed);
-        let before: HashSet<PathBuf> = import_temps();
+        MADE_HERE.with(|m| m.borrow_mut().clear());
         let e = with_progress(&progress, || stage(&zip_path, no_facts())).err().unwrap();
         assert_eq!(e, STOPPED);
         assert!(is_stopped(&e));
-        assert!(import_temps().is_subset(&before), "a temporary folder was left");
+        // Only this test's own folders: the tests beside it make theirs in the same process
+        // at the same time (#7155).
+        let made = MADE_HERE.with(|m| std::mem::take(&mut *m.borrow_mut()));
+        assert!(!made.is_empty(), "the unpack made no temporary folder");
+        for dir in &made {
+            assert!(!dir.exists(), "a temporary folder was left: {}", dir.display());
+        }
         let _ = std::fs::remove_dir_all(&t);
-    }
-
-    /// This process's install folders in the system's temporary folder.
-    fn import_temps() -> HashSet<PathBuf> {
-        let mine = format!("nvforever-import-{}-", std::process::id());
-        std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&mine))).collect()
     }
 
     fn no_facts() -> FactsInput {
@@ -4596,7 +4600,15 @@ mod tests {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(mods.join(STAGING).join("lock")).unwrap();
         assert!(matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(held);
-        assert!(file.try_lock().is_ok());
+        // The release was once not visible to this handle at this instant on a Linux CI
+        // runner [observed: #8208, one CI run]; retry briefly, then assert success.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut locked = file.try_lock().is_ok();
+        while !locked && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            locked = file.try_lock().is_ok();
+        }
+        assert!(locked);
         let _ = std::fs::remove_dir_all(&t);
     }
 
