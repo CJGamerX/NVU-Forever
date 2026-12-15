@@ -38,6 +38,7 @@
 
 use crate::graphics::Graphics;
 use bevy::prelude::*;
+use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 use nvf_play::settings::{add_choice_list, add_setting, set_disabled_status, set_note_now, ChoiceList, GivenSwitches, Setting};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::OnceLock;
@@ -485,6 +486,12 @@ pub(crate) enum Answer {
     NoRayTracing = 2,
     /// A limit, the layout or a format short (or a test aid's refusal).
     Short = 3,
+    /// The known-crash rule (#8069, rtgi_volume/admit.rs `driver_rule`): the device has ray queries
+    /// (asked first: a device without them is [`Answer::NoRayTracing`]), but the rule names its
+    /// adapter and driver, known to lose the device with the bounce light. Asked before the
+    /// device's limits, so nothing is said of those. Heard once at the start whether or not the rows
+    /// are on ([`hear_known_crash`]), and again by each feature that starts.
+    KnownCrash = 4,
 }
 
 impl Answer {
@@ -493,6 +500,7 @@ impl Answer {
             1 => Answer::Admitted,
             2 => Answer::NoRayTracing,
             3 => Answer::Short,
+            4 => Answer::KnownCrash,
             _ => Answer::Unknown,
         }
     }
@@ -529,12 +537,52 @@ fn answer(feature: Feature) -> Answer {
     Answer::of(ANSWERS[feature as usize].load(Ordering::Relaxed))
 }
 
+/// [design, #8069] The known-crash rule needs only the adapter, not a started feature: once, as
+/// soon as the renderer is there, every ray-traced row's feature is refused on an adapter it names
+/// ([`known_crash_at_start`]), so the rows are greyed with the reason from the first start whether
+/// or not they are on, and a row off cannot be turned on to learn it at the next start. Every other
+/// answer still comes from the feature's own start (the entry's stage one, the window's, the RT
+/// effects').
+fn hear_known_crash(info: Option<Res<RenderAdapterInfo>>, device: Option<Res<RenderDevice>>, mut done: Local<bool>) {
+    if *done {
+        return;
+    }
+    let (Some(info), Some(device)) = (info, device) else { return };
+    *done = true;
+    if let Some(line) = hear_at_start(crate::rtgi_volume::driver_rule(&info), has_ray_queries(device.wgpu_device())) {
+        info!("{line}");
+    }
+}
+
+/// What [`hear_known_crash`] does with the rule's answer for the adapter (`rule`) and whether the
+/// device has ray queries (`rays`): where the rule refuses ([`known_crash_at_start`]) every
+/// ray-traced row's feature is heard refused; where the developer aid or the player's key
+/// (`rt-ignore-known-crash`) admits the adapter nothing is heard, so the rows are not greyed for
+/// the rule. The line to log, if any: the refusal, or by which the adapter was admitted.
+fn hear_at_start(rule: crate::rtgi_volume::DriverRule, rays: bool) -> Option<String> {
+    if known_crash_at_start(rule, rays) {
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::KnownCrash);
+        }
+        return Some("ray-traced lighting: off on this graphics driver for a known crash (AMD integrated graphics on Windows, issue #8069); the rows are greyed".to_string());
+    }
+    rule.admitted_anyway().filter(|_| rays).map(|line| format!("ray-traced lighting: {line}; the rows are not greyed for it"))
+}
+
+/// Whether [`hear_known_crash`] refuses the rows: the rule names the adapter (not overridden by its
+/// developer aid or the player's key, `rt-ignore-known-crash`) and the device has ray queries
+/// (without them the features say no ray tracing, as before, when they start).
+fn known_crash_at_start(rule: crate::rtgi_volume::DriverRule, ray_queries: bool) -> bool {
+    rule == crate::rtgi_volume::DriverRule::KnownCrash && ray_queries
+}
+
 /// What a row says in place of its value while the device refused its feature; none while it was
 /// admitted or not asked.
 pub(crate) fn status_of(answer: Answer) -> Option<&'static str> {
     match answer {
         Answer::NoRayTracing => Some("No ray tracing on this GPU"),
         Answer::Short => Some("Not supported on this GPU"),
+        Answer::KnownCrash => Some("Off on this graphics driver (known crash)"),
         Answer::Unknown | Answer::Admitted => None,
     }
 }
@@ -552,9 +600,26 @@ pub(crate) fn refused_status(answer: Answer, on: bool) -> Option<&'static str> {
 /// the reason, and that the row can be turned off but not on again (our words).
 pub(crate) const REFUSED_NOTE: &str = "{why}, so this does nothing. It can be turned off, not on again.";
 
-/// [`REFUSED_NOTE`] for a refused row that is `on`, in the language shown; `None` (the row's own
-/// note) while it is off or the feature was not refused.
+/// The note of a row the known-crash rule (#8069) greys ([`Answer::KnownCrash`], off): the reason
+/// and the player's way back, the file key that admits the adapter anyway at their own risk
+/// (rtgi_volume/admit.rs `KNOWN_CRASH_KEY`; no row of the page) [design: the pull request
+/// author's (spooknik's) decision, 15 Dec 2026]. Our words, within the notes' budget.
+pub(crate) const KNOWN_CRASH_NOTE: &str = "Off for a known crash on this graphics driver. At your own risk (the game may crash), {key}=1 under [Settings] in NVForever.ini allows it from the next start.";
+
+/// The note of a row stored on while the known-crash rule refuses its feature, in place of
+/// [`REFUSED_NOTE`]: its "not on again" would be untrue, since the player's key admits the adapter
+/// at the next start, so the key is named here too (as [`KNOWN_CRASH_NOTE`]). Our words, within
+/// the notes' budget.
+pub(crate) const KNOWN_CRASH_ON_NOTE: &str = "Off on this graphics driver (known crash), so this does nothing. At your own risk, {key}=1 under [Settings] in NVForever.ini allows it from the next start.";
+
+/// [`REFUSED_NOTE`] for a refused row that is `on`, in the language shown, or `None` (the row's
+/// own note) while it is off or the feature was not refused. The known-crash rule's own notes,
+/// with its key, in place of both: [`KNOWN_CRASH_ON_NOTE`] while on, [`KNOWN_CRASH_NOTE`] while off.
 pub(crate) fn refused_note(answer: Answer, on: bool) -> Option<String> {
+    if answer == Answer::KnownCrash {
+        let note = if on { KNOWN_CRASH_ON_NOTE } else { KNOWN_CRASH_NOTE };
+        return Some(fnv_util::words::trf(note, &[("key", &crate::rtgi_volume::KNOWN_CRASH_KEY)]));
+    }
     let why = status_of(answer).filter(|_| on)?;
     Some(fnv_util::words::trf(REFUSED_NOTE, &[("why", &fnv_util::words::tr(why))]))
 }
@@ -572,6 +637,25 @@ fn look_on(w: &World) -> bool {
 }
 fn lamp_shadows_on(w: &World) -> bool {
     w.get_resource::<Graphics>().is_some_and(|g| g.rt_lamp_shadows)
+}
+
+/// The bounce light row set to `on`. Turned off while the device refused the bounce light, the rows
+/// that need it are settled with it (the outdoors row and the lamp shadows off, the look Faithful):
+/// the shared rule then greys them (nvf_settings_layout `NEEDS`), a greyed row takes no edit, and
+/// a refused bounce light cannot be turned on again, so a child left on would stay on, greyed by
+/// that rule, with no way to turn it off, against its note ([`REFUSED_NOTE`]). None of them runs
+/// without the bounce light anyway (the window is its exterior part, the look its tuning, the RT
+/// effects trace the room it keeps). Admitted or not asked, the children keep their values, as
+/// before.
+fn set_bounce(w: &mut World, on: bool) {
+    let refused = status_of(answer(Feature::Bounce)).is_some();
+    let mut g = w.resource_mut::<Graphics>();
+    g.rt_bounce_light = on;
+    if !on && refused {
+        g.rt_bounce_outdoors = false;
+        g.rt_bounce_look = Look::Faithful;
+        g.rt_lamp_shadows = false;
+    }
 }
 
 /// Whether `device` was made with ray queries (the refusal's kind).
@@ -594,10 +678,11 @@ pub(crate) fn add_rows(app: &mut App, group: &'static str) {
             note: BOUNCE_NOTE,
             switches: SWITCHES,
             get: |w| w.resource::<Graphics>().rt_bounce_light,
-            set: |w, on| w.resource_mut::<Graphics>().rt_bounce_light = on,
+            set: set_bounce,
             slider: None,
         },
     );
+    app.add_systems(Update, hear_known_crash);
     // All four are read once at the start ([`set`], the run's [`choice`]): a change takes effect
     // at the next start, as their notes say.
     for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
@@ -904,7 +989,8 @@ mod tests {
         assert_eq!(status_of(Answer::of_result(&Err::<(), _>("no"), false)), Some("No ray tracing on this GPU"));
         assert_eq!(status_of(Answer::of_result(&Err::<(), _>("no"), true)), Some("Not supported on this GPU"));
         assert_eq!(Answer::of_result(&Ok::<(), ()>(()), false), Answer::Admitted);
-        for a in [Answer::Unknown, Answer::Admitted, Answer::NoRayTracing, Answer::Short] {
+        assert_eq!(status_of(Answer::KnownCrash), Some("Off on this graphics driver (known crash)"), "#8069: the driver, not the GPU");
+        for a in [Answer::Unknown, Answer::Admitted, Answer::NoRayTracing, Answer::Short, Answer::KnownCrash] {
             assert_eq!(Answer::of(a as u8), a);
         }
     }
@@ -917,12 +1003,14 @@ mod tests {
     /// note, so it can be turned off and then not on again.
     #[test]
     fn a_refused_row_can_always_be_turned_off() {
-        for a in [Answer::NoRayTracing, Answer::Short] {
+        for a in [Answer::NoRayTracing, Answer::Short, Answer::KnownCrash] {
             assert_eq!(refused_status(a, false), status_of(a), "{a:?}: off, greyed with the reason");
             assert_eq!(refused_status(a, true), None, "{a:?}: on, live");
             let note = refused_note(a, true).expect("a note while on");
             assert!(note.starts_with(status_of(a).unwrap()) && note.len() <= nvf_play::settings::NOTE_BUDGET, "{note}");
-            assert_eq!(refused_note(a, false), None, "{a:?}: off, the row's own note");
+            if a != Answer::KnownCrash {
+                assert_eq!(refused_note(a, false), None, "{a:?}: off, the row's own note");
+            }
         }
         for a in [Answer::Unknown, Answer::Admitted] {
             for on in [false, true] {
@@ -930,6 +1018,11 @@ mod tests {
             }
         }
         assert_eq!(refused_note(Answer::NoRayTracing, true).as_deref(), Some("No ray tracing on this GPU, so this does nothing. It can be turned off, not on again."));
+        assert_eq!(
+            refused_note(Answer::KnownCrash, true).as_deref(),
+            Some("Off on this graphics driver (known crash), so this does nothing. At your own risk, rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it from the next start."),
+            "#8069: no \"not on again\": the player's key admits it at the next start"
+        );
 
         // The page on a GPU without ray queries, every row stored on.
         let _held = ANSWERS_HELD.lock().unwrap_or_else(|e| e.into_inner());
@@ -958,15 +1051,199 @@ mod tests {
             assert_eq!(nvf_play::settings::flip(world, i), None, "{key}: not on again");
         }
         let i = row(world, LOOK_KEY);
-        // The bounce light now off, the look is greyed by the shared rule too; with it on again
-        // (as stored) the look is live and goes back to Faithful, then greys.
+        // The bounce light turned off while refused settled the look with it (`set_bounce`), so
+        // it is not left on behind the shared rule's greying: Faithful, and with the bounce light
+        // on again (as stored) greyed with the reason. (A look turned back by the player while the
+        // bounce light is on: a_known_crash_keeps_the_stored_rows_and_says_why.)
+        assert_eq!(world.resource::<Graphics>().rt_bounce_look, Look::Faithful, "the look settled with the bounce light");
         world.resource_mut::<Graphics>().rt_bounce_light = true;
-        assert!(nvf_play::settings::pick(world, i, "Faithful"), "the look back to Faithful");
         assert_eq!(status(world, LOOK_KEY), Some("No ray tracing on this GPU"));
         assert!(!nvf_play::settings::pick(world, i, "Pronounced"), "not past Faithful again");
         for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
             heard(f, Answer::Unknown);
         }
+    }
+
+    /// #8069: on an adapter the known-crash rule refuses (the bounce light's, the window's and the
+    /// RT effects' answers), every row a player stored on keeps its value and stays live with the
+    /// reason in its note; each can be turned off in either order, the bounce light first (which
+    /// settles the rows that need it, `set_bounce`) or last, and none can be turned on again.
+    /// Admitted, turning the bounce light off leaves the other rows as stored, as before.
+    #[test]
+    fn a_known_crash_keeps_the_stored_rows_and_says_why() {
+        let _held = ANSWERS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = App::new();
+        app.insert_resource(Graphics::preset(Preset::Vanilla));
+        add_rows(&mut app, "Graphics");
+        let world = app.world_mut();
+        let all_on = |w: &mut World| {
+            let mut g = w.resource_mut::<Graphics>();
+            g.rt_bounce_light = true;
+            g.rt_bounce_outdoors = true;
+            g.rt_bounce_look = Look::Pronounced;
+            g.rt_lamp_shadows = true;
+        };
+        let stored = |w: &World| {
+            let g = w.resource::<Graphics>();
+            (g.rt_bounce_light, g.rt_bounce_outdoors, g.rt_bounce_look, g.rt_lamp_shadows)
+        };
+        let row = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().index(key).expect(key);
+        let status = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().disabled_status(w, row(w, key));
+        let note = |w: &World, key: &str| w.resource::<nvf_play::settings::Settings>().note_now(w, row(w, key));
+        let why = "Off on this graphics driver (known crash)";
+        let children = [OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY];
+
+        // Admitted: the bounce light off leaves the rest as stored (greyed by the shared rule).
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::Admitted);
+        }
+        all_on(world);
+        let i = row(world, BOUNCE_KEY);
+        assert_eq!(nvf_play::settings::flip(world, i), Some(false));
+        assert_eq!(stored(world), (false, true, Look::Pronounced, true), "admitted: nothing settled");
+
+        // Refused by the rule, every row stored on: kept, live, the reason in each note.
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::KnownCrash);
+        }
+        all_on(world);
+        for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
+            assert_eq!(status(world, key), None, "{key}: stored on, so live");
+            assert!(note(world, key).is_some_and(|n| n.starts_with(why)), "{key}: the reason in the note");
+        }
+        assert_eq!(stored(world), (true, true, Look::Pronounced, true), "the stored values are kept");
+
+        // Top-down: the bounce light off first settles the rest; every row then greys with the
+        // reason, and none takes an edit back on.
+        let i = row(world, BOUNCE_KEY);
+        assert_eq!(nvf_play::settings::flip(world, i), Some(false), "the bounce light turned off");
+        assert_eq!(stored(world), (false, false, Look::Faithful, false), "the rows that need it settled");
+        for key in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
+            assert_eq!(status(world, key), Some(why), "{key}: off, greyed with the reason");
+            assert!(note(world, key).is_some_and(|n| n.contains(crate::rtgi_volume::KNOWN_CRASH_KEY)), "{key}: the note names the player's key");
+        }
+        for key in [BOUNCE_KEY, OUTDOORS_KEY, LAMP_SHADOWS_KEY] {
+            let i = row(world, key);
+            assert_eq!(nvf_play::settings::flip(world, i), None, "{key}: not on again");
+        }
+        let look = row(world, LOOK_KEY);
+        assert!(!nvf_play::settings::pick(world, look, "Pronounced"), "the look not past Faithful again");
+
+        // Bottom-up: each row that needs the bounce light turned off (the look back to Faithful)
+        // while it is still on, then the bounce light; each greys with the reason as it goes.
+        all_on(world);
+        for key in [OUTDOORS_KEY, LAMP_SHADOWS_KEY] {
+            let i = row(world, key);
+            assert_eq!(nvf_play::settings::flip(world, i), Some(false), "{key}: turned off");
+            assert_eq!(status(world, key), Some(why), "{key}: off, greyed with the reason");
+        }
+        assert!(nvf_play::settings::pick(world, look, "Faithful"), "the look back to Faithful");
+        assert_eq!(status(world, LOOK_KEY), Some(why));
+        let i = row(world, BOUNCE_KEY);
+        assert_eq!(nvf_play::settings::flip(world, i), Some(false), "the bounce light turned off last");
+        assert_eq!(stored(world), (false, false, Look::Faithful, false));
+        for key in children {
+            assert_eq!(status(world, key), Some(why), "{key}: greyed with the reason, not the shared rule's");
+        }
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::Unknown);
+        }
+    }
+
+    /// #8069: the start's answer ([`hear_known_crash`]) refuses the rows only where the rule names
+    /// the adapter and the device has ray queries; overridden by the developer aid or the player's
+    /// key, or without ray queries (the features say no ray tracing when they start), nothing is
+    /// heard at the start, so the rows are not greyed for the rule.
+    #[test]
+    fn the_known_crash_is_heard_at_the_start_only_where_the_rule_names_the_adapter() {
+        use crate::rtgi_volume::{rule_of, DriverRule, AMD};
+        use wgpu::DeviceType::{DiscreteGpu, IntegratedGpu};
+        // The 780M on Windows (not under Wine), by the aid and the player's key.
+        let the_780m = |aid, key| rule_of(AMD, IntegratedGpu, true, false, aid, key);
+        assert!(known_crash_at_start(the_780m(false, false), true));
+        assert!(!known_crash_at_start(the_780m(false, false), false), "no ray queries: no ray tracing, as before");
+        assert!(!known_crash_at_start(the_780m(true, false), true), "the aid admits it");
+        assert!(!known_crash_at_start(the_780m(false, true), true), "the player's key admits it");
+        assert!(!known_crash_at_start(rule_of(AMD, DiscreteGpu, true, false, false, false), true), "an adapter the rule does not name");
+        assert!(!known_crash_at_start(DriverRule::Clear, true));
+    }
+
+    /// #8069, the player's override (15 Dec 2026): a row the known-crash rule greys names the file
+    /// key that admits the adapter anyway from the next start, at the player's own risk, within
+    /// the notes' budget (no command-line switch in it); while on, the row gets its own note
+    /// ([`KNOWN_CRASH_ON_NOTE`], a_known_crash_row_stored_on_names_the_players_key); other refusals
+    /// keep the row's own note while off. With the key set the rule is not heard at the start
+    /// ([`known_crash_at_start`]), so the rows are not greyed for it, whatever they store.
+    #[test]
+    fn a_known_crash_note_names_the_players_key() {
+        let key = crate::rtgi_volume::KNOWN_CRASH_KEY;
+        let note = refused_note(Answer::KnownCrash, false).expect("a greyed row's note");
+        assert_eq!(
+            note,
+            "Off for a known crash on this graphics driver. At your own risk (the game may crash), rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it from the next start."
+        );
+        assert!(note.contains(&format!("{key}=1")) && note.contains("NVForever.ini") && note.contains("own risk"), "{note}");
+        assert_eq!(nvf_play::settings::note_over_budget(&note), None, "{note}");
+        assert!(refused_note(Answer::KnownCrash, true).is_some_and(|n| n.starts_with("Off on this graphics driver (known crash)")), "on: the refusal's note");
+        for a in [Answer::NoRayTracing, Answer::Short, Answer::Unknown, Answer::Admitted] {
+            assert!(refused_note(a, false).is_none_or(|n| !n.contains(key)), "{a:?}: the key named only for the rule");
+        }
+
+        // The page at the start on the 780M under Windows, the key not set (`hear_at_start`, as
+        // `hear_known_crash` asks it): every row off greys with the reason and names the key.
+        use crate::rtgi_volume::{rule_of, AMD};
+        use wgpu::DeviceType::IntegratedGpu;
+        let _held = ANSWERS_HELD.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = App::new();
+        app.insert_resource(Graphics::preset(Preset::Vanilla));
+        add_rows(&mut app, "Graphics");
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::Unknown);
+        }
+        assert_eq!(hear_at_start(rule_of(AMD, IntegratedGpu, true, false, false, false), false), None, "no ray queries: nothing said");
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            assert_eq!(answer(f), Answer::Unknown, "{f:?}: no ray queries, nothing heard at the start");
+        }
+        let line = hear_at_start(rule_of(AMD, IntegratedGpu, true, false, false, false), true).expect("the refusal's line");
+        assert!(line.contains("#8069") && line.contains("greyed"), "{line}");
+        let world = app.world_mut();
+        let settings = world.resource::<nvf_play::settings::Settings>();
+        for k in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
+            let i = settings.index(k).expect(k);
+            assert_eq!(settings.disabled_status(world, i), Some("Off on this graphics driver (known crash)"), "{k}: greyed");
+            assert_eq!(settings.note_now(world, i).as_deref(), Some(note.as_str()), "{k}: the note names the key");
+        }
+        // The same start with the player's key set: nothing is heard, so the rows stay as not
+        // asked, live and with their own notes, and the line says the key admitted the adapter.
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            heard(f, Answer::Unknown);
+        }
+        let line = hear_at_start(rule_of(AMD, IntegratedGpu, true, false, false, true), true).expect("the key's line");
+        assert!(line.contains(key) && line.contains("not greyed"), "{line}");
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            assert_eq!(answer(f), Answer::Unknown, "{f:?}: nothing heard with the key set");
+        }
+        let settings = world.resource::<nvf_play::settings::Settings>();
+        for k in [BOUNCE_KEY, OUTDOORS_KEY, LOOK_KEY, LAMP_SHADOWS_KEY] {
+            let i = settings.index(k).expect(k);
+            assert_ne!(settings.disabled_status(world, i), Some("Off on this graphics driver (known crash)"), "{k}: not greyed for the rule");
+            assert!(settings.note_now(world, i).is_none_or(|n| !n.contains(key)), "{k}: its own note");
+        }
+    }
+
+    /// #8069: a row stored on while the known-crash rule refuses it stays live, says it does
+    /// nothing and names the player's key (no "not on again": the key admits it at the next start),
+    /// within the notes' budget.
+    #[test]
+    fn a_known_crash_row_stored_on_names_the_players_key() {
+        let key = crate::rtgi_volume::KNOWN_CRASH_KEY;
+        let note = refused_note(Answer::KnownCrash, true).expect("a live row's note");
+        assert!(note.starts_with("Off on this graphics driver (known crash), so this does nothing."), "{note}");
+        assert!(note.contains(&format!("{key}=1")) && note.contains("NVForever.ini") && note.contains("own risk"), "{note}");
+        assert!(!note.contains("not on again"), "{note}");
+        assert_eq!(nvf_play::settings::note_over_budget(&note), None, "{note}");
+        assert_ne!(Some(note), refused_note(Answer::KnownCrash, false), "on and off say it apart");
+        assert_eq!(refused_status(Answer::KnownCrash, true), None, "on: live, so it can be turned off");
     }
 
     #[test]

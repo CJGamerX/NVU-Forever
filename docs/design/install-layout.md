@@ -77,6 +77,14 @@ other machine is left as it is; `off` turns it off. `--cpu-cache-placement auto|
 wins over it for one run. The rules and measurements: frame-rate-audit.md §6
 (`engine/nvforever/src/cpu_placement.rs`, #1842).
 
+Another is read at start only and never written: `rt-ignore-known-crash`, off when absent, and
+read only by a run that reads the INI (a `--play` run, or a benchmark with stored settings),
+as the GPU row; a value other than a switch word is warned of and off. Set to `1`, it admits
+AMD integrated graphics on Windows to the ray-traced rows, which a known-crash rule otherwise
+refuses (#8069), at the player's own risk: the graphics device may be lost. On any other
+adapter it changes nothing. The rule and the key: docs/design/rtgi-entry.md "The device"
+(`engine/nvforever/src/rtgi_volume/admit.rs`).
+
 The player's keys are kept there too, under `[Controls]` (`nvf_play::bindings`): one line
 per control by the game's control name, the key and mouse button by name
 (`Forward=W`, `Block=Left Alt, Right Mouse`, `Auto Move=None`), plus `Always Run By

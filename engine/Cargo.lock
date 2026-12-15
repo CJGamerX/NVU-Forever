@@ -5879,6 +5879,7 @@ dependencies = [
  "jiff",
  "nvf-assets",
  "nvf-build",
+ "nvf-coop",
  "nvf-settings-layout",
  "png",
  "proptest",

@@ -107,11 +107,6 @@ pub struct ImageSpaceGrade {
     /// Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
     /// y night-vision grade intensity (0..1), z/w reserved (all 0 when inactive).
     pub codemod: Vec4,
-    /// The part of the scene depth's width and height the main passes drew into (x, y):
-    /// 1 without an upscaler, the render size over the picture's with one, where the depth
-    /// texture has the picture's size and only its top-left part is drawn. Set in the render
-    /// world ([`depth_part`]); the blur passes read the depth through it.
-    pub depth_part: Vec4,
     /// Visual preset split-toning shadows (`[split_tone]`): RGB tint colour (0..1) and
     /// strength (0..1; 0 off) [design, #7524].
     pub split_shadows: Vec4,
@@ -161,7 +156,6 @@ impl Default for ImageSpaceGrade {
             photo: Vec4::ZERO,
             bokeh: Vec4::ZERO,
             codemod: Vec4::ZERO,
-            depth_part: Vec4::ONE,
             split_shadows: Vec4::ZERO,
             split_highlights: Vec4::ZERO,
             split_params: Vec4::ZERO,
@@ -360,7 +354,6 @@ impl Plugin for ImageSpacePlugin {
         render_app
             .add_systems(RenderStartup, init_blur)
             .add_systems(Render, prepare_blur.in_set(RenderSystems::Prepare))
-            .add_systems(Render, depth_part.in_set(RenderSystems::PrepareViews))
             .add_systems(Core3d, blur_pass.in_set(Core3dSystems::PostProcess).after(tonemapping).after(bevy::anti_alias::fxaa::fxaa).after(bevy::anti_alias::smaa::smaa).before(fullscreen_material_system::<ImageSpaceGrade>));
     }
 }
@@ -914,7 +907,6 @@ pub(crate) fn update_grade(
         photo: combine_post_look(preset_vals.post.finish(), photo.as_deref().map_or([0.0; 4], |p| p.finish())),
         bokeh,
         codemod: Vec4::ZERO,
-        depth_part: Vec4::ONE,
         split_shadows,
         split_highlights,
         split_params,
@@ -1086,29 +1078,6 @@ fn init_blur(mut commands: Commands, device: Res<RenderDevice>, assets: Res<Asse
     commands.insert_resource(BlurPipelines { layouts: [single, multi], sampler, base, by_format: HashMap::default() });
 }
 
-/// The share of the picture the main passes draw ([`ImageSpaceGrade::depth_part`]): the
-/// upscaler's render size over the picture's size, each way; 1 where either is unknown.
-fn depth_share(render: Option<UVec2>, picture: Option<UVec2>) -> Vec2 {
-    match (render, picture) {
-        (Some(r), Some(p)) if p.x > 0 && p.y > 0 => (r.as_vec2() / p.as_vec2()).clamp(Vec2::splat(1.0 / 64.0), Vec2::ONE),
-        _ => Vec2::ONE,
-    }
-}
-
-/// Tells each graded view's blur passes which part of the scene depth is drawn. With an
-/// upscaler the main passes draw at the render size into the top-left of a depth texture
-/// that has the picture's size, and the blur runs on the upscaled picture: reading the depth
-/// across the whole texture kept sharp only what lay in that part of the screen, so the
-/// Pip-Boy's screen was blurred outside a rectangle from the top-left corner
-/// [observed: FSR Quality, the sharp rectangle two thirds of the screen each way]. Before
-/// the uniforms are written.
-fn depth_part(mut views: Query<(&mut ImageSpaceGrade, &bevy::render::camera::ExtractedCamera, Option<&bevy::camera::MainPassResolutionOverride>)>) {
-    for (mut grade, camera, render) in &mut views {
-        let share = depth_share(render.map(|r| r.0), camera.physical_target_size);
-        grade.depth_part = Vec4::new(share.x, share.y, 0.0, 0.0);
-    }
-}
-
 fn prepare_blur(
     mut commands: Commands,
     cache: Res<PipelineCache>,
@@ -1208,7 +1177,9 @@ pub(crate) fn blur_pass(
     // picture's depth squeezed into the top-left render_size/output_size of the screen: with
     // the Pip-Boy up, only that rectangle stayed sharp [observed in NVForever: MetalFX
     // Balanced and Performance and FSR 3.1.4 Performance on macOS; the expansion is shared
-    // by every upscaler].
+    // by every upscaler]. Whatever is bound below therefore fills the whole texture, and the
+    // shader reads it across all of it (`imagespace_blur.wesl` `depth_texel`); scaling the read
+    // by the render share as well corrected it twice (#8173).
     let expanded = match (main_depth, upscaled, upscale.0.as_ref()) {
         (Some(main), Some(prepared), Some(common)) => common.expand_main_depth(device.wgpu_device(), ctx.command_encoder(), prepared, main),
         _ => None,
@@ -1264,19 +1235,43 @@ mod tests {
     };
     use bevy::prelude::*;
 
-    /// The blur passes read the depth from the part the main passes drew: all of it without an
-    /// upscaler, the render size's share of the picture with one (FSR Quality: two thirds).
+    /// `imagespace_blur.wesl` `depth_texel`: the texel of the bound depth at the picture's point
+    /// `uv`, across the whole texture.
+    fn blur_depth_texel(uv: f32, dims: u32) -> u32 {
+        ((uv * dims as f32) as u32).min(dims - 1)
+    }
+
+    /// `fsr_depth.wgsl` `expand_depth`: the render-size texel an expanded display-size pixel
+    /// (its centre at `pixel + 0.5`) holds, by nearest texel.
+    fn expanded_from(pixel: u32, render: u32, output: u32) -> u32 {
+        (((pixel as f32 + 0.5) * render as f32 / output as f32) as u32).min(render - 1)
+    }
+
+    /// #8173: under an upscaler the blur reads a depth already expanded to the display size,
+    /// so a point of the picture reaches the render-size depth texel under that point at every
+    /// render scale, the same one as reading the render-size depth there directly. Scaling the
+    /// read by the render share as well (the old `depth_part`) moved it towards the top left:
+    /// at Performance a point at 90 % of the width read the depth at about 45 %, so the
+    /// Pip-Boy's gauge and a speaker's face took the depth of what lay elsewhere.
     #[test]
-    fn the_scene_depth_is_read_from_the_part_the_upscaler_draws() {
-        use super::depth_share;
-        assert_eq!(depth_share(None, Some(UVec2::new(2560, 1440))), Vec2::ONE);
-        assert_eq!(depth_share(Some(UVec2::new(1280, 720)), None), Vec2::ONE);
-        assert_eq!(depth_share(Some(UVec2::new(1280, 720)), Some(UVec2::ZERO)), Vec2::ONE);
-        let quality = depth_share(Some(UVec2::new(1707, 960)), Some(UVec2::new(2560, 1440)));
-        assert!((quality.x - 1707.0 / 2560.0).abs() < 1e-6 && (quality.y - 2.0 / 3.0).abs() < 1e-6, "{quality}");
-        // Never more than the whole texture.
-        assert_eq!(depth_share(Some(UVec2::new(4000, 3000)), Some(UVec2::new(2560, 1440))), Vec2::ONE);
-        assert_eq!(ImageSpaceGrade::default().depth_part, Vec4::ONE);
+    fn the_blur_reads_the_depth_under_the_point_at_every_render_scale() {
+        let output = 1280;
+        // Native AA, Quality, Balanced, Performance, Ultra Performance (render width at 1280).
+        for render in [1280, 853, 753, 640, 427] {
+            for pixel in 0..output {
+                let uv = (pixel as f32 + 0.5) / output as f32;
+                let read = expanded_from(blur_depth_texel(uv, output), render, output);
+                let direct = ((uv * render as f32) as u32).min(render - 1);
+                assert_eq!(read, direct, "render {render}, pixel {pixel}");
+                // The texel lies under the point: within one render texel of it.
+                let centre = (read as f32 + 0.5) / render as f32;
+                assert!((centre - uv).abs() <= 1.0 / render as f32, "render {render}, pixel {pixel}: {centre} for {uv}");
+            }
+        }
+        // The double correction, for the record: the share applied to the expanded depth.
+        let (render, uv) = (640, 0.9);
+        let doubled = expanded_from(((uv * output as f32 * render as f32 / output as f32) as u32).min(output - 1), render, output);
+        assert!(((doubled as f32 + 0.5) / render as f32 - uv).abs() > 0.4, "{doubled}");
     }
 
     /// What `update_grade` writes this frame: the screen's own blur and what stays sharp.
