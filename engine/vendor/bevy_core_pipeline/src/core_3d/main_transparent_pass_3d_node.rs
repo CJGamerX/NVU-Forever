@@ -19,18 +19,18 @@ use bevy_render::{
 };
 
 /// Allows the transparent pass to discard the view's main depth and multisampled color
-/// after their last use. Downstream passes that still load either attachment after
+/// after their last use. Downstream passes that still load or sample either attachment after
 /// [`main_transparent_pass_3d`] must set [`PreserveMainPassAttachments`] before
-/// `Core3dSystems::MainPass` (or declare `TextureUsages::TEXTURE_BINDING` when sampling
-/// depth in a shader). Later passes can still read the prepass depth and resolved color.
-/// Shared attachments and depth with shader access are retained even on an opted-in view.
+/// `Core3dSystems::MainPass`; declaring `TextureUsages::TEXTURE_BINDING` keeps main depth
+/// shader-bindable without forcing `StoreOp::Store` on idle frames. Later passes can still
+/// read the prepass depth and resolved color. Shared attachments and OIT views are retained
+/// even on an opted-in view.
 #[derive(Component, Clone, Copy, ExtractComponent)]
 #[extract_app(RenderApp)]
 pub struct DiscardUnusedMainPassAttachments;
 
-/// Marks a render-world view whose post-transparent passes still load the view's main depth or
-/// multisampled color attachment as a render-pass attachment (without necessarily declaring
-/// [`TextureUsages::TEXTURE_BINDING`]).
+/// Marks a render-world view whose post-transparent passes still load or sample the view's main
+/// depth or multisampled color attachment after [`main_transparent_pass_3d`].
 ///
 /// Cleared each frame in [`RenderSystems::Specialize`](bevy_render::RenderSystems::Specialize)
 /// before downstream pass systems set the flags they require for the frame.
@@ -80,10 +80,14 @@ pub fn main_pass_store_ops(
         }
     };
     // COPY_SRC is used by the earlier depth prepass to take its own snapshot.
-    let depth_is_attachment =
-        (depth_usage - TextureUsages::COPY_SRC) == TextureUsages::RENDER_ATTACHMENT;
+    // TEXTURE_BINDING keeps main depth shader-bindable on DiscardUnusedMainPassAttachments views
+    // without forcing StoreOp::Store on frames where no shader reads it; active readers opt in
+    // per frame via PreserveMainPassAttachments::depth.
+    let depth_discardable = (depth_usage
+        - (TextureUsages::COPY_SRC | TextureUsages::TEXTURE_BINDING))
+        == TextureUsages::RENDER_ATTACHMENT;
     (
-        store(discard && !has_oit && depth_is_attachment && !depth_shared && !preserve.depth),
+        store(discard && !has_oit && depth_discardable && !depth_shared && !preserve.depth),
         store(
             discard
                 && !has_oit
@@ -278,7 +282,7 @@ mod tests {
     }
 
     #[test]
-    fn oit_and_sampled_depth_keep_their_inputs() {
+    fn oit_keeps_its_inputs_and_texture_binding_discards_unless_preserved() {
         assert_eq!(
             main_pass_store_ops(
                 true,
@@ -300,6 +304,21 @@ mod tests {
                 true,
                 false,
                 PreserveMainPassAttachments::default(),
+            ),
+            (StoreOp::Discard, StoreOp::Discard)
+        );
+        assert_eq!(
+            main_pass_store_ops(
+                true,
+                false,
+                PREPASS_SOURCE | TextureUsages::TEXTURE_BINDING,
+                false,
+                true,
+                false,
+                PreserveMainPassAttachments {
+                    depth: true,
+                    msaa_color: false,
+                },
             ),
             (StoreOp::Store, StoreOp::Discard)
         );
