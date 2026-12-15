@@ -46,6 +46,13 @@
 //!   NPC is within [`TALK_REACH`] of that guest's actor (a pick: within [`PICK_REACH`], the
 //!   distance a talk may stretch to), nobody else is in a conversation with it, the choice
 //!   picked is one the guest was offered and is still sayable for that guest's items.
+//!   A host on a loading screen or in a menu other than the Pip-Boy's pages refuses with
+//!   [`Refusal::HostBusy`] (the guest is told the host is busy, and may try again); the
+//!   host's Pip-Boy holds nothing, it is set aside for the guest's run
+//!   ([`Game::party_held`], #8167). Before, any host menu refused as [`Refusal::Busy`], so
+//!   a host reading its map after a talk left the guest told "someone else is talking"
+//!   [observed: reports R-LXEATMBF and R-ZTLSEJES, the refusals ran exactly while the
+//!   host's Pip-Boy was open, `menu 1002 open` to its close].
 //!
 //! - **Companions** ([`Game::party_pick`], #7801): a companion's own hire or fire line
 //!   (`crate::coop_companions`: its result script calls SetPlayerTeammate) is the guest's.
@@ -122,6 +129,11 @@ pub enum Refusal {
     NoTalk = 6,
     /// The host knows no place for the guest yet (no pose heard, no actor in the world).
     NoPlace = 7,
+    /// The host's game is held: a loading screen, or a menu other than the Pip-Boy's
+    /// pages (a container, barter, message box...). Retryable; nobody is talking to the
+    /// NPC, so the guest is told the host is busy, not that someone else is talking
+    /// (#8167).
+    HostBusy = 8,
 }
 
 impl Refusal {
@@ -130,7 +142,7 @@ impl Refusal {
     }
 
     pub fn from_code(c: u8) -> Option<Refusal> {
-        [Refusal::Off, Refusal::OutOfReach, Refusal::Busy, Refusal::NothingToSay, Refusal::NotAvailable, Refusal::NoTalk, Refusal::NoPlace].into_iter().find(|r| r.code() == c)
+        [Refusal::Off, Refusal::OutOfReach, Refusal::Busy, Refusal::NothingToSay, Refusal::NotAvailable, Refusal::NoTalk, Refusal::NoPlace, Refusal::HostBusy].into_iter().find(|r| r.code() == c)
     }
 }
 
@@ -432,6 +444,10 @@ impl Game<'_> {
     fn party_swap<R>(&mut self, guest: u8, items: &BTreeMap<FormId, i32>, conv: Option<Conversation>, f: impl FnOnce(&mut Self) -> R) -> (R, Option<Conversation>, Vec<(FormId, i32)>) {
         let host_talk = std::mem::replace(&mut self.dialogue, conv);
         let hook = self.ui_dialogue_hook.take();
+        // The host's Pip-Boy is the host's screen, not the guest's: it is set aside for the
+        // run, so the guest's lines are said through ([`Game::skip_response`] stops under
+        // any menu) (#8167). No menu event is sent: nothing opens or closes for the host.
+        let host_menu = self.menu.take_if(|m| crate::game::menus::is_pipboy(*m));
         let mark = self.events.len();
         let mut inv = fnv_sim::inventory::Inventory::default();
         for (&item, &n) in items {
@@ -480,6 +496,11 @@ impl Game<'_> {
         });
         let conv = std::mem::replace(&mut self.dialogue, host_talk);
         self.ui_dialogue_hook = hook;
+        // A menu the run opened stays (it replaces the Pip-Boy as any second menu does);
+        // otherwise the host's Pip-Boy is back as it was.
+        if self.menu.is_none() {
+            self.menu = host_menu;
+        }
         (r, conv, delta(items, &after))
     }
 
@@ -534,6 +555,14 @@ impl Game<'_> {
     fn party_speakers(&self, except: u8) -> Vec<FormId> {
         let own = self.dialogue.as_ref().map(|c| self.talker(c.actor).0);
         own.into_iter().chain(self.party.talks.iter().filter(|(g, _)| **g != except).map(|(_, t)| t.speaker)).collect()
+    }
+
+    /// Whether the host's game holds every guest request ([`Refusal::HostBusy`]): a loading
+    /// screen, or an open menu that is not one of the Pip-Boy's pages. The Pip-Boy is only
+    /// the host's own screen and the guest's run sets it aside ([`Game::party_swap`]), so a
+    /// host reading its map does not stop a guest's talk (#8167) [design].
+    pub fn party_held(&self) -> bool {
+        self.loading || self.menu.is_some_and(|m| !crate::game::menus::is_pipboy(m))
     }
 
     /// Take what guest `guest` says of its character: values within the game's ranges
@@ -634,8 +663,8 @@ impl Game<'_> {
         if let Err(why) = self.party_reach(guest, at, place, TALK_REACH) {
             return Reply::refused(why);
         }
-        if self.loading || self.menu.is_some() {
-            return Reply::refused(Refusal::Busy);
+        if self.party_held() {
+            return Reply::refused(Refusal::HostBusy);
         }
         let already = self.party.talks.get(&guest).is_some_and(|t| t.speaker == speaker);
         let heard: Vec<FormId> = self.coop_talking.iter().map(|t| self.talker(*t).0).collect();
@@ -693,8 +722,8 @@ impl Game<'_> {
             self.party.talks.remove(&guest);
             return Reply::refused(why);
         }
-        if self.loading || self.menu.is_some() {
-            return Reply::refused(Refusal::Busy);
+        if self.party_held() {
+            return Reply::refused(Refusal::HostBusy);
         }
         // A list longer than the message holds is cut in the middle (the way out is kept), so
         // the guest's index may be short of the host's: the line is found by what was offered.
@@ -1054,3 +1083,7 @@ impl Game<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "coop_party_perk_tests.rs"]
+mod coop_party_perk_tests;

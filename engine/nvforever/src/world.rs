@@ -1789,6 +1789,30 @@ pub struct LateMeshes {
     waiting: Vec<(Entity, u32)>,
     /// Marks made, for the exit summary.
     marked: u64,
+    /// The upload limit was on at this frame's start ([`respecialize_late_meshes`]).
+    limited: bool,
+    /// Entities given a new mesh in place of their own ([`Self::replaced`]) and watched.
+    replaced: u64,
+}
+
+impl LateMeshes {
+    /// Entity `e` had its `Mesh3d` replaced by a mesh just added (its own entity, not a new
+    /// one: `Added<Mesh3d>` does not see it): while the upload limit is on, it is marked
+    /// changed again over the next frames as a new entity is. Bevy chose its pipeline again
+    /// for the new mesh and skipped it for good if that mesh was not on the GPU yet, so it
+    /// was not drawn at all until something else changed its mesh or material (#8177: the
+    /// shapes of a body cut apart at death, redrawn while the gore's models and textures
+    /// took the frame's upload, vanished with the whole corpse). Whether it is watched.
+    pub fn replaced(&mut self, e: Entity) -> bool {
+        if !self.limited {
+            return false;
+        }
+        if !self.waiting.iter().any(|&(w, at)| w == e && at == self.frame) {
+            self.waiting.push((e, self.frame));
+            self.replaced += 1;
+        }
+        true
+    }
 }
 
 /// Mark the meshes of new entities changed again over the next frames while the upload
@@ -1807,7 +1831,8 @@ pub fn respecialize_late_meshes(
 ) {
     let late = &mut *late;
     late.frame = late.frame.wrapping_add(1);
-    if bytes.is_some_and(|b| b.max_bytes.is_some()) {
+    late.limited = bytes.is_some_and(|b| b.max_bytes.is_some());
+    if late.limited {
         let frame = late.frame;
         late.waiting.extend(meshes.p0().iter().map(|e| (e, frame)));
     }
@@ -1833,8 +1858,8 @@ pub fn report(mut exit: MessageReader<AppExit>, streamer: Res<Streamer>, models:
     }
     let s = &streamer.stats;
     info!(
-        "streaming summary: {} cells loaded ({:.0} ms on the main thread), spread over {} frames; {} waited for their read-ahead, {} drawn before it was done; {} models cached, {} in flight; {} late-mesh marks",
-        s.cells_loaded, s.load_ms, s.spawn_frames, s.cells_waited, s.cells_forced, models.held(), models.in_flight(), late.marked
+        "streaming summary: {} cells loaded ({:.0} ms on the main thread), spread over {} frames; {} waited for their read-ahead, {} drawn before it was done; {} models cached, {} in flight; {} late-mesh marks ({} meshes replaced under the upload limit watched)",
+        s.cells_loaded, s.load_ms, s.spawn_frames, s.cells_waited, s.cells_forced, models.held(), models.in_flight(), late.marked, late.replaced
     );
     // How long the streaming reads waited for a read-pool thread since the last such line
     // (the cell listings, read-ahead and model reads: `read_pool::spawn_at`).
@@ -1848,6 +1873,8 @@ pub fn report(mut exit: MessageReader<AppExit>, streamer: Res<Streamer>, models:
         pool.class_summary()
     );
     info!("{}", nvf_assets::tangents::summary());
+    // The textures whose larger levels the Texture size setting left unread on disk.
+    info!("{}", nvf_assets::texture::ranged_summary());
     info!("{}", nvf_assets::tangents::actor_summary());
     // Shapes that asked to be blended and are drawn opaque (#3230).
     info!("{}", nvf_assets::nif_spawn::blend_opaque_summary());
@@ -4762,6 +4789,75 @@ mod late_mesh_tests {
         let late = app.world().resource::<LateMeshes>();
         assert!(late.waiting.iter().any(|&(waiting, _)| waiting == entity));
         assert_eq!(late.marked, 1);
+    }
+
+    /// Frames after which `e`'s `Mesh3d` was last marked changed, by a system that runs
+    /// after `respecialize_late_meshes` and reads `Changed<Mesh3d>`.
+    #[derive(Resource, Default)]
+    struct Seen(Vec<u32>);
+
+    fn seen(mut seen: ResMut<Seen>, late: Res<LateMeshes>, changed: Query<(), Changed<Mesh3d>>) {
+        if !changed.is_empty() {
+            seen.0.push(late.frame);
+        }
+    }
+
+    fn app(limit: Option<usize>) -> App {
+        let mut app = App::new();
+        app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
+            .init_asset::<Mesh>()
+            .init_resource::<LateMeshes>()
+            .init_resource::<Seen>()
+            .insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame { max_bytes: limit })
+            .add_systems(PreUpdate, respecialize_late_meshes)
+            .add_systems(Update, seen);
+        app
+    }
+
+    /// #8177: an entity whose mesh another system replaced (a body cut apart at death,
+    /// `dismember::apply_skins`) is not new, so `Added<Mesh3d>` misses it; watched with
+    /// `LateMeshes::replaced`, it is marked changed again as a new one is, so Bevy chooses
+    /// its pipeline again once the new mesh is on the GPU.
+    #[test]
+    fn a_mesh_replaced_under_the_upload_limit_is_marked_again() {
+        let mut app = app(Some(24 << 20));
+        let first = app.world_mut().resource_mut::<Assets<Mesh>>().add(Mesh::from(Cuboid::default()));
+        let e = app.world_mut().spawn(Mesh3d(first)).id();
+        // Past the new entity's own marks.
+        for _ in 0..(2 * LATE_MESH_FRAMES[LATE_MESH_FRAMES.len() - 1]) {
+            app.update();
+        }
+        assert!(app.world().resource::<LateMeshes>().waiting.is_empty());
+        app.world_mut().resource_mut::<Seen>().0.clear();
+
+        // The mesh replaced in Update, as dismember does it, and watched.
+        let cut = app.world_mut().resource_mut::<Assets<Mesh>>().add(Mesh::from(Cuboid::new(2.0, 1.0, 1.0)));
+        app.world_mut().get_mut::<Mesh3d>(e).unwrap().0 = cut;
+        let at = app.world().resource::<LateMeshes>().frame;
+        assert!(app.world_mut().resource_mut::<LateMeshes>().replaced(e));
+        assert!(app.world_mut().resource_mut::<LateMeshes>().replaced(e), "twice in a frame: watched once");
+        for _ in 0..LATE_MESH_FRAMES[2] {
+            app.update();
+        }
+        let late = app.world().resource::<LateMeshes>();
+        assert_eq!(late.replaced, 1);
+        let marks: Vec<u32> = app.world().resource::<Seen>().0.iter().map(|f| f - at).collect();
+        // The replacement itself (seen the next frame), then the marks at the ages a new
+        // entity gets them.
+        let want: Vec<u32> = std::iter::once(1).chain(LATE_MESH_FRAMES[..3].iter().copied()).collect();
+        assert_eq!(marks, want, "marked again at the same ages as a new entity");
+    }
+
+    /// Without the upload limit (behind a loading screen) every mesh is sent the frame it
+    /// is added: nothing is watched.
+    #[test]
+    fn without_the_upload_limit_a_replaced_mesh_is_not_watched() {
+        let mut app = app(None);
+        let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(Mesh::from(Cuboid::default()));
+        let e = app.world_mut().spawn(Mesh3d(mesh)).id();
+        app.update();
+        assert!(!app.world_mut().resource_mut::<LateMeshes>().replaced(e));
+        assert!(app.world().resource::<LateMeshes>().waiting.is_empty());
     }
 }
 

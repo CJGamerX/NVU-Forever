@@ -40,9 +40,6 @@ struct Grade {
     // Code Mods 0.2 post-process overrides: x chromatic aberration (0..1),
     // y night-vision grade intensity (0..1).
     codemod: vec4<f32>,
-    // The part of the depth texture the main passes drew into (x, y), read by the blur
-    // passes (imagespace.rs `depth_part`), not read here.
-    depth_part: vec4<f32>,
     // Visual preset split-toning (tone_presets.rs, #7524): RGB tint and strength (0 off),
     // plus balance (-1..1 in split_params.x).
     split_shadows: vec4<f32>,

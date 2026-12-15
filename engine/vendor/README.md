@@ -884,7 +884,8 @@ the component only where something asks for a volume, which a developer aid alon
   group was made with (`MeshViewBindGroup::nvf_rtgi_texture`, set where the group is made: the
   group bound, not the component, which a view whose group was not made again could disagree
   with). nvforever's bounce light on entry (`rtgi_volume/entry`, behind its row or developer aid) inserts
-  the resource once and fills its pipelines only while a volume waits for its first draw; without
+  the resource once and fills its pipelines only while a volume waits for its first draw and for
+  its first seconds of steady frames after it (`entry/lost.rs` `SHOWN_SECS`, #8069); without
   the resource the command does nothing and draws are upstream's.
 
 Bevy inserts no such component; without it the layouts and shader defs are upstream's, and the
@@ -1422,17 +1423,29 @@ fixture), and the only maps set now are the authored `_p` and the game's own slo
 maps (#2979; nvf-assets `authored.rs`, `nif_spawn.rs`). Keep it while NVForever's height maps
 are heights; drop it if they are ever converted to depth on the CPU instead.
 
-A third change in the same file (#2979, #6375), in `parallaxed_uv`, marked `NVForever grazing
-attenuation & clamp`: the step is multiplied by `smoothstep(0.10, 0.45, view_steepness)`
-(`PARALLAX_GRAZING_FADE_LO = 0.10`, `PARALLAX_GRAZING_FADE_HI = 0.45`) and its divisor is
-`max(view_steepness, 0.35)` (`PARALLAX_MIN_STEEPNESS = 0.35`) instead of `view_steepness`. Views
-steeper than ~63 deg (`|Vt.z| >= 0.45`) keep exact ray-cast parallax, while shallower views cap
-the divisor and smoothly taper to zero at rock and prop silhouettes so curved edges never stretch
-and a view along the surface stays finite. The layer count still mixes by the unclamped
-steepness. nvf-assets `authored::Parallax::full_depth_shift` mirrors the step on the CPU and its
-test checks these lines. Drop it when upstream bounds and attenuates grazing parallax. It applies
-to every height map, the authored `_p` too: an intentional change to authored materials, kept for
-both so no view gives runaway shifts, silhouette swimming, or non-finite coordinates.
+A third change in the same file and `src/render/pbr_fragment.wesl` (#2979, #6375, #8229), marked
+`NVForever monotonic grazing offset limiting & world-space depth cap` and `NVForever parallax UV
+Jacobian derivatives`:
+
+- `parallax_mapping.wesl` replaces upstream's unbounded `/ view_steepness` (and `#6403`'s
+  non-monotonic `smoothstep(0.10, 0.45, c) / max(c, 0.35)`, which peaked at `~2.18x` near 68 deg
+  and snapped backward to `0` by 84 deg across curved rocks) with a strictly monotonic denominator
+  `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` (`PARALLAX_GRAZING_K = 0.40`, plateau
+  `1 / sqrt(k) ~ 1.58x`, `df/dtheta -> 0` at 90 deg) and adds `parallax_full_shift` +
+  `parallaxed_uv_from_shift`.
+- `pbr_fragment.wesl` captures `dpdx`/`dpdy` of `in.world_position.xyz` and transformed `uv` in
+  uniform control flow before the `DEPTH_MAP_BIT` branch, and `parallax_full_shift` projects the
+  tangent-plane ray displacement through the smooth-normal (`normalize(pbr_input.world_normal)`)
+  screen-space UV Jacobian (`grad_u`, `grad_v`) with a world-space depth cap
+  (`PARALLAX_MAX_WORLD_DEPTH = 8.0` game units, ~11.4 cm) and a Gram-Schmidt orthonormalized
+  vertex-TBN fallback (`select(1.0, -1.0, world_tangent.w < 0.0)`) on degenerate triangles. This
+  prevents warping from mixed vertex handedness (`w = +/-1`), unnormalized/non-orthogonal
+  MikkTSpace TBN, flipped stored tangents, anisotropic UV stretch/skew, `uv_transform`, and
+  coarsely-mapped exterior rocks/vehicles.
+- nvf-assets `authored::Parallax::full_depth_shift` and `full_shift_jacobian` mirror these on the
+  CPU and their tests check these lines. It applies to every height map, the authored `_p` and
+  game slot-3 maps alike. Drop when upstream bounds grazing parallax monotonically and handles
+  UV-space anisotropy/TBN orthonormalization.
 
 Two guards in the same file (#2979): `sample_depth_map` holds the sampled height to 0..1
 before the inversion (`1.0 - clamp(r, 0.0, 1.0)`, comment `NVForever height range`), so a
@@ -1442,7 +1455,7 @@ brackets a hit (last layer at or below the surface, the one before above it, a n
 denominator), keeping the last layer's coordinates otherwise instead of extrapolating or
 dividing by zero. The relief refinement is unchanged.
 
-A further guard in `parallaxed_uv` (#5134, comment `NVForever top guard`): when the first tap
+A further guard in `parallaxed_uv_from_shift` (#5134, comment `NVForever top guard`): when the first tap
 reads depth 0 (a texel at full height), the function returns the original coordinates at
 once. Upstream's march exits its loop there too, but the relief refinement then still steps
 back half a layer and binary-searches forward, ending a sub-texel shift behind the surface
@@ -1763,7 +1776,9 @@ docs/design/frame-generation.md "Presentation and pacing", h9x000/NVForever#1). 
   `present`). `create_surfaces` reconfigures under the same lock, so never while that thread
   holds an image (wgpu allows one per surface).
 - `SWAPCHAIN_WAITS`: the time spent in the swapchain's acquires and presents, for frame
-  generation's log line.
+  generation's log line; and (2026-12-14, #8069) `misses()`, the takes through
+  `SurfaceGuard::acquire` that gave no image, so that nvforever's bounce light counts only frames a
+  presenter thread really presented (`rtgi_volume/entry/lost.rs` `Present`).
 
 Review fixes (2026-11-09, h9x000/NVForever#6), marked `NVForever (2026-11-09)`:
 
@@ -2008,6 +2023,40 @@ Weak `GpuImage` sampler deduplication ([design, #5819 / #5926]):
 fields except `label`) so textures with identical sampler settings share one GPU
 sampler per device without retaining handles after the last owning `GpuImage`
 unloads, pruning dead entries on cache misses (covered by noop-renderer unit tests).
+
+Texture view swap ([design]; nvf-assets `texture/view_swap.rs`, `TextureCache::reload_at`),
+two changes, each part marked `NVForever texture view swap`, so a texture reloaded in place
+at another size (the same `Handle<Image>`, a new `GpuImage` texture and view) is drawn by
+every material at once:
+
+- `src/render_asset.rs`: `RenderAsset::keep_previous_while_deferred` (default `false`), and
+  `prepare_assets` leaves the previous prepared asset in `RenderAssets` for a type that says
+  `true` until the new one is prepared (the per-frame byte budget or a retry may defer it a
+  frame or more); the queued path then finds it with `get` and passes it to `prepare_asset`,
+  and `insert` replaces it. `src/texture/gpu_image.rs`: `GpuImage` says `true`. Upstream
+  removes the previous asset as soon as a new version is extracted, so a replaced image had
+  no `GpuImage` while its upload waited, and every material prepared in the gap waited and
+  its meshes vanished. Every other asset type keeps upstream's order. One difference for
+  `GpuImage` alone: a version deferred and then prepared is handed the previous `GpuImage`
+  (upstream: none), so one of the same descriptor is written into the previous texture, as
+  an upload not deferred always was. Noop-device unit test
+  `a_deferred_image_keeps_its_previous_gpu_image_until_the_new_one_is_prepared`.
+- `src/material_bind_groups.rs`: `MaterialBindGroupAllocators::replace_texture_view(old,
+  &new)` puts the new view into every slot of every bindless slab's texture binding arrays
+  that holds the old view id, keeping each slot's reference count, re-keys the id-to-slot
+  map, marks each changed slab's bind group to be made again (as an allocation does) and
+  returns the slots changed. A bindless slab keeps its own clone of each view a material
+  bound when it was prepared, so upstream draws the old texture until every material using
+  it is prepared again. Non-bindless allocators are left unchanged (their prepared bind
+  groups keep the old view until the material is prepared again). Because the new view may
+  already have a slot of its own (a material prepared after it existed), two slots can hold
+  the same view for a while: `MaterialBindlessBindingArray::remove` now deletes an id's map
+  entry only when it points at the slot removed. GPU-free unit tests
+  (`tests::slab_accounting::texture_view_swap`, the noop backend), run like the slab
+  accounting ones. Nothing calls it unless the game reloads a texture in place: the texture
+  streaming system (nvforever `texture_streaming.rs`, off by default) and the test aid
+  `NVF_PLAY_TEST_TEXTURE_SWAP`. Drop both when upstream follows a
+  changed image's view in material bind groups.
 
 Present mode choice (marked `NVForever (2026-12-13, #7875)`, `src/view/window/mod.rs`): when
 a window's present mode changes, `create_surfaces` logs the mode asked, the one taken and the

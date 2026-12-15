@@ -858,6 +858,27 @@ kept about 3,990 at the end; mean 17.5 ms against 17.2, 1 % low 43.7 ms against 
 one 432 ms frame, actors drawn 1.4 s against 0.8 s. Still not measured on an idle
 machine, or with a real 2 GB card, which pages rather than pressing.
 
+Texture streaming, a first version (nvforever `texture_streaming.rs`) [design]: to try it,
+turn on the Graphics row Texture streaming (Detail and Distance, after Texture size; off by
+default) and start again, as for Texture size, or set the test aid `NVF_TEXTURE_STREAMING`
+for a run (`1` on, `0` off), which wins over the row; the start's line `texture streaming:
+on (...)` or `off (...)` says which decided. A benchmark never reads the row, and it stays
+off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. What it does: a texture a world model
+asks for first loads two levels blurrier than the Texture size setting allows (at most down
+to its last three levels), a sixteenth of the memory; every round of the drawn NIF shapes
+gives each of its textures the level its object's size on screen calls for (two texels of
+the file's largest side per pixel of the bounding sphere, a deliberately crude rule), and
+`TextureCache::reload_at` reloads it straight to that level once it has been wanted for
+0.5 s, at most 4 reloads in flight and 2 started a frame, none behind a loading screen. A
+texture goes one level blurrier only while the caches are pressed or the texture cache's
+bytes are over the texture byte bound, after 10 s of being wanted blurrier. First-person,
+Pip-Boy, landscape and interface textures, clamped copies, and anything asked for outside a
+world model's preparation load at the floor as before and are never reloaded. Measured
+before it was built, on a 16 GB card with a heavy mod list: reloading 8 or 32 of the
+largest textures one level cost about 6-17 ms on each of about five frames, 150-850 ms of
+reading on the read pool, and gave the memory back (ledger -512 MB for 8 textures, the
+driver -484 MB). Not measured with streaming on yet.
+
 ## 6. A new game through character creation in Doc Mitchell's house (#2406, 2026-11-15)
 
 The reports (build 0.7.0, read 2026-11-13) put the most hitches (frames over 250 ms

@@ -151,14 +151,24 @@ unchanged.
 
 As built, the extender functions are dispatched by name through the script VM,
 `Game::ext_call` and the ordered dispatchers of `fnv_game::nvse` (`NVSE_DISPATCHERS`, each
-named by its module). The registry of what is implemented is the checked-in list
-`crates/fnv-game/data/extender_registry.tsv` (#7895): every extender name and alias of the
-catalogue that reaches a handler, with the dispatcher (or `call`, `script`) that answers
-it. `nvse::call` reads it to go straight to the dispatcher; the test
-`crates/fnv-game/tests/extender_registry.rs` probes every catalogue name and fails when a
-listed name stops reaching its owner, an unlisted one starts, or two dispatchers answer one
-name. A new function needs its line added (the test's header gives the command that writes
-the list); dropping one needs the line removed in the same change.
+named by its module). The checked-in registry
+`crates/fnv-game/data/extender_registry.tsv` (#7895) lists each reachable extender name
+and alias with its owner (a dispatcher, `call` or `script`). `nvse::call` uses the owner
+to go straight to a dispatcher. A registry entry establishes that the name reaches
+code. A handler can still be a stub or implement only part of a command.
+
+The registry test and `fnvtool` coverage use the same probe. It first tries the name
+on the player in an empty game without arguments. For an unresolved `Set…` name it
+retries with two integers so both `value [form]` and `form value` setters get a value.
+Each attempt checks dispatchers, then `nvse::call`'s own handlers, then a compiled
+query for names the compiler recognizes. This lets a script alias reach its canonical
+setter and keeps words that evaluate as text out of the script results. Direct
+handlers such as `GetMDT` still count. Flow statements belong to the compiler.
+
+`crates/fnv-game/tests/extender_registry.rs` fails when a listed name stops reaching
+its owner, an unlisted one starts, or two dispatchers answer one name. Update the
+list in the same change as the handler. The test's header gives the command to
+regenerate it.
 
 ### 5.2 Getting the scripts: compile from source
 

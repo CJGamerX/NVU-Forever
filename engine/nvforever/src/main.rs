@@ -344,6 +344,8 @@ mod upscaler;
 mod speech_look;
 mod stream_pace;
 mod stress_sample;
+mod texture_swap_aid;
+mod texture_streaming;
 mod profile;
 mod perf_overlay;
 mod place_layers;
@@ -2655,6 +2657,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
     // player's) and the renderer (which is asked for it, gpu_choice.rs).
     gpu_choice::at_start(play_settings || benchmark_reads_ini);
+    // The player's override of the ray-traced rows' known-crash rule (#8069), read the same way
+    // (rtgi_volume.rs `known_crash_key_at_start`), before the renderer asks the rule; a value it
+    // does not understand is warned of once the log is up.
+    let known_crash_warning = rtgi_volume::known_crash_key_at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }
@@ -3010,6 +3016,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(PostUpdate, sky::log_sun_cascades.after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades).before(shadow_anchor::anchor_cascades))
     .add_systems(Startup, (crash::report_start, report_archives, forget_missing_mod_models))
     .add_systems(Startup, move || cpu_placed.report())
+    .add_systems(Startup, move || {
+        if let Some(w) = &known_crash_warning {
+            warn!("{w}");
+        }
+    })
     .add_plugins(start_times::StartTimesPlugin);
     // Android keeps local crash logs but exposes neither player-report collection nor its form.
     if !cfg!(target_os = "android") {
@@ -3202,6 +3213,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
             // The stress tests' samples (NVF_PLAY_TEST_SAMPLE; nothing without it).
             app.add_plugins(stress_sample::StressSamplePlugin);
+            // Textures changed in resolution in place and back, with what it cost
+            // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
+            app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
+            // World textures start low and reload sharper where seen big: the Graphics row
+            // Texture streaming, read once at the start, a `--play` run's only (the test aid
+            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
@@ -3832,6 +3850,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        let bridge3a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3a::Phase3aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3a_bridge(bridge3a.clone());
+        app.insert_resource(bridge3a);
         let bridge3b = app
             .world()
             .get_resource::<nvf_play::codemod_p3b::Phase3bBridge>()

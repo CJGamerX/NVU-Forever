@@ -1,10 +1,14 @@
+import contextlib
 import hashlib
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import zipfile
 
+import generate_index
 from generate_index import MAX_COMPONENT, generate, validate_catalog, version_requirement
 
 REPO = "Community/CodeMods"
@@ -183,6 +187,51 @@ class GeneratorTests(unittest.TestCase):
         invalid = [">=01.0", "1.0 || 2.0", "1.*.3", "1.2-alpha", "*, >1.0", "1.2.0-01", "1.2.0-"]
         self.assertTrue(all(map(version_requirement, valid)))
         self.assertTrue(all(not version_requirement(req) for req in invalid))
+
+    def test_assets_are_packaged_and_working_files_skipped(self):
+        folder = self.mod()
+        audio = folder / "assets" / "audio"
+        audio.mkdir(parents=True)
+        (folder / "assets" / "model.glb").write_bytes(b"model")
+        (audio / "hum.wav").write_bytes(b"audio")
+        for name in (".DS_Store", ".hidden", "Thumbs.db", "desktop.ini",
+                     "work.blend", "scene.blend1", "paint.psd", "model.bak", "MODEL.BAK"):
+            (folder / "assets" / name).write_bytes(b"left out")
+        hidden = folder / "assets" / ".cache"
+        hidden.mkdir()
+        (hidden / "inner.glb").write_bytes(b"hidden directory")
+        printed = io.StringIO()
+        with contextlib.redirect_stderr(printed):
+            result = self.generate("with-assets")
+        entry = self.index(result)["mods"][0]
+        asset = entry["download_url"].rsplit("/", 1)[-1]
+        with zipfile.ZipFile(result / asset) as archive:
+            names = archive.namelist()
+            self.assertIn("assets/model.glb", names)
+            self.assertIn("assets/audio/hum.wav", names)
+            self.assertEqual(archive.read("assets/model.glb"), b"model")
+            for name in ("assets/.DS_Store", "assets/.hidden", "assets/Thumbs.db",
+                         "assets/desktop.ini", "assets/work.blend", "assets/scene.blend1",
+                         "assets/paint.psd", "assets/model.bak", "assets/MODEL.BAK",
+                         "assets/.cache", "assets/.cache/inner.glb"):
+                self.assertNotIn(name, names)
+            for name in ("assets/.DS_Store", "assets/.hidden", "assets/Thumbs.db",
+                         "assets/desktop.ini", "assets/work.blend", "assets/scene.blend1",
+                         "assets/paint.psd", "assets/model.bak", "assets/MODEL.BAK",
+                         "assets/.cache"):
+                self.assertIn(name, printed.getvalue())
+
+    def test_over_expanded_limit_lists_largest_files(self):
+        folder = self.mod()
+        (folder / "assets").mkdir()
+        with (folder / "assets" / "big.glb").open("wb") as stream:
+            stream.truncate(1024)
+        with mock.patch.object(generate_index, "MAX_EXPANDED", 512):
+            with self.assertRaises(ValueError) as caught:
+                self.generate("over")
+        self.assertIn("largest files", str(caught.exception))
+        self.assertIn("assets/big.glb", str(caught.exception))
+        self.assertFalse((self.root / "over").exists())
 
 
 if __name__ == "__main__":

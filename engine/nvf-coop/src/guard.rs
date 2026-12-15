@@ -93,6 +93,8 @@ pub enum Kind {
     Actors,
     /// Proximity voice (`crate::voice`): unreliable frames, guest to host.
     Voice,
+    /// Unreliable code-mod channel datagram (`crate::codemod_net`).
+    CodemodUnreliable,
     /// Optional item-use animations (`crate::item_use`): unreliable kind-32 lane in both directions.
     ItemUse,
     /// An item of the reliable stream, by its first byte (its `crate::repl` kind).
@@ -146,7 +148,11 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
+        // A perk list is small and changes seldom: a burst of 4, one a second [design].
+        Kind::Item(repl_kind::PERKS) => r(4.0, 1.0),
         Kind::Item(repl_kind::TRAP) => r(16.0, 8.0),
+        Kind::Item(crate::codemod_net::CODEMOD_REL) => r(128.0, 96.0),
+        Kind::CodemodUnreliable => r(96.0, 64.0),
         Kind::Item(_) => None,
     }
 }
@@ -160,7 +166,7 @@ pub const WORLD_XY: f32 = 1_000_000.0;
 pub const WORLD_Z: f32 = 100_000.0;
 /// The highest reliable item kind (an item's first byte, the `crate::repl` kind): any other
 /// is refused, as is any between that no part here uses ([`item_kind_known`]).
-pub const ITEM_KIND_MAX: u8 = crate::action::ACTION;
+pub const ITEM_KIND_MAX: u8 = crate::codemod_net::CODEMOD_REL;
 
 /// A reliable item kind this build uses [design: piece 1's 0x00-0x0F, the world's 0x10-0x2F,
 /// shared progress's 0x30-0x3F (`crate::progress::kind`) and the social layer's actions,
@@ -169,7 +175,7 @@ pub const ITEM_KIND_MAX: u8 = crate::action::ACTION;
 /// through to the game side, whose `crate::repl` and `crate::progress` unpackers read only
 /// their own kinds and ignore the rest].
 pub fn item_kind_known(kind: u8) -> bool {
-    kind <= 0x3F || kind == crate::action::ACTION
+    kind <= 0x3F || kind == crate::action::ACTION || kind == crate::codemod_net::CODEMOD_REL
 }
 /// The longest an emote's clip time can be, seconds [design].
 pub const EMOTE_T_MAX: f32 = 3600.0;
@@ -208,6 +214,13 @@ pub trait FormCheck: Send + Sync {
     /// form passes.
     fn item(&self, form: u32) -> bool {
         let _ = form;
+        true
+    }
+    /// Whether `data` (a dropped item's condition, mods, saved magazine and owner) is
+    /// possible for `form`: mods only in slots the weapon has, none on anything else, an
+    /// owner that is a form the host knows. By default every one passes.
+    fn item_data(&self, form: u32, data: &crate::repl::ItemData) -> bool {
+        let _ = (form, data);
         true
     }
     /// A Caravan card (a CCRD) a player can hold in a deck. By default every form passes.
@@ -494,6 +507,9 @@ impl Guard {
                 Some(Err(_)) => Err(Reason::Bounds),
             },
             Msg::Look { look, .. } => bounded(look.len() <= LOOK_MAX),
+            Msg::CodemodUnreliable { payload } => {
+                bounded(payload.len() <= crate::codemod_net::CODEMOD_UNREL_MAX)
+            }
             Msg::Rel { frame, .. } => bounded(frame_fits(frame)),
             Msg::State { state, .. } => {
                 state_bounds(state)?;
@@ -593,6 +609,9 @@ fn bounded(ok: bool) -> Result<Option<LastState>, Reason> {
     }
 }
 
+/// All [`PlayerState::more`] bits defined by this protocol revision.
+const KNOWN_MORE: u8 = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN | more_flag::BLOCKING;
+
 /// Finite, within the world, the angles wrapped, the worn list within its bound.
 fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
     if !s.feet.iter().chain([&s.yaw, &s.pitch, &s.emote.t]).all(|v| v.is_finite()) {
@@ -603,8 +622,7 @@ fn state_bounds(s: &mut PlayerState) -> Result<(), Reason> {
         return Err(Reason::Bounds);
     }
     // The small enumerations and bit sets stay within what the protocol defines.
-    let known_more = more_flag::SWIMMING | more_flag::COMBAT | more_flag::NO_TRAVEL | more_flag::IN_MENU | more_flag::MELTDOWN;
-    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) || s.more & !known_more != 0 {
+    if s.pipboy > 2 || s.attack_kind > attack::POWER_RIGHT || s.emote.phase > emote::ONCE || !(0.0..=EMOTE_T_MAX).contains(&s.emote.t) || s.more & !KNOWN_MORE != 0 {
         return Err(Reason::Bounds);
     }
     if s.has(flag::LIGHT) {
@@ -842,13 +860,20 @@ mod tests {
             PlayerState { emote: EmoteState { phase: emote::ONCE + 1, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: -1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
             PlayerState { emote: EmoteState { t: EMOTE_T_MAX + 1.0, ..EmoteState::default() }, ..at(0.0, 0.0) },
-            PlayerState { more: 0x20, ..at(0.0, 0.0) },
             PlayerState { more: 0x80, ..at(0.0, 0.0) },
         ];
         for s in bad {
             assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "{s:?}");
         }
-        let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: 31, ..at(0.0, 0.0) };
+        // Reject every unassigned `more` bit dynamically (stays parallel-safe when LOADING 0x20 lands
+        // alongside BLOCKING 0x40, while 0x80 remains unassigned).
+        assert_ne!(KNOWN_MORE & more_flag::BLOCKING, 0);
+        assert_eq!(KNOWN_MORE & 0x80, 0);
+        for bit in (0u8..8).map(|i| 1u8 << i).filter(|&b| b & KNOWN_MORE == 0) {
+            let s = PlayerState { more: bit, ..at(0.0, 0.0) };
+            assert_eq!(check(&mut g, &mut state(s), now), refused(Reason::Bounds), "unknown more bit {bit:#04x}");
+        }
+        let good = PlayerState { pipboy: 2, attack_kind: attack::POWER_RIGHT, emote: EmoteState { phase: emote::ONCE, t: EMOTE_T_MAX, ..EmoteState::default() }, more: KNOWN_MORE, ..at(0.0, 0.0) };
         assert_eq!(check(&mut g, &mut state(good), now), Verdict::Accept);
     }
 

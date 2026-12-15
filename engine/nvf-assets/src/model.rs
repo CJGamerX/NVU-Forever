@@ -2187,6 +2187,10 @@ struct Asked<'a> {
 
 fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
     let Asked { keep_cpu, first_person, swaps, attachments, external, bytes: given } = asked;
+    // Texture streaming (texture.rs `stream_scope`): a world model's textures may start low;
+    // a first-person model's are pinned at their floor. Nothing while streaming is off.
+    let _streams = crate::texture::stream_scope(!first_person);
+
     let game = sink.data().clone();
     // Where this file's time goes, for the exit's summary (#3149).
     let mut timed = crate::load_times::Timed::start(&crate::load_times::DRAWN);

@@ -1172,6 +1172,10 @@ pub struct PlayerState {
     /// Absent in saves from before #2467 (`Game::date_crimes`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub crime_enemy_since: BTreeMap<FormId, f64>,
+    /// Witnesses of a theft trying to take the item back before they attack
+    /// (`crate::crime::TakeBack`, #5551). Absent in older saves: none going on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub take_backs: BTreeMap<FormId, crate::crime::TakeBack>,
 }
 
 /// A jump of the clock a script made ([`Game::hour_jump`]): GameHour before the first
@@ -2268,6 +2272,31 @@ pub struct Game<'a> {
     /// treat as they treat the player (`crate::coop`, [`Game::as_player`]), with the
     /// player's name. Not part of the saved state: a save leaves them out.
     pub coop_actors: BTreeMap<FormId, String>,
+    /// A co-op host's: the perks and traits each other player's character holds, by its
+    /// actor ([`Game::coop_actors`]), as that player's game told it (`crate::coop`, the
+    /// trigger notes). Only forms that are perks of the load order. Not saved.
+    pub coop_player_perks: BTreeMap<FormId, BTreeSet<FormId>>,
+    /// A co-op host's: the player a perk-trigger script run is on behalf of, while it runs
+    /// (another player's actor that walked into a perk trigger): the script's `player` is
+    /// that player for `HasPerk`, and what it shows or plays for "the player" goes to that
+    /// player alone ([`Game::coop_notices`]). Not set for random encounters.
+    pub coop_acting: Option<FormId>,
+    /// A co-op host's: messages and sounds scripts showed or played for one other player,
+    /// for the network side to send to that player (`crate::coop::CoopNotice`).
+    pub coop_notices: Vec<crate::coop::CoopNotice>,
+    /// A co-op host's: the variables of a perk trigger's script (`Game::coop_perk_trigger`)
+    /// for each other player that set it off, by trigger and player, so each player gets
+    /// its `doonce` of its own. Kept for the session, not saved; dropped with the player.
+    pub coop_player_vars: BTreeMap<(FormId, FormId), BTreeMap<u16, Value>>,
+    /// A co-op host's: the perk triggers each player has spent, by trigger and player
+    /// (`FormId::PLAYER_REF` for the host's own): the script reached its own `Disable` or
+    /// `MarkForDelete` for that player, which in a shared world must not end it for the
+    /// others. A spent trigger does not run again for that player. Only in a co-op game.
+    /// The host's own are saved (`GameSnapshot::perk_triggers_spent`), the others' are
+    /// kept for the session and dropped with the player.
+    pub coop_trigger_spent: BTreeSet<(FormId, FormId)>,
+    /// The perk trigger run now and the player it runs for (`Game::ref_blocks`).
+    pub(crate) coop_trigger_run: Option<(FormId, FormId)>,
     /// This game is a co-op guest's (`crate::coop`): the host runs the world and its
     /// quests, so this player talks only to trade, to play and to change chips at a casino's
     /// cashier ([`Game::guest_lines`]) and no script starts a conversation with it.
@@ -2343,6 +2372,8 @@ pub struct Game<'a> {
     pub(crate) guest_lines: std::sync::OnceLock<BTreeSet<FormId>>,
     /// The load order's random-encounter scripts, found once ([`Game::coop_encounters`]).
     pub(crate) coop_encounters: std::sync::OnceLock<BTreeSet<FormId>>,
+    /// The load order's perk-gated player triggers, found once ([`Game::coop_perk_triggers`]).
+    pub(crate) coop_perk_triggers: std::sync::OnceLock<BTreeSet<FormId>>,
     /// A co-op host's connected guests with their characters and join choice
     /// (`crate::coop_joint`), by actor. Not saved: the link refills it.
     pub coop_joint_guests: BTreeMap<FormId, crate::coop_joint::JointGuest>,
@@ -3008,6 +3039,12 @@ pub struct GameSnapshot {
     /// (`Game::restored_onload`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restored_onload: Vec<FormId>,
+    /// The perk triggers (`Game::perk_trigger_script`) the host's own player has had
+    /// (`Game::coop_trigger_spent` for `FormId::PLAYER_REF`), so a trigger the host's
+    /// player set off alone is still there for a player who joins later. Absent in older
+    /// saves, whose triggers already disabled stay disabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub perk_triggers_spent: Vec<FormId>,
     /// Saved by a build that runs template-scripted actors' OnLoad when their cell loads
     /// (#3228 on), so their OnLoad has run. Absent in older saves, whose living
     /// placeholders may never have run it: a load of one queues them all
@@ -3334,7 +3371,7 @@ pub(crate) const LAMBDA_SNAPSHOT_FORMAT: &str = "fnv.game.state/2-lambda-handles
 /// `fnv_save::remap_json_with`: in a save's JSON such a tuple looks like a list of form
 /// IDs, and the remap must not shorten it when a plugin is gone (#1981). Every such
 /// field is listed, saved or not (`tests/save_pairs.rs` reads the sources for them).
-pub const SAVE_PAIR_FIELDS: [&str; 12] = ["trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu"];
+pub const SAVE_PAIR_FIELDS: [&str; 13] = ["coop_trigger_run", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu"];
 
 /// What the default action of the player's own activation did
 /// ([`Game::default_activation_by_hand`]).
@@ -3925,6 +3962,12 @@ impl<'a> Game<'a> {
             player: PlayerState::default(),
             coop: Vec::new(),
             coop_actors: BTreeMap::new(),
+            coop_player_perks: BTreeMap::new(),
+            coop_acting: None,
+            coop_notices: Vec::new(),
+            coop_player_vars: BTreeMap::new(),
+            coop_trigger_spent: BTreeSet::new(),
+            coop_trigger_run: None,
             coop_guest: false,
             coop_disarms: BTreeSet::new(),
             extra_games: false,
@@ -3945,6 +3988,7 @@ impl<'a> Game<'a> {
             script_image_modifiers: BTreeSet::new(),
             guest_lines: std::sync::OnceLock::new(),
             coop_encounters: std::sync::OnceLock::new(),
+            coop_perk_triggers: std::sync::OnceLock::new(),
             coop_story_wait: None,
             script_talks: Vec::new(),
             story_speakers: None,
@@ -6598,14 +6642,28 @@ impl<'a> Game<'a> {
     pub(crate) fn ref_blocks(&mut self, r: FormId, event: u16, mut subject: Option<Value>, mut action_ref: Option<FormId>) -> bool {
         // Another player's hit, kill or step into a co-op random encounter is the
         // player's (`crate::coop`, the encounter notes): `OnHit player`, `OnDeath player`
-        // and `OnTriggerEnter player` take it.
-        if self.coop_encounter(r) {
+        // and `OnTriggerEnter player` take it, while keeping the host's perks, messages
+        // and sounds as before.
+        // A guest stepping into a perk trigger (`Game::coop_perk_trigger`) runs
+        // `OnTriggerEnter player` / `OnTrigger player` on that player's behalf: its
+        // `HasPerk` and what it shows or plays for the player are that player's
+        // ([`Game::coop_acting`]).
+        let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
+        let perk_trigger = trigger_event && self.coop_perk_trigger(r);
+        let mut acting = None;
+        if self.coop_encounter(r) || perk_trigger {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
+                    if perk_trigger {
+                        acting = Some(FormId(a));
+                    }
                     subject = Some(Value::Ref(FormId::PLAYER_REF.0));
                 }
             }
-            if action_ref.is_some_and(|a| self.is_coop_actor(a)) {
+            if let Some(a) = action_ref.filter(|a| self.is_coop_actor(*a)) {
+                if perk_trigger {
+                    acting = acting.or(Some(a));
+                }
                 action_ref = Some(FormId::PLAYER_REF);
             }
         }
@@ -6620,13 +6678,32 @@ impl<'a> Game<'a> {
         if !has || self.host_runs_script_of(r, event) {
             return false;
         }
-        let ran = self.run_event(
-            InstKey::Ref { reference: r },
-            script,
-            event,
-            subject,
-            RunCtx { self_ref: Some(r), action_ref, quest: None },
-        );
+        // A perk trigger is each player's own once (`crate::coop`, the trigger notes): a
+        // player that has spent it does not run it again, another player's run has that
+        // player's variables, and its own Disable spends it for that player alone.
+        let player = acting.unwrap_or(FormId::PLAYER_REF);
+        // The host's spent set a co-op save kept holds in a single player load of it too
+        // (empty in every other game, so nothing changes there).
+        if trigger_event && self.coop_trigger_spent.contains(&(r, player)) {
+            return false;
+        }
+        let per_player = trigger_event && self.perk_trigger_script(r);
+        let key = InstKey::Ref { reference: r };
+        let shared = (per_player && acting.is_some()).then(|| {
+            let mine = self.coop_player_vars.remove(&(r, player)).unwrap_or_default();
+            std::mem::replace(&mut self.instances.entry(key).or_default().vars, mine)
+        });
+        let was_run = std::mem::replace(&mut self.coop_trigger_run, per_player.then_some((r, player)));
+        let before = acting.map(|a| self.coop_acting.replace(a));
+        let ran = self.run_event(key, script, event, subject, RunCtx { self_ref: Some(r), action_ref, quest: None });
+        if let Some(b) = before {
+            self.coop_acting = b;
+        }
+        self.coop_trigger_run = was_run;
+        if let Some(shared) = shared {
+            let mine = std::mem::replace(&mut self.instances.entry(key).or_default().vars, shared);
+            self.coop_player_vars.insert((r, player), mine);
+        }
         if ran {
             let block = self.data.table.block_name(event).unwrap_or("?").to_string();
             let unit = self.data.script(script).map(|u| u.key()).unwrap_or_default();
@@ -10454,6 +10531,7 @@ impl<'a> Game<'a> {
             time: self.time,
             pending_onload: self.pending_onload.iter().copied().filter(|&id| !self.world.is_transient_reference(id)).collect(),
             restored_onload: self.restored_onload.iter().copied().filter(|&id| !self.world.is_transient_reference(id)).collect(),
+            perk_triggers_spent: self.coop_trigger_spent.iter().filter(|(_, p)| *p == FormId::PLAYER_REF).map(|(t, _)| *t).collect(),
             template_onloads_run: true,
             rng_word_pos: self.rng.get_word_pos().to_string(),
             forms,
@@ -10601,6 +10679,7 @@ impl<'a> Game<'a> {
         g.time = s.time;
         g.pending_onload = s.pending_onload.clone();
         g.restored_onload = s.restored_onload.clone();
+        g.coop_trigger_spent = s.perk_triggers_spent.iter().map(|t| (*t, FormId::PLAYER_REF)).collect();
         g.forms = s.forms.clone();
         g.names_changed();
         g.refresh_actor_inventory_sources(true);
