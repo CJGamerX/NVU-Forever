@@ -623,4 +623,31 @@ mod tests {
             ImportRule::Gated
         );
     }
+
+    /// The launcher, the source template and the schema take their lists from here through
+    /// the schema, so a new API or permission is added to all of them or a test fails.
+    #[test]
+    fn the_catalog_schema_lists_what_the_game_takes() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/codemod/codemods-index.schema.json"
+        ))
+        .unwrap();
+        let fields = &schema["$defs"]["release"]["properties"];
+        assert_eq!(
+            fields["api"]["enum"],
+            serde_json::json!(crate::manifest::API_VERSIONS)
+        );
+        let newest = ApiVersion::parse(crate::manifest::API_VERSIONS.last().unwrap()).unwrap();
+        let sorted = |mut list: Vec<String>| {
+            list.sort();
+            list
+        };
+        let listed: Vec<String> =
+            serde_json::from_value(fields["permissions"]["items"]["enum"].clone()).unwrap();
+        assert_eq!(
+            sorted(listed),
+            sorted(tokens(newest).map(String::from).collect()),
+            "update the schema, then the launcher's and the source template's lists"
+        );
+    }
 }
