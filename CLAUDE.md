@@ -54,6 +54,13 @@ Never edit goldens, scenarios, tolerances or comparators to make tests pass; nev
 special-case inputs; never read holdouts or pass `--reveal`; never run `fnvlab baseline`.
 Fix or explain every regression.
 
+## Contested rules (#7902)
+
+A rule for the original's behaviour that has flipped on a hypothesis is in
+`docs/handoff/contested-rules.md`; its code and tests carry a `contested-rule:` marker and its
+tests are fingerprinted there. Change such a test only with newer evidence written into the
+register in the same change (the guard `contested_rules` in fnv-game's tests holds this).
+
 ## Checks before every push
 
 Run only the ones your change calls for (`python tools/smoke plan` lists them; `run --checks`

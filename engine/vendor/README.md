@@ -198,19 +198,22 @@ the vendored crate is upgraded to a release that has it. The test
 `sectional_color_grading_blends_shadows_into_midtones` (nvforever `tone_presets.rs`) guards
 the line.
 
-The thin surface buffer, slice S1 (#6151; docs/design/graphics-enhanced.md §3.28), marked
-`NVForever surface buffer`, in `src/core_3d/main_opaque_pass_3d_node.rs` [design]:
+The thin surface buffer, slices S1 and S2 (#6151; docs/design/graphics-enhanced.md §3.28),
+marked `NVForever surface buffer`, in `src/core_3d/main_opaque_pass_3d_node.rs` [design]:
 `NVF_SURFACE_BUFFER_TARGETS` (the one list of the buffer's extra colour targets, a label, a
-format and a resolve method `NvfSurfaceResolve` each, at fragment locations 1, 2, ...; today
-one, `Rgb10a2Unorm`, resolved by `Average`) and the render-world view component
+format and a resolve method `NvfSurfaceResolve` each, at fragment locations 1, 2, ...; since S2
+two, `nvf_surface_0` `Rgb10a2Unorm` and `nvf_surface_1` `Rgba8Unorm`, both resolved by
+`FirstSample`; nvf-assets `surface_buffer.wesl` has their encoding) and the render-world view component
 `NvfSurfaceBuffer` (a target's `NvfSurfaceTexture`: on a multisampled view an attachment with
 the view's sample count, and on any view the single-sample texture readers bind,
 `reader_view`). The main opaque pass attaches them after the main target, cleared to 0, when
 the view has the component: on a single-sample view the texture itself, stored; on a
-multisampled one the multisampled texture with the single-sample one as its `resolve_target`,
-its samples discarded (`Average`, the one method today: the hardware's average, right for a
-colour, not for encoded values, for which a later slice adds a method that stores the samples
-and keeps one in a pass of its own). When they do not fit this frame (another sample count,
+multisampled one, by the target's method, either the multisampled texture with the
+single-sample one as its `resolve_target`, its samples discarded (`Average`: the hardware's
+average, right for a colour, not for encoded values), or the multisampled texture alone, its
+samples stored, and nvforever `surface_buffer/resolve.rs` copies sample 0 of each pixel into the
+single-sample texture in a pass of its own right after this one (`FirstSample`, for encoded
+values; the enum's arm is all this crate has of it). When they do not fit this frame (another sample count,
 textures missing or of another size or format) it draws no opaque or alpha-mask phase that
 frame and says so once, rather than run pipelines that name the targets in a pass without
 them. The main target's resolve (NVForever's one resolve, `bevy_render`) is not touched. A Bevy skybox (one target)
@@ -910,8 +913,8 @@ Why vendored: the mesh view layout is bevy_pbr's own and has no extension point;
 component has to drive the key, the layout and the bind group in one frame (review of the plan,
 R1.2.2).
 
-The thin surface buffer, slice S1 (#6151; docs/design/graphics-enhanced.md §3.28), each part
-marked `NVForever surface buffer` [design]; it takes no view binding and no texture of the
+The thin surface buffer, slices S1 and S2 (#6151; docs/design/graphics-enhanced.md §3.28), each
+part marked `NVForever surface buffer` [design]; it takes no view binding and no texture of the
 budget:
 
 - `src/render/mesh.rs`: `MeshPipelineKey::NVF_SURFACE_BUFFER` (bit 35; the packed fields move
@@ -921,12 +924,14 @@ budget:
   `nvf_surface_buffer_fragment`: with the bit, the fragment stage alone gets the def
   `NVF_SURFACE_BUFFER` (`NVF_SURFACE_BUFFER_DEF`) and one colour target an entry of
   `NVF_SURFACE_BUFFER_TARGETS` after the main one (no blend, all channels written); without it,
-  nothing. One bit for any number of targets: a later slice grows the list, not the key. The
+  nothing. One bit for any number of targets: S2 grew the list to two, not the key. The
   public `nvf_surface_buffer_writes_off` keeps the targets but writes none of them, for a
-  material whose fragment entry point returns no `nvf_surface_<n>` (nvf-assets' first-person
-  shapes).
-- `src/render/forward_io.wesl`: `FragmentOutput` has `@location(1) nvf_surface_0` under the def,
-  one member an entry of the list. A shader that sets none of them writes zero, "no data": a
+  material whose fragment entry point returns no `nvf_surface_<n>`; no caller since S2 (nvf-assets'
+  first-person shapes write "no data" from their own output struct, so the arms and weapon mask
+  what the world wrote under them).
+- `src/render/forward_io.wesl`: `FragmentOutput` has `@location(1) nvf_surface_0` and
+  `@location(2) nvf_surface_1` under the def, one member an entry of the list. A shader that
+  sets none of them writes zero, "no data": a
   `var` is zero-initialised (nvf-shader-tests `surface_buffer` checks what Naga writes on
   SPIR-V, HLSL and MSL).
 - `src/material.rs`: `queue_material_meshes`' phase rule moved, unchanged, into the public
@@ -939,7 +944,8 @@ budget:
 Prepass and shadow pipelines have keys of their own and never see the bit. Tests: nvforever
 `surface_buffer.rs` (the key, the targets, the phase rule, the list against `FragmentOutput`)
 and nvf-shader-tests `surface_buffer.rs` (without the def every world material composes to the
-text it had before; with it each validates with an output at location 1).
+text it had before; with it each validates with outputs at locations 1 and 2; the NIF writer is
+compiled only where the reflection gate lets the fragment read the view's cube).
 Two more for the ALCS row (the ALC shadows' rewrite, 2026-11-24;
 docs/design/graphics-enhanced.md §3.17 "Rewrite of 2026-11-24"):
 
@@ -1535,6 +1541,13 @@ base material's 64-entry binding arrays. [observed: M5 Pro, PR #3092] `TerrainLa
 hit the same limit in the 9×9 full-detail view. On macOS and iOS, `NifSurface`,
 `NifSurfaceBlend` and `TerrainLayers` use the base material's default slab limit.
 
+[design, #6636] The game's GPU choice (the Display row GPU, nvforever `gpu_choice.rs`):
+`WgpuSettings::adapter_choice` (`src/settings.rs`) is a function given the adapters that can
+draw to the window, in wgpu's order, that returns the index of the one to use;
+`initialize_renderer` (`src/renderer/mod.rs`, `find_adapter_by_choice`) asks it when no
+adapter name is asked for (`WGPU_ADAPTER_NAME`, `adapter_name`), before wgpu's own pick. No
+function, or `None` from it, is upstream's path.
+
 [design] `src/view/window/screenshot.rs` clears the destination before the
 screenshot blit. Its fullscreen triangle replaces every pixel with all color
 channels enabled.
@@ -1576,6 +1589,16 @@ not `Send`).
 `profile` build] Alone it took 0.2-0.5 ms a frame off finishing the encoders' wall time
 (Goodsprings 0.88 → 0.58 ms, battle-50 2.3 → 1.8 ms). The blended pass is recorded last
 among the big ones and finishes in 0.8-1.8 ms, so it is what is still waited for.
+
+[design, #6165] Each early-finish slot carries the name of the render system that recorded
+its encoder (`EarlyFinish::system`, from `SystemMeta::name`, readable in release builds
+because the workspace enables Bevy's `debug` feature). If `CommandEncoder::finish` panics on a
+compute thread, the slot's unwind guard logs an error naming that system, and the
+submission's panic names it too ("finishing a command encoder failed on a compute thread
+(recorded by `…`)"). A release backtrace names no caller, so without this a panic inside
+wgpu-core's replay of an encoder's passes cannot be traced to a pass. Three GPU-free unit
+tests in `render_context.rs` (`early::tests`) cover the unwind path; this crate is not a
+workspace member, so they run only from a standalone copy (docs/handoff/crash-6165-texture-tracker.md).
 
 Another change (one resolve, docs/design/frame-rate-audit.md §9), in `src/view/mod.rs`,
 marked `NVForever one resolve`: `ViewTarget::set_resolve_deferred` and
@@ -1657,6 +1680,13 @@ Frames of 20 ms or more: 176 of 16,433 before, 79 of 16,961 after;
 `prepare_erased_assets` was the largest span of 98 of them before (longest 33.0 ms, the
 allocation 1,365 ms of their 1,730 ms) and of 8 after (longest 4.4 ms). Mean frame 8.62 →
 8.36 ms, 1 % low 25.5 → 22.5 ms.
+
+Startup pipeline cache reads (Part of #5054) [design], in
+`bevy_render/src/lib.rs`: the cache plugin can ask for the selected adapter's
+driver-cache key during plugin readiness. The lookup uses the initialized
+resources when available and reports pending initialization without waiting.
+The cache plugin uses that key to read and verify the file on the I/O pool
+before installing it for the first pipeline request.
 
 A measuring aid for the encoder spans (`NVF_PLAY_TEST_PROFILE_ENCODERS=1`, `enc:<system>`, #2060),
 in `src/diagnostic/internal.rs` (marked `NVForever encoder gaps`), adds

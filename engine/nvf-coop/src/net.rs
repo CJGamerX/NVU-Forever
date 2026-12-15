@@ -65,6 +65,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
+use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
 use crate::seam::{Admission, Admit, Transport};
 use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, VoiceFrame};
@@ -165,6 +166,8 @@ pub const EVENTS_MAX: usize = 4096;
 /// a second of five talkers at 50 frames a second, so a stalled game never fills
 /// [`EVENTS_MAX`] with voice].
 pub const VOICE_EVENTS_MAX: usize = 256;
+/// Optional item-use events waiting for the game at most; the oldest are dropped first [design].
+pub const ITEM_USE_EVENTS_MAX: usize = 64;
 
 /// Where a player is: an interior cell, or a worldspace (exterior), by FormID in the
 /// game's load order. Both games must run the same load order for the IDs to agree.
@@ -338,6 +341,28 @@ fn door_key(reference: u32, open: bool) -> (u8, u32, u8) {
 
 fn revive_key(target: u8, by: u8, perks: u8) -> (u8, u32, u8) {
     (2, u32::from(target) | u32::from(by) << 8, perks)
+}
+
+fn answer_key(target: u8, by: u8, answer: u8) -> (u8, u32, u8) {
+    (3, u32::from(target) | u32::from(by) << 8, answer)
+}
+
+/// [`Msg::ReviveAnswer`]'s `answer`: what the downed player's game made of a revive
+/// [design, #7747: the reviver used its item and said "You revived" before this game had
+/// taken it, and a refused revive told the reviver nothing]. Kind 15 is the required co-op
+/// feature 7747 (`features/revive-answer.wire`): a reviver waits for the answer, so a game
+/// that would never send one does not join a lobby that has it.
+pub mod revive_answer {
+    /// Taken: the player is getting up.
+    pub const UP: u8 = 0;
+    /// Refused: the player is not down in that game.
+    pub const NOT_DOWN: u8 = 1;
+    /// Refused: the reviver is not at the body as that game sees it.
+    pub const REACH: u8 = 2;
+    /// Refused: that game could not check it (no state for the reviver or the body).
+    pub const NO_STATE: u8 = 3;
+    /// The highest answer this build knows; the guard drops a higher one.
+    pub const MAX: u8 = NO_STATE;
 }
 
 /// [`Msg::Revive`]'s `perks` bits: the reviver's co-op perks that act on the revived.
@@ -670,6 +695,10 @@ pub enum Msg {
     /// Player `by` revived player `target` (who is down); `perks`: the reviver's co-op
     /// perks that act on the revived ([`revive_perk`]). The host takes the sender as `by`.
     Revive { target: u8, by: u8, perks: u8 },
+    /// Player `target`'s game answers player `by`'s revive of it ([`revive_answer`]): a
+    /// guest's to the host (the host takes the sender as `target`, and passes one for
+    /// another guest on, [`Session::relay_revive_answer`]), the host's to the reviver.
+    ReviveAnswer { target: u8, by: u8, answer: u8 },
     /// The host's moving actors, for one guest (the compact stream, [`ActorPose`]); all
     /// packets of one round share `seq`. `ms`: the host's clock when the round went (its
     /// session's milliseconds), so a guest can tell how late each round is.
@@ -677,6 +706,9 @@ pub enum Msg {
     /// One frame of proximity voice ([`crate::voice`]), unreliable: a guest's to the host,
     /// and from it to the other players. Sent once, never resent.
     Voice(VoiceFrame),
+    /// One animated item-use event ([`crate::item_use`]), optional kind-32 lane: a guest's
+    /// to the host, and from it to the other guests that negotiated the lane.
+    ItemUse(ItemUse),
 }
 
 impl Msg {
@@ -704,8 +736,10 @@ impl Msg {
             Msg::Wear { .. } => Kind::Wear,
             Msg::Door { .. } => Kind::Door,
             Msg::Revive { .. } => Kind::Revive,
+            Msg::ReviveAnswer { .. } => Kind::ReviveAnswer,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
+            Msg::ItemUse(_) => Kind::ItemUse,
         }
     }
 }
@@ -777,6 +811,11 @@ pub enum Event {
     /// reaches the target until the game's own checks pass and it calls
     /// [`Session::relay_revive`]. Each comes once ([`COPY_WINDOW`]).
     ReviveAsked { by: u8, target: u8, perks: u8 },
+    /// Player `target`'s game answered player `by`'s revive ([`revive_answer`]). On a
+    /// guest, only the answers to this player's own revives; on the host, a guest's answer
+    /// to the host (`by` 0) or to another guest, which the game passes on
+    /// ([`Session::relay_revive_answer`]). Each comes once ([`COPY_WINDOW`]).
+    ReviveAnswered { target: u8, by: u8, answer: u8 },
     /// Some of the host's moving actors (guests only), with the host's clock when they
     /// went (milliseconds) and this game's when they came.
     Actors { ms: u32, here_ms: u32, poses: Vec<ActorPose> },
@@ -784,6 +823,10 @@ pub enum Event {
     /// ones dropped). On the host, a guest's reaches the other players only through
     /// [`Session::relay_voice`].
     Voice(VoiceFrame),
+    /// An animated item use from player `item.player`, taken once and in order on the
+    /// optional lane. On the host, a guest's reaches the other guests only through
+    /// [`Session::relay_item_use`].
+    ItemUse(ItemUse),
 }
 
 impl Event {
@@ -794,7 +837,7 @@ impl Event {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
             Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice(_) => None,
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
         }
     }
 
@@ -971,6 +1014,9 @@ pub struct Session {
     /// The voice lane: the local frames' numbers and the order check on those heard.
     voice_out: VoiceSender,
     voice_in: VoiceReceiver,
+    /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
+    item_use_out: ItemUseSender,
+    item_use_in: ItemUseReceiver,
 }
 
 impl Session {
@@ -1027,6 +1073,8 @@ impl Session {
             started: Instant::now(),
             voice_out: VoiceSender::default(),
             voice_in: VoiceReceiver::default(),
+            item_use_out: ItemUseSender::default(),
+            item_use_in: ItemUseReceiver::default(),
         }
     }
 
@@ -1039,6 +1087,7 @@ impl Session {
             return false;
         }
         self.host_agreement = None;
+        self.item_use_in.clear();
         self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
@@ -1334,6 +1383,40 @@ impl Session {
         }
     }
 
+    /// This player's game answers player `by`'s revive of it ([`revive_answer`]): to that
+    /// guest from the host, or to the host from a guest (the host's game passes it on to
+    /// another guest, [`Session::relay_revive_answer`]), [`COPIES`] times.
+    pub fn send_revive_answer(&mut self, by: u8, answer: u8) {
+        let Some(target) = self.id() else { return };
+        if by == target {
+            return;
+        }
+        let to = match &self.role {
+            Role::Host => self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr),
+            Role::Guest { host, .. } => *host,
+        };
+        if let Some(addr) = to {
+            let msg = Msg::ReviveAnswer { target, by, answer };
+            for _ in 0..COPIES {
+                self.sock_send(&msg, addr);
+            }
+        }
+    }
+
+    /// Player `target`'s answer to guest `by`'s revive (host only): another guest's
+    /// answer ([`Event::ReviveAnswered`]), or the host's own refusal of a revive it did
+    /// not pass on ([`Event::ReviveAsked`]). To guest `by` only ([`COPIES`] times).
+    pub fn relay_revive_answer(&mut self, target: u8, by: u8, answer: u8) {
+        if !self.is_host() || by == 0 || target == by {
+            return;
+        }
+        let Some(addr) = self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr) else { return };
+        let msg = Msg::ReviveAnswer { target, by, answer };
+        for _ in 0..COPIES {
+            self.sock_send(&msg, addr);
+        }
+    }
+
     /// This player's own voice frame (`data`, at most [`voice::VOICE_FRAME_MAX`]): to the
     /// host, or from the host to every guest. Sent once, never resent. False when it is
     /// over the size or this player has no id yet.
@@ -1357,6 +1440,29 @@ impl Session {
         for addr in self.peers.iter().filter(|o| o.id != except).filter_map(|o| o.addr) {
             self.sock_send(&msg, addr);
         }
+    }
+
+    /// This player's own animated item use (`kind` in [`item_use::use_kind`]): to the host,
+    /// or from the host to every guest that negotiated the lane ([`COPIES`] times). False
+    /// when `kind` has no animation, this player has no id yet, or a guest is awaiting
+    /// negotiation.
+    pub fn send_item_use(&mut self, kind: u8) -> bool {
+        let Some(id) = self.id() else { return false };
+        if !self.is_host() && self.host_agreement.is_none() {
+            return false;
+        }
+        let Some(item) = self.item_use_out.next(id, kind) else { return false };
+        self.to_all_copies(&Msg::ItemUse(item));
+        true
+    }
+
+    /// Guest `except`'s [`Event::ItemUse`], once taken: to every other guest that negotiated
+    /// the lane ([`COPIES`] times; host only).
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        if !self.is_host() || except == 0 || item.player != except || !item_use::use_kind::valid(item.kind) {
+            return;
+        }
+        self.relay_from(except, &Msg::ItemUse(item));
     }
 
     /// Guest `except`'s door [`Event::Door`], once the game's own checks passed: to every
@@ -1456,6 +1562,7 @@ impl Session {
             if id.is_some() && !*host_lost && silent >= LOST_AFTER {
                 *host_lost = true;
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostLost);
             }
@@ -1626,6 +1733,9 @@ impl Session {
         if matches!(msg, Msg::Voice(_)) && !self.supports(to, features::VOICE) {
             return;
         }
+        if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
+            return;
+        }
         let bytes = encode(msg);
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
@@ -1668,9 +1778,10 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
-        // A player that left starts its voice frames from the start when it comes back.
+        // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
+            self.item_use_in.forget(*id);
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
@@ -1696,6 +1807,16 @@ impl Session {
             let held = self.events.iter().filter(|o| matches!(o, Event::Voice(_))).count();
             if held >= VOICE_EVENTS_MAX {
                 if let Some(i) = self.events.iter().position(|o| matches!(o, Event::Voice(_))) {
+                    self.events.remove(i);
+                    self.events_dropped += 1;
+                }
+            }
+        }
+        // Optional item-use events never crowd out core events either.
+        if matches!(e, Event::ItemUse(_)) {
+            let held = self.events.iter().filter(|o| matches!(o, Event::ItemUse(_))).count();
+            if held >= ITEM_USE_EVENTS_MAX {
+                if let Some(i) = self.events.iter().position(|o| matches!(o, Event::ItemUse(_))) {
                     self.events.remove(i);
                     self.events_dropped += 1;
                 }
@@ -1775,8 +1896,9 @@ impl Session {
                     let back = std::mem::take(&mut p.lost);
                     self.last_names = None;
                     self.guard.forget(id);
-                    // A game started again numbers its voice frames from 0 (voice::Sender), so the order check forgets the old run.
+                    // A game started again numbers its voice and item-use runs from 0, so the order checks forget the old run.
                     self.voice_in.forget(id);
+                    self.item_use_in.forget(id);
                     self.push_event(Event::RelReset { id });
                     if back {
                         self.push_event(Event::Back(id));
@@ -1866,8 +1988,16 @@ impl Session {
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
                     // Each item passes the host's rules for its kind before the game has it.
-                    if self.guard.admit_item(id, &item, now) == Verdict::Accept {
-                        self.push_event(Event::Reliable { id, item });
+                    match self.guard.admit_item(id, &item, now) {
+                        Verdict::Accept => self.push_event(Event::Reliable { id, item }),
+                        // A thrown mine dropped here (no state yet, too far, too fast) is the
+                        // guest's mine lost: the game side is told which, to give it back.
+                        Verdict::Drop(reason) if reason != Reason::Bounds => {
+                            if let Some(crate::repl::Trap::Lay { proj, .. }) = crate::repl::unpack_trap(&item) {
+                                self.push_event(Event::Reliable { id, item: crate::repl::pack_trap(&crate::repl::Trap::Returned { item: proj }) });
+                            }
+                        }
+                        Verdict::Drop(_) => {}
                     }
                 }
             }
@@ -1918,6 +2048,18 @@ impl Session {
                     self.push_event(Event::ReviveAsked { by, target, perks });
                 }
             }
+            Msg::ReviveAnswer { by, answer, .. } => {
+                // The answering player is the sender, whatever `target` says
+                // (`crate::world` drops one that names another).
+                let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else { return };
+                if !p.copies.first(answer_key(p.id, by, answer), now) {
+                    return;
+                }
+                let target = p.id;
+                if by != target && (by == 0 || self.peers.iter().any(|p| p.id == by)) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
+                }
+            }
             // Dropped by the guard: only the host sends these.
             Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
@@ -1926,6 +2068,13 @@ impl Session {
             Msg::Voice(f) => {
                 if peer.is_some() && self.voice_in.take(f.player, f.seq, now) {
                     self.push_event(Event::Voice(f));
+                }
+            }
+            // Checked by the guard (valid kind, the sender's own id, rate); duplicates and
+            // older copies end here, the rest wait for [`Session::relay_item_use`].
+            Msg::ItemUse(u) => {
+                if peer.is_some() && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
                 }
             }
         }
@@ -2009,6 +2158,7 @@ impl Session {
                 *gone = true;
                 *id = None;
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
@@ -2056,6 +2206,7 @@ impl Session {
             Msg::Who => {
                 let Role::Guest { asked, last_hello, .. } = &mut self.role else { return };
                 self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
@@ -2208,10 +2359,21 @@ impl Session {
                     self.push_event(Event::Revived { by, perks });
                 }
             }
+            Msg::ReviveAnswer { target, by, answer } => {
+                if Some(by) == me && self.world.heard_copies.first(answer_key(target, by, answer), now) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
+                }
+            }
             // From the host: the speaker is another player (never this one).
             Msg::Voice(f) => {
                 if Some(f.player) != me && self.voice_in.take(f.player, f.seq, now) {
                     self.push_event(Event::Voice(f));
+                }
+            }
+            // From the host: the item user is another player (never this one).
+            Msg::ItemUse(u) => {
+                if Some(u.player) != me && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
                 }
             }
             // A guest's messages, for the host only.
@@ -2497,6 +2659,16 @@ impl Link {
         self.with(|s| s.relay_voice(except, frame));
     }
 
+    /// [`Session::send_item_use`].
+    pub fn send_item_use(&self, kind: u8) -> bool {
+        self.with(|s| s.send_item_use(kind))
+    }
+
+    /// [`Session::relay_item_use`].
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        self.with(|s| s.relay_item_use(except, item));
+    }
+
     /// [`Session::relay_door`].
     pub fn relay_door(&self, except: u8, reference: u32, open: bool) {
         self.with(|s| s.relay_door(except, reference, open));
@@ -2510,6 +2682,16 @@ impl Link {
     /// [`Session::relay_revive`].
     pub fn relay_revive(&self, target: u8, by: u8, perks: u8) {
         self.with(|s| s.relay_revive(target, by, perks));
+    }
+
+    /// [`Session::send_revive_answer`].
+    pub fn send_revive_answer(&self, by: u8, answer: u8) {
+        self.with(|s| s.send_revive_answer(by, answer));
+    }
+
+    /// [`Session::relay_revive_answer`].
+    pub fn relay_revive_answer(&self, target: u8, by: u8, answer: u8) {
+        self.with(|s| s.relay_revive_answer(target, by, answer));
     }
 
     /// [`Session::note_bad`].
@@ -2729,6 +2911,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             }
         }
         Msg::Revive { target, by, perks } => b.extend_from_slice(&[14, *target, *by, *perks]),
+        Msg::ReviveAnswer { target, by, answer } => b.extend_from_slice(&[15, *target, *by, *answer]),
         Msg::Lines { seq, lines } => {
             b.push(17);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -2800,6 +2983,14 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             if let Some(body) = voice::encode(f) {
                 b.push(32);
                 b.extend_from_slice(&features::VOICE.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
+        Msg::ItemUse(u) => {
+            if let Some(body) = item_use::encode(u) {
+                b.push(32);
+                b.extend_from_slice(&features::ITEM_USE.to_le_bytes());
                 b.extend_from_slice(&(body.len() as u16).to_le_bytes());
                 b.extend_from_slice(&body);
             }
@@ -2958,6 +3149,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         12 => Msg::Unlock { reference: r.u32()?, terminal: r.u8()? != 0 },
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
         14 => Msg::Revive { target: r.u8()?, by: r.u8()?, perks: r.u8()? },
+        15 => Msg::ReviveAnswer { target: r.u8()?, by: r.u8()?, answer: r.u8()? },
         17 => {
             let seq = r.u32()?;
             let n = r.u8()? as usize;
@@ -3041,10 +3233,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             Msg::Actors { seq, ms, poses }
         }
         32 => {
-            let (features::VOICE, body) = extension(b)? else { return None };
-            let f = voice::decode(body)?;
+            let (id, body) = extension(b)?;
+            let msg = match id {
+                features::VOICE => Msg::Voice(voice::decode(body)?),
+                features::ITEM_USE => Msg::ItemUse(item_use::decode(body)?),
+                _ => return None,
+            };
             r.0 = &[];
-            Msg::Voice(f)
+            msg
         }
         _ => return None,
     };
@@ -3197,6 +3393,8 @@ mod tests {
             },
             Msg::State { id: 0, seq: 3, state: PlayerState { flags: flag::LIGHT, light: GREEN_POINT, ..state(5.0) } },
             Msg::State { id: 1, seq: 4, state: PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) } },
+            Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
+            Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Bye { id: 3 },
         ] {
             assert_eq!(decode(&encode(&msg)), Some(msg));
@@ -3242,6 +3440,7 @@ mod tests {
             Msg::Wear { npcs: vec![(1, vec![2; WEAR_ITEMS]); WEAR_PAGE] },
             Msg::Door { reference: 0x0010_C0DE, open: true },
             Msg::Revive { target: 2, by: 0, perks: revive_perk::CURE_RADS },
+            Msg::ReviveAnswer { target: 0, by: 3, answer: revive_answer::REACH },
             Msg::Actors { seq: 4, ms: 123_456, poses: Vec::new() },
             Msg::Voice(VoiceFrame { player: 2, seq: 65_535, data: vec![9; 120] }),
             Msg::Voice(VoiceFrame { player: 0, seq: 0, data: Vec::new() }),
@@ -3464,6 +3663,45 @@ mod tests {
         seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
         assert!(seen[2].contains(&Event::Revived { by: ida, perks: revive_perk::KNOWN }), "{:?}", seen[2]);
         assert!(!seen[1].iter().any(|e| matches!(e, Event::Revived { .. })), "{:?}", seen[1]);
+    }
+
+    /// A downed player's answer to a revive reaches its reviver only (#7747): the host's
+    /// to a guest at once, a guest's to the host, and a guest's to another guest only once
+    /// the host's game passes it on.
+    #[test]
+    fn a_revives_answer_reaches_its_reviver() {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut a = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let mut b = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "B", 2);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        let (ida, idb) = (a.id().unwrap(), b.id().unwrap());
+        let answered = |seen: &[Event]| seen.iter().filter(|e| matches!(e, Event::ReviveAnswered { .. })).cloned().collect::<Vec<_>>();
+        // The host refuses guest A's revive of it: A hears why, once; B nothing.
+        host.send_revive_answer(ida, revive_answer::REACH);
+        let mut seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: 0, by: ida, answer: revive_answer::REACH }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // Guest B takes the host's revive: the host hears it, once.
+        b.send_revive_answer(0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: 0, answer: revive_answer::UP }]);
+        assert!(answered(&seen[1]).is_empty(), "{:?}", seen[1]);
+        // Guest B answers guest A's revive: through the host's game only.
+        b.send_revive_answer(ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[1]).is_empty(), "not before the host passes it on: {:?}", seen[1]);
+        host.relay_revive_answer(idb, ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // A guest passes nothing on.
+        a.relay_revive_answer(idb, 0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert!(answered(&seen[0]).is_empty(), "{:?}", seen[0]);
     }
 
     /// What the host's game refuses counts against the guest as the guard's refusals do.
@@ -4561,5 +4799,83 @@ mod tests {
         clock += GRACE + Duration::from_secs(1);
         a.tick(clock);
         assert!(a.take_events().contains(&Event::HostGone));
+    }
+
+    /// The host's checks on a guest's item-use events: sender must match the guest's id,
+    /// kind and body length must be valid, and flooding is rate-limited; valid copies are
+    /// taken once.
+    #[test]
+    fn the_host_checks_a_guests_item_uses() {
+        use crate::item_use::use_kind;
+        let (hub, mut host, _a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        let bad = host.bad_messages(1);
+        let raw_item_use = |body: &[u8]| {
+            let mut p = MAGIC.to_vec();
+            p.push(32);
+            p.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+            p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            p
+        };
+        // Spoofed player id, invalid kind (0 and 4), and truncated/oversized bodies.
+        for packet in [
+            encode(&Msg::ItemUse(ItemUse { player: 0, seq: 0, kind: use_kind::EAT })),
+            encode(&Msg::ItemUse(ItemUse { player: 2, seq: 1, kind: use_kind::DRINK })),
+            raw_item_use(&[1, 2, 0, use_kind::NONE]),
+            raw_item_use(&[1, 3, 0, use_kind::INJECT + 1]),
+            raw_item_use(&[1, 4, 0]),
+            raw_item_use(&[1, 5, 0, use_kind::EAT, 0]),
+        ] {
+            raw.send_to(&packet, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))));
+        assert_eq!(host.bad_messages(1), bad + 6);
+        // Duplicate copies of a valid use produce a single Event::ItemUse.
+        let valid = encode(&Msg::ItemUse(ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }));
+        for _ in 0..COPIES {
+            raw.send_to(&valid, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let got: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(got, vec![ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }]);
+    }
+
+    /// Item uses cross the host relay once per use across UDP copies, and leaving forgets
+    /// the peer's run so a rejoin starts cleanly at seq 0.
+    #[test]
+    fn item_use_crosses_the_relay_once_per_use_and_forgets_on_leave() {
+        use crate::item_use::use_kind;
+        let (mut host, mut guests, _) = host_and(2);
+        let (mut a, mut b) = (guests.remove(0), guests.remove(0));
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        assert!(a.send_item_use(use_kind::DRINK));
+        assert!(!a.send_item_use(use_kind::NONE));
+        host.tick(clock);
+        let host_uses: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(host_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        host.relay_item_use(host_uses[0].player, host_uses[0]);
+        a.tick(clock);
+        b.tick(clock);
+        assert!(!a.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))), "sender does not hear its own relay");
+        let b_uses: Vec<_> = b.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(b_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        // Leaving resets the receiver's sequence state for that peer.
+        host.push_event(Event::Left(1));
+        assert!(host.item_use_in.take(1, 0, clock));
     }
 }

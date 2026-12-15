@@ -513,6 +513,15 @@ Measured on the bench machine (i9-14900K), `battle-50`, profile builds; logs pri
   3. Results stay bit-identical (the same steps in the same order); only when they are
      read changes. Worth building only if the ragdolls' share is still large after the
      owner rules on item 51.
+  4. **Built as an experimental Debug row, not measured yet** (`phys-step-off-chain`,
+     `engine/nvf-play/src/phys/deferred.rs`) [design]. Instead of moving the world into a
+     task and back, `PhysState::world` is a wrapper that waits for a step under way on
+     every way in (read, change, drop), so point 1 holds without ordering any system and
+     a reader in the wrong place costs a wait, never a wrong result. The step thread is one
+     persistent thread. In today's chain `settle_created` follows `player::step` and reads
+     the world at once, so the step is waited for almost straight away; the row logs, every
+     10 s of steps, the step's time, the time the frame went on beside it, the wait and
+     the code that waited first, which is the next reader to move (point 2).
 - **Re-shot corpses move for 1 s (2026-11-08)** [observed, battle-50, profile builds,
   quiet CPU, 2 runs each]. A corpse at rest roused by a hit's shove is held again after
   1 s instead of 3 s (`MAX_AWAKE_SHOVED`, owner-review item 51). Seconds corpses spent

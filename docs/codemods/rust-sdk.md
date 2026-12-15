@@ -10,7 +10,9 @@ and API `0.1`, `0.2`, `0.3`, or `0.3.1`.
    `fnvtool codemod doctor` to see toolchain and target status.
 2. Run `fnvtool codemod doctor --install` to add `wasm32-wasip2`. This target
    builds a component directly.
-3. Run `fnvtool codemod new my-mod` and enter `my-mod`. The project contains
+3. Run `fnvtool codemod new my-mod` (or pass `--api <VERSION>` for `0.1`, `0.2`,
+   `0.3`, or `0.3.1`; omitting `--api` selects the latest supported version,
+   `0.3.1` [design]) and enter `my-mod`. The project contains
    a copy of the matching SDK. Edit the author, name, and description in
    `codemod.toml`. For the first run, keep the generated `function-prefix`
    of `Mod_my_mod_` and the registered function name `Mod_my_mod_Add`.

@@ -109,9 +109,13 @@ mesh collision objects use the same numbering is [hypothesis] (collision.md §4)
 original's layer matrix (which layers collide with which) is unknown. Queries take
 `Filter::exclude_layers`; the character controller ignores, by default, the layers whose
 names describe volumes or picks rather than obstacles: Water, Trigger, Non Collidable,
-Portal, Acoustic Space, Actor Zone, Projectile Zone, Cloud/Gas Trap, Avoid Box, Camera
+Portal, Acoustic Space, Projectile Zone, Cloud/Gas Trap, Avoid Box, Camera
 Sphere, Door Detection, the pick layers, Spell Explosion, Debris Small and Shell Casing
 (`layers::character_ignores`) [hypothesis: chosen from the names; capture question §6].
+Actor Zone is the exception, decided by its documented description: it stops the
+character and nothing else (§4.1.1, #7227). Rays and objects that are not an actor's body
+(the camera, sight, shots, item drops) pass `layers::object_ignores`, the character's
+list plus Actor Zone.
 
 `fnvtool phys cell` skips deleted references, initially disabled ones and ones disabled
 through their enable parent (the renderer's rule, `engine/nvforever/src/world.rs`):
@@ -196,6 +200,49 @@ Wall and, since #2340, Transparent; melee swings take `layers::melee_ignores`, w
 Transparent: docs/spec-notes/combat-rules.md), and so do sight (`detection.rs`
 `see_through`) and blast cover lines, which already passed layer 27. Before the change, a 10mm round fired at the box 0x00176AD0 in Goodsprings
 stopped on it (smoke `shot-passes-collision-marker`).
+
+### 4.1.1 Actor Zone: stops actors, lets everything else through (issue #7227, 2026-12-14)
+
+"Actors cannot go through this, but everything else can" [documented: GECK wiki
+"Collision layer", ACTOR ZONE, as quoted in #7227; the wiki was not reachable from the
+session that made the change, so the quote is the issue's]. TTW's load order has 57
+references with XTRI Actor Zone (§4.1) [observed: `fnvtool esm fields`, 2026-11-12].
+
+Before #7227 NVForever did the reverse: `layers::character_ignores` let the character
+through Actor Zone colliders, and loose bodies met every placed collider whatever its
+layer, because `PhysWorld::insert_ref` set no contact groups on them. In Calvert
+Mansion's breaking floor (Point Lookout, `DLC04Mansion01`) the Actor Zone planes
+0x0100DD79 and 0x0100DD78 line the shaft the player falls down, and the five loose
+planks that the floor's trigger enables lie across them [observed: the placements in
+Fallout 3 GOTY's `PointLookout.esm`, read in #7227]; that the planks wedged on these
+planes and held the player is [hypothesis] (#7227 made no run).
+
+Now [documented, as above]:
+
+- **The character controller stops at Actor Zone** (`character_ignores` leaves it out).
+  So do the other places that stand for an actor's body: arrival after a teleport, safe
+  and created-actor spots, a knocked-back actor's way, `fnvtool`'s walks.
+- **Loose bodies pass it**: a fixed body on Actor Zone gets no contact pairs
+  (`PhysWorld::set_actor_only_contacts`, the groups of `actors::NO_CONTACTS`). The
+  controller still meets it: its moves are scene queries, which test no groups. A
+  script's layer change into or out of Actor Zone (`set_script_layer`) moves the contacts
+  with it. A dynamic body on Actor Zone keeps its contacts [design: without them it would
+  fall through the floor]. Ragdolls and vehicles are loose bodies here and pass it
+  [hypothesis: whether a dead actor's body counts as an actor for this layer is not
+  known].
+- **Rays that are not an actor's body pass it** (`layers::object_ignores`: the camera,
+  sight, shots, blows, drops and piles), as they did before.
+
+**Markers without XTRI and loose objects.** A CollisionMarker without XTRI is on the
+Invisible Wall layer (§4.1) and still stops loose bodies [hypothesis]. Whether the
+original's do is not known; in the mansion the plain marker 0x0100B79B and the box
+0x0100DD7F (no XTRI) also cross or touch the planks, so if the planks still wedge there
+this is the rule to question. Observer check 7227-loose-objects-on-collision-markers asks.
+
+Tests: `actor_zones_let_loose_bodies_through`, `actor_zones_stop_characters_but_not_rays`
+and the Actor Zone row of `character_passes_through_non_solid_layers`
+(`crates/fnv-phys/tests/synthetic.rs`); `actor_zones_stop_characters_and_nothing_else`
+(`fnv_phys::layers`).
 
 ### 4.2 Collision layer matrix (B11): design and predictions
 
@@ -690,11 +737,17 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
 - Any other placed reference with **two or more dynamic bodies keeps them keyframed** at its
   placement (`hold_jointed` in `phys/prepare.rs`; tallied `jointed_held`): solid where it
   is drawn, never moving [engineering choice until constraints are modelled for placed
-  references; then they would hang and swing as in the game]. Two kinds are let go
+  references; then they would hang and swing as in the game]. Three kinds are let go
   later, their bodies then an object ragdoll the drawing follows: a swinging trap once
-  the game has it live (traps.md §4), and a destroyed object's hulk, whose loose parts
+  the game has it live (traps.md §4), a destroyed object's hulk, whose loose parts
   (no constraints) fall once its collision is built from it (destruction-stages.md §4,
-  issue #1410).
+  issue #1410), and a moveable static (MSTT) of loose parts that a script enables at run
+  time, awake as soon as its collision is in (nvforever `wrecks.rs`, issue #7224:
+  Calvert Mansion's ceiling planks in Point Lookout, `dlc04fxceilingcrashplanks01.nif`,
+  nine bodies of mass 8 or 10 and no constraint, hung under the ceiling; in a video of
+  the original Fallout 3 they drop within about 2 seconds of the blast [observed, #7224]).
+  One present from the start stays held [design: whether the original lets it go
+  asleep is open].
 
 `fnvtool phys cell` keeps the shared rule (dynamic bodies awake, jointed parts dynamic):
 it simulates only its probes, and the parity lab's L4 scenarios are built on it.
@@ -2810,7 +2863,7 @@ Large-creature spacing is measured below (#2535). What the engine does is [desig
   took the same spot). The navmesh walker meets nobody, and it walks the last stretch
   to every place, every actor away from the player and any the controller gave up on.
   After each AI update, two living actors standing or walking closer than 18 units each
-  (36 between them) are moved apart, at most 80 units a second, along the navmesh (not
+  (36 between them; a wide creature its own width, below) are moved apart, at most 80 units a second, along the navmesh (not
   off it): half the way each, or all of it for the one that may move when the other is
   walked by the character controller or rooted. Actors on furniture are left out. One
   within 52 units of its path's end that touches another counts as arrived and stands
@@ -2859,6 +2912,21 @@ second. Upstream main showed no such dip in its runs.
 moving ones, and the change from walking to standing can let one creature
 pass briefly into the other. Both are left for the follow-up on the character
 controller's movement path.
+
+[design: `fnv_ai::apart`, `residents::think`, #2535, 2026-12-13] Keeping actors
+apart uses the same widths. A creature with a published BBX width
+(`PhysState::actor_block_radii`) is kept that width (at least 18) from the others,
+not 18: two such creatures the sum of their widths, a creature and a person its
+width plus 18. This holds where no block does: for a creature standing still
+(its character removed), and one walked on the navmesh (away from the player, the
+walker's last stretch, one the controller gave up on). Its reach for arriving
+beside another near its path's end grows by twice its extra width. Since #3341
+(2026-11-22) a fighting creature is walked by the character controller to the
+end of its walk, so a chasing pair meets the widened blocks; the 7–39 unit dips
+and 62–64 unit chase above were measured before both changes. Whether a chasing
+pair now holds about 113 units in the running game is not measured yet: observer
+check 2535-wide-creatures-moving-apart asks the original, and a NVForever run of
+the `radscorpions-spacing-cadence` spot with the player backing away answers ours.
 
 [observed: FalloutNV.esm and Fallout - Meshes.bsa, fnvtool esm decode / nif decode,
 main session 2026-11-15] The radscorpion skeleton's BBX centre is (0, 0, 30.21),
