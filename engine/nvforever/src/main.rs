@@ -343,6 +343,8 @@ mod upscaler;
 mod speech_look;
 mod stream_pace;
 mod stress_sample;
+mod texture_swap_aid;
+mod texture_streaming;
 mod profile;
 mod perf_overlay;
 mod place_layers;
@@ -3210,6 +3212,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
             // The stress tests' samples (NVF_PLAY_TEST_SAMPLE; nothing without it).
             app.add_plugins(stress_sample::StressSamplePlugin);
+            // Textures changed in resolution in place and back, with what it cost
+            // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
+            app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
+            // World textures start low and reload sharper where seen big: the Graphics row
+            // Texture streaming, read once at the start, a `--play` run's only (the test aid
+            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));

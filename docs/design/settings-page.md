@@ -218,7 +218,9 @@ rows (Tweaks › Quality of Life › Flashlight), #3348's `hdr-output` (Display 
 after `resolution`: a list, so before the switch `borderless`), #3783's `occlusion-culling`
 (Detail and Distance, after `mesh-terrain-blend`; read at the next start), #3776's
 `decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3780's
-`texture-size` (Detail and Distance, before `anisotropic`; read at the next start), #3843's
+`texture-size` (Detail and Distance, before `anisotropic`; read at the next start),
+`texture-streaming` (right after `texture-size`; a switch, read at the next start; not a
+benchmark's), #3843's
 `localized-dt-dr` (Gameplay › Combat), `physical-pbr` (Lighting and Effects, after
 `night-sky-detail`; read at the next start), `subsurface-scattering` (after
 `physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #3009's ray-traced rows

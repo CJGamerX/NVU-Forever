@@ -2431,6 +2431,25 @@ graphics preset leaves the switch off. Enhanced turns it on.
   original's `iTexMipMapSkip` is not read.
 - Registered in `engine/nvforever/src/texture_size.rs`
 
+### `texture-streaming`: Texture streaming
+
+- On the page: On: world textures load small and sharpen as you get close, which lowers
+  video memory use. Textures may be seen sharpening. Takes effect at the next start.
+- In full: [design] On: a texture a world model asks for first loads two mip levels
+  blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
+  within about a second, once its object is seen big on screen; while video memory is tight
+  a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
+  cube map, first-person and Pip-Boy textures load as before. Off by default; no quality
+  preset sets it and a benchmark does not read it. Read once at the start, so a change
+  applies at the next start. Kept in the INI as `1` or `0`. The test aid
+  `NVF_TEXTURE_STREAMING` (`1` on, `0` off) overrides the saved row for a run; it stays
+  off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. On a GPU that draws the world's materials
+  without bindless textures, streaming stays off whatever the row or the test aid asks, the
+  log says why, and the row is greyed ("Needs a GPU with bindless textures."); with no
+  render device it also stays off, with a warning. Not in the original.
+- More: docs/design/streaming-hitches.md
+- Registered in `engine/nvforever/src/texture_streaming.rs`
+
 ### `anisotropic`: Anisotropic filtering 16x
 
 - On the page: On: textures seen at a slant stay sharp further (16x instead of 8x). For
