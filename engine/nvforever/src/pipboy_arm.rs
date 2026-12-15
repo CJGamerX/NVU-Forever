@@ -930,8 +930,9 @@ type PointerPoseInputs<'w, 's> = (Query<'w, 's, Ref<'static, GlobalTransform>>, 
 type TouchPointerInput<'w> = (Option<Res<'w,nvf_play::pipboy::PointerPresentationChanged>>, Option<Res<'w,nvf_play::pad::pointer::PadPointer>>, Option<ResMut<'w,nvf_play::pipboy::touch_items::TouchItems>>, Option<Res<'w,nvf_play::ui_pointer::TouchUiCapture>>);
 
 /// The live Pip-Boy's arm is turned until its screen faces the eye (`GlanceFace`): the screen's posed normal
-/// against the ray to the eye, a step each frame, logged now and then. It turns while the arm comes up too, all
-/// the way each frame, so that the screen already faces the eye when the arm is in view.
+/// against the ray to the eye, a step each frame, logged now and then. It turns while the arm comes up too,
+/// measured as the whole turn from the screens that face the eye (`glance::face_rising`, #5935), so that the
+/// screen already faces the eye when the arm is in view.
 ///
 /// Run before the body is posed (`nvf_play::player::BodySet`), on the screen as the last frame's propagation
 /// placed it: that pose was made with the turn as it stands, so each step answers the turn it measured. Read
@@ -976,10 +977,16 @@ fn face_eye(
     match screen_shape.filter(|_| turning && admitted).and_then(|s| Some((s.middle()?, s.normal()))) {
         Some((centre, normal)) if normal.length_squared() > 1e-12 && centre.distance(at.translation()) < FACE_REACH => {
             let to_eye = (at.translation() - centre).normalize_or_zero();
-            let normal = if normal.dot(to_eye) < 0.0 { -normal } else { normal };
             let rot = at.rotation();
             let view = |v: Vec3| [v.dot(rot * Vec3::X), v.dot(rot * Vec3::Y), v.dot(rot * Vec3::Z)];
-            let (mut next, angle) = if up { nvf_play::pipboy::glance::face_step(*face, view(normal), view(to_eye), 0.35) } else { nvf_play::pipboy::glance::face_step_within(*face, view(normal), view(to_eye), 1.0, 1.3) };
+            // Up, either side of the screen is read (the turn brings it round); coming up, only a screen facing
+            // the eye, the rest left as it is (`glance::face_rising`).
+            let (mut next, angle) = if up {
+                let normal = if normal.dot(to_eye) < 0.0 { -normal } else { normal };
+                nvf_play::pipboy::glance::face_step(*face, view(normal), view(to_eye), 0.35)
+            } else {
+                nvf_play::pipboy::glance::face_rising(*face, view(normal), view(to_eye)).unwrap_or((*face, 0.0))
+            };
             // The screen's middle in the arm's frame about the eye: x right, y ahead (the view's -z), z up.
             let c = view(centre - at.translation());
             next.centre = [c[0], -c[2], c[1]];

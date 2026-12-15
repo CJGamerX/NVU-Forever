@@ -2150,6 +2150,37 @@ fn the_player_sees_a_body_in_the_cameras_view() {
     assert_eq!(call(&mut g, get_los, Some(PLAYER), &[r(ADULT_REF)]), 0.0);
 }
 
+/// #7056: a script's Look holds "until StopLook or the target leaves the loaded area"
+/// [documented: GECK wiki Look]. A target moved to another loaded cell keeps it; once its
+/// cell is no longer loaded the next frame lets the Look go. A Look on the player holds
+/// wherever the player goes.
+#[test]
+fn a_look_ends_when_its_target_leaves_the_loaded_cells() {
+    use fnv_game::functions::senses::Look;
+    let f = fixture();
+    let mut g = game(&f);
+    let (adult, child, player) = (FormId(ADULT_REF), FormId(CHILD_REF), FormId(PLAYER));
+    call(&mut g, 0x105C, Some(ADULT_REF), &[r(CHILD_REF), n(1.0)]);
+    call(&mut g, 0x105C, Some(CHILD_REF), &[r(PLAYER)]);
+    g.tick();
+    assert_eq!(g.script_look(adult), Some(Look { target: child, rotate_body: true }), "the target is in the loaded cell");
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+    // Moved from one loaded cell to another: the Look holds.
+    g.set_loaded([FormId(CELL), FormId(EXT_CELL)].into_iter().collect());
+    g.set_actor_place(child, Some(FormId(EXT_CELL)), [100.0, 100.0, 0.0], 0.0).unwrap();
+    g.tick();
+    assert_eq!(g.script_look(adult).map(|l| l.target), Some(child), "moved between loaded cells");
+    // Its cell unloaded: the Look ends at the next frame.
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    g.tick();
+    assert_eq!(g.script_look(adult), None, "the target left the loaded area");
+    assert!(g.body_looks().is_empty());
+    // The player as the target is always in the loaded area, whichever cells are loaded.
+    g.player_entered(Some(FormId(EXT_CELL)));
+    g.tick();
+    assert_eq!(g.script_look(child), Some(Look { target: player, rotate_body: false }));
+}
+
 #[test]
 fn show_repair_menu_opens_the_vendors_repair_services() {
     use fnv_game::repair::{RepairRequest, REPAIR_SERVICES_MENU};
@@ -2447,6 +2478,32 @@ fn player_heading_writes_record_pending_z_and_drain() {
     let z = g.take_player_heading().unwrap();
     assert!((z - 30.0f32.to_radians()).abs() < 1e-5);
     assert_eq!(g.take_player_heading(), None);
+}
+
+/// #6249: a `Disable 1` hold of a reference whose cell is not loaded ends when its cell
+/// loads, before its OnLoad could read GetDisabled 0 (the Bison Steve elevator's far
+/// destroy trigger); a reference in a cell already loaded keeps its hold.
+#[test]
+fn a_fade_out_hold_ends_when_its_cell_loads() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (disable, get_disabled) = (0x1022, 0x1023);
+    let acti = FormId(ACTI_REF);
+    // Loaded: the hold stands through another cell's load.
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    call(&mut g, disable, Some(ACTI_REF), &[n(1.0)]);
+    g.set_loaded([FormId(CELL), FormId(EXT_CELL)].into_iter().collect());
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 0.0, "held while its cell stays loaded");
+    assert!(g.script_looks.fading_out.contains_key(&acti));
+    call(&mut g, 0x1021, Some(ACTI_REF), &[n(0.0)]);
+    // Not loaded: GetDisabled 0 until the cell loads, then 1 at once, no frame passing.
+    g.set_loaded(Default::default());
+    call(&mut g, disable, Some(ACTI_REF), &[n(1.0)]);
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 0.0, "the hold starts as before");
+    g.set_loaded([FormId(CELL)].into_iter().collect());
+    assert_eq!(call(&mut g, get_disabled, Some(ACTI_REF), &[]), 1.0, "disabled as its cell loads");
+    assert!(g.script_looks.fading_out.is_empty());
+    assert!(g.script_looks.disabled_after_fade.contains(&acti));
 }
 
 /// MoveToMarkerWithFade: the reference stays while it fades out, then moves and fades in;

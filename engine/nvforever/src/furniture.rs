@@ -852,6 +852,17 @@ pub fn drive_actors(
                                 warn!("furniture: {:08X} gets off {:08X} without a clip: {why}", on.who.reference, on.plan.furniture);
                                 None
                             }
+                            // The furniture's own loop picked as its exit clip (a dealer
+                            // marker's one idle, SpecialIdle_NVBlackJack_DealerCycle) is not
+                            // played as one: a whole deal round would pass before the actor
+                            // stood. It is off at once, as from a seat with no exit clip
+                            // [observed: observer check 7147-wrangler-dealers-stand-at-marker,
+                            // run o38: the Atomic Wrangler's blackjack dealer stands, walks
+                            // about 35 units and sits again within a few seconds; #7147].
+                            None if on.plan.stay.as_ref().is_some_and(|s| s.name.eq_ignore_ascii_case(&c.name)) => {
+                                info!("furniture: {:08X}: its exit clip {} is the loop: off without it", on.who.reference, c.name);
+                                None
+                            }
                             None => Some(c),
                         });
                         info!("furniture: {:08X} gets off {:08X} by clip {}", on.who.reference, on.plan.furniture, clip.as_ref().map_or("none", |c| c.name.as_str()));

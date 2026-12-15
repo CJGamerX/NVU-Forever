@@ -424,8 +424,7 @@ Step 4c, first part (2026-10-10):
   aids (`--actor-pose bind`, `--actor-pose-time`, `--actor-walk-test`,
   `--actor-turn-test`, `--actor-weapon-test`), `--no-actors`, `--npc-travel` and
   `--npc-sit` keep them too. A message box a script opens holds the game, and with it
-  the actors, until the player answers it: at the start that is "Classic Pack items
-  added to inventory." on an install with the pre-order packs (in a 100-second run
+  the actors, until the player answers it: at the start that is the Classic Pack's items-added box on an install with the pre-order packs (in a 100-second run
   that left it open the clock went from 11:53 to 11:55). Smoke test:
   `NVF_PLAY_TEST_SCRIPT_MENUS=1 … --cell Goodsprings --play --hour 11.9 --run-seconds
   100`: 25 residents, 14 packages chosen, Easy Pete's noon walk into the saloon, exit 0;
@@ -456,7 +455,11 @@ actor that has arrived uses furniture when its package gives it some:
   reported GetSitting 3 in 7,395 samples; under EasyPeteHideInSaloonPackage in all 968];
 - a Sleep package: the nearest bed of the cell within the location's radius, anywhere
   in the cell for "in cell" [documented: Sleep Package; not seen in a capture: the
-  sleepers there were in unloaded cells and reported GetSleeping 0];
+  sleepers there were in unloaded cells and reported GetSleeping 0]. With a radius the
+  bed is on the actor's floor (within 200 units up or down); "in cell" takes every floor,
+  the nearest in three dimensions, so a bed on the actor's floor wins over one about as
+  far across a floor up [design, #7367; the same for a sandbox's objects and wander spots
+  of "in cell", `goal::on_reachable_floor`];
 - an Eat package: the nearest seat within 256 units [documented: "sitting down if
   furniture is available"; the distance is our choice].
 It is told to sit once it is drawn (`SitOn`); when its package changes, or ResetAI takes it

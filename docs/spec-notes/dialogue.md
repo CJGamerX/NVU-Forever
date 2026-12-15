@@ -1044,6 +1044,22 @@ Cobb's line (8.80 s, its voice file's length), Trudy's answer (3.85 s), bArgumen
 package 0010663E chosen, the conversation ended `no_links` after 2 lines. Before this
 section StartConversation with an actor was a stub, so the argument was never heard.
 
+**When Trudy is there** (#7257) [observed: FalloutNV.esm, the same tools, `fnvtool ai
+day`/`ai show`]. The three references are placed Initially Disabled (record flags 0x0C00).
+INFO 0015F8B6 is Sunny's last line of Back in the Saddle (VCG02LastObjective), and every way
+out of her tutorial reaches it through follow-ups: declining the geckos (0010A1E2), the wells
+(0010A1E3) or the campfire (0015D980) through 0015D97C, the campfire finished (VCG03's
+0015D9BE). The only other way in is Sunny's death: her OnDeath (GSSunnySmilesScript) sets
+`VFreeformGoodsprings.bAllowEnableTrudy`, and three trigger scripts (GSSaloonExitTriggerScript,
+GSSaloonTriggerScript, SunnySmilesTriggerSCRIPT) enable the three when the player walks in.
+So a player who skips Sunny, or takes the campfire part and never brings the ingredients,
+finds no Trudy and Ghost Town Gunfight (her line 00104C54, VMS16 5) cannot start; NVForever
+keeps that rule (owner review; observer check 7257-trudy-before-sunny asks the original).
+Until `VFreeformGoodsprings.TrudyToBar` is 1 (her lines, Joe Cobb's package 0010663E) she has
+no valid package and stays where she is placed; then she keeps the bar 8-20 and is in
+GSHouseInterior01 20-8. Smoke `trudy-after-sunny-declined` and `trudy-after-sunny-night`
+play the chain by day and by night.
+
 **A Dialogue package's Say To line to another actor leads on** (issue #2229,
 `Game::say_package_line`): when the line is a Conversation line, once it ends and its
 SayToDone blocks ran the two go on as above (`Game::next_conversation_line`: its next
@@ -1402,6 +1418,8 @@ conversations and the end at VCG01 200.
 ## Wave 6D-9 Live Observations (2026-11-25)
 
 - **Live `SayTo` state, `GetTalkedToPC` / `GetTalkedToPCParam`, and ShowOff `SayTo_Get*`** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)` + `ShowOffNVSE Plugin 184`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_13_say_sayto_talking_emotion_and_talkedtopc`: `PROBE|w6d9_13_say_sayto_talking_emotion_and_talkedtopc|tpc(0,0,d=0,0)|t1(tk=0->1,tpc=0,e=0)|st1(1,1,0,0)|dg(0,0,0)|t2(tk=0,e=0,tpc=0,top=1,inf=1)`]: confirms `SayTo` sets `IsTalking == 1`, populates `SayTo_GetTopic` and `SayTo_GetTopicInfo` (`st1(1,1,0,0)`), leaves `GetTalkedToPC == 0` (`tpc=0`), and leaves `GetDialogueSpeaker`/`Target`/`Subject` null outside DialogueMenu (`dg(0,0,0)`).
+- **GetDialogueSubject between actors** [hypothesis, #7074]: the speaker of the line being said, since who started a conversation between actors is not kept past its first line, whose speaker it is (`nvse_actor.rs` `dialogue_roles`). Open: a capture of Subject during an NPC-to-NPC conversation.
+- **GetDialogueSpeaker while the player chooses** [hypothesis, #7074]: the player's partner throughout, the player saying no line of its own (`nvse_actor.rs` `dialogue_roles`). Open: the values while the topic list is shown are not captured.
 - **`GetActorVoiceType`, `GetLastHitCritical`, and `GetDisposition` baseline** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9` + `JIP LN NVSE 57.30 (5730)`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_23_disposition_mod_clamps_voice_and_lasthitcrit`: `PROBE|w6d9_23_disposition_mod_clamps_voice_and_lasthitcrit|disp(35,50=35,+80=35,-200=35)|vt(c1=1,c0=0,d1=1)|lhc(p=0,n=0)`; observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9p3_23_moddisposition_clamps_doc`: `PROBE|w6d9p3_23_moddisposition_clamps_doc|doc(35,50=35,+80=35,-200=35,rest=35)`]: confirms `GetActorVoiceType` returns `VTYP` for `GSChet` and `DocMitchell`, `GetLastHitCritical` starts at `0`, and `GetDisposition` reads `35` on both NPCs during initial chargen frame.
 
 ### Crocker's embassy force-greet in the NCR walkthroughs

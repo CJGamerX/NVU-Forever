@@ -367,6 +367,17 @@ the bullet and note the ruling in the spec it links to.
   The strength (10.5 dB, 1 kHz) is a first guess to tune by ear
   ([audio §14.8](spec-notes/audio.md)).
 
+- **Companions leave alone a coward a script set on you (#6091).** [design] When a
+  script starts a Cowardly actor's fight with you and you did nothing to it (the Silver
+  Rush intro's customer, made to run out that way), Boone, ED-E and the others no longer
+  shoot it, and it is not set on them either, so its friends (the Van Graffs) are not
+  drawn into a fight with your companions. A brave actor a script sets on you (General
+  Oliver) is still fought, and one you hit is fair game. Choices: (a) keep it; (b)
+  companions fight anyone a script sets on you, as before. Powder Gangers stay hostile
+  after a console reputation change: their enmity is the game's own one-shot script
+  (Vilified), not ours. Observer check 6091-companions-scripted-fights-and-console-reputation
+  asks the original ([followers §3](design/followers.md)).
+
 - **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take
   through the Quick Loot box is said as a script's AddItem says it: "Stimpak added" for
   each stack, or "N items added (M in all)" for four stacks or more in one take. Two
@@ -985,6 +996,14 @@ the bullet and note the ruling in the spec it links to.
   seen. Ruling otherwise: such corpses are shown dead without a ragdoll (no physics, no
   fall-through warnings from them) ([physics §4.3](spec-notes/physics.md),
   [dead-on-spawn §3](spec-notes/dead-on-spawn.md))
+- **Trudy and Joe Cobb appear only once Sunny's tutorial is over (#7257).** [observed:
+  FalloutNV.esm] Both start disabled; only Sunny's last line (0x0015F8B6, reached from every
+  way out of Back in the Saddle and the campfire) or Sunny's death enables them. A player who
+  skips Sunny, or takes the campfire part and never brings the ingredients, finds no Trudy,
+  so Ghost Town Gunfight never starts (a player report). NVForever keeps the data's rule;
+  smoke `trudy-after-sunny-declined`/`-night` show the chain works. Ruling otherwise: enable
+  them on the player's first entry into the saloon after leaving Doc Mitchell. Observer check
+  7257-trudy-before-sunny asks the original ([dialogue §5.1](spec-notes/dialogue.md)).
 
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 

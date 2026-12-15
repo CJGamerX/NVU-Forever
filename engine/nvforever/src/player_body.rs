@@ -495,6 +495,12 @@ pub(crate) fn arms_material(materials: &mut Assets<NifMaterial>, m: &Handle<NifM
     materials.add(copy)
 }
 
+/// Depth bias for the first-person arms shade cascade (`ARMS_SHADE_REACH = 256` u,
+/// `texel_size ≈ 0.11–0.22` u): ~4 mm (~1.3–2.5 texels) so close-up fingers, iron sights,
+/// and weapon rails do not detach as they would under world-scale `SUN_DEPTH_BIAS` (#6216)
+/// [design].
+pub const ARMS_SHADE_DEPTH_BIAS: f32 = 0.28;
+
 /// Test aid `NVF_PLAY_TEST_NO_ARMS_SHADE=1`: no [`ArmsShade`] light, for measuring what it
 /// costs (#1374; docs/design/frame-rate-audit.md §1).
 fn no_arms_shade() -> bool {
@@ -551,7 +557,13 @@ fn shade_light(
         commands.spawn((
             Name::new("Arms shade light"),
             ArmsShade,
-            DirectionalLight { color: sun_light.color, illuminance, shadow_maps_enabled: true, ..default() },
+            DirectionalLight {
+                color: sun_light.color,
+                illuminance,
+                shadow_maps_enabled: true,
+                shadow_depth_bias: ARMS_SHADE_DEPTH_BIAS,
+                ..default()
+            },
             cascades,
             RenderLayers::from_layers(&[0, ARMS_LAYER, BODY_LAYER]),
             // On the current seamless doors place's slot (place_layers.rs).
@@ -5391,11 +5403,11 @@ fn drive_body(
     mut transforms: Query<&mut Transform>,
     mut visibility: Query<&mut Visibility>,
     mut anim: ResMut<WeaponAnim>,
-    (furniture, mut idles, mut seat, (mut pip, glance, mut check, glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
+    (furniture, mut idles, mut seat, (mut pip, glance, mut check, mut glance_face), cams, first_fov, limbs, (death, knock), (zoom, combat, script, mut true_sights, scope, scope_overlay, mut lens3d, lens_sway), (ahead, mut lunge, s1st, vats, inertia, mut blows, photo)): (
         Res<crate::furniture::BodyOverride>,
         ResMut<PlayerIdles>,
         ResMut<nvf_play::furniture::PlayerSeat>,
-        (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, Res<nvf_play::pipboy::glance::GlanceFace>),
+        (ResMut<nvf_play::pipboy::PipBoy>, Res<nvf_play::pipboy::glance::Glance>, ResMut<crate::pipboy_check::PlayerCheck>, ResMut<nvf_play::pipboy::glance::GlanceFace>),
         Query<&Projection, With<nvf_play::PlayerCamera>>,
         (Option<Res<nvf_play::free_cam::FirstPersonFov>>, Option<Res<crate::Args>>, Option<Res<nvf_play::pipboy::touch_presentation::PipBoySize>>, Option<Res<crate::split::view::HalfAspect>>),
         Option<Res<nvf_play::combat::PlayerLimbs>>,
@@ -5561,6 +5573,21 @@ fn drive_body(
 
     let script_scale = sim.as_deref().and_then(|s| s.script_scale(FormId::PLAYER_REF.0)).unwrap_or(1.0).max(nvf_play::sim::MIN_DRAWN_SCALE);
     let third_view = control.third_person_view();
+    if seat.seated && furniture.0.is_none() {
+        // Vehicle-mounted seat without a furniture animation clip: suppress the headless
+        // first-person own-body rig so it never stands awkwardly on the vehicle chassis.
+        player.body_eye = None;
+        view.pivot = None;
+        m.head.pivot_reset();
+        anim.ready = false;
+        anim.muzzle = None;
+        anim.casing = None;
+        state.muzzle_entity = None;
+        state.casing_entity = None;
+        state.weapon_aim = None;
+        show_rigs(body, &mut commands, &mut visibility, Seen { body: false, head: false, arms: false, weapon: false }, false, hidden);
+        return;
+    }
     if let Some(o) = furniture.0.as_ref() {
         // On furniture: the third-person body plays the furniture's clip where the
         // furniture has it. In first person the view is that body's eye and the body is
@@ -6260,6 +6287,8 @@ fn drive_body(
                 shift = at * ease;
                 if !full {
                     turn = Quat::IDENTITY.slerp(Quat::from_rotation_z(glance_face.yaw) * Quat::from_rotation_x(glance_face.pitch), ease);
+                    // What of the turn the pose lacks, for the screen's measure (`GlanceFace::lag`, #5935).
+                    glance_face.bypass_change_detection().lag = 1.0 - ease;
                     // Turned about the screen's middle: the shift moves with it, the middle stays.
                     let (c, base) = (Vec3::from(glance_face.centre), Vec3::new(shift.x, 0.0, shift.y));
                     let moved = turn * (base - c) + c;

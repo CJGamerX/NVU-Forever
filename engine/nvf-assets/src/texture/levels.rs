@@ -81,9 +81,14 @@ pub fn read(data: &GameData, from: &ImageSource, drawn: &Drawn, tested: bool) ->
 }
 
 fn read_within(data: &GameData, from: &ImageSource, drawn: &Drawn, tested: bool, most: usize) -> Result<Texture, Lost> {
+    levels(&file_bytes(data, &from.path, most)?, from.usage, drawn, tested)
+}
+
+/// Read once when several drawn views need different levels or samplers of the same file.
+pub fn file_bytes(data: &GameData, path: &str, most: usize) -> Result<Vec<u8>, Lost> {
     // Guarded as the decode is: the test aid's broken files panic in the read.
-    match guarded(|| Ok(data.read_at_most(&from.path, most, most))) {
-        Ok(Some(Ok(bytes))) => levels(&bytes, from.usage, drawn, tested),
+    match guarded(|| Ok(data.read_at_most(path, most, most))) {
+        Ok(Some(Ok(bytes))) => Ok(bytes),
         Ok(Some(Err(e))) => Err(match e.kind() {
             ErrorKind::FileTooLarge => Lost::TooLarge(e.to_string()),
             ErrorKind::NotFound => Lost::Missing,

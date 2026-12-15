@@ -851,9 +851,36 @@ fn a_skeleton_part_poses_its_collision_from_the_first_entries() {
     assert!(prepare::pose_stored(&tree, &bones, &mut objects));
     assert_eq!(objects[0].node_transform.translation, [5.0, 0.0, 0.0], "entry 0");
     assert_eq!(objects[1].node_transform.translation, [15.0, 0.0, 0.0], "entry 0 + entry 1");
-    // A single body with several entries is refused (which one is meant is ambiguous).
+    // A single body below the root with several entries is refused (which one is meant is
+    // ambiguous).
     let mut one = vec![standing[0].clone()];
     assert!(!prepare::pose_stored(&tree, &bones, &mut one));
+}
+
+/// A body on the mesh root keeps the reference's place; the bodies below it take their
+/// entries (issue #6068: the globe, whose first entry holds the reference's own world
+/// place). A model whose only body is on the root is left as the file has it.
+#[test]
+fn a_body_on_the_root_stays_with_the_reference() {
+    use fnv_collide::nif::{NodeTree, Similarity};
+    use fnv_world::xrgd::Bone;
+    let at = |t: [f32; 3]| Similarity { iso: Iso { translation: t, rotation: Iso::IDENTITY.rotation }, scale: 1.0 };
+    // Root 0 (the stand's body) → ball 1, 17 up.
+    let tree = NodeTree::from_nodes([(0, None, Similarity::IDENTITY), (1, Some(0), at([0.0, 0.0, 17.0]))]);
+    let body = |block: usize, z: f32| CollisionObject { node: Some(format!("n{block}")), node_block: block, node_transform: Iso { translation: [0.0, 0.0, z], rotation: Iso::IDENTITY.rotation }, ..object(4.0, Motion::Dynamic) };
+    let file = vec![body(0, 0.0), body(1, 17.0)];
+    let world = Bone { position: [1000.0, -2000.0, 500.0], angles: [0.0, 0.0, 0.7] };
+    let tilted = Bone { position: [0.0, 0.0, 17.0], angles: [0.5, 0.0, 0.0] };
+    let mut objects = file.clone();
+    assert!(prepare::pose_stored(&tree, &[world, tilted], &mut objects));
+    assert_eq!(objects[0].node_transform, Iso::IDENTITY, "the stand stays at the reference");
+    assert_eq!(objects[1].node_transform.translation, [0.0, 0.0, 17.0]);
+    assert_eq!(objects[1].node_transform.rotation, tilted.rotation(), "the ball takes its entry under the root");
+    // One body on the root with three entries (the unlit office light): nothing to pose,
+    // left as the file has it.
+    let mut lone = vec![file[0].clone()];
+    assert!(!prepare::pose_stored(&tree, &[world, tilted, tilted], &mut lone));
+    assert_eq!(lone, vec![file[0].clone()]);
 }
 
 /// A small creature's character is its own size, a person's the player's (playtest list

@@ -1365,6 +1365,8 @@ fn something_else_fighting_the_player_breaks_the_conversation_off_after_the_line
     let mut g = game(&f);
     g.coop_game = true;
     g.world_runs_in_menu = true;
+    // The fighter is in the player's own (loaded) cell: a fight beside the player (#6143).
+    g.loaded_cells.insert(FormId(CELL));
     assert_eq!(g.start_dialogue(actor(), Some(FormId(T_STAGE))), Ok(FormId(L_STAGE)));
     g.frames(5);
     g.start_combat(other, FormId::PLAYER_REF);

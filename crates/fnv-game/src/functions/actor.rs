@@ -123,8 +123,9 @@ pub fn inspect_actor_value(g: &Game, actor: FormId, code: u16) -> Result<f64, St
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }
-    Ok(inspect_actor_value_base(g, actor, code)? + modifier(g, actor, code)
-        + temporary(g, actor, code) + damage_signed(code, damage(g, actor, code)))
+    let raw = inspect_actor_value_base(g, actor, code)? + modifier(g, actor, code)
+        + temporary(g, actor, code) + damage_signed(code, damage(g, actor, code));
+    Ok(g.fold_codemod_av_layers(actor, code, raw))
 }
 
 /// The permanent value of an actor value (GetPermanentActorValue): base plus permanent
@@ -267,9 +268,10 @@ pub(crate) fn sync_carry(g: &mut Game, actor: FormId, code: u16) {
     g.world.set_carry_bonus(actor, capacity - formula as f64);
 }
 
-/// The temporary modifier of an actor value (active effects).
+/// The temporary modifier of an actor value (active effects + non-serialized codemod effects).
 pub fn temporary(g: &Game, actor: FormId, code: u16) -> f64 {
     g.extra.get(&actor).and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0)
+        + g.codemod_av_temporary.get(&(actor, code)).copied().unwrap_or(0.0)
 }
 
 /// Change an effect's modifier and commit its bookkeeping before notifying scripts.
@@ -311,13 +313,29 @@ pub fn restore(g: &mut Game, actor: FormId, code: u16, amount: f64) {
 /// The player's XP is the experience the game keeps [observed: data3, GetActorValue XP
 /// reads RewardXPExact's 5 at once].
 pub fn actor_value(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String> {
+    current_value(g, actor, code, true)
+}
+
+/// Vanilla writes and their watchers use the native pools even while a guest changes the readback.
+fn underlying_current(g: &mut Game, actor: FormId, code: u16) -> Result<f64, String> {
+    current_value(g, actor, code, false)
+}
+
+fn current_value(g: &mut Game, actor: FormId, code: u16, include_codemods: bool) -> Result<f64, String> {
     if let Some(v) = acting_value(g, actor, code) {
         return Ok(v);
     }
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }
-    Ok(permanent(g, actor, code)? + temporary(g, actor, code) + damage_signed(code, damage(g, actor, code)))
+    let permanent = permanent(g, actor, code)?;
+    let temp = if include_codemods {
+        temporary(g, actor, code)
+    } else {
+        g.extra.get(&actor).and_then(|e| e.av_temporary.get(&code)).copied().unwrap_or(0.0)
+    };
+    let raw = permanent + temp + damage_signed(code, damage(g, actor, code));
+    Ok(if include_codemods { g.fold_codemod_av_layers(actor, code, raw) } else { raw })
 }
 
 /// The current value within the range the game calculates with (S.P.E.C.I.A.L. 1–10,
@@ -461,10 +479,10 @@ pub fn set_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Strin
 /// 11), -1 (11, 11, 10)].
 fn watched(g: &mut Game, ctx: &Ctx, a: &Args, f: fn(&mut Game, &Ctx, &Args) -> Result<Value, String>) -> Result<Value, String> {
     let target = ctx.subject().ok().zip(a.code(0).ok()).filter(|_| g.jg8_listening(crate::nvse_jg8::Ev::NpcActorValue));
-    let before = target.and_then(|(r, c)| actor_value(g, r, c).ok());
+    let before = target.and_then(|(r, c)| underlying_current(g, r, c).ok());
     let out = f(g, ctx, a)?;
     if let (Some((r, c)), Some(old)) = (target, before) {
-        if let Ok(new) = actor_value(g, r, c) {
+        if let Ok(new) = underlying_current(g, r, c) {
             if new != old {
                 g.jg8_actor_value(r, c, old, new);
             }
@@ -497,7 +515,7 @@ pub fn restore_actor_value_watched(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<
 pub fn force_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let code = a.code(0)?;
-    let diff = a.num(1)? - actor_value(g, r, code)?;
+    let diff = a.num(1)? - underlying_current(g, r, code)?;
     // God mode: not lowering the player's Health or a limb ([`god_keeps_whole`]).
     if diff < 0.0 && god_keeps_whole(g, r, code) {
         return none();
@@ -1078,7 +1096,7 @@ pub fn set_player_teammate(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
 
 pub fn get_player_teammate(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    yes(r != FormId::PLAYER_REF && g.extra.get(&r).is_some_and(|e| e.teammate))
+    yes(g.has_teammate_flag(r))
 }
 
 /// 1 for an actor whose race has the Child flag (RACE DATA) [documented: catalogue
@@ -1620,8 +1638,11 @@ pub fn set_level(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 
 /// How many actors are the player's teammates now [documented: catalogue summary].
 pub fn get_player_teammate_count(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
-    let n = g.extra.iter().filter(|(_, e)| e.teammate && !e.dead).count();
-    Ok(Value::Num(n as f64))
+    let native = g.extra.values().filter(|e| e.teammate && !e.dead).count();
+    let mod_only = g.companions.mod_companions.keys().filter(|&&actor| {
+        !g.extra.get(&actor).is_some_and(|e| e.teammate || e.dead)
+    }).count();
+    Ok(Value::Num((native + mod_only) as f64))
 }
 
 /// `ResetHealth`: the actor's health is restored and its crippled limbs cured: the

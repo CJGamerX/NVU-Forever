@@ -654,6 +654,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
             .add_systems(Update, (track_place, hand_over_on_load, tell_failed_join.after(connect::poll).after(take_events)))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
+            .add_systems(Update, replication::mines_out.after(nvf_play::PlaySet::Activation))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)))
             .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)))
             .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate))
@@ -4556,7 +4557,7 @@ fn downed_body(
 
 /// Where a reference is in this game's world, as [`net::NpcState::space`] tells it: its
 /// interior cell, or the worldspace of its exterior cell; 0 when it has no cell.
-fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
+pub(crate) fn space_of_ref(world: &fnv_sim::World, r: FormId) -> u32 {
     let cell = world.peek(r).and_then(|s| s.cell).or_else(|| world.placed.get(r).and_then(|p| p.cell));
     cell.map_or(0, |c| world.placed.world_of(c).map_or(c.0, |w| w.0))
 }

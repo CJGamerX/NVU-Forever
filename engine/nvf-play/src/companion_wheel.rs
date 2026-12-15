@@ -346,7 +346,7 @@ fn open(
         (buttons, unavailable)
     });
     let base = sim.base_of(c.0).unwrap_or(c);
-    let name = sim.name(base).map(str::to_string).unwrap_or_else(|| rt.game.data.name(c));
+    let name = sim.name(base).map(std::borrow::Cow::into_owned).unwrap_or_else(|| rt.game.data.name(c));
     info!("companion wheel: open on {} ({}) (MenuMode {}): {}", rt.game.data.name(c), name, fnv_game::companion_wheel::MENU_CODE, describe(&buttons));
     stats.opened += 1;
     screen.0 = Some(Session { companion: c, name, buttons, unavailable, selected: None, exit_hover: false, fresh: true, refreshed: time.elapsed_secs() });

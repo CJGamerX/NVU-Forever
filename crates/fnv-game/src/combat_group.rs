@@ -91,6 +91,11 @@ pub enum PostKind {
     /// A melee fighter's dodge, left, right, back or forward of the line to its target,
     /// walked for the style's dodge timer (docs/design/combat-ai.md §17.1).
     Dodge,
+    /// Out of its target's sight and line of fire behind cover, its target out of its
+    /// reach (docs/design/combat-ai.md §24, #5260): the run there, turned the way it goes.
+    Hide,
+    /// Away from a target out of its reach, with nowhere to hide from it (§24).
+    Withdraw,
     /// A run out of a live grenade's blast (§17.7).
     Evade,
 }
@@ -108,10 +113,31 @@ impl PostKind {
             PostKind::Advance => "a bound to cover",
             PostKind::Guard => "a guard place",
             PostKind::Dodge => "a dodge",
+            PostKind::Hide => "a hiding place from a target out of reach",
+            PostKind::Withdraw => "a move away from a target out of reach",
             PostKind::Evade => "a run from a grenade",
         }
     }
 }
+
+/// A fighter's target is out of its reach (docs/design/combat-ai.md §24, #5260) [design:
+/// the original's handling of an unreachable target is not documented]: its chase found
+/// no way to the target, or only a way that ends beyond the distance it attacks from,
+/// twice in a row. It stays so until a way that ends within that distance is found again
+/// (`fnv_ai::alert` looks every [`REACH_PROBE_SECONDS`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OutOfReach {
+    pub target: FormId,
+    /// When it was found out of reach (game seconds).
+    pub since: f64,
+    /// When the AI looks for a way to it again (game seconds).
+    pub probe_at: f64,
+}
+
+/// While a fighter's target is out of its reach, a way to it is looked for this often,
+/// seconds [design: the chase's first wait for a way, `fnv_ai::alert::NO_WAY_RETRY_SECONDS`,
+/// without its doubling: a target that comes down is gone for at most this long].
+pub const REACH_PROBE_SECONDS: f64 = 2.0;
 
 /// Where the combat AI wants a fighter to stand, facing its target.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -254,6 +280,9 @@ pub struct Tactics {
     /// Where the combat AI wants fighters to stand.
     pub posts: BTreeMap<FormId, Post>,
     pub flights: BTreeMap<FormId, Flight>,
+    /// Fighters whose target is out of their reach ([`OutOfReach`], set by the AI's chase,
+    /// `fnv_ai::alert`): the combat AI has them hide instead of closing in (§24).
+    pub out_of_reach: BTreeMap<FormId, OutOfReach>,
     /// Confidence levels gained in this fight.
     pub boosts: BTreeMap<FormId, u8>,
     /// Complete searches each actor has made for each alarm owner.
@@ -262,6 +291,9 @@ pub struct Tactics {
     pub started: BTreeMap<FormId, f64>,
     pub notes: Vec<GroupNote>,
     pub settings: Option<GroupSettings>,
+    /// The [`fnv_sim::World::settings_generation`] `settings` were read at: a game
+    /// setting changed since (SetNumericGameSetting, `setgs`) reads them again (#7365).
+    pub settings_generation: u64,
 }
 
 impl Tactics {
@@ -270,6 +302,7 @@ impl Tactics {
         self.strengths.remove(&actor);
         self.posts.remove(&actor);
         self.flights.remove(&actor);
+        self.out_of_reach.remove(&actor);
         self.boosts.remove(&actor);
         self.searched.retain(|(a, _), _| *a != actor);
         self.started.remove(&actor);
@@ -326,6 +359,11 @@ pub struct FleeCheck {
 
 impl Game<'_> {
     pub fn group_settings(&mut self) -> GroupSettings {
+        let generation = self.world.settings_generation();
+        if self.awareness.tactics.settings_generation != generation {
+            self.awareness.tactics.settings_generation = generation;
+            self.awareness.tactics.settings = None;
+        }
         match self.awareness.tactics.settings {
             Some(s) => s,
             None => {

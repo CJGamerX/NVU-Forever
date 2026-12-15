@@ -463,7 +463,7 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             hidden += 1;
             continue;
         }
-        let kind = it.map(|i| i.kind);
+        let kind = it.as_ref().map(|i| i.kind);
         let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| extra.condition_or_whole());
         // Groups of one item come together (`Inventory::groups`); live units are a row of
         // their own.
@@ -478,13 +478,13 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             at,
             name: if extra.live { live_name(name) } else { name },
             count,
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
             kind,
             equipped: extra.equipped,
             quest: false, // below, once the inventory is no longer borrowed
             condition: at,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
             bartered: false, loaded: false, dim: false,
             mods: extra.mods,
@@ -517,20 +517,20 @@ fn add_dropped_beside(world: &World<'_>, holder: FormId, l: &mut Listing) {
         if !shown(forms, s.base, false) {
             continue;
         }
-        let kind = it.map(|i| i.kind);
+        let kind = it.as_ref().map(|i| i.kind);
         let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| s.extra.condition_or_whole());
         let row = Row {
             item: s.base,
             at,
             name: modded_name(display_name(forms, s.base), s.extra.mods),
             count: s.count.max(1),
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
             kind,
             equipped: false,
             quest: world.is_quest_item(s.base),
             condition: at,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
             bartered: false, loaded: false, dim: false,
             mods: s.extra.mods,
@@ -1247,8 +1247,8 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
             continue;
         }
         let it = forms.item(item);
-        l.weight += f64::from(it.and_then(|i| i.weight).unwrap_or(0.0)) * f64::from(count);
-        l.value += it.and_then(|i| i.worth()).unwrap_or(0) as i64 * count as i64;
+        l.weight += f64::from(it.as_ref().and_then(|i| i.weight).unwrap_or(0.0)) * f64::from(count);
+        l.value += it.as_ref().and_then(|i| i.worth()).unwrap_or(0) as i64 * count as i64;
         if let Some(row) = l.rows.iter_mut().find(|row| row.item == item && row.at.is_none() && row.mods == 0) {
             row.count += count;
             continue;
@@ -1258,13 +1258,13 @@ fn add_owned_loose(world: &World<'_>, merchant: FormId, l: &mut Listing) {
             at: None,
             name: display_name(forms, item),
             count,
-            weight: it.and_then(|i| i.weight),
-            value: it.and_then(|i| i.worth()),
-            kind: it.map(|i| i.kind),
+            weight: it.as_ref().and_then(|i| i.weight),
+            value: it.as_ref().and_then(|i| i.worth()),
+            kind: it.as_ref().map(|i| i.kind),
             equipped: false,
             quest: world.is_quest_item(item),
             condition: None,
-            icon: it.and_then(|i| i.icon.clone()),
+            icon: it.as_ref().and_then(|i| i.icon.clone()),
             price: None,
             bartered: false,
             loaded: false,
@@ -1584,7 +1584,7 @@ impl MenuModel {
                 }
                 let forms = world.forms;
                 let all = l.rows.len();
-                l.rows.retain(|r| self.category[side as usize].holds_item(r.kind, forms.item(r.item)));
+                l.rows.retain(|r| self.category[side as usize].holds_item(r.kind, forms.item(r.item).as_deref()));
                 self.filtered[side as usize] = all - l.rows.len();
                 if side == Side::Container && self.steal.as_ref().is_some_and(|s| !s.worn) {
                     l.rows.retain(|r| !r.equipped);
@@ -2048,7 +2048,7 @@ impl MenuModel {
                     // The player's Barter Prices by Kind tweak: the merchant's things are
                     // bought, the player's sold [design: docs/design/tweaks.md].
                     let kind = kind_mults.map_or(1.0, |k| {
-                        let water = world.forms.get(r.item).and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
+                        let water = world.forms.get(r.item).as_deref().and_then(|f| f.edid.as_deref()).is_some_and(|e| e.eq_ignore_ascii_case(PURIFIED_WATER));
                         k.of(side == Side::Container, r.kind, water)
                     });
                     // The player's tweak puts a price on things that are worth nothing [design: docs/design/tweaks.md].
@@ -2089,7 +2089,7 @@ impl MenuModel {
         for side in [Side::Container, Side::Player] {
             let i = side as usize;
             let mut rows = std::mem::take(&mut shown[i]);
-            rows.retain(|r| self.category[i].holds_item(r.kind, world.forms.item(r.item)));
+            rows.retain(|r| self.category[i].holds_item(r.kind, world.forms.item(r.item).as_deref()));
             sort_rows(&mut rows);
             let value = rows.iter().map(|r| r.value.unwrap_or(0) as i64 * r.count as i64).sum();
             self.lists[i] = Listing { rows, weight: weights[i], value, hidden: 0 };
@@ -2883,7 +2883,7 @@ pub fn nearest_container(
                 Some(s) => (s.base, s.pos, s.deleted()),
                 None => (p.base, p.pos, false),
             };
-            let is_container = matches!(forms.get(base).map(|b| &b.data), Some(BaseData::Container(_)));
+            let is_container = matches!(forms.get(base).as_deref().map(|b| &b.data), Some(BaseData::Container(_)));
             let present = !gone && world.is_enabled(p.id).unwrap_or(true);
             let d = ((at[0] - pos[0]).powi(2) + (at[1] - pos[1]).powi(2) + (at[2] - pos[2]).powi(2)).sqrt();
             (is_container && present).then_some((p.id, d))

@@ -3422,6 +3422,7 @@ fn object_name(sim: &SimState, script: Option<&ScriptState>, object: u32) -> Str
     sim.ref_shown_name(game, object)
         .filter(|s| !s.is_empty())
         .or_else(|| sim.base_of(object).and_then(|b| sim.name(b)).filter(|s| !s.is_empty()))
+        .as_deref()
         .unwrap_or("?")
         .to_string()
 }

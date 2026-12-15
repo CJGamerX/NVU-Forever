@@ -1590,6 +1590,60 @@ fn allies_do_not_take_up_a_disabled_actors_scripted_fight() {
 }
 
 #[test]
+fn a_teammate_leaves_a_cowards_scripted_fight_alone() {
+    // #6091: the Silver Rush intro's StartCombat on the player (INFO 0x0012423E), given
+    // to the Cowardly customer, drew
+    // Boone and ED-E on him, then on the Van Graffs who took up his fight. A teammate
+    // leaves alone an actor whose only fight with the player is a StartCombat on a player
+    // it would leave alone, and that flees from every fight; a brave one, or one the
+    // player hit, it still fights.
+    const SET_AV: u16 = 0x100F;
+    let f = fixture();
+    let (own, loafer, player) = (FormId(OWN_REF), FormId(LOAFER_REF), FormId::PLAYER_REF);
+    let confidence = |g: &mut Game, c: f64| call(g, SET_AV, OWN_REF, &[ArgValue::Enum(av::CONFIDENCE), ArgValue::Value(Value::Num(c))]);
+    let mut g = game(&f);
+    only_near(&mut g, &[OWN_REF, LOAFER_REF]);
+    g.extra.entry(loafer).or_default().teammate = true;
+    confidence(&mut g, 0.0);
+    assert!(!g.would_attack(own, player) && !g.would_attack(loafer, own));
+    g.start_combat(own, player);
+    assert!(g.would_attack(own, player) && g.unprovoked_scripted_fight(own, player));
+    assert!(g.harmless_scripted_foe(own));
+    assert!(!g.would_attack(loafer, own), "the coward's scripted fight is left alone");
+    assert_eq!(g.hostility_reason(loafer, own), None);
+    // Its fight is with the player alone: it is not set on the teammate either, so its
+    // allies have no fight against the teammate to take up.
+    assert!(!g.would_attack(own, loafer));
+    // Nor taken up by the teammates' assistance once it has the player as its target.
+    g.observe_threat(own, player, &Detection { value: 50.0, band: Band::Detected, ..Default::default() }, [500.0, 0.0, 0.0]);
+    g.detection.pairs.insert((loafer, player), (Detection { value: 5.0, band: Band::Detected, ..Default::default() }, g.time));
+    assert_eq!(g.teammates_assist(), 0);
+    // Cornered at its flee spot it turns to fight (its rating raised in this fight): still
+    // a coward a script set on the player (smoke companion-silver-rush-intro-calm).
+    g.awareness.tactics.boosts.insert(own, 1);
+    assert!(!g.always_flees(own) && g.harmless_scripted_foe(own));
+    assert!(!g.would_attack(loafer, own));
+    g.awareness.tactics.boosts.remove(&own);
+    // A brave one a script set on the player is fought (General Oliver, #2794).
+    confidence(&mut g, 2.0);
+    assert!(!g.harmless_scripted_foe(own));
+    assert!(g.would_attack(loafer, own));
+    assert_eq!(g.hostility_reason(loafer, own), Some(fnv_game::awareness::Hostile::DefendsThePlayer));
+    // The coward the player hit (as in unprovoked_scripted_fights_draw_no_allies): the
+    // teammate fights it.
+    let mut g = game(&f);
+    only_near(&mut g, &[OWN_REF, LOAFER_REF]);
+    g.extra.entry(loafer).or_default().teammate = true;
+    confidence(&mut g, 0.0);
+    g.start_combat(own, player);
+    assert!(g.harmless_scripted_foe(own));
+    g.attacked_by(own, player);
+    assert!(g.hurt_by(own, player, [500.0, 0.0, 0.0]));
+    assert!(!g.harmless_scripted_foe(own));
+    assert!(g.would_attack(loafer, own));
+}
+
+#[test]
 fn an_actor_hostile_by_its_records_is_helped_after_a_start_combat_too() {
     // #2520: the rule leaves alone a fight the actor would have started anyway.
     let f = fixture();
@@ -2374,6 +2428,38 @@ fn attacking_an_evil_factions_member_alerts_its_members_in_the_area() {
         let mut g = game(&f);
         assert!(g.attacked_by(own, player));
         assert!(!g.would_attack(helper, player));
+    }
+}
+
+/// #7368: a friend or ally of the player in an Evil faction that a script told to ignore
+/// friendly hits (SetIgnoreFriendlyHits 1) ignores the player's hits: no area alert, no
+/// grudge. Without the flag the area alert stands as before (#1538).
+#[test]
+fn ignoring_friendly_hits_skips_an_evil_factions_area_alert() {
+    use fnv_game::crime::faction_flags::EVIL;
+    use fnv_game::provocation::{ALLY, FRIEND};
+    const SET_ALLY: u16 = 0x1079;
+    let player = FormId::PLAYER_REF;
+    let (own, helper) = (FormId(OWN_REF), FormId(HELPER_REF));
+    let mut f = fixture();
+    f.data.faction_flags.insert(FormId(RATS), EVIL);
+    for ignores in [true, false] {
+        let mut g = game(&f);
+        only_near(&mut g, &[OWN_REF, HELPER_REF]);
+        // The rats, an Evil faction here, are the player's faction's allies.
+        let ctx = Ctx { unit: "test".into(), opcode: SET_ALLY, on: None, self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[form(RATS), form(PLAYER_FACTION), ArgValue::Value(Value::Num(1.0)), ArgValue::Value(Value::Num(1.0))]);
+        assert!(matches!(g.reaction_to(own, player), ALLY | FRIEND), "Own is the player's friend: {}", g.reaction_to(own, player));
+        g.extra.entry(own).or_default().ignore_friendly_hits = ignores;
+        let turned = g.attacked_by(own, player);
+        let notes = g.provocations.take_notes();
+        let alerted = notes.iter().any(|n| matches!(n, Note::AreaAlert { .. }));
+        if ignores {
+            assert!(!turned && !alerted && !g.would_attack(own, player) && !g.would_attack(helper, player), "{notes:?}");
+            assert!(notes.iter().any(|n| matches!(n, Note::Ignored { actor, .. } if *actor == own)), "{notes:?}");
+        } else {
+            assert!(turned && alerted, "{notes:?}");
+        }
     }
 }
 

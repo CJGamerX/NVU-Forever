@@ -1821,6 +1821,9 @@ pub fn loading_gate(
     if loading.pipelines_busy != pipelines {
         loading.pipelines_busy = pipelines;
     }
+    if loading.pipelines_waiting != busy_now {
+        loading.pipelines_waiting = busy_now;
+    }
     if std::mem::take(&mut loading.pipeline_cap_note) {
         gate.list_busy();
     }
@@ -1942,16 +1945,22 @@ impl OtherCameras {
     }
 }
 
-/// The 3D cameras beside the main view's (a menu's, a scope's), the water reflection's
-/// left out, with their names.
-type OtherCameraQuery<'w, 's> =
-    Query<'w, 's, (&'static Camera, Option<&'static Name>), (With<Camera3d>, Without<crate::fly::FlyCam>, Without<crate::reflection::ReflectionCamera>)>;
+/// The 3D cameras beside the main view's (a menu's, a scope's), the water reflection's and
+/// the scene cube's left out (both draw the world the main view is in, for it), with their
+/// names.
+type OtherCameraQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Camera, Option<&'static Name>),
+    (With<Camera3d>, Without<crate::fly::FlyCam>, Without<crate::reflection::ReflectionCamera>, Without<crate::scene_cube::SceneCubeCamera>),
+>;
 
 /// Log that streaming keeps running while a menu's or a scope's own 3D camera is active
 /// beside the main view's: once when it first runs beside one, and for how many frames
 /// when the camera is gone. Before, every system that took "the one `Camera3d`" stopped
 /// while such a camera existed [design: issue #1753, `fly::WorldCamera`]. The water
-/// reflection's camera does not count.
+/// reflection's camera does not count, nor the scene cube's (scene_cube.rs, #6035: it drew
+/// two info lines a capture before).
 pub fn note_other_cameras(
     streamer: Res<Streamer>,
     others: OtherCameraQuery,
@@ -3207,7 +3216,7 @@ pub(crate) fn spawn_emitters(commands: &mut Commands, parent: Entity, r: u32, mo
 }
 
 /// Whether a base record type is an item a reference can pick up.
-fn is_item(sig: &[u8; 4]) -> bool {
+pub(crate) fn is_item(sig: &[u8; 4]) -> bool {
     matches!(sig, b"WEAP" | b"ARMO" | b"AMMO" | b"MISC" | b"ALCH" | b"BOOK" | b"KEYM" | b"NOTE" | b"IMOD" | b"CHIP" | b"CMNY" | b"CCRD")
 }
 
