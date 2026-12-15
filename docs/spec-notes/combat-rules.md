@@ -2115,8 +2115,29 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
     npc-behaviour-compare.md]. Every actor's shots and blows use its weapon's real
     condition;
   - a piece of armour gives all its DT and DR at and above half condition; below,
-    `1 − (0.5 − condition)` of them (`condition::armor_mult`): half at zero. Armour at
-    zero stays worn.
+    `1 − (0.5 − condition) × penalty × 0.8` of them (`condition::armor_mult`), the
+    penalty 1.0 by default: 60 % at zero. Armour at zero stays worn. The documented
+    formula has no 0.8 and gives half at zero, but the original's worn Leather Armor,
+    Reinforced (DT 10, health 250) showed DT 10 at 125 health, 8 at 62 and 6 at 1, on
+    its Pip-Boy card and in the heading after a re-equip, with `SetArmorConditionPenalty`
+    reading 1.0 [observed: #7272, capture `o299_hover`]; 0.8 fits both points
+    (`ARMOR_CONDITION_SLOPE`) [hypothesis: that it multiplies the penalty, so a
+    script's or the Custom Armor Condition Penalty tweak's value scales it too]. The
+    original's heading and `GetAV DamageThreshold` kept the figure of the last equip
+    until the armour was equipped again; ours counts the current condition [observed:
+    #7272]. The Pip-Boy item card shows the same condition-scaled DT (#7256).
+  - the Pip-Boy weapon card's DAM is the damage a shot does: the base damage times the
+    condition's share above and the skill bonus (`fDamageSkillBase` +
+    `fDamageSkillMult` × skill / 100), rounded; DPS is that damage a second. The
+    original's 9mm Pistol (base 16, health 150) read DAM 9, 9, 8 and 5 at 100, 75, 50 and
+    10 % condition, DPS 34, 34, 29 and 22 [observed: #7273, capture `o299_hover`]. The
+    DAM column fits a Guns skill from 13 to 18 [hypothesis: the save's Guns; the skill
+    was not read]. The DPS column falls less than DAM (22 of 34 where the condition's
+    share is 0.56): the card's DPS is `(DAM + Critical Chance % × critical damage ×
+    critical multiplier) × shots a second`, as JohnnyGuitar's `GetCalculatedWeaponDPS`
+    reads (`fnv_game::nvse_gaps`), whose critical part does not fall with condition; a
+    rate of 2.94 a second and 2.19 a shot from criticals fit all four rows [hypothesis:
+    fitted, the record's rate and the player's Critical Chance were not read].
   - An NPC's weapons and armour start at the condition its leveled lists give them:
     the COED after an LVLO (the CondNV… lists, e.g. CondNVServiceRiflelLoot: a Service
     Rifle at 30 to 60 %) [documented: GECK wiki Container, "Health %"; observed: the
