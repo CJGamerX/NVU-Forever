@@ -385,7 +385,10 @@ declare vfx: {
     update_mesh_instance: (handle: OwnedHandle, transform: Transform, visible: boolean) -> (boolean?, HostError?),
 }
 
+type AnimIkOwnedHandle = any
+
 declare audio: {
+    play_voice_with_lip: (rig: AnimIkOwnedHandle, spec: { audio: string, lip: string?, jaw: string?, channels: {[string]: string}?, fade_ms: number? }) -> (OwnedHandle?, HostError?),
     play_sound_2d: (source: SoundSource, volume: number?, pitch: number?, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
     play_sound_3d: (source: SoundSource, pos: Vec3, volume: number, pitch: number, min_dist: number, max_dist: number, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
     attach_sound_to_ref: (source: SoundSource, target: FormId, volume: number, pitch: number, min_dist: number, max_dist: number, loop_audio: boolean, opts: PlaySoundOptions?) -> (OwnedHandle?, HostError?),
@@ -826,9 +829,11 @@ export type TravelState = {
     reason: FailureReason?,
 }
 
-export type ExtensionEventKind = "travel-finished" | "asset-finished"
+export type ExtensionEventKind = "travel-finished" | "asset-finished" | "interactable-activated"
 
 declare world_builder: {
+    register_interactable: (spec: { key: string, label: string, action: string, world: FormId, interior: FormId?, rig: AnimIkOwnedHandle?, position: Vec3, radius: number }) -> (number?, HostError?),
+    unregister_interactable: (handle: number) -> (boolean?, HostError?),
     define_interior_cell: (spec: InteriorCellSpec) -> (WorldOwnedHandle?, HostError?),
     register_door_portal: (spec: DoorPortalSpec) -> (WorldOwnedHandle?, HostError?),
     teleport_to_interior: (cell_key: string, pos: Vec3?, yaw: number?) -> (boolean?, HostError?),
@@ -949,7 +954,6 @@ declare mod_interop: {
 
 --- API 0.3 Pillar 5 (anim.rig): Skinned glTF Rigs, Procedural IK & Active Ragdolls ---
 
-type AnimIkOwnedHandle = any
 
 type SkinnedRigSpec = {
     asset_path: string,
@@ -990,6 +994,11 @@ type ActiveRagdollSpec = {
 }
 
 declare anim_ik: {
+    move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
+    motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
+    cancel_motion: (ticket: number) -> (boolean?, HostError?),
+    set_rig_morph: (rig: AnimIkOwnedHandle, name: string, weight: number) -> (boolean?, HostError?),
+    clear_rig_morph: (rig: AnimIkOwnedHandle, name: string) -> (boolean?, HostError?),
     spawn_skinned_rig: (spec: SkinnedRigSpec) -> (AnimIkOwnedHandle?, HostError?),
     set_rig_transform: (handle: AnimIkOwnedHandle, pos: Vec3, rot: Quat, scale: number) -> (boolean?, HostError?),
     play_rig_clip: (handle: AnimIkOwnedHandle, clip_name: string, weight: number, speed: number, looping: boolean, blend_secs: number) -> (boolean?, HostError?),

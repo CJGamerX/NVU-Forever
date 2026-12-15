@@ -276,6 +276,8 @@ struct GltfScene {
 #[derive(Deserialize)]
 struct GltfNode {
     #[serde(default)]
+    weights: Option<Vec<f32>>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     mesh: Option<usize>,
@@ -296,11 +298,19 @@ struct GltfNode {
 #[derive(Deserialize)]
 struct GltfMesh {
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    extras: Option<serde_json::Value>,
+    #[serde(default)]
+    weights: Option<Vec<f32>>,
+    #[serde(default)]
     primitives: Vec<GltfPrimitive>,
 }
 
 #[derive(Deserialize)]
 struct GltfPrimitive {
+    #[serde(default)]
+    targets: Vec<BTreeMap<String, usize>>,
     attributes: std::collections::HashMap<String, usize>,
     #[serde(default)]
     indices: Option<usize>,
@@ -517,6 +527,7 @@ struct GltfAnimSampler {
 /// and `occlusionTexture.strength`).
 pub struct ParsedGltfPrimitive {
     pub mesh: Mesh,
+    pub morphs: Option<std::sync::Arc<MorphSpec>>,
     pub material: StandardMaterial,
     pub pbr_ext: Option<CodemodPbrExt>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -559,6 +570,7 @@ pub enum ParsedGltfInterpolation {
 /// For `CubicSpline`, values are triples `[in_tangent, value, out_tangent]` per keyframe (`len == 3 * timestamps.len()`).
 #[derive(Clone, Debug)]
 pub enum ParsedGltfAnimTrack {
+    Weights { width: usize, values: Vec<f32> },
     Translation(Vec<[f32; 3]>),
     Rotation(Vec<[f32; 4]>),
     Scale(Vec<[f32; 3]>),
@@ -594,8 +606,35 @@ pub struct ParsedGltfAsset {
     pub total_primitives: usize,
 }
 
+#[derive(Debug, Clone)]
+pub struct MorphSpec {
+    pub names: Vec<String>,
+    pub defaults: Vec<f32>,
+}
+#[derive(Debug, Clone)]
+pub struct RigMorph {
+    pub entity: Entity,
+    pub node: usize,
+    pub spec: std::sync::Arc<MorphSpec>,
+}
+fn attach_morph(
+    commands: &mut Commands,
+    entity: Entity,
+    node: usize,
+    spec: std::sync::Arc<MorphSpec>,
+    morphs: &mut Vec<RigMorph>,
+) {
+    commands
+        .entity(entity)
+        .insert(bevy::mesh::morph::MeshMorphWeights::Value {
+            weights: spec.defaults.clone(),
+        });
+    morphs.push(RigMorph { entity, node, spec });
+}
+
 /// Spawned skinned/animated glTF rig metadata returned by [`spawn_parsed_gltf_skinned`].
 pub struct SpawnedGltfRig {
+    pub morphs: Vec<RigMorph>,
     pub root: Entity,
     pub node_entities: BTreeMap<usize, Entity>,
     pub node_base_transforms: BTreeMap<usize, Transform>,
@@ -896,6 +935,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
     let mut node_parents: BTreeMap<usize, Option<usize>> = BTreeMap::new();
     let mut named_nodes: BTreeMap<String, usize> = BTreeMap::new();
     let mut skinned_prims: Vec<(Entity, usize)> = Vec::new();
+    let mut morphs = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn spawn_rec(
@@ -912,6 +952,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
         node_parents: &mut BTreeMap<usize, Option<usize>>,
         named_nodes: &mut BTreeMap<String, usize>,
         skinned_prims: &mut Vec<(Entity, usize)>,
+        morphs: &mut Vec<RigMorph>,
     ) {
         let base_tf = node.transform;
         let entity = commands
@@ -927,6 +968,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
             }
         }
         for prim in node.primitives {
+            let spec = prim.morphs.clone();
             let (prim_entity, is_skinned) = spawn_prim_entity(
                 commands,
                 meshes,
@@ -936,6 +978,9 @@ pub fn spawn_parsed_gltf_skinned_pbr(
                 entity,
                 prim,
             );
+            if let Some(spec) = spec {
+                attach_morph(commands, prim_entity, node.node_index, spec, morphs);
+            }
             if is_skinned {
                 if let Some(skin_idx) = node.skin {
                     skinned_prims.push((prim_entity, skin_idx));
@@ -957,6 +1002,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
                 node_parents,
                 named_nodes,
                 skinned_prims,
+                morphs,
             );
         }
     }
@@ -976,6 +1022,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
             &mut node_parents,
             &mut named_nodes,
             &mut skinned_prims,
+            &mut morphs,
         );
     }
 
@@ -1009,6 +1056,7 @@ pub fn spawn_parsed_gltf_skinned_pbr(
     }
 
     SpawnedGltfRig {
+        morphs,
         root,
         node_entities,
         node_base_transforms,
@@ -1024,7 +1072,10 @@ fn estimate_mesh_gpu_bytes(mesh: &Mesh) -> usize {
         .map(|(_, vals)| vals.get_bytes().len())
         .sum();
     let idx_bytes: usize = mesh.indices().map_or(0, |idx| idx.len() * 4);
-    vert_bytes.saturating_add(idx_bytes)
+    vert_bytes.saturating_add(idx_bytes).saturating_add(
+        mesh.morph_targets()
+            .map_or(0, |m| std::mem::size_of_val(m.as_slice())),
+    )
 }
 
 impl ParsedGltfAsset {
@@ -1090,6 +1141,7 @@ fn upload_parsed_to_cache_entry(
                 (Some(materials.add(base_material.clone())), None)
             };
             prims.push(CachedGltfPrimitive {
+                morphs: prim.morphs,
                 mesh: mesh_h,
                 base_material,
                 standard_handle,
@@ -1326,6 +1378,7 @@ pub fn spawn_cached_gltf_skinned(
     let mut node_parents: BTreeMap<usize, Option<usize>> = BTreeMap::new();
     let mut named_nodes: BTreeMap<String, usize> = BTreeMap::new();
     let mut skinned_prims: Vec<(Entity, usize)> = Vec::new();
+    let mut morphs = Vec::new();
 
     #[allow(clippy::too_many_arguments)]
     fn spawn_rec(
@@ -1341,6 +1394,7 @@ pub fn spawn_cached_gltf_skinned(
         node_parents: &mut BTreeMap<usize, Option<usize>>,
         named_nodes: &mut BTreeMap<String, usize>,
         skinned_prims: &mut Vec<(Entity, usize)>,
+        morphs: &mut Vec<RigMorph>,
     ) {
         let base_tf = node.transform;
         let entity = commands
@@ -1401,6 +1455,9 @@ pub fn spawn_cached_gltf_skinned(
                     ))
                     .id()
             };
+            if let Some(spec) = &prim.morphs {
+                attach_morph(commands, prim_entity, node.node_index, spec.clone(), morphs);
+            }
             if let Some(skin_idx) = node.skin {
                 skinned_prims.push((prim_entity, skin_idx));
             }
@@ -1419,6 +1476,7 @@ pub fn spawn_cached_gltf_skinned(
                 node_parents,
                 named_nodes,
                 skinned_prims,
+                morphs,
             );
         }
     }
@@ -1437,6 +1495,7 @@ pub fn spawn_cached_gltf_skinned(
             &mut node_parents,
             &mut named_nodes,
             &mut skinned_prims,
+            &mut morphs,
         );
     }
 
@@ -1465,6 +1524,7 @@ pub fn spawn_cached_gltf_skinned(
     }
 
     SpawnedGltfRig {
+        morphs,
         root,
         node_entities,
         node_base_transforms,
@@ -1799,12 +1859,20 @@ where
     })
 }
 
+fn validate_morph_weights(w: &[f32], expected: usize) -> Result<(), String> {
+    if w.len() != expected || w.iter().any(|x| !x.is_finite() || x.abs() > 16.) {
+        return Err("invalid morph weights".into());
+    }
+    Ok(())
+}
+
 struct BuildBudget {
     limits: CodeModAssetBudget,
     primitives: usize,
     vertices: usize,
     indices: usize,
     texture_bytes: usize,
+    morph_bytes: usize,
 }
 
 impl BuildBudget {
@@ -1815,6 +1883,7 @@ impl BuildBudget {
             vertices: 0,
             indices: 0,
             texture_bytes: 0,
+            morph_bytes: 0,
         }
     }
 }
@@ -1980,7 +2049,7 @@ where
     }
 
     let transform = parse_node_transform(node)?;
-    let primitives = match node.mesh {
+    let mut primitives = match node.mesh {
         Some(mesh_idx) => build_mesh_primitives(
             root,
             buffers,
@@ -1996,6 +2065,13 @@ where
         )?,
         None => Vec::new(),
     };
+    if let Some(weights) = &node.weights {
+        for p in &mut primitives {
+            let spec = p.morphs.as_mut().ok_or("node weights without targets")?;
+            validate_morph_weights(weights, spec.names.len())?;
+            std::sync::Arc::make_mut(spec).defaults.clone_from(weights);
+        }
+    }
     let mut children = Vec::with_capacity(node.children.len());
     for &child_idx in &node.children {
         children.push(build_node_recursive(
@@ -2330,7 +2406,89 @@ where
             }
         }
 
+        let morphs = if prim.targets.is_empty() {
+            None
+        } else {
+            use bevy::mesh::morph::MorphAttributes;
+            let width = prim.targets.len();
+            if width > 64 || gltf_mesh.primitives[0].targets.len() != width {
+                return Err("invalid morph count (maximum 64)".into());
+            }
+            let bytes = width
+                .saturating_mul(vert_count)
+                .saturating_mul(std::mem::size_of::<MorphAttributes>());
+            budget.morph_bytes = budget.morph_bytes.saturating_add(bytes);
+            if budget.morph_bytes > budget.limits.max_cpu_staging_bytes.min(64 << 20) {
+                return Err("glTF morph staging budget exceeded".into());
+            }
+            let mut attrs = Vec::with_capacity(width * vert_count);
+            for target in &prim.targets {
+                if target.is_empty()
+                    || target
+                        .keys()
+                        .any(|k| !matches!(k.as_str(), "POSITION" | "NORMAL" | "TANGENT"))
+                {
+                    return Err("invalid morph attribute".into());
+                }
+                let read = |key: &str| -> Result<Vec<[f32; 3]>, String> {
+                    let Some(&i) = target.get(key) else {
+                        return Ok(Vec::new());
+                    };
+                    let data = read_vec3_f32(root, buffers, i, vert_count)?;
+                    if data.len() != vert_count || data.iter().flatten().any(|v| v.abs() > 1e6) {
+                        return Err("invalid morph deltas".into());
+                    }
+                    Ok(data)
+                };
+                let p = read("POSITION")?;
+                let n = read("NORMAL")?;
+                let t = read("TANGENT")?;
+                for i in 0..vert_count {
+                    let at = |a: &[[f32; 3]]| {
+                        a.get(i).copied().map(Vec3::from_array).unwrap_or_default()
+                    };
+                    attrs.push(MorphAttributes::new(at(&p), at(&n), at(&t)));
+                }
+            }
+            mesh.set_morph_targets(attrs);
+            let defaults = gltf_mesh.weights.clone().unwrap_or_else(|| vec![0.; width]);
+            validate_morph_weights(&defaults, width)?;
+            let prefix = gltf_mesh
+                .name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| mesh_idx.to_string());
+            let labels = gltf_mesh
+                .extras
+                .as_ref()
+                .and_then(|v| v.get("targetNames"))
+                .and_then(|v| v.as_array());
+            let mut names = Vec::with_capacity(width);
+            for i in 0..width {
+                let label = labels
+                    .and_then(|v| v.get(i))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| i.to_string());
+                if prefix.len() > 96
+                    || label.len() > 96
+                    || prefix.contains('/')
+                    || label.contains('/')
+                {
+                    return Err("invalid morph name".into());
+                }
+                let qualified = format!("{prefix}/{label}");
+                if names.contains(&qualified) {
+                    return Err("duplicate morph target".into());
+                }
+                names.push(qualified);
+            }
+            Some(std::sync::Arc::new(MorphSpec { names, defaults }))
+        };
         out.push(ParsedGltfPrimitive {
+            morphs,
             mesh,
             material: built.material,
             pbr_ext: built.pbr_ext,
@@ -3254,7 +3412,7 @@ fn parse_gltf_animations(
             }
             if !matches!(
                 ch.target.path.as_str(),
-                "translation" | "rotation" | "scale"
+                "translation" | "rotation" | "scale" | "weights"
             ) {
                 continue;
             }
@@ -3310,6 +3468,29 @@ fn parse_gltf_animations(
                 ParsedGltfInterpolation::Step | ParsedGltfInterpolation::Linear => timestamps.len(),
             };
             let track = match ch.target.path.as_str() {
+                "weights" => {
+                    if interpolation == ParsedGltfInterpolation::CubicSpline {
+                        return Err("cubic morph tracks unsupported".into());
+                    }
+                    let width = root.nodes[target_node]
+                        .mesh
+                        .and_then(|i| root.meshes.get(i))
+                        .and_then(|m| m.primitives.first())
+                        .map_or(0, |p| p.targets.len());
+                    if !(1..=64).contains(&width) {
+                        return Err("weights track without valid morph targets".into());
+                    }
+                    let count = expected_out
+                        .checked_mul(width)
+                        .ok_or("weight count overflow")?;
+                    total_keyframes = total_keyframes.saturating_add(count - expected_out);
+                    if total_keyframes > limits.max_keyframes {
+                        return Err("morph keyframe budget exceeded".into());
+                    }
+                    let values = read_scalar_f32(root, buffers, sampler.output, count)?;
+                    validate_morph_weights(&values, count)?;
+                    ParsedGltfAnimTrack::Weights { width, values }
+                }
                 "translation" => {
                     let vals = read_vec3_f32(root, buffers, sampler.output, expected_out)?;
                     if vals.len() != expected_out {
@@ -3756,6 +3937,36 @@ mod tests {
         out.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
         out.extend_from_slice(&bin);
         out
+    }
+
+    #[test]
+    fn morph_deltas_are_shared_but_node_weights_override_mesh_defaults() {
+        let glb = build_minimal_glb([0.; 3]);
+        let (json, bin) = split_glb_chunks(&glb).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(json).unwrap();
+        v["buffers"][0]["uri"] = "face.bin".into();
+        v["meshes"][0]["name"] = "face".into();
+        v["meshes"][0]["extras"] = serde_json::json!({"targetNames":["jaw"]});
+        v["meshes"][0]["weights"] = serde_json::json!([0.25]);
+        v["meshes"][0]["primitives"][0]["targets"] = serde_json::json!([{"POSITION":0}]);
+        v["nodes"][0]["weights"] = serde_json::json!([0.75]);
+        let parse = |v: &serde_json::Value| {
+            parse_gltf_bytes(
+                &serde_json::to_vec(v).unwrap(),
+                false,
+                "assets",
+                None,
+                &|_, _| Ok(bin.unwrap().to_vec()),
+            )
+        };
+        let asset = parse(&v).unwrap();
+        let p = &asset.roots[0].primitives[0];
+        let m = p.morphs.as_ref().unwrap();
+        assert_eq!(m.names, ["face/jaw"]);
+        assert_eq!(m.defaults, [0.75]);
+        assert_eq!(p.mesh.morph_targets().unwrap().len(), 3);
+        v["nodes"][0]["weights"] = serde_json::json!([0.75, 0.1]);
+        assert!(parse(&v).is_err());
     }
 
     #[test]

@@ -1428,6 +1428,10 @@ impl anim_ik::Host for Data {
             .handles()
             .get(&owner, token, owned_handles::HandleKind::SkinnedRig)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        // Motion tickets are synchronous; the engine applies this pose later.
+        if let Some(scene) = state.phase3b() {
+            scene.direct_transform(&owner, token);
+        }
         state.record_phase3e_command(
             &owner,
             Phase3eCommand::SetRigTransform {

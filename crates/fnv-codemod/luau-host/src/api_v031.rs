@@ -18,9 +18,9 @@ use mlua::{
 use nvforever_codemod::v02::{audio_3d, SoundSource};
 use nvforever_codemod::v03::{world_sim, ReverbZoneShape, ReverbZoneSpec};
 use nvforever_codemod::v031::{
-    assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
-    world_builder_ext, world_sim_ext, Arrival, AssetBudgetSnapshot, AssetKind, AssetRequest,
-    AssetState, AssetTicket, AudioDecision, BodyVisibility, CategoryAudioRule,
+    anim_ik_ext, assets, audio_3d_ext, audio_live, events_v031, input_camera_ext,
+    spatial_query_ext, world_builder_ext, world_sim_ext, Arrival, AssetBudgetSnapshot, AssetKind,
+    AssetRequest, AssetState, AssetTicket, AudioDecision, BodyVisibility, CategoryAudioRule,
     CustomReverbZoneSpec, EnvironmentKind, EnvironmentSpec, ExtensionEvent, ExtensionEventKind,
     FailureReason, InitialAudioDecision, ListenerInfo, PlaySoundOptions, Ray, RayFilter,
     ReverbPresetChoice, ReverbPresetParams, SoundInfo, SoundSourceEx, SoundStartItem, TravelState,
@@ -182,6 +182,7 @@ fn parse_environment_kind(name: &str) -> Result<EnvironmentKind> {
 fn parse_event_kind_v031(name: &str) -> Result<ExtensionEventKind> {
     match name {
         "travel-finished" => Ok(ExtensionEventKind::TravelFinished),
+        "interactable-activated" => Ok(ExtensionEventKind::InteractableActivated),
         "asset-finished" => Ok(ExtensionEventKind::AssetFinished),
         _ => Err(Error::runtime(format!("unknown 0.3.1 event kind {name:?}"))),
     }
@@ -259,6 +260,17 @@ fn budget_snapshot_table(lua: &Lua, snap: AssetBudgetSnapshot) -> Result<Table> 
 
 pub fn event_v031_args(lua: &Lua, event: ExtensionEvent) -> Result<MultiValue> {
     match event {
+        ExtensionEvent::InteractableActivated(a) => {
+            let data = lua.create_table()?;
+            data.set("handle", a.handle)?;
+            data.set("key", a.key)?;
+            data.set("player", a.player)?;
+            data.set("position", vec3_table(lua, a.position)?)?;
+            Ok(MultiValue::from_iter([
+                Value::String(lua.create_string("interactable-activated")?),
+                Value::Table(data),
+            ]))
+        }
         ExtensionEvent::TravelFinished((ticket, state)) => {
             let data = travel_state_table(lua, state)?;
             data.set("ticket", cache_travel_ticket_value(lua, ticket)?)?;
@@ -299,6 +311,118 @@ pub fn install(lua: &Lua) -> Result<()> {
     )?;
 
     let wb: Table = globals.get("world_builder")?;
+    use crate::api_v03::extract_anim_ik_handle as rig;
+    wb.set(
+        "register_interactable",
+        lua.create_function(|lua, t: Table| {
+            let spec = world_builder_ext::Interactable {
+                key: t.get("key")?,
+                label: t.get("label")?,
+                action: t.get("action")?,
+                world: t.get("world")?,
+                interior: t.get("interior")?,
+                rig: t
+                    .get::<Option<Value>>("rig")?
+                    .as_ref()
+                    .map(rig)
+                    .transpose()?,
+                position: parse_vec3(&t.get("position")?, "position")?,
+                radius: t.get("radius")?,
+            };
+            match world_builder_ext::register_interactable(&spec) {
+                Ok(id) => Ok(MultiValue::from_iter([Value::Number(id.into())])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    wb.set(
+        "unregister_interactable",
+        lua.create_function(
+            |lua, id: u32| match world_builder_ext::unregister_interactable(id) {
+                Ok(b) => Ok(MultiValue::from_iter([Value::Boolean(b)])),
+                Err(e) => multi_err(lua, e),
+            },
+        )?,
+    )?;
+    let anim: Table = globals.get("anim_ik")?;
+    anim.set(
+        "move_rig_to",
+        lua.create_function(
+            |lua, (h, p, speed, ground): (Value, Value, f32, Option<bool>)| {
+                match anim_ik_ext::move_rig_to(
+                    rig(&h)?,
+                    parse_vec3(&p, "destination")?,
+                    speed,
+                    ground.unwrap_or(false),
+                ) {
+                    Ok(id) => Ok(MultiValue::from_iter([Value::Number(id.into())])),
+                    Err(e) => multi_err(lua, e),
+                }
+            },
+        )?,
+    )?;
+    anim.set(
+        "motion_status",
+        lua.create_function(|lua, id: u32| match anim_ik_ext::motion_status(id) {
+            Ok(s) => Ok(MultiValue::from_iter([Value::String(lua.create_string(
+                match s {
+                    anim_ik_ext::MotionState::Moving => "moving",
+                    anim_ik_ext::MotionState::Arrived => "arrived",
+                    anim_ik_ext::MotionState::Cancelled => "cancelled",
+                    anim_ik_ext::MotionState::Blocked => "blocked",
+                    anim_ik_ext::MotionState::NoSupport => "no-support",
+                },
+            )?)])),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    anim.set(
+        "cancel_motion",
+        lua.create_function(|lua, id: u32| match anim_ik_ext::cancel_motion(id) {
+            Ok(b) => Ok(MultiValue::from_iter([Value::Boolean(b)])),
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    anim.set(
+        "set_rig_morph",
+        lua.create_function(|lua, (h, name, w): (Value, String, f32)| {
+            match anim_ik_ext::set_rig_morph(rig(&h)?, &name, w) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    anim.set(
+        "clear_rig_morph",
+        lua.create_function(
+            |lua, (h, name): (Value, String)| match anim_ik_ext::clear_rig_morph(rig(&h)?, &name) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            },
+        )?,
+    )?;
+    let audio: Table = globals.get("audio")?;
+    audio.set(
+        "play_voice_with_lip",
+        lua.create_function(|lua, (h, t): (Value, Table)| {
+            let channels = t
+                .get::<Option<BTreeMap<String, String>>>("channels")?
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
+            let spec = anim_ik_ext::Voice {
+                audio: t.get("audio")?,
+                lip: t.get("lip")?,
+                jaw: t.get("jaw")?,
+                channels,
+                fade_ms: t.get::<Option<u32>>("fade_ms")?.unwrap_or(0),
+            };
+            match anim_ik_ext::play_voice_with_lip(rig(&h)?, &spec) {
+                Ok(h) => wrap_handle(lua, h),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     wb.set(
         "set_cell_environment",
         lua.create_function(|lua, (cell_val, spec_tbl): (Value, Table)| {

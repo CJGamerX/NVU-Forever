@@ -423,6 +423,7 @@ pub struct AssetCacheKey {
 #[derive(Clone)]
 pub struct CachedGltfPrimitive {
     pub mesh: Handle<Mesh>,
+    pub morphs: Option<std::sync::Arc<crate::codemod_gltf::MorphSpec>>,
     pub base_material: StandardMaterial,
     pub standard_handle: Option<Handle<StandardMaterial>>,
     pub pbr_ext: Option<CodemodPbrExt>,
@@ -467,6 +468,7 @@ pub struct CodemodAssetCache {
 }
 
 impl CodemodAssetCache {
+
     pub fn get_hit(&mut self, key: &AssetCacheKey) -> Option<&CachedGltfEntry> {
         if self.entries.contains_key(key) {
             self.access_seq = self.access_seq.wrapping_add(1);

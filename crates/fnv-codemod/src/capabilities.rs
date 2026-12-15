@@ -184,7 +184,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v03(
         "anim.rig",
         "Load skinned glTF rigs, procedural IK targets, and active physics ragdoll blends",
-        &["anim-ik"],
+        &["anim-ik", "anim-ik-ext"],
     ),
     v03(
         "ui.menus",
@@ -332,6 +332,7 @@ const V031_GATED: &[&str] = &[
     "input-camera-ext",
     "assets",
     "world-builder-ext",
+    "anim-ik-ext",
     "events-v031",
     "audio-3d-ext",
     "spatial-query-ext",
@@ -483,7 +484,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
             }
             _ => Some("interop.call"),
         },
-        "anim-ik" => Some("anim.rig"),
+        "anim-ik" | "anim-ik-ext" => Some("anim.rig"),
         "ui-menus" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),

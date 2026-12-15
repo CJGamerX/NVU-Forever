@@ -85,6 +85,19 @@ interface world-builder-ext {
     use nvforever:api/types@0.1.0.{vec3, error};
     use nvforever:api/world-builder@0.3.0.{owned-handle as cell-handle};
     use assets.{failure-reason};
+    use nvforever:api/anim-ik@0.3.0.{owned-handle as rig-handle};
+    record interactable {
+        key: string,
+        label: string,
+        action: string,
+        %world: u32,
+        interior: option<u32>,
+        rig: option<rig-handle>,
+        position: vec3,
+        radius: f32,
+    }
+    register-interactable: func(spec: interactable) -> result<u32, error>;
+    unregister-interactable: func(handle: u32) -> result<bool, error>;
 
     enum environment-kind {
         interior,
@@ -130,19 +143,38 @@ interface world-builder-ext {
 interface events-v031 {
     use assets.{asset-ticket, asset-state};
     use world-builder-ext.{travel-ticket, travel-state};
+    use nvforever:api/types@0.1.0.{vec3};
+    record activation { handle: u32, key: string, player: u32, position: vec3 }
 
     enum extension-event-kind {
         travel-finished,
         asset-finished,
+        interactable-activated,
     }
 
     variant extension-event {
         travel-finished(tuple<travel-ticket, travel-state>),
         asset-finished(tuple<asset-ticket, asset-state>),
+        interactable-activated(activation),
     }
 
     subscribe-v031: func(kind: extension-event-kind);
     unsubscribe-v031: func(kind: extension-event-kind);
+}
+
+// Gated by anim.rig. Voice additionally requires audio.play.
+interface anim-ik-ext {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/anim-ik@0.3.0.{owned-handle as rig-handle};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle as sound-handle};
+    enum motion-state { moving, arrived, cancelled, blocked, no-support }
+    move-rig-to: func(rig: rig-handle, destination: vec3, speed: f32, ground: bool) -> result<u32, error>;
+    motion-status: func(ticket: u32) -> result<motion-state, error>;
+    cancel-motion: func(ticket: u32) -> result<bool, error>;
+    set-rig-morph: func(rig: rig-handle, target: string, weight: f32) -> result<_, error>;
+    clear-rig-morph: func(rig: rig-handle, target: string) -> result<_, error>;
+    record voice { audio: string, lip: option<string>, jaw: option<string>, channels: list<tuple<string, string>>, fade-ms: u32 }
+    play-voice-with-lip: func(rig: rig-handle, spec: voice) -> result<sound-handle, error>;
 }
 
 // Gated by `audio.play` (api = "0.3.1").
@@ -335,6 +367,7 @@ world code-mod-host-v031 {
     import input-camera-ext;
     import assets;
     import world-builder-ext;
+    import anim-ik-ext;
     import events-v031;
     import audio-3d-ext;
     import spatial-query-ext;
@@ -347,6 +380,7 @@ world code-mod-v031 {
     import input-camera-ext;
     import assets;
     import world-builder-ext;
+    import anim-ik-ext;
     import events-v031;
     import audio-3d-ext;
     import spatial-query-ext;
