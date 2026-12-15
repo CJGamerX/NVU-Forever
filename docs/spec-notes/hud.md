@@ -497,15 +497,19 @@ what the HUD shows.)
 
 ## 10. In dialogue
 
-[owner, playtest list 5, item 74] While the player is in a conversation every HUD
-element goes: the corner pieces, the enemy bar and the sneak word (`PlayState::Dialogue`
-is not `Playing`), the crosshair (`reticle.rs`), and the messages at the top left — the
-corner messages and the quest messages (`corner_messages.rs`, `quest_messages.rs`)
-wait, their time held, and come back when the conversation ends [hypothesis: whether the
+[owner, playtest list 5, item 74] While the player is in a conversation the HUD elements
+go: the corner pieces, the enemy bar and the sneak word (`PlayState::Dialogue` is not
+`Playing`), and the crosshair (`reticle.rs`). At the top left, quest lines
+(`quest_messages.rs`) stay visible during plain dialogue (`PlayState::Dialogue` without a
+blocking message box or menu) [observed: quest-messages.md §4, the "Quest added"
+screenshot], advancing on `Time<Real>` [design] (nothing observed yet establishes whether
+the original's banner clock runs during dialogue), while corner messages
+(`corner_messages.rs`) and XP lines (`xp_meter.rs`) still wait, their time held, and
+come back when the conversation ends [hypothesis, observer check 5556; whether the
 original holds them or shows them over the dialogue screen is not checked; a player
-reports the original shows them (#5556), observer check 5556-messages-in-dialogue]. Other
-actors' lines (Joe Cobb's to Trudy while the player talks to her) and the radio's are
-not drawn as subtitles; they stay in the log's `subtitle:` lines with
+reports the original shows them (#5556), observer check 5556-messages-in-dialogue].
+Other actors' lines (Joe Cobb's to Trudy while the player talks to her) and the radio's
+are not drawn as subtitles; they stay in the log's `subtitle:` lines with
 `(not drawn: in dialogue)` after them. The conversation's own line is the dialogue
 menu's (`dialogue_menu.rs`).
 

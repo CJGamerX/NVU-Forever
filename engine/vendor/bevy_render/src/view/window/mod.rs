@@ -139,6 +139,8 @@ pub struct SwapchainWaits {
     presents: core::sync::atomic::AtomicU64,
     acquire_nanos: core::sync::atomic::AtomicU64,
     acquires: core::sync::atomic::AtomicU64,
+    /// NVForever (2026-12-14, #8069): takes through [`SurfaceGuard::acquire`] that gave no image.
+    misses: core::sync::atomic::AtomicU64,
 }
 
 impl SwapchainWaits {
@@ -159,6 +161,14 @@ impl SwapchainWaits {
         use core::sync::atomic::Ordering::Relaxed;
         (self.present_nanos.load(Relaxed), self.presents.load(Relaxed), self.acquire_nanos.load(Relaxed), self.acquires.load(Relaxed))
     }
+
+    /// NVForever (2026-12-14, #8069): the takes through [`SurfaceGuard::acquire`] (a presenter
+    /// thread's: deferred present, frame generation) that gave no image so far (a timeout,
+    /// occluded, lost or outdated). Bevy's own takes in [`prepare_windows`] are not counted: a
+    /// window that got no image there draws no view.
+    pub fn misses(&self) -> u64 {
+        self.misses.load(core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 pub static SWAPCHAIN_WAITS: SwapchainWaits = SwapchainWaits {
@@ -166,6 +176,7 @@ pub static SWAPCHAIN_WAITS: SwapchainWaits = SwapchainWaits {
     presents: core::sync::atomic::AtomicU64::new(0),
     acquire_nanos: core::sync::atomic::AtomicU64::new(0),
     acquires: core::sync::atomic::AtomicU64::new(0),
+    misses: core::sync::atomic::AtomicU64::new(0),
 };
 
 /// `get_current_texture`, its time added to [`SWAPCHAIN_WAITS`].
@@ -295,14 +306,19 @@ impl SurfaceGuard<'_> {
     /// marked for [`create_surfaces`], which reconfigures it on the render thread before the next
     /// frame is prepared; the images until then are skipped.
     pub fn acquire(&self) -> Option<wgpu::SurfaceTexture> {
-        match timed_get_current_texture(self.surface) {
+        let image = match timed_get_current_texture(self.surface) {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.outdated.store(true, core::sync::atomic::Ordering::Relaxed);
                 None
             }
             _ => None,
+        };
+        // NVForever (2026-12-14, #8069): counted for [`SwapchainWaits::misses`].
+        if image.is_none() {
+            SWAPCHAIN_WAITS.misses.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
+        image
     }
 
     /// Present `texture`, its time added to [`SWAPCHAIN_WAITS`].

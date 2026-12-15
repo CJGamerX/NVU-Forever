@@ -128,6 +128,21 @@ pub fn archive_list_overridden() -> bool {
     ARCHIVE_LIST.get().is_some()
 }
 
+/// Whether the archive `name` (a file name, or a path whose last part is one) is one the game
+/// itself ships: an archive of [`DEFAULT_ARCHIVE_LIST`], `Update.bsa`, or one a master of
+/// [`DEFAULT_PLUGINS`] owns by the plugin-archive naming rule (`DeadMoney - Main.bsa`). Any other
+/// archive is a mod's. The base list set by [`set_archive_list`] is not consulted: a mod setup
+/// can add its own archives there (#1142). An archive a mod names after a base master
+/// (`FalloutNV - MyHud.bsa`) counts as the game's [design, #7903: the masters' own stems are
+/// all that is known without the run's load order].
+pub fn is_game_archive(name: &str) -> bool {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    if file.eq_ignore_ascii_case("Update.bsa") || DEFAULT_ARCHIVE_LIST.iter().any(|a| a.eq_ignore_ascii_case(file)) {
+        return true;
+    }
+    plugin_stems(&DEFAULT_PLUGINS).iter().any(|stem| plugin_archive_piece(stem, file).is_some())
+}
+
 /// Archive names of a comma-separated list (`SArchiveList` style), trimmed, empty items
 /// dropped.
 pub fn parse_archive_list(list: &str) -> Vec<String> {
@@ -1412,6 +1427,16 @@ fn bsa_scan_roots(layers: &[PathBuf]) -> Vec<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_games_own_archives_are_told_from_a_mods() {
+        for n in ["Fallout - Misc.bsa", "fallout - misc.bsa", "Update.bsa", "DeadMoney - Main.bsa", "GunRunnersArsenal - Sounds.bsa", "C:\\Games\\FNV\\Data\\Fallout - Meshes.bsa", "/mods/Update.bsa"] {
+            assert!(is_game_archive(n), "{n}");
+        }
+        for n in ["DarnifiedUI.bsa", "MyHud - Main.bsa", "/home/me/mods/vui.bsa", "Fallout - Misc2.bsa.bak", "Other.bsa"] {
+            assert!(!is_game_archive(n), "{n}");
+        }
+    }
     use super::*;
 
     /// The install check (fnv-install) asks for every archive of the default list and

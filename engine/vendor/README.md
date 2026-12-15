@@ -884,7 +884,8 @@ the component only where something asks for a volume, which a developer aid alon
   group was made with (`MeshViewBindGroup::nvf_rtgi_texture`, set where the group is made: the
   group bound, not the component, which a view whose group was not made again could disagree
   with). nvforever's bounce light on entry (`rtgi_volume/entry`, behind its row or developer aid) inserts
-  the resource once and fills its pipelines only while a volume waits for its first draw; without
+  the resource once and fills its pipelines only while a volume waits for its first draw and for
+  its first seconds of steady frames after it (`entry/lost.rs` `SHOWN_SECS`, #8069); without
   the resource the command does nothing and draws are upstream's.
 
 Bevy inserts no such component; without it the layouts and shader defs are upstream's, and the
@@ -1763,7 +1764,9 @@ docs/design/frame-generation.md "Presentation and pacing", h9x000/NVForever#1). 
   `present`). `create_surfaces` reconfigures under the same lock, so never while that thread
   holds an image (wgpu allows one per surface).
 - `SWAPCHAIN_WAITS`: the time spent in the swapchain's acquires and presents, for frame
-  generation's log line.
+  generation's log line; and (2026-12-14, #8069) `misses()`, the takes through
+  `SurfaceGuard::acquire` that gave no image, so that nvforever's bounce light counts only frames a
+  presenter thread really presented (`rtgi_volume/entry/lost.rs` `Present`).
 
 Review fixes (2026-11-09, h9x000/NVForever#6), marked `NVForever (2026-11-09)`:
 

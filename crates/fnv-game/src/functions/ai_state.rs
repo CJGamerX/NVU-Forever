@@ -123,6 +123,11 @@ enum Doing {
     /// time (FF…), GetCurrentAIPackage 35 GUARD and GetCurrentAIProcedure 44 GUARD from
     /// its first warning until it fought; capture `warnings`, young_gecko, 2026-10-24].
     Warning,
+    /// Trying to take a stolen item back before attacking (`Game::taking_back`, #5551):
+    /// procedure 47 TAKE_BACK_ITEM, not in combat [observed: npc-behaviour-compare.md
+    /// §15.5, §16.9]. The package the original runs meanwhile was not recorded: its own
+    /// package is read [hypothesis].
+    TakingBack,
     /// A spectator of a fight nearby, out of a combat state ([`AiPhase::ObservingCombat`]):
     /// procedure 9 OBSERVE_COMBAT [observed: `hv_knights`, `geckos`, 606 samples,
     /// npc-behaviour-compare.md]; its package reads as the one underneath [hypothesis:
@@ -150,18 +155,26 @@ fn doing(g: &mut Game, r: FormId) -> Doing {
         State::Combat | State::Lost | State::Alert => return Doing::Fighting,
         State::Normal => {}
     }
+    if g.taking_back(r) {
+        return Doing::TakingBack;
+    }
     if g.warning_to(r).is_some() {
         return Doing::Warning;
     }
     if g.flees_by_package(r) {
         return Doing::FleeingByPackage;
     }
-    let p = g.current_package(r);
-    let ty = p.and_then(|p| g.package_def(&p)).map(|d| d.ty);
+    let ty = package_type(g, r);
     if g.extra.get(&r).and_then(|e| e.ai_phase) == Some(AiPhase::ObservingCombat) {
         return Doing::ObservingCombat(ty);
     }
     Doing::Package(ty)
+}
+
+/// The type of the package `r` runs, if any.
+fn package_type(g: &mut Game, r: FormId) -> Option<PackageType> {
+    let p = g.current_package(r);
+    p.and_then(|p| g.package_def(&p)).map(|d| d.ty)
 }
 
 /// `actor.GetCurrentAIPackage`: the kind of package the actor runs, by the codes of
@@ -178,6 +191,7 @@ pub fn get_current_ai_package(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Valu
         Doing::Fighting | Doing::Fleeing => 5,
         Doing::FleeingByPackage => 10,
         Doing::Warning => 35,
+        Doing::TakingBack => package_type(g, r).map_or(0, package_code),
         Doing::ObservingCombat(t) | Doing::Package(t) => t.map_or(0, package_code),
     };
     Ok(Value::Num(code as f64))
@@ -210,6 +224,8 @@ pub fn is_continuing_package_pc_near(g: &mut Game, ctx: &Ctx, _a: &Args) -> Resu
 /// - a conversation with the player or between two actors 4, combat 13 (Combat, Lost and
 ///   Alert [observed: [`Doing::Fighting`]]);
 /// - warning the player (`Game::warning_to`) 44 GUARD [observed: [`Doing::Warning`]];
+/// - trying to take a stolen item back (`Game::taking_back`) 47 TAKE_BACK_ITEM
+///   [observed: [`Doing::TakingBack`]];
 /// - fleeing from a fight 16 FLEE [documented: the wiki's table names 16 FLEE;
 ///   hypothesis: it is the procedure of the combat AI's flight, as the IDLE tree reads it:
 ///   `CowerIdles` (FalloutNV.esm 0x0006CB4A) and `3rdPCrouchedHit` want 16 or 34 with
@@ -226,6 +242,7 @@ pub fn get_current_ai_procedure(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Va
         Doing::Fighting => 13,
         Doing::Fleeing | Doing::FleeingByPackage => 16,
         Doing::Warning => 44,
+        Doing::TakingBack => crate::crime::TAKE_BACK_PROCEDURE,
         Doing::ObservingCombat(_) => 9,
         Doing::Package(None) => 0,
         Doing::Package(Some(t)) => package_procedure(t, phase, furniture.map(|u| (u.state, bed(&u))), goal_met),
