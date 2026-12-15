@@ -5126,12 +5126,18 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     frames it follows or sets the game clock, with the simulation world it read it from; the detector
     compares no clocks across a change of that world or from before the first note, so a load, whose
     save's globals arrive in a new world under the loading screen, is no jump [design]. A script writing
-    the date moves the clock by whole days, which counts as a jump. Readers of `days_passed * 24 + hour`
-    (or of `days_passed` with the hour) that remain, with the same noon and midnight steps: the weather
-    fade's whole-day wait (sky.rs `follow_game_clock`, a whole-day wait read every game day where
-    GameDaysPassed turns), the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`, whose
-    count steps 1440 on and back), the hour index of the climate's volatility rolls (`follow_climate`) and
-    the moon phase [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
+    the date moves the clock by whole days, which counts as a jump. The climate's volatility rolls
+    (`follow_climate`, whose whole hour is kept with the clock's source and compared within one source
+    only) and the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`, a count of game minutes
+    on the same clock, so from the calendar's year 0 in a played game) read this clock too, and
+    `sky_follows_game` notes the calendar before the sky follows it, so a roll at a step reads that
+    frame's clock [design, #7924]. The weather fade's whole-day wait (sky.rs `follow_game_clock`, #5483)
+    measures how far GameDaysPassed itself moved since the sky's last step, not its whole part with the
+    hour, so a wait, a sleep, a fast travel or a script writing GameDaysPassed by a whole day still count
+    and a script writing the date alone still does not, while the turn of the whole part in ordinary
+    play is no wait [design, #7924; tests in sky_weather_percent_tests.rs, not seen in a run]. The moon
+    phase (sky.rs `moon_phase`) still reads `days_passed` with the hour, left as it was by #7924
+    [hypothesis: read from the code, not seen in a run]. The maps drift with the weather's own drift plus a fixed 180 and 110
     units a second (`FIXED_DRIFT_*`); the same drift feeds the ground shadows.
   - *Ground shadows* [design, #6078] (cloud_shadows.rs `override_archetype_cloud_shadows`): while the
     archetype march draws, the published cloud shadow is a 512x512 R8 map composed from the archetype
