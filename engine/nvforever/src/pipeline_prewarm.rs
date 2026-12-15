@@ -44,9 +44,6 @@ use std::collections::HashSet;
 /// (#7981). Each slice is unculled for a single render frame only (no post-upload hold),
 /// keeping main + prepass + shadow draw cost bounded below mobile GPU watchdog limits.
 pub(crate) const ANDROID_PREWARM_SLICE: usize = 64;
-/// Maximum simultaneously unculled prewarm meshes on Android (equals one slice: previous
-/// frame's slice is always cleared before marking the next slice) [#7981].
-pub(crate) const ANDROID_PREWARM_MAX_IN_FLIGHT: usize = ANDROID_PREWARM_SLICE;
 
 /// Whether Android's bounded prewarm pass still has unvisited or currently-unculled meshes
 /// to drain before Pip-Boy warm-up and loading-screen dismissal [#7981].
@@ -315,15 +312,15 @@ mod tests {
             .insert_resource(Screen(true, false))
             .add_systems(
                 Update,
-                (|s: Res<Screen>,
-                  commands: Commands,
-                  state: ResMut<PrewarmState>,
-                  pending: Option<ResMut<PrewarmPending>>,
-                  unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
-                  marked: Query<Entity, With<Prewarmed>>,
-                  gate: Option<Res<crate::pipeline_gate::PipelineGate>>| {
+                |s: Res<Screen>,
+                 commands: Commands,
+                 state: ResMut<PrewarmState>,
+                 pending: Option<ResMut<PrewarmPending>>,
+                 unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
+                 marked: Query<Entity, With<Prewarmed>>,
+                 gate: Option<Res<crate::pipeline_gate::PipelineGate>>| {
                     prewarm_with_mode((s.0, s.1), commands, state, pending, unmarked, marked, gate, true);
-                }),
+                },
             );
 
         let total = ANDROID_PREWARM_SLICE * 2 + 10;
