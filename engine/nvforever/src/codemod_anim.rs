@@ -368,14 +368,31 @@ fn resolve_live_rig(
     rigs: &Query<(Entity, &ActorRig)>,
     player_body: Option<&PlayerBody>,
 ) -> Option<(Entity, ActorRig, bool)> {
+    let t0 = crate::codemod_probe::start();
+    crate::codemod_probe::add(crate::codemod_probe::K::Resolves, 1);
     if target_ref == FormId::PLAYER_REF {
         if let Some((e, rig)) = player_body.and_then(PlayerBody::third_rig) {
+            crate::codemod_probe::time(crate::codemod_probe::K::ResolveNs, t0);
             return Some((e, rig, true));
         }
     }
-    rigs.iter()
-        .find(|(_, r)| r.reference == target_ref.0)
-        .map(|(e, r)| (e, r.clone(), false))
+    let mut compared = 0u64;
+    let found = rigs
+        .iter()
+        .find(|(_, r)| {
+            compared += 1;
+            r.reference == target_ref.0
+        })
+        .map(|(e, r)| (e, r.clone(), false));
+    if t0.is_some() {
+        crate::codemod_probe::add(crate::codemod_probe::K::RigCompares, compared);
+        crate::codemod_probe::add(crate::codemod_probe::K::RigsLive, rigs.iter().count() as u64);
+        if found.is_none() {
+            crate::codemod_probe::add(crate::codemod_probe::K::ResolveMisses, 1);
+        }
+        crate::codemod_probe::time(crate::codemod_probe::K::ResolveNs, t0);
+    }
+    found
 }
 
 /// Core animation layer driver (shared by [`drive_codemod_anims`] and headless tests).
@@ -418,6 +435,9 @@ pub fn apply_codemod_anim_layers(
         return;
     }
 
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::AnimNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::AnimPasses, 1);
+    crate::codemod_probe::add(crate::codemod_probe::K::AnimHandles, state.anims.len() as u64);
     let dt = dt.max(0.0);
     let mut finished = Vec::new();
     let mut newly_touched: HashMap<Entity, Vec<Arc<BoundClip>>> = HashMap::new();
@@ -447,8 +467,12 @@ pub fn apply_codemod_anim_layers(
             continue;
         };
         let bound = match anim.bound.as_ref() {
-            Some((cached_entity, b)) if *cached_entity == rig_entity => b.clone(),
+            Some((cached_entity, b)) if *cached_entity == rig_entity => {
+                crate::codemod_probe::add(crate::codemod_probe::K::AnimReuse, 1);
+                b.clone()
+            }
             _ => {
+                crate::codemod_probe::add(crate::codemod_probe::K::AnimBinds, 1);
                 let b = Arc::new(bind_clip(&rig.skel, Arc::clone(clip)));
                 anim.bound = Some((rig_entity, Arc::clone(&b)));
                 b
@@ -554,6 +578,8 @@ fn sync_codemod_props(
     if state.props.is_empty() {
         return;
     }
+    crate::codemod_probe::add(crate::codemod_probe::K::PropPasses, 1);
+    crate::codemod_probe::add(crate::codemod_probe::K::PropHandles, state.props.len() as u64);
 
     let third_layer = player_body.map(PlayerBody::third_person_layer);
 
@@ -702,10 +728,11 @@ fn spawn_prop(
     (root, all)
 }
 
-/// Compute quantized game-minute step from `(days_passed, hour)` for deterministic `weather-tick`.
-pub fn weather_clock_quantum(days_passed: f32, hour: f32) -> u64 {
-    let total_hours = (f64::from(days_passed.max(0.0)) * 24.0 + f64::from(hour.clamp(0.0, 24.0))).max(0.0);
-    (total_hours * 60.0 + 1e-4).floor() as u64
+/// The whole game minute of the clock `game_hours` (`SkyState::clock_hours`, which runs on
+/// through noon and midnight: in a played game the calendar's day count times 24 plus the
+/// hour) for a deterministic `weather-tick`; a clock below 0 counts as 0 [design, #7924].
+pub fn weather_clock_quantum(game_hours: f64) -> u64 {
+    (game_hours.max(0.0) * 60.0 + 1e-4).floor() as u64
 }
 
 /// Observe effective sky weather at quantized game-minute boundaries without editing `sky.rs`.
@@ -722,7 +749,7 @@ pub fn observe_weather_tick(
     }
     let worldspace = location.as_deref().map_or(0, |l| l.world);
     let real_hour = sky.real_hour();
-    let quantum = weather_clock_quantum(sky.days_passed, real_hour);
+    let quantum = weather_clock_quantum(sky.clock_hours());
     queue.record_weather_quantum(
         worldspace,
         sky.weather.form_id,
@@ -1294,10 +1321,11 @@ mod tests {
 
     #[test]
     fn weather_clock_quantum_is_deterministic_per_game_minute() {
-        assert_eq!(weather_clock_quantum(0.0, 12.0), 720);
-        assert_eq!(weather_clock_quantum(0.0, 12.0 + 0.4 / 60.0), 720);
-        assert_eq!(weather_clock_quantum(0.0, 12.0 + 1.0 / 60.0), 721);
-        assert_eq!(weather_clock_quantum(2.0, 0.0), 2880);
+        assert_eq!(weather_clock_quantum(12.0), 720);
+        assert_eq!(weather_clock_quantum(12.0 + 0.4 / 60.0), 720);
+        assert_eq!(weather_clock_quantum(12.0 + 1.0 / 60.0), 721);
+        assert_eq!(weather_clock_quantum(48.0), 2880);
+        assert_eq!(weather_clock_quantum(-3.0), 0);
     }
 
     #[test]

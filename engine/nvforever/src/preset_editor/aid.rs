@@ -32,8 +32,13 @@ fn parse(v: &str) -> (EditorAid, Vec<String>) {
 
 fn timed(item: &str) -> Result<(f32, Intent), String> {
     let (t, a) = item.split_once(':').ok_or("want <seconds>:<action>")?;
-    let t = t.trim().parse::<f32>().map_err(|_| format!("bad seconds {t:?}"))?;
-    Ok((t, action(a.trim())?))
+    let parsed = t
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|seconds| seconds.is_finite())
+        .ok_or_else(|| format!("bad seconds {t:?}"))?;
+    Ok((parsed, action(a.trim())?))
 }
 
 fn action(a: &str) -> Result<Intent, String> {
@@ -229,5 +234,26 @@ mod tests {
         for (b, named) in bad.iter().zip(["x:open", "16:fly", "17:set=nope=1", "18:tab=sky", "19:pick=", "20:hour=25"]) {
             assert!(b.contains(named), "{b}");
         }
+    }
+
+    #[test]
+    fn parse_rejects_nonfinite_times_and_queues_only_finite_actions() {
+        let (aid, bad) = parse("NaN:open, inf:save, -inf:revert, nope:close, 1.5:open");
+        assert_eq!(aid.0, vec![(1.5, Intent::Open)]);
+        assert_eq!(bad.len(), 4, "{bad:?}");
+        for (diag, entry) in bad.iter().zip(["NaN:open", "inf:save", "-inf:revert", "nope:close"]) {
+            assert!(diag.contains(entry) && diag.contains("bad seconds"), "{diag}");
+        }
+
+        // Verify runtime behavior: nothing fires at t=0 (-inf was rejected), and only 1.5:open fires once.
+        let mut app = aid_app("");
+        *app.world_mut().resource_mut::<EditorAid>() = aid;
+        at(&mut app, 0.0);
+        assert!(!app.world().resource::<PresetEditor>().open);
+        assert_eq!(app.world().resource::<EditorAid>().0.len(), 1);
+
+        at(&mut app, 1.5);
+        assert!(app.world().resource::<PresetEditor>().open);
+        assert!(app.world().resource::<EditorAid>().0.is_empty());
     }
 }
