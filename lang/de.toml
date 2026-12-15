@@ -2619,6 +2619,7 @@ name = "Deutsch"
 # [design; engine/nvf-play/src/lobby.rs] The pause menu's Lobby page: the emote wheel's slots, the progression notes and the host's session rule. {state}, {n} and {name} are filled in.
 "Emotes" = "Emotes"
 "Emotes: yours alone, kept in your settings." = "Emotes: nur deine, in deinen Einstellungen gespeichert."
+"Custom difficulty, from the host's Settings (Gameplay): {dealt_label} {dealt}, {taken_label} {taken}, {xp_label} {xp}." = "Eigener Schwierigkeitsgrad, aus den Einstellungen des Hosts (Spiel): {dealt_label} {dealt}, {taken_label} {taken}, {xp_label} {xp}."
 "Empty this slot" = "Diesen Platz leeren"
 "Lobby" = "Lobby"
 "Quest sync is for a guest with a character." = "Der Quest-Abgleich ist für Gäste mit einem Charakter."
