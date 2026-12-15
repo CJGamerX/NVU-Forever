@@ -3319,6 +3319,15 @@ mod tests {
         if on(p.x) || on(p.y) { 0.0 } else { 1.0 }
     }
 
+    /// The march's horizontal-shift-per-unit-depth at `elevation` degrees above flat ground
+    /// under the monotonic grazing denominator (`sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)`).
+    fn grazing_slope(elevation: f32) -> f32 {
+        let e = elevation.to_radians();
+        let (c, s) = (e.sin(), e.cos());
+        let denom = (c * c + PARALLAX_GRAZING_K * (1.0 - c * c).powi(2)).sqrt();
+        s / denom
+    }
+
     #[test]
     fn the_march_moves_a_sunk_layer_by_its_depth_over_the_views_slope() {
         // #3322 round 2 / #8229: the shift is in texture-coordinate units (one texture repeat,
@@ -3328,8 +3337,7 @@ mod tests {
         let floor = |_: Vec2| 1.0;
         let e = 20f32.to_radians();
         let (c, s) = (e.sin(), e.cos());
-        let denom = (c * c + PARALLAX_GRAZING_K * (1.0 - c * c).powi(2)).sqrt();
-        let want = PARALLAX_SCALE * s / denom;
+        let want = PARALLAX_SCALE * grazing_slope(20.0);
         let shift = parallax_march(&floor, view_at(20.0), PARALLAX_SCALE);
         assert!((shift.x - want).abs() < 2e-3 && shift.y == 0.0, "{shift} against {want}");
         // The frame's signs: towards +B (Bevy's bitangent, -v on the landscape) moves -v.
@@ -3688,8 +3696,8 @@ mod tests {
         let flat = |u: &TerrainLayersUniform, h: f32| march_of(u, &|_| parallax_depth_from(u, shares, [h; 7]), view_at(20.0));
         let plain = at(0.0);
         let floor = flat(&plain, 0.0);
-        let tan = 20f32.to_radians().tan();
-        assert!((floor.x - PARALLAX_SCALE / tan).abs() < 2e-3);
+        let slope = grazing_slope(20.0);
+        assert!((floor.x - PARALLAX_SCALE * slope).abs() < 2e-3);
         let ridges = |p: Vec2| 0.5 + 0.5 * (p.x * 900.0).sin();
         let v = 0.5 / 256.0 + 16.0 / 256.0;
         for n in 1..=10 {
@@ -3709,18 +3717,19 @@ mod tests {
         }
         for (s, part) in [(0.5, 0.25), (1.0, 0.125)] {
             let mid = flat(&at(s), 0.5);
-            let want = PARALLAX_SCALE * part / tan;
+            let want = PARALLAX_SCALE * part * slope;
             assert!((mid.x - want).abs() < 2e-3 && mid.y == 0.0, "{s}: {mid} against {want}");
         }
     }
 
-    /// #7342 (the issue's "Done when"): a sunk layer (the floor of its height map) seen 20
-    /// degrees above the ground moves k times as far at the row's k = 0.5 and 2 as at 100 %,
+    /// #7342 (the issue's "Done when") / #8229: a sunk layer (the floor of its height map) seen
+    /// 20 degrees above the ground moves k times as far at the row's k = 0.5 and 2 as at 100 %,
     /// for an alpha height (0.03), the deepest authored set (0.08) and a base alike: its depth
-    /// x k / tan(20 degrees), within the relief search's reach.
+    /// x k x the monotonic grazing slope at 20 degrees, within the relief search's reach.
     #[test]
     fn a_sunk_layer_moves_k_times_as_far_at_the_depth_row() {
         let image = Handle::<Image>::default();
+        let slope = grazing_slope(20.0);
         for (depth, base) in [(nvf_assets::ALPHA_HEIGHT_DEPTH, false), (PARALLAX_SCALE, false), (0.05, true)] {
             let (l, shares) = if base {
                 (TerrainLayers { parallax: true, height_base: Some(image.clone()), base_depth: depth, ..default() }, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0])
@@ -3734,7 +3743,7 @@ mod tests {
             let full = shift_at(1.0);
             for k in [0.5, 2.0] {
                 let shift = shift_at(k);
-                let want = depth * k / 20f32.to_radians().tan();
+                let want = depth * k * slope;
                 assert!((shift.x - want).abs() < 2e-3 && shift.y == 0.0, "{depth} at {k}: {shift} against {want}");
                 assert!((shift.x - k * full.x).abs() < 2e-3, "{depth} at {k}: {shift} against {k} x {full}");
             }
