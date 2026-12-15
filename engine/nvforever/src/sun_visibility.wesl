@@ -31,6 +31,8 @@ struct NvfSunVisibility {
     // x, y: the far map's uv offset (mask bit 64; 0 without it); z: the map's texel size
     // (world units); w: its side (texels).
     terrain: vec4<f32>,
+    // x: near map's height baseline base_y (world units); y: far map's base_y; zw unused.
+    terrain_base: vec4<f32>,
     // x: feature mask (1 cloud, 2 terrain, 4 cloud from the light volume, 8 the volume alone:
     // no weather layers where it has no data, 16 / 32 the debug views of the reader's covered share
     // / depth over 8 in place of K, 64 the far terrain map); y: debug view (0 off, 1 cloud K,
@@ -48,11 +50,10 @@ struct NvfSunVisibility {
 @group(0) @binding(39) var<uniform> nvf_sun: NvfSunVisibility;
 // Cloud transmittance (R: 1 clear, 0 opaque), repeat-wrapped by the sampler.
 @group(0) @binding(40) var nvf_cloud_texture: texture_2d<f32>;
-// Terrain shadow-height map (#2671, terrain_shadows.rs): Rgba32Float, R the shadow height
-// S, G the caster's horizontal distance, B the ground's relief around the texel (world
-// units). Unfilterable: read with textureLoad only, never with the sampler. With the far map
-// (mask bit 64, docs/design/far-shadows.md) rows side..2*side hold it: R S_out, G its caster's
-// distance, B the relief, A S_all.
+// Terrain shadow-height map (#2671, terrain_shadows.rs): Rgba16Float, R the relative shadow
+// height (S - base_y), G the caster's horizontal distance / 32, B the ground's relief around
+// the texel (world units), A near ground height (H - base_y) or far S_all - base_y. Read with
+// textureLoad only (filter comparisons, never S).
 @group(0) @binding(41) var nvf_terrain_texture: texture_2d<f32>;
 @group(0) @binding(42) var nvf_sun_visibility_sampler: sampler;
 // The light volume's near and far front sets (R16Float arrays: the optical depth toward the
@@ -163,13 +164,18 @@ const NVF_TERRAIN_EDGE_TEXELS: f32 = 4.0;
 // The far map's texel is this many times the near map's (its side the near map's), so its uv
 // scale is the near's divided by it [design: docs/design/far-shadows.md §4].
 const NVF_TERRAIN_FAR_RATIO: f32 = 4.0;
+// Rgba16Float channel encoding constants (terrain_shadows.wesl): G = dist / 32, sentinel -65000.
+const NVF_TERRAIN_DIST_SCALE: f32 = 32.0;
+const NVF_TERRAIN_NO_SHADOW_CUTOFF: f32 = -60000.0;
 
-// How lit a receiver at height y (bias included) is against one texel `s` of the map (R the
-// shadow height, G the caster's distance), with `extra` added to the penumbra: lit at and
-// above S, in full shadow a penumbra's height under it, smooth between. Where nothing casts
-// S is -1e30 and the result is 1 (the penumbra is never 0, so no division by zero).
+// How lit a receiver at relative height y (P.y - base_y + bias) is against one texel `s` of
+// the map (R relative shadow height, G caster distance / 32), with `extra` added to the
+// penumbra: lit at and above S, in full shadow a penumbra's height under it, smooth between.
 fn nvf_terrain_lit(s: vec4<f32>, y: f32, extra: f32, texel: f32) -> f32 {
-    let band = max(s.g * NVF_TERRAIN_PENUMBRA, NVF_TERRAIN_SOFT_MIN * texel) + extra;
+    if s.r <= NVF_TERRAIN_NO_SHADOW_CUTOFF {
+        return 1.0;
+    }
+    let band = max(s.g * (NVF_TERRAIN_DIST_SCALE * NVF_TERRAIN_PENUMBRA), NVF_TERRAIN_SOFT_MIN * texel) + extra;
     let t = saturate((y - s.r) / band + 1.0);
     return t * t * (3.0 - 2.0 * t);
 }
@@ -239,7 +245,7 @@ fn nvf_terrain_near(P: vec3<f32>, tan_e: f32) -> vec2<f32> {
     let w01 = (1.0 - f.x) * f.y;
     let w11 = f.x * f.y;
     let relief = w00 * t00.b + w10 * t10.b + w01 * t01.b + w11 * t11.b;
-    let y = P.y + NVF_TERRAIN_BIAS_MIN + NVF_TERRAIN_BIAS_RELIEF * relief;
+    let y = (P.y - nvf_sun.terrain_base.x) + NVF_TERRAIN_BIAS_MIN + NVF_TERRAIN_BIAS_RELIEF * relief;
     let extra = NVF_TERRAIN_SOFT_TEXELS * texel * tan_e;
     let lit = w00 * nvf_terrain_lit(t00, y, extra, texel)
         + w10 * nvf_terrain_lit(t10, y, extra, texel)
@@ -283,7 +289,7 @@ fn nvf_terrain_far(P: vec3<f32>, inner: f32, tan_e: f32) -> vec2<f32> {
     let w01 = (1.0 - f.x) * f.y;
     let w11 = f.x * f.y;
     let relief = w00 * t00.b + w10 * t10.b + w01 * t01.b + w11 * t11.b;
-    let y = P.y + NVF_TERRAIN_BIAS_MIN + NVF_TERRAIN_BIAS_RELIEF * relief;
+    let y = (P.y - nvf_sun.terrain_base.y) + NVF_TERRAIN_BIAS_MIN + NVF_TERRAIN_BIAS_RELIEF * relief;
     let extra = NVF_TERRAIN_SOFT_TEXELS * texel * tan_e;
     var out_t = 1.0;
     if inner > 0.0 {
