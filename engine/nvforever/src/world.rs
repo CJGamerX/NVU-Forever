@@ -5122,6 +5122,17 @@ mod late_mesh_tests {
 
     #[test]
     fn android_late_meshes_are_throttled_per_frame_and_drain_without_dropping() {
+        type AddedMeshQuery<'w, 's> = Query<'w, 's, Entity, Added<Mesh3d>>;
+        type MutMeshQuery<'w, 's, 'a> = Query<'w, 's, &'a mut Mesh3d>;
+
+        fn run_respecialize(
+            late: ResMut<LateMeshes>,
+            bytes: Option<Res<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
+            meshes: ParamSet<(AddedMeshQuery<'_, '_>, MutMeshQuery<'_, '_, '_>)>,
+        ) {
+            respecialize_late_meshes_with_budget(late, bytes, meshes, late_mesh_mark_budget(true));
+        }
+
         let mut app = App::new();
         app.add_plugins((TaskPoolPlugin::default(), AssetPlugin::default()))
             .init_asset::<Mesh>()
@@ -5129,14 +5140,7 @@ mod late_mesh_tests {
             .insert_resource(bevy::render::render_asset::RenderAssetBytesPerFrame {
                 max_bytes: Some(ANDROID_COVERED_UPLOAD_BYTES_PER_FRAME),
             })
-            .add_systems(
-                PreUpdate,
-                |late: ResMut<LateMeshes>,
-                 bytes: Option<Res<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
-                 meshes: ParamSet<(Query<Entity, Added<Mesh3d>>, Query<&mut Mesh3d>)>| {
-                    respecialize_late_meshes_with_budget(late, bytes, meshes, late_mesh_mark_budget(true));
-                },
-            );
+            .add_systems(PreUpdate, run_respecialize);
 
         let cached = app.world_mut().resource_mut::<Assets<Mesh>>().add(Mesh::from(Cuboid::default()));
         let count = ANDROID_LATE_MESH_MARKS_PER_FRAME * 3 + 17;
