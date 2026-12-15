@@ -139,6 +139,8 @@ pub struct SwapchainWaits {
     presents: core::sync::atomic::AtomicU64,
     acquire_nanos: core::sync::atomic::AtomicU64,
     acquires: core::sync::atomic::AtomicU64,
+    /// NVForever (2026-12-14, #8069): takes through [`SurfaceGuard::acquire`] that gave no image.
+    misses: core::sync::atomic::AtomicU64,
 }
 
 impl SwapchainWaits {
@@ -159,6 +161,14 @@ impl SwapchainWaits {
         use core::sync::atomic::Ordering::Relaxed;
         (self.present_nanos.load(Relaxed), self.presents.load(Relaxed), self.acquire_nanos.load(Relaxed), self.acquires.load(Relaxed))
     }
+
+    /// NVForever (2026-12-14, #8069): the takes through [`SurfaceGuard::acquire`] (a presenter
+    /// thread's: deferred present, frame generation) that gave no image so far (a timeout,
+    /// occluded, lost or outdated). Bevy's own takes in [`prepare_windows`] are not counted: a
+    /// window that got no image there draws no view.
+    pub fn misses(&self) -> u64 {
+        self.misses.load(core::sync::atomic::Ordering::Relaxed)
+    }
 }
 
 pub static SWAPCHAIN_WAITS: SwapchainWaits = SwapchainWaits {
@@ -166,6 +176,7 @@ pub static SWAPCHAIN_WAITS: SwapchainWaits = SwapchainWaits {
     presents: core::sync::atomic::AtomicU64::new(0),
     acquire_nanos: core::sync::atomic::AtomicU64::new(0),
     acquires: core::sync::atomic::AtomicU64::new(0),
+    misses: core::sync::atomic::AtomicU64::new(0),
 };
 
 /// `get_current_texture`, its time added to [`SWAPCHAIN_WAITS`].
@@ -295,14 +306,19 @@ impl SurfaceGuard<'_> {
     /// marked for [`create_surfaces`], which reconfigures it on the render thread before the next
     /// frame is prepared; the images until then are skipped.
     pub fn acquire(&self) -> Option<wgpu::SurfaceTexture> {
-        match timed_get_current_texture(self.surface) {
+        let image = match timed_get_current_texture(self.surface) {
             wgpu::CurrentSurfaceTexture::Success(t) | wgpu::CurrentSurfaceTexture::Suboptimal(t) => Some(t),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.outdated.store(true, core::sync::atomic::Ordering::Relaxed);
                 None
             }
             _ => None,
+        };
+        // NVForever (2026-12-14, #8069): counted for [`SwapchainWaits::misses`].
+        if image.is_none() {
+            SWAPCHAIN_WAITS.misses.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
+        image
     }
 
     /// Present `texture`, its time added to [`SWAPCHAIN_WAITS`].
@@ -831,6 +847,11 @@ pub fn create_surfaces(
             data.configuration.height = window.physical_height;
             let caps = data.surface.get_capabilities(&render_adapter);
             data.configuration.present_mode = present_mode(&window, &caps);
+            // NVForever (2026-12-13, #7875): which present mode a change of the window's
+            // present mode took, of the ones the surface offers.
+            if window.present_mode_changed {
+                bevy_log::info!("window surface present mode: {:?} asked, {:?} taken (the surface offers {:?})", window.present_mode, data.configuration.present_mode, caps.present_modes);
+            }
             // NVForever HDR output: the HDR row changed: the surface takes fp16 scRGB or its SDR
             // format again, with no restart (nvforever hdr.rs).
             if nvf_hdr_changed {
@@ -883,12 +904,15 @@ fn present_mode(window: &ExtractedWindow, caps: &wgpu::SurfaceCapabilities) -> w
         .iter()
         .copied()
         .find(|fallback| caps.present_modes.contains(fallback))
+        // NVForever (2026-12-13, #7875): a surface that reports no present modes (its
+        // capabilities not read, e.g. a lost surface) gets FIFO, which every Vulkan surface must
+        // offer, with a warning; upstream panics (`unreachable!`).
         .unwrap_or_else(|| {
-            unreachable!(
-                "Fallback system failed to choose present mode. \
-                            This is a bug. Mode: {:?}, Options: {:?}",
+            bevy_log::warn!(
+                "window surface offers none of {fallbacks:?} for {:?} (it offers {:?}): FIFO",
                 window.present_mode, &caps.present_modes
             );
+            wgpu::PresentMode::Fifo
         });
     if new_present_mode != present_mode && fallbacks.contains(&present_mode) {
         info!("PresentMode {present_mode:?} requested but not available. Falling back to {new_present_mode:?}");

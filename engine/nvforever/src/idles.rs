@@ -1017,6 +1017,15 @@ fn describe(game: &Game, idle: FormId, play: &IdlePlay) -> String {
     format!("{} ({:.2} s{range}{loops}, fades {:.2} / {:.2} s)", game.data.name(idle), k.length, k.blend_in, k.blend_out)
 }
 
+/// Dead, knocked out (a knockdown too) or set unconscious: no fidget or standing look
+/// starts on it, as no collection's idle does (#7043). A creature's idle tree can hold its
+/// knock-down clip under its calm idles (ED-E's `EDECloneKnockDownFaceUp`): picked for a
+/// knocked-down ED-E on a co-op guest, it was played every 2 s, 32 times in a minute
+/// [observed: report R-QDRWBUFL's log, #6094].
+fn out_cold(game: &Game, actor: u32) -> bool {
+    game.is_dead(FormId(actor)) || game.extra.get(&FormId(actor)).is_some_and(|e| e.dead || e.out_cold())
+}
+
 /// Whether an idle stops when its actor is shown dead or knocked out (#7043): all but
 /// those a script asked for (PlayIdle, PickIdle), which may be the very clip it falls by
 /// [hypothesis: a script that plays an idle and then kills its actor wants the idle seen].
@@ -1028,6 +1037,8 @@ fn stops_when_fallen(source: IdleSource) -> bool {
 /// What [`drive`] reads and writes of a drawn actor.
 type Drawn = (Entity, &'static RefVisual, &'static ActorRig, Option<&'static mut ActorIdle>, Option<&'static Locomotion>, Option<&'static WeaponHold>);
 
+/// The player's controls, and the arm-wrestling table (whose chairs have no fidgets).
+type PlayerInputs<'w> = (Option<Res<'w, PlayerControl>>, Option<Res<'w, nvf_play::armwrestle::ArmTable>>);
 /// Install the input-driven cancellation ahead of the same frame's body pose.
 pub(crate) fn install_inspect_cancellation(app: &mut App) {
     app.add_systems(Update, cancel_inspect
@@ -1069,7 +1080,7 @@ pub fn drive(
     mut residents: Option<ResMut<Residents>>,
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     player: Option<Res<Player>>,
-    control: Option<Res<PlayerControl>>,
+    (control, arm_table): PlayerInputs,
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
     mut actors: Query<Drawn>,
@@ -1089,6 +1100,9 @@ pub fn drive(
         None => (residents.as_deref_mut().and_then(|r| r.own_game()), false),
     };
     let Some(game) = game else { return };
+    // The arm-wrestling table's chairs: who sits there is wrestling or about to, and does not
+    // fidget (`at_arm_table`).
+    let arm_stools = arm_table.as_deref().map_or([None; 2], |t| t.stools);
     // A script's menu (a message box, the character menus) holds the game, as the AI's
     // walks are held (`residents.rs`): the idles may start but stand still until it
     // closes, so a scene goes on where it was [observed: owner's TTW run 2026-11-02, the
@@ -1184,7 +1198,7 @@ pub fn drive(
         .filter(|a| {
             let own_idles = seated_idlers.contains(a) && game.package_idles(FormId(*a)).is_some();
             let talking = talk_parts.iter().any(|p| p.actor.0 == *a);
-            furniture_fidget_ends(on_furniture(game, *a), own_idles, talking)
+            furniture_fidget_ends(on_furniture(game, *a) && !at_arm_table(game, &arm_stools, *a), own_idles, talking)
         })
         .collect();
     drop_furniture_fidget_waits(&mut st.waiting, &furniture_off);
@@ -1287,7 +1301,7 @@ pub fn drive(
     }
     // On furniture in third person: may fidget there (the tree's player nodes want the
     // third person, and a fidget in first person would sway the view) [design].
-    let player_seated = on_furniture(game, player_ref) && control.as_deref().is_some_and(|c| c.third_person_view()) && package_of(game, player_ref).is_none();
+    let player_seated = on_furniture(game, player_ref) && !at_arm_table(game, &arm_stools, player_ref) && control.as_deref().is_some_and(|c| c.third_person_view()) && package_of(game, player_ref).is_none();
     if let Some(c) = pi.third.cur.as_mut().filter(|c| c.source == IdleSource::FurnitureFidget && !player_seated) {
         c.play.stop();
     }
@@ -1454,12 +1468,13 @@ pub fn drive(
     let mut still: Vec<(u32, String, FidgetKind)> = actors
         .iter()
         // An actor in a conversation has its talking gestures instead (idles.md §12).
-        .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
+        // Nobody out cold fidgets ([`out_cold`]).
+        .filter(|(_, v, ..)| !live.contains(&v.0) && !out_cold(game, v.0) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter_map(|(_, v, rig, _, lo, hold)| {
             let folder = skeleton_folder(&rig.skeleton)?;
             let still = lo.is_some_and(|l| l.velocity == [0.0; 2]);
             let kind = if game.furniture_use(FormId(v.0)).is_some() {
-                on_furniture(game, v.0).then_some(FidgetKind::OnFurniture)?
+                (on_furniture(game, v.0) && !at_arm_table(game, &arm_stools, v.0)).then_some(FidgetKind::OnFurniture)?
             } else if folder.split('\\').any(|p| p == "creatures") {
                 // Alerted: the combat idles; calm: the tree's ordinary idles (#2051).
                 still.then_some(if game.draws_weapon(FormId(v.0)) { FidgetKind::Alerted } else { FidgetKind::Calm })?
@@ -1536,7 +1551,7 @@ pub fn drive(
     // look is asked again now and then: a changed state changes it, none ends it.
     let calm: Vec<(u32, String, Option<u32>)> = actors
         .iter()
-        .filter(|(_, v, ..)| !live.contains(&v.0) && !game.is_dead(FormId(v.0)) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
+        .filter(|(_, v, ..)| !live.contains(&v.0) && !out_cold(game, v.0) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
         .filter(|(_, v, ..)| !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter(|(_, _, _, _, lo, _)| lo.is_none_or(|l| l.velocity == [0.0; 2]))
         .filter_map(|(_, v, rig, slot, ..)| {
@@ -2035,6 +2050,15 @@ fn seated_dialogue_idle_ends(source: IdleSource, idle_seated: bool, now_seated: 
     idle_seated && !now_seated && matches!(source, IdleSource::Speaker | IdleSource::Listener)
 }
 
+/// Whether `actor` sits on (or is getting onto) one of the arm-wrestling table's chairs: no
+/// fidget there, the match poses the arms (`armwrestle_arm`, `armwrestle_free_arm`) and a
+/// fidget's body (the chair's lean back, hands behind the head) would pull them off the
+/// table [observed: in game: the player's lean-back fidget started 3 s into the bout;
+/// design: no fidgets at the arm-wrestling table].
+fn at_arm_table(game: &Game, stools: &[Option<FormId>; 2], actor: u32) -> bool {
+    game.furniture_use(FormId(actor)).is_some_and(|u| stools.contains(&Some(u.reference)))
+}
+
 /// Talking gestures still waiting for their clip, of actors in `stale` (moving, no
 /// longer talking, or getting on/off furniture), are dropped so they do not start during
 /// or after a furniture transition [design, #3407].
@@ -2256,6 +2280,33 @@ mod tests {
         assert_eq!(clip_path(&game,idle).as_deref(),Some("meshes\\owned\\stop.kf"));
         fnv_game::nvse::call(&mut game,&Default::default(),"setidleanimpath",None,&[XVal::Ref(idle.0),XVal::Str("Owned/Loop.kf".into())]).unwrap().unwrap();
         assert_eq!(clip_path(&game,idle).as_deref(),Some("meshes\\owned\\loop.kf"));
+    }
+
+    /// #6094: a creature knocked down (on a co-op guest, as the host's is) starts no calm
+    /// fidget or standing look as it lies: ED-E's calm idles held its knock-down clip,
+    /// played every 2 s for as long as it lay. Up again, it may.
+    #[test]
+    fn nobody_out_cold_fidgets() {
+        let empty = crate::outfits::tests::empty_world_data();
+        let forms = crate::outfits::tests::actor_forms(vec![]);
+        let refs = fnv_sim::RefTable::default();
+        let functions = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let table = fnv_script::FunctionTable::load(&functions).unwrap();
+        let json = serde_json::from_str(&std::fs::read_to_string(functions).unwrap()).unwrap();
+        let data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, &refs);
+        let mut game = Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        const EDE: u32 = 0x0400_4D16;
+        assert!(!out_cold(&game, EDE), "standing: it may fidget");
+        let e = game.extra.entry(FormId(EDE)).or_default();
+        e.knocked_out = Some(fnv_game::unconscious::KnockOut { cause: fnv_game::unconscious::Cause::KnockedDown, at: 0.0, facing_up: Some(true), left_up: None, held: false, rising: None, pushed: false, shove: None });
+        e.unconscious = true;
+        assert!(out_cold(&game, EDE), "knocked down");
+        let e = game.extra.entry(FormId(EDE)).or_default();
+        e.knocked_out = None;
+        e.unconscious = false;
+        assert!(!out_cold(&game, EDE), "up again");
+        game.extra.entry(FormId(EDE)).or_default().dead = true;
+        assert!(out_cold(&game, EDE), "dead");
     }
 
     #[test]

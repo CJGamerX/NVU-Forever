@@ -11,6 +11,15 @@ To see live output, start the game with `--console`. It uses the parent terminal
 is available and opens a console otherwise. Run logs are still written to the NVForever
 home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch-console.md).
 
+On a Windows laptop with an NVIDIA GPU beside the integrated one (Optimus), the launcher
+asks to run on the NVIDIA GPU, as the game does (#7986): `nvforever-launcher.exe` exports
+`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`) [documented: NVIDIA
+GameWorks, "NVIDIA Optimus", driver release 302 and later]. Its window is OpenGL, and an
+integrated GPU's OpenGL driver can draw nothing: on a Radeon 780M with AMD Software 26.11.2
+the window stayed white, and so did a bare WGL window [observed: 2026-12-13]. With a second
+GPU that is not NVIDIA's the workaround is the player's: Windows Settings → Display →
+Graphics, the launcher on High performance [design].
+
 ## Pages
 
 - **Home**: news posts. First the site's `https://nv-forever.com/news.json`
@@ -170,6 +179,16 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
   prints one `benchmark upload: …` line a run, which the card shows under that run's result for
   the runs of this session.
 - **Website / GitHub**: open nv-forever.com and the repository in the browser.
+- **Introduction** (#6624, `src/intro.rs`): a few short pages over the window on what
+  NVForever adds and how each part is reached: the Vanilla and Enhanced looks, the settings
+  here and on the pause menu's Settings page, mods and code mods, and where logs, screenshots
+  and photos go, with buttons to the launcher's pages and the home's folders. It opens by
+  itself while `[Launcher] IntroSeen` is absent or `0` in the home's `NVForever.ini` (a new
+  home), and from **INTRODUCTION** under Website and GitHub at any time. Skip, Done, Escape
+  or a page's button closes it and writes `IntroSeen=1`; with "Show this again at the next
+  start" ticked it writes `IntroSeen=0`. A test aid that names a page (`NVF_LAUNCHER_PAGE`)
+  or a screenshot (`NVF_LAUNCHER_SHOT`) does not get it unless the page is `intro`. The
+  words are NVForever's own; a test holds the Settings page's tab names to `LAUNCHER_TABS`.
 
 ## Top and bottom bars
 
@@ -192,6 +211,14 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
 - A game that ends with an error is said in the message line, with its exit code and the
   logs folder; a clean exit clears "The game is starting…" (#2938). Not when the launcher
   closed at the start (`CloseOnPlay`).
+- The game is watched off the window's thread (`src/watch.rs`, #6520): one thread waits for
+  the process, one reads its stderr to the end (so the game never blocks on the pipe), and
+  the window only polls, never waits. A game that ended for a lost graphics device (the
+  engine's own log lines for it, or a crash report it wrote since the start) is said as a
+  graphics driver error, in our own words. A program the game started that keeps the pipe
+  open delays the end by at most 2 s. While only the game runs the window is not woken
+  every second; the watch asks for a repaint when the game ends (#6520 [hypothesis]: a
+  window drawing through OpenGL while the driver is reset for the game may stop answering).
 
 ## Fonts
 
@@ -389,7 +416,11 @@ on fixture folders and a fixture zip/tar.gz (no real release is downloaded by an
   installed (`hand_over_to_wanted_channel`; never after `--channel`, `--updated` or
   `--rolled-back`). On Nightly the version is the build id (`20261212.1`), shown as
   "Nightly 12 Dec 2026" with a NIGHTLY mark; its updater compares build ids and keeps one
-  previous nightly as `update/previous/v<build id>/`. Remove Nightly (Stable's Version card,
+  previous nightly as `update/previous/v<build id>/`. The nightly's Version card also has
+  **Choose a nightly…** (#8081): every nightly still published on NVForever-Nightly (the
+  newest 7), newest first, the running one marked; the kept one rolls back at once, any other
+  goes through the update dialog ("Run Nightly 12 Dec 2026 in place of …", Install it), so the
+  one it replaces is kept and the next start offers the newest again. Remove Nightly (Stable's Version card,
   after a question) deletes `nightly/` and the nightly cache; its saves stay in
   `saves/Nightly`.
 - **Crates.** `zip` 9 (MIT; deflate only, no AES/bzip2/lzma/zstd), `tar` 0.4 (MIT/Apache-2.0,

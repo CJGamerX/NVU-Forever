@@ -1,5 +1,5 @@
 //! Co-op: shared faction standing (the host's lobby row "Shared faction standing",
-//! nvf-play `lobby_settings`, VERSION 250).
+//! nvf-play `lobby_settings`, required co-op feature 7447).
 //!
 //! **What the host's world already does.** Every other player is a created actor in the
 //! host's world that the world's actors attack whenever they would attack the host's player

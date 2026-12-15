@@ -1,8 +1,8 @@
-# NVForever Code Mods 0.3 — Architecture
+# NVForever Code Mods 0.3 — Architecture & Pillar 1 (`coop-net`)
 
 ## 1. Overview & Versioning Policy
 
-Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Component Model platform (`0.1` + `0.2`) into custom rendering, worldbuilding, and developer tooling while keeping **100% binary and behavioral backward compatibility** with `0.1` and `0.2` mods.
+Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Component Model platform (`0.1` + `0.2`) into multiplayer synchronization, custom rendering, worldbuilding, and developer tooling while keeping **100% binary and behavioral backward compatibility** with `0.1` and `0.2` mods.
 
 - **Versioning & Stability:**
   - `schemas/codemod/wit/world.wit` (`nvforever:api@0.1.0`) is **frozen** (0 bytes changed).
@@ -10,12 +10,52 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
   - `schemas/codemod/wit-v03/world.wit` (`nvforever:api@0.3.0`) includes `nvforever:api/code-mod-host-v02@0.2.0` / `code-mod-v02@0.2.0` and adds `0.3` interfaces cleanly. Its SDK mirror `crates/nvforever-codemod/wit-v03/world.wit` stays byte-identical.
 - **Strict API Gating (Defense in Depth):**
   - Compiled `.wasm` components targeting `api = "0.1"` or `api = "0.2"` link against their dedicated linkers (`linker` / `linker_v02`) and cannot import `0.3` interfaces.
-  - The bundled Luau script host (`luau_host.wasm`) targets `code-mod-v03` and exposes `0.2` modules only when `api >= "0.2"` and `0.3` modules (`events_v03` / `world_builder` / `render_fx` / `mod_interop` / `anim_ik`) strictly when `api == "0.3"`.
+  - The bundled Luau script host (`luau_host.wasm`) targets `code-mod-v03` and exposes `0.2` modules only when `api >= "0.2"` and `0.3` modules (`coop_net` / `events_v03` / `world_builder` / `render_fx` / `mod_interop` / `anim_ik` / `ui_menus` / `world_sim`) for API 0.3 and 0.3.1.
   - Every `0.3` host function re-checks `self.api >= ApiVersion::V03`, manifest capability approval, gameplay tier, and `!in_hook && !in_shutdown`.
 
-## 2. Reserved multiplayer sync
+## 2. Pillar 1 (`3A`): Co-op & Multiplayer Mod Sync (`coop-net` over `nvf-coop`)
 
-`net.sync` and `coop-net` are reserved for #6661. The host rejects grants, requirements and callable component imports for multiplayer sync. The WIT retains reserved entries for ABI compatibility. Local `events-v03` remains available through the `events` capability.
+### Capability & Manifest Digest
+- **Permission token:** `net.sync` (requires `api = "0.3"`).
+  - Approval label: `"Sync code-mod messages and state in co-op"`.
+  - Unlocks `nvforever:api/coop-net@0.3.0` when the local engine has installed the co-op bridge.
+- **Events:** `nvforever:api/events-v03@0.3.0` is gated by the existing `events` capability (requires `api = "0.3"`).
+- **Deterministic Package Digest:** `Package::package_digest()` computes a SHA-256 over `codemod.toml` and the sorted component/script payload bytes. Peers exchange `(mod_id, version, api, sha256)` in `ManifestHandshake` on lobby join and publish `ModSyncStatus` (`matching`, `missing`, `version-mismatch`) via `get-lobby-status()`.
+
+### WIT `0.3.0` Surface (`coop-net` & `events-v03`)
+- **Lobby & Channels:**
+  - `get-lobby-status() -> lobby-status`
+  - `send-to-peer(peer-id, channel, payload, reliable) -> result<_, error>`
+  - `send-to-host(channel, payload, reliable) -> result<_, error>`
+  - `broadcast(channel, payload, reliable) -> result<_, error>`
+- **Host-Authoritative Replicated KV State:**
+  - `set-replicated-state(table-key, entry-key, value) -> result<_, error>` *(host-authoritative; returns `denied` on non-host peers)*
+  - `delete-replicated-state(table-key, entry-key) -> result<_, error>` *(host-authoritative)*
+  - `get-replicated-state(table-key, entry-key) -> option<list<u8>>`
+  - `list-replicated-keys(table-key) -> list<string>`
+- **Host-Authoritative Replicated Entities:**
+  - `register-replicated-entity(spec) -> result<owned-handle, error>` *(host-authoritative; tracked in `OwnedHandleRegistry` as `HandleKind::ReplicatedEntity`)*
+  - `update-replicated-entity(handle, pos, rot, vel, meta) -> result<_, error>`
+  - `remove-replicated-entity(handle) -> result<_, error>`
+  - `get-replicated-entity(entity-key) -> option<replicated-entity-state>` *(authoritative on host, smoothly `lerp`/`slerp`-interpolated with bounded velocity extrapolation on clients)*
+  - `list-replicated-entities() -> list<replicated-entity-state>`
+- **Events (`events-v03`):**
+  - `net-message`, `replicated-state-changed`, `replicated-entity-updated`, `peer-joined`, `peer-left`.
+  - Mod-scoped events (`net-message`, `replicated-state-changed`, `replicated-entity-updated`) are strictly routed only to the matching `mod_id`.
+
+### Security, DoS Budgets & Transport Integration (`nvf-coop`)
+- **Wire framing (`engine/nvf-coop/src/codemod_net.rs`):**
+  - Reliable items use reserved kind `CODEMOD_REL = 0x60` with bounded chunking/reassembly (`ChunkReassembler`, max 8 concurrent partial streams and 64 KiB buffered per peer) to carry messages up to `8192` bytes over `rel::ITEM_MAX` (1100 bytes).
+  - Unreliable datagrams use `Msg::CodemodUnreliable` (wire tag `45`, max `1350` bytes) with dedicated `Guard` rate limiting (`Kind::CodemodUnreliable`).
+  - When no `net.sync` mods are loaded, the bridge sends no Code Mod packets.
+    All lobbies require negotiated feature 6661 revision 1 for reliable kind 0x60 and unreliable tag 45. A missing or mismatched declaration rejects the join before gameplay.
+- **Anti-spoofing & Host Authority:**
+  - The host transport always stamps authoritative `sender_peer` from the authenticated peer ID, ignoring any guest-supplied sender field.
+  - Guests cannot mutate replicated state or entities; both guest API calls (`denied`) and forged wire packets (`StateSet`/`StateDelete`/`EntityUpdate`/`EntityRemove`/`ModRetired` from non-host peers) are rejected.
+- **Budgets & Cleanup:**
+  - Reliable payload `<= 8192` B, unreliable `<= 1200` B, keys `<= 64` printable non-whitespace ASCII bytes, replicated state `<= 256` entries/mod (`<= 4096` B/value), replicated entities `<= 128`/mod (`meta <= 2048` B).
+  - Per-mod token-bucket rate limiter (`<= 64` msgs/s, `<= 65_536` bytes/s) rejects floods cleanly without disconnecting vanilla co-op.
+  - All mutations stage in `ScopeState` (rolling back on guest trap) and cleanly retire on `OwnerRetired` / reload / disconnect (broadcasting `ModRetired` so peers remove retired state and entities).
 
 ## 3. Pillar 2 (`3B`): World Builder (`world-builder`)
 
@@ -48,21 +88,27 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 
 ### Capability & Handle Isolation
 - **Permission tokens [design]:** `render.rtt` for RTT cameras and bindings;
-  `render.material` for material overrides (both require `api = "0.3"`).
-- **Reserved token:** `render.shader` is refused at load, per the owner decision
-  of 2026-12-11. Shader imports are refused even if RTT/material permissions are granted.
+  `render.material` for material overrides (both require at least `api = "0.3"`).
+- [design, #7469] `render.shader` requires `api = "0.3.1"` and explicit consent.
+  Neither camera nor material access implies it. The WIT ABI stays at 0.3.0.
 - **Owned handle kinds (`OwnedHandleRegistry`, `CleanupDomain::Render`):**
   - `HandleKind::RenderCamera` (`<= 4`/mod, `<= 6` global)
   - `HandleKind::HudRtt` (`<= 4`/mod; registered with a dependency on its parent `RenderCamera` so `destroy-render-camera` cascades HUD cleanup automatically)
   - Cross-subkind and cross-owner handle misuse is rejected deterministically; engine-side failures reclaim handles via `report_finished_handle` -> `drain_finished_handles()`.
 
 ### WIT `0.3.0` Surface (`render-fx`)
-- **Mod WGSL is unavailable.** The legacy post-shader WIT members return `denied`
-  and raw components importing them fail preflight. No mod source is passed to
-  `Shader::from_wgsl`. RTT and material grants do not enable shaders.
-- A separate, issue-first shader PR needs re-emitted WGSL from validated Naga IR,
-  focused validator review and hostile-input fuzz/property tests. Relaxing limits
-  requires a new maintainer decision each time (owner decision 2026-12-11).
+- [design, #7469] Register a fragment function `mod_post(uv: vec2f, scene: vec4f, u: ModPostUniforms) -> vec4f`.
+  See `examples/codemods/depth-visor` for the Luau API, depth and view-ray helpers.
+  Registration checks both depth variants and returns an error before reserving a key or handle
+  if either fails. Only Naga writer output reaches the main camera. Update up to 32 finite
+  parameters or disable the pass by handle; remove it to release the slot (four globally).
+- [design] Use literal integer loops like `for (var i=0u; i<16u; i++)`. Calls and loops
+  multiply cost; each depth helper counts as two texture operations. Settings → Code Mods →
+  Shader budget controls new admissions (defaults: 64 trips, 64 texture operations, 1024
+  statements, 2048 expressions). Structural limits and permissions do not scale.
+  Bounded loops and adjustable ranges require owner approval. Under the
+  [2026-12-11 owner decision in #7284](https://github.com/LootJunkieAzza/NVForever/pull/7284#issuecomment-7629697594),
+  any change to shader admission limits requires a new owner decision.
 - **Secondary Render-to-Texture (RTT) Cameras:**
   - `create-render-camera(spec)` (`camera-key`, `pos`, `rot`, `fov-deg` `15..=120`, `width`/`height` `64..=512`, `update-hz` `1..=60`), `update-render-camera(...)`, `bind-render-camera-to-hud(cam, rect)`, `bind-render-camera-to-mesh(cam, mesh-handle, part-name)`, `destroy-render-camera(handle)`.
   - Spawns a real Bevy `Camera3d` targeting an `Rgba8UnormSrgb` `Image` (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_SRC`), throttled at `update-hz`, wired live to both 2D PiP HUD frames (`CodemodHudRttRoot`) and `.glb`/`procedural:*` mesh materials (restoring original materials on unbind/destroy/retire).
@@ -135,7 +181,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 ### WIT `0.3.0` Surface (`ui-menus` & `events-v03::ui-menu`)
 - **Panel & Widget Lifecycle:** `create-panel`, `set-panel-visible`, `upsert-widget`, `remove-widget`, `set-widget-value`, `destroy-panel`.
 - **Retained Widget Set:** `label`, `tabs` (automatically filtering child widgets carrying `parent-tab: Some(i)`), `button`, `slider`, `toggle`, `text-input` (keyboard editing with `max-len` clamp), `scroll-list` (mouse wheel & keyboard scrollable), `inventory-grid` (mouse click-drag-drop and gamepad pick/move/drop), and `preview-3d` (sandboxed `.glb`/`.gltf` turntable viewport).
-- **Events (`events-v03::ui-menu`):** delivers `clicked`, `tab-changed`, `slider-changed`, `toggle-changed`, `text-changed`, `text-submitted`, `list-selected`, `grid-dropped`, and `panel-closed` strictly to the owning `mod_id` (gated by `events` + `ui.menus` + `api == "0.3"` + `events_v03_mask`).
+- **Events (`events-v03::ui-menu`):** delivers `clicked`, `tab-changed`, `slider-changed`, `toggle-changed`, `text-changed`, `text-submitted`, `list-selected`, `grid-dropped`, and `panel-closed` strictly to the owning `mod_id` (gated by `events` + `ui.menus` + API 0.3 or 0.3.1 + `events_v03_mask`).
 
 ### Engine Renderer, Modal Input Capture & Isolated 3D Previews (`codemod_ui_menus.rs`)
 - **Pure Bevy UI Flex/Grid Renderer:** renders responsive `FlexColumn`, `FlexRow`, and `Grid` panels on `GlobalZIndex(260)` with mouse, keyboard (`Tab`/`Arrow`/`Enter`/`Space`/`Escape`), and gamepad (`D-Pad`/`South`/`East`/`LB`/`RB`) navigation and focus outlines.
@@ -159,7 +205,7 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 - **WIT surface:** `register-sim-agent`, `update-sim-agent`, `get-sim-agent`, `list-sim-agents`, `unregister-sim-agent` (`caravan | squad | creature | vehicle | economy-node`; `virtual-offscreen | materialized-online`).
 - **Deterministic Off-Screen Stepping:** advances agents along waypoint routes (`<= 32` finite `vec3`s, `speed` `0..=2000`, `dt.min(0.25)` clamped) even in unloaded exterior cells miles from the player, emitting `events-v03::sim-agent-tick` on `tick-interval-secs` (`0.1..=60.0`) under per-mod (`<= 16`/frame) and global (`<= 64`/frame) event budgets.
 - **Streaming Hysteresis:** requires `stream-out-radius >= stream-in-radius + 128.0`. Entering `stream-in-radius` in the matching worldspace transitions `virtual-offscreen -> materialized-online`, spawns a grounded in-world visual entity, and emits `events-v03::sim-agent-materialized`; leaving `stream-out-radius` (or entering an interior) cleanly despawns the visual entity, preserves exact position/waypoint/payload state, and emits `events-v03::sim-agent-dematerialized`.
-- **Events (`events-v03`):** `sim-agent-tick`, `sim-agent-materialized`, `sim-agent-dematerialized` are routed strictly to the owning `mod_id` when `api == "0.3"` + `events` + `world.sim` + `events_v03_mask` bit set.
+- **Events (`events-v03`):** `sim-agent-tick`, `sim-agent-materialized`, `sim-agent-dematerialized` are routed strictly to the owning `mod_id` when API 0.3 or 0.3.1 + `events` + `world.sim` + `events_v03_mask` bit set.
 
 ### Spatial Acoustic Reverb & Occlusion Zones (`reverb.rs` + `sound_cover.rs`)
 - **WIT surface:** `set-reverb-zone`, `clear-reverb-zone`, `clear-all-reverb-zones`, `get-active-reverb-zone` (`box | sphere`; 13 I3DL2 presets mapped directly onto `nvf_play::reverb::PRESETS`).
@@ -187,3 +233,36 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
   3. **`REPL`:** interactive sandboxed Luau (`mlua`) console via the script-host internal `eval-repl` export (zero changes to the `0.1`/`0.2`/`0.3` WIT contracts). Strictly gated to `--codemod-dev`, bounded by `REPL_FUEL_BUDGET = 500_000` (infinite loops trap cleanly in milliseconds) and `REPL_MAX_OUTPUT_BYTES = 4096`.
   4. **`Gizmos`:** 5 independent 3D wireframe debug overlays via Bevy `Gizmos` (all `false` by default -> `0` runtime cost when disabled): `Raycasts`, `Capsules & Agents`, `Tethers & Joints`, `Navmesh Regions`, and `Triggers & Reverb Zones`.
   5. **`Logs`:** bounded ring buffer (`<= 256` entries) of codemod logs, hot-reload timings, and fault diagnostics with severity filter & `Clear`.
+
+## 10. Controller input (`pad-input`, gated by `input.bind`, #8003)
+
+- **Why.** `input-camera` (0.2) gives four axes a frame (`move-x/y`, `look-x/y`) and
+  binds only the face buttons and bumpers. A mod that reads the controller itself (a
+  skate or vehicle mod's flick tricks, trigger throttle) needs the triggers, both
+  sticks with no dead zone and, above all, the readings between frames: a flick that
+  goes out and springs back inside one frame is lost to a once-a-frame read. [design]
+- **Where the readings come from.** On Windows the pad backend reads every pad every
+  8 ms and reports each changed axis as its own event [documented: gilrs-core 0.6.8,
+  `platform/windows_wgi/gamepad.rs`, `EVENT_THREAD_SLEEP_TIME`]; Bevy passes each as a
+  `RawGamepadEvent`. `nvf_play::codemod_p2b::RawStickState` keeps each stick's raw
+  (x, y) from frame to frame and records one whole reading per axis change, so a poll
+  that moved both axes gives two readings, the first with only x moved. At most
+  `MAX_STICK_SAMPLES` (32) a stick a frame, the newest kept. [design]
+- **Snapshot.** `snapshot_dynamic_input` builds a `PadSnapshot` beside the axes:
+  `pad-axis` gives the sticks as the game reads them (`pad::stick`, its dead zones) and
+  the triggers' pressure (`LeftTrigger2`/`RightTrigger2`, the highest of the connected
+  pads, 0..1); the samples are raw. It is empty unless mod input is allowed (playing,
+  not suppressed), the window has focus and the controller is the device in use, the
+  same rule as the 0.2 axes. The bridge publishes it with the actions and axes, and
+  `pad-input` reads that copy. [design]
+- **Why a new interface.** Adding cases to 0.2's `axis-kind` enum would change the
+  type every compiled 0.2 guest imports (code-mods.md §11); a new 0.3 interface adds
+  imports only mods that use it link. It takes no new token: reading the controller
+  is what `input.bind` already grants. Bind names need no WIT change and work on 0.2
+  as well (`parse_dynamic_bind`: triggers, D-pad, stick clicks, Start, Back). [design]
+- **Luau.** Not yet: the bundled `luau_host.wasm` must be rebuilt with wasi-sdk to
+  expose `pad_input`; compiled (Rust) mods have it now. [design]
+- **Checked.** Unit tests `pad_bind_names_cover_triggers_dpad_stick_clicks_and_menu_buttons`,
+  `raw_stick_readings_are_whole_readings_in_order_and_carry_over_frames`,
+  `the_pad_snapshot_is_empty_unless_mod_input_is_allowed_and_focused` (nvf-play) and
+  the capability table test (fnv-codemod). Not yet seen in game. [design]

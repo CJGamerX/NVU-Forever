@@ -5,6 +5,7 @@ use crate::catalog::{self, Catalog, Kind, Row};
 use crate::catalog::rule_holds;
 use crate::channel::{self as chan, shown_version, Channel};
 use crate::home_folder;
+use crate::intro;
 use crate::launch::{self, Start};
 use crate::news::{self, Post, Source};
 use crate::path_box::{self, PathBox, PathKind};
@@ -122,6 +123,7 @@ impl IniForm {
 type NewsResult = Result<(Vec<Post>, Source), String>;
 type NextResult = Result<Option<news::NextRelease>, String>;
 type LatestResult = Result<Option<news::Latest>, String>;
+type NightlyList = Result<Vec<news::Latest>, String>;
 
 /// Where the updater is (docs/design/launcher.md "Updater").
 enum Upd {
@@ -465,6 +467,8 @@ pub struct App {
     bar_h: f32,
     /// The displays, for the Resolution and Monitor lists (asked once at start).
     monitors: Vec<crate::display::Monitor>,
+    /// This PC's graphics cards, for the GPU row (asked once at start, src/gpu.rs, #6636).
+    gpus: Vec<nvf_settings_layout::gpu::Gpu>,
     /// The Language list (the language files found at start).
     languages: Vec<crate::display::Choice>,
     /// "Delete them now": asking first, then the request's answer.
@@ -510,6 +514,13 @@ pub struct App {
     upd_new_nightly: bool,
     /// Remove Nightly's question.
     remove_nightly_ask: bool,
+    /// On a nightly: the picker of every published nightly (#8081), its list (fetched when it
+    /// opens) and the one picked to install in place of this one, which the update dialog shows
+    /// instead of the newest.
+    pick_open: bool,
+    pick_rx: Option<Receiver<NightlyList>>,
+    pick_list: Option<NightlyList>,
+    upd_pick: Option<news::Latest>,
     // Starting the game.
     newest: Option<NewestSave>,
     /// Saves in the home, newest first. Continue loads `newest`.
@@ -518,7 +529,8 @@ pub struct App {
     /// The INI's `[Launcher] Exe` is inside the game folder and so not used
     /// ([`launch::find_game`]).
     exe_in_game_folder: bool,
-    child: Option<Child>,
+    /// The game started with Play, watched off the window's thread (src/watch.rs, #6520).
+    child: Option<crate::watch::Watch>,
     // The Benchmark page (#5085, src/bench.rs).
     /// A press of Run while its runs go; `None` when no benchmark runs.
     bench: Option<BenchPress>,
@@ -542,10 +554,13 @@ pub struct App {
     /// for the result card.
     bench_uploads: HashMap<PathBuf, String>,
     /// Test aid: `NVF_LAUNCHER_SHOT=<file.png>[;page]` saves the window once the news has
-    /// settled and closes (`NVF_LAUNCHER_PAGE`: home, settings, mods, game, coop, benchmark).
+    /// settled and closes (`NVF_LAUNCHER_PAGE`: home, settings, mods, game, coop, benchmark, intro,
+    /// nightly-pick).
     shot: Option<(PathBuf, u32)>,
     /// Frames the shot waited for a background picture.
     shot_wait: u32,
+    /// The first-launch introduction while it is open (src/intro.rs, #6624).
+    intro: Option<intro::Tour>,
 }
 
 /// One press of the Benchmark page's Run: what every run of it starts with, its runs and the
@@ -679,6 +694,8 @@ enum ModAct {
     Tags(usize),
     /// Fold or open the separator on this row.
     Fold(usize),
+    /// Collapse (true) or expand (false) every separator in the list, hidden ones too.
+    FoldAll(bool),
     /// Pick the colour of the separator on this row.
     Colour(usize),
     /// Put the mod list back to how it was before the last drag.
@@ -1080,6 +1097,7 @@ impl App {
             wizard: None,
             bar_h: 56.0,
             monitors: crate::display::monitors(),
+            gpus: crate::gpu::adapters(),
             languages: crate::display::language_choices(&fnv_util::words::dirs(
                 std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())).as_deref(),
                 EngineHome::user().map(|h| h.root).as_deref(),
@@ -1114,6 +1132,10 @@ impl App {
             switch_copy_saves: true,
             upd_new_nightly: false,
             remove_nightly_ask: false,
+            pick_open: false,
+            pick_rx: None,
+            pick_list: None,
+            upd_pick: None,
             newest: None,
             saves: Vec::new(),
             exe: None,
@@ -1130,6 +1152,7 @@ impl App {
             bench_uploads: HashMap::new(),
             shot: std::env::var_os("NVF_LAUNCHER_SHOT").map(|p| (PathBuf::from(p), 0)),
             shot_wait: 0,
+            intro: None,
         };
         app.page = match std::env::var("NVF_LAUNCHER_PAGE").as_deref() {
             Ok("settings") => Page::Settings,
@@ -1141,6 +1164,11 @@ impl App {
             Ok("update") => {
                 app.upd_open = true;
                 Page::Home
+            }
+            // The nightly picker, open (#8081; it fetches the list, installs nothing unasked).
+            Ok("nightly-pick") => {
+                app.open_pick();
+                Page::Game
             }
             // The "Delete them now" question, open (nothing is sent without its button).
             Ok("delete-reports") => {
@@ -1178,6 +1206,13 @@ impl App {
             app.message = Some((NEEDS_FOLDER.into(), false));
         }
         app.find_newest_save();
+        // The introduction over the first window of a home that has not closed it yet; a test
+        // aid that chose a page or a screenshot sees it only when it asks (`NVF_LAUNCHER_PAGE=intro`).
+        let page_aid = std::env::var("NVF_LAUNCHER_PAGE").ok();
+        let asked = page_aid.as_deref() == Some("intro");
+        if asked || (page_aid.is_none() && app.shot.is_none() && intro::show_at_start(&app.ini_text)) {
+            app.open_intro();
+        }
         if let Some(h) = &app.home {
             app.news = news::load_cache(&h.cache()).into_iter().map(|p| (p, None)).collect();
             if !app.news.is_empty() {
@@ -1449,16 +1484,18 @@ impl App {
     }
 
     fn game_running(&mut self) -> bool {
-        match &mut self.child {
-            Some(c) => match c.try_wait() {
-                Ok(None) => true,
-                ended => {
+        match &self.child {
+            // Never waits: the watch's own threads wait for the game and read its output
+            // (#6520: the window answered no more after the game ended for a lost device).
+            Some(w) => match w.poll() {
+                crate::watch::Poll::Running => true,
+                crate::watch::Poll::Ended(ended) => {
                     self.child = None;
                     self.reload_ini();
                     self.find_newest_save();
-                    // An error is said, with where the logs are; a clean exit only clears
-                    // "The game is starting…" (#2938).
-                    let said = ended.ok().flatten().and_then(|s| launch::exit_message(s.code(), s.success(), self.home.as_ref().map(EngineHome::logs).as_deref()));
+                    // An error is said, with where the logs are (a lost graphics device in
+                    // its own words); a clean exit only clears "The game is starting…" (#2938).
+                    let said = ended.message(self.home.as_ref().map(EngineHome::logs).as_deref());
                     match said {
                         Some(m) => self.message = Some((m, true)),
                         None if self.message.as_ref().is_some_and(|(m, _)| m == STARTING) => self.message = None,
@@ -1537,9 +1574,12 @@ impl App {
             }
         }
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
-        match launch::spawn(&exe, &start, &layers) {
-            Ok(c) => {
-                self.child = Some(c);
+        let logs = self.home.as_ref().map(EngineHome::logs);
+        let repaint = ctx.clone();
+        let started = launch::spawn(&exe, &start, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
+        match started {
+            Ok(w) => {
+                self.child = Some(w);
                 // The game started: a picture decode cut short from here on is not the picture's
                 // fault (docs/design/install-layout.md, picture-loading).
                 if let Some(h) = &self.home {
@@ -1929,9 +1969,13 @@ impl eframe::App for App {
         }
         if self.bench.as_ref().is_some_and(|b| b.run.ended.is_some()) {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if running {
+        } else if self.bench.is_some() {
             ctx.request_repaint_after(Duration::from_secs(1));
         }
+        // While only the game runs the window is not woken: the game's watch asks for a
+        // repaint when it ends (src/watch.rs). A window drawing every second through a
+        // graphics driver being reset for the game's lost device may stop answering
+        // (#6520 [hypothesis]).
         self.top_bar(ui);
         self.bottom_bar(ui, ctx, running);
         self.nav(ui);
@@ -1939,6 +1983,7 @@ impl eframe::App for App {
         self.update_window(ctx, running);
         self.switch_window(ctx);
         self.remove_nightly_window(ctx);
+        self.pick_window(ctx);
         self.reports_window(ctx, running);
         self.dlss_licence_window(ctx);
         #[cfg(windows)]
@@ -1976,6 +2021,7 @@ impl eframe::App for App {
         self.master_ask_window(ctx);
         self.tool_edit_window(ctx);
         self.path_box_window(ctx);
+        self.intro_window(ctx);
         // Last, after everything that can draw a link (a post's Markdown is in the central
         // panel): egui's own link opening would skip the https rule.
         for url in take_links(ctx) {
@@ -2108,6 +2154,105 @@ impl App {
         }));
     }
 
+    fn open_intro(&mut self) {
+        self.intro = Some(intro::Tour::new(intro::pages(code_mods_tab_enabled()).len()));
+    }
+
+    /// The first-launch introduction (src/intro.rs, #6624): one page at a time, Back and Next,
+    /// Skip, and the page's buttons to the launcher's pages and the home's folders. Closing it
+    /// remembers it as seen, or as shown again at the next start with that box ticked.
+    fn intro_window(&mut self, ctx: &egui::Context) {
+        let Some(tour) = self.intro.as_mut() else { return };
+        let pages = intro::pages(code_mods_tab_enabled());
+        let Some(page) = pages.get(tour.page) else {
+            self.intro = None;
+            return;
+        };
+        let mut step = None;
+        let mut go = None;
+        let modal = egui::Modal::new(egui::Id::unique("intro")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
+            ui.set_width(520.0f32.min(fit_to_screen(ctx).x));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(page.title).size(20.0).strong().color(theme::p().accent_text));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{} of {}", tour.page + 1, tour.count)).small().color(theme::p().weak));
+                });
+            });
+            ui.add_space(8.0);
+            for para in &page.body {
+                ui.label(*para);
+                ui.add_space(4.0);
+            }
+            if !page.goto.is_empty() || !page.folders.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (to, label) in &page.goto {
+                        if ui.button(*label).clicked() {
+                            go = Some(*to);
+                        }
+                    }
+                    if let Some(h) = &self.home {
+                        for (folder, label) in &page.folders {
+                            let dir = match folder {
+                                intro::Folder::Logs => h.logs(),
+                                intro::Folder::Screenshots => h.screenshots(),
+                                intro::Folder::Photos => h.root.join("Photos"),
+                            };
+                            if ui.button(format!("Open {label}")).on_hover_text(dir.display().to_string()).clicked() {
+                                let _ = std::fs::create_dir_all(&dir);
+                                launch::open_folder(&dir);
+                            }
+                        }
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut tour.again, "Show this again at the next start");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let next = egui::Button::new(RichText::new(if tour.is_last() { "Done" } else { "Next" }).strong().color(theme::p().on_gold)).fill(theme::p().gold);
+                    if ui.add(next).clicked() {
+                        step = Some(intro::Step::Next);
+                    }
+                    if ui.add_enabled(tour.page > 0, egui::Button::new("Back")).clicked() {
+                        step = Some(intro::Step::Back);
+                    }
+                    if !tour.is_last() && ui.button("Skip").clicked() {
+                        step = Some(intro::Step::Close);
+                    }
+                });
+            });
+        });
+        if modal.should_close() {
+            step = Some(intro::Step::Close);
+        }
+        let again = tour.again;
+        let closed = go.is_some() || step.is_some_and(|s| tour.step(s));
+        if !closed {
+            return;
+        }
+        self.intro = None;
+        match self.write_ini(|t| intro::remember(&t, again)) {
+            Ok(()) => self.ini_text = intro::remember(&self.ini_text, again),
+            Err(e) => self.message = Some((format!("The launcher could not remember that the introduction was shown: {e}"), true)),
+        }
+        if let Some(to) = go {
+            self.page = match to {
+                intro::Goto::Settings => Page::Settings,
+                intro::Goto::Mods => Page::Mods,
+                intro::Goto::GameFolder => Page::Game,
+                intro::Goto::Benchmark => Page::Benchmark,
+            };
+            self.message = None;
+            match self.page {
+                Page::Mods => self.enter_mods(),
+                Page::Settings => self.reload_settings_menu(),
+                _ => {}
+            }
+        }
+    }
+
     /// Writes one theme key without [`App::after_write`]'s reload, which would drop the
     /// settings page's unsaved edits; the INI text in memory follows the file.
     fn save_theme_key(&mut self, key: &str, value: &str) {
@@ -2175,6 +2320,9 @@ impl App {
             }
             if nav_button(ui, "GITHUB", false).on_hover_text(REPO).clicked() {
                 launch::open_url(REPO);
+            }
+            if nav_button(ui, "INTRODUCTION", self.intro.is_some()).on_hover_text("What NVForever adds and where to find it").clicked() {
+                self.open_intro();
             }
             });
         }));
@@ -3171,6 +3319,11 @@ impl App {
                     if r.shown_with.as_ref().is_some_and(|rule| !self.holds(rule)) {
                         continue;
                     }
+                    // The GPU row only with two or more cards to choose between (#6636), as the
+                    // game hides it (a test of the PC, not of the INI's values).
+                    if r.key == nvf_settings_layout::gpu::KEY && !nvf_settings_layout::gpu::shown(&self.gpus) {
+                        continue;
+                    }
                     let greyed = r.needs.iter().find(|rule| !self.holds(rule)).map(|rule| rule.why.clone());
                     if let Some(colour) = crate::display::colour_of_part(&r.key) {
                         if !self.current(colour).is_some_and(|c| c.eq_ignore_ascii_case(crate::display::CUSTOM)) {
@@ -3389,6 +3542,9 @@ impl App {
                     }
                     let new = if key == "resolution" {
                         self.resolution_control(ui, &v, control_w)
+                    } else if key == nvf_settings_layout::gpu::KEY {
+                        // This PC's cards, not the game's menu file's (those of its last start).
+                        self.gpu_control(ui, &v, control_w)
                     } else if let Some(kind) = kind.filter(|k| menu_fits(k, &v)) {
                         // The game's own row (its menu file) whenever the INI's value is one it
                         // takes: before the launcher's lists below, which are copies that can
@@ -3806,6 +3962,23 @@ impl App {
             "language" => Some(self.languages.clone()),
             k => display::common_choices(k),
         }
+    }
+
+    /// GPU (#6636): Auto, then this PC's cards (src/gpu.rs); a saved card that is not here is
+    /// shown by its name, as the game then starts on Auto. The new value when it changed.
+    fn gpu_control(&self, ui: &mut egui::Ui, v: &str, control_w: f32) -> Option<String> {
+        let choices = crate::gpu::choices(&self.gpus);
+        let at = crate::gpu::chosen(&self.gpus, v);
+        let shown = at.map_or_else(|| crate::gpu::missing_label(v), |i| choices[i].label.clone());
+        let mut picked = None;
+        egui::ComboBox::from_id_salt(nvf_settings_layout::gpu::KEY).width(control_w - 8.0).selected_text(shown).show_ui(ui, |ui| {
+            for (i, c) in choices.iter().enumerate() {
+                if ui.selectable_label(at == Some(i), &c.label).clicked() {
+                    picked = Some(c.stored.clone());
+                }
+            }
+        });
+        picked.filter(|p| at.is_none_or(|i| &choices[i].stored != p))
     }
 
     /// Resolution: the window's size and full screen's, as two lists (the INI keeps both in
@@ -5453,8 +5626,8 @@ impl App {
                                 let label = ui.add(egui::Label::new(RichText::new(format!("— {name}")).color(colour)).truncate());
                                 label.on_hover_text("Separator. Not a mod. Double-click to rename it; drag it to move its group.");
                                 if group > 0 {
-                                    let text = if folded { format!("{group} folded") } else { format!("{group} mods") };
-                                    let why = if folded { "The mods under this separator are hidden. Click the triangle to show them." } else { "The mods under this separator." };
+                                    let text = if folded { format!("{group} collapsed") } else { format!("{group} mods") };
+                                    let why = if folded { "The mods under this separator are hidden. Click the arrow to expand it." } else { "The mods under this separator. Click the arrow to collapse it." };
                                     ui.label(RichText::new(text).small().color(theme::p().weak)).on_hover_text(why);
                                 }
                             } else {
@@ -5529,8 +5702,9 @@ impl App {
                 let resp = row.response;
                 let shared = self.shared_paths(&name);
                 let folded = self.mod_rows[i].collapsed;
+                let fold_all = (self.mod_rows.iter().any(|r| r.separator && !r.collapsed), self.mod_rows.iter().any(|r| r.separator && r.collapsed));
                 resp.container_context_menu(|ui| {
-                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, &shared, self.drag_undo.is_some(), &mut menu);
+                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, fold_all, &shared, self.drag_undo.is_some(), &mut menu);
                 });
                 if resp.secondary_clicked() && !separator && !self.mod_selected.contains(&name) {
                     self.mod_selected.clear();
@@ -6824,7 +6998,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
+    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, fold_all: (bool, bool), paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
         if can_undo && ui.button("Undo last drag").clicked() {
             *act = Some(ModAct::Undo);
             ui.close();
@@ -6842,10 +7016,11 @@ impl App {
                 *act = Some(ModAct::MakeBelow(index));
                 ui.close();
             }
-            if ui.button(if folded { "Show group" } else { "Fold group" }).on_hover_text("Or click the triangle on the row.").clicked() {
+            if ui.button(if folded { "Expand separator" } else { "Collapse separator" }).on_hover_text("Or click the arrow on the row.").clicked() {
                 *act = Some(ModAct::Fold(index));
                 ui.close();
             }
+            Self::fold_all_items(ui, fold_all, act);
             if ui.button("Colour…").on_hover_text("This separator's own colour. Default is the page's gold.").clicked() {
                 *act = Some(ModAct::Colour(index));
                 ui.close();
@@ -6926,6 +7101,22 @@ impl App {
             *act = Some(ModAct::Separator(index, false));
             ui.close();
         }
+        ui.separator();
+        Self::fold_all_items(ui, fold_all, act);
+    }
+
+    /// The menu's "Collapse all separators" and "Expand all separators". `can` says whether
+    /// any separator is open (collapse) and whether any is collapsed (expand); an item that
+    /// would change nothing is greyed. Both act on the whole list, filtered-out rows too.
+    fn fold_all_items(ui: &mut egui::Ui, can: (bool, bool), act: &mut Option<ModAct>) {
+        if ui.add_enabled(can.0, egui::Button::new("Collapse all separators")).on_hover_text("Every separator in the list, also the ones a filter hides.").clicked() {
+            *act = Some(ModAct::FoldAll(true));
+            ui.close();
+        }
+        if ui.add_enabled(can.1, egui::Button::new("Expand all separators")).on_hover_text("Every separator in the list, also the ones a filter hides.").clicked() {
+            *act = Some(ModAct::FoldAll(false));
+            ui.close();
+        }
     }
 
     fn apply_mod_act(&mut self, act: ModAct) {
@@ -6998,6 +7189,11 @@ impl App {
             ModAct::Fold(index) => {
                 if let Some(row) = self.mod_rows.get_mut(index).filter(|r| r.separator) {
                     row.collapsed = !row.collapsed;
+                    self.mods_dirty = true;
+                }
+            }
+            ModAct::FoldAll(collapsed) => {
+                if fold_all(&mut self.mod_rows, collapsed) {
                     self.mods_dirty = true;
                 }
             }
@@ -9180,6 +9376,13 @@ impl App {
                     ui.label(RichText::new(format!("Updates: {e}")).small().color(theme::p().weak));
                 }
             }
+            if Channel::this() == Channel::Nightly && install.is_ok() {
+                let busy = !matches!(self.upd, Upd::Idle | Upd::Failed(_));
+                let b = ui.add_enabled(!busy, egui::Button::new("Choose a nightly…"));
+                if b.on_hover_text("Any nightly still published (the newest 7): download it and run it in place of this one.").clicked() {
+                    self.open_pick();
+                }
+            }
         });
         ui.add_space(12.0);
         ui.label(RichText::new("HOME FOLDER").small().strong().color(theme::p().gold_text));
@@ -9456,17 +9659,12 @@ impl App {
             return;
         }
         let mut open = true;
-        let width = (ctx.content_rect().width() - 160.0).clamp(320.0, 640.0);
-        egui::Window::new("Nightly build")
-            .collapsible(false)
-            .resizable(false)
-            .min_width(width)
-            .max_width(width)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20)))
-            .open(&mut open)
-            .show(ctx, |ui| {
+        let width = (ctx.content_rect().width() - 160.0).clamp(320.0, 560.0);
+        let modal = egui::Modal::new(egui::Id::unique("nightly-switch")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
                 ui.set_width(width);
+                ui.label(RichText::new("Nightly build").size(20.0).strong().color(theme::p().accent_text));
+                ui.label(RichText::new("Experimental: built every day from the newest code.").small().color(theme::p().weak));
+                ui.add_space(8.0);
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 ui.label("Nightly builds are made every day from the newest code. They are checked only by the automatic tests, not played through, so they may crash or break saves.");
                 ui.label("The nightly is installed beside this one, in its own folder; Stable stays as it is, and you can switch back on this page at any time. Its saves are kept apart from Stable's. Settings and mods are shared.");
@@ -9487,7 +9685,8 @@ impl App {
                     Upd::Idle => {
                         ui.checkbox(&mut self.switch_copy_saves, "Copy my saves to Nightly (the originals stay where they are)");
                         ui.horizontal(|ui| {
-                            if ui.add_enabled(latest.is_some() && size.is_some(), egui::Button::new(RichText::new("Install").strong())).clicked() {
+                            let ready = latest.is_some() && size.is_some();
+                            if ui.add_enabled(ready, gold_button("Install", ready)).clicked() {
                                 self.upd_new_nightly = true;
                                 self.start_update(ui.ctx());
                             }
@@ -9522,6 +9721,9 @@ impl App {
                     }
                 }
             });
+        if modal.should_close() {
+            open = false;
+        }
         if !open {
             self.switch_open = false;
         }
@@ -9542,15 +9744,15 @@ impl App {
             return;
         }
         let mut answer = None;
-        egui::Window::new("Remove Nightly")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20)))
-            .show(ctx, |ui| {
-                ui.label("Delete the nightly build and its cache? Its saves stay in the saves folder's Nightly folder.");
+        let modal = egui::Modal::new(egui::Id::unique("nightly-remove")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.label(RichText::new("Remove Nightly").size(20.0).strong().color(theme::p().accent_text));
+                ui.label(RichText::new("Its saves stay in the saves folder's Nightly folder.").small().color(theme::p().weak));
+                ui.add_space(8.0);
+                ui.label("Delete the nightly build and its cache?");
+                ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Remove").strong()).clicked() {
+                    if ui.add(gold_button("Remove", true)).clicked() {
                         answer = Some(true);
                     }
                     if ui.button("Cancel").clicked() {
@@ -9558,6 +9760,9 @@ impl App {
                     }
                 });
             });
+        if modal.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
         match answer {
             Some(true) => {
                 self.remove_nightly_ask = false;
@@ -9565,6 +9770,98 @@ impl App {
             }
             Some(false) => self.remove_nightly_ask = false,
             None => {}
+        }
+    }
+
+    /// The nightly picker (#8081): fetch the published nightlies and open the window.
+    fn open_pick(&mut self) {
+        self.pick_open = true;
+        if self.pick_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(news::fetch_nightly_list());
+        });
+        self.pick_rx = Some(rx);
+        self.pick_list = None;
+    }
+
+    /// Every nightly still published, newest first: this one marked, the one kept on disk rolled
+    /// back to at once, any other downloaded and installed through the update dialog (the
+    /// version it replaces is kept, as an update keeps it).
+    fn pick_window(&mut self, ctx: &egui::Context) {
+        if !self.pick_open {
+            return;
+        }
+        if let Some(r) = self.pick_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.pick_rx = None;
+            self.pick_list = Some(r);
+        }
+        let install = install_dir(self.game().as_ref());
+        let kept = install.as_ref().ok().and_then(|d| update::previous_version(d)).map(|(v, _)| v);
+        let mut open = true;
+        let mut chosen: Option<news::Latest> = None;
+        let mut back = false;
+        let modal = egui::Modal::new(egui::Id::unique("nightly-pick")).frame(Frame::window(&ctx.global_style()).inner_margin(Margin::symmetric(24, 20))).show(ctx, |ui| {
+                ui.set_width(440.0);
+                ui.label(RichText::new("Choose a nightly").size(20.0).strong().color(theme::p().accent_text));
+                ui.label(RichText::new("The nightlies still published, newest first.").small().color(theme::p().weak));
+                ui.add_space(8.0);
+                ui.label("Your saves, settings and mods are not touched, and the one you run now is kept, to roll back to.");
+                ui.add_space(8.0);
+                match &self.pick_list {
+                    None => {
+                        ui.add(egui::Spinner::new());
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("The list could not be fetched: {e}")).color(theme::p().bad));
+                    }
+                    Some(Ok(list)) if list.is_empty() => {
+                        ui.label(RichText::new("No nightly is published yet.").color(theme::p().weak));
+                    }
+                    Some(Ok(list)) => {
+                        egui::Grid::new("nightly-pick").num_columns(3).spacing([16.0, 8.0]).show(ui, |ui| {
+                            for l in list {
+                                ui.label(shown_version(&l.version));
+                                ui.label(RichText::new(&l.version).small().monospace().color(theme::p().weak));
+                                if l.version == version() {
+                                    ui.label(RichText::new("Running now").small().color(theme::p().good));
+                                } else if kept.as_deref() == Some(l.version.as_str()) {
+                                    if ui.button("Roll back").on_hover_text("Kept on this computer: no download.").clicked() {
+                                        back = true;
+                                    }
+                                } else if ui.button("Install").clicked() {
+                                    chosen = Some(l.clone());
+                                }
+                                ui.end_row();
+                            }
+                        });
+                    }
+                }
+                ui.add_space(12.0);
+                if ui.button("Close").clicked() {
+                    open = false;
+                }
+            });
+        if modal.should_close() {
+            open = false;
+        }
+        if back {
+            open = false;
+            if let Ok(dir) = install.clone() {
+                self.roll_back(dir, ctx);
+            }
+        }
+        if let Some(l) = chosen {
+            open = false;
+            self.upd_pick = Some(l);
+            self.upd = Upd::Idle;
+            self.upd_open = true;
+        }
+        if !open {
+            self.pick_open = false;
         }
     }
 
@@ -9603,7 +9900,7 @@ impl App {
     /// Download, check and unpack the newest release in the background.
     fn start_update(&mut self, ctx: &egui::Context) {
         // The first nightly downloads into the nightly's cache (§6), from the nightly repository.
-        let latest = if self.upd_new_nightly { self.nightly_latest.clone() } else { self.latest.clone() };
+        let latest = if self.upd_new_nightly { self.nightly_latest.clone() } else { self.upd_pick.clone().or_else(|| self.latest.clone()) };
         let home = self.home.as_ref().map(|h| if self.upd_new_nightly { h.for_channel(true) } else { h.clone() });
         let (Some(latest), Some(home)) = (latest, home) else { return };
         let game = self.game();
@@ -9723,7 +10020,8 @@ impl App {
         if !self.upd_open {
             return;
         }
-        let Some(l) = self.latest.clone() else { return };
+        let picked = self.upd_pick.is_some();
+        let Some(l) = self.upd_pick.clone().or_else(|| self.latest.clone()) else { return };
         let size = update::target().and_then(|t| update::choose_asset(&l.assets, &l.tag, t)).map(|(a, _)| a.size);
         let mut open = true;
         // A set width (most of the launcher's, at most 760): a window left to size itself
@@ -9757,7 +10055,12 @@ impl App {
                 ui.add_space(4.0);
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 ui.spacing_mut().button_padding = Vec2::new(14.0, 6.0);
-                ui.label(format!("{} is out; this is {}.{}", shown_version(&l.version), shown_version(version()), size.map_or(String::new(), |s| format!(" Download: {}.", megabytes(s)))));
+                let download = size.map_or(String::new(), |s| format!(" Download: {}.", megabytes(s)));
+                if picked {
+                    ui.label(format!("Run {} in place of {}.{download}", shown_version(&l.version), shown_version(version())));
+                } else {
+                    ui.label(format!("{} is out; this is {}.{download}", shown_version(&l.version), shown_version(version())));
+                }
                 if !l.notes.trim().is_empty() {
                     ui.add_space(6.0);
                     egui::ScrollArea::vertical().max_height(notes_h).auto_shrink([false, true]).show(ui, |ui| {
@@ -9774,7 +10077,8 @@ impl App {
                         };
                         ui.label(RichText::new(note).small().color(theme::p().weak));
                         ui.horizontal(|ui| {
-                            if install.is_ok() && (ui.button(RichText::new("Update now").strong()).clicked() || std::mem::take(&mut self.upd_auto)) {
+                            let go = if picked { "Install it" } else { "Update now" };
+                            if install.is_ok() && (ui.button(RichText::new(go).strong()).clicked() || (!picked && std::mem::take(&mut self.upd_auto))) {
                                 self.start_update(ui.ctx());
                             }
                             if ui.button("Later").clicked() {
@@ -9828,6 +10132,10 @@ impl App {
             if matches!(self.upd, Upd::Failed(_)) {
                 self.upd = Upd::Idle;
             }
+        }
+        // A picked nightly not yet under way goes back to being the newest's dialog.
+        if !self.upd_open && picked && matches!(self.upd, Upd::Idle) {
+            self.upd_pick = None;
         }
     }
 }
@@ -9903,6 +10211,17 @@ fn rekey_tags(all: &mut HashMap<String, Vec<String>>, from: &str, to: &str) {
 /// folded. A separator itself is never covered.
 fn folded_below(rows: &[ModRow], index: usize) -> bool {
     rows.get(index).is_some_and(|r| !r.separator) && rows[..index.min(rows.len())].iter().rev().find(|r| r.separator).is_some_and(|sep| sep.collapsed)
+}
+
+/// Collapses (`collapsed` true) or expands every separator in `rows`; mods are left as
+/// they are. Whether any separator changed.
+fn fold_all(rows: &mut [ModRow], collapsed: bool) -> bool {
+    let mut changed = false;
+    for row in rows.iter_mut().filter(|r| r.separator && r.collapsed != collapsed) {
+        row.collapsed = collapsed;
+        changed = true;
+    }
+    changed
 }
 
 /// `rows` with the separator at `from` and the mods under it moved to the gap before row
@@ -10980,6 +11299,29 @@ mod tests {
         assert!(!folded_below(&rows, 0));
         let shown = vec![sep("Top", false), ModRow::module("A", true), sep("Next", false), ModRow::module("C", true)];
         assert!(!folded_below(&shown, 3));
+    }
+
+    #[test]
+    fn collapse_and_expand_all_touch_only_separators() {
+        let sep = |name: &str, folded: bool| ModRow { name: name.into(), on: false, separator: true, locked: false, colour: None, collapsed: folded };
+        // No separators: nothing to do either way.
+        let mut mods = vec![ModRow::module("A", true), ModRow::module("B", false)];
+        let before = mods.clone();
+        assert!(!fold_all(&mut mods, true));
+        assert!(!fold_all(&mut mods, false));
+        assert_eq!(mods, before);
+        // Mixed: collapse all changes only the open separator, mods and order stay.
+        let mut rows = vec![sep("Top", false), ModRow::module("A", true), sep("Next", true), ModRow::module("C", false)];
+        let before = rows.clone();
+        assert!(fold_all(&mut rows, true));
+        assert!(rows.iter().filter(|r| r.separator).all(|r| r.collapsed));
+        assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.on, r.locked)).collect::<Vec<_>>(), before.iter().map(|r| (r.name.as_str(), r.on, r.locked)).collect::<Vec<_>>());
+        assert!(rows.iter().filter(|r| !r.separator).all(|r| !r.collapsed));
+        // Already all collapsed: no change. Expand all then opens every one.
+        assert!(!fold_all(&mut rows, true));
+        assert!(fold_all(&mut rows, false));
+        assert!(rows.iter().all(|r| !r.collapsed));
+        assert!(!fold_all(&mut rows, false));
     }
 
     #[test]

@@ -703,13 +703,13 @@ fn retire_vfx_handle(
 pub fn drive_vfx(
     mut commands: Commands,
     bridge: Option<Res<Phase2aBridge>>,
-    asset_budget: Option<Res<crate::codemod_gltf::budget::AssetBudget>>,
     mut state: ResMut<CodemodVfxState>,
     time: Res<Time>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut decal_mats: ResMut<Assets<ForwardDecalMaterial<StandardMaterial>>>,
     mut images: ResMut<Assets<Image>>,
+    (mut pbr_materials, mut asset_cache, mut inverse_bindposes): crate::codemod_gltf_pbr::CodemodGltfCacheParams,
     cam: Query<&GlobalTransform, With<crate::FlyCam>>,
     world_root: Query<Entity, With<WorldRoot>>,
     mut point_lights: Query<&mut PointLight>,
@@ -1076,22 +1076,22 @@ pub fn drive_vfx(
                         } else {
                             let lower = spec.asset.to_ascii_lowercase();
                             if lower.ends_with(".glb") || lower.ends_with(".gltf") {
-                                match crate::codemod_gltf::load_mod_gltf(
+                                match crate::codemod_gltf::load_and_spawn_gltf(
+                                    &mut commands,
                                     bridge,
-                                    asset_budget.as_deref(),
                                     &owner.mod_id,
                                     &spec.asset,
                                     spec.tint,
+                                    tf,
+                                    vis,
+                                    asset_cache.as_deref_mut(),
+                                    &mut meshes,
+                                    &mut materials,
+                                    pbr_materials.as_deref_mut(),
+                                    &mut images,
+                                    inverse_bindposes.as_deref_mut(),
                                 ) {
-                                    Ok(parsed) => crate::codemod_gltf::spawn_parsed_gltf(
-                                        &mut commands,
-                                        &mut meshes,
-                                        &mut materials,
-                                        &mut images,
-                                        parsed,
-                                        tf,
-                                        vis,
-                                    ),
+                                    Ok((root, _)) => root,
                                     Err(err) => {
                                         warn!(
                                             "codemod[{}]: spawn-mesh-instance {:?} failed: {err}",
