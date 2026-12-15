@@ -227,6 +227,18 @@ Off, everything above and the guest's limits are as they were.
    when the two walk 600 apart), nobody else (the host, another guest) is in a conversation with it
    (the `coop_talk` rule), the choice is one the guest was offered and can still be said with the
    guest's items now. A refusal says why on the guest's screen (busy, too far, nothing to say).
+   The host's Pip-Boy holds no guest: while one of its pages is open (inventory, stats, data,
+   repair, weapon mods) the host's game sets it aside for the length of the guest's request and
+   puts it back, sending no menu event, so the guest's lines are said through
+   (`Game::party_held`, `party_swap`). Any other host menu (a container, barter, wait, message
+   box) or a loading screen holds the request: the host answers `HostBusy` (refusal code 8,
+   declared as the required wire feature 8167 in `engine/nvf-coop/features/party-host-busy.wire`),
+   which the guest shows as "The host is busy. Try again in a moment." and may ask again; a pick
+   held this way keeps the guest's talk and its choices. "Someone else is talking to them." is
+   only for an NPC that is in another player's conversation. Before #8167 every host menu was
+   refused as that, so a host reading its Pip-Boy after a talk left the guest refused by an NPC
+   nobody was talking to [observed: player reports R-LXEATMBF and R-ZTLSEJES, the refusals came
+   exactly while the host's Pip-Boy was open; the host's own talk had ended and was not held].
 4. **Quest sync is not required.** The host's world advances whoever moves a quest; what a guest's
    own save keeps of it follows that guest's Quest sync choice, as today (a guest with it off talks
    to anyone and moves the host's quests, and its own save takes none of the stages).
