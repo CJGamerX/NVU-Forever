@@ -96,8 +96,20 @@ codemods/cape-physics/
   mod.wasm            the component (required, name set in the manifest)
   config.toml         default settings (optional, §11)
   ui/                 menu XML for the tile tree (optional, §8.10)
+  assets/             the mod's own models, textures and sounds (optional, §4.2.1)
   README.md, LICENSE  (recommended)
 ```
+
+### 4.2.1 `assets/`
+
+A mod's own models, textures and sounds live under `assets/` and are read back
+relative to the mod's folder. Both packagers (`fnvtool codemod package` and the
+source template's `generate_index.py`) include everything under `assets/`
+except hidden files and folders, OS clutter (`Thumbs.db`, `ehthumbs.db`,
+`desktop.ini`) and working files (`.blend`, `.blend1`, `.psd`, `.bak`); the
+packager reports what it left out. The existing size and file limits and path
+rules apply to the whole package, and an over-limit package stops with the
+largest files named.
 
 ### 4.3 Manifest (`codemod.toml`)
 
