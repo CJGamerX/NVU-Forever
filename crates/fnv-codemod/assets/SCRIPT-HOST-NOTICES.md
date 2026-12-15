@@ -27,13 +27,13 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.3.1 `luau_host.wasm` was built locally on Windows for
+The bundled API 0.3.1 `luau_host.wasm` was built on Linux (Ubuntu 24.04) for
 `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 (combining the `pad-input`
 import from #8005 and the `coop-net` Luau bindings from #7620). It contains
-2,358,099 bytes (SHA-256
-`6a80774245c9ad719ebfab9762d53590cfab62258633a8871ec3bd06bd85824f`). The Linux
-`codemod-wasm` CI workflow will produce the Ubuntu 24.04 reproducible drop-in
-artifact after push if Linux output bytes differ. The prior `main` baseline
+2,358,339 bytes (SHA-256
+`3a9c9df21e14947bc74f2ddc57f10f644c01d75ac8b36c620be0e41b252ac5cd`).
+See <https://github.com/LootJunkieAzza/NVForever/actions/runs/49516622418>.
+The prior `main` baseline
 (`bf0d0f81e91`, 2,311,565 bytes, SHA-256
 `cad10977be368576866c7e39ff88cd44f8af202c542557ad10ae4e9317ce4554`) was built on
 Linux for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 across two
