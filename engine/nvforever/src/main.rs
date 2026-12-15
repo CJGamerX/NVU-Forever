@@ -2653,6 +2653,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
     // player's) and the renderer (which is asked for it, gpu_choice.rs).
     gpu_choice::at_start(play_settings || benchmark_reads_ini);
+    // The player's override of the ray-traced rows' known-crash rule (#8069), read the same way
+    // (rtgi_volume.rs `known_crash_key_at_start`), before the renderer asks the rule.
+    rtgi_volume::known_crash_key_at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }

@@ -853,3 +853,19 @@ fn a_premade_texture_the_device_cannot_have_is_refused_before_it_is_made() {
         assert!(super::gpu::premake(device, queue, (EMPTY, &bytes), live).is_ok(), "live {live}");
     }
 }
+
+/// The player's override of the known-crash rule (#8069) read from the INI's text ([`key_on`]):
+/// on with a switch word under `[Settings]`, off with `0`, without the key, with the key under
+/// another section, and without a file.
+#[test]
+fn the_known_crash_key_is_read_from_settings_alone() {
+    assert!(key_on(Some("[Settings]\nrt-ignore-known-crash=1\n")));
+    assert!(key_on(Some("[Settings]\nrt-ignore-known-crash=on\n")));
+    assert!(key_on(Some("[Game]\nPath=C:\\Games\n\n[Settings]\nrt-bounce-light=1\nrt-ignore-known-crash=1\n")), "among other keys and sections");
+    assert!(!key_on(Some("[Settings]\nrt-ignore-known-crash=0\n")));
+    assert!(!key_on(Some("[Settings]\nrt-ignore-known-crash=maybe\n")), "not a switch word");
+    assert!(!key_on(Some("[Settings]\nrt-bounce-light=1\n")), "the key absent");
+    assert!(!key_on(Some("[Controls]\nrt-ignore-known-crash=1\n")), "under another section");
+    assert!(!key_on(Some("")), "an empty file");
+    assert!(!key_on(None), "no file");
+}

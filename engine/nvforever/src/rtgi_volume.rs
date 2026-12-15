@@ -35,7 +35,7 @@ mod plan;
 pub(crate) use gpu::{Held, RtgiGpu};
 pub(crate) use admit::{DriverRule, KNOWN_CRASH_AID, KNOWN_CRASH_KEY, KNOWN_CRASH_WHY};
 #[cfg(test)]
-pub(crate) use admit::Override;
+pub(crate) use admit::{driver_rule as rule_of, AMD};
 pub(crate) use hook::{hook_patched, physical_hook_patched};
 
 /// rtgi_volume.wesl, imported by the patched `apply_pbr_lighting` and by nvf_assets
@@ -133,13 +133,29 @@ pub(crate) fn driver_rule(info: &wgpu::AdapterInfo) -> DriverRule {
     admit::driver_rule(info.vendor, info.device_type, windows, wine, crate::dev_aids::var(KNOWN_CRASH_AID).as_deref() == Some("1"), known_crash_key())
 }
 
-/// Whether the player's [`KNOWN_CRASH_KEY`] is on in `[Settings]` of the INI this run reads
-/// (`settings::stored_at_start`, a switch word): read once, at the first ask, and kept for the run;
-/// off when absent or not a switch word. Never written: a key of the file alone, no row [design:
-/// the pull request author's (spooknik's) decision, 15 Dec 2026].
+/// The player's [`KNOWN_CRASH_KEY`] for the run ([`known_crash_key_at_start`]).
+static KNOWN_CRASH_KEY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Read the player's [`KNOWN_CRASH_KEY`] once, before the renderer starts (main.rs, beside the GPU
+/// row's `gpu_choice::at_start`): from the INI this run reads (`settings::settings_text_at_start`)
+/// only for a run that reads the INI (`read_ini`: a `--play` run, or a benchmark with stored
+/// settings), as the GPU row and occlusion culling; any other run leaves it off. Never written: a
+/// key of the file alone, no row [design: the pull request author's (spooknik's) decision, 15 Dec
+/// 2026].
+pub(crate) fn known_crash_key_at_start(read_ini: bool) {
+    KNOWN_CRASH_KEY_ON.get_or_init(|| read_ini && key_on(crate::settings::settings_text_at_start().as_deref()));
+}
+
+/// Whether the player's [`KNOWN_CRASH_KEY`] is on for this run; off before
+/// [`known_crash_key_at_start`] (tests, a run without play).
 pub(crate) fn known_crash_key() -> bool {
-    static KEY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *KEY.get_or_init(|| crate::settings::stored_at_start(KNOWN_CRASH_KEY).and_then(|v| nvf_play::settings::parse_switch(&v)).unwrap_or(false))
+    KNOWN_CRASH_KEY_ON.get().copied().unwrap_or(false)
+}
+
+/// Whether [`KNOWN_CRASH_KEY`] is on in `[Settings]` of `ini` (an INI's text; none: no file): a
+/// switch word (`parse_switch`); off when absent, under another section or not a switch word.
+fn key_on(ini: Option<&str>) -> bool {
+    ini.and_then(|t| fnv_install::ini_get(t, nvf_play::settings::SECTION, KNOWN_CRASH_KEY)).and_then(|v| nvf_play::settings::parse_switch(&v)).unwrap_or(false)
 }
 
 /// Whether the exterior window's driver (#3009 exterior S4) may work on this device: the entry's
