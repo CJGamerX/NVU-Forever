@@ -44,18 +44,20 @@ pub fn mod_folders(mods: &Path) -> Option<Vec<String>> {
 }
 
 /// `mod-order.txt` of `home_root` with every folder of `mods` it does not name added at the
-/// bottom, off. `None` when nothing is new, or when there is no list yet (then everything is
-/// on). The game loads a folder the list does not name, so this runs before a start.
-pub fn list_with_new_folders(home_root: &Path, mods: &Path) -> Option<Vec<fnv_install::mod_order::ModLine>> {
+/// bottom, off, and the names added. `None` when nothing is new, or when there is no list yet
+/// (then everything is on). The game loads a folder the list does not name, so this runs before
+/// a start.
+pub fn list_with_new_folders(home_root: &Path, mods: &Path) -> Option<(Vec<fnv_install::mod_order::ModLine>, Vec<String>)> {
     let text = std::fs::read_to_string(home_root.join("mod-order.txt")).ok()?;
     let mut rows = fnv_install::mod_order::read_mod_order(&text);
-    let before = rows.len();
+    let mut added = Vec::new();
     for name in mod_folders(mods)? {
         if !rows.iter().any(|row| !row.separator && row.name.eq_ignore_ascii_case(&name)) {
+            added.push(name.clone());
             rows.push(fnv_install::mod_order::ModLine::module(name, false));
         }
     }
-    (rows.len() > before).then_some(rows)
+    (!added.is_empty()).then_some((rows, added))
 }
 
 /// A mod's priority as the Priority column shows it: 0 at the top, one more per mod down the
@@ -680,7 +682,8 @@ mod tests {
         }
         assert!(list_with_new_folders(&home, &mods).is_none(), "no list yet: every folder stays on");
         std::fs::write(home.join("mod-order.txt"), "+Gone\r\n+Listed\r\n").unwrap();
-        let rows = list_with_new_folders(&home, &mods).unwrap();
+        let (rows, added) = list_with_new_folders(&home, &mods).unwrap();
+        assert_eq!(added, ["Copied In"], "the hand-copied folder is the one added");
         let seen: Vec<(&str, bool)> = rows.iter().map(|r| (r.name.as_str(), r.on)).collect();
         assert_eq!(seen, [("Listed", true), ("Gone", true), ("Copied In", false)]);
         std::fs::write(home.join("mod-order.txt"), fnv_install::mod_order::modlist_text(&rows)).unwrap();

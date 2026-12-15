@@ -192,6 +192,17 @@ fn auto_update(aid: Option<&str>, test_aids: bool, mut args: impl Iterator<Item 
 
 /// The message line while the game starts, cleared when it ends without an error.
 const STARTING: &str = "The game is starting…";
+
+/// Play listed hand-copied mod folders off instead of loading them, so say so where Play is
+/// pressed (#8237 review): before this they loaded, now they wait ticked on the Mods page.
+fn new_folders_listed_message(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("1 new mod folder was added to the list, off: tick it on the Mods page to load it.".into()),
+        n => Some(format!("{n} new mod folders were added to the list, off: tick them on the Mods page to load them.")),
+    }
+}
+
 /// On a start with no game folder set (#2938): at the launcher's start, and on Play.
 const NEEDS_FOLDER: &str = "Set your Fallout: New Vegas folder here, then Save: the game needs it to start.";
 const NEEDS_FOLDER_FIRST: &str = "Set your Fallout: New Vegas folder first (here, then Save): the game cannot start without it.";
@@ -1555,24 +1566,32 @@ impl App {
     }
 
     /// The game loads a mod folder the list does not name. Lists such folders, off, before a
-    /// start, so that what the page shows is what loads.
-    fn list_new_folders(&mut self) {
-        let Some(home) = self.home.clone() else { return };
-        if crate::modlist::list_with_new_folders(&home.root, &home.mods()).is_none() {
-            return;
-        }
+    /// start, so that what the page shows is what loads, and says so on the message line (the
+    /// caller keeps that message over its starting one). Whether the message line was set.
+    fn list_new_folders(&mut self) -> bool {
+        let Some(home) = self.home.clone() else { return false };
+        let Some((_, added)) = crate::modlist::list_with_new_folders(&home.root, &home.mods()) else { return false };
         // Read as the page reads it, so an older list's locks and the side file both carry over.
         let rows = load_mod_rows(&home);
+        let mut said = false;
         for (file, body) in [("mod-order.txt", Self::modlist_text(&rows)), (HOME_LOCKS, Self::locks_text(&rows))] {
             let path = home.root.join(file);
             if let Err(e) = guard_write(&path, self.game().as_ref()).and_then(|()| write_whole(&path, body.as_bytes())) {
                 self.message = Some((e.to_string(), true));
+                said = true;
+            }
+        }
+        if !said {
+            if let Some(message) = new_folders_listed_message(added.len()) {
+                self.message = Some((message, false));
+                said = true;
             }
         }
         // The page's own rows are saved over the file, so they learn of the folders too.
         if !self.mod_rows.is_empty() {
             self.merge_found_mods(&home);
         }
+        said
     }
 
     fn start(&mut self, ctx: &egui::Context, start: Start) {
@@ -1584,7 +1603,7 @@ impl App {
             self.message = Some(("An install is running. Play when it ends.".into(), true));
             return;
         }
-        self.list_new_folders();
+        let listed_message = self.list_new_folders();
         let Some(exe) = self.ready_to_start(false) else { return };
         // Last, once the game folder and program are known and the lists are stored: ask
         // before a start the game would make without some plugins (their masters).
@@ -1611,7 +1630,9 @@ impl App {
                 if let Some(h) = &self.home {
                     crate::picture_loader::clear_marker(&h.root);
                 }
-                self.message = Some((STARTING.into(), false));
+                if !listed_message {
+                    self.message = Some((STARTING.into(), false));
+                }
                 if self.launcher_flag("CloseOnPlay", false) {
                     self.close_self(ctx, "The game started, and \"Close the launcher when the game starts\" is on.", false);
                 }
@@ -1697,12 +1718,10 @@ impl App {
         // Only when ticked, and the box is shown only with reports on: the INI as it is now
         // still has them on. The engine decides the rest and says so.
         let upload = self.bench_upload && reports_on(&ini);
+        let listed_message = self.list_new_folders();
         let setup = BenchSetup {
             exe,
-            layers: {
-                self.list_new_folders();
-                plugins::mod_content_layers(&home.mods())
-            },
+            layers: plugins::mod_content_layers(&home.mods()),
             look,
             window,
             upload,
@@ -1714,7 +1733,9 @@ impl App {
             Ok(run) => {
                 self.bench = Some(BenchPress { setup, chain, run, skips: Vec::new() });
                 self.bench_said = None;
-                self.message = Some((BENCH_STARTED.into(), false));
+                if !listed_message {
+                    self.message = Some((BENCH_STARTED.into(), false));
+                }
             }
             Err(e) => self.message = Some((format!("{}: {e}", setup.exe.display()), true)),
         }
@@ -10464,6 +10485,15 @@ mod tests {
         assert_eq!(COOP_START.args(), Start::MainMenu.args());
         assert!(COOP_START.args().iter().all(|a| !a.contains("coop") && a != "--host" && a != "--join"));
         assert!(launch::GAME_EXE == "nvforever.exe" || launch::GAME_EXE == "nvforever");
+    }
+
+    /// #8237 review: Play lists hand-copied folders off, so it says so instead of starting
+    /// quietly with them unloaded.
+    #[test]
+    fn new_folders_listed_message_names_the_count() {
+        assert_eq!(new_folders_listed_message(0), None);
+        assert_eq!(new_folders_listed_message(1).as_deref(), Some("1 new mod folder was added to the list, off: tick it on the Mods page to load it."));
+        assert_eq!(new_folders_listed_message(2).as_deref(), Some("2 new mod folders were added to the list, off: tick them on the Mods page to load them."));
     }
 
     /// The page names the game's own menu entries, so a renamed entry shows up here.
