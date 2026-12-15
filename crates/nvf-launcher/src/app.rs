@@ -4168,7 +4168,7 @@ impl App {
     /// A plugin whose file is not in Data and not under the mods folder is taken off
     /// the list. FalloutNV.esm stays. An empty scan removes nothing.
     fn drop_gone_plugins(&mut self) {
-        let unread = self.home.as_ref().is_some_and(|home| crate::modlist::mod_folders(&home.mods()).is_none());
+        let unread = self.home.as_ref().is_some_and(|home| home.mods().exists() && crate::modlist::mod_folders(&home.mods()).is_none());
         if self.mods_present.is_empty() || unread {
             return;
         }
@@ -7009,11 +7009,15 @@ impl App {
             let remembered = self.plugin_ticks.get(&folder).cloned();
             if let Some(home) = self.home.clone() {
                 let mut names: Vec<String> = plugins::plugins_in_tree(&home.mods().join(&folder)).into_iter().map(|(n, _)| n).collect();
-                if self.mod_missing.contains(&folder.to_ascii_lowercase()) {
+                let gone = self.mod_missing.contains(&folder.to_ascii_lowercase());
+                if gone {
                     names = keys.iter().cloned().collect();
                 }
                 if let Some(list) = &mut self.mods {
-                    list.add_new(&names);
+                    // A missing mod's plugins have no file: only lines already there are ticked.
+                    if !gone {
+                        list.add_new(&names);
+                    }
                     for entry in &mut list.entries {
                         let key = entry.name.to_ascii_lowercase();
                         if !names.iter().any(|n| n.eq_ignore_ascii_case(&key)) {
@@ -7397,6 +7401,7 @@ impl App {
                     return;
                 }
                 let not_rewritten = self.rename_in_saved_lists(&home, &from, &to);
+                self.forget_mod_plugins(&from);
                 self.mod_rows[index].name = to.clone();
                 if self.plugin_only_folder.as_deref() == Some(from.as_str()) {
                     self.plugin_only_folder = Some(to.clone());
@@ -7484,7 +7489,7 @@ impl App {
         let name = row.name.clone();
         let Some(home) = self.home.clone() else { return };
         if self.mod_missing.contains(&name.to_ascii_lowercase()) {
-            if home.mods().join(&name).is_dir() {
+            if std::fs::read_dir(home.mods().join(&name)).is_ok() {
                 self.merge_found_mods(&home);
                 self.mod_recycle = None;
                 self.message = Some((format!("{name} is back in the mods folder, so nothing was removed."), false));
