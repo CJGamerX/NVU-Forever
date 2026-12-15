@@ -7,7 +7,7 @@ use fnv_util::words::{tr, trf};
 use super::duel::{Phase, Stance};
 use super::wire::Kind;
 use super::{Social, SocialMates};
-use crate::interface::{amber, at, face, in_menu_frame, plain_font, set_line, Face, Pictures, MIDDLE};
+use crate::interface::{amber, at, in_menu_frame, plain_font, screen_face, set_line, Face, Pictures, MIDDLE};
 use super::wheel::{span, SLICES};
 use crate::weapon_wheel::draw::{slice_uniform, text, SliceMaterial, FONT_1, FONT_3, HUB, INNER, LINE, MATTE, OUTER, RAISE, RIM, SIZE};
 use crate::PlaySet;
@@ -78,14 +78,15 @@ fn draw_wheel(
     mut materials: ResMut<Assets<SliceMaterial>>,
     bindings: Option<Res<crate::bindings::Bindings>>,
     mut last: Local<Option<Shown>>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
 ) {
     let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
     // Asking is the Activate control and backing out Menu Mode (`coop_social::input`):
     // named as they are bound on the device in use, as the crosshair's prompts name them.
     let key = footer(bindings.as_deref());
     let now = social.wheel.as_ref().map(|w| Shown { picked: w.picked, n: w.n, name: w.name.clone(), refusals: w.refusals.clone(), width: width.round() as i32, key: key.clone() });
-    if now == *last {
+    // New letters (`crate::vector_font::screen_face`): drawn again.
+    if now == *last && !(now.is_some() && kit.stale()) {
         return;
     }
     *last = now.clone();
@@ -95,10 +96,13 @@ fn draw_wheel(
     let Some(s) = now else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let data = data.as_deref();
-    let kit = kit.get_or_insert_with(|| Kit {
-        large: face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
-        medium: face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
-        small: crate::interface::scaled_face(&face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc), SMALL),
+    // In the sharp letters while the Menu Font row says Sharp, as the weapon wheel's
+    // (`crate::interface::screen_face`) [design: "check all box
+    // UIs and make sure they have their Sharp font version"].
+    let kit = kit.get_or_make(|| Kit {
+        large: screen_face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
+        medium: screen_face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc),
+        small: crate::interface::scaled_face(&screen_face(FONT_3, plain_font(25.0, 10.0), data, &mut images, bc), SMALL),
         pictures: Pictures::load(data),
     });
     let bright = amber(255.0);
@@ -256,6 +260,19 @@ struct BannerKit {
     rule: Handle<Image>,
 }
 
+/// The banner's box `bw` by `bh` with Sharp on, from the backing's top left: the boxes'
+/// backing over all of it and, with a lower line (`rule`), the kit's line where the fading
+/// rule stood, [`RULE_OVER`] past the widest line on each side ([`BOX_SIDE`] in from the
+/// box's sides less that), its middle on [`RULE_Y`].
+fn sharp_banner(bw: f32, bh: f32, rule: bool) -> crate::vector_menu::Drawing {
+    let d = crate::vector_menu::Drawing::new(bw, bh).fill(0.0, 0.0, bw, bh);
+    if !rule {
+        return d;
+    }
+    let inset = BOX_SIDE - RULE_OVER;
+    d.hline(inset, bw - inset, RULE_Y - BOX_TOP - crate::vector_menu::LINE / 2.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_banner(
     mut commands: Commands,
@@ -268,16 +285,20 @@ fn draw_banner(
     mut images: ResMut<Assets<Image>>,
     bindings: Option<Res<crate::bindings::Bindings>>,
     mut last: Local<Option<(BannerShown, i32, bool)>>,
-    mut kit: Local<Option<BannerKit>>,
+    (mut kit, mut drawn_for): (Local<crate::interface::Kept<BannerKit>>, Local<Option<crate::vector_menu::DrawnFor>>),
 ) {
     let pad = bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller);
     // Under the trade's barter screen its line is the screen's own (`super::barter`).
     let trading = social.trade.as_ref().is_some_and(|t| t.opened && t.closing.is_none());
     let width = windows.single().map_or(1280.0, |w| 960.0 * w.width() / w.height().max(1.0));
     let now = if trading { None } else { banner(&social, &mates, real.elapsed_secs()).map(|s| (s, width.round() as i32, pad)) };
-    if now == *last {
+    // New letters, or with Sharp another view's pixels for its baked box
+    // (`crate::vector_menu::DrawnFor`): drawn again.
+    let redraw = now.is_some() && (kit.stale() || (crate::vector_menu::on() && *drawn_for != Some(crate::vector_menu::drawn_for())));
+    if now == *last && !redraw {
         return;
     }
+    *drawn_for = Some(crate::vector_menu::drawn_for());
     *last = now.clone();
     for e in &roots {
         commands.entity(e).despawn();
@@ -285,9 +306,10 @@ fn draw_banner(
     let Some((s, ..)) = now else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let data = data.as_deref();
-    let kit = kit.get_or_insert_with(|| BannerKit {
-        title: face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
-        hud: face(HUD_FONT, plain_font(25.0, 11.0), data, &mut images, bc),
+    // In the sharp letters while the Menu Font row says Sharp (`crate::interface::screen_face`).
+    let kit = kit.get_or_make(|| BannerKit {
+        title: screen_face(FONT_1, plain_font(31.0, 12.0), data, &mut images, bc),
+        hud: screen_face(HUD_FONT, plain_font(25.0, 11.0), data, &mut images, bc),
         rule: images.add(crate::interface::fading_rule_image()),
     });
     // The game's fonts have no ellipsis: three dots instead.
@@ -302,18 +324,33 @@ fn draw_banner(
     let (cx, cy) = (width / 2.0, 480.0);
     let bottom = if s.lower == Lower::None { BOX_BOTTOM_TITLE_ONLY } else { BOX_BOTTOM };
     let (bw, bh) = (widest + 2.0 * BOX_SIDE, bottom - BOX_TOP);
-    let backing = images.add(crate::interface::soft_backing_image(bw, bh, FEATHER, BACKING));
+    // Sharp: the backing plain and sharp-edged, as dark as the Box Background row, and the
+    // rule the kit's square-ended line, baked together on the same pixels (`sharp_banner`), as
+    // the message boxes' [design: "check all box UIs and make sure
+    // they have their Sharp font version"]. The game's font keeps upstream's soft backing
+    // and fading rule.
+    let sharp = crate::vector_menu::on();
+    let backing = (!sharp).then(|| images.add(crate::interface::soft_backing_image(bw, bh, FEATHER, BACKING)));
     let bright = amber(255.0);
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
     // Under the view's middle at the UI scale too (#1631).
     commands.spawn((BannerRoot, crate::interface::framed_root(full, MIDDLE), GlobalZIndex(40))).with_children(|r| {
-        r.spawn((crate::interface::soft_backing_node(cx - bw / 2.0, cy + BOX_TOP, bw, bh, FEATHER), ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(backing) }));
+        match backing {
+            Some(backing) => {
+                r.spawn((crate::interface::soft_backing_node(cx - bw / 2.0, cy + BOX_TOP, bw, bh, FEATHER), ImageNode { image_mode: NodeImageMode::Stretch, ..ImageNode::new(backing) }));
+            }
+            None => {
+                crate::vector_menu::spawn(r, &sharp_banner(bw, bh, s.lower != Lower::None), cx - bw / 2.0, cy + BOX_TOP, bright.with_alpha(RULE_ALPHA), &mut images);
+            }
+        }
         set_line(r, &kit.title, &title, cx - title.width / 2.0, cy + TITLE_BASE, bright);
         if s.lower == Lower::None {
             return;
         }
         let rw = widest + 2.0 * RULE_OVER;
-        r.spawn((at(cx - rw / 2.0, cy + RULE_Y - 1.0, rw, 2.0), ImageNode { color: bright.with_alpha(RULE_ALPHA), image_mode: NodeImageMode::Stretch, ..ImageNode::new(kit.rule.clone()) }));
+        if !sharp {
+            r.spawn((at(cx - rw / 2.0, cy + RULE_Y - 1.0, rw, 2.0), ImageNode { color: bright.with_alpha(RULE_ALPHA), image_mode: NodeImageMode::Stretch, ..ImageNode::new(kit.rule.clone()) }));
+        }
         let lower = |r: &mut ChildSpawnerCommands, t: &str, x: f32, a: f32| {
             if let Some(l) = line_of(&kit.hud, t) {
                 set_line(r, &kit.hud, &l, x, cy + LOWER_BASE, bright.with_alpha(a));
@@ -357,6 +394,20 @@ mod tests {
         s.duel.as_mut().unwrap().phase = Phase::Countdown { draw_at: 3.0 };
         s.banner = Some(("anything".into(), 99.0));
         assert_eq!(banner(&s, &m, 1.0), None, "the countdown is never shown");
+    }
+
+    #[test]
+    fn the_sharp_banner_backs_its_box_and_draws_the_rule_where_it_stood() {
+        use crate::vector_menu::LINE;
+        let (bw, bh) = (500.0, BOX_BOTTOM - BOX_TOP);
+        let d = sharp_banner(bw, bh, true);
+        assert_eq!(d.fills, vec![Rect::new(0.0, 0.0, bw, bh)]);
+        let crate::vector_hud::Form::Rect(r) = &d.parts[0].form else { panic!("a line is a rectangle") };
+        // RULE_OVER past the widest line (BOX_SIDE in from the box), its middle on RULE_Y.
+        assert_eq!((r.min.x, r.max.x), (BOX_SIDE - RULE_OVER, bw - BOX_SIDE + RULE_OVER));
+        assert!((r.center().y + BOX_TOP - RULE_Y).abs() < 1e-4 && (r.height() - LINE).abs() < 1e-4);
+        // A title alone: the backing only.
+        assert!(sharp_banner(bw, BOX_BOTTOM_TITLE_ONLY - BOX_TOP, false).parts.is_empty());
     }
 
     #[test]
