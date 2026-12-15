@@ -40,17 +40,18 @@ same cell is another visit, and so is a load.
    rest of stage one: [observed 2026-11-26, smoke with three games loading] made cold they took
    2.6 s, and a first visit ran out of its limit waiting for them.
 
-   **The known-crash rule (#8069).** [design: the pull request author's (spooknik's) decision,
-   14 Dec 2026, a stopgap; the player's override, 15 Dec 2026] After the ray queries (the device's features, which make nothing; a device without
-   them is refused as before and the rows say no ray tracing) and before the rest of stage one and
-   the kernels, the adapter is asked whether it is AMD's (PCI vendor 0x1002), integrated, and
-   driven by AMD's own Windows driver, recognised as a Windows build not running under Wine or
-   Proton (`admit.rs` `driver_rule`; no driver name is matched). Such an adapter refuses the bounce
-   light and everything that needs it: this entry, the exterior window (rtgi_window/render.rs) and
-   the RT effects (rt_shadows/render.rs `prepare`: their pipeline, structures and textures are not
-   made) ask the same rule. Nothing is made; one line each for the run, `rtgi entry: the device:
-   refused, off on this graphics driver for a known crash (... issue #8069); stock light in every
-   interior, nothing taken` (the window's and the RT effects' the same way).
+   **The known-crash rule (#8069).** [design: the pull request author's (spooknik's) decision, 14
+   Dec 2026, a stopgap; the player's override, 15 Dec 2026] After the ray queries (the device's
+   features, which make nothing; a device without them is refused as before and the rows say no ray
+   tracing) and before the rest of stage one and the kernels, the adapter is asked whether it is
+   AMD's (PCI vendor 0x1002), integrated, and driven by AMD's own Windows driver, recognised as a
+   Windows build not running under Wine or Proton (`admit.rs` `driver_rule`; no driver name is
+   matched). Such an adapter refuses the bounce light and everything that needs it: this entry, the
+   exterior window (rtgi_window/render.rs) and the RT effects (rt_shadows/render.rs `prepare`: their
+   pipeline, structures and textures are not made) ask the same rule. Nothing is made; one line each
+   for the run, `rtgi entry: the device: refused, off on this graphics driver for a known crash (...
+   issue #8069); stock light in every interior, nothing taken` (the window's and the RT effects' the
+   same way).
 
    The settings page does not wait for a feature to start: once at the start, as soon as the
    renderer is there, the rule refuses all four ray-traced rows (rt_settings.rs
@@ -70,29 +71,30 @@ same cell is another visit, and so is a load.
    outdoor window has no such mark. Linux (Mesa's RADV, the Steam Deck), discrete AMD cards and
    other vendors are admitted as before.
 
-   **The player's override.** [design: the pull request author's (spooknik's) decision, 15 Dec
-   2026] The rule rests on one GPU and one driver, so a player may admit such an adapter anyway,
-   at their own risk (the device may be lost, the game may crash): `rt-ignore-known-crash=1`
-   (any switch word) under `[Settings]` of NVForever.ini, in every build. A key of the file
-   alone, no row of the page: read once at the start (`rtgi_volume.rs` `known_crash_key`), never
-   written, off when absent, as `cpu-cache-placement` (install-layout.md). With it the rule
-   answers `Overridden` and nothing is refused for it: the rows are not greyed, and each feature
-   that is admitted says so, apart from the developer aid's line, `rtgi entry: the device: the
-   known-crash rule (issue #8069) names this adapter, admitted anyway by the player's
-   rt-ignore-known-crash=1 in NVForever.ini, at their own risk (the device may be lost)` (the
-   window's and the RT effects' the same way, and once at the start `ray-traced lighting: ...;
-   the rows are not greyed for it`). On any other adapter the key changes nothing. Without it, a
-   row the rule greys names it in its note: `Off for a known crash on this graphics driver. At
-   your own risk (the game may crash), rt-ignore-known-crash=1 under [Settings] in NVForever.ini
-   allows it.` (rt_settings.rs `KNOWN_CRASH_NOTE`; a row stored on keeps the refusal's note,
-   that it does nothing and can be turned off).
+   **The player's override.** [design: the pull request author's (spooknik's) decision, 15 Dec 2026]
+   The rule rests on one GPU and one driver, so a player may admit such an adapter anyway, at their
+   own risk (the device may be lost, the game may crash): `rt-ignore-known-crash=1` (any switch
+   word) under `[Settings]` of NVForever.ini, in every build. A key of the file alone, no row of the
+   page: read once before the renderer starts (`rtgi_volume.rs` `known_crash_key_at_start`) and only
+   by a run that reads the INI (a `--play` run, or a benchmark with stored settings), as the GPU
+   row; never written, off when absent. With it the rule answers `Overridden(Key)` and nothing is
+   refused for it: the rows are not greyed, and each feature that is admitted says so, apart from
+   the developer aid's line, `rtgi entry: the device: the known-crash rule (issue #8069) names this
+   adapter, admitted anyway by the player's rt-ignore-known-crash=1 in NVForever.ini, at their own
+   risk (the device may be lost)` (the window's and the RT effects' the same way, and once at the
+   start `ray-traced lighting: ...; the rows are not greyed for it`). On any other adapter the key
+   changes nothing. Without it, the rule's rows name it in their note, in place of the row's own
+   description: greyed (off), `Off for a known crash on this graphics driver. At your own risk (the
+   game may crash), rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it.`
+   (rt_settings.rs `KNOWN_CRASH_NOTE`); stored on, still live so it can be turned off, `Off on this
+   graphics driver (known crash), so this does nothing. At your own risk (the game may crash),
+   rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it.` (`KNOWN_CRASH_ON_NOTE`).
 
-   Developer aid: `NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH=1`
-   admits such an adapter anyway, to study the crash (a line says so once the device is then
-   admitted, naming the aid; where both are set the aid is named); a build without the aids has
-   only the player's key. The developer aids
-   `NVF_PLAY_DEBUG_RTGI_MADE` and `NVF_PLAY_DEBUG_RTGI_FRAME_GPU` do not ask the rule: neither
-   traces rays.
+   Developer aid: `NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH=1` admits such an adapter anyway, to study
+   the crash (a line says so once the device is then admitted, naming the aid; where both are set
+   the aid is named, `Overridden(Aid)`); a build without the aids has only the player's key. The
+   developer aids `NVF_PLAY_DEBUG_RTGI_MADE` and `NVF_PLAY_DEBUG_RTGI_FRAME_GPU` do not ask the
+   rule: neither traces rays.
 3. **Warm.** The empty texture is asked for at once (5b's `RtgiRequest::empty`, revision 1), so the
    pipelines that read a volume are made under the screen while the room is solved.
 4. **Taken.** In the first `Last` frame with the destination's root there, its streaming settled and

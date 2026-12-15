@@ -2187,22 +2187,23 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - On the page: On: light bounces around rooms; outdoors only with its own row on (not with
   Physical lighting yet). Needs ray tracing. Takes effect at the next start.
 - In full: Lamp and Pip-Boy light bounce around rooms. Indoors, each room's bounce light is
-  solved on the GPU by ray tracing under its
-  loading screen (the screen waits for it up to 1.5 s, else the visit keeps the stock
-  light), and a lamp switched, moved or recoloured, or the Pip-Boy light, lights the room
-  again in play. Outdoors, with Bounce light outdoors on, a grid around the camera measures
-  how much of the sky each spot sees and takes the sky's light away where it is hidden
-  (alleys, porches, under roofs); not under Physical lighting yet. Needs a GPU and driver
-  with ray queries; on one without them, or short of a limit, the run keeps the stock light
-  and the row says the reason for the rest of the run (nothing is saved of it): while on it
-  can still be turned off, and once off it is greyed, so it cannot be turned on again on that
-  GPU (the same for the other three rows). On AMD integrated graphics under Windows the four
-  rows say `Off on this graphics driver (known crash)` from the first start (#8069); the
-  greyed note names `rt-ignore-known-crash=1`, a `[Settings]` key of the file alone (no row),
-  which admits that adapter anyway at the player's own risk (the game may crash). Under Physical lighting it acts
-  with Reflections on authored materials on or off, and leaves a pack's reflections as they
-  are; with them on, in a view with the reflection cube a NIF surface that is not an authored
-  material gets no indirect light under Physical lighting, hence no bounce either. Read at the start. Off by default and in every preset; the original has no bounce light.
+  solved on the GPU by ray tracing under its loading screen (the screen waits for it up to 1.5
+  s, else the visit keeps the stock light), and a lamp switched, moved or recoloured, or the
+  Pip-Boy light, lights the room again in play. Outdoors, with Bounce light outdoors on, a
+  grid around the camera measures how much of the sky each spot sees and takes the sky's light
+  away where it is hidden (alleys, porches, under roofs); not under Physical lighting yet.
+  Needs a GPU and driver with ray queries; on one without them, or short of a limit, the run
+  keeps the stock light and the row says the reason for the rest of the run (nothing is saved
+  of it): while on it can still be turned off, and once off it is greyed, so it cannot be
+  turned on again on that GPU (the same for the other three rows). On AMD integrated graphics
+  under Windows the four rows say `Off on this graphics driver (known crash)` from the first
+  start (#8069); their note, in place of the row's own, names `rt-ignore-known-crash=1`, a
+  `[Settings]` key of the file alone (no row), which admits that adapter anyway at the
+  player's own risk (the game may crash). Under Physical lighting it acts with Reflections on
+  authored materials on or off, and leaves a pack's reflections as they are; with them on, in
+  a view with the reflection cube a NIF surface that is not an authored material gets no
+  indirect light under Physical lighting, hence no bounce either. Read at the start. Off by
+  default and in every preset; the original has no bounce light.
 - Command-line switches: `--graphics-only` (`rt-bounce-light`)
 - More: docs/design/rtgi-entry.md, docs/design/rtgi-live.md, docs/design/rtgi-volume.md
 - Registered in `engine/nvforever/src/rt_settings.rs`
