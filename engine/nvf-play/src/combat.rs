@@ -11688,7 +11688,7 @@ mod undrawn_death_drop_tests {
         // Shot 2 launched targeting a vanilla body part (no custom weakpoint).
         let shot2_by = By {
             vats_weakpoint: None,
-            ..shot1_by.clone()
+            ..shot1_by
         };
 
         // Transient combat state has ALREADY moved on to Shot 2 (vanilla = None) before Shot 1 lands!

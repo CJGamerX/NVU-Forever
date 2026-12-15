@@ -745,10 +745,20 @@ mod tests {
             .spawn((RefVisual(0x4242), gt, Visibility::Inherited))
             .id();
 
-        let mut sys_state: SystemState<(
-            Query<(Entity, &RefVisual, &GlobalTransform, &mut Visibility)>,
-            Query<(&Transform, &mut Visibility), Without<RefVisual>>,
-        )> = SystemState::new(&mut world);
+        type RefVisualQuery<'w, 's> = Query<
+            'w,
+            's,
+            (
+                Entity,
+                &'static RefVisual,
+                &'static GlobalTransform,
+                &'static mut Visibility,
+            ),
+        >;
+        type PlainVisualQuery<'w, 's> =
+            Query<'w, 's, (&'static Transform, &'static mut Visibility), Without<RefVisual>>;
+        let mut sys_state: SystemState<(RefVisualQuery<'_, '_>, PlainVisualQuery<'_, '_>)> =
+            SystemState::new(&mut world);
 
         let (tf, hidden) = {
             let (mut r, mut p) = sys_state.get_mut(&mut world).unwrap();
