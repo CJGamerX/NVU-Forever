@@ -6,6 +6,7 @@
 
 use fnv_sim::world::{Activation, Outcome};
 use fnv_sim::FormId;
+use crate::pipboy::labels::{verb, word};
 use fnv_util::words::{tr, trf};
 use fnv_world::WorldIndex;
 
@@ -77,14 +78,17 @@ pub enum Action {
 /// use, simulation.md §5 [observed]]; 255 is Requires Key [hypothesis, simulation.md §5].
 /// Any other level is shown as a number.
 pub fn lock_text(level: u8) -> String {
+    // A localized install's language plugin names the levels (`sLockLevelName*`)
+    // [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956];
+    // else our words in the language shown.
     match level {
-        0 => "Very Easy".into(),
-        25 => "Easy".into(),
-        50 => "Average".into(),
-        75 => "Hard".into(),
-        100 => "Very Hard".into(),
-        KEY_ONLY_LEVEL => "Requires Key".into(),
-        _ => format!("level {level}"),
+        0 => word("sLockLevelNameVeryEasy", "Very Easy").into(),
+        25 => word("sLockLevelNameEasy", "Easy").into(),
+        50 => word("sLockLevelNameAverage", "Average").into(),
+        75 => word("sLockLevelNameHard", "Hard").into(),
+        100 => word("sLockLevelNameVeryHard", "Very Hard").into(),
+        KEY_ONLY_LEVEL => word("sLockLevelNameImpossible", "Requires Key").into(),
+        _ => trf("level {level}", &[("level", &level)]),
     }
 }
 
@@ -103,26 +107,30 @@ impl Action {
     /// "Talk", ...), no game setting naming them in the data files [design, #4495; LEGAL.md:
     /// the engine's short functional phrases]. A lock's level is named as the editor's
     /// documentation names it ([`lock_text`]).
+    ///
+    /// A localized install's language plugin names most verbs (`sTargetTypeTake`,
+    /// `sTargetTypeOpen`, `sSteal`, `sLocked` …) [observed: the GMST records of a Russian install's `FalloutNV_lang.esp`, read with `fnvtool esm decode --edid`, 2026-12-14, #5956],
+    /// and its word is shown; else ours in the language shown (`lang/`).
     pub fn label(&self) -> String {
         match self {
-            Action::Take { .. } => tr("Take").into(),
-            Action::Open => tr("Open").into(),
+            Action::Take { .. } => verb("sTargetTypeTake", "Take").into(),
+            Action::Open => verb("sTargetTypeOpen", "Open").into(),
             Action::Close => tr("Close").into(),
-            Action::Travel { to: Some(to) } => trf("Open: {to}", &[("to", to)]),
-            Action::Travel { to: None } => tr("Open").into(),
+            Action::Travel { to: Some(to) } => format!("{}: {to}", verb("sTargetTypeOpenDoor", "Open")),
+            Action::Travel { to: None } => verb("sTargetTypeOpenDoor", "Open").into(),
             Action::Unlock => tr("Unlock (key)").into(),
-            Action::Locked { level } => trf("Locked ({level})", &[("level", &fnv_util::words::tr_str(&lock_text(*level)))]),
+            Action::Locked { level } => format!("{} ({})", verb("sLocked", "Locked"), lock_text(*level)),
             // Our words for the tweak's prompt.
             Action::UsePassword => tr("Locked (Use Password)").into(),
-            Action::Talk => tr("Talk").into(),
+            Action::Talk => verb("sTargetTypeTalk", "Talk").into(),
             // [hypothesis: the original's word for picking a pocket]
-            Action::Steal => tr("Steal").into(),
-            Action::Search => tr("Search").into(),
-            Action::Activate => tr("Activate").into(),
+            Action::Steal => verb("sSteal", "Steal").into(),
+            Action::Search => verb("sSearch", "Search").into(),
+            Action::Activate => verb("sTargetTypeActivate", "Activate").into(),
             // [hypothesis, hacking.md §8: the original's word for a terminal]
             Action::Access => tr("Access").into(),
             // [hypothesis: the original's word; activators.md §9]
-            Action::Drink => tr("Drink").into(),
+            Action::Drink => verb("sTargetTypeDrink", "Drink").into(),
             Action::Disarm => tr("Disarm").into(),
             Action::Name | Action::Hostile => String::new(),
             // [hypothesis: the flag's name, cells-refs.md §2]
@@ -135,7 +143,8 @@ impl Action {
             Action::HostOnly { host } => trf("Wait for {host}", &[("host", host)]),
             // Our word for the tweak's prompt.
             Action::ReviveCompanion => tr("Revive").into(),
-            Action::Custom(verb) => verb.clone(),
+            // The mod's own words, shown as it registered them.
+            Action::Custom(text) => text.clone(),
         }
     }
 }
@@ -147,7 +156,7 @@ impl Action {
 pub fn prompt(name: &str, action: &Action) -> (String, String) {
     match action {
         Action::Take { count } if *count > 1 => (action.label(), format!("{name} ({count})")),
-        Action::Travel { to: Some(to) } => (tr("Open").into(), to.clone()),
+        Action::Travel { to: Some(to) } => (verb("sTargetTypeOpenDoor", "Open").into(), to.clone()),
         // [design: "E) Revive <name> (Stimpak)"]
         Action::Revive { with: Some(with) } => (action.label(), format!("{name} ({with})")),
         _ => (action.label(), name.to_string()),
