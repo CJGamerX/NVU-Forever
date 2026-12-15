@@ -4178,10 +4178,9 @@ impl Core {
             r.may_ask_again = matches!(r.seat, Seat::Waiting(..)) && !held.contains(&r.actor.0) && !held_by_talk(game, &self.ai, r.actor) && !game.ai_off(r.actor) && !extra.is_some_and(|e| e.dead || e.out_cold());
             // No idle marker's idles for one dead or out cold (#7043).
             let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none() && !extra.is_some_and(|e| e.dead || e.out_cold());
-            r.stand = still.then(|| match agent.sandbox.as_ref().map(|s| s.doing) {
-                Some(Doing::AtIdleMarker(m)) => game.world.placed.get(m).map(|p| p.base),
-                _ => None,
-            });
+            // The idle marker it stands at: a sandbox's, a Patrol point's it waits at, a
+            // Use Item At's (`Ai::idle_marker`, #5544).
+            r.stand = still.then(|| self.ai.idle_marker(game, r.actor).and_then(|m| game.world.placed.get(m).map(|p| p.base)));
             // Doors that open in place: when it starts waiting and when it walks on.
             match (agent.waiting_at, r.waiting) {
                 (Some(d), w) if w.is_none_or(|w| w.0 != d) => {

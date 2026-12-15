@@ -2384,7 +2384,7 @@ pub fn phys_filter_for_ray_filter(filter: RayFilter) -> fnv_phys::world::Filter 
     match filter {
         RayFilter::Sound => crate::occlusion::sound_filter(),
         RayFilter::Sight => fnv_phys::world::Filter {
-            exclude_layers: fnv_phys::layers::character_ignores()
+            exclude_layers: fnv_phys::layers::object_ignores()
                 .union(fnv_phys::layers::actor_volumes()),
             ..Default::default()
         },

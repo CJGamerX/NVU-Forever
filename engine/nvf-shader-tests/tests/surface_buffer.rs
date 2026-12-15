@@ -84,14 +84,20 @@ const WRITER: &str = "@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERS
 /// the first-person struct's members taken out, its return as it was.
 fn nif_without_the_buffer(source: &str) -> String {
     let mut out = source.to_string();
-    cut(&mut out, &format!("// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).\n{WRITER} import nvf_assets::surface_buffer::{{nvf_surface_0, nvf_surface_1, MARK_VIEW_CUBE, MARK_PROBES}};\n"));
+    cut(
+        &mut out,
+        &format!(
+            "// The thin surface buffer's writer (#6151; `nvf_surface_cube_weight` below).\n{WRITER} import nvf_assets::surface_buffer::{{nvf_surface_0, nvf_surface_1, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES}};\n{} && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::nvf_cube_spec_ao;\n",
+            WRITER.trim_end_matches(')')
+        ),
+    );
     cut_span(&mut out, "\n// [design, #6151] The thin surface buffer's weight W", "    return MARK_VIEW_CUBE;\n}\n");
     cut_span(&mut out, "    // The thin surface buffer's targets (#6151, bevy_pbr forward_io.wesl's members), written 0:\n", "    @location(2) nvf_surface_1: vec4<f32>,\n");
     cut(&mut out, "    @if(!NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));\n    @if(NVF_SURFACE_BUFFER) return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z), vec4(0.0), vec4(0.0));\n");
     out = out.replacen("    let out = nif_fragment(in, is_front);\n", "    let out = nif_fragment(in, is_front);\n    return FirstPersonOutput(out.color, first_person_depth::squeeze(in.position.z));\n", 1);
     cut_span(&mut out, "        // [design, #6151] The thin surface buffer (nvf_assets surface_buffer.wesl), where the\n", "            out.nvf_surface_1 = vec4(nvf_surface_cube_weight(");
     cut(&mut out, "pbr_input.material.base_color.rgb, pbr_input.material.metallic, pbr_input.material.reflectance, pbr_input.material.perceptual_roughness, pbr_input.N, pbr_input.V, pbr_input.specular_occlusion), 0.0);\n        }\n");
-    cut_span(&mut out, "    // [design, #6151] The surface buffer's weight: W times what the lit colour kept on its way\n", "        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_fog_t);\n    }\n");
+    cut_span(&mut out, "    // [design: approximate, #6151] The surface buffer's weight: W times what the lit colour kept\n", "        out.nvf_surface_1 = nvf_surface_1(out.nvf_surface_1.rgb * (1.0 - holes_band) * nvf_surface_fog_share(nvf_fog_white, nvf_fog_black));\n    }\n");
     assert!(!out.contains(DEF) && !out.contains("nvf_surface") && !out.contains("6151"), "every line of the buffer found");
     out
 }
@@ -196,15 +202,29 @@ fn opaque_materials_write_locations_1_and_2_under_def() {
     assert_eq!(locations, vec![0, 1, 2]);
 }
 
+/// Whether the composed module has a function whose name holds `name`.
+fn has_function(compiled: &Compiled, name: &str) -> bool {
+    compiled.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains(name)))
+}
+
 /// Whether the composed NIF fragment has the writer (its weight function).
 fn writes(compiled: &Compiled) -> bool {
-    compiled.module.functions.iter().any(|(_, f)| f.name.as_deref().is_some_and(|n| n.contains("nvf_surface_cube_weight")))
+    has_function(compiled, "nvf_surface_cube_weight")
+}
+
+/// Whether the writer's fog share (nvf_assets surface_buffer.wesl `nvf_surface_fog_share`, the
+/// post-lighting step's secant from black to white) is composed in. Only that it is there: its
+/// numbers are held by the CPU mirror's test (nvforever surface_buffer/reflect.rs `fog_share`).
+fn takes_the_fog_share(compiled: &Compiled) -> bool {
+    has_function(compiled, "nvf_surface_fog_share")
 }
 
 /// The NIF writer is there only where the gate lets the fragment read the view's cube, in the
-/// display-value and the Physical light loops; never for skin or a first-person shape.
-/// Every variant validates. The probe array (MULTIPLE_LIGHT_PROBES_IN_ARRAY, the mark's second
-/// value) is left out: its `binding_array` of cubes is beyond the support's validator.
+/// display-value and the Physical light loops; never for skin or a first-person shape. Where it
+/// is, its fog share (two runs of the post-lighting step) composes and validates with the
+/// distance fog and without. Every variant validates. The probe array (MULTIPLE_LIGHT_PROBES_IN_ARRAY, the
+/// mark's second value) is left out: its `binding_array` of cubes is beyond the support's
+/// validator.
 #[test]
 fn the_nif_writer_is_where_the_cube_is_read() {
     let cube = ["ENVIRONMENT_MAP", "NVF_PBR_REFLECT", DEF];
@@ -213,6 +233,11 @@ fn the_nif_writer_is_where_the_cube_is_read() {
             (cube.to_vec(), true),
             ([&cube[..], &["MAY_DISCARD"][..]].concat(), true),
             ([&cube[..], &["DISTANCE_FOG", "NVF_AMBIENT_OCCLUSION"][..]].concat(), true),
+            // The ambient occlusion row alone (W takes its factor on the cube's light).
+            ([&cube[..], &["NVF_AMBIENT_OCCLUSION"][..]].concat(), true),
+            // The fog alone. Not TONEMAP_IN_SHADER: bevy_core_pipeline's tonemapping is not
+            // registered with the support's compiler.
+            ([&cube[..], &["DISTANCE_FOG"][..]].concat(), true),
             ([&cube[..], &["FIRST_PERSON_DEPTH", "SHADE_LIGHT"][..]].concat(), false),
             (vec!["ENVIRONMENT_MAP", DEF], false),
             (vec!["NVF_PBR_REFLECT", DEF], false),
@@ -226,12 +251,86 @@ fn the_nif_writer_is_where_the_cube_is_read() {
         for (defs, expected) in variants {
             let compiled = compiler.compile(NIF, &defs);
             assert_eq!(writes(&compiled), expected, "physical={physical} {defs:?}");
+            assert_eq!(takes_the_fog_share(&compiled), expected, "physical={physical} {defs:?}: the fog's share");
         }
     }
     // Skin: its sky reflection is the subsurface hook's own (nvforever sss/hook.rs), not the
     // cube's plain weight, so no writer (physical_pbr.rs's split skin, with the opt-in).
     let skin = ["NVF_PHYSICAL_PBR", "ENVIRONMENT_MAP", "NVF_SKIN_SSS", "NVF_SKIN_SPLIT", "NVF_SKIN_ALBEDO", "DEPTH_PREPASS", "NVF_PBR_REFLECT", DEF];
     assert!(!writes(&Compiler::with_sss(true).compile(NIF, &skin)), "{skin:?}");
+}
+
+/// The global the ambient occlusion's hook leaves its factor on the cube's light in (nvforever
+/// ssao_lighting.wesl `nvf_cube_spec_ao`), if composed.
+fn cube_ao_global(compiled: &Compiled) -> Option<naga::Handle<naga::GlobalVariable>> {
+    compiled.module.global_variables.iter().find(|(_, g)| g.name.as_deref().is_some_and(|n| n.contains("nvf_cube_spec_ao"))).map(|(h, _)| h)
+}
+
+/// The composed functions whose names hold `name`.
+fn functions<'a>(compiled: &'a Compiled, name: &'a str) -> impl Iterator<Item = &'a naga::Function> + 'a {
+    compiled.module.functions.iter().map(|(_, f)| f).filter(move |f| f.name.as_deref().is_some_and(|n| n.contains(name)))
+}
+
+/// Whether `function` stores into `global` anywhere in its body.
+fn stores_into(function: &naga::Function, global: naga::Handle<naga::GlobalVariable>) -> bool {
+    fn walk(block: &naga::Block, f: &naga::Function, g: naga::Handle<naga::GlobalVariable>) -> bool {
+        block.iter().any(|s| match s {
+            naga::Statement::Store { pointer, .. } => matches!(f.expressions[*pointer], naga::Expression::GlobalVariable(h) if h == g),
+            naga::Statement::Block(b) => walk(b, f, g),
+            naga::Statement::If { accept, reject, .. } => walk(accept, f, g) || walk(reject, f, g),
+            naga::Statement::Switch { cases, .. } => cases.iter().any(|c| walk(&c.body, f, g)),
+            naga::Statement::Loop { body, continuing, .. } => walk(body, f, g) || walk(continuing, f, g),
+            _ => false,
+        })
+    }
+    walk(&function.body, function, global)
+}
+
+/// Whether `function` reads `global` (any expression naming it).
+fn names(function: &naga::Function, global: naga::Handle<naga::GlobalVariable>) -> bool {
+    function.expressions.iter().any(|(_, e)| matches!(e, naga::Expression::GlobalVariable(h) if *h == global))
+}
+
+/// The writer's W takes the ambient occlusion's factor on the cube's light from the lighting
+/// itself (#6151): the hook stores the very factor it scales the cube's specular light by in one
+/// private global, in the display-value and in the Physical light loop, and the writer reads that
+/// global and works out no factor of its own. Without the ambient occlusion row there is no such
+/// global and the writer's factor is 1.
+#[test]
+fn the_writers_occlusion_is_the_lightings() {
+    use support::production_ambient_occlusion_hook as hook;
+    // The text: each loop sets the factor once, to the value it multiplies the cube's light by.
+    assert!(hook::ENV_LIGHT_HOOKED.contains("        environment_light.specular *= nvf_ao_spec;\n        nvf_cube_spec_ao = nvf_ao_spec;\n"));
+    assert!(hook::PHYSICAL_IBL_AO_HOOKED.contains("    nvf_cube_spec_ao = nvf_specular_ao(NdotV, nvf_ao_ambient * nvf_ibl_sky_factor, roughness);\n    @if(NVF_AMBIENT_OCCLUSION)\n    let nvf_ibl_spec_ao = specular_occlusion * nvf_cube_spec_ao;\n"));
+    for edits in [&hook::HOOK_EDITS[..], &hook::PHYSICAL_HOOK_EDITS[..]] {
+        let sets: usize = edits.iter().map(|(_, text, _)| text.matches("nvf_cube_spec_ao = ").count()).sum();
+        assert_eq!(sets, 1, "one place sets the factor in each loop");
+    }
+    let nif = nif_source();
+    assert!(nif.contains("* specular_occlusion * nvf_surface_cube_ao();\n}"), "W takes the factor");
+    assert!(nif.contains("    @if(NVF_AMBIENT_OCCLUSION) ao = nvf_cube_spec_ao;\n"), "read, as the hook left it");
+    let writer = &nif[nif.find("fn nvf_surface_cube_weight(").unwrap()..nif.find("fn nvf_surface_cube_mark(").unwrap()];
+    for formula in ["nvf_specular_visibility(", "nvf_specular_ao(", "nvf_ambient_visibility(", "nvf_physical_occlusion("] {
+        assert!(!writer.contains(formula), "the writer works out no factor of its own: {formula}");
+    }
+    // Composed: the lighting stores into the global, the writer reads it, in both loops.
+    let cube = ["ENVIRONMENT_MAP", "NVF_PBR_REFLECT", DEF];
+    for (physical, mut compiler) in [(false, Compiler::with_reflection_gate()), (true, Compiler::with_physical_pbr_and_pairing())] {
+        let loop_def: &[&'static str] = if physical { &["NVF_PHYSICAL_PBR"] } else { &[] };
+        let on = compiler.compile(NIF, &[&cube[..], loop_def, &["NVF_AMBIENT_OCCLUSION"][..]].concat());
+        let global = cube_ao_global(&on).unwrap_or_else(|| panic!("physical={physical}: the factor's global"));
+        let named = on.module.global_variables.iter().filter(|(_, g)| g.name.as_deref().is_some_and(|n| n.contains("nvf_cube_spec_ao"))).count();
+        assert_eq!(named, 1, "physical={physical}: exactly one global of the factor's name (the writer reads the one the lighting sets)");
+        assert_eq!(on.module.global_variables[global].space, naga::AddressSpace::Private, "physical={physical}");
+        assert!(functions(&on, "apply_pbr_lighting").any(|f| stores_into(f, global)), "physical={physical}: the lighting sets it");
+        assert!(functions(&on, "nvf_surface_cube_ao").any(|f| names(f, global)), "physical={physical}: the writer reads it");
+        let off = compiler.compile(NIF, &[&cube[..], loop_def].concat());
+        assert!(writes(&off), "physical={physical}");
+        assert!(
+            cube_ao_global(&off).is_none_or(|g| !functions(&off, "nvf_surface_cube_ao").any(|f| names(f, g))),
+            "physical={physical}: no factor read without the ambient occlusion row"
+        );
+    }
 }
 
 /// nvforever's passes over the buffer: the first-sample resolve, the developer view in each of
@@ -247,6 +346,75 @@ fn the_buffer_passes_compose() {
     }
     let count = compiler.compile("nvforever/surface_buffer_count.wesl", &[]);
     assert!(count.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
+}
+
+/// The buffer's reader (slice S3): the screen-space reflection pass on a single-sample view and
+/// on a multisampled one (the depth prepass read as a multisampled texture), its self-test's
+/// count and its colour pyramid's downsample; each composes and validates, and the multisampled
+/// variant binds the multisampled depth and target 0's samples and writes a sample mask.
+#[test]
+fn the_reflection_pass_composes() {
+    let mut compiler = Compiler::with_ambient_occlusion_hook();
+    for (defs, multisampled) in [(&[][..], false), (&["MULTISAMPLED"][..], true)] {
+        let pass = compiler.compile("nvforever/surface_reflections.wesl", defs);
+        assert!(pass.module.entry_points.iter().any(|e| e.name == "trace_reflections" && e.stage == naga::ShaderStage::Fragment), "{defs:?}");
+        let depths: Vec<bool> = pass.module.global_variables.iter().filter_map(|(_, v)| match pass.module.types[v.ty].inner {
+            naga::TypeInner::Image { class: naga::ImageClass::Depth { multi }, dim: naga::ImageDimension::D2, .. } => Some(multi),
+            _ => None,
+        }).collect();
+        assert_eq!(depths, [multisampled], "{defs:?}: one depth binding, multisampled with the def");
+        // Multisampled: the buffer's target 0 with its samples, and the output's sample mask
+        // (the change goes to the samples on sample 0's surface); single-sample: neither.
+        let multisampled_colour = pass.module.global_variables.iter().filter(|(_, v)| matches!(pass.module.types[v.ty].inner, naga::TypeInner::Image { class: naga::ImageClass::Sampled { multi: true, .. }, .. })).count();
+        assert_eq!(multisampled_colour, usize::from(multisampled), "{defs:?}");
+        let entry = pass.module.entry_points.iter().find(|e| e.name == "trace_reflections").unwrap();
+        let result = entry.function.result.as_ref().expect("an output");
+        let mask = match &pass.module.types[result.ty].inner {
+            naga::TypeInner::Struct { members, .. } => members.iter().any(|m| m.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))),
+            _ => false,
+        };
+        assert_eq!(mask, multisampled, "{defs:?}: the sample mask only on a multisampled view");
+    }
+    // A view without temporal anti-aliasing: the deferred trace (into the filter's single-sample
+    // texture, no sample mask) and, with FILTER, the filter into the picture (the sample mask on a
+    // multisampled view), its texture bound as one more sampled 2D texture.
+    let sampled_2d = |compiled: &Compiled| {
+        compiled
+            .module
+            .global_variables
+            .iter()
+            .filter(|(_, v)| matches!(compiled.module.types[v.ty].inner, naga::TypeInner::Image { class: naga::ImageClass::Sampled { multi: false, .. }, dim: naga::ImageDimension::D2, .. }))
+            .count()
+    };
+    let has_mask = |compiled: &Compiled, name: &str| {
+        let entry = compiled.module.entry_points.iter().find(|e| e.name == name).unwrap_or_else(|| panic!("{name}"));
+        assert_eq!(entry.stage, naga::ShaderStage::Fragment, "{name}");
+        match &compiled.module.types[entry.function.result.as_ref().expect("an output").ty].inner {
+            naga::TypeInner::Struct { members, .. } => members.iter().any(|m| m.binding == Some(naga::Binding::BuiltIn(naga::BuiltIn::SampleMask))),
+            _ => false,
+        }
+    };
+    for multisampled in [false, true] {
+        let base: &[&str] = if multisampled { &["MULTISAMPLED"] } else { &[] };
+        let plain = compiler.compile("nvforever/surface_reflections.wesl", base);
+        assert!(!has_mask(&plain, "trace_deferred"), "multisampled={multisampled}: the deferred trace writes one sample");
+        assert!(!plain.module.entry_points.iter().any(|e| e.name == "filter_reflections"), "multisampled={multisampled}: the filter only with FILTER");
+        let filter = compiler.compile("nvforever/surface_reflections.wesl", &[base, &["FILTER"][..]].concat());
+        assert_eq!(has_mask(&filter, "filter_reflections"), multisampled, "multisampled={multisampled}: the filter's sample mask");
+        assert_eq!(sampled_2d(&filter), sampled_2d(&plain) + 1, "multisampled={multisampled}: the filter's texture");
+    }
+    // The developer view's trace (with and without the filter's mean), its picture and its count.
+    for defs in [&[][..], &["FILTER"][..], &["MULTISAMPLED"][..], &["MULTISAMPLED", "FILTER"][..]] {
+        let pass = compiler.compile("nvforever/surface_reflections.wesl", defs);
+        assert!(!has_mask(&pass, "trace_view"), "{defs:?}: the view's trace writes one sample");
+    }
+    let view = compiler.compile("nvforever/surface_reflections_view.wesl", &[]);
+    assert!(view.module.entry_points.iter().any(|e| e.name == "view" && e.stage == naga::ShaderStage::Fragment));
+    assert!(view.module.entry_points.iter().any(|e| e.name == "count" && e.stage == naga::ShaderStage::Compute));
+    let check = compiler.compile("nvforever/surface_reflections_check.wesl", &[]);
+    assert!(check.module.entry_points.iter().any(|e| e.name == "check" && e.stage == naga::ShaderStage::Compute));
+    let downsample = compiler.compile("nvforever/surface_reflections_downsample.wesl", &[]);
+    assert!(downsample.module.entry_points.iter().any(|e| e.name == "downsample" && e.stage == naga::ShaderStage::Fragment));
 }
 
 /// The production local is a plain `var out: FragmentOutput;`: no value of its own, so each
