@@ -133,6 +133,21 @@ come from MO2; its code does not. Only this page changes.
 The page is `mods_page` in `src/app.rs`; the tabs, the split and the log's line count are
 its constants there.
 
+## New, missing and refreshed mods
+
+- A listed mod whose folder is not in `mods` keeps its row, marked "missing", on the page,
+  across restarts and in a loaded profile, until the player removes it. Its plugins keep
+  their lines, and the game is not given its folder [design].
+- `mod-plugins.txt` in the launcher home records each listed mod's plugins, `mod<TAB>plugin`
+  a line, the mod's name in lower case, so this works after a restart [design].
+- A folder put into `mods` by hand is listed off. With no `mod-order.txt` yet, every folder
+  is on. A mod the launcher installs is on [design].
+- The game loads a folder `mod-order.txt` does not name, so Play, Co-Op and the benchmark
+  first list any such folder, off [design].
+- **Refresh** finds new folders and their plugins, drops the lines of plugins whose files are
+  gone (not a missing mod's) and reads the launcher's profiles again. If the open profile's
+  folder is gone, no profile is open afterwards and the lists stay on the page [design].
+
 ## A profile is a name and two lists
 
 The player types a name. **Add profile**, and **Save** while a profile is open,
