@@ -63,6 +63,7 @@ print("DEATH_BOUNDARY " + json.dumps({"argv":sys.argv[1:], "cwd":str(Path.cwd())
             if receipt["home"]:
                 self.assertIn(root.resolve(), Path(receipt["resolved_home"]).parents)
                 self.assertEqual(receipt["marker"], "authored owned profile")
+            receipt["out"] = str(root.absolute())
             return receipt, launch
 
     def test_recovery_positive_delivers_explicit_opt_in_to_the_owned_home(self):
@@ -76,13 +77,13 @@ print("DEATH_BOUNDARY " + json.dumps({"argv":sys.argv[1:], "cwd":str(Path.cwd())
     def test_own_hit_delivers_no_automatic_recovery_opt_in(self):
         receipt, _ = self.deliver("player-own-hit-no-credit")
         self.assertIsNone(receipt["opt_in"])
-        self.assertEqual(receipt["home"], "launch-homes/player-own-hit-no-credit", "a home of its own, never the player's (#4379)")
+        self.assertEqual(Path(receipt["home"]), Path(receipt["out"]) / "player-own-hit-no-credit.home", "a home of its own, never the player's (#4379, #7903)")
         self.assertEqual(receipt["hit"], "8:player:500:0x0007EA25")
 
     def test_grenade_self_kill_delivers_no_automatic_recovery_opt_in(self):
         receipt, _ = self.deliver("g5-self-kill-1")
         self.assertIsNone(receipt["opt_in"])
-        self.assertEqual(receipt["home"], "launch-homes/g5-self-kill-1", "a home of its own, never the player's (#4379)")
+        self.assertEqual(Path(receipt["home"]), Path(receipt["out"]) / "g5-self-kill-1.home", "a home of its own, never the player's (#4379, #7903)")
 
     def test_dead_save_refusal_keeps_its_owned_home_without_recovery_opt_in(self):
         receipt, _ = self.deliver("save-refused-when-dead")

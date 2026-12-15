@@ -766,6 +766,16 @@ pub fn is_within(inner: &Path, outer: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// The smoke runner starts every game launch without a home of its own from the INI a
+    /// fresh install gets (tools/smoke/smoke/player.py, #7903): its fixture is this, with an
+    /// empty `Path=` the runner fills in.
+    #[test]
+    fn the_smoke_runs_fresh_ini_is_the_launchers() {
+        let fixture = include_str!("../../../tools/smoke/fixtures/fresh-install.ini").replace("\r\n", "\n");
+        assert_eq!(Config::default().to_ini(""), fixture, "update tools/smoke/fixtures/fresh-install.ini to match");
+        assert!(first_start_pending(&fixture));
+    }
+
     use super::*;
 
     fn tmp(name: &str) -> PathBuf {
