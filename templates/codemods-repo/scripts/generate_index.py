@@ -117,7 +117,8 @@ def safe_script_path(value):
     # slashes, no ./../target/.git segments and no trailing space or dot in any segment.
     if not isinstance(value, str) or len(value.encode("utf-8")) > 220:
         return False
-    if ":" in value or "\\" in value or not value.lower().endswith((".lua", ".luau")):
+    stem, _, extension = value.rsplit("/", 1)[-1].rpartition(".")
+    if ":" in value or "\\" in value or not stem or extension.lower() not in ("lua", "luau"):
         return False
     for part in value.split("/"):
         if (
@@ -228,8 +229,8 @@ def validate_info(info):
     limits = info.get("limits")
     expect(
         isinstance(limits, dict) and set(limits) - {"motion-workers"} == {"memory-mb"}
-        and type(limits["memory-mb"]) is int and 1 <= limits["memory-mb"] <= 256
-        and type(limits.get("motion-workers", 1)) is int and 1 <= limits.get("motion-workers", 1) <= 4,
+        and type(limits["memory-mb"]) is int and 0 <= limits["memory-mb"] < 2**32
+        and type(limits.get("motion-workers", 1)) is int and 0 <= limits.get("motion-workers", 1) < 256,
         "Invalid limits",
     )
     expect(strings(info.get("after"), id_valid), "Invalid after list")
@@ -282,6 +283,11 @@ def manifest(folder):
     data["limits"] = {"memory-mb": 32, **limits}
     data.setdefault("permissions", [])
     validate_info(data)
+    # The game clamps out-of-range limits, so earlier releases keep theirs; new ones must fit.
+    expect(
+        1 <= data["limits"]["memory-mb"] <= 256 and 1 <= data["limits"].get("motion-workers", 1) <= 4,
+        "Invalid limits: memory-mb is 1 to 256 and motion-workers 1 to 4",
+    )
     data["permissions"] = sorted(set(data["permissions"]))
     if runtime == "wasm":
         data.pop("scripts", None)
@@ -392,21 +398,41 @@ def build_wasm(folder, target):
     return outputs[0]
 
 
+def linked(folder, name):
+    # Whether any part of the path below the mod folder is a symlink or a Windows junction.
+    path = folder
+    for part in name.split("/"):
+        path /= part
+        if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            return True
+    return False
+
+
 def package(folder, info, component, output, fnvtool):
     files = {"codemod.toml": folder / "codemod.toml"}
     if info.get("runtime", "wasm") == "wasm":
         expect(component.is_file() and not component.is_symlink(), f"Missing Wasm component: {component}")
+        # A --build component comes from Cargo's target folder, not from inside the mod.
+        expect(
+            component != folder / info["component"] or not linked(folder, component_name(info["component"])),
+            f"Symbolic link in package: {component}",
+        )
         expect(component.stat().st_size <= MAX_COMPONENT, f"Wasm component exceeds {MAX_COMPONENT} bytes")
         files[component_name(info["component"])] = component
     else:
         total = 0
         for name in info["scripts"]:
             source = folder / name
-            expect(source.is_file() and not source.is_symlink(), f"Missing script file: {name}")
+            expect(not linked(folder, name), f"Symbolic link in package: {name}")
+            expect(source.is_file(), f"Missing script file: {name}")
             size = source.stat().st_size
             expect(size <= MAX_SCRIPT_BYTES, f"Script file {name} exceeds {MAX_SCRIPT_BYTES} bytes")
             total += size
             expect(total <= MAX_TOTAL_SCRIPT_BYTES, f"Script files exceed {MAX_TOTAL_SCRIPT_BYTES} bytes in total")
+            try:
+                source.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError(f"Script file {name} is not valid UTF-8") from None
             expect(name not in files, f"Duplicate package path: {name}")
             files[name] = source
     for name in ("config.toml", "README.md", "LICENSE", "LICENSE.md"):
@@ -420,7 +446,8 @@ def package(folder, info, component, output, fnvtool):
             expect(not path.is_symlink(), f"Symbolic link in package: {path}")
             if not path.is_dir():
                 name = path.relative_to(folder).as_posix()
-                expect(name not in files, f"Duplicate package path: {name}")
+                # A listed script under ui/ is already in; it is packaged once.
+                expect(files.get(name, path) == path, f"Duplicate package path: {name}")
                 files[name] = path
     assets = folder / "assets"
     if assets.exists():
@@ -436,7 +463,7 @@ def package(folder, info, component, output, fnvtool):
             expect(not path.is_symlink(), f"Symbolic link in package: {path}")
             if not path.is_dir():
                 name = path.relative_to(folder).as_posix()
-                expect(name not in files, f"Duplicate package path: {name}")
+                expect(files.get(name, path) == path, f"Duplicate package path: {name}")
                 files[name] = path
         if skipped:
             print(f"Skipped assets: {', '.join(skipped)}", file=sys.stderr)
