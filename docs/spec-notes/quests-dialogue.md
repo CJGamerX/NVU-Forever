@@ -118,6 +118,9 @@ recorded in §5.
     compass and the Pip-Boy's maps still led to it for the quest target 0x040039EB, while
     the way in was the next door along, VHDPowerPlantTowerElev03REF (0x00133899)]. The
     compass's cached routes are cleared when a door is destroyed or made whole again.
+    In co-op the host sends every guest each destroyed reference, wherever it is, and
+    tells them when it is whole again (`Value::Destroyed`, component 10) [design].
+    Both peers require negotiated feature 6382 revision 1 (the id is issue #6382).
   - **Targets several doors deep (#2458).** When no door outdoors leads straight into the
     target's interior, the World Map marks it at the door outdoors that starts the way to
     it through the fewest load doors (at most 8), avoiding locked doors as above
