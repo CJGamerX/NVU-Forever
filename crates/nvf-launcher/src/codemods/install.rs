@@ -366,7 +366,7 @@ fn install_bytes(
         let manifest = read_manifest(&stage)?;
         if manifest.id != id
             || manifest.info != release.info
-            || manifest.load.requires != release.requires
+            || manifest.requires() != release.requires
             || manifest.load.after != release.after
             || manifest.load.plugins != release.plugins
         {
@@ -530,7 +530,11 @@ fn read_manifest(folder: &Path) -> Result<Manifest, String> {
     let bytes = read_local(&folder.join("codemod.toml"), MANIFEST)
         .map_err(string)?
         .ok_or("Missing codemod.toml.")?;
-    fnv_util::parse_toml(std::str::from_utf8(&bytes).map_err(string)?)
+    let manifest: Manifest = fnv_util::parse_toml(std::str::from_utf8(&bytes).map_err(string)?)?;
+    if manifest.runtime.as_deref().is_some_and(|r| r != "wasm") {
+        return Err("Script code mods can't be installed from a source yet.".into());
+    }
+    Ok(manifest)
 }
 
 fn receipt(folder: &Path) -> Result<Option<Receipt>, String> {

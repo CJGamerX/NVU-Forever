@@ -264,11 +264,16 @@ struct Load {
 struct Limits {
     #[serde(rename = "memory-mb")]
     memory_mb: u32,
+    #[serde(rename = "motion-workers", skip_serializing_if = "Option::is_none")]
+    motion_workers: Option<u8>,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { memory_mb: 32 }
+        Self {
+            memory_mb: 32,
+            motion_workers: None,
+        }
     }
 }
 
@@ -297,6 +302,39 @@ struct Manifest {
     info: ManifestInfo,
     #[serde(default)]
     load: Load,
+    runtime: Option<String>,
+    #[serde(default)]
+    dependencies: BTreeMap<String, Dependency>,
+}
+
+impl Manifest {
+    /// `[load] requires`, then the `[dependencies]` that aren't optional: the game needs both,
+    /// and a catalog lists both under `requires`.
+    fn requires(&self) -> Vec<Requirement> {
+        let dependencies = self.dependencies.iter().filter_map(|(id, spec)| {
+            let version = match spec {
+                Dependency::Version(version) => version,
+                Dependency::Detailed { optional: true, .. } => return None,
+                Dependency::Detailed { version, .. } => version,
+            };
+            Some(Requirement {
+                id: id.clone(),
+                version: version.clone(),
+            })
+        });
+        self.load.requires.iter().cloned().chain(dependencies).collect()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum Dependency {
+    Version(String),
+    Detailed {
+        version: String,
+        #[serde(default)]
+        optional: bool,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

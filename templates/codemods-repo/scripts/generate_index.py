@@ -47,9 +47,9 @@ COMPARATOR = re.compile(
 TIME = "%Y-%m-%dT%H:%M:%SZ"
 MANIFEST_FIELDS = {
     "id", "name", "version", "api", "component", "description",
-    "authors", "license", "permissions", "function-prefix", "limits", "load",
+    "authors", "license", "permissions", "function-prefix", "limits", "load", "runtime", "dependencies",
 }
-RELEASE_FIELDS = (MANIFEST_FIELDS - {"id", "load"}) | {
+RELEASE_FIELDS = (MANIFEST_FIELDS - {"id", "load", "runtime", "dependencies"}) | {
     "requires", "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
 }
 
@@ -168,8 +168,9 @@ def validate_info(info):
     expect(strings(info.get("permissions"), lambda p: isinstance(p, str) and p in PERMISSIONS), "Invalid permission token")
     limits = info.get("limits")
     expect(
-        isinstance(limits, dict) and set(limits) == {"memory-mb"}
-        and type(limits["memory-mb"]) is int and 0 <= limits["memory-mb"] < 2**32,
+        isinstance(limits, dict) and set(limits) - {"motion-workers"} == {"memory-mb"}
+        and type(limits["memory-mb"]) is int and 0 <= limits["memory-mb"] < 2**32
+        and type(limits.get("motion-workers", 1)) is int and 0 <= limits.get("motion-workers", 1) < 256,
         "Invalid limits",
     )
     expect(strings(info.get("after"), id_valid), "Invalid after list")
@@ -196,9 +197,23 @@ def manifest(folder):
     expect(isinstance(load, dict) and load.keys() <= {"after", "requires", "plugins"}, "Invalid load table")
     for key in ("after", "requires", "plugins"):
         data[key] = load.get(key, [])
+    expect(data.pop("runtime", "wasm") == "wasm", "Script code mods can't be published yet")
+    # The game needs [dependencies] that aren't optional, so the catalog lists them as required.
+    dependencies = data.pop("dependencies", {})
+    expect(isinstance(dependencies, dict), "Invalid dependencies table")
+    for dependency, spec in sorted(dependencies.items()):
+        spec = {"version": spec} if isinstance(spec, str) else spec
+        expect(
+            id_valid(dependency) and dependency != mod_id and isinstance(spec, dict)
+            and {"version"} <= spec.keys() <= {"version", "optional"}
+            and version_requirement(spec["version"]) and type(spec.get("optional", False)) is bool,
+            f"Invalid dependency {dependency}",
+        )
+        if not spec.get("optional", False):
+            data["requires"] = [*data["requires"], {"id": dependency, "version": spec["version"]}]
     limits = data.get("limits", {})
-    expect(isinstance(limits, dict) and limits.keys() <= {"memory-mb"}, "Invalid limits table")
-    data["limits"] = {"memory-mb": limits.get("memory-mb", 32)}
+    expect(isinstance(limits, dict) and limits.keys() <= {"memory-mb", "motion-workers"}, "Invalid limits table")
+    data["limits"] = {"memory-mb": 32, **limits}
     data.setdefault("permissions", [])
     validate_info(data)
     data["permissions"] = sorted(set(data["permissions"]))

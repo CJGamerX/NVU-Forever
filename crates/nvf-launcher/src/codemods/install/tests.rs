@@ -98,10 +98,11 @@ fn fixture_release(repo: &Repo, toml: &str, bytes: &[u8]) -> (Release, String) {
     let asset = "test-mod.zip";
     let download_url = repo.asset(&tag, asset);
     let sums = format!("{sha256}  {asset}\n");
+    let requires = manifest.requires();
     (
         Release {
             info: manifest.info,
-            requires: manifest.load.requires,
+            requires,
             after: manifest.load.after,
             plugins: manifest.load.plugins,
             tier: Tier::Visual,
@@ -359,6 +360,43 @@ fn a_mod_is_on_only_with_its_present_permissions_accepted() {
     assert!(!switched_on(ini, "off", &set(&[])));
     assert!(!switched_on(ini, "absent", &set(&[])));
     assert!(!switched_on("[CodeMods]\nplain=1\n", "plain", &set(&[])));
+}
+
+#[test]
+fn installs_a_compiled_mod_with_the_games_other_manifest_fields() {
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0")
+        .replace("component = ", "runtime = \"wasm\"\ncomponent = ")
+        .replace(
+            "[load]",
+            "[limits]\nmotion-workers = 4\n[dependencies]\nhard-dep = \"^1.0\"\nsoft-dep = {version = \"1\", optional = true}\n[load]",
+        );
+    let bytes = fixture_zip(&toml);
+    let (release, sums) = fixture_release(&repo, &toml, &bytes);
+    let ids: Vec<_> = release.requires.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["missing-mod", "hard-dep"]);
+    let home = Home::new();
+    let apply = |release: &Release| {
+        install_bytes(
+            &home.0,
+            &repo,
+            "test-mod",
+            release,
+            None,
+            false,
+            sums.as_bytes(),
+            &bytes,
+        )
+    };
+    // A catalog that leaves a dependency out does not match the package.
+    let mut short = release.clone();
+    short.requires.pop();
+    assert!(apply(&short).unwrap_err().contains("manifest does not match"));
+    apply(&release).unwrap();
+
+    let script = toml.replace("runtime = \"wasm\"", "runtime = \"luau\"");
+    fs::write(home.0.root.join("codemods/test-mod/codemod.toml"), script).unwrap();
+    assert!(read_manifest(&home.0.root.join("codemods/test-mod")).is_err());
 }
 
 #[test]
