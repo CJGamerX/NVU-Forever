@@ -644,9 +644,10 @@ impl Stack {
 
     /// A guest's stack for joining by online `code`, with the lobby's password (empty:
     /// none): the session joins [`ONLINE_HOST`].
-    pub fn join_online(service: &str, code: nvf_signal::code::Code, name: &str, load_order_hash: &str, password: &str, me: Identity) -> io::Result<(Self, Control)> {
+    /// `edition`: this game's store edition ([`crate::online::HostInfo::edition`]).
+    pub fn join_online(service: &str, code: nvf_signal::code::Code, name: &str, load_order_hash: &str, edition: &str, password: &str, me: Identity) -> io::Result<(Self, Control)> {
         let (mut s, c) = Inner::new(Sockets::guest_anywhere()?, me, false, Some(0));
-        s.online = Some(Online::guest(service, code, name, load_order_hash, s.local_candidates(), password));
+        s.online = Some(Online::guest(service, code, name, load_order_hash, edition, s.local_candidates(), password));
         Ok((Self(s.into()), c))
     }
 
@@ -792,7 +793,7 @@ mod tests {
         match again {
             Some((code, secret)) => stack.go_online_again(service, code, secret),
             None => {
-                let info = HostInfo { name: "Host".into(), load_order_hash: String::new(), listing: None, password: String::new() };
+                let info = HostInfo { name: "Host".into(), ..HostInfo::default() };
                 stack.go_online(service, info);
             }
         }
@@ -828,7 +829,7 @@ mod tests {
     #[test]
     #[cfg_attr(windows, ignore = "opens a TCP listener on Windows")]
     fn a_host_restarting_for_a_load_keeps_its_online_lobby() {
-        let cfg = nvf_signal_server::deployment_config(crate::net::VERSION as u32, Vec::new());
+        let cfg = nvf_signal_server::deployment_config(crate::net::FAMILY, Vec::new());
         let server = nvf_signal_server::Server::start(SocketAddr::from(([127, 0, 0, 1], 0)), cfg).unwrap();
         let service = format!("http://{}", server.addr);
 
@@ -899,7 +900,7 @@ mod tests {
         let raw = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         // A plaintext Hello of the game's protocol: never opened, never passed up.
         let mut hello = crate::net::MAGIC.to_vec();
-        hello.extend_from_slice(&[crate::net::VERSION, 1]);
+        hello.extend_from_slice(&[1]);
         hello.extend_from_slice(&[0; 24]);
         raw.send_to(&hello, at).unwrap();
         std::thread::sleep(Duration::from_millis(50));

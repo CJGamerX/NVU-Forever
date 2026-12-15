@@ -346,6 +346,15 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **A save made inside a trigger does not enter the trigger again on load (#7353).**
+  [design] Ours keeps who is inside each trigger with the save
+  ([script_trigger.rs](../engine/nvf-play/src/script_trigger.rs) `SAVE_HOOK`). The
+  original does not: a player saved inside the Boomers' artillery field before Volare!
+  read the field's ActorCount 1 before the save and 2 after the load [observed: o43g,
+  2026-12-13], which is how ours left the barrage aimed at the player for good before
+  #7353. If you rule for the original's way, saves stop keeping trigger occupancy and
+  the Nellis barrage bug can come back.
+
 - **A companion's stray shots are forgiven like your own in a fight, Neutrals included
   (#6310).** [design] A companion's hit on someone it is not fighting counts as your
   friendly fire, judged by how that actor stands to you, always with the in-combat
@@ -378,14 +387,6 @@ the bullet and note the ruling in the spec it links to.
   (Vilified), not ours. Observer check 6091-companions-scripted-fights-and-console-reputation
   asks the original ([followers §3](design/followers.md)).
 
-- **Quick Loot says "X added" in the corner for every take (#5498).** [design] A take
-  through the Quick Loot box is said as a script's AddItem says it: "Stimpak added" for
-  each stack, or "N items added (M in all)" for four stacks or more in one take. Two
-  player reports (0.9.0) ask for no message: the Quick Loot mod shows none, and many
-  single takes queue messages that stay in the corner for minutes. Ways to go: (a) no
-  message for Quick Loot takes (an ordinary pick-up from the world still says it);
-  (b) one summary per take, as now for four or more; (c) a setting. Until you rule,
-  nothing changes ([Quick Loot](design/quick-loot.md) §3).
 - **Killing soldiers of a side you started a fight with costs karma (#3401).** [design:
   your earlier ask that killing innocents cost karma] A Neutral NPC killed in a fight the
   player started is a murder, −25 karma each (a quarter of `fKarmaModKillingEvilActor`).

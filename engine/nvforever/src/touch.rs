@@ -4494,6 +4494,7 @@ mod tests {
             gpu: Some(82.0),
             gpu_game: true,
             vram_mb: Some((4200, 8000)),
+            vram_capacity_mb: Some(8000),
             game_ram_mb: Some(3800),
             ram_share: Some(0.32),
             vram_warn: false,

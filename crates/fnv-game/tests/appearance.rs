@@ -314,7 +314,7 @@ fn a_cornered_child_flees_on_once_per_wait_not_every_update() {
             fl.arrived = Some(now);
         }
         // The engine's combat AI at its spot, its foe seen within the boost radius.
-        if g.cornered_anew(joe, true, false) {
+        if g.cornered_anew(joe, true, true, false) {
             g.boost_confidence(joe);
             assert!(g.flee_check(joe, 0.0).flees, "a child never fights");
             g.start_flight(joe, P, [0.0; 3]);
@@ -326,7 +326,7 @@ fn a_cornered_child_flees_on_once_per_wait_not_every_update() {
     // After the flee wait it tries again (a way may have opened), and still only flees.
     let wait = g.group_settings().flee_wait;
     g.time += wait;
-    assert!(g.cornered_anew(joe, true, false));
+    assert!(g.cornered_anew(joe, true, true, false));
     g.boost_confidence(joe);
     assert!(g.flee_check(joe, 0.0).flees);
 }

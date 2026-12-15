@@ -47,6 +47,10 @@ const CREA_GRANDCHILD_REF: FormId = FormId(0x30A);
 const FLIES: u32 = 1 << 5;
 const IMMOBILE: u32 = 1 << 23;
 
+/// ACBS Not Pushable (27), No Rotating To Head-track (30) and CREA No Head, No Right Arm,
+/// No Left Arm (15-17).
+const MINOR: u32 = (1 << 27) | (1 << 30) | (1 << 15) | (1 << 16) | (1 << 17);
+
 const TMPL_TRAITS: u16 = 1;
 const TMPL_STATS: u16 = 1 << 1;
 const TMPL_MODEL: u16 = 1 << 6;
@@ -138,7 +142,7 @@ fn plugin_bytes() -> Vec<u8> {
         crea(CREA_TEMPLATE, "TestCreaTemplate", 0, 5, None),
         crea(CREA_CHILD, "TestCreaChild", 0, 5, Some((CREA_TEMPLATE, TMPL_BASE | TMPL_MODEL))),
         crea(CREA_LEVELED_MEMBER, "TestCreaLeveledMember", 0, 5, None),
-        crea(CREA_FLYER, "TestCreaFlyer", FLIES | IMMOBILE, 5, None),
+        crea(CREA_FLYER, "TestCreaFlyer", FLIES | IMMOBILE | MINOR, 5, None),
         crea(CREA_MODEL_CHILD, "TestCreaModelChild", 0, 5, Some((CREA_FLYER, TMPL_MODEL))),
         crea(CREA_BASE_CHILD, "TestCreaBaseChild", 0, 5, Some((CREA_FLYER, TMPL_BASE))),
         // Super Mutant (4) template; children of type Animal (0) taking Traits or the rest.
@@ -505,6 +509,29 @@ fn a_templated_creature_takes_flies_with_its_model_and_immobile_with_its_base_da
     q(&mut g, "SetActorBaseFlagsLow 0 TestCreaFlyer");
     assert!(!g.flies(MODEL_CHILD_REF));
     assert!(!g.flies(FLYER_LEVELED_REF));
+}
+
+/// Not Pushable, No Rotating To Head-track and the creatures' No Head / No Arm flags come
+/// through a "Use Model/Animation" template (the Animation and Model List tabs), not a
+/// "Use Base Data" one, in the record view and the session's (#7380).
+#[test]
+fn minor_flags_come_with_the_model_template() {
+    let f = fixture();
+    let mut g = game(&f);
+    let all = |m: fnv_game::templates::MinorFlags| m.not_pushable && m.no_head_track && m.no_head && m.no_right_arm && m.no_left_arm;
+    let none = |m: fnv_game::templates::MinorFlags| !(m.not_pushable || m.no_head_track || m.no_head || m.no_right_arm || m.no_left_arm);
+    let (model_at, base_at) = (g.leveled_at(MODEL_CHILD_REF), g.leveled_at(BASE_CHILD_REF));
+    assert!(all(g.data.minor_flags(FormId(CREA_MODEL_CHILD), MODEL_CHILD_REF, model_at)), "Use Model/Animation supplies them");
+    assert!(none(g.data.minor_flags(FormId(CREA_BASE_CHILD), BASE_CHILD_REF, base_at)), "Use Base Data does not");
+    assert!(all(g.runtime_minor_flags(FormId(CREA_MODEL_CHILD), MODEL_CHILD_REF, model_at)));
+    assert!(none(g.runtime_minor_flags(FormId(CREA_BASE_CHILD), BASE_CHILD_REF, base_at)));
+    // A session override of the template's No Rotating To Head-track (high bit 14) reaches the
+    // model child (head_look.rs reads this view).
+    q(&mut g, &format!("SetActorBaseFlagsHigh {} TestCreaFlyer", (1 << 11) | (1 << 7)));
+    let m = g.runtime_minor_flags(FormId(CREA_MODEL_CHILD), MODEL_CHILD_REF, model_at);
+    assert!(m.not_pushable && !m.no_head_track, "the override clears No Rotating To Head-track");
+    q(&mut g, &format!("SetActorBaseFlagsHigh {} TestCreaFlyer", (1 << 11) | (1 << 7) | (1 << 14)));
+    assert!(g.runtime_minor_flags(FormId(CREA_MODEL_CHILD), MODEL_CHILD_REF, model_at).no_head_track);
 }
 
 /// Every reader of a creature's type takes it from the "Use Traits" source, a leveled

@@ -1817,6 +1817,7 @@ pub(crate) fn fight(
     mut sim: ResMut<SimState>,
     player: Option<Res<Player>>,
     (blocks, mut phys): (Option<Res<ActorBlocks>>, Option<ResMut<PhysState>>),
+    motion: Option<Res<nvf_play::codemod_p4a::MotionFrame>>,
     (nav, location, mut battle, residents): Where,
     actors: Query<Fought>,
     (held, body, body_melee): (Query<&HeldWeapon>, Query<&BodyWeapon>, Query<&ActorRig, With<BodyMelee>>),
@@ -1997,6 +1998,10 @@ pub(crate) fn fight(
                         still.push(id);
                     }
                 }
+                // Lost (its detection's memory over) or its foe gone from the drawn
+                // area, a flight's last cornering ends: the foe coming back corners it
+                // anew (`Game::threat_gone`, #7930).
+                g.threat_gone(me);
                 continue;
             };
             if let Some(x) = f.fighters.get_mut(&id) {
@@ -2229,12 +2234,15 @@ pub(crate) fn fight(
                 Some(fl) => {
                     // Its foe, seen, within the boost radius corners it once, not on every
                     // update it stays there: again after the flee wait, a fresh hit or the
-                    // foe leaving the radius (`Game::cornered_anew`, #7053).
-                    let near = sees_now && away <= gs.flee_boost_radius;
+                    // foe leaving the radius (`Game::cornered_anew`, #7053). Out of sight
+                    // but still within the radius it is not cornered anew, and the last
+                    // cornering stands (#7930): the radius is the foe's distance, sight
+                    // only whether it corners now.
+                    let in_radius = away <= gs.flee_boost_radius;
                     if let Some(arrived) = fl.arrived {
                         let at_spot = *fighter.tactic.fled_health.get_or_insert(health);
                         let hurt = health < at_spot - 0.5;
-                        let cornered = g.cornered_anew(me, near, hurt);
+                        let cornered = g.cornered_anew(me, in_radius, sees_now, hurt);
                         let waited = g.time - arrived >= gs.flee_wait;
                         // Hurt, cornered, healed (a stimpak, #5542) or done waiting, it
                         // checks again; only hurt or cornered raise its confidence first
@@ -2261,7 +2269,7 @@ pub(crate) fn fight(
                     } else {
                         // On its way: never cornered, but the foe out of the radius ends
                         // the last cornering.
-                        g.cornered_anew(me, near, false);
+                        g.cornered_anew(me, in_radius, sees_now, false);
                     }
                 }
                 // A coward or a child checks at once, hurt or not (`Game::always_flees`,
@@ -3115,8 +3123,12 @@ pub(crate) fn fight(
             // flagged No Combat in Water while it swims ("will not perform attacks in
             // water" [documented: GECK wiki Animation Tab]).
             let in_water_hold = g.no_combat_in_water(me) && g.motion(me).swimming;
+            // Off its feet in a code mod's physical rig (`codemod_rig.rs`): no attack
+            // until it stands again (code-mods-0.4-animation.md §6.5) [design].
+            let rig_stunned = motion.as_deref().is_some_and(|m| m.stunned.contains(&id));
             let ready = sees
                 && !in_water_hold
+                && !rig_stunned
                 && facing
                 && !hold_fire
                 && staggering.is_none()

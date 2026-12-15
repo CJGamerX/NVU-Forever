@@ -57,7 +57,10 @@ one is broken. Read §1–§4 for how the page works.
    (the GPU, missing files, a run's command line); the launcher cannot follow those. The
    rows hidden so far, where the owner asked: the upscaler's own rows (Upscaling Mode, DLSS
    Model, FSR Library, Anti-Aliasing), Generated Frames, the colour channels unless Custom,
-   the controller rows, and Advanced Movement's categories while its Global Toggle is off.
+   the controller rows, Advanced Movement's categories while its Global Toggle is off, and
+   GPU with fewer than two graphics cards to choose between (#6636: `set_shown_when` in the
+   game, `nvf_settings_layout::gpu::shown`; the launcher lists the cards itself and hides it
+   by the same rule).
    The host's co-op choices (friendly fire, extra co-op games, killing NPCs in conversation,
    asking before players join, sharing quest progress) are not rows of this page or of the launcher:
    they are rows of the Lobby menu (`lobby_settings.rs`: a table, three tabs, a file of its own,
@@ -182,7 +185,7 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Graphics | Distance | `distant-lod`, `full-detail` (#2701; a list Off, 7 x 7, 9 x 9, after `distant-lod` in Detail and Distance; 7 x 7 in `enhanced`), `distant-objects` (#3014; a list, after `full-detail`), `grass`, `authored-materials` (#2981), `authored-reflections` (#2981 reflections; right after `authored-materials`, greyed while it is off; a list Off, Sky and room, Scene since #6035, Sky and room in both looks: graphics-enhanced.md §8.9), `object-distance`, `actor-distance`, `item-distance`, `shadow-distance`, `grass-distance`, `tree-distance` (#3016), `distant-lights` (#3013; the last row of Detail and Distance) |
 | Graphics | World | `head-tracking`, `foot-ik`, `npc-diagonal-movement` (#6536, owner 2026-12-08: off by default; under World and Animation with the other actors' animation rows), `sky-clock` |
 | Tweaks | (none) | none named yet |
-| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149) |
+| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149), `phys-step-off-chain` (#2081) |
 
 The Smooth terrain row is a list, Off, 2 x 2, 4 x 4 (the default) and 4 x 4 near, and
 applies at the next start. Its recipe is detail, bound 8, thresholds 2:6: smooth height
@@ -204,7 +207,10 @@ table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #5092's `fps-counter-version` (after it, not greyed: the text overlay follows it too), #2317's
 `frame-generation-frames`, #2550's `terrain-height-blend`, #2662's `grass-fire`, #2551's `terrain-anti-tiling`, #3322's `terrain-parallax` and #7342's `terrain-parallax-depth` (right after it, greyed while it is off or greyed) and #7403's `terrain-parallax-contrast` (right after the depth, greyed as it is), #2688's `sound-cover`, the casino screens' `poker-tables` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27) and `caravan-tips` (Display › Interface, after `sneak-gauges`), #2670's `cloud-shadows`, #2671's `terrain-shadows`, `light-shadows` (ALC shadows, once Lamp shadows, Graphics › Shadows after `terrain-shadows`; light_shadows.rs), #2910's `gore-shake`, #2149's `smooth-terrain` and `terrain-wireframe`, the Advanced Movement rows, #2843's `shadow-resolution` (under Graphics › Shadows after `shadow-filter`), #2661's `mesh-terrain-blend` (Graphics › Detail and Distance, after the terrain rows), the six `quick-loot` rows (#2933, NVF Features › Quick Loot), the heat haze prototype's `heat-haze` (Graphics › Lighting and Effects, after `light-shafts`), #2675's `desert-haze` (after `heat-haze`), #3000's `sprint` (NVF Features › Gameplay), #2993's `aerial-perspective` (after `desert-haze`), #2995's `night-sky-detail` (after `aerial-perspective`), #3032's `volumetric-clouds`, `volumetric-light` and `volumetric-light-strength` (Graphics › Lighting and Effects), #3016's `tree-distance`, #2981's
 `authored-materials` and `authored-reflections` (Graphics › Detail and Distance, the second
-right after the first; the second a list since #6035), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
+right after the first; the second a list since #6035), #6151's `screen-space-reflections` (right after
+`authored-reflections`, experimental, off in every preset, read at the next start; its
+`screen-space-reflections-reach` right after it; `water-reflections` relabelled Water reflections,
+its key unchanged), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
 and Distance, after `distant-lod`), #3013's `distant-lights` (Detail and Distance, the last
 row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficulty-kill-xp`
 (Gameplay › Game, under `difficulty`, greyed unless Custom), #3280's ten `flashlight-*`
@@ -417,9 +423,10 @@ same `row_line`.
 
 [design, #2200; `settings_view.rs::ControlRow::rows`] The Controls tab lists Input Device,
 Automatic Input Switching (default ON), the 29 controls, Invert Y, the device's sensitivity,
-Vertical Sensitivity and Aim Sensitivity (the look while aiming down the sights or through a
-scope, following the aim's zoom; 100% as unzoomed; owner 2026-11-15), and with a controller
-Rumble, then the four controller rows.
+Vertical Sensitivity, Match Hip-Fire Speed (Monitor Distance 0% dead-center pixel velocity
+scaling while aiming, disabling Aim Sensitivity while on [design]), and Aim Sensitivity (the
+look while aiming down the sights or through a scope, following the aim's zoom; 100% as
+unzoomed; owner 2026-11-15), and with a controller Rumble, then the four controller rows.
 Automatic Input Switching selects and saves Input Device on fresh use only when the old
 device was idle at frame start and has no release in that frame. Release its buttons and
 return sticks/triggers to neutral, then press again on a later frame. Only the switching
@@ -653,7 +660,7 @@ Smoke scenarios: `settings-layout`, `settings-headings`, `settings-scroll-headin
 `settings-changed`, `settings-heading-pointer`, `settings-search-language`,
 `settings-reopen`, `settings-tab-write` and `settings-tab-read` (a pair), `settings-rail-hover`,
 `settings-note-budget`, `settings-layout-ultrawide`
-(tools/smoke/scenarios.toml).
+(tools/smoke/scenarios/).
 
 ## 10. The notes: short, within a budget (#2377)
 
@@ -689,8 +696,8 @@ unavailable and game-GPU wording uses `lang/*.toml`.
 
 | Existing setting | Systems and scope [design: `perf_overlay/usage.rs`] |
 |---|---|
-| `fps-counter-cpu` | Windows PDH machine use and process time; Linux `/proc/stat` machine use and `/proc/self/stat` process time; macOS `host_statistics(HOST_CPU_LOAD_INFO)` machine use and `getrusage` process time. Other systems show Not available. |
-| `fps-counter-gpu` | Windows PDH busiest engine over all programs. Linux tries runtime NVML, readable amdgpu `gpu_busy_percent`, then DRM client nanosecond counters. macOS reads the first `IOAccelerator`'s `PerformanceStatistics` → `Device Utilization %`, the whole GPU over all programs [observed: Apple M5 Pro, macOS 27.2, `ioreg -r -c IOAccelerator`]. Unsupported telemetry shows Not available. |
+| `fps-counter-cpu` | Windows PDH machine use and process time; Linux `/proc/stat` machine use and `/proc/self/stat` process time; macOS `host_statistics(HOST_CPU_LOAD_INFO)` machine use and `getrusage` process time; Android `/proc/stat` where readable and its process CPU clock for game use. Other systems show Not available. |
+| `fps-counter-gpu` | Windows PDH busiest engine over all programs. Linux tries runtime NVML, readable amdgpu `gpu_busy_percent`, then DRM client nanosecond counters. macOS reads the first `IOAccelerator`'s `PerformanceStatistics` → `Device Utilization %`, the whole GPU over all programs [observed: Apple M5 Pro, macOS 27.2, `ioreg -r -c IOAccelerator`]. Android tries readable Adreno or Mali GPU counters for whole-device use. Unsupported telemetry shows Not available. |
 
 [design, #2249] `usage::linux::GPU_SOURCE_ORDER` prefers NVML then amdgpu to keep
 whole-device use where available; DRM is the fallback and shows **game 71%**, for

@@ -141,6 +141,22 @@ The navigation default remains opt-in, and unrestricted ledges and
 climbs retain their existing policy. [hypothesis, #2532] Per-link height is a provisional
 safety estimate, not a measurement of the original (observer check 214).
 
+[design, #5547: `NavGraph::drop_links`, `route_between_with`] The retry above no
+longer runs one A* over every space (heuristic 0 outside the goal's, so an unreachable
+goal walked the start's worldspace and every interior its load doors lead to, up to
+400,000 triangles). It plans the door route again, with the drops the actor may take
+as one-way links between walkable areas of a space; each leg's A* stays in one space.
+A goal no chain of doors and drops reaches is unreachable with nothing searched.
+
+[design, #5547: `PathParams::fallback`, `fnv_ai::Ai::set_nav_body`, engine
+`nav_bodies.rs`] Ways are planned for an actor's own body where the engine measured
+it: its clearance is its blocking radius (held within 10..40 units), its slope limit
+its character's (56°, `ACTOR_MAX_SLOPE_DEG`; none for creatures that fly), and it is
+large ("No Large Creatures" triangles closed) when that radius reaches
+`fPathingLargeActorRadius` (fallback 80 [hypothesis: #5547 cites the GECK wiki; not
+checked]). Clearance and slope are a preference: where they find no way, the default
+clearance without a slope limit is asked ([`PathParams::fallback`]); largeness is not.
+
 [documented: supplied #2532 record brief, main-session fnvtool 2026-11-15]
 The showdown controller enables rangers 0x001438DA/DB; their Patrol package 0x001438E8
 has no Allow Falls and visits markers 01 0x001438D3, 02 0x001438D4, 03 0x001438D1,

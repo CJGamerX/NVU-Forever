@@ -52,7 +52,7 @@
 //! ([`EVENTS_MAX`]; a state or a look replaces the one before it), each reliable stream's
 //! queue ([`crate::rel::MAX_UNACKED`]) and every list on the wire.
 //!
-//! Packets are little-endian: the magic `NVCO`, the protocol version, a kind byte, then
+//! Packets are little-endian: the family magic NVFCO, a kind byte, then
 //! the kind's fields. A packet that does not parse is dropped.
 
 use std::cell::RefCell;
@@ -65,6 +65,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
+use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
 use crate::seam::{Admission, Admit, Transport};
 use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, VoiceFrame};
@@ -72,46 +73,53 @@ use crate::voice::{self, Receiver as VoiceReceiver, Sender as VoiceSender, Voice
 pub use crate::repl::ActorPose;
 use crate::repl::{ACTORS_PER_PACKET, ACTOR_BYTES};
 
-pub const MAGIC: [u8; 4] = *b"NVCO";
-/// The protocol's version: a packet of another is dropped. 138 is the core protocol on
-/// its own (players and the reliable stream; the Hello and the host's answers carry the
-/// lobby's proof), so no game of an earlier protocol joins it, nor it them. 139 adds the
-/// world's messages (kinds 9, 10, 12-14, 17, 19, 20, 23, 24, 31), with a hit carried as
-/// its fields ([`HitView`]) rather than the game's own bytes. 140 is the internet transport
-/// under it ([`crate::stack`]: every packet sealed with Noise, its own kinds 0xE0-0xE8 under
-/// the same magic and version) and the host's Kick ([`Msg::Kicked`], kind 40). 141 adds
-/// the players' actions for each other on the reliable stream (item kind
-/// [`crate::action::ACTION`], the social layer's duels and trades), which a 140 host refuses.
-/// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
-/// [`flag::LIGHT`] is set).
-/// 150: the explosion item (`repl::Blast`, item kind 0x13, both ways). A game joins only a
-/// host of exactly its own version, so a build with the item and one without it never meet.
-/// 156: a player's state carries whether it is in a menu
-/// ([`more_flag::IN_MENU`]); an older host drops it as an unknown bit, so 155 and 156 refuse
-/// each other.
-/// 162: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
-/// 164: the story page gains a death count ([`crate::progress::StoryEntry::Dead`], tag 3),
-/// which a 162 guest cannot read and would drop the whole page for, quest states included.
-/// 171: the companions' action game (`nvf_play::coop_companions`, game 61 on the action
-/// item): a guest's requests to the host and the host's party, offers and answers; a 164
-/// host refuses it as an action of no known game.
-/// 188 adds the host's extra-games choice to the reliable effects
-/// ([`crate::repl::Effect::Games`], tag 12), which an older guest cannot unpack.
-/// 189 adds the shared blackjack table (action game 1: its asks, tags 1-5, and its tells,
-/// tags 16-17), which an older host does not answer.
-/// 195 adds the co-op matches' actions (game bytes 20 to 23: darts, pool, fillet and the
-/// tables' views), which an older build would ignore without saying so.
-/// 198 adds the host's lobby settings, every row by key ([`crate::repl::Effect::Lobby`],
-/// tag 11), which an older guest cannot unpack.
-/// 199: the host's difficulty lock (`difficulty-lock`, and `difficulty-lock-custom` while it
-/// is Custom) is two more lobby rows; a 198 guest drops the keys it does not know, so a 198
-/// guest and a 199 host refuse each other.
-/// 200: the party talk's actions (`nvf_play::coop_tables::game::PARTY`, a game rule), which a
-/// 198 guest cannot unpack. The host's Party mode choice itself is the `party-mode` row of the
-/// lobby settings, carried by [`crate::repl::Effect::Lobby`] (tag 11), not an effect of its own.
-/// 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
-/// stream; an older host drops it as an unknown kind.
-pub const VERSION: u8 = 201;
+mod features;
+pub use features::{Mismatch, Offer};
+
+/// Stable negotiated family, disjoint from every NVCO + byte header [design].
+pub const MAGIC: [u8; 5] = *b"NVFCO";
+/// Directory discriminator outside the entire legacy byte space [design].
+pub const FAMILY: u32 = 256;
+
+// Legacy NVCO history (never reassign a distributed layout).
+// Legacy versions dropped packets of another version. 138 is the core protocol on
+// its own (players and the reliable stream; the Hello and the host's answers carry the
+// lobby's proof), so no game of an earlier protocol joins it, nor it them. 139 adds the
+// world's messages (kinds 9, 10, 12-14, 17, 19, 20, 23, 24, 31), with a hit carried as
+// its fields ([`HitView`]) rather than the game's own bytes. 140 is the internet transport
+// under it ([`crate::stack`]: every packet sealed with Noise, its own kinds 0xE0-0xE8 under
+// the same family magic) and the host's Kick ([`Msg::Kicked`], kind 40). 141 adds
+// the players' actions for each other on the reliable stream (item kind
+// [`crate::action::ACTION`], the social layer's duels and trades), which a 140 host refuses.
+// 142: a player's state carries its flashlight's look ([`PlayerState::light`], while
+// [`flag::LIGHT`] is set).
+// 150: the explosion item (`repl::Blast`, item kind 0x13, both ways). A game joins only a
+// host of exactly its own version, so a build with the item and one without it never meet.
+// 156: a player's state carries whether it is in a menu
+// ([`more_flag::IN_MENU`]); an older host drops it as an unknown bit, so 155 and 156 refuse
+// each other.
+// 162: [`more_flag::MELTDOWN`], a state bit that says the player holds Meltdown.
+// 164: the story page gains a death count ([`crate::progress::StoryEntry::Dead`], tag 3),
+// which a 162 guest cannot read and would drop the whole page for, quest states included.
+// 171: the companions' action game (`nvf_play::coop_companions`, game 61 on the action
+// item): a guest's requests to the host and the host's party, offers and answers; a 164
+// host refuses it as an action of no known game.
+// 188 adds the host's extra-games choice to the reliable effects
+// ([`crate::repl::Effect::Games`], tag 12), which an older guest cannot unpack.
+// 189 adds the shared blackjack table (action game 1: its asks, tags 1-5, and its tells,
+// tags 16-17), which an older host does not answer.
+// 195 adds the co-op matches' actions (game bytes 20 to 23: darts, pool, fillet and the
+// tables' views), which an older build would ignore without saying so.
+// 198 adds the host's lobby settings, every row by key ([`crate::repl::Effect::Lobby`],
+// tag 11), which an older guest cannot unpack.
+// 199: the host's difficulty lock (`difficulty-lock`, and `difficulty-lock-custom` while it
+// is Custom) is two more lobby rows; a 198 guest drops the keys it does not know, so a 198
+// guest and a 199 host refuse each other.
+// 200: the party talk's actions (`nvf_play::coop_tables::game::PARTY`, a game rule), which a
+// 198 guest cannot unpack. The host's Party mode choice itself is the `party-mode` row of the
+// lobby settings, carried by [`crate::repl::Effect::Lobby`] (tag 11), not an effect of its own.
+// 201: the voice lane, an unreliable kind 32 packet ([`crate::voice`]) beside the reliable
+// stream; an older host drops it as an unknown kind.
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -158,6 +166,8 @@ pub const EVENTS_MAX: usize = 4096;
 /// a second of five talkers at 50 frames a second, so a stalled game never fills
 /// [`EVENTS_MAX`] with voice].
 pub const VOICE_EVENTS_MAX: usize = 256;
+/// Optional item-use events waiting for the game at most; the oldest are dropped first [design].
+pub const ITEM_USE_EVENTS_MAX: usize = 64;
 
 /// Where a player is: an interior cell, or a worldspace (exterior), by FormID in the
 /// game's load order. Both games must run the same load order for the IDs to agree.
@@ -331,6 +341,28 @@ fn door_key(reference: u32, open: bool) -> (u8, u32, u8) {
 
 fn revive_key(target: u8, by: u8, perks: u8) -> (u8, u32, u8) {
     (2, u32::from(target) | u32::from(by) << 8, perks)
+}
+
+fn answer_key(target: u8, by: u8, answer: u8) -> (u8, u32, u8) {
+    (3, u32::from(target) | u32::from(by) << 8, answer)
+}
+
+/// [`Msg::ReviveAnswer`]'s `answer`: what the downed player's game made of a revive
+/// [design, #7747: the reviver used its item and said "You revived" before this game had
+/// taken it, and a refused revive told the reviver nothing]. Kind 15 is the required co-op
+/// feature 7747 (`features/revive-answer.wire`): a reviver waits for the answer, so a game
+/// that would never send one does not join a lobby that has it.
+pub mod revive_answer {
+    /// Taken: the player is getting up.
+    pub const UP: u8 = 0;
+    /// Refused: the player is not down in that game.
+    pub const NOT_DOWN: u8 = 1;
+    /// Refused: the reviver is not at the body as that game sees it.
+    pub const REACH: u8 = 2;
+    /// Refused: that game could not check it (no state for the reviver or the body).
+    pub const NO_STATE: u8 = 3;
+    /// The highest answer this build knows; the guard drops a higher one.
+    pub const MAX: u8 = NO_STATE;
 }
 
 /// [`Msg::Revive`]'s `perks` bits: the reviver's co-op perks that act on the revived.
@@ -609,9 +641,11 @@ pub enum Msg {
     /// `lobby` names the lobby the guest asks for (0 for none): a host that was given a
     /// lobby number ([`Session::set_lobby`]) answers only Hellos naming it, or none. `proof`
     /// is the guest's [`Admission::hello`].
-    Hello { token: u64, lobby: u32, proof: u64, name: String },
+    Hello { token: u64, lobby: u32, proof: u64, name: String, offer: Offer },
     /// The host lets the guest in as `id`; `proof` is the host's [`Admission::answer`].
-    Welcome { id: u8, proof: u64 },
+    Welcome { id: u8, proof: u64, agreed: Offer },
+    /// An admitted peer cannot play under this lobby's rules.
+    Incompatible { proof: u64, reason: Mismatch },
     /// The host has no free slot; `proof` as a Welcome's.
     Full { proof: u64 },
     /// The host does not know the sender: say Hello again.
@@ -661,6 +695,10 @@ pub enum Msg {
     /// Player `by` revived player `target` (who is down); `perks`: the reviver's co-op
     /// perks that act on the revived ([`revive_perk`]). The host takes the sender as `by`.
     Revive { target: u8, by: u8, perks: u8 },
+    /// Player `target`'s game answers player `by`'s revive of it ([`revive_answer`]): a
+    /// guest's to the host (the host takes the sender as `target`, and passes one for
+    /// another guest on, [`Session::relay_revive_answer`]), the host's to the reviver.
+    ReviveAnswer { target: u8, by: u8, answer: u8 },
     /// The host's moving actors, for one guest (the compact stream, [`ActorPose`]); all
     /// packets of one round share `seq`. `ms`: the host's clock when the round went (its
     /// session's milliseconds), so a guest can tell how late each round is.
@@ -668,6 +706,9 @@ pub enum Msg {
     /// One frame of proximity voice ([`crate::voice`]), unreliable: a guest's to the host,
     /// and from it to the other players. Sent once, never resent.
     Voice(VoiceFrame),
+    /// One animated item-use event ([`crate::item_use`]), optional kind-32 lane: a guest's
+    /// to the host, and from it to the other guests that negotiated the lane.
+    ItemUse(ItemUse),
 }
 
 impl Msg {
@@ -676,7 +717,7 @@ impl Msg {
         match self {
             Msg::Hello { .. } => Kind::Hello,
             Msg::Welcome { .. } => Kind::Welcome,
-            Msg::Full { .. } => Kind::Full,
+            Msg::Full { .. } | Msg::Incompatible { .. } => Kind::Full,
             Msg::Who => Kind::Who,
             Msg::Kicked { .. } => Kind::Kicked,
             Msg::State { .. } => Kind::State,
@@ -695,8 +736,10 @@ impl Msg {
             Msg::Wear { .. } => Kind::Wear,
             Msg::Door { .. } => Kind::Door,
             Msg::Revive { .. } => Kind::Revive,
+            Msg::ReviveAnswer { .. } => Kind::ReviveAnswer,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
+            Msg::ItemUse(_) => Kind::ItemUse,
         }
     }
 }
@@ -708,6 +751,7 @@ pub enum Event {
     Welcomed(u8),
     /// The host had no free slot (guests only).
     Refused,
+    Incompatible(Mismatch),
     /// A peer joined (`name` is empty when only its state has been seen).
     Joined { id: u8, name: String },
     State { id: u8, state: PlayerState },
@@ -767,6 +811,11 @@ pub enum Event {
     /// reaches the target until the game's own checks pass and it calls
     /// [`Session::relay_revive`]. Each comes once ([`COPY_WINDOW`]).
     ReviveAsked { by: u8, target: u8, perks: u8 },
+    /// Player `target`'s game answered player `by`'s revive ([`revive_answer`]). On a
+    /// guest, only the answers to this player's own revives; on the host, a guest's answer
+    /// to the host (`by` 0) or to another guest, which the game passes on
+    /// ([`Session::relay_revive_answer`]). Each comes once ([`COPY_WINDOW`]).
+    ReviveAnswered { target: u8, by: u8, answer: u8 },
     /// Some of the host's moving actors (guests only), with the host's clock when they
     /// went (milliseconds) and this game's when they came.
     Actors { ms: u32, here_ms: u32, poses: Vec<ActorPose> },
@@ -774,6 +823,10 @@ pub enum Event {
     /// ones dropped). On the host, a guest's reaches the other players only through
     /// [`Session::relay_voice`].
     Voice(VoiceFrame),
+    /// An animated item use from player `item.player`, taken once and in order on the
+    /// optional lane. On the host, a guest's reaches the other guests only through
+    /// [`Session::relay_item_use`].
+    ItemUse(ItemUse),
 }
 
 impl Event {
@@ -783,8 +836,8 @@ impl Event {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
-            Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::Actors { .. } | Event::Voice(_) => None,
+            Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
         }
     }
 
@@ -806,6 +859,7 @@ pub struct Traffic {
 
 /// A peer as one side sees it.
 struct Peer {
+    agreed: Option<Offer>,
     id: u8,
     /// The host's record of a guest: its address and token. Unused for a guest's peers.
     addr: Option<SocketAddr>,
@@ -828,7 +882,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
+        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default() }
     }
 
     /// Keep `look`; whether it is new.
@@ -924,6 +978,8 @@ struct WorldWire {
 
 /// One side of the link, ticked by [`Link`]'s thread (or by hand in tests).
 pub struct Session {
+    offer: Offer,
+    host_agreement: Option<Offer>,
     transport: Box<dyn Transport>,
     admission: Box<dyn Admission>,
     role: Role,
@@ -958,6 +1014,9 @@ pub struct Session {
     /// The voice lane: the local frames' numbers and the order check on those heard.
     voice_out: VoiceSender,
     voice_in: VoiceReceiver,
+    /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
+    item_use_out: ItemUseSender,
+    item_use_in: ItemUseReceiver,
 }
 
 impl Session {
@@ -989,6 +1048,8 @@ impl Session {
 
     fn with(transport: Box<dyn Transport>, admission: Box<dyn Admission>, role: Role) -> Self {
         Self {
+            offer: Offer::default(),
+            host_agreement: None,
             transport,
             admission,
             role,
@@ -1012,6 +1073,8 @@ impl Session {
             started: Instant::now(),
             voice_out: VoiceSender::default(),
             voice_in: VoiceReceiver::default(),
+            item_use_out: ItemUseSender::default(),
+            item_use_in: ItemUseReceiver::default(),
         }
     }
 
@@ -1023,6 +1086,9 @@ impl Session {
         if *host == Some(to) || (host.is_none() && candidates.as_slice() == [to]) || *gone {
             return false;
         }
+        self.host_agreement = None;
+        self.item_use_in.clear();
+        self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
         *asked = true;
@@ -1191,6 +1257,9 @@ impl Session {
     /// answered, nor from the host).
     pub fn send_hit(&mut self, hit: HitView) {
         let Role::Guest { host: Some(host), id: Some(_), .. } = &self.role else { return };
+        if self.host_agreement.is_none() {
+            return;
+        }
         let host = *host;
         self.world.hit_seq = self.world.hit_seq.wrapping_add(1);
         let msg = Msg::Hit { id: self.world.hit_seq, by: 0, hit };
@@ -1211,7 +1280,7 @@ impl Session {
         // another game [design].
         let to_here = |c: &HitCopies| match &self.role {
             Role::Host => self.peers.iter().any(|p| p.addr == Some(c.to)),
-            Role::Guest { host, host_lost, gone, .. } => !*host_lost && !*gone && *host == Some(c.to),
+            Role::Guest { host, host_lost, gone, .. } => self.host_agreement.is_some() && !*host_lost && !*gone && *host == Some(c.to),
         };
         pending.retain(|c| to_here(c));
         pending.retain_mut(|c| {
@@ -1314,11 +1383,48 @@ impl Session {
         }
     }
 
+    /// This player's game answers player `by`'s revive of it ([`revive_answer`]): to that
+    /// guest from the host, or to the host from a guest (the host's game passes it on to
+    /// another guest, [`Session::relay_revive_answer`]), [`COPIES`] times.
+    pub fn send_revive_answer(&mut self, by: u8, answer: u8) {
+        let Some(target) = self.id() else { return };
+        if by == target {
+            return;
+        }
+        let to = match &self.role {
+            Role::Host => self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr),
+            Role::Guest { host, .. } => *host,
+        };
+        if let Some(addr) = to {
+            let msg = Msg::ReviveAnswer { target, by, answer };
+            for _ in 0..COPIES {
+                self.sock_send(&msg, addr);
+            }
+        }
+    }
+
+    /// Player `target`'s answer to guest `by`'s revive (host only): another guest's
+    /// answer ([`Event::ReviveAnswered`]), or the host's own refusal of a revive it did
+    /// not pass on ([`Event::ReviveAsked`]). To guest `by` only ([`COPIES`] times).
+    pub fn relay_revive_answer(&mut self, target: u8, by: u8, answer: u8) {
+        if !self.is_host() || by == 0 || target == by {
+            return;
+        }
+        let Some(addr) = self.peers.iter().find(|p| p.id == by).and_then(|p| p.addr) else { return };
+        let msg = Msg::ReviveAnswer { target, by, answer };
+        for _ in 0..COPIES {
+            self.sock_send(&msg, addr);
+        }
+    }
+
     /// This player's own voice frame (`data`, at most [`voice::VOICE_FRAME_MAX`]): to the
     /// host, or from the host to every guest. Sent once, never resent. False when it is
     /// over the size or this player has no id yet.
     pub fn send_voice(&mut self, data: Vec<u8>) -> bool {
         let Some(id) = self.id() else { return false };
+        if !self.is_host() && self.host_agreement.is_none() {
+            return false;
+        }
         let Some(frame) = self.voice_out.frame(id, data) else { return false };
         self.to_all(&Msg::Voice(frame));
         true
@@ -1334,6 +1440,29 @@ impl Session {
         for addr in self.peers.iter().filter(|o| o.id != except).filter_map(|o| o.addr) {
             self.sock_send(&msg, addr);
         }
+    }
+
+    /// This player's own animated item use (`kind` in [`item_use::use_kind`]): to the host,
+    /// or from the host to every guest that negotiated the lane ([`COPIES`] times). False
+    /// when `kind` has no animation, this player has no id yet, or a guest is awaiting
+    /// negotiation.
+    pub fn send_item_use(&mut self, kind: u8) -> bool {
+        let Some(id) = self.id() else { return false };
+        if !self.is_host() && self.host_agreement.is_none() {
+            return false;
+        }
+        let Some(item) = self.item_use_out.next(id, kind) else { return false };
+        self.to_all_copies(&Msg::ItemUse(item));
+        true
+    }
+
+    /// Guest `except`'s [`Event::ItemUse`], once taken: to every other guest that negotiated
+    /// the lane ([`COPIES`] times; host only).
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        if !self.is_host() || except == 0 || item.player != except || !item_use::use_kind::valid(item.kind) {
+            return;
+        }
+        self.relay_from(except, &Msg::ItemUse(item));
     }
 
     /// Guest `except`'s door [`Event::Door`], once the game's own checks passed: to every
@@ -1432,6 +1561,8 @@ impl Session {
             let silent = now.saturating_duration_since(*last_heard);
             if id.is_some() && !*host_lost && silent >= LOST_AFTER {
                 *host_lost = true;
+                self.host_agreement = None;
+                self.item_use_in.clear();
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostLost);
             }
@@ -1443,14 +1574,19 @@ impl Session {
             }
             // Hello until welcomed, and again while the host is lost or asks who this is:
             // the host may have dropped this address, or restarted and forgotten everyone.
-            if (id.is_none() || *host_lost || *asked) && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY) {
+            if (self.host_agreement.is_none() || *host_lost || *asked) && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY) {
                 *asked = false;
-                let hello = encode(&Msg::Hello { token: *token, lobby: *lobby, proof: self.admission.hello(), name: name.clone() });
+                let hello = encode(&Msg::Hello { token: *token, lobby: *lobby, proof: self.admission.hello(), name: name.clone(), offer: self.offer.clone() });
                 // Until one answers, every address the lobby gave; then that one.
                 for to in host.iter().chain(candidates.iter().filter(|_| host.is_none())) {
                     let _ = self.transport.send_to(&hello, *to);
                 }
                 *last_hello = Some(now);
+            }
+            // A returning guest still knows its id. Do not advance sequence
+            // numbers, send timers or reliable retries until the new Welcome.
+            if self.host_agreement.is_none() {
+                return;
             }
         }
         let due = self.last_send.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1) / SEND_HZ);
@@ -1581,7 +1717,25 @@ impl Session {
         }
     }
 
+    fn supports(&self, addr: SocketAddr, feature: u32) -> bool {
+        let agreed = match &self.role {
+            Role::Host => self.peers.iter().find(|p| p.addr == Some(addr)).and_then(|p| p.agreed.as_ref()),
+            Role::Guest { host, .. } if *host == Some(addr) => self.host_agreement.as_ref(),
+            _ => None,
+        };
+        agreed.is_some_and(|a| a.has(feature))
+    }
+
     fn sock_send(&self, msg: &Msg, to: SocketAddr) {
+        if !self.is_host() && self.host_agreement.is_none() {
+            return;
+        }
+        if matches!(msg, Msg::Voice(_)) && !self.supports(to, features::VOICE) {
+            return;
+        }
+        if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
+            return;
+        }
         let bytes = encode(msg);
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.sent.borrow_mut(), to, bytes.len() as u64 + UDP_OVERHEAD, known);
@@ -1599,6 +1753,11 @@ impl Session {
     fn handle(&mut self, bytes: &[u8], from: SocketAddr, now: Instant) {
         let known = |a: SocketAddr| known_addr(&self.role, &self.peers, a);
         tally(&mut self.heard, from, bytes.len() as u64 + UDP_OVERHEAD, known);
+        // Unknown optional lanes are inert. Malformed envelopes still count
+        // as bad packets, just like malformed core messages.
+        if extension(bytes).is_some_and(|(id, _)| !self.supports(from, id)) {
+            return;
+        }
         let Some(msg) = decode(bytes) else {
             if let (true, Some(id)) = (self.is_host(), self.peer_at(from)) {
                 self.guard.note_bad(id);
@@ -1619,9 +1778,10 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
-        // A player that left starts its voice frames from the start when it comes back.
+        // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
+            self.item_use_in.forget(*id);
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
@@ -1647,6 +1807,16 @@ impl Session {
             let held = self.events.iter().filter(|o| matches!(o, Event::Voice(_))).count();
             if held >= VOICE_EVENTS_MAX {
                 if let Some(i) = self.events.iter().position(|o| matches!(o, Event::Voice(_))) {
+                    self.events.remove(i);
+                    self.events_dropped += 1;
+                }
+            }
+        }
+        // Optional item-use events never crowd out core events either.
+        if matches!(e, Event::ItemUse(_)) {
+            let held = self.events.iter().filter(|o| matches!(o, Event::ItemUse(_))).count();
+            if held >= ITEM_USE_EVENTS_MAX {
+                if let Some(i) = self.events.iter().position(|o| matches!(o, Event::ItemUse(_))) {
                     self.events.remove(i);
                     self.events_dropped += 1;
                 }
@@ -1678,7 +1848,7 @@ impl Session {
     /// A guest's message the guard accepted.
     fn host_take(&mut self, msg: Msg, peer: Option<u8>, from: SocketAddr, now: Instant) {
         match msg {
-            Msg::Hello { token, lobby, proof, name } => {
+            Msg::Hello { token, lobby, proof, name, offer } => {
                 // Another lobby's guest asking around its network.
                 if lobby != 0 && self.lobby.is_some_and(|k| k != lobby) {
                     return;
@@ -1696,11 +1866,19 @@ impl Session {
                         return;
                     }
                 }
+                let agreed = match self.offer.select(&offer) {
+                    Ok(agreed) => agreed,
+                    Err(reason) => {
+                        self.sock_send(&Msg::Incompatible { proof: self.admission.answer(token, None), reason }, from);
+                        return;
+                    }
+                };
                 // A known token is a guest coming back, from wherever it now is; a guest
                 // already at this address with a new token is the same guest started again
                 // (it keeps its slot: one address never holds two).
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
+                    p.agreed = Some(agreed.clone());
                     p.token = token;
                     p.addr = Some(from);
                     p.last_heard = now;
@@ -1718,13 +1896,14 @@ impl Session {
                     let back = std::mem::take(&mut p.lost);
                     self.last_names = None;
                     self.guard.forget(id);
-                    // A game started again numbers its voice frames from 0 (voice::Sender), so the order check forgets the old run.
+                    // A game started again numbers its voice and item-use runs from 0, so the order checks forget the old run.
                     self.voice_in.forget(id);
+                    self.item_use_in.forget(id);
                     self.push_event(Event::RelReset { id });
                     if back {
                         self.push_event(Event::Back(id));
                     }
-                    self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)) }, from);
+                    self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
                     return;
                 }
                 let Some(id) = (1..=MAX_GUESTS as u8).find(|i| self.peers.iter().all(|p| p.id != *i)) else {
@@ -1736,9 +1915,9 @@ impl Session {
                 // started again kept that one).
                 let epoch = ((token as u16) ^ (new_token() as u16)) | 1;
                 self.guard.drop_guest(id);
-                self.peers.push(Peer { addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
+                self.peers.push(Peer { agreed: Some(agreed.clone()), addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
                 self.last_names = None;
-                self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)) }, from);
+                self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
                 self.push_event(Event::Joined { id, name });
                 self.push_event(Event::RelReset { id });
             }
@@ -1861,14 +2040,33 @@ impl Session {
                     self.push_event(Event::ReviveAsked { by, target, perks });
                 }
             }
+            Msg::ReviveAnswer { by, answer, .. } => {
+                // The answering player is the sender, whatever `target` says
+                // (`crate::world` drops one that names another).
+                let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else { return };
+                if !p.copies.first(answer_key(p.id, by, answer), now) {
+                    return;
+                }
+                let target = p.id;
+                if by != target && (by == 0 || self.peers.iter().any(|p| p.id == by)) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
+                }
+            }
             // Dropped by the guard: only the host sends these.
-            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
+            Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Who | Msg::Kicked { .. } | Msg::Names { .. } => {}
             Msg::Npcs { .. } | Msg::Lines { .. } | Msg::Presence { .. } | Msg::Wear { .. } | Msg::Clock(_) | Msg::Scene(_) | Msg::Actors { .. } => {}
             // Checked by the guard (size, the sender's own id, rate); late and repeated
             // frames end here, the rest wait for [`Session::relay_voice`].
             Msg::Voice(f) => {
                 if peer.is_some() && self.voice_in.take(f.player, f.seq, now) {
                     self.push_event(Event::Voice(f));
+                }
+            }
+            // Checked by the guard (valid kind, the sender's own id, rate); duplicates and
+            // older copies end here, the rest wait for [`Session::relay_item_use`].
+            Msg::ItemUse(u) => {
+                if peer.is_some() && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
                 }
             }
         }
@@ -1928,8 +2126,12 @@ impl Session {
         }
         // An answer must prove the lobby's secret: one that does not is forged.
         let proven = match &msg {
-            Msg::Welcome { id: given, proof } => self.admission.answered(*token, Some(*given), *proof),
-            Msg::Full { proof } => self.admission.answered(*token, None, *proof),
+            Msg::Welcome { id: given, proof, agreed } => {
+                self.admission.answered(*token, Some(*given), *proof)
+                    && (1..=MAX_GUESTS as u8).contains(given)
+                    && agreed.select(&self.offer).as_ref() == Ok(agreed)
+            }
+            Msg::Full { proof } | Msg::Incompatible { proof, .. } => self.admission.answered(*token, None, *proof),
             _ => true,
         };
         if !proven {
@@ -1940,8 +2142,26 @@ impl Session {
         match *host {
             Some(h) if h != from => return,
             Some(_) => {}
-            None if matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Kicked { banned: true }) => *host = Some(from),
+            None if matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Kicked { banned: true }) => *host = Some(from),
             None => return,
+        }
+        match &msg {
+            Msg::Incompatible { reason, .. } => {
+                *gone = true;
+                *id = None;
+                self.host_agreement = None;
+                self.item_use_in.clear();
+                self.world.hit_copies.clear();
+                for p in std::mem::take(&mut self.peers) {
+                    self.push_event(Event::Left(p.id));
+                }
+                self.push_event(Event::Incompatible(*reason));
+                return;
+            }
+            Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
+            Msg::Full { .. } | Msg::Kicked { .. } => {}
+            _ if self.host_agreement.is_none() => return,
+            _ => {}
         }
         *last_heard = now;
         let back = std::mem::take(host_lost);
@@ -1977,6 +2197,9 @@ impl Session {
             }
             Msg::Who => {
                 let Role::Guest { asked, last_hello, .. } = &mut self.role else { return };
+                self.host_agreement = None;
+                self.item_use_in.clear();
+                self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
             }
@@ -2128,14 +2351,25 @@ impl Session {
                     self.push_event(Event::Revived { by, perks });
                 }
             }
+            Msg::ReviveAnswer { target, by, answer } => {
+                if Some(by) == me && self.world.heard_copies.first(answer_key(target, by, answer), now) {
+                    self.push_event(Event::ReviveAnswered { target, by, answer });
+                }
+            }
             // From the host: the speaker is another player (never this one).
             Msg::Voice(f) => {
                 if Some(f.player) != me && self.voice_in.take(f.player, f.seq, now) {
                     self.push_event(Event::Voice(f));
                 }
             }
+            // From the host: the item user is another player (never this one).
+            Msg::ItemUse(u) => {
+                if Some(u.player) != me && self.item_use_in.take(u.player, u.seq, now) {
+                    self.push_event(Event::ItemUse(u));
+                }
+            }
             // A guest's messages, for the host only.
-            Msg::Hello { .. } | Msg::Ping => {}
+            Msg::Incompatible { .. } | Msg::Hello { .. } | Msg::Ping => {}
         }
     }
 
@@ -2417,6 +2651,16 @@ impl Link {
         self.with(|s| s.relay_voice(except, frame));
     }
 
+    /// [`Session::send_item_use`].
+    pub fn send_item_use(&self, kind: u8) -> bool {
+        self.with(|s| s.send_item_use(kind))
+    }
+
+    /// [`Session::relay_item_use`].
+    pub fn relay_item_use(&self, except: u8, item: ItemUse) {
+        self.with(|s| s.relay_item_use(except, item));
+    }
+
     /// [`Session::relay_door`].
     pub fn relay_door(&self, except: u8, reference: u32, open: bool) {
         self.with(|s| s.relay_door(except, reference, open));
@@ -2430,6 +2674,16 @@ impl Link {
     /// [`Session::relay_revive`].
     pub fn relay_revive(&self, target: u8, by: u8, perks: u8) {
         self.with(|s| s.relay_revive(target, by, perks));
+    }
+
+    /// [`Session::send_revive_answer`].
+    pub fn send_revive_answer(&self, by: u8, answer: u8) {
+        self.with(|s| s.send_revive_answer(by, answer));
+    }
+
+    /// [`Session::relay_revive_answer`].
+    pub fn relay_revive_answer(&self, target: u8, by: u8, answer: u8) {
+        self.with(|s| s.relay_revive_answer(target, by, answer));
     }
 
     /// [`Session::note_bad`].
@@ -2505,18 +2759,28 @@ fn put_name(b: &mut Vec<u8>, name: &str) {
 pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
     let mut b = Vec::with_capacity(64);
     b.extend_from_slice(&MAGIC);
-    b.push(VERSION);
     match msg {
-        Msg::Hello { token, lobby, proof, name } => {
+        Msg::Hello { token, lobby, proof, name, offer } => {
             b.push(1);
             b.extend_from_slice(&token.to_le_bytes());
             b.extend_from_slice(&lobby.to_le_bytes());
             b.extend_from_slice(&proof.to_le_bytes());
             put_name(&mut b, name);
+            offer.write(&mut b);
         }
-        Msg::Welcome { id, proof } => {
+        Msg::Welcome { id, proof, agreed } => {
             b.extend_from_slice(&[2, *id]);
             b.extend_from_slice(&proof.to_le_bytes());
+            agreed.write(&mut b);
+        }
+        Msg::Incompatible { proof, reason } => {
+            b.push(41);
+            b.extend_from_slice(&proof.to_le_bytes());
+            let id = match reason {
+                Mismatch::Core => 0,
+                Mismatch::Required(id) => *id,
+            };
+            b.extend_from_slice(&id.to_le_bytes());
         }
         Msg::Full { proof } => {
             b.push(3);
@@ -2639,6 +2903,7 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
             }
         }
         Msg::Revive { target, by, perks } => b.extend_from_slice(&[14, *target, *by, *perks]),
+        Msg::ReviveAnswer { target, by, answer } => b.extend_from_slice(&[15, *target, *by, *answer]),
         Msg::Lines { seq, lines } => {
             b.push(17);
             b.extend_from_slice(&seq.to_le_bytes());
@@ -2709,6 +2974,16 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
         Msg::Voice(f) => {
             if let Some(body) = voice::encode(f) {
                 b.push(32);
+                b.extend_from_slice(&features::VOICE.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
+        Msg::ItemUse(u) => {
+            if let Some(body) = item_use::encode(u) {
+                b.push(32);
+                b.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
                 b.extend_from_slice(&body);
             }
         }
@@ -2726,22 +3001,34 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
     b
 }
 
+/// [design] One optional feature payload per datagram, with no trailing bytes.
+fn extension(bytes: &[u8]) -> Option<(u32, &[u8])> {
+    let mut r = Reader(bytes.strip_prefix(&MAGIC)?.strip_prefix(&[32])?);
+    let id = r.u32()?;
+    let len = usize::from(r.u16()?);
+    (id != 0 && len <= 1024 && r.0.len() == len).then_some((id, r.0))
+}
+
 /// A message as [`encode`] wrote it; None for anything else. Every list has its bound,
 /// and every float read must be finite.
 pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
     let rest = b.strip_prefix(&MAGIC)?;
-    let (&version, rest) = rest.split_first()?;
-    if version != VERSION {
-        return None;
-    }
     let (&kind, rest) = rest.split_first()?;
     let mut r = Reader(rest);
     let msg = match kind {
         1 => {
             let (token, lobby, proof) = (r.u64()?, r.u32()?, r.u64()?);
-            Msg::Hello { token, lobby, proof, name: r.name()? }
+            Msg::Hello { token, lobby, proof, name: r.name()?, offer: Offer::read(&mut r)? }
         }
-        2 => Msg::Welcome { id: r.u8()?, proof: r.u64()? },
+        2 => Msg::Welcome { id: r.u8()?, proof: r.u64()?, agreed: Offer::read(&mut r)? },
+        41 => {
+            let proof = r.u64()?;
+            let reason = match r.u32()? {
+                0 => Mismatch::Core,
+                id => Mismatch::Required(id),
+            };
+            Msg::Incompatible { proof, reason }
+        }
         3 => Msg::Full { proof: r.u64()? },
         4 => {
             let id = r.u8()?;
@@ -2854,6 +3141,7 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         12 => Msg::Unlock { reference: r.u32()?, terminal: r.u8()? != 0 },
         13 => Msg::Clock(ClockView { year: r.finite()?, month: r.finite()?, day: r.finite()?, hour: r.finite()?, days_passed: r.finite()? }),
         14 => Msg::Revive { target: r.u8()?, by: r.u8()?, perks: r.u8()? },
+        15 => Msg::ReviveAnswer { target: r.u8()?, by: r.u8()?, answer: r.u8()? },
         17 => {
             let seq = r.u32()?;
             let n = r.u8()? as usize;
@@ -2937,9 +3225,14 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
             Msg::Actors { seq, ms, poses }
         }
         32 => {
-            let f = voice::decode(r.0)?;
+            let (id, body) = extension(b)?;
+            let msg = match id {
+                features::VOICE => Msg::Voice(voice::decode(body)?),
+                features::ITEM_USE => Msg::ItemUse(item_use::decode(body)?),
+                _ => return None,
+            };
             r.0 = &[];
-            Msg::Voice(f)
+            msg
         }
         _ => return None,
     };
@@ -3016,6 +3309,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod negotiation;
     use crate::seam::memory::{pair, Hub};
     use crate::seam::SharedSecret;
 
@@ -3060,8 +3354,8 @@ mod tests {
     #[test]
     fn messages_round_trip() {
         for msg in [
-            Msg::Hello { token: 0xDEAD_BEEF_0123, lobby: 0x1234_5678, proof: 0x0123_4567_89AB_CDEF, name: "Courier".into() },
-            Msg::Welcome { id: 2, proof: u64::MAX },
+            Msg::Hello { token: 0xDEAD_BEEF_0123, lobby: 0x1234_5678, proof: 0x0123_4567_89AB_CDEF, name: "Courier".into(), offer: Default::default() },
+            Msg::Welcome { id: 2, proof: u64::MAX, agreed: Default::default() },
             Msg::Full { proof: 7 },
             Msg::Names { names: vec![(0, "Alpha".into()), (2, "Bravo".into()), (3, String::new())] },
             Msg::Who,
@@ -3091,6 +3385,8 @@ mod tests {
             },
             Msg::State { id: 0, seq: 3, state: PlayerState { flags: flag::LIGHT, light: GREEN_POINT, ..state(5.0) } },
             Msg::State { id: 1, seq: 4, state: PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) } },
+            Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
+            Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
             Msg::Bye { id: 3 },
         ] {
             assert_eq!(decode(&encode(&msg)), Some(msg));
@@ -3136,6 +3432,7 @@ mod tests {
             Msg::Wear { npcs: vec![(1, vec![2; WEAR_ITEMS]); WEAR_PAGE] },
             Msg::Door { reference: 0x0010_C0DE, open: true },
             Msg::Revive { target: 2, by: 0, perks: revive_perk::CURE_RADS },
+            Msg::ReviveAnswer { target: 0, by: 3, answer: revive_answer::REACH },
             Msg::Actors { seq: 4, ms: 123_456, poses: Vec::new() },
             Msg::Voice(VoiceFrame { player: 2, seq: 65_535, data: vec![9; 120] }),
             Msg::Voice(VoiceFrame { player: 0, seq: 0, data: Vec::new() }),
@@ -3168,7 +3465,7 @@ mod tests {
     /// Every world list on the wire has its bound: one past it does not parse.
     #[test]
     fn world_lists_past_their_bounds_do_not_parse() {
-        let header = |kind: u8| [&MAGIC[..], &[VERSION, kind]].concat();
+        let header = |kind: u8| [&MAGIC[..], &[kind]].concat();
         // One NPC too many.
         let mut b = encode(&Msg::Npcs { seq: 1, npcs: (0..NPCS_PER_PACKET as u32).map(npc).collect() });
         b[10] = NPCS_PER_PACKET as u8 + 1;
@@ -3360,6 +3657,45 @@ mod tests {
         assert!(!seen[1].iter().any(|e| matches!(e, Event::Revived { .. })), "{:?}", seen[1]);
     }
 
+    /// A downed player's answer to a revive reaches its reviver only (#7747): the host's
+    /// to a guest at once, a guest's to the host, and a guest's to another guest only once
+    /// the host's game passes it on.
+    #[test]
+    fn a_revives_answer_reaches_its_reviver() {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut a = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let mut b = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "B", 2);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        let (ida, idb) = (a.id().unwrap(), b.id().unwrap());
+        let answered = |seen: &[Event]| seen.iter().filter(|e| matches!(e, Event::ReviveAnswered { .. })).cloned().collect::<Vec<_>>();
+        // The host refuses guest A's revive of it: A hears why, once; B nothing.
+        host.send_revive_answer(ida, revive_answer::REACH);
+        let mut seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: 0, by: ida, answer: revive_answer::REACH }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // Guest B takes the host's revive: the host hears it, once.
+        b.send_revive_answer(0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: 0, answer: revive_answer::UP }]);
+        assert!(answered(&seen[1]).is_empty(), "{:?}", seen[1]);
+        // Guest B answers guest A's revive: through the host's game only.
+        b.send_revive_answer(ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[0]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[1]).is_empty(), "not before the host passes it on: {:?}", seen[1]);
+        host.relay_revive_answer(idb, ida, revive_answer::NOT_DOWN);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert_eq!(answered(&seen[1]), vec![Event::ReviveAnswered { target: idb, by: ida, answer: revive_answer::NOT_DOWN }]);
+        assert!(answered(&seen[2]).is_empty(), "{:?}", seen[2]);
+        // A guest passes nothing on.
+        a.relay_revive_answer(idb, 0, revive_answer::UP);
+        seen = settle(&mut [&mut host, &mut a, &mut b], &mut clock, step);
+        assert!(answered(&seen[0]).is_empty(), "{:?}", seen[0]);
+    }
+
     /// What the host's game refuses counts against the guest as the guard's refusals do.
     #[test]
     fn the_games_refusals_count_against_the_guest() {
@@ -3384,7 +3720,7 @@ mod tests {
         host.tick(clock);
         assert_eq!(host.take_events().iter().filter(|e| matches!(e, Event::Hit { .. })).count(), 1);
         let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
-        raw.send_to(&encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into() }), addr(1)).unwrap();
+        raw.send_to(&encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() }), addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
         assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
@@ -3455,8 +3791,7 @@ mod tests {
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Voice(_))));
         assert_eq!(host.bad_messages(1), bad + 3);
         // The right id, the largest size: taken.
-        let mut max = encode(&Msg::Voice(VoiceFrame { player: 1, seq: 3, data: Vec::new() }));
-        max.extend_from_slice(&[5; voice::VOICE_FRAME_MAX]);
+        let max = encode(&Msg::Voice(VoiceFrame { player: 1, seq: 3, data: vec![5; voice::VOICE_FRAME_MAX] }));
         raw.send_to(&max, addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
@@ -3512,7 +3847,7 @@ mod tests {
             }
             loop {
                 let Some((n, from)) = self.inner.recv_from(buf)? else { return Ok(None) };
-                // A voice packet: the magic, the version, then kind 32.
+                // A voice packet: the family magic, then kind 32.
                 if n > 5 && buf[5] == 32 {
                     self.heard += 1;
                     match self.heard % 5 {
@@ -3767,8 +4102,8 @@ mod tests {
         long.push(0);
         assert!(decode(&long).is_none(), "trailing bytes");
         let mut wrong = good.clone();
-        wrong[4] = VERSION + 1;
-        assert!(decode(&wrong).is_none(), "other version");
+        wrong[..5].copy_from_slice(b"NVCO\xc9");
+        assert!(decode(&wrong).is_none(), "legacy wire 201");
         for bad in [f32::NAN, f32::INFINITY] {
             assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: state(bad) })).is_none(), "feet not finite");
             assert!(decode(&encode(&Msg::State { id: 1, seq: 1, state: PlayerState { yaw: bad, ..state(0.0) } })).is_none(), "yaw not finite");
@@ -3783,7 +4118,7 @@ mod tests {
     /// Every list on the wire has its bound: one past it does not parse.
     #[test]
     fn lists_past_their_bounds_do_not_parse() {
-        let header = |kind: u8| [&MAGIC[..], &[VERSION, kind]].concat();
+        let header = |kind: u8| [&MAGIC[..], &[kind]].concat();
         // A name one byte too long.
         let mut hello = header(1);
         hello.extend_from_slice(&[0; 20]);
@@ -3999,7 +4334,7 @@ mod tests {
         let other = SharedSecret::new(1).unwrap();
         let mut clock = Instant::now();
         for proof in [0, 12345, other.answer(77, Some(1)), secret().answer(78, Some(1))] {
-            forger.send_to(&encode(&Msg::Welcome { id: 1, proof }), addr(2)).unwrap();
+            forger.send_to(&encode(&Msg::Welcome { id: 1, proof, agreed: Default::default() }), addr(2)).unwrap();
             forger.send_to(&encode(&Msg::Full { proof }), addr(2)).unwrap();
             clock += Duration::from_millis(10);
             guest.tick(clock);
@@ -4008,11 +4343,11 @@ mod tests {
         assert_eq!(guest.host_addr(), None);
         assert!(guest.take_events().is_empty());
         // The real proof is taken.
-        forger.send_to(&encode(&Msg::Welcome { id: 1, proof: secret().answer(77, Some(1)) }), addr(2)).unwrap();
+        forger.send_to(&encode(&Msg::Welcome { id: 1, proof: secret().answer(77, Some(1)), agreed: Default::default() }), addr(2)).unwrap();
         guest.tick(clock + Duration::from_millis(10));
         assert_eq!(guest.id(), Some(1));
         // A known host's forged Welcome later is dropped too.
-        forger.send_to(&encode(&Msg::Welcome { id: 3, proof: 5 }), addr(2)).unwrap();
+        forger.send_to(&encode(&Msg::Welcome { id: 3, proof: 5, agreed: Default::default() }), addr(2)).unwrap();
         guest.tick(clock + Duration::from_millis(20));
         assert_eq!(guest.id(), Some(1));
     }
@@ -4026,14 +4361,14 @@ mod tests {
         let raw = hub.endpoint(addr(2));
         let mut clock = Instant::now();
         for token in 1..=(MAX_GUESTS as u64 + 3) {
-            raw.send_to(&encode(&Msg::Hello { token, lobby: 0, proof: secret().hello(), name: "A".into() }), addr(1)).unwrap();
+            raw.send_to(&encode(&Msg::Hello { token, lobby: 0, proof: secret().hello(), name: "A".into(), offer: Default::default() }), addr(1)).unwrap();
             clock += Duration::from_millis(10);
             host.tick(clock);
         }
         assert_eq!(host.peers.len(), 1);
         // Another address is another guest.
         let other = hub.endpoint(addr(3));
-        other.send_to(&encode(&Msg::Hello { token: 99, lobby: 0, proof: secret().hello(), name: "B".into() }), addr(1)).unwrap();
+        other.send_to(&encode(&Msg::Hello { token: 99, lobby: 0, proof: secret().hello(), name: "B".into(), offer: Default::default() }), addr(1)).unwrap();
         host.tick(clock + Duration::from_millis(10));
         assert_eq!(host.peers.len(), 2);
     }
@@ -4074,7 +4409,7 @@ mod tests {
         run(&mut [&mut host, &mut a, &mut b], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]) && welcomed(&seen[2]) && seen[2].iter().any(|e| matches!(e, Event::State { id: 1, .. })));
         // Guest 1's address now leads to this raw endpoint.
         let raw = hub.endpoint(addr(2));
-        for msg in [Msg::Welcome { id: 1, proof: 0 }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Me".into())] }] {
+        for msg in [Msg::Welcome { id: 1, proof: 0, agreed: Default::default() }, Msg::Full { proof: 0 }, Msg::Who, Msg::Names { names: vec![(0, "Me".into())] }] {
             raw.send_to(&encode(&msg), addr(1)).unwrap();
         }
         raw.send_to(b"not a packet", addr(1)).unwrap();
@@ -4456,5 +4791,83 @@ mod tests {
         clock += GRACE + Duration::from_secs(1);
         a.tick(clock);
         assert!(a.take_events().contains(&Event::HostGone));
+    }
+
+    /// The host's checks on a guest's item-use events: sender must match the guest's id,
+    /// kind and body length must be valid, and flooding is rate-limited; valid copies are
+    /// taken once.
+    #[test]
+    fn the_host_checks_a_guests_item_uses() {
+        use crate::item_use::use_kind;
+        let (hub, mut host, _a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        let bad = host.bad_messages(1);
+        let raw_item_use = |body: &[u8]| {
+            let mut p = MAGIC.to_vec();
+            p.push(32);
+            p.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+            p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            p.extend_from_slice(body);
+            p
+        };
+        // Spoofed player id, invalid kind (0 and 4), and truncated/oversized bodies.
+        for packet in [
+            encode(&Msg::ItemUse(ItemUse { player: 0, seq: 0, kind: use_kind::EAT })),
+            encode(&Msg::ItemUse(ItemUse { player: 2, seq: 1, kind: use_kind::DRINK })),
+            raw_item_use(&[1, 2, 0, use_kind::NONE]),
+            raw_item_use(&[1, 3, 0, use_kind::INJECT + 1]),
+            raw_item_use(&[1, 4, 0]),
+            raw_item_use(&[1, 5, 0, use_kind::EAT, 0]),
+        ] {
+            raw.send_to(&packet, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))));
+        assert_eq!(host.bad_messages(1), bad + 6);
+        // Duplicate copies of a valid use produce a single Event::ItemUse.
+        let valid = encode(&Msg::ItemUse(ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }));
+        for _ in 0..COPIES {
+            raw.send_to(&valid, addr(1)).unwrap();
+        }
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let got: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(got, vec![ItemUse { player: 1, seq: 10, kind: use_kind::INJECT }]);
+    }
+
+    /// Item uses cross the host relay once per use across UDP copies, and leaving forgets
+    /// the peer's run so a rejoin starts cleanly at seq 0.
+    #[test]
+    fn item_use_crosses_the_relay_once_per_use_and_forgets_on_leave() {
+        use crate::item_use::use_kind;
+        let (mut host, mut guests, _) = host_and(2);
+        let (mut a, mut b) = (guests.remove(0), guests.remove(0));
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut a, &mut b], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        assert!(a.send_item_use(use_kind::DRINK));
+        assert!(!a.send_item_use(use_kind::NONE));
+        host.tick(clock);
+        let host_uses: Vec<_> = host.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(host_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        host.relay_item_use(host_uses[0].player, host_uses[0]);
+        a.tick(clock);
+        b.tick(clock);
+        assert!(!a.take_events().iter().any(|e| matches!(e, Event::ItemUse(_))), "sender does not hear its own relay");
+        let b_uses: Vec<_> = b.take_events().into_iter().filter_map(|e| match e {
+            Event::ItemUse(u) => Some(u),
+            _ => None,
+        }).collect();
+        assert_eq!(b_uses, vec![ItemUse { player: 1, seq: 0, kind: use_kind::DRINK }]);
+        // Leaving resets the receiver's sequence state for that peer.
+        host.push_event(Event::Left(1));
+        assert!(host.item_use_in.take(1, 0, clock));
     }
 }

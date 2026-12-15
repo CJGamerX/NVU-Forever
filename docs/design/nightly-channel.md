@@ -88,7 +88,8 @@ The release workflow sets `NVF_GIT_COMMIT` too (a one-line `env:` addition, the 
 
 ## 4. The nightly workflow: `.github/workflows/nightly.yml`
 
-A new file. It does not call, change or share state with `release.yml`.
+A new file. It shares only the build with `release.yml` (below, #7914): no state, no tags,
+no publishing.
 
 - **When:** `schedule` once a day (e.g. 04:00 UTC) and `workflow_dispatch`. Scheduled runs
   always use `main`.
@@ -107,12 +108,22 @@ A new file. It does not call, change or share state with `release.yml`.
     was cancelled or never ran are passed over, and the run summary lists them.
   No nightly when the chosen commit is the newest nightly's, or no commit in the 50 passed
   [design]. `tools/release/nightly.py gate`.
-- **Build:** the same steps and the same package layout as `release.yml`, with `NVF_OFFICIAL_BUILD=1`,
-  `NVF_CHANNEL=nightly`, `NVF_BUILD_ID`, `NVF_GIT_COMMIT`. To keep the two in step without
-  touching `release.yml` now, phase 1 copies the build job; phase 3 (optional) moves both to
-  one reusable `build.yml` (`workflow_call`) once the nightly has run a few weeks.
-  `tools/release/check_workflows.py` (pinned SHAs, read-only build job) must pass for the new
-  file; its tests run because `.github/workflows/` changed.
+- **Build:** `release.yml`'s own: both call the reusable `.github/workflows/build.yml`
+  (`workflow_call`; the `tools`, `engine` and `package` jobs), the nightly with
+  `NVF_CHANNEL=nightly`, `NVF_BUILD_ID` and `NVF_GIT_COMMIT` as inputs; both builds set
+  `NVF_OFFICIAL_BUILD=1`. Phase 1 had copied the release's jobs by hand, and the copy had
+  already lost the signing step (#7914). `tools/release/tests/test_build_workflow.py` fails
+  when either caller builds anything itself, passes `build.yml` an input it does not declare,
+  leaves out a required one or a signing secret, or passes the secrets with
+  `secrets: inherit`. `tools/release/check_workflows.py` (pinned SHAs, read-only build jobs)
+  checks all three files.
+- **Signing:** nightlies are signed exactly when stable releases are. `nightly.yml` passes
+  `build.yml` the same two secrets as `release.yml` (`WINDOWS_CERT_PFX_BASE64`,
+  `WINDOWS_CERT_PASSWORD`; docs/releasing.md), which reach the package job's signing step
+  alone; no secret of the nightly's own. While the repository has no certificate (none is
+  set as of 2026-12-13) the step logs "Code signing skipped" and both channels ship
+  unsigned. The nightly's notes carry no signing footer: the footers name this repository's
+  releases page.
 - **Archive names:** `NVForever-nightly-<build id>-<target>.zip` / `.tar.gz`, plus
   `SHA256SUMS.txt`, as stable does.
 - **Publish:** a release in the nightly repository, tag `nightly-<build id>`, title
@@ -143,7 +154,9 @@ C:\Games\NVForever\                 ← Stable install (unchanged, updater as to
   files in place. One previous nightly is kept under `nightly\update\previous\` for Roll back
   (the updater already keeps only one); when the next update lands the older one is deleted.
   Exactly one, never more: about one extra install's size, so a broken nightly can be left
-  without waiting for the next day's build [design: owner 2026-12-10, #7279].
+  without waiting for the next day's build [design: owner 2026-12-10, #7279]. Any older
+  nightly still published can be installed from the launcher's **Choose a nightly…** list
+  (§7, #8081): a download like an update, which keeps the one it replaces as that one.
 - The previous-version folder is named by build id, not version (all nightlies after 0.9.2
   are "0.9.2" to Cargo, so `previous\v0.9.2` would collide).
 - The download staging folder (`<cache>\updates\nightly\`) is deleted after each install;
@@ -212,6 +225,10 @@ who finds it can still download a nightly zip by hand and unpack it into its own
   build id is newer. It compares build ids, not versions. A new nightly installs only when
   the player clicks Update now, as on stable; nothing installs by itself at the launcher's
   start [design: owner 2026-12-10, #7279].
+- **Choose a nightly.** The Version card's **Choose a nightly…** lists the published nightlies
+  (`releases?per_page=30`; the repository keeps 7), newest first; the player can run any of
+  them in place of the current one, through the update dialog (#8081, owner request
+  2026-12-14).
 - **News on Nightly.** The same stable news (the main repository's release list and the
   site), plus a short "What changed since your nightly" list from the nightly's notes (§9).
 - **Stable is untouched.** On Stable the launcher reads only the main repository, as today.
@@ -284,8 +301,9 @@ said no sends nothing from either channel [design: owner 2026-12-10, #7279].
    and cache, Remove Nightly. Ships in a stable release; from then on players switch in the
    launcher. The Load page's warning for a nightly's save (§6, #7817) needs none of it and
    can ship first.
-4. **Optional:** reusable `build.yml` shared by both workflows; signed checksums (minisign) for
-   both channels, as the launcher design's "Not yet" already asks.
+4. **Optional:** signed checksums (minisign) for both channels, as the launcher design's
+   "Not yet" already asks. (The reusable `build.yml` shared by both workflows was done
+   early, #7914.)
 
 ## 12. Owner decisions (all answered 2026-12-10)
 

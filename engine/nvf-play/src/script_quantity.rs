@@ -137,20 +137,23 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
-    mut kit: Local<Option<crate::menu::look::Kit>>,
+    (mut kit, mut drawn_for): (Local<crate::interface::Kept<crate::menu::look::Kit>>, Local<crate::vector_menu::DrawnFor>),
 ) {
-    if st.drawn == st.open && (st.open.is_none() || !roots.is_empty()) {
+    // Drawn again at another view size or with other letters (`crate::vector_menu::DrawnFor`).
+    let now = crate::vector_menu::drawn_for();
+    if st.drawn == st.open && *drawn_for == now && (st.open.is_none() || !roots.is_empty()) {
         return;
     }
+    *drawn_for = now;
     for e in &roots {
         commands.entity(e).despawn();
     }
     st.drawn = st.open;
     let Some((amount, most)) = st.open else { return };
     let bc = bc_supported(formats.as_deref());
-    let kit = kit.get_or_insert_with(|| crate::menu::look::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = kit.get_or_make(|| crate::menu::look::Kit::load(data.as_deref(), &mut images, bc));
     let words = crate::menu::look::quantity_words(script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game));
-    let q = Quantity { cmd: Command::One, side: Side::Player, row: 0, max: most, amount, label: None };
+    let q = Quantity { cmd: Command::One, side: Side::Player, row: 0, item: None, max: most, amount, label: None };
     let screen = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), justify_content: JustifyContent::Center, align_items: AlignItems::Center, ..default() };
     commands.spawn((QuantityRoot, screen, GlobalZIndex(crate::tiles::draw::QUANTITY_Z))).with_children(|s| crate::menu::look::spawn_quantity(s, &q, &words, kit, data.as_deref(), &mut images, bc, &glyphs, None));
 }
