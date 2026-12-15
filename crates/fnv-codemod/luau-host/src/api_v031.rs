@@ -3,18 +3,28 @@
 //! `world_builder` environment + travel tickets, `events_v031`), installed
 //! strictly when `codemod.api-version() == "0.3.1"`.
 
-use crate::api_v02::{multi_err, multi_ok_unit, parse_camera_patch, parse_layer_spec};
+use crate::api_v02::{
+    handle, multi_err, multi_ok_unit, opt_bool, opt_f32, opt_str, opt_u32, parse_camera_patch,
+    parse_layer_spec, parse_vec3_value, text, wrap_handle,
+};
 use crate::api_v03::{
-    checked_f32, checked_u32, extract_world_handle, parse_vec3, vec3_table, wrap_world_handle,
+    checked_f32, checked_i32, checked_u32, extract_world_handle, opt_checked_f32,
+    parse_reverb_preset, parse_reverb_zone_shape, parse_vec3, vec3_table, wrap_world_handle,
 };
 use mlua::{
-    AnyUserData, Error, Lua, MetaMethod, MultiValue, RegistryKey, Result, Table, UserData,
-    UserDataMethods, Value,
+    AnyUserData, Error, Lua, LuaString, MetaMethod, MultiValue, RegistryKey, Result, Table,
+    UserData, UserDataMethods, Value,
 };
+use nvforever_codemod::v02::{audio_3d, SoundSource};
+use nvforever_codemod::v03::{world_sim, ReverbZoneShape, ReverbZoneSpec};
 use nvforever_codemod::v031::{
-    assets, events_v031, input_camera_ext, world_builder_ext, Arrival, AssetBudgetSnapshot,
-    AssetKind, AssetRequest, AssetState, AssetTicket, BodyVisibility, EnvironmentKind,
-    EnvironmentSpec, ExtensionEvent, ExtensionEventKind, FailureReason, TravelState, TravelTicket,
+    assets, audio_3d_ext, audio_live, events_v031, input_camera_ext, spatial_query_ext,
+    world_builder_ext, world_sim_ext, Arrival, AssetBudgetSnapshot, AssetKind, AssetRequest,
+    AssetState, AssetTicket, AudioDecision, BodyVisibility, CategoryAudioRule,
+    CustomReverbZoneSpec, EnvironmentKind, EnvironmentSpec, ExtensionEvent, ExtensionEventKind,
+    FailureReason, InitialAudioDecision, ListenerInfo, PlaySoundOptions, Ray, RayFilter,
+    ReverbPresetChoice, ReverbPresetParams, SoundInfo, SoundSourceEx, SoundStartItem, TravelState,
+    TravelTicket,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -452,5 +462,713 @@ pub fn install(lua: &Lua) -> Result<()> {
     )?;
     globals.set("events_v031", ev31)?;
 
+    install_audio_v031(lua, &globals)?;
+    install_spatial_v031(lua, &globals)?;
+    install_world_sim_v031(lua, &globals)?;
+    install_audio_live_v031(lua, &globals)?;
+
+    Ok(())
+}
+
+fn checked_u64(v: &Value, field: &str) -> Result<u64> {
+    match v {
+        Value::Integer(n) => u64::try_from(*n)
+            .map_err(|_| Error::runtime(format!("{field} must be a non-negative integer"))),
+        Value::Number(n) => {
+            if !n.is_finite() || n.fract() != 0.0 || *n < 0.0 || *n > 9_007_199_254_740_991.0 {
+                return Err(Error::runtime(format!(
+                    "{field} must be a non-negative safe integer"
+                )));
+            }
+            Ok(*n as u64)
+        }
+        _ => Err(Error::runtime(format!("expected integer for {field}"))),
+    }
+}
+
+fn opt_checked_i32(t: &Table, key: &str) -> Result<Option<i32>> {
+    match t.get::<Value>(key)? {
+        Value::Nil => Ok(None),
+        v => Ok(Some(checked_i32(&v, key)?)),
+    }
+}
+
+fn parse_sound_source_ex(v: &Value) -> Result<SoundSourceEx> {
+    match v {
+        Value::String(s) => Ok(SoundSourceEx::Asset(text(s)?)),
+        Value::Integer(n) if *n >= 0 => {
+            let id = u32::try_from(*n).map_err(|_| Error::runtime("sound form-id out of range"))?;
+            Ok(SoundSourceEx::Form(id))
+        }
+        Value::Number(n)
+            if n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) =>
+        {
+            Ok(SoundSourceEx::Form(*n as u32))
+        }
+        Value::Table(t) => {
+            if let Some(vfs_path) = opt_str(t, "vfs_path")? {
+                Ok(SoundSourceEx::VfsPath(vfs_path))
+            } else if let Some(asset) = opt_str(t, "asset")? {
+                Ok(SoundSourceEx::Asset(asset))
+            } else if let Some(form) = opt_u32(t, "form")? {
+                Ok(SoundSourceEx::Form(form))
+            } else {
+                Err(Error::runtime(
+                    "sound source table needs 'asset', 'form', or 'vfs_path'",
+                ))
+            }
+        }
+        _ => Err(Error::runtime(
+            "expected sound source string, form id, or { asset | form | vfs_path } table",
+        )),
+    }
+}
+
+fn parse_play_sound_options(v: Option<Value>) -> Result<Option<PlaySoundOptions>> {
+    let Some(v) = v else {
+        return Ok(None);
+    };
+    if v.is_nil() {
+        return Ok(None);
+    }
+    let Value::Table(t) = v else {
+        return Err(Error::runtime("expected table or nil for play sound options"));
+    };
+    let category = opt_str(&t, "category")?;
+    let initial_decision = match t.get::<Value>("initial_decision")? {
+        Value::Nil => None,
+        Value::Table(d) => Some(InitialAudioDecision {
+            send: opt_f32(&d, "send")?,
+            no_reverb: opt_bool(&d, "no_reverb")?.unwrap_or(false),
+            level_db: opt_f32(&d, "level_db")?,
+            muffle: opt_f32(&d, "muffle")?,
+            lowpass_hz: opt_f32(&d, "lowpass_hz")?,
+        }),
+        _ => return Err(Error::runtime("expected table for initial_decision")),
+    };
+    Ok(Some(PlaySoundOptions {
+        category,
+        initial_decision,
+    }))
+}
+
+fn parse_ray_filter(v: Option<Value>) -> Result<RayFilter> {
+    match v {
+        None | Some(Value::Nil) => Ok(RayFilter::Sight),
+        Some(Value::String(s)) => match text(&s)?.as_str() {
+            "sound" => Ok(RayFilter::Sound),
+            "sight" => Ok(RayFilter::Sight),
+            "static-only" | "static_only" => Ok(RayFilter::StaticOnly),
+            other => Err(Error::runtime(format!("unknown ray filter {other:?}"))),
+        },
+        _ => Err(Error::runtime(
+            "expected ray filter string ('sound', 'sight', or 'static-only')",
+        )),
+    }
+}
+
+fn parse_reverb_preset_params(t: &Table) -> Result<ReverbPresetParams> {
+    Ok(ReverbPresetParams {
+        room: opt_checked_i32(t, "room")?.unwrap_or(-1000),
+        room_hf: opt_checked_i32(t, "room_hf")?.unwrap_or(-100),
+        room_rolloff: opt_checked_f32(t, "room_rolloff")?.unwrap_or(0.0),
+        decay_time: opt_checked_f32(t, "decay_time")?.unwrap_or(1.49),
+        decay_hf_ratio: opt_checked_f32(t, "decay_hf_ratio")?.unwrap_or(0.83),
+        reflections: opt_checked_i32(t, "reflections")?.unwrap_or(-2602),
+        reflections_delay: opt_checked_f32(t, "reflections_delay")?.unwrap_or(0.007),
+        reverb: opt_checked_i32(t, "reverb")?.unwrap_or(200),
+        reverb_delay: opt_checked_f32(t, "reverb_delay")?.unwrap_or(0.011),
+        diffusion: opt_checked_f32(t, "diffusion")?.unwrap_or(100.0),
+        density: opt_checked_f32(t, "density")?.unwrap_or(100.0),
+        hf_reference: opt_checked_f32(t, "hf_reference")?.unwrap_or(5000.0),
+    })
+}
+
+fn reverb_preset_params_table(lua: &Lua, p: &ReverbPresetParams) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("room", p.room)?;
+    t.set("room_hf", p.room_hf)?;
+    t.set("room_rolloff", f64::from(p.room_rolloff))?;
+    t.set("decay_time", f64::from(p.decay_time))?;
+    t.set("decay_hf_ratio", f64::from(p.decay_hf_ratio))?;
+    t.set("reflections", p.reflections)?;
+    t.set("reflections_delay", f64::from(p.reflections_delay))?;
+    t.set("reverb", p.reverb)?;
+    t.set("reverb_delay", f64::from(p.reverb_delay))?;
+    t.set("diffusion", f64::from(p.diffusion))?;
+    t.set("density", f64::from(p.density))?;
+    t.set("hf_reference", f64::from(p.hf_reference))?;
+    Ok(t)
+}
+
+fn sound_info_table(lua: &Lua, info: &SoundInfo) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("id", info.id as f64)?;
+    if let Some(f) = info.form {
+        t.set("form", f)?;
+    }
+    t.set("path", info.path.as_str())?;
+    t.set("category", info.category.as_str())?;
+    if let Some(s) = info.source {
+        t.set("source", s)?;
+    }
+    if let Some(p) = info.position {
+        t.set("position", vec3_table(lua, p)?)?;
+    }
+    t.set("looping", info.looping)?;
+    t.set("reverb_control", info.reverb_control)?;
+    t.set("min_distance", f64::from(info.min_distance))?;
+    t.set("max_distance", f64::from(info.max_distance))?;
+    t.set("distance_gain", f64::from(info.distance_gain))?;
+    Ok(t)
+}
+
+fn listener_info_table(lua: &Lua, l: &ListenerInfo) -> Result<Table> {
+    let t = lua.create_table()?;
+    t.set("position", vec3_table(lua, l.position)?)?;
+    t.set("forward", vec3_table(lua, l.forward)?)?;
+    t.set("up", vec3_table(lua, l.up)?)?;
+    if let Some(cell) = l.cell {
+        t.set("cell", cell)?;
+    }
+    t.set("interior", l.interior)?;
+    Ok(t)
+}
+
+fn audio_decision_table(lua: &Lua, d: &AudioDecision) -> Result<Table> {
+    let t = lua.create_table()?;
+    if let Some(v) = d.send {
+        t.set("send", f64::from(v))?;
+    }
+    if let Some(p) = &d.preset {
+        t.set("preset", reverb_preset_params_table(lua, p)?)?;
+    }
+    t.set("no_reverb", d.no_reverb)?;
+    if let Some(v) = d.level_db {
+        t.set("level_db", f64::from(v))?;
+    }
+    if let Some(v) = d.lift {
+        t.set("lift", f64::from(v))?;
+    }
+    if let Some(v) = d.muffle {
+        t.set("muffle", f64::from(v))?;
+    }
+    if let Some(v) = d.lowpass_hz {
+        t.set("lowpass_hz", f64::from(v))?;
+    }
+    Ok(t)
+}
+
+fn parse_audio_decision(v: &Value, default: AudioDecision) -> Result<AudioDecision> {
+    match v {
+        Value::Nil => Ok(default),
+        Value::Table(t) => {
+            let preset = match t.get::<Value>("preset")? {
+                Value::Nil => default.preset,
+                Value::Table(pt) => Some(parse_reverb_preset_params(&pt)?),
+                _ => return Err(Error::runtime("expected reverb preset table for preset")),
+            };
+            let no_reverb = match t.get::<Value>("no_reverb")? {
+                Value::Nil => default.no_reverb,
+                Value::Boolean(b) => b,
+                _ => return Err(Error::runtime("expected boolean for no_reverb")),
+            };
+            Ok(AudioDecision {
+                send: match t.get::<Value>("send")? {
+                    Value::Nil => default.send,
+                    sv => Some(checked_f32(&sv, "send")?),
+                },
+                preset,
+                no_reverb,
+                level_db: match t.get::<Value>("level_db")? {
+                    Value::Nil => default.level_db,
+                    lv => Some(checked_f32(&lv, "level_db")?),
+                },
+                lift: match t.get::<Value>("lift")? {
+                    Value::Nil => default.lift,
+                    lv => Some(checked_f32(&lv, "lift")?),
+                },
+                muffle: match t.get::<Value>("muffle")? {
+                    Value::Nil => default.muffle,
+                    mv => Some(checked_f32(&mv, "muffle")?),
+                },
+                lowpass_hz: match t.get::<Value>("lowpass_hz")? {
+                    Value::Nil => default.lowpass_hz,
+                    hv => Some(checked_f32(&hv, "lowpass_hz")?),
+                },
+            })
+        }
+        _ => Err(Error::runtime("expected table or nil for audio decision")),
+    }
+}
+
+pub fn invoke_on_sounds_start(
+    lua: &Lua,
+    items: &[SoundStartItem],
+) -> std::result::Result<Vec<AudioDecision>, String> {
+    let handler = lua
+        .globals()
+        .get::<Value>("on_sounds_start")
+        .map_err(|e| e.to_string())?;
+    let Value::Function(func) = handler else {
+        return Ok(items.iter().map(|i| i.built_in).collect());
+    };
+    let arr = lua.create_table().map_err(|e| e.to_string())?;
+    for (idx, item) in items.iter().enumerate() {
+        let entry = lua.create_table().map_err(|e| e.to_string())?;
+        entry
+            .set("info", sound_info_table(lua, &item.info).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        entry
+            .set(
+                "built_in",
+                audio_decision_table(lua, &item.built_in).map_err(|e| e.to_string())?,
+            )
+            .map_err(|e| e.to_string())?;
+        arr.set(idx + 1, entry).map_err(|e| e.to_string())?;
+    }
+    let ret: Value = func.call(arr).map_err(|e| e.to_string())?;
+    let Value::Table(ret_tbl) = ret else {
+        return Ok(items.iter().map(|i| i.built_in).collect());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let v: Value = ret_tbl.get(idx + 1).map_err(|e| e.to_string())?;
+        out.push(parse_audio_decision(&v, item.built_in).map_err(|e| e.to_string())?);
+    }
+    Ok(out)
+}
+
+fn install_audio_v031(lua: &Lua, globals: &Table) -> Result<()> {
+    let lib: Table = globals.get("audio")?;
+    lib.set(
+        "play_sound_2d",
+        lua.create_function(
+            |lua, (source_v, volume, pitch, opts_v): (Value, Option<f32>, Option<f32>, Option<Value>)| {
+                let source = parse_sound_source_ex(&source_v)?;
+                let opts = parse_play_sound_options(opts_v)?;
+                let vol = volume.unwrap_or(1.0);
+                let pit = pitch.unwrap_or(1.0);
+                let res = match (&source, opts) {
+                    (SoundSourceEx::Asset(a), None) => {
+                        audio_3d::play_sound_2d(&SoundSource::Asset(a.clone()), vol, pit)
+                    }
+                    (SoundSourceEx::Form(f), None) => {
+                        audio_3d::play_sound_2d(&SoundSource::Form(*f), vol, pit)
+                    }
+                    (_, opts) => audio_3d_ext::play_sound_2d_ex(
+                        &source,
+                        vol,
+                        pit,
+                        &opts.unwrap_or(PlaySoundOptions {
+                            category: None,
+                            initial_decision: None,
+                        }),
+                    ),
+                };
+                match res {
+                    Ok(h) => wrap_handle(lua, h),
+                    Err(error) => multi_err(lua, error),
+                }
+            },
+        )?,
+    )?;
+    lib.set(
+        "play_sound_3d",
+        lua.create_function(
+            |lua,
+             (source_v, pos_v, volume, pitch, min_dist, max_dist, opts_v): (
+                Value,
+                Value,
+                f32,
+                f32,
+                f32,
+                f32,
+                Option<Value>,
+            )| {
+                let source = parse_sound_source_ex(&source_v)?;
+                let pos = parse_vec3_value(&pos_v, "pos")?;
+                let opts = parse_play_sound_options(opts_v)?;
+                let res = match (&source, opts) {
+                    (SoundSourceEx::Asset(a), None) => audio_3d::play_sound_3d(
+                        &SoundSource::Asset(a.clone()),
+                        pos,
+                        volume,
+                        pitch,
+                        min_dist,
+                        max_dist,
+                    ),
+                    (SoundSourceEx::Form(f), None) => audio_3d::play_sound_3d(
+                        &SoundSource::Form(*f),
+                        pos,
+                        volume,
+                        pitch,
+                        min_dist,
+                        max_dist,
+                    ),
+                    (_, opts) => audio_3d_ext::play_sound_3d_ex(
+                        &source,
+                        pos,
+                        volume,
+                        pitch,
+                        min_dist,
+                        max_dist,
+                        &opts.unwrap_or(PlaySoundOptions {
+                            category: None,
+                            initial_decision: None,
+                        }),
+                    ),
+                };
+                match res {
+                    Ok(h) => wrap_handle(lua, h),
+                    Err(error) => multi_err(lua, error),
+                }
+            },
+        )?,
+    )?;
+    lib.set(
+        "attach_sound_to_ref",
+        lua.create_function(
+            |lua,
+             (source_v, target, volume, pitch, min_dist, max_dist, loop_audio, opts_v): (
+                Value,
+                u32,
+                f32,
+                f32,
+                f32,
+                f32,
+                bool,
+                Option<Value>,
+            )| {
+                let source = parse_sound_source_ex(&source_v)?;
+                let opts = parse_play_sound_options(opts_v)?;
+                let res = match (&source, opts) {
+                    (SoundSourceEx::Asset(a), None) => audio_3d::attach_sound_to_ref(
+                        &SoundSource::Asset(a.clone()),
+                        target,
+                        volume,
+                        pitch,
+                        min_dist,
+                        max_dist,
+                        loop_audio,
+                    ),
+                    (SoundSourceEx::Form(f), None) => audio_3d::attach_sound_to_ref(
+                        &SoundSource::Form(*f),
+                        target,
+                        volume,
+                        pitch,
+                        min_dist,
+                        max_dist,
+                        loop_audio,
+                    ),
+                    (_, opts) => audio_3d_ext::attach_sound_to_ref_ex(
+                        &source,
+                        target,
+                        volume,
+                        pitch,
+                        min_dist,
+                        max_dist,
+                        loop_audio,
+                        &opts.unwrap_or(PlaySoundOptions {
+                            category: None,
+                            initial_decision: None,
+                        }),
+                    ),
+                };
+                match res {
+                    Ok(h) => wrap_handle(lua, h),
+                    Err(error) => multi_err(lua, error),
+                }
+            },
+        )?,
+    )?;
+    lib.set(
+        "is_playing",
+        lua.create_function(|_, h_val: Value| Ok(audio_3d_ext::is_playing(handle(&h_val)?)))?,
+    )?;
+    lib.set(
+        "stop_sound_fade",
+        lua.create_function(|lua, (h_val, fade_ms): (Value, u32)| {
+            match audio_3d_ext::stop_sound_fade(handle(&h_val)?, fade_ms) {
+                Ok(()) => multi_ok_unit(),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    Ok(())
+}
+
+fn install_spatial_v031(lua: &Lua, globals: &Table) -> Result<()> {
+    let lib: Table = globals.get("spatial")?;
+    lib.set(
+        "raycast_batch",
+        lua.create_function(|lua, (rays_tbl, filter_v): (Table, Option<Value>)| {
+            let filter = parse_ray_filter(filter_v)?;
+            let mut rays = Vec::new();
+            for item in rays_tbl.sequence_values::<Table>() {
+                let rt = item?;
+                let from = parse_vec3_value(&rt.get::<Value>("from")?, "from")?;
+                let to = parse_vec3_value(&rt.get::<Value>("to")?, "to")?;
+                rays.push(Ray { from, to });
+            }
+            match spatial_query_ext::raycast_batch(&rays, filter) {
+                Ok(hits) => {
+                    let out = lua.create_table()?;
+                    for (i, hit) in hits.into_iter().enumerate() {
+                        if let Some(h) = hit {
+                            let row = lua.create_table()?;
+                            row.set("point", vec3_table(lua, h.point)?)?;
+                            row.set("normal", vec3_table(lua, h.normal)?)?;
+                            row.set("distance", h.distance)?;
+                            if let Some(id) = h.hit_ref {
+                                row.set("hit_ref", id)?;
+                            }
+                            if let Some(mat) = h.material {
+                                row.set("material", mat)?;
+                            }
+                            out.set(i + 1, row)?;
+                        } else {
+                            out.set(i + 1, Value::Nil)?;
+                        }
+                    }
+                    Ok(MultiValue::from_iter([Value::Table(out)]))
+                }
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )?;
+    Ok(())
+}
+
+fn install_world_sim_v031(lua: &Lua, globals: &Table) -> Result<()> {
+    let wsim: Table = globals.get("world_sim")?;
+    wsim.set(
+        "set_reverb_zone",
+        lua.create_function(|lua, (layer, spec): (LuaString, Table)| {
+            let world_id = match spec.get::<Value>("world_id")? {
+                Value::Nil => 0,
+                v => checked_u32(&v, "world_id")?,
+            };
+            let cell_id = match spec.get::<Value>("cell_id")? {
+                Value::Nil => None,
+                v => Some(checked_u32(&v, "cell_id")?),
+            };
+            let center = parse_vec3(&spec.get::<Value>("center")?, "center")?;
+            let half_extents = parse_vec3(&spec.get::<Value>("half_extents")?, "half_extents")?;
+            let shape = match spec.get::<Value>("shape")? {
+                Value::Nil => ReverbZoneShape::Box,
+                Value::String(s) => parse_reverb_zone_shape(&s.to_str()?)?,
+                _ => return Err(Error::runtime("expected string for shape")),
+            };
+            let preset_val = spec.get::<Value>("preset")?;
+            let wet_scale = match spec.get::<Value>("wet_scale")? {
+                Value::Nil => 1.0,
+                v => checked_f32(&v, "wet_scale")?,
+            };
+            let occlusion_boost = match spec.get::<Value>("occlusion_boost")? {
+                Value::Nil => 0.0,
+                v => checked_f32(&v, "occlusion_boost")?,
+            };
+            let priority = match spec.get::<Value>("priority")? {
+                Value::Nil => 0,
+                v => checked_i32(&v, "priority")?,
+            };
+            let fade_distance = match spec.get::<Value>("fade_distance")? {
+                Value::Nil => 128.0,
+                v => checked_f32(&v, "fade_distance")?,
+            };
+            let res = match preset_val {
+                Value::String(s) => {
+                    let preset = parse_reverb_preset(&s.to_str()?)?;
+                    world_sim::set_reverb_zone(
+                        &layer.to_str()?,
+                        ReverbZoneSpec {
+                            world_id,
+                            cell_id,
+                            center,
+                            half_extents,
+                            shape,
+                            preset,
+                            wet_scale,
+                            occlusion_boost,
+                            priority,
+                            fade_distance,
+                        },
+                    )
+                }
+                Value::Table(pt) => {
+                    let params = parse_reverb_preset_params(&pt)?;
+                    world_sim_ext::set_custom_reverb_zone(
+                        &layer.to_str()?,
+                        CustomReverbZoneSpec {
+                            world_id,
+                            cell_id,
+                            center,
+                            half_extents,
+                            shape,
+                            preset: ReverbPresetChoice::Custom(params),
+                            wet_scale,
+                            occlusion_boost,
+                            priority,
+                            fade_distance,
+                        },
+                    )
+                }
+                _ => {
+                    return Err(Error::runtime(
+                        "expected reverb preset string or 12-field custom table for preset",
+                    ));
+                }
+            };
+            match res {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    wsim.set(
+        "set_listener_override",
+        lua.create_function(|lua, (preset_v, fade_ms): (Value, Option<u32>)| {
+            let preset = match preset_v {
+                Value::Nil => None,
+                Value::Table(pt) => Some(parse_reverb_preset_params(&pt)?),
+                _ => {
+                    return Err(Error::runtime(
+                        "expected custom reverb preset table or nil for set_listener_override",
+                    ));
+                }
+            };
+            match world_sim_ext::set_listener_override(preset, fade_ms.unwrap_or(0)) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    wsim.set(
+        "preset_at",
+        lua.create_function(|lua, pos_v: Value| {
+            let pos = parse_vec3(&pos_v, "pos")?;
+            match world_sim_ext::preset_at(pos) {
+                Some(params) => Ok(Value::Table(reverb_preset_params_table(lua, &params)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    Ok(())
+}
+
+fn install_audio_live_v031(lua: &Lua, globals: &Table) -> Result<()> {
+    let alive = lua.create_table()?;
+    alive.set(
+        "set_category_rule",
+        lua.create_function(|lua, (category, rule_tbl): (LuaString, Table)| {
+            let no_reverb = match rule_tbl.get::<Value>("no_reverb")? {
+                Value::Nil => None,
+                Value::Boolean(b) => Some(b),
+                _ => return Err(Error::runtime("expected boolean or nil for no_reverb")),
+            };
+            let rule = CategoryAudioRule {
+                send_scale: opt_checked_f32(&rule_tbl, "send_scale")?,
+                muffle_scale: opt_checked_f32(&rule_tbl, "muffle_scale")?,
+                level_db: opt_checked_f32(&rule_tbl, "level_db")?,
+                lowpass_hz: opt_checked_f32(&rule_tbl, "lowpass_hz")?,
+                no_reverb,
+            };
+            match audio_live::set_category_rule(&category.to_str()?, rule) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    alive.set(
+        "clear_category_rule",
+        lua.create_function(|lua, category: LuaString| {
+            match audio_live::clear_category_rule(&category.to_str()?) {
+                Ok(removed) => Ok(MultiValue::from_iter([Value::Boolean(removed)])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    alive.set(
+        "register_sound_hook",
+        lua.create_function(|lua, cats_tbl: Table| {
+            let mut cats = Vec::new();
+            for item in cats_tbl.sequence_values::<LuaString>() {
+                cats.push(item?.to_str()?.to_owned());
+            }
+            match audio_live::register_sound_hook(&cats) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    alive.set(
+        "active_sounds",
+        lua.create_function(|lua, ()| {
+            let out = lua.create_table()?;
+            for (i, info) in audio_live::active_sounds().iter().enumerate() {
+                out.set(i + 1, sound_info_table(lua, info)?)?;
+            }
+            Ok(out)
+        })?,
+    )?;
+    alive.set(
+        "listener",
+        lua.create_function(|lua, ()| {
+            let info = audio_live::listener();
+            listener_info_table(lua, &info)
+        })?,
+    )?;
+    alive.set(
+        "set_muffle",
+        lua.create_function(|lua, (id_v, k, ease_ms): (Value, f32, Option<u32>)| {
+            let id = checked_u64(&id_v, "id")?;
+            match audio_live::set_muffle(id, k, ease_ms.unwrap_or(0)) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    alive.set(
+        "set_send",
+        lua.create_function(|lua, (id_v, send, ease_ms): (Value, f32, Option<u32>)| {
+            let id = checked_u64(&id_v, "id")?;
+            match audio_live::set_send(id, send, ease_ms.unwrap_or(0)) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    alive.set(
+        "set_gain",
+        lua.create_function(|lua, (id_v, db, ease_ms): (Value, f32, Option<u32>)| {
+            let id = checked_u64(&id_v, "id")?;
+            match audio_live::set_gain(id, db, ease_ms.unwrap_or(0)) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    alive.set(
+        "set_lowpass",
+        lua.create_function(|lua, (id_v, hz, ease_ms): (Value, f32, Option<u32>)| {
+            let id = checked_u64(&id_v, "id")?;
+            match audio_live::set_lowpass(id, hz, ease_ms.unwrap_or(0)) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    alive.set(
+        "clear",
+        lua.create_function(|lua, id_v: Value| {
+            let id = checked_u64(&id_v, "id")?;
+            match audio_live::clear(id) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    globals.set("audio_live", alive)?;
     Ok(())
 }

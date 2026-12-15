@@ -29,7 +29,7 @@ PERMISSIONS = {
     "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write",
     "vehicles.control", "world.build", "render.rtt", "render.material", "interop.export",
     "interop.call", "anim.rig", "ui.menus", "world.sim", "render.shader", "assets.preload",
-    "anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets",
+    "audio.control", "anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets",
 }
 ID = re.compile(r"[a-z0-9-]{3,40}")
 TOKEN = re.compile(r"[A-Za-z0-9._-]+")

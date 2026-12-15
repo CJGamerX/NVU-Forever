@@ -90,7 +90,7 @@ fn sim_agent_state_str(state: SimAgentState) -> &'static str {
     }
 }
 
-fn parse_reverb_zone_shape(name: &str) -> Result<ReverbZoneShape> {
+pub(crate) fn parse_reverb_zone_shape(name: &str) -> Result<ReverbZoneShape> {
     match name {
         "box" => Ok(ReverbZoneShape::Box),
         "sphere" => Ok(ReverbZoneShape::Sphere),
@@ -98,7 +98,7 @@ fn parse_reverb_zone_shape(name: &str) -> Result<ReverbZoneShape> {
     }
 }
 
-fn parse_reverb_preset(name: &str) -> Result<ReverbPreset> {
+pub(crate) fn parse_reverb_preset(name: &str) -> Result<ReverbPreset> {
     match name {
         "none" => Ok(ReverbPreset::None),
         "cave" => Ok(ReverbPreset::Cave),
@@ -258,7 +258,7 @@ fn opt_checked_bool(t: &Table, key: &str, default: bool) -> Result<bool> {
     }
 }
 
-fn req_string(t: &Table, key: &str) -> Result<String> {
+pub(crate) fn req_string(t: &Table, key: &str) -> Result<String> {
     match t.get::<Value>(key)? {
         Value::String(s) => Ok(s.to_str()?.to_owned()),
         _ => Err(Error::runtime(format!("expected string for {key}"))),
@@ -380,7 +380,7 @@ fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHandle> {
     }
 }
 
-fn checked_i32(v: &Value, field: &str) -> Result<i32> {
+pub(crate) fn checked_i32(v: &Value, field: &str) -> Result<i32> {
     match v {
         Value::Integer(n) => i32::try_from(*n)
             .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
@@ -409,7 +409,7 @@ fn parse_f32_list(v: &Value, field: &str) -> Result<Vec<f32>> {
     }
 }
 
-fn opt_checked_f32(t: &Table, key: &str) -> Result<Option<f32>> {
+pub(crate) fn opt_checked_f32(t: &Table, key: &str) -> Result<Option<f32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
         v => Ok(Some(checked_f32(&v, key)?)),

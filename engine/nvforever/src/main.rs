@@ -3896,6 +3896,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase3h_bridge(bridge3h.clone());
         app.insert_resource(bridge3h);
+        let bridge_audio_live = app
+            .world()
+            .get_resource::<nvf_play::codemod_audio_live::AudioLiveBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_audio_live_bridge(bridge_audio_live.clone());
+        app.insert_resource(bridge_audio_live);
         app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
         let bridge4a = app
             .world()

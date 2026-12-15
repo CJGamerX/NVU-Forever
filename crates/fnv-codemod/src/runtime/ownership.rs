@@ -31,8 +31,12 @@ use crate::phase3f::{
 };
 use crate::phase4a::{Phase4aAction, Phase4aCommand, Phase4aHost};
 use crate::phase3h::{
-    ActiveReverbInfo, Phase3hAction, Phase3hCommand, Phase3hHost, SimAgentEvent, SimAgentSnapshot,
-    SimAgentState, MAX_GLOBAL_REVERB_ZONES, MAX_REVERB_ZONES_PER_MOD,
+    ActiveReverbInfo, Phase3hAction, Phase3hCommand, Phase3hHost, ReverbPresetParams,
+    SimAgentEvent, SimAgentSnapshot, SimAgentState, MAX_GLOBAL_REVERB_ZONES,
+    MAX_REVERB_ZONES_PER_MOD,
+};
+use crate::phase3_1_audio::{
+    AudioLiveAction, AudioLiveCommand, AudioLiveHost, AudioLiveRuleTracker, CategoryAudioRule,
 };
 use crate::phase3d::{ExportedFnInfo, InteropRegistry, InteropTopicDelivery, InteropUndo};
 use std::collections::{BTreeMap, BTreeSet};
@@ -133,6 +137,8 @@ enum Undo {
     LayerRemove(ScopeTarget, LayerName),
     HandleRestore(HandleToken, OwnedEntry),
     HandleRemove(HandleToken),
+    AudioLiveRuleRestore(String),
+    AudioLiveRuleRemove(String),
     Interop(InteropUndo),
 }
 
@@ -165,6 +171,10 @@ enum ScopeAction {
     Phase3h {
         owner: OwnerScope,
         command: Phase3hCommand,
+    },
+    AudioLive {
+        owner: OwnerScope,
+        command: AudioLiveCommand,
     },
     Phase4a {
         owner: OwnerScope,
@@ -230,6 +240,9 @@ pub struct ScopeState {
     phase3f: Option<Arc<dyn Phase3fHost>>,
     phase3h: Option<Arc<dyn Phase3hHost>>,
     phase3_1_assets: Option<Arc<dyn Phase3_1AssetsHost>>,
+    audio_live: Option<Arc<dyn AudioLiveHost>>,
+    audio_live_rules: AudioLiveRuleTracker,
+    new_sounds_this_frame: BTreeMap<String, usize>,
     phase4a: Option<Arc<dyn Phase4aHost>>,
     committed_sim_agent_keys: BTreeMap<OwnerScope, BTreeMap<HandleToken, String>>,
     committed_reverb_layers: BTreeMap<OwnerScope, BTreeSet<String>>,
@@ -263,6 +276,9 @@ impl ScopeState {
             phase3f: None,
             phase3h: None,
             phase3_1_assets: None,
+            audio_live: None,
+            audio_live_rules: AudioLiveRuleTracker::default(),
+            new_sounds_this_frame: BTreeMap::new(),
             phase4a: None,
             committed_sim_agent_keys: BTreeMap::new(),
             committed_reverb_layers: BTreeMap::new(),
@@ -387,6 +403,119 @@ impl ScopeState {
         self.phase3h
             .as_ref()
             .and_then(|h| h.get_active_reverb_zone())
+    }
+
+    pub(super) fn preset_at(&self, pos: [f32; 3]) -> Option<ReverbPresetParams> {
+        self.phase3h.as_ref().and_then(|h| h.preset_at(pos))
+    }
+
+    pub(super) fn set_audio_live(&mut self, host: Arc<dyn AudioLiveHost>) {
+        self.audio_live = Some(host);
+    }
+
+    pub(super) fn audio_live(&self) -> Option<Arc<dyn AudioLiveHost>> {
+        self.audio_live.clone()
+    }
+
+    pub(super) fn is_sound_playing(&self, owner: &OwnerScope, token: HandleToken) -> bool {
+        if self
+            .handles
+            .get(owner, token, HandleKind::Sound)
+            .is_err()
+        {
+            return false;
+        }
+        self.phase2a
+            .as_ref()
+            .is_none_or(|h| h.is_sound_playing(owner, token))
+    }
+
+    pub(super) fn reset_frame_sound_rate(&mut self) {
+        self.new_sounds_this_frame.clear();
+    }
+
+    pub(super) fn check_and_bump_new_sound_rate(&mut self, mod_id: &str) -> Result<(), String> {
+        let count = self
+            .new_sounds_this_frame
+            .entry(mod_id.to_string())
+            .or_insert(0);
+        if *count >= crate::phase2a::MAX_NEW_SOUNDS_PER_MOD_PER_FRAME {
+            return Err(format!(
+                "audio-3d per-frame start rate limit exceeded (max {} new sounds/frame)",
+                crate::phase2a::MAX_NEW_SOUNDS_PER_MOD_PER_FRAME
+            ));
+        }
+        *count += 1;
+        Ok(())
+    }
+
+    pub(super) fn record_audio_live_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: AudioLiveCommand,
+    ) {
+        match self.open.get_mut(owner) {
+            Some(transaction) => transaction.actions.push(ScopeAction::AudioLive {
+                owner: owner.clone(),
+                command,
+            }),
+            None => {
+                if let Some(host) = &self.audio_live {
+                    host.apply_actions(&[AudioLiveAction::Command {
+                        owner: owner.clone(),
+                        command,
+                    }]);
+                }
+            }
+        }
+    }
+
+    pub(super) fn set_audio_live_rule(
+        &mut self,
+        owner: &OwnerScope,
+        load_ordinal: u32,
+        category: String,
+        rule: CategoryAudioRule,
+    ) {
+        let newly_added = self.audio_live_rules.set_rule(owner, &category);
+        if newly_added {
+            if let Some(transaction) = self.open.get_mut(owner) {
+                transaction
+                    .undo
+                    .push(Undo::AudioLiveRuleRemove(category.clone()));
+            }
+        }
+        self.record_audio_live_command(
+            owner,
+            AudioLiveCommand::SetCategoryRule {
+                load_ordinal,
+                category,
+                rule,
+            },
+        );
+    }
+
+    pub(super) fn clear_audio_live_rule(&mut self, owner: &OwnerScope, category: String) -> bool {
+        if !self.audio_live_rules.clear_rule(owner, &category) {
+            return false;
+        }
+        if let Some(transaction) = self.open.get_mut(owner) {
+            transaction
+                .undo
+                .push(Undo::AudioLiveRuleRestore(category.clone()));
+        }
+        self.record_audio_live_command(owner, AudioLiveCommand::ClearCategoryRule { category });
+        true
+    }
+
+    pub(super) fn retire_audio_live_mod(&mut self, mod_id: &str) {
+        self.audio_live_rules.retire_mod(mod_id);
+        if let Some(host) = &self.audio_live {
+            host.retire_mod(mod_id);
+        }
+        if let Some(phase3h) = &self.phase3h {
+            phase3h.clear_listener_override_for_mod(mod_id);
+        }
     }
 
     pub(super) fn inspect_modifiers(&self) -> Vec<crate::phase3g::ModifierLayerSnapshot> {
@@ -618,6 +747,7 @@ impl ScopeState {
             Phase3hCommand::ClearAllReverbZones => {
                 committed_reverb_layers.remove(owner);
             }
+            Phase3hCommand::SetListenerOverride { .. } => {}
         }
     }
 
@@ -1267,6 +1397,14 @@ impl ScopeState {
                             phase3h.apply_actions(&[Phase3hAction::Command { owner, command }]);
                         }
                     }
+                    ScopeAction::AudioLive { owner, command } => {
+                        if let Some(audio_live) = &self.audio_live {
+                            audio_live.apply_actions(&[AudioLiveAction::Command {
+                                owner,
+                                command,
+                            }]);
+                        }
+                    }
                     ScopeAction::InteropPublish {
                         publisher_mod_id,
                         topic,
@@ -1437,6 +1575,12 @@ impl ScopeState {
                 }
                 Undo::HandleRestore(token, entry) => self.handles.restore(token, entry),
                 Undo::HandleRemove(token) => self.handles.remove_uncommitted(owner, token),
+                Undo::AudioLiveRuleRestore(category) => {
+                    self.audio_live_rules.set_rule(owner, &category);
+                }
+                Undo::AudioLiveRuleRemove(category) => {
+                    self.audio_live_rules.clear_rule(owner, &category);
+                }
                 Undo::Interop(undo) => self.interop.apply_undo(undo),
             }
         }
@@ -1867,6 +2011,7 @@ impl ScopeState {
                         transaction.staged_reverb_clears.clear();
                         transaction.staged_reverb_cleared_all = true;
                     }
+                    Phase3hCommand::SetListenerOverride { .. } => {}
                 }
                 transaction.actions.push(ScopeAction::Phase3h {
                     owner: owner.clone(),
@@ -2100,6 +2245,10 @@ impl ScopeState {
         }
         if let Some(assets) = &self.phase3_1_assets {
             assets.retire_owner(owner);
+        }
+        self.audio_live_rules.retire_owner(owner);
+        if let Some(audio_live) = &self.audio_live {
+            audio_live.apply_actions(&[AudioLiveAction::RetireOwner { owner: owner.clone() }]);
         }
         if owner.tier == TierKind::Gameplay {
             if reason == RetireReason::Restore {
