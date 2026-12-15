@@ -208,8 +208,10 @@ const GRID: [f64; 5] = [0.2, 0.35, 0.5, 0.65, 0.8];
 /// The worst relative error of the rebuilt per-pixel position changes (as `dpdx`: the pixel to
 /// the right minus this one, in f32; as `dpdy`: the pixel below) against the true ones, over
 /// planes 50, 500 and 5,000 units ahead on the view axis, tilted 35 degrees about the view's x
-/// axis, and a 5 x 5 grid of pixels, counting only hits 50 to 5,000 units from the camera; and
-/// how many pixels counted. `view` is what the shader reads; `camera` is what drew the frame.
+/// axis, and a 5 x 5 grid of pixels, counting only hits 50 to 5,000 units from the camera that
+/// the camera draws (depth in (0, 1]: the reflection camera's oblique near plane clips what
+/// lies below the water); and how many pixels counted. `view` is what the shader reads;
+/// `camera` is what drew the frame.
 fn worst_error(camera: &Camera, view: &View) -> (f64, usize) {
     let world_from_view = camera.world_from_view.as_dmat4();
     let eye = world_from_view.w_axis.truncate();
@@ -230,7 +232,7 @@ fn worst_error(camera: &Camera, view: &View) -> (f64, usize) {
                 let x = (viewport.x + across * viewport.z).floor() + 0.5;
                 let y = (viewport.y + down * viewport.w).floor() + 0.5;
                 let (here, depth) = ray_hit(camera, point, normal, DVec2::new(x, y));
-                if !(50.0..=5000.0).contains(&(here - eye).length()) {
+                if !(50.0..=5000.0).contains(&(here - eye).length()) || depth <= 0.0 || depth > 1.0 {
                     continue;
                 }
                 counted += 1;
@@ -263,11 +265,30 @@ fn jittered(mut clip_from_view: Mat4, offset: Vec2, view_size: Vec2) -> Mat4 {
 const EYE: Vec3 = Vec3::new(70_000.0, 300.0, -40_000.0);
 const FULL: Vec4 = Vec4::new(0.0, 0.0, 1920.0, 1080.0);
 const RENDER: Vec4 = Vec4::new(0.0, 0.0, 960.0, 540.0);
+/// A camera `Viewport` at (320, 180), 960x540, on a 1920x1080 target: bevy_render camera.rs
+/// extracts the view's `viewport` as that origin and size (`main_pass_viewport` the same with no
+/// resolution override), and camera_system gives the projection the viewport's own aspect.
+const SUB: Vec4 = Vec4::new(320.0, 180.0, 960.0, 540.0);
 const JITTER: Vec2 = Vec2::new(0.3125, -0.4375);
 
 /// Bevy's `PerspectiveProjection` (bevy_camera projection.rs): reverse-Z, infinite far plane.
 fn perspective(size: Vec4) -> Mat4 {
     proj::perspective_infinite_reverse(70f32.to_radians(), size.z / size.w, 0.1)
+}
+
+/// bevy_camera 0.20.1 projection.rs `PerspectiveProjection::adjust_perspective_matrix_for_clip_plane`
+/// (private there), what a `near_clip_plane` does: the depth row replaced so that `plane` (view
+/// space; normal towards what is kept, w the negative distance) is the near plane and the far
+/// plane passes through the frustum's corner opposite it.
+fn oblique(mut clip_from_view: Mat4, plane: Vec4) -> Mat4 {
+    let q = clip_from_view.inverse() * Vec4::new(plane.x.signum(), plane.y.signum(), 0.0, 1.0);
+    let a = -q.z / plane.dot(q);
+    let row = Vec4::NEG_Z - plane * a;
+    clip_from_view.x_axis.z = row.x;
+    clip_from_view.y_axis.z = row.y;
+    clip_from_view.z_axis.z = row.z;
+    clip_from_view.w_axis.z = row.w;
+    clip_from_view
 }
 
 #[test]
@@ -296,6 +317,10 @@ fn the_rebuild_gives_the_true_per_pixel_position_change() {
             Camera { clip_from_view: jittered(orthographic, JITTER, FULL.zw()), world_from_view, main_pass_viewport: FULL },
         ),
         ("e: mirrored perspective", Camera { clip_from_view: perspective(FULL), world_from_view: mirrored, main_pass_viewport: FULL }),
+        (
+            "f: jittered perspective, a 960x540 viewport at (320, 180) of a 1920x1080 target",
+            Camera { clip_from_view: jittered(perspective(SUB), JITTER, SUB.zw()), world_from_view, main_pass_viewport: SUB },
+        ),
     ];
     for (name, camera) in &cases {
         let (worst, counted) = worst_error(camera, &camera.view());
@@ -311,6 +336,52 @@ fn the_rebuild_gives_the_true_per_pixel_position_change() {
     let (_, reflection) = &cases[4];
     let rotation_only = View { world_from_view: Mat4::from_rotation_translation(turned, mirrored.w_axis.xyz()), ..reflection.view() };
     assert!(worst_error(reflection, &rotation_only).0 > 0.5, "#8261: the mirrored case cannot tell the linear part from a rotation");
+    // And the viewport's origin dropped (`frag_coord.xy / main_pass_viewport.zw`) or added: a
+    // constant shift of the pixel's NDC, so each pixel's ray is another pixel's, and under
+    // perspective its per-pixel change along a tilted plane is off (about 55 % and 109 % here).
+    let (_, sub) = &cases[5];
+    for (origin, what) in [(Vec2::ZERO, "dropped"), (-SUB.xy(), "added")] {
+        let wrong = View { main_pass_viewport: origin.extend(SUB.z).extend(SUB.w), ..sub.view() };
+        assert!(worst_error(sub, &wrong).0 > 0.1, "#8261: the sub-viewport case cannot tell the viewport's origin {what}");
+    }
+}
+
+/// The water reflection's camera as nvforever reflection.rs `update_reflection` builds it: the
+/// main camera mirrored in the water plane y = h, its perspective given the oblique near plane
+/// that keeps only what lies above h + CLIP_MARGIN (1 unit), the main camera's down in its view
+/// space. `mirror * main` stands for the engine's `Transform::from_matrix` of it (the same
+/// matrix to rounding), the scale (1, -1, 1) for `reflection_matrix(Vec3::Y)`. No jitter, no
+/// viewport: the reflection camera has neither.
+///
+/// Its own tolerance, 1 % (the other cases: 0.1 %), over the same planes and the same 50 to
+/// 5,000 units. The oblique near plane costs depth precision far away: depth no longer falls to
+/// 0 with distance but to a value set by the direction (the far plane passes through the
+/// frustum's corner), so the f32 frag z's steps are coarse against its change per unit
+/// distance; every depth-to-position rebuild in this pass has that, not this one alone. An
+/// independent numpy calculation of this case: worst 0.16 % (29 pixels; the planes 50 units
+/// ahead lie under the water and are clipped), up to 0.45 % for cameras within 3 units of this
+/// height, 2 degrees of this yaw and 1 of this pitch; out to 50,000 units 1.8 % (up to 3.6 %).
+/// It grows as the camera nears the water: 1.4 % at 5,000 units 20 units above, 6 % 5 above.
+#[test]
+fn the_rebuild_holds_for_the_water_reflection_camera_with_its_oblique_near_plane() {
+    const CLIP_MARGIN: f32 = 1.0;
+    let looking_down = Quat::from_euler(EulerRot::YXZ, (-37f32).to_radians(), (-30f32).to_radians(), 3f32.to_radians());
+    let main = Mat4::from_rotation_translation(looking_down, EYE);
+    let h = EYE.y - 100.0;
+    let mirror = Mat4::from_translation(Vec3::Y * h) * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0)) * Mat4::from_translation(Vec3::NEG_Y * h);
+    let normal = (looking_down.inverse() * Vec3::NEG_Y).normalize();
+    let reflection = Camera {
+        clip_from_view: oblique(perspective(FULL), normal.extend(h - CLIP_MARGIN - EYE.y)),
+        world_from_view: mirror * main,
+        main_pass_viewport: FULL,
+    };
+    assert!(reflection.world_from_view.determinant() < 0.0);
+    let (worst, counted) = worst_error(&reflection, &reflection.view());
+    assert!(counted >= 20, "#8261 reflection camera: only {counted} pixels drawn 50 to 5,000 units away");
+    assert!(worst < 1e-2, "#8261 reflection camera: the rebuilt per-pixel position change is off by {:.3} %", worst * 100.0);
+    // The case tests the oblique depth row: the plain projection's inverse reads the depth wrong.
+    let plain = View { view_from_clip: perspective(FULL).inverse(), ..reflection.view() };
+    assert!(worst_error(&reflection, &plain).0 > 0.5, "#8261: the reflection case cannot tell the oblique projection from the plain one");
 }
 
 #[test]

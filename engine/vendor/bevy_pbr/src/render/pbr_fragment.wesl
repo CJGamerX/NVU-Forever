@@ -161,7 +161,7 @@ pbr_input.material.uv_transform = uv_transform;
 
 // NVForever parallax UV Jacobian derivatives (#8229): captured in uniform control flow
 // before the per-material DEPTH_MAP_BIT branch so screen-space derivatives stay valid.
-// The position's are of the camera-relative rebuild (#8261, `parallax_camera_relative_position`):
+// The position's derivatives are of the camera-relative rebuild (#8261, `parallax_camera_relative_position`):
 // world-axis change per pixel as before, without the absolute f32 position's steps. Two
 // cases keep `in.world_position`: a forward decal (pbr.wesl moved it onto the surface
 // behind the decal's box, which the frag coord is not on) and a pass that clamps the
