@@ -638,8 +638,12 @@ already worked.
 
 **Checked.** `nvforever` `furniture::tests::a_created_bed_has_a_pose_for_the_plan` (a bed
 placed at run time from an authored FURN record gives its base, place, turn and scale; an
-unknown reference, or no game, gives nothing), the other furniture tests, and clippy. Not
-yet played.
+unknown reference, or no game, gives nothing), the other furniture tests, and clippy.
+
+**Played** on 2026-12-14 (23:08): Sleep on a bed set down still stopped at "no such
+reference". The look-up read the script runtime's stand-in world, which has no references
+that scripts made. The test had made its bed in the runtime's own world, so it never met
+the stand-in. Fixed in change 30.
 
 ### 20. A reference put at the player's eye or in the player's body passes the player
 
@@ -1375,9 +1379,21 @@ did not fly, and pressing B made it "freak out".
 `take_nudged` runs only in the game, so it is checked through the functions above, not on
 its own.
 
+**Played** on 2026-12-14 (22:29): it flies. The owner: "flew cazador, that worked. little
+wonky still". [observed: that play log]
+
+- The ride lasted 59 seconds and covered about 31,000 units.
+- The script's climbs came in 9 bursts. Every one was a step (`moved a step by a script`),
+  and none started the cazador's AI again.
+- Its walk clip (16 to 20 units/s) and its run clip (846 to 955 units/s) took turns as the
+  bursts began and ended.
+- In its last 4 seconds, bloatflies attacked it. It turned alert and calm again 16 times,
+  drawing and putting away each time, until they killed it, and the rider was put off.
+
+Which of these looked wonky is not yet known.
+
 **Known limits.**
 
-- Not yet played.
 - The climb is the script's own: 2 units a frame, so it is faster at a higher frame rate
   [hypothesis: as in the original, where the script also runs each frame].
 - Letting go of Shift or W in the air sets the multiplier back to 1, and the cazador falls
@@ -1438,16 +1454,81 @@ not open up. Using it showed Sleep or Pick up, and picking it up did nothing.
 - Not tested on its own: drawing needs a loaded model with a rig. The marker is the one
   `script_draw.rs` puts, with the same fields, and `object_anims` treats the two the same.
 
+**Played** on 2026-12-14 (23:08): the bed set down unfolds, and Pick up gives it back. The
+owner: "Bed now unfolds correctly and gets put back in inventory upon selecting pickup".
+[observed: that play log] The bed set down (0xFF00002A) logged `drawn (enabled at run
+time), plays Forward from 0.03 s as asked while it was not`. Pick up played Backward at
+05:11:30.811 (UTC), and the bed was deleted, with "Portable Bed added", 3.48 seconds later.
+Its Sleep still did nothing: change 30.
+
 **Known limits.**
 
-- Not yet played.
 - Pick up waits on its 3-second timer while the 3-second fold plays, and the fold's end
-  stops `IsAnimPlaying`. On the plugin's bed the timer won: the bed was deleted 3.08 seconds
-  after the fold began. A bed set down now takes the same path [hypothesis: it wins the same
-  way].
+  stops `IsAnimPlaying`. The timer won on both beds: the plugin's after 3.08 seconds, the
+  bed set down after 3.48 [observed: the play logs above]. Both last 3 seconds, so the order
+  could still go the other way [hypothesis].
 - Its collision does not follow the unfold: a created reference's collision is not posed by
   its groups. The plugin's bed logs `animated collision bodies follow Forward`; the bed set
   down logs no such line [observed: the play logs above].
+
+### 30. The player uses a bed a script set down: it is looked up in the played world
+
+**What.** `engine/nvforever/src/furniture.rs` (`created_pose`, `drive_player`). Change 19's
+look-up of a reference that a script created now reads the played world. The furniture
+system takes the simulation (`SimState`) and swaps its world into the script runtime's
+game for the read (`nvf_play::script::with_world`), as the drawn actors' systems do
+(`creature_pace::on_game`). With no simulation, the runtime's own world is read, as before.
+
+**Why.** The owner's report, 2026-12-14: with change 29, the bed set down "unfolds correctly
+and gets put back in inventory upon selecting pickup, but the sleep function doesn't let
+you sleep in a dropped bed still".
+
+**Evidence.**
+
+- [observed: play log 2026-12-14 23:08 (local time), the Windows build under Proton]
+  - The bed set down (0xFF00002A) unfolded and showed its menu. Sleep was chosen nine times.
+    Each time: `the player uses furniture FF00002A (a script's Activate)`, then `the player
+    cannot use FF00002A: no such reference`.
+  - The bed the plugin places (0xFD0009FA), in the same session, laid the player down and
+    opened the sleep menu.
+- [observed: NVForever's own source]
+  - Outside the scripts' own frame, the script runtime's game holds a stand-in world.
+    `with_world` swaps the played world in only while scripts run.
+  - The player's use of furniture is started after the scripts' frame
+    (`nvforever::furniture::drive_player`). So change 19 read the stand-in, which has none
+    of the references that scripts made. Change 27 met the same stand-in.
+  - Change 19's test made its bed in the runtime's own world, so it never met the stand-in.
+
+**Checked.**
+
+- `nvforever`, changed: `furniture::tests::a_created_bed_has_a_pose_for_the_plan`. It now
+  also asks outside the scripts' frame:
+  - the stand-in world alone does not have the bed;
+  - with the simulation, the bed's base, place, turn and scale are found;
+  - each world is back in its place afterwards.
+- `nvforever`, new: `furniture::tests::the_player_finds_a_bed_a_script_set_down`. It runs
+  the furniture system itself (`drive_player`) as in play: the bed is in the played world,
+  and the runtime holds the stand-in. The plan gets past the bed's place to the next check.
+  That check is "not furniture" here, because the fixture loads no furniture records.
+  Before, it stopped at "no such reference".
+- All 11 `furniture::` tests pass, these two among them.
+- Mutation checks. Each fix was taken out, and its test then failed. Both were built
+  once, each switched on at run time:
+  - `drive_player` passing no simulation: the new system test fails ("no such reference");
+    the helper's test still passes, so the system test is what covers the wiring;
+  - `created_pose` not swapping the played world in: both tests fail.
+
+  With neither switched on, both pass. The file was then put back byte for byte as it was
+  when all 11 passed.
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
+
+**Known limits.**
+
+- Not yet played.
+- Past the bed's place, the plan takes the path that any bed takes: its furniture record,
+  then its model's markers. The plugin's own bed took that path in the same session and
+  slept [observed]. The bed set down is placed by the item's script from that plugin's
+  records [hypothesis: the same checks pass for it].
 
 ## Moved to the nightly (2026-12-13)
 
@@ -1483,7 +1564,7 @@ On the nightly with changes 1 to 16, over the profile's 349 loadable plugins
 
 ## The whole fork, checked (2026-12-13 to 14, Linux)
 
-With changes 1 to 29 in place, on nightly upstream `82dd533`:
+With changes 1 to 30 in place, on nightly upstream `82dd533`:
 
 - `cargo clippy --workspace --all-targets -- -D warnings`, at the root and in `engine/`:
   pass. The only warnings are upstream's vendored `gilrs`.
@@ -1521,6 +1602,8 @@ With changes 1 to 29 in place, on nightly upstream `82dd533`:
   ignored); `nvf-play` `phys::`, `player::`, `ride::`, `dropped::`, `script_events::` and
   `menu::model::` 263 passed (1 ignored), with the three new tests. Clippy at the root and
   in `engine/` clean again.
+- After change 30: `nvforever` `furniture::` 11 passed, with the new system test.
+  Clippy at the root and in `engine/` clean again. Nothing at the root changed.
 - `fnvtool ext report` over the list's 349 plugins: 2,025 of 2,025 script units compiled
   from source, none kept as bytes. `fnvtool ext script-runner --run --udf` over the list's
   545 folders: 82 of 82 Script Runner files and 72 of 72 UDF files compile and run (78 of
@@ -1528,6 +1611,6 @@ With changes 1 to 29 in place, on nightly upstream `82dd533`:
 - The Linux and Windows dists were built from this tree with `tools/new-vegas-uncut/`.
 - Not done: playing the list. Nothing above starts the game with the list's data. The B42
   Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played,
-  Fallout 4 Power Armor Features' uNPCPerks report until change 24 is, the giant cazador's
-  flight until change 28 is, and the portable bed's unfold and Pick up until change 29 is.
-  Changes 25 to 27 were played on 2026-12-14.
+  Fallout 4 Power Armor Features' uNPCPerks report until change 24 is, and Sleep on a
+  portable bed set down until change 30 is. Changes 25 to 29 were played on 2026-12-14;
+  the giant cazador's flight works but is "a little wonky", in a way not yet known.

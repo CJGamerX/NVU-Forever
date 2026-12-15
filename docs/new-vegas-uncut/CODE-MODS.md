@@ -91,9 +91,9 @@ again. Each could become a code mod (route 3) where the API can express it.
 | Script Runner files and user-defined functions (the active mods' loose `NVSE` files) | 1 | 75 Script Runner files and 49 user-defined functions compile; restart, new game and exit ran | 5 |
 | Climbing: the `Climbing` user-defined functions in the game's `Data\NVSE` (no plugin), ClimbingNV.esp (mod folder `Rappel`), ATE_LetMeClimbThat.esp | 1 | All compile; ClimbingNV's wall check `GetVATSFrontAreaFree` is answered; the no-plugin mod's lift is made and its contact check answered | 6, 9, 15 |
 | Another Kick in the Head's dream conversation | 1 | `GetVATSFrontTargetVisible` is answered | 6 |
-| Um Mounts III (`UmMountsIII.esp`) | 2 | Its scripts run headless: buying a mount, getting on, turning, getting off. The mount walks by the movement groups its script plays. The rider stays on it while it walks, kept at the mount's bone, on all four mounts (mole rat, bighorner, giant ant, giant cazador). Chet sells the mounts' deeds from the mod's sack in his store. The giant cazador flies: running lowers its gravity, and holding B lifts it (not yet played) | 25, 26, 27, 28 |
+| Um Mounts III (`UmMountsIII.esp`) | 2 | Its scripts run headless: buying a mount, getting on, turning, getting off. The mount walks by the movement groups its script plays. The rider stays on it while it walks, kept at the mount's bone, on all four mounts (mole rat, bighorner, giant ant, giant cazador). Chet sells the mounts' deeds from the mod's sack in his store. The giant cazador flies: running lowers its gravity, and holding B lifts it (played: it flies, "a little wonky") | 25, 26, 27, 28 |
 | Illyism's rideable creatures ported to NV (`IllyismRideableCreaturesNV.esp`) | 2 | The same; the rider is carried from the mount's character. `RideableCreatureFO3.esp` needs Fallout3.esm and stays off | 25, 27 |
-| NV Animated Portable Bed (`NVxAnimatedPortableBed.esp`) | 2 | Its item sets the bed down; the bed unfolds, Sleep uses it, and Pick up folds it and gives the item back (the unfold and fold not yet played) | 10, 19, 29 |
+| NV Animated Portable Bed (`NVxAnimatedPortableBed.esp`) | 2 | Its item sets the bed down; the bed unfolds, Sleep uses it, and Pick up folds it and gives the item back (unfold and Pick up played; Sleep on a bed set down not yet played) | 10, 19, 29, 30 |
 | Vendor stock that mods place: Another Kick in the Head, Ammo Crafting Schematics, Cowboy Coffee, Classic Fallout Weapons Remastered, Dragonskin Tactical Outfit, Cyberware, AQS Sackful of Hats | 2 | Each puts a container its vendor owns in the vendor's cell (72 containers at 31 vanilla vendors, with Um Mounts III's); the vendors sell from them | 26 |
 | NVU-F Core | 3 | Not yet checked; `build.sh` runs `fnvtool codemod check` on it | `nvuf-core` |
 
@@ -163,11 +163,11 @@ Reported from play later on 2026-12-13, on the build with changes 14 to 16:
 - Fallout 4 Power Armor Features: its Script Runner files now run, and its start-up check
   showed "install itr-NVSE 1.1.0". Fixed, change 17.
 - B42 Melee Bash: the player took the hit indicator, the target nothing. Change 18.
-- NV Animated Portable Bed, set down from the inventory: "Sleep" did nothing. Fixed, change
-  19. "Pick up" worked on the bed the plugin places; on a bed set down it did nothing
-  (found on 2026-12-14, change 29). [observed] The same log shows two beds set down from
-  two clicks on the inventory row half a second apart; whether two were carried is not
-  known.
+- NV Animated Portable Bed, set down from the inventory: "Sleep" did nothing. Change 19
+  looked in the wrong world; fixed in change 30 (found on 2026-12-14). "Pick up" worked on
+  the bed the plugin places; on a bed set down it did nothing (found on 2026-12-14, change
+  29). [observed] The same log shows two beds set down from two clicks on the inventory row
+  half a second apart; whether two were carried is not known.
 - Barter menus small and blank. Not fixed. The menu comes from Vanilla UI Plus
   (`menus\barter_menu.xml`), whose list height is the HUD's `_VUI+ContainerHeight` (420)
   divided into whole rows of the measured font 2 height. Headless (no fonts), the rows
@@ -281,10 +281,26 @@ Reported from play on 2026-12-14 (20:32), with change 27:
   its character away, up to 57 frames in a row, so the cazador stood shaking where it was.
   Its gravity multiplier (0.2 while it runs) changed nothing. Fixed in change 28: a SetPos
   that moves a walking actor a step moves its character and its walk goes on, and
-  SetActorGravityMult now changes how an actor falls. Not yet played.
+  SetActorGravityMult now changes how an actor falls. Played with change 28 (below).
 - NV Animated Portable Bed, set down from the inventory, did not open up. It showed Sleep or
   Pick up, and Pick up did nothing. [observed: the play log of 2026-12-14 00:37] The engine
   drew the bed set down, but not as something the scripts' groups play on. So its unfold
   and its fold never played, and its Pick up waits while the fold plays. Fixed in change 29:
-  a created reference's own groups play, as a placed one's do. Its Sleep was fixed in change
-  19. Not yet played.
+  a created reference's own groups play, as a placed one's do. Its Sleep was thought fixed
+  in change 19; it was not (below). Played with change 29 (below).
+
+Reported from play on 2026-12-14 (22:29 and 23:08), with changes 28 and 29:
+
+- The giant cazador flies. The owner: "flew cazador, that worked. little wonky still".
+  [observed: the play log of 22:29] Every climb the script made was a step, and none
+  started its AI again. What looked wonky is not yet known. Two things the log shows:
+  - its walk and run clips took turns as the climbs began and ended;
+  - in a fight with bloatflies at the end, it turned alert and calm again 16 times in 4
+    seconds, drawing and putting away, until they killed it.
+- The Portable Bed set down unfolds, and Pick up gives it back [observed: the play log of
+  23:08]. The owner: "Bed now unfolds correctly and gets put back in inventory upon
+  selecting pickup".
+- Its Sleep still did nothing: nine tries, each "no such reference". Change 19 looked the
+  bed up in the stand-in world that the script runtime holds outside the scripts' frame,
+  which has no references that scripts made. Fixed in change 30: it is looked up in the
+  played world. Not yet played.

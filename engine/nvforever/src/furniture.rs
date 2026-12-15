@@ -1019,11 +1019,24 @@ struct CreatedPose {
 /// stopped at "no such reference": nothing happened [observed: the owner's play log,
 /// 2026-12-13]. The reference's state holds its base, place, turn and SetScale's scale
 /// (`fnv_game::functions::scale_of`) [design].
-fn created_pose(script: Option<&ScriptState>, reference: u32) -> Option<CreatedPose> {
-    let g = &script?.rt.as_ref()?.game;
+///
+/// NVU-F local change 30: it is read in the played world. The use is asked outside the
+/// scripts' own frame, where the script runtime's game holds a stand-in world with none
+/// of the references scripts made (`nvf_play::script::with_world`), so the bed set down
+/// was still "no such reference" [observed: the owner's play log, 2026-12-14 (23:08)].
+/// The played world (`sim`) is swapped in for the read, as for the drawn actors
+/// (`creature_pace::on_game`); with no simulation, the runtime's own world is the one.
+fn created_pose(script: Option<&mut ScriptState>, sim: Option<&mut SimState>, reference: u32) -> Option<CreatedPose> {
+    fn pose(g: &Game, r: FormId) -> Option<CreatedPose> {
+        let s = g.world.peek(r)?;
+        Some(CreatedPose { base: s.base.0, position: s.pos, rotation_z: s.rot[2], scale: fnv_game::functions::scale_of(g, r) as f32 })
+    }
+    let rt = script?.rt.as_mut()?;
     let r = FormId(reference);
-    let s = g.world.peek(r)?;
-    Some(CreatedPose { base: s.base.0, position: s.pos, rotation_z: s.rot[2], scale: fnv_game::functions::scale_of(g, r) as f32 })
+    match sim {
+        Some(sim) => nvf_play::script::with_world(rt, sim, |rt| pose(&rt.game, r)),
+        None => pose(&rt.game, r),
+    }
 }
 
 /// The player's use of furniture: start it on activation, advance it, end it.
@@ -1043,7 +1056,7 @@ pub fn drive_player(
     mut parts: ResMut<ActorParts>,
     mut models: ModelCtx,
     mut script: Option<ResMut<ScriptState>>,
-    (mut hud, mut rest): (ResMut<nvf_play::activate::HudMessage>, MessageWriter<nvf_play::wait::OpenWait>),
+    (mut hud, mut rest, mut sim): (ResMut<nvf_play::activate::HudMessage>, MessageWriter<nvf_play::wait::OpenWait>, Option<ResMut<SimState>>),
 ) {
     let Some(mut f) = f else { return };
     let dt = time.delta_secs().min(0.1);
@@ -1051,7 +1064,9 @@ pub fn drive_player(
     let who = Who { reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, female: body_state.female().unwrap_or(false) };
     let st = &mut *state_;
     for UseFurniture { reference } in asked.read().copied() {
-        let created = created_pose(script.as_deref(), reference);
+        // NVU-F local change 30: a bed a script set down is in the played world, not in
+        // the runtime's stand-in (`created_pose`).
+        let created = created_pose(script.as_deref_mut(), sim.as_deref_mut(), reference);
         let game = GameAnswers::new(&mut script, who.reference);
         match &mut st.using {
             // Activating the furniture one is on: get up (not under the player's Activate
@@ -1230,30 +1245,96 @@ mod tests {
     use super::*;
     use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
-    /// NVU-F local change 19: a bed a script set down (PlaceAtMe, as NV Animated Portable
-    /// Bed's) gives the furniture plan its base, place, turn and SetScale's scale; a
-    /// reference the game does not hold, or no game, gives nothing [design].
-    #[test]
-    fn a_created_bed_has_a_pose_for_the_plan() {
-        use nvf_play::script::ScriptState;
-        const BED: u32 = 0x0000_0900;
+    /// The base of [`a_made_bed`]: a furniture record of the fixture's plugin.
+    const MADE_BED: u32 = 0x0000_0900;
+
+    /// A bed a script made (PlaceAtMe, as NV Animated Portable Bed's), in the runtime's
+    /// world: at (10, 20, 30), turned 1.5 rad, SetScale 1.3. The runtime and the bed.
+    fn a_made_bed() -> (ScriptState, FormId) {
         let record = |sig: &[u8], flags: u32, id: u32, payload: &[u8]| {
             [sig, &(payload.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], payload].concat()
         };
         let header = [b"HEDR".as_slice(), &12u16.to_le_bytes(), &1.34f32.to_le_bytes(), &0i32.to_le_bytes(), &0x800u32.to_le_bytes()].concat();
         let mut bytes = record(b"TES4", 1, 0, &header);
-        let bed = record(b"FURN", 0, BED, &[]);
+        let bed = record(b"FURN", 0, MADE_BED, &[]);
         bytes.extend([b"GRUP".as_slice(), &((24 + bed.len()) as u32).to_le_bytes(), b"FURN", &0i32.to_le_bytes(), &[0; 8], &bed].concat());
         let plugin = fnv_esm::Plugin::parse(&bytes, "BedFixture.esm".into()).unwrap();
         let mut script = ScriptState::over_plugins(&[plugin]);
         let game = &mut script.rt.as_mut().unwrap().game;
-        let placed = game.world.place(FormId(BED), None, [10.0, 20.0, 30.0], [0.0, 0.0, 1.5], 1).unwrap();
+        let placed = game.world.place(FormId(MADE_BED), None, [10.0, 20.0, 30.0], [0.0, 0.0, 1.5], 1).unwrap();
         game.world.get(placed).unwrap().scale = Some(1.3);
-        let pose = created_pose(Some(&script), placed.0).expect("a pose for the created bed");
-        assert_eq!((pose.base, pose.position, pose.rotation_z), (BED, [10.0, 20.0, 30.0], 1.5));
-        assert!((pose.scale - 1.3).abs() < 1e-6, "{}", pose.scale);
-        assert!(created_pose(Some(&script), 0x00AB_CDEF).is_none());
-        assert!(created_pose(None, placed.0).is_none());
+        (script, placed)
+    }
+
+    /// As in play outside the scripts' own frame: the played world is the simulation's,
+    /// and the runtime's game holds a stand-in world without the references scripts made
+    /// (`nvf_play::script::with_world` swaps them for the scripts).
+    fn outside_the_scripts_frame(script: &mut ScriptState) -> SimState {
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let (forms, refs) = (game.world.forms, game.world.placed);
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        std::mem::swap(&mut game.world, &mut sim.world);
+        sim
+    }
+
+    /// NVU-F local change 19: a bed a script set down (PlaceAtMe, as NV Animated Portable
+    /// Bed's) gives the furniture plan its base, place, turn and SetScale's scale; a
+    /// reference the game does not hold, or no game, gives nothing [design].
+    ///
+    /// NVU-F local change 30: so it does asked outside the scripts' frame, where the
+    /// runtime's game holds a stand-in world: the bed is read in the played world, and
+    /// each world is put back [observed: the owner's play log, 2026-12-14 (23:08)].
+    #[test]
+    fn a_created_bed_has_a_pose_for_the_plan() {
+        let (mut script, placed) = a_made_bed();
+        let check = |pose: Option<CreatedPose>| {
+            let pose = pose.expect("a pose for the created bed");
+            assert_eq!((pose.base, pose.position, pose.rotation_z), (MADE_BED, [10.0, 20.0, 30.0], 1.5));
+            assert!((pose.scale - 1.3).abs() < 1e-6, "{}", pose.scale);
+        };
+        check(created_pose(Some(&mut script), None, placed.0));
+        assert!(created_pose(Some(&mut script), None, 0x00AB_CDEF).is_none());
+        assert!(created_pose(None, None, placed.0).is_none());
+        let mut sim = outside_the_scripts_frame(&mut script);
+        assert!(created_pose(Some(&mut script), None, placed.0).is_none(), "the stand-in world has no made reference");
+        check(created_pose(Some(&mut script), Some(&mut sim), placed.0));
+        assert!(created_pose(Some(&mut script), Some(&mut sim), 0x00AB_CDEF).is_none());
+        assert!(script.rt.as_ref().unwrap().game.world.peek(placed).is_none(), "the stand-in is back in the runtime");
+        assert!(sim.world.peek(placed).is_some(), "the played world is back in the simulation");
+    }
+
+    /// NVU-F local change 30: the player's use of a bed a script set down, asked of the
+    /// furniture system as in play (outside the scripts' frame). The plan finds the bed and
+    /// goes on to its record; here that is the next stop, "not furniture", for the fixture
+    /// loads no furniture records. Before, it stopped at "no such reference" [observed:
+    /// the owner's play log, 2026-12-14 (23:08), five times].
+    #[test]
+    fn the_player_finds_a_bed_a_script_set_down() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut script, placed) = a_made_bed();
+        let sim = outside_the_scripts_frame(&mut script);
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.insert_resource(script)
+            .insert_resource(sim)
+            .insert_resource(crate::outfits::tests::empty_world_data())
+            .insert_resource(Furnishings {
+                bases: HashMap::new(), tree: UseIdles::default(), markers: HashMap::new(), orders: Vec::new(),
+                users: HashMap::new(), stats: Stats::default(), startup: Vec::new(),
+            })
+            .insert_resource(nvf_play::player::Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .init_resource::<Time>()
+            .init_resource::<PlayerSeat>()
+            .init_resource::<PlayerUse>()
+            .init_resource::<BodyOverride>()
+            .init_resource::<nvf_play::control::PlayerControl>()
+            .init_resource::<nvf_play::phys::PhysState>()
+            .init_resource::<crate::player_body::PlayerBody>()
+            .init_resource::<nvf_play::activate::HudMessage>()
+            .add_message::<UseFurniture>()
+            .add_message::<nvf_play::wait::OpenWait>();
+        app.world_mut().write_message(UseFurniture { reference: placed.0 });
+        app.world_mut().run_system_once(drive_player).unwrap();
+        assert_eq!(app.world().resource::<nvf_play::activate::HudMessage>().text(), "You cannot use this (not furniture).");
     }
 
     /// The idle picker asks the game about the actor itself (#5844): its factions and its
