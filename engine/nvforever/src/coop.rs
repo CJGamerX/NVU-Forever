@@ -638,6 +638,7 @@ impl Plugin for CoopPlugin {
                     .after(nvf_play::PlaySet::Physics),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
+            .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
             .add_systems(Update, (track_place, hand_over_on_load, tell_failed_join.after(connect::poll).after(take_events)))
             .add_systems(Update, traps::traps.after(replication::replicate))
@@ -1139,6 +1140,22 @@ impl Coop {
     }
 }
 
+/// The guest an event starts over for the host: one that joined, left, or came back as a
+/// game started again (a crash or restart within the grace keeps its slot, with a new
+/// token: `Event::Restarted`) numbers its invitations and deals from the start again. A
+/// known token's Hello (the host was silent a while) is not that: its session goes on.
+fn guest_started_over(e: &Event, is_host: bool) -> Option<u8> {
+    match *e {
+        Event::Joined { id, .. } | Event::Left(id) | Event::Restarted { id } if is_host && id != 0 => Some(id),
+        _ => None,
+    }
+}
+
+/// A player left or joined: the host forgets its duels, trades and deals (`social::Open`).
+fn forget_player(open: &social::Open, id: u8) {
+    open.forget(id);
+}
+
 /// What the Co-op page shows of this game's lobby. Split screen's lobby for this PC only
 /// (`local_only`) asks for no code until it is opened to online players.
 fn hosting_of(coop: &Coop) -> Hosting {
@@ -1187,6 +1204,14 @@ impl FormCheck for HostForms {
     }
     fn item(&self, form: u32) -> bool {
         self.sig(form).is_some_and(|s| ITEM_SIGS.contains(&s))
+    }
+    fn item_data(&self, form: u32, data: &nvf_coop::repl::ItemData) -> bool {
+        // A mod only in a slot the weapon has (WMI1 to WMI3, bits 1, 2, 4); an owner the
+        // host's data has [design].
+        let slots = nvf_play::coop_social::mod_slots(self.forms, FormId(form));
+        // A magazine only in a weapon.
+        let weapon = self.forms.item(FormId(form)).is_some_and(|i| i.weapon_traits.is_some());
+        data.mods & !slots == 0 && (data.magazine.is_none() || weapon) && data.owner.is_none_or(|o| self.sig(o).is_some())
     }
     fn caravan_card(&self, form: u32) -> bool {
         self.sig(form) == Some(*b"CCRD")
@@ -2225,6 +2250,9 @@ fn take_events(
     let mut notes = Vec::new();
     let mut refusal = None;
     for e in link.events() {
+        if let Some(id) = guest_started_over(&e, is_host) {
+            forget_player(&coop.social_open, id);
+        }
         match e {
             Event::Welcomed(id) => {
                 // Keep this game as the guest's own before the host's world reaches it,
@@ -2249,6 +2277,8 @@ fn take_events(
                     Mismatch::Required(id) => trf("These games disagree on required co-op feature {id}.", &[("id", &id)]),
                 });
             }
+            // (A guest's restart: `guest_started_over` forgot its sessions above.)
+            Event::Restarted { .. } => {}
             Event::Joined { id, name } => {
                 let p = coop.peers.entry(id).or_default();
                 if !name.is_empty() && p.character.is_none() {
