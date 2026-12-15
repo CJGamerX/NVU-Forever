@@ -2,7 +2,7 @@
 //! in the opening): a box in the middle of the screen asking for the character's name,
 //! the name as typed, and Ok (docs/spec-notes/chargen.md §2).
 
-use super::draw::{Align, Ctx, Which, BODY_BASE, BODY_H, LINE_PITCH, THICK};
+use super::draw::{cap_base, first_line, ink_centre_x, Align, Ctx, Which, BODY_BASE, BODY_H, LINE_PITCH, THICK};
 use crate::interface::{amber, at, set_line, u};
 use bevy::prelude::*;
 use crate::ui_pointer::Button;
@@ -211,6 +211,19 @@ pub(crate) fn fit_layout(
     Some((draw_scale, pad))
 }
 
+/// Where the Ok word stands in its button (`ok_x`, `ok_y`, `ok_w`, `ok_h`): its ink in
+/// the middle across, its capitals' middle on the button's down, in either font
+/// (`draw::ink_centre_x`, `draw::cap_base`; the creator's buttons do the same,
+/// `crate::creator::view::button_title`). The nominal top (`ok_y + BUTTON_PAD`) stood
+/// the capitals about 11 units high in the 51-high button, baseline 15 under the top
+/// being the capitals' middle less half their height (#8183).
+fn ok_label_place(face: &crate::interface::Face, ok: &str, ok_x: f32, ok_y: f32, ok_w: f32, ok_h: f32) -> (f32, f32) {
+    let line = first_line(&face.font, ok);
+    let x = ink_centre_x(face, &line, ok_x + ok_w / 2.0, 1.0);
+    let top = cap_base(face, ok_y + ok_h / 2.0, 1.0) - BODY_BASE;
+    (x, top)
+}
+
 /// Spawn the box under `root` (a full-screen node that places its child).
 pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
     let bright = amber(255.0);
@@ -254,14 +267,10 @@ pub fn spawn(root: &mut ChildSpawnerCommands, m: &NameMenu, c: &mut Ctx) {
         if m.hover_ok && m.can_finish() {
             c.outline(p, ok_x, ok_y, ok_w, ok_h, amber(200.0));
         }
-        // Sharp: the word's capitals in the middle of the box (`draw::cap_base`); the game's
-        // font keeps upstream's place, `BUTTON_PAD` down.
-        let ok_top = if c.sharp() {
-            crate::chargen::draw::cap_base(c.face(Which::Body), ok_y + ok_h / 2.0, 1.0) - crate::chargen::draw::BODY_BASE
-        } else {
-            ok_y + BUTTON_PAD
-        };
-        c.text(p, Which::Body, &m.ok, ok_x + ok_w - BUTTON_PAD, ok_top, Align::Right, color);
+        // The word centred in its button in either font (#8183): the hover outline
+        // above is the button's own rect, so the word stands in the middle of it.
+        let (ok_label_x, ok_top) = ok_label_place(c.face(Which::Body), &m.ok, ok_x, ok_y, ok_w, ok_h);
+        c.text(p, Which::Body, &m.ok, ok_label_x, ok_top, Align::Left, color);
         p.spawn((Button, OkButton, at(ok_x, ok_y, ok_w, ok_h)));
     });
 }
@@ -315,5 +324,32 @@ mod tests {
                 assert!(top_px + BOX.y * px_per_u <= view.y * 0.52, "Ok stays above soft keyboard @ {view:?} {scale}");
             }
         }
+    }
+
+    #[test]
+    fn the_ok_word_is_centred_in_its_button_by_its_ink_and_capitals() {
+        use crate::interface::{plain_font, Face};
+        // The game font's way, as in `draw`'s tests: pictures 10 wide, an advance of 7
+        // (3 past the last picture), capitals' ink 22 high (ascent 24, height 26).
+        let mut font = plain_font(31.0, 12.0);
+        for c in b'A'..=b'Z' {
+            font.glyphs[usize::from(c)] = fnv_font::Glyph { uv: [0.0, 0.0, 1.0, 1.0], width: 10.0, height: 26.0, before: 0.0, after: -3.0, ascent: 24.0 };
+        }
+        let face = Face { font, image: None, vector: None };
+        let line = first_line(&face.font, "OK");
+        let (ok_x, ok_y) = (100.0, 200.0);
+        let ok_w = line.width + 2.0 * BUTTON_PAD;
+        let ok_h = BODY_H + 2.0 * BUTTON_PAD;
+        let (x, top) = ok_label_place(&face, "OK", ok_x, ok_y, ok_w, ok_h);
+        // Across: the ink runs from the start to 3 past the advances' end; its middle
+        // is the button's.
+        let (l, r) = super::super::draw::ink_span(&face, &line);
+        assert_eq!((l, r), (0.0, 17.0));
+        assert_eq!(x + (l + r) / 2.0, ok_x + ok_w / 2.0);
+        // Down: the capitals standing on the word's baseline (its top plus BODY_BASE,
+        // where `Ctx::text` puts them) have their middle on the button's middle. The
+        // old nominal top stood them 11.5 high.
+        assert_eq!(crate::chargen::draw::cap_mid(&face, top + BODY_BASE, 1.0), ok_y + ok_h / 2.0);
+        assert_eq!(crate::chargen::draw::cap_mid(&face, ok_y + BUTTON_PAD + BODY_BASE, 1.0), ok_y + ok_h / 2.0 - 11.5);
     }
 }
