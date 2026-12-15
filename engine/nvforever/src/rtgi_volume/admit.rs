@@ -118,9 +118,11 @@ pub(crate) const KNOWN_CRASH_AID: &str = "NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH"
 /// decision, 15 Dec 2026]: `rt-ignore-known-crash=1` (any switch word, `parse_switch`) under
 /// `[Settings]` of NVForever.ini admits an adapter the rule refuses, at the player's own risk (the
 /// graphics device may be lost: the game may crash). A key of the file alone, no row of the page:
-/// read once at the start, never written, off when absent (rtgi_volume.rs `known_crash_key`), as
-/// `cpu-cache-placement` (install-layout.md). In every build, unlike [`KNOWN_CRASH_AID`]. The
-/// greyed rows' note names it (rt_settings.rs `KNOWN_CRASH_NOTE`).
+/// read once before the renderer starts, as the GPU row is, and only by a run that reads the INI
+/// (a `--play` run, or a benchmark with stored settings: rtgi_volume.rs
+/// `known_crash_key_at_start`); never written, off when absent, a value that is no switch word
+/// warned of and off. In every build, unlike [`KNOWN_CRASH_AID`]. The rule's rows name it in their
+/// notes, greyed (rt_settings.rs `KNOWN_CRASH_NOTE`) and stored on (`KNOWN_CRASH_ON_NOTE`).
 pub(crate) const KNOWN_CRASH_KEY: &str = "rt-ignore-known-crash";
 
 /// Why the known-crash rule refuses, for the log lines (the entry's, the window's and the RT

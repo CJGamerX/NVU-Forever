@@ -141,9 +141,11 @@ static KNOWN_CRASH_KEY_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new(
 /// only for a run that reads the INI (`read_ini`: a `--play` run, or a benchmark with stored
 /// settings), as the GPU row and occlusion culling; any other run leaves it off. Never written: a
 /// key of the file alone, no row [design: the pull request author's (spooknik's) decision, 15 Dec
-/// 2026].
-pub(crate) fn known_crash_key_at_start(read_ini: bool) {
-    KNOWN_CRASH_KEY_ON.get_or_init(|| read_ini && key_on(crate::settings::settings_text_at_start().as_deref()));
+/// 2026]. The warning to log once the log is up (main.rs, at `Startup`) for a value that is no
+/// switch word ([`key_of`]); none at a later call.
+pub(crate) fn known_crash_key_at_start(read_ini: bool) -> Option<String> {
+    let (on, warning) = if read_ini { key_of(crate::settings::settings_text_at_start().as_deref()) } else { (false, None) };
+    KNOWN_CRASH_KEY_ON.set(on).ok().and(warning)
 }
 
 /// Whether the player's [`KNOWN_CRASH_KEY`] is on for this run; off before
@@ -152,10 +154,16 @@ pub(crate) fn known_crash_key() -> bool {
     KNOWN_CRASH_KEY_ON.get().copied().unwrap_or(false)
 }
 
-/// Whether [`KNOWN_CRASH_KEY`] is on in `[Settings]` of `ini` (an INI's text; none: no file): a
-/// switch word (`parse_switch`); off when absent, under another section or not a switch word.
-fn key_on(ini: Option<&str>) -> bool {
-    ini.and_then(|t| fnv_install::ini_get(t, nvf_play::settings::SECTION, KNOWN_CRASH_KEY)).and_then(|v| nvf_play::settings::parse_switch(&v)).unwrap_or(false)
+/// Whether [`KNOWN_CRASH_KEY`] is on in `[Settings]` of `ini` (an INI's text; none: no file), and
+/// the warning for a value that is no switch word (`parse_switch`), worded as cpu_placement.rs's
+/// for its key: on with a switch word for on; off when absent, under another section, a word for
+/// off, or no switch word (then warned of).
+fn key_of(ini: Option<&str>) -> (bool, Option<String>) {
+    let Some(v) = ini.and_then(|t| fnv_install::ini_get(t, nvf_play::settings::SECTION, KNOWN_CRASH_KEY)) else { return (false, None) };
+    match nvf_play::settings::parse_switch(&v) {
+        Some(on) => (on, None),
+        None => (false, Some(format!("ray-traced lighting: [Settings] {KNOWN_CRASH_KEY}={v} not understood (1 or 0); off"))),
+    }
 }
 
 /// Whether the exterior window's driver (#3009 exterior S4) may work on this device: the entry's

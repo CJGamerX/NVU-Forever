@@ -604,13 +604,13 @@ pub(crate) const REFUSED_NOTE: &str = "{why}, so this does nothing. It can be tu
 /// and the player's way back, the file key that admits the adapter anyway at their own risk
 /// (rtgi_volume/admit.rs `KNOWN_CRASH_KEY`; no row of the page) [design: the pull request
 /// author's (spooknik's) decision, 15 Dec 2026]. Our words, within the notes' budget.
-pub(crate) const KNOWN_CRASH_NOTE: &str = "Off for a known crash on this graphics driver. At your own risk (the game may crash), {key}=1 under [Settings] in NVForever.ini allows it.";
+pub(crate) const KNOWN_CRASH_NOTE: &str = "Off for a known crash on this graphics driver. At your own risk (the game may crash), {key}=1 under [Settings] in NVForever.ini allows it from the next start.";
 
 /// The note of a row stored on while the known-crash rule refuses its feature, in place of
 /// [`REFUSED_NOTE`]: its "not on again" would be untrue, since the player's key admits the adapter
 /// at the next start, so the key is named here too (as [`KNOWN_CRASH_NOTE`]). Our words, within
 /// the notes' budget.
-pub(crate) const KNOWN_CRASH_ON_NOTE: &str = "Off on this graphics driver (known crash), so this does nothing. At your own risk (the game may crash), {key}=1 under [Settings] in NVForever.ini allows it.";
+pub(crate) const KNOWN_CRASH_ON_NOTE: &str = "Off on this graphics driver (known crash), so this does nothing. At your own risk, {key}=1 under [Settings] in NVForever.ini allows it from the next start.";
 
 /// [`REFUSED_NOTE`] for a refused row that is `on`, in the language shown, or `None` (the row's
 /// own note) while it is off or the feature was not refused. The known-crash rule's own notes,
@@ -1020,7 +1020,7 @@ mod tests {
         assert_eq!(refused_note(Answer::NoRayTracing, true).as_deref(), Some("No ray tracing on this GPU, so this does nothing. It can be turned off, not on again."));
         assert_eq!(
             refused_note(Answer::KnownCrash, true).as_deref(),
-            Some("Off on this graphics driver (known crash), so this does nothing. At your own risk (the game may crash), rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it."),
+            Some("Off on this graphics driver (known crash), so this does nothing. At your own risk, rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it from the next start."),
             "#8069: no \"not on again\": the player's key admits it at the next start"
         );
 
@@ -1169,9 +1169,10 @@ mod tests {
     }
 
     /// #8069, the player's override (15 Dec 2026): a row the known-crash rule greys names the file
-    /// key that admits the adapter anyway, at the player's own risk, within the notes' budget (no
-    /// command-line switch in it); while on, the row keeps the refusal's note; other refusals keep
-    /// the row's own note while off. With the key set the rule is not heard at the start
+    /// key that admits the adapter anyway from the next start, at the player's own risk, within
+    /// the notes' budget (no command-line switch in it); while on, the row gets its own note
+    /// ([`KNOWN_CRASH_ON_NOTE`], a_known_crash_row_stored_on_names_the_players_key); other refusals
+    /// keep the row's own note while off. With the key set the rule is not heard at the start
     /// ([`known_crash_at_start`]), so the rows are not greyed for it, whatever they store.
     #[test]
     fn a_known_crash_note_names_the_players_key() {
@@ -1179,7 +1180,7 @@ mod tests {
         let note = refused_note(Answer::KnownCrash, false).expect("a greyed row's note");
         assert_eq!(
             note,
-            "Off for a known crash on this graphics driver. At your own risk (the game may crash), rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it."
+            "Off for a known crash on this graphics driver. At your own risk (the game may crash), rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it from the next start."
         );
         assert!(note.contains(&format!("{key}=1")) && note.contains("NVForever.ini") && note.contains("own risk"), "{note}");
         assert_eq!(nvf_play::settings::note_over_budget(&note), None, "{note}");
@@ -1198,6 +1199,10 @@ mod tests {
         add_rows(&mut app, "Graphics");
         for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
             heard(f, Answer::Unknown);
+        }
+        assert_eq!(hear_at_start(rule_of(AMD, IntegratedGpu, true, false, false, false), false), None, "no ray queries: nothing said");
+        for f in [Feature::Bounce, Feature::Outdoors, Feature::Effects] {
+            assert_eq!(answer(f), Answer::Unknown, "{f:?}: no ray queries, nothing heard at the start");
         }
         let line = hear_at_start(rule_of(AMD, IntegratedGpu, true, false, false, false), true).expect("the refusal's line");
         assert!(line.contains("#8069") && line.contains("greyed"), "{line}");

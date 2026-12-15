@@ -77,18 +77,20 @@ same cell is another visit, and so is a load.
    word) under `[Settings]` of NVForever.ini, in every build. A key of the file alone, no row of the
    page: read once before the renderer starts (`rtgi_volume.rs` `known_crash_key_at_start`) and only
    by a run that reads the INI (a `--play` run, or a benchmark with stored settings), as the GPU
-   row; never written, off when absent. With it the rule answers `Overridden(Key)` and nothing is
-   refused for it: the rows are not greyed, and each feature that is admitted says so, apart from
-   the developer aid's line, `rtgi entry: the device: the known-crash rule (issue #8069) names this
-   adapter, admitted anyway by the player's rt-ignore-known-crash=1 in NVForever.ini, at their own
-   risk (the device may be lost)` (the window's and the RT effects' the same way, and once at the
-   start `ray-traced lighting: ...; the rows are not greyed for it`). On any other adapter the key
-   changes nothing. Without it, the rule's rows name it in their note, in place of the row's own
-   description: greyed (off), `Off for a known crash on this graphics driver. At your own risk (the
-   game may crash), rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it.`
+   row; never written, off when absent; a value that is no switch word is off, with one warning at
+   the start, `ray-traced lighting: [Settings] rt-ignore-known-crash=<value> not understood (1 or
+   0); off`. With it the rule answers `Overridden(Key)` and nothing is refused for it: the rows are
+   not greyed, and each feature that is admitted says so, apart from the developer aid's line, `rtgi
+   entry: the device: the known-crash rule (issue #8069) names this adapter, admitted anyway by the
+   player's rt-ignore-known-crash=1 in NVForever.ini, at their own risk (the device may be lost)`
+   (the window's and the RT effects' the same way, and once at the start `ray-traced lighting: ...;
+   the rows are not greyed for it`). On any other adapter the key changes nothing. Without it, the
+   rule's rows name it in their note, in place of the row's own description: greyed (off), `Off for
+   a known crash on this graphics driver. At your own risk (the game may crash),
+   rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it from the next start.`
    (rt_settings.rs `KNOWN_CRASH_NOTE`); stored on, still live so it can be turned off, `Off on this
-   graphics driver (known crash), so this does nothing. At your own risk (the game may crash),
-   rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it.` (`KNOWN_CRASH_ON_NOTE`).
+   graphics driver (known crash), so this does nothing. At your own risk, rt-ignore-known-crash=1
+   under [Settings] in NVForever.ini allows it from the next start.` (`KNOWN_CRASH_ON_NOTE`).
 
    Developer aid: `NVF_PLAY_DEBUG_RTGI_ADMIT_KNOWN_CRASH=1` admits such an adapter anyway, to study
    the crash (a line says so once the device is then admitted, naming the aid; where both are set
