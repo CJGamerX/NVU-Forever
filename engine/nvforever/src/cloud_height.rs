@@ -18,7 +18,7 @@
 //! - **Size** [design]: the clouds keep their real size: the maps' spans
 //!   (`ARCHETYPE_WORLD_SPAN`) do not scale with the height, so higher clouds read smaller from
 //!   the ground and more of them are in view.
-//! - **The steps** [design: chosen by the fork's owner from stills at a plain (Goodsprings) and
+//! - **The steps** [design: chosen by the contributor from stills at a plain (Goodsprings) and
 //!   on a peak, 14 Dec 2026, not from real cloud-base heights]: Default 1x (today's picture, bit
 //!   for bit), High 1.5x, Higher 2.5x, Highest 4x ([`CHOICES`]).
 //! - **Live** [design]: the height in force is a resource ([`CloudHeight`]), not read once at the

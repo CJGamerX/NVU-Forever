@@ -5281,12 +5281,12 @@ and names its functions `vc_m2_*`); a run draws with it and nothing else.
     shipped and removed from the code: rain shafts under the deck, a pale band low on the sky under a
     high-cover deck and a glow of the deck around a lightning strike (the scene's lightning flash and the
     clouds' broad flash light are as before).
-  - *Cloud height* [design, decided by the fork's owner on 14 Dec 2026; #4727 part B] (cloud_height.rs;
+  - *Cloud height* [design: chosen by the contributor, 14 Dec 2026; #4727 part B] (cloud_height.rs;
     the Graphics row `cloud-height`, right after Volumetric clouds): the archetype slab's base stands
     `factor` times as high over the ground reference as the cloud shadows' plane does (20,000 units),
     the raise `(factor - 1) x 20,000` added to the weather's lift (`archetype_plane`). Default is 1 (the
     values of before the row bit for bit: test `the_default_cloud_height_keeps_the_plane_of_before_bit_for_bit`),
-    High 1.5, Higher 2.5, Highest 4 [design: chosen by the fork's owner from stills at a plain
+    High 1.5, Higher 2.5, Highest 4 [design: chosen by the contributor from stills at a plain
     (Goodsprings) and on a peak, 14 Dec 2026, not from real cloud-base heights]. Only this march moves: the refined march (Volumetric
     clouds without Physical lighting) keeps the shadows' plane, and the row is greyed while the
     archetype clouds are not drawn (Volumetric clouds Off, or Physical lighting not in force this run;
