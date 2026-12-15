@@ -41,7 +41,8 @@ same cell is another visit, and so is a load.
    2.6 s, and a first visit ran out of its limit waiting for them.
 
    **The known-crash rule (#8069).** [design: the pull request author's (spooknik's) decision, 14
-   Dec 2026, a stopgap; the player's override, 15 Dec 2026] After the ray queries (the device's
+   Dec 2026, a stopgap; the player's override, 15 Dec 2026; the maintainer's decision on pull
+   request #8156, 15 Dec 2026: off by default on these GPUs, with a player's override] After the ray queries (the device's
    features, which make nothing; a device without them is refused as before and the rows say no ray
    tracing) and before the rest of stage one and the kernels, the adapter is asked whether it is
    AMD's (PCI vendor 0x1002), integrated, and driven by AMD's own Windows driver, recognised as a

@@ -168,7 +168,9 @@ impl DriverRule {
 }
 
 /// The known-crash rule (#8069), a stopgap [design: the pull request author's (spooknik's)
-/// decision, 14 Dec 2026; the player's override, [`KNOWN_CRASH_KEY`], 15 Dec 2026]:
+/// decision, 14 Dec 2026; the player's override, [`KNOWN_CRASH_KEY`], 15 Dec 2026; the
+/// maintainer's decision on pull request #8156, 15 Dec 2026: off by default on these GPUs,
+/// with a player's override]:
 /// the bounce light and what needs it (the entry's stage one, the exterior window's and the RT
 /// effects', and the four rows: rt_settings.rs `hear_known_crash`) is refused where the adapter is
 /// AMD's (`vendor` [`AMD`]), integrated (`device_type`), and the driver is AMD's own Windows
