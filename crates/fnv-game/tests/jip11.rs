@@ -290,13 +290,14 @@ fn condition_penalties_honor_stewie_tweaks_and_script_overrides() {
         }
     };
 
-    // Default penalty 1.0: share = 1 - (0.5 - 0.2) * 1.0 = 0.7 -> DR 7.0, DT 3.5.
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 7.0).abs() < 1e-6);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 3.5).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 7.0).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 3.5).abs() < 1e-6);
+    // Default penalty 1.0: share = 1 - (0.5 - 0.2) * 1.0 * 0.8 = 0.76 -> DR 7.6, DT 3.8
+    // (the original's slope, #7272).
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 7.6).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 3.8).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 7.6).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 3.8).abs() < 1e-6);
 
-    // Stewie's bCustomArmorConditionPenalty (0.0 -> no penalty, 2.0 -> doubled slope).
+    // Stewie's bCustomArmorConditionPenalty (0.0 -> no penalty, 2.0 -> doubled slope: 1 - 0.3 * 1.6 = 0.52).
     g.tweaks.armor_condition_penalty = 0.0;
     assert_eq!(n(&mut g, "SetArmorConditionPenalty"), 0.0);
     assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 10.0).abs() < 1e-6);
@@ -306,17 +307,17 @@ fn condition_penalties_honor_stewie_tweaks_and_script_overrides() {
 
     g.tweaks.armor_condition_penalty = 2.0;
     assert_eq!(n(&mut g, "SetArmorConditionPenalty"), 2.0);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 4.0).abs() < 1e-6);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 2.0).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 4.0).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 2.0).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 5.2).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 2.6).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 5.2).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 2.6).abs() < 1e-6);
 
     // Explicit script SetArmorConditionPenalty overrides the tweak default.
     assert_eq!(n(&mut g, "SetArmorConditionPenalty 0.5"), 2.0);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 8.5).abs() < 1e-6);
-    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 4.25).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 8.5).abs() < 1e-6);
-    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 4.25).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDR") - 8.8).abs() < 1e-6);
+    assert!((inv_eff(&mut g, "GetArmorEffectiveDT") - 4.4).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDR") - 8.8).abs() < 1e-6);
+    assert!((n(&mut g, "player.GetActorTotalArmorDT") - 4.4).abs() < 1e-6);
 
     // Extreme multiplier clamps effective DR/DT at 0.0 instead of going negative.
     q(&mut g, "SetArmorConditionPenalty 5.0");

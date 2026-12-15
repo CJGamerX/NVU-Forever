@@ -11,7 +11,7 @@ expect = [
   { re = 'console: GetDead on .*>> 1\.00', label = "Ringo is dead" },
   { re = 'resurrect: 0x00104C7D \(GSRingo\) alive again \(animate 0\): its (ragdoll|death pose) taken away', label = "his corpse is taken away" },
   { re = 'console: GetDead on .*>> 0\.00', label = "Ringo is alive" },
-  { re = 'console: GetItemCount on .*>> 2\.00', label = "one Stimpak taken from the corpse, two still carried alive (capture rs1)" },
+  { re = 'console: GetItemCount on .*>> 2\.00', label = "one Stimpak taken from the corpse, two still carried alive (capture rs1)", known_failing = "#7395: o43 (2026-12-13, #7739) saw ResurrectActor 0 take back what a placed reference was given (Easy Pete's 123 caps), and ours follows it since; rs1 saw Ringo keep given Stimpaks under the same flag. The two captures disagree; observer check 7395-resurrect-actor-items-and-picks step 4 repeats rs1" },
   { re = 'resurrect: 0x00104C7D drawn standing again [\d.]+ s after, package \S', label = "drawn standing, running a package" },
 ]
 order = [[{ re = 'GetDead on .*>> 1\.00' }, { re = 'resurrect: 0x00104C7D \(GSRingo\) alive again' }, { re = 'resurrect: 0x00104C7D drawn standing again' }]]

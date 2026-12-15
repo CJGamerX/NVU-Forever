@@ -68,7 +68,10 @@ Every non-2xx answer has the body `{"error": "<code>", "message": "<text for the
   approximate per location and only a soft first check; its 429 is the JSON error body
   `rate_limited` with `Retry-After: 60`. One lobby also answers at most one info lookup a
   second (#3795 section 5), whoever asks; past that, the same JSON body with `Retry-After: 1`.
-  The stand-in has no limit.
+  The stand-in has no rate limit. It does cap what it holds (#7910): past its lobby cap a
+  create, and past its per-lobby socket cap a socket upgrade, get the same JSON
+  `rate_limited` body. `nvf-signal-server` adds `Retry-After: 5`, and answers a connection past
+  its connection caps the same way.
 
 ### `GET /v1/lobbies/{code}/ws`: the lobby socket
 

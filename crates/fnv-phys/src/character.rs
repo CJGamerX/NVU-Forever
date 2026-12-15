@@ -1812,9 +1812,14 @@ impl PhysWorld {
             // Walked off an edge: the keys held now decide the air target.
             c.air_full = !air::is_zero(key);
             c.air_time = 0.0;
-            c.walked_off_z = Some(c.feet[2]);
+            // A launch (a mod's upward velocity or impulse) is not a walk off: taken for
+            // one, its fall back was pulled onto the ground it left once within
+            // `step_height` of it, the arc's last third lost in one step (#8100).
+            if !launched_up {
+                c.walked_off_z = Some(c.feet[2]);
+            }
         }
-        if c.grounded || jumping || c.swimming {
+        if c.grounded || jumping || launched_up || c.swimming {
             c.walked_off_z = None;
         }
         let top = c.air_top_z.unwrap_or(c.feet[2]);

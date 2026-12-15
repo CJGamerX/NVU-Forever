@@ -164,17 +164,32 @@ fn jip_caps_each_pieces_wear_from_one_hit() {
 #[test]
 fn worn_armour_protects_less() {
     let f = forms();
-    // Full DT and DR down to half condition, then 1 − (0.5 − condition): half at zero
-    // (GECK wiki SetArmorConditionPenalty).
-    assert!([(1.0, 1.0), (0.5, 1.0), (0.3, 0.8), (0.0, 0.5)].iter().all(|&(c, m)| close(condition::armor_mult(c), m)));
-    // The Custom Armor Condition Penalty tweak: x2 runs to none at zero, x0 keeps it all.
-    assert!([(0.5, 1.0), (0.3, 0.6), (0.0, 0.0)].iter().all(|&(c, m)| close(condition::armor_mult_with(c, 2.0), m)));
+    // Full DT and DR down to half condition, then 1 − (0.5 − condition) × 0.8: 60 % at
+    // zero (GECK wiki SetArmorConditionPenalty's shape, the original's slope, #7272).
+    assert!([(1.0, 1.0), (0.5, 1.0), (0.3, 0.84), (0.0, 0.6)].iter().all(|&(c, m)| close(condition::armor_mult(c), m)));
+    // The Custom Armor Condition Penalty tweak: x2 runs to a fifth at zero, x2.5 to none,
+    // x0 keeps it all.
+    assert!([(0.5, 1.0), (0.3, 0.68), (0.0, 0.2)].iter().all(|&(c, m)| close(condition::armor_mult_with(c, 2.0), m)));
+    assert!(close(condition::armor_mult_with(0.0, 2.5), 0.0));
     assert!(close(condition::armor_mult_with(0.0, 0.0), 1.0));
     let (dt, _) = f.armor_values_worn(&[(SUIT, 1.0), (HELMET, 1.0)]);
     assert!(close(dt, 11.0));
     assert_eq!([0.0, 0.002, 0.456, 0.999, 1.0].map(condition::percent), [0, 1, 46, 99, 100]);
     assert_eq!(f.armor_values_worn(&[(SUIT, 1.0), (HELMET, 1.0)]), f.armor_values(&[SUIT, HELMET]));
-    // A suit at zero gives half its 6; a helmet at half condition all its 5.
+    // A suit at zero gives 60 % of its 6; a helmet at half condition all its 5.
     let (dt, _) = f.armor_values_worn(&[(SUIT, 0.0), (HELMET, 0.5)]);
-    assert!(close(dt, 3.0 + 5.0));
+    assert!(close(dt, 3.6 + 5.0));
+}
+
+/// The original's worn Leather Armor, Reinforced (DT 10, health 250) at 125, 62 and 1
+/// health: DT 10, 8 and 6 on its Pip-Boy card, 8.0 and 6.0 in the heading after a
+/// re-equip [observed: #7272, capture `o299_hover`].
+#[test]
+fn worn_armour_keeps_the_originals_dt_below_half_condition() {
+    let at = |health: f32| 10.0 * condition::armor_mult(health / 250.0);
+    for (health, card, heading) in [(250.0, 10, 10.0), (125.0, 10, 10.0), (62.0, 8, 8.0), (1.0, 6, 6.0)] {
+        let dt = at(health);
+        assert_eq!(dt.round() as i32, card, "card at {health} health: {dt}");
+        assert_eq!(format!("{dt:.1}"), format!("{heading:.1}"), "heading at {health} health");
+    }
 }
