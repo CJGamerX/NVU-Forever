@@ -994,14 +994,15 @@ fn the_jacobian_shift_handles_rocks_stretch_flips_and_fallback() {
 }
 
 /// #8261: the Jacobian's position derivatives are taken of a camera-relative rebuild (frag
-/// coord and depth through `view_from_clip`, rotated to world axes with no translation), not
+/// coord and depth through `view_from_clip`, to world axes by the linear part of
+/// `world_from_view`, no translation), not
 /// of the absolute f32 `in.world_position`, whose steps (0.0078 units at x ~ 70,000) left
 /// close-up relief edges serrated after #8233. Captured where they were: top level, before
 /// the DEPTH_MAP_BIT branch.
 #[test]
 fn the_parallax_jacobian_takes_camera_relative_derivatives() {
     let frag = include_str!("../../../vendor/bevy_pbr/src/render/pbr_fragment.wesl");
-    let why = "#8261: an absolute f32 world position steps 0.0078 units at x ~ 70,000, so its per-pixel differences close up are off by tens of percent";
+    let why = "#8261: an absolute f32 world position steps 0.0078 units at x ~ 70,000, so its per-pixel differences close up can be off by tens of percent";
     assert!(!frag.contains("dpdx(in.world_position") && !frag.contains("dpdy(in.world_position"), "{why}");
     assert!(frag.contains("let parallax_dp_dx = dpdx(parallax_p);") && frag.contains("let parallax_dp_dy = dpdy(parallax_p);"), "{why}");
     let rebuild = frag.split_once("fn parallax_camera_relative_position(frag_coord: vec4<f32>) -> vec3<f32> {").expect("the rebuild").1;

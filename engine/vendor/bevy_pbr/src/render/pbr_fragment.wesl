@@ -33,16 +33,21 @@ import package::render::pbr_bindings::material_indices;
 
 // NVForever parallax Jacobian precision (#8261): the fragment's position relative to the
 // camera, on world axes, rebuilt from its frag coord and depth. `in.world_position` is
-// absolute f32 with no render origin: at x ~ 70,000 one f32 step is 0.0078 units, a few
-// hundredths of a unit per pixel close up, so its per-quad differences were off by tens of
-// percent (serrated relief edges, #8233). The rebuild has no large number in it: the frag
+// absolute f32 with no render origin: at x ~ 70,000 one f32 step is 0.0078 units against a
+// few hundredths of a unit per pixel close up, so its per-quad differences can be off by tens
+// of percent; the serrated close-up relief edges since #8233 went away with this rebuild
+// [observed 2026-12-15, vendor/README.md]. The rebuild has no large number in it: the frag
 // coord and depth are rasterizer interpolants of the triangle's plane, `view_from_clip` is
 // the inverse of the same (jittered, if TAA/DLSS/FSR jitter) `clip_from_view` the vertex
 // stage projected with (bevy_render view/mod.rs), perspective (reverse-Z infinite) or
-// orthographic alike, and the view-to-world step is the rotation only (w = 0). The frag
-// coord is read against `main_pass_viewport` (the upscalers' render size, else the
-// viewport, as clustered_forward.wesl does), not `viewport`. About 30 ALU ops per fragment
-// of a mesh with tangents and UVs; no texture read.
+// orthographic alike, and the view-to-world step is the linear part of `world_from_view`
+// (w = 0, no translation): a rotation for an ordinary camera, a reflection for the mirrored
+// water reflection camera, either way the map from view-space to world-space offsets. The
+// frag coord is read against `main_pass_viewport` (the upscalers' render size, else the
+// viewport, as clustered_forward.wesl does), not `viewport`. About 40 ALU ops per fragment
+// of a mesh with tangents and UVs (2 sub + 2 div for uv, 4 for uv_to_ndc, 16 for the mat4
+// times vec4, 4 for the divide by w, 9 for the 3x3 linear part); no texture read.
+// nvf-shader-tests parallax_jacobian.rs mirrors these lines on the CPU.
 fn parallax_camera_relative_position(frag_coord: vec4<f32>) -> vec3<f32> {
     let uv = (frag_coord.xy - view.main_pass_viewport.xy) / view.main_pass_viewport.zw;
     return direction_view_to_world(position_ndc_to_view(vec3(uv_to_ndc(uv), frag_coord.z)));
