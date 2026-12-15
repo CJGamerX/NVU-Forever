@@ -212,7 +212,7 @@ impl Material for WaterMaterial {
         // bed's (and within the lighting's distance tolerance of shallow water), so it does
         // not read them (ssao_lighting.rs).
         nvf_assets::ambient_occlusion_opt_out(descriptor);
-        if !cfg!(target_os = "android") {
+        if water_seen_buffer_enabled() {
             if let Some(fragment) = descriptor.fragment.as_mut() {
                 fragment.shader_defs.push(WATER_SEEN_BUFFER_DEF.into());
             }
@@ -226,6 +226,13 @@ impl Material for WaterMaterial {
         }
         Ok(())
     }
+}
+
+/// Whether `WaterMaterial` binds and increments the fragment `water_seen` GPU visibility
+/// counter SSBO (`NVF_WATER_SEEN_BUFFER`). Disabled on Android so water preserves hardware
+/// TBDR Early-Z and executes without `OpKill` (#7983).
+pub(crate) const fn water_seen_buffer_enabled() -> bool {
+    !cfg!(target_os = "android")
 }
 
 /// Enables the fragment read-write `water_seen` visibility counter SSBO and software

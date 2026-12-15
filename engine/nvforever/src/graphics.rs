@@ -2207,15 +2207,22 @@ mod tests {
 
     #[test]
     fn water_mirror_is_vanilla_and_can_be_switched_off() {
-        assert!(Graphics::preset(Preset::Vanilla).water_mirror && Graphics::preset(Preset::Enhanced).water_mirror);
+        let default_mirror = !cfg!(target_os = "android");
+        assert_eq!(Graphics::preset(Preset::Vanilla).water_mirror, default_mirror);
+        assert_eq!(Graphics::preset(Preset::Enhanced).water_mirror, default_mirror);
         assert!(default_water_mirror_for(false));
         assert!(!default_water_mirror_for(true));
         let off = Graphics::only(&["no-water-mirror".into()]).expect("no-water-mirror");
         assert!(!off.water_mirror);
         assert_eq!(off.describe(), "light glow, no mirrored water");
+        let on = Graphics::only(&["water-mirror".into()]).expect("water-mirror");
+        assert!(on.water_mirror);
         let mut g = Graphics::preset(Preset::Vanilla);
         *g.switch("water-mirror").expect("settings key") = false;
         assert_eq!(g, off);
+        let mut g_on = Graphics::preset(Preset::Vanilla);
+        *g_on.switch("water-mirror").expect("settings key") = true;
+        assert_eq!(g_on, on);
     }
 
     #[test]
