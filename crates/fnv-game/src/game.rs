@@ -1172,6 +1172,10 @@ pub struct PlayerState {
     /// Absent in saves from before #2467 (`Game::date_crimes`).
     #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
     pub crime_enemy_since: BTreeMap<FormId, f64>,
+    /// Witnesses of a theft trying to take the item back before they attack
+    /// (`crate::crime::TakeBack`, #5551). Absent in older saves: none going on.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty", default)]
+    pub take_backs: BTreeMap<FormId, crate::crime::TakeBack>,
 }
 
 /// A jump of the clock a script made ([`Game::hour_jump`]): GameHour before the first
