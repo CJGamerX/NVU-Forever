@@ -27,24 +27,24 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.3.1 `luau_host.wasm` was built on Linux (Ubuntu 24.04) for
-`wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 (combining the `pad-input`
-import from #8005 and the `coop-net` Luau bindings from #7620). It contains
-2,358,339 bytes (SHA-256
-`3a9c9df21e14947bc74f2ddc57f10f644c01d75ac8b36c620be0e41b252ac5cd`).
-See <https://github.com/LootJunkieAzza/NVForever/actions/runs/49516622418>.
-The prior `main` baseline
-(`bf0d0f81e91`, 2,311,565 bytes, SHA-256
-`cad10977be368576866c7e39ff88cd44f8af202c542557ad10ae4e9317ce4554`) was built on
-Linux for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 across two
-byte-identical runs at
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1>
-and
-<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>
-(rebuilt for the 0.3 world's `pad-input` import, #8005; the earlier bytes came
-from <https://github.com/jojokengly/NVForever/actions/runs/49022519138> and
-<https://github.com/jojokengly/NVForever/actions/runs/49022515037>; the prior
-#7620 Linux run before #8005 was
+The bundled API 0.3.1 `luau_host.wasm` was built locally for `wasm32-wasip2`
+with Rust 1.100.1 and WASI SDK 34.0 (combining the API 0.3.1 world, acoustics,
+and rig extensions from #7509–#7511, the `pad-input` import from #8005, and the
+`coop-net` Luau bindings from #7620). It contains 2,556,467 bytes (SHA-256
+`8e723a409d8f4831d539295d1b2cac5f5eb97a1db039f8e87fe3b50eb7cff5d2`); Linux
+`codemod-wasm` CI (Ubuntu 24.04) will produce the reproducible drop-in artifact
+after push if Linux output differs. The prior `main` baseline (`3a89aa1b509`,
+#7511, 2,510,188 bytes, SHA-256
+`c6e047c2b9484389eb00cfc949561a4c57e6793e7f070bb3bff07e69139fe2f4`) was built on
+Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1
+and WASI SDK 34.0 in run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49506311024>,
+incorporating the 0.3 world's `pad-input` import (#8005, earlier Linux CI bytes
+from <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1>
+and <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>)
+and the API 0.3.1 world, acoustics, and rig extensions (prior #7620 Linux CI
+runs before the 0.3.1 merge:
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49516622418> and
 <https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>).
 The locked dependency graph is unchanged. The earlier link-map observations
 below apply to the earlier API 0.3 baseline.

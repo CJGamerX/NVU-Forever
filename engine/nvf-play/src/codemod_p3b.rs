@@ -9,6 +9,9 @@
 use bevy::prelude::*;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
+pub use fnv_codemod::phase3_1_world::{
+    Arrival, EnvironmentKind, EnvironmentSpec, ExtensionEvent, FailureReason, TravelState,
+};
 use fnv_codemod::phase3a::EventV03;
 use fnv_codemod::phase3b::{
     DoorPortalSpec, InteriorCellSpec, NavmeshRegionSpec, Phase3bAction, Phase3bCommand,
@@ -23,6 +26,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::{Location, Travel};
+mod scene;
+use fnv_codemod::phase3b::{FacialVoice, Interaction, MotionState};
 
 /// Saved exterior position so exiting a Zero-ESP interior (or unloading the mod
 /// while the player is inside) always returns the player to valid exterior ground.
@@ -33,6 +38,30 @@ pub struct ExteriorReturnPoint {
     pub heading_deg: f32,
 }
 
+/// Dedicated synthetic collider FormID for the active Zero-ESP interior shell mesh.
+pub const INTERIOR_SHELL_COLLIDER_FORM_ID: u32 = 0xFE7F_BFF0;
+
+/// Terminal travel tickets remain queryable for up to 30 seconds unless released earlier.
+const TRAVEL_TERMINAL_RETENTION: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Pre-extracted static trimesh collision data prepared off-thread for a Zero-ESP shell asset.
+#[derive(Clone, Debug)]
+pub struct PreparedShellCollision {
+    pub verts: Arc<Vec<[f32; 3]>>,
+    pub indices: Arc<Vec<[u32; 3]>>,
+}
+
+/// Engine callback allowing `nvf-play::phys::travel` and staged travels to prepare
+/// Zero-ESP shell glTFs + trimesh colliders in `nvforever` before `arrive_player` snaps feet.
+pub trait WorldShellPrepBackend: Send + Sync {
+    fn prepare_shell(
+        &self,
+        mod_id: &str,
+        shell_asset: &str,
+        blocking: bool,
+    ) -> Result<Option<PreparedShellCollision>, String>;
+}
+
 /// Active Zero-ESP interior cell definition with its allocated synthetic FormID.
 #[derive(Clone, Debug)]
 pub struct InteriorCellRecord {
@@ -40,6 +69,7 @@ pub struct InteriorCellRecord {
     pub token: HandleToken,
     pub form_id: u32,
     pub spec: InteriorCellSpec,
+    pub env: EnvironmentSpec,
 }
 
 /// Active `[E]` door portal definition with its allocated synthetic FormID.
@@ -84,11 +114,23 @@ pub enum NavmeshPatchOp {
 }
 
 /// Queued travel transition requested by `teleport-to-interior`, `exit-interior`,
-/// `[E]` door portal activation, or safe player return on `OwnerRetired`.
+/// `[E]` door portal activation, `request-travel`, or safe player return on `OwnerRetired`.
 #[derive(Clone, Debug)]
 pub struct PendingWorldTravel {
     pub travel: Travel,
     pub portal_event: Option<EventV03>,
+    pub travel_ticket: Option<u64>,
+    pub shell_source: Option<(String, String)>,
+}
+
+#[derive(Clone, Debug)]
+struct TravelTicketRecord {
+    owner: OwnerScope,
+    cell_token: HandleToken,
+    cell_form_id: u32,
+    state: TravelState,
+    dispatched: bool,
+    completed_at: Option<std::time::Instant>,
 }
 
 /// Result of targeting a Zero-ESP door portal in `activate::find_target`.
@@ -101,6 +143,7 @@ pub struct TargetedPortal {
 
 #[derive(Default)]
 struct Phase3bState {
+    scene: scene::Scene,
     next_interior_offset: u32,
     next_portal_offset: u32,
     next_navmesh_offset: u32,
@@ -127,12 +170,18 @@ struct Phase3bState {
     active_interior: Option<(String, String)>,
 
     pending_travels: VecDeque<PendingWorldTravel>,
+    deferred_portal_events: BTreeMap<u32, VecDeque<EventV03>>,
+    next_travel_ticket: u64,
+    travel_tickets: BTreeMap<u64, TravelTicketRecord>,
+    in_flight_ticket_by_form: BTreeMap<u32, u64>,
     pending_navmesh_ops: VecDeque<NavmeshPatchOp>,
     pending_events: VecDeque<EventV03>,
+    pending_v031_events: VecDeque<(OwnerScope, ExtensionEvent)>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
 
     visual_generation: u64,
     sculpt_generation: u64,
+    shell_backend: Option<Arc<dyn WorldShellPrepBackend>>,
 }
 
 impl Phase3bState {
@@ -153,7 +202,7 @@ impl Phase3bState {
         for _ in 0..span {
             let id = CODEMOD_DOOR_PORTAL_FORM_BASE + (self.next_portal_offset % span);
             self.next_portal_offset = self.next_portal_offset.wrapping_add(1);
-            if !self.portal_by_form.contains_key(&id) {
+            if !self.portal_by_form.contains_key(&id) && !self.scene.occupied(id) {
                 return Some(id);
             }
         }
@@ -192,7 +241,36 @@ impl Phase3bState {
                 pitch_deg: None,
             },
             portal_event: None,
+            travel_ticket: None,
+            shell_source: None,
         });
+    }
+
+    fn sweep_expired_travels(&mut self, now: std::time::Instant) {
+        self.travel_tickets.retain(|_, rec| {
+            rec.completed_at
+                .is_none_or(|done| now.saturating_duration_since(done) < TRAVEL_TERMINAL_RETENTION)
+        });
+    }
+
+    fn finish_travel_ticket(&mut self, ticket: u64, state: TravelState) {
+        let now = std::time::Instant::now();
+        if let Some(rec) = self.travel_tickets.get_mut(&ticket) {
+            if !matches!(rec.state, TravelState::Pending) {
+                return;
+            }
+            rec.state = state;
+            rec.completed_at = Some(now);
+            let form_id = rec.cell_form_id;
+            if self.in_flight_ticket_by_form.get(&form_id) == Some(&ticket) {
+                self.in_flight_ticket_by_form.remove(&form_id);
+            }
+            self.pending_v031_events.push_back((rec.owner.clone(), ExtensionEvent::TravelFinished {
+                owner_mod_id: rec.owner.mod_id.to_string(),
+                ticket,
+                state,
+            }));
+        }
     }
 
     fn apply_command(&mut self, owner: &OwnerScope, command: &Phase3bCommand) {
@@ -210,6 +288,7 @@ impl Phase3bState {
                         token: *token,
                         form_id,
                         spec: spec.clone(),
+                        env: EnvironmentSpec::default(),
                     },
                 );
                 self.interior_by_form.insert(form_id, key.clone());
@@ -255,6 +334,12 @@ impl Phase3bState {
                         pitch_deg: None,
                     },
                     portal_event: None,
+                    travel_ticket: None,
+                    shell_source: cell
+                        .spec
+                        .shell_asset
+                        .clone()
+                        .map(|s| (owner.mod_id.to_string(), s)),
                 });
             }
             Phase3bCommand::ExitInterior => {
@@ -332,6 +417,7 @@ impl Phase3bState {
     }
 
     fn remove_handle(&mut self, token: HandleToken) {
+        self.scene.remove(token);
         if let Some(key) = self.interior_by_token.remove(&token) {
             if let Some(rec) = self.interior_cells.remove(&key) {
                 self.interior_by_form.remove(&rec.form_id);
@@ -352,6 +438,7 @@ impl Phase3bState {
 
     fn retire_owner(&mut self, owner: &OwnerScope) {
         let mod_id = owner.mod_id.as_ref();
+        self.scene.retire(owner);
 
         // If player is currently inside a Zero-ESP interior cell owned by this retiring mod,
         // immediately schedule a safe return to exterior ground!
@@ -419,6 +506,22 @@ impl Phase3bState {
             }
             self.sculpt_generation = self.sculpt_generation.wrapping_add(1);
         }
+
+        // Fail any pending staged travel tickets owned by the retiring mod and purge queued travels.
+        let pending_tids: Vec<u64> = self
+            .travel_tickets
+            .iter()
+            .filter(|(_, r)| &r.owner == owner && r.state == TravelState::Pending)
+            .map(|(id, _)| *id)
+            .collect();
+        for tid in pending_tids {
+            self.finish_travel_ticket(tid, TravelState::Failed(FailureReason::Retired));
+        }
+        self.pending_travels.retain(|p| {
+            p.travel_ticket
+                .is_none_or(|tid| self.travel_tickets.get(&tid).is_some_and(|r| &r.owner != owner))
+        });
+        self.pending_v031_events.retain(|(scope, _)| scope != owner);
     }
 }
 
@@ -470,6 +573,68 @@ impl Phase3bBridge {
         let s = self.lock();
         let key = s.interior_by_form.get(&form_id)?;
         s.interior_cells.get(key).cloned()
+    }
+
+    /// Return the explicit environment/sky policy configured on `cell_form_id` (`A4`).
+    pub fn environment_of(&self, cell_form_id: u32) -> EnvironmentSpec {
+        let s = self.lock();
+        s.interior_by_form
+            .get(&cell_form_id)
+            .and_then(|k| s.interior_cells.get(k))
+            .map(|r| r.env)
+            .unwrap_or_default()
+    }
+
+    /// Register engine backend used to prepare Zero-ESP shell glTFs & trimesh colliders (`A3`).
+    pub fn set_shell_prep_backend(&self, backend: Arc<dyn WorldShellPrepBackend>) {
+        self.lock().shell_backend = Some(backend);
+    }
+
+    /// Resolve pre-extracted shell collision trimesh (blocking only as fallback inside `phys::travel`).
+    pub fn get_prepared_shell_collision(
+        &self,
+        mod_id: &str,
+        shell_asset: &str,
+    ) -> Result<Option<PreparedShellCollision>, String> {
+        let backend = self.lock().shell_backend.clone();
+        match backend {
+            Some(b) => b.prepare_shell(mod_id, shell_asset, true),
+            None => Ok(None),
+        }
+    }
+
+    /// Confirm that `phys::travel` has committed destination arrival (after colliders & `arrive_player`).
+    pub fn confirm_travel_committed(&self, destination: Location, feet: [f32; 3], heading_deg: f32) {
+        let mut s = self.lock();
+        let key_id = destination.interior.unwrap_or(0);
+        if let Some(mut deferred) = s.deferred_portal_events.remove(&key_id) {
+            while let Some(ev) = deferred.pop_front() {
+                s.pending_events.push_back(ev);
+            }
+        }
+        if let Some(int_id) = destination.interior {
+            if let Some(ticket) = s.in_flight_ticket_by_form.remove(&int_id) {
+                if let Some(cell_tok) = s.travel_tickets.get(&ticket).map(|r| r.cell_token) {
+                    s.finish_travel_ticket(
+                        ticket,
+                        TravelState::Committed(Arrival {
+                            cell: cell_tok,
+                            feet,
+                            heading_deg,
+                        }),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Cancel or fail an in-flight travel for `cell_form_id` if collider installation failed.
+    pub fn fail_travel_for_cell(&self, cell_form_id: u32, reason: FailureReason) {
+        let mut s = self.lock();
+        s.deferred_portal_events.remove(&cell_form_id);
+        if let Some(ticket) = s.in_flight_ticket_by_form.remove(&cell_form_id) {
+            s.finish_travel_ticket(ticket, TravelState::Failed(reason));
+        }
     }
 
     /// Snapshot all currently registered door portals for rendering.
@@ -584,14 +749,14 @@ impl Phase3bBridge {
     }
 
     /// Activate a Zero-ESP door portal by its synthetic FormID (`0xFE7F_C000..0xFE7F_D000`).
-    /// Returns the resulting [`Travel`] and `events-v03::portal-traversed` payload.
+    /// Defers `events-v03::portal-traversed` until `confirm_travel_committed` succeeds (`A3`).
     pub fn activate_portal(
         &self,
         portal_form_id: u32,
         current_location: Location,
         player_feet: [f32; 3],
         player_heading_deg: f32,
-    ) -> Option<(Travel, EventV03)> {
+    ) -> Option<Travel> {
         let mut s = self.lock();
         let key = s.portal_by_form.get(&portal_form_id)?.clone();
         let portal = s.door_portals.get(&key)?.clone();
@@ -640,12 +805,105 @@ impl Phase3bBridge {
             actor: FormId::PLAYER_REF.0,
             dst_cell: portal.spec.dst_cell.clone(),
         };
-        Some((travel, event))
+        s.deferred_portal_events
+            .entry(travel.interior.unwrap_or(0))
+            .or_default()
+            .push_back(event);
+        Some(travel)
     }
 
-    /// Drain queued travel transitions (from `teleport-to-interior`, `exit-interior`, or `OwnerRetired`).
+    /// Drain queued travel transitions synchronously (test/no-backend helper).
     pub fn drain_pending_travels(&self) -> Vec<PendingWorldTravel> {
         self.lock().pending_travels.drain(..).collect()
+    }
+
+    /// Drain staged travel transitions whose shell assets have finished background prep (`A3`).
+    pub fn drain_ready_travels(&self) -> Vec<PendingWorldTravel> {
+        let backend = { self.lock().shell_backend.clone() };
+        let mut ready = Vec::new();
+        loop {
+            let next = {
+                let mut s = self.lock();
+                s.sweep_expired_travels(std::time::Instant::now());
+                s.pending_travels.front().cloned()
+            };
+            let Some(item) = next else {
+                break;
+            };
+            // Drop any cancelled or superseded ticket without dispatching Travel.
+            if let Some(tid) = item.travel_ticket {
+                let mut s = self.lock();
+                let is_pending = s
+                    .travel_tickets
+                    .get(&tid)
+                    .is_some_and(|r| r.state == TravelState::Pending);
+                if !is_pending {
+                    s.pending_travels.pop_front();
+                    continue;
+                }
+            }
+
+            if let (Some((ref mod_id, ref shell)), Some(ref b)) = (&item.shell_source, &backend) {
+                match b.prepare_shell(mod_id, shell, false) {
+                    Ok(None) => {
+                        // Still preparing off-thread; hold queue head until ready.
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Err(err) => {
+                        let mut s = self.lock();
+                        s.pending_travels.pop_front();
+                        let reason = if err.contains("budget") || err.contains("exceeds") {
+                            FailureReason::Budget
+                        } else if err.contains("unsupported") {
+                            FailureReason::UnsupportedFormat
+                        } else {
+                            FailureReason::InvalidAsset
+                        };
+                        if let Some(tid) = item.travel_ticket {
+                            s.finish_travel_ticket(tid, TravelState::Failed(reason));
+                        }
+                        if let Some(int_id) = item.travel.interior {
+                            s.deferred_portal_events.remove(&int_id);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            let mut s = self.lock();
+            if let Some(popped) = s.pending_travels.pop_front() {
+                if let Some(tid) = popped.travel_ticket {
+                    let cell_form_id = s
+                        .travel_tickets
+                        .get_mut(&tid)
+                        .and_then(|rec| {
+                            if rec.state == TravelState::Pending {
+                                rec.dispatched = true;
+                                Some(rec.cell_form_id)
+                            } else {
+                                None
+                            }
+                        });
+                    let Some(cell_form_id) = cell_form_id else {
+                        continue;
+                    };
+                    s.in_flight_ticket_by_form.insert(cell_form_id, tid);
+                    if let Some(key) = popped
+                        .travel
+                        .interior
+                        .and_then(|fid| s.interior_by_form.get(&fid).cloned())
+                    {
+                        if s.active_interior.is_none() {
+                            s.saved_exterior_return = s.last_exterior;
+                        }
+                        s.active_interior = Some(key);
+                    }
+                }
+                ready.push(popped);
+            }
+        }
+        ready
     }
 
     /// Whether any runtime navmesh patch operations are queued.
@@ -693,6 +951,55 @@ impl Phase3bBridge {
 }
 
 impl Phase3bHost for Phase3bBridge {
+    fn register_interactable(&self, owner: &OwnerScope, spec: Interaction) -> Result<u32, String> {
+        self.lock().register(owner, spec)
+    }
+    fn unregister_interactable(&self, owner: &OwnerScope, id: u32) -> bool {
+        self.lock().scene.unregister(owner, id)
+    }
+    fn direct_transform(&self, owner: &OwnerScope, rig: HandleToken) {
+        self.lock().scene.cancel(owner, rig);
+    }
+    fn move_rig_to(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        goal: [f32; 3],
+        speed: f32,
+        ground: bool,
+    ) -> Result<u32, String> {
+        self.lock().scene.start(owner, rig, goal, speed, ground)
+    }
+    fn motion(&self, owner: &OwnerScope, id: u32, cancel: bool) -> Result<MotionState, String> {
+        self.lock().scene.status(owner, id, cancel)
+    }
+    fn morph(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        name: String,
+        weight: Option<f32>,
+    ) -> Result<(), String> {
+        self.lock().scene.morph(owner, rig, name, weight)
+    }
+    fn prepare_voice(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        spec: &FacialVoice,
+    ) -> Result<(), String> {
+        self.lock().scene.validate_voice(owner, rig, spec)
+    }
+    fn bind_voice(
+        &self,
+        owner: &OwnerScope,
+        rig: HandleToken,
+        sound: HandleToken,
+        spec: FacialVoice,
+    ) -> Result<(), String> {
+        self.lock().scene.bind(owner, rig, sound, spec);
+        Ok(())
+    }
     fn apply_actions(&self, actions: &[Phase3bAction]) {
         let mut s = self.lock();
         for action in actions {
@@ -745,6 +1052,149 @@ impl Phase3bHost for Phase3bBridge {
 
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         std::mem::take(&mut self.lock().finished_handles)
+    }
+
+    fn set_cell_environment(
+        &self,
+        owner: &OwnerScope,
+        cell_token: HandleToken,
+        spec: EnvironmentSpec,
+    ) -> Result<(), String> {
+        let mut s = self.lock();
+        let key = s
+            .interior_by_token
+            .get(&cell_token)
+            .cloned()
+            .ok_or_else(|| "interior cell handle not found".to_owned())?;
+        let cell = s
+            .interior_cells
+            .get_mut(&key)
+            .ok_or_else(|| "interior cell record not found".to_owned())?;
+        if &cell.owner != owner {
+            return Err("cannot configure environment of another mod's cell".into());
+        }
+        cell.env = spec;
+        s.visual_generation = s.visual_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    fn request_travel(
+        &self,
+        owner: &OwnerScope,
+        cell_token: HandleToken,
+        feet: Option<[f32; 3]>,
+        heading_deg: Option<f32>,
+    ) -> Result<u64, String> {
+        let mut s = self.lock();
+        s.sweep_expired_travels(std::time::Instant::now());
+        let key = s
+            .interior_by_token
+            .get(&cell_token)
+            .cloned()
+            .ok_or_else(|| "destination cell handle not found".to_owned())?;
+        let cell = s
+            .interior_cells
+            .get(&key)
+            .ok_or_else(|| "destination cell record not found".to_owned())?
+            .clone();
+        if &cell.owner != owner {
+            return Err("cannot travel to another mod's unshared cell handle".into());
+        }
+
+        // Supersede any existing un-dispatched pending staged travels cleanly.
+        let supersede_ids: Vec<u64> = s
+            .travel_tickets
+            .iter()
+            .filter(|(_, r)| r.state == TravelState::Pending && !r.dispatched)
+            .map(|(id, _)| *id)
+            .collect();
+        for old_id in supersede_ids {
+            s.finish_travel_ticket(old_id, TravelState::Superseded);
+        }
+
+        s.next_travel_ticket = s.next_travel_ticket.wrapping_add(1).max(1);
+        let ticket = s.next_travel_ticket;
+        let dest_feet = feet.unwrap_or(cell.spec.default_spawn.pos);
+        let dest_yaw = heading_deg.unwrap_or(cell.spec.default_spawn.yaw);
+        s.travel_tickets.insert(
+            ticket,
+            TravelTicketRecord {
+                owner: owner.clone(),
+                cell_token,
+                cell_form_id: cell.form_id,
+                state: TravelState::Pending,
+                dispatched: false,
+                completed_at: None,
+            },
+        );
+        s.pending_travels.push_back(PendingWorldTravel {
+            travel: Travel {
+                world: None,
+                interior: Some(cell.form_id),
+                feet: dest_feet,
+                heading_deg: dest_yaw,
+                pitch_deg: None,
+            },
+            portal_event: None,
+            travel_ticket: Some(ticket),
+            shell_source: cell
+                .spec
+                .shell_asset
+                .map(|path| (owner.mod_id.to_string(), path)),
+        });
+        Ok(ticket)
+    }
+
+    fn travel_status(&self, owner: &OwnerScope, ticket: u64) -> Result<TravelState, String> {
+        let mut s = self.lock();
+        s.sweep_expired_travels(std::time::Instant::now());
+        let rec = s
+            .travel_tickets
+            .get(&ticket)
+            .ok_or_else(|| format!("unknown or expired travel ticket {ticket}"))?;
+        if &rec.owner != owner {
+            return Err(format!("travel ticket {ticket} belongs to another mod"));
+        }
+        Ok(rec.state)
+    }
+
+    fn cancel_travel(&self, owner: &OwnerScope, ticket: u64) -> Result<bool, String> {
+        let mut s = self.lock();
+        s.sweep_expired_travels(std::time::Instant::now());
+        let rec = s
+            .travel_tickets
+            .get(&ticket)
+            .ok_or_else(|| format!("unknown or expired travel ticket {ticket}"))?;
+        if &rec.owner != owner {
+            return Err(format!("travel ticket {ticket} belongs to another mod"));
+        }
+        if rec.state == TravelState::Pending && !rec.dispatched {
+            s.finish_travel_ticket(ticket, TravelState::Cancelled);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn release_travel(&self, owner: &OwnerScope, ticket: u64) -> Result<(), String> {
+        let mut s = self.lock();
+        s.sweep_expired_travels(std::time::Instant::now());
+        let rec = s
+            .travel_tickets
+            .get(&ticket)
+            .ok_or_else(|| format!("unknown or expired travel ticket {ticket}"))?;
+        if &rec.owner != owner {
+            return Err(format!("travel ticket {ticket} belongs to another mod"));
+        }
+        if matches!(rec.state, TravelState::Pending) {
+            return Err("cannot release active travel ticket before completion or cancellation".into());
+        }
+        s.travel_tickets.remove(&ticket);
+        Ok(())
+    }
+
+    fn drain_v031_events(&self) -> Vec<ExtensionEvent> {
+        self.lock().pending_v031_events.drain(..).map(|(_, ev)| ev).collect()
     }
 }
 
@@ -820,6 +1270,179 @@ mod tests {
             InstanceGeneration(1),
             TierKind::Gameplay,
         )
+    }
+
+    #[test]
+    fn moving_interaction_is_scoped_occluded_and_retired() {
+        let b = Phase3bBridge::new();
+        let o = test_owner("alice");
+        let other = test_owner("bob");
+        let rig = HandleToken::new(7).unwrap();
+        let id = b
+            .register_interactable(
+                &o,
+                Interaction {
+                    key: "friend".into(),
+                    label: "Guide".into(),
+                    action: "Talk".into(),
+                    world: 1,
+                    interior: None,
+                    rig: Some(rig),
+                    position: [0.; 3],
+                    radius: 2.,
+                },
+            )
+            .unwrap();
+        let loc = Location {
+            world: 1,
+            interior: None,
+        };
+        let pick = |visible| b.pick_interaction(loc, [0.; 3], [1., 0., 0.], 100., |_| visible);
+        assert!(pick(true).is_none());
+        b.rig_ready(&o, rig, [10., 0., 0.], vec![]);
+        assert!(pick(false).is_none());
+        assert_eq!(pick(true).unwrap().0, id);
+        assert!(!b.unregister_interactable(&other, id));
+        assert!(b.activate_interaction(id, loc, [0.; 3], 100.));
+        assert!(
+            matches!(b.drain_v031_events().as_slice(),[ExtensionEvent::InteractableActivated{owner_mod_id,handle,..}] if owner_mod_id=="alice" && *handle==id)
+        );
+        b.lock().remove_handle(rig);
+        assert!(pick(true).is_none());
+        assert!(!b.activate_interaction(id, loc, [0.; 3], 100.));
+    }
+    #[test]
+    fn luau_motion_order_survives_deferred_transform_delivery() {
+        use crate::codemod_p3e::{Phase3eBridge, Phase3eEngineOp};
+        use crate::codemods::{Session, m3b_tests};
+        let temp = tempfile::tempdir().unwrap();
+        let home = fnv_install::EngineHome::new(temp.path());
+        let dir = home.root.join("codemods").join("rig-order");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("codemod.toml"), r#"
+id = "rig-order"
+name = "Rig order"
+version = "0.1.0"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Same-tick rig motion"
+permissions = ["anim.rig"]
+function-prefix = "RigOrder_"
+"#).unwrap();
+        std::fs::write(dir.join("main.luau"), r#"
+function on_init()
+    local p = { x = 0, y = 0, z = 0 }
+    local q = { x = 0, y = 0, z = 0, w = 1 }
+    local target = { x = 100, y = 0, z = 0 }
+    local rig = assert(anim_ik.spawn_skinned_rig({asset_path = "assets/rig.glb", pos = p, rot = q, scale = 1, looping = false, speed = 1}))
+    local before = assert(anim_ik.move_rig_to(rig, target, 100, false))
+    assert(anim_ik.set_rig_transform(rig, p, q, 1))
+    assert(anim_ik.motion_status(before) == "cancelled")
+    local after = assert(anim_ik.move_rig_to(rig, target, 100, false))
+    assert(anim_ik.motion_status(after) == "moving")
+end
+"#).unwrap();
+        let scene = Phase3bBridge::new();
+        let rigs = Phase3eBridge::new();
+        let mut launch = m3b_tests::discover(&home);
+        launch.set_enabled("rig-order", Some("anim.rig")).unwrap();
+        launch.set_phase3b_bridge(scene.clone());
+        launch.set_phase3e_bridge(rigs.clone());
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        let rt = script.rt.as_mut().unwrap();
+        rt.codemods = Session::start(Some(&launch), Default::default(), &mut rt.game);
+        let ops = rigs.drain_engine_ops();
+        let (owner, token, pos) = ops.iter().find_map(|op| match op {
+            Phase3eEngineOp::SetRigTransform { owner, token, pos, .. } => Some((owner, *token, *pos)),
+            _ => None,
+        }).expect("guest must commit the transform and both motion checks");
+        assert!(scene.advance_rig(owner, token, pos, 0.1, None)[0] > 0.0);
+    }
+
+    #[test]
+    fn retiring_an_older_generation_keeps_new_interaction_events() {
+        let b = Phase3bBridge::new();
+        let old = test_owner("guide");
+        let new = OwnerScope::new(SessionEpoch(1), "guide", InstanceGeneration(2), TierKind::Gameplay);
+        let loc = Location { world: 1, interior: None };
+        let mut handles = Vec::new();
+        for (owner, key) in [(&old, "old"), (&new, "new")] {
+            let id = b.register_interactable(owner, Interaction {
+                key: key.into(), label: "Guide".into(), action: "Talk".into(), world: 1,
+                interior: None, rig: None, position: [1.0, 0.0, 0.0], radius: 2.0,
+            }).unwrap();
+            assert!(b.activate_interaction(id, loc, [0.; 3], 100.));
+            handles.push(id);
+        }
+        b.lock().retire_owner(&old);
+        assert!(matches!(b.drain_v031_events().as_slice(),
+            [ExtensionEvent::InteractableActivated { handle, .. }] if *handle == handles[1]));
+    }
+
+    #[test]
+    fn motion_arrival_replacement_cancellation_and_missing_ground() {
+        let b = Phase3bBridge::new();
+        let o = test_owner("alice");
+        let rig = HandleToken::new(7).unwrap();
+        let go = |ground| {
+            b.move_rig_to(&o, rig, [1000., 0., 0.], 100., ground)
+                .unwrap()
+        };
+        let id = go(false);
+        let mut p = [0.; 3];
+        for _ in 0..100 {
+            p = b.advance_rig(&o, rig, p, 0.1, None);
+        }
+        assert_eq!(p, [1000., 0., 0.]);
+        assert_eq!(b.motion(&o, id, false).unwrap(), MotionState::Arrived);
+        let prev = go(false);
+        let id = go(true);
+        assert_eq!(b.motion(&o, prev, false).unwrap(), MotionState::Cancelled);
+        assert!(b.motion(&test_owner("bob"), id, true).is_err());
+        assert_eq!(b.advance_rig(&o, rig, [0.; 3], 0.1, None), [0.; 3]);
+        assert_eq!(b.motion(&o, id, false).unwrap(), MotionState::NoSupport);
+        let id = go(false);
+        b.direct_transform(&o, rig);
+        assert_eq!(b.motion(&o, id, false).unwrap(), MotionState::Cancelled);
+    }
+    #[test]
+    fn facial_layers_restore_voice_then_default_and_reject_ambiguous_names() {
+        let b = Phase3bBridge::new();
+        let o = test_owner("alice");
+        let rig = HandleToken::new(7).unwrap();
+        let sound = HandleToken::new(8).unwrap();
+        let names = vec!["face/jaw".to_string(), "mask/jaw".to_string()];
+        b.rig_ready(&o, rig, [0.; 3], names.clone());
+        assert!(b.morph(&o, rig, "jaw".into(), Some(0.5)).is_err());
+        assert!(b.morph(&o, rig, names[0].clone(), Some(f32::NAN)).is_err());
+        b.bind_voice(
+            &o,
+            rig,
+            sound,
+            FacialVoice {
+                audio: "voice.wav".into(),
+                lip: None,
+                jaw: Some(names[0].clone()),
+                channels: vec![],
+                fade_ms: 0,
+            },
+        )
+        .unwrap();
+        assert!(b.drive_voice(&(o.clone(), sound), &[(names[0].clone(), 0.4)]));
+        let sample = || {
+            let mut w = [0.2, 0.3];
+            b.mix_face(&o, rig, &names, &mut w);
+            w
+        };
+        b.morph(&o, rig, names[0].clone(), Some(0.9)).unwrap();
+        assert_eq!(sample(), [0.9, 0.3]);
+        b.morph(&o, rig, names[0].clone(), None).unwrap();
+        assert_eq!(sample(), [0.4, 0.3]);
+        b.drive_voice(&(o.clone(), sound), &[]);
+        assert_eq!(sample(), [0.2, 0.3]);
     }
 
     #[test]
@@ -1005,5 +1628,208 @@ mod tests {
         bridge.report_load_failed(portal_tok);
         assert!(!bridge.has_door_portal("mod.alpha", "alpha_door"));
         assert_eq!(bridge.drain_finished_handles(), vec![(mod_a, portal_tok)]);
+    }
+
+    struct StubShellBackend {
+        ready: Mutex<bool>,
+        fail: Mutex<bool>,
+    }
+
+    impl WorldShellPrepBackend for StubShellBackend {
+        fn prepare_shell(
+            &self,
+            _mod_id: &str,
+            _shell_asset: &str,
+            _blocking: bool,
+        ) -> Result<Option<PreparedShellCollision>, String> {
+            if *self.fail.lock().unwrap() {
+                return Err("corrupt shell glTF budget exceeded".into());
+            }
+            if *self.ready.lock().unwrap() {
+                Ok(Some(PreparedShellCollision {
+                    verts: Arc::new(vec![
+                        [-100.0, -100.0, 200.0],
+                        [100.0, -100.0, 200.0],
+                        [0.0, 100.0, 200.0],
+                    ]),
+                    indices: Arc::new(vec![[0, 1, 2]]),
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+
+    #[test]
+    fn environment_and_staged_travel_cancel_supersede_and_commit_confirm() {
+        let bridge = Phase3bBridge::new();
+        let owner = test_owner("mod.staged");
+        let cell_tok = HandleToken::new(51).unwrap();
+        let cell_tok_b = HandleToken::new(52).unwrap();
+        let portal_tok = HandleToken::new(53).unwrap();
+
+        let make_spec = |key: &str, shell: Option<&str>| InteriorCellSpec {
+            cell_key: key.into(),
+            name: key.into(),
+            bounds_min: [-512.0, -512.0, -64.0],
+            bounds_max: [512.0, 512.0, 512.0],
+            ambient_color: Rgba { r: 0.4, g: 0.4, b: 0.4, a: 1.0 },
+            ambient_intensity: 1.0,
+            fog_color: Rgba { r: 0.2, g: 0.2, b: 0.2, a: 1.0 },
+            fog_near: 100.0,
+            fog_far: 8000.0,
+            ambient_audio: None,
+            default_spawn: SpawnPoint { pos: [0.0, 0.0, 205.0], yaw: 45.0 },
+            shell_asset: shell.map(str::to_owned),
+            allow_fast_travel: false,
+        };
+        bridge.apply_actions(&[
+            Phase3bAction::Command {
+                owner: owner.clone(),
+                command: Phase3bCommand::DefineInteriorCell {
+                    token: cell_tok,
+                    spec: make_spec("sky_arena", Some("assets/arena.glb")),
+                },
+            },
+            Phase3bAction::Command {
+                owner: owner.clone(),
+                command: Phase3bCommand::DefineInteriorCell {
+                    token: cell_tok_b,
+                    spec: make_spec("cover_arena", None),
+                },
+            },
+            Phase3bAction::Command {
+                owner: owner.clone(),
+                command: Phase3bCommand::RegisterDoorPortal {
+                    token: portal_tok,
+                    spec: fnv_codemod::phase3b::DoorPortalSpec {
+                        portal_key: "arena_door".into(),
+                        src_cell: None,
+                        src_pos: [0.0, 0.0, 0.0],
+                        src_radius: 64.0,
+                        src_ref: None,
+                        dst_cell: Some("sky_arena".into()),
+                        dst_pos: [0.0, 0.0, 205.0],
+                        dst_yaw: 45.0,
+                        prompt_text: "Enter Arena".into(),
+                        visual_asset: None,
+                    },
+                },
+            },
+        ]);
+
+        // Set explicit environment policy (`A4`).
+        bridge
+            .set_cell_environment(
+                &owner,
+                cell_tok,
+                EnvironmentSpec {
+                    kind: EnvironmentKind::Exterior,
+                    climate: Some(0x0003_64A8),
+                },
+            )
+            .unwrap();
+        bridge
+            .set_cell_environment(
+                &owner,
+                cell_tok_b,
+                EnvironmentSpec {
+                    kind: EnvironmentKind::ShelteredExterior,
+                    climate: None,
+                },
+            )
+            .unwrap();
+        let arena_form = bridge
+            .snapshot_interiors()
+            .1
+            .into_iter()
+            .find(|c| c.spec.cell_key == "sky_arena")
+            .unwrap()
+            .form_id;
+        assert_eq!(bridge.environment_of(arena_form).kind, EnvironmentKind::Exterior);
+        assert_eq!(bridge.environment_of(arena_form).climate, Some(0x0003_64A8));
+
+        // Portal activation defers `portal-traversed` until `confirm_travel_committed` (`A3`).
+        let loc = Location {
+            world: 0x000D_A726,
+            interior: None,
+        };
+        let portal_form = bridge
+            .snapshot_portals()
+            .1
+            .into_iter()
+            .find(|p| p.spec.portal_key == "arena_door")
+            .unwrap()
+            .form_id;
+        let p_travel = bridge
+            .activate_portal(portal_form, loc, [0.0; 3], 0.0)
+            .expect("activate_portal travel");
+        assert!(bridge.drain_events().is_empty(), "portal event must not fire before commit");
+        bridge.confirm_travel_committed(
+            Location {
+                world: 0x000D_A726,
+                interior: p_travel.interior,
+            },
+            p_travel.feet,
+            p_travel.heading_deg,
+        );
+        assert_eq!(bridge.drain_events().len(), 1);
+
+        // Staged travel with shell prep pending -> Ready -> Committed + Supersede + Failure rollback.
+        let backend = Arc::new(StubShellBackend {
+            ready: Mutex::new(false),
+            fail: Mutex::new(false),
+        });
+        bridge.set_shell_prep_backend(backend.clone());
+
+        let t1 = bridge.request_travel(&owner, cell_tok, None, None).unwrap();
+        assert_eq!(bridge.travel_status(&owner, t1).unwrap(), TravelState::Pending);
+        assert!(
+            bridge.drain_ready_travels().is_empty(),
+            "travel must wait while shell prep is still in progress"
+        );
+
+        let t2 = bridge
+            .request_travel(&owner, cell_tok, Some([10.0, 20.0, 205.0]), Some(90.0))
+            .unwrap();
+        assert_eq!(bridge.travel_status(&owner, t1).unwrap(), TravelState::Superseded);
+        assert!(bridge.cancel_travel(&owner, t2).unwrap());
+        assert_eq!(bridge.travel_status(&owner, t2).unwrap(), TravelState::Cancelled);
+
+        // Failure case triggers Failed(Budget) and does not emit Travel.
+        *backend.fail.lock().unwrap() = true;
+        let t3 = bridge.request_travel(&owner, cell_tok, None, None).unwrap();
+        assert!(bridge.drain_ready_travels().is_empty());
+        assert_eq!(
+            bridge.travel_status(&owner, t3).unwrap(),
+            TravelState::Failed(FailureReason::Budget)
+        );
+
+        // Ready case dispatches Travel and confirms committed Arrival on commit.
+        *backend.fail.lock().unwrap() = false;
+        *backend.ready.lock().unwrap() = true;
+        let t4 = bridge
+            .request_travel(&owner, cell_tok, Some([5.0, 5.0, 205.0]), Some(15.0))
+            .unwrap();
+        let ready = bridge.drain_ready_travels();
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].travel_ticket, Some(t4));
+        bridge.confirm_travel_committed(
+            Location {
+                world: 0x000D_A726,
+                interior: Some(arena_form),
+            },
+            [5.0, 5.0, 205.0],
+            15.0,
+        );
+        assert_eq!(
+            bridge.travel_status(&owner, t4).unwrap(),
+            TravelState::Committed(Arrival {
+                cell: cell_tok,
+                feet: [5.0, 5.0, 205.0],
+                heading_deg: 15.0,
+            })
+        );
+        assert_eq!(bridge.drain_v031_events().len(), 4);
     }
 }

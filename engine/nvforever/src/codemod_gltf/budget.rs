@@ -37,11 +37,35 @@ impl Default for Limits {
 
 #[derive(Resource, Default)]
 pub(crate) struct AssetBudget {
+    legacy: bool,
     preset: usize,
     custom: Limits,
 }
 
 impl AssetBudget {
+    pub(crate) fn effective(&self) -> CodeModAssetBudget {
+        let limits = self.limits();
+        let mut out = match self.preset {
+            1 => CodeModAssetBudget::high(),
+            2 | 3 => CodeModAssetBudget::total_conversion(),
+            _ => CodeModAssetBudget::standard(),
+        };
+        out.preset = CodeModAssetBudgetPreset::from_index(self.preset);
+        out.legacy_gltf_import = self.legacy;
+        out.max_file_bytes = limits.file_bytes;
+        out.max_total_buffer_bytes = limits.file_bytes;
+        out.max_buffers = limits.buffers;
+        out.max_total_texture_bytes = limits.texture_bytes;
+        out.max_textures = limits.textures;
+        out.max_texture_dim = limits.side;
+        out.max_nodes = limits.nodes;
+        out.max_primitives = limits.nodes;
+        out.max_vertices = limits.vertices;
+        out.max_indices = limits.vertices * 3;
+        out.max_keyframes = limits.keyframes;
+        out
+    }
+
     pub(super) fn limits(&self) -> Limits {
         match self.preset {
             1 => Limits {
@@ -100,6 +124,12 @@ fn set_side(w: &mut World, s: &str) -> bool {
 pub(crate) fn register(app: &mut App) {
     app.init_resource::<AssetBudget>();
     const GROUP: &str = "Code Mods";
+    add_setting(app, Setting {
+        key: "codemod-legacy-gltf-import", group: GROUP, label: "Legacy glTF import",
+        note: "Use base colour only and skip mipmaps for newly imported Code Mod models.",
+        switches: "", get: |w| w.resource::<AssetBudget>().legacy,
+        set: |w, value| w.resource_mut::<AssetBudget>().legacy = value, slider: None,
+    });
     add_choice_list(app, Setting { key:"codemod-asset-budget",group:GROUP,label:"Preset",note:"Limits each new model import. Larger budgets can increase memory use and loading time. Changes do not reload existing models.",switches:"",get:|_|false,set:|_,_|{},slider:None },ChoiceList {names:|_|PRESETS.into_iter().map(String::from).collect(),chosen:preset,save:preset,pick:set_preset,load:set_preset,ask_keep:false});
     add_choice_list(
         app,
@@ -227,6 +257,7 @@ mod tests {
         assert_eq!(w.resource::<AssetBudget>().limits().vertices, 4_000_000);
         assert_eq!(w.resource::<AssetBudget>().limits().keyframes, 262_144);
         assert!(pick(w, preset, "Custom"));
+        assert_eq!(w.resource::<AssetBudget>().effective().max_keyframes, 524_288);
         let limits = w.resource::<AssetBudget>().limits();
         assert_eq!(limits.keyframes, 524_288);
         assert_eq!(

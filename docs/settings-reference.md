@@ -3248,6 +3248,10 @@ Changing presets keeps the custom values. Larger imports may use more RAM and GP
 - On the page: Limits each new model import. Larger budgets can increase memory use and loading time. Changes do not reload existing models.
 - Registered in `engine/nvforever/src/codemod_gltf/budget.rs`
 
+### `codemod-legacy-gltf-import`: Legacy glTF import
+
+[design] Off by default. Turn this on to load new Code Mod models with base colour only and no mipmaps. It does not reload existing models.
+
 ### `codemod-gltf-max-texture-dim`: Texture side
 
 - On the page: Maximum width or height of a texture in pixels.

@@ -1137,6 +1137,7 @@ pub const SECTIONS: &[Section] = &[
     section("Debug", None, &["overlay", "hit-markers", "god-mode", "navmesh", "terrain-wireframe", "phys-step-off-chain"]),
     section("Code Mods", Some("Asset budget"), &[
         "codemod-asset-budget",
+        "codemod-legacy-gltf-import",
         "codemod-gltf-max-texture-dim",
         "codemod-gltf-max-file-mb",
         "codemod-gltf-max-texture-mb",

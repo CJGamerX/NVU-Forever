@@ -660,7 +660,7 @@ fn play(
     (mut effects, mut by_actors): (MessageWriter<PlaySound>, MessageWriter<ActorSound>),
     (sfx, sfx_settings): (Option<Res<crate::sfx::Sfx>>, Option<Res<crate::sfx::SfxSettings>>),
     mut cut_sounds: Option<ResMut<Assets<Panned<PcmSound>>>>,
-    (mut cover, second, mut occlusion): (Option<ResMut<crate::sound_cover::SoundCover>>, Option<Res<SecondListener>>, Option<ResMut<crate::occlusion::Occlusion>>),
+    (mut cover, second, mut occlusion, mut pipeline): (Option<ResMut<crate::sound_cover::SoundCover>>, Option<Res<SecondListener>>, Option<ResMut<crate::occlusion::Occlusion>>, Option<ResMut<crate::audio_decide::AudioPipeline>>),
 ) {
     let (player, second) = (player.as_deref(), second.as_deref());
     let st = &mut *state;
@@ -691,8 +691,8 @@ fn play(
             // Muffled by what stands between (crate::occlusion); not a line said through a
             // talking activator, heard from its speaker.
             if let (Some(o), Some(pl), false) = (occlusion.as_deref_mut(), player, p.through) {
-                if let Some((at, _)) = hearing(&sim, pl, p.place) {
-                    o.track(pan, at);
+                if let (Some(entity), Some((at, _))) = (p.entity, hearing(&sim, pl, p.place)) {
+                    o.track(entity, pan, at);
                 }
             }
             // Heard at the listener while it plays, by the voice's fall-off
@@ -778,9 +778,6 @@ fn play(
             _ => None,
         };
         let pan = heard.map(|_| Pan::new(placed_gains(&sim, player, second, s.place, s.through)));
-        if let (Some(pan), Some(Some((at, _))), Some(o), false) = (&pan, heard, occlusion.as_deref_mut(), s.through) {
-            o.track(pan, at);
-        }
         // A response with a sound of its own plays it instead of the voice (creatures'
         // and robots' combat lines; docs/spec-notes/combat-dialogue.md §3).
         let own_sound = g.data.infos.get(&s.info).and_then(|d| d.responses.get(k)).and_then(|r| r.sound);
@@ -841,21 +838,54 @@ fn play(
                 let filtered = !g.tweaks.no_voice_filter && crate::voice_filter::speaker_filtered(&sim, s.speaker);
                 // Said through an intercom: its mild EQ (crate::voice_filter, #4486).
                 let intercom = !filtered && s.intercom;
-                // Said at a place: into the listener's room, cut at the line's end.
-                let room = sfx.as_ref().and_then(|x| x.room_reverb);
+                // Said at a place: into the listener's room, cut at the line's end (unified audio_decide::decide).
+                let room = sfx.as_ref().and_then(|x| x.room_reverb.clone());
                 let wet_scale = sfx.as_ref().map_or(1.0, |x| x.room_reverb_wet_scale);
                 let reverb_on = sfx_settings.as_ref().is_some_and(|x| x.reverb);
-                let reverb = crate::reverb::scale_room_send(
-                    crate::reverb::for_voice(room, reverb_on, settings.reverb, pan.is_some() && out_of_hearing.is_none()),
-                    wet_scale,
+                let sound_id = crate::audio_decide::next_sound_id();
+                let voice_pos = heard.flatten().map(|(at, _)| at);
+                let voice_dist_gain = heard.flatten().map_or(1.0, |(_, d)| voice_gain(d));
+                let info = crate::audio_decide::SoundInfo {
+                    id: sound_id,
+                    form: Some(s.info),
+                    path: path.clone(),
+                    category: "voice".to_string(),
+                    source: Some(s.speaker),
+                    position: voice_pos,
+                    looping: false,
+                    reverb_control: 15,
+                    min_distance: 0.0,
+                    max_distance: 2000.0,
+                    distance_gain: voice_dist_gain,
+                };
+                let rules = pipeline.as_deref().map(|p| &p.category_rules);
+                let params = crate::audio_decide::decide(
+                    &info,
+                    &crate::audio_decide::DecideCtx {
+                        room_preset: room,
+                        room_wet_scale: wet_scale,
+                        reverb_enabled: reverb_on,
+                        voice_reverb_enabled: settings.reverb,
+                        occlusion_muffle: 0.0,
+                        is_voice: true,
+                        is_placed: pan.is_some() && out_of_hearing.is_none(),
+                        skip_reverb: false,
+                        initial_decision: None,
+                        category_rules: rules,
+                    },
                 );
-                let entity = match (settings.play, cry.as_ref(), cut_sounds.as_mut()) {
+                let reverb = params.reverb.clone();
+                let needs_voice_ctrl = pipeline.as_deref().is_some_and(|p| p.audio_mods_active)
+                    || params.level_db != 0.0
+                    || params.muffle > 0.0
+                    || params.lowpass_hz.is_some();
+                let (entity, tracked_pan) = match (settings.play, cry.as_ref(), cut_sounds.as_mut()) {
                     // One cry: its samples, at the speaker's place (or whole at both ears).
                     (true, Some((pcm, ..)), Some(cut_sounds)) => {
                         let playback = PlaybackSettings::DESPAWN.with_volume(Volume::Linear(settings.volume.max(0.0)));
                         let pan = pan.clone().unwrap_or_else(|| Pan::new([1.0, 1.0]));
-                        let handle = cut_sounds.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb, ..Panned::new(pcm.clone(), pan) });
-                        Some(commands.spawn((AudioPlayer::<Panned<PcmSound>>(handle), playback, VoiceSound, SoundCategory::Voice)).id())
+                        let handle = cut_sounds.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb: reverb.clone(), ..Panned::new(pcm.clone(), pan.clone()) });
+                        (Some(commands.spawn((AudioPlayer::<Panned<PcmSound>>(handle), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), Some(pan))
                     }
                     _ => match (settings.play, sounds.as_mut(), bank.read(path).and_then(|b| crate::sfx::checked(path, b))) {
                         (true, Some(assets), Some(bytes)) => {
@@ -863,18 +893,21 @@ fn play(
                             let volume = Volume::Linear(settings.volume.max(0.0));
                             let playback = PlaybackSettings::DESPAWN.with_volume(volume);
                             // The conversation's line, filtered, at both ears whole.
-                            let pan = pan.clone().or_else(|| (filtered || intercom).then(|| Pan::new([1.0, 1.0])));
+                            let pan = pan.clone().or_else(|| (filtered || intercom || needs_voice_ctrl).then(|| Pan::new([1.0, 1.0])));
                             match (&pan, panned.as_mut()) {
                                 (Some(pan), Some(panned)) => {
-                                    let handle = panned.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb, ..Panned::new(source, pan.clone()) });
-                                    Some(commands.spawn((AudioPlayer::<Panned<AudioSource>>(handle), playback, VoiceSound, SoundCategory::Voice)).id())
+                                    let handle = panned.add(Panned { voice_filter: filtered, intercom_eq: intercom, reverb: reverb.clone(), ..Panned::new(source, pan.clone()) });
+                                    (Some(commands.spawn((AudioPlayer::<Panned<AudioSource>>(handle), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), Some(pan.clone()))
                                 }
-                                _ => Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, VoiceSound, SoundCategory::Voice)).id()),
+                                _ => (Some(commands.spawn((AudioPlayer::new(assets.add(source)), playback, VoiceSound, SoundCategory::Voice, crate::audio_decide::SoundEntityId(sound_id))).id()), None),
                             }
                         }
-                        _ => None,
+                        _ => (None, None),
                     },
                 };
+                if let (Some(e), Some(pipe), Some(ctrl)) = (entity, pipeline.as_deref_mut(), tracked_pan) {
+                    pipe.register_started(e, info, ctrl, &params, true);
+                }
                 // Split screen's player 2 always hears its own conversation
                 // (`crate::audio_out::SplitSound`).
                 if let Some(e) = entity.filter(|_| s.conversation) {
@@ -927,6 +960,11 @@ fn play(
                 (None, fitted)
             }
         };
+        if let (Some(e), Some(pan), Some(Some((at, _))), Some(o), false) =
+            (entity, &pan, heard, occlusion.as_deref_mut(), s.through)
+        {
+            o.track(e, pan, at);
+        }
         st.unheard += u64::from(out_of_hearing.is_some());
         st.playing.insert(
             s.speaker,

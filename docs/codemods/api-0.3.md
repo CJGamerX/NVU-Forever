@@ -231,3 +231,47 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 - Never redistribute vanilla game archives, plugins, meshes, textures, or audio
   (`.esm`, `.esp`, `.bsa`, `.nif`, `.dds`, `.wav`, `.ogg` extracted from a game
   install).
+
+## API 0.3.1 scene extensions
+
+[design] Select `api = "0.3.1"`. The [WIT contract](../../schemas/codemod/wit-v031/world.wit) and Rust SDK `v031` module expose the same operations. In Luau:
+
+- With `assets.preload`, call `assets.preload` before travel. Poll `assets.get_status`, cancel obsolete requests with `assets.cancel` and drop finished tickets with `assets.release`. Inspect limits with `assets.budget_snapshot()`. Choose Legacy glTF import under Code Mods for base-colour-only models without mipmaps.
+- With `world.build`, use `world_builder.set_cell_environment` and `world_builder.request_travel`. Wait for `travel_status` to report arrival before starting a scene. Use `cancel_travel` or `release_travel` on the same table.
+- With `input.bind`, `camera.set_layer_with_body` can hide the player body or both body and arms. With `events`, subscribe through `events_v031.subscribe_v031` and receive `on_event_v031(kind, data)`.
+
+### Audio Control, Live Acoustics & Raycast-Batch (`api = "0.3.1"`)
+
+- **Extended `audio-3d` (`audio-3d-ext`, `audio.play`):** `is-playing`, `stop-sound-fade` (`0..=5000 ms`), read-only `{ vfs-path }`, and optional `category` / `initial-decision` (`32` new sounds/mod/frame, `128` active cap).
+- **Extended `world-sim` (`world-sim-ext`, `world.sim`):** custom 12-field clamped I3DL2 `reverb-preset-params` on zones and `set-listener-override(preset?, fade-ms)` / `preset-at(pos)`. The override ramps the wet scale used by new sounds from `0.0` to `1.0` on activation or preset change, or from the current scale to `0.0` before restoring the prior reverb on clear. The fade runs over `fade-ms` (`0..=5000`). Sounds already playing retain the preset and wet send chosen at start. For sounds that started with a wet decoder, `audio-live.set-send` adjusts the existing send. Sounds started dry remain dry.
+- **Batched Raycasts (`spatial-query-ext`, `game.read`):** `raycast-batch(rays, "sound" | "sight" | "static-only")` (up to `64` rays/call; `"sound"` reuses `occlusion::sound_filter()`).
+- **Live Audio Control (`audio-live`, `audio.control`):** declarative native category rules (`set-category-rule`, `clear-category-rule` -> `bool`), batched `register-sound-hook` + `on-sounds-start`, per-sound eased modulation (`set-muffle`, `set-send`, `set-gain`, `set-lowpass`, `clear`), and `on-audio-tick` / `on-sounds-stop` inside a `2 ms` per-mod cooperative epoch budget in `AudioDecideSet`.
+- **Reference Showcase:** [`examples/codemods/dynamic-acoustics-helmet/`](../../examples/codemods/dynamic-acoustics-helmet/).
+
+### Interactions, rig motion and facial animation
+
+[design] For API 0.3.1 the following calls run on the gameplay tier.
+
+- **Activate** (`world.build`): `world_builder.register_interactable(spec)` takes a unique
+  key, action, label, exterior world ID or interior ID (set world to 0 indoors),
+  position and pick radius (0.1–96 game units). With an owned rig and `anim.rig`,
+  position is a world-axis offset from the moving root. Native targets and doors
+  take priority. Subscribe to `interactable-activated` with `events` to receive handle,
+  key, player and position. Remove with `unregister_interactable(handle)`. Up to
+  128 registrations per owner.
+- **Motion** (`anim.rig`): `anim_ik.move_rig_to(rig, destination, speed, ground)`
+  takes game units per second; pass false for direct motion or true for ground
+  checks (18 up, 32 down). `motion_status(ticket)` returns moving, arrived,
+  blocked, no-support or cancelled. Use `cancel_motion(ticket)` to stop. Replacing
+  a motion or setting a transform cancels the previous ticket. The oldest finished
+  ticket expires at the 128-ticket owner limit. Tickets are not save identifiers.
+- **Expressions** (`anim.rig`): after the rig loads, use
+  `anim_ik.set_rig_morph(rig, target, weight)` with 0–1 weights. Name targets by
+  mesh/target, unique short name, or zero-based indices for unnamed parts.
+  `clear_rig_morph(rig, target)` restores the underlying voice, clip or default.
+  Up to 64 targets per primitive; STEP and LINEAR clip weights are supported.
+- **Voice** (`anim.rig` and `audio.play`): `audio.play_voice_with_lip(rig, spec)`
+  returns an ordinary sound handle. Set audio to a package WAV/OGG, lip to a
+  package LIP and channels to a map of channel names to targets. Set jaw to a
+  target for an amplitude-only fallback without a LIP. Optional fade_ms blends
+  facial weights at the ends (0–5000 ms). Explicit weights take priority.
