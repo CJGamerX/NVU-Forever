@@ -20,9 +20,16 @@ MAX_EXPANDED = 64 * 1024 * 1024
 MAX_METADATA = 1024 * 1024
 MAX_MANIFEST = 64 * 1024
 MAX_FILES = 1024
+# What the game takes; schemas/codemod/codemods-index.schema.json in NVForever lists the same.
+APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4")
 PERMISSIONS = {
     "game.read", "game.write", "events", "script.functions", "hooks", "save",
     "config", "ui", "visual.bones", "visual.nif-data", "visual.world",
+    "weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play",
+    "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write",
+    "vehicles.control", "world.build", "render.rtt", "render.material", "interop.export",
+    "interop.call", "anim.rig", "ui.menus", "world.sim", "render.shader", "anim.pose",
+    "anim.movement", "physics.rig", "debug.draw", "anim.assets",
 }
 ID = re.compile(r"[a-z0-9-]{3,40}")
 TOKEN = re.compile(r"[A-Za-z0-9._-]+")
@@ -153,11 +160,7 @@ def plugin(value):
 def validate_info(info):
     expect(all(nonempty(info.get(k)) for k in ("name", "description", "license")), "Missing name, description or license")
     expect(precedence(info.get("version")) is not None, "Invalid SemVer version")
-    expect(
-        matches(re.compile(rf"{NUMBER}\.{NUMBER}"), info.get("api"))
-        and all(len(p) <= 20 and int(p) <= 2**64 - 1 for p in info["api"].split(".")),
-        "API must be a major.minor pair",
-    )
+    expect(info.get("api") in APIS, f"API must be one of {', '.join(APIS)}")
     component = info.get("component")
     expect(component_name(component) is not None, "Invalid component path")
     expect(matches(re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*"), info.get("function-prefix")), "Invalid function-prefix")

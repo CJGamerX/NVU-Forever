@@ -114,6 +114,11 @@ class GeneratorTests(unittest.TestCase):
             self.generate("bad")
         folder = self.mod()
         manifest = folder / "codemod.toml"
+        original = manifest.read_text(encoding="utf-8")
+        manifest.write_text(original.replace('api = "0.1"', 'api = "0.99"'), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "API must be one of"):
+            self.generate("bad")
+        manifest.write_text(original, encoding="utf-8")
         manifest.write_text(manifest.read_text(encoding="utf-8").replace("wasm/mod.wasm", "../mod.wasm"), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "component path"):
             self.generate("bad")
@@ -125,6 +130,14 @@ class GeneratorTests(unittest.TestCase):
             validate_catalog(index, REPO)
         with self.assertRaisesRegex(ValueError, "GitHub owner/repo"):
             generate(self.root, self.root / "bad", "Other/../Repo", "v1", STAMP)
+
+    def test_publishes_newer_apis_and_permissions(self):
+        folder = self.mod(permissions='"render.shader", "audio.play"')
+        manifest = folder / "codemod.toml"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace('api = "0.1"', 'api = "0.3.1"'), encoding="utf-8")
+        entry = self.index(self.generate("newer"))["mods"][0]
+        self.assertEqual(entry["api"], "0.3.1")
+        self.assertEqual(entry["permissions"], ["audio.play", "render.shader"])
 
     def test_component_path_is_canonical_in_zip_and_runtime_size_is_bounded(self):
         folder = self.mod()
