@@ -780,6 +780,10 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
+    /// Guest `id`'s game started again (the host's: a Hello with a new token at the guest's
+    /// address, within the grace): its counters start over. A known token coming back
+    /// (the host was silent a while) is not this: nothing of its was lost.
+    Restarted { id: u8 },
     /// Some of the host's NPCs, as it draws them (guests only).
     Npcs(Vec<NpcState>),
     /// Player `id` hit something: on the host, guest `id`'s hit on its world (`by` 0);
@@ -835,7 +839,7 @@ impl Event {
     fn about(&self) -> Option<u8> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } => Some(*id),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } => Some(*id),
             Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
         }
@@ -1879,6 +1883,7 @@ impl Session {
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
                     p.agreed = Some(agreed.clone());
+                    let restarted = p.token != token;
                     p.token = token;
                     p.addr = Some(from);
                     p.last_heard = now;
@@ -1900,6 +1905,9 @@ impl Session {
                     self.voice_in.forget(id);
                     self.item_use_in.forget(id);
                     self.push_event(Event::RelReset { id });
+                    if restarted {
+                        self.push_event(Event::Restarted { id });
+                    }
                     if back {
                         self.push_event(Event::Back(id));
                     }
@@ -3736,6 +3744,29 @@ mod tests {
         clock += Duration::from_millis(10);
         host.tick(clock);
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Hit { .. })));
+    }
+
+    /// A known token's Hello (the host was silent a while) starts the stream again but is
+    /// not a game started again; a new token at the guest's address is.
+    #[test]
+    fn only_a_new_token_is_a_restarted_game() {
+        let (hub, mut host, a, mut clock) = host_with_raw_guest();
+        let raw = hub.endpoint(addr(2));
+        host.take_events();
+        let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
+        let token = *token;
+        let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
+        raw.send_to(&hello(token), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let seen = host.take_events();
+        assert!(seen.contains(&Event::RelReset { id: 1 }));
+        assert!(!seen.iter().any(|e| matches!(e, Event::Restarted { .. })), "a known token coming back is no restart: {seen:?}");
+        raw.send_to(&hello(token ^ 0x5555), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let seen = host.take_events();
+        assert!(seen.contains(&Event::Restarted { id: 1 }), "a game started again: {seen:?}");
     }
 
     /// Ten steps of every session, with what each heard.

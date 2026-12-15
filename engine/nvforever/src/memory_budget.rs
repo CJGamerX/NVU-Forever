@@ -883,6 +883,15 @@ fn read_sysfs_mb(path: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse::<u64>().ok().map(|b| b / MB)
 }
 
+/// The driver's figure for this process's use of the GPU budget and the budget, MB, as
+/// [`watch_use`] reads them (no test aid applied); `None` where the driver does not give this
+/// process's use. For measuring aids (texture_swap_aid.rs).
+pub(crate) fn driver_use_mb(device: Option<&RenderDevice>, adapter: Option<&RenderAdapterInfo>) -> Option<(u64, u64)> {
+    let pci = adapter.map(|a| a.device_pci_bus_id.as_str());
+    let v = read_vram(device, integrated(adapter), pci).ok()?;
+    Some((v.used_mb?, v.budget_mb))
+}
+
 fn integrated(adapter: Option<&RenderAdapterInfo>) -> bool {
     adapter.is_some_and(|a| a.device_type == wgpu::DeviceType::IntegratedGpu)
 }

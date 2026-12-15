@@ -196,11 +196,15 @@ fn nvf_terrain_visibility(P: vec3<f32>, L: vec3<f32>) -> f32 {
     if (nvf_sun.mode.x & 2u) == 0u {
         return 1.0;
     }
-    let near_t = nvf_terrain_near(P, L);
+    let tan_e = clamp(L.y / max(length(L.xz), 1.0e-4), 0.0, NVF_TERRAIN_TAN_MAX);
+    let near_t = nvf_terrain_near(P, tan_e);
     if (nvf_sun.mode.x & 64u) == 0u {
         return mix(1.0, near_t.x, near_t.y);
     }
-    let far_t = nvf_terrain_far(P, L, near_t.y);
+    if near_t.y >= 1.0 && near_t.x <= 0.0 {
+        return 0.0;
+    }
+    let far_t = nvf_terrain_far(P, near_t.y, tan_e);
     return mix(far_t.x, min(near_t.x, far_t.y), near_t.y);
 }
 
@@ -208,7 +212,7 @@ fn nvf_terrain_visibility(P: vec3<f32>, L: vec3<f32>) -> f32 {
 // weight there (y: 1 inside, falling to 0 over the last NVF_TERRAIN_EDGE_TEXELS texels, 0
 // outside).
 @if(NVF_TERRAIN_VISIBILITY)
-fn nvf_terrain_near(P: vec3<f32>, L: vec3<f32>) -> vec2<f32> {
+fn nvf_terrain_near(P: vec3<f32>, tan_e: f32) -> vec2<f32> {
     let texel = nvf_sun.terrain.z;
     let side = nvf_sun.terrain.w;
     // Texel-space position: texel (i, j) spans [i, i + 1] x [j, j + 1].
@@ -236,7 +240,6 @@ fn nvf_terrain_near(P: vec3<f32>, L: vec3<f32>) -> vec2<f32> {
     let w11 = f.x * f.y;
     let relief = w00 * t00.b + w10 * t10.b + w01 * t01.b + w11 * t11.b;
     let y = P.y + NVF_TERRAIN_BIAS_MIN + NVF_TERRAIN_BIAS_RELIEF * relief;
-    let tan_e = clamp(L.y / max(length(L.xz), 1.0e-4), 0.0, NVF_TERRAIN_TAN_MAX);
     let extra = NVF_TERRAIN_SOFT_TEXELS * texel * tan_e;
     let lit = w00 * nvf_terrain_lit(t00, y, extra, texel)
         + w10 * nvf_terrain_lit(t10, y, extra, texel)
@@ -250,10 +253,11 @@ fn nvf_terrain_near(P: vec3<f32>, L: vec3<f32>) -> vec2<f32> {
 // the far map's texels (NVF_TERRAIN_FAR_RATIO times the near map's, the near map's side, its
 // uv offset in terrain.xy), read from rows side..2*side, and each faded to 1 over the far
 // map's own last NVF_TERRAIN_EDGE_TEXELS texels (1 outside it). `inner` is the near map's edge
-// weight at P: where it is 1, T_all is not needed (its weight is 0) and x repeats y. G (the
-// penumbra) is S_out's caster's distance for both.
+// weight at P: where it is 1, T_all is not needed (its weight is 0) and x repeats y; where it
+// is 0, T_out is not needed (its weight is 0) and y stays 1. G (the penumbra) is S_out's
+// caster's distance for both.
 @if(NVF_TERRAIN_VISIBILITY)
-fn nvf_terrain_far(P: vec3<f32>, L: vec3<f32>, inner: f32) -> vec2<f32> {
+fn nvf_terrain_far(P: vec3<f32>, inner: f32, tan_e: f32) -> vec2<f32> {
     let texel = nvf_sun.terrain.z * NVF_TERRAIN_FAR_RATIO;
     let side = nvf_sun.terrain.w;
     let x = (P.xz * (nvf_sun.terrain_uv.xy / NVF_TERRAIN_FAR_RATIO) + nvf_sun.terrain.xy) * side;
@@ -280,15 +284,17 @@ fn nvf_terrain_far(P: vec3<f32>, L: vec3<f32>, inner: f32) -> vec2<f32> {
     let w11 = f.x * f.y;
     let relief = w00 * t00.b + w10 * t10.b + w01 * t01.b + w11 * t11.b;
     let y = P.y + NVF_TERRAIN_BIAS_MIN + NVF_TERRAIN_BIAS_RELIEF * relief;
-    let tan_e = clamp(L.y / max(length(L.xz), 1.0e-4), 0.0, NVF_TERRAIN_TAN_MAX);
     let extra = NVF_TERRAIN_SOFT_TEXELS * texel * tan_e;
-    let beyond = w00 * nvf_terrain_lit(t00, y, extra, texel)
-        + w10 * nvf_terrain_lit(t10, y, extra, texel)
-        + w01 * nvf_terrain_lit(t01, y, extra, texel)
-        + w11 * nvf_terrain_lit(t11, y, extra, texel);
-    let out_t = mix(1.0, beyond, edge);
-    if inner >= 1.0 {
-        return vec2<f32>(out_t, out_t);
+    var out_t = 1.0;
+    if inner > 0.0 {
+        let beyond = w00 * nvf_terrain_lit(t00, y, extra, texel)
+            + w10 * nvf_terrain_lit(t10, y, extra, texel)
+            + w01 * nvf_terrain_lit(t01, y, extra, texel)
+            + w11 * nvf_terrain_lit(t11, y, extra, texel);
+        out_t = mix(1.0, beyond, edge);
+        if inner >= 1.0 {
+            return vec2<f32>(out_t, out_t);
+        }
     }
     let every = w00 * nvf_terrain_lit(vec4<f32>(t00.a, t00.g, t00.b, 0.0), y, extra, texel)
         + w10 * nvf_terrain_lit(vec4<f32>(t10.a, t10.g, t10.b, 0.0), y, extra, texel)
@@ -326,7 +332,10 @@ fn nvf_solid_visibility(cascade: f32, terrain: f32) -> f32 {
 // signature): x K, y T, z Vsolid, w V = K * Vsolid.
 fn nvf_sun_visibility_parts(P: vec3<f32>, L: vec3<f32>, cascade_shadow: f32, view_z: f32) -> vec4<f32> {
     let k = nvf_cloud_transmittance(P, L);
-    let t = nvf_terrain_visibility(P, L);
+    var t = 1.0;
+    if cascade_shadow > 0.0 || nvf_sun.mode.y == 2u {
+        t = nvf_terrain_visibility(P, L);
+    }
     let solid = nvf_solid_visibility(cascade_shadow, t);
     return vec4<f32>(k, t, solid, k * solid);
 }

@@ -16,6 +16,10 @@
 //!   redrawn shape a mesh again ([`CutMesh`]): the moving face (`crate::lips`) hands a
 //!   dying actor's head, eyes and hair their own meshes back as it lets the face go,
 //!   which put an exploded head back on the body (the owner's playtest list 7 item 26).
+//!   Each new mesh is watched (`crate::world::LateMeshes::replaced`): Bevy draws a shape
+//!   whose mesh changed only if that mesh reached the GPU before it chose the shape's
+//!   pipeline, and under the play-time upload limit it may wait behind the gore's models;
+//!   unwatched, the corpse vanished until something else changed its meshes (#8177).
 //! - **Ragdolls** ([`cut_ragdolls`]): a severed part's ragdoll bodies are cut from the rest.
 //! - **Gore** ([`throw_gore`], [`move_pieces`]): at an exploded part's gore bone, its
 //!   explosion and blood, and the pieces of its limb replacement model and its debris
@@ -427,6 +431,7 @@ fn apply_skins(
     mut gore: ResMut<Gore>,
     globals: Query<&GlobalTransform>,
     mut bindposes: ResMut<Assets<SkinnedMeshInverseBindposes>>,
+    mut late: Option<ResMut<crate::world::LateMeshes>>,
 ) {
     let Some(game) = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game) else { return };
     let mut respawned: HashSet<u32> = added.iter().map(|r| r.0).collect();
@@ -463,6 +468,7 @@ fn apply_skins(
         }
         let torso_gone = exploded.contains(&0);
         let mut redrawn = 0;
+        let mut watched = 0;
         let mut cut = (0, 0, 0);
         for (e, r, shape, mut mesh, _, skin) in &mut shapes {
             if r.0 != rig.reference {
@@ -491,6 +497,7 @@ fn apply_skins(
                 }
                 mesh.0 = meshes.add(sever_mesh(&shape.cpu, &groups, &side, &fallback, &above, &anchors));
                 commands.entity(e).try_insert(CutMesh(mesh.0.id()));
+                watched += u32::from(late.as_deref_mut().is_some_and(|l| l.replaced(e)));
                 redrawn += 1;
                 continue;
             }
@@ -511,7 +518,14 @@ fn apply_skins(
             };
             mesh.0 = meshes.add(new);
             commands.entity(e).try_insert(CutMesh(mesh.0.id()));
+            watched += u32::from(late.as_deref_mut().is_some_and(|l| l.replaced(e)));
             redrawn += 1;
+        }
+        if watched > 0 {
+            // #8177: the new meshes wait for the GPU behind the frame's other uploads (the
+            // gore's models and textures); marked again over the next frames so that the
+            // body is drawn once they are there.
+            info!("dismember: {:08X}: {watched} shapes given new meshes under the GPU upload limit: watched until they are drawn", rig.reference);
         }
         if cut.0 > 0 {
             let undrawn = if cut.2 > 0 { format!(", {} triangles of shapes without partitions of a severed part not drawn", cut.2) } else { String::new() };

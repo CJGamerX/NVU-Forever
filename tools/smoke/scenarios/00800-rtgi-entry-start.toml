@@ -11,7 +11,7 @@ paths = [
 ]
 env = { NVF_PLAY_DEBUG_RTGI_ENTRY = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
-run_seconds = 12
+run_seconds = 40
 order = [[
   "rtgi entry: on, each interior lit under its loading screen",
   "rtgi entry: the device: admitted",
@@ -26,6 +26,7 @@ expect = [
   { re = 'rtgi entry: .*visit 0: admitted.*published (?P<n>\d+) ms after arming', range = [0, 1500], label = "published within the limit" },
   { re = 'rtgi entry: .*visit 0: admitted, bound before the screen lifts: (?P<n>\d+) points, ', range = [1, 65536], label = "points reached" },
   { re = 'loading screen phases: .*the bounce light [\d.]+ s', label = "the screen waited for it" },
+  { re = 'rtgi entry: [0-9A-F]{8} visit 0: its volume drawn in \d+ frames in a row; the lost-room guard let go', after = 'visit 0: admitted, bound before the screen lifts', count = 1, label = "the house's lost-room guard let go once its volume was drawn steadily for 15 s (#8069; run_seconds 40: admitted within about 12 s, then 15 s, with margin for slow smoke machines)" },
 ]
 forbid = [
   { re = 'rtgi entry: [0-9A-F]{8} visit \d+: refused', label = "the house falls back to the stock light" },

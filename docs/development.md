@@ -100,6 +100,13 @@ cp parity-lab/lab.local.example.json parity-lab/lab.local.json   # then set your
 cd parity-lab && python -m fnvlab run                             # summary in runs/latest.md
 ```
 
+A smoke game starts as a player's fresh install does (#7903): a launch whose scenario names
+no home runs in `target/smoke/<launch>.home`, emptied before the launch, holding the
+`NVForever.ini` the launcher writes on a first start (`tools/smoke/fixtures/fresh-install.ini`,
+kept equal to `fnv_install::Config::to_ini` by a test). The game reads and writes it as a
+player's. Every way a smoke launch still differs from a player's start, and why, is listed in
+`DIFFERENCES` in `tools/smoke/smoke/player.py`.
+
 The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)
 and [adr/](adr/).
