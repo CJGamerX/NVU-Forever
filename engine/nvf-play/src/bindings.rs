@@ -2380,6 +2380,12 @@ impl ControlInput<'_, '_> {
     /// A playing kill camera holds `c`: every control but those that open a menu or
     /// save, so the game can still be paused or left (`crate::kill_cam`, module notes).
     pub fn held(&self, c: Control) -> bool {
+        self.held_by_game(c) || self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
+    }
+
+    /// [`Self::held`] but for a code mod's consumption: what holds `c` from everyone,
+    /// the mod that consumed it included.
+    fn held_by_game(&self, c: Control) -> bool {
         (self.kill_cam.as_ref().is_some_and(|k| k.active())
             && !matches!(c, Control::MenuMode | Control::Rest | Control::QuickSave | Control::QuickLoad)
             // The player's tweak leaves walking and running (docs/design/tweaks.md).
@@ -2387,7 +2393,6 @@ impl ControlInput<'_, '_> {
             // The glance's own buttons on a controller ([`ControlHold`]).
             || self.hold.as_ref().is_some_and(|h| h.holds(c, self.controller()))
             || self.ask.0.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
-            || self.ask.1.as_ref().is_some_and(|m| m.is_consumed(c))
     }
 
     /// A controller works the controls.
@@ -2455,6 +2460,27 @@ impl ControlInput<'_, '_> {
     pub fn move_stick(&self) -> Option<Vec2> {
         let on_stick = [Control::Forward, Control::Back, Control::SlideLeft, Control::SlideRight].iter().all(|&c| matches!(self.bindings.pad(c), Some(PadInput::Stick(_))));
         (self.controller() && on_stick && !self.suppressed() && !self.held(Control::Forward)).then(|| crate::pad::stick(&self.pads, true))
+    }
+
+    /// A movement key or button as a code mod's own move axes read it: a control a mod
+    /// consumed is kept from the game's walking, not from the mod (#8116).
+    pub fn digital_movement_for_mods(&self, c: Control) -> bool {
+        if !matches!(c, Control::Forward | Control::Back | Control::SlideLeft | Control::SlideRight)
+            || self.suppressed()
+            || self.held_by_game(c)
+        {
+            return false;
+        }
+        if self.controller() {
+            return self.pad_is(c, Ask::Pressed) || (keys_with_pad() && self.keys_pressed(c));
+        }
+        self.keys_pressed(c)
+    }
+
+    /// [`Self::move_stick`] as a code mod's own move axes read it (#8116).
+    pub fn move_stick_for_mods(&self) -> Option<Vec2> {
+        let on_stick = [Control::Forward, Control::Back, Control::SlideLeft, Control::SlideRight].iter().all(|&c| matches!(self.bindings.pad(c), Some(PadInput::Stick(_))));
+        (self.controller() && on_stick && !self.suppressed() && !self.held_by_game(Control::Forward)).then(|| crate::pad::stick(&self.pads, true))
     }
 
     /// Digital movement for player arbitration: analog must not quantize itself.
