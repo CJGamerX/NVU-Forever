@@ -426,7 +426,61 @@ fn installs_a_compiled_mod_with_the_games_other_manifest_fields() {
 
     let script = toml.replace("runtime = \"wasm\"", "runtime = \"luau\"");
     fs::write(home.0.root.join("codemods/test-mod/codemod.toml"), script).unwrap();
-    assert!(read_manifest(&home.0.root.join("codemods/test-mod")).is_err());
+    assert!(read_manifest(&home.0.root.join("codemods/test-mod")).is_ok(), "a script manifest reads");
+}
+
+#[test]
+fn installs_a_script_mod_from_a_source() {
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0")
+        .replace("component = \"mod.wasm\"\n", "")
+        .replace(
+            "[load]",
+            "runtime = \"luau\"\nscripts = [\"main.luau\"]\nscript-permissions = [\"visual.bones\"]\n[load]",
+        );
+    let bytes = zip_with_component(&toml, "main.luau", SimpleFileOptions::default(), |archive| {
+        archive.write_all(b"print('hello')\n").unwrap();
+    });
+    let (release, sums) = fixture_release(&repo, &toml, &bytes);
+    let home = Home::new();
+    install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        sums.as_bytes(),
+        &bytes,
+    )
+    .unwrap();
+    let installed = home.0.root.join("codemods/test-mod");
+    assert_eq!(
+        fs::read_to_string(installed.join("main.luau")).unwrap(),
+        "print('hello')\n"
+    );
+    assert!(receipt(&installed).unwrap().is_some(), "the receipt is stored");
+
+    // A declared script missing from the archive, or one over the game's size, is refused.
+    let missing = zip(|archive| {
+        archive
+            .start_file("codemod.toml", SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(toml.as_bytes()).unwrap();
+    });
+    let (release, sums) = fixture_release(&repo, &toml, &missing);
+    let home = Home::new();
+    assert!(install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        sums.as_bytes(),
+        &missing,
+    )
+    .is_err());
 }
 
 #[test]

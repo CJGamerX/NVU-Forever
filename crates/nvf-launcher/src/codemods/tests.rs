@@ -152,7 +152,7 @@ fn an_entry_with_something_new_is_set_aside_and_the_rest_still_works() {
     };
     let mut index = valid_index();
     let mut new_field = release("new-field");
-    new_field["scripts"] = json!(["main.luau"]);
+    new_field["novel"] = json!(true);
     let mut new_in_requires = release("new-requires");
     new_in_requires["requires"][0]["optional"] = json!(true);
     let mut new_in_limits = release("new-limits");
@@ -165,26 +165,27 @@ fn an_entry_with_something_new_is_set_aside_and_the_rest_still_works() {
     old["download_url"] = json!(source.asset("v0.9.0", "new-old.zip"));
     old["something"] = json!(1);
     new_in_old["previous_versions"] = json!([old]);
-    // A new field replacing a required one (a script entry has no component) is still only that entry's.
-    let mut without_component = release("no-component");
-    without_component.as_object_mut().unwrap().remove("component");
-    without_component["scripts"] = json!(["main.luau"]);
+    // A script entry (no component, a runtime and scripts) is known now, so it reads fine.
+    let mut script_entry = release("script-entry");
+    script_entry.as_object_mut().unwrap().remove("component");
+    script_entry["runtime"] = json!("luau");
+    script_entry["scripts"] = json!(["main.luau"]);
     index["mods"] = json!([
         release("fine-mod"),
         new_field,
         new_in_requires,
         new_in_limits,
         new_in_old,
-        without_component
+        script_entry
     ]);
     let catalog = parse(&index).unwrap();
     assert_eq!(
         catalog.mods.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
-        ["fine-mod"]
+        ["fine-mod", "script-entry"]
     );
     assert_eq!(
         catalog.unreadable,
-        ["new-field", "new-requires", "new-limits", "new-old", "no-component"]
+        ["new-field", "new-requires", "new-limits", "new-old"]
     );
 
     // What is wrong rather than new still rejects the source, and so do IDs that can't be trusted.
@@ -206,13 +207,89 @@ fn an_entry_with_something_new_is_set_aside_and_the_rest_still_works() {
     // The newer entry can't be hidden by sharing an ID with a readable one.
     let mut dup = valid_index();
     let mut twin = release("test-mod");
-    twin["scripts"] = json!([]);
+    twin["novel"] = json!(true);
     dup["mods"] = json!([release("test-mod"), twin]);
     assert!(parse(&dup).is_err());
     // A new field at the top of the index still rejects it: that is a new index version.
     let mut top = valid_index();
     top["novelty"] = json!(1);
     assert!(parse(&top).is_err());
+}
+
+#[test]
+fn script_entries_parse_and_bad_kinds_reject_the_source() {
+    let source = repo();
+    let parse = |value: &Value| Catalog::parse(&serde_json::to_vec(value).unwrap(), &source);
+    let script_entry = |id: &str| {
+        let mut entry = valid_index()["mods"][0].clone();
+        entry["id"] = json!(id);
+        entry.as_object_mut().unwrap().remove("component");
+        entry["runtime"] = json!("luau");
+        entry["scripts"] = json!(["main.luau", "lib/util.lua"]);
+        entry["script-permissions"] = json!(["config"]);
+        entry["download_url"] = json!(source.asset("v1.0.0", &format!("{id}.zip")));
+        entry
+    };
+    let mut index = valid_index();
+    index["mods"] = json!([script_entry("script-mod")]);
+    let catalog = parse(&index).unwrap();
+    assert!(catalog.mods[0].current.compatible());
+    assert_eq!(catalog.mods[0].current.info.scripts, ["main.luau", "lib/util.lua"]);
+    assert_eq!(
+        catalog.mods[0].current.info.script_permissions.iter().collect::<Vec<_>>(),
+        ["config"]
+    );
+
+    // Wrong rather than new: each of these rejects the source, as a bad hash does.
+    type Mutate = Box<dyn Fn(&mut Value)>;
+    let bad: Vec<(&str, Mutate)> = vec![
+        ("both kinds", Box::new(|e: &mut Value| {
+            e["component"] = json!("mod.wasm");
+        })),
+        ("neither kind", Box::new(|e: &mut Value| {
+            e.as_object_mut().unwrap().remove("runtime");
+            e.as_object_mut().unwrap().remove("scripts");
+        })),
+        ("js runtime", Box::new(|e: &mut Value| e["runtime"] = json!("js"))),
+        ("duplicate scripts", Box::new(|e: &mut Value| {
+            e["scripts"] = json!(["Main.luau", "main.LUAU"]);
+        })),
+        ("escaping script", Box::new(|e: &mut Value| {
+            e["scripts"] = json!(["../main.luau"]);
+        })),
+        ("target script", Box::new(|e: &mut Value| {
+            e["scripts"] = json!(["target/main.luau"]);
+        })),
+        ("not luau", Box::new(|e: &mut Value| e["scripts"] = json!(["main.txt"]))),
+        ("script-permissions not a subset", Box::new(|e: &mut Value| {
+            e["script-permissions"] = json!(["events"]);
+        })),
+        ("memory below the game range", Box::new(|e: &mut Value| {
+            e["limits"]["memory-mb"] = json!(0);
+        })),
+        ("memory above the game range", Box::new(|e: &mut Value| {
+            e["limits"]["memory-mb"] = json!(257);
+        })),
+        ("motion-workers above the game range", Box::new(|e: &mut Value| {
+            e["limits"]["motion-workers"] = json!(5);
+        })),
+    ];
+    for (what, mutate) in bad {
+        let mut index = valid_index();
+        let mut entry = script_entry("script-mod");
+        mutate(&mut entry);
+        index["mods"] = json!([entry]);
+        assert!(parse(&index).is_err(), "{what}");
+    }
+
+    // No API ceiling here: a newer API parses and is this release's own "unsupported", so the
+    // game stays the judge of runtime against API at load time.
+    let mut index = valid_index();
+    let mut entry = script_entry("script-mod");
+    entry["api"] = json!("0.99");
+    index["mods"] = json!([entry]);
+    let catalog = parse(&index).unwrap();
+    assert!(!catalog.mods[0].current.compatible());
 }
 
 #[test]

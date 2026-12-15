@@ -284,7 +284,14 @@ struct ManifestInfo {
     name: String,
     version: String,
     api: String,
-    component: String,
+    /// The Wasm component, for compiled mods. Script mods have none (`scripts` instead).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    component: Option<String>,
+    /// `luau` or `script-host` for script mods; absent (compiled) or `wasm` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    scripts: Vec<String>,
     description: String,
     authors: Vec<String>,
     license: String,
@@ -292,6 +299,12 @@ struct ManifestInfo {
     function_prefix: String,
     #[serde(default)]
     permissions: BTreeSet<String>,
+    #[serde(
+        default,
+        rename = "script-permissions",
+        skip_serializing_if = "BTreeSet::is_empty"
+    )]
+    script_permissions: BTreeSet<String>,
     #[serde(default)]
     limits: Limits,
 }
@@ -304,7 +317,6 @@ struct Manifest {
     info: ManifestInfo,
     #[serde(default)]
     load: Load,
-    runtime: Option<String>,
     #[serde(default)]
     dependencies: BTreeMap<String, Dependency>,
 }
@@ -339,6 +351,37 @@ enum Dependency {
     },
 }
 
+/// A release is compiled (a `component`, nothing script-shaped) or a script mod (a Luau
+/// `runtime` and `scripts`, no component), checked by the game's package rules
+/// (`fnv_codemod::Manifest::parse`): script-permissions are a subset of permissions, paths are
+/// safe relative Luau paths, and duplicates are refused without regard to case. Any other
+/// runtime (`js` included) is refused; the game stays the judge of runtime against API.
+fn kind_valid(info: &ManifestInfo) -> bool {
+    match info.runtime.as_deref() {
+        None | Some("wasm") => {
+            info.component
+                .as_deref()
+                .is_some_and(|c| install::component_path(c).is_some())
+                && info.scripts.is_empty()
+                && info.script_permissions.is_empty()
+        }
+        Some("luau") | Some("script-host") => {
+            info.component.is_none()
+                && (1..=32).contains(&info.scripts.len())
+                && info.scripts.iter().all(|s| install::safe_script_path(s))
+                && info
+                    .scripts
+                    .iter()
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect::<BTreeSet<_>>()
+                    .len()
+                    == info.scripts.len()
+                && info.script_permissions.is_subset(&info.permissions)
+        }
+        Some(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Release {
@@ -369,7 +412,8 @@ impl Release {
                 APIS.join(", ")
             ));
         }
-        let unknown: Vec<_> = self.unknown_permissions().collect();
+        let mut unknown: Vec<_> = self.unknown_permissions().collect();
+        unknown.dedup();
         (!unknown.is_empty()).then(|| {
             format!(
                 "Needs a newer NVForever. This one doesn't know the permission {}.",
@@ -382,6 +426,7 @@ impl Release {
         self.info
             .permissions
             .iter()
+            .chain(&self.info.script_permissions)
             .map(String::as_str)
             .filter(|p| !PERMISSIONS.iter().any(|(token, _)| p == token))
     }
@@ -403,8 +448,14 @@ impl Release {
             || info.authors.is_empty()
             || info.authors.iter().any(|s| s.trim().is_empty())
             || !valid_prefix
-            || install::component_path(&info.component).is_none()
+            || !kind_valid(info)
+            || !(1..=256).contains(&info.limits.memory_mb)
+            || info
+                .limits
+                .motion_workers
+                .is_some_and(|m| !(1..=4).contains(&m))
             || !info.permissions.iter().all(|p| permission_syntax(p))
+            || !info.script_permissions.iter().all(|p| permission_syntax(p))
             || self
                 .requires
                 .iter()
@@ -465,9 +516,9 @@ struct RawCatalog {
 /// holds these to the schema.
 const ENTRY_FIELDS: &[&str] = &["id", "previous_versions"];
 const RELEASE_FIELDS: &[&str] = &[
-    "name", "version", "api", "component", "description", "authors", "license", "function-prefix",
-    "permissions", "limits", "requires", "after", "plugins", "tier", "tag", "download_url",
-    "sha256", "size_bytes", "changelog",
+    "name", "version", "api", "component", "runtime", "scripts", "description", "authors",
+    "license", "function-prefix", "permissions", "script-permissions", "limits", "requires",
+    "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
 ];
 const REQUIREMENT_FIELDS: &[&str] = &["id", "version"];
 const LIMIT_FIELDS: &[&str] = &["memory-mb", "motion-workers"];
