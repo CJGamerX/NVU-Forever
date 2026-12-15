@@ -461,7 +461,7 @@ fn installs_a_script_mod_from_a_source() {
     );
     assert!(receipt(&installed).unwrap().is_some(), "the receipt is stored");
 
-    // A declared script missing from the archive, or one over the game's size, is refused.
+    // A declared script missing from the archive is refused.
     let missing = zip(|archive| {
         archive
             .start_file("codemod.toml", SimpleFileOptions::default())
@@ -481,6 +481,81 @@ fn installs_a_script_mod_from_a_source() {
         &missing,
     )
     .is_err());
+}
+
+/// The template leaves `runtime` out of compiled entries, and a package may spell it out.
+#[test]
+fn an_absent_runtime_and_wasm_are_the_same() {
+    let repo = Repo("Community/CodeMods".into());
+    let toml = fixture_toml("1.0.0").replace("component = ", "runtime = \"wasm\"\ncomponent = ");
+    let bytes = fixture_zip(&toml);
+    let (mut release, sums) = fixture_release(&repo, &toml, &bytes);
+    release.info.runtime = None;
+    let home = Home::new();
+    install_bytes(
+        &home.0,
+        &repo,
+        "test-mod",
+        &release,
+        None,
+        false,
+        sums.as_bytes(),
+        &bytes,
+    )
+    .unwrap();
+}
+
+#[test]
+fn script_files_are_held_to_the_games_sizes_and_encoding() {
+    let repo = Repo("Community/CodeMods".into());
+    let install = |files: &[(String, Vec<u8>)]| {
+        let names = files
+            .iter()
+            .map(|(name, _)| format!("{name:?}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let toml = fixture_toml("1.0.0")
+            .replace("component = \"mod.wasm\"\n", "")
+            .replace("[load]", &format!("runtime = \"luau\"\nscripts = [{names}]\n[load]"));
+        let bytes = zip(|archive| {
+            archive
+                .start_file("codemod.toml", SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(toml.as_bytes()).unwrap();
+            for (name, data) in files {
+                archive
+                    .start_file(name.as_str(), SimpleFileOptions::default())
+                    .unwrap();
+                archive.write_all(data).unwrap();
+            }
+        });
+        let (release, sums) = fixture_release(&repo, &toml, &bytes);
+        let home = Home::new();
+        install_bytes(
+            &home.0,
+            &repo,
+            "test-mod",
+            &release,
+            None,
+            false,
+            sums.as_bytes(),
+            &bytes,
+        )
+    };
+    let script = |i: usize, size: usize| (format!("s{i}.lua"), vec![b' '; size]);
+    let full: Vec<_> = (0..4).map(|i| script(i, 128 * 1024)).collect();
+    install(&full).unwrap();
+
+    let error = install(&[script(0, 128 * 1024 + 1)]).unwrap_err();
+    assert!(error.contains("s0.lua exceeds 131072 bytes"), "{error}");
+
+    let mut over = full.clone();
+    over.push(script(4, 1));
+    let error = install(&over).unwrap_err();
+    assert!(error.contains("together exceed 524288 bytes"), "{error}");
+
+    let error = install(&[("bad.lua".to_string(), vec![0xff, 0xfe])]).unwrap_err();
+    assert!(error.contains("bad.lua is not valid UTF-8"), "{error}");
 }
 
 #[test]

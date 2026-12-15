@@ -310,6 +310,17 @@ struct ManifestInfo {
     limits: Limits,
 }
 
+impl ManifestInfo {
+    /// The form a catalog entry and a package's manifest are compared in: an absent `runtime`
+    /// and `runtime = "wasm"` mean the same (the source template leaves it out).
+    fn compared(&self) -> Self {
+        Self {
+            runtime: self.runtime.clone().filter(|r| r != "wasm"),
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
@@ -413,8 +424,7 @@ impl Release {
                 APIS.join(", ")
             ));
         }
-        let mut unknown: Vec<_> = self.unknown_permissions().collect();
-        unknown.dedup();
+        let unknown: Vec<_> = self.unknown_permissions().collect();
         (!unknown.is_empty()).then(|| {
             format!(
                 "Needs a newer NVForever. This one doesn't know the permission {}.",
@@ -426,8 +436,7 @@ impl Release {
     fn unknown_permissions(&self) -> impl Iterator<Item = &str> {
         self.info
             .permissions
-            .iter()
-            .chain(&self.info.script_permissions)
+            .union(&self.info.script_permissions)
             .map(String::as_str)
             .filter(|p| !PERMISSIONS.iter().any(|(token, _)| p == token))
     }
@@ -450,11 +459,6 @@ impl Release {
             || info.authors.iter().any(|s| s.trim().is_empty())
             || !valid_prefix
             || !kind_valid(info)
-            || !(1..=256).contains(&info.limits.memory_mb)
-            || info
-                .limits
-                .motion_workers
-                .is_some_and(|m| !(1..=4).contains(&m))
             || !info.permissions.iter().all(|p| permission_syntax(p))
             || !info.script_permissions.iter().all(|p| permission_syntax(p))
             || self

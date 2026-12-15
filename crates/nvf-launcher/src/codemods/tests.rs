@@ -264,14 +264,19 @@ fn script_entries_parse_and_bad_kinds_reject_the_source() {
         ("script-permissions not a subset", Box::new(|e: &mut Value| {
             e["script-permissions"] = json!(["events"]);
         })),
-        ("memory below the game range", Box::new(|e: &mut Value| {
-            e["limits"]["memory-mb"] = json!(0);
+        ("no scripts", Box::new(|e: &mut Value| e["scripts"] = json!([]))),
+        ("33 scripts", Box::new(|e: &mut Value| {
+            e["scripts"] = json!((0..33).map(|i| format!("s{i}.lua")).collect::<Vec<_>>());
         })),
-        ("memory above the game range", Box::new(|e: &mut Value| {
-            e["limits"]["memory-mb"] = json!(257);
+        ("compiled with scripts", Box::new(|e: &mut Value| {
+            e.as_object_mut().unwrap().remove("runtime");
+            e.as_object_mut().unwrap().remove("script-permissions");
+            e["component"] = json!("mod.wasm");
         })),
-        ("motion-workers above the game range", Box::new(|e: &mut Value| {
-            e["limits"]["motion-workers"] = json!(5);
+        ("compiled with script-permissions", Box::new(|e: &mut Value| {
+            e.as_object_mut().unwrap().remove("runtime");
+            e.as_object_mut().unwrap().remove("scripts");
+            e["component"] = json!("mod.wasm");
         })),
     ];
     for (what, mutate) in bad {
@@ -280,6 +285,46 @@ fn script_entries_parse_and_bad_kinds_reject_the_source() {
         mutate(&mut entry);
         index["mods"] = json!([entry]);
         assert!(parse(&index).is_err(), "{what}");
+    }
+
+    for path in [
+        ".lua", "lib/.luau", "lib\\a.lua", "c:a.lua", ".git/a.lua", ".GIT/a.lua", "lib /a.lua",
+        "lib./a.lua", "lib//a.lua", "./a.lua", "/a.lua", "a\u{1}.lua", "a<.lua", "a>.lua",
+        "a\".lua", "a|.lua", "a?.lua", "a*.lua",
+    ] {
+        let mut index = valid_index();
+        let mut entry = script_entry("script-mod");
+        entry["scripts"] = json!([path]);
+        index["mods"] = json!([entry]);
+        assert!(parse(&index).is_err(), "{path:?}");
+    }
+
+    let mut index = valid_index();
+    let mut entry = script_entry("script-mod");
+    entry["runtime"] = json!("script-host");
+    entry["scripts"] = json!((0..32).map(|i| format!("s{i}.lua")).collect::<Vec<_>>());
+    index["mods"] = json!([entry]);
+    assert!(parse(&index).unwrap().mods[0].current.compatible());
+
+    // Each unknown permission is named once, in `permissions` and `script-permissions` alike.
+    let mut index = valid_index();
+    let mut entry = script_entry("script-mod");
+    entry["permissions"] = json!(["config", "time.travel", "warp.drive"]);
+    entry["script-permissions"] = json!(["time.travel", "warp.drive"]);
+    index["mods"] = json!([entry]);
+    assert_eq!(
+        parse(&index).unwrap().mods[0]
+            .current
+            .unknown_permissions()
+            .collect::<Vec<_>>(),
+        ["time.travel", "warp.drive"]
+    );
+
+    // The game clamps the limits, so a catalog entry outside its range still reads.
+    for (field, value) in [("memory-mb", 0), ("memory-mb", 4096), ("motion-workers", 9)] {
+        let mut index = valid_index();
+        index["mods"][0]["limits"][field] = json!(value);
+        assert!(parse(&index).is_ok(), "{field} = {value}");
     }
 
     // No API ceiling here: a newer API parses and is this release's own "unsupported", so the
@@ -374,6 +419,10 @@ fn the_launcher_knows_every_api_and_permission_of_the_schema() {
         .map(|p| p.as_str().unwrap())
         .collect();
     assert_eq!(listed, PERMISSIONS.iter().map(|(token, _)| *token).collect());
+    assert_eq!(
+        fields["script-permissions"]["items"]["enum"],
+        fields["permissions"]["items"]["enum"]
+    );
 }
 
 #[test]

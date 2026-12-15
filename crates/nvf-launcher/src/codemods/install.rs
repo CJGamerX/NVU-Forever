@@ -369,7 +369,7 @@ fn install_bytes(
         unpack(bytes, &stage)?;
         let manifest = read_manifest(&stage)?;
         if manifest.id != id
-            || manifest.info != release.info
+            || manifest.info.compared() != release.info.compared()
             || manifest.requires() != release.requires
             || manifest.load.after != release.after
             || manifest.load.plugins != release.plugins
@@ -421,6 +421,10 @@ fn install_bytes(
                         return Err(format!(
                             "Script files together exceed {MAX_TOTAL_SCRIPT_BYTES} bytes."
                         ));
+                    }
+                    // The game reads scripts as text.
+                    if std::str::from_utf8(&fs::read(stage.join(path)).map_err(string)?).is_err() {
+                        return Err(format!("Script file {script} is not valid UTF-8."));
                     }
                 }
             }
@@ -809,10 +813,13 @@ pub(super) fn safe_relative(s: &str) -> bool {
 /// The game's script path rule (`fnv_codemod::Manifest::parse`): a relative `.lua`/`.luau`
 /// path with forward slashes, no `.`/`..`/`target`/`.git` segments or trailing space or dot.
 pub(super) fn safe_script_path(value: &str) -> bool {
-    let lower = value.to_ascii_lowercase();
     value.len() <= 220
         && !value.contains([':', '\\'])
-        && (lower.ends_with(".lua") || lower.ends_with(".luau"))
+        // `extension` is the game's test: a dot-file such as `.lua` has none.
+        && Path::new(value)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("lua") || e.eq_ignore_ascii_case("luau"))
         && value.split('/').all(|part| {
             !part.is_empty()
                 && !matches!(part, "." | "..")
