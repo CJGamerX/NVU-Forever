@@ -31,7 +31,7 @@ from pathlib import Path
 home = os.environ.get("NVFOREVER_HOME")
 resolved = Path(home).resolve() if home else None
 if resolved:
-    assert resolved.parent == Path.cwd(), "only an owned home is admitted by this recorder"
+    assert Path.cwd().resolve() in resolved.parents, "only an owned home (in the out folder) is admitted by this recorder"
     (resolved / "saves").mkdir(parents=True)
     (resolved / "profile.marker").write_text("authored owned profile", encoding="utf8")
 print("DEATH_BOUNDARY " + json.dumps({"argv":sys.argv[1:], "cwd":str(Path.cwd()),
@@ -61,7 +61,7 @@ print("DEATH_BOUNDARY " + json.dumps({"argv":sys.argv[1:], "cwd":str(Path.cwd())
             self.assertEqual(receipt["console"], launch.env.get("NVF_PLAY_TEST_CONSOLE"))
             self.assertEqual(receipt["hit"], launch.env.get("NVF_PLAY_TEST_HIT"))
             if receipt["home"]:
-                self.assertEqual(Path(receipt["resolved_home"]).parent, root)
+                self.assertIn(root.resolve(), Path(receipt["resolved_home"]).parents)
                 self.assertEqual(receipt["marker"], "authored owned profile")
             return receipt, launch
 
@@ -76,11 +76,13 @@ print("DEATH_BOUNDARY " + json.dumps({"argv":sys.argv[1:], "cwd":str(Path.cwd())
     def test_own_hit_delivers_no_automatic_recovery_opt_in(self):
         receipt, _ = self.deliver("player-own-hit-no-credit")
         self.assertIsNone(receipt["opt_in"])
+        self.assertEqual(receipt["home"], "launch-homes/player-own-hit-no-credit", "a home of its own, never the player's (#4379)")
         self.assertEqual(receipt["hit"], "8:player:500:0x0007EA25")
 
     def test_grenade_self_kill_delivers_no_automatic_recovery_opt_in(self):
         receipt, _ = self.deliver("g5-self-kill-1")
         self.assertIsNone(receipt["opt_in"])
+        self.assertEqual(receipt["home"], "launch-homes/g5-self-kill-1", "a home of its own, never the player's (#4379)")
 
     def test_dead_save_refusal_keeps_its_owned_home_without_recovery_opt_in(self):
         receipt, _ = self.deliver("save-refused-when-dead")
