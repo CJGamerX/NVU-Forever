@@ -498,8 +498,8 @@ is set (`rt_shadows.rs` `arm`), so every scenario with it runs as before. Withou
 
 The device's refusal of the RT bindings greys the lamp shadows row for the run (no ray queries,
 a limit short, or the bounce light's known-crash rule, #8069: AMD integrated graphics on Windows,
-asked after the ray queries and before anything of the effects is made, rtgi-entry.md "The
-device"); the look's row greys only with the bounce light's refusal (its fit still acts
+asked after the ray queries and before anything of the effects is made, unless the player's
+INI key `rt-ignore-known-crash` admits the adapter anyway, rtgi-entry.md "The device"); the look's row greys only with the bounce light's refusal (its fit still acts
 without the contact rays). A refusal greys a row only while it is off (a look: Faithful,
 `rt_settings::refused_status`): a greyed row takes no edit, so a row stored on would stay on,
 refused at every start, with no way to turn it off in the game. While on it stays live and its

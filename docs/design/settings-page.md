@@ -232,7 +232,9 @@ also require Physical lighting to be `Off`. Under Physical lighting the look set
 If the device refuses a feature, its row explains why for the rest of the run. A switch that is
 on can still be turned off. Once off, it is greyed. On AMD integrated graphics under Windows all four
 ray-traced rows say `Off on this graphics driver (known crash)` from the first start, on or off
-(#8069, docs/design/rtgi-entry.md "The device"); turning the bounce light off while it is
+(#8069, docs/design/rtgi-entry.md "The device"), and a greyed one's note names the file key
+`rt-ignore-known-crash` (`[Settings]`, no row of the page) that admits the adapter anyway at the
+player's own risk; turning the bounce light off while it is
 refused also turns off the rows that need it, so none is left on behind its greying. See `engine/nvforever/src/rt_settings.rs`.
 Other additions include #4690's `tonemap-preset` (after `rt-lamp-shadows`, a list of the presets found at the start), split screen's `split-layout`
 (Display › Screen, after `borderless`; greyed while Co-op is off), and the Pip-Boy glance's
