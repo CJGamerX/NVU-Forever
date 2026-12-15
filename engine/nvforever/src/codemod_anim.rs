@@ -728,10 +728,11 @@ fn spawn_prop(
     (root, all)
 }
 
-/// Compute quantized game-minute step from `(days_passed, hour)` for deterministic `weather-tick`.
-pub fn weather_clock_quantum(days_passed: f32, hour: f32) -> u64 {
-    let total_hours = (f64::from(days_passed.max(0.0)) * 24.0 + f64::from(hour.clamp(0.0, 24.0))).max(0.0);
-    (total_hours * 60.0 + 1e-4).floor() as u64
+/// The whole game minute of the clock `game_hours` (`SkyState::clock_hours`, which runs on
+/// through noon and midnight: in a played game the calendar's day count times 24 plus the
+/// hour) for a deterministic `weather-tick`; a clock below 0 counts as 0 [design, #7924].
+pub fn weather_clock_quantum(game_hours: f64) -> u64 {
+    (game_hours.max(0.0) * 60.0 + 1e-4).floor() as u64
 }
 
 /// Observe effective sky weather at quantized game-minute boundaries without editing `sky.rs`.
@@ -748,7 +749,7 @@ pub fn observe_weather_tick(
     }
     let worldspace = location.as_deref().map_or(0, |l| l.world);
     let real_hour = sky.real_hour();
-    let quantum = weather_clock_quantum(sky.days_passed, real_hour);
+    let quantum = weather_clock_quantum(sky.clock_hours());
     queue.record_weather_quantum(
         worldspace,
         sky.weather.form_id,
@@ -1320,10 +1321,11 @@ mod tests {
 
     #[test]
     fn weather_clock_quantum_is_deterministic_per_game_minute() {
-        assert_eq!(weather_clock_quantum(0.0, 12.0), 720);
-        assert_eq!(weather_clock_quantum(0.0, 12.0 + 0.4 / 60.0), 720);
-        assert_eq!(weather_clock_quantum(0.0, 12.0 + 1.0 / 60.0), 721);
-        assert_eq!(weather_clock_quantum(2.0, 0.0), 2880);
+        assert_eq!(weather_clock_quantum(12.0), 720);
+        assert_eq!(weather_clock_quantum(12.0 + 0.4 / 60.0), 720);
+        assert_eq!(weather_clock_quantum(12.0 + 1.0 / 60.0), 721);
+        assert_eq!(weather_clock_quantum(48.0), 2880);
+        assert_eq!(weather_clock_quantum(-3.0), 0);
     }
 
     #[test]

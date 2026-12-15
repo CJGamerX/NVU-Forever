@@ -368,6 +368,24 @@ fn ownership_comes_from_the_reference_then_the_cell() {
 }
 
 #[test]
+fn a_co_op_players_stand_in_owns_like_the_player_and_another_actor_does_not() {
+    let f = fixture();
+    let mut g = game(&f);
+    // The stranger's reference stands in for another player: what it owns is not another's.
+    g.world.get(FormId(TRINKET_REF)).unwrap().extra.owner = Some(FormId(STRANGER_REF));
+    assert!(g.owned_by_other(FormId(TRINKET_REF)).is_some(), "in single player it is another's");
+    assert!(g.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1));
+    let before = karma(&mut g);
+    g.coop_actors.insert(FormId(STRANGER_REF), "B".into());
+    assert!(g.owned_by_other(FormId(TRINKET_REF)).is_none());
+    assert!(!g.player_stole(Some(FormId(TRINKET_REF)), None, FormId(TRINKET), 1));
+    assert_eq!(karma(&mut g), before, "no karma lost");
+    // An NPC's own is still theft.
+    g.world.get(FormId(TRINKET_REF)).unwrap().extra.owner = Some(FormId(SHOPKEEPER_REF));
+    assert!(g.owned_by_other(FormId(TRINKET_REF)).is_some());
+}
+
+#[test]
 fn an_unseen_theft_costs_karma_and_turns_nobody() {
     let f = fixture();
     let mut g = game(&f);

@@ -27,11 +27,14 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.3.1 `luau_host.wasm` was built on Linux for `wasm32-wasip2`
-with Rust 1.100.1 and WASI SDK 34.0. It contains 2,473,165 bytes (SHA-256
-`b396091b1fb883376b2a642a892b42ee5a3e04b125c2b38d628e1900335bc6e8`). The source revision is
-`caac0ae73fc4a63200cb80350704b474a84df8b7`. See the pinned build at
-<https://github.com/jojokengly/NVForever/actions/runs/49024222348>.
+The bundled API 0.3.1 `luau_host.wasm` was built on Windows for `wasm32-wasip2`
+with Rust 1.100.1 and WASI SDK 34.0. It contains 2,472,701 bytes (SHA-256
+`470727c560fb9ce577c0f3cf320e4a387191271f0824599237236aeadfeae157`),
+incorporating the 0.3 world's `pad-input` import (#8005, earlier Linux CI bytes from
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1> and
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>)
+and the API 0.3.1 world and acoustics extensions (earlier Linux CI build
+<https://github.com/jojokengly/NVForever/actions/runs/49024222348>).
 The locked dependency graph is unchanged. The earlier link-map observations
 below apply to the earlier API 0.3 baseline.
 

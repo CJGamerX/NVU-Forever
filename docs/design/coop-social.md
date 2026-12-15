@@ -127,7 +127,8 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   (`ExplosionFx.own` false) and does not send it on.
 - Limits: a guest's blasts are rate-limited by the host's guard to a burst of 24 and
   12 a second (a volley or a thrown handful, each with a water splash beside it).
-- Known limits: mines', destructibles' stage blasts and gas clouds' blasts stay in their own
+- A placed mine goes off in the host's world alone, so its blast is sent like any other. For a guest's stand-in, the host trusts the guest's own clamped Explosives skill and Light Step flag (`Trap::Skills`, `CoopSkills::clamped`) rather than verifying them as a cheat check, since a guest's character is its own [design].
+- Known limits: destructibles' stage blasts and gas clouds' blasts stay in their own
   game, as they do outside co-op: each game runs the destructible stages its own shots and
   fires cause (nothing replays them), so sharing a stage blast would show it twice. The missile and Meltdown legs are covered by unit tests only.
 - A guest's Meltdown: the guest's stand-in holds no perks, so the guest's state carries

@@ -71,6 +71,14 @@ python -m unittest discover -s tools/codemods/tests
 python -m unittest discover -s tools/release/tests
 ```
 
+A property test (proptest) that fails writes its shrunk case's seed to a
+`*.proptest-regressions` file beside the test (`crates/fnv-esm/tests/synthetic.proptest-regressions`
+for `crates/fnv-esm/tests/synthetic.rs`), and every later run replays those seeds first.
+Commit that file with the fix, as proptest's own header in it recommends and as
+`crates/fnv-inflate/tests/vectors.proptest-regressions` and the other two are: then CI and
+every checkout replay the case that once failed (#7916). Never ignore or delete one; the
+seeds hold no game data.
+
 With the game installed, two more checks run against your own data:
 
 ```bash

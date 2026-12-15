@@ -5923,6 +5923,27 @@ fn jip_batch_four_reads_and_sets_record_traits() {
     assert_eq!(n(&mut g, "GetTextureSetTexture TestTextures 1"), XVal::Str("n.dds".into()));
 }
 
+/// A global's name in quotes given to GetGlobalValue is the global, as the bare name is
+/// [hypothesis: PSRO's ToD onADS.gek `if GetGlobalValue "GameHour" >= 6` and Lumen's
+/// LumenPoll.gek `fHour = GetGlobalValue "GameHour"` rely on it]; a comparison after it
+/// applies to the value. A string that names no global stays a string (refused).
+#[test]
+fn get_global_value_takes_a_global_name_in_quotes() {
+    use fnv_script::vm::XVal;
+    let f = jip4_fixture();
+    let mut g = game(&f);
+    let ctx = fnv_game::game::RunCtx::default;
+    let q = |g: &mut fnv_game::Game, body: &str| g.run_query(&format!("Begin Function {{ }}\n{body}\nEnd\n"), ctx());
+    q(&mut g, "let TestRefGlobal := 7").unwrap();
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalValue TestRefGlobal)").unwrap(), XVal::Num(7.0));
+    assert_eq!(q(&mut g, "SetFunctionValue (GetGlobalValue \"TestRefGlobal\")").unwrap(), XVal::Num(7.0));
+    assert_eq!(q(&mut g, "float f\nlet f := GetGlobalValue \"testrefglobal\"\nSetFunctionValue f").unwrap(), XVal::Num(7.0), "any case");
+    assert_eq!(q(&mut g, "if GetGlobalValue \"TestRefGlobal\" >= 6\nSetFunctionValue 1\nelse\nSetFunctionValue 2\nendif").unwrap(), XVal::Num(1.0));
+    // Not a global: still refused (an error in a strict run, else the `let` skipped).
+    let other = q(&mut g, "float f\nlet f := -1\nlet f := GetGlobalValue \"TestClass\"\nSetFunctionValue f");
+    assert!(other.as_ref().ok().is_none_or(|v| *v == XVal::Num(-1.0)), "{other:?}");
+}
+
 #[test]
 fn jip_batch_four_reads_the_game_state() {
     use fnv_script::vm::XVal;

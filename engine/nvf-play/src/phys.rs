@@ -2029,11 +2029,31 @@ impl PhysState {
             self.repose_pending.remove(&id);
             return;
         }
-        if single.is_none() && dist <= REPOSE_NOW_DISTANCE && turn <= REPOSE_NOW_ANGLE {
+        // A made body a co-op guest follows (`follow_only`: the host's thrown mine) is
+        // moved by the host's stream while this game's physics lets it settle on its own
+        // floor, so a small gap between the two is no script's move to build at once: it
+        // is built again when the host's pose has rested, not at each pose that comes in
+        // (a thrown mine's collision was built again every frame, 2,200 log lines in one
+        // run) [design].
+        let followed = single.is_some() && self.follow_only.contains(&id);
+        if (single.is_none() || followed) && dist <= REPOSE_NOW_DISTANCE && turn <= REPOSE_NOW_ANGLE {
             self.repose_pending.insert(id, now);
             return;
         }
         self.rebuild_moved(ctx, id, dist);
+    }
+
+    /// The pose reference `id`'s collision stands at: its one dynamic body's (placed or
+    /// made), else where it was built.
+    fn collision_pose(&self, id: u32) -> Option<([f32; 3], [f32; 9])> {
+        let single = match self.created.get(&id) {
+            Some(cb) => cb.local.filter(|_| cb.dynamic).map(|l| (l, 1.0)),
+            None => self.placed_dynamic.get(&id).map(|p| (p.local, p.scale)),
+        };
+        match single {
+            Some((local, scale)) => Some(dropped::ref_pose_from_body(&self.world.ref_bodies(id).first().copied()?, &local, scale)),
+            None => self.built_at.get(&id).map(|&(pos, angles)| (pos, ref_rotation(angles))),
+        }
     }
 
     /// Build again the collision of the references [`Self::repose_ref`] held back that
@@ -2045,9 +2065,9 @@ impl PhysState {
             if !self.has_collision(id) {
                 continue;
             }
-            let (Some(s), Some(&(pos, angles))) = (ctx.sim.world.peek(FormId(id)), self.built_at.get(&id)) else { continue };
+            let (Some(s), Some((pos, rot))) = (ctx.sim.world.peek(FormId(id)), self.collision_pose(id)) else { continue };
             let dist = (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt();
-            if dist > MOVED_DISTANCE || max_diff(&ref_rotation(s.rot), &ref_rotation(angles)) > 1e-3 {
+            if dist > MOVED_DISTANCE || max_diff(&ref_rotation(s.rot), &rot) > 1e-3 {
                 self.rebuild_moved(ctx, id, dist);
             }
         }

@@ -50,6 +50,11 @@ path = "tests/main.rs"
 name = "anim_sound_visibility"
 path = "tests/anim_sound_visibility.rs"
 
+# Silences the panic hook while it probes every extender name (#7895).
+[[test]]
+name = "extender_registry"
+path = "tests/extender_registry.rs"
+
 # Change process-wide state (mod_files' roots, nvse_jg7's combat-music flag,
 # source_compile's mode).
 [[test]]

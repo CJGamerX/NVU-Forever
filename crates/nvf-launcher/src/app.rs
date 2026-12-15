@@ -694,6 +694,8 @@ enum ModAct {
     Tags(usize),
     /// Fold or open the separator on this row.
     Fold(usize),
+    /// Collapse (true) or expand (false) every separator in the list, hidden ones too.
+    FoldAll(bool),
     /// Pick the colour of the separator on this row.
     Colour(usize),
     /// Put the mod list back to how it was before the last drag.
@@ -5624,8 +5626,8 @@ impl App {
                                 let label = ui.add(egui::Label::new(RichText::new(format!("— {name}")).color(colour)).truncate());
                                 label.on_hover_text("Separator. Not a mod. Double-click to rename it; drag it to move its group.");
                                 if group > 0 {
-                                    let text = if folded { format!("{group} folded") } else { format!("{group} mods") };
-                                    let why = if folded { "The mods under this separator are hidden. Click the triangle to show them." } else { "The mods under this separator." };
+                                    let text = if folded { format!("{group} collapsed") } else { format!("{group} mods") };
+                                    let why = if folded { "The mods under this separator are hidden. Click the arrow to expand it." } else { "The mods under this separator. Click the arrow to collapse it." };
                                     ui.label(RichText::new(text).small().color(theme::p().weak)).on_hover_text(why);
                                 }
                             } else {
@@ -5700,8 +5702,9 @@ impl App {
                 let resp = row.response;
                 let shared = self.shared_paths(&name);
                 let folded = self.mod_rows[i].collapsed;
+                let fold_all = (self.mod_rows.iter().any(|r| r.separator && !r.collapsed), self.mod_rows.iter().any(|r| r.separator && r.collapsed));
                 resp.container_context_menu(|ui| {
-                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, &shared, self.drag_undo.is_some(), &mut menu);
+                    Self::mod_row_menu(ui, on, i, n, !shared.is_empty(), locked, separator, folded, fold_all, &shared, self.drag_undo.is_some(), &mut menu);
                 });
                 if resp.secondary_clicked() && !separator && !self.mod_selected.contains(&name) {
                     self.mod_selected.clear();
@@ -6995,7 +6998,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
+    fn mod_row_menu(ui: &mut egui::Ui, _on: bool, index: usize, count: usize, shared: bool, locked: bool, separator: bool, folded: bool, fold_all: (bool, bool), paths: &str, can_undo: bool, act: &mut Option<ModAct>) {
         if can_undo && ui.button("Undo last drag").clicked() {
             *act = Some(ModAct::Undo);
             ui.close();
@@ -7013,10 +7016,11 @@ impl App {
                 *act = Some(ModAct::MakeBelow(index));
                 ui.close();
             }
-            if ui.button(if folded { "Show group" } else { "Fold group" }).on_hover_text("Or click the triangle on the row.").clicked() {
+            if ui.button(if folded { "Expand separator" } else { "Collapse separator" }).on_hover_text("Or click the arrow on the row.").clicked() {
                 *act = Some(ModAct::Fold(index));
                 ui.close();
             }
+            Self::fold_all_items(ui, fold_all, act);
             if ui.button("Colour…").on_hover_text("This separator's own colour. Default is the page's gold.").clicked() {
                 *act = Some(ModAct::Colour(index));
                 ui.close();
@@ -7097,6 +7101,22 @@ impl App {
             *act = Some(ModAct::Separator(index, false));
             ui.close();
         }
+        ui.separator();
+        Self::fold_all_items(ui, fold_all, act);
+    }
+
+    /// The menu's "Collapse all separators" and "Expand all separators". `can` says whether
+    /// any separator is open (collapse) and whether any is collapsed (expand); an item that
+    /// would change nothing is greyed. Both act on the whole list, filtered-out rows too.
+    fn fold_all_items(ui: &mut egui::Ui, can: (bool, bool), act: &mut Option<ModAct>) {
+        if ui.add_enabled(can.0, egui::Button::new("Collapse all separators")).on_hover_text("Every separator in the list, also the ones a filter hides.").clicked() {
+            *act = Some(ModAct::FoldAll(true));
+            ui.close();
+        }
+        if ui.add_enabled(can.1, egui::Button::new("Expand all separators")).on_hover_text("Every separator in the list, also the ones a filter hides.").clicked() {
+            *act = Some(ModAct::FoldAll(false));
+            ui.close();
+        }
     }
 
     fn apply_mod_act(&mut self, act: ModAct) {
@@ -7169,6 +7189,11 @@ impl App {
             ModAct::Fold(index) => {
                 if let Some(row) = self.mod_rows.get_mut(index).filter(|r| r.separator) {
                     row.collapsed = !row.collapsed;
+                    self.mods_dirty = true;
+                }
+            }
+            ModAct::FoldAll(collapsed) => {
+                if fold_all(&mut self.mod_rows, collapsed) {
                     self.mods_dirty = true;
                 }
             }
@@ -10188,6 +10213,17 @@ fn folded_below(rows: &[ModRow], index: usize) -> bool {
     rows.get(index).is_some_and(|r| !r.separator) && rows[..index.min(rows.len())].iter().rev().find(|r| r.separator).is_some_and(|sep| sep.collapsed)
 }
 
+/// Collapses (`collapsed` true) or expands every separator in `rows`; mods are left as
+/// they are. Whether any separator changed.
+fn fold_all(rows: &mut [ModRow], collapsed: bool) -> bool {
+    let mut changed = false;
+    for row in rows.iter_mut().filter(|r| r.separator && r.collapsed != collapsed) {
+        row.collapsed = collapsed;
+        changed = true;
+    }
+    changed
+}
+
 /// `rows` with the separator at `from` and the mods under it moved to the gap before row
 /// `gap` (0 to `rows.len()`, both taken from the list as it is on the page). A drop inside
 /// its own group leaves the list as it is. Locked mods inside the group move with it: the
@@ -11263,6 +11299,29 @@ mod tests {
         assert!(!folded_below(&rows, 0));
         let shown = vec![sep("Top", false), ModRow::module("A", true), sep("Next", false), ModRow::module("C", true)];
         assert!(!folded_below(&shown, 3));
+    }
+
+    #[test]
+    fn collapse_and_expand_all_touch_only_separators() {
+        let sep = |name: &str, folded: bool| ModRow { name: name.into(), on: false, separator: true, locked: false, colour: None, collapsed: folded };
+        // No separators: nothing to do either way.
+        let mut mods = vec![ModRow::module("A", true), ModRow::module("B", false)];
+        let before = mods.clone();
+        assert!(!fold_all(&mut mods, true));
+        assert!(!fold_all(&mut mods, false));
+        assert_eq!(mods, before);
+        // Mixed: collapse all changes only the open separator, mods and order stay.
+        let mut rows = vec![sep("Top", false), ModRow::module("A", true), sep("Next", true), ModRow::module("C", false)];
+        let before = rows.clone();
+        assert!(fold_all(&mut rows, true));
+        assert!(rows.iter().filter(|r| r.separator).all(|r| r.collapsed));
+        assert_eq!(rows.iter().map(|r| (r.name.as_str(), r.on, r.locked)).collect::<Vec<_>>(), before.iter().map(|r| (r.name.as_str(), r.on, r.locked)).collect::<Vec<_>>());
+        assert!(rows.iter().filter(|r| !r.separator).all(|r| !r.collapsed));
+        // Already all collapsed: no change. Expand all then opens every one.
+        assert!(!fold_all(&mut rows, true));
+        assert!(fold_all(&mut rows, false));
+        assert!(rows.iter().all(|r| !r.collapsed));
+        assert!(!fold_all(&mut rows, false));
     }
 
     #[test]

@@ -92,7 +92,12 @@ Each rule is followed by the evidence that pinned it down.
    (`s`/`f` + index). 125 units depend on this.
 6. **Globals.** A `GLOB` in an expression, a number parameter or a message's format
    variables is the global's value (`G` + index). In a form parameter it is the form
-   (`r` + index: `GetGlobalValue SomeGlobal`).
+   (`r` + index: `GetGlobalValue SomeGlobal`). In an extender expression the global's
+   name in quotes, given alone to a game function's form parameter, is the form too
+   (`GetGlobalValue "GameHour"`); a comparison after it applies to the call's result,
+   while `+`, `->` or a range keep the text a string. A quoted name that is no global
+   stays a string [hypothesis: shipped NVSE scripts rely on it, PSRO's ToD onADS.gek
+   and Lumen's LumenPoll.gek; no capture of the original yet].
 7. **Skip counts.** The skip count of `If`/`ElseIf`/`Else` is the number of statements up
    to the chain's next marker (scripts.md §2.6). An `ElseIf` or `Else` with no open chain
    starts a chain of its own: its count runs to the next marker, and that marker closes
