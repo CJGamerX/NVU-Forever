@@ -78,6 +78,7 @@ mod bindings {
             "nvforever:api/ui-menus@0.3.0": nvforever_codemod::v03::ui_menus,
             "nvforever:api/world-sim@0.3.0": nvforever_codemod::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": nvforever_codemod::v03::events_v03,
+            "nvforever:api/pad-input@0.3.0": nvforever_codemod::v03::pad_input,
             "nvforever:api/input-camera-ext@0.3.1": nvforever_codemod::v031::input_camera_ext,
             "nvforever:api/assets@0.3.1": nvforever_codemod::v031::assets,
             "nvforever:api/world-builder-ext@0.3.1": nvforever_codemod::v031::world_builder_ext,

@@ -31,6 +31,7 @@ The shader members require API 0.3.1.
 | `ui.menus` | `ui-menus` | Retained interactive Bevy UI panels, controls, grids, 3D previews |
 | `world.sim` | `world-sim` | Off-screen A-Life simulation agents and spatial I3DL2 reverb zones |
 | `events` *(0.1+)* | `events-v03` | Subscribe to `0.3` events (`on-event-v03`) |
+| `input.bind` *(0.2+)* | `pad-input` | Trigger pressure, both sticks, every stick reading of the frame |
 
 API 0.3 and 0.3.1 manifests support semantic-versioned `[dependencies]` (resolved
 via Kahn topological sort with lexicographical `mod_id` tie-breaking):
@@ -66,6 +67,7 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 | `ui-menus` | `ui_menus` | `v03::ui_menus` |
 | `world-sim` | `world_sim` | `v03::world_sim` |
 | `events-v03` | `events_v03` | `v03::events_v03` |
+| `pad-input` | not yet (needs a Luau host rebuild) | `v03::pad_input` |
 
 API `0.3` adds two guest exports:
 - **Events (`events-v03`):** `on_event_v03(kind, data)` in Luau and
@@ -167,6 +169,27 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
 - Layer box or sphere I3DL2 acoustic reverb and occlusion zones with
   `set-reverb-zone` (`<= 32`/mod, `<= 64` global; 13 presets),
   `clear-reverb-zone`, `clear-all-reverb-zones`, and `get-active-reverb-zone`.
+
+### 9. Controller input (`pad-input`, `input.bind`)
+- `pad-active()`: whether the controller is the device in use this frame.
+- `pad-axis(axis)`: `left-x`, `left-y`, `right-x`, `right-y` (-1..1, y up, the
+  game's dead zones), `left-trigger`, `right-trigger` (0..1). Like
+  `input-camera.axis`, they are read only while the controller is in use.
+- `stick-samples(stick)`: every raw reading of that stick since the last frame,
+  oldest first, with no dead zone and y up; at most 32 (the newest kept), and
+  empty when the stick did not move. The pad is read every 8 ms on Windows, so
+  a flick that goes out and springs back between two frames still shows; a
+  trick or gesture reader should look at these, not only at the frame's axis.
+  One reading is kept per axis change: a poll that moved both axes gives two.
+- All zero / empty while mod input is not allowed (a menu, an unfocused
+  window) or the keyboard is in use [design, #8003].
+- `input-camera.register-action` bind names for the controller (0.2 and 0.3, no
+  WIT change): `PadA`/`PadB`/`PadX`/`PadY`, the bumpers `PadLB`/`PadRB` (also
+  `PadL1`/`PadR1`), the triggers `PadLT`/`PadRT` (`PadL2`/`PadR2`), the D-pad
+  `PadDpadUp`/`Down`/`Left`/`Right`, the stick clicks `PadL3`/`PadR3`
+  (`PadLeftThumb`/`PadRightThumb`), `PadStart` and `PadBack` (`PadSelect`).
+  Case, `-`, `_` and spaces are ignored. `PadLeftTrigger`/`PadRightTrigger` keep
+  their old meaning: the bumpers.
 
 ## Live session & input ergonomics
 

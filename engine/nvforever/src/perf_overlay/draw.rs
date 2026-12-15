@@ -137,17 +137,213 @@ pub(super) fn graph_pixels(kit: &Kit, width: f32, view_height: u32) -> (u32, u32
     (side(width - PAD.0 - PAD_BRACKET), side(kit.face.font.size * GRAPH_PITCHES))
 }
 
-/// Spawn the panel of `rows` at the top right, `width` wide ([`measure`]); the graph row
-/// shows `graph`.
-pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: &Measured, width: f32, graph: Option<Handle<Image>>, images: &mut Assets<Image>) {
+/// Minimum pixel gap kept between the overlay panel rectangle and any visible touch
+/// HUD control [design, #7982].
+const PANEL_OBSTACLE_MARGIN_PX: f32 = 6.0;
+
+/// Default top-right panel offset in viewport-height percent (`Val::Vh`) for `ui_scale`.
+pub(crate) fn default_offset_vh(scale: f32) -> (f32, f32) {
+    (EDGE.0 * scale / 9.6, EDGE.1 * scale / 9.6)
+}
+
+/// Exact panel footprint `(width_px, height_px)` in logical window pixels.
+pub(super) fn panel_footprint_px(
+    kit: &Kit,
+    rows: &[Row],
+    width: f32,
+    scale: f32,
+    view_size: Vec2,
+) -> Vec2 {
+    if rows.is_empty() || view_size.y <= 0.0 {
+        return Vec2::ZERO;
+    }
+    let pitch = kit.face.font.size;
+    let height_units = 2.0 * PAD.1
+        + rows
+            .iter()
+            .map(|r| if r.graph { pitch * GRAPH_PITCHES } else { pitch })
+            .sum::<f32>();
+    // `u()` converts both `min_width` and row heights via `Val::Vh` against `view_size.y`.
+    let px_per_text_unit = (view_size.y / 960.0) * scale * TEXT_SCALE;
+    Vec2::new(width * px_per_text_unit, height_units * px_per_text_unit)
+}
+
+fn rect_from_min_size(min: Vec2, size: Vec2) -> Rect {
+    Rect::from_corners(min, min + size)
+}
+
+/// Compute the exact panel footprint `(width_px, height_px)` via production font metrics,
+/// row formatting, and `measure` for tests [#7982].
+#[cfg(test)]
+pub(crate) fn measured_panel_footprint_px(
+    readings: &super::readings::Readings,
+    row_flags: super::readings::Rows,
+    scale: f32,
+    view_size: Vec2,
+) -> Vec2 {
+    let mut images = Assets::<Image>::default();
+    let kit = Kit::load(None, &mut images, None);
+    let rows = super::readings::rows(readings, &row_flags);
+    let mut width = 0.0_f32;
+    let _ = measure(&kit, &rows, &mut width);
+    panel_footprint_px(&kit, &rows, width, scale, view_size)
+}
+
+/// Bounding rectangle of the overlay panel in logical window pixels when anchored at
+/// `(top_vh, right_vh)`.
+pub(crate) fn panel_rect_from_offset_vh(
+    top_vh: f32,
+    right_vh: f32,
+    panel_size_px: Vec2,
+    view_size: Vec2,
+) -> Rect {
+    let top = top_vh * 0.01 * view_size.y;
+    let right = right_vh * 0.01 * view_size.y;
+    let left = (view_size.x - right - panel_size_px.x).max(0.0);
+    rect_from_min_size(Vec2::new(left, top), panel_size_px)
+}
+
+fn rect_overlaps_any(candidate: Rect, obstacles: &[Rect]) -> bool {
+    obstacles.iter().any(|o| !candidate.intersect(*o).is_empty())
+}
+
+fn overlap_area_sum(candidate: Rect, obstacles: &[Rect]) -> f32 {
+    obstacles
+        .iter()
+        .map(|o| {
+            let i = candidate.intersect(*o);
+            if i.is_empty() { 0.0 } else { i.width() * i.height() }
+        })
+        .sum()
+}
+
+fn offset_vh_from_left_top(
+    left: f32,
+    top: f32,
+    panel_size_px: Vec2,
+    view_size: Vec2,
+) -> (f32, f32) {
+    let top_vh = (top / view_size.y) * 100.0;
+    let right_px = (view_size.x - left - panel_size_px.x).max(0.0);
+    let right_vh = (right_px / view_size.y) * 100.0;
+    (top_vh, right_vh)
+}
+
+/// Place the full `panel_size_px` overlay cleanly without colliding with any visible touch
+/// `obstacles`, preserving the exact `(EDGE.0, EDGE.1)` desktop anchor whenever possible.
+pub(crate) fn resolve_panel_offset(
+    panel_size_px: Vec2,
+    scale: f32,
+    view_size: Vec2,
+    obstacles: &[Rect],
+) -> (f32, f32) {
+    let default_vh = default_offset_vh(scale);
+    if obstacles.is_empty()
+        || view_size.x <= 0.0
+        || view_size.y <= 0.0
+        || panel_size_px.x <= 0.0
+        || panel_size_px.y <= 0.0
+    {
+        return default_vh;
+    }
+
+    let default_rect = panel_rect_from_offset_vh(default_vh.0, default_vh.1, panel_size_px, view_size);
+    if !rect_overlaps_any(default_rect, obstacles) {
+        return default_vh;
+    }
+
+    let top0 = default_rect.min.y;
+    let left0 = default_rect.min.x;
+    let max_left = (view_size.x - panel_size_px.x).max(0.0);
+    let max_top = (view_size.y - panel_size_px.y).max(0.0);
+    let edge_pad = 4.0_f32.min(max_left).min(max_top);
+
+    // 1. Keep right alignment below obstructing top-right touch controls as long as the full
+    //    panel stays in the upper quadrant above mid-screen action/look controls.
+    let upper_limit = (view_size.y * 0.48).min(max_top + panel_size_px.y - edge_pad);
+    let mut below_tops: Vec<f32> = obstacles
+        .iter()
+        .filter(|o| o.max.x > left0 && o.min.x < default_rect.max.x)
+        .map(|o| o.max.y + PANEL_OBSTACLE_MARGIN_PX)
+        .filter(|&top| top >= top0 && top + panel_size_px.y <= upper_limit)
+        .collect();
+    below_tops.sort_by(f32::total_cmp);
+    for top in below_tops {
+        let cand = rect_from_min_size(Vec2::new(left0, top), panel_size_px);
+        if !rect_overlaps_any(cand, obstacles) {
+            return offset_vh_from_left_top(left0, top, panel_size_px, view_size);
+        }
+    }
+
+    // 2. Shift horizontally along the top edge into the open band left of V.A.T.S. (e.g., for
+    //    presets like claw/controller or tall panels where below-top hits Aim/Reload).
+    let mut top_lefts: Vec<f32> = obstacles
+        .iter()
+        .filter(|o| o.min.y < top0 + panel_size_px.y && o.max.y > top0)
+        .flat_map(|o| [o.min.x - PANEL_OBSTACLE_MARGIN_PX - panel_size_px.x, o.max.x + PANEL_OBSTACLE_MARGIN_PX])
+        .chain(std::iter::once((view_size.x - panel_size_px.x) * 0.5))
+        .filter(|&left| left >= edge_pad && left <= max_left - edge_pad)
+        .collect();
+    // Prefer the rightmost collision-free spot along the top edge.
+    top_lefts.sort_by(|a, b| b.total_cmp(a));
+    for left in top_lefts {
+        let cand = rect_from_min_size(Vec2::new(left, top0), panel_size_px);
+        if !rect_overlaps_any(cand, obstacles) {
+            return offset_vh_from_left_top(left, top0, panel_size_px, view_size);
+        }
+    }
+
+    // 3. General 2D obstacle-boundary search for crowded custom layouts.
+    let mut xs = vec![left0.clamp(0.0, max_left), ((view_size.x - panel_size_px.x) * 0.5).clamp(0.0, max_left), edge_pad, max_left - edge_pad];
+    let mut ys = vec![top0.clamp(0.0, max_top), edge_pad, max_top - edge_pad];
+    for o in obstacles {
+        xs.push((o.min.x - PANEL_OBSTACLE_MARGIN_PX - panel_size_px.x).clamp(0.0, max_left));
+        xs.push((o.max.x + PANEL_OBSTACLE_MARGIN_PX).clamp(0.0, max_left));
+        ys.push((o.max.y + PANEL_OBSTACLE_MARGIN_PX).clamp(0.0, max_top));
+        ys.push((o.min.y - PANEL_OBSTACLE_MARGIN_PX - panel_size_px.y).clamp(0.0, max_top));
+    }
+
+    let mut best_clear: Option<(f32, f32, f32)> = None;
+    let mut best_fallback: Option<(f32, f32, f32)> = None;
+    for &y in &ys {
+        for &x in &xs {
+            let cand = rect_from_min_size(Vec2::new(x, y), panel_size_px);
+            let dist = (y - top0).abs() + 0.25 * (left0 - x).abs();
+            if !rect_overlaps_any(cand, obstacles) {
+                if best_clear.is_none_or(|(best_d, _, _)| dist < best_d) {
+                    best_clear = Some((dist, x, y));
+                }
+            } else {
+                let area = overlap_area_sum(cand, obstacles);
+                if best_fallback.is_none_or(|(best_a, _, _)| area < best_a) {
+                    best_fallback = Some((area, x, y));
+                }
+            }
+        }
+    }
+    let (left, top) = best_clear
+        .map(|(_, x, y)| (x, y))
+        .or_else(|| best_fallback.map(|(_, x, y)| (x, y)))
+        .unwrap_or((left0, top0));
+    offset_vh_from_left_top(left, top, panel_size_px, view_size)
+}
+
+/// Spawn the panel of `rows` at `(offset_vh.0, offset_vh.1)` from top and right, `width`
+/// wide ([`measure`]); the graph row shows `graph`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn(
+    commands: &mut Commands,
+    kit: &Kit,
+    rows: &[Row],
+    measured: &Measured,
+    width: f32,
+    graph: Option<Handle<Image>>,
+    offset_vh: (f32, f32),
+    images: &mut Assets<Image>,
+) {
     if rows.is_empty() {
         return;
     }
-    let (top, side) = {
-        // In the HUD's lengths at the UI scale, as the corner messages'.
-        let _hud = units_at(ui_scale());
-        (u(EDGE.0), u(EDGE.1))
-    };
     let _text = units_at(ui_scale() * TEXT_SCALE);
     let font = &kit.face.font;
     let Measured { values, label_column } = measured;
@@ -156,10 +352,10 @@ pub(super) fn spawn(commands: &mut Commands, kit: &Kit, rows: &[Row], measured: 
     let base = kit.base;
     let node = Node {
         position_type: PositionType::Absolute,
-        top,
+        top: Val::Vh(offset_vh.0),
         flex_direction: FlexDirection::Column,
         padding: UiRect { left: u(PAD.0), right: u(PAD_BRACKET), top: u(PAD.1), bottom: u(PAD.1) },
-        right: side,
+        right: Val::Vh(offset_vh.1),
         min_width: u(width),
         ..default()
     };
@@ -373,5 +569,37 @@ mod tests {
         // Cells of 12: the 1 (advance 6) starts 3 into the second cell.
         assert_eq!(line.width, 24.0);
         assert_eq!(line.glyphs[1].x, 12.0 + 3.0);
+    }
+
+    #[test]
+    fn resolve_panel_offset_preserves_desktop_and_dodges_full_footprint_obstacles() {
+        let view = Vec2::new(924.0, 424.0);
+        let full_panel = Vec2::new(260.0, 80.0);
+        assert_eq!(resolve_panel_offset(full_panel, 1.0, view, &[]), default_offset_vh(1.0));
+
+        // Top-right button cluster only: places below top buttons while keeping right edge.
+        let top_cluster = vec![
+            Rect::from_center_size(Vec2::new(864.0, 38.0), Vec2::splat(52.0)),
+            Rect::from_center_size(Vec2::new(753.0, 38.0), Vec2::splat(52.0)),
+            Rect::from_center_size(Vec2::new(642.0, 38.0), Vec2::splat(52.0)),
+        ];
+        let (top_vh, right_vh) = resolve_panel_offset(full_panel, 1.0, view, &top_cluster);
+        assert!((right_vh - default_offset_vh(1.0).1).abs() < 0.01);
+        let placed = panel_rect_from_offset_vh(top_vh, right_vh, full_panel, view);
+        assert!(top_cluster.iter().all(|o| placed.intersect(*o).is_empty()));
+
+        // Adding a mid-right Aim button (y=106) and Reload button (y=212) blocks below-top
+        // placement and shifts the full panel cleanly left of V.A.T.S. into open top-center.
+        let mut with_claw_cluster = top_cluster;
+        with_claw_cluster.push(Rect::from_center_size(Vec2::new(840.0, 106.0), Vec2::splat(56.0)));
+        with_claw_cluster.push(Rect::from_center_size(Vec2::new(868.0, 212.0), Vec2::splat(52.0)));
+        let (top2, right2) = resolve_panel_offset(full_panel, 1.0, view, &with_claw_cluster);
+        let placed2 = panel_rect_from_offset_vh(top2, right2, full_panel, view);
+        assert!(with_claw_cluster.iter().all(|o| placed2.intersect(*o).is_empty()));
+        assert!(placed2.max.x < with_claw_cluster[2].min.x);
+
+        // Mirrored southpaw Gyro at (0.925, 0.48) leaves top-right default untouched.
+        let gyro_southpaw = vec![Rect::from_center_size(Vec2::new(view.x * 0.925, view.y * 0.48), Vec2::splat(52.0))];
+        assert_eq!(resolve_panel_offset(full_panel, 1.0, view, &gyro_southpaw), default_offset_vh(1.0));
     }
 }

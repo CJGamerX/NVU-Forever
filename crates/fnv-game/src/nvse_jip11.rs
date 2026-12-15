@@ -638,10 +638,10 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // ---- armour ----
         // DR or DT times the share condition leaves: all of it from half condition up,
-        // below `1 − (0.5 − condition) × penalty` clamped at 0 (`Game::armor_condition_mult`:
+        // below `1 − (0.5 − condition) × penalty × 0.8` clamped at 0 (`Game::armor_condition_mult`:
         // SetArmorConditionPenalty's, else Stewie's `Tweaks::armor_condition_penalty`,
-        // default 1) [documented: SetArmorConditionPenalty's formula; design:
-        // docs/design/tweaks.md].
+        // default 1) [documented: SetArmorConditionPenalty's formula; observed: the 0.8
+        // slope, #7272; design: docs/design/tweaks.md].
         "getarmoreffectivedr" | "getarmoreffectivedt" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
             let (Some(item), cond) = item_condition(g, r) else { return Some(Ok(zero)) };

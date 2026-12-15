@@ -851,6 +851,28 @@ impl Gen<'_> {
                         continue;
                     }
                 }
+                // The same name in quotes, given alone to a game function's form parameter,
+                // is the global too: `GetGlobalValue "GameHour"` reads the hour
+                // [hypothesis, from shipped scripts that rely on it: PSRO's ToD onADS.gek
+                // `if GetGlobalValue "GameHour" >= 6`, Lumen's LumenPoll.gek `fHour =
+                // GetGlobalValue "GameHour"`; refused before at run time as "a string where
+                // a number is expected", about 16 times a second in a Nuclear Sunset trace].
+                // Only a game function's (an opcode's) and only a global's name: a plugin
+                // function's form parameter may take text, and other strings stay strings.
+                if f.opcode.is_some() {
+                    if let Some(t) = p.peek().filter(|t| t.kind == XKind::Str).cloned() {
+                        // A comparison after it applies to the call's result (above); what
+                        // goes on with a string (`+`, `->`, a range) keeps it a string.
+                        let alone = !p.peek2().is_some_and(|n| n.kind == XKind::LBracket || (n.kind == XKind::Op && matches!(n.text.as_str(), "+" | "->" | ":" | "::")));
+                        let global = self.form(&t.text).filter(|fi| &fi.sig == b"GLOB");
+                        if let (true, Some(fi)) = (alone, global) {
+                            p.next();
+                            let r = self.ref_index(crate::unit::RefSlot::Form(fi.form), &t.text);
+                            args.push(XExpr::Ref { r: RefIndex(r) });
+                            continue;
+                        }
+                    }
+                }
                 // A word or number of hex digits that names nothing, given alone to a form
                 // parameter, is the form with that FormID when the load order has one
                 // [observed 2026-11-14, nvse-cmd-probes in the stock game, the runtime
