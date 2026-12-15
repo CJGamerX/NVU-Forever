@@ -680,7 +680,14 @@ impl Graphics {
 /// observed 2026-11-16 with the cascades of that time: 0.2-0.3 ms a frame at Goodsprings,
 /// RTX 5070 Ti, 2560 × 1440 (docs/design/frame-rate-audit.md §12)], and the sun's Quality
 /// cascades are laid out for the side chosen (sky.rs `shadow_cascade_layout`).
-const SHADOW_MAP: usize = 2048;
+const SHADOW_MAP: usize = if cfg!(target_os = "android") { 1024 } else { 2048 };
+
+/// Default sun shadow map side per target platform: `1024` on Android (~20 MiB for 5
+/// depth layers instead of ~80.3 MiB at `2048`), keeping Desktop at `2048` [design, #7981].
+#[cfg_attr(not(test), allow(dead_code))]
+fn default_shadow_map_for(is_android: bool) -> usize {
+    if is_android { 1024 } else { 2048 }
+}
 
 /// The settings page's Shadow resolution choices, in its order: the side of
 /// `DirectionalLightShadowMap`, [`SHADOW_MAP`] first [engineering choice, #2843]. Bevy
@@ -693,6 +700,9 @@ const SHADOW_MAP: usize = 2048;
 /// on Quality by day in first person, four sun cascades and the arms' one, about 240 MiB more; on Performance
 /// (three, no arms shade light) about 144 MiB more; with the flashlight on 48 MiB more
 /// again, and its shadow pass draws 4096² too. Not measured.
+#[cfg(target_os = "android")]
+pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("1024", 1024), ("2048", 2048)];
+#[cfg(not(target_os = "android"))]
 pub const SHADOW_RESOLUTIONS: [(&str, usize); 2] = [("2048", 2048), ("4096", 4096)];
 
 /// The Shadow resolution row's choice now (an index into [`SHADOW_RESOLUTIONS`]; a side
@@ -1957,6 +1967,8 @@ mod tests {
         set_shadow_resolution_choice(&mut world, 9);
         assert_eq!(world.resource::<DirectionalLightShadowMap>().size, 4096);
         assert_eq!(SHADOW_RESOLUTIONS[0].1, SHADOW_MAP, "the default first");
+        assert_eq!(default_shadow_map_for(false), 2048);
+        assert_eq!(default_shadow_map_for(true), 1024);
     }
 
     /// The split profile draws the maps one step smaller and the row keeps the player's

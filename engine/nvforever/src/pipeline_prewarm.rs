@@ -37,41 +37,21 @@
 
 use bevy::camera::visibility::NoFrustumCulling;
 use bevy::prelude::*;
-use bevy::render::mesh::RenderMesh;
-use bevy::render::render_asset::RenderAssets;
-use bevy::render::{Render, RenderApp, RenderSystems};
 use nvf_play::loading::Loading;
-use std::collections::{HashSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::HashSet;
 
-/// Maximum newly unculled meshes queued per frame under an Android loading screen so a
-/// multi-cell load never submits thousands of unculled draws in one Vulkan frame [design,
-/// #7981].
-const ANDROID_PREWARM_SLICE: usize = 256;
-/// Maximum active unculled sliced meshes retained simultaneously if asset uploads lag behind
-/// prewarm slices [design, #7981].
-const ANDROID_PREWARM_MAX_IN_FLIGHT: usize = ANDROID_PREWARM_SLICE * 2;
-/// Frames each uploaded Android batch keeps `NoFrustumCulling` before returning to normal
-/// frustum culling while keeping [`Prewarmed`] until the screen settles [design, #7981].
-const ANDROID_PREWARM_HOLD_FRAMES: u8 = 2;
-/// Bounded wait frames for a mesh handle whose GPU upload is stalled or missing so the
-/// loading screen can never deadlock on prewarm [design, #7981].
-const ANDROID_PREWARM_MAX_DEFER_FRAMES: u8 = 60;
+/// Maximum newly-spawned meshes drawn unculled per frame during Android loading prewarm
+/// (#7981). Each slice is unculled for a single render frame only (no post-upload hold),
+/// keeping main + prepass + shadow draw cost bounded below mobile GPU watchdog limits.
+pub(crate) const ANDROID_PREWARM_SLICE: usize = 64;
+/// Maximum simultaneously unculled prewarm meshes on Android (equals one slice: previous
+/// frame's slice is always cleared before marking the next slice) [#7981].
+pub(crate) const ANDROID_PREWARM_MAX_IN_FLIGHT: usize = ANDROID_PREWARM_SLICE;
 
-/// Whether sliced Android pipeline prewarming still has unmarked or active meshes to draw
-/// behind the loading screen (`world::loading_gate`).
+/// Whether Android's bounded prewarm pass still has unvisited or currently-unculled meshes
+/// to drain before Pip-Boy warm-up and loading-screen dismissal [#7981].
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PrewarmPending(pub(crate) bool);
-
-#[derive(Default)]
-struct UploadBridgeState {
-    enabled: bool,
-    watching: HashSet<AssetId<Mesh>>,
-    ready: HashSet<AssetId<Mesh>>,
-}
-
-#[derive(Resource, Clone, Default)]
-struct MeshUploadBridge(Arc<Mutex<UploadBridgeState>>);
 
 /// A mesh drawn unculled under the loading screen by this module.
 #[derive(Component)]
@@ -85,34 +65,17 @@ impl Plugin for PipelinePrewarmPlugin {
             info!("pipeline prewarm: off (NVF_PIPELINE_PREWARM=0)");
             return;
         }
-        let bridge = MeshUploadBridge::default();
         // Before this frame's culling, so the frame the screen comes down on is culled
         // already (the marks' removal is applied at the sync point Bevy puts before it).
         app.init_resource::<PrewarmState>()
             .init_resource::<PrewarmPending>()
-            .insert_resource(bridge.clone())
             .add_systems(
-                PostUpdate,
-                screen_up
-                    .pipe(prewarm)
-                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
-            );
-        if cfg!(target_os = "android") {
-            if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
-                render_app
-                    .insert_resource(bridge)
-                    .add_systems(Render, check_uploaded_meshes.in_set(RenderSystems::QueueMeshes));
-            }
-        }
+            PostUpdate,
+            screen_up
+                .pipe(prewarm)
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+        );
     }
-}
-
-#[derive(Clone, Copy)]
-struct ActiveSliceEntry {
-    entity: Entity,
-    mesh: AssetId<Mesh>,
-    ready_frames: u8,
-    total_frames: u8,
 }
 
 #[derive(Resource, Default)]
@@ -121,33 +84,11 @@ struct PrewarmState {
     marked: usize,
     /// The screen now up settled once and its marks came off: none again until it is down.
     released: bool,
-    /// Sliced Android entities currently holding `NoFrustumCulling` until uploaded + drawn.
-    active: VecDeque<ActiveSliceEntry>,
-}
-
-fn check_uploaded_meshes(
-    meshes: Option<Res<RenderAssets<RenderMesh>>>,
-    bridge: Res<MeshUploadBridge>,
-) {
-    let Ok(mut guard) = bridge.0.lock() else {
-        return;
-    };
-    guard.enabled = true;
-    if guard.watching.is_empty() {
-        guard.ready.clear();
-        return;
-    }
-    let Some(meshes) = meshes else {
-        return;
-    };
-    let ready: Vec<AssetId<Mesh>> = guard
-        .watching
-        .iter()
-        .copied()
-        .filter(|id| meshes.get(*id).is_some())
-        .collect();
-    guard.ready.clear();
-    guard.ready.extend(ready);
+    /// Entities already given their 1-frame Android prewarm slice under the current screen
+    /// (prevents re-marking or holding `NoFrustumCulling` across frames) [#7981].
+    android_visited: HashSet<Entity>,
+    /// Entities currently holding `Prewarmed` on Android (cleared on the very next frame).
+    android_active: usize,
 }
 
 /// The screen as prewarming sees it: whether one that warms is up (a start's or a
@@ -166,153 +107,112 @@ fn screen_up(loading: Option<Res<Loading>>, staged: Option<Res<nvf_play::seamles
 /// draw everything unculled once more [observed 2026-11-20: without this, the marks came
 /// off and went back on one frame apart at the `GSDocMitchellHouse` start of smoke's
 /// pipeline-cache scenarios, two "pipeline prewarm" lines 12 ms apart].
-type UnmarkedMeshFilter = (With<Mesh3d>, Without<NoFrustumCulling>, Without<Prewarmed>);
-
-#[allow(clippy::too_many_arguments)]
 fn prewarm(
     In((screen, settling)): In<(bool, bool)>,
     commands: Commands,
     state: ResMut<PrewarmState>,
     pending: Option<ResMut<PrewarmPending>>,
-    bridge: Option<Res<MeshUploadBridge>>,
-    unmarked: Query<(Entity, &Mesh3d), UnmarkedMeshFilter>,
-    meshes: Query<&Mesh3d>,
+    unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
     marked: Query<Entity, With<Prewarmed>>,
     gate: Option<Res<crate::pipeline_gate::PipelineGate>>,
 ) {
-    let slice = cfg!(target_os = "android").then_some(ANDROID_PREWARM_SLICE);
-    apply_prewarm(
-        screen,
-        settling,
-        slice,
+    prewarm_with_mode(
+        (screen, settling),
         commands,
         state,
         pending,
-        bridge,
         unmarked,
-        meshes,
         marked,
         gate,
+        cfg!(target_os = "android"),
     );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn apply_prewarm(
-    screen: bool,
-    settling: bool,
-    android_slice: Option<usize>,
+fn prewarm_with_mode(
+    (screen, settling): (bool, bool),
     mut commands: Commands,
     mut state: ResMut<PrewarmState>,
     mut pending: Option<ResMut<PrewarmPending>>,
-    bridge: Option<Res<MeshUploadBridge>>,
-    unmarked: Query<(Entity, &Mesh3d), UnmarkedMeshFilter>,
-    meshes: Query<&Mesh3d>,
+    unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
     marked: Query<Entity, With<Prewarmed>>,
     gate: Option<Res<crate::pipeline_gate::PipelineGate>>,
+    is_android: bool,
 ) {
-    let mut set_pending = |value: bool| {
-        if let Some(p) = pending.as_deref_mut() {
-            if p.0 != value {
-                p.0 = value;
-            }
-        }
-    };
-    let clear_bridge = || {
-        if let Some(b) = bridge.as_deref() {
-            if let Ok(mut guard) = b.0.lock() {
-                guard.watching.clear();
-                guard.ready.clear();
-            }
-        }
-    };
-
     if !screen {
         state.released = false;
+        state.android_visited.clear();
+        state.android_active = 0;
     }
-    let has_backlog = android_slice.is_some() && (!unmarked.is_empty() || !state.active.is_empty());
-    if screen && settling && !has_backlog {
+    if screen && settling {
         state.released = true;
     }
-    if screen && !state.released {
-        if let Some(slice) = android_slice {
-            let (bridge_enabled, bridge_ready) = bridge
-                .as_deref()
-                .and_then(|b| b.0.lock().ok())
-                .map_or((false, HashSet::new()), |guard| (guard.enabled, guard.ready.clone()));
-
-            let mut next_active = VecDeque::with_capacity(state.active.len());
-            while let Some(mut entry) = state.active.pop_front() {
-                if meshes.get(entry.entity).is_err() {
-                    continue;
-                }
-                entry.total_frames = entry.total_frames.saturating_add(1);
-                let uploaded = !bridge_enabled || bridge_ready.contains(&entry.mesh);
-                if uploaded {
-                    entry.ready_frames = entry.ready_frames.saturating_add(1);
-                }
-                if entry.ready_frames >= ANDROID_PREWARM_HOLD_FRAMES
-                    || entry.total_frames >= ANDROID_PREWARM_MAX_DEFER_FRAMES
-                {
-                    commands.entity(entry.entity).try_remove::<NoFrustumCulling>();
-                } else {
-                    next_active.push_back(entry);
-                }
-            }
-            state.active = next_active;
-
-            let max_in_flight = ANDROID_PREWARM_MAX_IN_FLIGHT.max(slice);
-            let room = max_in_flight.saturating_sub(state.active.len()).min(slice);
-            let unmarked_total = unmarked.iter().count();
-            let mut added = 0usize;
-            for (e, mesh3d) in unmarked.iter().take(room) {
-                // A solid core (solid_cores.rs) may go before this is applied.
-                commands.entity(e).try_insert((NoFrustumCulling, Prewarmed));
-                state.active.push_back(ActiveSliceEntry {
-                    entity: e,
-                    mesh: mesh3d.id(),
-                    ready_frames: 0,
-                    total_frames: 0,
-                });
-                state.marked += 1;
-                added += 1;
-            }
-
-            if let Some(b) = bridge.as_deref() {
-                if let Ok(mut guard) = b.0.lock() {
-                    let g = &mut *guard;
-                    g.watching.clear();
-                    for entry in &state.active {
-                        g.watching.insert(entry.mesh);
-                    }
-                    g.ready.retain(|id| g.watching.contains(id));
-                }
-            }
-
-            let still_pending = !state.active.is_empty() || unmarked_total > added;
-            set_pending(still_pending);
-        } else {
-            for (e, _) in &unmarked {
-                // A solid core (solid_cores.rs) may go before this is applied.
-                commands.entity(e).try_insert((NoFrustumCulling, Prewarmed));
-                state.marked += 1;
-            }
-            set_pending(false);
-        }
-    } else {
-        set_pending(false);
-        clear_bridge();
-        if state.marked > 0 || !state.active.is_empty() {
+    if is_android {
+        // Clear the previous frame's 1-frame slice immediately so no mesh is ever held
+        // unculled across frames (#7981).
+        if state.android_active > 0 || !screen || state.released {
             for e in &marked {
                 commands.entity(e).try_remove::<(NoFrustumCulling, Prewarmed)>();
             }
-            state.active.clear();
-            info!(
-                "pipeline prewarm: {} meshes drawn unculled under the screen; {} pipelines asked by then",
-                state.marked,
-                gate.map_or(0, |g| g.asked())
-            );
-            state.marked = 0;
+            state.android_active = 0;
         }
+        if screen && !state.released {
+            let mut added = 0usize;
+            let mut has_more = false;
+            for e in &unmarked {
+                if state.android_visited.contains(&e) {
+                    continue;
+                }
+                if added < ANDROID_PREWARM_SLICE {
+                    commands.entity(e).try_insert((NoFrustumCulling, Prewarmed));
+                    state.android_visited.insert(e);
+                    state.marked += 1;
+                    added += 1;
+                } else {
+                    has_more = true;
+                    break;
+                }
+            }
+            state.android_active = added;
+            if let Some(p) = pending.as_deref_mut() {
+                p.0 = added > 0 || has_more;
+            }
+        } else {
+            if let Some(p) = pending.as_deref_mut() {
+                p.0 = false;
+            }
+            if state.marked > 0 {
+                info!(
+                    "pipeline prewarm: {} meshes drawn unculled in 1-frame slices ({}/frame) under the screen; {} pipelines asked by then",
+                    state.marked,
+                    ANDROID_PREWARM_SLICE,
+                    gate.map_or(0, |g| g.asked())
+                );
+                state.marked = 0;
+            }
+        }
+        return;
+    }
+
+    if let Some(p) = pending.as_deref_mut() {
+        p.0 = false;
+    }
+    if screen && !state.released {
+        for e in &unmarked {
+            // A solid core (solid_cores.rs) may go before this is applied.
+            commands.entity(e).try_insert((NoFrustumCulling, Prewarmed));
+            state.marked += 1;
+        }
+    } else if state.marked > 0 {
+        for e in &marked {
+            commands.entity(e).try_remove::<(NoFrustumCulling, Prewarmed)>();
+        }
+        info!(
+            "pipeline prewarm: {} meshes drawn unculled under the screen; {} pipelines asked by then",
+            state.marked,
+            gate.map_or(0, |g| g.asked())
+        );
+        state.marked = 0;
     }
 }
 
@@ -407,162 +307,50 @@ mod tests {
         assert_eq!(look(&mut app), (true, true), "its place drawn: settling");
     }
 
-    fn sliced_test_app(slice: usize) -> App {
+    #[test]
+    fn android_prewarm_slices_one_frame_without_holding_no_frustum_culling() {
         let mut app = App::new();
         app.init_resource::<PrewarmState>()
             .init_resource::<PrewarmPending>()
-            .init_resource::<MeshUploadBridge>()
             .insert_resource(Screen(true, false))
             .add_systems(
                 Update,
-                (|s: Res<Screen>| (s.0, s.1)).pipe(
-                    move |In((screen, settling)): In<(bool, bool)>,
-                          commands: Commands,
-                          state: ResMut<PrewarmState>,
-                          pending: Option<ResMut<PrewarmPending>>,
-                          bridge: Option<Res<MeshUploadBridge>>,
-                          unmarked: Query<(Entity, &Mesh3d), UnmarkedMeshFilter>,
-                          meshes: Query<&Mesh3d>,
-                          marked: Query<Entity, With<Prewarmed>>,
-                          gate: Option<Res<crate::pipeline_gate::PipelineGate>>| {
-                        apply_prewarm(screen, settling, Some(slice), commands, state, pending, bridge, unmarked, meshes, marked, gate);
-                    },
-                ),
+                (|s: Res<Screen>,
+                  commands: Commands,
+                  state: ResMut<PrewarmState>,
+                  pending: Option<ResMut<PrewarmPending>>,
+                  unmarked: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
+                  marked: Query<Entity, With<Prewarmed>>,
+                  gate: Option<Res<crate::pipeline_gate::PipelineGate>>| {
+                    prewarm_with_mode((s.0, s.1), commands, state, pending, unmarked, marked, gate, true);
+                }),
             );
-        app
-    }
 
-    #[test]
-    fn android_prewarm_slices_and_retires_unculled_window_across_frames() {
-        let mut app = sliced_test_app(2);
-        let meshes: Vec<Entity> = (0..5).map(|_| app.world_mut().spawn(Mesh3d::default()).id()).collect();
+        let total = ANDROID_PREWARM_SLICE * 2 + 10;
+        let entities: Vec<Entity> = (0..total).map(|_| app.world_mut().spawn(Mesh3d::default()).id()).collect();
 
-        let count_unculled = |w: &World| meshes.iter().filter(|&&e| w.entity(e).contains::<NoFrustumCulling>()).count();
-        let count_prewarmed = |w: &World| meshes.iter().filter(|&&e| w.entity(e).contains::<Prewarmed>()).count();
-
+        // Frame 1: at most ANDROID_PREWARM_SLICE marked; pending is true.
         app.update();
-        assert_eq!(count_unculled(app.world()), 2);
-        assert_eq!(count_prewarmed(app.world()), 2);
+        let active1: Vec<Entity> = entities.iter().copied().filter(|&e| app.world().entity(e).contains::<Prewarmed>()).collect();
+        assert_eq!(active1.len(), ANDROID_PREWARM_SLICE);
         assert!(app.world().resource::<PrewarmPending>().0);
 
+        // Frame 2: previous slice cleared (zero post-upload hold!), next slice marked.
         app.update();
-        assert_eq!(count_unculled(app.world()), 4);
-        assert_eq!(count_prewarmed(app.world()), 4);
-
-        // Frame 3 retires the first 2 from NoFrustumCulling (keeping Prewarmed) and adds the 5th.
-        app.update();
-        assert_eq!(count_unculled(app.world()), 3);
-        assert_eq!(count_prewarmed(app.world()), 5);
-
-        app.update();
-        assert_eq!(count_unculled(app.world()), 1);
-        assert_eq!(count_prewarmed(app.world()), 5);
-
-        app.update();
-        assert_eq!(count_unculled(app.world()), 0);
-        assert_eq!(count_prewarmed(app.world()), 5);
-        assert!(!app.world().resource::<PrewarmPending>().0);
-
-        // Settling now clears Prewarmed so the next screen warms again.
-        app.insert_resource(Screen(true, true));
-        app.update();
-        assert_eq!(count_unculled(app.world()), 0);
-        assert_eq!(count_prewarmed(app.world()), 0);
-
-        app.insert_resource(Screen(false, false));
-        app.update();
-        app.insert_resource(Screen(true, false));
-        app.update();
-        assert_eq!(count_unculled(app.world()), 2);
-        assert_eq!(count_prewarmed(app.world()), 2);
-    }
-
-    #[test]
-    fn android_early_settling_drains_remaining_backlog_and_late_meshes() {
-        let mut app = sliced_test_app(2);
-        let mut meshes: Vec<Entity> = (0..5).map(|_| app.world_mut().spawn(Mesh3d::default()).id()).collect();
-
-        // First slice runs, then settling turns true early before all 5 meshes drain.
-        app.update();
-        assert!(app.world().resource::<PrewarmPending>().0);
-        app.insert_resource(Screen(true, true));
-        app.update();
-        assert_eq!(
-            meshes.iter().filter(|&&e| app.world().entity(e).contains::<Prewarmed>()).count(),
-            4,
-            "early settling must not abandon unfinished Android prewarm slices"
-        );
+        assert!(active1.iter().all(|&e| !app.world().entity(e).contains::<NoFrustumCulling>()), "previous slice must be culled immediately");
+        let active2: Vec<Entity> = entities.iter().copied().filter(|&e| app.world().entity(e).contains::<Prewarmed>()).collect();
+        assert_eq!(active2.len(), ANDROID_PREWARM_SLICE);
         assert!(app.world().resource::<PrewarmPending>().0);
 
-        // A late mesh spawns between slices while settling is still true.
-        let late = app.world_mut().spawn(Mesh3d::default()).id();
-        meshes.push(late);
-
-        for _ in 0..4 {
-            app.update();
-        }
-        assert!(
-            meshes.iter().all(|&e| !app.world().entity(e).contains::<NoFrustumCulling>()),
-            "all original and late meshes should draw and retire NoFrustumCulling"
-        );
-        assert!(
-            !app.world().resource::<PrewarmPending>().0,
-            "pending clears once all backlog and active batches finish"
-        );
-        // Settled frame with drained backlog now releases and clears Prewarmed.
+        // Frame 3: final 10 marked.
         app.update();
-        assert!(meshes.iter().all(|&e| !app.world().entity(e).contains::<Prewarmed>()));
-        assert!(app.world().resource::<PrewarmState>().released);
-    }
+        let active3: Vec<Entity> = entities.iter().copied().filter(|&e| app.world().entity(e).contains::<Prewarmed>()).collect();
+        assert_eq!(active3.len(), 10);
+        assert!(app.world().resource::<PrewarmPending>().0);
 
-    #[test]
-    fn android_deferred_mesh_upload_waits_for_readiness_with_bounded_fallback() {
-        let mut app = sliced_test_app(4);
-        let bridge = app.world().resource::<MeshUploadBridge>().clone();
-        let mut mesh_assets = Assets::<Mesh>::default();
-        let fast_h = mesh_assets.add(Cuboid::default());
-        let deferred_h = mesh_assets.add(Cuboid::default());
-        let stuck_h = mesh_assets.add(Cuboid::default());
-        let fast_id = fast_h.id();
-        let deferred_id = deferred_h.id();
-
-        {
-            let mut guard = bridge.0.lock().unwrap();
-            guard.enabled = true;
-            guard.ready.insert(fast_id);
-        }
-
-        let fast = app.world_mut().spawn(Mesh3d(fast_h)).id();
-        let deferred = app.world_mut().spawn(Mesh3d(deferred_h)).id();
-        let stuck = app.world_mut().spawn(Mesh3d(stuck_h)).id();
-
+        // Frame 4: final slice cleared and PrewarmPending self-clears without needing settling=true!
         app.update();
-        for _ in 0..2 {
-            app.update();
-        }
-        assert!(
-            !app.world().entity(fast).contains::<NoFrustumCulling>(),
-            "uploaded mesh retires after hold frames"
-        );
-        assert!(
-            app.world().entity(deferred).contains::<NoFrustumCulling>(),
-            "upload-deferred mesh keeps NoFrustumCulling until uploaded"
-        );
-        assert!(app.world().entity(stuck).contains::<NoFrustumCulling>());
-
-        bridge.0.lock().unwrap().ready.insert(deferred_id);
-        app.update();
-        assert!(app.world().entity(deferred).contains::<NoFrustumCulling>());
-        app.update();
-        assert!(
-            !app.world().entity(deferred).contains::<NoFrustumCulling>(),
-            "deferred mesh retires after upload + hold frames"
-        );
-
-        for _ in 0..ANDROID_PREWARM_MAX_DEFER_FRAMES {
-            app.update();
-        }
-        assert!(!app.world().entity(stuck).contains::<NoFrustumCulling>());
-        assert!(!app.world().resource::<PrewarmPending>().0);
+        assert!(entities.iter().all(|&e| !app.world().entity(e).contains::<NoFrustumCulling>()));
+        assert!(!app.world().resource::<PrewarmPending>().0, "Android prewarm must self-finish without deadlocking settling");
     }
 }

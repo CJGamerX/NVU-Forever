@@ -2991,6 +2991,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<locomotion::ActorAnimCost>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
+    .init_resource::<world::AndroidLoadDrain>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes).chain())
     .add_systems(Last, world::report)
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
@@ -3614,6 +3615,19 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Test aid `NVF_PLAY_TEST_UPDATE_EXECUTOR`: `multi` puts Bevy's default back everywhere;
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
+    // Android unified-RAM mesh slab cap (#7981): keep MeshAllocator slabs <= 64 MiB so
+    // exterior loads never trigger 86.5 MiB / 129.8 MiB dedicated slab reallocations and
+    // synchronous GPU copy stalls under mobile memory pressure. Desktop defaults stay untouched.
+    if cfg!(target_os = "android") {
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.insert_resource(android_mesh_allocator_settings());
+            info!(
+                "mesh allocator: Android slab cap {} MiB (large threshold {} MiB)",
+                ANDROID_MAX_MESH_SLAB_BYTES >> 20,
+                ANDROID_LARGE_MESH_THRESHOLD_BYTES >> 20,
+            );
+        }
+    }
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
@@ -4835,6 +4849,26 @@ End)"#, Default::default()).unwrap();
             assert!(!ran_on(&kept, caller), "Render, named to keep the default, must keep the multi-threaded executor");
         }
     }
+
+    #[test]
+    fn android_mesh_allocator_caps_slab_size_at_64_mib() {
+        let s = super::android_mesh_allocator_settings();
+        assert!(s.slab_allocator_settings.max_slab_size <= 64 * 1024 * 1024);
+        assert_eq!(s.slab_allocator_settings.max_slab_size, 64 * 1024 * 1024);
+        assert!(s.slab_allocator_settings.large_threshold <= s.slab_allocator_settings.max_slab_size);
+    }
+}
+
+/// Android MeshAllocator slab caps (#7981): prevents `1.5^11` (86.5 MiB) and `1.5^12`
+/// (129.8 MiB) dedicated vertex-slab reallocations and synchronous `vkCmdCopyBuffer` stalls.
+const ANDROID_MAX_MESH_SLAB_BYTES: u64 = 64 * 1024 * 1024;
+const ANDROID_LARGE_MESH_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
+
+fn android_mesh_allocator_settings() -> bevy::render::mesh::allocator::MeshAllocatorSettings {
+    let mut settings = bevy::render::mesh::allocator::MeshAllocatorSettings::default();
+    settings.slab_allocator_settings.max_slab_size = ANDROID_MAX_MESH_SLAB_BYTES;
+    settings.slab_allocator_settings.large_threshold = ANDROID_LARGE_MESH_THRESHOLD_BYTES;
+    settings
 }
 
 #[cfg(test)]
