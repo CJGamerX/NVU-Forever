@@ -1673,35 +1673,66 @@ impl Peer {
         self.samples.back().map(|&(_, s)| s)
     }
 
-    /// The pose to draw at `t`: blended between the states either side of it. Moving: at
-    /// more than [`MOVING_SPEED`] between them.
+    /// The pose to draw at `t`: blended between the states either side of it. Moving:
+    /// its legs walk or run ([`Peer::motion`]).
     fn pose(&self, t: f32) -> Option<(Place, [f32; 3], f32, bool)> {
+        let (place, feet, yaw) = self.drawn_at(t)?;
+        Some((place, feet, yaw, self.motion(t).is_some()))
+    }
+
+    /// Where the stand-in is drawn at `t` (place, feet, yaw): blended between the states
+    /// either side of it; before the first state, the first; past the newest (none newer
+    /// came yet), the newest; across a change of place, the new place's.
+    fn drawn_at(&self, t: f32) -> Option<(Place, [f32; 3], f32)> {
         let last = self.samples.back()?.1;
         let i = self.samples.iter().position(|(at, _)| *at > t);
-        let (a, b, f, gap) = match i {
-            None => return Some((last.place, last.feet, last.yaw, false)),
+        let (a, b, f) = match i {
+            None => return Some((last.place, last.feet, last.yaw)),
             Some(0) => {
                 let s = self.samples[0].1;
-                return Some((s.place, s.feet, s.yaw, false));
+                return Some((s.place, s.feet, s.yaw));
             }
             Some(i) => {
                 let (ta, a) = self.samples[i - 1];
                 let (tb, b) = self.samples[i];
-                (a, b, ((t - ta) / (tb - ta).max(1e-4)).clamp(0.0, 1.0), tb - ta)
+                (a, b, ((t - ta) / (tb - ta).max(1e-4)).clamp(0.0, 1.0))
             }
         };
         if a.place != b.place {
-            return Some((b.place, b.feet, b.yaw, false));
+            return Some((b.place, b.feet, b.yaw));
         }
         let feet = std::array::from_fn(|k| a.feet[k] + (b.feet[k] - a.feet[k]) * f);
         let turn = (b.yaw - a.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
-        // Moving is a speed, not a step: a player standing still shifts a unit or two
-        // between states (a slope, the body settling), which is no walking, and a
-        // stand-in that took it for one ran on the spot [design: a walk is over a hundred
-        // units a second; [`MOVING_SPEED`] is well under it].
-        let gap = gap.max(MIN_GAP);
-        let speed = (0..3).map(|k| (b.feet[k] - a.feet[k]).powi(2)).sum::<f32>().sqrt() / gap;
-        Some((b.place, feet, a.yaw + turn * f, speed > MOVING_SPEED && !self.lost))
+        Some((b.place, feet, a.yaw + turn * f))
+    }
+
+    /// The velocity its legs take at `t` (game units a second, level: x east, y north),
+    /// `None` while it stands: how far its drawn feet went over the [`MOTION_WINDOW`] up to
+    /// `t`, moving at more than [`MOVING_SPEED`].
+    ///
+    /// Not the step between the two states either side of `t`, nor the drawn step of one
+    /// frame (#5532: on the host the guest's stand-in slid with its legs standing). The
+    /// states are stamped when they arrive: online, one comes late and the next with it,
+    /// or none comes for longer than [`DELAY`] and the pose holds on the newest; judged
+    /// pair by pair or frame by frame, the speed fell to nothing and jumped back, so the
+    /// legs were told to stand and to walk in turn and never played their walk
+    /// [hypothesis: the reports' logs name walk clips chosen for the stand-in, yet its
+    /// feet did not move]. Over a window a late state slows the legs a little and a
+    /// stop stills them within the window; a player standing still, who shifts a unit or
+    /// two between states (a slope, the body settling), stays under [`MOVING_SPEED`].
+    fn motion(&self, t: f32) -> Option<[f32; 2]> {
+        if self.lost {
+            return None;
+        }
+        let (place, to, _) = self.drawn_at(t)?;
+        let (was, from, _) = self.drawn_at(t - MOTION_WINDOW)?;
+        if place != was {
+            return None;
+        }
+        let v = [(to[0] - from[0]) / MOTION_WINDOW, (to[1] - from[1]) / MOTION_WINDOW];
+        let speed = v[0].hypot(v[1]);
+        // Put somewhere rather than walked there: no step of its gait (`nav::JUMP_STEP`).
+        (speed > MOVING_SPEED && speed * MOTION_WINDOW <= crate::nav::JUMP_STEP).then_some(v)
     }
 }
 
@@ -1760,6 +1791,12 @@ const MOVING_SPEED: f32 = 45.0;
 /// states a frame apart, and a settle of a fraction of a unit over it would read as a run
 /// (about half a send interval).
 const MIN_GAP: f32 = 0.025;
+
+/// The time (seconds) over which a stand-in's leg speed is judged ([`Peer::motion`])
+/// [design: four send intervals ([`net::SEND_HZ`]), so one late or bunched state moves
+/// it by a quarter at most; about the locomotion's own gait smoothing, so a stop stills
+/// the legs as soon as a stop of the guest's own body would].
+const MOTION_WINDOW: f32 = 0.2;
 
 /// The other players for the crosshair's revive and the downed screen
 /// (`nvf_play::coop_mates`): empty outside co-op.
@@ -2716,6 +2753,7 @@ fn draw(
             continue;
         }
         let Some((place, feet, yaw, moving)) = p.pose(now - DELAY) else { continue };
+        let motion = p.motion(now - DELAY);
         let Some(&(_, newest)) = p.samples.back() else { continue };
         // Up again after being down: its body was a ragdoll. And whatever the reason, a
         // player who is up is never drawn lying (a body that missed getting up).
@@ -2765,6 +2803,11 @@ fn draw(
         }
         if p.root.is_some_and(|e| gone.contains(&e)) {
             p.root = None;
+        }
+        // Its legs take the speed and way it was seen moving over the last moments
+        // ([`Peer::motion`]), not the one frame's drawn step `show_actor` gave them (#5532).
+        if let Some((t, Some(mut lo))) = p.root.filter(|_| visible).and_then(|e| actors.get_mut(e).ok()) {
+            lo.velocity = motion.map_or([0.0; 2], |v| crate::nav::body_velocity(Vec2::from_array(v), yaw, t.scale.x.max(1e-3)));
         }
         if visible && p.spawned {
             p.drawn_in = Some(here);
@@ -5228,30 +5271,129 @@ mod tests {
         PlayerState { flags: flag::LIGHT, light: look, ..PlayerState::at(Place::Exterior(0xA001), [0.0, 0.0, 0.0], 0.0) }
     }
 
+    /// The states of a player moving along +x at `speed` units a second from x = 0, one
+    /// every send interval for `secs`, each stamped when it came: `late(i)` seconds after
+    /// state `i` was sent, and never before the one sent before it.
+    fn came(speed: f32, secs: f32, late: impl Fn(usize) -> f32) -> Vec<(f32, PlayerState)> {
+        let tick = 1.0 / net::SEND_HZ as f32;
+        let mut at = 0.0f32;
+        (0..=(secs / tick).round() as usize)
+            .map(|i| {
+                let sent = i as f32 * tick;
+                at = at.max(sent + late(i));
+                (at, PlayerState::at(Place::Exterior(0xA001), [speed * sent, 0.0, 0.0], 0.0))
+            })
+            .collect()
+    }
+
+    /// The peer as the host has it at `now`: the states come by then, the newest 16 kept,
+    /// as [`take_events`] keeps them.
+    fn seen(states: &[(f32, PlayerState)], now: f32) -> Peer {
+        let mut p = Peer { samples: states.iter().copied().filter(|(at, _)| *at <= now).collect(), ..Default::default() };
+        while p.samples.len() > 16 {
+            p.samples.pop_front();
+        }
+        p
+    }
+
+    /// A peer that walked at `speed` for a second over a steady link, as the host has it then.
+    fn walked(speed: f32) -> Peer {
+        seen(&came(speed, 1.0, |_| 0.0), 1.0)
+    }
+
     /// A stand-in moves its legs only for a player who moves: a shift of a unit or two
     /// between states (at the send rate) is the body settling, a walk or a run is over
     /// [`MOVING_SPEED`].
     #[test]
     fn a_player_standing_still_is_not_moving_but_a_walk_and_a_run_are() {
+        let moving = |speed: f32| walked(speed).pose(0.9).unwrap().3;
+        assert!(!moving(0.0), "still");
+        assert!(!moving(30.0), "30 units a second at the send rate: settling, not walking");
+        assert!(moving(100.0), "100 units a second: a walk");
+        assert!(moving(50.0), "50 units a second: a sneaking walk");
+        assert!(moving(200.0), "200 units a second: a run");
         let at = |x: f32| PlayerState::at(Place::Exterior(0xA001), [x, 0.0, 0.0], 0.0);
-        let moving = |from: f32, to: f32, gap: f32| {
-            let mut p = Peer::default();
-            p.samples.push_back((0.0, at(from)));
-            p.samples.push_back((gap, at(to)));
-            p.pose(gap / 2.0).unwrap().3
-        };
-        let tick = 1.0 / net::SEND_HZ as f32;
-        assert!(!moving(0.0, 0.0, tick), "still");
-        assert!(!moving(0.0, 1.5, tick), "30 units a second at the send rate: settling, not walking");
-        assert!(!moving(0.0, 0.2, 0.005), "a hitch puts two states a frame apart: still settling");
-        assert!(moving(0.0, 5.0, tick), "100 units a second: a walk");
-        assert!(moving(0.0, 2.5, tick), "50 units a second: a sneaking walk");
-        assert!(moving(0.0, 10.0, tick), "200 units a second: a run");
-        let mut lost = Peer::default();
-        lost.samples.push_back((0.0, at(0.0)));
-        lost.samples.push_back((0.1, at(40.0)));
+        let mut hitch = Peer::default();
+        for (t, x) in [(0.0, 0.0), (0.05, 0.0), (0.1, 0.0), (0.105, 0.2), (0.15, 0.2)] {
+            hitch.samples.push_back((t, at(x)));
+        }
+        assert!(!hitch.pose(0.104).unwrap().3, "a hitch puts two states a frame apart: still settling");
+        let mut lost = walked(200.0);
         lost.lost = true;
-        assert!(!lost.pose(0.05).unwrap().3, "a player the link lost does not run on");
+        assert!(!lost.pose(0.9).unwrap().3, "a player the link lost does not run on");
+    }
+
+    /// #5532: online, states come late and bunched, and now and then none comes for longer
+    /// than [`DELAY`]. Drawn frame by frame at 60 a second, the stand-in's legs still walk
+    /// every frame, at about the guest's speed and along its way, not standing and walking
+    /// in turn.
+    #[test]
+    fn a_stand_ins_legs_walk_steadily_over_a_late_and_bunched_link() {
+        // Late by 0 to 90 ms, in an order of its own (a fixed sequence: the test repeats).
+        let late = |i: usize| ((i * 37 + 11) % 10) as f32 * 0.01;
+        for speed in [60.0, 100.0, 300.0] {
+            let states = came(speed, 4.0, late);
+            let mut frame = 2.0;
+            while frame < 3.8 {
+                let (p, t) = (seen(&states, frame), frame - DELAY);
+                let v = p.motion(t).unwrap_or_else(|| panic!("{speed} units a second: legs standing at {t:.3}"));
+                let seen = v[0].hypot(v[1]);
+                assert!(seen > speed * 0.6 && seen < speed * 1.5, "{speed} units a second: legs at {seen:.0} at {t:.3}");
+                assert!(v[0] > 0.0 && v[1].abs() < 1e-3, "along the guest's way: {v:?}");
+                assert!(p.pose(t).unwrap().3);
+                frame += 1.0 / 60.0;
+            }
+        }
+    }
+
+    /// A guest who stops: its stand-in's legs stand once its drawn feet have stood for
+    /// part of a [`MOTION_WINDOW`], and stay standing.
+    #[test]
+    fn a_stand_ins_legs_stand_soon_after_the_guest_stops() {
+        let tick = 1.0 / net::SEND_HZ as f32;
+        let mut p = walked(150.0);
+        for i in 1..=10 {
+            p.samples.push_back((1.0 + i as f32 * tick, PlayerState::at(Place::Exterior(0xA001), [150.0, 0.0, 0.0], 0.0)));
+            while p.samples.len() > 16 {
+                p.samples.pop_front();
+            }
+        }
+        assert!(p.motion(0.95).is_some(), "walking just before the stop");
+        assert!(p.motion(1.0 + MOTION_WINDOW).is_none(), "standing one window after the stop");
+        assert!(p.motion(1.6).is_none());
+    }
+
+    /// Put somewhere in the same place (a jump of thousands of units between states), or
+    /// carried into another place: no walk or run of its legs.
+    #[test]
+    fn a_stand_in_put_somewhere_does_not_run_there() {
+        let at = |place: Place, x: f32| PlayerState::at(place, [x, 0.0, 0.0], 0.0);
+        let here = Place::Exterior(0xA001);
+        let mut moved = Peer::default();
+        moved.samples.push_back((0.0, at(here, 0.0)));
+        moved.samples.push_back((0.05, at(here, 0.0)));
+        moved.samples.push_back((0.1, at(here, 5000.0)));
+        moved.samples.push_back((0.15, at(here, 5000.0)));
+        assert!(moved.motion(0.12).is_none());
+        let mut through = Peer::default();
+        through.samples.push_back((0.0, at(here, 0.0)));
+        through.samples.push_back((0.05, at(here, 10.0)));
+        through.samples.push_back((0.1, at(Place::Interior(7), 20.0)));
+        through.samples.push_back((0.15, at(Place::Interior(7), 30.0)));
+        assert!(through.motion(0.15).is_none());
+    }
+
+    /// The legs take the guest's velocity in the body's own axes: a guest facing east who
+    /// steps north steps to its left.
+    #[test]
+    fn a_stand_ins_velocity_is_in_its_bodys_axes() {
+        let east = std::f32::consts::FRAC_PI_2;
+        let v = crate::nav::body_velocity(Vec2::new(0.0, 100.0), 0.0, 1.0);
+        assert!(v[0].abs() < 1e-3 && (v[1] - 100.0).abs() < 1e-3, "facing north, a step north is forward: {v:?}");
+        let v = crate::nav::body_velocity(Vec2::new(100.0, 0.0), east, 1.0);
+        assert!(v[0].abs() < 1e-3 && (v[1] - 100.0).abs() < 1e-3, "facing east, a step east is forward: {v:?}");
+        let v = crate::nav::body_velocity(Vec2::new(0.0, 100.0), east, 2.0);
+        assert!((v[0] + 50.0).abs() < 1e-3 && v[1].abs() < 1e-3, "facing east, a step north is to its left, at its own scale: {v:?}");
     }
 
     /// A runner's hit position is where the guest is, not where its smoothed puppet is
