@@ -33,7 +33,9 @@ pub mod hook;
 mod made;
 mod plan;
 pub(crate) use gpu::{Held, RtgiGpu};
-pub(crate) use admit::{DriverRule, KNOWN_CRASH_AID, KNOWN_CRASH_WHY};
+pub(crate) use admit::{DriverRule, KNOWN_CRASH_AID, KNOWN_CRASH_KEY, KNOWN_CRASH_WHY};
+#[cfg(test)]
+pub(crate) use admit::Override;
 pub(crate) use hook::{hook_patched, physical_hook_patched};
 
 /// rtgi_volume.wesl, imported by the patched `apply_pbr_lighting` and by nvf_assets
@@ -119,15 +121,25 @@ pub(crate) fn shared_budget() -> nvf_rtgi_live::Budget {
 }
 
 /// The known-crash rule (#8069, admit.rs [`admit::driver_rule`]) for the adapter `info` describes
-/// in this build: a Windows build, under Wine or not (wine.rs), and the developer aid
-/// [`KNOWN_CRASH_AID`]. Asked by the entry's stage one (entry/device.rs), the exterior window's
-/// (rtgi_window/render.rs) and the RT effects' (rt_shadows/render.rs `prepare`), each after its
-/// ray-query check, and once at the start for the settings page (rt_settings.rs
-/// `hear_known_crash`), so that every ray-traced row is refused alike.
+/// in this build: a Windows build, under Wine or not (wine.rs), the developer aid
+/// [`KNOWN_CRASH_AID`] and the player's key [`KNOWN_CRASH_KEY`] ([`known_crash_key`]). Asked by
+/// the entry's stage one (entry/device.rs), the exterior window's (rtgi_window/render.rs) and the
+/// RT effects' (rt_shadows/render.rs `prepare`), each after its ray-query check, and once at the
+/// start for the settings page (rt_settings.rs `hear_known_crash`), so that every ray-traced row
+/// is refused (or admitted by the key) alike.
 pub(crate) fn driver_rule(info: &wgpu::AdapterInfo) -> DriverRule {
     let windows = cfg!(windows);
     let wine = windows && crate::wine::version().is_some();
-    admit::driver_rule(info.vendor, info.device_type, windows, wine, crate::dev_aids::var(KNOWN_CRASH_AID).as_deref() == Some("1"))
+    admit::driver_rule(info.vendor, info.device_type, windows, wine, crate::dev_aids::var(KNOWN_CRASH_AID).as_deref() == Some("1"), known_crash_key())
+}
+
+/// Whether the player's [`KNOWN_CRASH_KEY`] is on in `[Settings]` of the INI this run reads
+/// (`settings::stored_at_start`, a switch word): read once, at the first ask, and kept for the run;
+/// off when absent or not a switch word. Never written: a key of the file alone, no row [design:
+/// the pull request author's (spooknik's) decision, 15 Dec 2026].
+pub(crate) fn known_crash_key() -> bool {
+    static KEY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEY.get_or_init(|| crate::settings::stored_at_start(KNOWN_CRASH_KEY).and_then(|v| nvf_play::settings::parse_switch(&v)).unwrap_or(false))
 }
 
 /// Whether the exterior window's driver (#3009 exterior S4) may work on this device: the entry's

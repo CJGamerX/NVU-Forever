@@ -12,7 +12,7 @@
 use super::link::{gate, Install, LampLight, Link, SceneGpu, SkyLight};
 use super::schedule::{self, overlap, slab_copies, Schedule};
 use super::Aids;
-use crate::rtgi_volume::{driver_rule, hook_state, window_device, DriverRule, HookState, Place, RtgiGpu, KNOWN_CRASH_AID, KNOWN_CRASH_WHY};
+use crate::rtgi_volume::{driver_rule, hook_state, window_device, DriverRule, HookState, Place, RtgiGpu, KNOWN_CRASH_WHY};
 use bevy::core_pipeline::schedule::camera_driver;
 use bevy::pbr::MeshPipelineViewLayouts;
 use bevy::prelude::*;
@@ -75,8 +75,8 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>) {
     } else {
         window_device(device, adapter, layouts)
     };
-    if rule == DriverRule::Overridden && answer.is_ok() {
-        info!("rtgi window: the device: the known-crash rule (#8069) admitted anyway by test aid {KNOWN_CRASH_AID}");
+    if let Some(line) = rule.admitted_anyway().filter(|_| answer.is_ok()) {
+        info!("rtgi window: the device: {line}");
     }
     // For the settings page (rt_settings.rs): the device's answer (the known-crash rule's as its
     // own); a hook that failed is none.

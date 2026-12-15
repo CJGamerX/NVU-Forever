@@ -7,7 +7,7 @@ use super::super::admit::{stage_one, FORMAT, LIVE_USAGE};
 use super::live::{LiveCounts, Owned, RoomShown};
 use super::super::gpu::{reads, RtgiGpu};
 use super::super::plan::Key;
-use super::super::{driver_rule, hook_state, DriverRule, HookState, Place, KNOWN_CRASH_AID, KNOWN_CRASH_WHY};
+use super::super::{driver_rule, hook_state, DriverRule, HookState, Place, KNOWN_CRASH_WHY};
 use super::visit::SOLVED;
 use bevy::pbr::{MeshPipelineViewLayouts, NvfRtgiDrawWatch};
 use bevy::prelude::*;
@@ -190,8 +190,10 @@ fn answer(link: Res<Link>, gpu: Device, state: Option<Res<RtgiGpu>>, mut told: L
             } else {
                 stage_one(device, adapter, layouts)
             };
-            if rule == DriverRule::Overridden && answer.is_ok() {
-                info!("rtgi entry: the device: the known-crash rule (#8069) admitted anyway by test aid {KNOWN_CRASH_AID}");
+            // The rule's adapter admitted anyway: by the developer aid or the player's key, each
+            // its own line (admit.rs `DriverRule::admitted_anyway`).
+            if let Some(line) = rule.admitted_anyway().filter(|_| answer.is_ok()) {
+                info!("rtgi entry: the device: {line}");
             }
             // For the settings page (rt_settings.rs): the device's answer (a test aid's refusal as
             // a short one, the known-crash rule's as its own); a hook that failed is none.

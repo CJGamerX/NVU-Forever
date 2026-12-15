@@ -760,8 +760,8 @@ fn prepare(
             _ if known_crash => Err(Refusal::KnownCrash),
             _ => admit(device.features(), &device.limits(), &totals).and_then(|c| nvf_rtgi_live::supported(device.wgpu_device()).map(|()| c).map_err(Refusal::Limit)),
         };
-        if rule == crate::rtgi_volume::DriverRule::Overridden && answer.is_ok() {
-            info!("rt shadows: the known-crash rule (#8069) admitted anyway by test aid {}", crate::rtgi_volume::KNOWN_CRASH_AID);
+        if let Some(line) = rule.admitted_anyway().filter(|_| answer.is_ok()) {
+            info!("rt shadows: {line}");
         }
         let limits = device.limits();
         // For the settings page (rt_settings.rs): a refusal of the device greys the row.
