@@ -81,6 +81,26 @@ describes the algorithm; verified on every file and folder name in the corpus, o
   from index 1 up to (length − 2) exclusive, plus the same rolling value computed over the
   extension (including the dot), summed mod 2^32.
 
+### Finding a file whose names cannot give its path (#6139)
+
+Every shipped archive stores folder and file names that hash to the hashes stored beside
+them [observed: see above]. An archive rewritten by another tool need not: flags 0x1 or 0x2
+can be clear, so no name is stored [documented: the flag table above], or a name can
+disagree with its hash. The records' hashes alone still say which file is which, and the
+original game [hypothesis] finds a file by the hashes of the path asked for, not by the
+stored names, so such an archive works there.
+
+NVForever indexes each file by its stored path as before; a file whose archive has no names,
+or whose folder or file name does not hash to its stored hash, is also indexed by the pair
+(folder hash, file hash), and a path the name index lacks, or has only from a lower source,
+is looked for by that pair (`fnv_bsa::Archive::hash_only`, `fnv_bsa::path_hashes`). Such files
+rank by their archive like any other; they have no path to list. Mounting one logs a warning
+naming the archive and how many of its files are found by hash only.
+
+Whether the archives on the TTW install of report R-QYJ37M67 are of this kind is not known
+[hypothesis]: the run's log now says so when they are, and names the base archive that holds a
+folder the game asked for but not the file (a damaged or cut-down archive).
+
 ## Version 103 (Oblivion's archives)
 
 The original game also loads version 103 archives, which some mods ship [observed by the
