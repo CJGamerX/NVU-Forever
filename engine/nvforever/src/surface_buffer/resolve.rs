@@ -21,6 +21,7 @@ use bevy::render::render_resource::{
     TextureFormat, TextureSampleType,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
+use bevy::render::view::ViewTarget;
 use bevy::render::RenderStartup;
 
 /// The resolve's layout (the multisampled texture) and one pipeline a format of the targets
@@ -83,15 +84,24 @@ fn init(mut commands: Commands, cache: Res<PipelineCache>, assets: Res<AssetServ
 
 /// Sample 0 of each multisampled `FirstSample` target into its single-sample texture. A frame
 /// whose pipeline is not compiled yet leaves the readers' texture as it was (cleared to "no
-/// data" when it was made).
+/// data" when it was made). Nothing, not even the timing span, on a single-sample view, and
+/// nothing on a frame whose opaque pass left the buffer out because its textures did not fit
+/// the view (the same test as the pass's, `NvfSurfaceBuffer::attachments`: the samples were not
+/// drawn this frame, and the readers keep the texture as it was).
 pub(super) fn first_sample_resolve(
-    view: ViewQuery<&NvfSurfaceBuffer>,
+    view: ViewQuery<(&NvfSurfaceBuffer, &ViewTarget)>,
     pipelines: Res<ResolvePipelines>,
     cache: Res<PipelineCache>,
     device: Res<RenderDevice>,
     mut ctx: RenderContext,
 ) {
-    let buffer = view.into_inner();
+    let (buffer, target) = view.into_inner();
+    if buffer.textures.iter().all(|t| t.multisampled.is_none()) {
+        return;
+    }
+    if buffer.attachments(target.main_texture().size(), target.sampled_main_texture().map_or(1, |t| t.sample_count())).is_err() {
+        return;
+    }
     let layout = cache.get_bind_group_layout(&pipelines.layout);
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();

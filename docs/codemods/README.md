@@ -38,3 +38,7 @@ and execution model. The [WIT schema](../../schemas/codemod/wit/world.wit)
 defines the component interface. The SDK and WIT are MIT OR Apache-2.0.
 The `LICENSE` and `LEGAL.md` linking-exception text awaits owner approval
 under [§17 item 1](../design/code-mods.md#17-owner-decisions-items-1-7-ruled-2026-11-02-item-8-ruled-2026-12-10).
+
+The character motion tier (API 0.4: pose and movement claims, physical rigs on living
+actors, motion kernels) is designed in [code-mods-0.4-animation](../design/code-mods-0.4-animation.md);
+its smoke example is [motion-lean](../../examples/codemods/motion-lean/README.md).

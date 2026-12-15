@@ -495,6 +495,7 @@ end
         mod_id: std::sync::Arc::from("quota-mod"),
         tier: crate::modifiers::TierKind::Gameplay,
         generation: crate::modifiers::InstanceGeneration(1),
+        worker: 0,
     };
     scope.register(&owner);
     scope.begin(&owner);

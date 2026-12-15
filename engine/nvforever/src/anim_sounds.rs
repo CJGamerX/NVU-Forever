@@ -311,7 +311,7 @@ fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, f
     if phys.world.water_surface_for(feet).is_some_and(|w| w > feet[2] + WADE_DEPTH) {
         return ("Water", false);
     }
-    let filter = Filter { exclude, exclude_layers: layers::character_ignores(), ..Default::default() };
+    let filter = Filter { exclude, exclude_layers: layers::object_ignores(), ..Default::default() };
     let from = [feet[0], feet[1], feet[2] + 30.0];
     let Some(hit) = phys.world.queries().ray(from, [0.0, 0.0, -1.0], 90.0, &filter) else { return ("Dirt", false) };
     match hit.owner {

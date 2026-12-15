@@ -150,10 +150,10 @@ impl FolderIndex {
         index
     }
 
-    fn for_actor(&self, actor: FormId, base: Option<FormId>, weapon: Option<FormId>) -> Vec<usize> {
+    fn for_actor(&self, forms: &[FormId]) -> Vec<usize> {
         let mut candidates = self.global.clone();
-        for form in [Some(actor), base, weapon].into_iter().flatten() {
-            if let Some(matches) = self.by_form.get(&form) {
+        for form in forms {
+            if let Some(matches) = self.by_form.get(form) {
                 candidates.extend_from_slice(matches);
             }
         }
@@ -642,6 +642,42 @@ fn scan_folder_listing(
     }
 }
 
+/// The folders of kNVSE's layout by plugin and form: `AnimGroupOverride\<plugin>\<form
+/// ID>\` with the form's `_male` and `_1stperson` files [documented: kNVSE Animation
+/// Plugin Nexus page (mod 71336), "Data\Meshes\AnimGroupOverride\FalloutNV.esm\8ED0B\_1stperson",
+/// a folder named after the plugin holding a folder named after the form ID in hex
+/// without the plugin's index; read through a web search's copy of the page, 2026-12-14,
+/// the page itself not reachable from the session]. `top` is the listing of
+/// `AnimGroupOverride` (files and folders), `list` that of a plugin's folder. A plugin
+/// folder whose plugin is not loaded, and a name in it that is not hex, are left out; the
+/// form is the plugin's load-order ID (as a JSON entry's `mod`/`form`). Gives
+/// `(folder under AnimGroupOverride, form)`, in plugin then form-name order without
+/// regard to case [hypothesis: as the JSON files are read].
+pub fn form_folders(top: &[String], load_order: &[String], mut list: impl FnMut(&str) -> Vec<String>) -> Vec<(String, FormId)> {
+    let mut plugins: Vec<(usize, &String)> = top
+        .iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            l.ends_with(".esm") || l.ends_with(".esp") || l.ends_with(".esl")
+        })
+        .filter_map(|n| load_order.iter().position(|p| p.eq_ignore_ascii_case(n)).map(|i| (i, n)))
+        .collect();
+    plugins.sort_by_key(|(_, n)| n.to_ascii_lowercase());
+    let mut out = Vec::new();
+    for (index, plugin) in plugins {
+        let mut names: Vec<String> = list(plugin)
+            .into_iter()
+            .filter(|n| (1..=8).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        for name in names {
+            let Ok(id) = u32::from_str_radix(&name, 16) else { continue };
+            out.push((format!("{plugin}\\{name}"), FormId(((index as u32) << 24) | (id & 0x00FF_FFFF))));
+        }
+    }
+    out
+}
+
 struct RawEntry {
     file: String,
     folder: String,
@@ -720,6 +756,24 @@ fn load(g: &Game) -> Vec<FolderEntry> {
             raw_entries.push(RawEntry { file: file.clone(), folder, forms, condition, poll_condition, priority });
         }
     }
+
+    // The folders by plugin and form (`<plugin>\<form ID>\_male`): an entry for that
+    // form with no condition, before the JSON files' (theirs win at the same priority)
+    // [hypothesis]. A folder a JSON entry names is left to that entry, whose condition
+    // and priority then hold [design].
+    let named: HashSet<String> = known_folders.clone();
+    let mut by_plugin = Vec::new();
+    for (folder, form) in form_folders(&crate::mod_files::entries_in(&root), &g.data.load_order, |plugin| {
+        crate::mod_files::entries_in(&format!("{root}\\{plugin}"))
+    }) {
+        let key = norm_folder(&folder);
+        if named.contains(&key) {
+            continue;
+        }
+        known_folders.insert(key);
+        by_plugin.push(RawEntry { file: "(folder by plugin and form)".into(), folder, forms: vec![form], condition: None, poll_condition: false, priority: 0 });
+    }
+    let raw_entries: Vec<RawEntry> = by_plugin.into_iter().chain(raw_entries).collect();
 
     // Pass 2: walk each referenced folder once.
     let mut out = Vec::new();
@@ -829,8 +883,16 @@ impl Game<'_> {
         }
     }
 
-    fn folder_entry_holds(&mut self, e: &FolderEntry, a: FormId, base: Option<FormId>, weapon: Option<FormId>) -> bool {
-        if !e.forms.is_empty() && !e.forms.iter().any(|&f| f == a || Some(f) == base || Some(f) == weapon) {
+    /// The forms an actor's entries can name: the reference, its base, its race and its
+    /// equipped weapon [documented: kNVSE README, "for a weapon, an actor, a race, a
+    /// mod's forms or every actor"; hypothesis: a race entry is for every actor of that
+    /// race now, as `actor_race` gives it].
+    fn entry_forms_of(&self, a: FormId, base: Option<FormId>, weapon: Option<FormId>) -> Vec<FormId> {
+        [Some(a), base, self.actor_race(a), weapon].into_iter().flatten().collect()
+    }
+
+    fn folder_entry_holds(&mut self, e: &FolderEntry, a: FormId, forms: &[FormId]) -> bool {
+        if !e.forms.is_empty() && !e.forms.iter().any(|f| forms.contains(f)) {
             return false;
         }
         if let Some(c) = &e.condition {
@@ -953,11 +1015,12 @@ impl Game<'_> {
         let base = crate::functions::base_of(self, a);
         let weapon = crate::functions::items::equipped_weapon(self, a);
         let weapon_mods = weapon.map_or(0, |w| self.world.get(a).ok().and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.equipped_mods(w)));
+        let forms = self.entry_forms_of(a, base, weapon);
         let mut non_polled_ids = Vec::new();
         let mut hold: Vec<&FolderEntry> = Vec::new();
         let mut evaluate = |idx: usize| {
             let e = &entries[idx];
-            if !self.folder_entry_holds(e, a, base, weapon) {
+            if !self.folder_entry_holds(e, a, &forms) {
                 return;
             }
             if !e.poll_condition {
@@ -966,7 +1029,7 @@ impl Game<'_> {
             hold.push(e);
         };
         if let Some(index) = index {
-            for idx in index.for_actor(a, base, weapon) {
+            for idx in index.for_actor(&forms) {
                 evaluate(idx);
             }
         } else {
@@ -998,8 +1061,9 @@ impl Game<'_> {
             .filter_map(|&idx| entries.get(idx))
             .filter(|e| !e.poll_condition)
             .collect();
+        let forms = self.entry_forms_of(a, base, weapon);
         for e in entries.iter().filter(|e| e.poll_condition) {
-            if self.folder_entry_holds(e, a, base, weapon) {
+            if self.folder_entry_holds(e, a, &forms) {
                 hold.push(e);
             }
         }

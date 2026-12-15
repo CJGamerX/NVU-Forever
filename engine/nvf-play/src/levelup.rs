@@ -66,7 +66,7 @@ pub struct LevelUpMenu {
     dirty: bool,
     /// Done was pressed; the runtime closes the menu after this frame's scripts.
     answered: bool,
-    kit: Option<chargen::draw::Kit>,
+    kit: crate::interface::Kept<chargen::draw::Kit>,
     /// How many lines the description reaches past its box, as last drawn, and the row
     /// it was drawn for (#7553).
     text_most: Option<model::TextReach>,
@@ -583,11 +583,14 @@ fn draw_menu(
     formats: Option<Res<CompressedImageFormatSupport>>,
     glyphs: Res<crate::pad::PadGlyphs>,
     (windows, safe): (Query<&Window, With<PrimaryWindow>>, Option<Res<crate::touch_safe_area::SafeInsets>>),
-    mut last_frame: Local<Option<(Vec2, crate::touch_safe_area::SafeInsets, f32)>>,
+    mut last_frame: Local<Option<crate::chargen::FrameKey>>,
 ) {
     let view_px = windows.single().map_or(Vec2::new(1280.0, 720.0), |w| Vec2::new(w.width(), w.height()));
     let safe_insets = safe.as_deref().copied().unwrap_or_default();
-    let frame_key = (view_px, safe_insets, crate::interface::unit_scale());
+    // The view's pixels too: the whole-pixel lines (`crate::interface::line`) and the Sharp
+    // drawings are made for them, and a new resolution of the same logical size (another
+    // monitor's scaling) keeps the rest.
+    let frame_key = (view_px, safe_insets, crate::interface::unit_scale(), crate::interface::view_px());
     if st.open.is_some() && *last_frame != Some(frame_key) {
         st.dirty = true;
     }
@@ -606,7 +609,7 @@ fn draw_menu(
     let Some(view) = st.open.as_ref().and_then(|m| with_game(&mut script, &mut sim, |g| m.view(g))) else { return };
     let bc = crate::interface::bc_supported(formats.as_deref());
     let st = st.into_inner();
-    let kit = st.kit.get_or_insert_with(|| chargen::draw::Kit::load(data.as_deref(), &mut images, bc));
+    let kit = st.kit.get_or_make(|| chargen::draw::Kit::load(data.as_deref(), &mut images, bc));
     let mut c = chargen::draw::Ctx { kit, data: data.as_deref(), images: &mut images, bc, glyphs: &glyphs };
     let fit = crate::interface::fit_centered_box(frame_key.2, view_px, safe_insets, 1088.0, 840.0);
     let mut root = Node {

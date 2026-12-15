@@ -253,6 +253,23 @@ impl ui::Host for Data {
 }
 
 impl Host {
+    /// [`Host::load_package_in_game`] without a game: a mod whose load reads
+    /// game state fails to load (a motion replay, `motion_capture`).
+    pub fn load_package(&mut self, package: &Package, home: &Path) -> anyhow::Result<()> {
+        let ini = crate::config::overrides(home);
+        let source = super::script_host::PackageSource::read(package, None)?;
+        self.load_impl(
+            &package.manifest,
+            source.borrow(),
+            None,
+            State::from_package(package, &ini)?,
+            false,
+            |engine| super::TICKERS.acquire(engine),
+        )?;
+        self.config_home = Some(home.to_owned());
+        Ok(())
+    }
+
     pub fn load_package_in_game(
         &mut self,
         package: &Package,
@@ -296,6 +313,14 @@ impl Host {
             if !changed.is_empty() {
                 if let Some(visual) = module.visual.lock().unwrap().as_mut() {
                     visual
+                        .store
+                        .data_mut()
+                        .extensions
+                        .values
+                        .clone_from(&state.values);
+                }
+                if let Some(motion) = module.motion.as_mut() {
+                    motion
                         .store
                         .data_mut()
                         .extensions
