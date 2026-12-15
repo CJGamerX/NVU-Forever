@@ -192,6 +192,7 @@ mod syncing;
 mod tables;
 mod matches;
 pub(crate) mod voice;
+mod traps;
 
 pub use connect::set_load_order;
 pub use edition::LoadOrderEntry;
@@ -639,8 +640,8 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts))
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
             .add_systems(Update, (track_place, hand_over_on_load, tell_failed_join.after(connect::poll).after(take_events)))
+            .add_systems(Update, traps::traps.after(replication::replicate))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)))
-            .add_systems(Update, replication::mines_out.after(nvf_play::PlaySet::Activation))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)))
             .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)))
             .add_systems(Update, (replication::corpses_out.before(replication::replicate), replication::corpses_in.after(replication::replicate)))
@@ -3494,6 +3495,7 @@ fn follow_npcs(
             if let Some(g) = game {
                 g.toggles.actors_ai_off = was;
                 g.coop_guest = false;
+                g.coop_disarms.clear();
                 g.world_logic_off = false;
                 g.set_remote_speech(Vec::new(), |_| false);
             }
