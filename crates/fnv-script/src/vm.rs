@@ -2533,7 +2533,7 @@ impl Vm<'_, '_> {
                     other => match (self.xeval(other)?, self.table.param_enc(opcode, k)) {
                         (XVal::Str(s), crate::table::ParamEnc::String) => ArgValue::Str(s),
                         (XVal::Str(s), crate::table::ParamEnc::Enum(kind)) => {
-                            let code = self.table.enums.get(&kind).and_then(|m| m.iter().find(|(_, n)| n.eq_ignore_ascii_case(&s)).map(|(&c, _)| c));
+                            let code = self.table.enum_code(&kind, &s);
                             ArgValue::Enum(code.ok_or_else(|| VmError::Type(format!("no {kind} named {s:?}")))?)
                         }
                         (XVal::Str(s), crate::table::ParamEnc::Axis) => match s.to_ascii_uppercase().as_str() {
@@ -2564,7 +2564,7 @@ impl Vm<'_, '_> {
                     // GetAV ($s), SetAV ("Luck") 7 and GetPos ("Z") read and set as the
                     // bare names; GetAV ("NoSuchAV") assigned nothing, #2276 job A].
                     (XVal::Str(s), crate::table::ParamEnc::Enum(kind)) => {
-                        let code = self.table.enums.get(&kind).and_then(|m| m.iter().find(|(_, n)| n.eq_ignore_ascii_case(&s)).map(|(&c, _)| c));
+                        let code = self.table.enum_code(&kind, &s);
                         ArgValue::Enum(code.ok_or_else(|| VmError::Type(format!("no {kind} named {s:?}")))?)
                     }
                     (XVal::Str(s), crate::table::ParamEnc::Axis) => match s.to_ascii_uppercase().as_str() {

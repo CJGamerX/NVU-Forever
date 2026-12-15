@@ -112,6 +112,79 @@ pub enum AxisKind {
     LookY,
 }
 
+/// A controller axis read by `pad-input.pad-axis` (API 0.3, #8003).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PadAxisKind {
+    LeftX,
+    LeftY,
+    RightX,
+    RightY,
+    LeftTrigger,
+    RightTrigger,
+}
+
+impl PadAxisKind {
+    pub const ALL: [Self; 6] = [
+        Self::LeftX,
+        Self::LeftY,
+        Self::RightX,
+        Self::RightY,
+        Self::LeftTrigger,
+        Self::RightTrigger,
+    ];
+
+    /// Index into [`PadSnapshot::axes`].
+    pub fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// A controller stick read by `pad-input.stick-samples`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PadStick {
+    Left,
+    Right,
+}
+
+/// Most stick readings kept for one stick in one frame (`pad-input.stick-samples`).
+/// The Windows pad backend reads every 8 ms, so a 30 fps frame holds about 4 and a
+/// frame of 250 ms (a hitch) about 31 [design, #8003].
+pub const MAX_STICK_SAMPLES: usize = 32;
+
+/// One frame of controller state for `pad-input` (#8003): the axes as the game reads
+/// them (its dead zones applied; triggers 0 to 1) and every raw reading of each stick
+/// since the frame before, oldest first, at most [`MAX_STICK_SAMPLES`] (the newest kept).
+/// All zero and empty while mod input is not allowed (a menu, an unfocused window) or
+/// the keyboard is the device in use [design].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PadSnapshot {
+    pub active: bool,
+    pub axes: [f32; 6],
+    pub left_samples: Vec<[f32; 2]>,
+    pub right_samples: Vec<[f32; 2]>,
+}
+
+impl PadSnapshot {
+    pub fn axis(&self, kind: PadAxisKind) -> f32 {
+        self.axes[kind.index()]
+    }
+
+    pub fn samples(&self, stick: PadStick) -> &[[f32; 2]] {
+        match stick {
+            PadStick::Left => &self.left_samples,
+            PadStick::Right => &self.right_samples,
+        }
+    }
+
+    /// Keep the newest [`MAX_STICK_SAMPLES`] of a frame's readings.
+    pub fn push_sample(samples: &mut Vec<[f32; 2]>, sample: [f32; 2]) {
+        if samples.len() == MAX_STICK_SAMPLES {
+            samples.remove(0);
+        }
+        samples.push(sample);
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CameraLayerPatch {
     pub local_offset: Option<[f32; 3]>,
@@ -569,6 +642,11 @@ pub trait Phase2bHost: Send + Sync {
         0.0
     }
 
+    /// This frame's controller state for `pad-input` (API 0.3, #8003).
+    fn pad_snapshot(&self) -> PadSnapshot {
+        PadSnapshot::default()
+    }
+
     fn actors_in_radius(
         &self,
         _pos: [f32; 3],
@@ -647,6 +725,7 @@ struct RecordingState {
     just_pressed: bool,
     just_released: bool,
     axes: [f32; 4],
+    pad: PadSnapshot,
     actors_in_radius: Vec<u32>,
     refs_in_radius: Vec<u32>,
     navmesh_path: Vec<[f32; 3]>,
@@ -689,6 +768,10 @@ impl RecordingPhase2bHost {
     pub fn set_axes(&self, move_x: f32, move_y: f32, look_x: f32, look_y: f32) {
         self.state.lock().unwrap_or_else(PoisonError::into_inner).axes =
             [move_x, move_y, look_x, look_y];
+    }
+
+    pub fn set_pad_snapshot(&self, pad: PadSnapshot) {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).pad = pad;
     }
 
     pub fn set_actors_in_radius(&self, ids: Vec<u32>) {
@@ -856,6 +939,10 @@ impl Phase2bHost for RecordingPhase2bHost {
             AxisKind::LookX => a[2],
             AxisKind::LookY => a[3],
         }
+    }
+
+    fn pad_snapshot(&self) -> PadSnapshot {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).pad.clone()
     }
 
     fn actors_in_radius(

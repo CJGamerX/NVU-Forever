@@ -2889,8 +2889,8 @@ mod tests {
     /// The sky as `sky_follows_game` leaves it on a frame it follows the calendar `c` of the
     /// simulation's world numbered 1 (#7797).
     fn note_played_clock(sky: &mut crate::sky::SkyState, c: &fnv_sim::clock::Calendar) {
-        sky.follow_game_clock(c.hour, c.days_passed);
         sky.note_calendar(c, 1);
+        sky.follow_game_clock(c.hour, c.days_passed);
     }
 
     /// A sky as a rebuild or a load starts it, before its first calendar note.

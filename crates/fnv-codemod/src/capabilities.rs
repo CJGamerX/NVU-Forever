@@ -120,7 +120,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera"],
+        &["input-camera", "pad-input"],
     ),
     v02("anim.play", "Play animations", &["animations"]),
     v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay"]),
@@ -300,6 +300,7 @@ const V03_GATED: &[&str] = &[
     "ui-menus",
     "world-sim",
     "events-v03",
+    "pad-input",
 ];
 
 /// Interfaces in `nvforever:api@0.4.0` that need no manifest token
@@ -441,6 +442,7 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "ui-menus" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),
+        "pad-input" => Some("input.bind"),
         "pose-control" => Some("anim.pose"),
         "movement-control" => Some("anim.movement"),
         "anim-assets" => Some("anim.assets"),
@@ -621,6 +623,33 @@ mod tests {
         assert_eq!(
             import_rule(ApiVersion::V02, (0, 1), "storage").unwrap(),
             ImportRule::Gated
+        );
+    }
+
+    /// The launcher, the source template and the schema take their lists from here through
+    /// the schema, so a new API or permission is added to all of them or a test fails.
+    #[test]
+    fn the_catalog_schema_lists_what_the_game_takes() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/codemod/codemods-index.schema.json"
+        ))
+        .unwrap();
+        let fields = &schema["$defs"]["release"]["properties"];
+        assert_eq!(
+            fields["api"]["enum"],
+            serde_json::json!(crate::manifest::API_VERSIONS)
+        );
+        let newest = ApiVersion::parse(crate::manifest::API_VERSIONS.last().unwrap()).unwrap();
+        let sorted = |mut list: Vec<String>| {
+            list.sort();
+            list
+        };
+        let listed: Vec<String> =
+            serde_json::from_value(fields["permissions"]["items"]["enum"].clone()).unwrap();
+        assert_eq!(
+            sorted(listed),
+            sorted(tokens(newest).map(String::from).collect()),
+            "update the schema, then the launcher's and the source template's lists"
         );
     }
 }

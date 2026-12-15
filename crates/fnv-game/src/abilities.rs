@@ -439,6 +439,41 @@ impl Game<'_> {
         }
     }
 
+    /// ResurrectActor 0 (`crate::resurrect`, #7395): the spells scripts added leave
+    /// `r`'s spell list and their effects end; what its record and race give it (and the
+    /// engine's own abilities) stays. A spell a script added to its base
+    /// (`FormChanges::base_spells`) is marked removed so it is not given back
+    /// [hypothesis: reported in #7395 from capture t4b_07, not committed:
+    /// JasonBrightGlowSpell added with AddSpell to a spawned GSSettlerAAM, IsSpellTarget 1
+    /// to 0 after ResurrectActor 0; the same for addictions and other spell types, the
+    /// capture tried an ability only].
+    pub(crate) fn drop_added_spells(&mut self, r: FormId) {
+        if r == FormId::PLAYER_REF {
+            return;
+        }
+        let mut keep = self.record_abilities(r);
+        keep.extend(self.race_abilities(self.ability_race(r)));
+        keep.extend(ENGINE_ABILITIES.iter().filter_map(|e| self.data.by_edid(e)));
+        let gone: Vec<FormId> = self.extra.get(&r).map_or_else(Vec::new, |e| e.spells.iter().copied().filter(|s| !keep.contains(s)).collect());
+        // Added to its base and not yet given to it: it must not come later either.
+        let from_base: Vec<FormId> = self.resolve_spells_source(r).and_then(|src| self.forms.base_spells.get(&src)).map_or_else(Vec::new, |l| l.iter().copied().filter(|s| !keep.contains(s)).collect());
+        if gone.is_empty() && from_base.is_empty() {
+            return;
+        }
+        if let Some(e) = self.extra.get_mut(&r) {
+            e.spells.retain(|s| !gone.contains(s));
+            e.dispelled.retain(|s| !gone.contains(s));
+        }
+        for &spell in gone.iter().chain(&from_base) {
+            self.note_removed_base_spell(r, spell);
+        }
+        let names = gone.iter().map(|&s| self.data.name(s)).collect::<Vec<_>>().join(", ");
+        tracing::info!("resurrect: {r}: the spells scripts added go: [{names}]");
+        for spell in gone {
+            self.dispel(r, None, |e| e.source == spell && e.worn.is_none());
+        }
+    }
+
     /// What `r`'s active abilities add to actor value `code`, together.
     pub fn ability_value(&self, r: FormId, code: u16) -> f64 {
         self.effects.iter().filter(|e| e.target == r && !e.inactive && self.is_ability_effect(e)).filter_map(|e| e.change.as_ref()).filter(|c| c.code == code).map(|c| c.amount).sum()

@@ -193,3 +193,36 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
   3. **`REPL`:** interactive sandboxed Luau (`mlua`) console via the script-host internal `eval-repl` export (zero changes to the `0.1`/`0.2`/`0.3` WIT contracts). Strictly gated to `--codemod-dev`, bounded by `REPL_FUEL_BUDGET = 500_000` (infinite loops trap cleanly in milliseconds) and `REPL_MAX_OUTPUT_BYTES = 4096`.
   4. **`Gizmos`:** 5 independent 3D wireframe debug overlays via Bevy `Gizmos` (all `false` by default -> `0` runtime cost when disabled): `Raycasts`, `Capsules & Agents`, `Tethers & Joints`, `Navmesh Regions`, and `Triggers & Reverb Zones`.
   5. **`Logs`:** bounded ring buffer (`<= 256` entries) of codemod logs, hot-reload timings, and fault diagnostics with severity filter & `Clear`.
+
+## 10. Controller input (`pad-input`, gated by `input.bind`, #8003)
+
+- **Why.** `input-camera` (0.2) gives four axes a frame (`move-x/y`, `look-x/y`) and
+  binds only the face buttons and bumpers. A mod that reads the controller itself (a
+  skate or vehicle mod's flick tricks, trigger throttle) needs the triggers, both
+  sticks with no dead zone and, above all, the readings between frames: a flick that
+  goes out and springs back inside one frame is lost to a once-a-frame read. [design]
+- **Where the readings come from.** On Windows the pad backend reads every pad every
+  8 ms and reports each changed axis as its own event [documented: gilrs-core 0.6.8,
+  `platform/windows_wgi/gamepad.rs`, `EVENT_THREAD_SLEEP_TIME`]; Bevy passes each as a
+  `RawGamepadEvent`. `nvf_play::codemod_p2b::RawStickState` keeps each stick's raw
+  (x, y) from frame to frame and records one whole reading per axis change, so a poll
+  that moved both axes gives two readings, the first with only x moved. At most
+  `MAX_STICK_SAMPLES` (32) a stick a frame, the newest kept. [design]
+- **Snapshot.** `snapshot_dynamic_input` builds a `PadSnapshot` beside the axes:
+  `pad-axis` gives the sticks as the game reads them (`pad::stick`, its dead zones) and
+  the triggers' pressure (`LeftTrigger2`/`RightTrigger2`, the highest of the connected
+  pads, 0..1); the samples are raw. It is empty unless mod input is allowed (playing,
+  not suppressed), the window has focus and the controller is the device in use, the
+  same rule as the 0.2 axes. The bridge publishes it with the actions and axes, and
+  `pad-input` reads that copy. [design]
+- **Why a new interface.** Adding cases to 0.2's `axis-kind` enum would change the
+  type every compiled 0.2 guest imports (code-mods.md §11); a new 0.3 interface adds
+  imports only mods that use it link. It takes no new token: reading the controller
+  is what `input.bind` already grants. Bind names need no WIT change and work on 0.2
+  as well (`parse_dynamic_bind`: triggers, D-pad, stick clicks, Start, Back). [design]
+- **Luau.** Not yet: the bundled `luau_host.wasm` must be rebuilt with wasi-sdk to
+  expose `pad_input`; compiled (Rust) mods have it now. [design]
+- **Checked.** Unit tests `pad_bind_names_cover_triggers_dpad_stick_clicks_and_menu_buttons`,
+  `raw_stick_readings_are_whole_readings_in_order_and_carry_over_frames`,
+  `the_pad_snapshot_is_empty_unless_mod_input_is_allowed_and_focused` (nvf-play) and
+  the capability table test (fnv-codemod). Not yet seen in game. [design]

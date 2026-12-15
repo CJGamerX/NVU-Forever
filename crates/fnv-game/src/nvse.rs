@@ -577,25 +577,136 @@ pub fn reaches_handler(g: &mut Game, table: &fnv_script::FunctionTable, opcode: 
     names.extend(table.get(opcode).map(|f| f.name.clone()));
     names.iter().any(|n| {
         let lower = n.to_ascii_lowercase();
-        // The extender's flow statements are the script compiler's own lines
-        // (fnv_script::compile::parse `extender`), not calls a query can make.
-        if matches!(lower.as_str(), "let" | "eval" | "while" | "foreach" | "loop" | "break" | "continue" | "label" | "goto") {
+        if is_flow_statement(&lower) {
             return true;
         }
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if call(g, &RunCtx::default(), &lower, Some(FormId::PLAYER_REF), &[]).is_some() {
-                return true;
-            }
-            // The script VM's own functions (GetBaseObject, PrintC, let …): a one-line
-            // query runs them, and one it cannot run is skipped as not built.
-            let from = g.events.len();
-            let r = g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({n})\nEnd"), RunCtx { self_ref: Some(FormId::PLAYER_REF), ..RunCtx::default() });
-            let not_built = g.events[from..].iter().any(|e| matches!(&e.kind, crate::trace::EventKind::Skipped { what, .. } if what.starts_with("not built yet")));
-            g.events.truncate(from);
-            r.is_ok() && !not_built
+            call(g, &RunCtx::default(), &lower, Some(FormId::PLAYER_REF), &[]).is_some() || script_runs(g, n)
         }))
         .unwrap_or(true)
     })
+}
+
+/// The extender's flow statements are the script compiler's own lines
+/// (fnv_script::compile::parse `extender`), not calls a query can make.
+fn is_flow_statement(lower: &str) -> bool {
+    matches!(lower, "let" | "eval" | "while" | "foreach" | "loop" | "break" | "continue" | "label" | "goto")
+}
+
+/// Whether the script VM (its own functions: GetBaseObject, PrintC, let …, and
+/// `Game::ext_call`'s handlers before [`call`]) runs `name`: a one-line query runs it,
+/// and one it cannot run is skipped as not built.
+fn script_runs(g: &mut Game, name: &str) -> bool {
+    let from = g.events.len();
+    let r = g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({name})\nEnd"), RunCtx { self_ref: Some(FormId::PLAYER_REF), ..RunCtx::default() });
+    let not_built = g.events[from..].iter().any(|e| matches!(&e.kind, crate::trace::EventKind::Skipped { what, .. } if what.starts_with("not built yet")));
+    g.events.truncate(from);
+    r.is_ok() && !not_built
+}
+
+/// The owner [`extender_registry`] names for a function [`call`]'s own arms answer (below
+/// the dispatchers: the `Get…`/`Set…` field functions, [`OWN_NAMES`]).
+pub const OWNER_CALL: &str = "call";
+/// The owner [`extender_registry`] names for a function the script VM, `Game::ext_call`'s
+/// handlers before [`call`] or the script compiler (flow statements) answer.
+pub const OWNER_SCRIPT: &str = "script";
+
+/// What answers an extender function by name (lower case), called once with no arguments
+/// on the player in `g`, as [`reaches_handler`] calls it (an empty game serves; which
+/// names have a handler does not depend on the data). The ratchet test of
+/// [`extender_registry`] compares it with the checked-in list (#7895).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HandlerProbe {
+    /// Every dispatcher of [`NVSE_DISPATCHERS`] that answers (or panics: it took the
+    /// name), in dispatch order; the first one wins in [`call`].
+    pub dispatchers: Vec<&'static str>,
+    /// [`call`]'s own arms answer (no dispatcher does).
+    pub call: bool,
+    /// Neither does; the script VM or compiler does ([`OWNER_SCRIPT`]).
+    pub script: bool,
+}
+
+impl HandlerProbe {
+    /// The owner the registry names: the first dispatcher, else [`OWNER_CALL`], else
+    /// [`OWNER_SCRIPT`]; `None` when nothing answers.
+    pub fn owner(&self) -> Option<&'static str> {
+        self.dispatchers.first().copied().or(self.call.then_some(OWNER_CALL)).or(self.script.then_some(OWNER_SCRIPT))
+    }
+}
+
+/// Probe what answers `name` (any case; [`HandlerProbe`]).
+pub fn probe_handler(g: &mut Game, name: &str) -> HandlerProbe {
+    let lower = name.to_ascii_lowercase();
+    let mut probe = HandlerProbe::default();
+    if is_flow_statement(&lower) {
+        probe.script = true;
+        return probe;
+    }
+    let on = Some(FormId::PLAYER_REF);
+    probe.dispatchers = answering_dispatchers(g, &lower, &[]);
+    if probe.dispatchers.is_empty() {
+        probe.call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(g, &RunCtx::default(), &lower, on, &[]).is_some())).unwrap_or(true);
+        if !probe.call {
+            probe.script = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| script_runs(g, name))).unwrap_or(true);
+        }
+    }
+    probe
+}
+
+/// Every dispatcher of [`NVSE_DISPATCHERS`] that answers `name` (lower case) called with
+/// `args` on the player in `g` (or panics: it took the name), in dispatch order. The
+/// registry's jump to a name's dispatcher is the ordered walk's answer only while no
+/// earlier one answers it, whatever the arguments (the `extender_registry` test).
+pub fn answering_dispatchers(g: &mut Game, name: &str, args: &[XVal]) -> Vec<&'static str> {
+    let on = Some(FormId::PLAYER_REF);
+    NVSE_DISPATCHERS
+        .iter()
+        .filter(|(_, dispatch)| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(g, &RunCtx::default(), name, on, on, args).is_some())).unwrap_or(true)
+        })
+        .map(|(label, _)| *label)
+        .collect()
+}
+
+/// The names of [`NVSE_DISPATCHERS`], in dispatch order.
+pub fn dispatcher_names() -> impl Iterator<Item = &'static str> {
+    NVSE_DISPATCHERS.iter().map(|(label, _)| *label)
+}
+
+/// The registry of the implemented extender functions (#7895), checked in as
+/// `crates/fnv-game/data/extender_registry.tsv`: every extender name and alias of the
+/// function catalogue that reaches a handler, lower case, with its owner (a dispatcher of
+/// [`NVSE_DISPATCHERS`] by name, [`OWNER_CALL`] or [`OWNER_SCRIPT`]). [`call`] reads it to
+/// go straight to a function's dispatcher. The test `extender_registry` probes every
+/// catalogue name ([`probe_handler`]) and fails when a listed name no longer reaches its
+/// owner, an unlisted one does, or two dispatchers answer one name: removing an
+/// implementation needs the list edited in the same change, in view of review.
+pub const EXTENDER_REGISTRY_TSV: &str = include_str!("../data/extender_registry.tsv");
+
+/// [`EXTENDER_REGISTRY_TSV`]'s rows: (name, owner), in the file's (name) order. Lines
+/// starting with `#` and blank lines are comments.
+pub fn extender_registry() -> &'static [(&'static str, &'static str)] {
+    static ROWS: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+    ROWS.get_or_init(|| {
+        EXTENDER_REGISTRY_TSV
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter_map(|l| l.split_once('\t'))
+            .collect()
+    })
+}
+
+/// The dispatcher [`extender_registry`] names for `name` (lower case), as an index into
+/// [`NVSE_DISPATCHERS`].
+fn registered_dispatcher(name: &str) -> Option<usize> {
+    static IX: std::sync::OnceLock<std::collections::HashMap<&'static str, usize>> = std::sync::OnceLock::new();
+    IX.get_or_init(|| {
+        let slot: std::collections::HashMap<&str, usize> = dispatcher_names().enumerate().map(|(i, n)| (n, i)).collect();
+        extender_registry().iter().filter_map(|(name, owner)| Some((*name, *slot.get(owner)?))).collect()
+    })
+    .get(name)
+    .copied()
 }
 
 /// An xNVSE function by catalogue name (lower case); `None` when it is not built here.
@@ -603,14 +714,18 @@ pub fn reaches_handler(g: &mut Game, table: &fnv_script::FunctionTable, opcode: 
 type NvseDispatchFn = fn(&mut Game, &RunCtx, &str, Option<FormId>, Option<FormId>, &[XVal]) -> Option<Result<XVal, String>>;
 
 /// Ordered module dispatchers for [`call`], preserving exact precedence while allowing
-/// [`NVSE_DISPATCH_CACHE`] to jump directly to the owning slot in O(1) [design].
-const NVSE_DISPATCHERS: &[NvseDispatchFn] = &[
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::texture_filter::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_faction_modifiers::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_actor_queries::call(g, name, on.or(ctx.self_ref), args) },
-    |g, _, name, _, _, args| (name == "setcasinowinningslevel").then(|| crate::casino::set_winnings_level(g, args)),
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::delayed::call(g, ctx, name, on, args) },
-    |g, _, name, _, _, args| {
+/// [`extender_registry`] and [`NVSE_DISPATCH_CACHE`] to jump directly to the owning slot
+/// in O(1) [design].
+///
+/// Each is named by its module (or what it takes, for the inline ones): the owner
+/// [`extender_registry`] names for each extender function (#7895).
+const NVSE_DISPATCHERS: &[(&str, NvseDispatchFn)] = &[
+    ("texture_filter", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::texture_filter::call(g, name, args) }),
+    ("nvse_faction_modifiers", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_faction_modifiers::call(g, name, args) }),
+    ("nvse_actor_queries", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_actor_queries::call(g, name, on.or(ctx.self_ref), args) }),
+    ("casino", |g, _, name, _, _, args| (name == "setcasinowinningslevel").then(|| crate::casino::set_winnings_level(g, args))),
+    ("delayed", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::delayed::call(g, ctx, name, on, args) }),
+    ("script_input", |g, _, name, _, _, args| {
         let v = crate::script_input::call(&mut g.input, name, args)?;
         // EnableKey frees the key whatever holds it, so DisableKeyEx's mask groups on it
         // go too; else a later EnableKeyEx would find a stale group and keep the key
@@ -621,8 +736,8 @@ const NVSE_DISPATCHERS: &[NvseDispatchFn] = &[
             }
         }
         Some(Ok(v))
-    },
-    |g, _, name, _, _, _| {
+    }),
+    ("hardcore_tracking", |g, _, name, _, _, _| {
         // ext-last-core.md: irreversible achievement eligibility, independent of the
         // Hardcore needs switch. The existing saved field feeds IsAlwaysHardcore.
         if name == "disablehardcoretracking" {
@@ -631,96 +746,96 @@ const NVSE_DISPATCHERS: &[NvseDispatchFn] = &[
         } else {
             None
         }
-    },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::ui_projection::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lutana::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_ttw::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_unlisted::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_unlisted2::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_json::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_refs::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_misc::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_data::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_notes::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_nx::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_actor::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_items::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_amata::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_other::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg1::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg2::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg3::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg4::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg5::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg6::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::drivables::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg7::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg8::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg9::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg10::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup1::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_dialogue::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup3::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup6::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup5::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup7::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg_nif::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup4::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip5::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip6::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip7::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip8::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip9::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip10::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip14::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip11::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip13::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip12::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_pp::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lu2::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lu3::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff5::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff2::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff3::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff4::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_anh::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_itr1::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_itr2::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_knvse::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jippp::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_vheyes::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_small::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_one111::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_rest::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_console::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lists::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_leveled::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::mod_files::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_proj::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sound::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_traits::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_anim::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nif_blocks::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip2::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::anims::call_ext(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_hud::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip3::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip4::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_gaps::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_plugins::call(g, ctx, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::script_runner::call(g, name, args) },
+    }),
+    ("ui_projection", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::ui_projection::call(g, name, subject, args) }),
+    ("nvse_lutana", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lutana::call(g, ctx, name, subject, args) }),
+    ("nvse_ttw", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_ttw::call(g, ctx, name, subject, args) }),
+    ("nvse_unlisted", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_unlisted::call(g, ctx, name, subject, args) }),
+    ("nvse_unlisted2", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_unlisted2::call(g, ctx, name, subject, args) }),
+    ("nvse_json", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_json::call(g, name, args) }),
+    ("nvse_refs", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_refs::call(g, name, subject, args) }),
+    ("nvse_misc", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_misc::call(g, name, subject, args) }),
+    ("nvse_data", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_data::call(g, name, subject, args) }),
+    ("nvse_notes", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_notes::call(g, name, subject, args) }),
+    ("nvse_nx", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_nx::call(g, name, subject, args) }),
+    ("nvse_actor", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_actor::call(g, name, subject, args) }),
+    ("nvse_items", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_items::call(g, ctx, name, subject, args) }),
+    ("nvse_amata", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_amata::call(g, name, subject, args) }),
+    ("nvse_jip", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip::call(g, name, subject, args) }),
+    ("nvse_other", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_other::call(g, ctx, name, subject, args) }),
+    ("nvse_jg1", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg1::call(g, ctx, name, subject, args) }),
+    ("nvse_jg2", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg2::call(g, ctx, name, subject, args) }),
+    ("nvse_jg3", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg3::call(g, ctx, name, subject, args) }),
+    ("nvse_jg4", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg4::call(g, ctx, name, subject, args) }),
+    ("nvse_jg5", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg5::call(g, ctx, name, subject, args) }),
+    ("nvse_jg6", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg6::call(g, ctx, name, subject, args) }),
+    ("drivables", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::drivables::call(g, name, subject, args) }),
+    ("nvse_jg7", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg7::call(g, ctx, name, subject, args) }),
+    ("nvse_jg8", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg8::call(g, name, subject, args) }),
+    ("nvse_jg9", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg9::call(g, name, subject, args) }),
+    ("nvse_jg10", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg10::call(g, name, subject, args) }),
+    ("nvse_sup1", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup1::call(g, ctx, name, subject, args) }),
+    ("nvse_dialogue", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_dialogue::call(g, ctx, name, subject, args) }),
+    ("nvse_sup3", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup3::call(g, ctx, name, subject, args) }),
+    ("nvse_sup6", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup6::call(g, ctx, name, subject, args) }),
+    ("nvse_sup5", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup5::call(g, ctx, name, subject, args) }),
+    ("nvse_sup7", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup7::call(g, ctx, name, subject, args) }),
+    ("nvse_jg_nif", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jg_nif::call(g, ctx, name, subject, args) }),
+    ("nvse_sup4", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sup4::call(g, ctx, name, subject, args) }),
+    ("nvse_jip5", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip5::call(g, ctx, name, subject, args) }),
+    ("nvse_jip6", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip6::call(g, ctx, name, subject, args) }),
+    ("nvse_jip7", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip7::call(g, ctx, name, subject, args) }),
+    ("nvse_jip8", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip8::call(g, ctx, name, subject, args) }),
+    ("nvse_jip9", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip9::call(g, ctx, name, subject, args) }),
+    ("nvse_jip10", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip10::call(g, ctx, name, subject, args) }),
+    ("nvse_jip14", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip14::call(g, ctx, name, subject, args) }),
+    ("nvse_jip11", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip11::call(g, ctx, name, subject, args) }),
+    ("nvse_jip13", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip13::call(g, ctx, name, subject, args) }),
+    ("nvse_jip12", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip12::call(g, ctx, name, subject, args) }),
+    ("nvse_pp", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_pp::call(g, name, subject, args) }),
+    ("nvse_lu2", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lu2::call(g, ctx, name, subject, args) }),
+    ("nvse_lu3", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lu3::call(g, ctx, name, subject, args) }),
+    ("nvse_showoff5", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff5::call(g, ctx, name, subject, args) }),
+    ("nvse_showoff2", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff2::call(g, ctx, name, subject, args) }),
+    ("nvse_showoff3", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff3::call(g, ctx, name, subject, args) }),
+    ("nvse_showoff4", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff4::call(g, ctx, name, subject, args) }),
+    ("nvse_anh", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_anh::call(g, ctx, name, subject, args) }),
+    ("nvse_itr1", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_itr1::call(g, ctx, name, subject, args) }),
+    ("nvse_itr2", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_itr2::call(g, ctx, name, subject, args) }),
+    ("nvse_knvse", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_knvse::call(g, ctx, name, subject, args) }),
+    ("nvse_jippp", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jippp::call(g, ctx, name, subject, args) }),
+    ("nvse_vheyes", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_vheyes::call(g, ctx, name, subject, args) }),
+    ("nvse_small", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_small::call(g, ctx, name, subject, args) }),
+    ("nvse_one111", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_one111::call(g, name, subject, args) }),
+    ("nvse_rest", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_rest::call(g, ctx, name, subject, args) }),
+    ("nvse_console", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_console::call(g, name, subject, args) }),
+    ("nvse_lists", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_lists::call(g, name, subject, args) }),
+    ("nvse_leveled", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_leveled::call(g, name, args) }),
+    ("mod_files", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::mod_files::call(g, name, args) }),
+    ("nvse_proj", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_proj::call(g, name, subject, args) }),
+    ("nvse_sound", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_sound::call(g, name, subject, args) }),
+    ("nvse_traits", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_traits::call(g, name, args) }),
+    ("nvse_anim", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_anim::call(g, name, subject, args) }),
+    ("nif_blocks", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nif_blocks::call(g, name, subject, args) }),
+    ("nvse_jip2", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip2::call(g, ctx, name, subject, args) }),
+    ("anims", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::anims::call_ext(g, name, subject, args) }),
+    ("nvse_showoff", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_showoff::call(g, name, subject, args) }),
+    ("nvse_hud", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_hud::call(g, name, subject, args) }),
+    ("nvse_jip3", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip3::call(g, ctx, name, subject, args) }),
+    ("nvse_jip4", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_jip4::call(g, name, subject, args) }),
+    ("nvse_gaps", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_gaps::call(g, ctx, name, subject, args) }),
+    ("nvse_plugins", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_plugins::call(g, ctx, name, subject, args) }),
+    ("script_runner", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::script_runner::call(g, name, args) }),
     // The UI functions, over the menus' tile tree (docs/design/ui-tile-tree.md §5.1);
     // before the `set…` setters below, which would read SetUIFloat as a record field's
     // setter.
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::ui_functions::call(g, name, args) },
+    ("ui_functions", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::ui_functions::call(g, name, args) }),
     // The rest of the tile functions (task T9; docs/spec-notes/menu-xml.md §9).
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::ui_more::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_settings::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_tokens::call(g, name, subject, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_handler_lists::call(g, name, args) },
-    |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_debug::call(g, name, args) },
+    ("ui_more", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::ui_more::call(g, name, subject, args) }),
+    ("nvse_settings", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_settings::call(g, name, args) }),
+    ("nvse_tokens", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_tokens::call(g, name, subject, args) }),
+    ("nvse_handler_lists", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_handler_lists::call(g, name, args) }),
+    ("nvse_debug", |g, ctx, name, on, subject, args| { let _ = (ctx, on, subject); crate::nvse_debug::call(g, name, args) }),
 ];
 
 thread_local! {
@@ -755,14 +870,16 @@ const OWN_NAMES: [&str; 12] = [
 
 pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
     let subject = on.or(ctx.self_ref);
-    let cached = NVSE_DISPATCH_CACHE.with(|c| c.borrow().get(name).copied());
-    if let Some(idx) = cached {
-        if let Some(r) = NVSE_DISPATCHERS[idx](g, ctx, name, on, subject, args) {
+    // The registry's dispatcher for the name, else the one it last went to; a miss (an
+    // argument shape that dispatcher does not take) walks them all, in order.
+    let known = registered_dispatcher(name).or_else(|| NVSE_DISPATCH_CACHE.with(|c| c.borrow().get(name).copied()));
+    if let Some(idx) = known {
+        if let Some(r) = NVSE_DISPATCHERS[idx].1(g, ctx, name, on, subject, args) {
             return Some(r);
         }
     }
     if !OWN_NAMES.contains(&name) {
-        for (idx, dispatch) in NVSE_DISPATCHERS.iter().enumerate() {
+        for (idx, (_, dispatch)) in NVSE_DISPATCHERS.iter().enumerate() {
             if let Some(r) = dispatch(g, ctx, name, on, subject, args) {
                 NVSE_DISPATCH_CACHE.with(|c| {
                     let mut m = c.borrow_mut();

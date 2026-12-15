@@ -2003,7 +2003,7 @@ impl Plugin for TweaksPlugin {
                 "tweak-armor-condition-penalty",
                 GROUP,
                 "Armour Condition Penalty",
-                "How fast armour under half condition loses DT and DR (x1.0: to half, the original; x2.0: to none). (Stewie's Tweaks bCustomArmorConditionPenalty)",
+                "How fast armour under half condition loses DT and DR (x1.0: to 60 %, the original; x2.0: to a fifth). (Stewie's Tweaks bCustomArmorConditionPenalty)",
                 Slider {
                     get: |w| part(w.get_resource::<TweakSettings>().map_or(1.0, |t| t.game.armor_condition_penalty)),
                     set: |w, v| {
