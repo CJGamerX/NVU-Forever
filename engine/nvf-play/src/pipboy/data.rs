@@ -3555,7 +3555,7 @@ fn advance_outline(st: &mut DataState, game: &mut Game, images: &mut Assets<Imag
 
 pub(crate) fn outline_filter(player_key: Option<fnv_phys::Key>) -> fnv_phys::Filter {
     let mut filter = fnv_phys::Filter {
-        exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
         no_dynamic: true,
         ..Default::default()
     };

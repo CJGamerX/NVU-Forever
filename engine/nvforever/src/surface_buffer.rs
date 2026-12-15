@@ -1,20 +1,22 @@
 //! The thin surface buffer (#6151, docs/design/graphics-enhanced.md §3.28): slice S1, the
-//! plumbing, and slice S2, the reflection pass's targets and their writers. [design] Extra
-//! colour targets that the main opaque pass of the world camera writes beside the picture, for
-//! screen-space passes that need what the depth cannot give (the first reader, a later slice, is
-//! a screen-space reflection pass). The targets are listed once, in vendored
-//! bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`; their encoding is nvf_assets
-//! `surface_buffer.wesl`'s: the normal, roughness and a mark, and the weight the forward shading
-//! gave the view's reflection cube, written by the NIF main pass where it read the cube (an
-//! authored material, nvf_assets nif_material.wesl); every other shader writes zero ("no data").
+//! plumbing, slice S2, the reflection pass's targets and their writers, and slice S3, its first
+//! reader. [design] Extra colour targets that the main opaque pass of the world camera writes
+//! beside the picture, for screen-space passes that need what the depth cannot give. The targets
+//! are listed once, in vendored bevy_core_pipeline's `NVF_SURFACE_BUFFER_TARGETS`; their encoding
+//! is nvf_assets `surface_buffer.wesl`'s: the normal, roughness and a mark, and the weight the
+//! forward shading gave the view's reflection cube, written by the NIF main pass where it read the
+//! cube (an authored material, nvf_assets nif_material.wesl); every other shader writes zero ("no
+//! data").
 //!
-//! Nothing reads the buffer yet but the developer view ([`view`]), so it exists only behind the
-//! developer aid [`AID`] (or the view's, [`view::AID`]; builds with `dev-aids`, as every
-//! developer aid, crate::dev_aids).
+//! The readers: the screen-space reflections ([`reflect`], the row Screen-space reflections
+//! (experimental), off in every preset), and the developer view ([`view`], its developer aid). The
+//! buffer is on while the row runs ([`reflect::running`]: the row on and the world camera with a
+//! reflection cube this run), or a developer aid forces it ([`AID`], or the view's, [`view::AID`];
+//! builds with `dev-aids`, as every developer aid, crate::dev_aids).
 //!
-//! - **Off** (the aid unset, and every release build): this module adds one start line and no
-//!   system, component, key bit, shader def, target or texture; the pipelines and the composed
-//!   shaders are main's (nvf-shader-tests `surface_buffer`, the tests below).
+//! - **Off** (the row off, or no cube, and no aid: every preset): this module adds one start line
+//!   and no system, component, key bit, shader def, target or texture; the pipelines and the
+//!   composed shaders are main's (nvf-shader-tests `surface_buffer`, the tests below).
 //! - **On**: at each extraction the world camera's view gets bevy_core_pipeline's
 //!   `NvfSurfaceBuffer` when [`decide`] says so (HDR, a perspective projection, and the
 //!   targets' formats able to take the view's sample count), which gives its mesh pipelines
@@ -28,6 +30,11 @@
 //!   playing gives the textures of the new count at the next frame and specialises the opaque
 //!   pipelines again.
 //! - **One line** says the decision and why, at the start and again when it changes.
+//! - **The world camera off** (the main menu, a minimised window): Bevy takes the view's
+//!   extracted camera away but leaves its `ViewTarget`, so [`prepare`] lets the textures go
+//!   (the texture cache frees them a few frames later) while the component, and with it the
+//!   pipelines' key bit, stays; the camera back, they are made again before its first pass. One
+//!   line each way ([`held_change`]).
 
 use bevy::camera::Hdr;
 use bevy::core_pipeline::core_3d::{NvfSurfaceBuffer, NvfSurfaceResolve, NvfSurfaceTarget, NvfSurfaceTexture, NVF_SURFACE_BUFFER_TARGETS};
@@ -35,6 +42,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{
     Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureFormatFeatureFlags, TextureFormatFeatures, TextureUsages,
 };
+use bevy::render::camera::ExtractedCamera;
 use bevy::render::renderer::{RenderAdapter, RenderDevice};
 use bevy::render::sync_world::RenderEntity;
 use bevy::render::texture::TextureCache;
@@ -43,11 +51,13 @@ use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 
 use crate::fly::FlyCam;
 
+pub(crate) mod reflect;
 mod resolve;
 pub(crate) mod view;
 
-/// The developer aid: `1` puts the buffer on the world camera's view where [`decide`] allows;
-/// unset, empty or `0` leaves it off. Read once at the start.
+/// The developer aid: `1` puts the buffer on the world camera's view where [`decide`] allows,
+/// whatever the row says (with no reader but the developer view's, if its aid is set too);
+/// unset, empty or `0` leaves it to the row. Read once at the start.
 pub(crate) const AID: &str = "NVF_PLAY_DEBUG_SURFACE_BUFFER";
 
 /// Whether the aid's value asks for the buffer; `Err` with the warning for an unknown value
@@ -63,7 +73,7 @@ fn asked(value: Option<&str>) -> Result<bool, String> {
 /// Why a view has no surface buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Why {
-    /// Nothing reads it: in this slice, the aid not set.
+    /// Nothing reads it: the reflections not running (the row off, or no cube) and no aid set.
     NoReader,
     /// A target's format cannot be drawn with, or resolved from, this many samples a pixel on
     /// this adapter (8x is not guaranteed for every format).
@@ -82,7 +92,8 @@ pub(crate) enum Decision {
 }
 
 /// The rule for a view [design, plan of #6151 §5; multisampled views since the owner's
-/// decision of 2026-12-12]: asked for, the targets' formats able to take its sample count
+/// decision of 2026-12-12]: asked for (`asked`: the reflections running, or an aid's force:
+/// [`asked_at_start`]), the targets' formats able to take its sample count
 /// (`samples_supported`), HDR, perspective.
 pub(crate) fn decide(asked: bool, samples: u32, samples_supported: bool, hdr: bool, perspective: bool) -> Decision {
     if !asked {
@@ -141,9 +152,26 @@ pub(crate) fn bytes_at(width: u32, height: u32, samples: u32) -> u64 {
     per_pixel * layers * u64::from(width) * u64::from(height)
 }
 
+/// Whether the buffer is asked for at the start: the reflections running (the row on with a
+/// cube), the aid's force, or the developer view's.
+pub(crate) fn asked_at_start(reflections: bool, aid: bool, view: bool) -> bool {
+    reflections || aid || view
+}
+
+/// Who reads the buffer, for the line: the reflection pass where it runs, the developer view
+/// where its aid is set, else the aid's force alone.
+pub(crate) fn readers(reflections: bool, view: bool) -> String {
+    match (reflections, view) {
+        (true, true) => format!("the screen-space reflections and the developer view ({})", view::AID),
+        (true, false) => "the screen-space reflections".to_string(),
+        (false, true) => format!("the developer view ({})", view::AID),
+        (false, false) => format!("none, forced by the developer aid {AID}"),
+    }
+}
+
 /// The start line, and the line when the decision changes. `size`: the view's main texture;
-/// `samples`: its sample count.
-pub(crate) fn line(decision: Decision, size: Option<UVec2>, samples: u32) -> String {
+/// `samples`: its sample count; `readers`: [`readers`].
+pub(crate) fn line(decision: Decision, size: Option<UVec2>, samples: u32, readers: &str) -> String {
     match decision {
         Decision::On => {
             let formats: Vec<String> = NVF_SURFACE_BUFFER_TARGETS.iter().map(|t| format!("{:?}", t.format)).collect();
@@ -152,7 +180,7 @@ pub(crate) fn line(decision: Decision, size: Option<UVec2>, samples: u32) -> Str
                 Some(s) => format!("{:.1} MB at {}x{}", bytes_at(s.x, s.y, samples) as f64 / 1e6, s.x, s.y),
                 None => "the size not known yet".to_string(),
             };
-            format!("surface buffer: on ({case}; targets {}; {size}; readers: the developer view alone, developer aids {AID}, {})", formats.join(", "), view::AID)
+            format!("surface buffer: on ({case}; targets {}; {size}; readers: {readers})", formats.join(", "))
         }
         Decision::Off(Why::NoReader) => "surface buffer: off: no reader".to_string(),
         Decision::Off(Why::SamplesUnsupported(n)) => format!("surface buffer: off: its formats cannot take {n}x multisampling on this adapter"),
@@ -165,7 +193,7 @@ pub(crate) struct SurfaceBufferPlugin;
 
 impl Plugin for SurfaceBufferPlugin {
     fn build(&self, app: &mut App) {
-        let on = match asked(crate::dev_aids::var(AID).as_deref()) {
+        let forced = match asked(crate::dev_aids::var(AID).as_deref()) {
             Ok(on) => on,
             Err(warning) => {
                 warn!("{warning}");
@@ -180,32 +208,49 @@ impl Plugin for SurfaceBufferPlugin {
                 None
             }
         };
-        let on = on || shown.is_some();
-        if !on {
+        let reflections = reflect::running();
+        if !asked_at_start(reflections, forced, shown.is_some()) {
             // Off: the line and nothing else.
-            app.add_systems(Startup, || info!("{}", line(Decision::Off(Why::NoReader), None, 1)));
+            app.add_systems(Startup, || info!("{}", line(Decision::Off(Why::NoReader), None, 1, "")));
             return;
         }
+        let readers = readers(reflections, shown.is_some());
         // The passes' shaders, loaded as `embedded://nvforever/<file>` (registered only where the
         // asset plugin is, as scope_view.rs does for minimal test apps).
         if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
             bevy::asset::embedded_asset!(app, "surface_buffer_resolve.wesl");
             bevy::asset::embedded_asset!(app, "surface_buffer_view.wesl");
             bevy::asset::embedded_asset!(app, "surface_buffer_count.wesl");
+            bevy::asset::embedded_asset!(app, "surface_reflections.wesl");
+            bevy::asset::embedded_asset!(app, "surface_reflections_check.wesl");
+            bevy::asset::embedded_asset!(app, "surface_reflections_downsample.wesl");
+            bevy::asset::embedded_asset!(app, "surface_reflections_view.wesl");
         }
         if let Some(channel) = shown {
             view::build_main(app, channel);
         }
+        let pass = reflections.then(reflect::PassSettings::from_aids);
+        if let Some(pass) = pass {
+            reflect::build_main(app, pass);
+        }
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
+            .insert_resource(Readers(readers))
             .add_systems(ExtractSchedule, extract)
             .add_systems(Render, prepare.in_set(RenderSystems::PrepareResources));
         resolve::build(render_app);
         if let Some(channel) = shown {
             view::build_render(render_app, channel);
         }
+        if let Some(pass) = pass {
+            reflect::build_render(render_app, pass);
+        }
     }
 }
+
+/// Who reads the buffer this run, for its line ([`readers`]).
+#[derive(Resource)]
+struct Readers(String);
 
 /// Give the world camera's view the buffer, or take it away, by [`decide`]; inserted here at
 /// extraction, so bevy_pbr sets the key bit the same frame. Says the decision when it changes.
@@ -215,6 +260,7 @@ fn extract(
     cameras: Extract<Query<(RenderEntity, &Camera, &Msaa, Has<Hdr>, &Projection), With<FlyCam>>>,
     with_buffer: Query<Entity, With<NvfSurfaceBuffer>>,
     adapter: Res<RenderAdapter>,
+    readers: Res<Readers>,
     mut said: Local<Option<(Decision, u32)>>,
 ) {
     let mut wanted = Vec::new();
@@ -224,7 +270,7 @@ fn extract(
         let decision = decide(true, samples, supported, hdr, matches!(projection, Projection::Perspective(_)));
         // Said again when the sample count changes too: the case and the size are in the line.
         if *said != Some((decision, samples)) {
-            info!("{}", line(decision, camera.physical_target_size(), samples));
+            info!("{}", line(decision, camera.physical_target_size(), samples, &readers.0));
             *said = Some((decision, samples));
         }
         if decision == Decision::On {
@@ -241,16 +287,59 @@ fn extract(
     }
 }
 
+/// A change in what a view holds while its camera comes and goes ([`held_change`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Held {
+    /// The camera is off this frame and the view held textures: they are let go.
+    Released,
+    /// The camera is back after they were let go: they are made again.
+    Back,
+}
+
+impl Held {
+    /// The line, for `what` (whose textures).
+    pub(crate) fn line(self, what: &str) -> String {
+        match self {
+            Held::Released => format!("{what}: the world camera is off: its textures released"),
+            Held::Back => format!("{what}: the world camera is back: its textures made again"),
+        }
+    }
+}
+
+/// What changes this frame: `holds`, whether the view holds textures from an earlier frame;
+/// `released`, whether they were let go for an earlier camera-off; `camera`, whether the view has
+/// an extracted camera this frame. A camera off from the start (the main menu first) holds
+/// nothing and says nothing.
+pub(crate) fn held_change(holds: bool, released: bool, camera: bool) -> Option<Held> {
+    match (camera, holds, released) {
+        (false, true, _) => Some(Held::Released),
+        (true, _, true) => Some(Held::Back),
+        _ => None,
+    }
+}
+
 /// The buffer's textures ([`descriptors`]) at the view's main texture's size and sample count
 /// (under an upscaler the main pass draws a smaller rectangle of it, and the buffer is written
 /// there alone). The texture cache keeps them from frame to frame; a new sample count asks for
-/// other textures, and the ones no longer asked for are dropped by the cache.
+/// other textures, and the ones no longer asked for are dropped by the cache. A view without an
+/// extracted camera this frame (the camera off, or its window minimised: Bevy keeps its
+/// `ViewTarget`) asks for none and drops its own, so the cache frees them; the component stays,
+/// so the opaque pipelines keep their key bit and nothing is specialised again on its return.
 fn prepare(
-    mut views: Query<(&ViewTarget, &mut NvfSurfaceBuffer)>,
+    mut views: Query<(&ViewTarget, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>,
     mut textures: ResMut<TextureCache>,
     device: Res<RenderDevice>,
+    mut released: Local<bool>,
 ) {
-    for (target, mut buffer) in &mut views {
+    for (target, mut buffer, camera) in &mut views {
+        if let Some(change) = held_change(!buffer.textures.is_empty(), *released, camera) {
+            info!("{}", change.line("surface buffer"));
+            *released = change == Held::Released;
+        }
+        if !camera {
+            buffer.textures.clear();
+            continue;
+        }
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
         let size = target.main_texture().size();
         buffer.textures = NVF_SURFACE_BUFFER_TARGETS
@@ -290,6 +379,18 @@ mod tests {
         assert!(asked(Some("on")).is_err());
     }
 
+    /// The row running (with a cube) asks for the buffer; the aids force it as before.
+    #[test]
+    fn the_row_or_an_aid_asks() {
+        assert!(!asked_at_start(false, false, false), "the row off (every preset) and no aid: off");
+        assert!(asked_at_start(true, false, false), "the row on with a cube: on in a release build too");
+        assert!(asked_at_start(false, true, false), "the aid forces it");
+        assert!(asked_at_start(false, false, true), "the developer view forces it");
+        assert_eq!(readers(true, false), "the screen-space reflections");
+        assert_eq!(readers(true, true), format!("the screen-space reflections and the developer view ({})", view::AID));
+        assert_eq!(readers(false, false), format!("none, forced by the developer aid {AID}"));
+    }
+
     #[test]
     fn decides_per_view() {
         assert_eq!(decide(false, 1, true, true, true), Decision::Off(Why::NoReader), "nothing asked: off whatever the view");
@@ -316,13 +417,27 @@ mod tests {
         assert!(samples_supported(8, with(TextureFormatFeatureFlags::MULTISAMPLE_X8)));
     }
 
+    /// One line each way: let go when the camera goes off, made again when it is back; nothing
+    /// while it stays as it was.
+    #[test]
+    fn the_held_lines() {
+        assert_eq!(held_change(true, false, true), None, "held, the camera on: as every frame");
+        assert_eq!(held_change(false, false, true), None, "the first frame: nothing held yet, nothing let go");
+        assert_eq!(held_change(false, false, false), None, "the camera off from the start: nothing to let go");
+        assert_eq!(held_change(true, false, false), Some(Held::Released));
+        assert_eq!(held_change(false, true, false), None, "already released");
+        assert_eq!(held_change(false, true, true), Some(Held::Back));
+        assert_eq!(Held::Released.line("surface buffer"), "surface buffer: the world camera is off: its textures released");
+        assert_eq!(Held::Back.line("surface buffer"), "surface buffer: the world camera is back: its textures made again");
+    }
+
     #[test]
     fn the_lines() {
-        assert_eq!(line(Decision::Off(Why::NoReader), None, 1), "surface buffer: off: no reader");
-        assert_eq!(line(Decision::Off(Why::SamplesUnsupported(8)), None, 8), "surface buffer: off: its formats cannot take 8x multisampling on this adapter");
-        let on = line(Decision::On, Some(UVec2::new(1920, 1080)), 1);
-        assert!(on.starts_with("surface buffer: on (single-sample; targets Rgb10a2Unorm, Rgba8Unorm; 16.6 MB at 1920x1080;"), "{on}");
-        let on = line(Decision::On, Some(UVec2::new(1920, 1080)), 4);
+        assert_eq!(line(Decision::Off(Why::NoReader), None, 1, ""), "surface buffer: off: no reader");
+        assert_eq!(line(Decision::Off(Why::SamplesUnsupported(8)), None, 8, ""), "surface buffer: off: its formats cannot take 8x multisampling on this adapter");
+        let on = line(Decision::On, Some(UVec2::new(1920, 1080)), 1, "the screen-space reflections");
+        assert_eq!(on, "surface buffer: on (single-sample; targets Rgb10a2Unorm, Rgba8Unorm; 16.6 MB at 1920x1080; readers: the screen-space reflections)");
+        let on = line(Decision::On, Some(UVec2::new(1920, 1080)), 4, "the screen-space reflections");
         assert!(on.starts_with("surface buffer: on (MSAA 4x with resolve; targets Rgb10a2Unorm, Rgba8Unorm; 82.9 MB at 1920x1080;"), "{on}");
     }
 
