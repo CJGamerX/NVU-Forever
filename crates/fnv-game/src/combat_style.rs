@@ -96,7 +96,7 @@ impl<'a> Game<'a> {
     /// ratios.
     ///
     /// Each piece counts at its condition's share ([`Game::armor_condition_mult`]): a
-    /// DR 10 piece at 25 % condition gives 7.5 [hypothesis: reported in #4331 from an
+    /// DR 10 piece at 25 % condition gives 8.0 (the observed 0.8 slope, #7272) [hypothesis: reported in #4331 from an
     /// uncommitted probe, `w6d6p3_10b_armor_rating_dr1000`: GetArmorRating 8.00 at 25 %
     /// against 10.00 at full; docs/spec-notes/actor-values.md]. The threat ratios read the same scaled sum
     /// [design: damaged armour protects less].

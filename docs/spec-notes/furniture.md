@@ -215,7 +215,10 @@ in the engine: §7.
 3. **Occupied furniture**: one user per marker, per seat or per reference? Benches have
    one marker per seat; chairs three markers for one seat. Here: one user per reference
    unless every marker has ID 14 or 15 (benches, tables of stools), where it is one per
-   marker [design]. A bed in use is therefore never the player's to use, and the
+   marker [design]. The AI's choices count the same way, the player included: such a
+   piece is open while fewer actors than its enabled markers hold it, anything else
+   while nobody does (`fnv_ai::furniture::Held`, `FurnitureFacts::users_at_once`; #5544)
+   [design]. A bed in use is therefore never the player's to use, and the
    crosshair on it targets its sleeper (simulation.md §5, crosshair activation; #3231)
    [design].
 4. **GetSitting 1**, and whether the loop is chosen once or looked up again.
@@ -654,3 +657,42 @@ decision=excluded|unknown reason=casual-marker-10|no-clips-for-skeleton|no-evide
 piece and its `excluded_pieces` per reason over the whole run (not capped as `events` is),
 and `unknown`, null when the run has no facts. The facts are read once for a run, the models
 in parallel; the game logs `furniture: eligibility facts: …` with the time this took.
+
+## 10. Beds another owns (issue #5582)
+
+A sandboxing NPC in its sleep window, and a Sleep package looking for a bed, take only a
+bed the NPC may sleep in (`fnv_ai::furniture::may_sleep_in`):
+
+- nobody owns it: neither the reference (`XOWN`, or SetOwnership's live owner) nor, when
+  the reference has no owner of its own, its cell (the cell record's `XOWN`/`XRNK`, or
+  SetCellOwnership's);
+- or the NPC counts as its owner (`Game::counts_as_owner`, the rule theft uses): the owner
+  is the NPC's base or its reference, or a faction the NPC is in at the rank the reference
+  asks for (`XRNK`, SetOwningFactionRequiredRank's override; no rank asked: any rank)
+  [documented: GECK wiki, Reference ownership; Faction Rank].
+
+A bed owned by another NPC, by a faction the NPC is not in or is in below the rank, or by
+the player is passed over: the next nearest open bed is taken, and with none the night goes
+to the sandbox's other choices (an actor without a bed in its area does not sleep; the
+module notes of `fnv_ai::sandbox`).
+
+- [observed: the AI observer's `owned_bed_sandbox` / `owned_bed_control` pair, 2026-12-03,
+  docs/spec-notes/npc-behaviour-compare.md §17.3] a `GSSettlerAAM` on
+  `DefaultSandboxCurrentLocation1024` in its sleep window beside `DocMitchell`'s two beds
+  never used either in 85.1 s, and slept in the nearer within 1.4 s once SetOwnership gave
+  both beds to `GSSettlerAAM`. That pair measures an NPC owner on the reference against
+  the NPC's own base. The faction rule, the rank, the cell's ownership and a player-owned
+  bed are not measured: they follow the ownership rule the documentation gives for
+  references and the one theft uses [hypothesis].
+- What a package names or links to (a Sleep package "near reference" or "near linked
+  reference") is used whoever owns it: the editor chose it [design]. `taken` (another actor
+  using or headed for the bed) still applies first.
+- Seats, an Eat package's seat and idle markers are not held to their owner. In run A the
+  settler sat in two chairs of Doc Mitchell's house (`SubChairDirtyF`, `SubDiningChairDirtyR`)
+  [observed]; whether those chairs or the house carry an owner was not read with the capture,
+  so this says only that sitting was not stopped there. Whether the original keeps NPCs off
+  owned idle markers (Moriarty's Saloon's `MoriarityGobBartend` markers, owned by
+  `MegatonMoriartyBartenders`, in TTW; issue #5582's comments) is not measured [hypothesis];
+  a capture of it would decide.
+- The rule reads the live owner each time a bed is chosen. A bed in use when its owner
+  changes is not left [design].

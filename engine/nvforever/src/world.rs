@@ -2150,6 +2150,10 @@ type TravelSlots<'w, 's> = (
     Query<'w, 's, (), Layered>,
 );
 
+/// [`travel`]'s part in the GPU memory budget (#5439, #7877): the budget, the release
+/// sweep's travel trim and the caches' keep limits.
+type TravelMemory<'w> = (Option<ResMut<'w, crate::memory_budget::MemoryBudget>>, Option<ResMut<'w, nvf_assets::release::TravelTrim>>, Option<ResMut<'w, nvf_assets::KeepLimits>>);
+
 /// `nvf_play::Travel` (door teleports): drop the loaded cells, switch between the
 /// worldspace and an interior; streaming reloads around the camera, which the player
 /// systems have moved to the destination. With `--play` this happens behind a loading
@@ -2167,8 +2171,10 @@ pub fn travel(
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     (seamless, slots, current, children, layered): TravelSlots,
-    (budget, mut trim): (Option<Res<crate::memory_budget::MemoryBudget>>, Option<ResMut<nvf_assets::release::TravelTrim>>),
+    (mut budget, mut trim, mut limits): TravelMemory,
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
+    mut saved_climate_res: Option<ResMut<ZeroEspClimateBackup>>,
+    mut saved_climate_local: Local<Option<SavedZeroEspClimate>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
     streamer.travels += 1;
@@ -2193,10 +2199,11 @@ pub fn travel(
         commands.entity(sp.entity).despawn();
     }
     despawn_all_dying(&mut commands, &mut streamer.dying);
-    // [design, #5439] With the GPU budget tight, the release sweep (`Last`, this frame:
-    // the despawns above are applied at the end of `Update`) drops what the place left
-    // alone used, behind the loading screen.
-    crate::memory_budget::ask_travel_trim(budget.as_deref(), trim.as_deref_mut());
+    // [design, #5439, #7877] When the load's peak would come near the GPU budget, the
+    // caches are pressed and the release sweep (`Last`, this frame: the despawns above are
+    // applied at the end of `Update`) drops what the place left alone used, behind the
+    // loading screen, before the place entered loads; the load is then watched.
+    crate::memory_budget::at_travel(budget.as_deref_mut(), trim.as_deref_mut(), limits.as_deref_mut());
     // The destination appears at once, as after a loading screen.
     streamer.fades.clear();
     streamer.settled = false;
@@ -2207,8 +2214,54 @@ pub fn travel(
         effective_cell_lighting(&world, game, id)
             .or_else(|| p3b.as_deref().and_then(|b| crate::codemod_world_builder::zero_esp_cell_lighting(b, id)))
     }));
+    let backup = saved_climate_res
+        .as_deref_mut()
+        .map_or(&mut *saved_climate_local, |r| &mut r.0);
+    sync_zero_esp_cell_climate(&world, &mut sky, p3b.as_deref(), t.interior, backup);
     sky.interior_grade = t.interior.and_then(|id| crate::sky::SkyState::cell_grade(world.lo, world.schema, id));
     lod.set_enabled(&mut commands, t.interior.is_none() && !args.no_lod);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SavedZeroEspClimate {
+    pub(crate) world: u32,
+    pub(crate) climate: fnv_world::sky::Climate,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct ZeroEspClimateBackup(pub(crate) Option<SavedZeroEspClimate>);
+
+fn sync_zero_esp_cell_climate(
+    world: &WorldData,
+    sky: &mut crate::sky::SkyState,
+    p3b: Option<&nvf_play::codemod_p3b::Phase3bBridge>,
+    interior: Option<u32>,
+    saved_climate: &mut Option<SavedZeroEspClimate>,
+) {
+    let target_climate_id = interior.and_then(|id| p3b.and_then(|b| b.environment_of(id).climate));
+    if let Some(clim_id) = target_climate_id {
+        if let Some(clim) = fnv_world::sky::climate(world.lo, world.schema, clim_id) {
+            if saved_climate.is_none() {
+                *saved_climate = Some(SavedZeroEspClimate {
+                    world: world.world,
+                    climate: sky.climate.clone(),
+                });
+            }
+            if sky.climate != clim {
+                sky.climate = clim;
+                sky.refresh();
+            }
+            return;
+        }
+    }
+    if let Some(orig) = saved_climate.take() {
+        // Only restore the entry climate when returning to the same worldspace;
+        // leaving a Code Mod interior for another exterior worldspace drops the old backup.
+        if orig.world == world.world {
+            sky.climate = orig.climate;
+            sky.refresh();
+        }
+    }
 }
 
 /// The actual cell-lighting reader shared by startup/travel and authored
@@ -2220,7 +2273,7 @@ pub(crate) fn effective_cell_lighting(world: &WorldData, game: Option<&fnv_game:
     }
 }
 
-type CellLightingKey = (Option<u32>, Option<(u64, u64)>);
+type CellLightingKey = (Option<u32>, Option<(u64, u64)>, Option<u64>);
 
 /// Reapply interior cell lighting on travel or a seamless crossing (#5771), runtime
 /// availability/replacement changes, or live session lighting edits (`Game::lighting_token`
@@ -2237,10 +2290,13 @@ pub fn cell_lighting(
     script: Option<Res<nvf_play::script::ScriptState>>,
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
     mut sky: ResMut<crate::sky::SkyState>,
+    mut saved_climate_res: Option<ResMut<ZeroEspClimateBackup>>,
+    mut saved_climate_local: Local<Option<SavedZeroEspClimate>>,
     mut seen: Local<Option<CellLightingKey>>,
 ) {
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    let key = (streamer.interior, game.map(fnv_game::Game::lighting_token));
+    let p3b_gen = p3b.as_deref().map(|b| b.snapshot_interiors().0);
+    let key = (streamer.interior, game.map(fnv_game::Game::lighting_token), p3b_gen);
     let swapped = swaps.is_some_and(|mut s| s.read().count() > 0);
     let travelled = travels.read().count() > 0 || swapped;
     if *seen == Some(key) && !travelled {
@@ -2254,6 +2310,10 @@ pub fn cell_lighting(
     if sky.interior != light {
         sky.set_interior(light);
     }
+    let backup = saved_climate_res
+        .as_deref_mut()
+        .map_or(&mut *saved_climate_local, |r| &mut r.0);
+    sync_zero_esp_cell_climate(&world, &mut sky, p3b.as_deref(), streamer.interior, backup);
 }
 
 /// Resolve the active exterior worldspace's base image-space FormID (`WRLD INAM`):
@@ -3128,7 +3188,7 @@ pub fn spawn_model(
             commands.entity(root).insert(crate::swing_traps::TrapRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
         }
         if wreck {
-            commands.entity(root).insert(crate::wrecks::WreckRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
+            commands.entity(root).insert(crate::wrecks::WreckRig { form_id: r, path: path.clone(), nodes: nodes.clone(), kind: crate::wrecks::LooseKind::Destroyed });
         }
         if !rig.groups.is_empty() {
             commands.entity(root).insert(crate::object_anims::GroupRig::new(r, model.clone(), &path, nodes.clone()));
@@ -4702,5 +4762,126 @@ mod late_mesh_tests {
         let late = app.world().resource::<LateMeshes>();
         assert!(late.waiting.iter().any(|&(waiting, _)| waiting == entity));
         assert_eq!(late.marked, 1);
+    }
+}
+
+#[cfg(test)]
+mod zero_esp_climate_tests {
+    use super::*;
+    use crate::authored_test_records::{record, sub, tes4, top, z};
+    use nvf_play::codemod_p3b::{EnvironmentKind, EnvironmentSpec, Phase3bBridge};
+    use nvf_play::codemods::host_api::owned_handles::HandleToken;
+    use nvf_play::codemods::host_api::phase2b1::Rgba;
+    use nvf_play::codemods::host_api::phase3b::{
+        InteriorCellSpec, Phase3bAction, Phase3bCommand, Phase3bHost, SpawnPoint,
+    };
+    use nvf_play::codemods::host_api::modifiers::{
+        InstanceGeneration, OwnerScope, SessionEpoch, TierKind,
+    };
+
+    #[test]
+    fn zero_esp_climate_backup_restores_same_worldspace_and_clears_on_different_worldspace() {
+        const WRLD_A: u32 = 0x0010_0001;
+        const WRLD_B: u32 = 0x0010_0002;
+        const CLMT_MOD: u32 = 0x0010_0010;
+        const CLMT_A: u32 = 0x0010_0011;
+        const CLMT_B: u32 = 0x0010_0012;
+
+        let tnam = |sr_b: u8, sr_e: u8, ss_b: u8, ss_e: u8| vec![sr_b, sr_e, ss_b, ss_e, 24, 5];
+        let clmts = [
+            record(b"CLMT", 0, CLMT_MOD, &[sub(b"EDID", z("ModClmt")), sub(b"TNAM", tnam(30, 36, 108, 114))]),
+            record(b"CLMT", 0, CLMT_A, &[sub(b"EDID", z("WorldAClmt")), sub(b"TNAM", tnam(36, 42, 114, 120))]),
+            record(b"CLMT", 0, CLMT_B, &[sub(b"EDID", z("WorldBClmt")), sub(b"TNAM", tnam(42, 48, 120, 126))]),
+        ]
+        .concat();
+        let bytes = [tes4(), top(b"CLMT", &clmts)].concat();
+        let plugins = Box::leak(
+            vec![fnv_esm::Plugin::parse(&bytes, "ZeroEspClimate.esm".into()).unwrap()]
+                .into_boxed_slice(),
+        );
+        let lo = Box::leak(Box::new(fnv_esm::LoadOrder::new(plugins).unwrap()));
+        let schema = Box::leak(Box::new(
+            fnv_esm::Schema::load_dir(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/fnv"),
+            )
+            .unwrap(),
+        ));
+        let mut world = WorldData {
+            world: WRLD_A,
+            lo,
+            schema,
+            ..crate::outfits::tests::empty_world_data()
+        };
+
+        let clmt_mod = fnv_world::sky::climate(lo, schema, CLMT_MOD).unwrap();
+        let clmt_a = fnv_world::sky::climate(lo, schema, CLMT_A).unwrap();
+        let clmt_b = fnv_world::sky::climate(lo, schema, CLMT_B).unwrap();
+
+        let bridge = Phase3bBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "mod.climate",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok = HandleToken::new(1).unwrap();
+        bridge.apply_actions(&[Phase3bAction::Command {
+            owner: owner.clone(),
+            command: Phase3bCommand::DefineInteriorCell {
+                token: tok,
+                spec: InteriorCellSpec {
+                    cell_key: "clmt_int".into(),
+                    name: "clmt_int".into(),
+                    bounds_min: [-512.0, -512.0, -64.0],
+                    bounds_max: [512.0, 512.0, 512.0],
+                    ambient_color: Rgba { r: 0.2, g: 0.2, b: 0.2, a: 1.0 },
+                    ambient_intensity: 0.5,
+                    fog_color: Rgba { r: 0.1, g: 0.1, b: 0.1, a: 1.0 },
+                    fog_near: 10.0,
+                    fog_far: 200.0,
+                    ambient_audio: None,
+                    default_spawn: SpawnPoint { pos: [0.0, 0.0, 10.0], yaw: 0.0 },
+                    shell_asset: None,
+                    allow_fast_travel: false,
+                },
+            },
+        }]);
+        bridge
+            .set_cell_environment(
+                &owner,
+                tok,
+                EnvironmentSpec {
+                    kind: EnvironmentKind::Exterior,
+                    climate: Some(CLMT_MOD),
+                },
+            )
+            .unwrap();
+        let cell_id = bridge.snapshot_interiors().1[0].form_id;
+
+        let mut sky = crate::sky::authored_session_sky();
+        sky.climate = clmt_a.clone();
+        let mut backup = ZeroEspClimateBackup::default();
+
+        // Enter Code Mod interior from WRLD_A: saves (WRLD_A, CLMT_A) and applies CLMT_MOD.
+        sync_zero_esp_cell_climate(&world, &mut sky, Some(&bridge), Some(cell_id), &mut backup.0);
+        assert_eq!(sky.climate, clmt_mod);
+        assert_eq!(backup.0.as_ref().map(|b| b.world), Some(WRLD_A));
+
+        // Return to the same exterior worldspace (WRLD_A): restores CLMT_A and clears backup.
+        sync_zero_esp_cell_climate(&world, &mut sky, Some(&bridge), None, &mut backup.0);
+        assert_eq!(sky.climate, clmt_a);
+        assert!(backup.0.is_none());
+
+        // Re-enter from WRLD_A, then switch worldspace to WRLD_B (simulating worldspace::switch
+        // before world::travel) and leave to WRLD_B exterior: backup clears without restoring CLMT_A.
+        sync_zero_esp_cell_climate(&world, &mut sky, Some(&bridge), Some(cell_id), &mut backup.0);
+        assert_eq!(sky.climate, clmt_mod);
+        assert_eq!(backup.0.as_ref().map(|b| b.world), Some(WRLD_A));
+
+        world.set_world(WRLD_B);
+        sky.climate = clmt_b.clone();
+        sync_zero_esp_cell_climate(&world, &mut sky, Some(&bridge), None, &mut backup.0);
+        assert_eq!(sky.climate, clmt_b);
+        assert!(backup.0.is_none());
     }
 }

@@ -633,8 +633,9 @@ pub struct ExplosionFx {
     /// How it is drawn.
     pub look: ExplosionLook,
     /// Co-op sends it to the other players' games: any blast this game's simulation makes,
-    /// a script's (no cause) included. Each game keeps its own destructibles' stage blasts
-    /// and mines' (see `blast_is_shared`). The water's splash follows its blast.
+    /// a script's (no cause) included, and a placed mine's, which goes off in the host's
+    /// world alone. Each game keeps its own destructibles' stage blasts (see
+    /// `blast_is_shared`). The water's splash follows its blast.
     pub shared: bool,
     /// Its cause is this game's player (a splash takes its blast's).
     pub own: bool,
@@ -1072,6 +1073,9 @@ pub struct HitFeedback {
     pub target: Option<(String, f32, f32, f32)>,
     /// Hits the player took since [`player_flinch`] last looked.
     pub player_hits: Vec<PlayerHit>,
+    /// Hits the player took since the code mods were last told (`hit-taken`,
+    /// `codemod_p4a`), at most [`PLAYER_HITS_KEPT`].
+    pub player_hits_for_mods: Vec<PlayerHitAt>,
     /// Actors whose arm a hit crippled since [`disarm`] last looked.
     pub disarms: Vec<FormId>,
     /// Health the player lost to hits since the screen's blood last looked, each with
@@ -1085,6 +1089,45 @@ pub struct PlayerHit {
     pub crippled: bool,
     pub part_crippled: bool,
     pub torso_crippled: bool,
+}
+
+/// A hit the player took, as the code mods are told it (`hit-taken`): where it
+/// struck and the way it travelled (world, a unit vector; zeros when unknown),
+/// the body location (`GetHitLocation`'s index) and whether it crippled that part.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerHitAt {
+    pub point: [f32; 3],
+    pub direction: [f32; 3],
+    pub location: i32,
+    pub part_crippled: bool,
+}
+
+/// At most this many of the player's hits wait for the code mods; none read them
+/// without a mod, and the oldest go first.
+pub const PLAYER_HITS_KEPT: usize = 16;
+
+/// The player's hit for the code mods: the shot's own place and way when it has them
+/// (`GetHit3DData`), else from the attacker toward the player.
+fn player_hit_at(sim: &SimState, info: &HitInfo, part_crippled: bool) -> PlayerHitAt {
+    let player = ref_pos(sim, FormId::PLAYER_REF);
+    let direction = info
+        .hit_dir
+        .and_then(fnv_game::combat::unit_hit_dir)
+        .or_else(|| {
+            let (from, to) = (ref_pos(sim, info.attacker?)?, player?);
+            fnv_game::combat::unit_hit_dir([to[0] - from[0], to[1] - from[1], to[2] - from[2]])
+        })
+        .unwrap_or([0.0; 3]);
+    let point = info.hit_pos.or(player).unwrap_or([0.0; 3]);
+    PlayerHitAt { point, direction, location: info.location, part_crippled }
+}
+
+/// Keeps `hit` for the code mods, the oldest dropped past [`PLAYER_HITS_KEPT`].
+fn keep_for_mods(feedback: &mut HitFeedback, hit: PlayerHitAt) {
+    if feedback.player_hits_for_mods.len() >= PLAYER_HITS_KEPT {
+        feedback.player_hits_for_mods.remove(0);
+    }
+    feedback.player_hits_for_mods.push(hit);
 }
 
 /// Height above a destructible's position its stage explosions go off [design].
@@ -1133,6 +1176,10 @@ pub struct CombatStats {
     /// A co-op host's: hits on the other players' actors (`fnv_game::Game::coop_actors`),
     /// each with who dealt it, for their own games to take; they do nothing here.
     pub coop_hits: Vec<(Option<FormId>, RelayedHit)>,
+    /// A co-op host's, with the lobby's Friendly Fire off: a blast or hit dealt by another
+    /// player's stand-in (a guest's mine, say) hurts the host's player no more than a guest's
+    /// own hits do (`coop::apply_guest_hits`) [design].
+    pub coop_friendly_fire_off: bool,
     /// The player's shots that rolled for their ammo's spent item (a case, hull or
     /// drained cell), and the items given, by item.
     pub spent_rolls: u32,
@@ -1984,7 +2031,7 @@ impl Combat {
     }
 
     /// A placed mine goes off (`crate::mines`): as [`Self::mine_explodes`], and marked a
-    /// mine, so its blast stays in this game.
+    /// mine, so its blast goes to the other games whoever set it off.
     pub(crate) fn mine_goes_off(&mut self, explosion: FormId, at: V3, by: Option<(FormId, FormId)>) {
         self.mine_blasts.push((explosion, at));
         self.mine_explodes(explosion, at, by);
@@ -3928,6 +3975,9 @@ impl CombatWorld for PhysView<'_> {
         // and swings pass it, or one held (or left held) there stops every shot (#6943).
         if ignore.contains(&PLAYER) {
             f.exclude.extend(self.held);
+            // The player's own living bodies (a code mod's physical rig, under the player's
+            // reference): its shots and swings start inside them [design, owner 2026-12-12].
+            f.exclude.push(Key::Actor(FormId::PLAYER_REF.0));
         }
         // The shooter's own hit volume and character.
         f.exclude.extend(ignore.iter().filter(|&&a| a != PLAYER).flat_map(|&a| [Key::Actor(a as u32), Key::Character(a as u32)]));
@@ -3959,6 +4009,8 @@ impl CombatWorld for PhysView<'_> {
             normal: h.normal,
             distance: h.distance,
             actor: match h.owner {
+                // The player's own living bodies (a code mod's physical rig) are the player.
+                Owner::Actor { form_id, .. } if form_id == FormId::PLAYER_REF.0 => Some(PLAYER),
                 Owner::Actor { form_id, .. } => Some(form_id as ActorId),
                 _ if player_hit => Some(PLAYER),
                 _ => None,
@@ -4068,7 +4120,7 @@ fn world_only() -> Filter {
         layers::BIPED,
         layers::DEAD_BIP,
     ]);
-    Filter { exclude_layers: layers::character_ignores().union(passes), no_actors: true, ..Default::default() }
+    Filter { exclude_layers: layers::object_ignores().union(passes), no_actors: true, ..Default::default() }
 }
 
 /// The first wall, rock, floor or wreck ([`world_only`]) on the line from `from` along
@@ -5979,6 +6031,10 @@ fn hit_actor_inner(
         }
     }
     let rt = script.and_then(|s| s.rt.as_mut())?;
+    if target == FormId::PLAYER_REF && info.attacker.is_some_and(|a| friendly_fire_spares(stats.coop_friendly_fire_off, rt.game.is_coop_actor(a))) {
+        info!("combat: a hit on the player by {} dropped: friendly fire is off", info.attacker.map_or(String::new(), |a| a.to_string()));
+        return Some((HitResult { immune: true, ..HitResult::default() }, None));
+    }
     if target == FormId::PLAYER_REF {
         // While the classic VATS style plays its queued attacks the player takes a share
         // of a hit, `fVATSPlayerDamageMult` (`crate::vats_mode`, vats-classic.md §7).
@@ -6165,6 +6221,7 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
         // Still a hit: a crippled torso flinches (`player_flinch`).
         let torso_crippled = with_world(rt, sim, |rt| rt.game.is_crippled(FormId::PLAYER_REF, fnv_game::combat::TORSO));
         feedback.player_hits.push(PlayerHit { crippled: false, part_crippled: false, torso_crippled });
+        keep_for_mods(feedback, player_hit_at(sim, &info, false));
         let health = with_world(rt, sim, |rt| fnv_game::functions::actor_value(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::HEALTH).unwrap_or(0.0));
         return Some(HitResult { health, immune: true, ..HitResult::default() });
     }
@@ -6185,7 +6242,9 @@ fn hit_player(rt: &mut crate::script::Runtime, sim: &mut SimState, dealt: f32, i
     }
     if !r.died {
         let torso_crippled = with_world(rt, sim, |rt| rt.game.is_crippled(FormId::PLAYER_REF, fnv_game::combat::TORSO));
-        feedback.player_hits.push(PlayerHit { crippled: r.crippled, part_crippled: r.limb.is_some_and(|(_, c)| c <= 0.0), torso_crippled });
+        let part_crippled = r.limb.is_some_and(|(_, c)| c <= 0.0);
+        feedback.player_hits.push(PlayerHit { crippled: r.crippled, part_crippled, torso_crippled });
+        keep_for_mods(feedback, player_hit_at(sim, &info, part_crippled));
     }
     if r.died {
         stats.player_died = true;
@@ -6727,16 +6786,25 @@ fn take_mine_mark(marks: &mut Vec<(FormId, V3)>, id: FormId, at: V3) -> bool {
     marks.iter().position(|(m, p)| *m == id && *p == at).map(|i| marks.swap_remove(i)).is_some()
 }
 
+/// Whether a hit on the host's player is dropped: another player's (a stand-in's) with
+/// Friendly Fire off. The player's own hits on themselves, and anything an NPC deals, are not
+/// (the original game's rules stand).
+pub(crate) fn friendly_fire_spares(friendly_fire_off: bool, attacker_is_other_player: bool) -> bool {
+    friendly_fire_off && attacker_is_other_player
+}
+
 /// Whether a blast goes to the other games: every blast this game's simulation makes,
 /// caused or not (a script's `PlaceAtMe` of an explosion has no cause), except a
-/// destructible's stage blast and a placed mine's. A guest runs no world scripts, so the
-/// host's scripted blasts (an artillery barrage) exist only there and reach the guests this
-/// way. Each game still runs the destructible stages it damages by itself, so a stage blast
-/// stays in its game, or a guest would see it twice [design]. Mines stay too: the guest
-/// sees the thrown mine's reference and sets it off itself.
-fn blast_is_shared(has_emitter: bool, mine: bool) -> bool {
-    !has_emitter && !mine
+/// destructible's stage blast. A guest runs no world scripts, so the host's scripted blasts
+/// (an artillery barrage) exist only there and reach the guests this way. Each game still
+/// runs the destructible stages it damages by itself, so a stage blast stays in its game, or
+/// a guest would see it twice [design]. A placed mine goes off in the host's world alone (a
+/// guest's game only shows its fuse, `crate::mines`), whoever put it down and with or
+/// without an owner, so its blast is the one the others see [design].
+fn blast_is_shared(has_emitter: bool) -> bool {
+    !has_emitter
 }
+
 /// How far above and below an explosion the ground is looked for to show the impact of
 /// its data set there, game units [design].
 const EXPLOSION_GROUND_UP: f32 = 32.0;
@@ -7980,7 +8048,8 @@ fn fly(
             c.boom.push(blast_req);
             break;
         }
-        let mine = take_mine_mark(&mut c.mine_blasts, id, at);
+        // A mine's blast is shared like any other; its mark is only cleared here.
+        take_mine_mark(&mut c.mine_blasts, id, at);
         stats.explosions += 1;
         let Some(mut x) = c.forms.explosions.get(&id).cloned() else { continue };
         let ground = phys.ground_below(at, EXPLOSION_GROUND_UP, EXPLOSION_GROUND_REACH);
@@ -8001,10 +8070,9 @@ fn fly(
             water_thrown_up(at, Some(surface), ground.as_ref().map(|g| g.point[2]), reach).is_some()
         });
         let look = if water.is_some() { ExplosionLook::Hidden } else { ExplosionLook::Own };
-        // Mines (whoever placed them) stay in their game: a thrown mine's reference reaches
-        // the other games, which set it off too [design]. A blast without a cause (a
-        // script's) goes as any other [design].
-        let shared = blast_is_shared(emitter.is_some(), mine);
+        // A blast without a cause (a script's) goes as any other, and so does a placed
+        // mine's: it goes off in the host's world alone [design].
+        let shared = blast_is_shared(emitter.is_some());
         let own = cause.is_some_and(|c| c.actor == FormId::PLAYER_REF);
         effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), look, gore: false, shared, own, remote: false });
         if let Some((surface, receiver)) = water {
@@ -8855,28 +8923,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_placed_mines_blast_is_unshared() {
+    fn friendly_fire_off_spares_the_player_from_another_players_hit_only_when_off() {
+        // Off: another player's mine or hit hurts nobody; on: the original game's rules.
+        assert!(friendly_fire_spares(true, true));
+        assert!(!friendly_fire_spares(false, true));
+        // An NPC's, or the player's own (not another player's), is never dropped.
+        assert!(!friendly_fire_spares(true, false));
+        assert!(!friendly_fire_spares(false, false));
+    }
+
+    #[test]
+    fn a_placed_mines_blast_is_shared_with_the_other_games_with_or_without_an_owner() {
         use super::*;
         let (e, at) = (FormId(0x100), [1.0, 2.0, 3.0]);
         let mut c = Combat::from_forms(CombatForms::default());
         c.mine_goes_off(e, at, Some((FormId::PLAYER_REF, FormId(7))));
         assert_eq!(c.mine_blasts.len(), 1);
         let mine = take_mine_mark(&mut c.mine_blasts, e, at);
-        assert!(mine && !blast_is_shared(false, mine));
-        // A Meltdown's or a reverse pickpocket's blast carries no mark: shared.
+        assert!(mine && blast_is_shared(false), "a mine's blast goes, with or without an owner");
+        // A Meltdown's or a reverse pickpocket's blast carries no mark: shared all the same.
         c.mine_explodes(e, at, Some((FormId::PLAYER_REF, FormId(7))));
         assert!(c.mine_blasts.is_empty());
-        assert!(blast_is_shared(false, take_mine_mark(&mut c.mine_blasts, e, at)));
-        assert!(!blast_is_shared(true, false), "a destructible's stage blast stays in its game");
+        assert!(!take_mine_mark(&mut c.mine_blasts, e, at));
+        // A destructible's stage blast (a shot mine's) stays in its game.
+        assert!(!blast_is_shared(true));
     }
 
     #[test]
     fn a_scripts_blast_without_a_cause_is_shared() {
-        use super::*;
-        // A script's PlaceAtMe of an explosion (the Boomers' artillery) has no cause and no emitter.
-        let (e, at) = (FormId(0x100), [1.0, 2.0, 3.0]);
-        let mut c = Combat::from_forms(CombatForms::default());
-        assert!(blast_is_shared(false, take_mine_mark(&mut c.mine_blasts, e, at)));
+        // A script's PlaceAtMe of an explosion (the Boomers' artillery) has no cause and no
+        // emitter.
+        assert!(super::blast_is_shared(false));
     }
 
     #[test]
@@ -9585,6 +9662,12 @@ mod tests {
     /// body part 0, centred at (100, 0, 10), and a head, part 1, at (140, 0, 10); with
     /// `stale`, the hit volume its ragdoll has not yet taken over from this frame.
     fn corpse_world(id: u32, stale: bool) -> PhysState {
+        bodies_world(id, stale, false)
+    }
+
+    /// [`corpse_world`]'s bodies, or with `living` a code mod's physical rig on a living
+    /// actor (`PhysWorld::add_living_ragdoll`), the same bodies on the living hit layer.
+    fn bodies_world(id: u32, stale: bool, living: bool) -> PhysState {
         use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
         use fnv_collide::{CollisionObject, Iso, Motion, Shape};
         let body = |shape: Shape, mass: f32| {
@@ -9609,7 +9692,12 @@ mod tests {
         let at = |p: [f32; 3]| Iso { translation: p, rotation: Iso::IDENTITY.rotation };
         let nodes = [at([100.0, 0.0, 10.0]), at([140.0, 0.0, 10.0])];
         let mut phys = PhysState::default();
-        phys.world.add_ragdoll(&fnv_phys::RagdollStart { form_id: id, ragdoll: &ragdoll, scale: 1.0, nodes: &nodes, velocity: [0.0; 3], parts: &[0, 1], asleep: true });
+        let start = fnv_phys::RagdollStart { form_id: id, ragdoll: &ragdoll, scale: 1.0, nodes: &nodes, velocity: [0.0; 3], parts: &[0, 1], asleep: true };
+        if living {
+            phys.world.add_living_ragdoll(&start);
+        } else {
+            phys.world.add_ragdoll(&start);
+        }
         // A trap's jointed bodies beside it: a placed object's, not a corpse.
         let trap = [at([100.0, 100.0, 10.0]), at([140.0, 100.0, 10.0])];
         phys.world.add_object_ragdoll(&fnv_phys::RagdollStart { form_id: id + 1, ragdoll: &ragdoll, scale: 1.0, nodes: &trap, velocity: [0.0; 3], parts: &[], asleep: true });
@@ -9617,6 +9705,19 @@ mod tests {
             phys.world.set_actor_volume(id, fnv_phys::HitVolume { feet: [100.0, 0.0, 2.0], radius: 20.0, height: 16.0, dead: true });
         }
         phys
+    }
+
+    #[test]
+    fn the_players_shots_pass_the_players_own_physical_rig() {
+        // A code mod's physical rig gives the player living hit bodies under the player's
+        // reference; the player's own shots struck them and hurt the player (owner,
+        // 2026-12-12: "the player ... take damage from their own fire arms").
+        let id = FormId::PLAYER_REF.0;
+        let mut phys = bodies_world(id, false, true);
+        let (from, to) = ([-300.0, 0.0, 10.0], [300.0, 0.0, 10.0]);
+        let struck = |phys: &mut PhysState, ignore: &[ActorId]| view(phys, None, None).ray(from, to, ignore).and_then(|h| h.actor);
+        assert_eq!(struck(&mut phys, &[PLAYER]), None, "the player's own shot passes its rig");
+        assert_eq!(struck(&mut phys, &[0x1234]), Some(PLAYER), "another's shot still strikes it, as the player");
     }
 
     #[test]

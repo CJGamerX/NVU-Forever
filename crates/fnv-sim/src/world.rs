@@ -3410,7 +3410,10 @@ impl<'a> World<'a> {
                 let s = self.get(target)?;
                 let (cell, pos, rot, owner) = (s.cell, s.pos, s.rot, s.extra.owner.or(owner).filter(|&o| o != FormId::PLAYER_REF));
                 let placed = self.place(*item, cell, pos, rot, 1)?;
-                self.get(placed)?.extra.owner = owner;
+                let left = self.get(placed)?;
+                left.extra.owner = owner;
+                // As a dropped item is: in co-op the one copy every player sees and takes.
+                left.player_drop = true;
                 Outcome::Disarmed { item: *item, placed: Some(placed) }
             }
             BaseData::Projectile { item: None, .. } => Outcome::NoDefault { sig: "PROJ".into() },

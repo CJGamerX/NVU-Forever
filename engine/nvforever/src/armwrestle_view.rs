@@ -579,7 +579,7 @@ pub fn camera(
         None => target,
     };
     view.aim = Some(clasp);
-    let filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
+    let filter = fnv_phys::Filter { exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()), ..Default::default() };
     // From `from` out to the spot, pulled in front of whatever is between (a wall): the spot
     // reached and how far short of the wanted one it is.
     let mut reach = |from: [f32; 3], want: [f32; 3]| -> ([f32; 3], f32) {

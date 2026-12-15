@@ -90,8 +90,9 @@ mod wit_v03 {
     });
 }
 pub(super) use wit_v03::{CodeModHostV03, CodeModHostV03Pre};
-pub(super) use wit_v03::nvforever::api0_3_0::{
-    anim_ik, coop_net, events_v03, mod_interop, render_fx, ui_menus, world_builder, world_sim,
+pub use wit_v03::nvforever::api0_3_0::{
+    anim_ik, coop_net, events_v03, mod_interop, pad_input, render_fx, ui_menus, world_builder,
+    world_sim,
 };
 
 fn invalid_arg(message: impl Into<String>) -> types::Error {
@@ -1427,6 +1428,10 @@ impl anim_ik::Host for Data {
             .handles()
             .get(&owner, token, owned_handles::HandleKind::SkinnedRig)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        // Motion tickets are synchronous; the engine applies this pose later.
+        if let Some(scene) = state.phase3b() {
+            scene.direct_transform(&owner, token);
+        }
         state.record_phase3e_command(
             &owner,
             Phase3eCommand::SetRigTransform {
@@ -1803,6 +1808,52 @@ fn ui_panel_token(handle: ui_menus::OwnedHandle) -> Result<HandleToken, types::E
     HandleToken::new(handle.token).ok_or_else(|| invalid_arg("invalid ui-panel handle token 0"))
 }
 
+impl Data {
+    /// This frame's controller state, or none without `input.bind` / outside the
+    /// gameplay tier (the getters then answer zero and empty) (#8003).
+    fn pad_snapshot(&self) -> Option<crate::phase2b::PadSnapshot> {
+        self.v03_stage("pad-input", "input.bind", false).ok()?;
+        Some(self.scope.state().phase2b()?.pad_snapshot())
+    }
+}
+
+impl pad_input::Host for Data {
+    fn pad_active(&mut self) -> bool {
+        self.pad_snapshot().is_some_and(|p| p.active)
+    }
+
+    fn pad_axis(&mut self, axis: pad_input::PadAxisKind) -> f32 {
+        use crate::phase2b::PadAxisKind;
+        let kind = match axis {
+            pad_input::PadAxisKind::LeftX => PadAxisKind::LeftX,
+            pad_input::PadAxisKind::LeftY => PadAxisKind::LeftY,
+            pad_input::PadAxisKind::RightX => PadAxisKind::RightX,
+            pad_input::PadAxisKind::RightY => PadAxisKind::RightY,
+            pad_input::PadAxisKind::LeftTrigger => PadAxisKind::LeftTrigger,
+            pad_input::PadAxisKind::RightTrigger => PadAxisKind::RightTrigger,
+        };
+        self.pad_snapshot().map_or(0.0, |p| p.axis(kind))
+    }
+
+    fn stick_samples(&mut self, stick: pad_input::PadStick) -> Vec<pad_input::StickSample> {
+        use crate::phase2b::{PadStick, MAX_STICK_SAMPLES};
+        let stick = match stick {
+            pad_input::PadStick::Left => PadStick::Left,
+            pad_input::PadStick::Right => PadStick::Right,
+        };
+        let Some(pad) = self.pad_snapshot() else {
+            return Vec::new();
+        };
+        let samples = pad.samples(stick);
+        // The bridge already keeps at most MAX_STICK_SAMPLES; a host that does not
+        // still hands the guest only the newest ones.
+        samples[samples.len().saturating_sub(MAX_STICK_SAMPLES)..]
+            .iter()
+            .map(|&[x, y]| pad_input::StickSample { x, y })
+            .collect()
+    }
+}
+
 impl ui_menus::Host for Data {
     fn create_panel(
         &mut self,
@@ -2088,14 +2139,14 @@ fn to_wit_sim_agent_state(s: SimAgentState) -> world_sim::SimAgentState {
     }
 }
 
-fn from_wit_reverb_zone_shape(s: world_sim::ReverbZoneShape) -> ReverbZoneShape {
+pub(super) fn from_wit_reverb_zone_shape(s: world_sim::ReverbZoneShape) -> ReverbZoneShape {
     match s {
         world_sim::ReverbZoneShape::Box => ReverbZoneShape::Box,
         world_sim::ReverbZoneShape::Sphere => ReverbZoneShape::Sphere,
     }
 }
 
-fn from_wit_reverb_preset(p: world_sim::ReverbPreset) -> ReverbPreset {
+pub(super) fn from_wit_reverb_preset(p: world_sim::ReverbPreset) -> ReverbPreset {
     match p {
         world_sim::ReverbPreset::None => ReverbPreset::None,
         world_sim::ReverbPreset::Cave => ReverbPreset::Cave,
@@ -2182,6 +2233,47 @@ fn sim_agent_token(handle: world_sim::OwnedHandle) -> Result<HandleToken, types:
         return Err(invalid_arg("expected sim-agent handle"));
     }
     HandleToken::new(handle.token).ok_or_else(|| invalid_arg("invalid zero handle token"))
+}
+
+impl Data {
+    pub(super) fn commit_reverb_zone_spec(
+        &mut self,
+        layer: String,
+        domain: ReverbZoneSpec,
+    ) -> Result<(), types::Error> {
+        let layer_name = LayerName::new(&layer).map_err(|e| invalid_arg(e.to_string()))?;
+        let validated = phase3h::validate_reverb_zone_spec(&domain).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        state
+            .can_insert_reverb_layer(&owner, layer_name.as_str())
+            .map_err(failed)?;
+        let target = format!("{REVERB_LAYER_TARGET_PREFIX}.{}", layer_name.as_str());
+        state
+            .upsert_layers(
+                &owner,
+                0,
+                vec![crate::modifiers::LayerRow {
+                    target,
+                    name: layer_name.clone(),
+                    layer: crate::modifiers::Layer {
+                        priority: validated.priority,
+                        weight: 1.0,
+                        mode: crate::modifiers::BlendMode::Override,
+                        value: f64::from(validated.wet_scale),
+                    },
+                }],
+            )
+            .map_err(scope_error)?;
+        state.record_phase3h_command(
+            &owner,
+            Phase3hCommand::SetReverbZone {
+                layer: layer_name,
+                spec: validated,
+            },
+        );
+        Ok(())
+    }
 }
 
 impl world_sim::Host for Data {
@@ -2359,7 +2451,6 @@ impl world_sim::Host for Data {
         spec: world_sim::ReverbZoneSpec,
     ) -> Result<(), types::Error> {
         self.v03_stage("world-sim", "world.sim", true)?;
-        let layer_name = LayerName::new(&layer).map_err(|e| invalid_arg(e.to_string()))?;
         let domain = ReverbZoneSpec {
             world_id: spec.world_id,
             cell_id: spec.cell_id,
@@ -2367,42 +2458,13 @@ impl world_sim::Host for Data {
             half_extents: from_wit_vec3(spec.half_extents),
             shape: from_wit_reverb_zone_shape(spec.shape),
             preset: from_wit_reverb_preset(spec.preset),
+            custom_preset: None,
             wet_scale: spec.wet_scale,
             occlusion_boost: spec.occlusion_boost,
             priority: spec.priority,
             fade_distance: spec.fade_distance,
         };
-        let validated = phase3h::validate_reverb_zone_spec(&domain).map_err(invalid_arg)?;
-        let owner = self.scope.owner.clone();
-        let mut state = self.scope.state();
-        state
-            .can_insert_reverb_layer(&owner, layer_name.as_str())
-            .map_err(failed)?;
-        let target = format!("{REVERB_LAYER_TARGET_PREFIX}.{}", layer_name.as_str());
-        state
-            .upsert_layers(
-                &owner,
-                0,
-                vec![crate::modifiers::LayerRow {
-                    target,
-                    name: layer_name.clone(),
-                    layer: crate::modifiers::Layer {
-                        priority: validated.priority,
-                        weight: 1.0,
-                        mode: crate::modifiers::BlendMode::Override,
-                        value: f64::from(validated.wet_scale),
-                    },
-                }],
-            )
-            .map_err(scope_error)?;
-        state.record_phase3h_command(
-            &owner,
-            Phase3hCommand::SetReverbZone {
-                layer: layer_name,
-                spec: validated,
-            },
-        );
-        Ok(())
+        self.commit_reverb_zone_spec(layer, domain)
     }
 
     fn clear_reverb_zone(&mut self, layer: String) -> Result<(), types::Error> {
