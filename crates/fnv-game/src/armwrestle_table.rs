@@ -235,14 +235,23 @@ fn table_heading() -> f32 {
     wrap(TABLE_HEADING + turn.to_radians())
 }
 
+/// The created table and stool references in the saloon, whether enabled or disabled.
+fn existing_refs(g: &Game) -> [Option<FormId>; 3] {
+    let Some(cell) = saloon(g) else { return [None; 3] };
+    let table = table_base(g).and_then(|b| created_at(g, b, cell, TABLE_POS));
+    let s0 = g.data.by_edid(SEAT_EDIDS[0]).and_then(|b| created_at(g, b, cell, stool_spot(0).0));
+    let s1 = g.data.by_edid(SEAT_EDIDS[1]).and_then(|b| created_at(g, b, cell, stool_spot(1).0));
+    [table, s0, s1]
+}
+
 /// The table and stools, when they are made and enabled (the Extra co-op games are on).
 pub fn find(g: &Game) -> Option<ArmTable> {
-    let cell = saloon(g)?;
-    let table = created_at(g, table_base(g)?, cell, TABLE_POS)?;
-    let s0 = created_at(g, g.data.by_edid(SEAT_EDIDS[0])?, cell, stool_spot(0).0)?;
-    let s1 = created_at(g, g.data.by_edid(SEAT_EDIDS[1])?, cell, stool_spot(1).0)?;
+    if !g.extra_games {
+        return None;
+    }
+    let [Some(table), Some(s0), Some(s1)] = existing_refs(g) else { return None };
     let on = |r: FormId| g.world.peek(r).is_some_and(|s| s.enabled());
-    (g.extra_games && on(table) && on(s0) && on(s1)).then_some(ArmTable { table, stools: [s0, s1] })
+    (on(table) && on(s0) && on(s1)).then_some(ArmTable { table, stools: [s0, s1] })
 }
 
 /// Which seat of the table `stool` is.
@@ -378,13 +387,26 @@ fn needs_work(extra: bool, standing: bool, loaded: bool) -> bool {
     extra != standing && (!extra || loaded)
 }
 
+/// Whether the table and stools in simulation count as standing for [`needs_work`]: when
+/// Extra co-op games are on all three must be enabled; when off, any still-enabled ref
+/// needs disabling.
+fn standing_for(g: &Game) -> bool {
+    let refs = existing_refs(g);
+    let on = |r: Option<FormId>| r.is_some_and(|r| g.world.peek(r).is_some_and(|s| s.enabled()));
+    if g.extra_games {
+        refs.into_iter().all(on)
+    } else {
+        refs.into_iter().any(on)
+    }
+}
+
 /// Once a frame: a player sitting at the table with nobody on the other stool has the
 /// opponent called to it, when he is about; when no player sits there any more, he is let
 /// go [design].
 pub fn tick(g: &mut Game) {
     // The gate: the table follows the Extra co-op games, made or unmade when they change.
     let loaded = saloon(g).is_some_and(|c| g.loaded_cells.contains(&c));
-    if needs_work(g.extra_games, find(g).is_some(), loaded) {
+    if needs_work(g.extra_games, standing_for(g), loaded) {
         ensure(g);
     }
     // A co-op guest's NPCs follow the host's game, which calls him.
@@ -458,5 +480,74 @@ mod gate_tests {
         assert_eq!(first_of_base(refs.into_iter(), FormId(0x2)), Some(FormId(0x11)));
         assert_eq!(first_of_base(refs.into_iter(), FormId(0x3)), None);
         assert_eq!(first_of_base(std::iter::empty(), FormId(0x2)), None);
+    }
+
+    #[test]
+    fn toggling_extra_games_off_disables_all_three_refs_without_cell_reload_and_re_enables_same_ids() {
+        use crate::common::{record, sub, tes4, top, z};
+        use crate::data::GameData;
+        use crate::game::GameConfig;
+        use fnv_esm::{LoadOrder, Plugin, Schema};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+        let bytes = [
+            tes4(),
+            top(b"STAT", &record(b"STAT", 0, 0x801, &[sub(b"EDID", z(TABLE_EDID))])),
+            top(
+                b"FURN",
+                &[
+                    record(b"FURN", 0, 0x802, &[sub(b"EDID", z(SEAT_EDIDS[0]))]),
+                    record(b"FURN", 0, 0x803, &[sub(b"EDID", z(SEAT_EDIDS[1]))]),
+                ]
+                .concat(),
+            ),
+            top(b"CELL", &record(b"CELL", 0, 0x804, &[sub(b"EDID", z(SALOON_EDID)), sub(b"DATA", vec![1])])),
+        ]
+        .concat();
+        let plugins = [Plugin::parse(&bytes, "ArmTableGate.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+
+        let cell = saloon(&g).unwrap();
+        g.loaded_cells.insert(cell);
+        g.extra_games = true;
+        tick(&mut g);
+
+        let initial = find(&g).expect("table and stools are made when extra games are on");
+        let ids = [initial.table, initial.stools[0], initial.stools[1]];
+        assert!(ids.iter().all(|&r| g.world.peek(r).is_some_and(|s| s.enabled() && !s.deleted())));
+        assert_eq!(g.world.created().count(), 3);
+
+        // Toggle Extra co-op games OFF and tick while the saloon remains loaded (no cell transition).
+        g.extra_games = false;
+        tick(&mut g);
+        assert!(find(&g).is_none());
+        for &r in &ids {
+            let state = g.world.peek(r).expect("ref stays created while disabled");
+            assert!(!state.enabled(), "ref {r} must be disabled in simulation when extra games turn off");
+            assert!(!state.deleted(), "ref {r} must not be deleted");
+        }
+        assert_eq!(g.world.created().count(), 3);
+
+        // Even if only one ref was left enabled while extra games are off, tick still disables it.
+        g.world.set_enabled(ids[1], true).unwrap();
+        tick(&mut g);
+        assert!(!g.world.peek(ids[1]).unwrap().enabled());
+
+        // Toggle Extra co-op games back ON: re-enables the exact same 3 ref IDs without duplicates.
+        g.extra_games = true;
+        tick(&mut g);
+        let restored = find(&g).expect("table and stools are re-enabled when extra games turn back on");
+        assert_eq!([restored.table, restored.stools[0], restored.stools[1]], ids);
+        assert!(ids.iter().all(|&r| g.world.peek(r).is_some_and(|s| s.enabled())));
+        assert_eq!(g.world.created().count(), 3);
     }
 }

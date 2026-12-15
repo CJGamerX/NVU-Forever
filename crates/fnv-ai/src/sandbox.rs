@@ -25,11 +25,12 @@
 //! sleep, that an actor does not choose an idle marker whose idles are all another
 //! skeleton's clips (`clip_fits`: a person at a robot's marker, #1660), and that a meal is
 //! taken only on a free seat: with none, the actor goes on with its other choices through
-//! the meal window (#2011). Not done: conversations between actors, picking up and eating
+//! the meal window (#2011). A bed is one the actor may sleep in: unowned, its own or its
+//! faction's [observed: #5582, docs/spec-notes/furniture.md §10]. Not done: conversations between actors, picking up and eating
 //! food (an eating actor sits down, as an Eat package's does), and the idles an idle
 //! marker lists (the actor goes there and faces its way).
 
-use crate::furniture::Eligibility;
+use crate::furniture::{Eligibility, Held};
 use crate::goal::{self, Goal};
 use fnv_game::ai::SandboxPhase;
 use fnv_game::game::Game;
@@ -478,11 +479,12 @@ impl Sandbox {
     /// border sees both sides, and references created at run time there too:
     /// `errand::cells_around`), at about the actor's height unless the area is the whole
     /// cell (every floor of it, #7367), present, not waiting out a failed way to them, not
-    /// given to another actor, and not flagged Ignored By Sandbox (XIBS: Nipton's captives'
-    /// restraint markers, #7351; `fnv_sim::refs::PlacedRef::ignored_by_sandbox`). None
-    /// while the actor is in another space than the area's: the area's coordinates mean
-    /// nothing there (#5543).
-    fn objects(&self, game: &Game, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
+    /// held by as many others as can have it ([`Held`]: an idle marker or a chair another
+    /// actor, the player too, has or is on; a bench with no seat left; #5544), and not
+    /// flagged Ignored By Sandbox (XIBS: Nipton's captives' restraint markers, #7351;
+    /// `fnv_sim::refs::PlacedRef::ignored_by_sandbox`). None while the actor is in another
+    /// space than the area's: the area's coordinates mean nothing there (#5543).
+    fn objects(&self, game: &Game, held: &Held, eligibility: &Eligibility, at: Place) -> Vec<(FormId, [f32; 3], f32)> {
         if at.space != self.centre.space {
             return Vec::new();
         }
@@ -496,7 +498,7 @@ impl Sandbox {
         };
         cells
             .into_iter()
-            .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && taken.get(r).is_none_or(|a| *a == actor))
+            .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && held.open(game, eligibility, *r))
             .filter_map(|r| {
                 let p = refs.get(r)?;
                 if p.ignored_by_sandbox {
@@ -575,7 +577,8 @@ impl Sandbox {
     }
 
     /// Choose what to do next, standing at `at`.
-    pub fn next(&mut self, game: &Game, nav: &NavGraph, taken: &BTreeMap<FormId, FormId>, actor: FormId, at: Place, eligibility: &mut Eligibility) -> Choice {
+    /// `held`: what others hold ([`crate::Ai::held`]).
+    pub fn next(&mut self, game: &Game, nav: &NavGraph, held: &Held, actor: FormId, at: Place, eligibility: &mut Eligibility) -> Choice {
         self.interrupted = false;
         self.roll(game);
         self.chosen_at = game.time;
@@ -583,17 +586,23 @@ impl Sandbox {
         let (hour, days) = cal.map_or((12.0, 0.0), |c| (c.hour, c.days_passed));
         let data = game.data;
         let refs = game.world.placed;
-        let objects = self.objects(game, taken, actor, at);
+        let objects = self.objects(game, held, eligibility, at);
         // Of the seats and beds only: the idle markers are in the same list.
         let excluded = eligibility.excluded_casual(game, actor, objects.iter().map(|o| o.0));
         let flags = |r: FormId| refs.get(r).filter(|_| !excluded.contains(&r)).and_then(|p| data.furniture.get(&p.base)).copied();
-        let nearest = |want: u32| {
-            objects.iter().filter(|o| flags(o.0).is_some_and(|f| f & want != 0)).min_by(|a, b| dist(a.1, at.pos).total_cmp(&dist(b.1, at.pos))).copied()
+        let nearest = |want: u32, open: &dyn Fn(FormId) -> bool| {
+            objects
+                .iter()
+                .filter(|o| flags(o.0).is_some_and(|f| f & want != 0) && open(o.0))
+                .min_by(|a, b| dist(a.1, at.pos).total_cmp(&dist(b.1, at.pos)))
+                .copied()
         };
         let place = |pos: [f32; 3]| Some(Place { space: at.space, pos });
-        // Night: to bed, if there is one.
+        // Night: to bed, if there is one the actor may sleep in: unowned, its own or its
+        // faction's (`furniture::may_sleep_in`, #5582).
         if self.allowed.sleeping {
-            if let (Some(left), Some(bed)) = (Self::left(self.sleep.0, self.sleep.1, hour), nearest(furniture::SLEEP)) {
+            let bed = nearest(furniture::SLEEP, &|r| crate::furniture::may_sleep_in(game, actor, r));
+            if let (Some(left), Some(bed)) = (Self::left(self.sleep.0, self.sleep.1, hour), bed) {
                 return Choice { doing: Doing::Sleeping(bed.0), target: place(bed.1), heading: None, until: Until::Day(days + left / 24.0) };
             }
         }
@@ -605,7 +614,7 @@ impl Sandbox {
         // 2026-11-11 a seatless meal held the actor standing to the window's end].
         if self.allowed.eating {
             if let Some(left) = self.meals.iter().find_map(|&(start, hours)| Self::left(start, hours, hour)) {
-                if let Some(seat) = nearest(furniture::SIT).filter(|_| self.allowed.furniture) {
+                if let Some(seat) = nearest(furniture::SIT, &|_| true).filter(|_| self.allowed.furniture) {
                     return Choice { doing: Doing::Eating(Some(seat.0)), target: place(seat.1), heading: None, until: Until::Day(days + left / 24.0) };
                 }
                 self.seatless_meals += 1;
@@ -821,6 +830,10 @@ impl Sandbox {
 mod floors_tests;
 
 #[cfg(test)]
+#[path = "bed_ownership_tests.rs"]
+mod bed_ownership_tests;
+
+#[cfg(test)]
 mod game_settings_tests {
     use super::*;
     use fnv_esm::{LoadOrder, Schema};
@@ -918,7 +931,7 @@ mod game_settings_tests {
         with_game(|game, sandbox| {
             let elsewhere = Place { space: Space::Interior(0x900), pos: [0.0; 3] };
             for _ in 0..8 {
-                let next = sandbox.next(game, &NavGraph::default(), &BTreeMap::new(), ACTOR, elsewhere, &mut Eligibility::default());
+                let next = sandbox.next(game, &NavGraph::default(), &Held::default(), ACTOR, elsewhere, &mut Eligibility::default());
                 assert_eq!((next.doing, next.target), (Doing::Standing, None));
             }
         });
@@ -988,7 +1001,7 @@ mod game_settings_tests {
     fn nothing_open_rescans_within_live_integer_bounds() {
         with_game(|game, sandbox| {
             let delays = |sandbox: &mut Sandbox, game: &Game| {
-                let next = sandbox.next(game, &NavGraph::default(), &BTreeMap::new(), ACTOR, AT, &mut Eligibility::default());
+                let next = sandbox.next(game, &NavGraph::default(), &Held::default(), ACTOR, AT, &mut Eligibility::default());
                 assert_eq!(next.doing, Doing::Standing);
                 let Until::Time(at) = next.until else { panic!("expected a timed rescan") };
                 (at - game.time) as i32

@@ -179,6 +179,42 @@ if stored:
             self.assertEqual(self.run_child(read)["home_files"], ["NVForever.ini"],
                              "a later launch of the run reads what the earlier one stored")
 
+    def test_launch_naming_no_home_gets_a_fresh_one_of_its_own(self):
+        # #4379: a launch whose scenarios set no NVFOREVER_HOME ran in the machine's own home,
+        # so the player's NVForever.ini (a stored borderless full screen) decided the run.
+        # Now it gets a home of its own in the out folder, emptied at each run, and the
+        # NVFOREVER_HOME of the runner's own environment never reaches the game.
+        player = self.root / "player home"
+        player.mkdir()
+        (player / "NVForever.ini").write_text("[Settings]\nborderless=on\n", encoding="utf-8")
+        launch = self.launch({"NVF_SMOKE_SELFTEST_STORE": "borderless=off"})
+        with mock.patch.dict(os.environ, {"NVFOREVER_HOME": str(player)}):
+            for run in range(2):
+                self.env = runner.Env(repo=self.repo, out=self.out, exe=self.exe, data="owned data", fnvtool=None)
+                receipt = self.run_child(launch)
+                self.assertEqual(receipt["home"], "launch-homes/game-env", "a home of the launch's own")
+                self.assertIn(receipt["home_files"], (None, []), f"run {run + 1} starts in an empty home")
+                self.assertEqual((self.out / "launch-homes" / "game-env" / "NVForever.ini").read_text(encoding="utf-8"),
+                                 "borderless=off", "the game wrote into its own home")
+        self.assertEqual((player / "NVForever.ini").read_text(encoding="utf-8"), "[Settings]\nborderless=on\n",
+                         "the player's home is neither read nor written")
+        self.assertEqual(sorted(p.name for p in player.iterdir()), ["NVForever.ini"])
+        self.assertIn("NVFOREVER_HOME=launch-homes/game-env",
+                      (self.out / "game-env.cmd.txt").read_text(encoding="utf-8"), "the command file names it")
+
+    def test_launch_homes_are_not_shared_between_launches(self):
+        suite = load_text("\n".join(
+            f'[[scenario]]\nname = "{n}"\npaths = ["tools/smoke/"]\nargs = ["--play", "--x{i}"]\nrun_seconds = 1'
+            for i, n in enumerate(["one", "two"])))
+        homes = [runner.launch_home(x) for x in plan(suite, suite.scenarios)]
+        self.assertEqual(homes, ["launch-homes/one", "launch-homes/two"])
+
+    def test_empty_home_still_means_no_home(self):
+        # `NVFOREVER_HOME = ""` (settings-reopen, the tiles tours) asks for no home at all.
+        receipt = self.run_child(self.launch({"NVFOREVER_HOME": ""}))
+        self.assertEqual(receipt["home"], "")
+        self.assertFalse((self.out / "launch-homes").exists())
+
     def test_relative_home_is_emptied_once_per_run(self):
         home = self.out / "own-home"
         home.mkdir()

@@ -25,6 +25,9 @@ mod nav_presence;
 #[path = "carry/use_weapon_heading.rs"]
 mod use_weapon_heading;
 
+#[path = "carry/door_swing_goal.rs"]
+mod door_swing_goal;
+
 // ---- plugin builders ---------------------------------------------------------------
 
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
@@ -924,7 +927,7 @@ fn a_co_op_speaker_is_not_pushed_apart_or_aside() {
     s.ai.agents.get_mut(&other).unwrap().walker.feet = [at[0] + 1.0, at[1], at[2]];
     open_conversation(&mut s, R_RADIUS);
     for _ in 0..20 {
-        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &std::collections::HashMap::new());
     }
     assert_eq!(s.feet(R_RADIUS), at, "the speaker was pushed apart");
     assert!(!s.ai.stands(&s.game, actor));
@@ -954,13 +957,29 @@ fn keep_apart_tells_the_game_where_it_moved_an_actor() {
     let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
     stack_two(&mut s);
     for _ in 0..20 {
-        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &std::collections::HashMap::new());
     }
     for id in [R_RADIUS, R_TO_CHAIR] {
         let (feet, pos) = (s.feet(id), s.game.world.peek(FormId(id)).unwrap().pos);
         assert!(dist(feet, pos) < 1e-3, "{id:08X}: the AI has it at {feet:?}, the game at {pos:?}");
     }
     assert!(dist(s.feet(R_RADIUS), s.feet(R_TO_CHAIR)) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "not pushed apart");
+}
+
+/// `Ai::keep_apart` keeps a wide creature its own width apart: the two stacked actors end
+/// up the widths they were given apart, not twice the ordinary radius (#2535).
+#[test]
+fn keep_apart_keeps_wide_creatures_their_widths_apart() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
+    stack_two(&mut s);
+    // A Radscorpion's and a Giant Radscorpion's scaled BBX half-widths (physics.md §6.8).
+    let widths = std::collections::HashMap::from([(R_RADIUS, 42.336), (R_TO_CHAIR, 70.56)]);
+    for _ in 0..20 {
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &widths);
+    }
+    let gap = dist(s.feet(R_RADIUS), s.feet(R_TO_CHAIR));
+    assert!((gap - (42.336 + 70.56)).abs() < 1.0, "{gap}");
 }
 
 /// An actor with ACBS Not Pushable is not moved by `Ai::keep_apart`; the other one is moved
@@ -974,7 +993,7 @@ fn keep_apart_does_not_move_a_not_pushable_actor() {
     s.game.other.acbs_flags.insert(base, 1 << 27); // ACBS bit 27, Not Pushable (actor-fields.md §1)
     assert!(s.game.not_pushable(FormId(R_RADIUS)));
     for _ in 0..20 {
-        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &std::collections::HashMap::new());
     }
     assert_eq!(s.feet(R_RADIUS), at, "the Not Pushable actor was pushed apart");
     assert!(dist(s.feet(R_TO_CHAIR), at) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "the other was not moved clear");
@@ -1411,6 +1430,115 @@ fn open_locked_in_place_door_allows_arrival_despite_script_refusal() {
         assert_eq!(s.game.world.global(FormId(0x807)).unwrap(), 1.0, "the refusal block ran once");
         assert!(s.game.world.peek(door).unwrap().open);
         assert!(s.game.world.lock_of(door).unwrap().locked);
+    }
+}
+
+/// The fixture with `source` compiled as the script of door M1, locked at level 255
+/// with no key and placed as a door that opens in place across cell A (#8055).
+fn fixture_with_locked_scripted_m1(source: &str) -> Fixture {
+    use fnv_game::data::Compiled;
+    use fnv_script::compile::{compile, env::LoadOrderIndex};
+    use fnv_script::unit::{Header, ScriptKind, ScriptUnit, UnitOwner};
+    let mut f = fixture();
+    let plugins = vec![Plugin::parse(&plugin_bytes(), "Carry.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let names = LoadOrderIndex::build(&lo, &[]);
+    let c = compile(source, &f.data.table, &names.env(0), None);
+    assert_eq!(c.errors().count(), 0, "{:?}", c.diags);
+    let decoded = fnv_script::decode(&c.bytes, &f.data.table);
+    assert_eq!(decoded.report.raw_total(), 0);
+    let script = FormId(0xF00);
+    let unit = ScriptUnit {
+        plugin: "Carry.esm".into(), owner: UnitOwner::Script { form: script.0 }, kind: ScriptKind::Object,
+        header: Header { ref_count: c.refs.len() as u32, compiled_size: c.bytes.len() as u32, variable_count: c.variables.len() as u32, flags: 0 },
+        variables: c.variables, refs: c.refs, has_scda: true, bytes: c.bytes, source: Some(source.into()),
+    };
+    let index = f.data.units.len();
+    let compiled = Compiled::new(unit, decoded.program, 0);
+    f.data.unit_by_key.insert(compiled.key(), index);
+    f.data.units.push(compiled);
+    f.data.scripts.insert(script, index);
+    f.data.form_script.insert(FormId(SCRIPT_DOOR_BASE), script);
+    let placed = f.refs.refs.get_mut(&FormId(M1)).unwrap();
+    placed.base = FormId(SCRIPT_DOOR_BASE);
+    placed.lock = Some(fnv_sim::refs::Lock { level: 255, key: None, leveled: false });
+    f
+}
+
+fn sim_with_locked_m1<'a>(f: &'a Fixture, actors: &[u32]) -> Sim<'a> {
+    let mut s = sim(f, actors);
+    s.nav.set_in_place_doors(vec![fnv_nav::InPlaceDoor {
+        door: M1, space: A, position: [200.0, 200.0, 0.0],
+        rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0,
+        bounds: ([-4.0, -200.0, 0.0], [4.0, 200.0, 200.0]),
+    }], |_| Some(DoorLock { level: 255, key: None }));
+    s.ai.apply_door_locks(&mut s.game, &mut s.nav);
+    s
+}
+
+/// #8055: a locked door (level 255, no key) whose own OnActivate block activates it for
+/// one actor by name (`IsActionRef TravellerRef`, as VMcCarranSilusDoorSCRIPT does for
+/// Lt. Boyd) is open to that actor's paths and lets it through at the door, the lock
+/// kept; an actor it names under a condition that is false now (a variable) and an
+/// actor it does not name stay shut out, as before. Synthetic data.
+#[test]
+fn a_locked_door_whose_script_admits_an_actor_by_name_lets_only_that_actor_through() {
+    let source = "scn AdmitByNameDoor\nbegin OnActivate\nif IsActionRef TravellerRef || IsActionRef player\nActivate\nelseif IsActionRef LodgerRef && TestGlobal == 1\nActivate\nendif\nend\n";
+    for (actor, global, through) in [(R_TRAVEL, 0.0, true), (R_IN, 0.0, false), (R_IN, 1.0, true)] {
+        let f = fixture_with_locked_scripted_m1(source);
+        let mut s = sim_with_locked_m1(&f, &[actor]);
+        s.game.world.set_global(FormId(0x807), global).unwrap();
+        let door = FormId(M1);
+        assert_eq!(s.game.door_script_admits(FormId(actor), door), through, "{actor:#x} global {global}");
+        s.run(60.0);
+        let events = s.events(actor);
+        if through {
+            assert!(events.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{actor:#x} global {global}: {events:?}");
+            assert!(!events.iter().any(|e| matches!(e, AiEvent::DoorRefused { .. } | AiEvent::Unreachable { .. })), "{actor:#x} global {global}: {events:?}");
+            assert_eq!(s.ai.agents[&FormId(actor)].walker.space, B, "{actor:#x} global {global}");
+        } else {
+            assert!(events.iter().any(|e| matches!(e, AiEvent::Unreachable { .. })), "{actor:#x} global {global}: {events:?}");
+            assert!(!events.iter().any(|e| matches!(e, AiEvent::Arrived { .. } | AiEvent::Door { .. })), "{actor:#x} global {global}: {events:?}");
+            assert_eq!(s.ai.agents[&FormId(actor)].walker.space, A, "{actor:#x} global {global}");
+        }
+        assert!(s.game.world.lock_of(door).unwrap().locked, "the lock stays");
+    }
+}
+
+/// #8055: what counts as a block admitting an actor by name, read without running it.
+/// The guard of an `Activate` must name the actor and not be false for it; a condition
+/// the read cannot know (a function other than the action-reference tests) is left to
+/// the block at the door; a block that lets in everyone but the player names no one and
+/// does not count; an `Activate` after a `Return` the actor takes is never reached.
+#[test]
+fn door_script_admits_reads_the_guards_of_activate() {
+    let (traveller, lodger) = (FormId(R_TRAVEL), FormId(R_IN));
+    let cases: &[(&str, bool, bool)] = &[
+        // GetActionRef compared, either side.
+        ("begin OnActivate\nif GetActionRef == TravellerRef\nActivate\nendif\nend\n", true, false),
+        ("begin OnActivate\nif LodgerRef == GetActionRef\nActivate\nendif\nend\n", false, true),
+        // The Else of a test that names the actor and comes out false for it.
+        ("begin OnActivate\nif IsActionRef TravellerRef == 0\nreturn\nelse\nActivate\nendif\nend\n", true, false),
+        // A Return the others take, then the Activate.
+        ("begin OnActivate\nif IsActionRef TravellerRef == 0\nreturn\nendif\nActivate\nend\n", true, false),
+        // An unknown function beside the name: left to the block at the door.
+        ("begin OnActivate\nif IsActionRef LodgerRef && GetDead == 0\nActivate\nendif\nend\n", false, true),
+        // Everyone but the player: no one is named.
+        ("begin OnActivate\nif IsActionRef player == 0\nActivate\nendif\nend\n", false, false),
+        // The block's own parameter.
+        ("begin OnActivate TravellerRef\nActivate\nend\n", true, false),
+        // An Activate with the run-on-activate flag, or for someone else, is no block's own.
+        ("begin OnActivate\nif IsActionRef TravellerRef\nActivate TravellerRef 1\nendif\nend\n", false, false),
+        ("begin OnActivate\nif IsActionRef TravellerRef\nActivate player\nendif\nend\n", false, false),
+        // No Activate at all.
+        ("begin OnActivate\nif IsActionRef TravellerRef\nset TestGlobal to 1\nendif\nend\n", false, false),
+    ];
+    for &(body, t, l) in cases {
+        let source = format!("scn AdmitReadDoor\n{body}");
+        let f = fixture_with_locked_scripted_m1(&source);
+        let s = sim_with_locked_m1(&f, &[]);
+        assert_eq!(s.game.door_script_admits(traveller, FormId(M1)), t, "traveller: {body}");
+        assert_eq!(s.game.door_script_admits(lodger, FormId(M1)), l, "lodger: {body}");
     }
 }
 
@@ -3331,7 +3459,7 @@ fn scheduled_meals_keep_their_configured_duration_bounds() {
         assert_eq!(rolled, hours);
         let mut choose = |hour| {
             set_clock(&mut s, hour, 5.7);
-            sandbox.next(&s.game, &s.nav, &BTreeMap::new(), actor, at, &mut Eligibility::default()).doing
+            sandbox.next(&s.game, &s.nav, &fnv_ai::furniture::Held::default(), actor, at, &mut Eligibility::default()).doing
         };
         assert_eq!(choose(start + hours - 0.01), Doing::Eating(Some(FormId(CHAIR_C))));
         assert!(!matches!(choose(start + hours + 0.01), Doing::Eating(_)));
@@ -8727,6 +8855,151 @@ fn a_target_moving_on_the_ground_is_never_out_of_reach() {
         reach_fight(&mut s, at, 0.5);
     }
     assert!(reach_events(&s).is_empty(), "{:?}", s.events(R_SB_NOTHING));
+}
+
+// ---- #5544: what others hold, and idle markers off the sandbox ---------------------
+
+/// The player on `chair` (state 3, seated), or up again.
+fn player_on(s: &mut Sim, chair: Option<u32>) {
+    use fnv_game::game::FurnitureUse;
+    let using = chair.map(|c| FurnitureUse { reference: FormId(c), marker_id: 14, state: 3 });
+    s.game.set_furniture_use(FormId::PLAYER_REF, using);
+}
+
+/// The chair the player sits in is not a sandboxer's to choose (#5544: it walked to it,
+/// was refused, and stood by the player asking again for the whole meal). Once the
+/// player is up, the meal is on it.
+#[test]
+fn a_sandboxer_does_not_choose_the_chair_the_player_sits_in() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_ALL]);
+    set_clock(&mut s, 16.5, 5.7);
+    s.run(20.0);
+    let at = lunch(&s, R_SB_ALL);
+    player_on(&mut s, Some(CHAIR_C));
+    set_clock(&mut s, at, 5.7);
+    let did = through_a_seatless_meal(&mut s, R_SB_ALL, 300);
+    assert!(!did.iter().any(|d| d.furniture() == Some(FormId(CHAIR_C))), "{did:?}");
+    assert_eq!(s.ai.furniture_of(FormId(R_SB_ALL)), None);
+    player_on(&mut s, None);
+    let actor = FormId(R_SB_ALL);
+    for _ in 0..240 {
+        if s.ai.agents[&actor].using.is_some() {
+            break;
+        }
+        s.run(1.0);
+    }
+    assert_eq!(s.ai.agents[&actor].using, Some(FormId(CHAIR_C)), "{:?}", doings(&s, R_SB_ALL));
+}
+
+/// A package that names the chair the player sits in does not give it (Sleep and Eat
+/// search through the same `Ai::held`).
+#[test]
+fn an_arriving_actor_is_not_given_the_chair_the_player_sits_in() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TO_CHAIR]);
+    player_on(&mut s, Some(CHAIR_C));
+    let arr = s.ai.arrive(&mut s.game, &s.nav, FormId(R_TO_CHAIR), &|_| true).expect("put at its place");
+    assert_eq!(arr.furniture, None);
+    assert_eq!(s.ai.furniture_of(FormId(R_TO_CHAIR)), None);
+}
+
+/// Every marker of the chair's model a seat of its own: a bench of `seats`.
+struct Bench(usize);
+
+impl FurnitureFacts for Bench {
+    fn marker_ids(&self, _: FormId) -> Option<&[u8]> {
+        Some(&[14, 14, 14][..self.0])
+    }
+    fn fit(&self, _: ActorKind, _: &str, _: FormId) -> Fit {
+        Fit::Supported
+    }
+    fn users_at_once(&self, _: FormId) -> usize {
+        self.0
+    }
+}
+
+/// A bench takes as many as it has seats (#5544: one actor locked every bench): the
+/// sandboxer eats beside the one on it; the player taking the second seat fills it.
+#[test]
+fn a_bench_is_shared_up_to_its_seats() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TO_CHAIR]);
+    s.ai.set_furniture_facts(Arc::new(Bench(2)));
+    set_clock(&mut s, 16.5, 5.7);
+    s.run(30.0);
+    assert_eq!(s.ai.agents[&FormId(R_TO_CHAIR)].using, Some(FormId(CHAIR_C)));
+    let actor = FormId(R_SB_ALL);
+    s.ai.add(&s.game, actor).unwrap();
+    s.run(20.0);
+    let at = lunch(&s, R_SB_ALL);
+    // The player in the second seat: full, no meal.
+    player_on(&mut s, Some(CHAIR_C));
+    set_clock(&mut s, at, 5.7);
+    let did = through_a_seatless_meal(&mut s, R_SB_ALL, 120);
+    assert!(!did.iter().any(|d| d.furniture() == Some(FormId(CHAIR_C))), "{did:?}");
+    // Up again: the second seat is the sandboxer's, beside the one still on the bench.
+    player_on(&mut s, None);
+    for _ in 0..240 {
+        if s.ai.agents[&actor].using.is_some() {
+            break;
+        }
+        s.run(1.0);
+    }
+    assert_eq!(s.ai.agents[&actor].using, Some(FormId(CHAIR_C)), "{:?}", doings(&s, R_SB_ALL));
+    assert_eq!(s.ai.agents[&FormId(R_TO_CHAIR)].using, Some(FormId(CHAIR_C)));
+}
+
+/// Two sandboxers whose only choice is one idle marker never hold it together, through
+/// their choices as well as on arrival (#5499's reservation; #5544 asked for it).
+#[test]
+fn two_sandboxers_never_hold_one_idle_marker_together() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_SB_MARKERS_1, R_SB_MARKERS_2]);
+    let marker = FormId(IDLE_C);
+    let mut held_by = Vec::new();
+    for _ in 0..480 {
+        s.run(0.5);
+        let at: Vec<u32> = [R_SB_MARKERS_1, R_SB_MARKERS_2].into_iter().filter(|r| s.ai.idle_marker(&s.game, FormId(*r)) == Some(marker)).collect();
+        assert!(at.len() < 2, "both hold the marker");
+        held_by.extend(at);
+    }
+    assert!(!held_by.is_empty(), "nobody used the marker");
+}
+
+/// A patrol point that is an idle marker, with an idle time: waiting there the actor
+/// faces the marker's way and stands at it for the engine's idles (`Ai::idle_marker`);
+/// walking on, it no longer does (#5544).
+#[test]
+fn a_patrol_waiting_at_an_idle_marker_stands_at_it() {
+    let mut f = fixture();
+    let m2 = f.refs.refs.get_mut(&FormId(M2)).unwrap();
+    m2.base = FormId(IDLE_MARKER);
+    m2.rot[2] = 0.75;
+    let mut s = sim(&f, &[R_PATROL]);
+    let actor = FormId(R_PATROL);
+    let mut heading = None;
+    for _ in 0..120 {
+        s.run(0.5);
+        if let Some(m) = s.ai.idle_marker(&s.game, actor) {
+            assert_eq!(m, FormId(M2));
+            heading = Some(s.ai.agents[&actor].walker.heading);
+        } else if heading.is_some() {
+            break;
+        }
+    }
+    // Turned to the marker's way by the end of the wait (`face_heading`).
+    let heading = heading.unwrap_or_else(|| panic!("never stood at the marker: {:?}", s.events(R_PATROL)));
+    assert!((heading - 0.75).abs() < 0.01, "{heading}");
+    assert!(s.events(R_PATROL).iter().any(|e| matches!(e, AiEvent::PatrolWait { patrol_point, .. } if patrol_point.0 == M2)));
+    assert_eq!(s.ai.idle_marker(&s.game, actor), None);
+    // A point that is no idle marker shows none while waited at.
+    let f = fixture();
+    let mut s = sim(&f, &[R_PATROL]);
+    for _ in 0..120 {
+        s.run(0.5);
+        assert_eq!(s.ai.idle_marker(&s.game, actor), None);
+    }
 }
 
 // ---- ITR's SetNoWeaponSearch and SetPreventWeaponSwitch (#7379) ---------------------

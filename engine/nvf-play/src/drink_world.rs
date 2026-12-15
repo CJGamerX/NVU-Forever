@@ -228,7 +228,7 @@ pub fn contest_view(bar: &Bar, drinkers: usize, phys: Option<&mut PhysState>) ->
 /// What blocks the win camera: everything but the layers characters pass through and
 /// actors' hit volumes.
 fn filter() -> Filter {
-    Filter { exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() }
+    Filter { exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() }
 }
 
 /// From `look_at` towards `camera`: the direction and how far out the camera may stand,
@@ -285,7 +285,7 @@ fn started(
             Some(p) => crate::slots::seat::stand_player(p, &mut player, [feet[0], feet[1]], feet[2], heading),
             None => warn!("drink world: no physics: the player is not moved to the mark"),
         }
-        let pov = control.pov;
+        let pov = world.at.map_or(control.pov, |a| a.pov);
         control.weapon_out = false;
         control.pov = Pov::Third;
         let players = s.drinkers.iter().enumerate().filter(|(_, d)| matches!(d.who, Who::Player(_))).fold(0u8, |m, (i, _)| m | 1 << i);

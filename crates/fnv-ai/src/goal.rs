@@ -882,14 +882,17 @@ pub fn on_reachable_floor(reach: f32, dz: f32) -> bool {
 /// - for an Eat package, the nearest seat within 256 units [documented: "sitting down
 ///   if furniture is available", Eat Package; the distance is our choice].
 ///
-/// Furniture given to another actor (`taken`: furniture to its user) is left alone.
+/// Furniture others hold (`held`, [`crate::Ai::held`]: kept for another actor, or the
+/// player or another actor is on it) is left alone, but for a bench's free seat (#5544),
+/// and so is a bed searched for that someone else owns (#5582); a bed the package names
+/// or links to is used whoever owns it.
 /// Sandbox and Wander packages choose for themselves (`crate::sandbox`). What the actor
 /// has no clips for is not given; what is searched for is not a cross either, what is
 /// named or linked may be ([`crate::furniture`]).
-pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId, FormId>, actor: FormId, def: &PackageDef, at: Place, eligibility: &mut crate::furniture::Eligibility) -> Option<FormId> {
+pub fn package_furniture(game: &Game, held: &crate::furniture::Held, actor: FormId, def: &PackageDef, at: Place, eligibility: &mut crate::furniture::Eligibility) -> Option<FormId> {
     let refs = game.world.placed;
     let flags = |r: FormId| refs.get(r).and_then(|p| game.data.furniture.get(&p.base)).copied();
-    let free = |r: &FormId| taken.get(r).is_none_or(|a| *a == actor);
+    let free = |r: &FormId| held.open(game, eligibility, *r);
     let loc = def.location?;
     // The package's place as one reference: a specific one, or the actor's linked
     // reference [observed: the crucified Powder Gangers of Nipton (vNiptonSurvivorCrucifix
@@ -929,5 +932,8 @@ pub fn package_furniture(game: &Game, taken: &std::collections::BTreeMap<FormId,
         })
         .collect();
     let excluded = eligibility.excluded_casual(game, actor, near.iter().map(|x| x.1));
-    near.into_iter().filter(|x| !excluded.contains(&x.1)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
+    // A bed searched for is one the actor may sleep in (`furniture::may_sleep_in`, #5582);
+    // a seat of an Eat package is not held to its owner.
+    let open = |r: FormId| want != furniture::SLEEP || crate::furniture::may_sleep_in(game, actor, r);
+    near.into_iter().filter(|x| !excluded.contains(&x.1) && open(x.1)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1)
 }

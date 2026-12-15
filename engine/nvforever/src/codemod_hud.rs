@@ -532,6 +532,7 @@ pub fn drive_codemod_hud(
                     state.elements_spawned += 1;
                 }
                 Phase2b1Command::UpdateBar { owner, token, spec } => {
+                    crate::codemod_probe::add(crate::codemod_probe::K::BarUpdates, 1);
                     if let Some(entry) = state.elements.get_mut(&(owner, token)) {
                         entry.remaining_ttl = spec.ttl_secs;
                         if let Ok((mut node, mut bg, mut border, mut z)) =
@@ -556,10 +557,17 @@ pub fn drive_codemod_hud(
                             match (refs.label_entity, spec.label.as_ref()) {
                                 (Some(label_e), Some(new_label)) => {
                                     if let Ok((mut txt, _, _, _)) = text_q.get_mut(label_e) {
+                                        if crate::codemod_probe::on() {
+                                            crate::codemod_probe::add(crate::codemod_probe::K::BarLabelWrites, 1);
+                                            if txt.0 == *new_label {
+                                                crate::codemod_probe::add(crate::codemod_probe::K::BarLabelSame, 1);
+                                            }
+                                        }
                                         txt.0 = new_label.clone();
                                     }
                                 }
                                 (None, Some(new_label)) => {
+                                    crate::codemod_probe::add(crate::codemod_probe::K::BarLabelSpawns, 1);
                                     let label_e = commands
                                         .spawn((
                                             Text::new(new_label.clone()),
@@ -577,6 +585,7 @@ pub fn drive_codemod_hud(
                                     refs.label_entity = Some(label_e);
                                 }
                                 (Some(label_e), None) => {
+                                    crate::codemod_probe::add(crate::codemod_probe::K::BarLabelRemoves, 1);
                                     commands.entity(label_e).try_despawn();
                                     refs.label_entity = None;
                                 }
@@ -599,6 +608,7 @@ pub fn drive_codemod_hud(
                     state.elements_spawned += 1;
                 }
                 Phase2b1Command::UpdateText { owner, token, spec } => {
+                    crate::codemod_probe::add(crate::codemod_probe::K::TextUpdates, 1);
                     if let Some(entry) = state.elements.get_mut(&(owner, token)) {
                         entry.remaining_ttl = spec.ttl_secs;
                         if let Ok((mut node, _, _, mut z)) = node_q.get_mut(entry.entity) {
@@ -609,6 +619,9 @@ pub fn drive_codemod_hud(
                         if let Ok((mut txt, mut font, mut color, mut layout)) =
                             text_q.get_mut(entry.entity)
                         {
+                            if crate::codemod_probe::on() && txt.0 == spec.text {
+                                crate::codemod_probe::add(crate::codemod_probe::K::TextSame, 1);
+                            }
                             txt.0 = spec.text;
                             font.font_size = FontSize::Px(spec.font_size);
                             color.0 = rgba_to_color(spec.color);

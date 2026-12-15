@@ -76,8 +76,23 @@ use crate::graphics::Graphics;
 use crate::memory_budget::MemoryBudget;
 use crate::stress_sample::LoadedCounts;
 use crate::upscaler::{UpscaleDrawn, UpscalerStatus};
+#[cfg(test)]
+pub(crate) use draw::{
+    default_offset_vh, measured_panel_footprint_px, panel_rect_from_offset_vh, resolve_panel_offset,
+};
+#[cfg(test)]
+pub(crate) use readings::{FrameReading, Upscale};
 pub use readings::{Low, Rows};
-use readings::{Frames, Readings};
+use readings::Frames;
+pub(crate) use readings::Readings;
+
+/// Viewport-space pixel obstacle rectangles published by visible touch controls so the
+/// overlay evaluates its full panel footprint against all HUD buttons [#7982].
+#[derive(Resource, Default, Debug, Clone, PartialEq)]
+pub(crate) struct TouchHudObstacles {
+    pub(crate) window_size: Vec2,
+    pub(crate) rects: Vec<Rect>,
+}
 
 /// Whether the overlay is shown, and its rows.
 #[derive(Resource, Clone, Copy, Debug, Default)]
@@ -437,11 +452,14 @@ struct Drawn {
     kit: Option<draw::Kit>,
     width: f32,
     rgb: [u8; 3],
+    offset_vh: (f32, f32),
+    view_size: Vec2,
+    obstacles: TouchHudObstacles,
     graph: Option<Handle<Image>>,
     columns: Vec<f32>,
 }
 
-/// Set the panel again when the readings or the switches changed, or the HUD colour did
+/// Set the panel again when the readings, switches, HUD colour, or touch HUD layout changed
 /// (the settings page's colour rows: `nvf_play::ui_colour`).
 #[allow(clippy::too_many_arguments)]
 fn draw(
@@ -453,14 +471,29 @@ fn draw(
     formats: Option<Res<CompressedImageFormatSupport>>,
     panels: Query<Entity, With<draw::PanelRoot>>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    touch_obstacles: Option<Res<TouchHudObstacles>>,
     mut drawn: Local<Drawn>,
 ) {
     let rgb = nvf_play::interface::hud_rgb();
-    if !overlay.dirty && (!counter.show || rgb == drawn.rgb) {
+    let window_size = windows
+        .single()
+        .ok()
+        .map(|w| Vec2::new(w.width().max(32.0), w.height().max(32.0)))
+        .or_else(|| touch_obstacles.as_deref().map(|o| o.window_size))
+        .unwrap_or(Vec2::new(1280.0, 720.0));
+    let current_obstacles = touch_obstacles.as_deref().cloned().unwrap_or_default();
+    let layout_changed = current_obstacles != drawn.obstacles
+        || (window_size - drawn.view_size).length_squared() > 0.25;
+    // The Menu Font row changed the letters: the kit made again, the panel set again.
+    let letters = nvf_play::vector_font::letters();
+    let new_letters = drawn.kit.as_ref().is_some_and(|k| k.letters != letters);
+    if !overlay.dirty && !(counter.show && new_letters) && (!counter.show || (rgb == drawn.rgb && !layout_changed)) {
         return;
     }
     overlay.dirty = false;
     drawn.rgb = rgb;
+    drawn.view_size = window_size;
+    drawn.obstacles = current_obstacles;
     if std::mem::take(&mut overlay.fresh) {
         drawn.width = 0.0;
     }
@@ -471,13 +504,16 @@ fn draw(
         return;
     }
     // Font 7 once there is game data to read it from; Bevy's font until then.
-    if drawn.kit.as_ref().is_none_or(|k| !k.had_data && data.is_some()) {
+    if drawn.kit.as_ref().is_none_or(|k| (!k.had_data && data.is_some()) || k.letters != letters) {
         drawn.kit = Some(draw::Kit::load(data.as_deref(), &mut images, formats.as_deref()));
     }
     let rows = readings::rows(&overlay.readings, &counter.rows);
-    let Drawn { kit, width, graph, columns, .. } = &mut *drawn;
+    let Drawn { kit, width, offset_vh, obstacles, graph, columns, .. } = &mut *drawn;
     let Some(kit) = kit else { return };
     let measured = draw::measure(kit, &rows, width);
+    let scale = nvf_play::interface::ui_scale();
+    let panel_size_px = draw::panel_footprint_px(kit, &rows, *width, scale, window_size);
+    *offset_vh = draw::resolve_panel_offset(panel_size_px, scale, window_size, &obstacles.rects);
     // The frame graph: its image as many pixels as the row is on screen, its pixels
     // written again now (`graph`: twice a second, with the readings).
     let graph = rows.iter().any(|r| r.graph).then(|| {
@@ -497,7 +533,7 @@ fn draw(
         }
         handle
     });
-    draw::spawn(&mut commands, kit, &rows, &measured, *width, graph);
+    draw::spawn(&mut commands, kit, &rows, &measured, *width, graph, *offset_vh, &mut images);
 }
 
 #[cfg(test)]

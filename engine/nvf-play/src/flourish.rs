@@ -203,6 +203,24 @@ enum Part {
     Words,
     Glyph,
     Rule,
+    /// The rule in vector with Sharp on: its picture tinted and drawn out as [`Part::Rule`]
+    /// is, with no fill.
+    Line,
+}
+
+/// The rule's height (the game's font: a fill this high).
+const RULE_H: f32 = 2.0;
+
+/// The rule with Sharp on, `w` long: the kit's line, square-ended with the dark glow.
+fn sharp_rule(w: f32) -> crate::vector_menu::Drawing {
+    crate::vector_menu::Drawing::new(w, crate::vector_menu::LINE).hline(0.0, w, 0.0)
+}
+
+/// The words' face with Sharp on: the casino faces' entry (font 7) in the sharp letters
+/// (`crate::vector_font::screen_face`) at the title's 1.6 times, as [`CasinoFaces`]' title.
+fn sharp_title(faces: &CasinoFaces, images: &Assets<Image>) -> crate::interface::Face {
+    let entry = crate::vector_font::screen_face(faces.faces.entry.clone(), crate::start_menu::FONT, images);
+    crate::interface::scaled_face(&entry, 1.6)
 }
 
 /// What stamps are drawn with: the pictures read so far and the ring.
@@ -294,7 +312,17 @@ fn show(
             }
         };
         let ring = kit.ring.get_or_insert_with(|| images.add(ring_image(128))).clone();
-        let title = &faces.title;
+        // Sharp: the words in the sharp letters at the title's size (`sharp_title`) and the line
+        // under them in vector (below) [design: "check all box UIs
+        // and make sure they have their Sharp font version"]. The game's font keeps upstream's.
+        let sharp = crate::vector_menu::on();
+        let sharp_face;
+        let title = if sharp {
+            sharp_face = sharp_title(faces, &images);
+            &sharp_face
+        } else {
+            &faces.title
+        };
         let words_w = title.font.width(&f.text);
         let glow = amber(255.0).with_alpha(0.0);
         let x0 = (CARD - ICON) / 2.0;
@@ -319,7 +347,15 @@ fn show(
                         }
                     });
                     let rw = words_w + 60.0;
-                    card.spawn((at((CARD - rw) / 2.0, ICON + 66.0, rw, 2.0), BackgroundColor(glow), UiTransform::default(), Part::Rule));
+                    if sharp {
+                        // The kit's line on the rule's middle, its picture drawn out from the
+                        // middle as the rule is (`Part::Line`).
+                        let (x, y) = ((CARD - rw) / 2.0, ICON + 66.0 + RULE_H / 2.0 - crate::vector_menu::LINE / 2.0);
+                        let line = crate::vector_menu::spawn(card, &sharp_rule(rw), x, y, glow, &mut images);
+                        card.commands_mut().entity(line).insert((UiTransform::default(), Part::Line));
+                    } else {
+                        card.spawn((at((CARD - rw) / 2.0, ICON + 66.0, rw, 2.0), BackgroundColor(glow), UiTransform::default(), Part::Rule));
+                    }
                 });
             });
         let names = f.kind.sounds();
@@ -364,6 +400,7 @@ fn animate(
             Part::Words => (lit(p.alpha), Some(UiTransform { translation: Val2::new(crate::interface::u(0.0), crate::interface::u(p.dy * 0.5)), scale: Vec2::splat(p.words.max(0.0)), ..default() })),
             Part::Glyph => (lit(p.alpha), None),
             Part::Rule => (lit(0.8 * p.alpha), Some(UiTransform { translation: Val2::new(crate::interface::u(0.0), crate::interface::u(p.dy * 0.5)), scale: Vec2::new(p.rule, 1.0), ..default() })),
+            Part::Line => (lit(0.8 * p.alpha), Some(UiTransform { translation: Val2::new(crate::interface::u(0.0), crate::interface::u(p.dy * 0.5)), scale: Vec2::new(p.rule, 1.0), ..default() })),
         };
         if let (Some(mut t), Some(l)) = (transform, look) {
             *t = l;
@@ -425,6 +462,18 @@ mod tests {
         // Its ring bursts as it comes.
         assert!(pose(kind, 0.1).ring.is_some());
         assert!(pose(kind, RING + 0.01).ring.is_none());
+    }
+
+    #[test]
+    fn the_sharp_rule_is_the_kits_line_on_the_rules_middle() {
+        use crate::vector_menu::LINE;
+        let d = sharp_rule(300.0);
+        assert_eq!(d.size, Vec2::new(300.0, LINE));
+        let crate::vector_hud::Form::Rect(r) = &d.parts[0].form else { panic!("a line is a rectangle") };
+        assert_eq!(*r, Rect::new(0.0, 0.0, 300.0, LINE));
+        // Set LINE / 2 over the rule's middle: its middle is the rule's.
+        let top = ICON + 66.0 + RULE_H / 2.0 - LINE / 2.0;
+        assert!((top + LINE / 2.0 - (ICON + 66.0 + 1.0)).abs() < 1e-4);
     }
 
     #[test]

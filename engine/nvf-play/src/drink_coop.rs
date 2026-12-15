@@ -687,6 +687,7 @@ fn open_page(
     mut page: ResMut<StakePage>,
     mut coop: ResMut<DrinkCoop>,
     screen: Res<DrinkScreen>,
+    world: Option<Res<crate::drink_world::DrinkWorld>>,
     state: Res<State<PlayState>>,
     mut next: ResMut<NextState<PlayState>>,
     tables: Option<Res<Tables>>,
@@ -697,7 +698,7 @@ fn open_page(
             info!("drink coop: the bottle {:08X} is used with the extra co-op games off: nothing opens", a.bottle);
             continue;
         }
-        if page.0.is_some() || screen.0.is_some() || coop.busy() || coop.invited.is_some() || *state.get() != PlayState::Playing {
+        if page.0.is_some() || screen.0.is_some() || coop.busy() || coop.invited.is_some() || world.as_deref().is_some_and(|w| w.at.is_some()) || *state.get() != PlayState::Playing {
             continue;
         }
         let funds = caps_of(&mut sim);
@@ -816,6 +817,7 @@ fn hear(
     mut link: ResMut<DrinkLink>,
     time: AidTime,
     screen: Res<DrinkScreen>,
+    world: Option<Res<crate::drink_world::DrinkWorld>>,
     (mut sim, mut script): (ResMut<SimState>, Option<ResMut<ScriptState>>),
     mut starts: MessageWriter<DrinkStart>,
 ) {
@@ -825,6 +827,7 @@ fn hear(
         return;
     }
     let Some(me) = tables.me.filter(|_| tables.on) else { return };
+    let at_table = world.as_deref().is_some_and(|w| w.at.is_some());
     let now = time.elapsed_secs();
     if let Some(i) = coop.invited.as_ref() {
         if invite_stale(i.answered, i.since, now, tables.names.contains_key(&i.leader)) {
@@ -839,7 +842,7 @@ fn hear(
         }
         match m {
             Msg::Invite { nonce, bottle, stake } => {
-                let busy = coop.busy() || coop.invited.is_some() || screen.0.is_some();
+                let busy = coop.busy() || coop.invited.is_some() || screen.0.is_some() || at_table;
                 let near = near_bottle(&mut sim, bottle);
                 let caps = caps_of(&mut sim);
                 let endurance = endurance_of(&mut script, &mut sim);
@@ -872,7 +875,10 @@ fn hear(
                 let ok = coop.invited.as_ref().is_some_and(|i| i.nonce == nonce && i.leader == from && i.answered == Some(true));
                 if ok && coop.active.is_none() {
                     coop.invited = None;
-                    if caps_of(&mut sim) < stake {
+                    if at_table {
+                        info!("drink coop: contest {nonce:04X}: already at a contest, takes no part");
+                        tables.send(u32::from(from), game::DRINK, Msg::Leave { nonce }.encode());
+                    } else if caps_of(&mut sim) < stake {
                         // The caps went since the yes: no part in it, no stake taken.
                         info!("drink coop: contest {nonce:04X}: this player can no longer cover the stake, takes no part");
                         tables.send(u32::from(from), game::DRINK, Msg::Leave { nonce }.encode());
@@ -978,7 +984,15 @@ fn lobby_tick(
 
 /// The invited player's keys (Enter joins, N declines) and its game's own decline when the time
 /// is up.
-fn invite_keys(keys: ActionButtons<KeyCode>, mut coop: ResMut<DrinkCoop>, tables: Option<ResMut<Tables>>, time: AidTime, (mut sim, mut script): (ResMut<SimState>, Option<ResMut<ScriptState>>), state: Res<State<PlayState>>) {
+fn invite_keys(
+    keys: ActionButtons<KeyCode>,
+    mut coop: ResMut<DrinkCoop>,
+    tables: Option<ResMut<Tables>>,
+    time: AidTime,
+    world: Option<Res<crate::drink_world::DrinkWorld>>,
+    (mut sim, mut script): (ResMut<SimState>, Option<ResMut<ScriptState>>),
+    state: Res<State<PlayState>>,
+) {
     let Some(i) = coop.invited.as_mut().filter(|i| i.answered.is_none()) else { return };
     let Some(mut tables) = tables.filter(|t| t.on) else {
         coop.invited = None;
@@ -993,7 +1007,8 @@ fn invite_keys(keys: ActionButtons<KeyCode>, mut coop: ResMut<DrinkCoop>, tables
         return;
     }
     let caps = caps_of(&mut sim);
-    let yes = yes && caps >= i.stake;
+    let at_table = world.as_deref().is_some_and(|w| w.at.is_some());
+    let yes = yes && caps >= i.stake && !at_table;
     i.answered = Some(yes);
     let (nonce, leader) = (i.nonce, i.leader);
     let endurance = endurance_of(&mut script, &mut sim);
@@ -1521,5 +1536,143 @@ mod tests {
         assert_eq!(banner_text(&c, |_| String::new()), None, "answered: the prompt goes");
         c.lobby = Some(Lobby { nonce: 1, bottle: BOTTLE, stake: 0, expect: vec![1, 2], yes: vec![(1, 5)], no: vec![], opened: 0.0 });
         assert!(banner_text(&c, |_| String::new()).unwrap().contains("1 of 2"));
+    }
+
+    #[test]
+    fn remote_reinvite_during_knockout_recovery_keeps_first_person_pov() {
+        use crate::control::{PlayerControl, Pov};
+        use crate::drink_contest::{DrinkContestPlugin, DrinkEnded};
+        use crate::drink_world::{DrinkWorld, DrinkWorldPlugin};
+        use crate::player::Player;
+        use crate::sim::placed_ref;
+
+        let bar = &dt::BARS[0];
+        let bottle = bar.bottle().0;
+        let mut extra = ExtraGames::default();
+        extra.set_own(true);
+        let mut tables = Tables { on: true, me: Some(1), host: false, ..Default::default() };
+        tables.names.insert(0, "Host".into());
+        tables.names.insert(1, "Guest".into());
+
+        let mut sim = SimState::over_placed([placed_ref(FormId::PLAYER_REF.0), placed_ref(bottle)]);
+        sim.world.get(FormId::PLAYER_REF).unwrap();
+        sim.world.get(FormId(bottle)).unwrap();
+
+        let mut app = App::new();
+        app.add_plugins((bevy::state::app::StatesPlugin, DrinkContestPlugin, DrinkCoopPlugin, DrinkWorldPlugin))
+            .insert_resource(State::new(PlayState::Playing))
+            .init_resource::<NextState<PlayState>>()
+            .init_resource::<Time<()>>()
+            .init_resource::<Time<Real>>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<bevy::input::mouse::AccumulatedMouseMotion>()
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .insert_resource(PlayerControl { pov: Pov::First, ..default() })
+            .insert_resource(extra)
+            .insert_resource(tables)
+            .insert_resource(sim)
+            .insert_resource(ScriptState::over_no_plugins())
+            .add_message::<crate::emotes::EmoteAsk>()
+            .add_message::<crate::flourish::Flourish>();
+
+        // 1. Enter first co-op contest in First person.
+        let n1 = nonce_for(0, 1);
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, game::EVERYONE, game::DRINK, Msg::Invite { nonce: n1, bottle, stake: 0 }.encode()));
+        app.update();
+        assert!(app.world().resource::<DrinkCoop>().invited.is_some());
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter);
+        app.world_mut().resource_mut::<Tables>().actions_in.push((
+            0,
+            game::EVERYONE,
+            game::DRINK,
+            Msg::Start { nonce: n1, bottle, seed: 11, stake: 0, drinkers: vec![(0, 5), (1, 5)] }.encode(),
+        ));
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
+        assert_eq!(app.world().resource::<DrinkWorld>().at.map(|a| a.pov), Some(Pov::First));
+        assert!(app.world().resource::<DrinkScreen>().0.is_some());
+
+        // 2. Player passes out and contest 1 ends while knockout get-up recovery stays active.
+        app.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
+            let mut sim = world.resource_mut::<SimState>();
+            let rt = script.rt.as_mut().unwrap();
+            assert!(with_world(rt, &mut sim, |rt| rt.game.knock_down(FormId::PLAYER_REF, None, [0.0; 3])));
+        });
+        app.world_mut().resource_mut::<DrinkScreen>().0 = None;
+        app.world_mut().resource_mut::<Messages<DrinkEnded>>().write(DrinkEnded { bottle, winner: Some(Who::Player(0)), won: false, pot: 0 });
+        app.update();
+        app.update();
+        assert!(app.world().resource::<DrinkCoop>().active.is_none());
+        assert!(app.world().resource::<DrinkScreen>().0.is_none());
+        assert!(app.world().resource::<DrinkWorld>().at.is_some(), "knockout recovery keeps world.at pending");
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
+
+        // 3. Valid nearby remote invite during knockout recovery must be declined and must not overwrite saved POV.
+        let n2 = nonce_for(0, 2);
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            tables.actions_out.clear();
+            tables.actions_in.push((0, game::EVERYONE, game::DRINK, Msg::Invite { nonce: n2, bottle, stake: 0 }.encode()));
+        }
+        app.update();
+        assert!(app.world().resource::<DrinkCoop>().invited.is_none());
+        assert!(
+            app.world().resource::<Tables>().actions_out.iter().any(|(_, _, b)| matches!(Msg::decode(b), Some(Msg::Answer { nonce, yes: false, .. }) if nonce == n2)),
+            "remote invite during knockout recovery must be declined"
+        );
+        // Even if an invitation was already pending before recovery, Enter and Start must decline/leave.
+        app.world_mut().resource_mut::<DrinkCoop>().invited = Some(Invited { nonce: n2, leader: 0, stake: 0, since: 0.0, answered: None });
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter);
+        assert!(app.world().resource::<DrinkCoop>().invited.is_none(), "Enter during knockout recovery must decline pending invite");
+        app.world_mut().resource_mut::<DrinkCoop>().invited = Some(Invited { nonce: n2, leader: 0, stake: 0, since: 0.0, answered: Some(true) });
+        app.world_mut().resource_mut::<Tables>().actions_in.push((
+            0,
+            game::EVERYONE,
+            game::DRINK,
+            Msg::Start { nonce: n2, bottle, seed: 22, stake: 0, drinkers: vec![(0, 5), (1, 5)] }.encode(),
+        ));
+        app.update();
+        app.update();
+        assert!(app.world().resource::<DrinkCoop>().active.is_none());
+        assert!(app.world().resource::<DrinkScreen>().0.is_none());
+
+        // 4. Knockout recovery completes: POV restores cleanly to First.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.end_knockout(FormId::PLAYER_REF);
+        app.update();
+        assert!(app.world().resource::<DrinkWorld>().at.is_none());
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
+
+        // 5. Same nearby remote invite after recovery completes succeeds and restores First on finish.
+        let n3 = nonce_for(0, 3);
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, game::EVERYONE, game::DRINK, Msg::Invite { nonce: n3, bottle, stake: 0 }.encode()));
+        app.update();
+        assert!(app.world().resource::<DrinkCoop>().invited.is_some());
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter);
+        app.world_mut().resource_mut::<Tables>().actions_in.push((
+            0,
+            game::EVERYONE,
+            game::DRINK,
+            Msg::Start { nonce: n3, bottle, seed: 33, stake: 0, drinkers: vec![(0, 5), (1, 5)] }.encode(),
+        ));
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<DrinkWorld>().at.map(|a| a.pov), Some(Pov::First));
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::Third);
+
+        app.world_mut().resource_mut::<DrinkScreen>().0 = None;
+        app.world_mut().resource_mut::<Messages<DrinkEnded>>().write(DrinkEnded { bottle, winner: Some(Who::Player(1)), won: true, pot: 0 });
+        app.update();
+        app.update();
+        assert!(app.world().resource::<DrinkWorld>().at.is_none());
+        assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First);
     }
 }

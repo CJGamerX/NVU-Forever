@@ -2244,3 +2244,50 @@ fn a_slope_limit_gives_way_to_the_fallback_when_nothing_else_reaches() {
     let within = PathParams { max_slope_deg: Some(30.0), fallback: Some(Box::new(strict)), ..Default::default() };
     assert_eq!(g.find_path(from, to, &within).unwrap(), ordinary);
 }
+
+/// #7226: a locked door that opens in place across a corridor 1,000 long and 100 wide,
+/// its leaf (8 thick) at x = 500, its bounds taking in the space the leaf swings through
+/// on the +x side, as `DLC04MDoorSmL01`'s do (x -8 to 122, y -63 to 78 [observed: issue
+/// #7226]). A goal 97 units in front of the leaf is inside the bounds: no path ends
+/// there; the door holds it, and the point past the bounds' nearer face, on the side the
+/// actor comes from, is reached. A goal behind the leaf, outside the bounds, is held by
+/// no door and stays out of reach. Synthetic data.
+#[test]
+fn a_goal_inside_a_locked_doors_swing_is_held_by_the_door() {
+    let mut g = graph(&[(grid(1, [0.0, 0.0], 10, 1, 100.0, &[], flat), W)]);
+    let door = crate::doors::InPlaceDoor {
+        door: 0xD02,
+        space: W,
+        position: [500.0, 50.0, 0.0],
+        rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        scale: 1.0,
+        bounds: ([-8.0, -63.0, 0.0], [122.0, 78.0, 200.0]),
+    };
+    g.set_in_place_doors(vec![door.clone()], |_| Some(crate::graph::DoorLock { level: 255, key: None }));
+    let p = PathParams::default();
+    let from = Place { space: W, pos: [900.0, 50.0, 0.0] };
+    let marker = Place { space: W, pos: [597.0, 50.0, 0.0] };
+    assert!(matches!(g.find_path(from, marker, &p), Err(PathError::Unreachable { .. })));
+    assert_eq!(g.doors_holding(marker, &p), vec![0xD02]);
+    // The face nearer the marker first: 25 units to x = 622, then `clear` beyond.
+    let [near, far] = door.outside(marker.pos, 30.0);
+    assert!((near[0] - 652.0).abs() < 1e-3 && (near[1] - 50.0).abs() < 1e-3, "{near:?}");
+    assert!((far[0] - 462.0).abs() < 1e-3 && (far[1] - 50.0).abs() < 1e-3, "{far:?}");
+    assert!(!door.holds(near) && !door.holds(far));
+    let path = g.find_path(from, Place { space: W, pos: near }, &p).unwrap();
+    assert!(path.legs.iter().all(|l| l.door_stops.is_empty()));
+    assert!(matches!(g.find_path(from, Place { space: W, pos: far }, &p), Err(PathError::Unreachable { .. })));
+    // Behind the leaf, outside the bounds: no door holds it; still out of reach.
+    let behind = Place { space: W, pos: [450.0, 50.0, 0.0] };
+    assert!(g.doors_holding(behind, &p).is_empty());
+    assert!(matches!(g.find_path(from, behind, &p), Err(PathError::Unreachable { .. })));
+    // Open to the actor (unlocked here): no door holds the marker, and a path ends there.
+    let open = PathParams { open_locked: true, ..PathParams::default() };
+    assert!(g.doors_holding(marker, &open).is_empty());
+    assert!(g.find_path(from, marker, &open).is_ok());
+    // Turned a quarter, the same holds along the turned normal.
+    let turned = crate::doors::InPlaceDoor { rotation: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], position: [0.0, 0.0, 0.0], ..door };
+    let [near, far] = turned.outside([0.0, 97.0, 0.0], 30.0);
+    assert!(near[0].abs() < 1e-3 && (near[1] - 152.0).abs() < 1e-3, "{near:?}");
+    assert!(far[0].abs() < 1e-3 && (far[1] + 38.0).abs() < 1e-3, "{far:?}");
+}
