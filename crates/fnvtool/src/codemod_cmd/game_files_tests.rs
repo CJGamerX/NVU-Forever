@@ -36,6 +36,19 @@ fn install(root: &Path) -> PathBuf {
     data
 }
 
+/// A made-up game for a command run with `--data`: one official archive, `Fallout - Meshes.bsa`,
+/// holding `meshes\a.nif` with the bytes `the game's`. Nothing of the machine's is read.
+pub(crate) fn made_up_game(root: &Path) -> PathBuf {
+    let data = install(root);
+    archive(
+        &data.join("Fallout - Meshes.bsa"),
+        true,
+        false,
+        &[("a.nif", b"the game's")],
+    );
+    data
+}
+
 fn game(data: &Path) -> Game {
     find(Some(data), None, None).unwrap().unwrap()
 }
@@ -166,6 +179,98 @@ fn no_game_says_so_and_an_unreadable_archive_is_an_error() {
 }
 
 #[test]
+fn an_official_name_that_is_not_a_regular_file_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = install(tmp.path());
+    archive(&data.join("Update.bsa"), false, false, &[("a.nif", b"a")]);
+    // A folder named like an official archive is an error, not a file left out.
+    fs::create_dir(data.join("Fallout - Meshes.bsa")).unwrap();
+    let error = format!(
+        "{:#}",
+        find(Some(&data), None, None).err().expect("a refusal")
+    );
+    assert!(error.contains("Fallout - Meshes.bsa"), "{error}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dangling_official_link_is_an_error() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = install(tmp.path());
+    archive(&data.join("Update.bsa"), false, false, &[("a.nif", b"a")]);
+    std::os::unix::fs::symlink(
+        tmp.path().join("unmounted/Fallout - Meshes.bsa"),
+        data.join("Fallout - Meshes.bsa"),
+    )
+    .unwrap();
+    let error = format!(
+        "{:#}",
+        find(Some(&data), None, None).err().expect("a refusal")
+    );
+    assert!(error.contains("Fallout - Meshes.bsa"), "{error}");
+}
+
+/// A 0.2 Luau mod whose `assets/model.glb` holds the game's bytes, as made up for these tests.
+fn luau_mod(root: &Path) -> PathBuf {
+    let folder = root.join("luau-guest");
+    fs::create_dir_all(folder.join("assets")).unwrap();
+    fs::write(
+        folder.join("codemod.toml"),
+        "id = \"luau-guest\"\nname = \"luau-guest\"\nversion = \"0.2.0\"\napi = \"0.2\"\n\
+         runtime = \"luau\"\nscripts = [\"main.luau\"]\nauthors = [\"Test\"]\n\
+         license = \"MIT\"\ndescription = \"Game files test\"\n\
+         function-prefix = \"Test_\"\n",
+    )
+    .unwrap();
+    fs::write(
+        folder.join("main.luau"),
+        "--!strict\nfunction on_init()\n  local _c, _e = mod_scope.clear_layer('storm')\nend\n",
+    )
+    .unwrap();
+    fs::write(folder.join("assets/model.glb"), b"the game's").unwrap();
+    folder
+}
+
+#[test]
+fn check_and_package_refuse_a_game_file_through_the_commands() {
+    use super::super::{run, Cmd};
+    use crate::HomeArg;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let data = made_up_game(tmp.path());
+    let folder = luau_mod(tmp.path());
+    let zip = tmp.path().join("luau-guest.zip");
+    let check = |game_files: bool| {
+        run(Cmd::Check {
+            folder: folder.clone(),
+            game_files,
+            data: Some(data.clone()),
+            home: None,
+        })
+    };
+    let package = || {
+        run(Cmd::Package {
+            folder: folder.clone(),
+            out: Some(zip.clone()),
+            data: Some(data.clone()),
+            home: HomeArg { home: None },
+        })
+    };
+    // Without the flag, `check` does not look at the game at all.
+    assert!(check(false).unwrap()["game_files"].is_null());
+    let error = format!("{:#}", check(true).unwrap_err());
+    assert!(error.contains("assets/model.glb"), "{error}");
+    let error = format!("{:#}", package().unwrap_err());
+    assert!(error.contains("assets/model.glb"), "{error}");
+    assert!(!zip.exists());
+    // Once the file is the mod's own, both pass.
+    fs::write(folder.join("assets/model.glb"), b"my own one").unwrap();
+    assert_eq!(check(true).unwrap()["game_files"]["archives_compared"], 1);
+    package().unwrap();
+    assert!(zip.exists());
+}
+
+#[test]
 fn the_game_comes_from_data_then_the_environment_then_the_ini() {
     let tmp = tempfile::tempdir().unwrap();
     let mut data = Vec::new();
@@ -280,5 +385,7 @@ fn check_takes_the_game_options_only_with_the_flag() {
     };
     assert!(parse(&[]).is_ok());
     assert!(parse(&["--game-files", "--data", "x"]).is_ok());
+    assert!(parse(&["--game-files", "--home", "x"]).is_ok());
     assert!(parse(&["--data", "x"]).is_err());
+    assert!(parse(&["--home", "x"]).is_err());
 }

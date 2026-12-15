@@ -2,9 +2,9 @@
 //! compared by content with the official archives: the size first, then SHA-256.
 
 use super::{package, relative_names, AnchoredDir, Config, GameInstall, Path, PathBuf};
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use fnv_bsa::{Archive, FileRecord};
-use fnv_install::EngineHome;
+use fnv_install::{child_ci, EngineHome};
 use fnv_util::sha256;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -14,7 +14,8 @@ use std::io::{self, Read, Seek, SeekFrom};
 
 /// The add-ons' archives. With `DEFAULT_ARCHIVE_LIST` and `Update.bsa` these are the game's
 /// own; no other archive is compared, so a modder's installed `.bsa` never refuses a file.
-/// [observed: the archives of the owner's full install, docs/spec-notes/bsa.md, "Survey"]
+/// [observed: the .bsa names in the Data folder of a full Steam install, 2026-12-15, without
+/// Fallout - Invalidation.bsa]
 const ADDON_ARCHIVES: [&str; 14] = [
     "DeadMoney - Main.bsa",
     "DeadMoney - Sounds.bsa",
@@ -38,43 +39,66 @@ pub(super) struct Game {
     archives: Vec<PathBuf>,
 }
 
-fn game_at(path: &Path) -> Result<Game> {
-    let game = GameInstall::open(path)?;
-    let archives: Vec<PathBuf> = fnv_vfs::DEFAULT_ARCHIVE_LIST
+/// The official archives in `install`'s `Data` folder, or `None` when it holds none of them.
+/// An official name that is absent is a DLC that is not owned; one that is present but is not
+/// a regular file (a folder, or a link that does not resolve) is an error, never left out.
+fn game_at(install: &GameInstall) -> Result<Option<Game>> {
+    let mut archives = Vec::new();
+    for name in fnv_vfs::DEFAULT_ARCHIVE_LIST
         .iter()
         .chain(&["Update.bsa"])
         .chain(&ADDON_ARCHIVES)
-        .filter_map(|name| game.data_file(name))
-        .collect();
-    ensure!(
-        !archives.is_empty(),
-        "{} holds none of the game's archives",
-        game.data.display()
-    );
-    Ok(Game {
-        data: game.data,
+    {
+        match child_ci(&install.data, name) {
+            None => {}
+            Some(path) if path.is_file() => archives.push(path),
+            Some(path) => bail!("{} is not a readable archive file", path.display()),
+        }
+    }
+    if archives.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Game {
+        data: install.data.clone(),
         archives,
-    })
+    }))
 }
 
 /// The game from `--data`, else `NVFOREVER_DATA` (`env`), else the path in the home's
-/// `NVForever.ini`. Only an unusable `--data` is an error.
+/// `NVForever.ini`. An unusable `--data` is an error, and so is an official archive that is not
+/// a regular file. A candidate from the environment or the INI that is not a game folder, or
+/// holds none of the archives, is passed over.
 pub(super) fn find(
     data: Option<&Path>,
     env: Option<&OsStr>,
     home: Option<&EngineHome>,
 ) -> Result<Option<Game>> {
     if let Some(path) = data {
-        return game_at(path)
-            .with_context(|| format!("--data {}", path.display()))
+        let install =
+            GameInstall::open(path).with_context(|| format!("--data {}", path.display()))?;
+        let game = game_at(&install).with_context(|| format!("--data {}", path.display()))?;
+        return game
+            .with_context(|| {
+                format!(
+                    "--data {}: {} holds none of the game's archives",
+                    path.display(),
+                    install.data.display()
+                )
+            })
             .map(Some);
     }
     let env = env.filter(|value| !value.is_empty()).map(PathBuf::from);
     let ini = home.and_then(|home| Config::load(home).ok()?.game_dir);
-    Ok(env
-        .into_iter()
-        .chain(ini)
-        .find_map(|path| game_at(&path).ok()))
+    for path in env.into_iter().chain(ini) {
+        let Ok(install) = GameInstall::open(&path) else {
+            continue;
+        };
+        let game = game_at(&install).with_context(|| format!("the game at {}", path.display()))?;
+        if game.is_some() {
+            return Ok(game);
+        }
+    }
+    Ok(None)
 }
 
 /// The entry's size when it is one of `wanted`'s. Only the few bytes that say the size are
@@ -225,4 +249,4 @@ pub(super) fn folder_files(folder: &Path, game: Option<&Game>) -> Result<Value> 
 
 #[cfg(test)]
 #[path = "game_files_tests.rs"]
-mod tests;
+pub(super) mod tests;

@@ -64,8 +64,9 @@ pub enum Cmd {
         /// The game to compare with (default: NVFOREVER_DATA, then NVForever.ini).
         #[arg(long, requires = "game_files")]
         data: Option<PathBuf>,
-        #[command(flatten)]
-        home: HomeArg,
+        /// NVForever home directory whose NVForever.ini gives the game (default: NVFOREVER_HOME, else the platform data dir).
+        #[arg(long, requires = "game_files")]
+        home: Option<PathBuf>,
     },
     /// Validate a multi-mod dependency graph (semver requirements, topological order, cycles).
     CheckGraph {
@@ -146,7 +147,7 @@ pub fn run(cmd: Cmd) -> Result<Value> {
         } => {
             let mut result = check(&folder)?;
             if game_files {
-                let game = find_game(data.as_deref(), &home)?;
+                let game = find_game(data.as_deref(), &HomeArg { home })?;
                 result["game_files"] = game_files::folder_files(&folder, game.as_ref())?;
             }
             Ok(result)

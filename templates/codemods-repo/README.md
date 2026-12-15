@@ -59,9 +59,12 @@ python3 -m unittest discover -s scripts -p 'test_*.py'
 ## No game files
 
 A package must not hold files from Fallout: New Vegas or its add-ons. Run this **before
-committing** (a file in a public repository is already published):
+committing** (a file in a public repository is already published). A compiled (Rust) mod
+needs `fnvtool codemod build mods/<id>` first, which writes its component into the folder;
+a script mod needs no build:
 
 ```sh
+fnvtool codemod build mods/<id>   # Rust mods only
 fnvtool codemod check mods/<id> --game-files
 ```
 
