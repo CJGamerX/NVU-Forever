@@ -368,15 +368,14 @@ fn laid_out(p: &Prompt, font: &Font, wg_word: &str) -> Layout {
 }
 
 /// The sharp letters' layout: [`layout`]'s, then its lines centred by where `ink` says their
-/// letters are, on the view's middle line ([`MIDDLE`]): the key's row (its glyphs and
-/// brackets too), the name and the note, the divider's stem with its figures under it. The
+/// letters are, on the view's middle line ([`MIDDLE`]): the key's row (its glyphs
+/// too), the name and the note, the divider's stem with its figures under it. The
 /// weight's word with only its first letter a capital. The game font's layout is
 /// [`layout`]'s, untouched.
 pub(crate) fn layout_inked(p: &Prompt, font: &Font, ink: &Ink) -> Layout {
     let mut l = laid_out(p, font, &first_capital(weight_word()));
     let span = |set: &Set| ink.span(font, &set.line).map_or((set.x, set.x + set.line.width), |(a, b)| (set.x + a, set.x + b));
-    // The texts in `layout`'s order: the key's row, the name, the note, the four figures,
-    // then the glyphs' "[" on the key's row.
+    // The texts in `layout`'s order: the key's row, the name, the note, the four figures.
     let (row, named, figures) = text_groups(p, l.divider.is_some());
     let on_row: Vec<usize> = (0..row).chain(figures..l.texts.len()).collect();
     let glyphs = [l.glyph.as_ref(), l.glyph2.as_ref()].into_iter().flatten().map(|(_, at, side)| (at.x, at.x + side));
@@ -402,7 +401,7 @@ pub(crate) fn layout_inked(p: &Prompt, font: &Font, ink: &Ink) -> Layout {
 }
 
 /// Where [`layout`]'s texts end: the key's row (`0..row`), the name and note
-/// (`row..named`), the figures (`named..figures`); the glyphs' "[" follow.
+/// (`row..named`), the figures (`named..figures`).
 fn text_groups(p: &Prompt, figures: bool) -> (usize, usize, usize) {
     let row = if p.action.is_empty() { 0 } else { 2 + 2 * usize::from(p.second.is_some()) };
     let named = row + 1 + usize::from(p.note.is_some());
@@ -1300,15 +1299,15 @@ mod tests {
         // The weight's word with only its first letter a capital; the game font's as the card's.
         assert_eq!(l.texts[3].line.glyphs.len(), game.texts[3].line.glyphs.len());
         assert_eq!(first_capital("WEIGHT"), "Weight");
-        // A glyph in the key's place: the row from its "[" to the action's ink.
-        let ps = Prompt { key: "[Cross]".into(), ..prompt("Take", "Antivenom", None) };
+        // A glyph in the key's place ("Cross)": the glyph, then ")"): the row from the
+        // glyph's left edge to the action's ink, and the glyph moved with its ")".
+        let ps = Prompt { key: "Cross)".into(), ..prompt("Take", "Antivenom", None) };
         let l = layout_inked(&ps, &font(), &ink);
         let action = &l.texts[1];
-        let open = l.texts.last().unwrap();
-        assert!(((open.x + 6.0) + (action.x + action.line.width + 4.0)).abs() < 1e-4, "{open:?} {action:?}");
         let (_, corner, _) = l.glyph.unwrap();
+        assert!(((corner.x + action.x + action.line.width + 4.0) / 2.0 - MIDDLE).abs() < 1e-4, "{corner:?} {action:?}");
         let game = layout(&ps, &font());
-        assert!((corner.x - game.glyph.unwrap().1.x - (open.x - game.texts.last().unwrap().x)).abs() < 1e-4);
+        assert!((corner.x - game.glyph.unwrap().1.x - (l.texts[0].x - game.texts[0].x)).abs() < 1e-4);
     }
 
     #[test]
