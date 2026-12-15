@@ -927,7 +927,7 @@ fn a_co_op_speaker_is_not_pushed_apart_or_aside() {
     s.ai.agents.get_mut(&other).unwrap().walker.feet = [at[0] + 1.0, at[1], at[2]];
     open_conversation(&mut s, R_RADIUS);
     for _ in 0..20 {
-        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &std::collections::HashMap::new());
     }
     assert_eq!(s.feet(R_RADIUS), at, "the speaker was pushed apart");
     assert!(!s.ai.stands(&s.game, actor));
@@ -957,13 +957,29 @@ fn keep_apart_tells_the_game_where_it_moved_an_actor() {
     let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
     stack_two(&mut s);
     for _ in 0..20 {
-        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &std::collections::HashMap::new());
     }
     for id in [R_RADIUS, R_TO_CHAIR] {
         let (feet, pos) = (s.feet(id), s.game.world.peek(FormId(id)).unwrap().pos);
         assert!(dist(feet, pos) < 1e-3, "{id:08X}: the AI has it at {feet:?}, the game at {pos:?}");
     }
     assert!(dist(s.feet(R_RADIUS), s.feet(R_TO_CHAIR)) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "not pushed apart");
+}
+
+/// `Ai::keep_apart` keeps a wide creature its own width apart: the two stacked actors end
+/// up the widths they were given apart, not twice the ordinary radius (#2535).
+#[test]
+fn keep_apart_keeps_wide_creatures_their_widths_apart() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_RADIUS, R_TO_CHAIR]);
+    stack_two(&mut s);
+    // A Radscorpion's and a Giant Radscorpion's scaled BBX half-widths (physics.md §6.8).
+    let widths = std::collections::HashMap::from([(R_RADIUS, 42.336), (R_TO_CHAIR, 70.56)]);
+    for _ in 0..20 {
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &widths);
+    }
+    let gap = dist(s.feet(R_RADIUS), s.feet(R_TO_CHAIR));
+    assert!((gap - (42.336 + 70.56)).abs() < 1.0, "{gap}");
 }
 
 /// An actor with ACBS Not Pushable is not moved by `Ai::keep_apart`; the other one is moved
@@ -977,7 +993,7 @@ fn keep_apart_does_not_move_a_not_pushable_actor() {
     s.game.other.acbs_flags.insert(base, 1 << 27); // ACBS bit 27, Not Pushable (actor-fields.md §1)
     assert!(s.game.not_pushable(FormId(R_RADIUS)));
     for _ in 0..20 {
-        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new());
+        s.ai.keep_apart(&mut s.game, &s.nav, 0.5, &std::collections::HashSet::new(), &std::collections::HashMap::new());
     }
     assert_eq!(s.feet(R_RADIUS), at, "the Not Pushable actor was pushed apart");
     assert!(dist(s.feet(R_TO_CHAIR), at) > 2.0 * fnv_ai::apart::RADIUS - 1.0, "the other was not moved clear");

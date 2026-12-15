@@ -3744,12 +3744,17 @@ impl Core {
             self.jumps[k] += moved[3 + k];
         }
         // Nobody stands inside anybody else (fnv_ai::apart): those the character
-        // controller walks, and those on furniture, are kept clear of but not moved.
+        // controller walks, and those on furniture, are kept clear of but not moved. A
+        // wide creature keeps the width its block has (`PhysState::actor_block_radii`,
+        // the scaled skeleton BBX) when it stands or walks on the navmesh too [design,
+        // #2535].
         let mut fixed = held.clone();
         fixed.extend(phys.as_deref().into_iter().flat_map(|p| p.npcs.keys().copied()));
         {
             let _span = info_span!("ai::keep_apart").entered();
-            self.ai.keep_apart(game, &nav.graph, dt, &fixed);
+            let no_widths = HashMap::new();
+            let widths = phys.as_deref().map_or(&no_widths, |p| &p.actor_block_radii);
+            self.ai.keep_apart(game, &nav.graph, dt, &fixed, widths);
         }
         // Hellos to the player and random conversations.
         {
