@@ -1423,17 +1423,29 @@ fixture), and the only maps set now are the authored `_p` and the game's own slo
 maps (#2979; nvf-assets `authored.rs`, `nif_spawn.rs`). Keep it while NVForever's height maps
 are heights; drop it if they are ever converted to depth on the CPU instead.
 
-A third change in the same file (#2979, #6375), in `parallaxed_uv`, marked `NVForever grazing
-attenuation & clamp`: the step is multiplied by `smoothstep(0.10, 0.45, view_steepness)`
-(`PARALLAX_GRAZING_FADE_LO = 0.10`, `PARALLAX_GRAZING_FADE_HI = 0.45`) and its divisor is
-`max(view_steepness, 0.35)` (`PARALLAX_MIN_STEEPNESS = 0.35`) instead of `view_steepness`. Views
-steeper than ~63 deg (`|Vt.z| >= 0.45`) keep exact ray-cast parallax, while shallower views cap
-the divisor and smoothly taper to zero at rock and prop silhouettes so curved edges never stretch
-and a view along the surface stays finite. The layer count still mixes by the unclamped
-steepness. nvf-assets `authored::Parallax::full_depth_shift` mirrors the step on the CPU and its
-test checks these lines. Drop it when upstream bounds and attenuates grazing parallax. It applies
-to every height map, the authored `_p` too: an intentional change to authored materials, kept for
-both so no view gives runaway shifts, silhouette swimming, or non-finite coordinates.
+A third change in the same file and `src/render/pbr_fragment.wesl` (#2979, #6375, #8229), marked
+`NVForever monotonic grazing offset limiting & world-space depth cap` and `NVForever parallax UV
+Jacobian derivatives`:
+
+- `parallax_mapping.wesl` replaces upstream's unbounded `/ view_steepness` (and `#6403`'s
+  non-monotonic `smoothstep(0.10, 0.45, c) / max(c, 0.35)`, which peaked at `~2.18x` near 68 deg
+  and snapped backward to `0` by 84 deg across curved rocks) with a strictly monotonic denominator
+  `sqrt(c^2 + PARALLAX_GRAZING_K * (1 - c^2)^2)` (`PARALLAX_GRAZING_K = 0.40`, plateau
+  `1 / sqrt(k) ~ 1.58x`, `df/dtheta -> 0` at 90 deg) and adds `parallax_full_shift` +
+  `parallaxed_uv_from_shift`.
+- `pbr_fragment.wesl` captures `dpdx`/`dpdy` of `in.world_position.xyz` and transformed `uv` in
+  uniform control flow before the `DEPTH_MAP_BIT` branch, and `parallax_full_shift` projects the
+  tangent-plane ray displacement through the smooth-normal (`normalize(pbr_input.world_normal)`)
+  screen-space UV Jacobian (`grad_u`, `grad_v`) with a world-space depth cap
+  (`PARALLAX_MAX_WORLD_DEPTH = 8.0` game units, ~11.4 cm) and a Gram-Schmidt orthonormalized
+  vertex-TBN fallback (`select(1.0, -1.0, world_tangent.w < 0.0)`) on degenerate triangles. This
+  prevents warping from mixed vertex handedness (`w = +/-1`), unnormalized/non-orthogonal
+  MikkTSpace TBN, flipped stored tangents, anisotropic UV stretch/skew, `uv_transform`, and
+  coarsely-mapped exterior rocks/vehicles.
+- nvf-assets `authored::Parallax::full_depth_shift` and `full_shift_jacobian` mirror these on the
+  CPU and their tests check these lines. It applies to every height map, the authored `_p` and
+  game slot-3 maps alike. Drop when upstream bounds grazing parallax monotonically and handles
+  UV-space anisotropy/TBN orthonormalization.
 
 Two guards in the same file (#2979): `sample_depth_map` holds the sampled height to 0..1
 before the inversion (`1.0 - clamp(r, 0.0, 1.0)`, comment `NVForever height range`), so a
@@ -1443,7 +1455,7 @@ brackets a hit (last layer at or below the surface, the one before above it, a n
 denominator), keeping the last layer's coordinates otherwise instead of extrapolating or
 dividing by zero. The relief refinement is unchanged.
 
-A further guard in `parallaxed_uv` (#5134, comment `NVForever top guard`): when the first tap
+A further guard in `parallaxed_uv_from_shift` (#5134, comment `NVForever top guard`): when the first tap
 reads depth 0 (a texel at full height), the function returns the original coordinates at
 once. Upstream's march exits its loop there too, but the relief refinement then still steps
 back half a layer and binary-searches forward, ending a sub-texel shift behind the surface

@@ -190,6 +190,7 @@
               "ai.control",
               "dialogue.write",
               "vehicles.control",
+              "net.sync",
               "world.build",
               "render.rtt",
               "render.material",
