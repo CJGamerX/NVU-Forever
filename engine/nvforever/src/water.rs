@@ -1310,8 +1310,8 @@ mod lamp_tests {
         assert!(!android_wgsl.contains("water_seen"), "Android Early-Z water must omit fragment read_write SSBO");
         assert!(!android_wgsl.contains("discard;"), "Android Early-Z water must emit zero OpKill discards");
 
-        // Desktop variant (with NVF_WATER_SEEN_BUFFER): binds water_seen, keeps all dpdx/dpdy
-        // and apply_pbr_lighting strictly ABOVE any discard in fragment().
+        // Desktop variant (with NVF_WATER_SEEN_BUFFER): binds water_seen and keeps early
+        // discard before apply_pbr_lighting so occluded desktop fragments skip lighting.
         let mut desktop_defs = defs.clone();
         desktop_defs.push(WATER_SEEN_BUFFER_DEF.into());
         let on = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
@@ -1336,10 +1336,8 @@ mod lamp_tests {
         }
         let frag_body = &on[frag_idx..frag_end];
         let discard_idx = frag_body.find("discard;").expect("Desktop variant emits discard");
-        let after_discard = &frag_body[discard_idx..];
-        assert!(!after_discard.contains("dpdx("), "no dpdx() allowed after discard");
-        assert!(!after_discard.contains("dpdy("), "no dpdy() allowed after discard");
-        assert!(!after_discard.contains("apply_pbr_lighting("), "no apply_pbr_lighting() allowed after discard");
+        let lighting_idx = frag_body.find("apply_pbr_lighting(").expect("Desktop variant calls apply_pbr_lighting");
+        assert!(discard_idx < lighting_idx, "Desktop water must keep early discard before apply_pbr_lighting");
         desktop_defs.push(WATER_PHYSICAL_DEF.into());
         let off = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(!off.contains("lamps_through_water"), "the Physical row keeps the bed's lamps");

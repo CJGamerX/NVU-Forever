@@ -99,25 +99,20 @@ struct WaterVisibility {
 
 // Whether opaque surfaces (depth prepass) lie in front of this fragment in every sample
 // of its pixel: the depth test would throw the whole pixel away. Reverse z: nearer is
-// larger. False without a prepass. Clamps integer load coordinates to prepass bounds (#7983).
+// larger. False without a prepass.
 @if(NVF_WATER_SEEN_BUFFER)
 fn hidden_by_scene(fc: vec4<f32>) -> bool {
     @if(DEPTH_PREPASS && MULTISAMPLED) if true {
-        let dims = vec2<i32>(textureDimensions(depth_prepass_texture));
-        let coord = clamp(vec2<i32>(fc.xy), vec2(0), max(dims - vec2(1), vec2(0)));
         let n = textureNumSamples(depth_prepass_texture);
         for (var i = 0u; i < n; i += 1u) {
-            if textureLoad(depth_prepass_texture, coord, i32(i)) <= fc.z {
+            if textureLoad(depth_prepass_texture, vec2<i32>(fc.xy), i32(i)) <= fc.z {
                 return false;
             }
         }
         return true;
     }
     @if(DEPTH_PREPASS && !MULTISAMPLED) if true {
-        let dims = vec2<i32>(textureDimensions(depth_prepass_texture));
-        let coord = clamp(vec2<i32>(fc.xy), vec2(0), max(dims - vec2(1), vec2(0)));
-        let d = textureLoad(depth_prepass_texture, coord, 0);
-        return d > fc.z;
+        return textureLoad(depth_prepass_texture, vec2<i32>(fc.xy), 0) > fc.z;
     }
     return false;
 }
@@ -224,11 +219,11 @@ fn blast_wave(delta: vec2<f32>, age: f32, footprint: f32, entry: ShotRing) -> ve
     return vec3(slope, contrast) * entry.blast_scale.y;
 }
 
-fn shot_rings(g: vec2<f32>, dg_dx: vec2<f32>, dg_dy: vec2<f32>, surface_z: f32, t: f32, instance_index: u32) -> vec3<f32> {
+fn shot_rings(g: vec2<f32>, surface_z: f32, t: f32, instance_index: u32) -> vec3<f32> {
     if water.shot_rings[0].point_time.w == 0.0 {
         return vec3(0.0);
     }
-    let footprint = max(length(dg_dx), length(dg_dy));
+    let footprint = max(length(dpdx(g)), length(dpdy(g)));
     let resolved = 1.0 - smoothstep(3.0, 10.0, footprint);
     // Placed pool meshes carry their reference ID; loaded and distant cell water share zero.
     let receiver = get_tag(instance_index);
@@ -486,15 +481,14 @@ fn ssr(pos: vec3<f32>, R: vec3<f32>) -> vec4<f32> {
 
 // Slope (dh/dx, dh/dy in game space) of one noise layer: height = texture channel `mask`
 // (0..1) times the layer amplitude times the wave height.
-fn layer_slope(g: vec2<f32>, dg_dx: vec2<f32>, dg_dy: vec2<f32>, layer: vec4<f32>, mask: vec4<f32>, t: f32) -> vec2<f32> {
+fn layer_slope(g: vec2<f32>, layer: vec4<f32>, mask: vec4<f32>, t: f32) -> vec2<f32> {
     let uv = g * layer.z + layer.xy * t;
     // The slope from three taps round the point, a texel apart near the camera and a
     // pixel's footprint apart beyond (a single texel's step there moved a sharp
     // reflection several pixels as the waves travelled). A wider span was tried and
     // flattened the short waves: two texels each side keeps 0.64 of an 8-texel wave.
-    // Derivatives are hoisted to uniform control flow in fragment() (#7983).
-    let dx = dg_dx * layer.z;
-    let dy = dg_dy * layer.z;
+    let dx = dpdx(uv);
+    let dy = dpdy(uv);
     let e = max(1.0 / f32(textureDimensions(noise_texture).x), 0.5 * max(length(dx), length(dy)));
     let a = vec2(1.0, 0.0);
     let b = vec2(-0.5, 0.8660254);
@@ -513,8 +507,9 @@ fn sky_colour(y: f32) -> vec3<f32> {
 
 // [design] Use the reconstructed receiver normal so a vertical wall makes
 // less wash. Reject widely separated samples at depth discontinuities.
-// Derivatives are hoisted to uniform control flow in fragment() (#7983).
-fn shoreline_bed_fade(dx: vec3<f32>, dy: vec3<f32>) -> f32 {
+fn shoreline_bed_fade(bed: vec3<f32>) -> f32 {
+    let dx = dpdx(bed);
+    let dy = dpdy(bed);
     let normal = cross(dx, dy);
     let upward = abs(normal.y) / max(length(normal), 1e-4);
     let support = 1.0 - smoothstep(9.0, 28.0, max(length(dx), length(dy)));
@@ -538,43 +533,18 @@ fn shoreline_foam(g: vec2<f32>, depth: f32, t: f32) -> f32 {
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let pos = in.world_position.xyz;
-    let to_cam = view.world_position.xyz - pos;
-    let dist = max(length(to_cam), 1e-3);
-    let V = to_cam / dist;
-    let above = V.y >= 0.0;
-
-    let g = vec2(pos.x, -pos.z);
-    let t = globals.time;
-    let behind0 = scene_point(in.position.xy);
-    // Hoist all screen-space derivatives and implicit-LOD shadow lighting strictly above
-    // any conditional `discard` (OpKill) so SPIR-V never executes post-OpKill derivatives
-    // or OpImageSampleDrefImplicitLod in non-uniform control flow (#7983).
-    let dg_dx = dpdx(g);
-    let dg_dy = dpdy(g);
-    let bed_dx = dpdx(behind0.xyz);
-    let bed_dy = dpdy(behind0.xyz);
-
-    // The water body is lit like a diffuse surface facing up (from either side).
-    // Evaluate white once in uniform control flow and apply body/foam albedo below.
-    var pbr = pbr_types::pbr_input_new();
-    pbr.material.base_color = vec4(1.0);
-    pbr.material.perceptual_roughness = 1.0;
-    pbr.material.metallic = 0.0;
-    pbr.material.reflectance = vec3(0.0);
-    pbr.frag_coord = in.position;
-    pbr.world_position = in.world_position;
-    pbr.world_normal = vec3(0.0, 1.0, 0.0);
-    pbr.N = vec3(0.0, 1.0, 0.0);
-    pbr.V = V;
-    pbr.is_orthographic = view.clip_from_view[3].w == 1.0;
-    let diffuse = pbr_functions::apply_pbr_lighting(pbr).rgb;
-
     var hidden = false;
     @if(NVF_WATER_SEEN_BUFFER) if true {
         // The counter's writes turn off the GPU's early depth test, so water behind the
-        // scene is thrown away here, before counting and the costly refraction/SSR part,
-        // as hardware early-Z would. On Android, NVF_WATER_SEEN_BUFFER is omitted so
-        // hardware TBDR Early-Z discards occluded fragments with zero OpKill (#7983).
+        // scene is thrown away here, before the costly part, as the depth test would. What
+        // is left counts, at the reflected height, one pixel in 16 (#1060).
+        //
+        // Keep the texture sampling below in helper functions (layer_slope and the rest):
+        // naga checks uniform control flow per function, and a textureSample written
+        // directly in fragment() after this discard would fail validation, so water would
+        // stop drawing.
+        // On Android, NVF_WATER_SEEN_BUFFER is omitted so hardware TBDR Early-Z discards
+        // occluded fragments with zero OpKill (#7983).
         hidden = hidden_by_scene(in.position);
         if hidden {
             discard;
@@ -591,15 +561,22 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
             }
         }
     }
+    let to_cam = view.world_position.xyz - pos;
+    let dist = max(length(to_cam), 1e-3);
+    let V = to_cam / dist;
+    let above = V.y >= 0.0;
 
-    var s = layer_slope(g, dg_dx, dg_dy, water.layers[0], vec4(1.0, 0.0, 0.0, 0.0), t);
-    s += layer_slope(g, dg_dx, dg_dy, water.layers[1], vec4(0.0, 1.0, 0.0, 0.0), t);
-    s += layer_slope(g, dg_dx, dg_dy, water.layers[2], vec4(0.0, 0.0, 1.0, 0.0), t);
+    let g = vec2(pos.x, -pos.z);
+    let t = globals.time;
+    let behind0 = scene_point(in.position.xy);
+    var s = layer_slope(g, water.layers[0], vec4(1.0, 0.0, 0.0, 0.0), t);
+    s += layer_slope(g, water.layers[1], vec4(0.0, 1.0, 0.0, 0.0), t);
+    s += layer_slope(g, water.layers[2], vec4(0.0, 0.0, 1.0, 0.0), t);
     let shore_depth = pos.y - behind0.y;
     var shore_foam = 0.0;
     // A thin placed pool can be shallow everywhere. Cell water supplies the shoreline.
     if water.under_fog.w > 0.5 && water.above_fog.w < 0.5 {
-        let bed_fade = shoreline_bed_fade(bed_dx, bed_dy);
+        let bed_fade = shoreline_bed_fade(behind0.xyz);
         if above && behind0.w > 0.5 && shore_depth > 0.0 && shore_depth < 40.0 && dist < 2200.0 {
             let near = 1.0 - smoothstep(1200.0, 2200.0, dist);
             let wind_scale = mix(0.48, 1.0, smoothstep(0.0, 40.0, shore_depth));
@@ -608,7 +585,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
         }
     }
     s += ripple_slope(g);
-    let shot = shot_rings(g, dg_dx, dg_dy, pos.y, t, in.instance_index);
+    let shot = shot_rings(g, pos.y, t, in.instance_index);
     s += shot.xy;
     // Game-space normal (-sx, -sy, 1) in Bevy space.
     var N = normalize(vec3(-s.x, 1.0, s.y));
@@ -734,9 +711,23 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let body_alpha = select(opacity, opacity * clamp(water.above_fog.z, 0.0, 1.0), above && water.above_fog.w > 0.5);
     let body_colour = mix(water.shallow.rgb, water.deep.rgb, depth01);
 
-    // Apply body albedo to the uniform diffuse lighting evaluated above.
+    // The water body is lit like a diffuse surface facing up (from either side).
+    var pbr = pbr_types::pbr_input_new();
+    // The body and its surface flecks have the same diffuse, zero-reflectance lighting.
+    // At covered pixels evaluate white once and apply each albedo before post-processing.
     let has_foam = shore_foam > 0.0;
-    let lit = diffuse * body_colour;
+    pbr.material.base_color = vec4(select(body_colour, vec3(1.0), has_foam), 1.0);
+    pbr.material.perceptual_roughness = 1.0;
+    pbr.material.metallic = 0.0;
+    pbr.material.reflectance = vec3(0.0);
+    pbr.frag_coord = in.position;
+    pbr.world_position = in.world_position;
+    pbr.world_normal = vec3(0.0, 1.0, 0.0);
+    pbr.N = vec3(0.0, 1.0, 0.0);
+    pbr.V = V;
+    pbr.is_orthographic = view.clip_from_view[3].w == 1.0;
+    let diffuse = pbr_functions::apply_pbr_lighting(pbr).rgb;
+    let lit = select(diffuse, diffuse * body_colour, has_foam);
 
     // Reflection: the world (reflective types: the mirrored camera's texture when it shows
     // this plane, else the sky gradient) or the reflection colour, weighted by a Schlick
