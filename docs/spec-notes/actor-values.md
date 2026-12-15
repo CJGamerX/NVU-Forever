@@ -336,9 +336,12 @@ PROBE|w6d6p3_10b_armor_rating_dr1000|getAR=1000.0|100(ar=10.00,dr=10.00)|+mod15(
 ```
 
 NVForever (`functions::fighting::get_armor_rating`): each worn piece's DR times its
-condition's share (`Game::armor_condition_mult`; 25 % gives 10 × 0.75 = 7.5), plus the
-Damage Resistance actor value, rounded to the nearest whole number [hypothesis: the
-reported 7.5 → 8 case; rounding up fits it too]. The combat AI's armour rating
+condition's share (`Game::armor_condition_mult`; 25 % gives 10 × (1 − 0.25 × 0.8) = 8.0
+at the original's armour condition slope [observed: #7272, docs/spec-notes/combat-rules.md
+§ item condition], which matches the reported 8.00 with no rounding; the documented
+formula without the 0.8 gave 7.5), plus the Damage Resistance actor value, rounded to the
+nearest whole number [hypothesis: kept from the earlier 7.5 → 8 reading; the reported
+case no longer needs it, and no case the probe printed tells rounding apart]. The combat AI's armour rating
 (`Game::armour_rating`) reads the same condition-scaled sum [design]. In the same session
 #4363's probe `w6d7_05_derived_stats_damaged_special_and_heal_rate` printed
 `md(3.0->d=1.0,m=4.0,t=4.0,rT=16.0)` (Melee Damage, §4): read either as Strength 3

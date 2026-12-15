@@ -4,9 +4,10 @@
 //! `--pos` and the other world arguments without `--play`, open the free-camera explorer:
 //! terrain and objects of a worldspace from the user's own game data, streamed around the
 //! camera (docs/design/layer3.md). Read-only: plugins and archives are only read.
-//! Without `--esm-schema`, `--nif-schema` and NVF_PLAY_SCRIPT_FUNCTIONS the schemas are
-//! looked for in `schemas/` beside the program (the release archive's layout,
-//! tools/release/README-release.md), else in the build's checkout.
+//! Without `--esm-schema` and `--nif-schema` the schemas are looked for in `schemas/`
+//! beside the program (the release archive's layout, tools/release/README-release.md),
+//! else in the build's checkout. The script function catalogue is built into the program;
+//! NVF_PLAY_SCRIPT_FUNCTIONS overrides it (#7897).
 //!
 //! Keys: W/A/S/D move, Q/E down/up, Shift faster, right mouse drag look, wheel speed,
 //! F12 screenshot, Esc quit. With `--play` the camera is the player instead (Layer 4,
@@ -1636,12 +1637,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     let launched = std::time::Instant::now();
     let mut line = with_default_mode(line);
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+        // The function catalogue is built into the program (fnv_script::table::FUNCTIONS_JSON):
+        // a `schemas/script/functions.json` beside it is not taken, as it may be another
+        // build's (#7897); NVF_PLAY_SCRIPT_FUNCTIONS still names one explicitly.
         line = with_schemas_beside(line, &dir);
-        let functions = dir.join("schemas").join("script").join("functions.json");
-        if std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").is_none() && functions.is_file() {
-            // Before any thread starts; read by the script engines (nvf_play::script, residents.rs).
-            std::env::set_var("NVF_PLAY_SCRIPT_FUNCTIONS", &functions);
-        }
     }
     let parsed = Args::try_parse_from(&line);
     // Even help, version and parse errors need their standard streams before printing.
@@ -4220,14 +4219,16 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
                 warn!("game clock: {e}");
             }
         }
-    } else if let Ok(c) = sim.world.calendar() {
-        sky.follow_game_clock(c.hour, c.days_passed);
     }
-    // The clouds' time jumps read the date, which turns at midnight (#7797): noted on the
-    // frames the sky follows or sets the game clock (not while the time-lapse, a still sky or
-    // an hour preview holds the sky), the hand-set first frame of a run included.
+    // The clouds' time jumps and the climate's hour read the date, which turns at midnight
+    // (#7797, #7924): noted on the frames the sky follows or sets the game clock (not while the
+    // time-lapse, a still sky or an hour preview holds the sky), the hand-set first frame of a
+    // run included, and before the sky follows it, so a roll the step makes reads this frame's.
     if let Ok(c) = sim.world.calendar() {
         sky.note_calendar(&c, sim.world.instance_id());
+        if !set_by_hand {
+            sky.follow_game_clock(c.hour, c.days_passed);
+        }
     }
     *shown = Some(sky.hour);
 }

@@ -62,8 +62,10 @@ pub mod bindings {
 }
 
 pub use bindings::nvforever::api0_3_0::{
-    anim_ik, coop_net, events_v03, mod_interop, render_fx, ui_menus, world_builder, world_sim,
+    anim_ik, coop_net, events_v03, mod_interop, pad_input, render_fx, ui_menus, world_builder,
+    world_sim,
 };
+pub use pad_input::{PadAxisKind, PadStick, StickSample};
 pub use coop_net::{
     LobbyStatus, ModSyncEntry, ModSyncStatus, NetHandleKind, OwnedHandle as NetOwnedHandle,
     PeerInfo, ReplicatedEntityKind, ReplicatedEntitySpec, ReplicatedEntityState,

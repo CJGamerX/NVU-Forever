@@ -2863,7 +2863,7 @@ Large-creature spacing is measured below (#2535). What the engine does is [desig
   took the same spot). The navmesh walker meets nobody, and it walks the last stretch
   to every place, every actor away from the player and any the controller gave up on.
   After each AI update, two living actors standing or walking closer than 18 units each
-  (36 between them) are moved apart, at most 80 units a second, along the navmesh (not
+  (36 between them; a wide creature its own width, below) are moved apart, at most 80 units a second, along the navmesh (not
   off it): half the way each, or all of it for the one that may move when the other is
   walked by the character controller or rooted. Actors on furniture are left out. One
   within 52 units of its path's end that touches another counts as arrived and stands
@@ -2912,6 +2912,21 @@ second. Upstream main showed no such dip in its runs.
 moving ones, and the change from walking to standing can let one creature
 pass briefly into the other. Both are left for the follow-up on the character
 controller's movement path.
+
+[design: `fnv_ai::apart`, `residents::think`, #2535, 2026-12-13] Keeping actors
+apart uses the same widths. A creature with a published BBX width
+(`PhysState::actor_block_radii`) is kept that width (at least 18) from the others,
+not 18: two such creatures the sum of their widths, a creature and a person its
+width plus 18. This holds where no block does: for a creature standing still
+(its character removed), and one walked on the navmesh (away from the player, the
+walker's last stretch, one the controller gave up on). Its reach for arriving
+beside another near its path's end grows by twice its extra width. Since #3341
+(2026-11-22) a fighting creature is walked by the character controller to the
+end of its walk, so a chasing pair meets the widened blocks; the 7–39 unit dips
+and 62–64 unit chase above were measured before both changes. Whether a chasing
+pair now holds about 113 units in the running game is not measured yet: observer
+check 2535-wide-creatures-moving-apart asks the original, and a NVForever run of
+the `radscorpions-spacing-cadence` spot with the player backing away answers ours.
 
 [observed: FalloutNV.esm and Fallout - Meshes.bsa, fnvtool esm decode / nif decode,
 main session 2026-11-15] The radscorpion skeleton's BBX centre is (0, 0, 30.21),

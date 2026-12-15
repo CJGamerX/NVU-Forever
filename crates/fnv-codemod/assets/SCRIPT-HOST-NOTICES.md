@@ -27,10 +27,25 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-The bundled API 0.3.1 `luau_host.wasm` was built on Linux (Ubuntu 24.04) for
-`wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0. It contains 2,358,339 bytes
-(SHA-256 `61a5f840c49af4500fa71f6e50069d19a1af445d897694f2ffb84cd00f92aa64`).
-See <https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>.
+The bundled API 0.3.1 `luau_host.wasm` was built locally on Windows for
+`wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 (combining the `pad-input`
+import from #8005 and the `coop-net` Luau bindings from #7620). It contains
+2,358,099 bytes (SHA-256
+`6a80774245c9ad719ebfab9762d53590cfab62258633a8871ec3bd06bd85824f`). The Linux
+`codemod-wasm` CI workflow will produce the Ubuntu 24.04 reproducible drop-in
+artifact after push if Linux output bytes differ. The prior `main` baseline
+(`bf0d0f81e91`, 2,311,565 bytes, SHA-256
+`cad10977be368576866c7e39ff88cd44f8af202c542557ad10ae4e9317ce4554`) was built on
+Linux for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 across two
+byte-identical runs at
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1>
+and
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>
+(rebuilt for the 0.3 world's `pad-input` import, #8005; the earlier bytes came
+from <https://github.com/jojokengly/NVForever/actions/runs/49022519138> and
+<https://github.com/jojokengly/NVForever/actions/runs/49022515037>; the prior
+#7620 Linux run before #8005 was
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>).
 The locked dependency graph is unchanged. The earlier link-map observations
 below apply to the earlier API 0.3 baseline.
 
