@@ -65,6 +65,8 @@ mod codemod_ui_menus;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
+mod codemod_gltf_pbr;
+mod codemod_gltf_prep;
 mod codemod_content;
 mod codemod_hud;
 mod codemod_probe;
@@ -341,6 +343,8 @@ mod upscaler;
 mod speech_look;
 mod stream_pace;
 mod stress_sample;
+mod texture_swap_aid;
+mod texture_streaming;
 mod profile;
 mod perf_overlay;
 mod place_layers;
@@ -2652,6 +2656,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
     // player's) and the renderer (which is asked for it, gpu_choice.rs).
     gpu_choice::at_start(play_settings || benchmark_reads_ini);
+    // The player's override of the ray-traced rows' known-crash rule (#8069), read the same way
+    // (rtgi_volume.rs `known_crash_key_at_start`), before the renderer asks the rule; a value it
+    // does not understand is warned of once the log is up.
+    let known_crash_warning = rtgi_volume::known_crash_key_at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }
@@ -3007,6 +3015,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(PostUpdate, sky::log_sun_cascades.after(bevy::light::SimulationLightSystems::UpdateDirectionalLightCascades).before(shadow_anchor::anchor_cascades))
     .add_systems(Startup, (crash::report_start, report_archives, forget_missing_mod_models))
     .add_systems(Startup, move || cpu_placed.report())
+    .add_systems(Startup, move || {
+        if let Some(w) = &known_crash_warning {
+            warn!("{w}");
+        }
+    })
     .add_plugins(start_times::StartTimesPlugin);
     // Android keeps local crash logs but exposes neither player-report collection nor its form.
     if !cfg!(target_os = "android") {
@@ -3084,6 +3097,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
         }
         app.add_plugins(nvf_play::PlayPlugin(data))
+            .init_resource::<world::ZeroEspClimateBackup>()
             .add_systems(Update, (worldspace::switch, world::travel, world::cell_image_space, world::cell_lighting).chain().after(nvf_play::PlaySet::Input).before(world::stream).before(sky::weather_region))
             // Seamless doors' render side: the staged place, its swap (#5771).
             .add_plugins(world::SeamlessWorldPlugin)
@@ -3096,6 +3110,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // Animation groups scripts play on objects (object_anims.rs).
         app.add_plugins(object_anims::ObjectAnimsPlugin);
         // Owned Code Mods 0.2 Phase 2B animation clip layers, bone-attached props, and weather-tick observer.
+        app.add_plugins(codemod_gltf_pbr::CodemodPbrPlugin);
         app.add_plugins(codemod_anim::CodemodAnimPlugin);
         // The flashlight's light on the front of the player's body (flashlight.rs).
         app.add_plugins(flashlight::FlashlightPlugin);
@@ -3197,6 +3212,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
             // The stress tests' samples (NVF_PLAY_TEST_SAMPLE; nothing without it).
             app.add_plugins(stress_sample::StressSamplePlugin);
+            // Textures changed in resolution in place and back, with what it cost
+            // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
+            app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
+            // World textures start low and reload sharper where seen big: the Graphics row
+            // Texture streaming, read once at the start, a `--play` run's only (the test aid
+            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
@@ -3544,6 +3566,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         );
         register_codemod_devtools(&mut app, dev_cfg);
     }
+
     if play_settings {
         settings::register(&mut app);
         dlss_download::add(&mut app);
@@ -3826,6 +3849,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase2d_bridge(bridge2d.clone());
         app.insert_resource(bridge2d);
+        let bridge3a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3a::Phase3aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3a_bridge(bridge3a.clone());
+        app.insert_resource(bridge3a);
         let bridge3b = app
             .world()
             .get_resource::<nvf_play::codemod_p3b::Phase3bBridge>()
@@ -3841,6 +3871,14 @@ fn install_code_mods(
             }
         }
         app.insert_resource(bridge3b);
+        let bridge3_1_assets = app
+            .world()
+            .get_resource::<nvf_play::codemod_p3_1_assets::Phase3_1AssetsBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_phase3_1_assets_bridge(bridge3_1_assets.clone());
+        app.insert_resource(bridge3_1_assets);
+        app.add_plugins(codemod_gltf_prep::CodemodAssetPrepPlugin);
         app.add_plugins(codemod_world_builder::WorldBuilderPlugin);
         let bridge3c = app
             .world()
@@ -3883,6 +3921,13 @@ fn install_code_mods(
             .unwrap_or_default();
         launch.set_phase3h_bridge(bridge3h.clone());
         app.insert_resource(bridge3h);
+        let bridge_audio_live = app
+            .world()
+            .get_resource::<nvf_play::codemod_audio_live::AudioLiveBridge>()
+            .cloned()
+            .unwrap_or_default();
+        launch.set_audio_live_bridge(bridge_audio_live.clone());
+        app.insert_resource(bridge_audio_live);
         app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
         let bridge4a = app
             .world()

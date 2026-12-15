@@ -68,8 +68,8 @@ fn app() -> App {
 
 /// The hit of `weapon` that `by`'s game decided on `TARGET` for 10, with `more`.
 fn send(a: &mut App, weapon: FormId, more: HitMore) -> Vec<ActorPush> {
-    let hit = RelayedHit { target: TARGET, dealt: 10.0, weapon: Some(weapon), location: -1, critical: false, limb: None, more };
-    a.world_mut().write_message(RemoteHit { by: SHOOTER, hit });
+    let hit = RelayedHit { target: TARGET, dealt: 10.0, weapon: Some(weapon), location: -1, critical: false, power: false, limb: None, more };
+    a.world_mut().write_message(RemoteHit { from_guest: false, by: SHOOTER, hit });
     a.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f64(1.0 / 60.0));
     a.update();
     a.world_mut().resource_mut::<Messages<ActorPush>>().drain().collect()

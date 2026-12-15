@@ -9,9 +9,12 @@
 //!   on screen join that list [design, §5]. [`QuestMessages`] is the queue (pure, tested).
 //! - [`layout`] places the text and the boxes (pure, tested); the numbers are measured on
 //!   the owner's screenshots (§4) and the HUD menu file's (§2).
-//! - While a message box, a script's menu or any other menu is open (any state but
-//!   `PlayState::Playing`) the area is hidden and its clock stands still, as the corner
-//!   messages' (`crate::corner_messages::held`).
+//! - While a message box, a script's menu or any other menu is open (`PlayState::Menu`,
+//!   `PlayState::Loading`, unless `over_menus` applies) the area is hidden and its clock
+//!   stands still, like the corner messages' (`crate::corner_messages::held`); during plain
+//!   `PlayState::Dialogue`, quest lines stay visible
+//!   [observed: docs/spec-notes/quest-messages.md §4] and advance on `Time<Real>`
+//!   [design: docs/spec-notes/hud.md §10].
 
 use crate::interface::{amber, at, bc_supported, plain_font, set_text, Face, Pictures, Set};
 use crate::message_menu::MessagePanel;
@@ -387,6 +390,26 @@ struct Fill(f32);
 const AREA_Z: i32 = 50;
 const OVER_MENUS_Z: i32 = 120;
 
+/// Whether the quest lines are hidden with their clock stopped: during plain
+/// `PlayState::Dialogue` they remain visible
+/// [observed: docs/spec-notes/quest-messages.md §4], while a message box / script menu
+/// (`panel_open`), other non-`Playing` states (`Menu`, `Loading`), an idle camera lock
+/// (`driven`), or a kill cam / VATS playback still hold them unless `over` (`over_menus`)
+/// keeps them over the Pip-Boy or a terminal.
+pub(crate) fn held(
+    panel_open: bool,
+    state: Option<crate::PlayState>,
+    driven: bool,
+    kill_cam: bool,
+    over: bool,
+) -> bool {
+    !over
+        && (panel_open
+            || state.is_some_and(|s| !matches!(s, crate::PlayState::Playing | crate::PlayState::Dialogue))
+            || driven
+            || kill_cam)
+}
+
 /// The Quest Text in Menus tweak: the area stays up over the Pip-Boy and a terminal (a menu
 /// state that would hide it otherwise) [design: docs/design/tweaks.md].
 pub fn over_menus(on: bool, state: Option<crate::PlayState>, pipboy_up: bool, terminal_open: bool) -> bool {
@@ -470,16 +493,24 @@ fn draw(
         let n = quests.kill_waiting();
         info!("quest messages: {n} waiting line(s) dropped (KillQuestUpdates)");
     }
-    // Hidden with the clock stopped as the corner messages are (`crate::corner_messages::held`).
-    // Under the Quest Text in Menus tweak it stays over the Pip-Boy and a terminal, above
-    // them, its clock on real time there (the game's stands still).
+    // Hidden with the clock stopped behind message boxes and menus, while remaining visible
+    // during plain `PlayState::Dialogue` [observed: docs/spec-notes/quest-messages.md §4].
+    // Under the Quest Text in Menus tweak it also stays over the Pip-Boy and a terminal,
+    // above them, its clock on real time there (the game's stands still).
     let over = over_menus(
         tweaks.as_ref().is_some_and(|t| t.quest_text_in_menus),
         state.as_ref().map(|s| *s.get()),
         pipboy.as_ref().is_some_and(|p| p.phase != crate::pipboy::Phase::Down),
         terminal.as_ref().is_some_and(|t| t.0.is_some()),
     );
-    let held = !over && crate::corner_messages::held(panel.view.is_some(), state.map(|s| *s.get()), driven.is_some_and(|d| d.0), kill_cam.is_some_and(|k| k.active()) || vats.is_some_and(|v| v.playing_back()));
+    let current_state = state.map(|s| *s.get());
+    let held = held(
+        panel.view.is_some(),
+        current_state,
+        driven.is_some_and(|d| d.0),
+        kill_cam.is_some_and(|k| k.active()) || vats.is_some_and(|v| v.playing_back()),
+        over,
+    );
     for (_, mut v, mut z) in &mut roots {
         v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
         z.set_if_neq(GlobalZIndex(if over { OVER_MENUS_Z } else { AREA_Z }));
@@ -487,7 +518,14 @@ fn draw(
     if held {
         return;
     }
-    let dt = if over { real.delta_secs() } else { time.delta_secs() };
+    // [design] Advance on `Time<Real>` during plain `PlayState::Dialogue` (and under
+    // `over_menus`; docs/spec-notes/hud.md §10): nothing observed yet establishes whether
+    // the original's banner clock runs during dialogue.
+    let dt = if over || current_state == Some(crate::PlayState::Dialogue) {
+        real.delta_secs()
+    } else {
+        time.delta_secs()
+    };
     // The HUD's scale changed (split screen): the line on screen is drawn again at it,
     // without its sound again.
     let rebuilt = rebuild.stale();
@@ -733,5 +771,168 @@ mod tests {
         assert_eq!(notice_sound(&QuestNotice::Discovered("D".into()), Some(custom), Some("CustomTweakSound"), None, &mut cache), Some(custom));
         // Without a script override or loaded Sfx, no sound is emitted.
         assert_eq!(notice_sound(&QuestNotice::Failed("F".into()), None, None, None, &mut cache), None);
+    }
+
+    #[test]
+    fn held_allows_plain_dialogue_but_holds_blocking_panels_and_menus() {
+        use crate::PlayState::*;
+        assert!(!held(false, Some(Playing), false, false, false));
+        assert!(!held(false, Some(Dialogue), false, false, false));
+        assert!(!held(false, None, false, false, false));
+        assert!(held(true, Some(Dialogue), false, false, false), "blocking panel during dialogue");
+        assert!(held(false, Some(Menu), false, false, false), "blocking menu");
+        assert!(held(false, Some(Loading), false, false, false), "loading screen");
+        assert!(held(false, Some(Dialogue), true, false, false), "driven camera during dialogue");
+        assert!(held(false, Some(Dialogue), false, true, false), "kill cam during dialogue");
+        assert!(!held(false, Some(Menu), false, false, true), "over_menus keeps it visible");
+
+        // Ordinary corner messages stay held in Dialogue and Menu.
+        assert!(crate::corner_messages::held(false, Some(Dialogue), false, false));
+        assert!(crate::corner_messages::held(false, Some(Menu), false, false));
+        assert!(!crate::corner_messages::held(false, Some(Playing), false, false));
+    }
+
+    #[test]
+    fn quest_messages_display_and_advance_in_plain_dialogue_while_corner_messages_stay_held() {
+        use crate::message_menu::PanelView;
+        use crate::PlayState;
+
+        let mut app = App::new();
+        app.add_plugins((
+            bevy::state::app::StatesPlugin,
+            QuestMessagesPlugin,
+            crate::corner_messages::CornerMessagesPlugin,
+        ))
+        .init_state::<PlayState>()
+        .init_resource::<Time>()
+        .init_resource::<Time<Real>>()
+        .init_resource::<Assets<Image>>()
+        .init_resource::<MessagePanel>()
+        .add_message::<PlaySound>();
+
+        let step = |app: &mut App, virtual_secs: f32, real_secs: f32| {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(std::time::Duration::from_secs_f32(virtual_secs));
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .advance_by(std::time::Duration::from_secs_f32(real_secs));
+            app.update();
+        };
+
+        // 1. Playing: both quest and corner messages appear visible and advance.
+        app.world_mut()
+            .resource_mut::<QuestMessages>()
+            .push(QuestNotice::Added("Playing Quest".into()));
+        app.world_mut()
+            .resource_mut::<crate::corner_messages::CornerMessages>()
+            .push(crate::script_events::Note { text: "Playing corner".into(), seconds: Some(2.0), ..Default::default() });
+        step(&mut app, 0.0, 0.0);
+        assert!(app.world().resource::<QuestMessages>().showing().is_some());
+        assert!(app.world().resource::<crate::corner_messages::CornerMessages>().showing().is_some());
+        let q_vis = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<AreaRoot>>()
+            .single(app.world())
+            .copied()
+            .unwrap();
+        let c_vis = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<crate::corner_messages::AreaRoot>>()
+            .single(app.world())
+            .copied()
+            .unwrap();
+        assert_eq!(q_vis, Visibility::Inherited);
+        assert_eq!(c_vis, Visibility::Inherited);
+
+        // Advance past Playing quest banner & corner message lifetimes so queues clear.
+        step(&mut app, BANNER_SECONDS + FADE + 0.1, BANNER_SECONDS + FADE + 0.1);
+        assert!(app.world().resource::<QuestMessages>().showing().is_none());
+        assert!(app.world().resource::<crate::corner_messages::CornerMessages>().showing().is_none());
+
+        // 2. Plain Dialogue (virtual clock paused as under --menu-pause original; real clock runs):
+        // quest messages appear, stay visible, and advance on real time; corner messages stay held.
+        app.world_mut()
+            .resource_mut::<NextState<PlayState>>()
+            .set(PlayState::Dialogue);
+        app.update();
+        assert_eq!(*app.world().resource::<State<PlayState>>().get(), PlayState::Dialogue);
+
+        app.world_mut()
+            .resource_mut::<QuestMessages>()
+            .push(QuestNotice::Added("Test Quest".into()));
+        app.world_mut()
+            .resource_mut::<crate::corner_messages::CornerMessages>()
+            .push(crate::script_events::Note { text: "Dialogue corner".into(), seconds: Some(2.0), ..Default::default() });
+        step(&mut app, 0.0, 0.0);
+        assert_eq!(
+            app.world().resource::<QuestMessages>().showing(),
+            Some(&QuestNotice::Added("Test Quest".into()))
+        );
+        let q_vis = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<AreaRoot>>()
+            .single(app.world())
+            .copied()
+            .unwrap();
+        assert_eq!(q_vis, Visibility::Inherited, "quest banner must be visible in plain dialogue");
+        // Corner message never even steps onto screen while held in Dialogue.
+        assert!(
+            app.world().resource::<crate::corner_messages::CornerMessages>().showing().is_none(),
+            "corner message queue must remain frozen during dialogue"
+        );
+
+        // Advance real clock past fade-in: quest banner strength rises; corner queue stays paused.
+        step(&mut app, 0.0, FADE);
+        assert!(app.world().resource::<QuestMessages>().strength(0.0) > 0.9);
+        assert!(app.world().resource::<crate::corner_messages::CornerMessages>().showing().is_none());
+
+        // 3. Blocking message box / panel during Dialogue: quest root hides and its clock pauses.
+        app.world_mut()
+            .resource_mut::<MessagePanel>()
+            .show(Some(PanelView { title: None, text: "Confirm".into(), buttons: vec!["OK".into()], icon: None }), Some(1));
+        step(&mut app, 0.0, BANNER_SECONDS + FADE + 1.0);
+        let q_vis = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<AreaRoot>>()
+            .single(app.world())
+            .copied()
+            .unwrap();
+        assert_eq!(q_vis, Visibility::Hidden, "blocking panel must hide quest banner");
+        assert_eq!(
+            app.world().resource::<QuestMessages>().showing(),
+            Some(&QuestNotice::Added("Test Quest".into())),
+            "blocking panel must pause quest banner clock"
+        );
+
+        // Close blocking panel -> back to plain Dialogue: visible again, then finishes remaining time.
+        app.world_mut().resource_mut::<MessagePanel>().show(None, None);
+        step(&mut app, 0.0, 0.0);
+        let q_vis = app
+            .world_mut()
+            .query_filtered::<&Visibility, With<AreaRoot>>()
+            .single(app.world())
+            .copied()
+            .unwrap();
+        assert_eq!(q_vis, Visibility::Inherited);
+        step(&mut app, 0.0, BANNER_SECONDS + FADE);
+        assert!(
+            app.world().resource::<QuestMessages>().showing().is_none(),
+            "quest banner must finish advancing once back in plain dialogue"
+        );
+
+        // 4. Blocking menu state (`PlayState::Menu`): quest banner stays held and hidden.
+        app.world_mut()
+            .resource_mut::<NextState<PlayState>>()
+            .set(PlayState::Menu);
+        app.update();
+        app.world_mut()
+            .resource_mut::<QuestMessages>()
+            .push(QuestNotice::Added("Menu Quest".into()));
+        step(&mut app, 0.0, BANNER_SECONDS + FADE);
+        assert!(
+            app.world().resource::<QuestMessages>().showing().is_none(),
+            "quest banner must not start or advance while in blocking PlayState::Menu"
+        );
     }
 }

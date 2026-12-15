@@ -466,7 +466,7 @@ fn guest_talks(
         }
         let line = match notice {
             Notice::NoAnswer => tr("The host did not answer."),
-            Notice::PickRefused(Refusal::Busy) => tr("The host is busy. Try again in a moment."),
+            Notice::PickRefused(Refusal::Busy | Refusal::HostBusy) => tr("The host is busy. Try again in a moment."),
             Notice::PickRefused(Refusal::OutOfReach) => tr("Too far away to talk."),
             Notice::PickRefused(Refusal::Off) => tr("Party mode is off."),
             Notice::PickRefused(Refusal::NoPlace) => tr("The host cannot find you yet."),
@@ -481,6 +481,8 @@ fn guest_talks(
     if let Some(why) = g.party.refused.take() {
         let line = match why {
             Refusal::Busy => tr("Someone else is talking to them."),
+            // The host is in a menu or loading, nobody is talking to the NPC (#8167).
+            Refusal::HostBusy => tr("The host is busy. Try again in a moment."),
             Refusal::OutOfReach => tr("Too far away to talk."),
             Refusal::Off => tr("Party mode is off."),
             Refusal::NoPlace => tr("The host cannot find you yet."),
@@ -540,6 +542,7 @@ mod tests {
             Msg::Reply { seq: 9, reply: Reply { lines: vec![], then: Then::Ended, items: vec![] } },
             Msg::Reply { seq: 9, reply: Reply::refused(Refusal::Busy) },
             Msg::Reply { seq: 9, reply: Reply::refused(Refusal::NoPlace) },
+            Msg::Reply { seq: 9, reply: Reply::refused(Refusal::HostBusy) },
         ];
         for m in msgs {
             assert_eq!(Msg::decode(&m.encode()), Some(m.clone()), "{m:?}");

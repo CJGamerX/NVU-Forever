@@ -1013,6 +1013,8 @@ the bullet and note the ruling in the spec it links to.
   or the last of the two, only `TileMenus::for_run` changes
   ([ui-tile-tree.md](design/ui-tile-tree.md) §6).
 
+- **Co-op hosts whose skills already climbed from a guest's Skilled are not repaired (#8166).** The fix stops a Party-mode guest's traits being cast on the host's player, but a host save that already took the extra +5s keeps them; the save records them per ability (`ability_mods` under NVDLC03TraitSkilledAE, a trait the host does not hold). Chosen: no repair, since the original keeps Skilled's +5 after a plain RemovePerk and the record cannot tell the two apart. Ruled otherwise: on load, take back a held-by-no-perk ability's recorded mods for co-op hosts ([coop-quest-sync.md](design/coop-quest-sync.md), `crate::revision::take_back_trait_mods`).
+
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
 

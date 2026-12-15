@@ -620,7 +620,7 @@ mod tests {
     }
 
     fn shot(target: u32, weapon: u32, dealt: f32) -> HitView {
-        HitView { target, dealt, weapon, location: 0, critical: false, limb: None, flags: 0, ammo: 0, blast: 0, poison: 0, at: None }
+        HitView { target, dealt, weapon, location: 0, critical: false, power: false, limb: None, flags: 0, ammo: 0, blast: 0, poison: 0, at: None }
     }
 
     /// The host reads a hit's ammunition effects from its own records, so the pair must be

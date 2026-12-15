@@ -605,6 +605,38 @@ impl Archive {
         prefix_from(self.file.0.as_ref(), r, compressed, embedded, limit)
     }
 
+    /// The decoded bytes `[offset, offset + len)` of a file, and what reading them took
+    /// ([`RangeRead`]). An uncompressed entry is read at exactly those bytes, after its
+    /// embedded name when the archive has them (one byte, the name's length, is read to
+    /// find where the contents start). A compressed entry is one zlib stream with no random
+    /// access into it, so the whole entry is read and inflated and the range cut from the
+    /// result. A range past the end of the contents is an error of kind `InvalidInput`, never
+    /// a short read.
+    pub fn read_range(&mut self, r: &FileRecord, offset: u64, len: usize) -> Result<RangeRead, BsaError> {
+        if self.is_compressed(r) {
+            let bytes = range_of(self.read_stored(r)?.decode()?, r, offset, len)?;
+            return Ok(RangeRead { bytes, compressed: true, read: u64::from(r.stored_size()) });
+        }
+        let embedded = self.embeds_names();
+        let start = entry_offset(r, self.file_len)?;
+        empty_named_block(r, embedded)?;
+        let mut file = self.file.0.as_ref();
+        file.seek(SeekFrom::Start(start))?;
+        let name_len = if embedded {
+            let mut b = [0];
+            file.read_exact(&mut b)?;
+            Some(b[0])
+        } else {
+            None
+        };
+        let (skip, size) = stored_body(r, name_len)?;
+        check_range(r, offset, len, size)?;
+        file.seek(SeekFrom::Start(start + skip + offset))?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes)?;
+        Ok(RangeRead { bytes, compressed: false, read: u64::from(embedded) + len as u64 })
+    }
+
     fn seek_to_entry(&mut self, r: &FileRecord) -> Result<(), BsaError> {
         let offset = entry_offset(r, self.file_len)?;
         self.file.0.as_ref().seek(SeekFrom::Start(offset))?;
@@ -708,6 +740,72 @@ fn compressed_in(header: &Header, r: &FileRecord) -> bool {
 
 fn embeds_names_in(header: &Header) -> bool {
     header.version != VERSION_103 && header.archive_flags & flags::EMBED_FILE_NAMES != 0
+}
+
+/// Whether file `r` of an archive with `header` is stored compressed: the archive's default
+/// (flag 0x4) turned over by the file's own toggle bit ([`SIZE_COMPRESSION_TOGGLE`]), as
+/// [`Archive::is_compressed`] says, for a caller that keeps the header and the records
+/// without the [`Archive`].
+pub fn entry_compressed(header: &Header, r: &FileRecord) -> bool {
+    compressed_in(header, r)
+}
+
+/// A run of a file's decoded bytes read on its own ([`Archive::read_range`],
+/// [`ArchiveFile::read_range_at`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeRead {
+    pub bytes: Vec<u8>,
+    /// The entry is compressed: the whole of it was read and inflated for the range.
+    pub compressed: bool,
+    /// Bytes read from the archive file: the range (and the one byte of an embedded name's
+    /// length) for an uncompressed entry, the whole stored block for a compressed one.
+    pub read: u64,
+}
+
+/// Where the contents of an uncompressed block start after the block's offset, and how long
+/// they are. `name_len`: the block's first byte when the archive embeds names (its path's
+/// length), `None` when it does not. A block too short for its name is refused as
+/// [`decode_block_checked`] refuses it.
+fn stored_body(r: &FileRecord, name_len: Option<u8>) -> Result<(u64, u64), BsaError> {
+    let size = u64::from(r.stored_size());
+    let Some(n) = name_len.map(u64::from) else { return Ok((0, size)) };
+    let label = fnv_util::text::decode(&r.name);
+    if size == 0 {
+        return Err(BsaError::Truncated(format!("{label}: empty block")));
+    }
+    if size < 1 + n {
+        return Err(BsaError::Truncated(format!("{label}: embedded name")));
+    }
+    Ok((1 + n, size - 1 - n))
+}
+
+/// Refuse an empty block in an archive that embeds names before its name's length byte is
+/// read: that byte would be the next block's, or past the end of the archive, and the
+/// refusal is the one [`stored_body`] gives.
+fn empty_named_block(r: &FileRecord, embedded: bool) -> Result<(), BsaError> {
+    if embedded && r.stored_size() == 0 {
+        stored_body(r, Some(0))?;
+    }
+    Ok(())
+}
+
+/// Refuse a range that does not lie inside contents of `size` bytes.
+fn check_range(r: &FileRecord, offset: u64, len: usize, size: u64) -> Result<(), BsaError> {
+    match offset.checked_add(len as u64) {
+        Some(end) if end <= size => Ok(()),
+        _ => Err(BsaError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{}: bytes {offset}..{} asked for, the file holds {size}", fnv_util::text::decode(&r.name), offset.saturating_add(len as u64)),
+        ))),
+    }
+}
+
+/// The range `[offset, offset + len)` of a file's decoded contents.
+fn range_of(mut decoded: Vec<u8>, r: &FileRecord, offset: u64, len: usize) -> Result<Vec<u8>, BsaError> {
+    check_range(r, offset, len, decoded.len() as u64)?;
+    let start = offset as usize;
+    decoded.truncate(start + len);
+    Ok(decoded.split_off(start))
 }
 
 /// Where a file's data block starts, once its whole block is known to lie inside a file of
@@ -819,6 +917,30 @@ impl ArchiveFile {
         }
         let offset = entry_offset(r, file_len)?;
         prefix_from(ReadAt { file: self.0.as_ref(), pos: offset }, r, compressed_in(header, r), embeds_names_in(header), limit)
+    }
+
+    /// [`Archive::read_range`] without a lock or a seek: the same bytes and the same errors.
+    pub fn read_range_at(&self, header: &Header, file_len: u64, r: &FileRecord, offset: u64, len: usize) -> Result<RangeRead, BsaError> {
+        if compressed_in(header, r) {
+            let bytes = range_of(self.read_stored_at(header, file_len, r)?.decode()?, r, offset, len)?;
+            return Ok(RangeRead { bytes, compressed: true, read: u64::from(r.stored_size()) });
+        }
+        let embedded = embeds_names_in(header);
+        let start = entry_offset(r, file_len)?;
+        empty_named_block(r, embedded)?;
+        let name_len = if embedded {
+            let mut b = [0];
+            ReadAt { file: self.0.as_ref(), pos: start }.read_exact(&mut b)?;
+            Some(b[0])
+        } else {
+            None
+        };
+        let (skip, size) = stored_body(r, name_len)?;
+        check_range(r, offset, len, size)?;
+        let mut bytes = vec![0u8; len];
+        let _span = tracing::trace_span!("bsa_read_stored_bytes").entered();
+        ReadAt { file: self.0.as_ref(), pos: start + skip + offset }.read_exact(&mut bytes)?;
+        Ok(RangeRead { bytes, compressed: false, read: u64::from(embedded) + len as u64 })
     }
 }
 
@@ -1331,6 +1453,77 @@ mod tests {
                     assert_eq!(file.read_prefix_at(&header, len, &record, limit).unwrap(), archive.read_prefix(&record, limit).unwrap(), "embed {embed} limit {limit}");
                 }
             }
+        }
+    }
+
+    /// A range of a file read on its own is the same bytes as that range of the whole file,
+    /// stored or compressed, with and without embedded names, by the cursor and the
+    /// positional reader alike; a stored entry reads only the range (and the name's length
+    /// byte), a compressed one its whole block; a range past the end is an error, not a
+    /// short read.
+    #[test]
+    fn ranges_are_the_whole_files_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("range.bsa");
+        let data: Vec<u8> = (0..70_000u32).map(|i| (i * 11 % 251) as u8).collect();
+        for embed in [false, true] {
+            let named = if embed { flags::EMBED_FILE_NAMES } else { 0 };
+            let files = [(false, &b"flat.dds"[..], &b"textures\\flat.dds"[..]), (true, b"packed.dds", b"textures\\packed.dds")]
+                .into_iter()
+                .map(|(compressed, name, full)| WriteFile {
+                    name: name.to_vec(),
+                    size_flag_bits: if compressed { SIZE_COMPRESSION_TOGGLE } else { 0 },
+                    data: encode_block(&data, compressed, embed.then_some(full)),
+                })
+                .collect();
+            let folders = [WriteFolder { name: b"textures".to_vec(), files }];
+            write_archive(&mut File::create(&path).unwrap(), flags::DIR_NAMES | flags::FILE_NAMES | named, 2, 0, &folders).unwrap();
+            let mut archive = Archive::open(&path).unwrap();
+            #[cfg(any(windows, unix))]
+            let (file, header, len) = (archive.file(), archive.header.clone(), archive.file_len());
+            for record in archive.folders[0].files.clone() {
+                let compressed = archive.is_compressed(&record);
+                assert_eq!(entry_compressed(&archive.header, &record), compressed);
+                let whole = archive.extract(&record).unwrap();
+                for (offset, n) in [(0u64, 0usize), (0, 148), (148, 5000), (60_000, 10_000), (69_999, 1), (70_000, 0)] {
+                    let got = archive.read_range(&record, offset, n).unwrap();
+                    assert_eq!(got.bytes, whole[offset as usize..offset as usize + n], "embed {embed} {offset}+{n}");
+                    assert_eq!(got.compressed, compressed);
+                    let read = if compressed { u64::from(record.stored_size()) } else { u64::from(embed) + n as u64 };
+                    assert_eq!(got.read, read, "embed {embed} {offset}+{n}");
+                    #[cfg(any(windows, unix))]
+                    assert_eq!(file.read_range_at(&header, len, &record, offset, n).unwrap(), got);
+                }
+                for (offset, n) in [(0u64, 70_001usize), (69_999, 2), (70_001, 0), (u64::MAX, 1)] {
+                    assert!(matches!(archive.read_range(&record, offset, n), Err(BsaError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput), "{offset}+{n}");
+                    #[cfg(any(windows, unix))]
+                    assert!(matches!(file.read_range_at(&header, len, &record, offset, n), Err(BsaError::Io(e)) if e.kind() == io::ErrorKind::InvalidInput), "{offset}+{n}");
+                }
+            }
+        }
+    }
+
+    /// An empty block in an archive that embeds names is refused as an empty block by a range
+    /// read, before any byte is read (the name's length byte would be the next block's, or lie
+    /// past the archive's end).
+    #[test]
+    fn an_empty_named_block_is_refused_before_reading() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty.bsa");
+        let files = vec![
+            WriteFile { name: b"full.dds".to_vec(), size_flag_bits: 0, data: encode_block(b"abc", false, Some(&b"textures\\full.dds"[..])) },
+            WriteFile { name: b"empty.dds".to_vec(), size_flag_bits: 0, data: Vec::new() },
+        ];
+        let folders = [WriteFolder { name: b"textures".to_vec(), files }];
+        write_archive(&mut File::create(&path).unwrap(), flags::DIR_NAMES | flags::FILE_NAMES | flags::EMBED_FILE_NAMES, 2, 0, &folders).unwrap();
+        let mut archive = Archive::open(&path).unwrap();
+        let record = archive.folders[0].files.iter().find(|r| r.stored_size() == 0).expect("the empty block").clone();
+        let empty = |e: &BsaError| matches!(e, BsaError::Truncated(why) if why.ends_with("empty block"));
+        assert!(archive.read_range(&record, 0, 0).is_err_and(|e| empty(&e)));
+        #[cfg(any(windows, unix))]
+        {
+            let (file, header, len) = (archive.file(), archive.header.clone(), archive.file_len());
+            assert!(file.read_range_at(&header, len, &record, 0, 0).is_err_and(|e| empty(&e)));
         }
     }
 

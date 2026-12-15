@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
+from . import player
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
 from .stacks import dump as dump_stacks
@@ -635,9 +636,10 @@ def fresh_home(home: str, env: Env) -> str:
     working directory: it is emptied once per run, before the first launch that uses it, so a
     run never starts from the settings or saves the last run left there (#7338); later
     launches of the run with that home still read what earlier ones wrote. The value handed
-    to the game stays as the scenario wrote it; a launch naming no home gets one of these
-    (`launch_home`). An empty home (the scenario asks for none) and any other home (an
-    absolute path, such as one named by `{env:…}`) are used as they are."""
+    to the game stays as the scenario wrote it. Any other home (an absolute path, such as one
+    named by `{env:…}`) is used as it is, and so is an empty one here; `run_launch` gives a
+    launch without a home (or with an empty one) a home of its own instead
+    (`player.launch_home`, #7903)."""
     src = Path(home)
     if home and not src.is_absolute() and ".." not in src.parts:
         with _HOMES_LOCK:
@@ -665,22 +667,6 @@ def fresh_home(home: str, env: Env) -> str:
             shutil.copytree(src, dst)
             env.homes[str(rel)] = dst
     return str(dst)
-
-
-# The folder of the output folder that holds the homes of launches naming none (#4379).
-LAUNCH_HOMES = "launch-homes"
-
-
-def launch_home(launch: Launch) -> str:
-    """The NVFOREVER_HOME of a game launch whose scenarios name none: a folder of its own in
-    the output folder (`launch-homes/<launch>`, relative: the games' working directory), so
-    `fresh_home` empties it once per run [design, #4379]. Without it the game read the
-    machine's own `NVForever.ini` (Documents\\My Games\\NVForever), so the player's saved
-    window mode, size and other settings, not the scenario, decided the run: a stored
-    borderless full screen took the monitor's size over `--size`. A merged launch (several
-    scenarios in one game) shares the one home; no other launch uses it, so it needs no
-    place in `cli.chains`."""
-    return f"{LAUNCH_HOMES}/{launch.name}"
 
 
 def launch_serve(launch: Launch) -> dict:
@@ -748,10 +734,14 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             if expanded is None:
                 return None, f"{key}: needs {value}", 0.0
             aids[key] = expanded.replace("{repo}", str(env.repo))
-        # A launch whose scenarios name no home gets one of its own, never the player's
-        # (#4379); `NVFOREVER_HOME = ""` names "no home" and is kept.
-        aids.setdefault("NVFOREVER_HOME", launch_home(launch))
-        aids["NVFOREVER_HOME"] = fresh_home(aids["NVFOREVER_HOME"], env)
+        # A home of its own, as a player's start has one (smoke/player.py, #7903): the
+        # scenario's, else one made for this launch with the fresh install's INI.
+        own = None
+        if player.needs_home(aids):
+            own = player.launch_home(launch.name, env.out, env.data, env.say)
+            aids[player.HOME_ENV] = str(own)
+        else:
+            aids[player.HOME_ENV] = fresh_home(aids[player.HOME_ENV], env)
         with serving(launch_serve(launch)) as served:
             # `{repo}` in an argument: the repository (a fixture's path).
             args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
@@ -799,6 +789,8 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             finally:
                 if locks:
                     locks.release(held)
+                if own:
+                    player.after_launch(own)
             locked = bool(locked) or bool(session_locked())
             if locked:
                 env.say(f"warning: {launch.name}: {LOCKED_NOTE}")

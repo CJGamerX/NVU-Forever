@@ -512,6 +512,22 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
   owner's playtest list 7 item 26, 2026-10-23) [observed in code]. Log: `dismember: <ref>'s
   shape was given its whole mesh back: drawn without its gone parts again`.
   A model with no cap for the part shows the open cut (owner: "some may not have meatcaps").
+- **A redrawn shape stays drawn (#8177).** Every redraw gives a shape a mesh just made, on
+  the shape's own entity. The renderer draws such a shape only if the new mesh reached the
+  GPU before it chose the shape's pipeline again; otherwise it skips the shape and does not
+  try again until its mesh or material changes [documented: Bevy's
+  `specialize_material_meshes`, engine/vendor/bevy_pbr/src/material.rs: a mesh not yet on
+  the GPU is passed over without going in the pending queue, unlike a material not ready].
+  While playing, uploads are capped per frame (`world.rs` `UPLOAD_BYTES_PER_FRAME`), and a
+  kill that dismembers also loads the gore's models, explosion and blood that frame, so the
+  cut body's meshes can wait a frame or more: the whole corpse is then not drawn
+  [hypothesis: the player report of #8177, "targets vanish upon death on a random basis,
+  then reappear nearby on the ground", every kill in its log dismembered; the log has no
+  line that shows it]. Rule: each redrawn shape is marked changed again over the next
+  frames, at the ages a newly spawned entity is (`world.rs` `LateMeshes::replaced`,
+  `LATE_MESH_FRAMES`, about 2 s), so it is drawn once its mesh is there. Log, while the
+  cap is on: `dismember: <ref>: N shapes given new meshes under the GPU upload limit:
+  watched until they are drawn`; the exit's streaming summary counts the shapes watched.
 - **Cutting a severed part's skin apart.** Vertices near a joint are weighted to bones on both
   sides of the cut, so a triangle there stretched from the body to the flying piece (owner,
   2026-10-22: a severed head hung on a long strip of the neck and collar). A shape skinned to

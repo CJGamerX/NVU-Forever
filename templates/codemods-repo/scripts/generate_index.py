@@ -9,6 +9,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import tomllib
 import zipfile
@@ -22,14 +23,16 @@ MAX_MANIFEST = 64 * 1024
 MAX_FILES = 1024
 # What the game takes; schemas/codemod/codemods-index.schema.json in NVForever lists the same.
 APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4")
+ASSET_CLUTTER = {"thumbs.db", "ehthumbs.db", "desktop.ini"}
+ASSET_WORKING_SUFFIXES = (".blend", ".blend1", ".psd", ".bak")
 PERMISSIONS = {
     "game.read", "game.write", "events", "script.functions", "hooks", "save",
     "config", "ui", "visual.bones", "visual.nif-data", "visual.world",
     "weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play",
     "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write",
-    "vehicles.control", "world.build", "render.rtt", "render.material", "interop.export",
-    "interop.call", "anim.rig", "ui.menus", "world.sim", "render.shader", "anim.pose",
-    "anim.movement", "physics.rig", "debug.draw", "anim.assets",
+    "vehicles.control", "net.sync", "world.build", "render.rtt", "render.material", "interop.export",
+    "interop.call", "anim.rig", "ui.menus", "world.sim", "render.shader", "assets.preload",
+    "audio.control", "anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets",
 }
 ID = re.compile(r"[a-z0-9-]{3,40}")
 TOKEN = re.compile(r"[A-Za-z0-9._-]+")
@@ -102,6 +105,12 @@ def safe_leaf(value):
 
 def safe_relative(value):
     return isinstance(value, str) and len(value.encode("utf-8")) <= 220 and all(map(safe_leaf, value.split("/")))
+
+
+def asset_excluded(name, is_dir):
+    if name.startswith(".") or name.lower() in ASSET_CLUTTER:
+        return True
+    return not is_dir and name.lower().endswith(ASSET_WORKING_SUFFIXES)
 
 
 def precedence(value):
@@ -326,6 +335,44 @@ def package(folder, info, component, output, fnvtool):
                 name = path.relative_to(folder).as_posix()
                 expect(name not in files, f"Duplicate package path: {name}")
                 files[name] = path
+    assets = folder / "assets"
+    if assets.exists():
+        expect(assets.is_dir() and not assets.is_symlink(), "assets must be a regular directory")
+        skipped = []
+        for path in sorted(assets.rglob("*")):
+            parts = path.relative_to(folder).parts[1:]
+            if any(asset_excluded(part, True) for part in parts[:-1]):
+                continue
+            if asset_excluded(parts[-1], path.is_dir()):
+                skipped.append(path.relative_to(folder).as_posix())
+                continue
+            expect(not path.is_symlink(), f"Symbolic link in package: {path}")
+            if not path.is_dir():
+                name = path.relative_to(folder).as_posix()
+                expect(name not in files, f"Duplicate package path: {name}")
+                files[name] = path
+        if skipped:
+            print(f"Skipped assets: {', '.join(skipped)}", file=sys.stderr)
+
+    sizes = {name: source.stat().st_size for name, source in files.items()}
+
+    def largest():
+        ranked = sorted(sizes.items(), key=lambda item: (-item[1], item[0]))[:10]
+        return ", ".join(f"{name} ({size} bytes)" for name, size in ranked)
+
+    expect(
+        sum(sizes.values()) <= MAX_EXPANDED,
+        f"Archive exceeds its expanded size limit ({MAX_EXPANDED} bytes); largest files: {largest()}",
+    )
+    counted = set()
+    for name in files:
+        parts = name.split("/")
+        for i in range(1, len(parts) + 1):
+            counted.add("/".join(parts[:i]).lower())
+    expect(
+        len(counted) <= MAX_FILES,
+        f"Archive has too many paths (limit {MAX_FILES}); largest files: {largest()}",
+    )
 
     total = 0
     names = {}
@@ -356,7 +403,7 @@ def package(folder, info, component, output, fnvtool):
                 entry.external_attr = (stat.S_IFREG | 0o644) << 16
                 archive.writestr(entry, (staged / name).read_bytes(), compress_type=zipfile.ZIP_DEFLATED)
     size = output.stat().st_size
-    expect(size <= MAX_DOWNLOAD, "ZIP exceeds the 32 MiB download limit")
+    expect(size <= MAX_DOWNLOAD, f"ZIP exceeds the 32 MiB download limit; largest files: {largest()}")
     with output.open("rb") as stream:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
     return size, digest

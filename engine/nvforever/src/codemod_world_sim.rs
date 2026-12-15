@@ -359,10 +359,10 @@ fn evaluate_reverb_zones_system(
     bridge: Option<Res<Phase3hBridge>>,
     player: Option<Res<Player>>,
     location: Option<Res<Location>>,
-    mut room: Option<ResMut<RoomReverb>>,
-    mut sfx: Option<ResMut<Sfx>>,
+    (mut room, mut sfx): (Option<ResMut<RoomReverb>>, Option<ResMut<Sfx>>),
     mut cover: Option<ResMut<SoundCover>>,
     mut state: ResMut<WorldSimVisualState>,
+    time: Res<Time<Real>>,
 ) {
     let Some(bridge) = bridge else { return };
     let (Some(player), Some(location)) = (player.as_deref(), location.as_deref()) else {
@@ -371,6 +371,23 @@ fn evaluate_reverb_zones_system(
     let world_id = location.world;
     let cell_id = location.interior;
     let listener_pos = player.eye();
+
+    // Publish current vanilla acoustic-space preset so `world-sim.preset-at` has fallback data.
+    if let Some(ref room) = room {
+        bridge.publish_vanilla_preset(world_id, cell_id, room.vanilla_preset);
+    }
+
+    // Apply listener-attached reverb override (`set-listener-override`) independently of spatial zones.
+    if let (Some(ref mut room), Some(ref mut sfx)) = (room.as_deref_mut(), sfx.as_deref_mut()) {
+        let (target, clear_fade_ms) = bridge.active_listener_override_and_clear_fade();
+        let target_preset = target.map(|(preset_params, fade_ms)| {
+            (
+                *nvf_play::codemod_audio_live::params_to_preset(preset_params),
+                fade_ms,
+            )
+        });
+        room.sync_listener_override(sfx, target_preset, clear_fade_ms, time.delta_secs());
+    }
 
     let active = if bridge.has_reverb_zones() {
         bridge.evaluate_reverb(world_id, cell_id, listener_pos)
@@ -383,7 +400,7 @@ fn evaluate_reverb_zones_system(
             state.reverb_override_active = true;
             if let (Some(ref mut room), Some(ref mut sfx)) = (room.as_deref_mut(), sfx.as_deref_mut())
             {
-                let preset = Phase3hBridge::resolve_preset(info.preset);
+                let preset = bridge.resolve_active_reverb_preset(&info);
                 room.set_mod_override(sfx, preset, info.wet_scale * info.blend_factor);
             }
             if let Some(ref mut cover) = cover {
@@ -430,5 +447,127 @@ fn dispatch_world_sim_events_system(
             SimAgentEventKind::Dematerialized => EventV03::SimAgentDematerialized(ev),
         };
         nvf_play::codemods::dispatch_event_v03(rt, sim, wrapped);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nvf_play::audio_decide::{DecideCtx, SoundInfo, decide, next_sound_id};
+    use nvf_play::codemod_p3h::fnv_codemod::{RetireReason, ScopeEvent};
+    use nvf_play::codemod_p3h::fnv_codemod::modifiers::{
+        InstanceGeneration, SessionEpoch, TierKind,
+    };
+    use nvf_play::codemod_p3h::fnv_codemod::phase3h::{
+        Phase3hAction, Phase3hCommand, Phase3hHost, ReverbPresetParams,
+    };
+    use nvf_play::reverb::{RoomSend, preset};
+    use std::time::Duration;
+
+    #[test]
+    fn listener_override_ramp_reaches_new_sound_decisions_on_scheduled_updates() {
+        let mut app = App::new();
+        let bridge = Phase3hBridge::new();
+        app.insert_resource(bridge.clone())
+            .insert_resource(Time::<()>::default())
+            .insert_resource(Time::<Real>::default())
+            .insert_resource(Assets::<Mesh>::default())
+            .insert_resource(Assets::<StandardMaterial>::default())
+            .insert_resource(Player {
+                heading: 0.0,
+                pitch: 0.0,
+                eye_height: 64.0,
+                feet: [0.0; 3],
+                body_eye: None,
+                body_view: None,
+                placed: None,
+            })
+            .insert_resource(Location { world: 1, interior: Some(2) })
+            .insert_resource(RoomReverb::default())
+            .insert_resource(Sfx::new(Default::default()))
+            .add_plugins(CodemodWorldSimPlugin);
+        app.world_mut().resource_mut::<RoomReverb>().vanilla_preset =
+            Some(preset(Some("Stone Corridor")).unwrap());
+
+        let owner = OwnerScope::new(SessionEpoch(1), "audio-mod", InstanceGeneration(1), TierKind::Gameplay);
+        let set_override = |preset, fade_ms| {
+            bridge.apply_actions(&[Phase3hAction::Command {
+                owner: owner.clone(),
+                command: Phase3hCommand::SetListenerOverride { preset, fade_ms },
+            }]);
+        };
+        let advance_and_decide = |app: &mut App, elapsed_ms| -> Option<RoomSend> {
+            let world = app.world_mut();
+            world.resource_mut::<Time<Real>>().advance_by(Duration::from_millis(elapsed_ms));
+            world.run_schedule(Update);
+            let sfx = world.resource::<Sfx>();
+            decide(
+                &SoundInfo {
+                    id: next_sound_id(),
+                    form: None,
+                    path: "sound\\fx\\test.wav".into(),
+                    category: "other".into(),
+                    source: None,
+                    position: Some([0.0; 3]),
+                    looping: false,
+                    reverb_control: 0,
+                    min_distance: 0.0,
+                    max_distance: 100.0,
+                    distance_gain: 1.0,
+                },
+                &DecideCtx {
+                    room_preset: sfx.room_reverb.clone(),
+                    room_wet_scale: sfx.room_reverb_wet_scale,
+                    reverb_enabled: true,
+                    voice_reverb_enabled: true,
+                    occlusion_muffle: 0.0,
+                    is_voice: false,
+                    is_placed: true,
+                    skip_reverb: false,
+                    initial_decision: None,
+                    category_rules: None,
+                },
+            )
+            .reverb
+        };
+
+        set_override(Some(ReverbPresetParams::default()), 500);
+        assert!(advance_and_decide(&mut app, 0).is_none());
+        let halfway = advance_and_decide(&mut app, 250).unwrap();
+        assert_eq!(halfway.preset.name, "Custom");
+        assert_eq!(halfway.send, 0.5);
+        assert_eq!(advance_and_decide(&mut app, 250).unwrap().send, 1.0);
+
+        set_override(None, 500);
+        assert_eq!(advance_and_decide(&mut app, 0).unwrap().send, 1.0);
+        let fading_out = advance_and_decide(&mut app, 250).unwrap();
+        assert_eq!(fading_out.preset.name, "Custom");
+        assert_eq!(fading_out.send, 0.5);
+        let restored = advance_and_decide(&mut app, 250).unwrap();
+        assert_eq!(restored.preset.name, "Stone Corridor");
+        assert_eq!(restored.send, 1.0);
+        set_override(Some(ReverbPresetParams::default()), 500);
+        assert_eq!(advance_and_decide(&mut app, 250).unwrap().send, 0.5);
+        set_override(None, 500);
+        assert_eq!(advance_and_decide(&mut app, 0).unwrap().send, 0.5);
+        // An unrelated visual retirement or clear must not shorten the gameplay owner's ramp.
+        let visual = owner.with_tier(TierKind::Visual);
+        bridge.apply_actions(&[
+            Phase3hAction::Command {
+                owner: visual.clone(),
+                command: Phase3hCommand::SetListenerOverride { preset: None, fade_ms: 0 },
+            },
+            Phase3hAction::Scope(ScopeEvent::OwnerRetired {
+                owner: visual,
+                reason: RetireReason::VisualFault,
+                targets: vec![],
+                released: vec![],
+            }),
+        ]);
+        let partial = advance_and_decide(&mut app, 250).unwrap();
+        assert_eq!(partial.preset.name, "Custom");
+        assert_eq!(partial.send, 0.25);
+        assert_eq!(advance_and_decide(&mut app, 250).unwrap().preset.name, "Stone Corridor");
+        assert!(app.world().resource::<RoomReverb>().listener_override.is_none());
     }
 }

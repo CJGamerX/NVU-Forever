@@ -896,7 +896,14 @@ impl Choice {
 /// resource absent counts as not saying indoors; a caller that needs the sky to call it outdoors
 /// checks that the sky is there.
 pub fn indoors(streamer: Option<&crate::world::Streamer>, sky: Option<&SkyState>) -> bool {
-    streamer.is_some_and(|s| s.interior.is_some()) || sky.is_some_and(|s| s.interior.is_some())
+    let streamer_vanilla_interior = streamer.is_some_and(|s| {
+        s.interior.is_some_and(|id| {
+            !(nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_BASE
+                ..nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_END)
+                .contains(&id)
+        })
+    });
+    streamer_vanilla_interior || sky.is_some_and(|s| s.interior.is_some())
 }
 
 /// Value of a gating global at `hour`: the simulation's value when it runs, else the

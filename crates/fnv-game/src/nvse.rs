@@ -566,25 +566,12 @@ impl Game<'_> {
 /// Whether a call of the numbered extender `opcode` reaches a handler, as the game runs
 /// one: by the names the opcode table gives it (`command_opcodes.json`, the function
 /// table's own name), as `Game::extender_condition` and source-compiled units' calls do.
-/// Each name is called once with no arguments on the player in `g`, first through the
-/// named handlers, then as a one-line query for the script VM's own functions (a query
-/// the VM skips as not built, or that does not compile without arguments, counts as no
-/// handler); the extender's flow statements (`let`, `while` …) are the compiler's. Which
-/// names have a handler does not depend on the data, so an empty game serves
-/// (`fnvtool script coverage`, `script stubs`; #1408). A handler that panics is there.
+/// Use the same discovery as the registry so `fnvtool script coverage` and `script stubs`
+/// also recognize setters that require a value (#1408).
 pub fn reaches_handler(g: &mut Game, table: &fnv_script::FunctionTable, opcode: u16) -> bool {
     let mut names = crate::nvse_debug::opcode_names(u32::from(opcode));
     names.extend(table.get(opcode).map(|f| f.name.clone()));
-    names.iter().any(|n| {
-        let lower = n.to_ascii_lowercase();
-        if is_flow_statement(&lower) {
-            return true;
-        }
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            call(g, &RunCtx::default(), &lower, Some(FormId::PLAYER_REF), &[]).is_some() || script_runs(g, n)
-        }))
-        .unwrap_or(true)
-    })
+    names.iter().any(|n| probe_handler(g, n).owner().is_some())
 }
 
 /// The extender's flow statements are the script compiler's own lines
@@ -593,12 +580,11 @@ fn is_flow_statement(lower: &str) -> bool {
     matches!(lower, "let" | "eval" | "while" | "foreach" | "loop" | "break" | "continue" | "label" | "goto")
 }
 
-/// Whether the script VM (its own functions: GetBaseObject, PrintC, let …, and
-/// `Game::ext_call`'s handlers before [`call`]) runs `name`: a one-line query runs it,
-/// and one it cannot run is skipped as not built.
-fn script_runs(g: &mut Game, name: &str) -> bool {
+/// Try the expression through the VM and `Game::ext_call`. A query can succeed
+/// while skipping an unbuilt function, so check its events too.
+fn script_runs(g: &mut Game, expression: &str) -> bool {
     let from = g.events.len();
-    let r = g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({name})\nEnd"), RunCtx { self_ref: Some(FormId::PLAYER_REF), ..RunCtx::default() });
+    let r = g.run_query(&format!("Begin Function {{}}\nSetFunctionValue ({expression})\nEnd"), RunCtx { self_ref: Some(FormId::PLAYER_REF), ..RunCtx::default() });
     let not_built = g.events[from..].iter().any(|e| matches!(&e.kind, crate::trace::EventKind::Skipped { what, .. } if what.starts_with("not built yet")));
     g.events.truncate(from);
     r.is_ok() && !not_built
@@ -611,10 +597,8 @@ pub const OWNER_CALL: &str = "call";
 /// handlers before [`call`] or the script compiler (flow statements) answer.
 pub const OWNER_SCRIPT: &str = "script";
 
-/// What answers an extender function by name (lower case), called once with no arguments
-/// on the player in `g`, as [`reaches_handler`] calls it (an empty game serves; which
-/// names have a handler does not depend on the data). The ratchet test of
-/// [`extender_registry`] compares it with the checked-in list (#7895).
+/// What answers an extender function by name on the player in an empty game.
+/// The [`extender_registry`] test compares this with the checked-in list (#7895).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HandlerProbe {
     /// Every dispatcher of [`NVSE_DISPATCHERS`] that answers (or panics: it took the
@@ -634,23 +618,39 @@ impl HandlerProbe {
     }
 }
 
-/// Probe what answers `name` (any case; [`HandlerProbe`]).
+/// Probe `name` (any case) without arguments, retrying unresolved setters with
+/// arguments. Use a disposable game because the handlers can change its state.
 pub fn probe_handler(g: &mut Game, name: &str) -> HandlerProbe {
     let lower = name.to_ascii_lowercase();
-    let mut probe = HandlerProbe::default();
     if is_flow_statement(&lower) {
-        probe.script = true;
-        return probe;
+        return HandlerProbe { script: true, ..HandlerProbe::default() };
     }
-    let on = Some(FormId::PLAYER_REF);
-    probe.dispatchers = answering_dispatchers(g, &lower, &[]);
-    if probe.dispatchers.is_empty() {
-        probe.call = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(g, &RunCtx::default(), &lower, on, &[]).is_some())).unwrap_or(true);
-        if !probe.call {
-            probe.script = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| script_runs(g, name))).unwrap_or(true);
-        }
+    let probe = probe_invocation(g, &lower, &[], &lower);
+    if probe.owner().is_none() && lower.starts_with("set") {
+        // Field setters need a value. Two positive integers cover both value [form]
+        // and SetBaseItemValue's form value (as_form accepts integer form IDs).
+        // Repeat the entire lookup for forwarding dispatchers and compiler aliases.
+        return probe_invocation(g, &lower, &[XVal::Num(1.0), XVal::Num(2.0)], &format!("{lower} 1 2"));
     }
     probe
+}
+
+fn probe_invocation(g: &mut Game, name: &str, args: &[XVal], expression: &str) -> HandlerProbe {
+    let dispatchers = answering_dispatchers(g, name, args);
+    if !dispatchers.is_empty() {
+        return HandlerProbe { dispatchers, ..HandlerProbe::default() };
+    }
+    let on = Some(FormId::PLAYER_REF);
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(g, &RunCtx::default(), name, on, args).is_some())).unwrap_or(true) {
+        return HandlerProbe { call: true, ..HandlerProbe::default() };
+    }
+    // The compiler can read an unknown word as literal text. Require a command
+    // binding before counting a successful query. The table already excludes
+    // compiler.not_commands, some of which still have direct handlers above.
+    let table = &g.data.table;
+    let bound = table.unnumbered.contains_key(name) || table.by_name(name).is_some();
+    let script = bound && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| script_runs(g, expression))).unwrap_or(true);
+    HandlerProbe { script, ..HandlerProbe::default() }
 }
 
 /// Every dispatcher of [`NVSE_DISPATCHERS`] that answers `name` (lower case) called with
