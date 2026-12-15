@@ -38,9 +38,21 @@ use layout::{Layout, Target};
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct TouchInputSystems;
 
-/// Extra bottom padding reserved under visible touch buttons when action captions are
-/// shown so the overlay never covers button labels [design, #7982].
-const CAPTION_PAD_BOTTOM_PX: f32 = 16.0;
+/// Font size of touch button action captions in logical pixels.
+const CAPTION_FONT_SIZE_PX: f32 = 12.0;
+/// Vertical offset of touch button captions below the button's top edge (`102%` -> +2% below `max.y`).
+const CAPTION_TOP_PERCENT: f32 = 102.0;
+/// Conservative single-line height (including leading/descenders) for a 12px touch caption.
+const CAPTION_LINE_HEIGHT_PX: f32 = 16.0;
+/// Reserve space for up to two caption lines plus clearance so even multi-line/wrapped captions
+/// (e.g. `"Pip-\nBoy"`) never clip the top-right `"FPS"` perf overlay row [design, #7982].
+const CAPTION_RESERVED_LINES: f32 = 2.0;
+const CAPTION_CLEARANCE_PX: f32 = 4.0;
+
+fn caption_reserved_bottom_px(button_height: f32) -> f32 {
+    let top_gap = (CAPTION_TOP_PERCENT - 100.0) * 0.01 * button_height.max(0.0);
+    top_gap + CAPTION_LINE_HEIGHT_PX * CAPTION_RESERVED_LINES + CAPTION_CLEARANCE_PX
+}
 
 #[allow(clippy::too_many_arguments)]
 fn collect_touch_overlay_obstacles(
@@ -100,7 +112,7 @@ fn collect_touch_overlay_obstacles(
         let center = config.center(target, size);
         let mut rect = Rect::from_center_size(center, Vec2::new(geometry.width, geometry.height));
         if captions_visible {
-            rect.max.y = (rect.max.y + CAPTION_PAD_BOTTOM_PX).min(size.y);
+            rect.max.y = (rect.max.y + caption_reserved_bottom_px(geometry.height)).min(size.y);
         }
         rects.push(rect);
     }
@@ -1373,13 +1385,14 @@ fn labels(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                 p.spawn((
                     Text::new(b.text),
                     TextFont {
-                        font_size: FontSize::Px(12.0),
+                        font_size: FontSize::Px(CAPTION_FONT_SIZE_PX),
                         ..default()
                     },
+                    TextLayout::new(Justify::Center, LineBreak::NoWrap),
                     TextColor(Color::WHITE),
                     Node {
                         position_type: PositionType::Absolute,
-                        top: percent(102.0),
+                        top: percent(CAPTION_TOP_PERCENT),
                         ..default()
                     },
                     TouchVisual::Caption,
@@ -4728,6 +4741,61 @@ mod tests {
             full_rows,
             OverlayCheckFlags { editing: false, editor_bottom: false, gyro_enabled: true },
         );
+    }
+
+    #[test]
+    fn touch_captions_use_no_wrap_and_two_line_wrapped_caption_never_overlaps_fps_overlay() {
+        // 1. Verify spawned TouchVisual::Caption nodes enforce LineBreak::NoWrap so short labels
+        //    such as "Pip-Boy" stay on a single line instead of wrapping to "Pip-\nBoy".
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>();
+        app.add_systems(Startup, labels);
+        app.update();
+        let mut caption_q = app.world_mut().query::<(&TouchVisual, &Text, &TextLayout)>();
+        let captions: Vec<_> = caption_q
+            .iter(app.world())
+            .filter(|(v, _, _)| matches!(v, TouchVisual::Caption))
+            .collect();
+        assert_eq!(captions.len(), BUTTONS.len(), "every touch button must spawn a caption");
+        for (_, text, layout) in captions {
+            assert_eq!(
+                layout.linebreak,
+                LineBreak::NoWrap,
+                "touch button caption {:?} must enforce LineBreak::NoWrap",
+                text.0
+            );
+        }
+
+        // 2. Even if a caption wraps onto 2 lines (e.g. "Pip-\nBoy" at 2 * 16px = 32px below
+        //    top=102%), the resolved perf overlay ("FPS" top row) must still clear it cleanly.
+        let cfg = layout::Config::default();
+        let rows = crate::perf_overlay::Rows { upscale: true, ..crate::perf_overlay::Rows::default() };
+        for size in [Vec2::new(2772.0, 1272.0), Vec2::new(924.0, 424.0), Vec2::new(1280.0, 720.0)] {
+            let stick_center = cfg.center(Target::Stick, size);
+            let obstacles = collect_touch_overlay_obstacles(
+                &cfg, size, stick_center, default(), default(), true, false, false, false, false,
+                false, false, false, false, false, false, false, false, true, true,
+            );
+            let panel_px = measured_panel_for_mode(size, 1.0, rows);
+            let offset = crate::perf_overlay::resolve_panel_offset(panel_px, 1.0, size, &obstacles);
+            let panel_rect = crate::perf_overlay::panel_rect_from_offset_vh(offset.0, offset.1, panel_px, size);
+
+            // Check Pip-Boy button (TAB_BUTTON) with a simulated 2-line wrapped caption box.
+            let target = Target::Button(TAB_BUTTON);
+            let d = cfg.diameter(target, size);
+            let geom = cfg.appearance.geometry(d);
+            let center = cfg.center(target, size);
+            let button_rect = Rect::from_center_size(center, Vec2::new(geom.width, geom.height));
+            let caption_top = button_rect.min.y + geom.height * (CAPTION_TOP_PERCENT * 0.01);
+            let two_line_caption_rect = Rect::from_corners(
+                Vec2::new(button_rect.min.x, caption_top),
+                Vec2::new(button_rect.max.x, (caption_top + 2.0 * CAPTION_LINE_HEIGHT_PX).min(size.y)),
+            );
+            assert!(
+                panel_rect.intersect(two_line_caption_rect).is_empty(),
+                "at {size}, FPS overlay {panel_rect:?} must not clip 2-line wrapped Pip-Boy caption {two_line_caption_rect:?}"
+            );
+        }
     }
 
     include!("touch/menu_sheet_router_tests.rs");
