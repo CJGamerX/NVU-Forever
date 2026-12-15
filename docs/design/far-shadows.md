@@ -122,9 +122,12 @@ texel it writes
   **every** caster on the far map.
 
 For a texel whose centre is outside the near window S_out = S_all (one march). For one inside
-it, a second march starts where the ray leaves the near window (the exclusion rectangle in
-far texels, sent with the job): casters inside the near window are left to the near map,
-which sees them at its finer texel.
+it, S_out starts where the ray leaves the near window (the exclusion rectangle in far texels,
+sent with the job): casters inside the near window are left to the near map, which sees them
+at its finer texel. Strictly inside the near window (more than 2 far texels from every edge),
+receivers never read S_all (`inner >= 1`), so A repeats S_out; only the 2-far-texel border
+ring that feeds the near edge blend computes S_all, marching only the short segment before
+`box_exit` seeded with S_out so nothing beyond the near window is walked twice.
 
 **Where the two results meet** [design]. In the receivers (sun_visibility.wesl):
 
@@ -160,8 +163,8 @@ floor), or (c) the predicted shadow-edge movement for the far map's relief excee
 texel (512 or 256 units; `edge_displacement`), never sooner than `FAR_MIN_INTERVAL_SECS` =
 0.5 s after the last far march was asked for. A job whose far half is not due copies the far
 rows from the published target (a GPU copy of `side²` texels); a job whose near half is not
-due but far half is marches both (the near march is the cheaper of the two at the far's slower
-rate). One job in flight at a time, as today. Each far march logs one line at most a second:
+due copies the near rows (`0..side`) from the published target while the existing near map is
+still current, avoiding a redundant near march. One job in flight at a time, as today. Each far march logs one line at most a second:
 `terrain shadows (far): marched v<n> ...`.
 
 ## 5. Memory and cost [derived from the formats; GPU time not measured]
@@ -175,7 +178,8 @@ rate). One job in flight at a time, as today. Each far march logs one line at mo
 | Added in all | about 23 MiB | about 61 MiB |
 
 Producer: one more dispatch of `side²` invocations per far march, each walking at most 384
-iterations; the ~6 % of texels inside the near window walk twice (S_out and S_all). The far
+iterations; the ~6 % of texels inside the near window start at `box_exit`, and only the ~0.2 %
+in the 2-far-texel border ring also march the short segment before `box_exit` for S_all. The far
 cadence is at least 0.5 s and half a far texel (four times the near's tolerance), so it runs
 less often than the near pass [hypothesis: unmeasured]. Upload: the far heights (2.7 or
 10.7 MiB) on every far publication: at most every 0.5 s while loading, then on each cell the
