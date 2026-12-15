@@ -248,6 +248,51 @@ pub trait Phase3bHost: Send + Sync {
     fn drain_finished_handles(&self) -> Vec<(OwnerScope, HandleToken)> {
         Vec::new()
     }
+
+    /// Set explicit environment/sky policy for an owned Zero-ESP cell (`0.3.1` A4).
+    fn set_cell_environment(
+        &self,
+        _owner: &OwnerScope,
+        _cell_token: HandleToken,
+        _spec: crate::phase3_1_world::EnvironmentSpec,
+    ) -> Result<(), String> {
+        Err("world-builder-ext host is unavailable".into())
+    }
+
+    /// Queue a staged travel request (`0.3.1` A3 / C1) returning a monotonic ticket token.
+    fn request_travel(
+        &self,
+        _owner: &OwnerScope,
+        _cell_token: HandleToken,
+        _feet: Option<[f32; 3]>,
+        _heading_deg: Option<f32>,
+    ) -> Result<u64, String> {
+        Err("world-builder-ext host is unavailable".into())
+    }
+
+    /// Query the current state of an owned travel ticket.
+    fn travel_status(
+        &self,
+        _owner: &OwnerScope,
+        _ticket: u64,
+    ) -> Result<crate::phase3_1_world::TravelState, String> {
+        Err("travel ticket not found".into())
+    }
+
+    /// Cancel a pending travel ticket (`true` if cancelled while still pending).
+    fn cancel_travel(&self, _owner: &OwnerScope, _ticket: u64) -> Result<bool, String> {
+        Ok(false)
+    }
+
+    /// Explicitly release a terminal travel ticket early.
+    fn release_travel(&self, _owner: &OwnerScope, _ticket: u64) -> Result<(), String> {
+        Err("travel ticket not found".into())
+    }
+
+    /// Drain committed `0.3.1` travel extension events (`TravelFinished`).
+    fn drain_v031_events(&self) -> Vec<crate::phase3_1_world::ExtensionEvent> {
+        Vec::new()
+    }
 }
 
 /// Validate a non-empty printable non-whitespace ASCII identifier (`1..=64` bytes).

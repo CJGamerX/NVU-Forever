@@ -26,6 +26,7 @@ use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowFocused};
 use fnv_codemod::modifiers::{BlendMode, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
+pub use fnv_codemod::phase2b::BodyVisibility;
 use fnv_codemod::phase2b::{
     AxisKind, CameraLayerPatch, EventKindV02, EventV02, FalloffMode, GroundInfo as HostGroundInfo,
     LedgeHit as HostLedgeHit, PadSnapshot, Phase2bAction, Phase2bCommand, Phase2bHost,
@@ -638,6 +639,8 @@ pub struct CameraPoseLayer {
     pub look_at: Option<[f32; 3]>,
     /// Lock player locomotion input while this camera layer is active (weight > 0).
     pub lock_player_movement: bool,
+    /// Opt-in player body visibility override while this layer is active (`A2` v0.3.1).
+    pub body_visibility: BodyVisibility,
 }
 
 impl Default for CameraPoseLayer {
@@ -657,6 +660,7 @@ impl Default for CameraPoseLayer {
             override_pos: None,
             look_at: None,
             lock_player_movement: false,
+            body_visibility: BodyVisibility::Inherit,
         }
     }
 }
@@ -674,6 +678,7 @@ pub struct ResolvedCameraPose {
     pub override_pos: Option<[f32; 3]>,
     pub look_at: Option<[f32; 3]>,
     pub lock_player_movement: bool,
+    pub body_visibility: BodyVisibility,
 }
 
 /// Owner-keyed trauma camera shake entry (`trauma` decays linearly by `decay_rate * dt`).
@@ -711,6 +716,8 @@ pub struct CameraLayerSpec {
     pub fov_offset_deg: Option<f32>,
     /// Cosmetic vertical FOV multiplier (`1.0` = neutral).
     pub fov_multiplier: Option<f32>,
+    /// Opt-in player body visibility mask while this layer is active (`A2` v0.3.1).
+    pub body_visibility: BodyVisibility,
 }
 
 impl Default for CameraLayerSpec {
@@ -733,6 +740,7 @@ impl Default for CameraLayerSpec {
             roll_rad: None,
             fov_offset_deg: None,
             fov_multiplier: None,
+            body_visibility: BodyVisibility::Inherit,
         }
     }
 }
@@ -816,7 +824,8 @@ impl CameraLayerState {
             || spec.world_target.is_some()
             || spec.override_pos.is_some()
             || spec.look_at.is_some()
-            || spec.lock_player_movement;
+            || spec.lock_player_movement
+            || spec.body_visibility != BodyVisibility::Inherit;
         if has_pose {
             self.pose_layers.insert(
                 key.clone(),
@@ -835,6 +844,7 @@ impl CameraLayerState {
                     override_pos: spec.override_pos,
                     look_at: spec.look_at,
                     lock_player_movement: spec.lock_player_movement,
+                    body_visibility: spec.body_visibility,
                 },
             );
         } else {
@@ -1031,12 +1041,54 @@ impl CameraLayerState {
             if l.lock_player_movement && l.weight > 0.0 {
                 out.lock_player_movement = true;
             }
+            if l.weight > 0.0 && l.body_visibility != BodyVisibility::Inherit {
+                out.body_visibility = l.body_visibility;
+            }
         }
         if dist_touched {
             out.orbit_distance = Some(dist_acc as f32);
         }
         out.local_offset = [offset[0] as f32, offset[1] as f32, offset[2] as f32];
         out
+    }
+
+    /// Resolve effective opt-in player body visibility override across active camera layers.
+    pub fn resolved_body_visibility(&self) -> BodyVisibility {
+        if self.pose_layers.is_empty() {
+            return BodyVisibility::Inherit;
+        }
+        let mut ordered: Vec<(&ModLayerKey, &CameraPoseLayer)> = self.pose_layers.iter().collect();
+        ordered.sort_by(|(ka, la), (kb, lb)| {
+            la.priority
+                .cmp(&lb.priority)
+                .then(la.load_ordinal.cmp(&lb.load_ordinal))
+                .then_with(|| ka.owner.cmp(&kb.owner))
+                .then_with(|| ka.name.cmp(&kb.name))
+        });
+        let mut out = BodyVisibility::Inherit;
+        for (_, l) in ordered {
+            if l.weight > 0.0 && l.body_visibility != BodyVisibility::Inherit {
+                out = l.body_visibility;
+            }
+        }
+        out
+    }
+
+    /// Clear all explicit body-visibility masks across active camera layers (on travel/exit).
+    pub fn clear_body_visibility_overrides(&mut self) {
+        self.pose_layers.retain(|_, layer| {
+            layer.body_visibility = BodyVisibility::Inherit;
+            layer.orbit_distance.is_some()
+                || layer.orbit_distance_min.is_some()
+                || layer.orbit_distance_max.is_some()
+                || layer.pitch_min_rad.is_some()
+                || layer.pitch_max_rad.is_some()
+                || layer.local_offset.is_some()
+                || layer.world_target.is_some()
+                || layer.override_pos.is_some()
+                || layer.look_at.is_some()
+                || layer.lock_player_movement
+        });
     }
 
     /// Fold cosmetic camera roll (radians).
@@ -2004,13 +2056,31 @@ impl Plugin for CodemodPhase2bPlugin {
             )
             .add_systems(
                 Update,
-                apply_camera_cosmetics
+                (
+                    clear_body_visibility_on_travel,
+                    apply_camera_cosmetics,
+                )
+                    .chain()
                     .in_set(PlaySet::Sync)
                     .after(crate::aim_zoom::zoom)
                     .after(crate::dialogue_zoom::apply)
                     .run_if(crate::codemods::host_active_or_standalone),
-            );
+            )
+            .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit);
     }
+}
+
+fn clear_body_visibility_on_travel(
+    travels: Option<MessageReader<crate::Travel>>,
+    mut camera: ResMut<CameraLayerState>,
+) {
+    if travels.is_some_and(|mut r| r.read().count() > 0) {
+        camera.clear_body_visibility_overrides();
+    }
+}
+
+fn clear_body_visibility_on_exit(mut camera: ResMut<CameraLayerState>) {
+    camera.clear_body_visibility_overrides();
 }
 
 // ---------------------------------------------------------------------------
@@ -2944,6 +3014,7 @@ fn to_camera_spec(
         roll_rad: patch.roll_deg.map(f32::to_radians),
         fov_offset_deg: patch.fov_offset,
         fov_multiplier: patch.fov_multiplier,
+        body_visibility: patch.body_visibility,
     }
 }
 
@@ -4302,6 +4373,73 @@ mod tests {
             (reg.axis(InputAxis::MoveX) - 1.0).abs() < 1e-4,
             "expected move-x == 1.0 while holding D with zeroed MoveIntent, got {}",
             reg.axis(InputAxis::MoveX)
+        );
+    }
+
+    #[test]
+    fn camera_body_visibility_resolves_by_priority_weight_and_resets_on_clear_and_travel() {
+        let mut cam = CameraLayerState::default();
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::Inherit);
+
+        // Weight 0 layer never hides the player body.
+        assert!(cam.set_layer(
+            "mod_a",
+            "zero_w",
+            CameraLayerSpec {
+                priority: 100,
+                weight: 0.0,
+                body_visibility: BodyVisibility::HideAll,
+                ..default()
+            },
+        ));
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::Inherit);
+
+        assert!(cam.set_layer(
+            "mod_a",
+            "cutscene_third",
+            CameraLayerSpec {
+                priority: 10,
+                weight: 1.0,
+                body_visibility: BodyVisibility::HideThirdPerson,
+                ..default()
+            },
+        ));
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::HideThirdPerson);
+
+        // Higher priority explicit layer overrides lower priority; `Inherit` leaves higher/lower explicit active.
+        assert!(cam.set_layer(
+            "mod_b",
+            "shake_only",
+            CameraLayerSpec {
+                priority: 50,
+                weight: 1.0,
+                fov_offset_deg: Some(5.0),
+                body_visibility: BodyVisibility::Inherit,
+                ..default()
+            },
+        ));
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::HideThirdPerson);
+
+        assert!(cam.set_layer(
+            "mod_b",
+            "cinematic",
+            CameraLayerSpec {
+                priority: 20,
+                weight: 1.0,
+                body_visibility: BodyVisibility::HideAll,
+                ..default()
+            },
+        ));
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::HideAll);
+
+        assert!(cam.clear_layer("mod_b", "cinematic"));
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::HideThirdPerson);
+
+        cam.clear_body_visibility_overrides();
+        assert_eq!(cam.resolved_body_visibility(), BodyVisibility::Inherit);
+        assert!(
+            cam.pose_layers.is_empty(),
+            "body-only pose layers must be removed cleanly on travel/exit clear"
         );
     }
 

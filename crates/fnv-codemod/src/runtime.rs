@@ -37,6 +37,7 @@ mod persistence;
 mod script_host;
 mod v02;
 mod v03;
+mod v031;
 mod v04;
 mod motion;
 pub(crate) mod motion_workers;
@@ -389,6 +390,16 @@ fn v02_linker(engine: &Engine) -> Result<Linker<Data>> {
 fn v03_linker(engine: &Engine) -> Result<Linker<Data>> {
     let mut linker = Linker::new(engine);
     v03::CodeModHostV03::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
+    finish_interop_linker(linker)
+}
+
+fn v031_linker(engine: &Engine) -> Result<Linker<Data>> {
+    let mut linker = Linker::new(engine);
+    v031::CodeModHostV031::add_to_linker::<_, HasSelf<_>>(&mut linker, |data| data)?;
+    finish_interop_linker(linker)
+}
+
+fn finish_interop_linker(mut linker: Linker<Data>) -> Result<Linker<Data>> {
     linker.allow_shadowing(true);
     linker
         .instance("nvforever:api/mod-interop@0.3.0")?
@@ -440,6 +451,7 @@ enum Prepared {
     V01(CodeModHostPre<Data>),
     V02(v02::CodeModHostV02Pre<Data>),
     V03(v03::CodeModHostV03Pre<Data>),
+    V031(v031::CodeModHostV031Pre<Data>),
     V04(v04::CodeModHostV04Pre<Data>),
 }
 
@@ -449,6 +461,7 @@ impl Prepared {
             Self::V01(pre) => pre.instance_pre(),
             Self::V02(pre) => pre.instance_pre(),
             Self::V03(pre) => pre.instance_pre(),
+            Self::V031(pre) => pre.instance_pre(),
             Self::V04(pre) => pre.instance_pre(),
         }
     }
@@ -468,7 +481,8 @@ pub struct Host {
     linker: Linker<Data>,
     linker_v02: Linker<Data>,
     linker_v03: Linker<Data>,
-    script_linker_v03: Linker<Data>,
+    script_linker_v031: Linker<Data>,
+    linker_v031: Linker<Data>,
     linker_v04: Linker<Data>,
     cache: Option<Cache>,
     loaded: Loaded,
@@ -635,7 +649,8 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v03 = v03_linker(script_engine)?;
+        let script_linker_v031 = v031_linker(script_engine)?;
+        let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
             Ok(cache) => Some(cache),
@@ -651,7 +666,8 @@ impl Host {
             linker,
             linker_v02,
             linker_v03,
-            script_linker_v03,
+            script_linker_v031,
+            linker_v031,
             linker_v04,
             cache,
             save_seed,
@@ -876,6 +892,28 @@ impl Host {
         Ok(())
     }
 
+    /// Install the API 0.3.1 background asset preparation host (`assets@0.3.1`).
+    pub fn set_phase3_1_assets_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase3_1_world::Phase3_1AssetsHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 3.1 assets host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase3_1_assets(adapter);
+        Ok(())
+    }
+
+    /// Drain queued API 0.3.1 extension events (`travel-finished`, `asset-finished`)
+    /// and deliver each to its owning subscribed API 0.3.1 mod.
+    pub fn drain_phase3_1_events(&mut self, mut game: Option<&mut Game<'_>>) {
+        let events = ownership::lock(&self.scope).drain_phase3_1_events();
+        for ev in events {
+            self.dispatch_event_v031(game.as_deref_mut(), ev);
+        }
+    }
+
     /// Drain queued Phase 3H `sim-agent-*` events and deliver each to its owning API 0.3 mod.
     pub fn drain_phase3h_events(&mut self, mut game: Option<&mut Game<'_>>) {
         let events = ownership::lock(&self.scope).drain_phase3h_events();
@@ -948,7 +986,7 @@ impl Host {
         // Trusted bundled script hosts import the unified 0.3 world and gate 0.2/0.3
         // APIs at runtime on `codemod.api-version()` (with host defense-in-depth).
         // Untrusted Wasm components are strictly checked against their manifest API.
-        let import_api = if is_script_host { ApiVersion::V03 } else { api };
+        let import_api = if is_script_host { ApiVersion::V031 } else { api };
         let ty = component.component_type();
         let mut imports = Vec::new();
         let mut legacy_remove = false;
@@ -965,7 +1003,7 @@ impl Host {
                 version.pre.is_empty(),
                 "{name} is incompatible with code-mod API {api}"
             );
-            let rule = capabilities::import_rule(import_api, (version.major, version.minor), interface)?;
+            let rule = capabilities::import_rule(import_api, (version.major, version.minor, version.patch), interface)?;
             if rule == ImportRule::Ungated {
                 continue;
             }
@@ -1085,17 +1123,23 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V03 | ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02, true) => {
-                let linker = if is_script_host {
-                    &self.script_linker_v03
-                } else {
-                    &self.linker_v03
-                };
-                let pre = linker
+            (ApiVersion::V03, false) => {
+                let pre = self
+                    .linker_v03
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V03(
                     v03::CodeModHostV03Pre::new(pre)
+                        .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
+                )
+            }
+            (ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02 | ApiVersion::V03, true) => {
+                let linker = if is_script_host { &self.script_linker_v031 } else { &self.linker_v031 };
+                let pre = linker
+                    .instantiate_pre(&component)
+                    .map_err(|e| e.context("link component imports"))?;
+                Prepared::V031(
+                    v031::CodeModHostV031Pre::new(pre)
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
@@ -1617,6 +1661,10 @@ impl Host {
             .get_func(&mut store, "on-event-v03")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_event_v031 = instance
+            .get_func(&mut store, "on-event-v031")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_interop_call = instance
             .get_func(&mut store, "on-interop-call")
             .map(|f| f.typed(&store))
@@ -1710,6 +1758,7 @@ impl Host {
             on_event,
             on_event_v02,
             on_event_v03,
+            on_event_v031,
             on_interop_call,
             on_pre_damage,
             on_dialogue_choice,
@@ -1933,7 +1982,7 @@ impl Host {
         let component = script_host::component(self.script_engine)
             .map_err(|e| format!("failed to load {} REPL host: {e:#}", runtime.label()))?;
         let pre = self
-            .script_linker_v03
+            .script_linker_v031
             .instantiate_pre(&component)
             .map_err(|e| format!("failed to link {} REPL host: {e:#}", runtime.label()))?;
         let scratch_id = format!("__devtools_repl_{}", runtime.label().to_ascii_lowercase());
@@ -1958,7 +2007,7 @@ impl Host {
             self.script_engine,
             Data {
                 id: scratch_id.clone(),
-                api: ApiVersion::V03,
+                api: ApiVersion::V031,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),
                     OwnerScope::new(
@@ -2220,6 +2269,44 @@ impl Host {
                 index,
                 game.as_deref_mut(),
                 GuestCall::EventV03(wit_event.clone()),
+            );
+        }
+    }
+
+    /// Deliver one API 0.3.1 (`events-v031`) event to its owning subscribed API 0.3.1 mod.
+    pub fn dispatch_event_v031(
+        &mut self,
+        game: Option<&mut Game<'_>>,
+        event: crate::phase3_1_world::ExtensionEvent,
+    ) {
+        if !self.call_stack.is_empty() {
+            return;
+        }
+        let kind_bit = event.kind().bit();
+        let owner_mod = event.owner_mod_id().to_owned();
+        let wit_event = v031::to_wit_event_v031(&event);
+        let mut game = game;
+        for index in 0..self.mods.len() {
+            let Some(tier) = self.mods[index].gameplay.as_ref() else {
+                continue;
+            };
+            if tier.on_event_v031.is_none() {
+                continue;
+            }
+            let data = tier.store.data();
+            if data.api < ApiVersion::V031 || !data.permissions.contains("events") {
+                continue;
+            }
+            if data.id != owner_mod {
+                continue;
+            }
+            if (data.extensions.events_v031_mask & kind_bit) == 0 {
+                continue;
+            }
+            let _ = self.run_gameplay(
+                index,
+                game.as_deref_mut(),
+                GuestCall::EventV031(wit_event),
             );
         }
     }
@@ -2894,7 +2981,10 @@ impl Host {
         let is_event = !is_tick
             && matches!(
                 call,
-                GuestCall::Event(_) | GuestCall::EventV02(_) | GuestCall::EventV03(_)
+                GuestCall::Event(_)
+                    | GuestCall::EventV02(_)
+                    | GuestCall::EventV03(_)
+                    | GuestCall::EventV031(_)
             );
         let start = Instant::now();
         let result = contain_host_panic(|| {
@@ -3005,6 +3095,7 @@ struct Tier {
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
+    on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
     on_interop_call: Option<InteropCallFunc>,
     on_pre_damage: Option<
         TypedFunc<
@@ -3145,6 +3236,9 @@ mod phase3h_tests;
 mod phase4a_tests;
 #[cfg(test)]
 mod motion_bench_tests;
+
+#[cfg(test)]
+mod phase3_1_world_tests;
 
 #[cfg(test)]
 mod tests;

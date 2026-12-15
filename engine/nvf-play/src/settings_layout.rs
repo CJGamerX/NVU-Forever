@@ -612,6 +612,7 @@ mod shared_table_tests {
         ("terrain-wireframe", "Debug"),
         ("phys-step-off-chain", "Debug"),
         ("codemod-asset-budget", "Code Mods"),
+        ("codemod-legacy-gltf-import", "Code Mods"),
         ("codemod-gltf-max-texture-dim", "Code Mods"),
         ("codemod-gltf-max-file-mb", "Code Mods"),
         ("codemod-gltf-max-texture-mb", "Code Mods"),

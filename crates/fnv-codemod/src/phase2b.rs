@@ -112,6 +112,15 @@ pub enum AxisKind {
     LookY,
 }
 
+/// Player body visibility mask for cutscene/override camera layers (`input-camera-ext@0.3.1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BodyVisibility {
+    #[default]
+    Inherit,
+    HideThirdPerson,
+    HideAll,
+}
+
 /// A controller axis read by `pad-input.pad-axis` (API 0.3, #8003).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PadAxisKind {
@@ -199,6 +208,7 @@ pub struct CameraLayerPatch {
     pub orbit_distance: Option<f32>,
     pub pitch_min_deg: Option<f32>,
     pub pitch_max_deg: Option<f32>,
+    pub body_visibility: BodyVisibility,
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Code-mod API 0.3.1. The frozen 0.1, 0.2, and 0.3 packages are the checked
+// copies under deps/api-0.1.0, deps/api-0.2.0, and deps/api-0.3.0.
+package nvforever:api@0.3.1;
+
+// Gated by `input.bind` (api = "0.3.1").
+interface input-camera-ext {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/modifier-types@0.2.0.{layer-spec};
+    use nvforever:api/input-camera@0.2.0.{camera-layer-patch};
+
+    enum body-visibility {
+        inherit,
+        hide-third-person,
+        hide-all,
+    }
+
+    set-camera-layer-with-body: func(
+        spec: layer-spec,
+        patch: camera-layer-patch,
+        visibility: body-visibility,
+    ) -> result<_, error>;
+}
+
+// Gated by `assets.preload` (api = "0.3.1").
+interface assets {
+    use nvforever:api/types@0.1.0.{error};
+
+    enum asset-kind {
+        static-gltf,
+        skinned-gltf,
+        pcm-voice,
+        lip,
+    }
+
+    enum failure-reason {
+        invalid-asset,
+        unsupported-format,
+        budget,
+        timeout,
+        no-support,
+        no-path,
+        retired,
+        internal,
+    }
+
+    record asset-request {
+        path: string,
+        kind: asset-kind,
+    }
+
+    record asset-ticket {
+        token: u64,
+    }
+
+    variant asset-state {
+        queued,
+        preparing,
+        uploading,
+        ready,
+        cancelled,
+        failed(failure-reason),
+    }
+
+    record asset-budget-snapshot {
+        cpu-staging-bytes: u64,
+        gpu-resident-bytes: u64,
+        cpu-staging-cap-bytes: u64,
+        gpu-resident-cap-bytes: u64,
+        pending-jobs: u32,
+        pending-job-cap: u32,
+        cache-hits: u64,
+        budget-denials: u64,
+    }
+
+    preload: func(request: asset-request) -> result<asset-ticket, error>;
+    get-status: func(ticket: asset-ticket) -> result<asset-state, error>;
+    cancel: func(ticket: asset-ticket) -> result<bool, error>;
+    release: func(ticket: asset-ticket) -> result<_, error>;
+    budget-snapshot: func() -> result<asset-budget-snapshot, error>;
+}
+
+// Gated by `world.build` (api = "0.3.1").
+interface world-builder-ext {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/world-builder@0.3.0.{owned-handle as cell-handle};
+    use assets.{failure-reason};
+
+    enum environment-kind {
+        interior,
+        exterior,
+        sheltered-exterior,
+    }
+
+    record environment-spec {
+        kind: environment-kind,
+        climate: option<u32>,
+    }
+
+    record travel-ticket {
+        token: u64,
+    }
+
+    record arrival {
+        cell: cell-handle,
+        feet: vec3,
+        heading-deg: f32,
+    }
+
+    variant travel-state {
+        pending,
+        committed(arrival),
+        cancelled,
+        superseded,
+        failed(failure-reason),
+    }
+
+    set-cell-environment: func(cell: cell-handle, spec: environment-spec) -> result<_, error>;
+    request-travel: func(
+        cell: cell-handle,
+        feet: option<vec3>,
+        heading-deg: option<f32>,
+    ) -> result<travel-ticket, error>;
+    travel-status: func(ticket: travel-ticket) -> result<travel-state, error>;
+    cancel-travel: func(ticket: travel-ticket) -> result<bool, error>;
+    release-travel: func(ticket: travel-ticket) -> result<_, error>;
+}
+
+// Gated by `events` (api = "0.3.1").
+interface events-v031 {
+    use assets.{asset-ticket, asset-state};
+    use world-builder-ext.{travel-ticket, travel-state};
+
+    enum extension-event-kind {
+        travel-finished,
+        asset-finished,
+    }
+
+    variant extension-event {
+        travel-finished(tuple<travel-ticket, travel-state>),
+        asset-finished(tuple<asset-ticket, asset-state>),
+    }
+
+    subscribe-v031: func(kind: extension-event-kind);
+    unsubscribe-v031: func(kind: extension-event-kind);
+}
+
+world code-mod-host-v031 {
+    include nvforever:api/code-mod-host-v03@0.3.0;
+    import input-camera-ext;
+    import assets;
+    import world-builder-ext;
+    import events-v031;
+}
+
+world code-mod-v031 {
+    include nvforever:api/code-mod-v03@0.3.0;
+    import input-camera-ext;
+    import assets;
+    import world-builder-ext;
+    import events-v031;
+    use events-v031.{extension-event};
+    export on-event-v031: func(e: extension-event);
+}

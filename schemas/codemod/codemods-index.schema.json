@@ -131,6 +131,7 @@
               "ui.menus",
               "world.sim",
               "render.shader",
+              "assets.preload",
               "anim.pose",
               "anim.movement",
               "physics.rig",

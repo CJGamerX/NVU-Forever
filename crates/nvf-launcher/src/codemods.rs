@@ -55,6 +55,7 @@ const PERMISSIONS: &[(&str, &str)] = &[
     ("ui.menus", "Opens its own menus"),
     ("world.sim", "Runs characters and sound zones out of sight"),
     ("render.shader", "Applies effects to the whole screen"),
+    ("assets.preload", "Preloads models and audio assets"),
     ("anim.pose", "Animates characters in place of the game"),
     ("anim.movement", "Moves characters in place of the game"),
     ("physics.rig", "Drives characters' bodies with physics"),
