@@ -35,6 +35,7 @@ are unstable until a named release freezes them.
 2. For development, run NVForever with `--codemod <absolute-folder>`. For
    installation, copy the folder to `<NVForever-home>/codemods/<id>/` or run
    `fnvtool codemod package <folder>` and install the ZIP with Mod Organizer 2.
+   `package` refuses the game's own files (see [the Rust SDK guide](rust-sdk.md)).
 3. Enable the mod and approve the permissions. For the unchanged example,
    load a game and look for `codemod[hello-script]: Hello from Lua`. Run
    `HelloScript_Add 2 3` in the console to get `5`. Its call count follows
