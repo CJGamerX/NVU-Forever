@@ -477,6 +477,8 @@ mod shared_table_tests {
         ("pipboy-blue", "Interface"),
         ("language", "Interface"),
         ("menu-font", "Interface"),
+        ("box-background", "Interface"),
+        ("subtitle-position", "Interface"),
         ("settings-view", "Interface"),
         ("location-load-screens", "Interface"),
         ("head-tracking", "World"),
@@ -489,6 +491,8 @@ mod shared_table_tests {
         ("split-layout", "Display"),
         ("hdr-output", "Display"),
         ("monitor", "Display"),
+        // The GPU (#6636, nvforever gpu_choice.rs).
+        ("gpu", "Display"),
         ("first-person-body", "Display"),
         ("weapon-inertia", "Display"),
         ("camera-motion", "Display"),
@@ -555,6 +559,8 @@ mod shared_table_tests {
         ("anisotropic", "Graphics"),
         ("authored-materials", "Graphics"),
         ("authored-reflections", "Graphics"),
+        ("screen-space-reflections", "Graphics"),
+        ("screen-space-reflections-reach", "Graphics"),
         ("terrain-height-blend", "Graphics"),
         ("terrain-anti-tiling", "Graphics"),
         ("terrain-parallax", "Graphics"),
@@ -617,6 +623,9 @@ mod shared_table_tests {
         ("codemod-shader-max-textures", "Code Mods"),
         ("codemod-shader-max-statements", "Code Mods"),
         ("codemod-shader-max-expressions", "Code Mods"),
+        ("codemod-motion-frame-ms", "Code Mods"),
+        ("codemod-motion-instances", "Code Mods"),
+        ("codemod-motion-cache-mb", "Code Mods"),
         ("send-reports", "Reports"),
         ("reports-delete", "Reports"),
         ("coop", "Gameplay"),
@@ -973,6 +982,10 @@ mod shared_table_tests {
         assert_eq!(at("terrain-anti-tiling"), "Graphics > Detail and Distance", "beside terrain height blending (#2551)");
         assert_eq!(at("authored-materials"), "Graphics > Detail and Distance", "beside anisotropic filtering, the other texture row (#2981)");
         assert_eq!(at("authored-reflections"), "Graphics > Detail and Distance", "right after Authored materials (#2981 reflections)");
+        assert_eq!(at("screen-space-reflections"), "Graphics > Detail and Distance", "right after Reflections on authored materials (#6151)");
+        assert_eq!(nvf_settings_layout::needs("screen-space-reflections").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials", "authored-reflections"], "it reads what the cube's reflection wrote (#6151)");
+        assert_eq!(at("screen-space-reflections-reach"), "Graphics > Detail and Distance", "right after Screen-space reflections (#6151)");
+        assert_eq!(nvf_settings_layout::needs("screen-space-reflections-reach").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials", "authored-reflections", "screen-space-reflections"], "the reach greys with its row");
         assert_eq!(at("mesh-terrain-blend"), "Graphics > Detail and Distance", "beside the terrain rows (#2661)");
         assert_eq!(at("terrain-parallax"), "Graphics > Detail and Distance", "after terrain anti-tiling (#3322)");
         assert_eq!(nvf_settings_layout::needs("terrain-parallax").iter().map(|r| r.parent).collect::<Vec<_>>(), ["authored-materials"], "it draws the authored height maps (#3322)");

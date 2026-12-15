@@ -20,6 +20,7 @@ use crate::phys::PhysState;
 use crate::player::{MoveIntent, Player};
 use crate::sim::SimState;
 use crate::{PlaySet, PlayState, PlayerCamera};
+use bevy::input::gamepad::RawGamepadEvent;
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowFocused};
@@ -27,8 +28,8 @@ use fnv_codemod::modifiers::{BlendMode, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2b::{
     AxisKind, CameraLayerPatch, EventKindV02, EventV02, FalloffMode, GroundInfo as HostGroundInfo,
-    LedgeHit as HostLedgeHit, Phase2bAction, Phase2bCommand, Phase2bHost, RayHit as HostRayHit,
-    SweepHit as HostSweepHit, SwingMode,
+    LedgeHit as HostLedgeHit, PadSnapshot, Phase2bAction, Phase2bCommand, Phase2bHost,
+    RayHit as HostRayHit, SweepHit as HostSweepHit, SwingMode,
 };
 use fnv_codemod::ScopeEvent;
 use fnv_phys::{BlendOp, ModLayer, ModLayerKey, ScalarLayers};
@@ -165,6 +166,8 @@ pub struct DynamicInputRegistry {
     window_focused: bool,
     /// Track whether focus was ever explicitly initialized.
     focus_initialized: bool,
+    /// Last per-frame controller snapshot for `pad-input` (#8003).
+    pad: PadSnapshot,
 }
 
 fn valid_action_segment(s: &str) -> bool {
@@ -338,6 +341,17 @@ impl DynamicInputRegistry {
         self.axes
     }
 
+    /// This frame's controller state for `pad-input` (#8003).
+    pub fn pad(&self) -> &PadSnapshot {
+        &self.pad
+    }
+
+    /// Store this frame's controller state; empty unless mod input is allowed and the
+    /// window has focus, as for the axes.
+    pub fn set_pad_snapshot(&mut self, allowed: bool, pad: PadSnapshot) {
+        self.pad = if allowed && self.window_focused() { pad } else { PadSnapshot::default() };
+    }
+
     pub fn drain_events(&mut self) -> Vec<DynamicInputEvent> {
         let mut out = std::mem::take(&mut self.synthetic_events);
         out.append(&mut self.events);
@@ -454,6 +468,9 @@ fn snapshot_dynamic_input(
     bindings: Res<Bindings>,
     mut focus_events: MessageReader<WindowFocused>,
     windows: Query<&Window, With<PrimaryWindow>>,
+    // Optional: an app without the gamepad plugin (tests, tools) has no such messages.
+    raw_pad: Option<MessageReader<RawGamepadEvent>>,
+    mut raw_sticks: Local<RawStickState>,
 ) {
     if !registry.focus_initialized {
         let focused = windows.single().map_or(true, |w| w.focused);
@@ -478,14 +495,14 @@ fn snapshot_dynamic_input(
     // `player::read_input` zeroes `MoveIntent` to hold the on-foot avatar still
     // [design, #6715].
     let (raw_x, raw_y) = {
-        let digital_x = control_input.digital_movement_pressed(crate::bindings::Control::SlideRight)
+        let digital_x = control_input.digital_movement_for_mods(crate::bindings::Control::SlideRight)
             as i32 as f32
-            - control_input.digital_movement_pressed(crate::bindings::Control::SlideLeft) as i32
+            - control_input.digital_movement_for_mods(crate::bindings::Control::SlideLeft) as i32
                 as f32;
-        let digital_y = control_input.digital_movement_pressed(crate::bindings::Control::Forward)
+        let digital_y = control_input.digital_movement_for_mods(crate::bindings::Control::Forward)
             as i32 as f32
-            - control_input.digital_movement_pressed(crate::bindings::Control::Back) as i32 as f32;
-        if let Some(stick) = control_input.move_stick().filter(|v| *v != Vec2::ZERO) {
+            - control_input.digital_movement_for_mods(crate::bindings::Control::Back) as i32 as f32;
+        if let Some(stick) = control_input.move_stick_for_mods().filter(|v| *v != Vec2::ZERO) {
             (stick.x, stick.y)
         } else {
             (digital_x, digital_y)
@@ -514,6 +531,73 @@ fn snapshot_dynamic_input(
             });
         km || pad_hit
     });
+    let samples = match raw_pad {
+        Some(mut r) => raw_sticks.read(r.read()),
+        None => Default::default(),
+    };
+    let pad = if is_pad {
+        let trigger = |b: GamepadButton| {
+            pads.iter().filter_map(|g| g.get(b)).fold(0.0_f32, f32::max).clamp(0.0, 1.0)
+        };
+        let left = crate::pad::stick(&pads, true);
+        let right = crate::pad::stick(&pads, false);
+        PadSnapshot {
+            active: true,
+            axes: [
+                left.x,
+                left.y,
+                right.x,
+                right.y,
+                trigger(GamepadButton::LeftTrigger2),
+                trigger(GamepadButton::RightTrigger2),
+            ],
+            left_samples: samples[0].clone(),
+            right_samples: samples[1].clone(),
+        }
+    } else {
+        PadSnapshot::default()
+    };
+    registry.set_pad_snapshot(allowed, pad);
+}
+
+/// The raw stick values as the pad events left them, carried from frame to frame, so
+/// each axis change can be told as a whole (x, y) reading (`pad-input.stick-samples`,
+/// #8003). The Windows backend reads the pad every 8 ms and Bevy passes each change as
+/// its own event, so a frame holds every reading since the last (gilrs-core
+/// `windows_wgi`, `EVENT_THREAD_SLEEP_TIME`) [documented: gilrs-core 0.6.8 source].
+/// One reading is kept per axis change: a poll that moved both axes gives two, the
+/// first with only x moved [design].
+#[derive(Default)]
+pub struct RawStickState {
+    /// Left then right stick, (x, y), y up.
+    sticks: [[f32; 2]; 2],
+}
+
+impl RawStickState {
+    /// Apply a frame's raw pad events; the readings of each stick, oldest first, the
+    /// newest [`fnv_codemod::phase2b::MAX_STICK_SAMPLES`] kept.
+    pub fn read<'a>(
+        &mut self,
+        events: impl IntoIterator<Item = &'a RawGamepadEvent>,
+    ) -> [Vec<[f32; 2]>; 2] {
+        let mut out: [Vec<[f32; 2]>; 2] = Default::default();
+        for event in events {
+            let RawGamepadEvent::Axis(axis) = event else {
+                continue;
+            };
+            let (stick, component) = match axis.axis {
+                GamepadAxis::LeftStickX => (0, 0),
+                GamepadAxis::LeftStickY => (0, 1),
+                GamepadAxis::RightStickX => (1, 0),
+                GamepadAxis::RightStickY => (1, 1),
+                _ => continue,
+            };
+            let value = if axis.value.is_finite() { axis.value.clamp(-1.0, 1.0) } else { 0.0 };
+            self.sticks[stick][component] = value;
+            PadSnapshot::push_sample(&mut out[stick], self.sticks[stick]);
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2200,8 +2284,19 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
         "padeast" | "padb" => Some(PadInput::Button(GamepadButton::East)),
         "padwest" | "padx" => Some(PadInput::Button(GamepadButton::West)),
         "padnorth" | "pady" => Some(PadInput::Button(GamepadButton::North)),
-        "padlb" | "padlefttrigger" => Some(PadInput::Button(GamepadButton::LeftTrigger)),
-        "padrb" | "padrighttrigger" => Some(PadInput::Button(GamepadButton::RightTrigger)),
+        // Bevy's LeftTrigger/RightTrigger are the bumpers; the triggers are *2.
+        "padlb" | "padlefttrigger" | "padl1" => Some(PadInput::Button(GamepadButton::LeftTrigger)),
+        "padrb" | "padrighttrigger" | "padr1" => Some(PadInput::Button(GamepadButton::RightTrigger)),
+        "padlt" | "padl2" | "padlefttrigger2" => Some(PadInput::Button(GamepadButton::LeftTrigger2)),
+        "padrt" | "padr2" | "padrighttrigger2" => Some(PadInput::Button(GamepadButton::RightTrigger2)),
+        "paddpadup" | "padup" => Some(PadInput::Button(GamepadButton::DPadUp)),
+        "paddpaddown" | "paddown" => Some(PadInput::Button(GamepadButton::DPadDown)),
+        "paddpadleft" | "padleft" => Some(PadInput::Button(GamepadButton::DPadLeft)),
+        "paddpadright" | "padright" => Some(PadInput::Button(GamepadButton::DPadRight)),
+        "padl3" | "padls" | "padleftthumb" => Some(PadInput::Button(GamepadButton::LeftThumb)),
+        "padr3" | "padrs" | "padrightthumb" => Some(PadInput::Button(GamepadButton::RightThumb)),
+        "padstart" | "padmenu" => Some(PadInput::Button(GamepadButton::Start)),
+        "padback" | "padselect" | "padview" => Some(PadInput::Button(GamepadButton::Select)),
         _ => None,
     };
     pad.map(DynamicBind::pad)
@@ -2418,7 +2513,7 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_> {
         }
         let dir = [d[0] / len, d[1] / len, d[2] / len];
         let filter = fnv_phys::world::Filter {
-            exclude_layers: fnv_phys::layers::character_ignores()
+            exclude_layers: fnv_phys::layers::object_ignores()
                 .union(fnv_phys::layers::actor_volumes()),
             ..Default::default()
         };
@@ -2467,6 +2562,7 @@ struct Phase2bBridgeQueues {
 struct InputSnapshotMirror {
     actions: BTreeMap<String, (bool, bool, bool)>,
     axes: AxisSnapshot,
+    pad: PadSnapshot,
 }
 
 /// Maximum number of navmesh waypoints returned by `spatial-query.find-navmesh-path`.
@@ -2555,10 +2651,12 @@ impl Phase2bBridge {
         &self,
         actions: BTreeMap<String, (bool, bool, bool)>,
         axes: AxisSnapshot,
+        pad: PadSnapshot,
     ) {
         let mut guard = self.input.write().unwrap_or_else(PoisonError::into_inner);
         guard.actions = actions;
         guard.axes = axes;
+        guard.pad = pad;
     }
 }
 
@@ -2646,6 +2744,14 @@ impl Phase2bHost for Phase2bBridge {
             AxisKind::LookX => axes.look_x,
             AxisKind::LookY => axes.look_y,
         }
+    }
+
+    fn pad_snapshot(&self) -> PadSnapshot {
+        self.input
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pad
+            .clone()
     }
 
     fn actors_in_radius(
@@ -2787,7 +2893,7 @@ fn sync_phase2b_inputs_and_events(
     mut phys: Option<ResMut<PhysState>>,
     mut footstep_tracking_enabled: Local<bool>,
 ) {
-    bridge.publish_input_snapshot(input.snapshot_action_states(), input.axes());
+    bridge.publish_input_snapshot(input.snapshot_action_states(), input.axes(), input.pad().clone());
     let mut out_events = Vec::new();
     for ev in input.drain_events() {
         out_events.push(EventV02::InputAction {
@@ -3653,6 +3759,47 @@ mod tests {
     }
 
     #[test]
+    fn a_consumed_movement_key_stops_walking_but_not_the_mods_own_axis() {
+        #[derive(Resource, Default)]
+        struct Seen(Vec<(bool, bool)>);
+
+        fn read(input: ControlInput, mut seen: ResMut<Seen>) {
+            seen.0.push((input.pressed(Control::Forward), input.digital_movement_for_mods(Control::Forward)));
+        }
+
+        fn consume(mut consumed: ResMut<ControlConsumeState>) {
+            assert!(consumed.consume_control("skate", "Forward"));
+        }
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .init_state::<PlayState>()
+            .configure_sets(
+                Update,
+                (PlaySet::Input, PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui, PlaySet::Sync).chain(),
+            )
+            .init_resource::<Bindings>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<Seen>()
+            .add_message::<WindowFocused>()
+            .add_message::<crate::combat::ShotFired>()
+            .add_plugins(CodemodPhase2bPlugin)
+            .add_systems(Update, read.in_set(PlaySet::Input))
+            .add_systems(Update, consume.in_set(PlaySet::Scripts));
+        let forward = app.world().resource::<Bindings>().get(Control::Forward).key.expect("vanilla Forward key");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(forward);
+        app.update();
+        app.update();
+        app.update();
+        // Frame 1 before any consumption; frames 2-3 consumed: the game's walking
+        // sees nothing, the mod's axis still sees the key.
+        assert_eq!(app.world().resource::<Seen>().0, vec![(true, true), (false, true), (false, true)]);
+    }
+
+    #[test]
     fn consume_control_schedule_survives_scripts_to_next_frame_input_and_clears_after() {
         #[derive(Resource, Default)]
         struct TestHarness {
@@ -4156,5 +4303,84 @@ mod tests {
             "expected move-x == 1.0 while holding D with zeroed MoveIntent, got {}",
             reg.axis(InputAxis::MoveX)
         );
+    }
+
+    #[test]
+    fn pad_bind_names_cover_triggers_dpad_stick_clicks_and_menu_buttons() {
+        use GamepadButton as B;
+        let pad = |name: &str| parse_dynamic_bind(name).and_then(|b| b.pad);
+        for (names, button) in [
+            (&["PadLB", "PadL1"][..], B::LeftTrigger),
+            (&["PadRB", "PadR1"][..], B::RightTrigger),
+            (&["PadLT", "PadL2", "pad-left-trigger-2"][..], B::LeftTrigger2),
+            (&["PadRT", "PadR2"][..], B::RightTrigger2),
+            (&["PadDpadUp", "PadUp"][..], B::DPadUp),
+            (&["PadDpadDown", "pad_down"][..], B::DPadDown),
+            (&["PadDpadLeft", "PadLeft"][..], B::DPadLeft),
+            (&["PadDpadRight", "PadRight"][..], B::DPadRight),
+            (&["PadL3", "PadLeftThumb", "PadLS"][..], B::LeftThumb),
+            (&["PadR3", "PadRightThumb", "PadRS"][..], B::RightThumb),
+            (&["PadStart", "PadMenu"][..], B::Start),
+            (&["PadBack", "PadSelect", "PadView"][..], B::Select),
+        ] {
+            for name in names {
+                assert_eq!(pad(name), Some(PadInput::Button(button)), "{name}");
+            }
+        }
+        assert_eq!(parse_dynamic_bind("PadDpadSideways"), None);
+    }
+
+    #[test]
+    fn raw_stick_readings_are_whole_readings_in_order_and_carry_over_frames() {
+        use bevy::input::gamepad::RawGamepadAxisChangedEvent;
+        let pad = Entity::from_raw_u32(7).unwrap();
+        let axis = |a, v| RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(pad, a, v));
+        let mut state = RawStickState::default();
+        // A flick out and back between two frames: every reading is kept.
+        let frame = [
+            axis(GamepadAxis::RightStickY, -0.9),
+            axis(GamepadAxis::RightStickY, -1.0),
+            axis(GamepadAxis::RightStickX, 0.2),
+            axis(GamepadAxis::RightStickY, 0.0),
+            axis(GamepadAxis::LeftStickX, 2.0),
+            axis(GamepadAxis::LeftZ, 0.5),
+        ];
+        let [left, right] = state.read(frame.iter());
+        assert_eq!(right, vec![[0.0, -0.9], [0.0, -1.0], [0.2, -1.0], [0.2, 0.0]]);
+        assert_eq!(left, vec![[1.0, 0.0]], "clamped to -1..1; other axes ignored");
+        // The next frame starts from where the last left each stick.
+        let [left, right] = state.read([axis(GamepadAxis::LeftStickY, 0.5)].iter());
+        assert_eq!(left, vec![[1.0, 0.5]]);
+        assert!(right.is_empty(), "a stick that did not move gives no readings");
+        // A long frame keeps only the newest readings.
+        let many: Vec<_> = (0..40).map(|i| axis(GamepadAxis::LeftStickX, i as f32 / 100.0)).collect();
+        let [left, _] = state.read(many.iter());
+        assert_eq!(left.len(), fnv_codemod::phase2b::MAX_STICK_SAMPLES);
+        assert_eq!(left.last(), Some(&[0.39, 0.5]));
+        assert_eq!(left[0], [0.08, 0.5]);
+    }
+
+    #[test]
+    fn the_pad_snapshot_is_empty_unless_mod_input_is_allowed_and_focused() {
+        let pad = PadSnapshot {
+            active: true,
+            axes: [0.1, 0.2, 0.3, 0.4, 0.5, 1.0],
+            left_samples: vec![[0.1, 0.2]],
+            right_samples: vec![[0.3, 0.4]],
+        };
+        let mut reg = DynamicInputRegistry::new();
+        reg.set_pad_snapshot(true, pad.clone());
+        assert_eq!(reg.pad(), &pad);
+        reg.set_pad_snapshot(false, pad.clone());
+        assert_eq!(reg.pad(), &PadSnapshot::default(), "a menu or suppressed input");
+        reg.set_window_focused(false);
+        reg.set_pad_snapshot(true, pad.clone());
+        assert_eq!(reg.pad(), &PadSnapshot::default(), "an unfocused window");
+
+        let bridge = Phase2bBridge::default();
+        reg.set_window_focused(true);
+        reg.set_pad_snapshot(true, pad.clone());
+        bridge.publish_input_snapshot(reg.snapshot_action_states(), reg.axes(), reg.pad().clone());
+        assert_eq!(bridge.pad_snapshot(), pad, "the host reads what the frame published");
     }
 }

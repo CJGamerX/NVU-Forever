@@ -9,7 +9,7 @@ use std::path::{Component, Path};
 /// [`ApiVersion`] names every supported version.
 pub const API_VERSION: &str = "0.1";
 /// Every manifest `api` spelling this host accepts, oldest first.
-pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1"];
+pub const API_VERSIONS: &[&str] = &["0.1", "0.2", "0.3", "0.3.1", "0.4"];
 pub const MAX_SCRIPT_FILES: usize = 32;
 pub const MAX_SCRIPT_BYTES: usize = 128 * 1024;
 pub const MAX_TOTAL_SCRIPT_BYTES: usize = 512 * 1024;
@@ -55,7 +55,8 @@ fn safe_relative_script_path(name: &str) -> bool {
         })
 }
 
-/// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, `"0.3"`, or `"0.3.1"`.
+/// The code-mod API a manifest selects with `api = "0.1"`, `"0.2"`, `"0.3"`, `"0.3.1"`,
+/// or `"0.4"`.
 /// Package `version` is independent of this contract version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ApiVersion {
@@ -63,6 +64,8 @@ pub enum ApiVersion {
     V02,
     V03,
     V031,
+    /// Proposal: the character motion tier (docs/design/code-mods-0.4-animation.md).
+    V04,
 }
 
 impl ApiVersion {
@@ -73,6 +76,7 @@ impl ApiVersion {
             "0.2" => Ok(Self::V02),
             "0.3" => Ok(Self::V03),
             "0.3.1" => Ok(Self::V031),
+            "0.4" => Ok(Self::V04),
             _ => bail!("unsupported code-mod API {api}"),
         }
     }
@@ -84,6 +88,7 @@ impl ApiVersion {
             Self::V02 => "0.2",
             Self::V03 => "0.3",
             Self::V031 => "0.3.1",
+            Self::V04 => "0.4",
         }
     }
 }
@@ -97,7 +102,7 @@ impl std::fmt::Display for ApiVersion {
 const DEFAULT_MEMORY_MB: u32 = 32;
 const MAX_MEMORY_MB: u32 = 256;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Manifest {
     pub id: String,
@@ -157,7 +162,7 @@ impl DependencySpec {
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Load {
     pub after: Vec<String>,
@@ -165,28 +170,37 @@ pub struct Load {
     pub plugins: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requirement {
     pub id: String,
     pub version: VersionReq,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(default, rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Limits {
     memory_mb: u32,
+    /// Motion instances the mod may run at once (its instances keep no
+    /// per-actor state); 1 by default (code-mods-0.4-animation.md §19).
+    motion_workers: u8,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             memory_mb: DEFAULT_MEMORY_MB,
+            motion_workers: 1,
         }
     }
 }
 
 impl Limits {
+    /// Motion instances the mod allows, 1 to `MAX_MOTION_WORKERS`.
+    pub fn motion_workers(&self) -> usize {
+        usize::from(self.motion_workers).clamp(1, crate::runtime::MAX_MOTION_WORKERS)
+    }
+
     pub fn memory_bytes(&self) -> usize {
         self.memory_mb.clamp(1, MAX_MEMORY_MB) as usize * 1024 * 1024
     }
@@ -297,6 +311,12 @@ impl Manifest {
                 );
             }
             Runtime::ScriptHost | Runtime::Luau => {
+                // The bundled script hosts link the 0.3 worlds; the 0.4 motion
+                // tier is for compiled components (code-mods-0.4-animation.md §5).
+                ensure!(
+                    api < ApiVersion::V04,
+                    "api = \"0.4\" requires a compiled component; script runtimes support up to \"0.3.1\""
+                );
                 ensure!(
                     manifest.component.is_empty(),
                     "script runtimes use a bundled script host component"

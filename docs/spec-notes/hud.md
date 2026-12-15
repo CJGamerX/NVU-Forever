@@ -1145,6 +1145,16 @@ every mark's `x` and `visible` under `compass_window/*:k/*:m`.]
   prompt heights in one run is untested. [design] Hold until another prompt or rebuild.
   One explicit name line uses 42, more use 80 [hypothesis]; automatic wrapping and
   further lines await font layout [design].
+- [design, #6229] With the game's font read, the tile HUD writes the name's height as
+  the name tile (`Info/*:7`) draws it: measured at the tile's own `font` (7 when it sets
+  none) and `wrapwidth`, the font's tallest glyph and a line pitch for each line after
+  the first (42 and 80 for one and two lines of font 7, menu-xml.md §3.1.2 [observed]).
+  A long name the tile wraps ("Sunset Sarsaparilla Crate") is so two lines high, and
+  what stands under it by that height (`[EMPTY]`, a mod's weight row, the subtitles)
+  is clear of its second line; the rule above stays the fallback without the tile or
+  the font (`tiles::draw::FontKit::prompt_name_height`). [hypothesis: that the original
+  wraps the name at the tile's `wrapwidth` and writes that height; observer check
+  6229-long-prompt-name-height]
 - [design] `engine/nvf-play/src/tiles.rs` supplies the latest `HudView` shares and
   `CompassView` marks, current weapon/ammo, accumulated radiation actor value and
   existing activation prompt. Drawing systems are unchanged; snapshots gathered

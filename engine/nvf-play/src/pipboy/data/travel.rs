@@ -90,8 +90,8 @@ impl Refusal {
     fn own_text(self) -> &'static str {
         match self {
             Refusal::Undiscovered => "That place has not been found yet.",
-            Refusal::PlayerAway => "That player cannot be reached right now.",
-            Refusal::PlayerBusy => "That player is busy: try again in a moment.",
+            Refusal::PlayerAway => fnv_util::words::tr("That player cannot be reached right now."),
+            Refusal::PlayerBusy => fnv_util::words::tr("That player is busy: try again in a moment."),
             Refusal::Script => "Fast travel is blocked here for now.",
             Refusal::Place => "Fast travel cannot start from here.",
             Refusal::InAir => "Fast travel needs ground under your feet.",

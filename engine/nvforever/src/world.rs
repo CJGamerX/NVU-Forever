@@ -2150,6 +2150,10 @@ type TravelSlots<'w, 's> = (
     Query<'w, 's, (), Layered>,
 );
 
+/// [`travel`]'s part in the GPU memory budget (#5439, #7877): the budget, the release
+/// sweep's travel trim and the caches' keep limits.
+type TravelMemory<'w> = (Option<ResMut<'w, crate::memory_budget::MemoryBudget>>, Option<ResMut<'w, nvf_assets::release::TravelTrim>>, Option<ResMut<'w, nvf_assets::KeepLimits>>);
+
 /// `nvf_play::Travel` (door teleports): drop the loaded cells, switch between the
 /// worldspace and an interior; streaming reloads around the camera, which the player
 /// systems have moved to the destination. With `--play` this happens behind a loading
@@ -2167,7 +2171,7 @@ pub fn travel(
     args: Res<crate::Args>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     (seamless, slots, current, children, layered): TravelSlots,
-    (budget, mut trim): (Option<Res<crate::memory_budget::MemoryBudget>>, Option<ResMut<nvf_assets::release::TravelTrim>>),
+    (mut budget, mut trim, mut limits): TravelMemory,
     p3b: Option<Res<nvf_play::codemod_p3b::Phase3bBridge>>,
 ) {
     let Some(t) = msgs.read().last().copied() else { return };
@@ -2193,10 +2197,11 @@ pub fn travel(
         commands.entity(sp.entity).despawn();
     }
     despawn_all_dying(&mut commands, &mut streamer.dying);
-    // [design, #5439] With the GPU budget tight, the release sweep (`Last`, this frame:
-    // the despawns above are applied at the end of `Update`) drops what the place left
-    // alone used, behind the loading screen.
-    crate::memory_budget::ask_travel_trim(budget.as_deref(), trim.as_deref_mut());
+    // [design, #5439, #7877] When the load's peak would come near the GPU budget, the
+    // caches are pressed and the release sweep (`Last`, this frame: the despawns above are
+    // applied at the end of `Update`) drops what the place left alone used, behind the
+    // loading screen, before the place entered loads; the load is then watched.
+    crate::memory_budget::at_travel(budget.as_deref_mut(), trim.as_deref_mut(), limits.as_deref_mut());
     // The destination appears at once, as after a loading screen.
     streamer.fades.clear();
     streamer.settled = false;
@@ -3128,7 +3133,7 @@ pub fn spawn_model(
             commands.entity(root).insert(crate::swing_traps::TrapRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
         }
         if wreck {
-            commands.entity(root).insert(crate::wrecks::WreckRig { form_id: r, path: path.clone(), nodes: nodes.clone() });
+            commands.entity(root).insert(crate::wrecks::WreckRig { form_id: r, path: path.clone(), nodes: nodes.clone(), kind: crate::wrecks::LooseKind::Destroyed });
         }
         if !rig.groups.is_empty() {
             commands.entity(root).insert(crate::object_anims::GroupRig::new(r, model.clone(), &path, nodes.clone()));

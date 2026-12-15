@@ -57,8 +57,9 @@ impl GameData {
 
     /// Whether the VFS holds a material pack: any file under `textures\pbr\` (what
     /// `fnv_pbr::PbrIndex::is_empty` says of the index), asked of the built index when there
-    /// is one, else of the VFS's paths without building it (Physical lighting's start rule,
-    /// #7711, asks with Authored materials off too, when the index is never built).
+    /// is one, else of the VFS's paths without building it (Physical lighting's start line,
+    /// nvforever settings.rs `physical_pbr_start`, asks with Authored materials off too, when
+    /// the index is never built).
     pub fn has_material_pack(&self) -> bool {
         match self.pbr.index.get() {
             Some(index) => !index.is_empty(),
@@ -151,6 +152,29 @@ impl GameData {
         };
         test_broken(path, bytes)
     }
+}
+
+/// Say once per archive, in plain words, that a base archive lacks a file the game asked
+/// for: `path` was not found, and the highest archive with its folder is one of the run's
+/// base archives ([`fnv_vfs::archive_list`]). A base archive with the folder but not the
+/// file was damaged or cut down, for example by a BSA decompressor that stopped part way
+/// [hypothesis, #6139]; the per-file warnings alone do not say where to look. Gives the
+/// archive's name when this call is the one that said it.
+pub fn note_absent(data: &GameData, path: &str) -> Option<String> {
+    let archive = data.vfs.archive_lacking(path)?;
+    if !fnv_vfs::archive_list().iter().any(|a| a.eq_ignore_ascii_case(archive)) {
+        return None;
+    }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.iter().any(|a| a == archive) {
+        return None;
+    }
+    said.push(archive.to_string());
+    warn!(
+        "{archive} lacks files the base game uses (first: {path}): it holds that folder but not the file. Reinstall the archive, or redo the BSA decompression your mod setup asked for"
+    );
+    Some(archive.to_string())
 }
 
 /// `bytes` of the file at `path` as the test aid [`broken_files`] has them: unchanged,

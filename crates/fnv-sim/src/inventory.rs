@@ -73,6 +73,14 @@ pub fn condition_mult(condition: f32) -> f32 {
     1.0 - (CONDITION_DAMAGE_THRESHOLD - condition.clamp(0.0, 1.0)).max(0.0) * CONDITION_DAMAGE_PENALTY
 }
 
+/// The share of the documented fall below half condition the original gives at the
+/// default penalty: a worn Leather Armor, Reinforced (DT 10, health 250) gave DT 8 at 62
+/// health and 6 at 1, where the documented `1 − (0.5 − condition) × 1.0`
+/// (`fnv_combat::condition::armor_mult`) gives 7.5 and 5.0 [observed: #7272, capture `o299_hover`, the Pip-Boy card and the heading after a
+/// re-equip]. 0.8 fits both, 60 % of the DT at zero condition [hypothesis: that the
+/// factor multiplies the penalty, so a script's or the tweak's penalty scales it too].
+pub const ARMOR_CONDITION_SLOPE: f32 = 0.8;
+
 impl Extra {
     pub fn is_plain(&self) -> bool {
         *self == Extra::default()
