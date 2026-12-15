@@ -144,6 +144,30 @@ fn gameplay_fuel_cutoff_and_frame_budget_are_deterministic() {
 }
 
 #[test]
+fn reactivated_guest_keeps_remaining_fuel_until_next_frame() {
+    let manifest = Manifest::parse(MANIFEST).unwrap();
+    let wasm = fixture("", "", "", "nop", "");
+    let mut host = host();
+    host.load(&manifest, &wasm).unwrap();
+    host.mods[0].frame_fuel = 500;
+    assert!(host.unload("hello").unwrap());
+    let remaining = host.mods[0].frame_fuel;
+    host.load_impl(
+        &manifest,
+        script_host::Source::wasm(&manifest, &wasm).unwrap(),
+        None,
+        Default::default(),
+        true,
+        |engine| TICKERS.acquire(engine),
+    ).unwrap();
+    assert_eq!(host.mods[0].frame_fuel, remaining);
+    host.begin_frame(GameTime::default());
+    assert_eq!(host.mods[0].frame_fuel, remaining);
+    host.begin_frame(GameTime { frame: 1, ..GameTime::default() });
+    assert_eq!(host.mods[0].frame_fuel, FRAME_FUEL);
+}
+
+#[test]
 #[ignore = "wall-clock epoch calibration on the target machine"]
 fn visual_epoch_timeout_preserves_gameplay_and_guest_memory() {
     let manifest =

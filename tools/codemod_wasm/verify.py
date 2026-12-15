@@ -11,6 +11,22 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 ARTIFACTS = {
     'luau_host.wasm': 'crates/fnv-codemod/assets/luau_host.wasm',
     'scope_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02/scope_fixture.wasm',
+    'p2a_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2a/p2a_fixture.wasm',
+    'p2b_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2b/p2b_fixture.wasm',
+    'p2b1_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2b1/p2b1_fixture.wasm',
+    'p2c_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2c/p2c_fixture.wasm',
+    'p2c1_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2c1/p2c1_fixture.wasm',
+    'p2d_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v02-p2d/p2d_fixture.wasm',
+    'p3a_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p3a/p3a_fixture.wasm',
+    'p3b_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p3b/p3b_fixture.wasm',
+    'p3c_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p3c/p3c_fixture.wasm',
+    'p4_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p4/p4_fixture.wasm',
+    'p5_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p5/p5_fixture.wasm',
+    'p6_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p6/p6_fixture.wasm',
+    'p8_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v03-p8/p8_fixture.wasm',
+    'm1_fixture.wasm': 'crates/fnv-codemod/tests/fixtures/rust-sdk-v04-m1/m1_fixture.wasm',
+    'motion_bench.wasm': 'crates/fnv-codemod/tests/fixtures/motion-bench/motion_bench.wasm',
+    'cape-test-component.wasm': 'examples/codemods/cape/test-component.wasm',
 }
 FOLDHASH_ARCHIVE_SHA = '77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb'
 FOLDHASH_LICENSE_SHA = 'b1181a40b2a7b25cf66fd01481713bc1005df082c53ef73e851e55071b102744'
@@ -54,7 +70,7 @@ def main():
         except OSError as error:
             report['artifacts'][tracked] = {'error': str(error)}
             ok = False
-    files = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '-z', '--', 'crates/fnv-codemod']).split(b'\0')
+    files = subprocess.check_output(['git', '-C', str(ROOT), 'ls-files', '-z']).split(b'\0')
     known = set(ARTIFACTS.values())
     report['unknown_tracked_wasm'] = sorted(p.decode() for p in files if p.endswith(b'.wasm') and p.decode() not in known)
     ok &= not report['unknown_tracked_wasm']

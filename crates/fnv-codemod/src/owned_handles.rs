@@ -52,10 +52,34 @@ pub enum HandleKind {
     EncounterSpawner,
     DialogueTree,
     Vehicle,
+    HudElement,
+    Projectile,
+    ActivatorPrompt,
+    Quest,
+    MapMarker,
+    Recipe,
+    Vendor,
+    Note,
+    Terminal,
+    StatusEffect,
+    VehicleJoint,
+    ReplicatedEntity,
+    InteriorCell,
+    DoorPortal,
+    NavmeshRegion,
+    PostShader,
+    RenderCamera,
+    HudRtt,
+    SkinnedRig,
+    UiPanel,
+    SimAgent,
+    PoseClaim,
+    MovementClaim,
+    PhysicalRig,
 }
 
 impl HandleKind {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 42] = [
         Self::Light,
         Self::Beam,
         Self::Rope,
@@ -74,6 +98,30 @@ impl HandleKind {
         Self::EncounterSpawner,
         Self::DialogueTree,
         Self::Vehicle,
+        Self::HudElement,
+        Self::Projectile,
+        Self::ActivatorPrompt,
+        Self::Quest,
+        Self::MapMarker,
+        Self::Recipe,
+        Self::Vendor,
+        Self::Note,
+        Self::Terminal,
+        Self::StatusEffect,
+        Self::VehicleJoint,
+        Self::ReplicatedEntity,
+        Self::InteriorCell,
+        Self::DoorPortal,
+        Self::NavmeshRegion,
+        Self::PostShader,
+        Self::RenderCamera,
+        Self::HudRtt,
+        Self::SkinnedRig,
+        Self::UiPanel,
+        Self::SimAgent,
+        Self::PoseClaim,
+        Self::MovementClaim,
+        Self::PhysicalRig,
     ];
 
     /// WIT spelling.
@@ -97,6 +145,30 @@ impl HandleKind {
             Self::EncounterSpawner => "encounter-spawner",
             Self::DialogueTree => "dialogue-tree",
             Self::Vehicle => "vehicle",
+            Self::HudElement => "hud-element",
+            Self::Projectile => "projectile",
+            Self::ActivatorPrompt => "activator-prompt",
+            Self::Quest => "quest",
+            Self::MapMarker => "map-marker",
+            Self::Recipe => "recipe",
+            Self::Vendor => "vendor",
+            Self::Note => "note",
+            Self::Terminal => "terminal",
+            Self::StatusEffect => "status-effect",
+            Self::VehicleJoint => "vehicle-joint",
+            Self::ReplicatedEntity => "replicated-entity",
+            Self::InteriorCell => "interior-cell",
+            Self::DoorPortal => "door-portal",
+            Self::NavmeshRegion => "navmesh-region",
+            Self::PostShader => "post-shader",
+            Self::RenderCamera => "render-camera",
+            Self::HudRtt => "hud-rtt",
+            Self::SkinnedRig => "skinned-rig",
+            Self::UiPanel => "ui-panel",
+            Self::SimAgent => "sim-agent",
+            Self::PoseClaim => "pose-claim",
+            Self::MovementClaim => "movement-claim",
+            Self::PhysicalRig => "physical-rig",
         }
     }
 
@@ -108,17 +180,35 @@ impl HandleKind {
     pub const fn domain(self) -> CleanupDomain {
         match self {
             Self::Light | Self::Beam | Self::Rope | Self::ParticleEmitter | Self::Decal
-            | Self::MeshInstance => CleanupDomain::Render,
+            | Self::MeshInstance | Self::PostShader | Self::RenderCamera | Self::HudRtt => CleanupDomain::Render,
             Self::Sound => CleanupDomain::Audio,
             Self::InputBinding => CleanupDomain::Input,
             Self::Tether => CleanupDomain::Physics,
-            Self::RuntimeForm | Self::WorldReference | Self::LeveledListInjection => {
-                CleanupDomain::Content
-            }
-            Self::Animation | Self::AttachedProp => CleanupDomain::Animation,
+            Self::RuntimeForm
+            | Self::WorldReference
+            | Self::LeveledListInjection
+            | Self::Quest
+            | Self::MapMarker
+            | Self::Recipe
+            | Self::Vendor
+            | Self::Note
+            | Self::StatusEffect => CleanupDomain::Content,
+            Self::Animation
+            | Self::AttachedProp
+            | Self::SkinnedRig
+            | Self::PoseClaim
+            | Self::MovementClaim
+            | Self::PhysicalRig => CleanupDomain::Animation,
             Self::AiOrder | Self::EncounterSpawner => CleanupDomain::Ai,
-            Self::DialogueTree => CleanupDomain::Dialogue,
-            Self::Vehicle => CleanupDomain::Vehicle,
+            Self::DialogueTree | Self::ActivatorPrompt => CleanupDomain::Dialogue,
+            Self::Vehicle | Self::VehicleJoint => CleanupDomain::Vehicle,
+            Self::HudElement | Self::Terminal | Self::UiPanel => CleanupDomain::Ui,
+            Self::Projectile => CleanupDomain::Combat,
+            Self::ReplicatedEntity => CleanupDomain::CoopNet,
+            Self::InteriorCell | Self::DoorPortal | Self::NavmeshRegion => {
+                CleanupDomain::WorldBuilder
+            }
+            Self::SimAgent => CleanupDomain::Gameplay,
         }
     }
 }
@@ -141,6 +231,11 @@ pub enum CleanupDomain {
     Ai,
     Dialogue,
     Vehicle,
+    Ui,
+    Combat,
+    CoopNet,
+    WorldBuilder,
+    Gameplay,
 }
 
 /// A backend registration behind a token. `backend` is private to the
@@ -264,6 +359,52 @@ impl OwnedHandleRegistry {
 
     pub fn owner_len(&self, owner: &OwnerScope) -> usize {
         self.by_owner.get(owner).map_or(0, BTreeSet::len)
+    }
+
+    pub fn owner_kind_len(&self, owner: &OwnerScope, kind: HandleKind) -> usize {
+        self.by_owner.get(owner).map_or(0, |tokens| {
+            tokens
+                .iter()
+                .filter(|t| {
+                    self.by_token
+                        .get(t)
+                        .is_some_and(|e| e.resource.kind == kind)
+                })
+                .count()
+        })
+    }
+
+    /// The owner's handles of one kind with their backend values, in token order.
+    pub fn owner_kind_backends(&self, owner: &OwnerScope, kind: HandleKind) -> Vec<(HandleToken, u64)> {
+        self.by_owner.get(owner).map_or_else(Vec::new, |tokens| {
+            tokens
+                .iter()
+                .filter_map(|t| {
+                    self.by_token
+                        .get(t)
+                        .filter(|e| e.resource.kind == kind)
+                        .map(|e| (*t, e.resource.backend))
+                })
+                .collect()
+        })
+    }
+
+    pub fn kind_len(&self, kind: HandleKind) -> usize {
+        self.by_token
+            .values()
+            .filter(|e| e.resource.kind == kind)
+            .count()
+    }
+
+    /// Aggregated live handle counts grouped by `(mod_id, HandleKind)` in deterministic order.
+    pub fn counts_by_owner_kind(&self) -> BTreeMap<(String, HandleKind), usize> {
+        let mut counts = BTreeMap::new();
+        for entry in self.by_token.values() {
+            *counts
+                .entry((entry.owner.mod_id.to_string(), entry.resource.kind))
+                .or_insert(0) += 1;
+        }
+        counts
     }
 
     /// Register a resource that depends on existing handles of the same owner.
@@ -397,6 +538,22 @@ impl OwnedHandleRegistry {
         Ok(self.remove_in_order(owner, closure))
     }
 
+    /// Release a handle owned by `owner` without requiring the caller to know
+    /// its [`HandleKind`]. Used when an engine adapter reports that a transient
+    /// resource (e.g. a finished one-shot sound or expired decal) has completed.
+    /// Unknown, stale, or already-released tokens are ignored cleanly.
+    pub fn release_any(&mut self, owner: &OwnerScope, token: HandleToken) -> Vec<Released> {
+        let Some(kind) = self
+            .by_token
+            .get(&token)
+            .filter(|entry| entry.owner == *owner)
+            .map(|entry| entry.resource.kind)
+        else {
+            return Vec::new();
+        };
+        self.release(owner, token, kind).unwrap_or_default()
+    }
+
     /// Remove every handle `owner` holds in deterministic teardown order.
     pub fn retire_owner(&mut self, owner: &OwnerScope) -> Vec<Released> {
         let tokens = self.by_owner.get(owner).cloned().unwrap_or_default();
@@ -453,6 +610,20 @@ impl OwnedHandleRegistry {
             .or_default()
             .insert(token);
         self.by_token.insert(token, entry);
+    }
+
+    /// Remove an uncommitted handle minted in the current transaction.
+    /// The monotonic token counter is never decremented so tokens are never reused.
+    pub(crate) fn remove_uncommitted(&mut self, owner: &OwnerScope, token: HandleToken) {
+        if self.by_token.get(&token).is_some_and(|e| e.owner == *owner) {
+            self.by_token.remove(&token);
+            if let Some(set) = self.by_owner.get_mut(owner) {
+                set.remove(&token);
+                if set.is_empty() {
+                    self.by_owner.remove(owner);
+                }
+            }
+        }
     }
 }
 
@@ -639,7 +810,7 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_cleanup_domain_and_round_trips_its_name() {
-        assert_eq!(HandleKind::ALL.len(), 18);
+        assert_eq!(HandleKind::ALL.len(), 42);
         for kind in HandleKind::ALL {
             assert_eq!(HandleKind::from_name(kind.name()), Some(kind));
             assert_eq!(OwnedResource::new(kind, 0).domain, kind.domain());

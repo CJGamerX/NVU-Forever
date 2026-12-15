@@ -96,8 +96,20 @@ codemods/cape-physics/
   mod.wasm            the component (required, name set in the manifest)
   config.toml         default settings (optional, §11)
   ui/                 menu XML for the tile tree (optional, §8.10)
+  assets/             the mod's own models, textures and sounds (optional, §4.2.1)
   README.md, LICENSE  (recommended)
 ```
+
+### 4.2.1 `assets/`
+
+A mod's own models, textures and sounds live under `assets/` and are read back
+relative to the mod's folder. Both packagers (`fnvtool codemod package` and the
+source template's `generate_index.py`) include everything under `assets/`
+except hidden files and folders, OS clutter (`Thumbs.db`, `ehthumbs.db`,
+`desktop.ini`) and working files (`.blend`, `.blend1`, `.psd`, `.bak`); the
+packager reports what it left out. The existing size and file limits and path
+rules apply to the whole package, and an over-limit package stops with the
+largest files named.
 
 ### 4.3 Manifest (`codemod.toml`)
 
@@ -124,6 +136,7 @@ plugins  = ["MyCapes.esp"]             # ESPs it expects; a warning if not loade
 
 [limits]                               # requests, capped by the engine (§6.2)
 memory-mb = 32
+motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4-animation.md §19)
 ```
 
 ## 5. Discovery, load order, enabling
@@ -134,7 +147,8 @@ memory-mb = 32
   `[CodeModPermissions]` in `<home>\codemods.ini`. The first stores `<id>=0|1`, the
   second the accepted permission list. An installed package needs both an enabled
   entry and approval of its current permissions in `codemods.ini`. A missing or
-  unreadable file leaves installed packages off. The explicit developer
+  unreadable file leaves installed packages off. The launcher reads the same file and
+  turns a mod off there when it installs, updates, rolls back or removes it. The explicit developer
   `--codemod` override still applies.
 - [design, M3b] On/off choices apply when the next game session starts through Load or
   New Game. Editing an enabled mod's config in an existing session updates the running
@@ -189,6 +203,9 @@ memory-mb = 32
 | `init` | 200 M fuel per store | Gameplay initializes first. A visual-enabled mod then initializes its separate instance. |
 | Time per visual tick | 1 ms target per mod | Cooperative **epoch interruption**. One shared thread advances the engine epoch every 0.5 ms during active ticks. The thread shuts down and joins when its last host lease ends. |
 | Visual scheduling budget per frame | 2 ms, `[CodeMods] VisualBudgetMs` in `NVForever.ini` | Start a tick when its full slot fits. Rotate the starting mod each frame. |
+| Motion budget per frame (API 0.4) | 4 ms, Settings › Code Mods › Motion budget › Frame time (`codemod-motion-frame-ms`) | Both motion stages and all motion mods together (code-mods-0.4-animation.md §5.2) |
+| Motion instances per mod (API 0.4) | 2, Motion instances (`codemod-motion-instances`, 1–4) | Only for a mod that asks with `motion-workers`; calls are split between them (code-mods-0.4-animation.md §19) |
+| Motion cache per mod (API 0.4) | 512 MiB, Cache per mod (`codemod-motion-cache-mb`) | `anim-assets` cache files; each file at most 64 MiB (code-mods-0.4-animation.md §17) |
 | Script-function call depth across mods | 8 | §9.2 |
 | Save data | 1 MB per mod | §10.3 |
 | Native resources | 64 instances, memories and tables per store, 100,000 elements per table | WASI has 1,024 resource handles per store and an 8,192-byte random request cap. |
@@ -812,10 +829,14 @@ another reload. The console lists time from the last completed script frame.
 
 ## 11. Versioning
 
-- The WIT package is semver. During `0.x`, a mod's `api = "0.1"` loads only on a `0.1.*`
-  engine. From `1.0`, a mod built for `1.n` loads on any `1.m` with `m >= n`. Additions
-  (new functions, new event kinds, new hooks) are minor releases. Changing or removing
-  anything is a major release.
+- **ZeroVer [design]** (owner decision 2026-12-11, #7401; https://0ver.org/). The API
+  stays on `0.x`; no `1.0` is planned. Each `0.n` line is its own API, picked by the
+  manifest's `api = "0.n"`, and a new line may change or remove anything. Inside a frozen line,
+  releases (`0.n.m`, the WIT package's patch number) only add or fix: they never break a
+  mod built for that line. The engine lists the lines it still loads
+  (`fnv_codemod::API_VERSIONS`); a line is dropped only after the release notes of the
+  release before say so. A mod's own `version` is its author's business (semver is
+  suggested, §4.3).
 - **Deliberate `0.1` + `0.2` compatibility window [design].** The host accepts both
   `api = "0.1"` and `api = "0.2"` for `runtime = "wasm"`, `runtime = "luau"`, and
   `runtime = "script-host"`.
@@ -835,7 +856,7 @@ another reload. The console lists time from the last completed script frame.
 - **API stability [design]:** APIs `0.2` and `0.3` are unstable until a named
   release freezes them. Mods built against them may need changes between
   releases; only `0.1` carries the frozen compatibility window above.
-- Deprecations stay for one major version and log once per mod.
+- Deprecations stay for one `0.n` line and log once per mod.
 
 ## 12. SDK and authoring
 
@@ -938,7 +959,7 @@ interpreter and runs the script files in an author's code mod folder.
   and cycles, storage round trips, and re-entry refusal.
 - **Determinism test:** the same scenario run twice with the `bounty` example gives the
   same trace bit for bit.
-- **Smoke scenarios** (`tools/smoke/scenarios.toml`): `codemod-hello` (load, call from
+- **Smoke scenarios** (`tools/smoke/scenarios/`): `codemod-hello` (load, call from
   the console, save and load, counter kept) and `codemod-cape` (the cape test NIF on the
   player, bones move, no `stopped` line). Each lists the `codemod:` log lines it expects.
 - No lab goldens: code mods are not behaviour of the original game.

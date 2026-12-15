@@ -33,6 +33,8 @@ pub struct InstanceGeneration(pub u64);
 pub enum TierKind {
     Gameplay,
     Visual,
+    /// The 0.4 character motion instance.
+    Motion,
 }
 
 /// The owner of every layer and handle.
@@ -42,6 +44,9 @@ pub struct OwnerScope {
     pub mod_id: Arc<str>,
     pub generation: InstanceGeneration,
     pub tier: TierKind,
+    /// Which of the mod's parallel motion instances (code-mods-0.4-animation.md
+    /// §5.4, §19); 0 for every other store.
+    pub worker: u8,
 }
 
 impl OwnerScope {
@@ -56,6 +61,15 @@ impl OwnerScope {
             mod_id: mod_id.into(),
             generation,
             tier,
+            worker: 0,
+        }
+    }
+
+    /// The same owner as motion worker `worker`.
+    pub fn with_worker(&self, worker: u8) -> Self {
+        Self {
+            worker,
+            ..self.clone()
         }
     }
 
@@ -72,8 +86,16 @@ impl fmt::Display for OwnerScope {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}#{}@{}/{:?}",
-            self.mod_id, self.generation.0, self.session.0, self.tier
+            "{}#{}@{}/{:?}{}",
+            self.mod_id,
+            self.generation.0,
+            self.session.0,
+            self.tier,
+            if self.worker > 0 {
+                format!("+w{}", self.worker)
+            } else {
+                String::new()
+            }
         )
     }
 }
@@ -236,6 +258,7 @@ pub struct LayerRow<K, T> {
 }
 
 type LayerMap<T> = BTreeMap<ModifierLayerId, LayerEntry<T>>;
+pub(crate) type PreviousLayerRow<K, T> = (K, LayerName, Option<LayerEntry<T>>);
 
 /// Owner-scoped layers indexed by target and owner.
 #[derive(Clone, Debug)]
@@ -280,6 +303,13 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
         self.by_target.contains_key(target)
     }
 
+    /// Iterate over every active `(target, layer_id, entry)` in deterministic order.
+    pub fn iter_all(&self) -> impl Iterator<Item = (&K, &ModifierLayerId, &LayerEntry<T>)> {
+        self.by_target.iter().flat_map(|(target, map)| {
+            map.iter().map(move |(id, entry)| (target, id, entry))
+        })
+    }
+
     /// Insert or replace each `(target, owner, name)` row. Every row is
     /// validated against values, weights and quotas before any change.
     pub fn upsert_batch(
@@ -288,6 +318,18 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
         load_ordinal: u32,
         rows: Vec<LayerRow<K, T>>,
     ) -> Result<(), ModifierError> {
+        self.upsert_batch_recording(owner, load_ordinal, rows)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::upsert_batch`], returning each affected `(target, name)` and
+    /// its previous entry (`None` for a new row) so a transaction can roll back.
+    pub(crate) fn upsert_batch_recording(
+        &mut self,
+        owner: &OwnerScope,
+        load_ordinal: u32,
+        rows: Vec<LayerRow<K, T>>,
+    ) -> Result<Vec<PreviousLayerRow<K, T>>, ModifierError> {
         if rows.len() > self.quotas.batch {
             return Err(ModifierError::BatchTooLarge);
         }
@@ -314,58 +356,83 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
                 *target_added.entry(&row.target).or_default() += 1;
             }
         }
-        if self.owner_len(owner) + owner_added > self.quotas.per_owner {
+        if self.owner_len(owner).saturating_add(owner_added) > self.quotas.per_owner {
             return Err(ModifierError::OwnerQuota);
         }
-        if self.total + owner_added > self.quotas.global {
+        if self.total.saturating_add(owner_added) > self.quotas.global {
             return Err(ModifierError::GlobalQuota);
         }
         for (target, added) in &target_added {
             let current = self.by_target.get(*target).map_or(0, BTreeMap::len);
-            if current + added > self.quotas.per_target {
+            if current.saturating_add(*added) > self.quotas.per_target {
                 return Err(ModifierError::TargetQuota);
             }
         }
+        let mut previous = Vec::with_capacity(rows.len());
         for row in rows {
-            self.insert_unchecked(
+            let prev = self.insert_unchecked(
                 owner,
-                row.target,
-                row.name,
+                row.target.clone(),
+                row.name.clone(),
                 LayerEntry {
                     load_ordinal,
                     layer: row.layer,
                 },
             );
+            previous.push((row.target, row.name, prev));
         }
-        Ok(())
+        Ok(previous)
     }
 
     /// Reinsert a previously removed entry without quota checks. Used to
-    /// roll back a staged removal; the entry already fit its quotas.
+    /// roll back a staged removal or overwrite; returns any displaced entry.
     pub(crate) fn insert_unchecked(
         &mut self,
         owner: &OwnerScope,
         target: K,
         name: LayerName,
         entry: LayerEntry<T>,
-    ) {
+    ) -> Option<LayerEntry<T>> {
         let id = ModifierLayerId {
             owner: owner.clone(),
             name: name.clone(),
         };
-        if self
+        let previous = self
             .by_target
             .entry(target.clone())
             .or_default()
-            .insert(id, entry)
-            .is_none()
-        {
+            .insert(id, entry);
+        if previous.is_none() {
             self.total += 1;
         }
         self.by_owner
             .entry(owner.clone())
             .or_default()
             .insert((target, name));
+        previous
+    }
+
+    /// Remove a single `(target, owner, name)` row. Used to roll back an
+    /// uncommitted insert from a transaction.
+    pub(crate) fn remove_one(&mut self, owner: &OwnerScope, target: &K, name: &LayerName) {
+        let _ = self.remove_one_entry(owner, target, name);
+    }
+
+    /// Remove a single `(target, owner, name)` row and return its entry if present.
+    pub(crate) fn remove_one_entry(
+        &mut self,
+        owner: &OwnerScope,
+        target: &K,
+        name: &LayerName,
+    ) -> Option<LayerEntry<T>> {
+        let entry = self.take(target, owner, name.clone())?;
+        if let Some(set) = self.by_owner.get_mut(owner) {
+            set.remove(&(target.clone(), name.clone()));
+            if set.is_empty() {
+                self.by_owner.remove(owner);
+            }
+        }
+        Some(entry)
     }
 
     /// Remove every layer `owner` named `name`, across targets. Returns the
@@ -375,10 +442,24 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
         owner: &OwnerScope,
         name: &LayerName,
     ) -> Vec<(K, LayerEntry<T>)> {
+        self.remove_named_matching(owner, name, |_| true)
+    }
+
+    /// Remove `owner`'s layers named `name` whose target satisfies `pred`.
+    pub fn remove_named_matching(
+        &mut self,
+        owner: &OwnerScope,
+        name: &LayerName,
+        mut pred: impl FnMut(&K) -> bool,
+    ) -> Vec<(K, LayerEntry<T>)> {
         let Some(set) = self.by_owner.get_mut(owner) else {
             return Vec::new();
         };
-        let keys: Vec<_> = set.iter().filter(|(_, n)| n == name).cloned().collect();
+        let keys: Vec<_> = set
+            .iter()
+            .filter(|(target, n)| n == name && pred(target))
+            .cloned()
+            .collect();
         for key in &keys {
             set.remove(key);
         }
@@ -389,6 +470,34 @@ impl<K: Ord + Clone, T: LayerValue> LayeredModifierRegistry<K, T> {
             .filter_map(|(target, name)| {
                 let entry = self.take(&target, owner, name)?;
                 Some((target, entry))
+            })
+            .collect()
+    }
+
+    /// Remove all of `owner`'s layers whose target satisfies `pred`.
+    pub fn remove_owner_matching(
+        &mut self,
+        owner: &OwnerScope,
+        mut pred: impl FnMut(&K) -> bool,
+    ) -> Vec<(K, LayerName, LayerEntry<T>)> {
+        let Some(set) = self.by_owner.get_mut(owner) else {
+            return Vec::new();
+        };
+        let keys: Vec<_> = set
+            .iter()
+            .filter(|(target, _)| pred(target))
+            .cloned()
+            .collect();
+        for key in &keys {
+            set.remove(key);
+        }
+        if set.is_empty() {
+            self.by_owner.remove(owner);
+        }
+        keys.into_iter()
+            .filter_map(|(target, name)| {
+                let entry = self.take(&target, owner, name.clone())?;
+                Some((target, name, entry))
             })
             .collect()
     }

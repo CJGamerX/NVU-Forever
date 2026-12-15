@@ -738,7 +738,7 @@ fn manifest_and_prepare_validate_script_permissions_tokens_and_runtime() {
     for (api, bad_token, expected) in [
         ("0.1", "net.http", "unknown permission"),
         ("0.1", "vfx.draw", "requires api = \"0.2\""),
-        ("0.2", "weather.write", "reserved and not yet available"),
+        ("0.1", "weather.write", "requires api = \"0.2\""),
     ] {
         let toml = HELLO
             .replace("api = \"0.1\"", &format!("api = \"{api}\""))
@@ -780,4 +780,140 @@ fn manifest_and_prepare_validate_script_permissions_tokens_and_runtime() {
             .contains("script-permissions require runtime = \"script-host\" or \"luau\""),
         "{err:#}"
     );
+}
+
+#[test]
+fn script_host_v02_declared_needs_and_undeclared_calls_enforce_active_capabilities() {
+    for token in ["weather.write", "combat.write", "vehicles.control"] {
+        let root = tempfile::tempdir().unwrap();
+        let mod_dir = root.path().join("codemods/v02-decl");
+        fs::create_dir_all(&mod_dir).unwrap();
+        let manifest = format!(
+            "id = \"v02-decl\"\nname = \"V02 Decl\"\nversion = \"0.1.0\"\napi = \"0.2\"\n             runtime = \"luau\"\nscripts = [\"main.luau\"]\nauthors = [\"Test\"]\n             license = \"MIT\"\ndescription = \"d\"\npermissions = [\"events\"]\n             script-permissions = [\"{token}\"]\nfunction-prefix = \"V2D_\"\n"
+        );
+        let script = r#"
+error("top-level must not run")
+function on_init()
+    error("init must not run")
+end
+"#;
+        fs::write(mod_dir.join("codemod.toml"), &manifest).unwrap();
+        fs::write(mod_dir.join("main.luau"), script).unwrap();
+        let pkg = Package::open(&mod_dir).unwrap();
+
+        let check_err = format!("{:#}", host().check(&pkg).unwrap_err());
+        assert!(
+            check_err.contains(&format!("script declaration requires permission {token}")),
+            "{token}: {check_err}"
+        );
+        assert!(!check_err.contains("must not run"), "{token}: {check_err}");
+
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        let mut h = host();
+        let load_err = format!(
+            "{:#}",
+            h.load_package_in_game(&pkg, root.path(), None, &mut game)
+                .unwrap_err()
+        );
+        assert!(
+            load_err.contains(&format!("script declaration requires permission {token}")),
+            "{token}: {load_err}"
+        );
+        assert!(!load_err.contains("must not run"), "{token}: {load_err}");
+        assert!(!h.gameplay_active("v02-decl"));
+
+        let settings = Settings {
+            mods: BTreeMap::from([("v02-decl".into(), true)]),
+            ..Settings::default()
+        };
+        let options = DiscoveryOptions::default();
+        let found = discover(root.path(), None, &options).unwrap();
+        let plan = resolve(&found, &settings, &options, &[], &[]);
+        let failed = h.load_plan_in_game(&found, &plan, None, &mut game);
+        assert!(
+            failed["v02-decl"].contains(&format!("script declaration requires permission {token}")),
+            "{token}: {failed:?}"
+        );
+    }
+
+    // Granting active `weather.write` admits check and real Phase 2A execution,
+    // while omitting both declaration and grant passes check and denies dynamically at runtime.
+    let dir = tempfile::tempdir().unwrap();
+    let granted_toml = r#"id = "v02-weather"
+name = "V02 Weather"
+version = "0.1.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "d"
+permissions = ["weather.write"]
+script-permissions = ["weather.write"]
+function-prefix = "V2W_"
+"#;
+    let weather_lua = r#"
+function on_init()
+    local ok, err = weather.set_layer(
+        { name = "storm", priority = 1, weight = 1.0, mode = "override" },
+        { fog_density = 0.5 }
+    )
+    assert(ok, err and err.message)
+    local st, st_err = weather.get_state()
+    assert(st ~= nil and st_err == nil)
+end
+"#;
+    fs::write(dir.path().join("codemod.toml"), granted_toml).unwrap();
+    fs::write(dir.path().join("main.luau"), weather_lua).unwrap();
+    let granted_pkg = Package::open(dir.path()).unwrap();
+    let p2a = Arc::new(crate::phase2a::RecordingPhase2aHost::default());
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    h.set_phase2a_host(Arc::clone(&p2a) as Arc<dyn crate::phase2a::Phase2aHost>)
+        .unwrap();
+    h.check(&granted_pkg).unwrap();
+    h.load_package_in_game(&granted_pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("v02-weather"));
+    assert!(
+        p2a.take_commands()
+            .iter()
+            .any(|c| matches!(c, crate::phase2a::Phase2aCommand::SetWeatherLayer { .. })),
+        "expected SetWeatherLayer command when weather.write is granted"
+    );
+
+    let dyn_dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dyn_dir.path().join("codemod.toml"),
+        r#"id = "v02-weather-dyn"
+name = "V02 Weather Dyn"
+version = "0.1.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "d"
+permissions = []
+function-prefix = "V2Wd_"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dyn_dir.path().join("main.luau"),
+        r#"
+function on_init()
+    local st, err = weather.get_state()
+    assert(st == nil and err ~= nil and err.code == "denied", "expected runtime denial")
+end
+"#,
+    )
+    .unwrap();
+    let dyn_pkg = Package::open(dyn_dir.path()).unwrap();
+    h.check(&dyn_pkg).unwrap();
+    h.load_package_in_game(&dyn_pkg, dyn_dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("v02-weather-dyn"));
 }

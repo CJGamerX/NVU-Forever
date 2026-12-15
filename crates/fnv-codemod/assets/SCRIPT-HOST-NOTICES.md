@@ -1,7 +1,7 @@
 # Bundled Script Host Notices
 
-NVForever ships one unified `wasm32-wasip2` script-host component serving both
-`api = "0.1"` and `api = "0.2"` code mods:
+NVForever ships one unified `wasm32-wasip2` script-host component serving API versions
+0.1, 0.2, 0.3 and 0.3.1:
 
 - `luau_host.wasm`: corresponding source: [the Luau Script Host guest](../luau-host/) (`mlua 0.12.3`, `luau0-src 0.24.1+luau748`, `wit-bindgen 0.64.0`)
 
@@ -27,16 +27,28 @@ that must not be conflated:
 The Luau C++ sources were compiled for the target by the target compiler
 and archive commands in the verified build logs, against the SDK sysroot.
 
-Byte-match evidence: clean hosted CI jobs (`codemod-wasm`, pinned Rust 1.100.1
-and WASI SDK 34.0) reproduced byte-identical outputs — `luau_host.wasm`
-(1,513,120 bytes, SHA-256
-`00e5b1af7077256f80c4dee1777242ab3e06631fcb6d834f4c06a02c33be4cc9`) and the
-scope fixture (70,466 bytes, SHA-256
-`9dd8af9e5a6cfde98ed47a712a414fab6ea80128480c4d9dcd349b8c1d392573`) — matching
-the checked-in bytes for both blobs. The optional `codemod-wasm` job runs
-independently of the required `ci` aggregate whenever guest inputs change.
-A byte match proves which build is shipped; retained object-section coverage
-is bounded by the link-map evidence below.
+The bundled API 0.3.1 `luau_host.wasm` was built on Linux (`codemod-wasm` CI,
+Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1 and WASI SDK 34.0 in run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49536126511>
+(combining the API 0.3.1 world, acoustics, and rig extensions from #7509–#7511,
+the `pad-input` import from #8005, and the `coop-net` Luau bindings from
+#7620). It contains 2,556,895 bytes (SHA-256
+`a38ada8a3a16a4ca8be101a356cdb81c62cb019145da55d32a84413debcccd59`). The prior
+`main` baseline (`3a89aa1b509`,
+#7511, 2,510,188 bytes, SHA-256
+`c6e047c2b9484389eb00cfc949561a4c57e6793e7f070bb3bff07e69139fe2f4`) was built on
+Linux (`codemod-wasm` CI, Ubuntu 24.04) for `wasm32-wasip2` with Rust 1.100.1
+and WASI SDK 34.0 in run
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49506311024>,
+incorporating the 0.3 world's `pad-input` import (#8005, earlier Linux CI bytes
+from <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/1>
+and <https://github.com/LootJunkieAzza/NVForever/actions/runs/49241295619/attempts/2>)
+and the API 0.3.1 world, acoustics, and rig extensions (prior #7620 Linux CI
+runs before the 0.3.1 merge:
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49516622418> and
+<https://github.com/LootJunkieAzza/NVForever/actions/runs/49187198097>).
+The locked dependency graph is unchanged. The earlier link-map observations
+below apply to the earlier API 0.3 baseline.
 
 The [Apache-2.0 text](../../nvforever-codemod/LICENSE-APACHE) and the
 [MIT text](../../nvforever-codemod/LICENSE-MIT) accompany the SDK and are
