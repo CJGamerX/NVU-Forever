@@ -1,3 +1,78 @@
+# NVU-Forever: New Vegas Uncut Forever
+
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 27 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+
+Every change is written up in [docs/new-vegas-uncut/LOCAL-CHANGES.md](docs/new-vegas-uncut/LOCAL-CHANGES.md): what it does, why, the evidence (tagged [documented], [observed], [hypothesis] or [design]), how it was checked, and the mutation checks. [docs/new-vegas-uncut/CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md) lists which mod each change serves and what still doesn't work. In the code, each change is marked with an `NVU-F local change N` comment.
+
+## Building
+
+- Linux: `bash tools/new-vegas-uncut/build.sh --src .` builds into `dist/NVU-F-<version>-x86_64-linux/`.
+- Windows, cross-compiled from Linux with the GNU toolchain: `bash tools/new-vegas-uncut/build-windows.sh --src . --gnu` builds into `dist/NVU-F-<version>-x86_64-windows/` and a zip next to it.
+- `nvu-f/` holds the mod list's profile (no mod files) and one small Lua code mod. [NEW-VEGAS-UNCUT.md](NEW-VEGAS-UNCUT.md) is the status page.
+
+As with NVForever, you need your own copy of the game. Nothing here ships Bethesda content.
+
+## The changes, by area
+
+### Load order
+- **1. More than 255 plugins.** The load order keeps up to 4,096 plugins, where upstream drops everything past the 255th along with its dependents. With 255 or fewer, nothing changes. Past that, the tail plugins share slot 0xFD, and each tail plugin's new records get FormIDs there in load order.
+
+### Script compiler (`fnv-script`)
+- **2.** A comma right after a function's name on a `set` line is read as the argument separator (Universal Item Sorter).
+- **3.** A `TestExpr` line may declare variables without parentheses (SD Radiant Infinium).
+- **4.** A record renamed after its script was compiled: unresolved names are matched to the unit's unclaimed SCRO forms in order of use. That second pass is kept only if it has fewer errors (Dead Money Tweaks).
+- **5.** A `set` of a variable the target's script no longer has is left out with a warning, instead of failing the whole unit (Another Kick in the Head, Claim the Mojave).
+- **7.** Missing enumeration names are added (`DodgeForward`, `TurnRight`, the `Door` form type), and variables are accepted where an actor value is expected (six plugins, including both riding mods).
+- **13.** `bool` variables in NVSEScript, compiled as `int` (Fallout 4 Power Armor Features: all 29 of its scripts are in that language).
+- **16.** Script Runner files and CompileScript text written in NVSEScript are translated first, as the console already did (FO4 Power Armor Features' MCM page was blank).
+
+### Script functions and plugin answers (`fnv-game`)
+- **6.** VATS area queries for Back and Front, and the four `GetVATS…TargetVisible`, callable from scripts. Before, they read 0 (the Climbing mod's wall test, AKH).
+- **11.** Outside OnActivate, `GetActionRef` and `IsActionRef` give the reference's last activator (Workbench Repairs).
+- **17.** `IsPluginInstalled "itr-nvse"` answers 1 (version 1.1.0); the engine already runs its functions (FO4 Power Armor Features' start-up check).
+- **24.** `GetOptionalPatch` answers whether NVForever already behaves as that JIP LN patch would, e.g. `uNPCPerks` gives 1, since any actor holds the perks scripts give it. Before, every name gave 0 (FO4 Power Armor Features asked at every load).
+
+### Player movement, furniture, inventory, menus (`nvf-play`, `nvforever`)
+- **8.** A recipe menu a script opens while the Pip-Boy inventory is up replaces the inventory, instead of opening blank (Psyker's Psionic Research).
+- **9.** A script's small move of the player (SetPos Z a few units a frame) is made at once, not dropped as "already there" (the Climbing mod, jetpacks, ledge grabs).
+- **10.** Armour with no body slots still runs its OnEquip from the inventory (NV Animated Portable Bed's item).
+- **15.** The player's contacts (`GetContactRefs`) are what a slightly larger capsule touches: floor, wall, a person beside them. Before, the list was always empty (the Climbing mod).
+- **19.** The player can use furniture a script created with PlaceAtMe (the Portable Bed's Sleep button).
+
+### AI and VATS rendering (`nvforever`)
+- **12.** A restrained NPC (SetRestrained 1) no longer breaks out of a script's idle for combat or to walk (Ezekiel Project takedowns).
+- **14.** VATS's target outline no longer panics on a mesh whose data has moved to the render world. Marking a target and firing crashed the game.
+
+### Scripted shots and blame (`fnv-combat`, `nvf-play`): B42 Melee Bash
+B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the player's head, and staggers its target from its own OnHit handler. Each of these changes fixed the next failure in that chain:
+- **18.** A scripted shot passes through the bodies its starting point is inside (the rays had hit the player).
+- **20.** A reference moved to the player's eye or into the player's body stands in for the player, and the player's shots pass it.
+- **21.** FireWeapon from a reference that isn't drawn still uses its model's ProjectileNode, so the script's aim settings work.
+- **22.** A shot from a non-actor (marker, activator) hits with no attacker, unless a script named one, so B42's OnHit handler sees it.
+- **23.** A hit by a reference standing in for the player counts as the player's: a friendly NPC that gets bashed turns hostile.
+
+### Riding: Um Mounts III and Illyism's Rideable Creatures NV
+- **25.** Movement animation groups (`PlayGroup Forward`, `Backward`, `Left`, `Right` and the Fast versions) walk the actor by root motion instead of playing in place. A rider a script holds on a mount stays on it and is carried with it, instead of each move being a travel.
+- **26.** An NPC's or creature's node is placed in the world counting its position once, which fixes `SynchronizePosition` to an actor's node. A player kept at a living actor's node is treated as riding it. A vendor sells from a stash another plugin gave it (Chet selling the mount deeds).
+- **27.** The game decides "the player rides this actor" in its own tick, because the engine asks later, when only a stand-in world without script-made references is in place. Every bought mount is such a reference, so each step forward had become a dismount followed by a travel behind a loading screen. The rider is now also carried from the mount's physics character. This covers all four Um Mounts mounts (mole rat, bighorner, giant ant, giant cazador), and the carry fix covers Illyism's too.
+
+## Checks (after change 27)
+- `fnv-game`: all 35 test binaries pass, 3,128 tests (4 ignored).
+- `nvf-play`: the `ride::`, `script_events::`, `script::` and `menu::model::` tests pass, 162 of them (4 ignored).
+- Mutation checks: with each new fix taken out, its test fails.
+- Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
+- Played on Windows under Proton for changes up to 26. Change 27 hasn't been played yet.
+
+## Clean-room
+No xNVSE, JIP LN or JohnnyGuitar source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins and from NVForever's own play logs.
+
+## Still open
+- The giant cazador's flight: per-actor gravity from `SetActorGravityMult` isn't applied yet.
+
+---
+
+*The upstream NVForever README follows.*
+
 # NVForever
 
 An open-source, clean-room reimplementation of the **Fallout: New Vegas** engine, in the
