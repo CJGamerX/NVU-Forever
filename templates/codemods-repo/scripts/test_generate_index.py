@@ -154,8 +154,53 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(entry["limits"], {"memory-mb": 32, "motion-workers": 4})
         self.assertNotIn("dependencies", entry)
         manifest.write_text(original.replace('runtime = "wasm"', 'runtime = "luau"'), encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "Script code mods"):
+        with self.assertRaisesRegex(ValueError, "bundled script host"):
             self.generate("script")
+
+    def test_publishes_script_mods_and_refuses_bad_script_packages(self):
+        folder = self.root / "mods" / "script-mod"
+        folder.mkdir(parents=True)
+        (folder / "codemod.toml").write_text(
+            'id = "script-mod"\nname = "Script Mod"\nversion = "1.0.0"\napi = "0.2"\n'
+            'runtime = "luau"\nscripts = ["main.luau", "lib/util.lua"]\n'
+            'function-prefix = "Test_"\ndescription = "A script fixture"\n'
+            'authors = ["Author"]\nlicense = "MIT"\npermissions = ["config", "events"]\n'
+            'script-permissions = ["config"]\n'
+            '[load]\nplugins = ["Example.esp"]\n',
+            encoding="utf-8",
+        )
+        (folder / "lib").mkdir()
+        (folder / "main.luau").write_text("print('main')\n", encoding="utf-8")
+        (folder / "lib/util.lua").write_text("return {}\n", encoding="utf-8")
+        result = self.generate("scripted")
+        entry = self.index(result)["mods"][0]
+        self.assertEqual(entry["runtime"], "luau")
+        self.assertEqual(entry["scripts"], ["main.luau", "lib/util.lua"])
+        self.assertEqual(entry["script-permissions"], ["config"])
+        self.assertNotIn("component", entry)
+        asset = entry["download_url"].rsplit("/", 1)[-1]
+        with zipfile.ZipFile(result / asset) as archive:
+            self.assertEqual(archive.read("main.luau"), b"print('main')\n")
+            self.assertEqual(archive.read("lib/util.lua"), b"return {}\n")
+            self.assertNotIn("wasm/mod.wasm", archive.namelist())
+
+        manifest = folder / "codemod.toml"
+        original = manifest.read_text(encoding="utf-8")
+        for text, pattern in [
+            (original.replace('runtime = "luau"', 'runtime = "js"'), "Luau-only"),
+            (original.replace('script-permissions = ["config"]', 'script-permissions = ["render.shader"]'), "subset"),
+            (original.replace('scripts = ["main.luau", "lib/util.lua"]', 'scripts = ["Main.luau", "main.LUAU"]'), "Duplicate script"),
+            (original.replace('scripts = ["main.luau", "lib/util.lua"]', 'scripts = ["../main.luau"]'), "Invalid script path"),
+        ]:
+            manifest.write_text(text, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, pattern):
+                self.generate("badscript")
+        manifest.write_text(original + "[limits]\nmemory-mb = 257\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Invalid limits"):
+            self.generate("badlimits")
+        manifest.write_text(original + "[limits]\nmotion-workers = 5\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Invalid limits"):
+            self.generate("badlimits")
 
     def test_component_path_is_canonical_in_zip_and_runtime_size_is_bounded(self):
         folder = self.mod()
