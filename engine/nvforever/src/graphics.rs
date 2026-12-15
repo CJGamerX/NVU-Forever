@@ -432,7 +432,7 @@ impl Graphics {
             light_shafts: on,
             water_reflections: on,
             water_effects: on,
-            water_mirror: true,
+            water_mirror: default_water_mirror_for(cfg!(target_os = "android")),
             shadow_filter: ShadowFilteringMethod::Gaussian,
             // Off in both looks, so `enhanced` (quality.rs `enhanced_keys`) leaves it out.
             mesh_terrain_blend: false,
@@ -681,6 +681,13 @@ impl Graphics {
 /// RTX 5070 Ti, 2560 × 1440 (docs/design/frame-rate-audit.md §12)], and the sun's Quality
 /// cascades are laid out for the side chosen (sky.rs `shadow_cascade_layout`).
 const SHADOW_MAP: usize = 2048;
+
+/// Default planar water mirror pass per platform: enabled on Desktop, disabled by default
+/// on Android so water keeps hardware TBDR Early-Z without binding the fragment SSBO
+/// visibility counter [design, #7983].
+fn default_water_mirror_for(is_android: bool) -> bool {
+    !is_android
+}
 
 /// The settings page's Shadow resolution choices, in its order: the side of
 /// `DirectionalLightShadowMap`, [`SHADOW_MAP`] first [engineering choice, #2843]. Bevy
@@ -2201,6 +2208,8 @@ mod tests {
     #[test]
     fn water_mirror_is_vanilla_and_can_be_switched_off() {
         assert!(Graphics::preset(Preset::Vanilla).water_mirror && Graphics::preset(Preset::Enhanced).water_mirror);
+        assert!(default_water_mirror_for(false));
+        assert!(!default_water_mirror_for(true));
         let off = Graphics::only(&["no-water-mirror".into()]).expect("no-water-mirror");
         assert!(!off.water_mirror);
         assert_eq!(off.describe(), "light glow, no mirrored water");
