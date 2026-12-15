@@ -446,23 +446,32 @@ pub fn set_pos(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 impl Game<'_> {
     pub fn set_ref_position_by_script(&mut self, r: FormId, pos: [f32; 3]) -> Result<(), String> {
         let s = self.world.get(r).map_err(|e| e.to_string())?;
+        let from = s.pos;
         s.pos = pos;
         let cell = s.cell.map(|c| self.world.placed.exterior_cell_at(c, pos).unwrap_or(c));
         self.world.get(r).map_err(|e| e.to_string())?.cell = cell;
-        placed_by_script(self, r, true);
+        placed_by_script(self, r, Some(from));
         self.projectile_placed_by_script(r, pos);
         Ok(())
     }
 }
 
+/// NVU-F local change 28: how far a SetPos may move an actor a movement group walks with
+/// its walk going on ([`Game::nudged`]); farther, it starts again from there, as after
+/// MoveTo [design: a step, not a trip; Um Mounts III's giant cazador climbs 2 units a
+/// frame].
+pub const NUDGE_REACH: f32 = 64.0;
+
 /// A script put `r` somewhere new (SetPos, SetAngle): an actor other than the player
 /// starts again from there, as after MoveTo (`Game::teleported`); another object is
 /// drawn at its new place, as after Rotate (`Game::turned`); the player travels there
 /// when its position changed (the `Moved` event the engine turns into a teleport).
+/// `from`: where a SetPos moved it from; `None` for a SetAngle.
 /// [hypothesis: the original applies SetPos and SetAngle at once, as their pages
 /// describe no delay; the earlier code changed only the stored values, which the AI
 /// and the engine overwrote, docs/design/script-function-audit.md.]
-fn placed_by_script(g: &mut Game, r: FormId, moved: bool) {
+fn placed_by_script(g: &mut Game, r: FormId, from: Option<[f32; 3]>) {
+    let moved = from.is_some();
     if g.ref_script(r).is_some() {
         g.moved.insert(r);
     }
@@ -478,8 +487,26 @@ fn placed_by_script(g: &mut Game, r: FormId, moved: bool) {
         // (`fnv_ai`): not a move that starts its AI afresh and stops the walk. A rider's
         // turn keys turn mount and rider together every frame [observed: Um Mounts III and
         // IllyismRideableCreaturesNV turn the mount with SetAngle Z while it walks].
-        if moved || g.anims.script_move(r).is_none() {
+        // NVU-F local change 28: a SetPos of such an actor that moves it a step (within
+        // [`NUDGE_REACH`]) puts its character there and its walk goes on (`Game::nudged`),
+        // its fall starting again from there. Um Mounts III's giant cazador flies so: while
+        // it runs and B is held, its script raises it 2 units a frame (SetPos Z to its own
+        // Z + 2) under the gravity multiplier it set (SetActorGravityMult 0.2) [observed:
+        // the decompiled script; the play log of 2026-12-14, where each such SetPos started
+        // its AI afresh and it stood shaking where it was; hypothesis: the original's SetPos
+        // moves the actor's character and leaves its movement as it was].
+        if g.anims.script_move(r).is_none() {
             g.teleported.insert(r);
+        } else if let Some(from) = from {
+            let to = g.world.peek(r).map(|s| s.pos).filter(|to| (0..3).map(|i| (to[i] - from[i]).powi(2)).sum::<f32>().sqrt() <= NUDGE_REACH);
+            match to {
+                Some(to) => {
+                    g.nudged.insert(r, to);
+                }
+                None => {
+                    g.teleported.insert(r);
+                }
+            }
         }
     } else {
         g.turned.insert(r);
@@ -513,7 +540,7 @@ pub fn set_angle(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if r == FormId::PLAYER_REF && i == 2 {
         g.player_heading = Some(v);
     }
-    placed_by_script(g, r, false);
+    placed_by_script(g, r, None);
     none()
 }
 

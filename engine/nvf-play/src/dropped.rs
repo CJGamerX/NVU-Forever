@@ -475,6 +475,17 @@ fn sync_drawn(
                 for e in &drawn_shapes {
                     commands.entity(*e).insert(RefVisual(id));
                 }
+                // NVU-F local change 29: the groups scripts play on it (`Forward`,
+                // `Backward`, …) play as on an object a script enabled (`ScriptDrawnRig`,
+                // nvforever `object_anims`). Without it a group asked of it waited for a
+                // drawing that never came, and IsAnimPlaying read 0: NV Animated Portable
+                // Bed's bed, made by its item's OnEquip with PlaceAtMe, never unfolded, and
+                // its Pick up, which waits while Backward plays, never took it back
+                // [observed: play log 2026-12-14, "plays Forward (flag 1): not drawn" with
+                // the bed on screen].
+                if !rig.groups.is_empty() {
+                    commands.entity(r).insert(crate::script_draw::ScriptDrawnRig { reference: id, path: path.clone(), nodes: by_name.clone() });
+                }
                 // Its add-on nodes emit from its own nodes, as a placed reference's do
                 // (nvforever world.rs).
                 for n in &model.nodes {

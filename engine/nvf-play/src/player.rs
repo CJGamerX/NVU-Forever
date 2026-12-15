@@ -426,6 +426,44 @@ pub(crate) fn sync_sneak_bounding_box(
     }
 }
 
+/// NVU-F local change 28: the layer [`sync_actor_gravity`] keeps on a character
+/// (`fnv_phys::movement_mod`: owner, name), beside the code mods' own.
+pub(crate) const ACTOR_GRAVITY_LAYER: (&str, &str) = ("script", "SetActorGravityMult");
+
+/// NVU-F local change 28: each actor's SetActorGravityMult multiplier (fnv-game
+/// `GapsState::gravity`) scales the gravity its character falls with, the player's too:
+/// a layer of its own on the character ([`ACTOR_GRAVITY_LAYER`]); none, or 1, takes it off
+/// [documented: JIP LN's SetActorGravityMult sets the calling actor's gravity multiplier].
+/// Um Mounts III's giant cazador sets 0.2 while it runs, so it glides, and its script's
+/// small SetPos steps up make it climb (fnv-game `Game::nudged`) [observed: its
+/// decompiled script]. Titans of the New West sets one for its armour while swimming,
+/// which leaves a swimmer as it was: water has no gravity here (physics.md §6.6).
+pub(crate) fn sync_actor_gravity(script: Option<Res<crate::script::ScriptState>>, mut phys: Option<ResMut<PhysState>>) {
+    let Some(p) = phys.as_deref_mut() else { return };
+    let mults = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game.gaps.gravity);
+    let of = |id: u32| mults.and_then(|m| m.get(&FormId(id)).copied()).map(|m| m as f32);
+    for (&id, b) in &mut p.npcs {
+        actor_gravity(&mut b.ch, of(id));
+    }
+    if let Some(c) = p.player.as_mut() {
+        actor_gravity(c, of(FormId::PLAYER_REF.0));
+    }
+}
+
+/// Put `mult` on `c` as [`ACTOR_GRAVITY_LAYER`], or take the layer off for none or 1.
+pub(crate) fn actor_gravity(c: &mut fnv_phys::Character, mult: Option<f32>) {
+    let (owner, name) = ACTOR_GRAVITY_LAYER;
+    match mult.filter(|m| m.is_finite() && (m - 1.0).abs() > 1e-6) {
+        Some(m) => {
+            let layer = fnv_phys::ModLayer { priority: 0, load_ordinal: 0, weight: 1.0, mode: fnv_phys::BlendOp::Multiply, value: m };
+            c.modifiers.gravity_scale.set(fnv_phys::ModLayerKey::new(owner, name), layer);
+        }
+        None => {
+            c.modifiers.gravity_scale.clear_layer(owner, name);
+        }
+    }
+}
+
 /// The game setting a jump out of the water multiplies the jump height by
 /// [observed: `fJumpSwimmingMult` reads 2 in FalloutNV.esm, physics.md §6.6].
 pub const SWIM_JUMP_SETTING: &str = "fJumpSwimmingMult";
@@ -505,7 +543,7 @@ impl Plugin for PlayerPlugin {
             .add_message::<crate::seamless::PlaceSwap>()
             .add_systems(
                 Update,
-                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, step, crate::phys::settle_created, sync_sim, log_status)
+                (place_initial, interior_net, crate::phys::piles_pass_their_corpses, sync_sneak_bounding_box, sync_swim_jump, sync_actor_gravity, step, crate::phys::settle_created, sync_sim, log_status)
                     .chain()
                     .in_set(PlaySet::Physics)
                     .after(crate::phys::PhysSystems),
@@ -3365,5 +3403,68 @@ mod tests {
         app.update();
         let net = app.world().resource::<Net>();
         assert_eq!((net.last_grounded, net.check_arrival), (None, true));
+    }
+
+    /// NVU-F local change 28: an actor's SetActorGravityMult multiplier scales its fall
+    /// (Um Mounts III's giant cazador sets 0.2 while it runs); back to 1, or none, takes
+    /// the layer off, and a code mod's own gravity layer stays.
+    #[test]
+    fn an_actors_gravity_multiplier_scales_its_fall() {
+        let mut w = fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() });
+        let start = 5000.0;
+        let mut plain = w.add_character(1, fnv_phys::CharacterParams::default(), [0.0, 0.0, start]);
+        let mut light = w.add_character(2, fnv_phys::CharacterParams::default(), [1000.0, 0.0, start]);
+        actor_gravity(&mut light, Some(0.2));
+        for _ in 0..30 {
+            w.move_character(&mut plain, CharacterInput::default());
+            w.move_character(&mut light, CharacterInput::default());
+            w.step();
+        }
+        let (fell, fell_light) = (start - plain.feet[2], start - light.feet[2]);
+        assert!(fell > 20.0, "{fell}");
+        assert!((fell_light / fell - 0.2).abs() < 0.03, "{fell_light} of {fell}");
+        let half = fnv_phys::ModLayer { priority: 0, load_ordinal: 0, weight: 1.0, mode: fnv_phys::BlendOp::Multiply, value: 0.5 };
+        assert!(light.modifiers.gravity_scale.set(fnv_phys::ModLayerKey::new("web_mod", "low_grav"), half));
+        assert!((light.modifiers.effective_gravity_scale() - 0.1).abs() < 1e-6, "the two multiply");
+        actor_gravity(&mut light, Some(1.0));
+        assert_eq!(light.modifiers.gravity_scale.len(), 1, "1 takes its layer off");
+        assert!((light.modifiers.effective_gravity_scale() - 0.5).abs() < 1e-6, "the code mod's stays");
+        actor_gravity(&mut light, Some(0.2));
+        actor_gravity(&mut light, None);
+        assert!((light.modifiers.effective_gravity_scale() - 0.5).abs() < 1e-6, "none takes it off");
+        actor_gravity(&mut light, Some(f32::NAN));
+        assert_eq!(light.modifiers.gravity_scale.len(), 1, "not a number: none");
+    }
+
+    /// NVU-F local change 28: the sync puts each actor's multiplier (fnv-game
+    /// `GapsState::gravity`) on its own character, the player's too, and takes it off when
+    /// the script sets 1 again.
+    #[test]
+    fn each_actors_gravity_multiplier_goes_on_its_character() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (cazador, other) = (0xFF00_00BE, 0x0100_0ADD);
+        let mut script = crate::script::ScriptState::over_plugins(&[]);
+        let gravity = &mut script.rt.as_mut().unwrap().game.gaps.gravity;
+        gravity.insert(FormId(cazador), 0.2);
+        gravity.insert(FormId::PLAYER_REF, 0.5);
+        let mut phys = PhysState::default();
+        phys.world = fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() });
+        phys.place_player([0.0, 0.0, 100.0], 1.0, 1.0);
+        for (id, x) in [(cazador, 500.0), (other, -500.0)] {
+            let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), [x, 0.0, 100.0]);
+            let body = crate::phys::NpcBody { prev_feet: ch.feet, standing_height: ch.params.height, ch, velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), sneak_crouch: false };
+            phys.npcs.insert(id, body);
+        }
+        let mut app = App::new();
+        app.insert_resource(phys).insert_resource(script);
+        app.world_mut().run_system_once(sync_actor_gravity).unwrap();
+        let p = app.world().resource::<PhysState>();
+        assert!((p.npcs[&cazador].ch.modifiers.effective_gravity_scale() - 0.2).abs() < 1e-6);
+        assert!(p.npcs[&other].ch.modifiers.gravity_scale.is_empty(), "no multiplier: no layer");
+        assert!((p.player.as_ref().unwrap().modifiers.effective_gravity_scale() - 0.5).abs() < 1e-6);
+        let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
+        s.rt.as_mut().unwrap().game.gaps.gravity.insert(FormId(cazador), 1.0);
+        app.world_mut().run_system_once(sync_actor_gravity).unwrap();
+        assert!(app.world().resource::<PhysState>().npcs[&cazador].ch.modifiers.gravity_scale.is_empty(), "1 again: off");
     }
 }

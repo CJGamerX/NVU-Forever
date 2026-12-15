@@ -1485,6 +1485,9 @@ struct Core {
     /// The character controller's stuck detection per actor, and who is left to the
     /// walker until when.
     unstuck: HashMap<u32, Unstuck>,
+    /// NVU-F local change 28: the actors a script's SetPos moved a step last frame
+    /// (`take_moved`), so the log tells when such steps begin and end, not each one.
+    nudging: HashSet<u32>,
     skip_until: HashMap<u32, Skip>,
     hopped: HashMap<u32, (usize, usize)>,
     barred: HashMap<u32, u32>,
@@ -2066,6 +2069,7 @@ impl Residents {
             clock_text: String::new(),
             counts: [0; 4],
             unstuck: HashMap::new(),
+            nudging: HashSet::new(),
             skip_until: HashMap::new(),
             hopped: HashMap::new(),
             barred: HashMap::new(),
@@ -2659,6 +2663,32 @@ impl Core {
                 info!("ai [{}] {label}: put at ({:.0}, {:.0}, {:.0}) in {cell} {why}: a resident from there", self.clock_text, pos[0], pos[1], pos[2]);
             }
         }
+    }
+
+    /// NVU-F local change 28: the actors a script's SetPos moved a step this frame while a
+    /// movement group walks them (`fnv_game::Game::nudged`): each one's character goes
+    /// there and its walk goes on (`PhysState::nudge_npc`), its AI left as it is. One also
+    /// put somewhere (MoveTo) this frame started again from there in `take_moved`, so its
+    /// character is gone and its step is dropped. Um Mounts III's giant cazador climbs so.
+    fn take_nudged(&mut self, game: &mut Game, phys: Option<&mut PhysState>) {
+        let nudged = game.take_nudged();
+        let Some(p) = phys else { return };
+        let mut now = HashSet::new();
+        for (id, to) in nudged {
+            if !p.nudge_npc(id.0, to) {
+                continue;
+            }
+            now.insert(id.0);
+            if !self.nudging.contains(&id.0) {
+                let label = self.list.iter().find(|r| r.actor == id).map_or_else(|| id.to_string(), |r| r.label.clone());
+                info!("ai [{}] {label}: moved a step by a script (SetPos) to ({:.0}, {:.0}, {:.0}) while a movement group walks it: its character goes there, its walk goes on", self.clock_text, to[0], to[1], to[2]);
+            }
+        }
+        for id in self.nudging.difference(&now) {
+            let label = self.list.iter().find(|r| r.actor.0 == *id).map_or_else(|| format!("{id:08X}"), |r| r.label.clone());
+            info!("ai [{}] {label}: no more steps by a script", self.clock_text);
+        }
+        self.nudging = now;
     }
 
     /// With `all`: the placed actors that stand in a loaded cell other than the one they
@@ -4668,6 +4698,7 @@ pub fn drive(
             }
             res.core.check_rooted(game, &world, &models.data, actor_world.as_deref());
             res.core.take_moved(game, all, &nav.graph, None);
+            res.core.take_nudged(game, None);
             if all {
                 res.core.take_placed_elsewhere(game);
                 res.core.take_bound_here(game);
@@ -4709,6 +4740,7 @@ pub fn drive(
                 let mut phys = phys;
                 let span = info_span!("ai::take_moved").entered();
                 core.take_moved(&mut rt.game, all, &nav.graph, phys.as_deref_mut());
+                core.take_nudged(&mut rt.game, phys.as_deref_mut());
                 drop(span);
                 if all {
                     core.take_placed_elsewhere(&rt.game);

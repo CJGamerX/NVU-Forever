@@ -17,7 +17,7 @@ use crate::game::Game;
 use crate::package::{flags, Clock, Day, LocationKind, PackageCheck, PackageDef, TargetKind};
 use crate::trace::EventKind;
 use fnv_sim::FormId;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A script's write that moves GameHour by more than this many game hours on the clock
 /// face ([`clock_face_hours`]) is a jump of the clock: the engine has every actor choose
@@ -886,6 +886,12 @@ impl<'a> Game<'a> {
     /// [`Game::teleported`]).
     pub fn take_teleported(&mut self) -> BTreeSet<FormId> {
         std::mem::take(&mut self.teleported)
+    }
+
+    /// NVU-F local change 28: the actors a script's SetPos moved a step while a movement
+    /// group walks them, and where to, since the last call ([`Game::nudged`]).
+    pub fn take_nudged(&mut self) -> BTreeMap<FormId, [f32; 3]> {
+        std::mem::take(&mut self.nudged)
     }
 
     /// Put an actor somewhere without a trace event: the layer that moves actors calls

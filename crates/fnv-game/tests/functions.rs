@@ -1968,8 +1968,16 @@ fn script_function_audit_fixes() {
     call(&mut g, 0x1009, Some(ADULT_REF), &[ax('Z'), n(50.0)]);
     assert!(!g.teleported.contains(&adult), "a walking actor's turn is its walk's");
     assert!((g.world.get(adult).unwrap().rot[2] - 50f32.to_radians()).abs() < 1e-5);
-    call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Y'), n(10.0)]);
-    assert!(g.teleported.contains(&adult), "a SetPos still starts it again");
+    // NVU-F local change 28: a SetPos that moves it a step puts its character there and
+    // its walk goes on (`Game::nudged`); a longer one starts it again, as before.
+    let at = g.world.get(adult).unwrap().pos;
+    call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Z'), n(f64::from(at[2]) + 2.0)]);
+    assert!(!g.teleported.contains(&adult), "a walking actor's step up is its walk's");
+    let to = g.take_nudged().remove(&adult).expect("nudged");
+    assert!((to[0] - at[0]).abs() < 1e-3 && (to[1] - at[1]).abs() < 1e-3 && (to[2] - at[2] - 2.0).abs() < 1e-3, "{to:?} from {at:?}");
+    call(&mut g, 0x1007, Some(ADULT_REF), &[ax('Y'), n(f64::from(at[1]) + 500.0)]);
+    assert!(g.teleported.contains(&adult), "a SetPos far off still starts it again");
+    assert!(g.take_nudged().is_empty());
     g.anims.set_script_move(adult, None);
     call(&mut g, 0x1009, Some(ACTI_REF), &[ax('Z'), n(90.0)]);
     assert!(g.turned.contains(&FormId(ACTI_REF)));

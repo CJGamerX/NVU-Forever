@@ -1280,7 +1280,174 @@ mounts.
 The travel branch runs only in the game, so it is checked through the two functions above,
 not on its own.
 
-Not yet played.
+Played on 2026-12-14 (20:32 local time, the Windows build under Proton). Getting on,
+walking, running and turning worked on the giant cazador and the mole rat, with no loading
+screen after the first load [observed: the play log]. The owner: "giant cazador and mounts
+work now", the other mounts "function great". The cazador's flight did not work: change 28.
+
+### 28. A script's step of a walking actor moves its character, and SetActorGravityMult applies
+
+**What.** Two parts, for Um Mounts III's giant cazador, which flies.
+
+1. **A SetPos that moves a walking actor a step moves its character, and its walk goes on.**
+   "Walking" here means that a movement group a script played walks it (change 25). A
+   SetPos that moves such an actor 64 units or less (`fnv_game`
+   `functions::refs::NUDGE_REACH`) now puts it on the game's `nudged` list, not on its
+   `teleported` one. nvforever (`residents.rs` `take_nudged`) then puts its character there
+   (`nvf-play` `PhysState::nudge_npc`):
+   - its fall starts again from there (vertical speed 0);
+   - its pace and its air state are kept, so its walk goes on, in the air too;
+   - it is drawn from there.
+
+   A longer SetPos, or one of an actor that no movement group walks, starts its AI again
+   from there, as before. Before, every SetPos did that, and that also takes its character
+   away (`take_moved`).
+2. **SetActorGravityMult changes how an actor falls.** The multiplier a script sets
+   (`fnv_game` `GapsState::gravity`) is now a gravity layer on the actor's character, the
+   player's too (`engine/nvf-play/src/player.rs` `sync_actor_gravity`). A multiplier of 1,
+   or none, takes the layer off. Code mods' own gravity layers stay. Before, the multiplier
+   was only stored: a time-to-land estimate read it, and nothing fell slower.
+
+**Why.** The owner played change 27 on 2026-12-14. The mounts worked, but the giant cazador
+did not fly, and pressing B made it "freak out".
+
+**Evidence.**
+
+- [observed: `fnvtool script decompile` over UmMountsIII.esp] While the cazador is ridden,
+  its script:
+  - sets its gravity multiplier to 0.2 while it runs (Shift and W), and to 1 otherwise;
+  - while it runs and B (or a pad button) is held, below a height limit, raises it 2 units
+    each frame, with a SetPos of its own Z.
+
+  The other three mounts' scripts do neither. Illyism's mounts move only the rider with
+  SetPos.
+- [observed: play log 2026-12-14 20:32 (local time), the Windows build under Proton]
+  - In 42 seconds of riding, the cazador was "put at … by a script (MoveTo): goes on from
+    there" 226 times.
+  - 177 of these came in five bursts while it ran (`plays FastForward`): 28, 57, 19, 41 and
+    32 frames in a row, 0.6 to 3.4 seconds each. Within a burst, each one was at the same
+    place and height, within 2 units. So each frame's climb started its AI again and took
+    its character away, and it stood shaking where it was.
+  - At the first burst: `FF0000BE is in the air with no jump clips`.
+  - The other 49 came while it stood and turned (a SetAngle with no walk), as change 25
+    left it.
+- [observed: NVForever's own source] Before this change, `placed_by_script` (`refs.rs`) put
+  every SetPos of an actor other than the player on `teleported`, walking or not.
+  `GapsState::gravity` was read only by a time-to-land estimate (`nvse_jip11.rs`).
+- [documented: the function list, `schemas/script/functions.json`, from the GECK wiki page
+  SetActorGravityMult] A JIP function on a reference, with one float, `gravityMult`.
+- [hypothesis] The original's SetPos moves the actor's character and leaves its movement as
+  it was.
+- [design] The 64-unit reach: a step, not a trip.
+
+**Checked.**
+
+- `fnv-game`:
+  - `functions::script_function_audit_fixes` (changed). A walking actor's SetPos 2 units up
+    goes on the `nudged` list, at the place it moved to, and not on `teleported`. One 500
+    units off still goes on `teleported`.
+  - All 35 test binaries pass, 3,129 tests (4 ignored): the library 851 (2 ignored),
+    integration tests 1,907 (1 ignored), `synthetic` 193 (1 ignored).
+- `nvf-play`, new:
+  - `phys::tests::a_scripts_step_moves_an_actors_character_and_keeps_its_walk`. A character
+    in the air, running north and falling, is moved 2 units up. Its feet and drawn feet are
+    there, its vertical speed is 0, its pace and air state are kept, and its next step goes
+    on north. An actor with no character is not moved.
+  - `player::tests::an_actors_gravity_multiplier_scales_its_fall`. Two characters fall for
+    half a second, one of them at 0.2: it falls 0.2 as far (within 0.03). Back to 1, or
+    none, takes the layer off. A code mod's layer stays. A value that is not a number counts
+    as none.
+  - `player::tests::each_actors_gravity_multiplier_goes_on_its_character`. The sync puts
+    each actor's multiplier on its own character, the player's too, and none on an actor
+    without one. At 1 again, it takes it off.
+  - With the other `phys::`, `player::`, `ride::`, `dropped::`, `script_events::` and
+    `menu::model::` tests: 263 passed (1 ignored).
+- Mutation checks. Each fix was taken out, and its test then failed. The two `nvf-play`
+  ones were taken out in one build, as their tests share no code:
+  - every SetPos of a walking actor starting it again, as before:
+    `script_function_audit_fixes`;
+  - no reach, so every SetPos is a step: `script_function_audit_fixes`;
+  - `nudge_npc` without the pace kept:
+    `a_scripts_step_moves_an_actors_character_and_keeps_its_walk`;
+  - `actor_gravity` doing nothing: both gravity tests.
+- Clippy at the root and in `engine/`: clean, but for upstream's vendored `gilrs`.
+
+`take_nudged` runs only in the game, so it is checked through the functions above, not on
+its own.
+
+**Known limits.**
+
+- Not yet played.
+- The climb is the script's own: 2 units a frame, so it is faster at a higher frame rate
+  [hypothesis: as in the original, where the script also runs each frame].
+- Letting go of Shift or W in the air sets the multiplier back to 1, and the cazador falls
+  at full speed. That is the script's own rule [observed: its decompile].
+
+### 29. A created reference's own animation groups play: the portable bed unfolds and folds
+
+**What.** `nvf_play::dropped` draws the references that scripts create (PlaceAtMe, drops).
+For one whose model has named sequences (`Forward`, `Backward` …), it now puts on its rig
+the marker that script-enabled references get (`nvf_play::script_draw::ScriptDrawnRig`,
+`engine/nvf-play/src/dropped.rs`). nvforever's `object_anims` then gives it a `GroupRig`, as
+it does a reference a script enabled. So:
+
+- the groups scripts play on it are shown, and `IsAnimPlaying` reads them;
+- a group asked for before it was drawn plays from where it would be by now.
+
+The same marker lets its model's own particle systems emit from its rig, as a script-enabled
+reference's do (nvforever `particles.rs`).
+
+**Why.** The owner's report, 2026-12-14: the portable bed, set down from the inventory, did
+not open up. Using it showed Sleep or Pick up, and picking it up did nothing.
+
+**Evidence.**
+
+- [observed: `fnvtool script decompile` over NVxAnimatedPortableBed.esp]
+  - Equipping the bed item takes it from the inventory and places the bed with PlaceAtMe.
+  - When it loads, the bed plays its unfold group, Forward.
+  - Used while no group plays, it shows the Sleep / Pick up message. Sleep uses it as a bed.
+  - Pick up plays its fold group, Backward. While Backward plays, a timer counts to 3
+    seconds. Then the item is given back, and the bed is disabled and deleted.
+- [observed: `fnvtool nif decode`, PortableBedA.nif] Forward lasts 4 seconds and Backward 3.
+  Both play once and hold their end.
+- [observed: play log 2026-12-14 00:37 (local time), the Windows build under Proton]
+  - The bed set down (0xFF000034) logged `plays Forward (flag 1): not drawn, shown when it
+    is`. 3 ms later, `nvf_play::dropped` drew it (`drawn: … portablebeda.nif, 15 shapes`).
+    So it was on screen, and `object_anims` never knew: it never opened up, as the owner
+    saw.
+  - Pick up was chosen four times. Each time: `plays Backward (flag 1): not drawn`, and the
+    bed stayed.
+  - Sleep: `the player cannot use FF000034: no such reference`. Change 19 fixed this later.
+  - The bed the plugin places (0xFD000A74), drawn by render streaming with its rig, did
+    both. Sleep laid the player down and opened the sleep menu. Pick up played Backward at
+    00:40:55.203, and the bed was deleted 3.08 seconds later.
+- [observed: play log 2026-12-14 20:32] With changes 19 to 27 in, the bed set down still
+  logs `plays Forward (flag 1): not drawn, shown when it is` when it loads.
+- [observed: play log 2026-12-14 18:39] Two more tries on that bed were refused by Fallout 4
+  Power Armor Features ("You cannot use this while in Power Armor"). That is the mod's own
+  rule.
+- [observed: NVForever's own source] `dropped.rs` spawns a node hierarchy for a model with
+  script groups, but put no `ScriptDrawnRig` on it. `object_anims` makes a `GroupRig` only
+  for what render streaming draws (placed references) and for that marker, and only
+  `script_draw.rs` put the marker.
+
+**Checked.**
+
+- `nvf-play`: the `dropped::` tests pass, in change 28's run above.
+- Clippy at the root and in `engine/`: clean.
+- Not tested on its own: drawing needs a loaded model with a rig. The marker is the one
+  `script_draw.rs` puts, with the same fields, and `object_anims` treats the two the same.
+
+**Known limits.**
+
+- Not yet played.
+- Pick up waits on its 3-second timer while the 3-second fold plays, and the fold's end
+  stops `IsAnimPlaying`. On the plugin's bed the timer won: the bed was deleted 3.08 seconds
+  after the fold began. A bed set down now takes the same path [hypothesis: it wins the same
+  way].
+- Its collision does not follow the unfold: a created reference's collision is not posed by
+  its groups. The plugin's bed logs `animated collision bodies follow Forward`; the bed set
+  down logs no such line [observed: the play logs above].
 
 ## Moved to the nightly (2026-12-13)
 
@@ -1316,7 +1483,7 @@ On the nightly with changes 1 to 16, over the profile's 349 loadable plugins
 
 ## The whole fork, checked (2026-12-13 to 14, Linux)
 
-With changes 1 to 27 in place, on nightly upstream `82dd533`:
+With changes 1 to 29 in place, on nightly upstream `82dd533`:
 
 - `cargo clippy --workspace --all-targets -- -D warnings`, at the root and in `engine/`:
   pass. The only warnings are upstream's vendored `gilrs`.
@@ -1350,12 +1517,17 @@ With changes 1 to 27 in place, on nightly upstream `82dd533`:
 - After change 27: `-p fnv-game` all 35 test binaries pass, 3,128 tests (4 ignored);
   `nvf-play` `ride::`, `script_events::`, `script::` and `menu::model::` 162 passed (4
   ignored). Clippy at the root and in `engine/` clean again.
+- After changes 28 and 29: `-p fnv-game` all 35 test binaries pass, 3,129 tests (4
+  ignored); `nvf-play` `phys::`, `player::`, `ride::`, `dropped::`, `script_events::` and
+  `menu::model::` 263 passed (1 ignored), with the three new tests. Clippy at the root and
+  in `engine/` clean again.
 - `fnvtool ext report` over the list's 349 plugins: 2,025 of 2,025 script units compiled
   from source, none kept as bytes. `fnvtool ext script-runner --run --udf` over the list's
   545 folders: 82 of 82 Script Runner files and 72 of 72 UDF files compile and run (78 of
   82 before change 16). [observed]
 - The Linux and Windows dists were built from this tree with `tools/new-vegas-uncut/`.
 - Not done: playing the list. Nothing above starts the game with the list's data. The B42
-  Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played, and
-  Fallout 4 Power Armor Features' uNPCPerks report until change 24 is, and the riding
-  mods' until changes 25 to 27 are.
+  Melee Bash report (see CODE-MODS.md) stays open until changes 20 to 23 are played,
+  Fallout 4 Power Armor Features' uNPCPerks report until change 24 is, the giant cazador's
+  flight until change 28 is, and the portable bed's unfold and Pick up until change 29 is.
+  Changes 25 to 27 were played on 2026-12-14.

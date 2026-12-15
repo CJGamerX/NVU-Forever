@@ -1679,3 +1679,40 @@ fn a_panic_building_smoothed_terrain_falls_back_to_the_stored_grid_6655() {
     let (surface, terrain) = prepare::terrain_guarded(cell, smoothed(), Some(&heights), |s| PreparedTerrain::from_surface(&params, (0, 0), s));
     assert!(surface.expect("a surface").side() > SIDE && terrain.is_some());
 }
+
+/// NVU-F local change 28: a script's SetPos step of an actor a movement group walks puts its
+/// character there: its fall starts again from there, its walk goes on at the pace it had,
+/// and it is drawn from there (fnv-game `Game::nudged`; Um Mounts III's giant cazador
+/// climbs 2 units a frame so).
+#[test]
+fn a_scripts_step_moves_an_actors_character_and_keeps_its_walk() {
+    let mut phys = PhysState { world: fnv_phys::PhysWorld::new(fnv_phys::PhysParams { dt: 1.0 / 60.0, ..Default::default() }), ..Default::default() };
+    let id = 0xFF00_00BE;
+    let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), [100.0, 200.0, 5000.0]);
+    let body = NpcBody { prev_feet: ch.feet, standing_height: ch.params.height, ch, velocity: [0.0, 300.0], jump: false, sink: 0.0, lift: Default::default(), sneak_crouch: false };
+    phys.npcs.insert(id, body);
+    // In the air, running north and falling.
+    let b = phys.npcs.get_mut(&id).unwrap();
+    b.ch.velocity = [0.0, 300.0];
+    b.ch.air_full = true;
+    b.ch.vertical_speed = -80.0;
+    let up = [100.0, 200.0, 5002.0];
+    assert!(phys.nudge_npc(id, up));
+    let b = &phys.npcs[&id];
+    assert_eq!(b.ch.feet, up);
+    assert_eq!(b.prev_feet, up, "drawn from there, not slid there");
+    assert_eq!(b.ch.vertical_speed, 0.0, "its fall starts again from there");
+    assert_eq!(b.ch.velocity, [0.0, 300.0], "its pace is kept");
+    assert!(b.ch.air_full, "in the air it keeps its full pace");
+    assert_eq!(b.velocity, [0.0, 300.0], "its walk goes on");
+    // The next step carries it on north from there.
+    let (feet, step) = {
+        let b = phys.npcs.get_mut(&id).unwrap();
+        let input = CharacterInput { velocity: b.velocity, ..Default::default() };
+        let s = phys.world.move_character(&mut b.ch, input);
+        (b.ch.feet, s)
+    };
+    assert!(feet[1] > up[1] + 4.0, "{feet:?} after {step:?}");
+    // No character: nothing to move.
+    assert!(!phys.nudge_npc(0x0100_0ADD, up));
+}

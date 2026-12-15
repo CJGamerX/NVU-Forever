@@ -1,6 +1,6 @@
 # NVU-Forever: New Vegas Uncut Forever
 
-This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 27 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
+This is a fork of [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever), based on its nightly `82dd533` (branch `new-vegas-uncut-nightly`). It adds 29 engine changes so that the code mods of a 344-plugin Mod Organizer 2 mod list run. Each change fixes something a real mod in that list hit, found either headless or in play. The changes are offered upstream in [draft PR #8182](https://github.com/LootJunkieAzza/NVForever/pull/8182).
 
 Every change is written up in [docs/new-vegas-uncut/LOCAL-CHANGES.md](docs/new-vegas-uncut/LOCAL-CHANGES.md): what it does, why, the evidence (tagged [documented], [observed], [hypothesis] or [design]), how it was checked, and the mutation checks. [docs/new-vegas-uncut/CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md) lists which mod each change serves and what still doesn't work. In the code, each change is marked with an `NVU-F local change N` comment.
 
@@ -38,6 +38,7 @@ As with NVForever, you need your own copy of the game. Nothing here ships Bethes
 - **10.** Armour with no body slots still runs its OnEquip from the inventory (NV Animated Portable Bed's item).
 - **15.** The player's contacts (`GetContactRefs`) are what a slightly larger capsule touches: floor, wall, a person beside them. Before, the list was always empty (the Climbing mod).
 - **19.** The player can use furniture a script created with PlaceAtMe (the Portable Bed's Sleep button).
+- **29.** A reference a script creates (PlaceAtMe) plays its own animation groups, as a placed one does. The Portable Bed set down from the inventory now unfolds, and its Pick up, which waits while the bed folds, gives the item back.
 
 ### AI and VATS rendering (`nvforever`)
 - **12.** A restrained NPC (SetRestrained 1) no longer breaks out of a script's idle for combat or to walk (Ezekiel Project takedowns).
@@ -55,19 +56,20 @@ B42 fires a fan of short "rays" with FireWeapon from a hidden marker at the play
 - **25.** Movement animation groups (`PlayGroup Forward`, `Backward`, `Left`, `Right` and the Fast versions) walk the actor by root motion instead of playing in place. A rider a script holds on a mount stays on it and is carried with it, instead of each move being a travel.
 - **26.** An NPC's or creature's node is placed in the world counting its position once, which fixes `SynchronizePosition` to an actor's node. A player kept at a living actor's node is treated as riding it. A vendor sells from a stash another plugin gave it (Chet selling the mount deeds).
 - **27.** The game decides "the player rides this actor" in its own tick, because the engine asks later, when only a stand-in world without script-made references is in place. Every bought mount is such a reference, so each step forward had become a dismount followed by a travel behind a loading screen. The rider is now also carried from the mount's physics character. This covers all four Um Mounts mounts (mole rat, bighorner, giant ant, giant cazador), and the carry fix covers Illyism's too.
+- **28.** A script's SetPos that moves a walking mount a step (64 units or less) moves its physics character, and its walk goes on. Before, each one restarted the mount's AI, so a giant cazador held at B shook in place. `SetActorGravityMult` now changes how an actor falls. Together they let the giant cazador fly: running sets its gravity to 0.2, and holding B lifts it 2 units a frame.
 
-## Checks (after change 27)
-- `fnv-game`: all 35 test binaries pass, 3,128 tests (4 ignored).
-- `nvf-play`: the `ride::`, `script_events::`, `script::` and `menu::model::` tests pass, 162 of them (4 ignored).
-- Mutation checks: with each new fix taken out, its test fails.
+## Checks (after change 29)
+- `fnv-game`: all 35 test binaries pass, 3,129 tests (4 ignored).
+- `nvf-play`: the `phys::`, `player::`, `ride::`, `dropped::`, `script_events::` and `menu::model::` tests pass, 263 of them (1 ignored).
+- Mutation checks: with each new fix taken out, its test fails. Change 29 has no test of its own; see LOCAL-CHANGES.md.
 - Clippy is clean at the root and in `engine/`, apart from the vendored `gilrs`'s two deprecation warnings.
-- Played on Windows under Proton for changes up to 26. Change 27 hasn't been played yet.
+- Played on Windows under Proton for changes up to 27. Changes 28 and 29 haven't been played yet.
 
 ## Clean-room
 No xNVSE, JIP LN or JohnnyGuitar source was used, and no game executable was read. Mod behaviour comes from `fnvtool` decompiles of the plugins and from NVForever's own play logs.
 
 ## Still open
-- The giant cazador's flight: per-actor gravity from `SetActorGravityMult` isn't applied yet.
+- Not yet played: the giant cazador's flight (change 28), and the Portable Bed's unfold and Pick up (change 29). The rest of what is open is in [CODE-MODS.md](docs/new-vegas-uncut/CODE-MODS.md).
 
 ---
 

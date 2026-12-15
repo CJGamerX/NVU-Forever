@@ -2597,6 +2597,21 @@ impl PhysState {
         true
     }
 
+    /// NVU-F local change 28: move actor `id`'s character to `feet` as a script's SetPos
+    /// does while a movement group walks it (fnv-game `Game::nudged`): its fall starts
+    /// again from there (vertical speed 0), its walk goes on (its last horizontal velocity
+    /// and air state kept, so in the air it keeps its pace), and it is drawn from there.
+    /// False when it has no character.
+    pub fn nudge_npc(&mut self, id: u32, feet: [f32; 3]) -> bool {
+        let Some(b) = self.npcs.get_mut(&id) else { return false };
+        let (velocity, air_full) = (b.ch.velocity, b.ch.air_full);
+        self.world.place_character(&mut b.ch, feet);
+        b.ch.velocity = velocity;
+        b.ch.air_full = air_full;
+        b.prev_feet = feet;
+        true
+    }
+
     /// Give actor `id` a character at `feet` itself, in the air: nothing is looked for
     /// under it, and the physics steps drop it (an actor whose floor has gone,
     /// nvforever `residents`: `Core::fall`). False when it has one already or the
