@@ -100,6 +100,13 @@ body:
     validations:
       required: true
 
+  - type: input
+    id: last-working
+    attributes:
+      label: Last version that worked
+      description: "If this worked in an earlier NVForever, the last version (or commit) where it did, written the same way as above. Leave it empty if you do not know or it never worked. A version here marks the report as a regression."
+      placeholder: Nightly 10 Dec 2026 (after 0.9.2)
+
   - type: dropdown
     id: build
     attributes:
