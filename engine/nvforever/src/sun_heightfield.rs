@@ -1870,7 +1870,7 @@ pub(crate) fn update_heightfield(
     let (Some(world), Some(streamer)) = (world, streamer) else { return };
     let (at, reach) = frame_inputs(&streamer, &camera, &suns);
     let statics_rings = graphics.map(|g| statics_drawn_rings(g.full_detail.radius()));
-    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings, hold: false };
+    let frame = Frame { world: &world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings, hold: false };
     let statics = statics.is_some_and(|s| s.0);
     published.0 = drive(&mut work.0, &mut field, &mut images, (false, statics), &frame);
 }
@@ -1893,7 +1893,7 @@ pub(crate) fn update_far_heightfield(
     let hold = near.is_some_and(|mut n| std::mem::take(&mut n.0));
     let (Some(world), Some(streamer)) = (world, streamer) else { return };
     let (at, reach) = frame_inputs(&streamer, &camera, &suns);
-    let frame = Frame { world: &*world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings: None, hold };
+    let frame = Frame { world: &world, game: game.as_deref(), interior: streamer.interior.is_some(), at, reach, statics_rings: None, hold };
     drive(&mut work.0, &mut field.0, &mut images, (true, false), &frame);
 }
 
@@ -2871,7 +2871,7 @@ mod tests {
         assert_eq!(far_spec(false).texel, 1024.0);
         assert_eq!(far_spec(true).texel, 512.0);
         // The block cache holds the whole far window's squares (33 × 33 at most).
-        assert!(FAR_LOD_BLOCK_CACHE_SQUARES >= 33 * 33);
+        const { assert!(FAR_LOD_BLOCK_CACHE_SQUARES >= 33 * 33) };
         // The object reach: lod::DEFAULT_FAR, 125,000 units, 31 cells.
         assert_eq!(far_object_rings(), Some(31));
     }
