@@ -2890,8 +2890,8 @@ fn ear_at(feet: [f32; 3], yaw: f32) -> Ear {
 }
 
 /// The host: each other player as an actor of this world (module notes), made when it
-/// is first seen, put where it is each frame, and enabled only while it is here, in
-/// touch and alive; the actors of players who left, or of a game no longer hosted, are
+/// is first seen, put where it is each frame, and enabled only while it is here and in
+/// touch, down too ([`stand_in_presence`]); the actors of players who left, or of a game no longer hosted, are
 /// deleted. The hits this world's actors land on them go to their games.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn stand_ins(
@@ -3021,9 +3021,20 @@ fn stand_ins(
             s.rot = [0.0, 0.0, yaw];
             s.cell = own_cell.or(cell);
         }
-        let live = (place == here || own_cell.is_some()) && !p.lost && !newest.has(flag::DOWN);
+        let (live, hittable) = stand_in_presence(place == here || own_cell.is_some(), p.lost, newest.has(flag::DOWN));
+        let was = sim.world.is_enabled(r).unwrap_or(true);
         let _ = sim.world.set_enabled(r, live);
-        if let Some(h) = hit_poses.as_deref_mut().filter(|_| live && host) {
+        // Enabled again (back in touch, or back in this world): a body of it spawned while it
+        // was disabled was hidden for good (`nvf_play::activate::sync_visuals` hides a new
+        // `RefVisual` of an absent reference, and no `RefChanged` comes for a stand-in), so
+        // it is drawn anew. Not while it gets up from a revive (`revive`): that body is shown.
+        if live != was {
+            info!("co-op: {}'s stand-in {} this world", label(id, &p.name), if live { "is back in" } else { "is out of" });
+        }
+        if live && !was && p.rising.is_none() {
+            p.redraw = true;
+        }
+        if let Some(h) = hit_poses.as_deref_mut().filter(|_| hittable && host) {
             h.0.insert(r.0, nvf_play::hitvol::CoopHitPose { feet: hit_feet, crouched: newest.has(flag::SNEAKING) });
         }
         if let Some(n) = rt.game.coop_actors.get_mut(&r).filter(|n| **n != p.name && !p.name.is_empty()) {
@@ -3033,6 +3044,17 @@ fn stand_ins(
         x.ai_off = true;
         x.force_sneak = newest.has(flag::SNEAKING);
     }
+}
+
+/// A guest's stand-in on the host: (enabled in this world, hit where it stands). Enabled
+/// while it is in this place (or its own cell is in this world) and in touch, down or not:
+/// a downed player is dead here (`downed_body`), which keeps fights and searches off it, and
+/// its body must stay drawn on every screen until it is revived or respawns (#6095: a
+/// disabled stand-in's body was hidden while down and stayed hidden after a revive). Only
+/// hits leave a downed one alone.
+fn stand_in_presence(in_world: bool, lost: bool, down: bool) -> (bool, bool) {
+    let live = in_world && !lost;
+    (live, live && !down)
 }
 
 /// A host's NPCs as it draws them, for the guests (module notes).
@@ -6085,6 +6107,16 @@ mod tests {
             guest.set_enabled(r, on).unwrap();
         }
         assert!(guest.is_enabled(FormId(SIGN)).unwrap() && guest.is_enabled(FormId(CRATE)).unwrap() && !guest.is_enabled(FormId(BOTTLE)).unwrap());
+    }
+
+    /// #6095: a downed player 2 vanished from player 1's half (its stand-in was disabled,
+    /// which hid its body) and stayed so after a revive.
+    #[test]
+    fn a_downed_players_stand_in_stays_in_the_world_but_is_not_hit() {
+        assert_eq!(stand_in_presence(true, false, false), (true, true), "up and here: in the world, hit");
+        assert_eq!(stand_in_presence(true, false, true), (true, false), "down: still drawn, never hit");
+        assert_eq!(stand_in_presence(true, true, false), (false, false), "out of touch: out of the world");
+        assert_eq!(stand_in_presence(false, false, true), (false, false), "elsewhere: out of this world");
     }
 
     /// [observed: buckallobill, in game, FNV 1.4.0.525] A guest whose own game finished Ghost Town
