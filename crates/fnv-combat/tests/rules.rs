@@ -141,7 +141,7 @@ fn named_resistance_caps_at_100_and_bypasses_dt_floor_while_dr_stays_capped_at_8
 /// Raider Arclight Helmet DT 1) did exactly 2.1875, the 20 % floor of 10.9375. The same
 /// rule gives 5.9 on a Fiend (DT 5) and 15.9 for a critical on Cook-Cook. A Fiend (Guns
 /// 63) with a Hunting Rifle (52) at 45 % on a trooper (NCR Face Wrap Armor DT 10 at 35 %
-/// and Trooper Helmet DT 2) does 23.4.
+/// and Trooper Helmet DT 2) does 23.1.
 #[test]
 fn npc_against_npc_hits_of_the_originals_fight() {
     let rifle = |base: i32, crit: u32| WeaponStats { base_damage: base, crit_damage: crit, anim_type: Some("Rifle - Automatic (2 Hand)".into()), ..gun(base) };
@@ -161,7 +161,8 @@ fn npc_against_npc_hits_of_the_originals_fight() {
     assert!(crit.critical && near(crit.dealt, 15.9375), "{crit:?}");
     let trooper_dt = 10.0 * fnv_combat::condition::armor_mult(0.35) + 2.0;
     let d = shot(&rifle(52, 52), 63.0, 0.45, trooper_dt, 0.99);
-    assert!((d.dealt - 23.36).abs() < 0.01, "{d:?}");
+    // 10 × (1 − 0.15 × 0.8) + 2 = 10.8 DT (the armour slope of #7272).
+    assert!((d.dealt - 23.06).abs() < 0.01, "{d:?}");
 }
 
 /// The original's figures, hit by hit, at skill 50 with a weapon in full condition

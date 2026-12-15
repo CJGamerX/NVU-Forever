@@ -65,13 +65,21 @@
 //!
 //! **A travel trim** [design, #5439: a worldspace travel ran 6-12 GB cards out of GPU
 //! memory 3-10 s after it, the place left still cached for up to five minutes while the
-//! place entered loaded on top]: at a travel, once its cells are despawned
-//! (`world::travel`), when the last check found this process holding over
-//! [`TRAVEL_TRIM_SHARE`] of the GPU budget (the test aid's cap counting as the budget),
-//! the release sweep drops at once every cache entry nothing uses
-//! (`nvf_assets::release::TravelTrim`), behind the loading screen. Under that share, or with
-//! no reading of this process's use (no extension and no amdgpu fdinfo, an integrated GPU),
-//! nothing changes.
+//! place entered loaded on top; #7877: the same on 8-16 GB cards with 200+ plugins, the
+//! caches pressed and the "almost full" line only seconds before the stop]: at a travel,
+//! once its cells are despawned (`world::travel`, [`at_travel`]), the last check's use is
+//! planned against what the load may add ([`TravelPlan`]: the most a travel's load added
+//! this run, and no less than what is held). When that peak would pass
+//! [`TRAVEL_PEAK_SHARE`] of the GPU budget (the test aid's cap counting as the budget), the
+//! caches are pressed at once and the release sweep drops every cache entry nothing uses
+//! (`nvf_assets::release::TravelTrim`), behind the loading screen, before the place
+//! entered loads. One line says the plan either way. The load is then watched
+//! ([`TravelWatch`]): checks every [`TRAVEL_CHECK_SECS`] until the loading screen is down
+//! and [`TRAVEL_WATCH_SECS`] have passed, a tight travel's press held all along and its
+//! loading screen no bar to a step of [`next_shed`]; at the end one line says the use, the
+//! load's peak and what it added, which the next travel's plan takes. With no reading of
+//! this process's use (no extension and no amdgpu fdinfo, an integrated GPU), nothing
+//! changes.
 //!
 //! **A byte bound on unused textures** [design]: with a GPU budget known
 //! (read, or the test aid's), the start sets `nvf_assets::release::TextureByteBound` to
@@ -148,19 +156,30 @@ pub const TELL_TEXT: &str = "Graphics memory is almost full. If the game stutter
 /// The share of the GPU budget held over which a step of [`next_shed`] is taken [design:
 /// the same share at which the player is told].
 pub const SHED_SHARE: f64 = TELL_SHARE;
-/// Checks in a row (2 s apart) over [`SHED_SHARE`], with no loading screen up, before a
-/// step is taken [design: a moment's peak, such as a load, does not lower anything].
+/// Checks in a row (2 s apart, [`TRAVEL_CHECK_SECS`] while a travel's load is watched)
+/// over [`SHED_SHARE`], with no loading screen up, before a step is taken [design: a
+/// moment's peak, such as a load, does not lower anything]. A travel whose plan was tight
+/// ([`TravelPlan::tight`]) counts behind its loading screen too [design, #7877: on 6-16 GB
+/// cards the stop came seconds after such a load; a lower detail beats a stop].
 pub const SHED_AFTER_CHECKS: u32 = 2;
 /// The least time between two steps, seconds [design: the memory of the step before is
 /// back by then; checked in `gpu-sheds-over-budget`].
 pub const SHED_WAIT_SECS: f64 = 10.0;
-/// The share of the GPU budget held at a travel over which the caches drop at once what
-/// the place left no longer uses (module notes, #5439) [design: a travel loads a whole
-/// place while the one left stays cached, so the two come to about twice what one place
-/// holds; over half the budget the place entered may not fit beside the one left, under
-/// it there is room and nothing changes. Below the 85 % that presses the caches, so the
-/// trim comes before the pressure, behind the loading screen].
-pub const TRAVEL_TRIM_SHARE: f64 = 0.5;
+/// The share of the GPU budget a travel's load is expected to peak at ([`TravelPlan`])
+/// over which the travel lets go first: the caches are pressed and drop at once what the
+/// place left no longer uses (module notes, #5439, #7877) [design: the share that presses
+/// the caches, so the press and the trim come before the load instead of seconds after
+/// it; with no travel measured yet the load is taken to add what is held, so this trims
+/// over 42.5 % held, where #5439's rule trimmed over 50 %].
+pub const TRAVEL_PEAK_SHARE: f64 = GPU_PRESSURE.0;
+/// Seconds between checks while a travel's load is watched ([`TravelWatch`]) [design,
+/// #7877: the crash logs pressed the caches and read "almost full" 3 s before the stop,
+/// a 2 s check comes too late for a load's climb].
+pub const TRAVEL_CHECK_SECS: f64 = 0.5;
+/// Seconds a travel's load is watched at least, and until the loading screen is down
+/// [design, #7877: the place entered keeps streaming in after the screen; the stops came
+/// 3-30 s after a travel].
+pub const TRAVEL_WATCH_SECS: f64 = 10.0;
 /// The share of the GPU budget the texture cache's unused images may hold before the sweep
 /// lets the longest unused go (module notes, `nvf_assets::release::TextureByteBound`)
 /// [design: a quarter of the budget left to textures nothing draws leaves the rest for
@@ -335,6 +354,8 @@ pub struct MemoryBudget {
     pub shed: Vec<Shed>,
     /// The step just taken and the use before it (MB), said with the next check's use.
     shed_before: Option<(Shed, u64)>,
+    /// A travel's load watched, and the most one added (#7877).
+    pub travel: TravelWatch,
 }
 
 pub struct MemoryBudgetPlugin;
@@ -376,27 +397,169 @@ pub fn pressed(was: bool, shares: &[(f64, (f64, f64))]) -> bool {
     }
 }
 
-/// The share of the GPU budget held when a travel should trim the caches: over
-/// [`TRAVEL_TRIM_SHARE`], from the last check's (use, budget) in MB ([`MemoryBudget::vram_use_mb`],
-/// the test aid's cap applied). No reading: never.
-pub fn travel_trim_share(vram_use_mb: Option<(u64, u64)>) -> Option<f64> {
-    let (used, budget) = vram_use_mb?;
-    let share = used as f64 / budget.max(1) as f64;
-    (share > TRAVEL_TRIM_SHARE).then_some(share)
+/// What a travel expects of its load (module notes, #7877): this process's use of the
+/// GPU budget at the travel, what the load may add and the peak they come to, MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TravelPlan {
+    pub used_mb: u64,
+    pub budget_mb: u64,
+    /// What the load may add: the most a travel's load has added this run, and no less
+    /// than what is held (the place entered as large as the one left, #5439).
+    pub growth_mb: u64,
+    /// A travel this run measured more than what is held.
+    pub measured: bool,
 }
 
-/// `world::travel`, once it has despawned the place left's cells: ask the release sweep for
-/// a travel trim when the GPU budget is tight ([`travel_trim_share`]).
-pub fn ask_travel_trim(budget: Option<&MemoryBudget>, trim: Option<&mut nvf_assets::release::TravelTrim>) {
-    let (Some(budget), Some(trim)) = (budget, trim) else { return };
-    match (budget.vram_use_mb, travel_trim_share(budget.vram_use_mb)) {
-        (Some((used, mb)), Some(share)) => trim.request(format!(
-            "this process held {used} of {mb} MB of the GPU budget, {:.0} %, over {:.0} %",
-            share * 100.0,
-            TRAVEL_TRIM_SHARE * 100.0
-        )),
-        (Some((used, mb)), None) => debug!("memory budget: a travel with {used} of {mb} MB of the GPU budget held: no trim"),
-        (None, _) => debug!("memory budget: a travel with no reading of this process's GPU use: no trim"),
+impl TravelPlan {
+    pub fn peak_mb(&self) -> u64 {
+        self.used_mb + self.growth_mb
+    }
+
+    /// The expected peak's share of the budget.
+    pub fn share(&self) -> f64 {
+        self.peak_mb() as f64 / self.budget_mb.max(1) as f64
+    }
+
+    /// The peak would pass [`TRAVEL_PEAK_SHARE`]: let go before the load.
+    pub fn tight(&self) -> bool {
+        self.share() > TRAVEL_PEAK_SHARE
+    }
+
+    /// For the log: what is held, what the load may add and the peak.
+    pub fn text(&self) -> String {
+        let why = if self.measured { "the most a travel's load added this run" } else { "taken as what is held" };
+        format!(
+            "this process holds {} of {} MB of the GPU budget; the load may add {} MB ({why}), up to {} MB, {:.0} % of the budget",
+            self.used_mb,
+            self.budget_mb,
+            self.growth_mb,
+            self.peak_mb(),
+            self.share() * 100.0
+        )
+    }
+}
+
+/// The plan for a travel from the last check's (use, budget) in MB
+/// ([`MemoryBudget::vram_use_mb`], the test aid's cap applied) and the most a travel's
+/// load added this run ([`TravelWatch::most_growth_mb`]). No reading: none.
+pub fn travel_plan(vram_use_mb: Option<(u64, u64)>, most_growth_mb: Option<u64>) -> Option<TravelPlan> {
+    let (used_mb, budget_mb) = vram_use_mb?;
+    let most = most_growth_mb.unwrap_or(0);
+    Some(TravelPlan { used_mb, budget_mb, growth_mb: most.max(used_mb), measured: most > used_mb })
+}
+
+/// A travel's load watched (module notes, #7877): from the travel until the loading screen
+/// is down and [`TRAVEL_WATCH_SECS`] have passed, this process's use is read every
+/// [`TRAVEL_CHECK_SECS`] and its peak kept; at the end what the load added (the peak over
+/// the use at the travel) is said and remembered for the next travel's plan.
+#[derive(Clone, Debug, Default)]
+pub struct TravelWatch {
+    /// The most a travel's load added this run, MB.
+    pub most_growth_mb: Option<u64>,
+    at: Option<Watching>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Watching {
+    /// The first check after the travel (real seconds); `None` until it runs.
+    since: Option<f64>,
+    used_mb: u64,
+    peak_mb: u64,
+    tight: bool,
+}
+
+/// What a watched travel's load came to, MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TravelEnded {
+    pub used_at_travel_mb: u64,
+    pub peak_mb: u64,
+    pub growth_mb: u64,
+    pub most_growth_mb: u64,
+}
+
+impl TravelWatch {
+    /// A travel with `used_mb` held; `tight` from its plan. A travel while one is watched
+    /// starts over from this one.
+    pub fn start(&mut self, used_mb: u64, tight: bool) {
+        self.at = Some(Watching { since: None, used_mb, peak_mb: used_mb, tight });
+    }
+
+    pub fn watching(&self) -> bool {
+        self.at.is_some()
+    }
+
+    /// The travel's plan said its peak would pass [`TRAVEL_PEAK_SHARE`]: the caches stay
+    /// pressed and a loading screen does not hold back a step that gives memory back.
+    pub fn tight(&self) -> bool {
+        self.at.is_some_and(|w| w.tight)
+    }
+
+    /// No check has run since the travel: the next one is due at once.
+    pub fn fresh(&self) -> bool {
+        self.at.is_some_and(|w| w.since.is_none())
+    }
+
+    /// A check at `now` (real seconds) with this process's use (`None`: not read this
+    /// time) and whether a loading screen is up: the end of the watch, when it has come.
+    pub fn check(&mut self, now: f64, used_mb: Option<u64>, loading: bool) -> Option<TravelEnded> {
+        let w = self.at.as_mut()?;
+        let since = *w.since.get_or_insert(now);
+        if let Some(u) = used_mb {
+            w.peak_mb = w.peak_mb.max(u);
+        }
+        if loading || now - since < TRAVEL_WATCH_SECS {
+            return None;
+        }
+        let w = self.at.take()?;
+        let growth_mb = w.peak_mb.saturating_sub(w.used_mb);
+        let most = self.most_growth_mb.unwrap_or(0).max(growth_mb);
+        self.most_growth_mb = Some(most);
+        Some(TravelEnded { used_at_travel_mb: w.used_mb, peak_mb: w.peak_mb, growth_mb, most_growth_mb: most })
+    }
+}
+
+/// `world::travel`, once it has despawned the place left's cells: plan the travel's load
+/// ([`travel_plan`]) and, when its peak would pass [`TRAVEL_PEAK_SHARE`] of the GPU budget,
+/// press the caches ([`PRESSED`]) and ask the release sweep for a travel trim, both before
+/// the place entered loads; then watch the load ([`TravelWatch`]). One line says the plan.
+pub fn at_travel(budget: Option<&mut MemoryBudget>, trim: Option<&mut nvf_assets::release::TravelTrim>, limits: Option<&mut KeepLimits>) {
+    let Some(budget) = budget else { return };
+    if !USE_GPU_PRESSURE {
+        // Where the GPU figures do not drive pressure (Android's unified heap), they do not
+        // press the caches before a travel either.
+        debug!("memory budget: a travel: the GPU figures do not drive pressure here: nothing let go first");
+        return;
+    }
+    let Some(plan) = travel_plan(budget.vram_use_mb, budget.travel.most_growth_mb) else {
+        debug!("memory budget: a travel with no reading of this process's GPU use: nothing let go first");
+        return;
+    };
+    let tight = plan.tight();
+    budget.travel.start(plan.used_mb, tight);
+    if !tight {
+        info!("memory budget: a travel: {}: room enough, nothing let go first", plan.text());
+        return;
+    }
+    info!(
+        "memory budget: a travel: {}: over {:.0} %, so the caches are pressed and trimmed before the place entered loads",
+        plan.text(),
+        TRAVEL_PEAK_SHARE * 100.0
+    );
+    if let Some(trim) = trim {
+        trim.request(format!(
+            "this process held {} of {} MB of the GPU budget and the load may add {} MB, {:.0} % at the peak, over {:.0} %",
+            plan.used_mb,
+            plan.budget_mb,
+            plan.growth_mb,
+            plan.share() * 100.0,
+            TRAVEL_PEAK_SHARE * 100.0
+        ));
+    }
+    if !budget.pressed {
+        budget.pressed = true;
+        if let Some(l) = limits {
+            *l = PRESSED;
+        }
     }
 }
 
@@ -791,8 +954,9 @@ fn gpu_for_pressure(gpu: Option<(u64, u64)>, use_gpu_pressure: bool) -> Option<(
     gpu.filter(|_| use_gpu_pressure)
 }
 
-/// Every 2 s: this process's use of the GPU budget (both read again: other programs change
-/// the budget) and the machine's free RAM; press the caches near either.
+/// Every 2 s (every [`TRAVEL_CHECK_SECS`] while a travel's load is watched, and at once on
+/// the frame after a travel): this process's use of the GPU budget (both read again: other
+/// programs change the budget) and the machine's free RAM; press the caches near either.
 fn watch_use(
     real: Res<Time<Real>>,
     device: Option<Res<RenderDevice>>,
@@ -803,16 +967,33 @@ fn watch_use(
     mut last: Local<f64>,
 ) {
     let now = real.elapsed_secs_f64();
-    if now - *last < f64::from(nvf_assets::release::SWEEP_SECS) {
+    let every = if budget.travel.watching() { TRAVEL_CHECK_SECS } else { f64::from(nvf_assets::release::SWEEP_SECS) };
+    if now - *last < every && !budget.travel.fresh() {
         return;
     }
     *last = now;
+    // A loading screen's peak (the cells and pipelines coming in) does not count, unless
+    // the travel's plan said its load would pass the press share (#7877).
+    let loading_now = loading.as_deref().is_some_and(nvf_play::loading::Loading::active);
     let gpu = budget.vram_mb.and_then(|_| {
         let pci = adapter.as_deref().map(|a| a.device_pci_bus_id.as_str());
         read_vram(device.as_deref(), integrated(adapter.as_deref()), pci).ok()
     }).and_then(|v| v.used_mb.map(|used| (capped(Some(v.budget_mb), budget.aid_vram).unwrap_or(v.budget_mb), used)));
     let ram = read_ram();
     budget.vram_use_mb = gpu.map(|(b, used)| (used, b));
+    let tight_travel = budget.travel.tight();
+    if let Some(end) = budget.travel.check(now, gpu.map(|(_, used)| used), loading_now) {
+        let b = gpu.map_or(budget.vram_mb.unwrap_or(0), |(b, _)| b);
+        let held = gpu.map_or("?".to_string(), |(_, used)| used.to_string());
+        info!(
+            "memory budget: after a travel this process holds {held} of {b} MB; the load's peak was {} MB ({:.0} %), {} MB over the {} MB held at the travel; the most a travel's load added this run: {} MB",
+            end.peak_mb,
+            end.peak_mb as f64 / b.max(1) as f64 * 100.0,
+            end.growth_mb,
+            end.used_at_travel_mb,
+            end.most_growth_mb
+        );
+    }
     budget.ram_share = ram.map(|r| ram_share(r, budget.aid_ram));
     let mut shares = Vec::new();
     if let Some((_, used)) = gpu {
@@ -832,9 +1013,7 @@ fn watch_use(
         if let Some((step, before)) = budget.shed_before.take() {
             info!("memory budget: after {} this process holds {used} of {b} MB (it held {before} MB)", step.what());
         }
-        // A loading screen's peak (the cells and pipelines coming in) does not count.
-        let loading_now = loading.as_deref().is_some_and(nvf_play::loading::Loading::active);
-        budget.over_checks = if share > SHED_SHARE && !loading_now { budget.over_checks + 1 } else { 0 };
+        budget.over_checks = if share > SHED_SHARE && (!loading_now || tight_travel) { budget.over_checks + 1 } else { 0 };
         if budget.over_checks >= SHED_AFTER_CHECKS && budget.shed_at.is_none_or(|t| now - t >= SHED_WAIT_SECS) {
             budget.shed_at = Some(now);
             commands.queue(move |world: &mut World| {
@@ -852,7 +1031,8 @@ fn watch_use(
     if let Some(r) = ram {
         shares.push((ram_share(r, budget.aid_ram), RAM_PRESSURE));
     }
-    let now_pressed = pressed(budget.pressed, &shares);
+    // A tight travel's load keeps the caches pressed until its watch ends (`at_travel`).
+    let now_pressed = budget.travel.tight() || pressed(budget.pressed, &shares);
     if now_pressed == budget.pressed {
         return;
     }
@@ -1066,23 +1246,92 @@ mod tests {
         assert_eq!(capped(Some(12000), None), Some(12000));
     }
 
-    /// #5439: a travel trims only over half the GPU budget, and never without a reading;
-    /// the test aid's cap is the budget the reading carries (`watch_use`).
+    /// #5439, #7877: a travel's plan takes the load as adding what is held until a travel
+    /// is measured, then the most one added; it is tight past the press share of the
+    /// budget, and there is none without a reading. The test aid's cap is the budget the
+    /// reading carries (`watch_use`).
     #[test]
-    fn a_travel_trims_only_when_the_gpu_budget_is_tight() {
-        assert_eq!(travel_trim_share(None), None, "no reading: never");
-        assert_eq!(travel_trim_share(Some((2000, 6000))), None, "a third: room");
-        assert_eq!(travel_trim_share(Some((3072, 6144))), None, "half exactly: not over");
-        assert_eq!(travel_trim_share(Some((4000, 6000))).map(|s| (s * 100.0).round()), Some(67.0));
-        assert_eq!(travel_trim_share(Some((3000, 12000))), None, "a 12 GB card a quarter used");
-        assert!(travel_trim_share(Some((3000, capped(Some(12000), Some(4096)).unwrap()))).is_some(), "the same use under a 4 GB test cap");
+    fn a_travel_plans_for_the_peak_of_its_load() {
+        assert_eq!(travel_plan(None, Some(4000)), None, "no reading: no plan");
+        let p = travel_plan(Some((2000, 6000)), None).unwrap();
+        assert_eq!((p.growth_mb, p.peak_mb(), p.measured), (2000, 4000, false), "nothing measured: the load adds what is held");
+        assert!(!p.tight(), "two thirds at the peak: room");
+        assert!(travel_plan(Some((3000, 6000)), None).unwrap().tight(), "half held: the peak is the whole budget");
+        assert!(!travel_plan(Some((2550, 6000)), None).unwrap().tight(), "85 % at the peak exactly: not over");
+        assert!(travel_plan(Some((2600, 6000)), None).unwrap().tight());
+        // The RX 9070 XT of #7877: a 15.4 GB budget, 4 GB held, a worldspace travel that
+        // added 10 GB before: tight, where #5439's half-the-budget rule did nothing.
+        let p = travel_plan(Some((4000, 15_400)), Some(10_000)).unwrap();
+        assert_eq!((p.growth_mb, p.peak_mb(), p.measured), (10_000, 14_000, true));
+        assert!(p.tight());
+        assert!(!travel_plan(Some((4000, 15_400)), None).unwrap().tight(), "the same without the measured travel");
+        // A travel that added less than is held does not lower the plan.
+        assert_eq!(travel_plan(Some((3000, 12_000)), Some(500)).unwrap().growth_mb, 3000);
+        assert!(travel_plan(Some((3000, capped(Some(12_000), Some(4096)).unwrap())), None).unwrap().tight(), "the same use under a 4 GB test cap");
+        assert_eq!(
+            travel_plan(Some((4000, 15_400)), Some(10_000)).unwrap().text(),
+            "this process holds 4000 of 15400 MB of the GPU budget; the load may add 10000 MB (the most a travel's load added this run), up to 14000 MB, 91 % of the budget"
+        );
+    }
+
+    /// #7877: a tight travel presses the caches and asks for a trim before the load; a
+    /// travel with room or with no reading changes nothing; both readings start a watch.
+    #[test]
+    fn a_tight_travel_presses_and_trims_before_the_load() {
         let mut trim = nvf_assets::release::TravelTrim::default();
-        ask_travel_trim(Some(&MemoryBudget { vram_use_mb: Some((3000, 12000)), ..default() }), Some(&mut trim));
-        assert!(!trim.busy(), "room: nothing asked");
-        ask_travel_trim(Some(&MemoryBudget::default()), Some(&mut trim));
-        assert!(!trim.busy(), "no reading: nothing asked");
-        ask_travel_trim(Some(&MemoryBudget { vram_use_mb: Some((4000, 6000)), ..default() }), Some(&mut trim));
+        let mut limits = KeepLimits::default();
+        let mut room = MemoryBudget { vram_use_mb: Some((3000, 12_000)), ..default() };
+        at_travel(Some(&mut room), Some(&mut trim), Some(&mut limits));
+        assert!(!trim.busy() && !room.pressed && limits == KeepLimits::default(), "room: nothing let go");
+        assert!(room.travel.watching() && !room.travel.tight(), "but the load is watched");
+        let mut unread = MemoryBudget::default();
+        at_travel(Some(&mut unread), Some(&mut trim), Some(&mut limits));
+        assert!(!trim.busy() && !unread.travel.watching(), "no reading: nothing");
+        let mut tight = MemoryBudget { vram_use_mb: Some((4000, 6000)), ..default() };
+        at_travel(Some(&mut tight), Some(&mut trim), Some(&mut limits));
         assert!(trim.busy(), "tight: a trim asked");
+        assert!(tight.pressed && limits == PRESSED, "and the caches pressed before the load");
+        assert!(tight.travel.tight() && tight.travel.fresh(), "the watch's first check is due at once");
+        // Measured: the room case's 3 GB held with a 10 GB load before is tight now.
+        let mut trim = nvf_assets::release::TravelTrim::default();
+        room.travel.most_growth_mb = Some(10_000);
+        at_travel(Some(&mut room), Some(&mut trim), None);
+        assert!(trim.busy() && room.pressed);
+    }
+
+    /// #7877: the watch keeps the load's peak through the loading screen and at least
+    /// [`TRAVEL_WATCH_SECS`], then says what the load added and keeps the most.
+    #[test]
+    fn a_travels_watch_keeps_the_peak_and_the_most_a_load_added() {
+        let mut w = TravelWatch::default();
+        assert_eq!(w.check(0.0, Some(1000), false), None, "nothing watched");
+        w.start(3000, true);
+        assert!(w.watching() && w.tight() && w.fresh());
+        assert_eq!(w.check(100.0, Some(2800), true), None, "the trim lowered the use");
+        assert!(!w.fresh());
+        assert_eq!(w.check(101.0, None, true), None, "a check with no reading");
+        assert_eq!(w.check(103.0, Some(5600), true), None, "the load's peak");
+        assert_eq!(w.check(115.0, Some(5200), true), None, "the screen still up: watched on");
+        assert_eq!(w.check(115.5, Some(5000), false), Some(TravelEnded { used_at_travel_mb: 3000, peak_mb: 5600, growth_mb: 2600, most_growth_mb: 2600 }));
+        assert!(!w.watching() && !w.tight());
+        assert_eq!(w.most_growth_mb, Some(2600));
+        // A smaller travel keeps the most; a screen down early waits for the least time.
+        w.start(5000, false);
+        assert_eq!(w.check(200.0, Some(5100), false), None);
+        assert_eq!(w.check(209.5, Some(5300), false), None, "under the least watch");
+        assert_eq!(w.check(210.0, Some(5200), false).map(|e| (e.growth_mb, e.most_growth_mb)), Some((300, 2600)));
+        // The use falling below the travel's (the trim, the allocator giving blocks back)
+        // adds nothing.
+        w.start(4000, false);
+        w.check(300.0, Some(3500), false);
+        assert_eq!(w.check(310.0, Some(3600), false).map(|e| e.growth_mb), Some(0));
+        // A travel while one is watched starts over from the new one.
+        w.start(1000, true);
+        w.check(400.0, Some(1500), true);
+        w.start(1200, false);
+        assert!(!w.tight() && w.fresh());
+        w.check(401.0, Some(1300), false);
+        assert_eq!(w.check(411.0, None, false).map(|e| (e.used_at_travel_mb, e.peak_mb)), Some((1200, 1300)));
     }
 
     /// T2.1: the byte bound on unused textures is a quarter of a known GPU budget, and

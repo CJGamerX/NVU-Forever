@@ -769,10 +769,17 @@ fn solve(observed: Observed, here: Place, disk: &Disk, link: &Link, budget: &Bud
     // Live updates admitted: the room is kept on success (its reservations stay taken) and handed to
     // the render world alone.
     let live = link.lock().live == Some(Ok(()));
-    // From here to the volume's texture the room's work is on the queue: a device lost meanwhile marks
-    // the room for the next start of this build (lost.rs, #7974).
-    let _on_gpu = lost::on_gpu(here.cell);
     let (device, queue) = (gpu.device.clone(), gpu.queue.clone());
+    // From here the room's work is on the queue: a device lost meanwhile marks the room for the next
+    // start of this build (lost.rs, #7974). Held past the worker's return, whatever its way out (the
+    // give-up limit too): handed to the queue, which lets it go once the work submitted until then is
+    // done (#8069). Declared before the waves, so handed on after they are dropped.
+    let retire = queue.clone();
+    let _on_gpu = lost::on_gpu(here.cell).until(move |guard| {
+        let _gate = device::gate();
+        // Let go with a grace (lost.rs `GRACE`): a lost device's fence may read as done (#8134 review).
+        retire.on_submitted_work_done(move || guard.done());
+    });
     let waves = WgpuWaves::new(gpu.device, gpu.queue, reach, moments, Poll::External).map_err(|r| r.to_string())?;
     let mut waves = if live { waves.keeping() } else { waves }.with_gate(device::gate);
     let (mut entered, fit) = Progress::stage(progress, "entry", || enter_and_fit(&scene, &light, &seeds, &config, &mut waves, budget, cancel)).map_err(|r| r.to_string())?;

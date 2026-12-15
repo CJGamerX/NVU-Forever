@@ -1954,8 +1954,10 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 
 - On the page: On: at a low sun, hills and mountains shade the land beyond the reach of the
   sun's shadows. Still being tuned. Not in the original.
-- In full: A height map of the land around you (32 by 32 cells, 256 units a texel) is
-  marched towards the sun on the GPU into a shadow-height map, which darkens the sun's (and
+- In full: A height map of the land around you (32 by 32 cells, 256 units a texel), and a
+  coarser one of the whole vista (128 by 128 cells, about 3 km each way, raised by the distant
+  object blocks: mesas, cliffs, large buildings), are
+  marched towards the sun on the GPU into shadow-height maps, which darken the sun's (and
   at night the moon's) direct light on everything below a ridge's shadow, softened with the
   ridge's distance. Near you the sun shadows already show the land's own shadows, and the
   darker of the two counts; beyond their reach the terrain's shade alone, and object

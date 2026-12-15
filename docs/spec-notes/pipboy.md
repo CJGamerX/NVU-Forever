@@ -496,8 +496,11 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
   - The selected item (the row under the pointer is selected) at the right
     [documented: places, `inventory_menu.xml`, `item_stats_display.xml`]: its picture
     (ICON) in `IM_ItemIcon` (450, 10, 380 square); its figures in `IM_ItemInfoRect`
-    (385, 340, 446 × 150), cards a third of it wide and high, 10 apart: DAM (WEAP base
-    damage) or DT (ARMO DNAM) at the left, WG and VAL; a weapon's STR (its Strength
+    (385, 340, 446 × 150), cards a third of it wide and high, 10 apart: DAM (the damage
+    a shot does: WEAP base damage at the item's condition and the player's skill, as
+    combat counts it, combat-rules.md §17; observed: the 9mm Pistol's 9, 9, 8, 5 at 100,
+    75, 50, 10 %, #7273) or DT (ARMO DNAM at the item's condition, the share the heading
+    adds up; observed: 10, 8, 6 at 50, 24.8, 0.4 %, #7256, #7272) at the left, WG and VAL; a weapon's STR (its Strength
     requirement) over VAL; the second row CND (a bar 62 in, 15 down, 20 high, 72 short
     of the card) and beside it, two cards and 10 wide, the ammunition ("20ga (2/30)":
     the AMMO short name, then what a clip holds of what is carried over what is
@@ -517,7 +520,9 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
       hypothesis: formula]: the damage a shot does at the item's condition
       (combat-rules.md §17) times its shots a second (an automatic weapon's fire rate,
       else its attack shots a second, else one), rounded [hypothesis: the GECK wiki's
-      Weapons page names damage and fire rate as the DPS calculator's inputs]. Shown in
+      Weapons page names damage and fire rate as the DPS calculator's inputs]. Since
+      #7273 the card's DPS is (DAM + the critical's share a shot) times its shots a
+      second, as `GetCalculatedWeaponDPS` counts it (combat-rules.md §17). Shown in
       the container and barter figures only: the original's ITEMS page has no DPS card
       (2026-10-24, below) [observed: the owner's ITEMS screenshots].
     - **The weapon's skill badge** (2026-10-24; replaces the ammunition's picture and

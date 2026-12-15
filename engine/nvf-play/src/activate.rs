@@ -605,6 +605,9 @@ impl TargetPicker<'_,'_,'_>{
             .collect(),
         _ => HashMap::new(),
     };
+    // The placed doors, read through the run's tables (`pick::to_load_twin`, #2528).
+    let (refs, forms) = (sim.refs, sim.forms);
+    let is_door = move |id: u32| refs.get(FormId(id)).and_then(|p| forms.get(p.base)).is_some_and(|f| matches!(f.data, BaseData::Door(_)));
     let mut described: HashMap<u32, Option<(String, Action)>> = HashMap::new();
     // A dead actor is searched rather than talked to (combat C5); a living one is talked
     // to only when it may be ([`actor_action`]). Actors are named by their template's
@@ -711,6 +714,18 @@ impl TargetPicker<'_,'_,'_>{
             .reduce(f32::min)
     };
     let picked = pick::to_occupant(picked, |id| sleepers.get(&id).and_then(|&a| Some((a, body_distance(a)?))), REACH, |id| describe_once(id).is_some());
+    // A door leading nowhere yields to a load door standing in its place: the Hoover Dam
+    // helipad's ladder pair (`pick::to_load_twin`, #2528).
+    let plain = |id: u32| is_door(id) && refs.get(FormId(id)).is_some_and(|p| p.teleport.is_none());
+    let twin = |id: u32| {
+        let p = refs.get(FormId(id))?;
+        let doors = refs.by_cell.get(&p.cell?)?.iter().filter_map(|&d| {
+            let q = refs.get(d)?;
+            Some((d.0, Vec3::from_array(q.pos), q.teleport.is_some() && is_door(d.0)))
+        });
+        pick::load_twin(id, Vec3::from_array(p.pos), doors)
+    };
+    let picked = pick::to_load_twin(picked, plain, twin, |id| describe_once(id).is_some());
     // Nothing offered and the ray stopped on bars: talk to whoever stands behind them
     // (#3233). Only Talk passes; GetCrosshairRef (above) stays the first collision hit.
     let (picked, through) = see_through::talk_through(picked, through, REACH, |id| matches!(describe_once(id), Some((_, Action::Talk))));

@@ -20,9 +20,16 @@ MAX_EXPANDED = 64 * 1024 * 1024
 MAX_METADATA = 1024 * 1024
 MAX_MANIFEST = 64 * 1024
 MAX_FILES = 1024
+# What the game takes; schemas/codemod/codemods-index.schema.json in NVForever lists the same.
+APIS = ("0.1", "0.2", "0.3", "0.3.1", "0.4")
 PERMISSIONS = {
     "game.read", "game.write", "events", "script.functions", "hooks", "save",
     "config", "ui", "visual.bones", "visual.nif-data", "visual.world",
+    "weather.write", "vfx.draw", "audio.play", "physics.write", "input.bind", "anim.play",
+    "ui.overlay", "combat.write", "content.define", "ai.control", "dialogue.write",
+    "vehicles.control", "world.build", "render.rtt", "render.material", "interop.export",
+    "interop.call", "anim.rig", "ui.menus", "world.sim", "render.shader", "anim.pose",
+    "anim.movement", "physics.rig", "debug.draw", "anim.assets",
 }
 ID = re.compile(r"[a-z0-9-]{3,40}")
 TOKEN = re.compile(r"[A-Za-z0-9._-]+")
@@ -40,9 +47,9 @@ COMPARATOR = re.compile(
 TIME = "%Y-%m-%dT%H:%M:%SZ"
 MANIFEST_FIELDS = {
     "id", "name", "version", "api", "component", "description",
-    "authors", "license", "permissions", "function-prefix", "limits", "load",
+    "authors", "license", "permissions", "function-prefix", "limits", "load", "runtime", "dependencies",
 }
-RELEASE_FIELDS = (MANIFEST_FIELDS - {"id", "load"}) | {
+RELEASE_FIELDS = (MANIFEST_FIELDS - {"id", "load", "runtime", "dependencies"}) | {
     "requires", "after", "plugins", "tier", "tag", "download_url", "sha256", "size_bytes", "changelog",
 }
 
@@ -153,11 +160,7 @@ def plugin(value):
 def validate_info(info):
     expect(all(nonempty(info.get(k)) for k in ("name", "description", "license")), "Missing name, description or license")
     expect(precedence(info.get("version")) is not None, "Invalid SemVer version")
-    expect(
-        matches(re.compile(rf"{NUMBER}\.{NUMBER}"), info.get("api"))
-        and all(len(p) <= 20 and int(p) <= 2**64 - 1 for p in info["api"].split(".")),
-        "API must be a major.minor pair",
-    )
+    expect(info.get("api") in APIS, f"API must be one of {', '.join(APIS)}")
     component = info.get("component")
     expect(component_name(component) is not None, "Invalid component path")
     expect(matches(re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*"), info.get("function-prefix")), "Invalid function-prefix")
@@ -165,8 +168,9 @@ def validate_info(info):
     expect(strings(info.get("permissions"), lambda p: isinstance(p, str) and p in PERMISSIONS), "Invalid permission token")
     limits = info.get("limits")
     expect(
-        isinstance(limits, dict) and set(limits) == {"memory-mb"}
-        and type(limits["memory-mb"]) is int and 0 <= limits["memory-mb"] < 2**32,
+        isinstance(limits, dict) and set(limits) - {"motion-workers"} == {"memory-mb"}
+        and type(limits["memory-mb"]) is int and 0 <= limits["memory-mb"] < 2**32
+        and type(limits.get("motion-workers", 1)) is int and 0 <= limits.get("motion-workers", 1) < 256,
         "Invalid limits",
     )
     expect(strings(info.get("after"), id_valid), "Invalid after list")
@@ -193,9 +197,23 @@ def manifest(folder):
     expect(isinstance(load, dict) and load.keys() <= {"after", "requires", "plugins"}, "Invalid load table")
     for key in ("after", "requires", "plugins"):
         data[key] = load.get(key, [])
+    expect(data.pop("runtime", "wasm") == "wasm", "Script code mods can't be published yet")
+    # The game needs [dependencies] that aren't optional, so the catalog lists them as required.
+    dependencies = data.pop("dependencies", {})
+    expect(isinstance(dependencies, dict), "Invalid dependencies table")
+    for dependency, spec in sorted(dependencies.items()):
+        spec = {"version": spec} if isinstance(spec, str) else spec
+        expect(
+            id_valid(dependency) and dependency != mod_id and isinstance(spec, dict)
+            and {"version"} <= spec.keys() <= {"version", "optional"}
+            and version_requirement(spec["version"]) and type(spec.get("optional", False)) is bool,
+            f"Invalid dependency {dependency}",
+        )
+        if not spec.get("optional", False):
+            data["requires"] = [*data["requires"], {"id": dependency, "version": spec["version"]}]
     limits = data.get("limits", {})
-    expect(isinstance(limits, dict) and limits.keys() <= {"memory-mb"}, "Invalid limits table")
-    data["limits"] = {"memory-mb": limits.get("memory-mb", 32)}
+    expect(isinstance(limits, dict) and limits.keys() <= {"memory-mb", "motion-workers"}, "Invalid limits table")
+    data["limits"] = {"memory-mb": 32, **limits}
     data.setdefault("permissions", [])
     validate_info(data)
     data["permissions"] = sorted(set(data["permissions"]))
