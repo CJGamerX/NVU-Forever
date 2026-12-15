@@ -12,8 +12,9 @@
 //! - While a message box, a script's menu or any other menu is open (`PlayState::Menu`,
 //!   `PlayState::Loading`, unless `over_menus` applies) the area is hidden and its clock
 //!   stands still, like the corner messages' (`crate::corner_messages::held`); during plain
-//!   `PlayState::Dialogue`, quest lines stay visible and advance on real time
-//!   (docs/spec-notes/quest-messages.md §4).
+//!   `PlayState::Dialogue`, quest lines stay visible
+//!   [observed: docs/spec-notes/quest-messages.md §4] and advance on `Time<Real>`
+//!   [design: docs/spec-notes/hud.md §10].
 
 use crate::interface::{amber, at, bc_supported, plain_font, set_text, Face, Pictures, Set};
 use crate::message_menu::MessagePanel;
@@ -390,11 +391,11 @@ const AREA_Z: i32 = 50;
 const OVER_MENUS_Z: i32 = 120;
 
 /// Whether the quest lines are hidden with their clock stopped: during plain
-/// `PlayState::Dialogue` they remain visible (docs/spec-notes/quest-messages.md §4),
-/// while a message box / script menu (`panel_open`), other non-`Playing` states
-/// (`Menu`, `Loading`), an idle camera lock (`driven`), or a kill cam / VATS playback
-/// still hold them unless `over` (`over_menus`) keeps them over the Pip-Boy or a
-/// terminal.
+/// `PlayState::Dialogue` they remain visible
+/// [observed: docs/spec-notes/quest-messages.md §4], while a message box / script menu
+/// (`panel_open`), other non-`Playing` states (`Menu`, `Loading`), an idle camera lock
+/// (`driven`), or a kill cam / VATS playback still hold them unless `over` (`over_menus`)
+/// keeps them over the Pip-Boy or a terminal.
 pub(crate) fn held(
     panel_open: bool,
     state: Option<crate::PlayState>,
@@ -493,7 +494,7 @@ fn draw(
         info!("quest messages: {n} waiting line(s) dropped (KillQuestUpdates)");
     }
     // Hidden with the clock stopped behind message boxes and menus, while remaining visible
-    // and advancing during plain `PlayState::Dialogue` (docs/spec-notes/quest-messages.md §4).
+    // during plain `PlayState::Dialogue` [observed: docs/spec-notes/quest-messages.md §4].
     // Under the Quest Text in Menus tweak it also stays over the Pip-Boy and a terminal,
     // above them, its clock on real time there (the game's stands still).
     let over = over_menus(
@@ -517,6 +518,9 @@ fn draw(
     if held {
         return;
     }
+    // [design] Advance on `Time<Real>` during plain `PlayState::Dialogue` (and under
+    // `over_menus`; docs/spec-notes/hud.md §10): nothing observed yet establishes whether
+    // the original's banner clock runs during dialogue.
     let dt = if over || current_state == Some(crate::PlayState::Dialogue) {
         real.delta_secs()
     } else {
@@ -856,14 +860,14 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<QuestMessages>()
-            .push(QuestNotice::Added("Come Fly With Me".into()));
+            .push(QuestNotice::Added("Test Quest".into()));
         app.world_mut()
             .resource_mut::<crate::corner_messages::CornerMessages>()
             .push(crate::script_events::Note { text: "Dialogue corner".into(), seconds: Some(2.0), ..Default::default() });
         step(&mut app, 0.0, 0.0);
         assert_eq!(
             app.world().resource::<QuestMessages>().showing(),
-            Some(&QuestNotice::Added("Come Fly With Me".into()))
+            Some(&QuestNotice::Added("Test Quest".into()))
         );
         let q_vis = app
             .world_mut()
@@ -897,7 +901,7 @@ mod tests {
         assert_eq!(q_vis, Visibility::Hidden, "blocking panel must hide quest banner");
         assert_eq!(
             app.world().resource::<QuestMessages>().showing(),
-            Some(&QuestNotice::Added("Come Fly With Me".into())),
+            Some(&QuestNotice::Added("Test Quest".into())),
             "blocking panel must pause quest banner clock"
         );
 
