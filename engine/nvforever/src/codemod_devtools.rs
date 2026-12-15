@@ -75,6 +75,10 @@ pub struct GizmoFlags {
     pub tethers_and_joints: bool,
     pub navmesh_regions: bool,
     pub triggers_and_reverb: bool,
+    /// Motion mods' `motion-debug` lines and labels (`codemod_motion_debug`);
+    /// on at the start in development mode. Not in [`Self::any_enabled`]:
+    /// the host drops mods' shapes while it is off.
+    pub mod_drawings: bool,
 }
 
 impl GizmoFlags {
@@ -93,6 +97,7 @@ impl GizmoFlags {
             tethers_and_joints: true,
             navmesh_regions: true,
             triggers_and_reverb: true,
+            mod_drawings: true,
         }
     }
 
@@ -109,6 +114,7 @@ impl GizmoFlags {
                 "triggers" | "reverb" | "portals" | "triggers_and_reverb" => {
                     flags.triggers_and_reverb = true;
                 }
+                "mods" | "mod_drawings" => flags.mod_drawings = true,
                 _ => {}
             }
         }
@@ -174,6 +180,9 @@ pub struct CodemodDevToolsState {
     cached_portal_count: usize,
     cached_vehicle_count: usize,
     cached_raycast_count: usize,
+    cached_motion: Option<MotionSummary>,
+    /// The Record button was pressed: seconds of motion capture to ask for.
+    capture_click: Option<f32>,
     repl_runtime: ReplRuntime,
     repl_target_mod: Option<String>,
     repl_input: String,
@@ -197,6 +206,8 @@ impl Default for CodemodDevToolsState {
             cached_portal_count: 0,
             cached_vehicle_count: 0,
             cached_raycast_count: 0,
+            cached_motion: None,
+            capture_click: None,
             repl_runtime: ReplRuntime::Luau,
             repl_target_mod: None,
             repl_input: String::from("6 * 7"),
@@ -205,6 +216,19 @@ impl Default for CodemodDevToolsState {
             pending_actions: Vec::new(),
         }
     }
+}
+
+/// The motion tier's cost for the profiler tab (code-mods-0.4-animation.md §11 M2).
+#[derive(Clone, Debug, Default)]
+struct MotionSummary {
+    spent: Duration,
+    budget: Duration,
+    held: usize,
+    suspended: usize,
+    fallbacks: u64,
+    mods: Vec<(String, nvf_play::codemod_p4a::MotionStats)>,
+    /// Seconds left of a capture under way.
+    capturing: Option<f32>,
 }
 
 /// Zero-dependency non-blocking metadata poller for `--codemod-dev` hot-reload.
@@ -368,8 +392,10 @@ pub struct CodemodDevToolsPlugin {
 
 impl Plugin for CodemodDevToolsPlugin {
     fn build(&self, app: &mut App) {
+        let mut gizmos = self.config.initial_gizmos;
+        gizmos.mod_drawings |= self.config.dev_mode;
         let initial_state = CodemodDevToolsState {
-            gizmos: self.config.initial_gizmos,
+            gizmos,
             ..Default::default()
         };
         app.insert_resource(self.config.clone())
@@ -390,7 +416,8 @@ impl Plugin for CodemodDevToolsPlugin {
             .add_systems(
                 EguiPrimaryContextPass,
                 draw_devtools_window_system.after(crate::tool_panel::draw),
-            );
+            )
+            .add_plugins(crate::codemod_motion_debug::MotionDebugPlugin);
     }
 }
 
@@ -588,7 +615,11 @@ fn refresh_devtools_snapshot_system(
     phase3b: Option<Res<Phase3bBridge>>,
     phase2d: Option<Res<Phase2dBridge>>,
     phase3g: Option<Res<Phase3gBridge>>,
+    mut motion: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
 ) {
+    if let (Some(secs), Some(m)) = (state.capture_click.take(), motion.as_deref_mut()) {
+        m.capture_request = Some(secs);
+    }
     // Zero snapshot work when DevTools window is closed.
     if !state.open {
         return;
@@ -611,6 +642,18 @@ fn refresh_devtools_snapshot_system(
     if let Some(p3g) = phase3g.as_deref() {
         state.cached_raycast_count = p3g.active_raycasts_now().len();
     }
+    state.cached_motion = motion
+        .as_deref()
+        .filter(|m| !m.stats.is_empty())
+        .map(|m| MotionSummary {
+            spent: m.spent,
+            budget: m.budget,
+            held: m.held.len(),
+            suspended: m.suspended.len(),
+            fallbacks: m.fallbacks,
+            mods: m.stats.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            capturing: m.capture_left,
+        });
 }
 
 fn draw_devtools_window_system(
@@ -740,6 +783,11 @@ fn draw_profiler_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
                 }
             });
 
+        let record = state.cached_motion.as_ref().is_some_and(|motion| draw_motion_section(ui, motion));
+        if record {
+            state.capture_click = Some(CAPTURE_SECONDS);
+        }
+
         // Show any active fault diagnostics clearly in red.
         for m in &mods {
             if let ModRuntimeStatus::Faulted(reason) = &m.status {
@@ -751,6 +799,64 @@ fn draw_profiler_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
             }
         }
     });
+}
+
+/// Seconds the profiler's Record button captures.
+const CAPTURE_SECONDS: f32 = 10.0;
+
+/// The motion tier's section; true when Record was pressed.
+fn draw_motion_section(ui: &mut egui::Ui, motion: &MotionSummary) -> bool {
+    let mut record = false;
+    ui.add_space(8.0);
+    ui.strong("Motion tier (0.4)");
+    let frac = if motion.budget.is_zero() {
+        0.0
+    } else {
+        (motion.spent.as_secs_f32() / motion.budget.as_secs_f32()).clamp(0.0, 1.0)
+    };
+    ui.horizontal(|ui| {
+        ui.add(egui::ProgressBar::new(frac).desired_width(160.0).text(format!(
+            "{:.2} / {:.2} ms",
+            motion.spent.as_secs_f32() * 1000.0,
+            motion.budget.as_secs_f32() * 1000.0
+        )));
+        ui.monospace(format!(
+            "held {}  suspended {}  fallbacks {}",
+            motion.held, motion.suspended, motion.fallbacks
+        ));
+        match motion.capturing {
+            Some(left) => {
+                ui.monospace(format!("recording, {left:.0} s left"));
+            }
+            None => {
+                record = ui
+                    .button(format!("Record {CAPTURE_SECONDS:.0} s"))
+                    .on_hover_text("Keep every motion call for fnvtool codemod motion-replay")
+                    .clicked();
+            }
+        }
+    });
+    egui::Grid::new("codemod_motion_grid")
+        .striped(true)
+        .spacing([10.0, 4.0])
+        .show(ui, |ui| {
+            for heading in ["Mod", "Actors", "Prepare us", "Finalize us", "Avg us", "Peak us", "Per actor us", "Keys"] {
+                ui.strong(heading);
+            }
+            ui.end_row();
+            for (id, s) in &motion.mods {
+                ui.label(id);
+                ui.monospace(s.actors.to_string());
+                ui.monospace(format!("{:.1}", s.prepare.as_secs_f32() * 1e6));
+                ui.monospace(format!("{:.1}", s.finalize.as_secs_f32() * 1e6));
+                ui.monospace(format!("{:.1}", s.avg_us));
+                ui.monospace(format!("{:.1}", s.peak_us));
+                ui.monospace(format!("{:.1}", s.per_actor_us()));
+                ui.monospace(s.keys.to_string());
+                ui.end_row();
+            }
+        });
+    record
 }
 
 fn draw_registries_tab(ui: &mut egui::Ui, state: &CodemodDevToolsState) {
@@ -970,6 +1076,10 @@ fn draw_gizmos_tab(ui: &mut egui::Ui, state: &mut CodemodDevToolsState) {
             "Triggers & Reverb Zones (sky-blue 3B portals & 3H reverb boxes/spheres) — {} portals, {} reverb",
             state.cached_portal_count, state.cached_reverb_count
         ),
+    );
+    ui.checkbox(
+        &mut state.gizmos.mod_drawings,
+        "Mod drawings (motion mods' own lines and labels, motion-debug)",
     );
     ui.add_space(8.0);
     ui.horizontal(|ui| {

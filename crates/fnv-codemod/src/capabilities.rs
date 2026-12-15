@@ -67,6 +67,19 @@ const fn v03(
     }
 }
 
+const fn v04(
+    token: &'static str,
+    label: &'static str,
+    interfaces: &'static [&'static str],
+) -> CapabilityDescriptor {
+    CapabilityDescriptor {
+        token,
+        since: ApiVersion::V04,
+        label,
+        interfaces,
+    }
+}
+
 /// Every capability, 0.1 tokens first, in a stable order.
 pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01(
@@ -107,7 +120,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera"],
+        &["input-camera", "pad-input"],
     ),
     v02("anim.play", "Play animations", &["animations"]),
     v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay"]),
@@ -175,6 +188,31 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         label: "Run bounded fullscreen post-processing on the main camera",
         interfaces: &["render-fx"],
     },
+    v04(
+        "anim.pose",
+        "Animate characters in place of the game",
+        &["pose-control", "motion-kernels", "anim-events"],
+    ),
+    v04(
+        "anim.movement",
+        "Move characters in place of the game",
+        &["movement-control"],
+    ),
+    v04(
+        "physics.rig",
+        "Drive physical bodies on living characters",
+        &["physical-rig"],
+    ),
+    v04(
+        "debug.draw",
+        "Draw debug shapes over the world (development mode only)",
+        &["motion-debug"],
+    ),
+    v04(
+        "anim.assets",
+        "Read its own animation data files",
+        &["anim-assets"],
+    ),
 ];
 
 /// Look up a token regardless of API version.
@@ -262,6 +300,22 @@ const V03_GATED: &[&str] = &[
     "ui-menus",
     "world-sim",
     "events-v03",
+    "pad-input",
+];
+
+/// Interfaces in `nvforever:api@0.4.0` that need no manifest token
+/// (`motion-types` holds only types).
+const V04_UNGATED: &[&str] = &["motion-types"];
+
+/// Gated interfaces in `nvforever:api@0.4.0`.
+const V04_GATED: &[&str] = &[
+    "pose-control",
+    "movement-control",
+    "anim-assets",
+    "motion-kernels",
+    "anim-events",
+    "physical-rig",
+    "motion-debug",
 ];
 
 /// How preflight treats one `nvforever:api/<interface>@<version>` import.
@@ -306,6 +360,16 @@ pub(crate) fn import_rule(
         (0, 3) if interface == "coop-net" => Ok(ImportRule::TypesOnly),
         (0, 3) if V03_GATED.contains(&interface) => Ok(ImportRule::Gated),
         (0, 3) => bail!(
+            "interface {interface} is unavailable in code-mod API {}",
+            api.as_str()
+        ),
+        (0, 4) if api < ApiVersion::V04 => bail!(
+            "nvforever:api/{interface}@0.4 requires api = \"0.4\" (manifest declares api = \"{}\")",
+            api.as_str()
+        ),
+        (0, 4) if V04_UNGATED.contains(&interface) => Ok(ImportRule::Ungated),
+        (0, 4) if V04_GATED.contains(&interface) => Ok(ImportRule::Gated),
+        (0, 4) => bail!(
             "interface {interface} is unavailable in code-mod API {}",
             api.as_str()
         ),
@@ -378,6 +442,14 @@ pub(crate) fn import_permission(interface: &str, function: Option<&str>) -> Opti
         "ui-menus" => Some("ui.menus"),
         "world-sim" => Some("world.sim"),
         "events-v03" => Some("events"),
+        "pad-input" => Some("input.bind"),
+        "pose-control" => Some("anim.pose"),
+        "movement-control" => Some("anim.movement"),
+        "anim-assets" => Some("anim.assets"),
+        "motion-kernels" => Some("anim.pose"),
+        "anim-events" => Some("anim.pose"),
+        "physical-rig" => Some("physics.rig"),
+        "motion-debug" => Some("debug.draw"),
         _ => None,
     }
 }
@@ -429,6 +501,11 @@ mod tests {
             validate_permission(ApiVersion::V031, token).unwrap();
         }
         assert_eq!(tokens(ApiVersion::V031).skip(31).collect::<Vec<_>>(), ["render.shader"]);
+        let added_v04: Vec<_> = tokens(ApiVersion::V04).skip(32).collect();
+        assert_eq!(
+            added_v04,
+            ["anim.pose", "anim.movement", "physics.rig", "debug.draw", "anim.assets"]
+        );
         let mut unique: Vec<_> = CAPABILITIES.iter().map(|c| c.token).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -525,10 +602,54 @@ mod tests {
             assert!(capability(token).unwrap().interfaces.contains(interface));
         }
         assert!(import_rule(ApiVersion::V03, (0, 3), "mod-scope").is_err());
+        for interface in V04_GATED {
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 4), interface).unwrap(),
+                ImportRule::Gated
+            );
+            assert!(import_rule(ApiVersion::V03, (0, 4), interface).is_err());
+            let token = import_permission(interface, None).unwrap();
+            assert!(capability(token).unwrap().interfaces.contains(interface));
+        }
+        assert_eq!(
+            import_rule(ApiVersion::V04, (0, 4), "motion-types").unwrap(),
+            ImportRule::Ungated
+        );
+        assert!(import_rule(ApiVersion::V03, (0, 4), "motion-types").is_err());
+        let pose_err = validate_permission(ApiVersion::V03, "anim.pose").unwrap_err();
+        assert!(pose_err.to_string().contains("requires api = \"0.4\""));
+        validate_permission(ApiVersion::V04, "anim.pose").unwrap();
         assert!(import_rule(ApiVersion::V03, (1, 0), "forms").is_err());
         assert_eq!(
             import_rule(ApiVersion::V02, (0, 1), "storage").unwrap(),
             ImportRule::Gated
+        );
+    }
+
+    /// The launcher, the source template and the schema take their lists from here through
+    /// the schema, so a new API or permission is added to all of them or a test fails.
+    #[test]
+    fn the_catalog_schema_lists_what_the_game_takes() {
+        let schema: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../schemas/codemod/codemods-index.schema.json"
+        ))
+        .unwrap();
+        let fields = &schema["$defs"]["release"]["properties"];
+        assert_eq!(
+            fields["api"]["enum"],
+            serde_json::json!(crate::manifest::API_VERSIONS)
+        );
+        let newest = ApiVersion::parse(crate::manifest::API_VERSIONS.last().unwrap()).unwrap();
+        let sorted = |mut list: Vec<String>| {
+            list.sort();
+            list
+        };
+        let listed: Vec<String> =
+            serde_json::from_value(fields["permissions"]["items"]["enum"].clone()).unwrap();
+        assert_eq!(
+            sorted(listed),
+            sorted(tokens(newest).map(String::from).collect()),
+            "update the schema, then the launcher's and the source template's lists"
         );
     }
 }

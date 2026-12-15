@@ -54,7 +54,9 @@
 //!   they change (`controls`), and a `final` line at exit (quests touched, unhandled and
 //!   stubbed calls, tick times).
 //! - `NVF_PLAY_SCRIPT_FUNCTIONS=<functions.json>` overrides the function catalogue
-//!   (default: the repository's `schemas/script/functions.json`).
+//!   (default: the one built into the program, `schemas/script/functions.json` as the
+//!   build found it; an override that differs from it is used and warned about in the
+//!   log, [`function_catalogue`]).
 //! - `NVF_PLAY_TEST_SCRIPT=<when>:<op>[,...]`: stand-ins for Layer 6 and the player
 //!   ([`crate::script_events::ScriptAid`]; `<when>` is seconds after the start, or
 //!   `<seconds>@<quest>=<stage>`, seconds after the stage was first seen done; when the
@@ -267,8 +269,23 @@ pub fn new_game_start(lo: &fnv_esm::LoadOrder, schema: &fnv_esm::Schema, index: 
     Err(format!("no {} in {NEW_GAME_CELL}", fnv_game::runner::NEW_GAME_START))
 }
 
-/// Where the function catalogue is when `NVF_PLAY_SCRIPT_FUNCTIONS` is not set.
-const DEFAULT_FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/script/functions.json");
+/// The function catalogue scripts run with (its JSON and its table): the one built into
+/// the program (`fnv_script::table::FUNCTIONS_JSON`), or the file `NVF_PLAY_SCRIPT_FUNCTIONS`
+/// names as an explicit override, compared with the built-in one. The log says which,
+/// and warns when an override differs from the build's (#7897). Also read by the
+/// residents' AI (nvforever `residents.rs`).
+pub fn function_catalogue() -> Result<(serde_json::Value, FunctionTable), String> {
+    let path = std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").filter(|p| !p.is_empty()).map(PathBuf::from);
+    let (text, source) = fnv_script::table::function_catalogue(path.as_deref()).map_err(|e| e.to_string())?;
+    match source {
+        fnv_script::table::CatalogueSource::File { same: false, .. } => warn!("{}", source.describe()),
+        _ => info!("{}", source.describe()),
+    }
+    let label = path.map_or_else(|| "built-in functions.json".to_string(), |p| p.display().to_string());
+    let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{label}: {e}"))?;
+    let table = FunctionTable::from_json(&text, fnv_script::table::ENCODINGS_JSON).map_err(|e| format!("{label}: {e}"))?;
+    Ok((json, table))
+}
 
 type Loaded = Result<(&'static GameData, f64), String>;
 
@@ -683,14 +700,9 @@ fn start_loading(d: PlayData, refs: &'static RefTable) -> Receiver<Loaded> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("nvf-scripts".into()).spawn(move || {
         let t = Instant::now();
-        let path = std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").map_or_else(|| PathBuf::from(DEFAULT_FUNCTIONS), PathBuf::from);
         let r = (|| {
-            let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let json: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-            info!("script build: functions.json read and parsed: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
-            let step = Instant::now();
-            let table = FunctionTable::load(&path).map_err(|e| e.to_string())?;
-            info!("script build: function table: {:.0} ms", step.elapsed().as_secs_f64() * 1e3);
+            let (json, table) = function_catalogue()?;
+            info!("script build: function catalogue and table: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
             let data: &'static GameData = Box::leak(Box::new({
                 let mut data = GameData::build(d.lo, d.schema, table, &json, refs);
                 if d.index.merge_region_lists {
@@ -786,7 +798,7 @@ fn with_ray_and_p2b<R>(
                 w.queries_for_ray(a, d, len, &filter).ray(a, d, len, &filter)
             }
             fnv_game::ray::CastKind::CameraClearance => w.queries_no_hitvol().ray(a, d, len, &fnv_phys::world::Filter {
-                exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+                exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
                 no_dynamic: true,
                 no_actors: true,
                 ..Default::default()

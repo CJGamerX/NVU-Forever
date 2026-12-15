@@ -57,7 +57,10 @@ one is broken. Read §1–§4 for how the page works.
    (the GPU, missing files, a run's command line); the launcher cannot follow those. The
    rows hidden so far, where the owner asked: the upscaler's own rows (Upscaling Mode, DLSS
    Model, FSR Library, Anti-Aliasing), Generated Frames, the colour channels unless Custom,
-   the controller rows, and Advanced Movement's categories while its Global Toggle is off.
+   the controller rows, Advanced Movement's categories while its Global Toggle is off, and
+   GPU with fewer than two graphics cards to choose between (#6636: `set_shown_when` in the
+   game, `nvf_settings_layout::gpu::shown`; the launcher lists the cards itself and hides it
+   by the same rule).
    The host's co-op choices (friendly fire, extra co-op games, killing NPCs in conversation,
    asking before players join, sharing quest progress) are not rows of this page or of the launcher:
    they are rows of the Lobby menu (`lobby_settings.rs`: a table, three tabs, a file of its own,
@@ -204,7 +207,10 @@ table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #5092's `fps-counter-version` (after it, not greyed: the text overlay follows it too), #2317's
 `frame-generation-frames`, #2550's `terrain-height-blend`, #2662's `grass-fire`, #2551's `terrain-anti-tiling`, #3322's `terrain-parallax` and #7342's `terrain-parallax-depth` (right after it, greyed while it is off or greyed) and #7403's `terrain-parallax-contrast` (right after the depth, greyed as it is), #2688's `sound-cover`, the casino screens' `poker-tables` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27) and `caravan-tips` (Display › Interface, after `sneak-gauges`), #2670's `cloud-shadows`, #2671's `terrain-shadows`, `light-shadows` (ALC shadows, once Lamp shadows, Graphics › Shadows after `terrain-shadows`; light_shadows.rs), #2910's `gore-shake`, #2149's `smooth-terrain` and `terrain-wireframe`, the Advanced Movement rows, #2843's `shadow-resolution` (under Graphics › Shadows after `shadow-filter`), #2661's `mesh-terrain-blend` (Graphics › Detail and Distance, after the terrain rows), the six `quick-loot` rows (#2933, NVF Features › Quick Loot), the heat haze prototype's `heat-haze` (Graphics › Lighting and Effects, after `light-shafts`), #2675's `desert-haze` (after `heat-haze`), #3000's `sprint` (NVF Features › Gameplay), #2993's `aerial-perspective` (after `desert-haze`), #2995's `night-sky-detail` (after `aerial-perspective`), #3032's `volumetric-clouds`, `volumetric-light` and `volumetric-light-strength` (Graphics › Lighting and Effects), #3016's `tree-distance`, #2981's
 `authored-materials` and `authored-reflections` (Graphics › Detail and Distance, the second
-right after the first; the second a list since #6035), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
+right after the first; the second a list since #6035), #6151's `screen-space-reflections` (right after
+`authored-reflections`, experimental, off in every preset, read at the next start; its
+`screen-space-reflections-reach` right after it; `water-reflections` relabelled Water reflections,
+its key unchanged), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
 and Distance, after `distant-lod`), #3013's `distant-lights` (Detail and Distance, the last
 row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficulty-kill-xp`
 (Gameplay › Game, under `difficulty`, greyed unless Custom), #3280's ten `flashlight-*`

@@ -166,6 +166,14 @@ impl Game<'_> {
         self.other.jip11.set_breath.take()
     }
 
+    /// The light level at the player (0-100) at this detection round, for
+    /// player.GetActorLightAmount. The engine measures it every round, NPCs about or not:
+    /// [`Game::detect`] records it only where an NPC measures the player, which left it 0
+    /// alone, or what the last cell's watchers saw (#7045).
+    pub fn set_player_light(&mut self, light: f64) {
+        self.other.jip11.light.insert(FormId::PLAYER_REF, light);
+    }
+
     /// ResetFallTime's actors since the last call.
     pub fn take_fall_resets(&mut self) -> Vec<FormId> {
         std::mem::take(&mut self.other.jip11.fall_resets).into_iter().collect()
@@ -413,7 +421,9 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             reff(b.filter(|&b| matches!(g.data.sig(b).as_ref(), Some(b"LVLN" | b"LVLC"))))
         }
         // The light at the actor as the last detection round measured it, 0-100
-        // [documented: the range]; 0 for an actor not measured (see docs/spec-notes/jip-actors-11.md §2).
+        // [documented: the range], the player's every round (`Game::set_player_light`); 0
+        // for an actor the last round did not measure (`Game::begin_detection_round`; see
+        // docs/spec-notes/jip-actors-11.md §2).
         "getactorlightamount" => XVal::Num(subject.and_then(|r| g.other.jip11.light.get(&r).copied()).unwrap_or(0.0)),
         // The movement flags [documented: the bit table]. Jumping, flying, falling and
         // sliding are not known game-side: 0 [decision: spec note §6].
@@ -628,10 +638,10 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         }
         // ---- armour ----
         // DR or DT times the share condition leaves: all of it from half condition up,
-        // below `1 − (0.5 − condition) × penalty` clamped at 0 (`Game::armor_condition_mult`:
+        // below `1 − (0.5 − condition) × penalty × 0.8` clamped at 0 (`Game::armor_condition_mult`:
         // SetArmorConditionPenalty's, else Stewie's `Tweaks::armor_condition_penalty`,
-        // default 1) [documented: SetArmorConditionPenalty's formula; design:
-        // docs/design/tweaks.md].
+        // default 1) [documented: SetArmorConditionPenalty's formula; observed: the 0.8
+        // slope, #7272; design: docs/design/tweaks.md].
         "getarmoreffectivedr" | "getarmoreffectivedt" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
             let (Some(item), cond) = item_condition(g, r) else { return Some(Ok(zero)) };

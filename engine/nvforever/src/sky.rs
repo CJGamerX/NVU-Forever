@@ -779,8 +779,15 @@ pub struct SkyState {
     rolls: u64,
     /// The weather rolls' random state (splitmix64; `--weather-seed`, kept in saves).
     pub rng: u64,
-    /// The whole game hour of the last volatility check.
-    hour_index: Option<i64>,
+    /// The whole game hour of the last volatility check on [`Self::clock_hours`], with the
+    /// clock's source ([`Self::clock_source`]): hours of two sources are not compared
+    /// [design, #7924].
+    hour_index: Option<(Option<u64>, i64)>,
+    /// `--play`: GameDaysPassed as it stood when [`Self::follow_game_clock`] last moved the
+    /// sky's hour, for the whole-day wait. It runs on with the hours, so the turn of its whole
+    /// part (`days_passed`, at the hour the game began) is no day passing [design, #7924].
+    /// `None` until then, and while it is `days_passed` with the hour reads as before.
+    days_at_step: Option<f32>,
     /// Gating globals' values as the simulation has them (`--play`).
     live_globals: HashMap<u32, f32>,
     /// A loaded game's weather: kept, without a roll, by the first list it is eligible in.
@@ -1039,6 +1046,7 @@ impl SkyState {
             rolls: 0,
             rng: seed,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: start.map(|_| wid),
             flash: [0.0; 3],
@@ -1260,7 +1268,7 @@ impl SkyState {
         if self.keep_once && self.clock_seen {
             self.keep_once = false;
             self.rolled_for = Some(key);
-            self.hour_index = Some((self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64);
+            self.hour_index = Some(self.hour_index_now());
             self.pick = self.weather.form_id;
             info!("weather: kept through a short fast travel (tweak)");
             return;
@@ -1280,9 +1288,9 @@ impl SkyState {
                 info!("weather: {} kept from the saved game ({})", self.name_of(p), self.list().1);
             }
         }
-        let idx = (self.days_passed as f64 * 24.0 + real_hour as f64).floor() as i64;
+        let (source, idx) = self.hour_index_now();
         if why.is_none() && self.climate.volatility > 0 {
-            if let Some(prev) = self.hour_index.filter(|&p| idx > p) {
+            if let Some((_, prev)) = self.hour_index.filter(|&(s, p)| s == source && idx > p) {
                 for _ in prev..idx.min(prev + 24) {
                     if roll_due(self.climate.volatility, next_unit(&mut self.rng)) {
                         why = Some("by the climate's volatility");
@@ -1291,7 +1299,7 @@ impl SkyState {
                 }
             }
         }
-        self.hour_index = Some(idx);
+        self.hour_index = Some((source, idx));
         if let Some(why) = why {
             let u = next_unit(&mut self.rng);
             if let Some(p) = roll(&el, u) {
@@ -1467,6 +1475,7 @@ impl SkyState {
         }
         // The game's clock as it stood, so a rebuild moves it by nothing [design, #7797].
         self.day_clock = from.day_clock;
+        self.days_at_step = from.days_at_step;
     }
 
     /// `--play` (`sky_follows_game`): note the game's calendar, read from the simulation's
@@ -1488,7 +1497,8 @@ impl SkyState {
     }
 
     /// The game clock in hours for the clouds' time jumps (cloud_archetypes.rs
-    /// `advance_cloud_atmosphere`): continuous through noon and midnight in ordinary play, a
+    /// `advance_cloud_atmosphere`), the climate's volatility hour ([`Self::follow_climate`])
+    /// and the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`): continuous through noon and midnight in ordinary play, a
     /// step for a wait, a sleep, a fast travel or a script setting the clock. From the noted
     /// calendar ([`Self::note_calendar`]); before any note (and in the time-lapse, whose clock,
     /// `update_sky`, turns `days_passed` at midnight itself) `days_passed` * 24 plus the hour
@@ -1504,6 +1514,12 @@ impl SkyState {
     /// (nvf-play script.rs `restore_save`), are no time jump [design, #7797].
     pub(crate) fn clock_source(&self) -> Option<u64> {
         self.day_clock.map(|d| d.world)
+    }
+
+    /// The whole game hour the climate's volatility counts ([`Self::clock_hours`], which runs
+    /// on through noon and midnight) and the clock's source [design, #7924].
+    fn hour_index_now(&self) -> (Option<u64>, i64) {
+        (self.clock_source(), self.clock_hours().floor() as i64)
     }
 
     /// Temporarily preview `hour` outdoors without rolling weather, advancing `days_passed`,
@@ -1548,9 +1564,12 @@ impl SkyState {
         let h_now = hour.rem_euclid(24.0);
         let day = days_passed.floor();
         let ahead = (hour - self.hour).rem_euclid(24.0);
-        let total_forward = (day - self.days_passed) * 24.0 + (h_now - self.hour);
+        // The hours GameDaysPassed moved since the sky's last step: its whole part turns at
+        // the hour the game began while the hour wraps at midnight, so without the last
+        // step's GameDaysPassed (`days_at_step`) the two are added [design, #7924].
+        let total_forward = self.days_at_step.map_or((day - self.days_passed) * 24.0 + (h_now - self.hour), |at| (days_passed - at) * 24.0);
         // An exact whole-day wait (24h, 48h, ...) repeats `GameHour` so `ahead < 1/120`
-        // even though `days_passed` advanced by >= 1 full day [design, #5483].
+        // even though GameDaysPassed advanced by >= 1 full day [design, #5483].
         let whole_day_wait = ahead < 1.0 / 120.0 && total_forward >= 24.0 - 1.0 / 120.0;
         // While the volume is drawn an ongoing fade also moves between the steps, by the
         // interval since the last clock reading, so the cloud field and its cached sunlight
@@ -1565,15 +1584,18 @@ impl SkyState {
         }
         if whole_day_wait {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((total_forward - self.fade_given).max(0.0));
             self.set_hour(hour, true);
         } else if (1.0 / 120.0..12.0).contains(&ahead) {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((ahead - self.fade_given).max(0.0));
             self.set_hour(hour, false);
         } else if ahead >= 12.0 {
             // The game's clock was set back (or far on): a jump, not time passing.
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.set_hour(hour, true);
         }
         // Between the steps the sun light still moves with the clock (`sun_hour`).
@@ -3622,6 +3644,8 @@ pub fn update_sky(
     ),
     mut last_fair_sun: Local<([f32; 2], Option<[f32; 6]>)>,
 ) {
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::SkyNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::SkyPasses, 1);
     let mut cam = cam;
     // What the image space modifiers on the screen do to the Sunlight Dimmer and the
     // Emissive Mult (image-modifiers.md §11), on top of the image space's.
@@ -3668,6 +3692,9 @@ pub fn update_sky(
         last_fair_sun.1 = Some(preset_key);
     }
     let changed = std::mem::take(&mut sky.changed) || preset_changed;
+    if changed {
+        crate::codemod_probe::add(crate::codemod_probe::K::SkyChanged, 1);
+    }
     if let Some(l) = sky.interior {
         if !changed {
             return;
@@ -4168,6 +4195,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(SAVED),
             flash: [0.0; 3],
@@ -4248,6 +4276,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(HELD),
             flash: [0.0; 3],

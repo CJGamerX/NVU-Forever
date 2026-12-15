@@ -4,9 +4,10 @@
 //! `--pos` and the other world arguments without `--play`, open the free-camera explorer:
 //! terrain and objects of a worldspace from the user's own game data, streamed around the
 //! camera (docs/design/layer3.md). Read-only: plugins and archives are only read.
-//! Without `--esm-schema`, `--nif-schema` and NVF_PLAY_SCRIPT_FUNCTIONS the schemas are
-//! looked for in `schemas/` beside the program (the release archive's layout,
-//! tools/release/README-release.md), else in the build's checkout.
+//! Without `--esm-schema` and `--nif-schema` the schemas are looked for in `schemas/`
+//! beside the program (the release archive's layout, tools/release/README-release.md),
+//! else in the build's checkout. The script function catalogue is built into the program;
+//! NVF_PLAY_SCRIPT_FUNCTIONS overrides it (#7897).
 //!
 //! Keys: W/A/S/D move, Q/E down/up, Shift faster, right mouse drag look, wheel speed,
 //! F12 screenshot, Esc quit. With `--play` the camera is the player instead (Layer 4,
@@ -38,6 +39,7 @@ mod android_render_diagnostics;
 mod android_render_admission;
 mod mobile_performance;
 mod quality_governor;
+mod gpu_choice;
 mod gpu_occlusion;
 mod texture_size;
 // Physical keyboard and mouse on iPad (UIKit through ios_input.m, built by build.rs).
@@ -56,12 +58,16 @@ mod camera_overlay;
 mod nif_mirror;
 mod codemod_anim;
 mod codemod_anim_ik;
+mod codemod_motion;
+mod codemod_motion_debug;
+mod codemod_rig;
 mod codemod_ui_menus;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
 mod codemod_content;
 mod codemod_hud;
+mod codemod_probe;
 mod codemod_projectiles;
 mod codemod_vfx;
 mod codemod_vehicles;
@@ -132,6 +138,7 @@ mod knockouts;
 mod coop;
 mod emote_play;
 mod puppet_pipboy;
+mod puppet_use;
 mod mate_heads;
 mod split;
 mod player_knockdown;
@@ -178,6 +185,7 @@ mod head_look;
 mod rigid_head_probe;
 mod idles;
 mod light_shadow_casters;
+mod anim_probe;
 mod lamp_probe;
 mod light_shadow_detail;
 mod light_shadows;
@@ -762,7 +770,7 @@ struct Args {
     /// Instead of --graphics: exactly these improvements on, by the settings page's keys
     /// (ambient-occlusion, fine-shadows, bloom, sharpen, anisotropic, light-shafts,
     /// water-reflections, water-effects, terrain-height-blend, terrain-anti-tiling, terrain-parallax, cloud-shadows, terrain-shadows, heat-haze, desert-haze, volumetric-clouds, volumetric-light, aerial-perspective, night-sky-detail, distant-lights, physical-pbr,
-    /// subsurface-scattering, ssgi, rt-bounce-light, rt-bounce-light-outdoors, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
+    /// subsurface-scattering, ssgi, screen-space-reflections, rt-bounce-light, rt-bounce-light-outdoors, rt-lamp-shadows, and mesh-terrain-blend, which no look turns on) and choices (fxaa, smaa or taa instead of --msaa;
     /// shadow-filter-hardware or shadow-filter-temporal; full-detail-7x7 or full-detail-9x9;
     /// distant-objects-8 or distant-objects-12; volumetric-clouds-performance or
     /// volumetric-clouds-high instead of volumetric-clouds, which is Normal; authored-reflections-scene,
@@ -1629,12 +1637,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     let launched = std::time::Instant::now();
     let mut line = with_default_mode(line);
     if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(std::path::Path::to_path_buf)) {
+        // The function catalogue is built into the program (fnv_script::table::FUNCTIONS_JSON):
+        // a `schemas/script/functions.json` beside it is not taken, as it may be another
+        // build's (#7897); NVF_PLAY_SCRIPT_FUNCTIONS still names one explicitly.
         line = with_schemas_beside(line, &dir);
-        let functions = dir.join("schemas").join("script").join("functions.json");
-        if std::env::var_os("NVF_PLAY_SCRIPT_FUNCTIONS").is_none() && functions.is_file() {
-            // Before any thread starts; read by the script engines (nvf_play::script, residents.rs).
-            std::env::set_var("NVF_PLAY_SCRIPT_FUNCTIONS", &functions);
-        }
     }
     let parsed = Args::try_parse_from(&line);
     // Even help, version and parse errors need their standard streams before printing.
@@ -1908,8 +1914,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(exit) = benchmark.as_ref().and_then(|job| job.skip_if_missing_ttw(&args.plugins)) {
         return exit;
     }
-    // Co-op's lobbies compare load orders by their hash (coop/connect.rs).
-    coop::set_load_order(&args.plugins);
+    // Co-op's lobbies compare load orders by their hash (coop/connect.rs), without a store
+    // edition's own record-less files (coop/edition.rs, #8026): a plugin holds no records
+    // when it has nothing but its header.
+    coop::set_load_order(&opened.plugins.iter().map(|p| coop::LoadOrderEntry { name: p.name.clone(), record_less: p.nodes.len() <= 1 }).collect::<Vec<_>>());
     // No setting names the code page: the plugins' own text says it, else the language
     // Steam installed the game in (a translation mod on an English install keeps its
     // Cyrillic text) (#1443).
@@ -2522,11 +2530,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     nvf_assets::authored::set_enabled(authored);
     // Physical PBR lighting (graphics-enhanced.md §3.25): the run's state by the same rule,
     // fixed before the first shader hook and material; the page's row changes the next start's.
-    // The row's stored choice is held off while the mount has no material pack (#7711,
-    // settings.rs `physical_pbr_start`), and the game's page greys the row for it.
-    let material_pack = game.has_material_pack();
-    app.insert_resource(settings::MaterialPack(material_pack));
-    let (physical_pbr, physical_words) = settings::physical_pbr_start(settings::physical_pbr_asked(graphics.physical_pbr, start_given.as_ref()), || material_pack);
+    // With or without a material pack (settings.rs `physical_pbr_start`); the start line says
+    // which, the pack looked for only when the run asks for Physical lighting.
+    let (physical_pbr, physical_words) = settings::physical_pbr_start(settings::physical_pbr_asked(graphics.physical_pbr, start_given.as_ref()), || game.has_material_pack());
     nvf_assets::authored::set_physical_pbr(physical_pbr);
     let sss = settings::sss_after_ini(graphics.subsurface_scattering, start_given.as_ref());
     nvf_assets::authored::set_sss_enabled(sss);
@@ -2536,6 +2542,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.add_systems(Startup, move || info!("texture size: {}", texture_size::describe(mip_skip)));
     // The screen-space skin pass's developer aid (`NVF_SSSS=0`, only in a build with the aids).
     nvf_assets::authored::set_screen_sss_off(nvf_assets::authored::screen_sss_env_off(dev_aids::var(nvf_assets::authored::SCREEN_SSS_ENV).as_deref()));
+    // The additive shapes' check of the frame copy they read (`NVF_ADD_DISPLAY=copy|linear`,
+    // #6248; only in a build with the aids), fixed before the first pipeline.
+    let add_display_aid = nvf_assets::nif_material::AddDisplayAid::parse(dev_aids::var(nvf_assets::nif_material::ADD_DISPLAY_ENV).as_deref());
+    nvf_assets::nif_material::set_add_display_aid(add_display_aid);
+    if add_display_aid != nvf_assets::nif_material::AddDisplayAid::Off {
+        app.add_systems(Startup, move || info!("additive shapes: developer aid {}={add_display_aid:?}", nvf_assets::nif_material::ADD_DISPLAY_ENV));
+    }
     app.add_systems(Startup, move || info!("subsurface scattering: {}", if !sss { "off" } else if nvf_assets::authored::sss_enabled() { "on" } else { "off (needs Physical lighting)" }));
     app.add_systems(Startup, move || info!("physical PBR: {physical_words}"));
     // The ray-traced lighting rows (rt_settings.rs, #3009): the run's choice by the same rule,
@@ -2564,6 +2577,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         nvf_assets::authored::mount_has_reflecting_sets(&game)
     });
     nvf_assets::reflection_cube::set_enabled(reflection_run);
+    // Screen-space reflections (#6151, surface_buffer/reflect.rs): the run's row by the same rule,
+    // fixed before the surface buffer's plugin is added; they run only where the world camera gets
+    // a cube (the reflections above on and an authored set with an `_orm` in the mount: without
+    // one the NIF main pass marks nothing to reflect).
+    let ssr_row = settings::screen_space_reflections_after_ini(graphics.screen_space_reflections, start_given.as_ref());
+    let ssr_cube = ssr_row && reflection_run && nvf_assets::authored::mount_has_reflecting_sets(&game);
+    surface_buffer::reflect::set_run(ssr_row, ssr_cube);
+    app.add_systems(Startup, move || info!("{}", surface_buffer::reflect::start_line(ssr_row, ssr_cube)));
     if let Some(line) = index_line {
         app.add_systems(Startup, move || info!("{line}"));
     }
@@ -2628,6 +2649,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         settings::frame_generation_after_ini(args.frame_generation.unwrap_or_default(), ini.as_deref(), given.as_ref())
     };
     dlss::set_frame_generation_at_start(start_frame_generation == frame_gen::FrameGenKind::Dlss);
+    // The GPU row (#6636): decided before the DLSS loader (which pins no GPU over the
+    // player's) and the renderer (which is asked for it, gpu_choice.rs).
+    gpu_choice::at_start(play_settings || benchmark_reads_ini);
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }
@@ -3166,6 +3190,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(emote_play::EmotePlayPlugin);
             // The other players' raised Pip-Boy arm on their puppets (puppet_pipboy.rs).
             app.add_plugins(puppet_pipboy::PuppetPipboyPlugin);
+            // The other players' eating, drinking and injecting on their puppets (puppet_use.rs).
+            app.add_plugins(puppet_use::PuppetUsePlugin);
             // The other players' name tags over their drawn heads, seated or not (mate_heads.rs).
             app.add_plugins(mate_heads::MateHeadsPlugin);
             app.add_plugins(split::SplitPlugin(split::SplitArgs { start: args.split, p2: args.split_p2.clone() }));
@@ -3858,6 +3884,18 @@ fn install_code_mods(
         launch.set_phase3h_bridge(bridge3h.clone());
         app.insert_resource(bridge3h);
         app.add_plugins(codemod_world_sim::CodemodWorldSimPlugin);
+        let bridge4a = app
+            .world()
+            .get_resource::<nvf_play::codemod_p4a::Phase4aBridge>()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(home) = fnv_install::EngineHome::user() {
+            bridge4a.set_cache_root(home.cache_root.join("codemods").join("mods"));
+        }
+        launch.set_phase4a_bridge(bridge4a.clone());
+        app.insert_resource(bridge4a);
+        app.add_plugins(codemod_motion::CodemodMotionPlugin);
+        app.add_plugins(codemod_rig::CodemodRigPlugin);
         codemod_visual::install(app, &mut launch);
         app.insert_resource(launch);
     }
@@ -4174,14 +4212,16 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
                 warn!("game clock: {e}");
             }
         }
-    } else if let Ok(c) = sim.world.calendar() {
-        sky.follow_game_clock(c.hour, c.days_passed);
     }
-    // The clouds' time jumps read the date, which turns at midnight (#7797): noted on the
-    // frames the sky follows or sets the game clock (not while the time-lapse, a still sky or
-    // an hour preview holds the sky), the hand-set first frame of a run included.
+    // The clouds' time jumps and the climate's hour read the date, which turns at midnight
+    // (#7797, #7924): noted on the frames the sky follows or sets the game clock (not while the
+    // time-lapse, a still sky or an hour preview holds the sky), the hand-set first frame of a
+    // run included, and before the sky follows it, so a roll the step makes reads this frame's.
     if let Ok(c) = sim.world.calendar() {
         sky.note_calendar(&c, sim.world.instance_id());
+        if !set_by_hand {
+            sky.follow_game_clock(c.hour, c.days_passed);
+        }
     }
     *shown = Some(sky.hour);
 }
