@@ -24,6 +24,9 @@
 //!   crosshair finds), once it lies in this game's world and `after` seconds of real time
 //!   have passed. Once. A guest's pickup then goes to the host as any other (the host
 //!   confirms it, `Loose::Granted`), so a two-player run can exercise the pickup.
+//! - `NVF_COOP_TEST_GUEST_AT=<worldspace FormID>:<x>:<y>:<z>[:<yaw degrees>]`: the test guest
+//!   stands there outdoors (its state is sent), so the host has another player to draw, to
+//!   find on the maps and to travel to; without it the guest sends no state.
 //! - `NVF_COOP_TEST_GUEST_WALK=<x>:<y>:<z>:<radius>:<seconds>`: once let in, the guest walks a
 //!   circle of that radius round (x, y, z) in a lap of that many seconds, so its stand-in
 //!   moves in the host's world (a check of what holds a view while the world goes on).
@@ -53,6 +56,19 @@ const CHARACTER_ENV: &str = "NVF_COOP_TEST_GUEST_CHARACTER";
 const OFFSET_ENV: &str = "NVF_COOP_TEST_GUEST_OFFSET";
 /// `NVF_COOP_TEST_GUEST_EMOTE`: where the test guest stands and which emote it plays.
 const GUEST_EMOTE_ENV: &str = "NVF_COOP_TEST_GUEST_EMOTE";
+/// Where the test guest stands (module notes).
+const AT_ENV: &str = "NVF_COOP_TEST_GUEST_AT";
+
+/// The test guest's place from `NVF_COOP_TEST_GUEST_AT`: `<world hex>:<x>:<y>:<z>[:<yaw>]`.
+fn guest_state(spec: &str) -> Option<nvf_coop::net::PlayerState> {
+    let mut it = spec.split(':').map(str::trim);
+    let world = u32::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+    let mut n = || it.next().and_then(|v| v.parse::<f32>().ok());
+    let feet = [n()?, n()?, n()?];
+    let yaw = n().unwrap_or(0.0).to_radians();
+    Some(nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(world), feet, yaw))
+}
+
 /// `NVF_COOP_TEST_PICKUP`: which reference this game's player picks up, and when.
 const PICKUP_ENV: &str = "NVF_COOP_TEST_PICKUP";
 
@@ -204,6 +220,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
         let mut welcomed: Option<Instant> = None;
         let mut host_at: Option<nvf_coop::net::PlayerState> = None;
         let mut chosen = false;
+        let initial_state = std::env::var(AT_ENV).ok().and_then(|v| guest_state(&v));
         let menu_window = std::env::var("NVF_COOP_TEST_GUEST_MENU").ok().and_then(|v| window(&v));
         let down_window = std::env::var("NVF_COOP_TEST_GUEST_DOWN").ok().and_then(|v| window(&v));
         let walk: Option<[f32; 5]> = std::env::var("NVF_COOP_TEST_GUEST_WALK").ok().and_then(|v| {
@@ -212,6 +229,11 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
         });
         let mut last_walk = Instant::now();
         let mut sent: Option<(bool, bool)> = None;
+        // Seed the position once. Reapplying it every tick would clear the menu
+        // and down flags between window transitions.
+        if let Some(state) = initial_state {
+            guest.set_state(state);
+        }
         loop {
             let now = Instant::now();
             guest.tick(now);
@@ -254,7 +276,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                 let in_menu = menu_window.is_some_and(|(from, to)| secs >= from && secs < to);
                 let down = down_window.is_some_and(|(from, to)| secs >= from && secs < to);
                 if sent != Some((in_menu, down)) {
-                    let mut state = nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(0x000D_A726), [0.0, 0.0, 100.0], 0.0);
+                    let mut state = initial_state.unwrap_or_else(|| nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(0x000D_A726), [0.0, 0.0, 100.0], 0.0));
                     if in_menu {
                         state.more |= nvf_coop::net::more_flag::IN_MENU;
                     }
@@ -310,6 +332,21 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
 fn window(v: &str) -> Option<(f32, f32)> {
     let (from, to) = v.split_once(':')?;
     Some((from.trim().parse::<f32>().ok()?, to.trim().parse::<f32>().ok()?))
+}
+
+#[cfg(test)]
+mod at_tests {
+    use super::*;
+
+    #[test]
+    fn the_test_guests_place_is_a_worldspace_and_a_spot() {
+        let s = guest_state("000DA726:-67700:1400:9000:90").expect("a place");
+        assert_eq!(s.place, nvf_coop::net::Place::Exterior(0x000D_A726));
+        assert_eq!(s.feet, [-67700.0, 1400.0, 9000.0]);
+        assert!((s.yaw - std::f32::consts::FRAC_PI_2).abs() < 1e-5);
+        assert!(guest_state("000DA726:1:2").is_none(), "a z is needed");
+        assert!(guest_state("zz:1:2:3").is_none());
+    }
 }
 
 #[cfg(test)]
