@@ -1676,6 +1676,13 @@ pub fn refresh_mods(
             }
         }
     });
+    // The engine drops the models and sounds it holds for these mods in this frame, as it
+    // does after a reload: a replaced folder has others, a removed one none.
+    if let Some(bridge) = launch.phase3g_bridge() {
+        for id in before.iter().map(|(id, _)| id).chain(&done.loaded) {
+            bridge.note_reload(id);
+        }
+    }
     Some(Ok(done))
 }
 

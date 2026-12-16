@@ -171,6 +171,19 @@ fn refresh_keeps_the_other_mods_when_one_fails() {
 }
 
 #[test]
+fn refresh_has_the_engine_drop_the_assets_of_every_mod_it_touched() {
+    let mut run = start(true, &[("alpha", true), ("bravo", true), ("charlie", false)]);
+    let bridge = run.launch.phase3g_bridge().unwrap().clone();
+    bridge.take_reloaded();
+    fs::remove_dir_all(run.home.root.join("codemods/alpha")).unwrap();
+    mod_folder(&run.home, "delta");
+    switch(&run.home, &[("bravo", true), ("delta", true)]);
+    assert_eq!(run.refreshed().loaded, ["bravo", "delta"]);
+    // Removed, restarted and new; never one that was off all along.
+    assert_eq!(bridge.take_reloaded(), ["alpha", "bravo", "delta"].map(String::from).into());
+}
+
+#[test]
 fn refresh_does_not_name_a_package_removed_from_data() {
     let data_folder = |home: &EngineHome| home.root.join("NVForever/CodeMods/delta");
     let mut run = start_over(true, &[("bravo", true)], |home| {
