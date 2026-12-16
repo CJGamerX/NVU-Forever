@@ -15,8 +15,8 @@ Template repository** to make your own copyable template.
    component must fit in 32 MiB after extraction) or Luau scripts (`runtime = "luau"`
    (or `"script-host"`), `scripts = [...]` listing 1–32 `.lua`/`.luau` files of at most
    128 KiB each and 512 KiB in total, and optional `script-permissions` naming the subset
-   of `permissions` the scripts exercise; an `api` up to `"0.3.1"`, as 0.4 needs a compiled
-   component; no Cargo project — `--build` skips script mods). Each folder needs a
+   of `permissions` the scripts exercise; an `api` up to `"0.4"` without motion-tier
+   permissions; no Cargo project — `--build` skips script mods). Each folder needs a
    `codemod.toml` with the same ID as the folder. A package may also contain `config.toml`, `ui/`, `assets/`
    (the mod's own models, textures and sounds; hidden files, OS clutter and
    `.blend`/`.blend1`/`.psd`/`.bak` working files are left out and reported), a
