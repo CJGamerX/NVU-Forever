@@ -3070,7 +3070,7 @@ impl Ai {
         // NVDLC02JedForceGreet) and was said with the guest away; with Party mode on,
         // Vulpes's Nipton greet (FalloutNV.esm PACK vNiptonVulpesDialogueForce, 0x0016B119)
         // and Ramos's in Hidden Valley (PACK HVRamosEntryDialogPackage) started with the
-        // host alone [observed: buckallobill, in game, NVForever co-op, 2026-12-11]. The
+        // host alone [observed: in game, NVForever co-op, 2026-12-11]. The
         // actor stays where it is and asks again every update. A game alone or a guest's
         // is never held.
         if needs_sight && game.story_gate_npc(actor) {

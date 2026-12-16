@@ -404,7 +404,7 @@ fn an_npcs_held_greet_is_shown_only_at_first() {
 
 /// Party mode: an ordinary NPC's own greet of the host (a Dialogue package's force greet
 /// or Say To line) waits for every player too, as a story NPC's does; the host's own try
-/// to talk to it does not [design: owner, 2026-12-11: with Party mode on, guests must be
+/// to talk to it does not [design, 2026-12-11: with Party mode on, guests must be
 /// part of scripted conversations; Vulpes's Nipton greet, FalloutNV.esm PACK
 /// vNiptonVulpesDialogueForce 0x0016B119, is a line of VNipton, not of a main quest].
 #[test]

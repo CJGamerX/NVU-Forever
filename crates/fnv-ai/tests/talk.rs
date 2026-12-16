@@ -504,7 +504,7 @@ fn an_actor_walks_up_to_a_player_who_enters_its_trigger_box_and_greets() {
 
 /// A co-op host with Party mode on: the package's force greet waits at the activate
 /// distance while another player is far, and starts once they are near (`fnv_game`'s
-/// `Game::story_gate_npc`) [design: owner, 2026-12-11; Vulpes's Nipton greet, PACK
+/// `Game::story_gate_npc`) [design, 2026-12-11; Vulpes's Nipton greet, PACK
 /// vNiptonVulpesDialogueForce, started with the guest far away].
 #[test]
 fn a_hosts_greeter_waits_for_a_far_player_in_party_mode() {

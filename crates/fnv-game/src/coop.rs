@@ -1408,7 +1408,7 @@ impl Game<'_> {
         let far = self.players_far_from(actor);
         // Party mode: every quest is the party's, so an NPC's own greet of the host (a
         // scripted scene: Vulpes's at Nipton, Ramos's in Hidden Valley) waits for every
-        // player too, not only a main quest NPC's [design: owner, 2026-12-11: with Party
+        // player too, not only a main quest NPC's [design, 2026-12-11: with Party
         // mode on, guests must be part of scripted conversations]. The host's own try to
         // talk still waits only for a story NPC.
         let held_for = (by_npc && self.party.on) || self.story_npc(actor);
