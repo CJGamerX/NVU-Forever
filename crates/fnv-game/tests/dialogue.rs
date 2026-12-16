@@ -3532,6 +3532,45 @@ fn say_to_with_no_target_look_turns_the_speaker_alone() {
     }
 }
 
+/// A SayTo line between two actors holds both of them where they stand until it is over
+/// (`Game::in_say_to_between_actors`, #8281); a SayTo line to the player, or one an
+/// actor says to itself, holds nobody, and neither does one while the actor fights.
+#[test]
+fn a_say_to_line_between_actors_holds_the_two() {
+    let f = fixture();
+    let (a, b) = (FormId(NPC1_REF), FormId(NPC2_REF));
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    let mut g = game(&f);
+    set_global(&mut g, G_GATE, 5.0);
+    call(&mut g, 0x1034, NPC1_REF, &[r(NPC2_REF), r(GREETING)]);
+    assert!(g.is_talking(a));
+    assert!(g.in_say_to_between_actors(a) && g.in_say_to_between_actors(b), "speaker and listener held");
+    assert!(!g.in_say_to_between_actors(FormId::PLAYER_REF));
+    for _ in 0..20_000 {
+        if g.speech.is_empty() {
+            break;
+        }
+        g.tick();
+    }
+    assert!(g.speech.is_empty(), "the line ends");
+    assert!(!g.in_say_to_between_actors(a) && !g.in_say_to_between_actors(b), "let go once the line is over");
+    // To the player: nobody is held.
+    let mut g = game(&f);
+    set_global(&mut g, G_GATE, 5.0);
+    call(&mut g, 0x1034, NPC1_REF, &[r(FormId::PLAYER_REF.0), r(GREETING)]);
+    assert!(g.is_talking(a) && !g.in_say_to_between_actors(a));
+    // To itself: as Say, nobody is held.
+    let mut g = game(&f);
+    set_global(&mut g, G_GATE, 5.0);
+    call(&mut g, 0x1034, NPC1_REF, &[r(NPC1_REF), r(GREETING)]);
+    assert!(g.is_talking(a) && !g.in_say_to_between_actors(a));
+    // Say has no listener.
+    let mut g = game(&f);
+    set_global(&mut g, G_GATE, 5.0);
+    call(&mut g, 0x1033, NPC1_REF, &[r(GREETING)]);
+    assert!(g.is_talking(a) && !g.in_say_to_between_actors(a));
+}
+
 #[test]
 fn a_conversation_survives_a_snapshot() {
     let f = fixture();
